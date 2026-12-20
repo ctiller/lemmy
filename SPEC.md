@@ -27,7 +27,8 @@ Status: first draft, written from a design interview. Sections marked
 | Forms | Fexprs: compile-time operations that receive their arguments unevaluated, with the caller's typed context. The elaborator, tactics and all surface sugar are forms in the library. |
 | Weak memory | `lemmyi` uses a promising semantics (views, histories, promises). Typing separates objective resources, which any ordering may transfer, from subjective ones, which need release and acquire. |
 | Machine models | Each target has an interpreter with a tape. Real implementations are fuzzed and every recorded result must be reproducible by the model on some tape; `lemmyc` is then proved against the model. |
-| Demands | A declaration of what must be implemented and what evidence must exist, without supplying either. Code is checked against demands before they are met. Tools, including the machine fuzzers, may generate them. |
+| Demands | A declaration of what must be implemented and what evidence must exist, without supplying either. Readable by design; implementations carry the exactness. Code is checked against demands before they are met. Tools, including the machine fuzzers, may generate them. |
+| Sketches | A demand may require a function to refine a sketch: a pure function whose holes are capability operations the implementer's handler fills, and whose world-facing operations are a required trace. |
 | Honk | An independent project. Lemmy shares nothing with it, though some of its parts are worth reusing. |
 | Backend | Own code generators. LLVM is the model for the abstraction level, not a dependency. |
 | Source of truth | A content-addressed codebase (Unison style), not files. Files are a checked-out view. |
@@ -1587,6 +1588,60 @@ demand fn @sort (a : Slice T) → (a : Slice T)
   completely. Such a function's results are a stated pure function of its
   arguments, which is what makes it usable in types and proofs.
 
+#### Traces
+
+A sketch also says what must be *done*. When its row names a capability
+that acts on the world, the operations the sketch performs, in order, are
+the trace an implementation is required to produce.
+
+```
+sketch hello : Unit → i32 / { Stdio }
+   := fun () => write_out "hello, world\n"; 0
+
+demand fn @main () → (status : i32) / { Stdio }
+   refines hello
+   meets proved, total, no ⚠️
+```
+
+A capability in a sketch's row plays one of two parts, and its
+declaration says which:
+
+| | `choices` | traced capability |
+|---|---|---|
+| Who answers its operations | a handler the implementer picks | whoever runs the program |
+| In the sketch's meaning | a model, fixed for all calls | events, in order |
+| What `refines` requires | some one model makes the results agree | the implementation performs the same trace |
+
+* **Meaning.** A sketch over traced capabilities denotes, for each
+  argument, a script: perform this operation, take the answer, continue.
+  Answers come from outside, so the script is a function of them. It is
+  still pure-layer data; nothing runs.
+* **The required trace** is the script's sequence of operations with
+  their arguments. `refines` requires the implementation, given the same
+  answers, to perform that trace and return the script's result.
+* **How it is proved.** A traced capability carries a ghost resource
+  `C.did t`, the list of events so far. Each operation consumes `C.did t`
+  and returns it extended by one event, so the list cannot be forged or
+  skipped. `refines S` expands to a signature that takes `C.did t` and
+  returns `C.did (t ++ trace)`, where `trace` is `S`'s. No new proof rule
+  is involved; it is ordinary resource threading, hidden by the readable
+  form.
+* **Sameness of traces is the capability's to define.** A traced
+  capability may declare an *observation*, a pure function of its event
+  list, and then two traces are the same when their observations are.
+  `Stdio`'s observation of output is the bytes written, so an
+  implementation may write once what the sketch writes in three pieces,
+  or the reverse. A capability with no declared observation is compared
+  event for event. This is where an implementer's freedom to batch,
+  buffer and reorder is granted, explicitly, by whoever owns the
+  capability.
+* **Leaving by `ctl`.** A sketch may perform a `ctl` operation. Its script
+  ends there, and the implementation must unwind with the same cause
+  after the same trace.
+* **Both kinds together.** A row may mix them
+  (`/ { SortChoices T, Log }`): the implementer picks a handler for the
+  choices, and under that model the traces must agree.
+
 **Demands may be generated.** A tool can write demands as readily as an
 author can. The machine fuzzers of §8.5 do: each recorded result becomes
 
@@ -2113,22 +2168,11 @@ there is no ambient mutable state.
 13. **Refining a demand.** Whether an implementation may meet a demand
     with a weaker precondition or stronger postcondition, or must match
     the interface exactly as §8.6 says.
-14. **Stateful holes.** A capability has a pure model only if its members
-    are stateless `fn` members (§8.6). Hello world shows the gap:
-
-    ```
-    sketch hello : Unit → i32 / { Stdio }
-       := fun () => write_out "hello, world\n"; 0
-
-    demand fn @main () → (status : i32) / { Stdio }
-       refines hello
-    ```
-
-    `write_out` acts on the world, so `hello` has no meaning as a pure
-    function of a stateless model. The likely answer is that a sketch's
-    meaning includes the trace of operations it performs, and `refines`
-    compares traces as well as results; handlers with state and `ctl`
-    members raise the same question.
+14. **Stateful holes.** A `choices` capability is stateless: its model is
+    fixed for all calls (§8.6). Whether an implementer's handler for the
+    holes may carry state, which would make the sketch's meaning
+    state-passing. Traced capabilities already cover state that belongs
+    to the world.
 15. **Promise certification.** Against which extensions of memory a
     promise's certificate must succeed (§7.1), and whether read-modify-write
     is described correctly there. Both are to be checked against the
