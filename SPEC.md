@@ -579,6 +579,71 @@ After erasure a compound operation is ordinary code. Nothing about it is
 special to `lemmyi` or `lemmyc`, and like any loop it is only partially
 correct unless declared `total` (§5.1): a lock-free retry may spin.
 
+### 4.8 Guarded fields
+
+A place may contain ordinary, non-atomic fields whose right of access is
+decided by the state of an atomic one. The declaration says so directly:
+
+```
+place Once static (T : MType) (%p : ptr) : shared
+  layout { state : i32, value : T }
+  states Empty < Filling < Ready
+  repr   := inv N (∃ s, %p.state ↦ₐ i32 (code s) ∗ own γ (auth s))
+
+  guard value : write while Filling      using Filler %p
+              : read  once  Ready        using Seen %p Ready
+
+  op begin  := cmpxchg state, 0, 1, acquire, relaxed
+       take fun ok => if ok then Filler %p else emp
+  op finish := atomic store state, 2, release
+       give Filler %p     take Seen %p Ready
+  op check  := atomic load i32, state, acquire
+       take fun v => if v = 2 then Seen %p Ready else emp
+```
+
+Use sites are ordinary non-atomic instructions, justified by the ghost
+resource and nothing else:
+
+```
+store T %v, %p.value using %filler       ; %filler : Filler %p
+%x = load T, %p.value using %seen        ; %seen   : Seen %p Ready
+```
+
+* **What a guard is.** `guard f : write while S using G` says: holding the
+  ghost resource `G` is the right to write field `f`, and `G` exists only
+  while the atomic state is `S`. `read once S using G` is the same for
+  reading, from state `S` onward. The declaration generates the
+  `Writable` and `Readable` instances (§4.3) that make the use sites
+  check; it is not a new kind of access.
+* **What the place must prove**, once, at the declaration:
+  1. *Exclusion.* A write guard cannot coexist with another copy of
+     itself or with any read guard for the same field. This is a fact
+     about the ghost state (`Filler ∗ Filler ⊢ False`,
+     `Filler ∗ Seen Ready ⊢ False`), which is why the state order
+     matters: `Ready` cannot be reached while a `Filler` is out.
+  2. *Stability.* A read guard, once issued, stays valid: no later state
+     admits a writer. A field that is written again later needs a guard
+     that is consumed (a reader count, an epoch), not a persistent one.
+  3. *Synchronisation.* Every operation that issues a guard acquires
+     from the store that released the last write to the field. Here
+     `finish` is a `release` store and `check` an `acquire` load; with
+     `relaxed` in either, the declaration is rejected (§7.1).
+* **Guards are subjective.** The fact "the state reached `Ready`" is
+  objective and may be learned any way at all. The *guard* `Seen %p Ready`
+  is more: it says this thread's view includes the write to `value`. It
+  can be obtained only from an acquiring operation, and handed to another
+  thread only by something that synchronises (a spawn, a release/acquire
+  hand-off). That distinction is the whole of what weak memory adds.
+* **Where the memory is.** The field's points-to never leaves the place.
+  Underneath, the invariant owns it in fractions that the guards stand
+  for, so nothing outside the place can name the field without a guard.
+
+The lock of §4.6 is the special case with one write guard, `Held`, for
+everything it protects. A sequence lock, a reader-writer lock, a
+single-producer queue slot and a lazily initialised global are all
+written this way: an atomic word, a ghost protocol over its states, and
+fields guarded by positions in that protocol.
+
 ## 5. Functions
 
 ```
