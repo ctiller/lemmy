@@ -1374,6 +1374,66 @@ demand @parse meets proved, total, no ⚠️
 * **Demands are contract.** Changing one is an interface change (§10.3),
   and under the repository's rules it is reviewed; meeting one is not.
 
+#### Sketches and `refines`
+
+A demand can fix the *shape* of a function and leave the rest to the
+implementer. The shape is a **sketch**: a pure function with named,
+typed holes.
+
+```
+sketch sort_shape (T : MType) [Ord T]
+   hole cutoff : Nat
+   hole pivot  : List ⟦T⟧ → Nat
+        where ∀ xs, xs ≠ [] → pivot xs < xs.length
+   hole small  : List ⟦T⟧ → List ⟦T⟧
+        where ∀ xs, Sorted (small xs) ∧ Perm (small xs) xs
+   : List ⟦T⟧ → List ⟦T⟧
+   := fun xs =>
+        if xs.length ≤ cutoff then small xs
+        else let p := xs[pivot xs]
+             sort_shape (xs.filter (· < p)) ++ xs.filter (· = p)
+               ++ sort_shape (xs.filter (p < ·))
+
+demand fn @sort static (T : MType) [Ord T] (%p : ptr, %n : i64)
+   ghost (%xs : List ⟦T⟧) (%h : %xs.length = %n.toNat)
+   lin   (%o : %p ↦ [T] %xs)
+   → ret() ghost (%ys : List ⟦T⟧) lin (%o1 : %p ↦ [T] %ys)
+   refines sort_shape T at %xs ⇒ %ys
+```
+
+* **A sketch is ordinary pure-layer code** whose holes are parameters.
+  A hole may be a value or a function; a `where` clause constrains what
+  may fill it.
+* **`refines S at inputs ⇒ outputs`** in a signature means: there is one
+  filling of `S`'s holes, satisfying their `where` clauses, such that on
+  every call `outputs = S filling inputs`. Where the sketch returns a
+  predicate rather than a value, the outputs must satisfy it; that is how
+  a sketch leaves a result partly open.
+* **The implementation supplies the filling** and proves the equation:
+
+  ```
+  fn @sort … fills sort_shape (cutoff := 16) (pivot := median3) (small := insertion_model)
+  ```
+
+  How the body achieves it is its own business. Refinement is about
+  results, not structure: an in-place, unrolled, vectorised body refines
+  the sketch as well as a literal transcription does. The sketch says
+  what must be computed; the holes say where the implementer has freedom.
+* **Callers see the sketch, not the filling.** To a caller the holes are
+  some values satisfying their constraints. What it can use are theorems
+  about the sketch that hold for every valid filling, which the demand
+  file can demand in turn:
+
+  ```
+  demand theorem sort_shape_sorts : ∀ filling xs, Sorted (sort_shape filling xs) ∧ Perm … needs proved
+  ```
+
+  The filling is therefore part of the body, not the interface (§10.1):
+  retuning `cutoff` or replacing the pivot rule changes no dependent.
+* **A sketch with no holes pins the function completely.** Such a
+  function's results are a stated pure function of its arguments, which is
+  what makes it usable in types and proofs.
+
 **Demands may be generated.** A tool can write demands as readily as an
 author can. The machine fuzzers of §8.5 do: each recorded result becomes
 
@@ -1837,3 +1897,7 @@ there is no ambient mutable state.
 13. **Refining a demand.** Whether an implementation may meet a demand
     with a weaker precondition or stronger postcondition, or must match
     the interface exactly as §8.6 says.
+14. **Sketches and effects.** `refines` relates results to a pure
+    function. Whether a sketch can also constrain what a function does
+    along the way (which capability operations, in what order), or that is
+    left to signatures.
