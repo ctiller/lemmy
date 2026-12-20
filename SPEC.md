@@ -2613,13 +2613,30 @@ and gives up after ⚓max_errors.
   follow anchors, so "what explains this function" and "what code does
   this paragraph govern" have answers.
 
-**There is no comment syntax.** (In this document, text set to the right
-of an instruction in an example is the document's annotation, not Lemmy
-source.) Explanation is prose in a document,
-reached by an anchor. A comment cannot be found from what it describes,
-cannot be told that the code beside it changed, and cannot be shared by
-two places; an anchor can do all three. Lemmy source consists of code
-and anchors.
+**Comments are a rendering of anchors.** The store holds code, documents
+and anchors, and nothing else. A checked-out file shows short prose
+inline, where a comment would be:
+
+```
+  %n = load ptr, %h.next        ; safe: the guard keeps the node alive
+```
+
+* **Writing one.** A `;` to the end of the line in a checked-out file is
+  a note on the instruction or declaration it follows. At commit it
+  becomes a section of that definition's *notes document*, created if
+  need be, with an anchor from the site. Nothing else is done with the
+  text.
+* **Reading one.** `lemmy checkout` renders an anchor inline as `; text`
+  when its section is a single short paragraph, and as `⚓path#section`
+  otherwise. `--anchors` shows every anchor as an anchor.
+* **It is still an anchor.** A note falls due when the code it sits on
+  changes, is listed by `lemmy docs`, can be pointed at from elsewhere,
+  and can grow into a full section, at which point the rendering shows
+  the anchor instead. A due note is rendered `;! text`.
+* **It is still not code.** Notes change no hash and recheck nothing.
+
+So a quick remark costs one line, as it should, and it cannot rot
+unnoticed.
 
 A demand file (§8.6) is where anchors earn the most: each demand cites
 the section that motivates it, and the section lists what was demanded
