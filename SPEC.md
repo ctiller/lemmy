@@ -1330,26 +1330,51 @@ Three consequences:
 
 A **demand** says what must exist and how well it must be supported,
 without supplying it. Demands are how a piece of work is specified before
-it is done: a short, high-level file of them is a statement of what is to
-be implemented and what evidence is to be produced.
+it is done.
+
+**Demands are for reading; implementations are for exactness.** A demand
+file should be something a person can scan and judge: plain signatures,
+shapes written as ordinary code, one line per evidence requirement.
+Everything exact and verbose (proofs, resource threading, orderings,
+handlers) belongs to the implementation that meets it. Nothing is lost by
+this: each readable construct below expands, deterministically, to the
+precise interface that callers are checked against.
 
 ```
 demand def  valid : Doc → Prop
 
-demand fn @parse(%p : ptr, %n : i64)
-   ghost (%bs : List (BitVec 8)) …
-   → ret(%d : ptr) ghost (%h : …) / { Alloc }
+demand fn @parse  (text : Slice i8) → (doc : Owned Doc)   / { Alloc }
+demand fn @render (doc : Borrowed Doc, out : Buffer i8)   → (out : Buffer i8)
 
-demand fn @render …
-
-demand theorem roundtrip (d : Doc) : valid d → parse (render d) = some d
+demand theorem roundtrip : valid d → parse (render d) = some d
    needs proved
 
-demand theorem parse_total (bs : List (BitVec 8)) : (parse bs).isSome ∨ malformed bs
-   needs 🎲(samples := 100000)
+demand theorem parse_total : (parse bs).isSome ∨ malformed bs
+   needs 🎲 100000
 
 demand @parse meets proved, total, no ⚠️
 ```
+
+Three things keep a demand this short:
+
+* **Bundles.** A bundle names a group of binders and what they model:
+
+  ```
+  bundle Slice (T : MType) models (xs : List ⟦T⟧)
+     := (%p : ptr, %n : i64) ghost (%h : xs.length = %n.toNat) lin (%o : %p ↦{q} [T] xs)
+  ```
+
+  `text : Slice i8` in a signature stands for those binders, and `text`
+  in a theorem or a `refines` clause stands for the modelled value. A
+  bundle appearing under the same name as parameter and result
+  (`out : Buffer i8`) is updated in place: same machine values, new
+  model. Bundles are written once, precisely, by whoever defines the
+  representation.
+* **Theorems over models.** A demanded theorem mentions functions by what
+  they compute on modelled values (`parse (render d)`), with free
+  variables universally quantified.
+* **Sketches**, below, for saying how something should be computed
+  without writing it.
 
 | Demand | Asks for | Met when |
 |---|---|---|
@@ -1382,39 +1407,42 @@ capability. The capability's operations are the holes, and the handler the
 implementation runs under is what fills them.
 
 ```
-capability SortChoices (T : MType) {
-  fn cutoff() → ret(%c : i64)
-  fn pivot(xs)  → ret(%i : i64) ghost (%h : xs ≠ [] → %i.toNat < xs.length)
-  fn small(xs)  → ret(ys)       ghost (%h : Sorted ys ∧ Perm ys xs)
+choices SortChoices (T) {
+  cutoff : Nat
+  pivot  : List T → Nat       where xs ≠ [] → pivot xs < xs.length
+  small  : List T → List T    where Sorted (small xs) ∧ Perm (small xs) xs
 }
 
-sketch sort_shape (T : MType) [Ord T] : List ⟦T⟧ → List ⟦T⟧ / { SortChoices T }
+sketch sort_shape : List T → List T / { SortChoices T }
    := fun xs =>
-        if xs.length ≤ SortChoices.cutoff () then SortChoices.small xs
-        else let p := xs[SortChoices.pivot xs]
+        if xs.length ≤ cutoff then small xs
+        else let p := xs[pivot xs]
              sort_shape (xs.filter (· < p)) ++ xs.filter (· = p)
                ++ sort_shape (xs.filter (p < ·))
 
-demand fn @sort static (T : MType) [Ord T] (%p : ptr, %n : i64)
-   ghost (%xs : List ⟦T⟧) (%h : %xs.length = %n.toNat)
-   lin   (%o : %p ↦ [T] %xs)
-   → ret() ghost (%ys : List ⟦T⟧) lin (%o1 : %p ↦ [T] %ys)
-   refines sort_shape T at %xs ⇒ %ys
+demand fn @sort (a : Slice T) → (a : Slice T)
+   refines sort_shape
+   meets proved, total
 ```
 
+* **`choices`** declares a capability by its model: the pure signature of
+  each operation and the law it obeys. The machine-level member
+  signatures are the implementer's to write, as a capability whose model
+  this is.
 * **How pure code calls an operation.** A capability whose members are
   all `fn` members with no linear parameters has a *model*: a pure-layer
   structure with one function per member, obeying the members' contracts.
   A sketch's row is shorthand for taking such a model as a parameter, and
-  `SortChoices.pivot xs` inside it is that model's `pivot` applied to
-  `xs`. Nothing is added to the pure layer; a sketch is an ordinary total
+  `pivot xs` inside it is that model's `pivot` applied to `xs`. Nothing is added to the pure layer; a sketch is an ordinary total
   function of one more argument.
 * **A handler has a model** when each of its members `refines` a pure
   function. That is the handler's meaning with the machine detail removed,
   and it is what gets passed to the sketch.
-* **`refines S at inputs ⇒ outputs`** in a signature means: there is one
-  handler for the sketch's row such that on every call
-  `outputs = S model inputs`. Where the sketch returns a predicate rather
+* **`refines S`** in a signature means: there is one handler for the
+  sketch's row such that on every call the modelled results equal `S`
+  applied, under that handler's model, to the modelled arguments. Bundles
+  supply both sides; `refines S at inputs ⇒ outputs` names them
+  explicitly when the correspondence is not positional. Where the sketch returns a predicate rather
   than a value, the outputs must satisfy it; that is how a sketch leaves a
   result partly open.
 * **The implementation names the handler** and proves the equation:
