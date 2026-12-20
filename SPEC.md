@@ -493,7 +493,9 @@ at one instant. This is what a retry loop needs.
 ```
 place Stack static (T : MType) (%p : ptr) (Item : ⟦T⟧ → Res) : shared
   layout { head : ptr }
-  repr   := inv N (∃ xs, %p.head ↦ ptr (top xs) ∗ chain xs ∗ items Item xs)
+  states (n : Nat, xs : List ⟦T⟧) ordered by n        ; n counts successful updates
+  repr   := inv N (∃ n xs, %p.head ↦ₐ ptr (top xs) ∗ own γ (auth (n, xs))
+                           ∗ chain xs ∗ items Item xs)
 
   op pop() → (%r : ptr) :=
        hold Guard %e
@@ -529,6 +531,12 @@ fields, and the obligation to hand it to the reclamation scheme, which is
 reach it. `Item x`, the ownership the stack was keeping for the element,
 passes to the winner outright, which is why the successful `cmpxchg` is
 `acq_rel` (§7.1).
+
+The load at `retry` is a plain atomic load, inside a compound body or
+not, so it concludes only what any such load may: that the stack had
+some state no older than this thread last saw. That is why the place
+declares an order. The `cmpxchg` is what establishes that `%h` was still
+the head.
 
 * **`give` and `take`** are as for a single-instruction operation (§4.6):
   what the caller surrenders, and what it gains as a function of the
@@ -698,8 +706,10 @@ Ghost arguments that unification determines may be written `_`.
 
 ### 5.1 Totality
 
-Typing gives partial correctness: a well-typed function never performs an
-undefined operation, and if it reaches `ret` the result telescope holds.
+Typing gives partial correctness: a well-typed function, on a run where
+every statement it rests on holds (§8.2), never performs an undefined
+operation, and if it reaches `ret` the result telescope holds. Where all
+those statements are proved, that is every run.
 
 `total fn` additionally carries `decreases e` on each loop header and on
 the function; every back-edge and recursive call proves the measure
@@ -777,7 +787,7 @@ model; as a callee (`call f(...)` for `f : Fn S`); as a place operation
 (`as P.incr`); in a row; and as an argument to another generic.
 
 **Always specialised.** Generics do not exist at run time. An *instance*
-is a definition together with the normal forms of its static arguments,
+is a definition together with the static values of its static arguments,
 and instantiation is part of erasure: `lemmyi` interprets instances and
 `lemmyc` compiles them. Run-time polymorphism is written by hand, with
 sizes and `fnptr` values passed as ordinary arguments. `addr` turns a
@@ -794,8 +804,17 @@ argument that does not reduce.
 argument, and `const e` needs the value of `e`. Lean's theory does not
 promise that every closed term reduces to a literal: one that mentions an
 `axiom`, or is otherwise stuck, has no value to use. A concrete static
-argument or `const` operand that does not reduce to a literal of its type
-is a commit error. Inside a generic, where statics are still symbolic,
+argument or `const` operand that has no **static value** is a commit
+error. The static value of a term is defined by its type:
+
+| Type | Static value |
+|---|---|
+| a machine type's values, `Nat`, `Int`, `MType`, `Row` | the literal it reduces to |
+| a structure or other inductive | its constructor, with the static value of each field |
+| `Fn S` | the hash of the function referred to |
+| a proposition, or a proof | nothing; erased. It need not reduce, and may use any axiom |
+| a function | rejected, except as a field that no machine code depends on, which is erased |
+ Inside a generic, where statics are still symbolic,
 nothing is evaluated and nothing can get stuck. Whatever the body relies on must therefore be
 stated, as ghost parameters over the statics (`ghost (h : 0 < T.size)`)
 or as class constraints. Evidence attaches to the generic's statements,
@@ -845,8 +864,10 @@ and `as P.incr` selects the instruction when the instance is formed.
 capabilities. It takes the row as a static and writes `/ {Abort} ∪ ρ`.
 
 **Identity.** A generic is hashed once (§10.1). An instance is named by
-the generic's hash and the normal forms of its static arguments; two uses
-share an instance exactly when those agree. Compiled code for an instance
+the generic's hash and the static values of its static arguments; two
+uses share an instance exactly when those agree. Proofs are not part of
+a static value, so two instances differing only in how a law was proved
+are one. Compiled code for an instance
 is cached under the build key of §10.4.
 
 **Finiteness.** A program must reach finitely many instances. A generic
@@ -1083,7 +1104,8 @@ declaration's signature is an axiom and is reported as one (§8).
 ## 7. Concurrency
 
 Non-atomic access needs a points-to resource, and those are linear, so
-well-typed programs have no data races by construction. Sharing goes
+well-typed programs whose statements hold (§8.2) have no data races, by
+construction. Sharing goes
 through three mechanisms.
 
 **Fractions.** `p ↦{q} T v` splits and rejoins; any fraction reads, only
@@ -1214,10 +1236,35 @@ to. The typing rule that captures this classifies resources:
   taken only by a load that is `acquire` or stronger.
 
 An invariant is objective; what is inside it need not be. `inv N R` may
-hold subjective resources, each recorded as of the view of the operation
-that put it there. Opening the invariant around an instruction yields the
-objective part of `R` to any ordering, and the subjective part only to an
-instruction that acquires from the store that released it.
+hold subjective resources, each recorded with the view of the thread that
+put it there, whether by the ghost instruction that created the invariant
+or by a later operation. Opening the invariant around an instruction
+yields the objective part of `R` to any ordering, and a subjective part
+recorded at view `V` only if the thread's view includes `V` once the
+instruction has run.
+
+The rule is about views, not about one particular store. A thread's view
+comes to include `V` by acquiring any message that carries at least `V`.
+A `release` message carries its writer's whole view, including what the
+writer itself acquired earlier, so views pass along chains of messages:
+the popper of §4.7 may take an item that was released by a push several
+operations back.
+
+Three more things move views:
+
+* `spawn` starts the child with the parent's view, and `join` adds the
+  child's final view to the parent's. Subjective resources may therefore
+  be passed as linear arguments and results of a thread.
+* `p ↦ T v` becomes `p ↦ₐ T v` by a ghost instruction. The location's
+  history then begins with one message holding `v` and carrying the
+  converting thread's view, as a `release` store would.
+* `p ↦ₐ T v` becomes `p ↦ T v` again only for a thread that holds all of
+  it and whose view includes the newest message, which it shows with the
+  receipt of an acquiring read or of its own write.
+
+So the first acquisition of a new lock checks: the creating thread's
+view is on the initial message, and the `acquire` `cmpxchg` that reads it
+absorbs that view.
 
 A place operation (§4.6, §4.7) names its ordering, and the rule is checked
 where the operation is declared: an `op` whose `take` contains a
@@ -1324,7 +1371,8 @@ proof of the statement as written.
 
 * The statement must be *reflectable*: a proposition over machine values
   in scope, built from comparisons, boolean connectives, pure instructions
-  and functions that refine a hole-free sketch (§5.1), so that the daemon can derive an `i1`
+  and computable pure-layer functions over machine values (which `lemmyc`
+  compiles like any other pure definition, §8.4), so that the daemon can derive an `i1`
   expression `e` and a kernel proof of `e = 1 ↔ P`. A statement that
   mentions a ghost value, a quantifier over an unbounded domain, or a
   resource is rejected.
@@ -1359,7 +1407,8 @@ proof of the statement as written.
 
 The two combine as `⚠️🎲`: the check stays in the code, and the
 statement that it never fires is raised and fuzzed. That statement is
-reported but nothing relies on it.
+reported, and no pass may reason from it under any `facts` setting, so
+the check is never removed on its strength.
 
 ### 8.2 Evidence states
 
@@ -1410,11 +1459,22 @@ logic.
 * The **oracle** supplies every choice the language leaves open: which
   thread steps next, where an allocation lands, what bytes fresh memory
   holds, which message a weak load returns, where a store's message is
-  placed in a location's history, and which promises are made (§7.1). A
-  property of a program is a property over all oracles.
+  placed in a location's history, which promises are made (§7.1), where
+  each function's code and each `global` is placed (chosen once, before
+  the first step), and which NaN bit pattern a GPU target writes when a
+  NaN is stored (§9.4). A property of a program is a property over all
+  oracles.
+* The **configuration** fixes what is known before the run: the target's
+  parameters (§9.1) and the set of features the processor has. `cpu.has`
+  (§3.2) reads that set; it is not a choice and not an event.
 * A step that would be undefined (a load outside mapped memory, a division
-  by zero) makes the configuration **stuck**. Stuck is not a behaviour
-  programs may have; it is what typing rules out.
+  by zero) makes the configuration **stuck**. Typing rules stuck out on
+  every run where the statements the program rests on hold (§8.2).
+* A **behaviour** is the trace of events together with an outcome:
+  *returned* with a value, *trapped*, *unwound* with a cause, *diverged*
+  (runs forever with no further event), or *stuck*. The same definition
+  applies to a machine model (§8.5), where an instruction the model does
+  not cover is stuck.
 
 There is no separate specification of typing. The static rules of §1–§7
 are justified, not postulated:
@@ -1466,19 +1526,30 @@ with two stated exceptions.
 *Stack.* The emitted code may `trap` on exhausting its stack.
 
 *False statements.* A program may rest on statements that are fuzzed,
-assumed or open (§8.2). If one is false on a run, `lemmyi` gets stuck at
-the instruction it was supposed to justify, and stuck is not a behaviour.
-This is the one form of undefined behaviour Lemmy has. It exists only
-where a build was allowed to proceed without proof, it is reported, and
-`--deny` removes it. What compiled code owes on such a run depends on
+assumed or open (§8.2). Each has a **site**: the program point where the
+weak evidence is written, be it the `by` of an instruction, a `have`, or
+a ghost argument at a call. A statement is false on a run when control
+reaches its site with values that falsify it. From there `lemmyi` may get
+stuck, at that instruction or at a later one whose proof used the false
+fact. This is the one form of undefined behaviour Lemmy has. It exists
+only where a build was allowed to proceed without proof, it is reported,
+and `--deny` removes it. What compiled code owes on such a run depends on
 `facts` (§9.3):
 
 * `facts := Proved`: the emitted code's behaviour agrees with `lemmyi`'s
-  up to the step at which `lemmyi` gets stuck. Nothing before that point
-  is disturbed, because no pass was allowed to reason from the unproved
-  statement. From that step on, nothing is owed.
+  up to the step at which the run first reaches the site of a false
+  statement. From that step on, nothing is owed. A pass may reason from
+  a proved statement only at points where its hypotheses are in scope,
+  and those all lie after the sites that introduced them, so nothing
+  earlier is disturbed.
 * `facts := Any`: nothing is owed about the run at all, because a pass may
   have used the statement to transform code that executes earlier.
+
+A statement is **grounded** when it is proved and so is every statement
+its proof could have used: every hypothesis in scope at its site, and,
+for a function's ghost parameters, what every caller supplies. Grounded
+is what "cannot be false at run time" means; *proved* alone is relative
+to its hypotheses. The daemon reports both.
 
 On runs where no such statement is false, which is every run of a program
 whose statements are all proved, the theorem holds without qualification.
@@ -1512,7 +1583,9 @@ function over a machine configuration, taking a tape that supplies every
 choice the machine leaves open (interleaving, store-buffer flushes,
 unspecified flag or register contents, which of several permitted results
 a GPU returns). `X86_64` and `Aarch64` models interpret machine code;
-`SpirV` and `Wgsl` models interpret modules.
+`SpirV` and `Wgsl` models interpret modules. Each CPU model includes the
+machine's weak memory: store buffers for `X86_64`, and for `Aarch64` the
+promising model of [PARM] (§7.1).
 
 A model is used in two directions, and they are kept apart.
 
@@ -1529,10 +1602,12 @@ allow. That cannot be proved; it is tested, permanently:
    model, given the same program and inputs, produces the recorded
    result*.
 
-Each recording is checked in as a demand (§8.6) for exactly that
-statement. A search finds the tape. The search is untrusted; checking a
+Each recording is checked in as data: the program, the input, the
+implementation, and what was observed. For a given model the daemon
+raises, without anyone writing it, one statement per recording, exactly
+the claim above (§8.6 shows its form). A search finds the tape. The search is untrusted; checking a
 found tape is a computation, so a recording with its tape is a *proved*
-statement and its demand is met.
+statement.
 A recording for which no tape exists refutes the model, and is an error
 to be fixed in the model, never in the recording.
 
@@ -1542,8 +1617,12 @@ proof. Its evidence is checked in like any other (§8.1), and here that
 means the corpus itself: every generated program, the result each
 implementation gave, which implementation that was, and the tape that
 reproduces it. Each such triple can be re-checked by anyone by running the
-model, without access to the hardware. A later version of the model is
-re-validated against every recording ever made.
+model, without access to the hardware. Because the statements are raised
+per model, rebinding a model raises all of them again against the new
+definition: the old tapes prove nothing about it, and its count of met
+statements starts at zero. A build names the hash of the model its
+validation figures refer to, and `lemmyc`'s theorem is about that same
+hash.
 
 **Refinement: the compiler stays within `lemmyi`.** Against the same
 model, `lemmyc` is proved to emit only code all of whose behaviours, on
@@ -1562,8 +1641,10 @@ Three consequences:
   tight: flags, weak-memory interleavings, float rounding, unspecified
   values.
 * **What is not modelled cannot be emitted.** An instruction or construct
-  the model does not cover makes the model stuck, and the refinement proof
-  shows compiled code is never stuck. The model need only cover what
+  the model does not cover makes the model stuck. Stuck is a behaviour
+  (§8.3), and one `lemmyi` never allows a program whose statements hold,
+  so the inclusion of §8.4 itself rules it out, as it rules out compiled
+  code that runs forever where the source returns. The model need only cover what
   `lemmyc` emits, and the fuzzer need only cover what the model covers.
 * **Validation is per implementation.** A model validated on one
   processor or driver says nothing about another. A build can name the
@@ -1586,17 +1667,26 @@ precise interface that callers are checked against.
 ```
 demand def  valid : Doc → Prop
 
-demand fn @parse  (text : Slice i8) → (doc : Owned Doc)   / { Alloc }
-demand fn @render (doc : Borrowed Doc, out : Buffer i8)   → (out : Buffer i8)
+sketch parse_spec  : List u8 → Option Doc
+sketch render_spec : Doc → List u8
 
-demand theorem roundtrip : valid d → parse (render d) = some d
+demand fn @parse  (text : Slice u8) → (doc : Option (Owned Doc))  / { Alloc }
+   refines parse_spec
+demand fn @render (doc : Borrowed Doc, out : Buffer u8) → (out : Buffer u8)
+   refines fun d old => old ++ render_spec d
+
+demand theorem roundtrip : valid d → parse_spec (render_spec d) = some d
    needs proved
 
-demand theorem parse_total : (parse bs).isSome ∨ malformed bs
-   needs 🎲 100000
+demand theorem parse_total : (parse_spec bs).isSome ∨ malformed bs
+   needs 🎲(samples := 100000)
 
+demand def  malformed : List u8 → Prop
 demand @parse meets proved, total, no ⚠️
 ```
+
+A `sketch` with no body is itself demanded: someone must supply the pure
+function.
 
 Three things keep a demand this short:
 
@@ -1604,18 +1694,33 @@ Three things keep a demand this short:
 
   ```
   bundle Slice (T : MType) models (xs : List ⟦T⟧)
-     := (%p : ptr, %n : i64) ghost (%h : xs.length = %n.toNat) lin (%o : %p ↦{q} [T] xs)
+     := (%p : ptr, %n : i64) ghost (q : Frac) ghost (%h : xs.length = %n.toNat)
+        lin (%o : %p ↦{q} [T] xs)
+
+  bundle SliceMut (T : MType) models (xs : List ⟦T⟧)
+     := (%p : ptr, %n : i64) ghost (%h : xs.length = %n.toNat)
+        lin (%o : %p ↦ [T] xs)
   ```
 
-  `text : Slice i8` in a signature stands for those binders, and `text`
-  in a theorem or a `refines` clause stands for the modelled value. A
-  bundle appearing under the same name as parameter and result
-  (`out : Buffer i8`) is updated in place: same machine values, new
-  model. Bundles are written once, precisely, by whoever defines the
-  representation.
-* **Theorems over models.** A demanded theorem mentions functions by what
-  they compute on modelled values (`parse (render d)`), with free
-  variables universally quantified.
+  Every name in a bundle's body is a parameter of the bundle, a `models`
+  name, or one of its own binders; nothing is free. A bundle expands by
+  position:
+
+  | Where | Expansion |
+  |---|---|
+  | parameter `a : B` | the bundle's machine, ghost and linear binders as parameters, with the modelled value as one more ghost parameter |
+  | result `r : B` | the same binders as results, the modelled value a ghost result |
+  | same name as parameter and result | the parameter expansion, then as results only a new modelled value and the linear binders at that value; machine binders and other ghost binders (a fraction, say) are the parameter's own, unchanged |
+
+  `text : Slice u8` in a signature stands for those binders, and `text`
+  in a theorem or a `refines` clause stands for the modelled value.
+  Reading takes a `Slice` at any fraction and gives it back; a function
+  that writes in place takes a `SliceMut`. Bundles are written once,
+  precisely, by whoever defines the representation.
+* **Theorems over models.** A demanded theorem is a pure-layer statement.
+  It cannot apply a `fn`, which has no meaning as a pure function (§5.1).
+  It speaks of a function through the sketch that function `refines`,
+  with free variables universally quantified.
 * **Sketches**, below, for saying how something should be computed
   without writing it.
 
@@ -1624,7 +1729,8 @@ Three things keep a demand this short:
 | `demand def` | a pure definition of that type | one is bound to the name |
 | `demand fn`, `demand handler` | an implementation of that signature | a body with exactly that interface (§10.1) is bound to the name |
 | `demand place`, `demand resource` | the declaration with its operations' `give`/`take`, without `repr`, bodies or proofs | a full declaration matching it is bound |
-| `demand theorem … needs E` | evidence for the statement | its evidence state is at least `E` (§8.2) |
+| `demand theorem … needs E` | evidence for the statement | its evidence state is at least `E` (§8.2), and a fuzz record meets any budget `E` names |
+| `choices` in a demand file | the machine-level capability it models | a capability with that model is bound |
 | `demand @f meets …` | a standard of evidence for a definition | every statement `@f` depends on, transitively, is at least that state; `total` and `no ⚠️` likewise |
 
 * **A demand is an interface.** Code may refer to a demanded name before
@@ -1633,14 +1739,29 @@ Three things keep a demand this short:
   has not arrived. Whole layers can be written and proved top-down.
 * **Unmet demands are reported, not hidden.** `lemmy status` lists them.
   `lemmy build` refuses a program that reaches an unmet `def`, `fn`,
-  `place` or `resource` demand, and applies `--deny` to evidence demands.
+  `handler`, `place`, `resource` or capability demand, and applies
+  `--deny` to evidence demands.
 * **Meeting a demand is an ordinary commit.** An implementation binds a
   definition to the demanded name; a proof or fuzz record attaches to the
   demanded statement. Neither changes the demand.
 * **Evidence demands set a floor, not a ceiling.** `needs 🎲` is met by a
-  fuzz record or by a proof. `needs proved` is met only by a proof.
-* **Demands are contract.** Changing one is an interface change (§10.3),
-  and under the repository's rules it is reviewed; meeting one is not.
+  fuzz record or by a proof. `needs proved` is met only by a proof. A
+  budget is spelled as in §8.1 and is a minimum:
+  `needs 🎲(samples := n)` is met by a record showing at least `n`
+  samples that survived the hypotheses, drawn by the default generator
+  or, if the demand says `gen := g`, by `g`. A record from any other
+  generator does not count.
+* **A demand and what meets it share a name.** A name maps to a pair:
+  the demand, if any, and the definition, if any (§10.2). A reference
+  resolves to the definition when there is one and to the demand
+  otherwise. A `demand fn`'s interface hash is by definition that of a
+  `fn` with the same signature, so when an implementation arrives every
+  dependent is rewritten to it with nothing rechecked. A later commit
+  that changes the definition's interface away from the demand's leaves
+  the demand unmet and is reported as that.
+* **Changing a demand is an interface change** (§10.3); meeting one is
+  not. Who must approve a changed demand is each codebase's policy, not
+  the language's.
 
 #### Sketches and `refines`
 
@@ -1663,7 +1784,7 @@ sketch sort_shape : List T → List T / { SortChoices T }
              sort_shape (xs.filter (· < p)) ++ xs.filter (· = p)
                ++ sort_shape (xs.filter (p < ·))
 
-demand fn @sort (a : Slice T) → (a : Slice T)
+demand fn @sort (a : SliceMut T) → (a : SliceMut T)
    refines sort_shape
    meets proved, total
 ```
@@ -1721,7 +1842,9 @@ demand fn @sort (a : Slice T) → (a : Slice T)
 * **Constraints on holes are member contracts.** Nothing new is needed to
   say what a filling must satisfy; the capability already says it.
 * **Callers see the sketch, not the handler.** To a caller the model is
-  some model obeying the contracts. What it can use are theorems about the
+  one opaque value per function, `@sort.model`, known only to obey the
+  contracts. It is the same value at every call, so two calls on equal
+  inputs give equal results, and it cannot be unfolded. What it can use are theorems about the
   sketch that hold for every model, which the demand file can demand:
 
   ```
@@ -1729,7 +1852,15 @@ demand fn @sort (a : Slice T) → (a : Slice T)
   ```
 
   The choice of handler is part of the body, not the interface (§10.1):
-  retuning `cutoff` or replacing the pivot rule changes no dependent.
+  retuning `cutoff` or replacing the pivot rule changes no dependent's
+  check, because no proof a dependent holds could have depended on which
+  model it was. Old and new versions of the function are different
+  definitions with different models, never identified.
+* **A filling is fixed for the function.** The handler named by `fills`
+  takes only static arguments and the function's own parameters, so its
+  model is one pure function of those. A handler with state has its
+  state in the signature, as a ghost resource the caller threads
+  (`SortChoices.at s`), exactly as a trace is (below).
 * **A sketch with an empty row has no holes** and pins the function
   completely. Such a function's results are a stated pure function of its
   arguments, which is what makes it usable in types and proofs.
@@ -1814,19 +1945,19 @@ declaration says which:
   trace handler for the rest (`under Log.ExactTrace`).
 
 **Demands may be generated.** A tool can write demands as readily as an
-author can. The machine fuzzers of §8.5 do: each recorded result becomes
+author can. The machine fuzzers of §8.5 go one step further: they check
+in recordings as data, and the statements follow from the model:
 
 ```
-demand theorem rec_x86_000417 :
-   ∃ tape, X86_64.run prog_000417 input_000417 tape = observed_000417
-   needs proved
+theorem X86_64.validates rec_000417 :
+   ∃ tape, X86_64.run rec_000417.prog rec_000417.input tape = rec_000417.observed
 ```
 
-checked in with its program, input and observation. Recording needs the
-hardware; meeting the demand needs only a search for the tape, which
-anyone can run later. A model's validation state is then simply its
-demands: how many exist, and how many are met. A recording whose demand
-cannot be met is the model's refutation.
+Recording needs the hardware; proving a statement needs only a search for
+the tape, which anyone can run later. A model's validation state is the
+count of these statements and how many are proved, for that model's hash.
+
+A recording for which no tape can exist is the model's refutation.
 
 ### 8.7 The kernel, and what is trusted
 
@@ -1855,7 +1986,8 @@ everything. Both stay in service permanently.
 ## 9. Targets and lowering
 
 Erasure removes ghost and linear binders, proofs and ghost instructions.
-What remains is the erased core, with no undefined behaviour, which
+What remains is the erased core, in which every instruction is defined
+whenever the statements the program rests on hold (§8.4), and which
 `lemmyc` compiles. Lowered code is proved to agree with `lemmyi` on its
 target's machine model (§8.4).
 
@@ -1872,9 +2004,12 @@ A target fixes the address width `W`, which machine types exist natively,
 which platform capabilities it supplies (§6.3), which feature capabilities
 it discharges (§3.2), what subset of the language it accepts (§9.4), and
 its **float mode**: whether subnormals are flushed, whether `fma` is
-exact, and which NaN each operation returns. On CPU targets the NaN rule
-is a function of the operands, so float instructions are pure (§3); GPU
-targets leave it open and forbid observing it (§9.4). `W` and the float mode are parameters of `lemmyi`, so a program's
+exact, and its NaN rule. On a CPU target the NaN rule is a function from
+an operation and its operands, in order, to the NaN returned, so float
+instructions are pure (§3) and `lemmyc` may not commute operands or pick
+an encoding where that would change the result. On a GPU target there is
+one NaN value (§9.4). The CPU rules themselves are not yet written down;
+they are to come from the machine fuzzer (§8.5), not from memory. `W` and the float mode are parameters of `lemmyi`, so a program's
 meaning on a target is `lemmyi` at that target's parameters, and the
 equivalence theorem (§8.4) is stated there.
 
@@ -1949,12 +2084,17 @@ evidence behind it.
 ### 9.4 The GPU subset
 
 A function lowered to `SpirV` or `Wgsl`, and everything it reaches, must
-satisfy the following. Violations are type errors located in the function.
+satisfy the following. Violations of the structural rules are type errors
+located in the function. The evidence rule is a build refusal, like
+`--deny`: it depends on the state of evidence, which typing never does.
 
 * **No trap.** `trap` and `⚠️` are rejected; a shader cannot stop.
-* **Memory access is proved.** Every statement that justifies a `load`,
-  `store` or place operation must be *proved*. Other statements may be
-  proved or fuzzed.
+* **Everything is grounded.** A shader cannot stop and has no checks to
+  fall back on, so `lower` refuses a function unless every statement in
+  it and in everything it reaches is *grounded* (§8.4): proved, with
+  nothing unproved beneath it. The entry's own ghost parameters are
+  discharged by the host at `dispatch` (§9.5), on the CPU, where they may
+  be proved or checked with `⚠️`, and not otherwise.
 * **No recursion, no `fnptr`, no `extern`.** The call graph is acyclic and
   fully inlined. `Sys`, `Foreign`, `Thread` and allocator capabilities are
   unavailable.
@@ -1963,13 +2103,18 @@ satisfy the following. Violations are type errors located in the function.
   plus a computed offset. `ptrtoint`, `inttoptr`, storing a `ptr` in
   memory, and a block parameter that merges pointers with different bases
   are rejected. Offsets become array indices.
-* **No bounds clamping.** Because every access is proved, the back end
+* **No bounds clamping.** Because every access is grounded, the back end
   emits none of the robustness checks a GPU compiler would otherwise add.
 * **Scalars.** `i1`, `i32`, `f32` are native. `i8` and `i16` are emulated
   in 32 bits. `i64` and `f64` need the `SpirV` options; `i128` is rejected.
-* **NaN bits are not observable.** GPU targets do not fix which NaN an
-  operation returns. A `bitcast` from a float, or a `store` of one that is
-  later read at another type, takes a proof that the value is not NaN.
+* **One NaN.** GPU targets do not fix which NaN an operation returns, so
+  on these targets a float type has a single NaN value and float
+  instructions stay pure functions (§3). The bits appear only where a
+  value becomes bytes: a `store` of a NaN writes a NaN bit pattern chosen
+  by the oracle (§8.3), and a `load` of any NaN pattern yields the NaN. A
+  `bitcast` from a float takes a proof that the value is not NaN. The
+  host, reading a buffer a shader wrote, sees whichever pattern was
+  written.
 * **Vectors.** `⟨2..4 × T⟩` map to native vector types; other widths are
   split.
 * **Control flow** must be reducible, so that it can be emitted as
@@ -2061,8 +2206,16 @@ checks that they do:
 * every pure-layer term `lemmyc` uses as a static argument, since erasing
   `lemmyc` means evaluating them.
 
-The export a rebuild starts from therefore contains only definitions as
-written. Nothing in it is a product of the system being rebuilt.
+The export a rebuild starts from is the stored objects: elaborated
+definitions with forms already expanded and proof terms attached (§10.1).
+They are products of *elaboration* by an earlier daemon, never of
+*compilation*: nothing in the export is erased code or machine code, so
+`lemmy0` needs no form, tactic or elaborator to use it. The elaboration
+itself is checked from both sides once the system is rebuilt: `lemmyk`
+re-checks every proof term in the export, and the rebuilt daemon
+re-expands the surface text kept beside each object and must reproduce
+the object exactly. A difference fails the bootstrap as a mismatch in
+stage 3 does.
 
 ```
 stage 0   lemmy0 + cc              →  lemmyi, runnable
@@ -2103,15 +2256,17 @@ that a checkout gives back what was written.
 
 | Object | Identity | Interface: what dependents are checked against |
 |---|---|---|
-| pure `def`, `inductive`, `structure`, `sketch`, `bundle` | the whole definition | the whole definition; they are transparent |
+| pure `def`, `inductive`, `structure`, `class`, `instance`, `sketch`, `bundle`, demand handler | the whole definition | the whole definition; they are transparent |
+| `axiom` | the proposition | the proposition; reported as *assumed* (§8.2) |
+| `extern` | the signature and symbol | the same; it has no body, and its signature is reported as *assumed* (§6.3) |
 | `theorem`, statement | the proposition | the proposition; evidence is attached, never part of identity |
 | `capability`, `choices` | its members' signatures | the same |
 | `fn`, `handler`, `program` | signature and body | the signature and the row |
-| `resource`, `place` | the whole declaration | for definitions in its `sealed to` and `ends by` lists, the whole declaration; for everyone else, everything but `repr`, operation bodies and proofs |
+| `resource`, `place` | the whole declaration, hashed as one group with the definitions in its `sealed to` and `ends by` lists | everything but `repr`, operation bodies and proofs |
 | `form` | the whole definition | none: users are expanded at commit and afterwards refer to the expansion, not the form (§5.4) |
 | `global` | type and initialiser | the type |
 | demand | what it demands | the same (§8.6) |
-| evidence | its content | a proof term, or a fuzz record with its corpus (§8.1); attached to a statement |
+| evidence | its content (a proof term, or a fuzz record with its corpus, §8.1) | none: nothing depends on evidence. It is attached to a statement and looked up by it |
 
 Every object has an identity hash and an **interface hash**. For most
 they coincide; they differ exactly where something is hidden from
@@ -2134,7 +2289,14 @@ never contains proofs. Two consequences:
 * The same statement arising in two places is proved once. (A `⚠️` raises
   no statement, §8.1, so nothing about a checked site is shared.)
 
-Mutually recursive definitions are hashed as a group.
+Mutually recursive definitions are hashed as a group, and a group is
+rebound as a whole. A sealed resource or a place forms a group with the
+definitions it is sealed to, since each names the other. A commit that
+changes its `repr` therefore supplies the whole group again, re-proved
+against the new representation; a commit that changes `repr` and leaves a
+sealed definition behind is rejected. Dependents outside the group see
+the group's outward interface, which a `repr` change leaves alone, and
+are rewritten to the new group together.
 
 Identity is fixed when a definition is committed. If the elaborator later
 changes (a form is updated, or during scaffolding the Lean version moves),
@@ -2152,8 +2314,10 @@ nothing is rechecked.
 
 ### 10.2 Names and history
 
-A namespace maps names to hashes. Names are metadata: renaming touches no
-definition, and two names may point at one hash.
+A namespace maps each name to a definition's hash, a demand's hash, or
+both (§8.6). Names are metadata: renaming touches no definition, and two
+names may point at one hash. Each namespace state records when it was
+made and by which daemon.
 
 A namespace state is itself an object, and history is a Merkle DAG of
 namespace states. The store is Lemmy's own; daemons exchange objects and
@@ -2214,8 +2378,8 @@ A commit has three sets of names, and conflicts through any of them:
 
 Because interfaces are defined for every kind of object, so are these
 sets. Changing a pure `def` affects every dependent, since all of it is
-interface. Changing a `resource`'s `repr` affects the definitions it is
-sealed to and nobody else. Adding a member to a `capability` affects
+interface. Changing a `resource`'s `repr` rebinds its group (§10.1) and
+affects nobody outside it. Adding a member to a `capability` affects
 every function with it in a row.
 
 The read and affected sets are the two halves of one situation. Given
@@ -2279,15 +2443,27 @@ how many demands (§8.6) stood in each state at each point:
 
 | Demand kind | States counted |
 |---|---|
-| `def`, `fn`, `place`, `resource` | unimplemented, implemented |
+| `def`, `fn`, `handler`, `place`, `resource`, capability | unimplemented, implemented |
 | `theorem … needs E` | open, assumed, fuzzed, proved; and whether `E` is met |
 | `@f meets …` | met, unmet, with the count of statements short of the standard |
 
-Checked sites are counted alongside. The report needs no bookkeeping of
-its own: namespace states are already a history (§10.2), and attaching
-evidence to a statement is recorded in that history like a commit, with
-its time. The same data answers "what is left" for any subtree of names,
-which is the unit work is handed out in.
+Checked sites are counted alongside. The report joins two histories:
+
+* **Namespace history** (§10.2) says which demands and definitions a
+  namespace held at each of its states.
+* **The evidence log.** Evidence belongs to statements, not to
+  namespaces (§8.1), so its history is the store's: an append-only log
+  of each attachment, with the statement, the resulting state, the time,
+  and the daemon it was made on. `pull` merges logs, keeping each entry's
+  original time and origin.
+
+A demand's state at time *t* is the best evidence logged for its
+statement by *t*, wherever it was proved; a proof made on a fork or in
+another namespace counts from the moment it existed here. `revert`
+moves the namespace back and removes no evidence, so a reverted
+namespace reports what is true now of the demands it then held. The
+same data answers "what is left" for any subtree of names, which is the
+unit work is handed out in.
 
 To begin with (§9.6), the pure layer is elaborated, and tactics run, in
 Lean 4 worker processes the daemon supervises. Workers are
@@ -2301,6 +2477,8 @@ produced (`build`, `lower`, instances):
 
 * the definition or instance being compiled, before erasure;
 * the state of each statement a pass was allowed to reason from;
+* the passes that ran, which under `trust := verified` depends on which
+  of the compiler's own statements are proved (§9.3);
 * any handler specialised into it (§6.2);
 * the target and every option (§9.3);
 * the hash of `lemmyc`.
