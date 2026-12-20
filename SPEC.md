@@ -1126,9 +1126,14 @@ proof of the statement as written.
 * A counterexample is an error: the commit is rejected and the
   counterexample reported. Too few samples surviving the hypotheses is
   also an error.
-* Otherwise the statement is recorded as **fuzzed**, with seed and sample
-  count. No kernel term exists. Like any evidence it attaches to the
-  statement and changes no hash; a later proof replaces it.
+* Otherwise the statement is recorded as **fuzzed**. No kernel term
+  exists. Like any evidence it attaches to the statement and changes no
+  hash; a later proof replaces it.
+* **Fuzzed evidence is checked in.** The record is an object in the
+  codebase (§10.1): the generator's hash, the seed, the sample count, and
+  whatever was observed from outside the system. Anyone can re-run it and
+  must get the same result, and it travels with `push` and `pull` like any
+  definition. "It was fuzzed" is never a bare flag.
 * `🎲(samples := n)` and `🎲(gen := g)` set the budget and a custom
   generator.
 
@@ -1287,9 +1292,12 @@ to be fixed in the model, never in the recording.
 
 The general claim, that every behaviour of a given implementation has a
 tape, is a statement in the store with `🎲` evidence that never becomes a
-proof. Its record says which implementations were run, how many programs,
-and when. Recordings are stored objects, so a later model is re-validated
-against every earlier one.
+proof. Its evidence is checked in like any other (§8.1), and here that
+means the corpus itself: every generated program, the result each
+implementation gave, which implementation that was, and the tape that
+reproduces it. Each such triple can be re-checked by anyone by running the
+model, without access to the hardware. A later version of the model is
+re-validated against every recording ever made.
 
 **Refinement: the compiler stays within `lemmyi`.** Against the same
 model, `lemmyc` is proved to emit only code all of whose behaviours, on
@@ -1546,6 +1554,7 @@ that a checkout gives back what was written.
 | capability | hash of its member signatures | |
 | `fn`, `handler` | hash of signature and body | also records an **interface hash**: the whole signature and the row |
 | `global` | hash of type and initialiser | |
+| evidence | hash of its content | a proof term, or a fuzz record with its corpus (§8.1); attached to a statement |
 
 The interface is everything a caller can rely on or must supply: machine
 parameters and results, static parameters, ghost parameters and results
