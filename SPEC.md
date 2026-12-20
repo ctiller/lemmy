@@ -28,7 +28,7 @@ Status: first draft, written from a design interview. Sections marked
 | Weak memory | `lemmyi` uses a promising semantics (views, histories, promises). Typing separates objective resources, which any ordering may transfer, from subjective ones, which need release and acquire. |
 | Machine models | Each target has an interpreter with a tape. Real implementations are fuzzed and every recorded result must be reproducible by the model on some tape; `lemmyc` is then proved against the model. |
 | Demands | A declaration of what must be implemented and what evidence must exist, without supplying either. Readable by design; implementations carry the exactness. Code is checked against demands before they are met. Tools, including the machine fuzzers, may generate them. |
-| Sketches | A demand may require a function to refine a sketch: a pure function whose holes are capability operations the implementer's handler fills, and whose world-facing operations are a required trace. |
+| Sketches | A demand may require a function to refine a sketch: a pure function whose holes are capability operations the implementer's handler fills, and whose world-facing operations are a required trace, compared under a trace handler the demand names. |
 | Honk | An independent project. Lemmy shares nothing with it, though some of its parts are worth reusing. |
 | Backend | Own code generators. LLVM is the model for the abstraction level, not a dependency. |
 | Source of truth | A content-addressed codebase (Unison style), not files. Files are a checked-out view. |
@@ -1599,7 +1599,7 @@ sketch hello : Unit → i32 / { Stdio }
    := fun () => write_out "hello, world\n"; 0
 
 demand fn @main () → (status : i32) / { Stdio }
-   refines hello
+   refines hello under Stdio.BufferedTrace
    meets proved, total, no ⚠️
 ```
 
@@ -1610,37 +1610,52 @@ declaration says which:
 |---|---|---|
 | Who answers its operations | a handler the implementer picks | whoever runs the program |
 | In the sketch's meaning | a model, fixed for all calls | events, in order |
-| What `refines` requires | some one model makes the results agree | the implementation performs the same trace |
+| What `refines` requires | some one model makes the results agree | the implementation's trace matches under the trace handler the demand names |
 
 * **Meaning.** A sketch over traced capabilities denotes, for each
   argument, a script: perform this operation, take the answer, continue.
   Answers come from outside, so the script is a function of them. It is
   still pure-layer data; nothing runs.
-* **The required trace** is the script's sequence of operations with
-  their arguments. `refines` requires the implementation, given the same
-  answers, to perform that trace and return the script's result.
+* **Trace handlers.** What counts as "the same trace" is not fixed by the
+  language or by the capability. It is a named **trace handler**: a pure
+  fold over a capability's events into an observation.
+
+  ```
+  trace Stdio.ExactTrace    : List Stdio.Event
+     := start [] ; on e => fun t => t ++ [e]
+
+  trace Stdio.BufferedTrace : (out : Bytes) × (err : Bytes)
+     := start ("", "")
+        on write_out bs => fun (o, e) => (o ++ bs, e)
+        on write_err bs => fun (o, e) => (o, e ++ bs)
+        on flush_out    => id
+  ```
+
+  A capability may have any number of them, and anyone may write another.
+* **The demand names the one it means.** `refines S under H` requires
+  that, given the same answers from outside, the implementation's events
+  and the sketch's fold to the same observation under `H`, from every
+  starting observation, and that the results agree. Under `ExactTrace`
+  the implementation must perform the sketch's operations one for one.
+  Under `BufferedTrace` it may write once what the sketch writes in three
+  pieces, or the reverse. The freedom an implementer has is thus chosen,
+  visibly, by whoever writes the demand, per demand. A demand over a
+  traced capability must name a trace handler for it; there is no
+  default.
 * **How it is proved.** A traced capability carries a ghost resource
   `C.did t`, the list of events so far. Each operation consumes `C.did t`
   and returns it extended by one event, so the list cannot be forged or
-  skipped. `refines S` expands to a signature that takes `C.did t` and
-  returns `C.did (t ++ trace)`, where `trace` is `S`'s. No new proof rule
-  is involved; it is ordinary resource threading, hidden by the readable
-  form.
-* **Sameness of traces is the capability's to define.** A traced
-  capability may declare an *observation*, a pure function of its event
-  list, and then two traces are the same when their observations are.
-  `Stdio`'s observation of output is the bytes written, so an
-  implementation may write once what the sketch writes in three pieces,
-  or the reverse. A capability with no declared observation is compared
-  event for event. This is where an implementer's freedom to batch,
-  buffer and reorder is granted, explicitly, by whoever owns the
-  capability.
+  skipped. `refines S under H` expands to a signature that takes
+  `C.did t` and returns `C.did (t ++ es)` with a proof that `es` and `S`'s
+  events fold alike under `H`. No new proof rule is involved; it is
+  ordinary resource threading, hidden by the readable form.
 * **Leaving by `ctl`.** A sketch may perform a `ctl` operation. Its script
   ends there, and the implementation must unwind with the same cause
   after the same trace.
 * **Both kinds together.** A row may mix them
-  (`/ { SortChoices T, Log }`): the implementer picks a handler for the
-  choices, and under that model the traces must agree.
+  (`/ { SortChoices T, Log }`): every capability in the row is handled.
+  The implementer picks the handler for the choices; the demand names the
+  trace handler for the rest (`under Log.ExactTrace`).
 
 **Demands may be generated.** A tool can write demands as readily as an
 author can. The machine fuzzers of §8.5 do: each recorded result becomes
