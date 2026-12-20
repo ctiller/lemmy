@@ -77,10 +77,13 @@ deletes the file, and its review checks the fix.
 |---|---|
 | everything it attacked SURVIVED | land |
 | only defects it names precisely, and the change is still better | land with findings, each its own file in `docs/findings/` |
+| claims it could not attack (UNTESTABLE), and no regression | land; each such claim is filed as a finding, so it counts as unsupported until someone tests it |
 | the change breaks a claim or regresses something otherwise | decline, report why |
 | a bug fix without an artifact that fails on revert | decline |
 
 ## Record
+
+`claim`, `attack` and `verdict` repeat, one group per claim attacked.
 
 ```text
 Review:
