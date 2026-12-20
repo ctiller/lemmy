@@ -2304,6 +2304,82 @@ The same function is ordinary Lemmy. With host handlers for the `Gpu`
 capabilities it runs on the CPU, one invocation per call, which is how
 lowered shaders are tested against the semantics.
 
+#### Binding times
+
+A value reaches a shader at one of three times, and each has its own
+mechanism.
+
+| When | What | How it is written |
+|---|---|---|
+| at `lower` | constants baked into the module | `static` parameters (§5.3) |
+| per dispatch | buffers, uniforms, push constants, workgroup size | capabilities, bound by handlers at `lower`, supplied by the host at `dispatch` |
+| per invocation | ids, vertex inputs, inter-stage values | the entry's machine parameters and results |
+
+#### Uniforms
+
+A uniform is a value the host sets for a whole dispatch and every
+invocation reads. It is a capability with one member:
+
+```
+capability Gpu.Uniform static (T : MType) (tag : Tag) {
+  fn get() ghost (u : ⟦T⟧) → ret(%p : ptr) lin (%r : Gpu.Frozen %p T u) / {}
+}
+```
+
+* **`Gpu.Frozen p T v`** is read-only ownership that cannot be given
+  back or made writable. It is `Persistent` (§4.5), so it may be used any
+  number of times and dropped, and it is `Readable`. Every invocation can
+  hold one for the same block; nothing can hold a `Writable` for it.
+* **The value is one ghost value for the dispatch.** `u` is the same in
+  every invocation, so an entry may state requirements on it, and those
+  are what make the rest provable:
+
+  ```
+  fn @blur(%id : ⟨3 × i32⟩)
+     ghost (u : ⟦Params⟧) ghost (h : u.width.toNat * u.height.toNat ≤ len)
+     lin (%o : Slot %id) → ret() lin (%o1 : Slot' %id)
+     / { Gpu.Uniform Params .params, Gpu.ReadStorage f32, Gpu.Storage f32 }
+  ```
+
+  Inside, an index computed from `u.width` is in bounds by `h`, with no
+  check. At `dispatch` the host passes the actual `Params` value, and `h`
+  becomes an obligation about that value, to be grounded or checked
+  there (§9.4). A uniform is thus how a fact the host knows becomes a
+  proof every invocation can use.
+* **Binding.** At `lower`, a handler gives the block its place in the
+  module:
+
+  ```
+  lower @blur handle Gpu.Uniform Params .params by @uniform(0, 0),
+                     Gpu.ReadStorage f32      by @read_storage(0, 1),
+                     Gpu.Storage f32          by @storage(0, 2)
+         to SpirV { … }
+  ```
+
+  Two bindings with the same `(set, binding)` are an error. The `tag`
+  tells apart two uniforms of one type.
+* **Push constants** are a second way to supply the same thing:
+  `Gpu.PushConst T` has the same member, is bound by `@push_const` with
+  no set or binding, may appear once per module, is at most 128 bytes,
+  and exists on `SpirV` only. A shader does not know or care which of
+  the two a `get` is; that is the binding's choice.
+* **Layout is `T`'s own.** The host writes `T.encode v` (§2) and the
+  shader reads fields at `T`'s offsets; there is one layout, so the two
+  sides cannot disagree. `SpirV` takes the offsets as given. `Wgsl`
+  computes layout from the type by its own rules, so the back end
+  declares the block in a form whose computed layout is `T`'s, and where
+  no such form exists declares it as words and unpacks them. A uniform
+  type is built from `i32`, `f32` (and the 64-bit types where the target
+  options allow), vectors, fixed arrays and structs of these, holds no
+  `ptr`, and is at most 65 536 bytes.
+* **On the CPU** the host handler `Gpu.HostUniform T (%v)` answers `get`
+  with the address of an ordinary value, which is how an entry is run
+  and tested without a GPU.
+
+Read-only storage buffers follow the same pattern with a run-time
+length: `Gpu.ReadStorage T` yields `Gpu.Frozen` over `[T]` with its
+length as a ghost value the entry may constrain.
+
 ### 9.6 Bootstrap
 
 The system can always be rebuilt from nothing but a Rust compiler, a C
