@@ -1639,9 +1639,15 @@ declaration says which:
   the implementation must perform the sketch's operations one for one.
   Under `BufferedTrace` it may write once what the sketch writes in three
   pieces, or the reverse. The freedom an implementer has is thus chosen,
-  visibly, by whoever writes the demand, per demand. A demand over a
-  traced capability must name a trace handler for it; there is no
-  default.
+  visibly, by whoever writes the demand, per demand.
+* **A demand must be total under its handlers.** Every operation the
+  sketch can perform must be given a meaning: by the `choices` model for a
+  hole, by the trace handler the demand names for a traced capability. A
+  sketch that can reach an operation of a capability with no handler
+  named, or an operation its named trace handler has no case for, makes
+  the demand ill-formed, and it is rejected when the demand is committed,
+  not discovered by whoever tries to meet it. There is consequently no
+  default trace handler: one is always named.
 * **How it is proved.** A traced capability carries a ghost resource
   `C.did t`, the list of events so far. Each operation consumes `C.did t`
   and returns it extended by one event, so the list cannot be forged or
