@@ -34,7 +34,8 @@ Status: first draft, written from a design interview. Sections marked
 | Source of truth | A content-addressed codebase (Unison style), not files. Files are a checked-out view. |
 | Compiler | A daemon that owns the codebase. `lemmy checkout` / `lemmy commit` talk to it. |
 | Many agents | One shared namespace; commits are atomic and optimistic. A commit conflicts if what it wrote, what it read, or what it affects has moved; a conflicting commit becomes a fork that someone must resolve. |
-| Unfinished proofs | A commit that type-checks is accepted; proofs that did not go through are recorded as open. |
+| Unfinished proofs | The elaborator supplies what it can (§5.5). A proof it cannot find rejects the commit unless the site carries a fuzz token `🎲`; the daemon then fuzzes in the background and files any counterexample as a bug against the branch. |
+| Prose | Documents live in the same store as code. `⚓doc.md#section` in code, and `⚓@name` in prose, are checked references. |
 | Pure-layer host | To begin with, the daemon drives real Lean 4 worker processes for elaboration and tactics. Scaffolding, not the end state. |
 | The spec | `lemmyi`, an interpreter for Lemmy written in Lemmy's pure layer, defines the language. |
 | Compiler | `lemmyc`, written in Lemmy, optimising, and always held to equivalence with `lemmyi`: every pass carries the statement, with evidence that is a proof or, for now, `🎲`. Never open, never assumed. |
@@ -1017,6 +1018,68 @@ run-time counterpart: code from outside that runs in the callee, with
 access to the caller's frame. A form is the same idea one stage earlier,
 with access to the caller's *text and types*.
 
+### 5.5 What the elaborator supplies
+
+The instructions of §3 and §4 are what is *stored*. What is *written* may
+leave out everything below. Each omission is filled in at commit by the
+standard forms (§5.4), the result is part of the stored definition, and
+`lemmy checkout --expanded` shows it. Nothing is searched for again at
+build time.
+
+**Resources.**
+
+* *Which resource an access uses.* `%v = load i64, %p` with no `using`
+  takes the one resource in scope that covers `%p`; a `store` threads the
+  updated resource forward under the same name. If none fits, or more
+  than one does, it is an error listing the candidates. The elaborator
+  does not split, join or fold resources to make an access check.
+* *Pass-through.* A linear resource that is live across a branch and not
+  mentioned is carried through the block parameters. A block names only
+  what it changes.
+* *Ghost arguments at a call* are found by unification against what is in
+  scope, as `_` is.
+* *Branch facts.* The proofs `br` binds on its edges (§3) are hypotheses
+  for everything they dominate, without being named.
+
+**Side conditions.** An instruction that needs a proof and has no `by`
+gets `by auto`: a fixed list of procedures run in a fixed order, each
+with a step budget rather than a time limit, so that the outcome is the
+same on every machine.
+
+1. a hypothesis in scope;
+2. arithmetic simplification;
+3. linear arithmetic over integers and naturals;
+4. a decision procedure for fixed-width bit-vectors;
+5. the `Readable`, `Writable` and class instances in scope.
+
+That covers divisors, shift amounts, no-overflow claims and most bounds,
+given the right hypotheses. The term found is stored like any other
+proof. The list is part of the standard forms, so changing it is a form
+change (§5.4).
+
+**Invariants.** A bounds proof in a loop is only as good as the facts on
+the loop header, and writing those is where most of the effort would go.
+Three sources supply them:
+
+* *Forms.* `for i in lo..hi` puts `lo ≤ i < hi` on its header.
+  `for x in slice` needs no index at all. A form states the invariant its
+  shape implies.
+* *Types that carry facts.* `Idx n` is an index with its bound, `NonZero`
+  a divisor with its proof. The fact is established once, where the value
+  is made, and `auto` finds it wherever the value is used.
+* *Inference.* For a hand-written loop, an analysis proposes ghost block
+  parameters: ranges of induction variables, congruences, offsets of a
+  pointer within its block. The analysis is untrusted. What it proposes
+  is inserted and checked like anything written by hand, and a proposal
+  that does not check is dropped.
+
+**When nothing is found.** The commit is rejected. The reply names each
+site, with the goal, the hypotheses that were in scope, and the nearest
+miss. The author then does one of four things at the site: write the
+proof, restate the code so that `auto` succeeds, add `⚠️`, or add a fuzz
+token `🎲` (§8.1). There is no silent fallback, and no statement in a
+function body is ever left without evidence that someone chose.
+
 ## 6. Capabilities
 
 ### 6.1 Declarations and rows
@@ -1391,12 +1454,23 @@ proof of the statement as written.
   A Lean worker samples the context, discards samples that fail the
   hypotheses, and evaluates `P`, using Lean's property-testing machinery;
   the types involved need the instances that requires.
-* A counterexample is an error: the commit is rejected and the
-  counterexample reported. Too few samples surviving the hypotheses is
-  also an error.
-* Otherwise the statement is recorded as **fuzzed**. No kernel term
-  exists. Like any evidence it attaches to the statement and changes no
-  hash; a later proof replaces it.
+* **`🎲` is a token, and fuzzing happens in the background.** Writing it
+  says: accept this for now and go and look for a counterexample. The
+  commit does not wait. The statement is recorded as **fuzzing**, with
+  the samples drawn so far, and becomes **fuzzed** once the budget is
+  spent with none found. The daemon keeps drawing after that when idle.
+* **A counterexample is a bug against the branch.** It is filed as an
+  object: the statement, the site, the falsifying values, and the
+  namespace state it was found in. `lemmy bugs` lists them, and
+  `lemmy status` leads with them. The statement becomes **refuted**. A
+  build refuses any program that reaches a refuted statement, under
+  every setting; `--deny` has no say. The bug closes when the site is
+  changed so that the statement is no longer raised, or is raised with
+  hypotheses the counterexample fails.
+* Too few samples surviving the hypotheses is reported the same way, as
+  a bug saying the generator cannot reach the statement.
+* No kernel term exists. Like any evidence a fuzz record attaches to the
+  statement and changes no hash; a later proof replaces it.
 * **Fuzzed evidence is checked in.** The record is an object in the
   codebase (§10.1): the generator's hash, the seed, the sample count, and
   whatever was observed from outside the system. Anyone can re-run it and
@@ -1417,9 +1491,11 @@ A statement is in one of these states, strongest first:
 | State | Meaning | Can it be false at run time? |
 |---|---|---|
 | **proved** | the kernel accepted a term | no |
-| **fuzzed** | `🎲` found no counterexample | yes |
+| **fuzzed** | `🎲` spent its budget and found no counterexample | yes |
+| **fuzzing** | `🎲` is still drawing samples | yes |
 | **assumed** | `sorry "reason"`, an `axiom`, an `extern` signature | yes |
-| **open** | no evidence; a tactic failed or timed out, or nobody tried (§10.3) | yes |
+| **open** | no evidence yet. Only a demanded statement can be open (§8.6); a site in a function body always carries evidence someone chose (§5.5) | yes |
+| **refuted** | a counterexample is on file as a bug (§8.1) | it is false |
 
 **Checked** is not a state of a statement. It is a property of a site: a
 `⚠️` there supplies the proof by branching, and the program may stop at
@@ -2251,7 +2327,7 @@ only as a view an agent checks out, edits and commits back.
 
 Every definition is stored in elaborated form: names resolved to hashes,
 implicit arguments filled in, local names normalised away. Its hash is its
-identity. The surface text, local names and comments are kept beside it so
+identity. The surface text, local names and anchors (§10.5) are kept beside it so
 that a checkout gives back what was written.
 
 | Object | Identity | Interface: what dependents are checked against |
@@ -2429,7 +2505,9 @@ socket, and keeps elaboration state warm. Besides `checkout` and `commit`
 it answers:
 
 ```
-lemmy status                     unmet demands, open and assumed statements, stale dependents, open forks
+lemmy status                     bugs, unmet demands, open and assumed statements, stale dependents, open forks
+lemmy bugs                       counterexamples found by fuzzing, by site
+lemmy docs                       documents, sections, and anchors that are due
 lemmy find <type-or-pattern>     search by name or by signature
 lemmy deps|dependents <name>
 lemmy build <name> [--deny open,assumed] [--target T] [--trust verified|mebro]
@@ -2487,7 +2565,56 @@ produced (`build`, `lower`, instances):
 could change the bytes is in the key, so a cached entry is never wrong,
 only unused.
 
-### 10.5 Globals and entry
+### 10.5 Prose
+
+Documents are objects in the store, beside the code they describe. A
+document is Markdown; its sections are addressed by heading. It is
+checked out, committed, forked and pushed exactly as code is.
+
+**Anchors** are references between prose and code, and they are syntax:
+
+```
+⚓design/parser.md#error-recovery
+fn @parse_recover(…) …
+```
+
+```
+## Error recovery
+
+The parser resynchronises at the next statement boundary (⚓@parse_recover),
+and gives up after ⚓max_errors.
+```
+
+* In code, `⚓path#section` stands before a declaration, or after an
+  instruction, and names a section of a document. In prose, `⚓@name` or
+  `⚓name` names a definition or a demand.
+* **Anchors are checked.** One that names nothing is a commit error, in
+  either direction. Renaming a definition or a heading rewrites the
+  anchors that point at it, as a rename rewrites any reference (§10.2).
+* **Anchors are not part of a definition's identity.** They are stored
+  beside it, like its local names. Adding one changes no hash and
+  rechecks nothing.
+* **Anchors record what was read.** Each remembers the hash of what it
+  pointed at when it was last committed. When the target changes, the
+  anchor is *due*: the section says something about code that has since
+  changed, or the code cites prose that has. `lemmy docs` lists due
+  anchors; committing either side, even unchanged, marks it read. This is
+  the same stale rule dependents obey, applied to prose.
+* **Both directions are queries.** `lemmy deps` and `lemmy dependents`
+  follow anchors, so "what explains this function" and "what code does
+  this paragraph govern" have answers.
+
+**There is no comment syntax.** Explanation is prose in a document,
+reached by an anchor. A comment cannot be found from what it describes,
+cannot be told that the code beside it changed, and cannot be shared by
+two places; an anchor can do all three. Lemmy source consists of code
+and anchors.
+
+A demand file (§8.6) is where anchors earn the most: each demand cites
+the section that motivates it, and the section lists what was demanded
+because of it.
+
+### 10.6 Globals and entry
 
 `global @g : T = const` declares static storage; ownership of every
 mutable global is handed to `program @main` as a linear parameter, so
