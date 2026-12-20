@@ -5,8 +5,8 @@ falsification review. This includes test inputs, oracles, and changes to
 what a harness counts as passing. An author does not approve their own
 contract changes.
 
-The contract is `SPEC.md`, `docs/rules/`, and, once they exist, `lemmyi`
-(which is specification, `SPEC.md` §8.3) and the acceptance tests.
+The contract is `docs/SPEC.md`, `docs/rules/`, and, once they exist, `lemmyi`
+(which is specification, `docs/SPEC.md` §8.3) and the acceptance tests.
 Everything else (`lemmy0`, `lemmyc`, the daemon, libraries) is
 implementation and needs no review gate; its authors file a finding
 whenever the contract is contradictory, ambiguous or wrong.

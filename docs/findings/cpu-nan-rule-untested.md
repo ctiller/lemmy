@@ -1,6 +1,6 @@
 # Untested: that CPU targets return a NaN that is a function of the operands
 
-`SPEC.md` §9.1: "On a CPU target the NaN rule is a function from an
+`docs/SPEC.md` §9.1: "On a CPU target the NaN rule is a function from an
 operation and its operands, in order, to the NaN returned, so float
 instructions are pure (§3)", and "The CPU rules themselves are not yet
 written down; they are to come from the machine fuzzer (§8.5)". §3 rests
