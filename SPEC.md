@@ -1,0 +1,1698 @@
+# Lemmy — draft specification, v0
+
+Status: first draft, written from a design interview. Sections marked
+**OPEN** are undecided; everything else is a proposal to be argued with.
+
+## 0. Decisions so far
+
+| Question | Decision |
+|---|---|
+| Who writes it | Agents, directly. Not a compiler target first. |
+| Level | Just shy of assembly: SSA, basic blocks, explicit widths, explicit memory. Portable. |
+| Types | Lean 4's dependent type theory, exactly. Proofs and specs erase. |
+| Memory safety | Raw pointers. Every access presents a proof of provenance. |
+| Linearity | Lemmy has linear types natively; they are lowered into whatever Lean form is needed. |
+| Effects | Named capabilities, handlers, rows (Effekt). Lexical. No suspension: a handler resumes in place or unwinds. |
+| Termination | Partial correctness by default; `total` is opt-in. |
+| Concurrency | Shared memory, reasoned about with invariants and ghost state (Iris style). |
+| Proof authoring | Explicit terms or tactics; tactics are untrusted and must produce kernel terms. |
+| Weak evidence | `⚠️` (check at run time) and `🎲` (fuzz) are accepted in proof positions and reported as weaker than a proof. |
+| Spelling | Unicode, one canonical form. Nobody types this by hand. |
+| SIMD | Fixed-width vector types and instructions are core. Any width is legal on any target; back ends split or scalarise. |
+| Lowering | `lower` turns a function into target bytes at compile time, inside the language. CPU and GPU (SPIR-V, WGSL) targets. |
+| C99 | Only `lemmy0` emits C99. `lemmyc` never does. |
+| Obligations | A resource type names the functions or effects that may end it. Ending is always an explicit call; nothing is droppable by default. |
+| Places | An abstraction over a multi-word region: its layout, the machine operations allowed on it, and the resource transfer each one forces. |
+| Generics | Static parameters of any pure-layer type, on any declaration. Always specialised, checked once for all arguments. Interfaces are Lean structures and classes whose fields are function references and laws. |
+| Forms | Fexprs: compile-time operations that receive their arguments unevaluated, with the caller's typed context. The elaborator, tactics and all surface sugar are forms in the library. |
+| Weak memory | `lemmyi` uses a promising semantics (views, histories, promises). Typing separates objective resources, which any ordering may transfer, from subjective ones, which need release and acquire. |
+| Honk | An independent project. Lemmy shares nothing with it, though some of its parts are worth reusing. |
+| Backend | Own code generators. LLVM is the model for the abstraction level, not a dependency. |
+| Source of truth | A content-addressed codebase (Unison style), not files. Files are a checked-out view. |
+| Compiler | A daemon that owns the codebase. `lemmy checkout` / `lemmy commit` talk to it. |
+| Many agents | One shared namespace; commits are atomic and optimistic. A commit conflicts if what it wrote, what it read, or what it affects has moved; a conflicting commit becomes a fork that someone must resolve. |
+| Unfinished proofs | A commit that type-checks is accepted; proofs that did not go through are recorded as open. |
+| Pure-layer host | To begin with, the daemon drives real Lean 4 worker processes for elaboration and tactics. Scaffolding, not the end state. |
+| The spec | `lemmyi`, an interpreter for Lemmy written in Lemmy's pure layer, defines the language. |
+| Compiler | `lemmyc`, written in Lemmy, optimising, and always held to equivalence with `lemmyi`: every pass carries the statement, with evidence that is a proof or, for now, `🎲`. Never open, never assumed. |
+| Pass trust | `--trust=verified` or `--trust=mebro` selects which of `lemmyc`'s passes a build may use. |
+| Order of work | `lemmyi` first, then `lemmyc` on top of it. `lemmyk` and the rest follow. |
+| Bootstrap | `lemmy0`, a Rust program that emits C99, makes `lemmyi` runnable. Kept forever as a second opinion: the system can always be rebuilt from nothing. |
+| Self-hosting | Everything: compiler, checker, daemon, and a proved Lean kernel checker, all in Lemmy. |
+
+### 0.1 Spelling
+
+Lemmy is spelled in Unicode: `↦`, `∗`, `∃`, `→`, `⇒`, `⌜P⌝`, `▷`, `⚠️`,
+`🎲`, alongside Lean's own notation in the pure layer. There is one
+canonical spelling and no ASCII alternative; `lemmy checkout` always
+renders it, so the daemon is also the formatter. SSA names keep the `%`
+sigil and global names `@`.
+
+## 1. The three layers
+
+A Lemmy program is written in three layers that share one set of names.
+
+1. **Pure layer.** Lean 4 declarations: `def`, `theorem`, `inductive`,
+   `structure`, `instance`, `axiom`. Total, never compiled. This is where
+   specifications, models and lemmas live.
+2. **Resource layer.** Linear, erased propositions about machine state:
+   ownership of memory, invariants, ghost state. Sort `Res`.
+3. **Executable layer.** `fn` declarations: SSA basic blocks over machine
+   values. The only layer that produces code.
+
+Every binder in the executable layer has one of three modes:
+
+| Mode | Written | At run time | Structural rules |
+|---|---|---|---|
+| machine | `%x : i64` | a register or stack slot | copy and drop freely |
+| ghost | `ghost %h : P` | erased | copy and drop freely |
+| linear | `lin %o : R` | erased | used exactly once on every path |
+
+Declarations may also take **static** parameters, `static (T : MType)`,
+which are fixed at compile time and select the code that is emitted
+(§5.3). A static parameter is not a binder mode of running code: by the
+time anything runs it has been substituted away.
+
+Machine values are always copyable. A "linear handle" is a machine value
+paired with a linear resource about it (`%fd : i32`, `lin %o : Open %fd`).
+Linearity therefore never constrains code generation; it constrains only
+what the checker accepts.
+
+An SSA name is immutable, so a type may mention it directly:
+`ghost %h : %i.toNat < %xs.length` is an ordinary Lean proposition with
+`%i` and `%xs` free.
+
+## 2. Machine types
+
+```
+i1 i8 i16 i32 i64 i128      integers, sign-agnostic; operations name signedness
+iptr                        integer of the target's address width
+f32 f64                     IEEE 754 binary
+ptr                         an address
+{T1, T2, ...}               struct, natural alignment, declared field order
+packed {T1, ...}            struct, no padding
+[N × T]                     array
+⟨N × T⟩                     vector of N lanes; T is an integer, float or ptr (§3.2)
+fnptr S                     pointer to a function of signature S
+never                       no values
+```
+
+Each machine type `T` has a pure model `⟦T⟧ : Type` and pure functions
+`T.size`, `T.align`, `T.encode : ⟦T⟧ → List Byte`, `T.decode`.
+`⟦iN⟧ = BitVec N`. `⟦ptr⟧ = BitVec W` for the target's `W`: **a pointer is
+an address and nothing else.** Provenance is not a hidden field of the
+pointer; it is the linear resource a program must hold to use it (§4).
+`inttoptr` and `ptrtoint` are therefore no-ops that are always allowed.
+
+Layout is specified, not implementation-defined: size, alignment and field
+offsets are functions of the type and the target's `W`, and programs may
+prove things about them.
+
+There is no `undef` and no `poison`. Every machine value is a definite bit
+pattern. Fresh memory holds unspecified but definite bytes.
+
+## 3. Instructions
+
+No instruction has undefined behaviour. An operation that is partial takes
+a proof that it is defined; an operation with a fast-path assumption takes
+a proof of the assumption.
+
+```
+%r = add %a, %b                      wraps
+%r = add.nuw %a, %b by pf            pf : %a.toNat + %b.toNat < 2^N
+%r = add.nsw %a, %b by pf
+%r = udiv %a, %b by pf               pf : %b ≠ 0
+%r = sdiv %a, %b by pf               pf : %b ≠ 0 ∧ ¬(%a = MIN ∧ %b = -1)
+%r = shl %a, %n by pf                pf : %n.toNat < N
+%r = shl.mask %a, %n                 shift amount taken mod N
+%c = icmp ult %a, %b                 also eq ne ugt uge ule slt sle sgt sge
+%r = select %c, %a, %b
+%r = trunc|zext|sext|bitcast ... to T
+%q = ptradd %p, %off                 wraps; never needs a proof
+%q = ptradd %p, %i, scale K
+%v = extractvalue %agg, k
+%a = insertvalue %agg, %v, k
+```
+
+A pure instruction is a transparent definition: after
+`%c = icmp ult %a, %b`, the name `%c` unfolds to `BitVec.ult %a %b` in any
+later type or proof. No separate fact needs to be bound.
+
+Terminators:
+
+```
+jmp blk(args) ghost (proofs) lin (resources)
+br %c, blk1(...), blk2(...)          blk1 gains  %c.t : %c = 1
+                                     blk2 gains  %c.f : %c = 0
+switch %v, default blk, [k1: blk1, ...]
+ret(values) ghost (proofs) lin (resources)
+unreachable by pf                    pf : False
+trap                                 defined: ends the program (§9.1)
+become @f(...)                       guaranteed tail call
+```
+
+**There are no implicit checks.** A bounds check is a `br`; the in-range
+successor holds the proof and the out-of-range successor does what the
+program says (`trap`, an `Abort` operation, an error return).
+`⚠️` (§8.1) is a written request for exactly such a branch,
+not an exception to this rule.
+
+### 3.1 Blocks
+
+Blocks take parameters instead of phi nodes, in all three modes:
+
+```
+loop(%i : i64, %acc : i64)
+    ghost (%hi : %i.toNat ≤ %xs.length)
+          (%ha : %acc = wsum (%xs.take %i.toNat))
+    lin   (%o : %p ↦{%q} [i64] %xs):
+```
+
+A loop invariant is the header block's ghost and linear parameter list;
+there is no separate `invariant` construct.
+
+Machine and ghost names follow SSA dominance. Linear names also follow
+dominance, with the extra rule that every path from the definition to a
+function exit consumes the name exactly once. A resource that must survive
+a back-edge is passed as a block parameter.
+
+A resource type `R` with an `Affine R` instance may be dropped (`drop %o`);
+one with `Persistent R` may be duplicated (`dup %o`). Everything else is
+strictly linear, so a leak is a type error. The type itself says how it
+may end (§4.5).
+
+### 3.2 Vectors
+
+`⟦⟨N × T⟩⟧ = Vector ⟦T⟧ N`. Vector code is portable: every `N` is legal
+on every target, and a back end that lacks the width splits the vector or
+scalarises it, with identical results.
+
+```
+%r = add %a, %b                      every scalar instruction of §3 applies lane-wise
+%r = udiv %a, %b by pf               pf : ∀ i, %b[i] ≠ 0
+%m = icmp ult %a, %b                 ⟨N × i1⟩ mask
+%r = select %m, %a, %b               lane-wise
+%v = splat N, %x
+%x = extractelement %v, k
+%v1 = insertelement %v, %x, k
+%r = shuffle %a, %b, ⟨k0, k1, ...⟩   constant lane selection
+%s = reduce.add %v                   also and or xor umin umax smin smax
+%s = reduce.fadd.seq %v, %init       left to right
+%s = reduce.fadd.tree %v             fixed pairwise order
+%r = fma %a, %b, %c                  fused; never formed implicitly
+%r = uadd.sat | usub.sat | sadd.sat | ssub.sat | umin | umax | smin | smax | abs
+%v = load ⟨N × T⟩, %p using %o by pf
+%v = load.mask ⟨N × T⟩, %p, %m, %passthru using %o by pf     pf covers set lanes only
+store.mask ⟨N × T⟩ %v, %p, %m using %o as %o1 by pf
+%v = gather ⟨N × T⟩, %ptrs, %m, %passthru using %o by pf     pf : ∀ i, %m[i] → Readable ...
+scatter ⟨N × T⟩ %v, %ptrs, %m using %o as %o1 by pf          pf also shows set lanes are distinct
+```
+
+Floating point is strict IEEE 754. There are no fast-math flags: the
+compiler never reassociates, contracts or assumes the absence of NaN. A
+program that wants a fused multiply-add or a tree reduction writes one.
+
+**Target features.** An instruction that exists only on some processors
+is a member of a capability named for the feature
+(`X86.Avx2`, `Aarch64.Sve2`), with its lane-wise meaning given in the pure
+layer. A function using it carries the capability in its row. Two things
+discharge it: a `lower` whose target is configured with the feature
+(§9.3), or run-time detection:
+
+```
+  %c = cpu.has X86.Avx2
+  br %c, fast, portable
+fast:
+  %r = call @sum_avx2(...) handle X86.Avx2 by cpu(%c.t) ...
+```
+
+## 4. Memory
+
+### 4.1 Resources
+
+`Res` is the sort of linear propositions. Formers:
+
+```
+emp                         nothing
+R ∗ S                       separating conjunction
+∃ x, R                 existential
+⌜P⌝                         a pure proposition, P : Prop
+p ↦ T v                   exclusive ownership of a T at p holding v
+p ↦{q} T v                fractional (read-only when q < 1)
+p ↦ T ?                   ∃ v, p ↦ T v
+block p n                   the right to free the n-byte allocation at p
+inv N R                     shared invariant (§7), persistent
+own γ a                     ghost state (§7)
+▷ R                         guard for impredicative invariants (§7)
+```
+
+`p ↦ T v` is defined as ownership of `T.size` bytes at `p`, aligned to
+`T.align`, holding `T.encode v`. Reinterpreting memory at another type is a
+lemma about `encode`/`decode`, not a cast.
+
+This is what "proof of provenance" means in Lemmy: to touch an address you
+present a linear resource covering it, and the only sources of such
+resources are allocation, a caller, or an invariant.
+
+### 4.2 Access
+
+```
+%v = load T, %p using %o by pf
+        pf : Readable R %p T ?v      where %o : R; %o is borrowed, not consumed
+        afterwards %v unfolds to ?v
+
+store T %v, %p using %o as %o' by pf
+        pf : Writable R %p T %v R'   consumes %o : R, binds %o' : R'
+```
+
+`Readable` and `Writable` are pure-layer relations with library instances
+for plain points-to, array elements, struct fields and fractional
+ownership. They are the rules of plain memory; §4.6 generalises them to
+places with other operations and other meanings. An agent that invents a new data structure proves new instances;
+it does not extend the language.
+
+### 4.3 Allocation
+
+```
+%p = alloca T as %o                  %o : %p ↦ T ?
+```
+
+A stack slot lives until its function activation ends. Every exit from the
+function (return, tail call, unwind) consumes the slot's full resource, so
+a pointer into a dead frame cannot be dereferenced: nobody holds the
+resource any more.
+
+There is no built-in heap. An allocator is a capability (§6) whose
+`alloc` returns `(p, lin p ↦ [n × i8] ?, lin block p n)` and whose `free`
+takes both back. The primitive underneath is the platform's page mapping.
+
+### 4.4 Ghost instructions
+
+```
+shift %a, %b ⇒ %c, %d by thm        thm : R_a ∗ R_b ==∗ R_c ∗ R_d
+unpack %e as (%x, %o)                opens an existential
+pack (w, %o) as %e : ∃ x, R
+have %h : P := proof                 ghost let
+```
+
+`shift` applies a pure-layer theorem about resources: splitting an array
+permission, folding a data-structure predicate, updating ghost state. It
+emits no code.
+
+### 4.5 Sealed resources and enders
+
+Lemmy has no modules, so abstraction is declared per resource. A
+`resource` declaration gives a resource type a definition, the
+definitions allowed to see it, and the operations that may end it:
+
+```
+resource Open (%fd : i32) := ...
+  sealed to @open, @read, @write
+  ends by   @close | @into_raw
+
+fn @close(%fd : i32) lin (%o : Open %fd) → ret(%err : i32) / { Sys }
+```
+
+* **Sealed.** Outside the `sealed to` and `ends by` lists the resource is
+  opaque: it cannot be unfolded, and no `shift` may take it apart. Any
+  code may hold it, pass it on, return it, or place it inside another
+  resource.
+* **Enders.** Only an ender may consume the resource without producing
+  it, or something containing it, again. Holding one is therefore an
+  obligation: every path to an exit must reach one of the type's enders or
+  hand the resource to someone else.
+* **Never implicit.** No ender is ever called for the program. A path
+  that exits still holding `%o : Open %fd` is a type error, and the
+  diagnostic names the enders that would discharge it.
+* **Several enders.** A type may list alternatives (`@commit | @rollback`);
+  the program chooses.
+* **Ordinary signatures.** An ender is a function like any other: it may
+  take further arguments, return values, need capabilities, and fail.
+* **An ender may hand something back.** Its linear results may depend on
+  its machine results, so it can end the resource on one outcome and
+  return it, or a successor, on another:
+
+  ```
+  fn @close(%fd : i32) lin (%o : Open %fd)
+     → ret(%err : i32)
+       lin (%o1 : if %err = 0 then emp else Open %fd)
+
+  fn @shutdown(%fd : i32) lin (%o : Open %fd)
+     → ret() lin (%o1 : HalfClosed %fd)
+  ```
+
+  After `@close` the caller branches on `%err`; on the failing edge it
+  still holds `Open %fd` and still owes an ender. What comes back need
+  not be the same type: `HalfClosed %fd` is a continuation of the
+  original, with enders of its own. An obligation is discharged only on
+  the paths where nothing comes back, so a chain of such types is a
+  protocol the checker enforces step by step.
+* **Effects as enders.** An ender may be a capability member
+  (`ends by Txn.commit | Txn.rollback`). The obligation is then to perform
+  one of those operations, and the handler in scope decides what ending
+  means.
+* **No enders.** A resource that declares none cannot be ended. It lives
+  for the rest of the program or is returned to whoever supplied it.
+  Nothing is droppable by default; `Affine` (§3.1) must be stated.
+
+The built-in resources follow the same rule. A stack slot's `p ↦ T v` is
+ended only by its function's exit (§4.3). An allocator's `block p n` is
+ended only by that allocator's `free`. Plain points-to resources obtained
+any other way are ended by returning them to where they came from.
+
+In a cleanup block (§5.2) the enders are called explicitly like anywhere
+else; the declaration is what lets the checker say exactly which call is
+missing.
+
+### 4.6 Places
+
+A **place** is an abstraction over a region of memory: a layout of one or
+more words, the set of machine operations that may be performed on them,
+and what each operation means. Outside the place's declaration the words
+are reachable only through those operations.
+
+```
+place Lock (%p : ptr) (R : Res) : shared
+  layout { state : i32 }
+  repr   := inv N (∃ b, %p.state ↦ i32 b ∗ if b = 0 then R ∗ Held %p else emp)
+
+  op acquire := cmpxchg state, 0, 1, acquire
+       give emp
+       take fun (ok : i1) => if ok then R ∗ Held %p else emp
+       by proof
+
+  op release := atomic store state, 0, release
+       give R ∗ Held %p
+       take emp
+       by proof
+```
+
+* **Layout.** Named fields at specified offsets, as in a struct. A place
+  may span any number of words, and its operations may touch different
+  fields; they all act on the one abstract state.
+* **Representation.** `repr` says what the place is made of: raw points-to
+  resources, ghost state, invariants. It is sealed (§4.5): only the
+  place's own operations see it.
+* **Operations.** Each `op` here names exactly one machine instruction on
+  one field (§4.7 adds operations with bodies), and gives it a meaning as a transfer of resources: what the
+  caller must **give**, and what the caller will **take**, as a function
+  of the instruction's machine result. The ghost-state change is not a
+  separate step the caller might forget. It is part of the operation, and
+  there is no way to execute the instruction without it.
+* **Soundness is proved once.** Each `op` carries a proof that, starting
+  from `repr` and the given resources, the instruction re-establishes
+  `repr` and yields the taken ones. For a shared place this is the
+  open-one-atomic-instruction rule of §7, done once in the declaration,
+  so users of the place never open an invariant.
+
+At a use site the instruction names the operation:
+
+```
+  %ok = cmpxchg i32, %p, 0, 1 as Lock.acquire at %l take (%got)
+  br %ok, locked, retry
+locked:                               ; %got : R ∗ Held %p here
+```
+
+A place is one of three sorts:
+
+| Sort | The place resource is | Operations |
+|---|---|---|
+| `exclusive (s : S)` | linear, indexed by an abstract state | any instruction; each `op` also says how `s` changes |
+| `shared` | persistent | atomic instructions only |
+| `device` | either | `load.io` / `store.io` only |
+
+Places generalise everything in §4.2. Plain memory is the built-in
+exclusive place whose state is the stored value, where `load` returns it
+unchanged and `store` replaces it; `Readable` and `Writable` are its
+rules. Other instances an ordinary library can provide:
+
+| Place | What its operations mean |
+|---|---|
+| read-only data | `load` only |
+| atomic counter | `atomicrmw add` takes a ghost receipt for the increment |
+| lock | as above |
+| queue | a successful `cmpxchg` on `head` takes ownership of the item it claimed; on `tail`, gives one |
+| reference count | decrement to zero takes ownership of the object, so the caller can end it |
+| write-only device register | `store.io` steps a model of the device |
+| read-to-clear status register | `load.io` returns the flags and the next state has them cleared |
+
+**Devices.** A `device` place is not memory. In `lemmyi` each access to it
+is an event the environment answers, like a system call (§8.3), and
+`lemmyc` never reorders, merges or removes one. That is why the
+instructions are distinct: `load` and `store` may be optimised, `load.io`
+and `store.io` may not, and the choice survives erasure. The meaning of a
+device operation rests on a model of the hardware, which is an assumed
+statement and reported as one (§8.2).
+
+### 4.7 Compound operations
+
+A place operation may also be a body of several instructions, with the
+same kind of meaning as a single one: a transfer of resources that happens
+at one instant. This is what a retry loop needs.
+
+```
+place Stack static (T : MType) (%p : ptr) (Item : ⟦T⟧ → Res) : shared
+  layout { head : ptr }
+  repr   := inv N (∃ xs, %p.head ↦ ptr (top xs) ∗ chain xs ∗ items Item xs)
+
+  op pop() → (%r : ptr) :=
+       hold Guard %e
+       give emp
+       take if %r = null then emp else ∃ x, %r ↦ Node T x ∗ Item x
+  {
+  retry:
+    %h   = atomic load ptr, head
+             commit when %h = null, result null
+    %nil = icmp eq %h, null
+    br %nil, empty, try
+  try:
+    %n   = load ptr, %h.next using guard
+    %ok  = cmpxchg ptr, head, %h, %n
+             commit when %ok, result %h
+    br %ok, won, retry
+  empty:
+    ret(null)
+  won:
+    ret(%h)
+  }
+  by proof
+```
+
+* **`give` and `take`** are as for a single-instruction operation (§4.6):
+  what the caller surrenders, and what it gains as a function of the
+  result.
+* **`hold`** names resources the body needs throughout and returns
+  unchanged. Here a reclamation guard is what makes it safe to read
+  `%h.next` after `head` may have moved on: while the guard is held, no
+  node observed through it is freed.
+* **Commit points.** An atomic instruction in the body may carry
+  `commit when c, result r`. If `c` holds when it executes, the
+  operation's transfer happens there, at that instruction, while the
+  place's invariant is open. An iteration that loses the race does not
+  commit; it goes round again.
+* **Exactly one commit per completed call.** The obligation to commit is
+  itself a linear resource the body receives at entry, exchanges at a
+  commit point for the right to return, and carries unspent round a
+  back-edge. No new rule is needed: reaching `ret` uncommitted, or
+  committing twice, is an ordinary linearity error.
+* **Inside the seal.** The body sees the place's fields and
+  representation directly. It is checked and proved once, in the
+  declaration.
+
+A use site looks like a single-instruction operation, except that it is a
+call:
+
+```
+  %r = op Stack.pop() at %s hold (%g) take (%got)
+```
+
+**Why the instant matters.** An invariant can be opened around one atomic
+instruction only (§7), which would seem to bar compound operations from
+taking part in a caller's own invariants. Because a compound operation
+commits at a single instruction, a caller may attach a `shift` of its own
+to that instant:
+
+```
+  %r = op Stack.pop() at %s hold (%g)
+          commit shift %mine ⇒ %mine1 by thm
+          take (%got)
+```
+
+The caller's shift runs at the commit point with the caller's invariants
+available, so its ghost state and the place's change together. Compound
+operations therefore compose exactly as instructions do, and a place built
+on other places can offer compound operations of its own.
+
+After erasure a compound operation is ordinary code. Nothing about it is
+special to `lemmyi` or `lemmyc`, and like any loop it is only partially
+correct unless declared `total` (§5.1): a lock-free retry may spin.
+
+## 5. Functions
+
+```
+fn @sum(%p : ptr, %n : i64)
+   ghost (%xs : List (BitVec 64)) (%q : Frac)
+         (%hn : %xs.length = %n.toNat)
+   lin   (%o : %p ↦{%q} [i64] %xs)
+   → ret(%s : i64)
+        ghost (%hs : %s = wsum %xs)
+        lin   (%o' : %p ↦{%q} [i64] %xs)
+   / {}
+{
+entry:
+  jmp loop(0, 0) ghost (by simp) (by simp [wsum]) lin (%o)
+
+loop(%i : i64, %acc : i64)
+    ghost (%hi : %i.toNat ≤ %xs.length)
+          (%ha : %acc = wsum (%xs.take %i.toNat))
+    lin   (%o1 : %p ↦{%q} [i64] %xs):
+  %c = icmp ult %i, %n
+  br %c, body, done
+
+body:
+  %e    = ptradd %p, %i, scale 8
+  %x    = load i64, %e using %o1 by (Readable.elem %i (by bv_omega))
+  %acc1 = add %acc, %x
+  %i1   = add.nuw %i, 1 by (by bv_omega)
+  jmp loop(%i1, %acc1)
+      ghost (by bv_omega) (by simp [wsum, List.take_succ, *])
+      lin (%o1)
+
+done:
+  ret(%acc) ghost (by simp [show %i = %n by bv_omega, *] at *; assumption)
+            lin (%o1)
+}
+```
+
+A signature is a dependent telescope: machine parameters, ghost
+parameters, linear parameters, then the same three groups for the result,
+then the row (§6). `requires` is a ghost parameter whose type is a
+proposition; `ensures` is a ghost result. There is no separate contract
+language.
+
+Callers see a function's signature and never its body. A `call` consumes
+the linear arguments and binds the linear results:
+
+```
+%s = call @sum(%p, %n) ghost (xs) (q) (h) lin (%o) as ghost (%hs) lin (%o2)
+```
+
+Ghost arguments that unification determines may be written `_`.
+
+### 5.1 Totality
+
+Typing gives partial correctness: a well-typed function never performs an
+undefined operation, and if it reaches `ret` the result telescope holds.
+
+`total fn` additionally carries `decreases e` on each loop header and on
+the function; every back-edge and recursive call proves the measure
+shrinks. A `total fn` with an empty row and no linear parameters is
+*reflected*: it defines a pure function `@f.fun` and a theorem that calls
+agree with it, so it may be used in types and evaluated in proofs.
+
+### 5.2 Unwinding and linear resources
+
+Lemmy has no `defer`. A call that may unwind (§6.2) is written with a
+cleanup block when the caller holds linear resources across it:
+
+```
+%r = call @g(...) cleanup lp lin (%mine)
+...
+lp() lin (%mine : R):
+  ...                                release or hand back %mine
+  unwind.resume lin (...)
+```
+
+A signature may state its **unwind results**, `unwind(%cause) lin (R)`:
+the resources handed to the caller's cleanup block when an unwind passes
+through. `%cause` is a machine value identifying the capability member
+that unwound, and `R` may depend on it, exactly as an ender's results
+depend on its return value (§4.5):
+
+```
+unwind(%cause) lin (%o : if %cause = Abort.abort then %buf ↦ [i8] ?
+                         else %buf ↦ [i8] bs ∗ Partial %n)
+```
+
+One clause therefore covers any number of capabilities, and a cleanup
+block that cares branches on `%cause`. Omitted, the clause is `emp`: the
+function disposes of everything it holds before propagating. Stack slots
+are reclaimed by the unwind itself.
+
+### 5.3 Generics
+
+Any declaration (`fn`, `handler`, `place`, `resource`, `capability`,
+`global`) may take static parameters. A static parameter is a value of
+any pure-layer type:
+
+```
+static (T : MType)              a machine type
+static (N : Nat)                a width, a length, a constant
+static (f : Fn S)               a function with signature S
+static (P : ...)                a place, or a structure of place operations
+static (ρ : Row)                a capability row
+static (cfg : Config)           any structure at all
+static [inst : Ord T]           a class instance, found by resolution when written _
+```
+
+```
+fn @fill static (T : MType) (%p : ptr, %n : i64, %v : T)
+   ghost (%xs : List ⟦T⟧) (%h : %xs.length = %n.toNat)
+   lin   (%o : %p ↦ [T] %xs)
+   → ret() lin (%o1 : %p ↦ [T] List.replicate %n.toNat %v)
+   / {}
+
+  call @fill[i64](%buf, %len, 0) ...
+```
+
+**Where a static value may appear.** In any type; as the type operand of
+an instruction (`load T`, `⟨N × T⟩`); as an immediate, through
+`%c = const e`, which materialises a pure value of a machine type's
+model; as a callee (`call f(...)` for `f : Fn S`); as a place operation
+(`as P.incr`); in a row; and as an argument to another generic.
+
+**Always specialised.** Generics do not exist at run time. An *instance*
+is a definition together with the normal forms of its static arguments,
+and instantiation is part of erasure: `lemmyi` interprets instances and
+`lemmyc` compiles them. Run-time polymorphism is written by hand, with
+sizes and `fnptr` values passed as ordinary arguments. `%p = addr f` turns
+a static `Fn S` into a `fnptr S`.
+
+**Checked once.** A generic body is checked symbolically, and its theorem
+(§8.3) is quantified over its static parameters. Instantiation cannot fail
+and proves nothing again. Whatever the body relies on must therefore be
+stated, as ghost parameters over the statics (`ghost (h : 0 < T.size)`)
+or as class constraints. Evidence attaches to the generic's statements,
+not to instances; a `🎲` on one samples the static arguments too.
+
+**Selecting code by a static value** needs no special construct:
+
+```
+  %small = const (decide (T.size ≤ 8))
+  br %small, in_register, by_memory
+```
+
+Both successors are checked for every `T`, each holding the proof of its
+case. In an instance the condition is a constant, the branch is folded,
+and the dead successor is guaranteed absent, so it is not subject to
+target restrictions (§9.4) and contributes no capability to the instance.
+
+**Interfaces** are pure-layer structures and classes. `Fn S` is the type
+of references to functions of signature `S`, so an interface is a record
+of operations and the laws they obey:
+
+```
+class Ord (T : MType) where
+  lt     : ⟦T⟧ → ⟦T⟧ → Prop
+  strict : StrictOrder lt
+  cmp    : Fn ((%a : T, %b : T) → ret(%r : i1) ghost (%h : %r = 1 ↔ lt %a %b) / {})
+
+fn @max static (T : MType) [inst : Ord T] (%a : T, %b : T)
+   → ret(%m : T) ghost (%h : ¬ inst.lt %m %a ∧ ¬ inst.lt %m %b) / {}
+{
+entry:
+  %c = call inst.cmp(%a, %b) as ghost (%hc)
+  ...
+}
+```
+
+An instance is an ordinary static argument. Two instances of one class
+for one type are simply different arguments and give different instances
+of the generic, so no global coherence rule is needed.
+
+**Generic places** take statics like anything else
+(`place Ring static (T : MType) (N : Nat) (%p : ptr) …`). Code that is
+generic *over* places takes a structure whose fields are place operations,
+and `as P.incr` selects the instruction when the instance is formed.
+
+**Rows.** A generic that calls a static `f : Fn S` must carry `f`'s
+capabilities. It takes the row as a static and writes `/ {Abort} ∪ ρ`.
+
+**Identity.** A generic is hashed once (§10.1). Instances are build
+products, cached by the generic's hash, the normal forms of the static
+arguments, and the target. Two uses share an instance exactly when their
+arguments have the same normal form.
+
+**Finiteness.** A program must reach finitely many instances. A generic
+that calls itself at ever-changing static arguments is rejected when a
+chain of instantiations exceeds a fixed depth.
+
+### 5.4 Forms
+
+A **form** is an fexpr: an operation whose arguments arrive unevaluated,
+together with the context they were written in, and which decides for
+itself what they mean. Forms run at compile time and produce ordinary
+Lemmy. They are how elaborators are built, and how code is kept short
+without the core language growing.
+
+```
+form while (cond : Expr) "inv" (inv : Binders) (body : Block) : Elab Unit := do
+  let head ← fresh; let work ← fresh; let done ← fresh
+  let here ← context
+  emit (jmp head …)
+  block head (← params inv here) do
+    let c ← elab cond here
+    emit (br c, work, done)
+  block work do
+    elab body (here.with head done)       -- body sees `continue`/`break` targets
+    emit (jmp head …)
+  resume done
+```
+
+```
+  while (%i <u %n) inv (ghost %hi : %i.toNat ≤ %xs.length) {
+    ...
+  }
+```
+
+* **Arguments are syntax, not values.** A use site passes parsed but
+  unevaluated syntax in one of a fixed set of categories:
+
+  | Category | What it is |
+  |---|---|
+  | `Expr` | operators and calls nested over SSA names and literals |
+  | `Stmt` | one instruction, or one form use |
+  | `Block` | a braced list of `Stmt` |
+  | `Term` | a pure-layer term, in Lean's own surface syntax |
+  | `Name` | an SSA or block name to be bound |
+  | `Binders` | a parameter list in any of the modes of §1 |
+  | `Sig` | a signature |
+
+  The core language is SSA and has no expressions: `Expr` exists only as
+  something forms consume. Parsed is not evaluated. The form still decides
+  what each argument means.
+* **The signature is the grammar.** A form's parameter list gives the
+  categories in order, with literal keywords between them where wanted:
+
+  ```
+  form for (i : Name) "in" (lo : Expr) ".." (hi : Expr) (body : Block) : Elab Unit
+  ```
+
+  The parser reads a form use by following that signature, so a
+  wrongly shaped use is a parse error at the use site, before the form
+  runs. Forms cannot define new tokens or new categories.
+* **Why not raw tokens.** Because arguments are parsed, every `@global`
+  inside one is resolved to a hash when the text is read, like any other
+  reference (§10.1). Renames, `lemmy dependents` and structural diffs
+  reach inside form uses, and the daemon can render them in the one
+  canonical spelling. `%` names are left unresolved for the form to bind.
+* **The context comes too.** `context` is the lexical environment of the
+  use site: the SSA names in scope and their types, the linear resources
+  held, the statics, the enclosing function's signature, and, in a proof
+  position, the goal. A form can inspect all of it, so forms are typed
+  elaborators, not textual macros.
+* **Elaboration is explicit.** `elab code env` elaborates an argument in an
+  environment the form chooses, usually the caller's, possibly extended
+  with bindings the form introduces. Names the form invents with `fresh`
+  can never collide with or capture the caller's, because the only way a
+  name reaches an argument is through the environment the form passes.
+* **A form is pure-layer code.** The syntax categories, `Context` and the `Elab` monad
+  are pure-layer types, and a form is a total function. Expansion
+  therefore always terminates, and forms need no evaluator beyond the one
+  static arguments already need (§5.3).
+* **Forms are untrusted.** What a form emits goes through the checker and
+  the kernel like hand-written code. A wrong form produces an error or a
+  wrong-but-checked program, never an unsound one. Forms add nothing to
+  §8.5.
+* **Forms may use forms**, and may be generic like any declaration.
+
+**What is built from forms.** The core language is what `lemmyi` and the
+checker need and no more: fully explicit instructions, blocks and
+telescopes. Everything else is intended to be a form in the standard
+library:
+
+* structured control (`if`, `while`, `for`, `match`);
+* nested expressions (`eval`, below);
+* threading of linear resources that pass through unchanged;
+* filling arguments written `_`, and instance resolution;
+* the use-site notations of §4.6, §4.7 and §6.2;
+* **tactics**: a tactic is a form used in a proof position, whose context
+  includes the goal and whose result is a term (§8).
+
+The elaborator is thus not a separate program. It is the standard forms,
+written in Lemmy, running in the daemon.
+
+**Writing a use.** A form is used where an instruction would be, by its
+bare name in the opcode position, and may bind results like one:
+`%x = eval …`, `while (…) inv (…) { … }`. Form names share the opcode
+namespace and are resolved to hashes like every other reference.
+
+**`eval`.** The standard form for arithmetic:
+
+```
+  %x = eval 1 + 3 * %y
+
+  ; expands to
+  %t1 = mul 3, %y
+  %x  = add 1, %t1
+```
+
+* Operators map one-to-one onto pure instructions of §3, with the usual
+  precedence. `+ - *` wrap. Operators whose instruction depends on
+  signedness say so: `/u /s %u %s <u <s ≤u ≤s >>u >>s`. `& | ^ ~ <<` and
+  `== !=` are as expected; `?:` is `select`.
+* Literals and intermediate results take their machine type from the
+  other operand or from the destination (`%x : i64 = eval …`). There are
+  no implicit conversions; `zext`, `sext` and `trunc` are written as
+  calls inside the expression (`zext(%b, i64)`).
+* Vectors work lane-wise with the same operators.
+* An operator that needs a proof (`/u`, shifts) raises a statement. The
+  form first tries standard automation; otherwise the evidence is written
+  after the expression and applies to every statement it raised:
+  `%q = eval %a /u (%b + 1) ⚠️`. One left unproved is recorded as open,
+  as anywhere else (§8.2).
+* Only pure instructions may appear: no loads, no calls with capabilities
+  or linear arguments. The no-overflow variants (`add.nuw`) are written
+  as instructions, since each needs its own proof.
+* Other forms elaborate their `Expr` arguments with `eval`, so the
+  condition of a `while` or `if` is written the same way.
+
+**Forms and the store.** A definition's identity is its expanded form
+(§10.1); the text with its form uses is kept beside it and is what
+`lemmy checkout` renders (`--expanded` shows the result). Changing a form
+therefore changes no existing definition. Definitions that used the old
+version are listed as stale (§10.2) and pick up the new one when next
+committed, or on `lemmy reexpand`.
+
+**Relation to block parameters.** A `block` parameter (§6.1) is the
+run-time counterpart: code from outside that runs in the callee, with
+access to the caller's frame. A form is the same idea one stage earlier,
+with access to the caller's *text and types*.
+
+## 6. Capabilities
+
+### 6.1 Declarations and rows
+
+```
+capability Abort {
+  ctl abort(%msg : ptr, %len : i64) lin (%m : %msg ↦{q} [i8] bytes) → never
+}
+
+capability Emit (T : MType) {
+  fn emit(%v : T) → ret(%ok : i1)
+}
+```
+
+A `fn` member always returns to its call site. A `ctl` member's handler
+chooses between resuming and unwinding. Members carry full dependent
+signatures, linear parameters included.
+
+A function's row, after `/`, lists the capabilities it uses and does not
+handle. Rows are finite sets; nothing about a row varies at run time. A
+generic may take a row as a static parameter (§5.3). Higher-order
+code gets effect polymorphism the Effekt way: a *block parameter*
+(`block %k : S`) is a second-class function that may not be stored or
+returned, and its effects are those of the context that supplied it.
+
+Rows are written in full on every `fn`; nothing is inferred. There is no
+ambient authority: a function with row `{}` can compute and touch the
+memory it was handed, and nothing else.
+
+### 6.2 Handlers
+
+A handler is a top-level declaration, like a function, closing over
+machine parameters and one linear invariant:
+
+```
+handler @counter(%sum : ptr) for Emit i64
+    inv (∃ n, %sum ↦ i64 n)
+{
+  fn emit(%v) {
+  entry:
+    unpack inv as (n, %o)
+    %cur = load i64, %sum using %o by Readable.here
+    %new = add %cur, %v
+    store i64 %new, %sum using %o as %o1 by Writable.here
+    pack (_, %o1) as inv
+    resume(1)
+  }
+}
+```
+
+A handler is installed for the duration of one call:
+
+```
+%r = call @step() handle Emit i64 by @counter(%total) lin (%own)
+         as lin (%own2)
+         unwind out(...)
+```
+
+The call site gives up `%own` as the handler's invariant and gets it back
+when the call ends, on either the normal or the unwinding edge. A
+"`with` region" is a call; a region that is not already a function is
+written as a local function.
+
+Control-member exits:
+
+* `resume(values)`: return to the operation's call site. Invariant must
+  hold again.
+* `unwind(values)`: transfer to the `unwind` block of the installing call,
+  running cleanup blocks of the frames in between (§5.2).
+* `become op(...)`: delegate to another operation or function.
+
+No form captures a continuation. Lowering is direct: a capability in a row
+becomes a hidden second-class parameter holding code pointers and the
+handler's frame pointer; `fn` members and `resume` become ordinary
+call and return; `unwind` becomes a non-local exit through cleanup blocks.
+A handler statically known at a call site is specialised into the callee.
+
+### 6.3 Platform
+
+`program @main` receives the target's platform capabilities. `Sys`
+(raw system calls) and `Foreign` (calling `extern` functions) have no
+handlers and are discharged only by the entry point. An `extern`
+declaration's signature is an axiom and is reported as one (§8).
+
+## 7. Concurrency
+
+Non-atomic access needs a points-to resource, and those are linear, so
+well-typed programs have no data races by construction. Sharing goes
+through three mechanisms.
+
+**Fractions.** `p ↦{q} T v` splits and rejoins; any fraction reads, only
+the whole writes.
+
+**Invariants.** `inv N R` is persistent. It is created by a ghost
+instruction that gives up `R` for good, and opened around exactly one
+atomic instruction:
+
+```
+open %i as %r {
+  %old = atomicrmw add i64, %p, 1 using %r as %r1 by pf
+  shift %r1, %tok ⇒ %r2, %tok1 by counter_step
+} close %r2
+```
+
+Namespaces `N` and a mask on the typing judgement prevent opening an
+invariant twice. An invariant whose content mentions another invariant is
+guarded by `▷`, which one physical step strips.
+
+**Ghost state.** `own γ a` for an element `a` of a user-declared resource
+algebra (a pure-layer structure with a validity predicate and composition).
+`ghost.alloc` creates a name; `shift` performs frame-preserving updates.
+
+Atomic instructions: `atomic load`, `atomic store`, `atomicrmw`,
+`cmpxchg` and `fence`, each naming a memory ordering: `relaxed`,
+`acquire`, `release`, `acq_rel` or `seq_cst`. What the orderings mean is
+§7.1.
+
+Threads come from a `Thread` capability: `spawn` takes a function and its
+linear arguments; `join` returns its linear results. Locks, channels and
+reference counts are library code proved against these rules.
+
+### 7.1 Weak memory
+
+Orderings weaker than `seq_cst` mean something, and `lemmyi` says what. Its
+model is a **promising semantics**: views and histories, plus promises.
+
+**Histories.** A location accessed atomically does not hold one value. It
+holds a history of *messages*, each a value with a timestamp and the view
+of the thread that wrote it.
+
+**Views.** Each thread has a view: for every location, the timestamp up to
+which it has seen. A load may return any message not older than the
+thread's view of that location; which one is an oracle choice (§8.3). A
+store adds a message newer than the thread's view.
+
+**Orderings move views.**
+
+| Ordering | Effect |
+|---|---|
+| `relaxed` | A load advances the thread's view of that one location only. A store's message carries nothing but itself. |
+| `release` (store) | The message carries the writer's whole view. |
+| `acquire` (load) | The reader's view absorbs the view carried by the message it read. |
+| `acq_rel` | Both, on a read-modify-write. |
+| `seq_cst` | `acq_rel`, and the access is ordered against a single global view, as a `fence seq_cst` beside it would. |
+
+`atomicrmw` and a successful `cmpxchg` read the newest message and write
+the one immediately after it; nothing can come between.
+
+**Promises.** A thread may *promise* a relaxed store before reaching it:
+the message joins the history at once, and other threads may read it. A
+promise is allowed only if the thread, run on its own from that point, is
+certain to perform the store. In `lemmyi` the oracle proposes the promise
+together with a certificate, the sequence of the thread's own steps that
+fulfils it, and `step` checks the certificate; a proposal that fails the
+check is not a behaviour. Only relaxed atomic stores may be promised.
+
+Promises are what let a load appear to observe a store that its own
+thread makes later. Hardware permits this (ARM, RISC-V), so admitting it
+in `lemmyi` is what allows `lemmyc` to compile a relaxed access to a bare
+load or store on those machines and to reorder independent accesses,
+with nothing added.
+
+**Non-atomic access** is unchanged. A location being accessed
+non-atomically has one value; a non-atomic access by a thread whose view
+has not caught up with every write to that location is stuck. Typing
+rules this out, as it rules out every race (§7).
+
+**An oracle that never promises and always returns the newest message**
+yields exactly the sequentially consistent executions. That is the
+default for running a program under `lemmyi`; a `🎲` explores the rest.
+
+#### Objective and subjective resources
+
+Under weak memory a thread that learns a pointer through a relaxed load
+has no guarantee of having seen the writes that initialised what it points
+to. The typing rule that captures this classifies resources:
+
+* **Objective** resources are true from every thread's view: ghost state
+  (`own γ a`), invariants, and facts about a place's history. They may be
+  given and taken by an atomic operation of any ordering.
+* **Subjective** resources are true only from a view that has seen enough:
+  ownership of ordinary memory, `p ↦ T v`, and anything containing it.
+  They may be given only by a store that is `release` or stronger, and
+  taken only by a load that is `acquire` or stronger.
+
+A place operation (§4.6, §4.7) names its ordering, and the rule is checked
+where the operation is declared: an `op` whose `take` contains a
+subjective resource on a `relaxed` load is a type error there, not a
+surprise at a use site. `Objective R` is a class, like `Affine` and
+`Persistent`.
+
+A shared place also declares an order on its abstract states, and every
+write operation must advance it. A weak load does not see *the* state; it
+sees some state no older than the last one this thread observed, and
+takes an objective, persistent lower bound (`seen s`) as its receipt.
+
+So, reading the lock of §4.6: `acquire` is a `cmpxchg` with ordering
+`acquire` and `release` is a store with ordering `release`, which is
+exactly what lets the protected resource `R`, ordinary memory included,
+pass from one holder to the next. With `relaxed` in either place the
+declaration would not check.
+
+#### Where the proof rules come from
+
+The rules above are those of the view model without promises. Promises
+add behaviours, so the rules need justifying for the full model. The
+intended justification is a theorem, proved once in the pure layer: for a
+program in which every atomic location belongs to a place, and every place
+obeys the objective/subjective rule, promises add no observable
+behaviour. Until that theorem is proved it is an *assumed* statement in
+the standard library, and every concurrent program reports it (§8.2).
+
+A place author may always bypass the rules and prove an operation
+directly against `lemmyi`.
+
+#### Targets
+
+The machine models of §8.4 are weak too: store buffers for `X86_64`, a
+promising model for `Aarch64`. `lemmyc`'s equivalence statement is about
+those, so the mapping of orderings to instructions (bare `ldr`/`str` for
+relaxed, `ldar`/`stlr` for acquire/release on ARM; plain moves and a
+locked or fenced store for `seq_cst` on x86) is proved, not tabulated.
+
+## 8. Proofs, evidence and trust
+
+A proof position (`by pf`, a ghost argument) holds a term, or a tactic
+block that elaborates to one. Tactics are forms (§5.4) and are not
+trusted; what the kernel
+checks and the build caches is the term.
+
+Two further forms may stand where a `by …` clause is expected. They are
+**weak proof terms**: they satisfy the checker without giving the kernel a
+proof of the statement as written.
+
+### 8.1 Weak proof terms
+
+```
+%r = udiv %a, %b ⚠️                  check %b ≠ 0 here; trap if not
+%i1 = add.nuw %i, 1 🎲               fuzz the no-overflow claim at commit
+%r = shl %a, %n ⚠️🎲                 check %n < N here, and fuzz that it holds
+```
+
+**`⚠️`, the runtime check,** tests the statement when control reaches it.
+
+* The statement must be *reflectable*: a proposition over machine values
+  in scope, built from comparisons, boolean connectives, pure instructions
+  and reflected `total fn`s (§5.1), so that the daemon can derive an `i1`
+  expression `e` and a kernel proof of `e = 1 ↔ P`. A statement that
+  mentions a ghost value, a quantifier over an unbounded domain, or a
+  resource is rejected.
+* It is sugar for computing `e`, branching on it, and `trap` on the false
+  edge. Past the check the statement is genuinely proved, by the branch.
+  A program that wants any other failure behaviour writes the `br` itself.
+* It is code. Unlike every other proof form, adding or removing it changes
+  the body's hash (though not the interface hash, §10.1).
+* It is allowed only at proof positions inside a `fn` body.
+
+**`🎲`, the fuzz,** tests the statement before the program runs.
+
+* The statement, closed over its context, is `∀ context, hypotheses → P`.
+  A Lean worker samples the context, discards samples that fail the
+  hypotheses, and evaluates `P`, using Lean's property-testing machinery;
+  the types involved need the instances that requires.
+* A counterexample is an error: the commit is rejected and the
+  counterexample reported. Too few samples surviving the hypotheses is
+  also an error.
+* Otherwise the statement is recorded as **fuzzed**, with seed and sample
+  count. No kernel term exists. Like any evidence it attaches to the
+  statement and changes no hash; a later proof replaces it.
+* `🎲(samples := n)` and `🎲(gen := g)` set the budget and a custom
+  generator.
+
+The two combine as `⚠️🎲`: the check stays in the
+code, and fuzzing gives some confidence that it will not fire.
+
+### 8.2 Evidence states
+
+A statement is in one of these states, strongest first:
+
+| State | Meaning | Can it be false at run time? |
+|---|---|---|
+| **proved** | the kernel accepted a term | no |
+| **checked** | `⚠️`; proved past a branch that may `trap` | no, but the program may stop there |
+| **fuzzed** | `🎲` found no counterexample | yes |
+| **assumed** | `sorry "reason"`, an `axiom`, an `extern` signature | yes |
+| **open** | no evidence; a tactic failed or timed out, or nobody tried (§10.3) | yes |
+
+**checked+fuzzed** is *checked* with the extra record. The states are for
+reporting and policy only; the language attaches no other meaning to them.
+The daemon reports each function's transitive statements by state, and a
+build names what it refuses: `--deny open,assumed,fuzzed,checked`.
+
+In the kernel theorem for a function (§8.3), *fuzzed*, *assumed* and
+*open* statements appear as hypotheses: the theorem says the function is
+correct if they hold. *Checked* statements do not; the branch discharges
+them.
+
+### 8.3 `lemmyi`: the definition of the language
+
+Lemmy's meaning is an interpreter, `lemmyi`, written in Lemmy's pure
+layer. Because the pure layer is Lean's theory, `lemmyi` is an ordinary
+total function whose own meaning is fixed by the kernel: nothing about it
+is circular, and no translator stands between the specification and the
+logic.
+
+* `lemmyi` interprets the **erased core**: SSA with machine values,
+  memory, capabilities and threads, without ghost or linear content.
+  Erasure is a simple, specified function from checked programs.
+* It is a step function, `lemmyi.step : Config → Oracle → Event × Config`.
+  A configuration holds the code, every thread's frames, view and
+  outstanding promises, and memory: a map from addresses to bytes, with
+  a message history for each location accessed atomically (§7.1). Running is iterating `step`; a fuelled
+  `run` is derived from it.
+* An **event** is silent, a final outcome (`ret`, `trap`), or a request to
+  the platform (a `Sys` or `Foreign` call) that the environment answers.
+  Programs that talk to the world are therefore still pure functions of
+  what the world said.
+* The **oracle** supplies every choice the language leaves open: which
+  thread steps next, where an allocation lands, what bytes fresh memory
+  holds, and which payload a NaN result carries. A property of a program
+  is a property over all oracles.
+* A step that would be undefined (a load outside mapped memory, a division
+  by zero) makes the configuration **stuck**. Stuck is not a behaviour
+  programs may have; it is what typing rules out.
+
+There is no separate specification of typing. The static rules of §1–§7
+are justified, not postulated:
+
+1. A separation logic (weakest preconditions, invariants, ghost state) is
+   defined over `lemmyi.step`, with an adequacy theorem proved once: a
+   program with a proved triple never gets stuck, and its results satisfy
+   its postcondition.
+2. For each `fn`, the checker produces a theorem that the erased body
+   satisfies the triple its signature denotes. Ghost binders become
+   universally quantified variables and hypotheses; linear binders become
+   conjuncts under `∗`; `Persistent` resources go in the persistent
+   context.
+
+A program is well typed when (2) exists and the kernel accepts it. The
+checker is a proof-producing front end, and a wrong checker cannot make a
+bad program acceptable. Lean's theory is not extended.
+
+Where this prose and `lemmyi` disagree, `lemmyi` is right and the prose is
+a defect.
+
+### 8.4 `lemmyc`: the compiler
+
+`lemmyc` is written in Lemmy's executable layer and compiles the erased
+core to each target of §9. A back end is nothing special: it is a Lemmy
+function from the erased core to bytes, together with a machine model,
+whose type is the statement below. Anyone can commit one, `lower … to`
+accepts any definition of that type, and `trust` (§9.3) decides whether a
+build will use it. The erased core is the interface, and it is stable by
+construction, being what `lemmyi` is defined over.
+
+`lemmyc` has a second source language: the pure layer. Forms (§5.4) and
+static arguments (§5.3) are pure-layer code that runs on every commit, and
+the daemon that runs them is itself to be a Lemmy program, so pure-layer
+functions must be compiled to native code, not reduced by the kernel.
+`lemmyc` therefore compiles pure-layer definitions to the erased core,
+with the statement that the compiled function computes what the definition
+denotes. This is the same job `lemmy0` does crudely for `lemmyi` (§9.6).
+Kernel reduction remains the meaning; compilation is how it is made fast. Its correctness is not a separate artefact; it
+is `lemmyc`'s type. Each target has a machine model in the pure layer
+(instruction decoding and a step function for `X86_64` and `Aarch64`; an
+abstract machine for SPIR-V and WGSL), and `lemmyc`'s entry returns, as a
+ghost result, a proof that
+
+> every behaviour of the emitted bytes on the target's machine model is a
+> behaviour `lemmyi` allows for the source program,
+
+with two stated exceptions: the emitted code may `trap` on exhausting its
+stack, and it owes nothing past a false statement that a `facts := Any`
+build was told it could rely on (§9.3).
+
+Every pass states its part of this theorem from the day it is written.
+What may vary is the evidence:
+
+* A released `lemmyc` is built with `--deny open,assumed` over its own
+  definitions. No equivalence statement in it is missing or waved through.
+* `🎲` is allowed. Fuzzing an equivalence statement is differential
+  testing against the definition: sample programs and inputs, run the
+  pass's output on the machine model and the source under `lemmyi`, and
+  compare. This is what lets `lemmyc` be started as soon as `lemmyi`
+  runs, before the proof libraries it will eventually need exist.
+* The daemon reports how many of `lemmyc`'s statements are fuzzed rather
+  than proved, per pass. That number is the measure of how far `lemmyc`
+  is from done, and replacing a `🎲` with a proof changes no hash (§10.1).
+* Each build chooses which passes it will accept, with `trust` (§9.3):
+  `verified` takes only passes whose statements are all proved; `mebro`
+  also takes passes resting on `🎲`.
+
+A pass may be proved once for all inputs or may validate each output and
+fall back when validation fails; either way its signature carries the
+statement.
+
+### 8.5 The kernel, and what is trusted
+
+The end state has no foreign code in it. `lemmyk` is a checker for Lean's
+type theory, written in Lemmy and proved against a pure-layer
+formalisation of that theory's typing judgement. The checker for the
+executable and resource layers, the store and the daemon are Lemmy
+programs too, compiled by `lemmyc`.
+
+What must then be believed:
+
+* that `lemmyi` says what Lemmy should mean, and the target machine models
+  say what the hardware and GPU drivers do;
+* Lean's type theory itself;
+* each statement a build reports as assumed, fuzzed or open.
+
+What need not be believed, because something checks it: the checker, the
+elaborator, tactics, the separation logic, `lemmyc`, `lemmyk`.
+
+Self-checking is not left to stand alone. Because the logic is exactly
+Lean's, every proof in the store can also be exported and re-checked by an
+independent kernel, and `lemmy0` (§9.6) gives an independent way to run
+everything. Both stay in service permanently.
+
+## 9. Targets and lowering
+
+Erasure removes ghost and linear binders, proofs and ghost instructions.
+What remains is the erased core, with no undefined behaviour, which
+`lemmyc` compiles. Lowered code is proved to agree with `lemmyi` on its
+target's machine model (§8.4).
+
+### 9.1 Targets
+
+| Target | Output | Entry and ABI |
+|---|---|---|
+| `X86_64` | ELF object | `export "C"` functions, SysV ABI |
+| `Aarch64` | ELF object | `export "C"` functions, AAPCS64 |
+| `SpirV` | SPIR-V 1.3+ module | `"main"`; stage from the entry's signature (§9.5) |
+| `Wgsl` | UTF-8 WGSL text | `"main"`; as `SpirV`, 32-bit only |
+
+A target fixes the address width `W`, which machine types exist natively,
+which platform capabilities it supplies (§6.3), which feature capabilities
+it discharges (§3.2), what subset of the language it accepts (§9.4), and
+its **float mode**: whether subnormals are flushed and whether `fma` is
+exact. `W` and the float mode are parameters of `lemmyi`, so a program's
+meaning on a target is `lemmyi` at that target's parameters, and the
+equivalence theorem (§8.4) is stated there.
+
+C99 is not a target. `lemmyc` emits machine code and shader
+modules itself and never goes through a C compiler. The one exception is
+outside it: `lemmy0` emits C99 to make `lemmyi` runnable (§9.6). C99 is never reachable from `lower`.
+
+On CPU targets:
+
+* The calling convention for `fn` is Lemmy's own and unspecified across
+  versions; `extern "C"` and `export "C"` follow the platform C ABI.
+* Stack overflow is a defined `trap`, by guard pages and probes. Proving a
+  stack bound is a property a function may opt into later.
+
+### 9.2 `lower`
+
+Lowering is available from the command line (`lemmy build`, §10.4) and
+inside the language, as a constant initialiser:
+
+```
+global @saxpy_spv = lower @saxpy
+    handle Gpu.Workgroup by @wg64
+    to SpirV { int64 := false }
+```
+
+* The value is a static byte slice: a `ptr`, an `i64` length, and a
+  persistent read-only resource over bytes that are **opaque**. No
+  statement may depend on what the bytes are, so proofs never reason about
+  emitted code.
+* Every capability in the lowered function's row must be bound, by the
+  target's defaults or by a `handle … by` naming a handler with no run-time
+  arguments. Anything unbound is an error.
+* The global's identity (§10.1) is the hash of the expression: function
+  hash, handlers, target, options. The bytes are a cached build product
+  keyed by that hash and the compiler version, so upgrading the compiler
+  changes no hash.
+* For a given compiler version the bytes are identical on every host.
+* A dependency cycle through a `lower` (a function lowering something that
+  reaches itself) is an error.
+
+This is how a CPU program carries its shaders, and how a build tool written
+in Lemmy produces object files.
+
+### 9.3 Options
+
+Every target takes:
+
+| Option | Values | Meaning |
+|---|---|---|
+| `opt` | `O0` `O1` `O2` | how hard to optimise |
+| `facts` | `Proved` `Any` | which statements a pass may rely on. `Proved` admits *proved* and *checked* only. `Any` also admits *fuzzed*, *assumed* and *open*; if one of those is false, the lowered code owes nothing past it. |
+| `trust` | `verified` `mebro` | which of `lemmyc`'s passes may run. `verified`: only passes whose equivalence statements are all proved. `mebro`: also passes whose statements are fuzzed (§8.4). |
+| `features` | set | feature capabilities the target may assume (§3.2) |
+
+`facts` is about the evidence in the program being compiled; `trust` is
+about the evidence in the compiler. On the command line they are
+`--facts=` and `--trust=`. The default is `--trust=verified`. Under it an
+optional pass that is not yet proved is skipped, and if a pass the target
+cannot do without (instruction selection, say) is not yet proved, the
+build fails and names it; nothing is silently downgraded. The reply to
+every build lists the passes that ran and the trust each needed.
+
+Options never change which programs are accepted, only what was relied on
+to compile them. Passes run before erasure where they can use proofs: a
+linear points-to resource is a no-alias fact with evidence behind it.
+
+`SpirV` adds `int64` and `float64`; CPU targets add stack sizes.
+
+### 9.4 The GPU subset
+
+A function lowered to `SpirV` or `Wgsl`, and everything it reaches, must
+satisfy the following. Violations are type errors located in the function.
+
+* **No trap.** `trap` and `⚠️` are rejected; a shader cannot stop. Every
+  statement must be *proved* or *fuzzed*.
+* **No recursion, no `fnptr`, no `extern`.** The call graph is acyclic and
+  fully inlined. `Sys`, `Foreign`, `Thread` and allocator capabilities are
+  unavailable.
+* **Structured pointers.** GPU targets have no address arithmetic, so each
+  `ptr` must resolve statically to one base (a bound buffer or an `alloca`)
+  plus a computed offset. `ptrtoint`, `inttoptr`, storing a `ptr` in
+  memory, and a block parameter that merges pointers with different bases
+  are rejected. Offsets become array indices.
+* **No bounds clamping.** Because every access carries a proof, the back
+  end emits none of the robustness checks a GPU compiler would otherwise
+  add.
+* **Scalars.** `i1`, `i32`, `f32` are native. `i8` and `i16` are emulated
+  in 32 bits. `i64` and `f64` need the `SpirV` options; `i128` is rejected.
+* **Vectors.** `⟨2..4 × T⟩` map to native vector types; other widths are
+  split.
+* **Control flow** must be reducible, so that it can be emitted as
+  structured loops and selections.
+
+### 9.5 Shader entries and buffers
+
+The `Gpu` library declares the capabilities a shader entry may use. A
+handler binds each to a descriptor:
+
+```
+Gpu.Storage T         read-write buffer      @storage(set, binding)
+Gpu.ReadStorage T     read-only buffer       @read_storage(set, binding)
+Gpu.Uniform T         uniform block          @uniform(set, binding)
+Gpu.PushConst T       push constants         SpirV only
+Gpu.Workgroup         workgroup size         @workgroup(x, y, z)
+```
+
+The stage follows from the entry's signature: taking an invocation id
+makes it a compute shader; returning a position makes it a vertex shader;
+otherwise it is a fragment shader. Inter-stage values are `f32`/`i32`
+scalars or vectors of up to four lanes, assigned locations in order.
+
+Invocations of one dispatch run in parallel over the same buffers, so an
+entry cannot simply own them. Its signature says what one invocation
+owns, as a resource indexed by the invocation id:
+
+```
+fn @saxpy(%id : ⟨3 × i32⟩)
+   lin (%o : Slot %id) → ret() lin (%o1 : Slot' %id)
+   / { Gpu.ReadStorage f32, Gpu.Storage f32, Gpu.Workgroup }
+```
+
+The host-side `dispatch` consumes ownership of the whole buffers and
+requires a proof that it splits into one `Slot id` per invocation; it
+returns the recombined `Slot'` resources when the dispatch completes. Data
+races between invocations are thus ruled out by the same rule as between
+threads (§7).
+
+The same function is ordinary Lemmy. With host handlers for the `Gpu`
+capabilities it runs on the CPU, one invocation per call, which is how
+lowered shaders are tested against the semantics.
+
+### 9.6 Bootstrap
+
+The system can always be rebuilt from nothing but a Rust compiler, a C
+compiler and an export of the codebase.
+
+**`lemmy0`** is a small Rust program that reads the exported definitions
+`lemmyi` is made of and prints C99. It does one job: make `lemmyi`
+runnable. It checks no types and no proofs, optimises nothing, and handles
+only the fragment of the pure layer that `lemmyi` uses, plus erasure. It
+is deliberately too simple to be interesting.
+
+```
+stage 0   lemmy0 + cc              →  lemmyi, runnable
+stage 1   lemmyi  runs  lemmyc  on lemmyc's own source   →  lemmyc₁
+stage 2   lemmyc₁ compiles lemmyc  →  lemmyc₂
+stage 3   lemmyc₂ compiles lemmyc  →  lemmyc₃ ;  lemmyc₂ and lemmyc₃ are identical bytes
+```
+
+Then `lemmyc` compiles `lemmyk`, the checker and the daemon, and `lemmyk`
+re-checks every proof in the export, including `lemmyc`'s own. A
+from-nothing rebuild therefore re-establishes the proofs as well as the
+binaries.
+
+`lemmy0` is never retired. It stays as a second opinion: any program can
+be run under `lemmy0`-built `lemmyi` and compared with what `lemmyc`
+produced, and the from-nothing rebuild runs routinely. Nothing `lemmy0`
+emits is a deliverable.
+
+**Scaffolding.** Until the Lemmy versions exist, the daemon, store and
+checker are written in Rust, Lean 4 workers elaborate the pure layer and
+run tactics, and Lean's kernel checks proofs. Each is replaced by its
+Lemmy counterpart; none is part of the end state. Lean may remain as an
+optional, untrusted source of proof search and as one of the independent
+kernels of §8.5.
+
+## 10. The codebase and the daemon
+
+The source of truth is not a directory of files. It is a content-addressed
+store of definitions, owned by a long-running daemon, `lemmyd`. Files exist
+only as a view an agent checks out, edits and commits back.
+
+### 10.1 Objects
+
+Every definition is stored in elaborated form: names resolved to hashes,
+implicit arguments filled in, local names normalised away. Its hash is its
+identity. The surface text, local names and comments are kept beside it so
+that a checkout gives back what was written.
+
+| Object | Identity | Notes |
+|---|---|---|
+| pure `def`, `inductive`, `structure` | hash of the whole definition | transparent, so dependents see the body |
+| statement | hash of the proposition | proofs are evidence *attached to* a statement, not part of anything's identity |
+| capability | hash of its member signatures | |
+| `fn`, `handler` | hash of signature and body | also records an **interface hash**: the whole signature and the row |
+| `global` | hash of type and initialiser | |
+
+The interface is everything a caller can rely on or must supply: machine
+parameters and results, static parameters, ghost parameters and results
+(which is where `requires` and `ensures` live, §5), linear parameters and
+results, unwind results, and the row. A change to a precondition or a
+postcondition is therefore an interface change, and conflicts as one
+(§10.3). Only a change invisible to every caller leaves the interface
+hash alone.
+
+Each `by` position in a `fn` body is closed over its context and becomes a
+statement. A body therefore contains code and references to statements; it
+never contains proofs. Two consequences:
+
+* Replacing a tactic script, or supplying a proof for an open obligation,
+  changes no definition's hash.
+* The same statement arising in two places is proved once.
+
+Mutually recursive definitions are hashed as a group.
+
+Identity is fixed when a definition is committed. If the elaborator later
+changes (a form is updated, or during scaffolding the Lean version moves),
+the same text may elaborate differently, but nothing already stored is
+affected: that is the stale-and-re-expand rule of §5.4, not a separate
+problem. Each object records the hashes of the forms, or the Lean version,
+that elaborated it, so an elaboration can be reproduced.
+
+A definition's **check key** is its hash computed with every reference to
+a `fn` replaced by that function's interface hash. Typing results and
+obligation lists are cached under the check key. Since callers never see a
+body (§5), changing a callee's body without changing its signature leaves
+every dependent's check key alone: dependents get new identities, and
+nothing is rechecked.
+
+### 10.2 Names and history
+
+A namespace maps names to hashes. Names are metadata: renaming touches no
+definition, and two names may point at one hash.
+
+A namespace state is itself an object, and history is a Merkle DAG of
+namespace states. The store is Lemmy's own; daemons exchange objects and
+namespace states with `lemmy push` and `lemmy pull`. Git is not involved.
+
+Nothing is ever broken by an update. When a name is rebound:
+
+* if the interface hash is unchanged, dependents are rewritten to the new
+  hash automatically, transitively;
+* if it changed, dependents keep pointing at the old definition, which
+  still ∃ and still works. The daemon lists them as **stale** until
+  someone commits versions that use the new one.
+
+### 10.3 Checkout and commit
+
+```
+lemmy checkout <name|namespace>... [-o dir]
+lemmy commit [dir]
+```
+
+`checkout` renders the requested definitions as text files, with a
+manifest recording the hash each name had. Names the files mention but do
+not contain resolve against the namespace; where a name alone is
+ambiguous the renderer writes `name#hash`.
+
+`commit` parses the files and diffs them, definition by definition,
+against the manifest. The result is a set of added, changed and removed
+names. Then, as one atomic step:
+
+1. **Elaboration and typing**, against the namespace as it was at
+   checkout. Everything that changed is elaborated and checked. An error
+   rejects the whole commit with diagnostics.
+2. **Proofs.** Each new statement is looked up; if it has evidence already
+   it is done. Otherwise its tactic script or `🎲` runs, under a time
+   budget. A tactic failure does not reject the commit: the statement is
+   recorded as **open** (§8.2). A fuzzing counterexample does reject it:
+   the statement is known false.
+3. **Conflict check** against the namespace as it is now (below).
+4. With no conflict, **rebinding and propagation** (§10.2). With one, the
+   commit becomes a **fork**.
+
+The reply lists new hashes, open statements, stale dependents, and any
+fork created.
+
+Proofs can also be supplied on their own:
+`lemmy prove <statement-hash> <file>` attaches evidence to a statement
+without touching any definition.
+
+#### Conflicts
+
+A commit has three sets of names, and conflicts through any of them:
+
+| Set | Names in it | Conflicts when, since checkout |
+|---|---|---|
+| **written** | those the commit rebinds | the name was rebound by someone else |
+| **read** | those the commit's new definitions refer to | the name's *interface* changed (for a transparent pure definition, anything changed) |
+| **affected** | dependents of a name whose interface the commit changes | a dependent was rebound by someone else |
+
+The read and affected sets are the two halves of one situation. Given
+`@foo` calling `@bar`, one agent changes `@foo` while another changes
+`@bar`'s signature. Whichever commits second conflicts: the `@foo` author
+through its read set, the `@bar` author through its affected set, because
+the callers it saw at checkout are no longer the callers that exist.
+
+What does **not** conflict: a callee whose body changed and whose
+interface did not. Callers are checked against signatures only (§5), so
+the new caller is correct against the new callee without anyone looking,
+and propagation joins them. Changes to unrelated names never conflict.
+
+#### Forks
+
+A conflicting commit is not rejected and not lost. It is stored as a
+fork: a namespace state whose parent is the state it was checked out
+from, carrying the whole commit and a list of its conflicts. The shared
+namespace is untouched. A fork is checked and self-consistent, and can be
+built and run.
+
+```
+lemmy forks                      open forks and their conflicts
+lemmy checkout --fork F          the conflicting definitions, both versions, against the current namespace
+lemmy commit --resolves F        land the fork with the conflicts settled
+lemmy fork [name]                start one deliberately
+lemmy abandon F
+```
+
+* **Someone has to do the work.** A fork stays open until a commit
+  resolves it. Either party may: the committer is told in the reply, and
+  the authors of the other side see it in `lemmy status` and in the reply
+  to their next command.
+* **Resolution is a commit**, with the same rules. It lands everything in
+  the fork, adjusted where the conflicts were. If the namespace has moved
+  again in a conflicting way, the fork stays open with an updated list.
+* **Nothing lands in part.** The non-conflicting definitions of a forked
+  commit wait with the rest; a commit is one change.
+* **Deliberate forks** are the same object. A change too large to land in
+  one step, such as a signature change with hundreds of dependents, is
+  made in a fork and lands when its conflicts, if any, are resolved.
+
+### 10.4 The daemon
+
+`lemmyd` owns the store, serves the command-line client over a local
+socket, and keeps elaboration state warm. Besides `checkout` and `commit`
+it answers:
+
+```
+lemmy status                     open and assumed statements, stale dependents, open forks
+lemmy find <type-or-pattern>     search by name or by signature
+lemmy deps|dependents <name>
+lemmy build <name> [--deny open,assumed] [--target T] [--trust verified|mebro]
+lemmy run <name> [args]
+lemmy log | lemmy revert <state>
+```
+
+To begin with (§9.6), the pure layer is elaborated, and tactics run, in
+Lean 4 worker processes the daemon supervises. Workers are
+untrusted in the same sense tactics are: what is stored is the kernel term
+they return. Because evidence is cached by statement hash, Lean is
+consulted only for statements the store has never seen. Lean libraries
+(Std, Mathlib, iris-lean) are imported into the store once, as objects.
+
+Machine code is cached by the hash of the erased body, so `build` compiles
+only what has never been compiled for that target.
+
+### 10.5 Globals and entry
+
+`global @g : T = const` declares static storage; ownership of every
+mutable global is handed to `program @main` as a linear parameter, so
+there is no ambient mutable state.
+
+## 11. Open questions
+
+**Design questions**
+
+1. **Promises and the proof rules.** §7.1's rules rest on a theorem that
+   promises add nothing for well-placed programs. It is unproved, is the
+   largest single proof risk in the design, and its exact hypotheses are
+   not yet known. Also unsettled: how `seq_cst` *accesses* (as opposed to
+   fences) are best defined in a promising model, what stronger proof
+   rules `seq_cst` earns beyond those of `acq_rel`, and what orderings GPU
+   atomics have.
+2. **Fork etiquette.** Whether an open fork should block or warn further
+   commits to the names it conflicts on, and when an unresolved fork is
+   abandoned automatically.
+3. **Garbage and access.** When unreferenced objects are collected, and
+   whether any names are protected from commit.
+4. **Pure values at run time.** Now that `lemmyc` compiles the pure layer
+   (§8.4): how its data types are laid out and reclaimed (reference
+   counts, regions), and what bounds a form's running time.
+5. **`lemmyi`'s fragment.** Which part of the pure layer `lemmyi` may use,
+   so that `lemmy0` stays small: data types, pattern matching and
+   first-order recursion are needed; type classes and higher-order code
+   may not be. Also the export format `lemmy0` reads, which must be the
+   recursive definitions as written, not the kernel's recursor form.
+6. **Fuzzing `lemmyc`.** The store is a corpus of well-typed functions, so
+   an equivalence `🎲` can draw programs from it. What remains is building
+   inputs that satisfy a sampled function's preconditions, memory
+   included.
+7. **GPU machine models.** How much of SPIR-V and WGSL the pure-layer
+   models must cover, and how they are validated against real drivers.
+8. **Scalable vectors.** SVE and RVV lane counts are known only at run
+   time, which static widths (§5.3) cannot express. Fixed-width instances
+   chosen by `cpu.has` cover the need without them; whether that is
+   enough.
+
+**Work to be done, not decisions**
+
+9. **Core surface.** How small the fixed core syntax can be made with
+   forms carrying the rest, and which of Lean's tactics must be rewritten
+   as forms before the Lean workers can go.
+10. **Enough categories.** Whether the fixed list in §5.4 covers what the
+    standard forms need (match arms and patterns are the likely gap).
+11. **Reclamation.** Which scheme (epochs, hazard pointers) the standard
+    library provides for §4.7's `Guard`.
+12. **More object formats.** Windows (COFF) and macOS (Mach-O).
