@@ -27,6 +27,7 @@ Status: first draft, written from a design interview. Sections marked
 | Forms | Fexprs: compile-time operations that receive their arguments unevaluated, with the caller's typed context. The elaborator, tactics and all surface sugar are forms in the library. |
 | Weak memory | `lemmyi` uses a promising semantics (views, histories, promises). Typing separates objective resources, which any ordering may transfer, from subjective ones, which need release and acquire. |
 | Machine models | Each target has an interpreter with a tape. Real implementations are fuzzed and every recorded result must be reproducible by the model on some tape; `lemmyc` is then proved against the model. |
+| Demands | A declaration of what must be implemented and what evidence must exist, without supplying either. Code is checked against demands before they are met. Tools, including the machine fuzzers, may generate them. |
 | Honk | An independent project. Lemmy shares nothing with it, though some of its parts are worth reusing. |
 | Backend | Own code generators. LLVM is the model for the abstraction level, not a dependency. |
 | Source of truth | A content-addressed codebase (Unison style), not files. Files are a checked-out view. |
@@ -794,7 +795,7 @@ form while (cond : Expr) "inv" (inv : Binders) (body : Block) : Elab Unit := do
 * **Forms are untrusted.** What a form emits goes through the checker and
   the kernel like hand-written code. A wrong form produces an error or a
   wrong-but-checked program, never an unsound one. Forms add nothing to
-  §8.6.
+  §8.7.
 * **Forms may use forms**, and may be generic like any declaration.
 
 **What is built from forms.** The core language is what `lemmyi` and the
@@ -1285,8 +1286,10 @@ allow. That cannot be proved; it is tested, permanently:
    model, given the same program and inputs, produces the recorded
    result*.
 
-A search finds the tape. The search is untrusted; checking a found tape is
-a computation, so each recording with its tape is a *proved* statement.
+Each recording is checked in as a demand (§8.6) for exactly that
+statement. A search finds the tape. The search is untrusted; checking a
+found tape is a computation, so a recording with its tape is a *proved*
+statement and its demand is met.
 A recording for which no tape exists refutes the model, and is an error
 to be fixed in the model, never in the recording.
 
@@ -1323,7 +1326,70 @@ Three consequences:
   processor or driver says nothing about another. A build can name the
   implementations it requires validation against.
 
-### 8.6 The kernel, and what is trusted
+### 8.6 Demands
+
+A **demand** says what must exist and how well it must be supported,
+without supplying it. Demands are how a piece of work is specified before
+it is done: a short, high-level file of them is a statement of what is to
+be implemented and what evidence is to be produced.
+
+```
+demand def  valid : Doc → Prop
+
+demand fn @parse(%p : ptr, %n : i64)
+   ghost (%bs : List (BitVec 8)) …
+   → ret(%d : ptr) ghost (%h : …) / { Alloc }
+
+demand fn @render …
+
+demand theorem roundtrip (d : Doc) : valid d → parse (render d) = some d
+   needs proved
+
+demand theorem parse_total (bs : List (BitVec 8)) : (parse bs).isSome ∨ malformed bs
+   needs 🎲(samples := 100000)
+
+demand @parse meets proved, total, no ⚠️
+```
+
+| Demand | Asks for | Met when |
+|---|---|---|
+| `demand def` | a pure definition of that type | one is bound to the name |
+| `demand fn`, `demand handler` | an implementation of that signature | a body with exactly that interface (§10.1) is bound to the name |
+| `demand place`, `demand resource` | the declaration with its operations' `give`/`take`, without `repr`, bodies or proofs | a full declaration matching it is bound |
+| `demand theorem … needs E` | evidence for the statement | its evidence state is at least `E` (§8.2) |
+| `demand @f meets …` | a standard of evidence for a definition | every statement `@f` depends on, transitively, is at least that state; `total` and `no ⚠️` likewise |
+
+* **A demand is an interface.** Code may refer to a demanded name before
+  anything meets it, and is checked against the demand alone. That is the
+  rule callers already live by (§5); a demand is a signature whose body
+  has not arrived. Whole layers can be written and proved top-down.
+* **Unmet demands are reported, not hidden.** `lemmy status` lists them.
+  `lemmy build` refuses a program that reaches an unmet `def`, `fn`,
+  `place` or `resource` demand, and applies `--deny` to evidence demands.
+* **Meeting a demand is an ordinary commit.** An implementation binds a
+  definition to the demanded name; a proof or fuzz record attaches to the
+  demanded statement. Neither changes the demand.
+* **Evidence demands set a floor, not a ceiling.** `needs 🎲` is met by a
+  fuzz record or by a proof. `needs proved` is met only by a proof.
+* **Demands are contract.** Changing one is an interface change (§10.3),
+  and under the repository's rules it is reviewed; meeting one is not.
+
+**Demands may be generated.** A tool can write demands as readily as an
+author can. The machine fuzzers of §8.5 do: each recorded result becomes
+
+```
+demand theorem rec_x86_000417 :
+   ∃ tape, X86_64.run prog_000417 input_000417 tape = observed_000417
+   needs proved
+```
+
+checked in with its program, input and observation. Recording needs the
+hardware; meeting the demand needs only a search for the tape, which
+anyone can run later. A model's validation state is then simply its
+demands: how many exist, and how many are met. A recording whose demand
+cannot be met is the model's refutation.
+
+### 8.7 The kernel, and what is trusted
 
 The end state has no foreign code in it. `lemmyk` is a checker for Lean's
 type theory, written in Lemmy and proved against a pure-layer
@@ -1532,7 +1598,7 @@ checker are written in Rust, Lean 4 workers elaborate the pure layer and
 run tactics, and Lean's kernel checks proofs. Each is replaced by its
 Lemmy counterpart; none is part of the end state. Lean may remain as an
 optional, untrusted source of proof search and as one of the independent
-kernels of §8.6.
+kernels of §8.7.
 
 ## 10. The codebase and the daemon
 
@@ -1697,7 +1763,7 @@ socket, and keeps elaboration state warm. Besides `checkout` and `commit`
 it answers:
 
 ```
-lemmy status                     open and assumed statements, stale dependents, open forks
+lemmy status                     unmet demands, open and assumed statements, stale dependents, open forks
 lemmy find <type-or-pattern>     search by name or by signature
 lemmy deps|dependents <name>
 lemmy build <name> [--deny open,assumed] [--target T] [--trust verified|mebro]
@@ -1768,3 +1834,6 @@ there is no ambient mutable state.
 11. **Reclamation.** Which scheme (epochs, hazard pointers) the standard
     library provides for §4.7's `Guard`.
 12. **More object formats.** Windows (COFF) and macOS (Mach-O).
+13. **Refining a demand.** Whether an implementation may meet a demand
+    with a weaker precondition or stronger postcondition, or must match
+    the interface exactly as §8.6 says.
