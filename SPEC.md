@@ -1377,20 +1377,21 @@ demand @parse meets proved, total, no ⚠️
 #### Sketches and `refines`
 
 A demand can fix the *shape* of a function and leave the rest to the
-implementer. The shape is a **sketch**: a pure function with named,
-typed holes.
+implementer. The shape is a **sketch**: a pure function written against a
+capability. The capability's operations are the holes, and the handler the
+implementation runs under is what fills them.
 
 ```
-sketch sort_shape (T : MType) [Ord T]
-   hole cutoff : Nat
-   hole pivot  : List ⟦T⟧ → Nat
-        where ∀ xs, xs ≠ [] → pivot xs < xs.length
-   hole small  : List ⟦T⟧ → List ⟦T⟧
-        where ∀ xs, Sorted (small xs) ∧ Perm (small xs) xs
-   : List ⟦T⟧ → List ⟦T⟧
+capability SortChoices (T : MType) {
+  fn cutoff() → ret(%c : i64)
+  fn pivot(xs)  → ret(%i : i64) ghost (%h : xs ≠ [] → %i.toNat < xs.length)
+  fn small(xs)  → ret(ys)       ghost (%h : Sorted ys ∧ Perm ys xs)
+}
+
+sketch sort_shape (T : MType) [Ord T] : List ⟦T⟧ → List ⟦T⟧ / { SortChoices T }
    := fun xs =>
-        if xs.length ≤ cutoff then small xs
-        else let p := xs[pivot xs]
+        if xs.length ≤ SortChoices.cutoff () then SortChoices.small xs
+        else let p := xs[SortChoices.pivot xs]
              sort_shape (xs.filter (· < p)) ++ xs.filter (· = p)
                ++ sort_shape (xs.filter (p < ·))
 
@@ -1401,38 +1402,47 @@ demand fn @sort static (T : MType) [Ord T] (%p : ptr, %n : i64)
    refines sort_shape T at %xs ⇒ %ys
 ```
 
-* **A sketch is ordinary pure-layer code** whose holes are parameters.
-  A hole may be a value or a function; a `where` clause constrains what
-  may fill it.
+* **How pure code calls an operation.** A capability whose members are
+  all `fn` members with no linear parameters has a *model*: a pure-layer
+  structure with one function per member, obeying the members' contracts.
+  A sketch's row is shorthand for taking such a model as a parameter, and
+  `SortChoices.pivot xs` inside it is that model's `pivot` applied to
+  `xs`. Nothing is added to the pure layer; a sketch is an ordinary total
+  function of one more argument.
+* **A handler has a model** when each of its members `refines` a pure
+  function. That is the handler's meaning with the machine detail removed,
+  and it is what gets passed to the sketch.
 * **`refines S at inputs ⇒ outputs`** in a signature means: there is one
-  filling of `S`'s holes, satisfying their `where` clauses, such that on
-  every call `outputs = S filling inputs`. Where the sketch returns a
-  predicate rather than a value, the outputs must satisfy it; that is how
-  a sketch leaves a result partly open.
-* **The implementation supplies the filling** and proves the equation:
+  handler for the sketch's row such that on every call
+  `outputs = S model inputs`. Where the sketch returns a predicate rather
+  than a value, the outputs must satisfy it; that is how a sketch leaves a
+  result partly open.
+* **The implementation names the handler** and proves the equation:
 
   ```
-  fn @sort … fills sort_shape (cutoff := 16) (pivot := median3) (small := insertion_model)
+  fn @sort … fills SortChoices T by @tuned
   ```
 
-  How the body achieves it is its own business. Refinement is about
-  results, not structure: an in-place, unrolled, vectorised body refines
-  the sketch as well as a literal transcription does. The sketch says
-  what must be computed; the holes say where the implementer has freedom.
-* **Callers see the sketch, not the filling.** To a caller the holes are
-  some values satisfying their constraints. What it can use are theorems
-  about the sketch that hold for every valid filling, which the demand
-  file can demand in turn:
+  It may actually call the operations, in which case the handler is
+  specialised into the body and costs nothing (§6.2), or it may use the
+  handler only as the witness and compute the same results another way.
+  Refinement is about results, not structure: an in-place, unrolled,
+  vectorised body refines the sketch as well as a literal transcription.
+* **Constraints on holes are member contracts.** Nothing new is needed to
+  say what a filling must satisfy; the capability already says it.
+* **Callers see the sketch, not the handler.** To a caller the model is
+  some model obeying the contracts. What it can use are theorems about the
+  sketch that hold for every model, which the demand file can demand:
 
   ```
-  demand theorem sort_shape_sorts : ∀ filling xs, Sorted (sort_shape filling xs) ∧ Perm … needs proved
+  demand theorem sort_shape_sorts : ∀ model xs, Sorted (sort_shape model xs) ∧ Perm … needs proved
   ```
 
-  The filling is therefore part of the body, not the interface (§10.1):
+  The choice of handler is part of the body, not the interface (§10.1):
   retuning `cutoff` or replacing the pivot rule changes no dependent.
-* **A sketch with no holes pins the function completely.** Such a
-  function's results are a stated pure function of its arguments, which is
-  what makes it usable in types and proofs.
+* **A sketch with an empty row has no holes** and pins the function
+  completely. Such a function's results are a stated pure function of its
+  arguments, which is what makes it usable in types and proofs.
 
 **Demands may be generated.** A tool can write demands as readily as an
 author can. The machine fuzzers of §8.5 do: each recorded result becomes
@@ -1897,7 +1907,7 @@ there is no ambient mutable state.
 13. **Refining a demand.** Whether an implementation may meet a demand
     with a weaker precondition or stronger postcondition, or must match
     the interface exactly as §8.6 says.
-14. **Sketches and effects.** `refines` relates results to a pure
-    function. Whether a sketch can also constrain what a function does
-    along the way (which capability operations, in what order), or that is
-    left to signatures.
+14. **Stateful holes.** A capability has a pure model only if its members
+    are stateless `fn` members (§8.6). Whether a sketch may also run under
+    a handler with state or with `ctl` members, which would make the
+    sketch's meaning a state-passing or early-exit function.
