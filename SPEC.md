@@ -1056,10 +1056,15 @@ reference counts are library code proved against these rules.
 
 Orderings weaker than `seq_cst` mean something, and `lemmyi` says what. Its
 model is a **promising semantics**: views and histories, plus promises.
+It is not invented here. `lemmyi` follows Promising 2.0 [PS2], and where
+this section and that paper disagree on the model, the paper is right
+until `lemmyi` exists. §12 lists the work this section rests on and how
+much of each has been read.
 
 **Histories.** A location accessed atomically does not hold one value. It
-holds a history of *messages*, each a value with a timestamp and the view
-of the thread that wrote it.
+holds a history of *messages*, each a value, a timestamp interval
+`(from, to]`, and a view. Intervals of messages to one location never
+overlap.
 
 **Views.** Each thread has a view: for every location, the timestamp up to
 which it has seen. A load may return any message not older than the
@@ -1078,21 +1083,38 @@ choice.
 | `acq_rel` | Both, on a read-modify-write. |
 | `seq_cst` | `acq_rel`, and the access is ordered against a single global view, as a `fence seq_cst` beside it would. |
 
-`atomicrmw` and a successful `cmpxchg` read a message and write the one
-immediately after it; no other message can ever be placed between the
-two. `cmpxchg` names two orderings, for success and for failure.
+`atomicrmw` and a successful `cmpxchg` read a message `(f, t]` and write
+one whose interval starts at `t`. Since intervals cannot overlap, no
+other message can ever be placed between the two, and two updates cannot
+both read the same message. The message read need not be the newest.
+`cmpxchg` names two orderings, for success and for failure.
 
-**Promises.** A thread may *promise* a relaxed store before reaching it:
-the message joins the history at once, and other threads may read it. A
-promise is allowed only if it is *certifiable*: there exists a sequence of
-the thread's own steps, oracle choices included, that performs the store.
-In `lemmyi` the oracle proposes the promise together with that sequence,
-and `step` checks it; a proposal that fails the check is not a behaviour.
-The sequence must succeed not just against memory as it stands but
-against memory as other threads might extend it, and exactly which
-extensions must be covered is taken from the published promising
-semantics, not restated here until checked against it (§11). Only relaxed
-atomic stores may be promised.
+**Promises.** A thread may *promise* a store before reaching it: the
+message joins the history at once, and other threads may read it. A
+store that is `release` or stronger cannot be promised.
+
+**Certification.** After every step, a thread with promises outstanding
+must be able to fulfil all of them by running alone. "Alone against the
+memory as it stands" is too weak and "against every memory that extends
+it" is too strong for a compiler that analyses value ranges; [PS2]
+replaces both with one memory, the **capped memory**, determined by the
+current one: every gap between adjacent messages is blocked, and each
+location gets one extra newest message repeating its newest value. In
+`lemmyi` the oracle supplies the certifying run with the promise, and
+`step` replays it against the capped memory, which is a finite
+computation. A proposal that fails is not a behaviour.
+
+**Reservations.** A thread may reserve the interval immediately after a
+message without yet writing to it, which stops any other thread's update
+from reading that message. This is the read half of an update done
+early. It is what lets a promise be certified across the thread's own
+later `atomicrmw`, and it corresponds to a load-exclusive followed later
+by a store-exclusive on ARM.
+
+**Non-atomic stores** are never promised in `lemmyi`. [PS2] allows it; in
+Lemmy a non-atomic location is reachable only through its exclusive
+owner, so no other thread could observe the promise. That argument is
+ours and is not from the paper.
 
 Promises are what let a load appear to observe a store that its own
 thread makes later. Hardware permits this (ARM, RISC-V), so admitting it
@@ -1142,11 +1164,14 @@ A shared place that offers a plain `atomic load` must declare an order on
 its abstract states, which every write operation advances. Such a load
 does not see *the* state; it sees some state no older than the last one
 this thread observed, and takes an objective, persistent lower bound
-(`seen s`) as its receipt. A place whose only reads are the read half of
-`cmpxchg` or `atomicrmw` needs no order: those read the message they then
-succeed, so on success they have seen the current state.
+(`seen s`) as its receipt. The same holds for any place with a plain
+`atomic store`, because an update may succeed against a message that is
+not the newest. Only a place in which every read and every write is an
+update needs no order: there each success extends the one chain of
+messages, so it has seen the current state.
 
-So, reading the lock of §4.6: it has no plain load and declares no order;
+So, reading the lock of §4.6: `release` is a plain store, so the lock
+declares an order (the count of hand-overs, as ghost state);
 `acquire` is a `cmpxchg` whose success ordering is `acquire`, and
 `release` is a store with ordering `release`, which is
 exactly what lets the protected resource `R`, ordinary memory included,
@@ -1155,24 +1180,61 @@ declaration would not check.
 
 #### Where the proof rules come from
 
-The rules above are those of the view model without promises. Promises
-add behaviours, so the rules need justifying for the full model. The
-intended justification is a theorem, proved once in the pure layer: for a
-program in which every atomic location belongs to a place, and every place
-obeys the objective/subjective rule, promises add no observable
-behaviour. Until that theorem is proved it is an *assumed* statement in
-the standard library, and every concurrent program reports it (§8.2).
+The objective/subjective rules are those of logics built for the view
+model *without* promises ([iGPS], [RBrlx]). `lemmyi` has promises, so the
+rules need a reason to hold there. There are two cases.
+
+**Programs whose racing accesses all synchronise.** [PS2] proves
+(Theorem 6.5, DRF-Promise): if in every state reachable *without
+promises* any two accesses by different threads to one location, one of
+them a write, are both release/acquire or stronger, then the program has
+the same behaviours with promises as without. For such a program the
+promise-free model is the whole truth and the rules above apply as they
+stand. Typing can establish the hypothesis: it is a property of which
+orderings the operations of each shared place use.
+
+[PS2] also proves the matching results for a lock built exactly as in
+§4.6, an acquire `cmpxchg` and a release store (Theorems 6.7 and 6.8):
+if the program is race-free on everything but its locks, in the
+release/acquire model or in the sequentially consistent one, it has only
+that model's behaviours.
+
+**Programs with racing relaxed accesses** (a statistics counter, a
+published flag) fall outside that theorem. The rule for them stays as
+stated: a relaxed operation gives and takes only objective resources.
+[SLR] proves a logic of this kind sound for the earlier promising model,
+by showing that what holds without promise steps holds with them. Its
+exact fragment has not been compared with Lemmy's rules.
+
+**What Lemmy can claim today.** The cited results are mechanised in Coq,
+about those papers' languages. Lemmy needs them in the pure layer, about
+`lemmyi`. Until they are carried over, each is an *assumed* statement in
+the standard library naming its source, reported by every concurrent
+program (§8.2). The first case is a port of a known proof; the second is
+research.
 
 A place author may always bypass the rules and prove an operation
 directly against `lemmyi`.
 
 #### Targets
 
-The machine models of §8.4 are weak too: store buffers for `X86_64`, a
-promising model for `Aarch64`. `lemmyc`'s equivalence statement is about
-those, so the mapping of orderings to instructions (bare `ldr`/`str` for
-relaxed, `ldar`/`stlr` for acquire/release on ARM; plain moves and a
-locked or fenced store for `seq_cst` on x86) is proved, not tabulated.
+The machine models (§8.5) are weak too: store buffers for `X86_64`, and
+for `Aarch64` the operational model of [PARM], which is itself a
+promising model and is proved there equivalent to the architecture's
+axiomatic model. `lemmyc`'s equivalence statement is about those, so the
+mapping of orderings to instructions (bare `ldr`/`str` for relaxed,
+`ldar`/`stlr` for acquire/release on ARM; plain moves and a locked or
+fenced store for `seq_cst` on x86) is proved, not tabulated.
+
+The proofs have a precedent to follow. [PS2] (Theorem 6.9) shows every
+behaviour of the intermediate model of [IMM] is a behaviour of the
+promising model, and [IMM] carries that to x86-TSO, POWER, ARMv7, ARMv8
+and RISC-V. One condition matters to a back end: the result needs a
+control dependency from the read half of every update to its write half.
+`cmpxchg` has one naturally. A fetch-and-add compiled to a
+load-exclusive/store-exclusive loop on ARMv8 does not, and under that
+theorem the back end must add one; the paper conjectures it is
+unnecessary and leaves that open.
 
 ## 8. Proofs, evidence and trust
 
@@ -1545,18 +1607,37 @@ demand fn @sort (a : Slice T) → (a : Slice T)
   each operation and the law it obeys. The machine-level member
   signatures are the implementer's to write, as a capability whose model
   this is.
-* **How pure code calls an operation.** A capability whose members are
-  all `fn` members with no linear parameters has a *model*: a pure-layer
-  structure with one function per member, obeying the members' contracts.
-  A sketch's row is shorthand for taking such a model as a parameter, and
-  `pivot xs` inside it is that model's `pivot` applied to `xs`. Nothing is added to the pure layer; a sketch is an ordinary total
-  function of one more argument.
-* **A handler has a model** when each of its members `refines` a pure
-  function. That is the handler's meaning with the machine detail removed,
-  and it is what gets passed to the sketch.
-* **`refines S`** in a signature means: there is one handler for the
-  sketch's row such that on every call the modelled results equal `S`
-  applied, under that handler's model, to the modelled arguments. Bundles
+* **Demand handlers.** Every capability in a sketch's row is answered by
+  a **demand handler**: a pure state machine, with a state type, a start
+  state, and for each operation a pure function from the arguments and
+  the state to the answer and the next state.
+
+  ```
+  model Rng.Xorshift : u64
+     := start 0x9E3779B97F4A7C15
+        on next => fun s => let s' := xorshift s; (s', s')
+
+  model SortChoices.MedianOfThree (T) : Unit
+     := on pivot xs => fun s => (median3 xs, s)
+  ```
+
+  The state is a pure-layer value and the steps are pure-layer functions,
+  so a sketch under its handlers can be evaluated, by `lemmyi`, by a
+  `🎲`, or in a proof. Nothing is added to the pure layer: a sketch is an
+  ordinary total function in state-passing form, and `pivot xs` inside it
+  is the handler's `pivot` step.
+* **How pure code calls an operation.** A sketch's row is shorthand for
+  taking a demand handler for each capability as a parameter. Members
+  must be `fn` members with no linear parameters, or `ctl` members that
+  end the script (below).
+* **A machine handler refines a demand handler** when its `inv` resource
+  (§6.2) relates its machine state to a model state, and each member,
+  run from related states, returns the model's answer and leaves related
+  states. That is the handler's meaning with the machine detail removed.
+* **`refines S`** in a signature means: there is one demand handler for
+  each capability in the sketch's row such that on every call, from the
+  handlers' current states, the modelled results equal `S` applied to the
+  modelled arguments, and the states advance as `S` advances them. Bundles
   supply both sides; `refines S at inputs ⇒ outputs` names them
   explicitly when the correspondence is not positional. Where the sketch returns a predicate rather
   than a value, the outputs must satisfy it; that is how a sketch leaves a
@@ -1609,7 +1690,7 @@ declaration says which:
 | | `choices` | traced capability |
 |---|---|---|
 | Who answers its operations | a handler the implementer picks | whoever runs the program |
-| In the sketch's meaning | a model, fixed for all calls | events, in order |
+| In the sketch's meaning | a demand handler: a pure state machine | events, in order, folded by a trace handler |
 | What `refines` requires | some one model makes the results agree | the implementation's trace matches under the trace handler the demand names |
 
 * **Meaning.** A sketch over traced capabilities denotes, for each
@@ -1632,6 +1713,9 @@ declaration says which:
   ```
 
   A capability may have any number of them, and anyone may write another.
+  A trace handler is a demand handler whose answers come from outside:
+  its steps take the operation and the state and give only the next
+  state. The two are one mechanism.
 * **The demand names the one it means.** `refines S under H` requires
   that, given the same answers from outside, the implementation's events
   and the sketch's fold to the same observation under `H`, from every
@@ -1641,8 +1725,9 @@ declaration says which:
   pieces, or the reverse. The freedom an implementer has is thus chosen,
   visibly, by whoever writes the demand, per demand.
 * **A demand must be total under its handlers.** Every operation the
-  sketch can perform must be given a meaning: by the `choices` model for a
-  hole, by the trace handler the demand names for a traced capability. A
+  sketch can perform must be given a meaning by a demand handler: the one
+  the implementer names for a hole (a demand may pin that too, with
+  `under`), the trace handler the demand names for a traced capability. A
   sketch that can reach an operation of a capability with no handler
   named, or an operation its named trace handler has no case for, makes
   the demand ill-formed, and it is rejected when the demand is committed,
@@ -1873,6 +1958,33 @@ compiler and an export of the codebase.
 runnable. It checks no types and no proofs, optimises nothing, and handles
 only one fragment of the pure layer, the **bootstrap fragment**. It is
 deliberately too simple to be interesting.
+
+**The bound is on what survives erasure, not on what is written.** Types,
+proofs, universe levels, type-class resolution and implicit arguments are
+all gone before `lemmy0` sees anything, so `lemmyi` may use dependent
+types, structures, classes and monads freely; that is what keeps it short
+and easy to reason about. What `lemmy0` reads is an untyped functional
+language, the same shape Lean's own compiler reduces to ([Beans]):
+
+| In the fragment | Why |
+|---|---|
+| constructors and `match` on them | data |
+| functions, closures, partial application | without them there are no monads and no `map`, and `lemmyi` gets longer and stranger |
+| `let`, and recursion exactly as written | `lemmy0` does not check termination; the kernel already did |
+| fixed-width integers, byte arrays, arrays | primitives with direct C99 equivalents |
+| `Nat` as a 64-bit value that traps on overflow | a trap is a refusal, never a wrong answer; no big-number library in `lemmy0` |
+| reference counting, nothing cleverer | one page of runtime |
+
+| Outside it | Why |
+|---|---|
+| `axiom`, `noncomputable`, classical choice | nothing to run |
+| quotients that compute, well-founded recursion through its recursor | each needs real machinery; write the recursion directly |
+| floating point | `lemmyi` models floats as bit patterns with its own arithmetic, so that its results do not depend on the C compiler |
+| threads, I/O beyond reading input and writing output | `lemmyi` is a pure step function; the driver around it is a few lines of C |
+
+The test for moving the line: a feature goes in if it removes more from
+`lemmyi` than it adds to `lemmy0`. The budget is that `lemmy0` stays
+readable in one sitting, about three thousand lines of Rust.
 
 Three things must stay inside the bootstrap fragment, and the daemon
 checks that they do:
@@ -2142,13 +2254,14 @@ there is no ambient mutable state.
 
 **Design questions**
 
-1. **Promises and the proof rules.** §7.1's rules rest on a theorem that
-   promises add nothing for well-placed programs. It is unproved, is the
-   largest single proof risk in the design, and its exact hypotheses are
-   not yet known. Also unsettled: how `seq_cst` *accesses* (as opposed to
-   fences) are best defined in a promising model, what stronger proof
-   rules `seq_cst` earns beyond those of `acq_rel`, and what orderings GPU
-   atomics have.
+1. **Weak memory proofs.** §7.1 names the published theorems its rules
+   rest on. Open: porting DRF-Promise and the lock theorems from Coq to
+   the pure layer over `lemmyi`; whether Lemmy's rule for racing relaxed
+   accesses is inside what [SLR] proves, and whether that result
+   survives the move from the first promising model to the second;
+   non-atomic accesses, which [PS2] does not separate from relaxed ones
+   and later work does ([LDRF], not yet read); what stronger rules
+   `seq_cst` earns beyond `acq_rel`; and what orderings GPU atomics have.
 2. **Fork etiquette.** Whether an open fork should block or warn further
    commits to the names it conflicts on, and when an unresolved fork is
    abandoned automatically.
@@ -2157,12 +2270,10 @@ there is no ambient mutable state.
 4. **Pure values at run time.** Now that `lemmyc` compiles the pure layer
    (§8.4): how its data types are laid out and reclaimed (reference
    counts, regions), and what bounds a form's running time.
-5. **The bootstrap fragment.** Exactly which part of the pure layer it is
-   (§9.6). Data types, pattern matching and first-order recursion are
-   needed; since `lemmyc`'s static arguments must fit, so are structures
-   and whatever class instances `lemmyc` uses. Also the export format
-   `lemmy0` reads, which must be the recursive definitions as written,
-   not the kernel's recursor form.
+5. **The bootstrap fragment.** §9.6 draws the line. Open: the export
+   format `lemmy0` reads, which must be the recursive definitions as
+   written, not the kernel's recursor form; and whether 64-bit `Nat` is
+   enough for `lemmyc` compiling itself.
 6. **Fuzzing `lemmyc`.** The store is a corpus of well-typed functions, so
    an equivalence `🎲` can draw programs from it. What remains is building
    inputs that satisfy a sampled function's preconditions, memory
@@ -2189,12 +2300,26 @@ there is no ambient mutable state.
 13. **Refining a demand.** Whether an implementation may meet a demand
     with a weaker precondition or stronger postcondition, or must match
     the interface exactly as §8.6 says.
-14. **Stateful holes.** A `choices` capability is stateless: its model is
-    fixed for all calls (§8.6). Whether an implementer's handler for the
-    holes may carry state, which would make the sketch's meaning
-    state-passing. Traced capabilities already cover state that belongs
-    to the world.
-15. **Promise certification.** Against which extensions of memory a
-    promise's certificate must succeed (§7.1), and whether read-modify-write
-    is described correctly there. Both are to be checked against the
-    published promising semantics before anything is built on them.
+14. **Certifying runs in `lemmyi`.** `step` replays an oracle-supplied
+    run against the capped memory on every step of a thread that has
+    promises outstanding (§7.1). Whether that keeps `lemmyi` usable as an
+    interpreter, or whether certification is better stated as a relation
+    beside `step`.
+
+
+## 12. Prior work
+
+What the design rests on, and how much of each has actually been read.
+Nothing here is a dependency; these are results to port or follow.
+
+| Key | Work | Used for | Read? |
+|---|---|---|---|
+| [PS2] | Lee, Cho, Podkopaev, Chakraborty, Hur, Lahav, Vafeiadis. *Promising 2.0: Global Optimizations in Relaxed Memory Concurrency.* PLDI 2020. doi:10.1145/3385412.3386010 | `lemmyi`'s memory model; certification; reservations; DRF-Promise; compilation to hardware | the model sections and the theorem statements; not the proofs or the Coq |
+| [PS1] | Kang, Hur, Lahav, Vafeiadis, Dreyer. *A Promising Semantics for Relaxed-Memory Concurrency.* POPL 2017. doi:10.1145/3009837.3009850 | the original model | only as recounted in [PS2] |
+| [SLR] | Svendsen, Pichon-Pharabod, Doko, Lahav, Vafeiadis. *A Separation Logic for a Promising Semantics.* ESOP 2018. doi:10.1007/978-3-319-89884-1_13 | rules for racing relaxed accesses | abstract only |
+| [LDRF] | Cho, Lee, Hur, Lahav. *Modular Data-Race-Freedom Guarantees in the Promising Semantics.* PLDI 2021 | guarantees per location; non-atomic accesses | not read |
+| [IMM] | Podkopaev, Lahav, Vafeiadis. *Bridging the Gap between Programming Languages and Hardware Weak Memory Models.* POPL 2019. doi:10.1145/3290382 | mapping orderings to instructions | abstract only |
+| [PARM] | Pulte, Pichon-Pharabod, Kang, Lee, Hur. *Promising-ARM/RISC-V: A Simpler and Faster Operational Concurrency Model.* PLDI 2019. doi:10.1145/3314221.3314624 | the `Aarch64` machine model | abstract only |
+| [iGPS] | Kaiser, Dang, Dreyer, Lahav, Vafeiadis. *Strong Logic for Weak Memory: Reasoning About Release-Acquire Consistency in Iris.* ECOOP 2017. doi:10.4230/LIPIcs.ECOOP.2017.17 | separation logic over views | abstract only |
+| [RBrlx] | Dang, Jourdan, Kaiser, Dreyer. *RustBelt Meets Relaxed Memory.* POPL 2020. doi:10.1145/3371102 | objective and subjective resources; reclamation under weak memory | abstract only |
+| [Beans] | Ullrich, de Moura. *Counting Immutable Beans: Reference Counting Optimized for Purely Functional Programming.* IFL 2019 | the shape of the bootstrap fragment | cited from memory; to be checked |
