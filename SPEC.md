@@ -26,6 +26,7 @@ Status: first draft, written from a design interview. Sections marked
 | Generics | Static parameters of any pure-layer type, on any declaration. Always specialised, checked once for all arguments. Interfaces are Lean structures and classes whose fields are function references and laws. |
 | Forms | Fexprs: compile-time operations that receive their arguments unevaluated, with the caller's typed context. The elaborator, tactics and all surface sugar are forms in the library. |
 | Weak memory | `lemmyi` uses a promising semantics (views, histories, promises). Typing separates objective resources, which any ordering may transfer, from subjective ones, which need release and acquire. |
+| Machine models | Each target has an interpreter with a tape. Real implementations are fuzzed and every recorded result must be reproducible by the model on some tape; `lemmyc` is then proved against the model. |
 | Honk | An independent project. Lemmy shares nothing with it, though some of its parts are worth reusing. |
 | Backend | Own code generators. LLVM is the model for the abstraction level, not a dependency. |
 | Source of truth | A content-addressed codebase (Unison style), not files. Files are a checked-out view. |
@@ -793,7 +794,7 @@ form while (cond : Expr) "inv" (inv : Binders) (body : Block) : Elab Unit := do
 * **Forms are untrusted.** What a form emits goes through the checker and
   the kernel like hand-written code. A wrong form produces an error or a
   wrong-but-checked program, never an unsound one. Forms add nothing to
-  §8.5.
+  §8.6.
 * **Forms may use forms**, and may be generic like any declaration.
 
 **What is built from forms.** The core language is what `lemmyi` and the
@@ -1223,8 +1224,7 @@ with the statement that the compiled function computes what the definition
 denotes. This is the same job `lemmy0` does crudely for `lemmyi` (§9.6).
 Kernel reduction remains the meaning; compilation is how it is made fast. Its correctness is not a separate artefact; it
 is `lemmyc`'s type. Each target has a machine model in the pure layer
-(instruction decoding and a step function for `X86_64` and `Aarch64`; an
-abstract machine for SPIR-V and WGSL), and `lemmyc`'s entry returns, as a
+(§8.5), and `lemmyc`'s entry returns, as a
 ghost result, a proof that
 
 > every behaviour of the emitted bytes on the target's machine model is a
@@ -1255,7 +1255,67 @@ A pass may be proved once for all inputs or may validate each output and
 fall back when validation fails; either way its signature carries the
 statement.
 
-### 8.5 The kernel, and what is trusted
+### 8.5 Machine models
+
+Each target of §9 has a machine model: an interpreter for that machine,
+written in the pure layer in the same style as `lemmyi`. It is a step
+function over a machine configuration, taking a tape that supplies every
+choice the machine leaves open (interleaving, store-buffer flushes,
+unspecified flag or register contents, which of several permitted results
+a GPU returns). `X86_64` and `Aarch64` models interpret machine code;
+`SpirV` and `Wgsl` models interpret modules.
+
+A model is used in two directions, and they are kept apart.
+
+**Validation: the real machine is within the model.** A model is only
+worth proving against if real implementations do nothing it does not
+allow. That cannot be proved; it is tested, permanently:
+
+1. A fuzzer generates programs for the machine, in its own instruction
+   set or module format, with inputs.
+2. Each is run on real implementations: physical processors, and for the
+   GPU targets real drivers on real devices. The observed results are
+   recorded.
+3. For each recording, the claim is: *there exists a tape on which the
+   model, given the same program and inputs, produces the recorded
+   result*.
+
+A search finds the tape. The search is untrusted; checking a found tape is
+a computation, so each recording with its tape is a *proved* statement.
+A recording for which no tape exists refutes the model, and is an error
+to be fixed in the model, never in the recording.
+
+The general claim, that every behaviour of a given implementation has a
+tape, is a statement in the store with `🎲` evidence that never becomes a
+proof. Its record says which implementations were run, how many programs,
+and when. Recordings are stored objects, so a later model is re-validated
+against every earlier one.
+
+**Refinement: the compiler stays within `lemmyi`.** Against the same
+model, `lemmyc` is proved to emit only code all of whose behaviours, on
+every tape, `lemmyi` allows for the source (§8.4). That is a proof and
+involves no testing.
+
+Together: what a real machine does is within the model (tested), and what
+the model does with compiled code is within `lemmyi` (proved).
+
+Three consequences:
+
+* **A loose model is safe; a tight one is not.** If the model allows more
+  than hardware does, validation still passes and the compiler proof is
+  merely harder. If it allows less, validation is what catches it. The
+  fuzzer is therefore aimed at the corners where models tend to be too
+  tight: flags, weak-memory interleavings, float rounding, unspecified
+  values.
+* **What is not modelled cannot be emitted.** An instruction or construct
+  the model does not cover makes the model stuck, and the refinement proof
+  shows compiled code is never stuck. The model need only cover what
+  `lemmyc` emits, and the fuzzer need only cover what the model covers.
+* **Validation is per implementation.** A model validated on one
+  processor or driver says nothing about another. A build can name the
+  implementations it requires validation against.
+
+### 8.6 The kernel, and what is trusted
 
 The end state has no foreign code in it. `lemmyk` is a checker for Lean's
 type theory, written in Lemmy and proved against a pure-layer
@@ -1265,8 +1325,9 @@ programs too, compiled by `lemmyc`.
 
 What must then be believed:
 
-* that `lemmyi` says what Lemmy should mean, and the target machine models
-  say what the hardware and GPU drivers do;
+* that `lemmyi` says what Lemmy should mean;
+* that real machines stay within their models, on the strength of the
+  recorded validation (§8.5);
 * Lean's type theory itself;
 * each statement a build reports as assumed, fuzzed or open.
 
@@ -1463,7 +1524,7 @@ checker are written in Rust, Lean 4 workers elaborate the pure layer and
 run tactics, and Lean's kernel checks proofs. Each is replaced by its
 Lemmy counterpart; none is part of the end state. Lean may remain as an
 optional, untrusted source of proof search and as one of the independent
-kernels of §8.5.
+kernels of §8.6.
 
 ## 10. The codebase and the daemon
 
@@ -1679,8 +1740,10 @@ there is no ambient mutable state.
    an equivalence `🎲` can draw programs from it. What remains is building
    inputs that satisfy a sampled function's preconditions, memory
    included.
-7. **GPU machine models.** How much of SPIR-V and WGSL the pure-layer
-   models must cover, and how they are validated against real drivers.
+7. **Model coverage.** How much of each machine the models cover first,
+   and which real processors, drivers and devices the validation corpus
+   must include before a target is called supported. For WGSL, whether the
+   model is of WGSL itself or of what browsers translate it to.
 8. **Scalable vectors.** SVE and RVV lane counts are known only at run
    time, which static widths (§5.3) cannot express. Fixed-width instances
    chosen by `cpu.has` cover the need without them; whether that is
