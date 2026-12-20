@@ -451,8 +451,10 @@ At a use site the instruction names the operation:
 ```
   %ok = cmpxchg i32, %p, 0, 1 as Lock.acquire at %l take (%got)
   br %ok, locked, retry
-locked:                               ; %got : R ∗ Held %p here
+locked:
 ```
+
+In `locked`, `%got : R ∗ Held %p`.
 
 A place is one of three sorts:
 
@@ -494,7 +496,7 @@ at one instant. This is what a retry loop needs.
 ```
 place Stack static (T : MType) (%p : ptr) (Item : ⟦T⟧ → Res) : shared
   layout { head : ptr }
-  states (n : Nat, xs : List ⟦T⟧) ordered by n        ; n counts successful updates
+  states (n : Nat, xs : List ⟦T⟧) ordered by n
   repr   := inv N (∃ n xs, %p.head ↦ₐ ptr (top xs) ∗ own γ (auth (n, xs))
                            ∗ chain xs ∗ items Item xs)
 
@@ -520,6 +522,8 @@ place Stack static (T : MType) (%p : ptr) (Item : ⟦T⟧ → Res) : shared
   }
   by proof
 ```
+
+In `states`, `n` counts successful updates.
 
 A node's fields are written once, before it is pushed, and never again
 while it is reachable. The guard gives read access to any node observed
@@ -614,9 +618,11 @@ Use sites are ordinary non-atomic instructions, justified by the ghost
 resource and nothing else:
 
 ```
-store T %v, %p.value using %filler       ; %filler : Filler %p
-%x = load T, %p.value using %seen        ; %seen   : Seen %p Ready
+store T %v, %p.value using %filler
+%x = load T, %p.value using %seen
 ```
+
+Here `%filler : Filler %p` and `%seen : Seen %p Ready`.
 
 * **What a guard is.** `guard f : write while S using G` says: holding the
   ghost resource `G` is the right to write field `f`, and `G` exists only
@@ -979,8 +985,11 @@ namespace and are resolved to hashes like every other reference.
 
 ```
   %x = eval 1 + 3 * %y
+```
 
-  ; expands to
+expands to
+
+```
   %t1 = mul 3, %y
   %x  = add 1, %t1
 ```
@@ -2604,7 +2613,9 @@ and gives up after ⚓max_errors.
   follow anchors, so "what explains this function" and "what code does
   this paragraph govern" have answers.
 
-**There is no comment syntax.** Explanation is prose in a document,
+**There is no comment syntax.** (In this document, text set to the right
+of an instruction in an example is the document's annotation, not Lemmy
+source.) Explanation is prose in a document,
 reached by an anchor. A comment cannot be found from what it describes,
 cannot be told that the code beside it changed, and cannot be shared by
 two places; an anchor can do all three. Lemmy source consists of code
