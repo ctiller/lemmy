@@ -1,0 +1,173 @@
+; A comparison's i1 result must not determine the width of its arithmetic.
+; The typed call on the right supplies i8 to the left's literal-only subtree.
+demand (let lowered = @lower_lemmy1_quick("""
+  fn @zero() → (i8) {
+  entry:
+    return(0)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    if (((255 + 1) /u 2) == @zero()) { return(42) } else { return(1) }
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Every predicate is tested both true and false at every integer width.
+; The high bit distinguishes signed from unsigned order, including i1/i128.
+demand [("i1", "1"), ("i8", "128"), ("i16", "32768"),
+        ("i32", "2147483648"), ("i64", "9223372036854775808"),
+        ("i128", "170141183460469231731687303715884105728"),
+        ("iptr", "9223372036854775808")].all(
+  fun (width : (String × String)) ⇒
+    let yes = ["(@high() == @high())", "(@high() ≠ 0)",
+      "(0 <u @high())", "(@high() <s 0)", "(0 ≤u @high())", "(@high() ≤s 0)",
+      "(@high() >u 0)", "(0 >s @high())", "(@high() ≥u 0)", "(0 ≥s @high())",
+      "(@high() ≤u @high())", "(@high() ≤s @high())",
+      "(@high() ≥u @high())", "(@high() ≥s @high())"]
+    let no = ["(@high() == 0)", "(@high() ≠ @high())",
+      "(@high() <u 0)", "(0 <s @high())", "(@high() ≤u 0)", "(0 ≤s @high())",
+      "(0 >u @high())", "(@high() >s 0)", "(0 ≥u @high())", "(@high() ≥s 0)",
+      "(@high() <u @high())", "(@high() <s @high())",
+      "(@high() >u @high())", "(@high() >s @high())"]
+    let checks = yes.foldl(fun (acc : String, test : String) ⇒
+        acc ++ "if (!" ++ test ++ ") { return(1) }\n", "") ++
+      no.foldl(fun (acc : String, test : String) ⇒
+        acc ++ "if " ++ test ++ " { return(2) }\n", "")
+    let lowered = @lower_lemmy1_quick("fn @high() → (" ++ width.1 ++
+      ") {\nentry:\nreturn(" ++ width.2 ++ ")\n}\n" ++
+      "export \"main\" fn @main() → (i32) {\nentry:\n" ++ checks ++ "return(42)\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    })) needs 🎲
+
+; Parsing for types must not evaluate, duplicate, or reorder calls. The false
+; comparison on the left of | still evaluates both calls before the right.
+; Comparisons also work in returns, bindings, slots, and call arguments.
+demand (let lowered = @lower_lemmy1_quick("""
+  global @trace:i32 mut=0
+  fn @mark(%n:i8) → (i8) {
+  entry:
+    %p=addr @trace
+    %old=load i32, %p
+    %wide=zext i8 %n to i32
+    let %next:i32=((%old * 10) + %wide)
+    store i32 %next, %p
+    return(%n)
+  }
+  fn @identity(%b:i1) → (i1) {
+  entry:
+    return(%b)
+  }
+  fn @test() → (i1) {
+  entry:
+    return(((@mark(1) == @mark(2)) | @identity((@mark(3) <u @mark(4)))))
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    let %yes:i1=@test()
+    slot %slot:i1=(@mark(5) ≥u 5)
+    *%slot=(@mark(6) ≤s 6)
+    %slot_value=load i1, %slot
+    %p=addr @trace
+    %trace=load i32, %p
+    %order=icmp eq i32 %trace, 123456
+    if ((%yes & %slot_value) & %order) { return(42) } else { return(1) }
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; A comparison in the loop header must run on initial entry and each backedge.
+demand (let lowered = @lower_lemmy1_quick("""
+  global @checks:i8 mut=0
+  fn @next() → (i8) {
+  entry:
+    %p=addr @checks
+    %old=load i8, %p
+    let %new:i8=(%old + 1)
+    store i8 %new, %p
+    return(%new)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    slot %iterations:i32=0
+    while (@next() ≤u 4) {
+      %old=load i32, %iterations
+      let %new:i32=(%old + 1)
+      *%iterations=%new
+      %stop=icmp uge i32 %new, 6
+      if %stop { break }
+      continue
+    }
+    %p=addr @checks
+    %checks=load i8, %p
+    %count=load i32, %iterations
+    %a=icmp eq i8 %checks, 5
+    %b=icmp eq i32 %count, 4
+    if (%a & %b) { return(42) } else { return(1) }
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Grow the expression stack across several mappings, then reuse its extent.
+; A completed earlier return operand survives nested call-argument storage.
+demand (let nested = List.range(190).foldl(fun (acc : String, i : Nat) ⇒
+    "@keep(25," ++ acc ++ ")", "0")
+  let lowered = @lower_lemmy1_quick(
+    "fn @keep(%a:i128,%b:i128) → (i128) {\nentry:\nreturn(%a)\n}\n" ++
+    "fn @pair() → (i32,i1) {\nentry:\nreturn(17, (" ++ nested ++ " == 25))\n}\n" ++
+    "export \"main\" fn @main() → (i32) {\nentry:\n%a,%b=call @pair()\n" ++
+    "if (%b == true) { return((%a + 25)) } else { return(1) }\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Width disagreement, non-Boolean comparison destinations, malformed operator
+; spellings, and split multi-byte operators must fail rather than be guessed.
+demand ["if (@small() == @wide()) {}", "let %x:i8=(@small() == 0)",
+        "if (@small() = 0) {}", "if (@small() != 0) {}",
+        "if (@small() < 0) {}", "if (@small() ≤ 0) {}",
+        "if (@small() < u 0) {}", "if (@small() > s 0) {}",
+        "if (@small() ≤ u 0) {}", "if (@small() ≥ s 0) {}",
+        "if (@small() = = 0) {}", "if (@small() ==) {}"].all(
+  fun (body : String) ⇒
+    @lower_lemmy1_quick("fn @small() → (i8) {\ne:\nret(0)\n}\n" ++
+      "fn @wide() → (i128) {\ne:\nret(0)\n}\n" ++
+      "export \"main\" fn @main() → (i32) {\ne:\n" ++ body ++ "\nreturn(42)\n}\n").2 == 1)
+  needs 🎲
+
+; iptr aliases the target's fixed word type. Type discovery must preserve
+; valid calls in both directions, while Core checking rejects the other width.
+demand [(32, "i32"), (64, "i64")].all(fun (width : (Nat × String)) ⇒
+  let lowered = @lower_lemmy1_quick(
+    "fn @fixed() → (" ++ width.2 ++ ") {\ne:\nreturn(17)\n}\n" ++
+    "fn @word() → (iptr) {\ne:\nreturn(25)\n}\n" ++
+    "fn @to_word(%v:iptr) → (iptr) {\ne:\nreturn((@fixed() + %v))\n}\n" ++
+    "fn @to_fixed(%v:" ++ width.2 ++ ") → (" ++ width.2 ++
+      ") {\ne:\nreturn((@word() + %v))\n}\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n" ++
+    "let %a:iptr=@to_word(@word())\nlet %b:" ++ width.2 ++ "=@to_fixed(@fixed())\n" ++
+    "let %c:iptr=@fixed()\nlet %d:" ++ width.2 ++ "=@word()\n" ++
+    "let %order:i1=(@fixed() <u @word())\n" ++
+    "%x=icmp eq iptr %a,42\n%y=icmp eq " ++ width.2 ++ " %b,42\n" ++
+    "%z=icmp eq iptr %c,17\n%w=icmp eq " ++ width.2 ++ " %d,25\n" ++
+    "if (((%x & %y) & (%z & %w)) & %order) { return(42) } else { return(1) }\n}\n")
+  let tcfg = if width.1 == 64 then default_x86_64_tcfg()
+    else { default_x86_64_tcfg() with target := Target.SpirV, ptr_width := 32 }
+  let other = if width.1 == 32 then default_x86_64_tcfg()
+    else { default_x86_64_tcfg() with target := Target.SpirV, ptr_width := 32 }
+  lowered.2 == 0 ∧ (match @parse_core(width.1, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ check_program(tcfg, prog) ∧ ¬check_program(other, prog) ∧
+      @run_c99(tcfg, prog, []) == ([], Status.Exited(42))
+  })) needs 🎲

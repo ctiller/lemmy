@@ -20,7 +20,13 @@ Grouped expressions in bindings and assignments support `+`, `-`, `*`, `/u`,
 `/s`, `urem`, `srem`, `&`, `|`, `^`, `<<`, `>>u`, `>>s`, unary `-` and `~`,
 and `!` for `i1`. Each operation needs its own parentheses, such as
 `((%x * 5) + (21 /u 3))`; redundant grouping is also accepted. The declaration
-or slot supplies the operand type. Calls obtain argument types from callee
+or slot supplies the operand type. Comparisons support `==`, `≠`, `<u`, `<s`,
+`≤u`, `≤s`, `>u`, `>s`, `≥u`, and `≥s`. Operand widths are inferred from
+callee result types, Boolean literals, `!`, or nested comparisons. Their result is
+`i1`; operand widths propagate through grouped arithmetic independently.
+The target-specific `iptr` alias is checked by subsequent Core validation.
+Expressions are parsed into a temporary stack before emission, then that stack
+is reclaimed. Calls obtain argument types from callee
 signatures and evaluate arguments left-to-right. Integer parameters and a single
 integer result are supported, including forward declarations, recursive calls,
 and contiguous dotted symbol names. The unresolved
@@ -28,8 +34,10 @@ and contiguous dotted symbol names. The unresolved
 is recorded separately.
 
 Includes, named types, field assignments, general pointer type lookup,
-`match`, comparison expressions, and calls beyond integer signatures with one
-result remain unimplemented. Always pass the output
+`match`, comparison widths inferred solely from SSA declarations, and calls
+beyond integer signatures with one result remain unimplemented. Comparisons without a typed operand are rejected;
+the [literal-only width rule](../docs/findings/comparison-literal-width-unspecified.md)
+is unresolved. Always pass the output
 through `lemmy0` to parse and validate the resulting Core program.
 
 For a source file using the supported subset:
@@ -52,6 +60,7 @@ the regression demands declare their effects explicitly.
 [the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
 [the control checks](../lemmyi/check/bootstrap_control.demand),
 [the condition checks](../lemmyi/check/bootstrap_conditions.demand),
+[the comparison checks](../lemmyi/check/bootstrap_comparisons.demand),
 [the expression checks](../lemmyi/check/bootstrap_expressions.demand),
 [the call checks](../lemmyi/check/bootstrap_calls.demand),
 [the return checks](../lemmyi/check/bootstrap_returns.demand), and
