@@ -27,6 +27,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_budgets.demand \
 	lemmyi/check/bootstrap_allocations.demand \
 	lemmyi/check/bootstrap_native_stack.demand \
+	lemmyi/check/bootstrap_allocation_lookup.demand \
 	lemmyi/check/bootstrap_lexer.demand \
 	lemmyi/check/bootstrap_literals.demand \
 	lemmyi/check/bootstrap_seed_data.demand \

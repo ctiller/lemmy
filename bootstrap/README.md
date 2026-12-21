@@ -144,6 +144,15 @@ access still checks the allocation registry. Single-threaded access caches regis
 liveness and bounds on every hit. Aggregates, i128, unsupported operators and pthread
 execution retain the general emitter. `-DLEM_BOXED_CORE` selects general frames
 for comparison.
+The lookup cache also retains the last allocation and eight recent allocation
+ranges. Adjacent field accesses and alternating buffers can reuse those entries
+without scanning persistent globals, even when their address-cache slots collide.
+All hits recheck the live registry record; zero-byte lookups still use registry
+order. The [allocation lookup demand](../lemmyi/check/bootstrap_allocation_lookup.demand)
+checks bounds, permissions, registry relocation, dead and reused entries, frame
+exit, and colliding buffer accesses at both pointer widths under the unchanged
+100 ms CPU guard (20 ms target).
+
 Scalar-frame stack allocations use reusable byte chunks and a separate ownership
 stack. Each call checkpoints that storage and releases its allocation-registry
 entries on return; loops retain distinct allocations until their frame ends.

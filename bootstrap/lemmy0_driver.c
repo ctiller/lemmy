@@ -4773,6 +4773,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_parallel_outputs(void) { return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_map_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_registry_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_run_c99_allocation_lookup(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_stack_reuse(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_quick(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
@@ -6541,6 +6542,22 @@ LemVal lem_demand_fn_run_c99_stack_reuse(LemVal tcfg, LemVal prog) {
   ok = system(command) == 0;
   (void)remove("build/_tmp_stack.c");
   (void)remove("build/_tmp_stack_bin");
+  return lem_mk_bool(ok);
+}
+LemVal lem_demand_fn_run_c99_allocation_lookup(LemVal tcfg, LemVal prog) {
+  const char *cc = getenv("CC");
+  char command[1024];
+  int ok;
+  if (!cc || !cc[0]) cc = "cc";
+  if (emit_core_to_c99("build/_tmp_lookup.c", tcfg, prog) != 0)
+    return lem_mk_bool(0);
+  snprintf(command, sizeof(command),
+    "%s -std=c99 -pedantic -Wall -Wextra -Werror -O2 -I. "
+    "bootstrap/check/allocation-lookup.c build/lemmyi_gen.o -o build/_tmp_lookup_bin "
+    "&& ./build/_tmp_lookup_bin", cc);
+  ok = system(command) == 0;
+  (void)remove("build/_tmp_lookup.c");
+  (void)remove("build/_tmp_lookup_bin");
   return lem_mk_bool(ok);
 }
 
