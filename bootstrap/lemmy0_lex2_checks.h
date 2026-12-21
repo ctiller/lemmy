@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 19 ?
+  if (system(mode == 20 ?
+      "(./build/lemmy2-statements-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 19 ?
       "(./build/lemmy2-blocks-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 18 ?
@@ -775,6 +778,74 @@ invalid:
 finish:
   if (fp) fclose(fp);
   free(nodes);
+  return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_statements_lemmy2(LemVal source) {
+  static const char *const fields[] = {"kind", "begin", "end", "status", "parts"};
+  static const char *const part_fields[] = {"role", "begin", "end"};
+  static const char *const kinds[] = {
+    "unresolved", "let", "var", "slot", "if", "while", "for", "with", "defer",
+    "assert", "return", "break", "continue", "assign", "store", "expression", "form"
+  };
+  static const char *const roles[] = {
+    "", "binder", "type", "value", "place", "operator", "condition", "body",
+    "otherwise", "invariant", "decreases", "iterable", "handler", "catch_name",
+    "catch_body", "predicate", "proof", "gate", "expression", "form"
+  };
+  LemVal result[3], *nodes = NULL, *parts = NULL;
+  uint64_t count, written, i, previous = 0;
+  FILE *fp;
+  int code;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 20, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &written) || written > count ||
+      written > SIZE_MAX / sizeof(*nodes)) goto invalid;
+  if (written) {
+    nodes = (LemVal *)malloc((size_t)written * sizeof(*nodes));
+    if (!nodes) goto invalid;
+  }
+  for (i = 0; i < written; i++) {
+    uint64_t begin, end, kind, status, n, j, last;
+    LemVal values[5];
+    if (!lex2_word(fp, &begin) || !lex2_word(fp, &end) || !lex2_word(fp, &kind) ||
+        !lex2_word(fp, &status) || !lex2_word(fp, &n) ||
+        begin >= end || end > count || (i && begin <= previous) || kind > 16 ||
+        (status != 0 && status != 5 && status != 6) ||
+        (status ? kind || n : !kind) || n > end - begin ||
+        n > SIZE_MAX / sizeof(*parts)) goto invalid;
+    previous = begin;
+    values[0] = lem_mk_sym(kinds[kind]); values[1] = lem_mk_u64(begin);
+    values[2] = lem_mk_u64(end); values[3] = lem_mk_u64(status);
+    if (n) {
+      parts = (LemVal *)malloc((size_t)n * sizeof(*parts));
+      if (!parts) goto invalid;
+    }
+    last = begin;
+    for (j = 0; j < n; j++) {
+      uint64_t role, a, b;
+      LemVal pv[3];
+      if (!lex2_word(fp, &role) || !lex2_word(fp, &a) || !lex2_word(fp, &b) ||
+          role < 1 || role > 19 || a < last || a >= b || b > end) goto invalid;
+      pv[0] = lem_mk_sym(roles[role]); pv[1] = lem_mk_u64(a); pv[2] = lem_mk_u64(b);
+      parts[j] = mk_rec_pairs("StatementPartSyntax", 3u, part_fields, pv); last = b;
+    }
+    values[4] = lem_mk_list((size_t)n, parts);
+    free(parts); parts = NULL;
+    nodes[i] = mk_rec_pairs("StatementSyntax", 5u, fields, values);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)written, nodes));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(parts); free(nodes);
   return lem_mk_tuple(3u, result);
 }
 

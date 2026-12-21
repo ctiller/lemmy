@@ -938,3 +938,40 @@ families, and flat/deep storage through an effect-declared stream observer.
 It retains the 100 ms frontend CPU guard; 20 ms remains the target. The
 [statement/body boundary](../../docs/findings/statement-body-newline-boundary.md)
 is recorded for the specification owner rather than resolved by this pass.
+
+`statements.lemmy1` constructs named statement components from a completed
+shared-grammar arena and the `SurfaceStatement` rows selected by `block.index`.
+It handles bindings and optional types, place/pointer assignments, if/else-if,
+while/for clauses, handler lists and catch bodies, defer, assertions and their
+proof/gate annotations, returns, break/continue, and expression/form statements.
+Else-if children are queued by token ID in the same forward pass. Expressions,
+patterns, types, proof interiors, and form interiors remain token ranges;
+`match` remains an expression awaiting expression construction.
+
+`@stmt.index` borrows the effective tokens, delimiter mates, terminal index,
+completed arena, and statement spans. Supply `count+1` `StatementNode` rows
+(five words), 12 scratch words per token including the sentinel, and
+`8*(count+1)` `StatementPart` rows (three words). Writable regions are aligned,
+mutually disjoint, and disjoint from borrowed inputs. Nodes are indexed by
+begin token; `end=0` means absent. A successful row stores kind, exclusive end,
+status 0, first part index, and part count. Parts store role and half-open
+bounds. Status 5 means no complete decomposition; status 6 means several, with
+kind/first/parts zero. Only returned parts are meaningful. All token IDs refer
+to the effective view; body parts include braces. The index returns the node
+and part counts, allocates nothing, and makes no external or recursive calls.
+
+The standalone `@stmt.parse` adapter uses the same parser storage as
+`@block.parse`, the statement scratch size above, and separate block/span/node/
+part buffers. It returns `(status, node_count, part_count)`. Recognizer statuses
+1/2 and root-block statuses 5/6 discard output. A successful block may contain
+locally unresolved statements, such as a spelling accepted both as an empty
+record expression and a form invocation. Lexical elaboration must resolve that
+choice. The [contextual-let partition](../../docs/findings/contextual-let-statement-partition.md)
+remains a recorded contract ambiguity.
+
+The [statement demands](../../lemmyi/check/bootstrap_lemmy2_statements.demand)
+observe exact components and child bounds through an effect-declared adapter,
+including keyword-shaped lvalues, multiline initializers, storage growth, and
+unresolved alternatives. The frontend CPU guard remains 100 ms; 20 ms is the
+target. [Seed data demands](../../lemmyi/check/bootstrap_seed_data.demand)
+cover the comma-separated field/variant syntax needed by the observer's types.

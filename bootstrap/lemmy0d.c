@@ -1944,6 +1944,21 @@ static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n) {
   *out_n = n;
 }
 
+/* Data fields/variants admit comma/newline runs between members and one
+   optional trailing comma before trailing newlines. Preserve the seed's
+   existing treatment of an absent separator; do not broaden trailing runs. */
+static void p_data_separators(Parser *p, int record) {
+  size_t commas = 0;
+  int first_comma = p_is(p, ",");
+  while (p_is(p, ",") || p_cur(p)->kind == TK_NL) {
+    if (p_eat(p, ",")) commas++;
+    else p->pos++;
+  }
+  if (commas && (p_is(p, "}") || (record && p_is(p, "where"))) &&
+      (commas != 1u || !first_comma))
+    p_err(p, "expected data member after separator");
+}
+
 static void parse_file_decls(Parser *p) {
   p_skip_nls(p);
   while (p_cur(p)->kind != TK_EOF) {
@@ -1975,7 +1990,7 @@ static void parse_file_decls(Parser *p) {
           free(fn);
           free(ft);
         }
-        p_skip_nls(p);
+        p_data_separators(p, 1);
       }
       p_expect(p, "}");
       g_types = (TypeDefInfo *)realloc(g_types, (g_ntypes + 1u) * sizeof(TypeDefInfo));
@@ -2007,7 +2022,7 @@ static void parse_file_decls(Parser *p) {
         add_enum_var(ename, vname, qn.data, arity);
         free(qn.data);
         free(vname);
-        p_skip_nls(p);
+        p_data_separators(p, 0);
       }
       p_expect(p, "}");
       free(ename);
