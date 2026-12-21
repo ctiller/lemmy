@@ -760,6 +760,7 @@ typedef enum CTokKind {
 typedef struct CTok {
   CTokKind kind;
   char *text;
+  size_t length;
   int line;
 } CTok;
 
@@ -797,162 +798,82 @@ static void cl_push(CoreLex *cl, CTokKind k, const char *s, size_t n, int line) 
   cp[n] = '\0';
   cl->toks[cl->len].kind = k;
   cl->toks[cl->len].text = cp;
+  cl->toks[cl->len].length = n;
   cl->toks[cl->len].line = line;
   cl->len++;
 }
 
-static int is_core_id_ch(unsigned char c) {
-  return isalnum(c) || c == '_' || c == '.';
-}
-
-static void lex_core_buf(const char *raw_src, size_t n, const char *label, CoreLex *cl) {
-  char *src = (char *)malloc(n + 4u);
-  size_t i = 0;
-  int line = 1;
-  if (!src) exit(2);
-  if (n > 0) memcpy(src, raw_src, n);
-  memset(src + n, 0, 4u);
+/* The demand lexer owns token spelling and string decoding. This adapter only
+   packs dotted opcodes and signed literals for the existing Core AST reader. */
+static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *cl) {
+  LemArenaMark mark = lem_arena_mark();
+  LemVal bytes = lem_mk_list(n, NULL), parsed, toks;
+  size_t i, out;
   cl->file = label;
-
-  while (i < n) {
-    unsigned char c = (unsigned char)src[i];
-    if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
-    if (c == '\n') { cl_push(cl, CT_NL, "\n", 1u, line++); i++; continue; }
-    if (c == ';') { while (i < n && src[i] != '\n') i++; continue; }
-
-    /* Bare ⚓... annotation */
-    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x9A && (unsigned char)src[i + 2] == 0x93) {
-      i += 3u;
-      while (i < n && (isalnum((unsigned char)src[i]) || strchr("_-./#@", src[i]) != NULL)) i++;
-      continue;
-    }
-    /* → ⟨ ⟩ × */
-    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x86 && (unsigned char)src[i + 2] == 0x92) {
-      cl_push(cl, CT_PUNCT, "→", 3u, line); i += 3u; continue;
-    }
-    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x9F && (unsigned char)src[i + 2] == 0xA8) {
-      cl_push(cl, CT_PUNCT, "⟨", 3u, line); i += 3u; continue;
-    }
-    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x9F && (unsigned char)src[i + 2] == 0xA9) {
-      cl_push(cl, CT_PUNCT, "⟩", 3u, line); i += 3u; continue;
-    }
-    if (c == 0xC3 && (unsigned char)src[i + 1] == 0x97) {
-      cl_push(cl, CT_PUNCT, "×", 2u, line); i += 2u; continue;
-    }
-
-    if (c == '"') {
-      size_t cap = 64u, blen = 0;
-      char *buf = (char *)malloc(cap);
-      i++;
-      while (i < n && src[i] != '"') {
-        char ch = src[i++];
-        if (ch == '\\' && i < n) {
-          char e = src[i++];
-          if (e == 'n') ch = '\n';
-          else if (e == 't') ch = '\t';
-          else if (e == '"') ch = '"';
-          else if (e == '\\') ch = '\\';
-          else if (e == 'x' && isxdigit((unsigned char)src[i]) && isxdigit((unsigned char)src[i + 1])) {
-            char hx[3]; hx[0] = src[i]; hx[1] = src[i + 1]; hx[2] = '\0';
-            ch = (char)strtoul(hx, NULL, 16);
-            i += 2u;
-          } else ch = e;
-        }
-        if (blen + 2u >= cap) { cap *= 2u; buf = (char *)realloc(buf, cap); }
-        buf[blen++] = ch;
-      }
-      if (i < n && src[i] == '"') i++;
-      cl_push(cl, CT_STR, buf, blen, line);
-      free(buf);
-      continue;
-    }
-
-    if (c == '%' && (isalpha((unsigned char)src[i + 1]) || src[i + 1] == '_')) {
-      size_t st = i + 1u;
-      i += 2u;
-      while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
-      cl_push(cl, CT_SSA, src + st, i - st, line);
-      continue;
-    }
-
-    if (c == '@' && (isalpha((unsigned char)src[i + 1]) || src[i + 1] == '_')) {
-      if (strncmp(src + i, "@align", 6) == 0 && !is_core_id_ch((unsigned char)src[i + 6])) {
-        cl_push(cl, CT_PUNCT, "@align", 6u, line); i += 6u; continue;
-      }
-      if (strncmp(src + i, "@inline", 7) == 0 && !is_core_id_ch((unsigned char)src[i + 7])) {
-        cl_push(cl, CT_PUNCT, "@inline", 7u, line); i += 7u; continue;
-      }
-      if (strncmp(src + i, "@cold", 5) == 0 && !is_core_id_ch((unsigned char)src[i + 5])) {
-        cl_push(cl, CT_PUNCT, "@cold", 5u, line); i += 5u; continue;
-      }
-      {
-        size_t st = i + 1u;
-        i += 2u;
-        while (i < n && is_core_id_ch((unsigned char)src[i])) i++;
-        cl_push(cl, CT_SYM, src + st, i - st, line);
-        continue;
-      }
-    }
-
-    /* Numeric literals: 0f32:XXXXXXXX, 0f64:XXXXXXXXXXXXXXXX, [-]0x..., [-]digits[.digits] */
-    if ((c >= '0' && c <= '9') || (c == '-' && isdigit((unsigned char)src[i + 1]))) {
-      size_t st = i;
-      int is_flt = 0;
-      if (strncmp(src + i, "0f32:", 5) == 0) {
-        i += 5u;
-        while (i < n && isxdigit((unsigned char)src[i])) i++;
-        cl_push(cl, CT_FLOAT, src + st, i - st, line);
-        continue;
-      }
-      if (strncmp(src + i, "0f64:", 5) == 0) {
-        i += 5u;
-        while (i < n && isxdigit((unsigned char)src[i])) i++;
-        cl_push(cl, CT_FLOAT, src + st, i - st, line);
-        continue;
-      }
-      if (src[i] == '-') i++;
-      if (src[i] == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
-        i += 2u;
-        while (i < n && (isxdigit((unsigned char)src[i]) || src[i] == '_')) i++;
-      } else {
-        while (i < n && (isdigit((unsigned char)src[i]) || src[i] == '_')) i++;
-        if (src[i] == '.' && isdigit((unsigned char)src[i + 1])) {
-          is_flt = 1;
-          i++;
-          while (i < n && (isdigit((unsigned char)src[i]) || src[i] == '_')) i++;
-          if (src[i] == 'e' || src[i] == 'E') {
-            i++;
-            if (src[i] == '+' || src[i] == '-') i++;
-            while (i < n && isdigit((unsigned char)src[i])) i++;
-          }
-        }
-      }
-      cl_push(cl, is_flt ? CT_FLOAT : CT_INT, src + st, i - st, line);
-      continue;
-    }
-
-    if (isalpha(c) || c == '_') {
-      size_t st = i;
-      i++;
-      while (i < n && is_core_id_ch((unsigned char)src[i])) i++;
-      cl_push(cl, CT_IDENT, src + st, i - st, line);
-      continue;
-    }
-
-    if (strchr("(),[]{}:=", (int)c) != NULL) {
-      cl_push(cl, CT_PUNCT, src + i, 1u, line);
-      i++;
-      continue;
-    }
-
-    if (cl->trap_errors) {
-      free(src);
-      longjmp(cl->err_jmp, 1);
-    }
-    fprintf(stderr, "%s:%d: unexpected character '%c' (0x%02X)\n", label, line, (int)c, (unsigned)c);
+  for (i = 0; i < n; i++) bytes.v.seq->items[i] = lem_mk_u64((unsigned char)src[i]);
+  parsed = lem_fn_lex_lemmy(bytes);
+  if (strcmp(lem_sym_str(parsed.v.en->var_sym), "some") != 0) {
+    lem_arena_reset(mark);
+    if (cl->trap_errors) longjmp(cl->err_jmp, 1);
+    fprintf(stderr, "%s: invalid token spelling\n", label);
     exit(1);
   }
-  free(src);
+  toks = lem_fn_filter_effective_newlines(parsed.v.en->args[0]);
+  for (i = 0; i < toks.v.seq->len; i++) {
+    LemVal t = toks.v.seq->items[i];
+    LemVal kind = lem_rec_get(t, lem_intern_sym("kind"));
+    LemVal text = lem_rec_get(t, lem_intern_sym("text"));
+    const char *name = lem_sym_str(kind.v.en->var_sym);
+    size_t j, skip = 0, len = text.v.seq->len;
+    int line = (int)lem_big_to_u64(lem_rec_get(t, lem_intern_sym("line")).v.big);
+    CTokKind ck = CT_PUNCT;
+    char *spelling;
+    if (strcmp(name, "TokKind.Anchor") == 0) continue;
+    if (strcmp(name, "TokKind.Ident") == 0) ck = CT_IDENT;
+    else if (strcmp(name, "TokKind.SsaName") == 0) { ck = CT_SSA; skip = 1; }
+    else if (strcmp(name, "TokKind.SymName") == 0) { ck = CT_SYM; skip = 1; }
+    else if (strcmp(name, "TokKind.IntLit") == 0) ck = CT_INT;
+    else if (strcmp(name, "TokKind.FloatLit") == 0) ck = CT_FLOAT;
+    else if (strcmp(name, "TokKind.StrLit") == 0) ck = CT_STR;
+    else if (strcmp(name, "TokKind.Newline") == 0) ck = CT_NL;
+    spelling = (char *)malloc(len + 1u);
+    if (!spelling) exit(2);
+    for (j = skip; j < len; j++) spelling[j - skip] = (char)lem_big_to_u64(text.v.seq->items[j].v.big);
+    cl_push(cl, ck, spelling, len - skip, line);
+    free(spelling);
+  }
+  lem_arena_reset(mark);
+  out = 0;
+  for (i = 0; i < cl->len; i++) {
+    CTok t = cl->toks[i];
+    if (t.kind == CT_IDENT) {
+      while (i + 2u < cl->len && cl->toks[i + 1u].kind == CT_PUNCT &&
+             strcmp(cl->toks[i + 1u].text, ".") == 0 && cl->toks[i + 2u].kind == CT_IDENT) {
+        CTok next = cl->toks[i + 2u];
+        char *joined = (char *)realloc(t.text, t.length + next.length + 2u);
+        if (!joined) exit(2);
+        t.text = joined;
+        t.text[t.length] = '.';
+        memcpy(t.text + t.length + 1u, next.text, next.length + 1u);
+        t.length += next.length + 1u;
+        free(cl->toks[i + 1u].text);
+        free(next.text);
+        i += 2u;
+      }
+    } else if (t.kind == CT_PUNCT && strcmp(t.text, "-") == 0 && i + 1u < cl->len &&
+               (cl->toks[i + 1u].kind == CT_INT || cl->toks[i + 1u].kind == CT_FLOAT)) {
+      CTok next = cl->toks[++i];
+      char *joined = (char *)realloc(t.text, next.length + 2u);
+      if (!joined) exit(2);
+      t.text = joined;
+      memcpy(t.text + 1u, next.text, next.length + 1u);
+      t.length = next.length + 1u;
+      t.kind = next.kind;
+      free(next.text);
+    }
+    cl->toks[out++] = t;
+  }
+  cl->len = out;
 }
 
 static void lex_core_file(const char *path, CoreLex *cl) {
@@ -976,7 +897,7 @@ static void lex_core_file(const char *path, CoreLex *cl) {
   free(src);
 }
 
-static CTok cl_eof = { CT_EOF, "", 0 };
+static CTok cl_eof = { CT_EOF, "", 0, 0 };
 
 static const CTok *cl_cur(const CoreLex *cl) {
   return (cl->pos < cl->len) ? &cl->toks[cl->pos] : &cl_eof;
@@ -1230,7 +1151,7 @@ static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
     return make_float_val(cl, w, ty, s);
   }
   if (t->kind == CT_STR) {
-    size_t n = strlen(t->text), i;
+    size_t n = t->length, i;
     LemVal *es = (LemVal *)lem_alloc((n + 1u) * sizeof(LemVal));
     LemVal lst;
     for (i = 0; i < n; i++) {
@@ -3359,7 +3280,7 @@ LemVal lem_demand_fn_run_host(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
 static void emit_c_ident(FILE *fp, const char *s) {
   while (*s) {
     unsigned char c = (unsigned char)*s++;
-    if (isalnum(c) || c == '_') fputc((int)c, fp);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) fputc((int)c, fp);
     else fprintf(fp, "_%02x", (unsigned)c);
   }
 }
