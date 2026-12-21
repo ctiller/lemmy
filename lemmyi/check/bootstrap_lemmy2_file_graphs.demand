@@ -1,0 +1,139 @@
+; A file owns one flat syntax forest. Root IDs and child IDs are zero-based;
+; opaque top-level productions have no root. No binding or typing is implied.
+type FileGraphItemSyntax {
+  begin : Nat, end : Nat, productions : List[Symbol], root : Option[Nat]
+}
+type FileGraphSyntax { items : List[FileGraphItemSyntax], nodes : List[ExpressionNodeSyntax] }
+demand fn @read_file_graph_lemmy2(source : String) →
+  (res : (Option[FileGraphSyntax] × Int × Nat)) / { Sys, Alloc, Oom }
+  meets 🎲
+demand fn @read_file_graph_limited_lemmy2(source : String, items : Nat, nodes : Nat, parts : Nat) →
+  (res : (Option[FileGraphSyntax] × Int × Nat)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+def file_graph_item(begin : Nat, end : Nat, productions : List[Symbol], root : Option[Nat]) → FileGraphItemSyntax {
+  FileGraphItemSyntax { begin := begin, end := end, productions := productions, root := root }
+}
+def file_graph_rebase(ns : List[ExpressionNodeSyntax], token : Nat, node : Nat) → List[ExpressionNodeSyntax] {
+  ns.map(fun (n : ExpressionNodeSyntax) ⇒ ExpressionNodeSyntax {
+    family := n.family, kind := n.kind, begin := n.begin+token, end := n.end+token,
+    status := n.status, parts := n.parts.map(fun (p : ExpressionPartSyntax) ⇒
+      expression_part(p.role,p.begin+token,p.end+token,
+        match p.child { none ⇒ none, some(c) ⇒ some(c+node) })) })
+}
+def file_graph_links(g : FileGraphSyntax) → Bool {
+  g.items.all(fun (item : FileGraphItemSyntax) ⇒ match item.root {
+    none ⇒ true
+    some(r) ⇒ r < g.nodes.length ∧ g.nodes[r].family == .declaration ∧
+      g.nodes[r].begin == item.begin ∧ g.nodes[r].end == item.end
+  }) ∧ List.range(g.nodes.length).all(fun (i : Nat) ⇒
+    let node = g.nodes[i]
+    node.begin < node.end ∧
+    (node.status == 0 ∨ (node.status == 6 ∧ node.kind == .unresolved ∧ node.parts == [])) ∧
+    List.range(node.parts.length).all(fun (j : Nat) ⇒
+      let part = node.parts[j]
+      node.begin ≤ part.begin ∧ part.begin < part.end ∧ part.end ≤ node.end ∧
+      (j == 0 ∨ node.parts[j-1].end ≤ part.begin) ∧
+      (match part.child { none ⇒ true, some(c) ⇒ i < c ∧ c < g.nodes.length ∧
+        g.nodes[c].begin == part.begin ∧ g.nodes[c].end == part.end })) ∧
+    g.items.filter(fun (item : FileGraphItemSyntax) ⇒ item.root == some(i)).length +
+      g.nodes.foldl(fun (n : Nat, parent : ExpressionNodeSyntax) ⇒ n +
+        parent.parts.filter(fun (p : ExpressionPartSyntax) ⇒ p.child == some(i)).length,0) == 1)
+}
+
+demand ["", " ", "; comment\n", "\n\n", "⚓@T"].all(fun (s : String) ⇒
+  @read_file_graph_limited_lemmy2(s,0,0,0) ==
+    (some(FileGraphSyntax {items := [], nodes := []}),0,0)) needs 🎲
+
+; Unsupported and overlapping productions remain explicit and need no nodes.
+demand @read_file_graph_limited_lemmy2("include \"x\"\nclass C {}\nglobal @g : i32 const = 1",3,0,0) ==
+  (some(FileGraphSyntax {items := [file_graph_item(0,2,[.include_decl],none),
+    file_graph_item(3,7,[.class_decl,.form_use_decl],none),
+    file_graph_item(8,15,[.surface_global,.core_decl],none)], nodes := []}),0,15) needs 🎲
+
+; Two independent roots share arrays, including the second root's edge offset.
+demand @read_file_graph_lemmy2("type T {}\nenum E {}") ==
+  (some(FileGraphSyntax {items := [file_graph_item(0,4,[.type_decl],some(0)),
+    file_graph_item(5,9,[.enum_decl],some(1))], nodes := [
+    expression_node(.declaration,.record,0,4,[expression_part(.name,1,2,none)]),
+    expression_node(.declaration,.enumeration,5,9,[expression_part(.name,6,7,none)])]}),0,9) needs 🎲
+
+; Rebase both token spans and child IDs when joining complete definition graphs.
+demand (let one = @read_declaration_graph_lemmy2("def f(x:T) → U {return x}")
+  let two = @read_file_graph_lemmy2("def f(x:T) → U {return x}\ndef f(x:T) → U {return x}")
+  one.2 == 0 ∧ two.2 == 0 ∧ two.3 == 27 ∧ (match (one.1,two.1) {
+    (some(ns),some(g)) ⇒ file_graph_links(g) ∧ g.items == [
+      file_graph_item(0,13,[.def_decl],some(0)),file_graph_item(14,27,[.def_decl],some(ns.length))] ∧
+      g.nodes == ns ++ file_graph_rebase(ns,14,ns.length)
+    _ ⇒ false })) needs 🎲
+
+; Opaque items interspersed with declarations do not consume graph IDs.
+demand (let a = @read_declaration_graph_lemmy2("type T {x:U}")
+  let b = @read_declaration_graph_lemmy2("total shell @f() → U {}")
+  let r = @read_file_graph_lemmy2("include \"x\"\ntype T {x:U}\nclass C {}\ntotal shell @f() → U {}")
+  a.2 == 0 ∧ b.2 == 0 ∧ r.2 == 0 ∧ (match (a.1,b.1,r.1) {
+    (some(an),some(bn),some(g)) ⇒ file_graph_links(g) ∧ g.items == [
+      file_graph_item(0,2,[.include_decl],none),file_graph_item(3,10,[.type_decl],some(0)),
+      file_graph_item(11,15,[.class_decl,.form_use_decl],none),file_graph_item(16,25,[.shell_decl],some(an.length))] ∧
+      g.nodes == file_graph_rebase(an,3,0) ++ file_graph_rebase(bn,16,an.length)
+    _ ⇒ false })) needs 🎲
+
+; Ambiguous roots survive as unresolved declarations, with intact siblings.
+demand (let r = @read_file_graph_lemmy2("type T {}\ndef f() → T / {} {}\nenum E {}")
+  r.2 == 0 ∧ r.3 == 21 ∧ (match r.1 { none ⇒ false, some(g) ⇒
+    file_graph_links(g) ∧ g.items == [file_graph_item(0,4,[.type_decl],some(0)),
+      file_graph_item(5,16,[.def_decl],some(1)),file_graph_item(17,21,[.enum_decl],some(2))] ∧
+    g.nodes == [expression_node(.declaration,.record,0,4,[expression_part(.name,1,2,none)]),
+      expression_unresolved(.declaration,5,16),
+      expression_node(.declaration,.enumeration,17,21,[expression_part(.name,18,19,none)])] })) needs 🎲
+
+demand (let r = @read_file_graph_lemmy2("enum E {A where ∀ x:T,p,B}\ntype T {}")
+  r.2 == 0 ∧ (match r.1 { none ⇒ false, some(g) ⇒ file_graph_links(g) ∧
+    g.items.length == 2 ∧ g.nodes.length == 2 ∧ g.nodes[0].status == 6 ∧
+    g.nodes[1].kind == .record })) needs 🎲
+
+; Local ambiguity does not discard the containing definition or later root.
+demand (let a = @read_declaration_graph_lemmy2("def f() → T {Foo {}}")
+  let b = @read_declaration_graph_lemmy2("enum E {A(x:T,U)}")
+  let r = @read_file_graph_lemmy2("def f() → T {Foo {}}\nenum E {A(x:T,U)}")
+  a.2 == 0 ∧ b.2 == 0 ∧ r.2 == 0 ∧ (match (a.1,b.1,r.1) {
+    (some(an),some(bn),some(g)) ⇒ file_graph_links(g) ∧
+      g.nodes == an ++ file_graph_rebase(bn,12,an.length) ∧
+      g.nodes.filter(fun (n : ExpressionNodeSyntax) ⇒ n.status == 6).length == 1
+    _ ⇒ false })) needs 🎲
+
+; All three output capacities are enforced; a late failure invalidates all output.
+demand @read_file_graph_limited_lemmy2("type T {}\nenum E {}",2,2,2) ==
+  @read_file_graph_lemmy2("type T {}\nenum E {}") ∧
+  [(1,2,2),(2,1,2),(2,2,1),(0,2,2),(2,0,2),(2,2,0)].all(fun (c : Nat × Nat × Nat) ⇒
+    @read_file_graph_limited_lemmy2("type T {}\nenum E {}",c.1,c.2,c.3) == (none,1,0)) needs 🎲
+
+demand @read_file_graph_limited_lemmy2("def f() → T / {} {}",1,1,0) ==
+  (some(FileGraphSyntax {items := [file_graph_item(0,11,[.def_decl],some(0))],
+    nodes := [expression_unresolved(.declaration,0,11)]}),0,11) ∧
+  @read_file_graph_limited_lemmy2("def f() → T / {} {}",1,0,0) == (none,1,0) needs 🎲
+
+demand ["type T", "type T {} enum E {}", "include \"x\"\ngarbage"].all(fun (s : String) ⇒
+  @read_file_graph_lemmy2(s) == (none,5,0)) needs 🎲
+
+demand @read_file_graph_lemmy2("type T {]") == (none,3,0) ∧
+  @read_file_graph_lemmy2("include \"unterminated") == (none,1,0) needs 🎲
+
+; Normalized continuation tokens and body-separating newlines keep absolute spans.
+demand (let s = "\n\ntype T\n{x:U}\n\ndef f(x:T) → T\n{return x}\n"
+  let r = @read_file_graph_lemmy2(s)
+  let items = @read_file_items_lemmy2(s)
+  r.2 == 0 ∧ r.3 == items.3 ∧ (match (r.1,items.1) { (some(g),some(is)) ⇒
+    file_graph_links(g) ∧ g.items.map(fun (i : FileGraphItemSyntax) ⇒
+      FileSyntaxItem {begin := i.begin,end := i.end,productions := i.productions}) == is ∧
+    g.nodes.filter(fun (n : ExpressionNodeSyntax) ⇒ n.family == .declaration).length == 2
+    _ ⇒ false })) needs 🎲
+
+; Growth uses one arena, staying under the existing CPU guard (20 ms target).
+demand (let n = 64
+  let s = List.range(n).foldl(fun (s : String, i : Nat) ⇒ s ++ (if i == 0 then "" else "\n") ++ "type T {}","")
+  let r = @read_file_graph_limited_lemmy2(s,n,n,n)
+  r.2 == 0 ∧ r.3 == 5*n-1 ∧ (match r.1 { none ⇒ false, some(g) ⇒
+    g.items.length == n ∧ g.nodes.length == n ∧ List.range(n).all(fun (i : Nat) ⇒
+      g.items[i] == file_graph_item(5*i,5*i+4,[.type_decl],some(i)) ∧
+      g.nodes[i] == expression_node(.declaration,.record,5*i,5*i+4,[expression_part(.name,5*i+1,5*i+2,none)])) })) needs 🎲

@@ -1350,3 +1350,45 @@ item spans and named production lists through an adapter declaring
 `Sys`, `Alloc`, and `Oom`. Its header is `"production" item_limit,` before
 source; `99999999` uses its full allocation. The production must be
 `lemmy_file`. The existing 100 ms CPU guard remains unchanged; 20 ms is the target.
+
+## File syntax forests
+
+`file-graphs.lemmy1` connects indexed file items to declaration graphs from the
+same prepared parser arena. A singleton `type_decl`, `enum_decl`, `def_decl`, or
+`shell_decl` gets a graph; other items retain their spans and production sets
+with no root. This includes overlapping productions: the pass selects no
+precedence policy. An ambiguous declaration root becomes one status-6 node,
+so its siblings remain available. Local ambiguities keep their existing nodes.
+This is syntax construction, before binding, typing, or effect elaboration.
+
+`@file.graph(arena, used, calls, suffix, items, roots, item_capacity,
+ nodes, node_capacity, parts, part_capacity)` returns
+`(status, item_count, node_count, part_count)`. `FileGraphArena` holds the token
+count and pointers required by `@declaration.build`; run `@declaration.prepare`
+once on that arena first. Supply the scratch and temporary storage documented
+for the declaration builder, plus the `@file.index` scratch, `item_capacity`
+`FileItem` rows, and `item_capacity` words for roots. Nodes and parts use the
+existing `ExpressionNode` and `ExpressionPart` layouts. All regions must be
+disjoint, aligned, and addressable, including their size products.
+
+Roots are zero for opaque items, otherwise node ID plus one. Each supported
+item occupies a contiguous graph in source order; nodes within that graph
+remain breadth-first. Token spans are absolute. Edges and roots use IDs into
+the shared arrays, and every node has exactly one incoming edge or item root.
+Constructors write directly into the unused output suffix; the pass rebases
+edge offsets and child IDs in place without copying, allocation, recursive
+traversal, external interaction, or reparsing. Prepared parser rows and token
+inputs remain unchanged; temporary/query scratch is reusable.
+
+Status 0 succeeds; 1 exhausts output capacity; 5 means no complete file;
+6 propagates ambiguous file boundaries. Any failure returns three zero counts
+and invalidates output. Empty or entirely opaque files need no graph capacity.
+An unresolved declaration needs one node and no parts. Only returned prefixes
+are valid; failed queries may have overwritten output and scratch.
+
+The [forest demands](../../lemmyi/check/bootstrap_lemmy2_file_graphs.demand)
+observe actual compiled output through an adapter declaring `Sys`, `Alloc`,
+and `Oom`. Its header is `"lemmy_file" item_limit node_limit part_limit,`;
+`99999999` selects the adapter's full allocation. The adapter parses once and
+prepares once. Its existing 100 ms CPU guard is unchanged; 20 ms remains the
+iteration target.

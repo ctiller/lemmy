@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 28 ?
+  if (system(mode == 29 ?
+      "(./build/lemmy2-file-graphs-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 28 ?
       "(./build/lemmy2-files-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 27 ?
@@ -767,14 +770,14 @@ LemVal lem_demand_fn_read_data_range_lemmy2(LemVal source, LemVal begin, LemVal 
 }
 
 /* File-level syntax observations keep all productions for each item span. */
-static LemVal lex2_file_items(LemVal source, uint64_t capacity) {
-  static const char *const productions[] = {
+static const char *const lex2_file_productions[] = {
     "include_decl", "struct_decl", "type_decl", "enum_decl", "def_decl",
     "thm_decl", "proof_decl", "demand_decl", "shell_decl", "bundle_decl",
     "choices_decl", "trace_decl", "class_decl", "instance_decl", "mvs_cap",
     "mvs_handler", "ssa_cap", "ssa_handler", "fn_decl", "resource_decl",
     "place_decl", "impl_place", "form_decl", "surface_global", "core_decl", "form_use_decl"
   };
+static LemVal lex2_file_items(LemVal source, uint64_t capacity) {
   LemVal result[3], *items = NULL;
   uint32_t names[3];
   uint64_t count, written, i, previous = 0;
@@ -808,7 +811,7 @@ static LemVal lex2_file_items(LemVal source, uint64_t capacity) {
         begin < previous || begin >= end || end > count || mask == 0 ||
         mask >= (UINT64_C(1) << 26)) goto invalid;
     for (j = 0; j < 26; j++)
-      if (mask & (UINT64_C(1) << j)) alternatives[n++] = lem_mk_sym(productions[j]);
+      if (mask & (UINT64_C(1) << j)) alternatives[n++] = lem_mk_sym(lex2_file_productions[j]);
     fields[0] = lem_mk_u64(begin); fields[1] = lem_mk_u64(end);
     fields[2] = lem_mk_list(n, alternatives);
     items[i] = lem_mk_rec(lem_intern_sym("FileSyntaxItem"), 3u, names, fields);
@@ -1024,7 +1027,10 @@ static LemVal lex2_graph_observe(LemVal source, int graph_kind, const char *prod
   static const char *const families[] = {"", "term", "postfix", "atom", "step", "argument", "juxtaposition", "aggregate_element", "block", "statement", "declaration", "parameter", "field", "variant", "payload", "payload_item"};
   static const char *const node_fields[] = {"family", "kind", "begin", "end", "status", "parts"};
   static const char *const part_fields[] = {"role", "begin", "end", "child"};
-  LemVal result[3], *nodes = NULL, *parts = NULL;
+  LemVal result[3], *nodes = NULL, *parts = NULL, *items = NULL;
+  uint64_t item_limit = begin, item_count = 0, *item_words = NULL;
+  unsigned char *incoming = NULL;
+  int forest = graph_kind == 3;
   uint64_t count, n, p, i, j, consumed = 0, next_child = 1, *words = NULL;
   FILE *fp = NULL;
   char *input = NULL;
@@ -1033,31 +1039,70 @@ static LemVal lex2_graph_observe(LemVal source, int graph_kind, const char *prod
   if (source.v.str.len > 1048576u) goto finish;
   input = (char *)malloc(source.v.str.len + 128u);
   if (!input) goto finish;
-  header = snprintf(input, 128u, "\"%s\" %llu %llu %llu %llu,", production,
+  if (forest) header = snprintf(input, 128u, "\"%s\" %llu %llu %llu,", production,
+                    (unsigned long long)item_limit,
+                    (unsigned long long)node_limit, (unsigned long long)part_limit);
+  else header = snprintf(input, 128u, "\"%s\" %llu %llu %llu %llu,", production,
                     (unsigned long long)begin, (unsigned long long)end,
                     (unsigned long long)node_limit, (unsigned long long)part_limit);
   if (header < 0 || header >= 128) goto finish;
   memcpy(input + header, source.v.str.data, source.v.str.len);
-  fp = lex2_observe(lem_mk_str_n(input, (size_t)header + source.v.str.len), 24 + graph_kind, &code);
+  fp = lex2_observe(lem_mk_str_n(input, (size_t)header + source.v.str.len), forest ? 29 : 24 + graph_kind, &code);
   result[1] = lem_mk_i64(code);
   if (!fp) goto finish;
-  if (!lex2_word(fp, &count) || !count || count > source.v.str.len ||
-      !lex2_word(fp, &n) || !n || n > 8u*(count+1u) ||
+  if (!lex2_word(fp, &count) || (!forest && !count) || count > source.v.str.len ||
+      !lex2_word(fp, &n) || (!forest && !n) || n > 8u*(count+1u) ||
       !lex2_word(fp, &p) || p > 16u*(count+1u) ||
       n > SIZE_MAX/(7u*sizeof(*words)) || n > SIZE_MAX/sizeof(*nodes) || p > SIZE_MAX/sizeof(*parts)) goto invalid;
+  if (forest) { begin = 0; end = count; }
   if (!end) end = count;
-  if (begin >= end || end > count) goto invalid;
-  words = (uint64_t *)malloc((size_t)n*7u*sizeof(*words));
-  nodes = (LemVal *)malloc((size_t)n*sizeof(*nodes));
+  if ((!forest && begin >= end) || end > count) goto invalid;
+  words = (uint64_t *)malloc((size_t)(n ? n : 1u)*7u*sizeof(*words));
+  nodes = (LemVal *)malloc((size_t)(n ? n : 1u)*sizeof(*nodes));
   parts = (LemVal *)malloc((size_t)(p ? p : 1u)*sizeof(*parts));
   if (!words || !nodes || !parts) goto invalid;
+  if (forest) {
+    uint64_t previous = 0;
+    if (!lex2_word(fp, &item_count) || item_count > count || item_count > item_limit ||
+        item_count > SIZE_MAX/(4u*sizeof(*item_words)) || item_count > SIZE_MAX/sizeof(*items)) goto invalid;
+    item_words = (uint64_t *)malloc((size_t)(item_count ? item_count : 1u)*4u*sizeof(*item_words));
+    items = (LemVal *)malloc((size_t)(item_count ? item_count : 1u)*sizeof(*items));
+    incoming = (unsigned char *)calloc((size_t)(n ? n : 1u), 1u);
+    if (!item_words || !items || !incoming) goto invalid;
+    for (i = 0; i < item_count; i++) {
+      uint64_t *row = item_words + i*4u;
+      LemVal values[4], alternatives[26];
+      size_t alternatives_count = 0;
+      static const char *const fields[] = {"begin", "end", "productions", "root"};
+      for (j = 0; j < 4; j++) if (!lex2_word(fp, &row[j])) goto invalid;
+      if (row[0] < previous || row[0] >= row[1] || row[1] > count ||
+          !row[2] || row[2] >= (UINT64_C(1)<<26) || row[3] > n) goto invalid;
+      previous = row[1];
+      for (j = 0; j < 26; j++)
+        if (row[2] & (UINT64_C(1)<<j)) alternatives[alternatives_count++] = lem_mk_sym(lex2_file_productions[j]);
+      values[0] = lem_mk_u64(row[0]); values[1] = lem_mk_u64(row[1]);
+      values[2] = lem_mk_list(alternatives_count, alternatives); values[3] = lem_mk_none();
+      if (row[3]) {
+        if (incoming[row[3]-1u]++) goto invalid;
+        values[3] = lem_mk_some(lem_mk_u64(row[3]-1u));
+      }
+      items[i] = mk_rec_pairs("FileGraphItemSyntax", 4u, fields, values);
+    }
+  }
   for (i = 0; i < n*7u; i++) if (!lex2_word(fp, &words[i])) goto invalid;
-  if (words[0] != (graph_kind == 2 ? 10u : graph_kind ? 8u : 1u) || words[2] != begin || words[3] != end || words[4] != 0) goto invalid;
+  if (!forest && (words[0] != (graph_kind == 2 ? 10u : graph_kind ? 8u : 1u) || words[2] != begin || words[3] != end || words[4] != 0)) goto invalid;
+  for (i = 0; i < item_count; i++) {
+    uint64_t *item = item_words+i*4u;
+    if (item[3]) {
+      uint64_t *root = words+(item[3]-1u)*7u;
+      if (root[0] != 10 || root[2] != item[0] || root[3] != item[1]) goto invalid;
+    }
+  }
   for (i = 0; i < n; i++) {
     uint64_t *row = words+i*7u, family=row[0], kind=row[1], b=row[2], e=row[3], status=row[4], first=row[5], size=row[6], previous=b;
     const char *kind_name;
     LemVal values[6];
-    if (family < 1 || family > (graph_kind == 2 ? 15u : graph_kind ? 9u : 7u) || b < begin || b >= e || e > end || (status != 0 && status != 6)) goto invalid;
+    if (family < 1 || family > (graph_kind >= 2 ? 15u : graph_kind ? 9u : 7u) || b < begin || b >= e || e > end || (status != 0 && status != 6)) goto invalid;
     if (status == 6) {
       if (kind || first || size) goto invalid;
       kind_name = "unresolved";
@@ -1076,7 +1121,8 @@ static LemVal lex2_graph_observe(LemVal source, int graph_kind, const char *prod
       previous = pe;
       pv[0]=lem_mk_sym(role_name); pv[1]=lem_mk_u64(pb); pv[2]=lem_mk_u64(pe); pv[3]=lem_mk_none();
       if (child) {
-        if (child != next_child+1u || child > n || child <= i+1u || words[(child-1u)*7u+2u] != pb || words[(child-1u)*7u+3u] != pe) goto invalid;
+        if ((!forest && child != next_child+1u) || child > n || child <= i+1u || words[(child-1u)*7u+2u] != pb || words[(child-1u)*7u+3u] != pe) goto invalid;
+        if (forest && incoming[child-1u]++) goto invalid;
         next_child++;
         pv[3]=lem_mk_some(lem_mk_u64(child-1u));
       }
@@ -1088,14 +1134,23 @@ static LemVal lex2_graph_observe(LemVal source, int graph_kind, const char *prod
     values[5]=lem_mk_list((size_t)size,parts);
     nodes[i]=mk_rec_pairs("ExpressionNodeSyntax",6u,node_fields,values);
   }
-  if (consumed != p || next_child != n || fgetc(fp) != EOF || ferror(fp)) goto invalid;
-  result[0]=lem_mk_some(lem_mk_list((size_t)n,nodes)); result[2]=lem_mk_u64(count);
+  if (consumed != p || (!forest && next_child != n) || fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  if (forest) {
+    static const char *const fields[] = {"items", "nodes"};
+    LemVal values[2];
+    for (i = 0; i < n; i++) if (incoming[i] != 1u) goto invalid;
+    values[0] = lem_mk_list((size_t)item_count,items);
+    values[1] = lem_mk_list((size_t)n,nodes);
+    result[0] = lem_mk_some(mk_rec_pairs("FileGraphSyntax",2u,fields,values));
+  } else result[0]=lem_mk_some(lem_mk_list((size_t)n,nodes));
+  result[2]=lem_mk_u64(count);
   goto finish;
 invalid:
   result[1]=lem_mk_i64(-1);
 finish:
   if (fp) fclose(fp);
   free(input); free(words); free(nodes); free(parts);
+  free(item_words); free(items); free(incoming);
   return lem_mk_tuple(3u,result);
 }
 LemVal lem_demand_fn_read_expression_lemmy2(LemVal source) {
@@ -1156,6 +1211,18 @@ LemVal lem_demand_fn_read_declaration_graph_limited_lemmy2(LemVal source, LemVal
   if (lem_big_cmp(nodes.v.big,limit)<0) n=lem_big_to_u64(nodes.v.big);
   if (lem_big_cmp(parts.v.big,limit)<0) p=lem_big_to_u64(parts.v.big);
   return lex2_graph_observe(source,2,"lemmy_file",0,0,n,p);
+}
+
+LemVal lem_demand_fn_read_file_graph_lemmy2(LemVal source) {
+  return lex2_graph_observe(source,3,"lemmy_file",99999999u,0,99999999u,99999999u);
+}
+LemVal lem_demand_fn_read_file_graph_limited_lemmy2(LemVal source, LemVal items, LemVal nodes, LemVal parts) {
+  uint64_t i=99999999u, n=99999999u, p=99999999u;
+  LemBig *limit=lem_big_from_u64(99999999u);
+  if (lem_big_cmp(items.v.big,limit)<0) i=lem_big_to_u64(items.v.big);
+  if (lem_big_cmp(nodes.v.big,limit)<0) n=lem_big_to_u64(nodes.v.big);
+  if (lem_big_cmp(parts.v.big,limit)<0) p=lem_big_to_u64(parts.v.big);
+  return lex2_graph_observe(source,3,"lemmy_file",i,0,n,p);
 }
 
 static LemVal lex2_term_observe(LemVal source, const char *production, uint64_t query_begin, uint64_t query_end) {

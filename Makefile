@@ -89,7 +89,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_surface_bodies.demand \
 	lemmyi/check/bootstrap_lemmy2_declaration_graph.demand \
 	lemmyi/check/bootstrap_lemmy2_data_graph.demand \
-	lemmyi/check/bootstrap_lemmy2_files.demand
+	lemmyi/check/bootstrap_lemmy2_files.demand \
+	lemmyi/check/bootstrap_lemmy2_file_graphs.demand
 
 .PHONY: all check check-streams clean
 
@@ -494,11 +495,23 @@ build/lemmy2-declaration-graph.c: build/lemmy2-declaration-graph.core build/lemm
 build/lemmy2-declaration-graph-quick: bootstrap/check/lemmy2-declaration-graph-budget.c bootstrap/check/cpu-budget.h build/lemmy2-declaration-graph.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-declaration-graph-budget.c build/lemmyi_gen.o -o $@
 
+FILE_GRAPH_SRCS := $(EXPRESSION_SRCS) bootstrap/lemmy2/files.lemmy1 bootstrap/lemmy2/file-graphs.lemmy1
+
+build/lemmy2-file-graphs.core: $(FILE_GRAPH_SRCS) bootstrap/check/lemmy2-file-graphs.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat $(FILE_GRAPH_SRCS) bootstrap/check/lemmy2-file-graphs.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2-file-graphs.c: build/lemmy2-file-graphs.core build/lemmy0-tables
+	./build/lemmy0-tables $< -o $@
+
+build/lemmy2-file-graphs-quick: bootstrap/check/lemmy2-file-graphs-budget.c bootstrap/check/cpu-budget.h build/lemmy2-file-graphs.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-file-graphs-budget.c build/lemmyi_gen.o -o $@
+
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
 
-check: all build/lemmy2-files-quick build/lemmy2-data-ranges-quick build/lemmy2-declaration-graph-quick build/lemmy2-surface-bodies-quick build/lemmy2-expressions-quick build/lemmy2-terms-quick build/lemmy2-atoms-quick build/lemmy2-postfix-quick build/lemmy2-statements-quick build/lemmy2-blocks-quick build/lemmy2-definitions-quick build/lemmy2-data-quick build/lemmy0-front-quick build/lemmy0-tables-quick build/lemmy0-native-quick build/lemmy0-sanitized build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick build/lemmy2-parser-quick build/lemmy2-parse-graph-quick build/lemmy2-continuations-quick build/lemmy2-core-source-quick
+check: all build/lemmy2-file-graphs-quick build/lemmy2-files-quick build/lemmy2-data-ranges-quick build/lemmy2-declaration-graph-quick build/lemmy2-surface-bodies-quick build/lemmy2-expressions-quick build/lemmy2-terms-quick build/lemmy2-atoms-quick build/lemmy2-postfix-quick build/lemmy2-statements-quick build/lemmy2-blocks-quick build/lemmy2-definitions-quick build/lemmy2-data-quick build/lemmy0-front-quick build/lemmy0-tables-quick build/lemmy0-native-quick build/lemmy0-sanitized build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick build/lemmy2-parser-quick build/lemmy2-parse-graph-quick build/lemmy2-continuations-quick build/lemmy2-core-source-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0-front --check-demands --demand-file lemmyi/check/bootstrap_native_frontend.demand
