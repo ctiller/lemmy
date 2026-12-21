@@ -1,0 +1,129 @@
+; Demanded Core IR interface and executable entrypoints
+⚓docs/spec/01-core.md#15-lemmyi-operational-state-weak-memory-and-the-oracle
+
+; 1. Demanded pure and CoreMem-parameterized specification operations
+demand def type_align(w : Nat, ty : CoreType) → Nat
+demand def type_size(w : Nat, ty : CoreType) → Nat
+demand def type_stride(w : Nat, ty : CoreType) → Nat
+demand def encode_pad(w : Nat, ty : CoreType, v : Val, pad : List[Nat]) → List[Nat]
+demand def decode_val(w : Nat, ty : CoreType, bs : List[Nat]) → Val
+demand def check_type(w : Nat, ty : CoreType) → Bool
+demand def check_program(tcfg : TargetConfig, prog : CoreProgram) → Bool
+
+demand def init_core(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]],
+  ch   : OracleChoice
+) → Option[ExecState] / { CoreMem }
+
+demand def step_core(mut exec : ExecState, ch : OracleChoice) → Event / { CoreMem }
+
+demand def init_config(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]],
+  ch   : OracleChoice
+) → Option[Config]
+
+demand def step(cfg : Config, ch : OracleChoice) → (Event × Config)
+demand def run_fuel(fuel : Nat, cfg : Config, tape : List[OracleChoice]) → (List[Event] × Config)
+
+; 2. Demanded executable entrypoints (compiled and checked at Stage 0b; proved at Stages 3–5)
+demand fn @parse_core(w : Nat, src : String) → (res : Option[CoreProgram]) / { Alloc, Oom }
+  requires w == 32 ∨ w == 64
+  ensures  (res ≠ none) → accepts_core(src)
+  meets    safe, total
+
+demand fn @check_program(tcfg : TargetConfig, prog : CoreProgram) → (ok : Bool) / { Alloc, Oom }
+  refines check_program(tcfg, prog)
+  meets   safe, total
+
+demand fn @init_exec(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]],
+  ch   : OracleChoice
+) → (res : Option[ExecState]) / { CoreMem, Alloc, Oom }
+  refines init_core(tcfg, prog, args, ch)
+  meets   safe, total
+
+demand fn @step_exec(mut exec : ExecState, ch : OracleChoice) → (ev : Event) / { CoreMem, Alloc, Oom }
+  refines step_core(mut exec, ch)
+  meets   safe, total
+
+demand fn @init_config(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]],
+  ch   : OracleChoice
+) → (res : Option[Config]) / { Alloc, Oom }
+  refines init_config(tcfg, prog, args, ch)
+  meets   safe, total
+
+demand fn @run_fuel(fuel : Nat, cfg : Config, tape : List[OracleChoice]) → (res : (List[Event] × Config)) / { Alloc, Oom }
+  refines run_fuel(fuel, cfg, tape)
+  meets   safe, total
+
+; 3. Pure specification predicates for single-threaded address/oracle-independent programs and RC11 status
+def type_has_ptr(ty : CoreType) → Bool
+  decreases type_rank(ty)
+{
+  match ty {
+    CoreType.Ptr | CoreType.FnPtr(_, _, _) ⇒ true
+    CoreType.Vec(_, e)   ⇒ type_has_ptr(e)
+    CoreType.Array(_, e) ⇒ type_has_ptr(e)
+    CoreType.Struct(fs)  ⇒ fs.any(fun (f : FieldType) ⇒ type_has_ptr(f.ty))
+    CoreType.PackedStruct(ts) ⇒ ts.any(fun (t : CoreType) ⇒ type_has_ptr(t))
+    _ ⇒ false
+  }
+}
+
+def is_null_lit_op(op : Operand) → Bool {
+  match op {
+    Operand.Lit(CoreType.Ptr, Val.Bits(_, 0)) ⇒ true
+    _ ⇒ false
+  }
+}
+
+def instr_is_det_single(ins : Instr) → Bool {
+  match ins {
+    Instr.ThreadSpawn(_, _, _)      ⇒ false
+    Instr.ThreadJoin(_, _)          ⇒ false
+    Instr.FhwFastBin(_, _, _, _, _) ⇒ false
+    Instr.FhwFastUn(_, _, _, _)     ⇒ false
+    Instr.FhwFastReduceAdd(_, _, _) ⇒ false
+    Instr.LoadIo(_, _, _)           ⇒ false
+    Instr.StoreIo(_, _, _)          ⇒ false
+    Instr.Conv(_, ConvOp.PtrToInt, _, _, _) ⇒ false
+    Instr.Conv(_, ConvOp.IntToPtr, _, _, _) ⇒ false
+    Instr.Conv(_, ConvOp.Bitcast, sty, _, dty) ⇒ ¬type_has_ptr(sty) ∧ ¬type_has_ptr(dty)
+    Instr.ICmp(_, pred, ty, a, b) ⇒
+      ¬type_has_ptr(ty) ∨ ((pred == CmpPred.Eq ∨ pred == CmpPred.Ne) ∧ (is_null_lit_op(a) ∨ is_null_lit_op(b)))
+    Instr.Store(ty, _, _, _)                 ⇒ ¬type_has_ptr(ty)
+    Instr.StoreMask(ty, _, _, _, _)          ⇒ ¬type_has_ptr(ty)
+    Instr.Scatter(ty, _, _, _, _)            ⇒ ¬type_has_ptr(ty)
+    Instr.AtomicStore(_, ty, _, _)           ⇒ ¬type_has_ptr(ty)
+    Instr.AtomicRmw(_, _, _, ty, _, _)       ⇒ ¬type_has_ptr(ty)
+    Instr.AtomicCmpxchg(_, _, _, ty, _, _, _, _) ⇒ ¬type_has_ptr(ty)
+    _                               ⇒ true
+  }
+}
+
+def is_det_single_thread(prog : CoreProgram) → Bool {
+  prog.globals.all(fun (g : GlobalDecl) ⇒ ¬type_has_ptr(g.ty) ∧ g.sym_refs.length == 0) ∧
+  prog.externs.all(fun (e : ExternDecl) ⇒
+    ¬e.is_c ∧ e.extern_sym ∈ ["write", "map", "unmap", "exit"]) ∧
+  prog.fns.all(fun (f : FnDecl) ⇒
+    f.blocks.all(fun (b : Block) ⇒ b.instrs.all(instr_is_det_single)))
+}
+
+def rc11_prog_status(prog : CoreProgram, sched_rr : Bool) → Option[Status] {
+  let tcfg = default_x86_64_tcfg()
+  if ¬check_program(tcfg, prog) then none
+  else
+    match run_rc11_default(50000, tcfg, prog, [], sched_rr) {
+      some((_, st)) ⇒ some(st)
+      none          ⇒ none
+    }
+}

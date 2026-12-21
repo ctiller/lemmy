@@ -1,0 +1,42 @@
+CC      ?= gcc
+CFLAGS  ?= -std=c99 -pedantic -Wall -Wextra -Werror -O2
+
+DEMAND_SRCS := \
+	lemmyi/ast.demand \
+	lemmyi/layout.demand \
+	lemmyi/ops.demand \
+	lemmyi/mem.demand \
+	lemmyi/step.demand \
+	lemmyi/grammar.demand \
+	lemmyi/store.demand \
+	lemmyi/lemmyi.demand \
+	lemmyi/check/grammar.demand \
+	lemmyi/check/store.demand \
+	lemmyi/check/layout_ssa.demand \
+	lemmyi/check/ops_float.demand \
+	lemmyi/check/rc11_concurrency.demand \
+	lemmyi/check/c99_refinement.demand
+
+.PHONY: all check clean
+
+all: build/lemmy0d build/lemmy0
+
+build/lemmy0d: bootstrap/lemmy0d.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) bootstrap/lemmy0d.c -o build/lemmy0d
+
+build/lemmyi_gen.c build/lemmyi_gen.h: build/lemmy0d $(DEMAND_SRCS)
+	@mkdir -p build
+	./build/lemmy0d -o build/lemmyi_gen.c -h build/lemmyi_gen.h $(DEMAND_SRCS)
+
+build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
+	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
+
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
+	$(CC) $(CFLAGS) -I. bootstrap/lemmy0_driver.c build/lemmyi_gen.o -o build/lemmy0
+
+check: all
+	./build/lemmy0 --check-demands
+
+clean:
+	rm -rf build

@@ -1,0 +1,289 @@
+; Checked pure lemmyi assumptions on RC11 weak-memory coherence, multi-threaded release/acquire synchronization, de-atomized concurrent plain reads, unmapping, and race/fault traps
+⚓docs/spec/01-core.md#15-lemmyi-operational-state-weak-memory-and-the-oracle
+
+demand step(cfg, ch) == (Event.Silent, cfg)
+  ∀ cfg, ch
+  where is_terminal(cfg.status)
+
+demand qts_lt(cell.history[i].ts, cell.history[j].ts) ∧
+       (¬cell.history[i].updated_by_rmw ∨ cell.history[i + 1].from_rmw)
+  ∀ cell, i, j
+  where valid_atomic_history(cell.history) ∧ i < j ∧ j < cell.history.length
+
+demand (check_plain_write_range(
+          [Alloc { id := 1, base := cell.base_a, size := cell.width, align := cell.width, writable := true, kind := AllocKind.Global }],
+          install_atomic_cell(Map.empty[Nat, MemEntry], cell),
+          thr_view, addr, sz) == none) ==
+       (addr == cell.base_a ∧ sz == cell.width ∧ view_covers_view(thr_view, atomic_cell_hist_view(cell)))
+  ∀ cell, thr_view, addr, sz
+  where cell.base_a ≥ 16 ∧ (cell.width == 4 ∨ cell.width == 8) ∧
+        valid_atomic_history(cell.history) ∧ sz ≥ 1 ∧
+        cell.base_a ≤ addr ∧ addr + sz ≤ cell.base_a + cell.width
+
+demand atomic_cell_hist_view({ cell with atomic_readers := cell.atomic_readers ++ [ Stamp { tid := r_tid, step_no := r_step } ] }) ==
+       view_join(atomic_cell_hist_view(cell), view_bump_step(empty_view(), Stamp { tid := r_tid, step_no := r_step }))
+  ∀ cell, r_tid, r_step
+  where valid_atomic_history(cell.history)
+
+; Positive multi-threaded RC11 synchronization and de-atomized concurrent plain-read demands (checked under both default and round-robin schedules)
+demand (match @parse_core(64, src) {
+          some(prog) ⇒
+            rc11_prog_status(prog, false) == some(expected) ∧
+            rc11_prog_status(prog, true) == some(expected)
+          none ⇒ false
+        })
+  ∀ (src, expected) ∈ [
+    ; Single-thread atomic -> de-atomized plain load/store transitions
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %cell = alloca i32
+        atomic.store seq_cst i32 10, %cell
+        %old1 = atomic.rmw acq_rel add i32, %cell, 5
+        %old2, %ok = atomic.cmpxchg acq_rel acquire i32, %cell, 15, 20
+        %plain1 = load i32, %cell
+        %sum_at = add i32 %plain1, %old1
+        store i32 %sum_at, %cell
+        %plain2 = load i32, %cell
+        %t1 = add i32 %plain2, %old2
+        %ok32 = zext i1 %ok to i32
+        %t2 = add i32 %t1, %ok32
+        ret(%t2)
+      }
+    """, Status.Exited(46)),
+
+    ; Multi-threaded release/acquire message-passing synchronization over plain @payload
+    ("""
+      global @payload : i32 mut = 0
+      global @flag    : i32 mut = 0
+
+      fn @consumer(%out_slot : ptr) → (ptr) {
+      entry:
+        %fp = addr @flag
+        jmp spin
+      spin:
+        %f = atomic.load acquire i32, %fp
+        %ready = icmp eq i32 %f, 1
+        br %ready, read_pay, spin
+      read_pay:
+        %pp = addr @payload
+        %v = load i32, %pp
+        store i32 %v, %out_slot
+        ret(null)
+      }
+
+      export "main" fn @main() → (i32) {
+      entry:
+        %res = alloca i32
+        store i32 0, %res
+        %pp = addr @payload
+        %fp = addr @flag
+        store i32 42, %pp
+        atomic.store release i32 1, %fp
+        %cf = addr @consumer
+        %tid = thread.spawn %cf, %res
+        %_ = thread.join %tid
+        %out = load i32, %res
+        ret(%out)
+      }
+    """, Status.Exited(42)),
+
+    ; Multi-threaded atomic.rmw + atomic.cmpxchg + atomic.fence synchronization
+    ("""
+      global @acc : i32 mut = 10
+
+      fn @adder(%arg : ptr) → (ptr) {
+      entry:
+        %_ = atomic.rmw acq_rel add i32, %arg, 25
+        atomic.fence seq_cst
+        ret(null)
+      }
+
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = addr @acc
+        %af = addr @adder
+        %tid = thread.spawn %af, %p
+        %_ = atomic.rmw acq_rel add i32, %p, 20
+        %_j = thread.join %tid
+        %old, %ok = atomic.cmpxchg seq_cst seq_cst i32, %p, 55, 55
+        %ok32 = zext i1 %ok to i32
+        %r = mul i32 %old, %ok32
+        ret(%r)
+      }
+    """, Status.Exited(55)),
+
+    ; Concurrent plain loads on a de-atomized cell (from_atomic -> fractional / frozen plain reads) are race-free
+    ("""
+      global @frozen_cell : i32 mut = 0
+      global @child_out   : i32 mut = 0
+
+      fn @reader(%p : ptr) → (ptr) {
+      entry:
+        %v = load i32, %p
+        %co = addr @child_out
+        store i32 %v, %co
+        ret(null)
+      }
+
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = addr @frozen_cell
+        atomic.store seq_cst i32 21, %p
+        %rf = addr @reader
+        %tid = thread.spawn %rf, %p
+        %v_main = load i32, %p
+        %_ = thread.join %tid
+        %co = addr @child_out
+        %v_child = load i32, %co
+        %sum = add i32 %v_main, %v_child
+        ret(%sum)
+      }
+    """, Status.Exited(42))
+  ]
+
+; Fault, lifetime, and data-race rejection demands
+demand (match @parse_core(64, src) {
+          some(prog) ⇒ rc11_prog_status(prog, rr) == some(expected)
+          none       ⇒ false
+        })
+  ∀ (src, rr, expected) ∈ [
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        trap
+      }
+    """, false, Status.Trapped),
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %z = const i32 0
+        %q = udiv i32 10, %z
+        ret(%q)
+      }
+    """, false, Status.Stuck("int_arith_requires")),
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %_ = thread.join 0
+        ret(0)
+      }
+    """, false, Status.Stuck("bad_thread_join")),
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = alloca i32
+        atomic.store seq_cst i32 99, %p
+        store i8 1, %p
+        ret(0)
+      }
+    """, false, Status.Stuck("partial_atomic_overwrite")),
+    ("""
+      fn @leak_stack() → (ptr) {
+      entry:
+        %p = alloca i32
+        store i32 42, %p
+        ret(%p)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        %dangling = call @leak_stack()
+        %v = load i32, %dangling
+        ret(%v)
+      }
+    """, false, Status.Stuck("oob_read")),
+    ("""
+      fn @tail_read(%dangling : ptr) → (i32) {
+      entry:
+        %v = load i32, %dangling
+        ret(%v)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = alloca i32
+        store i32 42, %p
+        become @tail_read(%p)
+      }
+    """, false, Status.Stuck("oob_read")),
+    ("""
+      extern "map" fn @sys_map(%n : i64) → (ptr)
+      extern "unmap" fn @sys_unmap(%p : ptr, %n : i64) → (i32)
+      export "main" fn @main() → (i32) {
+      entry:
+        %pg = call @sys_map(4096)
+        %u1 = call @sys_unmap(%pg, 4096)
+        %u2 = call @sys_unmap(%pg, 4096)
+        %r = add i32 %u1, %u2
+        ret(%r)
+      }
+    """, false, Status.Stuck("bad_unmap")),
+    ("""
+      global @shared : i64 mut = 0
+      fn @worker(%arg : ptr) → (ptr) {
+      entry:
+        store i64 77, %arg
+        ret(null)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = addr @shared
+        %wf = addr @worker
+        %tid = thread.spawn %wf, %p
+        %v = load i64, %p
+        %_ = thread.join %tid
+        %r = trunc i64 %v to i32
+        ret(%r)
+      }
+    """, true, Status.Stuck("data_race")),
+    ("""
+      global @acell : i32 mut = 0
+      fn @reader(%arg : ptr) → (ptr) {
+      entry:
+        %_ = atomic.load relaxed i32, %arg
+        ret(null)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = addr @acell
+        atomic.store seq_cst i32 1, %p
+        %rf = addr @reader
+        %tid = thread.spawn %rf, %p
+        store i32 2, %p
+        %_ = thread.join %tid
+        ret(0)
+      }
+    """, true, Status.Stuck("data_race")),
+    ; Unsynchronized child write vs parent alloca frame-exit deallocation race
+    ("""
+      fn @worker(%p : ptr) → (ptr) {
+      entry:
+        store i32 77, %p
+        ret(null)
+      }
+      fn @spin(%n : i32) → () {
+      entry:
+        jmp loop(%n)
+      loop(%k : i32):
+        %done = icmp sle i32 %k, 0
+        br %done, out, step
+      step:
+        %k1 = sub i32 %k, 1
+        jmp loop(%k1)
+      out:
+        ret()
+      }
+      fn @helper() → (i32) {
+      entry:
+        %p = alloca i32
+        %wf = addr @worker
+        %_ = thread.spawn %wf, %p
+        call @spin(30)
+        ret(1)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        %r = call @helper()
+        ret(%r)
+      }
+    """, true, Status.Stuck("data_race"))
+  ]

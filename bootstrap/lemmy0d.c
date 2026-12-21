@@ -1,0 +1,3888 @@
+/* Portable ISO C99 seed demand compiler (lemmy0d): compiles lemmyi demand files -> C99. */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Dynamic string buffer ---- */
+
+typedef struct Buf {
+  char *data;
+  size_t len;
+  size_t cap;
+} Buf;
+
+static void buf_init(Buf *b) {
+  b->data = NULL;
+  b->len = 0;
+  b->cap = 0;
+}
+
+static void buf_reserve(Buf *b, size_t add) {
+  if (b->len + add + 1u > b->cap) {
+    size_t ncap = b->cap ? b->cap * 2u : 256u;
+    char *nd;
+    while (ncap < b->len + add + 1u) ncap *= 2u;
+    nd = (char *)realloc(b->data, ncap);
+    if (!nd) {
+      fprintf(stderr, "lemmy0d: out of memory\n");
+      exit(2);
+    }
+    b->data = nd;
+    b->cap = ncap;
+  }
+}
+
+static void buf_put(Buf *b, const char *s, size_t n) {
+  buf_reserve(b, n);
+  if (n > 0) memcpy(b->data + b->len, s, n);
+  b->len += n;
+  b->data[b->len] = '\0';
+}
+
+static void buf_puts(Buf *b, const char *s) {
+  buf_put(b, s, strlen(s));
+}
+
+static void buf_printf(Buf *b, const char *fmt, ...) {
+  char tmp[1024];
+  va_list ap;
+  int n;
+  va_start(ap, fmt);
+  n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  va_end(ap);
+  if (n < 0) return;
+  if ((size_t)n < sizeof(tmp)) {
+    buf_put(b, tmp, (size_t)n);
+  } else {
+    char *big = (char *)malloc((size_t)n + 1u);
+    if (!big) exit(2);
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1u, fmt, ap);
+    va_end(ap);
+    buf_put(b, big, (size_t)n);
+    free(big);
+  }
+}
+
+static char *xstrdup(const char *s) {
+  size_t n = strlen(s);
+  char *r = (char *)malloc(n + 1u);
+  if (!r) exit(2);
+  memcpy(r, s, n + 1u);
+  return r;
+}
+
+static char *xstrndup(const char *s, size_t n) {
+  char *r = (char *)malloc(n + 1u);
+  if (!r) exit(2);
+  if (n > 0) memcpy(r, s, n);
+  r[n] = '\0';
+  return r;
+}
+
+/* ---- Lexer & §2.1 Anchor Stripping / Effective Newline Filter ---- */
+
+typedef enum TokKind {
+  TK_EOF = 0,
+  TK_IDENT,
+  TK_SSA,
+  TK_SYM_NAME,
+  TK_SYMBOL_LIT,
+  TK_INT,
+  TK_STR,
+  TK_DELIM,
+  TK_OP,
+  TK_ANCHOR,
+  TK_NL
+} TokKind;
+
+typedef struct Tok {
+  TokKind kind;
+  char *text;
+  const char *file;
+  int line;
+} Tok;
+
+typedef struct TokVec {
+  Tok *items;
+  size_t len;
+  size_t cap;
+} TokVec;
+
+static void tv_push(TokVec *v, Tok t) {
+  if (v->len == v->cap) {
+    size_t nc = v->cap ? v->cap * 2u : 1024u;
+    Tok *ni = (Tok *)realloc(v->items, nc * sizeof(Tok));
+    if (!ni) exit(2);
+    v->items = ni;
+    v->cap = nc;
+  }
+  v->items[v->len++] = t;
+}
+
+static int is_ident_start_ch(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static int is_ident_cont_ch(unsigned char c) {
+  return is_ident_start_ch(c) || (c >= '0' && c <= '9');
+}
+
+static int is_anchor_target_ch(unsigned char c) {
+  return is_ident_cont_ch(c) || c == '-' || c == '.' || c == '/' || c == '#' || c == '@';
+}
+
+static void lex_error(const char *file, int line, const char *msg) {
+  fprintf(stderr, "%s:%d: lex error: %s\n", file, line, msg);
+  exit(1);
+}
+
+static void lex_file(const char *path, TokVec *raw) {
+  FILE *fp = fopen(path, "rb");
+  char *src;
+  long fsz;
+  size_t i = 0, n;
+  int line = 1;
+  if (!fp) {
+    fprintf(stderr, "lemmy0d: cannot open %s\n", path);
+    exit(1);
+  }
+  fseek(fp, 0, SEEK_END);
+  fsz = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  src = (char *)malloc((size_t)fsz + 4u);
+  if (!src) exit(2);
+  n = fread(src, 1u, (size_t)fsz, fp);
+  fclose(fp);
+  src[n] = '\0';
+  src[n + 1] = '\0';
+  src[n + 2] = '\0';
+  src[n + 3] = '\0';
+
+  while (i < n) {
+    unsigned char c = (unsigned char)src[i];
+    Tok tk;
+    tk.file = path;
+    tk.line = line;
+
+    if (c == ' ' || c == '\t' || c == '\r') {
+      i++;
+      continue;
+    }
+    if (c == '\n') {
+      tk.kind = TK_NL;
+      tk.text = xstrdup("\n");
+      tv_push(raw, tk);
+      line++;
+      i++;
+      continue;
+    }
+    if (c == ';') {
+      while (i < n && src[i] != '\n') i++;
+      continue;
+    }
+    /* UTF-8 multi-byte tokens */
+    if (c == 0xC2 && (unsigned char)src[i + 1] == 0xAC) { /* ¬ */
+      tk.kind = TK_OP;
+      tk.text = xstrdup("¬");
+      tv_push(raw, tk);
+      i += 2u;
+      continue;
+    }
+    if (c == 0xC3 && (unsigned char)src[i + 1] == 0x97) { /* × */
+      tk.kind = TK_OP;
+      tk.text = xstrdup("×");
+      tv_push(raw, tk);
+      i += 2u;
+      continue;
+    }
+    if (c == 0xE2) {
+      unsigned char c1 = (unsigned char)src[i + 1];
+      unsigned char c2 = (unsigned char)src[i + 2];
+      if (c1 == 0x9A && c2 == 0x93) { /* ⚓ anchor annotation */
+        size_t st = i;
+        i += 3u;
+        if (i >= n || !is_anchor_target_ch((unsigned char)src[i])) {
+          lex_error(path, line, "empty ⚓ anchor target");
+        }
+        while (i < n && is_anchor_target_ch((unsigned char)src[i])) i++;
+        tk.kind = TK_ANCHOR;
+        tk.text = xstrndup(src + st, i - st);
+        tv_push(raw, tk);
+        continue;
+      }
+      if (c1 == 0x9F && (c2 == 0xA8 || c2 == 0xA9)) { /* ⟨ ⟩ */
+        tk.kind = TK_DELIM;
+        tk.text = xstrndup(src + i, 3u);
+        tv_push(raw, tk);
+        i += 3u;
+        continue;
+      }
+      if ((c1 == 0x86 && (c2 == 0x92 || c2 == 0x94)) || /* → ↔ */
+          (c1 == 0x87 && c2 == 0x92) ||                 /* ⇒ */
+          (c1 == 0x88 && (c2 == 0x80 || c2 == 0x83 || c2 == 0x88 ||
+                          c2 == 0x97 || c2 == 0xA7 || c2 == 0xA8)) || /* ∀ ∃ ∈ ∗ ∧ ∨ */
+          (c1 == 0x89 && (c2 == 0xA0 || c2 == 0xA4 || c2 == 0xA5)) || /* ≠ ≤ ≥ */
+          (c1 == 0x96 && c2 == 0xB7)) {                               /* ▷ */
+        tk.kind = TK_OP;
+        tk.text = xstrndup(src + i, 3u);
+        tv_push(raw, tk);
+        i += 3u;
+        continue;
+      }
+      if (c1 == 0x9A && c2 == 0xA0) { /* ⚠️ */
+        i += 3u;
+        if ((unsigned char)src[i] == 0xEF && (unsigned char)src[i + 1] == 0xB8 &&
+            (unsigned char)src[i + 2] == 0x8F) {
+          i += 3u;
+        }
+        tk.kind = TK_OP;
+        tk.text = xstrdup("⚠️");
+        tv_push(raw, tk);
+        continue;
+      }
+    }
+    if (c == 0xF0 && (unsigned char)src[i + 1] == 0x9F &&
+        (unsigned char)src[i + 2] == 0x8E && (unsigned char)src[i + 3] == 0xB2) { /* 🎲 */
+      tk.kind = TK_OP;
+      tk.text = xstrdup("🎲");
+      tv_push(raw, tk);
+      i += 4u;
+      continue;
+    }
+
+    if (c == '"' && src[i + 1] == '"' && src[i + 2] == '"') {
+      Buf sb;
+      buf_init(&sb);
+      i += 3u;
+      if (i < n && src[i] == '\n') {
+        i++;
+        line++;
+      }
+      while (i + 2u < n && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"')) {
+        if (src[i] == '\n') line++;
+        buf_put(&sb, src + i, 1u);
+        i++;
+      }
+      if (i + 2u >= n) lex_error(path, line, "unterminated triple-quoted string literal");
+      i += 3u;
+      tk.kind = TK_STR;
+      tk.text = sb.data ? sb.data : xstrdup("");
+      tv_push(raw, tk);
+      continue;
+    }
+
+    if (c == '"') {
+      Buf sb;
+      buf_init(&sb);
+      i++;
+      while (i < n && src[i] != '"') {
+        if (src[i] == '\n') lex_error(path, line, "unterminated string literal");
+        if (src[i] == '\\') {
+          i++;
+          if (i >= n) lex_error(path, line, "unterminated escape");
+          if (src[i] == 'n') buf_puts(&sb, "\n");
+          else if (src[i] == 't') buf_puts(&sb, "\t");
+          else if (src[i] == '"') buf_puts(&sb, "\"");
+          else if (src[i] == '\\') buf_puts(&sb, "\\");
+          else if (src[i] == 'x' && isxdigit((unsigned char)src[i + 1]) &&
+                   isxdigit((unsigned char)src[i + 2])) {
+            char hx[3];
+            unsigned char bv;
+            hx[0] = src[i + 1];
+            hx[1] = src[i + 2];
+            hx[2] = '\0';
+            bv = (unsigned char)strtoul(hx, NULL, 16);
+            buf_put(&sb, (const char *)&bv, 1u);
+            i += 2u;
+          } else {
+            buf_put(&sb, src + i, 1u);
+          }
+          i++;
+        } else {
+          buf_put(&sb, src + i, 1u);
+          i++;
+        }
+      }
+      if (i >= n || src[i] != '"') lex_error(path, line, "unterminated string");
+      i++;
+      tk.kind = TK_STR;
+      tk.text = sb.data ? sb.data : xstrdup("");
+      tv_push(raw, tk);
+      continue;
+    }
+
+    if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}') {
+      tk.kind = TK_DELIM;
+      tk.text = xstrndup(src + i, 1u);
+      tv_push(raw, tk);
+      i++;
+      continue;
+    }
+
+    if (c == '%' && is_ident_start_ch((unsigned char)src[i + 1])) {
+      size_t st = i + 1u;
+      i += 2u;
+      while (i < n && is_ident_cont_ch((unsigned char)src[i])) i++;
+      tk.kind = TK_SSA;
+      tk.text = xstrndup(src + st, i - st);
+      tv_push(raw, tk);
+      continue;
+    }
+
+    if (c == '@' && is_ident_start_ch((unsigned char)src[i + 1])) {
+      size_t st = i + 1u;
+      i += 2u;
+      while (i < n) {
+        while (i < n && is_ident_cont_ch((unsigned char)src[i])) i++;
+        if (src[i] == '.' && is_ident_start_ch((unsigned char)src[i + 1])) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      tk.kind = TK_SYM_NAME;
+      tk.text = xstrndup(src + st, i - st);
+      tv_push(raw, tk);
+      continue;
+    }
+
+    if (c == '.' && src[i + 1] == '.') {
+      tk.kind = TK_OP;
+      tk.text = xstrdup("..");
+      tv_push(raw, tk);
+      i += 2u;
+      continue;
+    }
+
+    /* Standalone '.' vs '.ident' symbol literal:
+       after an expression-ending token (IDENT, INT, STR, ')', ']', '}', '⟩', SYMBOL_LIT), '.' is projection! */
+    if (c == '.' && is_ident_start_ch((unsigned char)src[i + 1])) {
+      int prev_is_expr = 0;
+      if (raw->len > 0) {
+        Tok prev = raw->items[raw->len - 1u];
+        if (prev.kind == TK_IDENT || prev.kind == TK_INT || prev.kind == TK_STR ||
+            prev.kind == TK_SYMBOL_LIT || prev.kind == TK_SSA || prev.kind == TK_SYM_NAME ||
+            (prev.kind == TK_DELIM &&
+             (strcmp(prev.text, ")") == 0 || strcmp(prev.text, "]") == 0 ||
+              strcmp(prev.text, "}") == 0 || strcmp(prev.text, "⟩") == 0))) {
+          prev_is_expr = 1;
+        }
+      }
+      if (!prev_is_expr) {
+        size_t st = i + 1u;
+        i += 2u;
+        while (i < n && is_ident_cont_ch((unsigned char)src[i])) i++;
+        tk.kind = TK_SYMBOL_LIT;
+        tk.text = xstrndup(src + st, i - st);
+        tv_push(raw, tk);
+        continue;
+      }
+    }
+
+    if (c >= '0' && c <= '9') {
+      size_t st = i;
+      if (c == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
+        i += 2u;
+        while (i < n && (isxdigit((unsigned char)src[i]) || src[i] == '_')) i++;
+      } else {
+        while (i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) i++;
+      }
+      tk.kind = TK_INT;
+      tk.text = xstrndup(src + st, i - st);
+      tv_push(raw, tk);
+      continue;
+    }
+
+    if (is_ident_start_ch(c)) {
+      size_t st = i;
+      i++;
+      while (i < n && is_ident_cont_ch((unsigned char)src[i])) i++;
+      tk.kind = TK_IDENT;
+      tk.text = xstrndup(src + st, i - st);
+      tv_push(raw, tk);
+      continue;
+    }
+
+    /* Multi-char ASCII operators */
+    if ((c == ':' && src[i + 1] == '=') || (c == ':' && src[i + 1] == ':') ||
+        (c == '+' && src[i + 1] == '+') || (c == '+' && src[i + 1] == '=') ||
+        (c == '-' && src[i + 1] == '=') || (c == '*' && src[i + 1] == '=') ||
+        (c == '=' && src[i + 1] == '=')) {
+      tk.kind = TK_OP;
+      tk.text = xstrndup(src + i, 2u);
+      tv_push(raw, tk);
+      i += 2u;
+      continue;
+    }
+
+    if (strchr(",=:|+-*/<>._?", (int)c) != NULL) {
+      tk.kind = TK_OP;
+      tk.text = xstrndup(src + i, 1u);
+      tv_push(raw, tk);
+      i++;
+      continue;
+    }
+
+    {
+      char msg[64];
+      snprintf(msg, sizeof(msg), "unexpected byte 0x%02X", (unsigned)c);
+      lex_error(path, line, msg);
+    }
+  }
+  free(src);
+}
+
+static int is_rule2_tok(const Tok *t) {
+  static const char *const r2[] = {
+    ",", "=", "/", "|", "+", "-", "*", "<", ">", "&", "^",
+    ":=", "++", "::", "==", "..", "+=", "-=", "*=",
+    "<<", ">>u", ">>s", "<<m", ">>um", ">>sm",
+    "<u", "≤u", ">u", "≥u", "<s", "≤s", ">s", "≥s",
+    "+f", "-f", "*f", "/f", "==f", "≠f", "<f", "≤f", ">f", "≥f",
+    "mod", "rem", "urem", "srem", "then", "else", "with", "in",
+    "→", "⇒", "↔", "∧", "∨", "≠", "≤", "≥", "∈", "∉", "∪", "∩", "∗", "==∗", NULL
+  };
+  int i;
+  if (t->kind == TK_DELIM || t->kind == TK_NL || t->kind == TK_ANCHOR) return 0;
+  for (i = 0; r2[i]; i++) {
+    if (strcmp(t->text, r2[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+static int is_rule3_tok(const Tok *t) {
+  static const char *const r3[] = {
+    "|", ":", "/", "→", "⇒", "∀", "∃",
+    "ghost", "lin", "mask", "unwind", "cleanup", "catch", "requires", "ensures",
+    "decreases", "inv", "commits", "give", "take", "refines", "fills", "under",
+    "meets", "needs", "where", "by", "handle", "to", "then", "else", "as",
+    "sealed", "ends", "start", "on", NULL
+  };
+  int i;
+  if (t->kind == TK_NL || t->kind == TK_ANCHOR) return 0;
+  for (i = 0; r3[i]; i++) {
+    if (strcmp(t->text, r3[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+static int is_open_pba_tok(const Tok *t) {
+  return t->kind == TK_DELIM &&
+         (strcmp(t->text, "(") == 0 || strcmp(t->text, "[") == 0 || strcmp(t->text, "⟨") == 0);
+}
+
+static int is_close_pba_tok(const Tok *t) {
+  return t->kind == TK_DELIM &&
+         (strcmp(t->text, ")") == 0 || strcmp(t->text, "]") == 0 || strcmp(t->text, "⟩") == 0);
+}
+
+static void filter_tokens(const TokVec *raw, TokVec *out) {
+  TokVec no_anc;
+  int dstack[512];
+  int dtop = 0;
+  size_t i;
+  const Tok *prev = NULL;
+  memset(&no_anc, 0, sizeof(no_anc));
+  for (i = 0; i < raw->len; i++) {
+    if (raw->items[i].kind != TK_ANCHOR) {
+      tv_push(&no_anc, raw->items[i]);
+    }
+  }
+  for (i = 0; i < no_anc.len; i++) {
+    const Tok *cur = &no_anc.items[i];
+    if (cur->kind == TK_NL) {
+      int r1 = (dtop > 0 && dstack[dtop - 1] == 1);
+      int r2 = (prev == NULL) ? 1 : is_rule2_tok(prev);
+      int r3 = 1;
+      size_t j = i + 1u;
+      while (j < no_anc.len && no_anc.items[j].kind == TK_NL) j++;
+      if (j < no_anc.len) {
+        r3 = is_rule3_tok(&no_anc.items[j]);
+      }
+      if (r1 || r2 || r3) {
+        continue;
+      }
+      if (out->len == 0 || out->items[out->len - 1u].kind != TK_NL) {
+        tv_push(out, *cur);
+      }
+      prev = NULL;
+    } else {
+      if (is_open_pba_tok(cur) && dtop < 512) dstack[dtop++] = 1;
+      else if (cur->kind == TK_DELIM && strcmp(cur->text, "{") == 0 && dtop < 512) dstack[dtop++] = 2;
+      else if (is_close_pba_tok(cur) && dtop > 0 && dstack[dtop - 1] == 1) dtop--;
+      else if (cur->kind == TK_DELIM && strcmp(cur->text, "}") == 0 && dtop > 0 && dstack[dtop - 1] == 2) dtop--;
+      tv_push(out, *cur);
+      prev = cur;
+    }
+  }
+  free(no_anc.items);
+}
+
+/* ---- AST ---- */
+
+typedef struct StrList {
+  char **items;
+  size_t len;
+  size_t cap;
+} StrList;
+
+static void sl_push(StrList *l, const char *s) {
+  if (l->len == l->cap) {
+    size_t nc = l->cap ? l->cap * 2u : 8u;
+    char **ni = (char **)realloc(l->items, nc * sizeof(char *));
+    if (!ni) exit(2);
+    l->items = ni;
+    l->cap = nc;
+  }
+  l->items[l->len++] = xstrdup(s);
+}
+
+static int sl_contains(const StrList *l, const char *s) {
+  size_t i;
+  for (i = 0; i < l->len; i++) {
+    if (strcmp(l->items[i], s) == 0) return 1;
+  }
+  return 0;
+}
+
+typedef enum PatKind {
+  PK_WILD = 0,
+  PK_VAR,
+  PK_INT,
+  PK_BOOL,
+  PK_STR,
+  PK_SYMLIT,
+  PK_TUPLE,
+  PK_LIST,
+  PK_CONS,
+  PK_CTOR
+} PatKind;
+
+typedef struct Pat Pat;
+struct Pat {
+  PatKind kind;
+  char *text;
+  Pat **subs;
+  size_t nsubs;
+};
+
+typedef enum ExprKind {
+  EK_UNIT = 0,
+  EK_BOOL,
+  EK_INT,
+  EK_STR,
+  EK_SYMLIT,
+  EK_SYM_VAR,
+  EK_VAR,
+  EK_TUPLE,
+  EK_LIST,
+  EK_REC,
+  EK_REC_WITH,
+  EK_FIELD,
+  EK_TUPLE_PROJ,
+  EK_INDEX,
+  EK_CALL,
+  EK_METHOD,
+  EK_UNOP,
+  EK_BINOP,
+  EK_IF,
+  EK_MATCH,
+  EK_FUN,
+  EK_BLOCK
+} ExprKind;
+
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
+
+typedef struct MatchArm {
+  Pat **pats;
+  size_t npats;
+  Expr *body;
+} MatchArm;
+
+struct Expr {
+  ExprKind kind;
+  const char *file;
+  int line;
+  char *op;           /* var name, field name, method name, unop/binop, rec type */
+  Expr *a;
+  Expr *b;
+  Expr *c;
+  Expr **args;
+  int *arg_mut;
+  char **fnames;
+  size_t nargs;
+  StrList fun_params;
+  MatchArm *arms;
+  size_t narms;
+  Stmt **stmts;
+  size_t nstmts;
+  size_t proj_idx;
+};
+
+typedef enum StmtKind {
+  SK_LET = 0,
+  SK_VAR,
+  SK_ASSIGN,
+  SK_IF,
+  SK_FOR,
+  SK_WITH,
+  SK_RETURN,
+  SK_EXPR
+} StmtKind;
+
+struct Stmt {
+  StmtKind kind;
+  const char *file;
+  int line;
+  Pat *let_pat;
+  char *var_name;
+  StrList lval_fields;
+  char *assign_op; /* "=", "+=" */
+  Expr *expr;
+  Expr *expr2;
+  Stmt **body;
+  size_t nbody;
+  Stmt **else_body;
+  size_t nelse;
+  char *handler_name;
+  char *handler_state_var;
+};
+
+/* ---- Symbol tables (Pass 1) ---- */
+
+typedef struct TypeDefInfo {
+  char *name;
+  StrList fnames;
+  StrList ftypes;
+} TypeDefInfo;
+
+typedef struct EnumVarInfo {
+  char *enum_name;
+  char *var_name;
+  char *qual_name; /* Enum.Var or none / some */
+  size_t arity;
+} EnumVarInfo;
+
+typedef struct CapMethodInfo {
+  char *cap_name;
+  char *method_name;
+  size_t arity;
+} CapMethodInfo;
+
+typedef struct FnParamInfo {
+  char *name;
+  char *type_str;
+  int is_mut;
+} FnParamInfo;
+
+typedef struct DefDecl {
+  const char *file;
+  int line;
+  char *name;
+  int is_generic;
+  FnParamInfo *params;
+  size_t nparams;
+  Stmt **body;
+  size_t nbody;
+} DefDecl;
+
+typedef struct HandlerMethod {
+  char *name;
+  FnParamInfo *params;
+  size_t nparams;
+  Stmt **body;
+  size_t nbody;
+} HandlerMethod;
+
+typedef struct HandlerDecl {
+  char *name;      /* e.g. CoreMem.Rc11 */
+  char *state_var; /* e.g. st */
+  char *cap_name;  /* e.g. CoreMem */
+  HandlerMethod *methods;
+  size_t nmethods;
+} HandlerDecl;
+
+typedef struct DemandFnDecl {
+  char *sym_name;    /* e.g. check_program */
+  char *target_name; /* e.g. check_program / init_core / step_core */
+  FnParamInfo *params;
+  size_t nparams;
+} DemandFnDecl;
+
+typedef struct DemandPropDecl {
+  const char *file;
+  int line;
+  int is_exists;
+  StrList var_names;
+  StrList var_types;
+  Pat *bound_pat;
+  Expr *bound_domain;
+  Expr *guard;
+  Expr *prop;
+} DemandPropDecl;
+
+static TypeDefInfo *g_types = NULL;
+static size_t g_ntypes = 0;
+
+static EnumVarInfo *g_evars = NULL;
+static size_t g_nevars = 0;
+
+static CapMethodInfo *g_cap_methods = NULL;
+static size_t g_ncap_methods = 0;
+
+static DefDecl *g_defs = NULL;
+static size_t g_ndefs = 0;
+
+static HandlerDecl *g_handlers = NULL;
+static size_t g_nhandlers = 0;
+
+static DemandFnDecl *g_demand_fns = NULL;
+static size_t g_ndemand_fns = 0;
+
+static DemandPropDecl *g_demand_props = NULL;
+static size_t g_ndemand_props = 0;
+
+static void add_enum_var(const char *ename, const char *vname, const char *qname, size_t arity) {
+  g_evars = (EnumVarInfo *)realloc(g_evars, (g_nevars + 1u) * sizeof(EnumVarInfo));
+  if (!g_evars) exit(2);
+  g_evars[g_nevars].enum_name = xstrdup(ename);
+  g_evars[g_nevars].var_name = xstrdup(vname);
+  g_evars[g_nevars].qual_name = xstrdup(qname);
+  g_evars[g_nevars].arity = arity;
+  g_nevars++;
+}
+
+static const EnumVarInfo *find_enum_var(const char *qname) {
+  size_t i;
+  for (i = 0; i < g_nevars; i++) {
+    if (strcmp(g_evars[i].qual_name, qname) == 0) return &g_evars[i];
+  }
+  return NULL;
+}
+
+static const TypeDefInfo *find_type_def(const char *name) {
+  size_t i;
+  for (i = 0; i < g_ntypes; i++) {
+    if (strcmp(g_types[i].name, name) == 0) return &g_types[i];
+  }
+  return NULL;
+}
+
+static const CapMethodInfo *find_cap_method(const char *cap, const char *meth) {
+  size_t i;
+  for (i = 0; i < g_ncap_methods; i++) {
+    if (strcmp(g_cap_methods[i].cap_name, cap) == 0 &&
+        strcmp(g_cap_methods[i].method_name, meth) == 0) {
+      return &g_cap_methods[i];
+    }
+  }
+  return NULL;
+}
+
+static const DefDecl *find_def(const char *name) {
+  size_t i;
+  for (i = 0; i < g_ndefs; i++) {
+    if (strcmp(g_defs[i].name, name) == 0) return &g_defs[i];
+  }
+  return NULL;
+}
+
+static const HandlerDecl *find_handler(const char *name) {
+  size_t i;
+  for (i = 0; i < g_nhandlers; i++) {
+    if (strcmp(g_handlers[i].name, name) == 0) return &g_handlers[i];
+  }
+  return NULL;
+}
+
+static const DemandFnDecl *find_demand_fn(const char *name) {
+  size_t i;
+  for (i = 0; i < g_ndemand_fns; i++) {
+    if (strcmp(g_demand_fns[i].sym_name, name) == 0) return &g_demand_fns[i];
+  }
+  return NULL;
+}
+
+/* ---- Parser ---- */
+
+typedef struct Parser {
+  const Tok *toks;
+  size_t len;
+  size_t pos;
+} Parser;
+
+static Tok p_eof_tok = { TK_EOF, "", "<eof>", 0 };
+
+static const Tok *p_peek(const Parser *p, size_t off) {
+  if (p->pos + off >= p->len) return &p_eof_tok;
+  return &p->toks[p->pos + off];
+}
+
+static const Tok *p_cur(const Parser *p) {
+  return p_peek(p, 0u);
+}
+
+static void p_skip_nls(Parser *p) {
+  while (p->pos < p->len && p->toks[p->pos].kind == TK_NL) {
+    p->pos++;
+  }
+}
+
+static void p_err(const Parser *p, const char *msg) {
+  const Tok *t = p_cur(p);
+  fprintf(stderr, "%s:%d: parse error near '%s': %s\n", t->file, t->line, t->text, msg);
+  exit(1);
+}
+
+static int p_is(const Parser *p, const char *s) {
+  const Tok *t = p_cur(p);
+  return t->kind != TK_EOF && t->kind != TK_STR && t->kind != TK_SYMBOL_LIT &&
+         t->kind != TK_SSA && t->kind != TK_SYM_NAME && strcmp(t->text, s) == 0;
+}
+
+static int p_eat(Parser *p, const char *s) {
+  if (p_is(p, s)) {
+    p->pos++;
+    return 1;
+  }
+  return 0;
+}
+
+static void p_expect(Parser *p, const char *s) {
+  if (!p_eat(p, s)) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "expected '%s'", s);
+    p_err(p, msg);
+  }
+}
+
+static char *p_ident(Parser *p) {
+  const Tok *t = p_cur(p);
+  if (t->kind != TK_IDENT) p_err(p, "expected identifier");
+  p->pos++;
+  return xstrdup(t->text);
+}
+
+static char *p_path(Parser *p) {
+  Buf b;
+  buf_init(&b);
+  buf_puts(&b, p_ident(p));
+  while (p_is(p, ".") && p_peek(p, 1u)->kind == TK_IDENT) {
+    p->pos++;
+    buf_puts(&b, ".");
+    buf_puts(&b, p_cur(p)->text);
+    p->pos++;
+  }
+  return b.data;
+}
+
+/* Parse a type expression into a normalized type string (e.g. "Nat", "List[Nat]", "Map[Symbol, CoreType]") */
+static char *parse_type_str(Parser *p) {
+  Buf b;
+  int depth = 0;
+  buf_init(&b);
+  if (p_is(p, "(") || p_is(p, "[") || p_is(p, "{") || p_is(p, "⟨")) {
+    const Tok *t0 = p_cur(p);
+    buf_puts(&b, t0->text);
+    depth = 1;
+    p->pos++;
+    while (p->pos < p->len && depth > 0) {
+      const Tok *t = p_cur(p);
+      if (t->kind == TK_NL) {
+        p->pos++;
+        continue;
+      }
+      if (is_open_pba_tok(t) || (t->kind == TK_DELIM && strcmp(t->text, "{") == 0)) depth++;
+      else if (is_close_pba_tok(t) || (t->kind == TK_DELIM && strcmp(t->text, "}") == 0)) depth--;
+      buf_puts(&b, t->text);
+      p->pos++;
+    }
+  } else {
+    char *base = p_path(p);
+    buf_puts(&b, base);
+    free(base);
+    if (p_is(p, "[")) {
+      buf_puts(&b, "[");
+      p->pos++;
+      depth = 1;
+      while (p->pos < p->len && depth > 0) {
+        const Tok *t = p_cur(p);
+        if (t->kind == TK_NL) {
+          p->pos++;
+          continue;
+        }
+        if (t->kind == TK_DELIM && strcmp(t->text, "[") == 0) depth++;
+        else if (t->kind == TK_DELIM && strcmp(t->text, "]") == 0) depth--;
+        if (strcmp(t->text, ",") == 0) buf_puts(&b, ", ");
+        else buf_puts(&b, t->text);
+        p->pos++;
+      }
+    }
+  }
+  if (p_eat(p, "→")) {
+    char *rhs = parse_type_str(p);
+    buf_puts(&b, " → ");
+    buf_puts(&b, rhs);
+    free(rhs);
+  }
+  if (p_eat(p, "@align")) {
+    p_expect(p, "(");
+    p->pos++;
+    p_expect(p, ")");
+  }
+  return b.data ? b.data : xstrdup("Unit");
+}
+
+static int paren_followed_by_arrow(const Parser *p) {
+  int d = 1;
+  size_t k = p->pos + 1u;
+  while (k < p->len && d > 0) {
+    if (p->toks[k].kind == TK_DELIM && strcmp(p->toks[k].text, "(") == 0) d++;
+    else if (p->toks[k].kind == TK_DELIM && strcmp(p->toks[k].text, ")") == 0) d--;
+    k++;
+  }
+  while (k < p->len && p->toks[k].kind == TK_NL) k++;
+  return (k < p->len && strcmp(p->toks[k].text, "→") == 0);
+}
+
+static void skip_static_params(Parser *p) {
+  while (1) {
+    if (p_eat(p, "static")) {
+      while (p_is(p, "(") && !paren_followed_by_arrow(p)) {
+        int d = 1;
+        p->pos++;
+        while (p->pos < p->len && d > 0) {
+          if (p_is(p, "(")) d++;
+          else if (p_is(p, ")")) d--;
+          p->pos++;
+        }
+      }
+    } else if (p_is(p, "[")) {
+      int d = 1;
+      p->pos++;
+      while (p->pos < p->len && d > 0) {
+        if (p_is(p, "[")) d++;
+        else if (p_is(p, "]")) d--;
+        p->pos++;
+      }
+    } else {
+      break;
+    }
+  }
+}
+
+static void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n) {
+  FnParamInfo *ps = NULL;
+  size_t n = 0;
+  p_skip_nls(p);
+  while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+    FnParamInfo pi;
+    p_skip_nls(p);
+    pi.is_mut = 0;
+    if (p_eat(p, "mut")) pi.is_mut = 1;
+    else (void)p_eat(p, "consume");
+    if (p_cur(p)->kind == TK_SSA) {
+      pi.name = xstrdup(p_cur(p)->text);
+      p->pos++;
+    } else {
+      pi.name = p_ident(p);
+    }
+    p_expect(p, ":");
+    pi.type_str = parse_type_str(p);
+    if (p_eat(p, "as")) {
+      free(parse_type_str(p));
+    }
+    ps = (FnParamInfo *)realloc(ps, (n + 1u) * sizeof(FnParamInfo));
+    ps[n++] = pi;
+    p_skip_nls(p);
+    if (!p_eat(p, ",")) break;
+    p_skip_nls(p);
+  }
+  *out_ps = ps;
+  *out_n = n;
+}
+
+static Expr *new_expr(ExprKind k, const Parser *p) {
+  Expr *e = (Expr *)calloc(1u, sizeof(Expr));
+  if (!e) exit(2);
+  e->kind = k;
+  e->file = p_cur(p)->file;
+  e->line = p_cur(p)->line;
+  return e;
+}
+
+static Stmt *new_stmt(StmtKind k, const Parser *p) {
+  Stmt *s = (Stmt *)calloc(1u, sizeof(Stmt));
+  if (!s) exit(2);
+  s->kind = k;
+  s->file = p_cur(p)->file;
+  s->line = p_cur(p)->line;
+  return s;
+}
+
+static Expr *parse_expr(Parser *p);
+static Pat *parse_pat(Parser *p);
+static Stmt *parse_stmt(Parser *p);
+static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
+
+static Expr *parse_let_seq_expr(Parser *p) {
+  p_skip_nls(p);
+  if (p_is(p, "let")) {
+    Stmt **stmts = NULL;
+    size_t nstmts = 0;
+    Expr *blk;
+    while (p_is(p, "let")) {
+      Stmt *s = new_stmt(SK_LET, p);
+      p->pos++;
+      s->let_pat = parse_pat(p);
+      if (p_eat(p, ":")) free(parse_type_str(p));
+      p_expect(p, "=");
+      p_skip_nls(p);
+      s->expr = parse_expr(p);
+      stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
+      stmts[nstmts++] = s;
+      p_skip_nls(p);
+    }
+    {
+      Stmt *s = new_stmt(SK_EXPR, p);
+      s->expr = parse_let_seq_expr(p);
+      stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
+      stmts[nstmts++] = s;
+    }
+    blk = new_expr(EK_BLOCK, p);
+    blk->stmts = stmts;
+    blk->nstmts = nstmts;
+    return blk;
+  }
+  return parse_expr(p);
+}
+
+static Pat *parse_pat_atom(Parser *p) {
+  Pat *pt = (Pat *)calloc(1u, sizeof(Pat));
+  const Tok *t = p_cur(p);
+  if (!pt) exit(2);
+
+  if (p_eat(p, "_")) {
+    pt->kind = PK_WILD;
+    return pt;
+  }
+  if (p_eat(p, "true")) {
+    pt->kind = PK_BOOL;
+    pt->text = xstrdup("1");
+    return pt;
+  }
+  if (p_eat(p, "false")) {
+    pt->kind = PK_BOOL;
+    pt->text = xstrdup("0");
+    return pt;
+  }
+  if (t->kind == TK_INT) {
+    pt->kind = PK_INT;
+    pt->text = xstrdup(t->text);
+    p->pos++;
+    return pt;
+  }
+  if (t->kind == TK_STR) {
+    pt->kind = PK_STR;
+    pt->text = xstrdup(t->text);
+    p->pos++;
+    return pt;
+  }
+  if (t->kind == TK_SYMBOL_LIT) {
+    pt->kind = PK_SYMLIT;
+    pt->text = xstrdup(t->text);
+    p->pos++;
+    return pt;
+  }
+  if (p_eat(p, "(")) {
+    Pat **subs = NULL;
+    size_t ns = 0;
+    p_skip_nls(p);
+    while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+      Pat *sp;
+      p_skip_nls(p);
+      sp = parse_pat_atom(p);
+      if (p_eat(p, "::")) {
+        Pat *rhs = parse_pat_atom(p);
+        Pat *cp = (Pat *)calloc(1u, sizeof(Pat));
+        cp->kind = PK_CONS;
+        cp->subs = (Pat **)malloc(2u * sizeof(Pat *));
+        cp->subs[0] = sp;
+        cp->subs[1] = rhs;
+        cp->nsubs = 2u;
+        sp = cp;
+      }
+      subs = (Pat **)realloc(subs, (ns + 1u) * sizeof(Pat *));
+      subs[ns++] = sp;
+      p_skip_nls(p);
+      if (!p_eat(p, ",")) break;
+    }
+    p_expect(p, ")");
+    if (ns == 1u) {
+      free(pt);
+      return subs[0];
+    }
+    pt->kind = PK_TUPLE;
+    pt->subs = subs;
+    pt->nsubs = ns;
+    return pt;
+  }
+  if (p_eat(p, "[")) {
+    Pat **subs = NULL;
+    size_t ns = 0;
+    p_skip_nls(p);
+    while (!p_is(p, "]") && p_cur(p)->kind != TK_EOF) {
+      subs = (Pat **)realloc(subs, (ns + 1u) * sizeof(Pat *));
+      subs[ns++] = parse_pat_atom(p);
+      if (!p_eat(p, ",")) break;
+    }
+    p_expect(p, "]");
+    pt->kind = PK_LIST;
+    pt->subs = subs;
+    pt->nsubs = ns;
+    return pt;
+  }
+  if (t->kind == TK_IDENT) {
+    char *path = p_path(p);
+    if (p_eat(p, "(")) {
+      Pat **subs = NULL;
+      size_t ns = 0;
+      p_skip_nls(p);
+      while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+        Pat *sp = parse_pat_atom(p);
+        if (p_eat(p, "::")) {
+          Pat *rhs = parse_pat_atom(p);
+          Pat *cp = (Pat *)calloc(1u, sizeof(Pat));
+          cp->kind = PK_CONS;
+          cp->subs = (Pat **)malloc(2u * sizeof(Pat *));
+          cp->subs[0] = sp;
+          cp->subs[1] = rhs;
+          cp->nsubs = 2u;
+          sp = cp;
+        }
+        subs = (Pat **)realloc(subs, (ns + 1u) * sizeof(Pat *));
+        subs[ns++] = sp;
+        if (!p_eat(p, ",")) break;
+      }
+      p_expect(p, ")");
+      pt->kind = PK_CTOR;
+      pt->text = path;
+      pt->subs = subs;
+      pt->nsubs = ns;
+      return pt;
+    }
+    if (strchr(path, '.') != NULL || strcmp(path, "none") == 0) {
+      pt->kind = PK_CTOR;
+      pt->text = path;
+      return pt;
+    }
+    pt->kind = PK_VAR;
+    pt->text = path;
+    return pt;
+  }
+  p_err(p, "expected pattern");
+  return pt;
+}
+
+static Pat *parse_pat(Parser *p) {
+  Pat *lhs = parse_pat_atom(p);
+  if (p_eat(p, "::")) {
+    Pat *rhs = parse_pat(p);
+    Pat *cp = (Pat *)calloc(1u, sizeof(Pat));
+    cp->kind = PK_CONS;
+    cp->subs = (Pat **)malloc(2u * sizeof(Pat *));
+    cp->subs[0] = lhs;
+    cp->subs[1] = rhs;
+    cp->nsubs = 2u;
+    return cp;
+  }
+  return lhs;
+}
+
+/* Check if '{' after an identifier path is a record literal `Path { f := v }` or `{}` vs an `if`/`match` block `{ ... }`:
+   a record literal has `{ }` or `{ ident := ... }`. */
+static int looks_like_record_lit(const Parser *p) {
+  size_t k = 0;
+  if (!p_is(p, "{")) return 0;
+  k = 1u;
+  while (p_peek(p, k)->kind == TK_NL) k++;
+  if (strcmp(p_peek(p, k)->text, "}") == 0) return 1;
+  if (p_peek(p, k)->kind == TK_IDENT) {
+    size_t k2 = k + 1u;
+    while (p_peek(p, k2)->kind == TK_NL) k2++;
+    if (strcmp(p_peek(p, k2)->text, ":=") == 0) return 1;
+  }
+  return 0;
+}
+
+static Expr *parse_atom(Parser *p) {
+  const Tok *t = p_cur(p);
+
+  if (p_eat(p, "true")) {
+    Expr *e = new_expr(EK_BOOL, p);
+    e->op = xstrdup("1");
+    return e;
+  }
+  if (p_eat(p, "false")) {
+    Expr *e = new_expr(EK_BOOL, p);
+    e->op = xstrdup("0");
+    return e;
+  }
+  if (t->kind == TK_INT) {
+    Expr *e = new_expr(EK_INT, p);
+    e->op = xstrdup(t->text);
+    p->pos++;
+    return e;
+  }
+  if (t->kind == TK_STR) {
+    Expr *e = new_expr(EK_STR, p);
+    e->op = xstrdup(t->text);
+    p->pos++;
+    return e;
+  }
+  if (t->kind == TK_SYMBOL_LIT) {
+    Expr *e = new_expr(EK_SYMLIT, p);
+    e->op = xstrdup(t->text);
+    p->pos++;
+    return e;
+  }
+  if (p_is(p, "if")) {
+    Expr *e = new_expr(EK_IF, p);
+    p->pos++;
+    e->a = parse_expr(p);
+    p_skip_nls(p);
+    if (p_eat(p, "then")) {
+      e->b = parse_let_seq_expr(p);
+      p_skip_nls(p);
+      p_expect(p, "else");
+      e->c = parse_let_seq_expr(p);
+    } else if (p_is(p, "{")) {
+      Expr *tb = new_expr(EK_BLOCK, p);
+      parse_block_stmts(p, &tb->stmts, &tb->nstmts);
+      e->b = tb;
+      p_skip_nls(p);
+      if (p_eat(p, "else")) {
+        p_skip_nls(p);
+        if (p_is(p, "{")) {
+          Expr *eb = new_expr(EK_BLOCK, p);
+          parse_block_stmts(p, &eb->stmts, &eb->nstmts);
+          e->c = eb;
+        } else {
+          e->c = parse_atom(p);
+        }
+      } else {
+        e->c = new_expr(EK_UNIT, p);
+      }
+    } else {
+      p_err(p, "expected 'then' or '{' after 'if'");
+    }
+    return e;
+  }
+  if (p_is(p, "match")) {
+    Expr *e = new_expr(EK_MATCH, p);
+    p->pos++;
+    e->a = parse_expr(p);
+    p_skip_nls(p);
+    p_expect(p, "{");
+    p_skip_nls(p);
+    while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+      MatchArm arm;
+      memset(&arm, 0, sizeof(arm));
+      while (1) {
+        p_skip_nls(p);
+        arm.pats = (Pat **)realloc(arm.pats, (arm.npats + 1u) * sizeof(Pat *));
+        arm.pats[arm.npats++] = parse_pat(p);
+        if (!p_eat(p, "|")) break;
+      }
+      p_expect(p, "⇒");
+      p_skip_nls(p);
+      if (p_is(p, "{") && !looks_like_record_lit(p)) {
+        /* Check if '{ e with ... }': if token after '{' + expr is 'with', parse_expr handles it! */
+        size_t save_pos = p->pos;
+        int is_with_upd = 0;
+        {
+          /* Quick scan to matching '}': if top-level 'with' appears before ':=', it's record update! */
+          int d = 1;
+          size_t k = save_pos + 1u;
+          while (k < p->len && d > 0) {
+            const Tok *tk = &p->toks[k];
+            if (tk->kind == TK_DELIM && (strcmp(tk->text, "{") == 0 || strcmp(tk->text, "(") == 0 || strcmp(tk->text, "[") == 0)) d++;
+            else if (tk->kind == TK_DELIM && (strcmp(tk->text, "}") == 0 || strcmp(tk->text, ")") == 0 || strcmp(tk->text, "]") == 0)) d--;
+            else if (d == 1 && strcmp(tk->text, "with") == 0) {
+              /* verify next non-nl ident is followed by ':=' */
+              size_t k2 = k + 1u;
+              while (k2 < p->len && p->toks[k2].kind == TK_NL) k2++;
+              if (k2 + 1u < p->len && p->toks[k2].kind == TK_IDENT && strcmp(p->toks[k2 + 1u].text, ":=") == 0) {
+                is_with_upd = 1;
+              }
+              break;
+            }
+            k++;
+          }
+        }
+        if (is_with_upd) {
+          arm.body = parse_expr(p);
+        } else {
+          Expr *blk = new_expr(EK_BLOCK, p);
+          parse_block_stmts(p, &blk->stmts, &blk->nstmts);
+          arm.body = blk;
+        }
+      } else {
+        /* In a match arm `pat ⇒ let x = ...\n body`, multiple statements until next pattern `pat ⇒` or `}`!
+           Wait: look at layout.demand / mem.demand / ops.demand! Many match arms write:
+           `some(x) ⇒\n  let y = ...\n  y + 1` WITHOUT `{ }`!! */
+        Stmt **stmts = NULL;
+        size_t nstmts = 0;
+        while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+          /* Does the current line start a new match arm `<pat> [| <pat>]* ⇒`? */
+          if (nstmts > 0) {
+            int d = 0;
+            size_t k = p->pos;
+            int found_arrow = 0;
+            while (k < p->len) {
+              const Tok *tk = &p->toks[k];
+              if (d == 0 && (tk->kind == TK_NL || (tk->kind == TK_DELIM && strcmp(tk->text, "}") == 0))) break;
+              if (tk->kind == TK_DELIM && (strcmp(tk->text, "(") == 0 || strcmp(tk->text, "[") == 0 || strcmp(tk->text, "{") == 0)) d++;
+              else if (tk->kind == TK_DELIM && (strcmp(tk->text, ")") == 0 || strcmp(tk->text, "]") == 0 || strcmp(tk->text, "}") == 0)) d--;
+              else if (d == 0 && strcmp(tk->text, "⇒") == 0) {
+                found_arrow = 1;
+                break;
+              }
+              k++;
+            }
+            if (found_arrow) break;
+          }
+          {
+            Stmt *s = parse_stmt(p);
+            stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
+            stmts[nstmts++] = s;
+            if (p_eat(p, ",")) break;
+          }
+          p_skip_nls(p);
+        }
+        if (nstmts == 1u && stmts[0]->kind == SK_EXPR) {
+          arm.body = stmts[0]->expr;
+          free(stmts[0]);
+          free(stmts);
+        } else {
+          Expr *blk = new_expr(EK_BLOCK, p);
+          blk->stmts = stmts;
+          blk->nstmts = nstmts;
+          arm.body = blk;
+        }
+      }
+      e->arms = (MatchArm *)realloc(e->arms, (e->narms + 1u) * sizeof(MatchArm));
+      e->arms[e->narms++] = arm;
+      p_skip_nls(p);
+      (void)p_eat(p, ",");
+      p_skip_nls(p);
+    }
+    p_expect(p, "}");
+    return e;
+  }
+  if (p_is(p, "fun")) {
+    Expr *e = new_expr(EK_FUN, p);
+    p->pos++;
+    p_expect(p, "(");
+    while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+      char *pn = p_ident(p);
+      sl_push(&e->fun_params, pn);
+      free(pn);
+      if (p_eat(p, ":")) free(parse_type_str(p));
+      if (!p_eat(p, ",")) break;
+    }
+    p_expect(p, ")");
+    p_expect(p, "⇒");
+    p_skip_nls(p);
+    /* Fun body may also have `let` lines inside `foldl(fun (...) ⇒\n let x = ...\n expr, init)`! */
+    if (p_is(p, "{") && !looks_like_record_lit(p)) {
+      Expr *blk = new_expr(EK_BLOCK, p);
+      parse_block_stmts(p, &blk->stmts, &blk->nstmts);
+      e->a = blk;
+    } else {
+      e->a = parse_let_seq_expr(p);
+    }
+    return e;
+  }
+  if (p_is(p, "(")) {
+    Expr *first;
+    p->pos++;
+    p_skip_nls(p);
+    if (p_eat(p, ")")) {
+      return new_expr(EK_UNIT, p);
+    }
+    first = parse_let_seq_expr(p);
+    p_skip_nls(p);
+    if (p_eat(p, ":")) {
+      /* Type ascription `(expr : Type)` */
+      free(parse_type_str(p));
+      p_skip_nls(p);
+      p_expect(p, ")");
+      return first;
+    }
+    if (p_eat(p, ",")) {
+      Expr *tup = new_expr(EK_TUPLE, p);
+      tup->args = (Expr **)malloc(2u * sizeof(Expr *));
+      tup->args[0] = first;
+      tup->nargs = 1u;
+      while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+        p_skip_nls(p);
+        tup->args = (Expr **)realloc(tup->args, (tup->nargs + 1u) * sizeof(Expr *));
+        tup->args[tup->nargs++] = parse_expr(p);
+        p_skip_nls(p);
+        if (!p_eat(p, ",")) break;
+      }
+      p_expect(p, ")");
+      return tup;
+    }
+    p_expect(p, ")");
+    return first;
+  }
+  if (p_is(p, "[")) {
+    Expr *lst = new_expr(EK_LIST, p);
+    p->pos++;
+    p_skip_nls(p);
+    while (!p_is(p, "]") && p_cur(p)->kind != TK_EOF) {
+      p_skip_nls(p);
+      lst->args = (Expr **)realloc(lst->args, (lst->nargs + 1u) * sizeof(Expr *));
+      lst->args[lst->nargs++] = parse_expr(p);
+      p_skip_nls(p);
+      if (!p_eat(p, ",")) break;
+      p_skip_nls(p);
+    }
+    p_expect(p, "]");
+    return lst;
+  }
+  if (p_is(p, "{")) {
+    /* Functional record update `{ base with f := v, ... }` or expression block `{ let ... }` */
+    size_t save_p = p->pos;
+    int is_upd = 0;
+    {
+      int d = 1;
+      size_t k = save_p + 1u;
+      while (k < p->len && d > 0) {
+        const Tok *tk = &p->toks[k];
+        if (tk->kind == TK_DELIM && (strcmp(tk->text, "{") == 0 || strcmp(tk->text, "(") == 0 || strcmp(tk->text, "[") == 0)) d++;
+        else if (tk->kind == TK_DELIM && (strcmp(tk->text, "}") == 0 || strcmp(tk->text, ")") == 0 || strcmp(tk->text, "]") == 0)) d--;
+        else if (d == 1 && strcmp(tk->text, "with") == 0) {
+          is_upd = 1;
+          break;
+        }
+        k++;
+      }
+    }
+    if (is_upd) {
+      Expr *e = new_expr(EK_REC_WITH, p);
+      p->pos++;
+      p_skip_nls(p);
+      e->a = parse_expr(p);
+      p_skip_nls(p);
+      p_expect(p, "with");
+      p_skip_nls(p);
+      while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+        char *fn;
+        Expr *fv;
+        p_skip_nls(p);
+        fn = p_ident(p);
+        p_expect(p, ":=");
+        p_skip_nls(p);
+        fv = parse_expr(p);
+        e->fnames = (char **)realloc(e->fnames, (e->nargs + 1u) * sizeof(char *));
+        e->args = (Expr **)realloc(e->args, (e->nargs + 1u) * sizeof(Expr *));
+        e->fnames[e->nargs] = fn;
+        e->args[e->nargs] = fv;
+        e->nargs++;
+        p_skip_nls(p);
+        if (!p_eat(p, ",")) break;
+        p_skip_nls(p);
+      }
+      p_expect(p, "}");
+      return e;
+    } else {
+      Expr *blk = new_expr(EK_BLOCK, p);
+      parse_block_stmts(p, &blk->stmts, &blk->nstmts);
+      return blk;
+    }
+  }
+  if (p_is(p, "∀") || p_is(p, "∃")) {
+    p->pos++;
+    while (!p_is(p, ",") && p_cur(p)->kind != TK_EOF) {
+      if (p_is(p, "(")) {
+        int d = 1;
+        p->pos++;
+        while (p->pos < p->len && d > 0) {
+          if (p_is(p, "(")) d++;
+          else if (p_is(p, ")")) d--;
+          p->pos++;
+        }
+      } else {
+        p->pos++;
+      }
+    }
+    p_expect(p, ",");
+    p_skip_nls(p);
+    return parse_expr(p);
+  }
+  if (t->kind == TK_SYM_NAME) {
+    Expr *e = new_expr(EK_SYM_VAR, p);
+    e->op = xstrdup(t->text);
+    p->pos++;
+    return e;
+  }
+  if (t->kind == TK_IDENT) {
+    Expr *e = new_expr(EK_VAR, p);
+    e->op = p_ident(p);
+    if (looks_like_record_lit(p)) {
+      e->kind = EK_REC;
+      p_expect(p, "{");
+      p_skip_nls(p);
+      while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+        char *fn;
+        Expr *fv;
+        p_skip_nls(p);
+        fn = p_ident(p);
+        p_expect(p, ":=");
+        p_skip_nls(p);
+        fv = parse_expr(p);
+        e->fnames = (char **)realloc(e->fnames, (e->nargs + 1u) * sizeof(char *));
+        e->args = (Expr **)realloc(e->args, (e->nargs + 1u) * sizeof(Expr *));
+        e->fnames[e->nargs] = fn;
+        e->args[e->nargs] = fv;
+        e->nargs++;
+        p_skip_nls(p);
+        if (!p_eat(p, ",")) break;
+        p_skip_nls(p);
+      }
+      p_expect(p, "}");
+    }
+    return e;
+  }
+  p_err(p, "expected expression");
+  return NULL;
+}
+
+static void skip_bracket_type_args(Parser *p) {
+  int d = 1;
+  p_expect(p, "[");
+  while (p->pos < p->len && d > 0) {
+    if (p_is(p, "[")) d++;
+    else if (p_is(p, "]")) d--;
+    p->pos++;
+  }
+}
+
+/* Heuristic: `[` is erased static type arguments (e.g. `all_distinct[Symbol]`, `Map.empty[K, V]`, `Set.empty[T]`, `map_opt_list[A, B]`)
+   when the base is `Map.empty`, `Set.empty`, `all_distinct`, or `map_opt_list`! */
+static int is_type_arg_base(const Expr *base) {
+  if (base->kind == EK_VAR &&
+      (strcmp(base->op, "all_distinct") == 0 || strcmp(base->op, "map_opt_list") == 0)) {
+    return 1;
+  }
+  if (base->kind == EK_FIELD && base->a->kind == EK_VAR &&
+      ((strcmp(base->a->op, "Map") == 0 && strcmp(base->op, "empty") == 0) ||
+       (strcmp(base->a->op, "Set") == 0 && strcmp(base->op, "empty") == 0))) {
+    return 1;
+  }
+  return 0;
+}
+
+static Expr *parse_postfix(Parser *p) {
+  Expr *e = parse_atom(p);
+  while (p_cur(p)->kind != TK_NL && p_cur(p)->kind != TK_EOF) {
+    if (p_eat(p, ".")) {
+      const Tok *nt = p_cur(p);
+      if (nt->kind == TK_INT) {
+        Expr *pe = new_expr(EK_TUPLE_PROJ, p);
+        pe->a = e;
+        pe->proj_idx = (size_t)strtoul(nt->text, NULL, 10);
+        p->pos++;
+        e = pe;
+      } else if (nt->kind == TK_IDENT) {
+        char *fname = p_ident(p);
+        /* Check if followed immediately by `[TypeArgs]` on Map.empty / Set.empty */
+        Expr *fe = new_expr(EK_FIELD, p);
+        fe->a = e;
+        fe->op = fname;
+        if (p_is(p, "[") && is_type_arg_base(fe)) {
+          skip_bracket_type_args(p);
+        }
+        if (p_is(p, "(")) {
+          Expr *mc = new_expr(EK_METHOD, p);
+          mc->a = e;
+          mc->op = xstrdup(fname);
+          p->pos++;
+          p_skip_nls(p);
+          while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+            int is_m = 0;
+            p_skip_nls(p);
+            if (p_eat(p, "mut")) is_m = 1;
+            mc->args = (Expr **)realloc(mc->args, (mc->nargs + 1u) * sizeof(Expr *));
+            mc->arg_mut = (int *)realloc(mc->arg_mut, (mc->nargs + 1u) * sizeof(int));
+            mc->arg_mut[mc->nargs] = is_m;
+            mc->args[mc->nargs] = parse_expr(p);
+            mc->nargs++;
+            p_skip_nls(p);
+            if (!p_eat(p, ",")) break;
+            p_skip_nls(p);
+          }
+          p_expect(p, ")");
+          free(fe->op);
+          free(fe);
+          e = mc;
+        } else {
+          e = fe;
+        }
+      } else {
+        p_err(p, "expected field/method name or tuple index after '.'");
+      }
+    } else if (p_is(p, "[") && p->pos > 0 && p_cur(p)->line == p->toks[p->pos - 1u].line) {
+      if (is_type_arg_base(e)) {
+        skip_bracket_type_args(p);
+      } else {
+        Expr *ie = new_expr(EK_INDEX, p);
+        p->pos++;
+        p_skip_nls(p);
+        ie->a = e;
+        ie->b = parse_expr(p);
+        p_skip_nls(p);
+        p_expect(p, "]");
+        e = ie;
+      }
+    } else if (p_is(p, "(") && p->pos > 0 && p_cur(p)->line == p->toks[p->pos - 1u].line) {
+      Expr *ce = new_expr(EK_CALL, p);
+      ce->a = e;
+      p->pos++;
+      p_skip_nls(p);
+      while (!p_is(p, ")") && p_cur(p)->kind != TK_EOF) {
+        int is_m = 0;
+        p_skip_nls(p);
+        if (p_eat(p, "mut")) is_m = 1;
+        ce->args = (Expr **)realloc(ce->args, (ce->nargs + 1u) * sizeof(Expr *));
+        ce->arg_mut = (int *)realloc(ce->arg_mut, (ce->nargs + 1u) * sizeof(int));
+        ce->arg_mut[ce->nargs] = is_m;
+        ce->args[ce->nargs] = parse_expr(p);
+        ce->nargs++;
+        p_skip_nls(p);
+        if (!p_eat(p, ",")) break;
+        p_skip_nls(p);
+      }
+      p_expect(p, ")");
+      e = ce;
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+static Expr *parse_prefix(Parser *p) {
+  if (p_eat(p, "¬")) {
+    Expr *e = new_expr(EK_UNOP, p);
+    e->op = xstrdup("¬");
+    e->a = parse_prefix(p);
+    return e;
+  }
+  if (p_eat(p, "-")) {
+    Expr *e = new_expr(EK_UNOP, p);
+    e->op = xstrdup("-");
+    e->a = parse_prefix(p);
+    return e;
+  }
+  return parse_postfix(p);
+}
+
+static Expr *parse_mul(Parser *p) {
+  Expr *e = parse_prefix(p);
+  while (p_is(p, "*") || p_is(p, "/") || p_is(p, "mod")) {
+    /* Careful: `/` at top of demand/def header is capability row `/ { ... }`, NOT division!
+       If token after `/` is `{`, stop! */
+    if (p_is(p, "/") && strcmp(p_peek(p, 1u)->text, "{") == 0) break;
+    {
+      Expr *b = new_expr(EK_BINOP, p);
+      b->op = xstrdup(p_cur(p)->text);
+      p->pos++;
+      p_skip_nls(p);
+      b->a = e;
+      b->b = parse_prefix(p);
+      e = b;
+    }
+  }
+  return e;
+}
+
+static Expr *parse_add(Parser *p) {
+  Expr *e = parse_mul(p);
+  while (p_is(p, "+") || p_is(p, "-")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    b->op = xstrdup(p_cur(p)->text);
+    p->pos++;
+    p_skip_nls(p);
+    b->a = e;
+    b->b = parse_mul(p);
+    e = b;
+  }
+  return e;
+}
+
+static Expr *parse_list_ops(Parser *p) {
+  Expr *e = parse_add(p);
+  if (p_eat(p, "::")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    p_skip_nls(p);
+    b->op = xstrdup("::");
+    b->a = e;
+    b->b = parse_list_ops(p); /* right-associative */
+    return b;
+  }
+  while (p_eat(p, "++")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    p_skip_nls(p);
+    b->op = xstrdup("++");
+    b->a = e;
+    b->b = parse_add(p);
+    e = b;
+  }
+  if (p_eat(p, "..")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    p_skip_nls(p);
+    b->op = xstrdup("..");
+    b->a = e;
+    b->b = parse_add(p);
+    e = b;
+  }
+  return e;
+}
+
+static Expr *parse_cmp(Parser *p) {
+  Expr *e = parse_list_ops(p);
+  while (p_is(p, "==") || p_is(p, "≠") || p_is(p, "<") ||
+         p_is(p, "≤") || p_is(p, ">") || p_is(p, "≥") || p_is(p, "∈")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    b->op = xstrdup(p_cur(p)->text);
+    p->pos++;
+    p_skip_nls(p);
+    b->a = e;
+    b->b = parse_list_ops(p);
+    e = b;
+  }
+  return e;
+}
+
+static Expr *parse_and(Parser *p) {
+  Expr *e = parse_cmp(p);
+  while (p_eat(p, "∧")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    p_skip_nls(p);
+    b->op = xstrdup("∧");
+    b->a = e;
+    b->b = parse_cmp(p);
+    e = b;
+  }
+  return e;
+}
+
+static Expr *parse_or(Parser *p) {
+  Expr *e = parse_and(p);
+  while (p_eat(p, "∨")) {
+    Expr *b = new_expr(EK_BINOP, p);
+    p_skip_nls(p);
+    b->op = xstrdup("∨");
+    b->a = e;
+    b->b = parse_and(p);
+    e = b;
+  }
+  return e;
+}
+
+static Expr *parse_imp(Parser *p) {
+  Expr *e = parse_or(p);
+  if (p_eat(p, "→") || p_eat(p, "↔")) {
+    const char *op = p->toks[p->pos - 1u].text;
+    Expr *b = new_expr(EK_BINOP, p);
+    p_skip_nls(p);
+    b->op = xstrdup(op);
+    b->a = e;
+    b->b = parse_imp(p);
+    return b;
+  }
+  return e;
+}
+
+static Expr *parse_expr(Parser *p) {
+  return parse_imp(p);
+}
+
+static Stmt *parse_stmt(Parser *p) {
+  p_skip_nls(p);
+  if (p_is(p, "let")) {
+    Stmt *s = new_stmt(SK_LET, p);
+    p->pos++;
+    s->let_pat = parse_pat(p);
+    if (p_eat(p, ":")) free(parse_type_str(p));
+    p_expect(p, "=");
+    p_skip_nls(p);
+    s->expr = parse_expr(p);
+    return s;
+  }
+  if (p_is(p, "var")) {
+    Stmt *s = new_stmt(SK_VAR, p);
+    p->pos++;
+    s->var_name = p_ident(p);
+    if (p_eat(p, ":")) free(parse_type_str(p));
+    p_expect(p, "=");
+    p_skip_nls(p);
+    s->expr = parse_expr(p);
+    return s;
+  }
+  if (p_is(p, "return")) {
+    Stmt *s = new_stmt(SK_RETURN, p);
+    p->pos++;
+    if (p_cur(p)->kind != TK_NL && !p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+      s->expr = parse_expr(p);
+    } else {
+      s->expr = new_expr(EK_UNIT, p);
+    }
+    return s;
+  }
+  if (p_is(p, "for")) {
+    Stmt *s = new_stmt(SK_FOR, p);
+    p->pos++;
+    s->var_name = p_ident(p);
+    p_expect(p, "in");
+    s->expr = parse_expr(p);
+    p_skip_nls(p);
+    parse_block_stmts(p, &s->body, &s->nbody);
+    return s;
+  }
+  if (p_is(p, "with")) {
+    Stmt *s = new_stmt(SK_WITH, p);
+    p->pos++;
+    if (p_cur(p)->kind != TK_SYM_NAME) p_err(p, "expected @HandlerName after 'with'");
+    s->handler_name = xstrdup(p_cur(p)->text);
+    p->pos++;
+    p_expect(p, "(");
+    p_expect(p, "mut");
+    s->handler_state_var = p_ident(p);
+    p_expect(p, ")");
+    p_skip_nls(p);
+    parse_block_stmts(p, &s->body, &s->nbody);
+    return s;
+  }
+  /* Statement-level `if cond { ... } [else ...]` vs expression `if cond then ... else ...` */
+  if (p_is(p, "if")) {
+    size_t save_p = p->pos;
+    Expr *cond;
+    p->pos++;
+    cond = parse_expr(p);
+    p_skip_nls(p);
+    if (p_is(p, "{")) {
+      /* Wait: if this `if ... { ... } else { ... }` is the LAST value expression of a block,
+         parsing it as EK_IF works for BOTH statement and value positions! Let's check:
+         an `if c { ... }` WITHOUT `else` has Unit value when used as statement!
+         EK_IF already handles `if c { ... } [else ...]` AND returns Unit if no `else`! */
+      p->pos = save_p;
+    } else {
+      p->pos = save_p;
+    }
+    (void)cond;
+  }
+  /* Check for MVS assignment `ident (.ident)* ("=" | "+=") expr` */
+  if (p_cur(p)->kind == TK_IDENT) {
+    size_t k = 1u;
+    while (strcmp(p_peek(p, k)->text, ".") == 0 && p_peek(p, k + 1u)->kind == TK_IDENT) {
+      k += 2u;
+    }
+    if (strcmp(p_peek(p, k)->text, "=") == 0 || strcmp(p_peek(p, k)->text, "+=") == 0) {
+      Stmt *s = new_stmt(SK_ASSIGN, p);
+      s->var_name = p_ident(p);
+      while (p_eat(p, ".")) {
+        char *fn = p_ident(p);
+        sl_push(&s->lval_fields, fn);
+        free(fn);
+      }
+      s->assign_op = xstrdup(p_cur(p)->text);
+      p->pos++;
+      p_skip_nls(p);
+      s->expr = parse_expr(p);
+      return s;
+    }
+  }
+  {
+    Stmt *s = new_stmt(SK_EXPR, p);
+    s->expr = parse_expr(p);
+    return s;
+  }
+}
+
+static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n) {
+  Stmt **ss = NULL;
+  size_t n = 0;
+  p_expect(p, "{");
+  p_skip_nls(p);
+  while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+    Stmt *s = parse_stmt(p);
+    ss = (Stmt **)realloc(ss, (n + 1u) * sizeof(Stmt *));
+    ss[n++] = s;
+    p_skip_nls(p);
+  }
+  p_expect(p, "}");
+  *out_s = ss;
+  *out_n = n;
+}
+
+static void parse_file_decls(Parser *p) {
+  p_skip_nls(p);
+  while (p_cur(p)->kind != TK_EOF) {
+    p_skip_nls(p);
+    if (p_cur(p)->kind == TK_EOF) break;
+
+    if (p_eat(p, "packed") || p_is(p, "type")) {
+      TypeDefInfo td;
+      memset(&td, 0, sizeof(td));
+      p_expect(p, "type");
+      td.name = p_ident(p);
+      skip_static_params(p);
+      p_skip_nls(p);
+      p_expect(p, "{");
+      p_skip_nls(p);
+      while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+        if (p_eat(p, "where")) {
+          (void)parse_expr(p);
+          p_skip_nls(p);
+          break;
+        }
+        {
+          char *fn = p_ident(p);
+          char *ft;
+          p_expect(p, ":");
+          ft = parse_type_str(p);
+          sl_push(&td.fnames, fn);
+          sl_push(&td.ftypes, ft);
+          free(fn);
+          free(ft);
+        }
+        p_skip_nls(p);
+      }
+      p_expect(p, "}");
+      g_types = (TypeDefInfo *)realloc(g_types, (g_ntypes + 1u) * sizeof(TypeDefInfo));
+      g_types[g_ntypes++] = td;
+      continue;
+    }
+
+    if (p_eat(p, "enum")) {
+      char *ename = p_ident(p);
+      skip_static_params(p);
+      p_skip_nls(p);
+      p_expect(p, "{");
+      p_skip_nls(p);
+      while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+        char *vname = p_ident(p);
+        size_t arity = 0;
+        Buf qn;
+        if (p_eat(p, "(")) {
+          FnParamInfo *ps = NULL;
+          parse_param_list(p, &ps, &arity);
+          p_expect(p, ")");
+          free(ps);
+        }
+        if (p_eat(p, "where")) {
+          (void)parse_expr(p);
+        }
+        buf_init(&qn);
+        buf_printf(&qn, "%s.%s", ename, vname);
+        add_enum_var(ename, vname, qn.data, arity);
+        free(qn.data);
+        free(vname);
+        p_skip_nls(p);
+      }
+      p_expect(p, "}");
+      free(ename);
+      continue;
+    }
+
+    if (p_eat(p, "capability")) {
+      char *cname = p_ident(p);
+      skip_static_params(p);
+      p_skip_nls(p);
+      p_expect(p, "{");
+      p_skip_nls(p);
+      while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+        FnParamInfo *ps = NULL;
+        size_t nps = 0;
+        char *mname;
+        if (!p_eat(p, "fn")) p_expect(p, "ctl");
+        mname = p_ident(p);
+        p_expect(p, "(");
+        parse_param_list(p, &ps, &nps);
+        p_expect(p, ")");
+        p_expect(p, "→");
+        free(parse_type_str(p));
+        g_cap_methods = (CapMethodInfo *)realloc(g_cap_methods, (g_ncap_methods + 1u) * sizeof(CapMethodInfo));
+        g_cap_methods[g_ncap_methods].cap_name = xstrdup(cname);
+        g_cap_methods[g_ncap_methods].method_name = mname;
+        g_cap_methods[g_ncap_methods].arity = nps;
+        g_ncap_methods++;
+        free(ps);
+        p_skip_nls(p);
+      }
+      p_expect(p, "}");
+      free(cname);
+      continue;
+    }
+
+    if (p_is(p, "total") || p_is(p, "handler")) {
+      HandlerDecl hd;
+      FnParamInfo *hps = NULL;
+      size_t nhps = 0;
+      memset(&hd, 0, sizeof(hd));
+      (void)p_eat(p, "total");
+      p_expect(p, "handler");
+      if (p_cur(p)->kind != TK_SYM_NAME) p_err(p, "expected @HandlerName");
+      hd.name = xstrdup(p_cur(p)->text);
+      p->pos++;
+      skip_static_params(p);
+      p_expect(p, "(");
+      parse_param_list(p, &hps, &nhps);
+      p_expect(p, ")");
+      hd.state_var = (nhps > 0) ? xstrdup(hps[0].name) : xstrdup("_st");
+      free(hps);
+      p_expect(p, "for");
+      hd.cap_name = p_ident(p);
+      p_skip_nls(p);
+      p_expect(p, "{");
+      p_skip_nls(p);
+      while (!p_is(p, "}") && p_cur(p)->kind != TK_EOF) {
+        HandlerMethod hm;
+        memset(&hm, 0, sizeof(hm));
+        if (!p_eat(p, "fn")) p_expect(p, "ctl");
+        hm.name = p_ident(p);
+        p_expect(p, "(");
+        parse_param_list(p, &hm.params, &hm.nparams);
+        p_expect(p, ")");
+        p_expect(p, "→");
+        free(parse_type_str(p));
+        p_skip_nls(p);
+        parse_block_stmts(p, &hm.body, &hm.nbody);
+        hd.methods = (HandlerMethod *)realloc(hd.methods, (hd.nmethods + 1u) * sizeof(HandlerMethod));
+        hd.methods[hd.nmethods++] = hm;
+        p_skip_nls(p);
+      }
+      p_expect(p, "}");
+      g_handlers = (HandlerDecl *)realloc(g_handlers, (g_nhandlers + 1u) * sizeof(HandlerDecl));
+      g_handlers[g_nhandlers++] = hd;
+      continue;
+    }
+
+    if (p_eat(p, "opaque") || p_is(p, "def")) {
+      DefDecl dd;
+      memset(&dd, 0, sizeof(dd));
+      dd.file = p_cur(p)->file;
+      dd.line = p_cur(p)->line;
+      p_expect(p, "def");
+      dd.name = p_path(p);
+      if (p_is(p, "static") || p_is(p, "[")) {
+        dd.is_generic = 1;
+        skip_static_params(p);
+      }
+      p_expect(p, "(");
+      parse_param_list(p, &dd.params, &dd.nparams);
+      p_expect(p, ")");
+      p_expect(p, "→");
+      free(parse_type_str(p));
+      p_skip_nls(p);
+      if (p_eat(p, "/")) {
+        int d = 1;
+        p_expect(p, "{");
+        while (p->pos < p->len && d > 0) {
+          if (p_is(p, "{")) d++;
+          else if (p_is(p, "}")) d--;
+          p->pos++;
+        }
+      }
+      p_skip_nls(p);
+      if (p_eat(p, "requires")) { (void)parse_expr(p); p_skip_nls(p); }
+      if (p_eat(p, "ensures"))  { (void)parse_expr(p); p_skip_nls(p); }
+      if (p_eat(p, "decreases")) { (void)parse_expr(p); p_skip_nls(p); }
+      p_skip_nls(p);
+      parse_block_stmts(p, &dd.body, &dd.nbody);
+      g_defs = (DefDecl *)realloc(g_defs, (g_ndefs + 1u) * sizeof(DefDecl));
+      g_defs[g_ndefs++] = dd;
+      continue;
+    }
+
+    if (p_eat(p, "demand")) {
+      if (p_eat(p, "def")) {
+        FnParamInfo *ps = NULL;
+        size_t nps = 0;
+        char *nm = p_path(p);
+        skip_static_params(p);
+        p_expect(p, "(");
+        parse_param_list(p, &ps, &nps);
+        p_expect(p, ")");
+        p_expect(p, "→");
+        free(parse_type_str(p));
+        if (p_eat(p, "/")) {
+          int d = 1;
+          p_expect(p, "{");
+          while (p->pos < p->len && d > 0) {
+            if (p_is(p, "{")) d++;
+            else if (p_is(p, "}")) d--;
+            p->pos++;
+          }
+        }
+        if (p_eat(p, "requires")) (void)parse_expr(p);
+        if (p_eat(p, "ensures")) (void)parse_expr(p);
+        free(nm);
+        free(ps);
+        continue;
+      }
+      if (p_eat(p, "fn")) {
+        DemandFnDecl df;
+        memset(&df, 0, sizeof(df));
+        if (p_cur(p)->kind != TK_SYM_NAME) p_err(p, "expected @name after 'demand fn'");
+        df.sym_name = xstrdup(p_cur(p)->text);
+        p->pos++;
+        skip_static_params(p);
+        p_expect(p, "(");
+        parse_param_list(p, &df.params, &df.nparams);
+        p_expect(p, ")");
+        p_expect(p, "→");
+        if (p_is(p, "(")) {
+          FnParamInfo *rps = NULL;
+          size_t nrps = 0;
+          p->pos++;
+          parse_param_list(p, &rps, &nrps);
+          p_expect(p, ")");
+          free(rps);
+        } else {
+          free(parse_type_str(p));
+        }
+        if (p_eat(p, "/")) {
+          int d = 1;
+          p_expect(p, "{");
+          while (p->pos < p->len && d > 0) {
+            if (p_is(p, "{")) d++;
+            else if (p_is(p, "}")) d--;
+            p->pos++;
+          }
+        }
+        p_skip_nls(p);
+        if (p_eat(p, "requires")) { (void)parse_expr(p); p_skip_nls(p); }
+        if (p_eat(p, "ensures"))  { (void)parse_expr(p); p_skip_nls(p); }
+        if (p_eat(p, "refines")) {
+          Expr *ref_e = parse_expr(p);
+          if (ref_e->kind == EK_CALL && ref_e->a->kind == EK_VAR) {
+            df.target_name = xstrdup(ref_e->a->op);
+          }
+          p_skip_nls(p);
+        }
+        if (p_eat(p, "meets")) {
+          while (p_cur(p)->kind != TK_NL && p_cur(p)->kind != TK_EOF) {
+            p->pos++;
+          }
+        }
+        g_demand_fns = (DemandFnDecl *)realloc(g_demand_fns, (g_ndemand_fns + 1u) * sizeof(DemandFnDecl));
+        g_demand_fns[g_ndemand_fns++] = df;
+        continue;
+      }
+
+      /* Property demand: `demand <prop> [(∀|∃) quant_binders]* [where <guard>] [needs ...]` */
+      {
+        DemandPropDecl dp;
+        memset(&dp, 0, sizeof(dp));
+        dp.file = p_cur(p)->file;
+        dp.line = p_cur(p)->line;
+        dp.prop = parse_expr(p);
+        p_skip_nls(p);
+        while (p_is(p, "∀") || p_is(p, "∃")) {
+          if (p_eat(p, "∃")) dp.is_exists = 1;
+          else p_expect(p, "∀");
+          while (1) {
+            int is_typed_group = 0;
+            p_skip_nls(p);
+            if (p_is(p, "(")) {
+              int d = 1;
+              size_t k = p->pos + 1u;
+              while (k < p->len && d > 0) {
+                if (p->toks[k].kind == TK_DELIM && strcmp(p->toks[k].text, "(") == 0) d++;
+                else if (p->toks[k].kind == TK_DELIM && strcmp(p->toks[k].text, ")") == 0) d--;
+                else if (d == 1 && strcmp(p->toks[k].text, ":") == 0) is_typed_group = 1;
+                k++;
+              }
+            }
+            if (is_typed_group) {
+              FnParamInfo *qps = NULL;
+              size_t nqps = 0, qi;
+              p_expect(p, "(");
+              parse_param_list(p, &qps, &nqps);
+              p_expect(p, ")");
+              for (qi = 0; qi < nqps; qi++) {
+                sl_push(&dp.var_names, qps[qi].name);
+                sl_push(&dp.var_types, qps[qi].type_str);
+              }
+              free(qps);
+            } else {
+              Pat *qp = parse_pat(p);
+              if (p_eat(p, "∈")) {
+                p_skip_nls(p);
+                dp.bound_pat = qp;
+                dp.bound_domain = parse_expr(p);
+              } else if (qp->kind == PK_VAR) {
+                char *vt = p_eat(p, ":") ? parse_type_str(p) : xstrdup("");
+                sl_push(&dp.var_names, qp->text);
+                sl_push(&dp.var_types, vt);
+                free(vt);
+              } else {
+                p_err(p, "expected '∈' after pattern in quantifier");
+              }
+            }
+            if (!p_eat(p, ",")) break;
+          }
+          p_skip_nls(p);
+        }
+        if (p_eat(p, "where")) {
+          p_skip_nls(p);
+          dp.guard = parse_expr(p);
+          p_skip_nls(p);
+        }
+        if (p_eat(p, "needs")) {
+          if (!p_eat(p, "proved")) {
+            (void)p_eat(p, "🎲");
+            if (p_is(p, "(")) {
+              int d = 1;
+              p->pos++;
+              while (p->pos < p->len && d > 0) {
+                if (p_is(p, "(")) d++;
+                else if (p_is(p, ")")) d--;
+                p->pos++;
+              }
+            }
+          }
+        }
+        g_demand_props = (DemandPropDecl *)realloc(g_demand_props, (g_ndemand_props + 1u) * sizeof(DemandPropDecl));
+        g_demand_props[g_ndemand_props++] = dp;
+        continue;
+      }
+    }
+
+    p_err(p, "unexpected top-level declaration");
+  }
+}
+
+/* ---- Local type inference for unannotated ∀/∃ binders ---- */
+
+static void set_inferred_type(DemandPropDecl *dp, const char *vname, const char *ty) {
+  size_t i;
+  if (!ty || !ty[0]) return;
+  for (i = 0; i < dp->var_names.len; i++) {
+    if (strcmp(dp->var_names.items[i], vname) == 0 && dp->var_types.items[i][0] == '\0') {
+      free(dp->var_types.items[i]);
+      dp->var_types.items[i] = xstrdup(ty);
+    }
+  }
+}
+
+static void infer_expr_types(DemandPropDecl *dp, const Expr *e) {
+  size_t i;
+  if (!e) return;
+  if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
+    const DemandFnDecl *df = find_demand_fn(e->a->op);
+    if (df) {
+      for (i = 0; i < e->nargs && i < df->nparams; i++) {
+        if (e->args[i]->kind == EK_VAR) {
+          set_inferred_type(dp, e->args[i]->op, df->params[i].type_str);
+        }
+      }
+    }
+  }
+  if (e->kind == EK_CALL && e->a->kind == EK_VAR) {
+    const DefDecl *dd = find_def(e->a->op);
+    if (dd) {
+      for (i = 0; i < e->nargs && i < dd->nparams; i++) {
+        if (e->args[i]->kind == EK_VAR) {
+          set_inferred_type(dp, e->args[i]->op, dd->params[i].type_str);
+        }
+      }
+    }
+  }
+  if (e->kind == EK_REC) {
+    const TypeDefInfo *td = find_type_def(e->op);
+    if (td) {
+      for (i = 0; i < e->nargs; i++) {
+        if (e->args[i]->kind == EK_VAR) {
+          size_t fi;
+          for (fi = 0; fi < td->fnames.len; fi++) {
+            if (strcmp(td->fnames.items[fi], e->fnames[i]) == 0) {
+              set_inferred_type(dp, e->args[i]->op, td->ftypes.items[fi]);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (e->kind == EK_FIELD && e->a->kind == EK_VAR) {
+    /* If only one type has field `e->op`, infer it! */
+    const char *found_t = NULL;
+    int matches = 0;
+    size_t ti, fi;
+    for (ti = 0; ti < g_ntypes; ti++) {
+      for (fi = 0; fi < g_types[ti].fnames.len; fi++) {
+        if (strcmp(g_types[ti].fnames.items[fi], e->op) == 0) {
+          found_t = g_types[ti].name;
+          matches++;
+        }
+      }
+    }
+    if (matches == 1 && found_t) {
+      set_inferred_type(dp, e->a->op, found_t);
+    }
+  }
+  if (e->kind == EK_INDEX && e->b->kind == EK_VAR) {
+    set_inferred_type(dp, e->b->op, "Nat");
+  }
+  if (e->kind == EK_BINOP &&
+      (strcmp(e->op, "+") == 0 || strcmp(e->op, "-") == 0 || strcmp(e->op, "*") == 0 ||
+       strcmp(e->op, "<") == 0 || strcmp(e->op, "≤") == 0 || strcmp(e->op, ">") == 0 ||
+       strcmp(e->op, "≥") == 0)) {
+    if (e->a->kind == EK_VAR) set_inferred_type(dp, e->a->op, "Nat");
+    if (e->b->kind == EK_VAR) set_inferred_type(dp, e->b->op, "Nat");
+  }
+  if (e->kind == EK_UNOP && strcmp(e->op, "¬") == 0 && e->a->kind == EK_VAR) {
+    set_inferred_type(dp, e->a->op, "Bool");
+  }
+  infer_expr_types(dp, e->a);
+  infer_expr_types(dp, e->b);
+  infer_expr_types(dp, e->c);
+  for (i = 0; i < e->nargs; i++) infer_expr_types(dp, e->args[i]);
+  for (i = 0; i < e->narms; i++) infer_expr_types(dp, e->arms[i].body);
+  for (i = 0; i < e->nstmts; i++) {
+    infer_expr_types(dp, e->stmts[i]->expr);
+    infer_expr_types(dp, e->stmts[i]->expr2);
+  }
+}
+
+/* ---- Pass 2: C99 Code Generation ---- */
+
+static void emit_mangled(Buf *b, const char *s) {
+  while (*s) {
+    if (*s == '.') buf_puts(b, "__");
+    else buf_put(b, s, 1u);
+    s++;
+  }
+}
+
+static void emit_c_str(Buf *b, const char *s) {
+  buf_puts(b, "\"");
+  while (*s) {
+    unsigned char c = (unsigned char)*s++;
+    if (c == '"') buf_puts(b, "\\\"");
+    else if (c == '\\') buf_puts(b, "\\\\");
+    else if (c == '\n') buf_puts(b, "\\n");
+    else if (c == '\t') buf_puts(b, "\\t");
+    else if (c < 32u || c >= 127u) buf_printf(b, "\\%03o", (unsigned)c);
+    else buf_put(b, (const char *)&c, 1u);
+  }
+  buf_puts(b, "\"");
+}
+
+typedef struct CodeGen {
+  Buf hoisted;   /* hoisted closure functions */
+  size_t tmp_id;
+  size_t clos_id;
+  int has_with;
+  StrList scope_vars;
+  StrList mut_ptr_vars; /* variables represented as `LemVal *lv_foo` */
+} CodeGen;
+
+static size_t cg_fresh(CodeGen *cg) {
+  return ++cg->tmp_id;
+}
+
+static int cg_in_scope(const CodeGen *cg, const char *v) {
+  return sl_contains(&cg->scope_vars, v) || sl_contains(&cg->mut_ptr_vars, v);
+}
+
+static int cg_is_mut_ptr(const CodeGen *cg, const char *v) {
+  return sl_contains(&cg->mut_ptr_vars, v);
+}
+
+static void collect_pat_vars(const Pat *pt, StrList *out) {
+  size_t i;
+  if (!pt) return;
+  if (pt->kind == PK_VAR) {
+    if (!sl_contains(out, pt->text)) sl_push(out, pt->text);
+  }
+  for (i = 0; i < pt->nsubs; i++) collect_pat_vars(pt->subs[i], out);
+}
+
+static void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs);
+static void collect_free_vars_stmts(Stmt *const *ss, size_t n, const CodeGen *outer, StrList *bound, StrList *fvs) {
+  size_t i, j;
+  for (i = 0; i < n; i++) {
+    const Stmt *s = ss[i];
+    collect_free_vars_expr(s->expr, outer, bound, fvs);
+    collect_free_vars_expr(s->expr2, outer, bound, fvs);
+    if (s->kind == SK_LET) collect_pat_vars(s->let_pat, bound);
+    if (s->kind == SK_VAR && !sl_contains(bound, s->var_name)) sl_push(bound, s->var_name);
+    if (s->kind == SK_ASSIGN && cg_in_scope(outer, s->var_name) &&
+        !sl_contains(bound, s->var_name) && !sl_contains(fvs, s->var_name)) {
+      sl_push(fvs, s->var_name);
+    }
+    if (s->kind == SK_FOR) {
+      size_t old_len = bound->len;
+      sl_push(bound, s->var_name);
+      collect_free_vars_stmts(s->body, s->nbody, outer, bound, fvs);
+      for (j = old_len; j < bound->len; j++) free(bound->items[j]);
+      bound->len = old_len;
+    } else if (s->nbody > 0) {
+      collect_free_vars_stmts(s->body, s->nbody, outer, bound, fvs);
+    }
+  }
+}
+
+static void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs) {
+  size_t i, j;
+  if (!e) return;
+  if (e->kind == EK_VAR) {
+    if (cg_in_scope(outer, e->op) && !sl_contains(bound, e->op) && !sl_contains(fvs, e->op)) {
+      sl_push(fvs, e->op);
+    }
+    return;
+  }
+  if (e->kind == EK_FUN) {
+    StrList b2;
+    memset(&b2, 0, sizeof(b2));
+    for (i = 0; i < bound->len; i++) sl_push(&b2, bound->items[i]);
+    for (i = 0; i < e->fun_params.len; i++) sl_push(&b2, e->fun_params.items[i]);
+    collect_free_vars_expr(e->a, outer, &b2, fvs);
+    for (i = 0; i < b2.len; i++) free(b2.items[i]);
+    free(b2.items);
+    return;
+  }
+  if (e->kind == EK_MATCH) {
+    collect_free_vars_expr(e->a, outer, bound, fvs);
+    for (i = 0; i < e->narms; i++) {
+      StrList b2;
+      memset(&b2, 0, sizeof(b2));
+      for (j = 0; j < bound->len; j++) sl_push(&b2, bound->items[j]);
+      for (j = 0; j < e->arms[i].npats; j++) collect_pat_vars(e->arms[i].pats[j], &b2);
+      collect_free_vars_expr(e->arms[i].body, outer, &b2, fvs);
+      for (j = 0; j < b2.len; j++) free(b2.items[j]);
+      free(b2.items);
+    }
+    return;
+  }
+  if (e->kind == EK_BLOCK) {
+    StrList b2;
+    memset(&b2, 0, sizeof(b2));
+    for (i = 0; i < bound->len; i++) sl_push(&b2, bound->items[i]);
+    collect_free_vars_stmts(e->stmts, e->nstmts, outer, &b2, fvs);
+    for (i = 0; i < b2.len; i++) free(b2.items[i]);
+    free(b2.items);
+    return;
+  }
+  collect_free_vars_expr(e->a, outer, bound, fvs);
+  collect_free_vars_expr(e->b, outer, bound, fvs);
+  collect_free_vars_expr(e->c, outer, bound, fvs);
+  for (i = 0; i < e->nargs; i++) collect_free_vars_expr(e->args[i], outer, bound, fvs);
+}
+
+static void emit_pat_cond(Buf *out, const Pat *pt, const char *val_c) {
+  size_t i;
+  switch (pt->kind) {
+    case PK_WILD:
+    case PK_VAR:
+      buf_puts(out, "1");
+      break;
+    case PK_BOOL:
+      buf_printf(out, "((%s).tag == LEM_BOOL && (%s).v.b == %s)", val_c, val_c, pt->text);
+      break;
+    case PK_INT:
+      buf_printf(out, "lem_val_eq((%s), lem_mk_int_str(", val_c);
+      emit_c_str(out, pt->text);
+      buf_puts(out, "))");
+      break;
+    case PK_STR:
+      buf_printf(out, "lem_val_eq((%s), lem_mk_str(", val_c);
+      emit_c_str(out, pt->text);
+      buf_puts(out, "))");
+      break;
+    case PK_SYMLIT:
+      buf_printf(out, "((%s).tag == LEM_SYM && (%s).v.sym == lem_intern_sym(", val_c, val_c);
+      emit_c_str(out, pt->text);
+      buf_puts(out, "))");
+      break;
+    case PK_TUPLE:
+      buf_printf(out, "((%s).tag == LEM_TUPLE && (%s).v.seq->len == %luu",
+                 val_c, val_c, (unsigned long)pt->nsubs);
+      for (i = 0; i < pt->nsubs; i++) {
+        char sub_c[256];
+        snprintf(sub_c, sizeof(sub_c), "(%s).v.seq->items[%luu]", val_c, (unsigned long)i);
+        buf_puts(out, " && ");
+        emit_pat_cond(out, pt->subs[i], sub_c);
+      }
+      buf_puts(out, ")");
+      break;
+    case PK_LIST:
+      buf_printf(out, "((%s).tag == LEM_LIST && (%s).v.seq->len == %luu",
+                 val_c, val_c, (unsigned long)pt->nsubs);
+      for (i = 0; i < pt->nsubs; i++) {
+        char sub_c[256];
+        snprintf(sub_c, sizeof(sub_c), "(%s).v.seq->items[%luu]", val_c, (unsigned long)i);
+        buf_puts(out, " && ");
+        emit_pat_cond(out, pt->subs[i], sub_c);
+      }
+      buf_puts(out, ")");
+      break;
+    case PK_CONS: {
+      char hc[256], tc[256];
+      snprintf(hc, sizeof(hc), "(%s).v.seq->items[0]", val_c);
+      snprintf(tc, sizeof(tc), "lem_list_slice((%s), lem_mk_u64(1u), lem_list_len((%s)))", val_c, val_c);
+      buf_printf(out, "((%s).tag == LEM_LIST && (%s).v.seq->len >= 1u && ", val_c, val_c);
+      emit_pat_cond(out, pt->subs[0], hc);
+      buf_puts(out, " && ");
+      emit_pat_cond(out, pt->subs[1], tc);
+      buf_puts(out, ")");
+      break;
+    }
+    case PK_CTOR:
+      buf_printf(out, "((%s).tag == LEM_ENUM && (%s).v.en->var_sym == lem_intern_sym(", val_c, val_c);
+      emit_c_str(out, pt->text);
+      buf_printf(out, ") && (%s).v.en->nargs == %luu", val_c, (unsigned long)pt->nsubs);
+      for (i = 0; i < pt->nsubs; i++) {
+        char sub_c[256];
+        snprintf(sub_c, sizeof(sub_c), "(%s).v.en->args[%luu]", val_c, (unsigned long)i);
+        buf_puts(out, " && ");
+        emit_pat_cond(out, pt->subs[i], sub_c);
+      }
+      buf_puts(out, ")");
+      break;
+  }
+}
+
+static void emit_pat_binds(CodeGen *cg, Buf *stmts, const Pat *pt, const char *val_c) {
+  size_t i;
+  switch (pt->kind) {
+    case PK_VAR:
+      buf_puts(stmts, "LemVal lv_");
+      emit_mangled(stmts, pt->text);
+      buf_printf(stmts, " = (%s);\n(void)lv_", val_c);
+      emit_mangled(stmts, pt->text);
+      buf_puts(stmts, ";\n");
+      if (!sl_contains(&cg->scope_vars, pt->text)) {
+        sl_push(&cg->scope_vars, pt->text);
+      }
+      break;
+    case PK_TUPLE:
+    case PK_LIST:
+      for (i = 0; i < pt->nsubs; i++) {
+        size_t tid = cg_fresh(cg);
+        char sub_c[64];
+        snprintf(sub_c, sizeof(sub_c), "_pt_%lu", (unsigned long)tid);
+        buf_printf(stmts, "LemVal %s = (%s).v.seq->items[%luu];\n(void)%s;\n",
+                   sub_c, val_c, (unsigned long)i, sub_c);
+        emit_pat_binds(cg, stmts, pt->subs[i], sub_c);
+      }
+      break;
+    case PK_CONS: {
+      size_t hid = cg_fresh(cg), tid = cg_fresh(cg);
+      char hc[64], tc[64];
+      snprintf(hc, sizeof(hc), "_ph_%lu", (unsigned long)hid);
+      snprintf(tc, sizeof(tc), "_ptl_%lu", (unsigned long)tid);
+      buf_printf(stmts, "LemVal %s = (%s).v.seq->items[0];\n(void)%s;\n", hc, val_c, hc);
+      buf_printf(stmts, "LemVal %s = lem_list_slice((%s), lem_mk_u64(1u), lem_list_len((%s)));\n(void)%s;\n",
+                 tc, val_c, val_c, tc);
+      emit_pat_binds(cg, stmts, pt->subs[0], hc);
+      emit_pat_binds(cg, stmts, pt->subs[1], tc);
+      break;
+    }
+    case PK_CTOR:
+      for (i = 0; i < pt->nsubs; i++) {
+        size_t tid = cg_fresh(cg);
+        char sub_c[64];
+        snprintf(sub_c, sizeof(sub_c), "_pc_%lu", (unsigned long)tid);
+        buf_printf(stmts, "LemVal %s = (%s).v.en->args[%luu];\n(void)%s;\n",
+                   sub_c, val_c, (unsigned long)i, sub_c);
+        emit_pat_binds(cg, stmts, pt->subs[i], sub_c);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e);
+static void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var);
+
+static char *qual_expr_name(const Expr *e) {
+  if (e->kind == EK_VAR) return xstrdup(e->op);
+  if (e->kind == EK_FIELD && e->a->kind == EK_VAR) {
+    Buf b;
+    buf_init(&b);
+    buf_printf(&b, "%s.%s", e->a->op, e->op);
+    return b.data;
+  }
+  return NULL;
+}
+
+static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
+  Buf res;
+  size_t i;
+  buf_init(&res);
+
+  switch (e->kind) {
+    case EK_UNIT:
+      buf_puts(&res, "lem_mk_unit()");
+      return res.data;
+    case EK_BOOL:
+      buf_printf(&res, "lem_mk_bool(%s)", e->op);
+      return res.data;
+    case EK_INT:
+      buf_puts(&res, "lem_mk_int_str(");
+      emit_c_str(&res, e->op);
+      buf_puts(&res, ")");
+      return res.data;
+    case EK_STR: {
+      size_t slen = strlen(e->op);
+      if (slen > 256u) {
+        size_t tid = cg_fresh(cg), si;
+        buf_printf(stmts, "static const char _sb_%lu[%luu] = {", (unsigned long)tid, (unsigned long)(slen + 1u));
+        for (si = 0; si < slen; si++) {
+          if (si > 0) buf_puts(stmts, ",");
+          buf_printf(stmts, "%d", (int)(unsigned char)e->op[si]);
+        }
+        buf_puts(stmts, ",0};\n");
+        buf_printf(&res, "lem_mk_str_n(_sb_%lu, %luu)", (unsigned long)tid, (unsigned long)slen);
+        return res.data;
+      }
+      buf_printf(&res, "lem_mk_str_n(");
+      emit_c_str(&res, e->op);
+      buf_printf(&res, ", %luu)", (unsigned long)slen);
+      return res.data;
+    }
+    case EK_SYMLIT:
+      buf_puts(&res, "lem_mk_sym(");
+      emit_c_str(&res, e->op);
+      buf_puts(&res, ")");
+      return res.data;
+    case EK_SYM_VAR:
+      fprintf(stderr, "%s:%d: bare @%s value reference unsupported without call\n", e->file, e->line, e->op);
+      exit(1);
+    case EK_VAR:
+      if (cg_is_mut_ptr(cg, e->op)) {
+        buf_puts(&res, "(*lv_");
+        emit_mangled(&res, e->op);
+        buf_puts(&res, ")");
+        return res.data;
+      }
+      if (cg_in_scope(cg, e->op)) {
+        buf_puts(&res, "lv_");
+        emit_mangled(&res, e->op);
+        return res.data;
+      }
+      if (strcmp(e->op, "none") == 0) {
+        buf_puts(&res, "lem_mk_none()");
+        return res.data;
+      }
+      if (find_enum_var(e->op)) {
+        buf_puts(&res, "lem_mk_enum(lem_intern_sym(");
+        emit_c_str(&res, e->op);
+        buf_puts(&res, "), 0u, NULL)");
+        return res.data;
+      }
+      if (find_def(e->op)) {
+        const DefDecl *dd = find_def(e->op);
+        size_t cid = ++cg->clos_id;
+        buf_printf(&cg->hoisted,
+                   "static LemVal lem_clos_fn_%lu(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
+                   "(void)lem_env; (void)lem_nargs; (void)lem_args;\nreturn lem_fn_",
+                   (unsigned long)cid);
+        emit_mangled(&cg->hoisted, dd->name);
+        buf_puts(&cg->hoisted, "(");
+        for (i = 0; i < dd->nparams; i++) {
+          if (i > 0) buf_puts(&cg->hoisted, ", ");
+          buf_printf(&cg->hoisted, "lem_args[%luu]", (unsigned long)i);
+        }
+        buf_puts(&cg->hoisted, ");\n}\n\n");
+        buf_printf(&res, "lem_mk_clos(lem_clos_fn_%lu, 0u, NULL)", (unsigned long)cid);
+        return res.data;
+      }
+      fprintf(stderr, "%s:%d: unbound variable '%s'\n", e->file, e->line, e->op);
+      exit(1);
+
+    case EK_TUPLE:
+    case EK_LIST: {
+      size_t tid = cg_fresh(cg);
+      if (e->nargs == 0) {
+        buf_printf(stmts, "LemVal _sq_%lu = %s(0u, NULL);\n",
+                   (unsigned long)tid, (e->kind == EK_TUPLE) ? "lem_mk_tuple" : "lem_mk_list");
+      } else {
+        buf_printf(stmts, "LemVal _sqa_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+        for (i = 0; i < e->nargs; i++) {
+          char * sub = emit_expr(cg, stmts, e->args[i]);
+          buf_printf(stmts, "_sqa_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, sub);
+          free(sub);
+        }
+        buf_printf(stmts, "LemVal _sq_%lu = %s(%luu, _sqa_%lu);\n",
+                   (unsigned long)tid,
+                   (e->kind == EK_TUPLE) ? "lem_mk_tuple" : "lem_mk_list",
+                   (unsigned long)e->nargs, (unsigned long)tid);
+      }
+      buf_printf(&res, "_sq_%lu", (unsigned long)tid);
+      return res.data;
+    }
+
+    case EK_REC: {
+      size_t tid = cg_fresh(cg);
+      if (e->nargs == 0) {
+        buf_printf(stmts, "LemVal _rc_%lu = lem_mk_rec(lem_intern_sym(", (unsigned long)tid);
+        emit_c_str(stmts, e->op);
+        buf_puts(stmts, "), 0u, NULL, NULL);\n");
+      } else {
+        buf_printf(stmts, "uint32_t _rcn_%lu[%luu];\nLemVal _rcv_%lu[%luu];\n",
+                   (unsigned long)tid, (unsigned long)e->nargs,
+                   (unsigned long)tid, (unsigned long)e->nargs);
+        for (i = 0; i < e->nargs; i++) {
+          char *fv = emit_expr(cg, stmts, e->args[i]);
+          buf_printf(stmts, "_rcn_%lu[%luu] = lem_intern_sym(", (unsigned long)tid, (unsigned long)i);
+          emit_c_str(stmts, e->fnames[i]);
+          buf_puts(stmts, ");\n");
+          buf_printf(stmts, "_rcv_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, fv);
+          free(fv);
+        }
+        buf_printf(stmts, "LemVal _rc_%lu = lem_mk_rec(lem_intern_sym(", (unsigned long)tid);
+        emit_c_str(stmts, e->op);
+        buf_printf(stmts, "), %luu, _rcn_%lu, _rcv_%lu);\n",
+                   (unsigned long)e->nargs, (unsigned long)tid, (unsigned long)tid);
+      }
+      buf_printf(&res, "_rc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+
+    case EK_REC_WITH: {
+      size_t tid = cg_fresh(cg);
+      char *base_c = emit_expr(cg, stmts, e->a);
+      buf_printf(stmts, "LemVal _rwb_%lu = %s;\n", (unsigned long)tid, base_c);
+      free(base_c);
+      buf_printf(stmts, "uint32_t _rwn_%lu[%luu];\nLemVal _rwv_%lu[%luu];\n",
+                 (unsigned long)tid, (unsigned long)e->nargs,
+                 (unsigned long)tid, (unsigned long)e->nargs);
+      for (i = 0; i < e->nargs; i++) {
+        char *fv = emit_expr(cg, stmts, e->args[i]);
+        buf_printf(stmts, "_rwn_%lu[%luu] = lem_intern_sym(", (unsigned long)tid, (unsigned long)i);
+        emit_c_str(stmts, e->fnames[i]);
+        buf_puts(stmts, ");\n");
+        buf_printf(stmts, "_rwv_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, fv);
+        free(fv);
+      }
+      buf_printf(stmts, "LemVal _rw_%lu = lem_rec_with(_rwb_%lu, %luu, _rwn_%lu, _rwv_%lu);\n",
+                 (unsigned long)tid, (unsigned long)tid, (unsigned long)e->nargs,
+                 (unsigned long)tid, (unsigned long)tid);
+      buf_printf(&res, "_rw_%lu", (unsigned long)tid);
+      return res.data;
+    }
+
+    case EK_FIELD: {
+      char *q = qual_expr_name(e);
+      if (q) {
+        if (strcmp(q, "Map.empty") == 0) {
+          free(q);
+          buf_puts(&res, "lem_map_empty()");
+          return res.data;
+        }
+        if (strcmp(q, "Set.empty") == 0) {
+          free(q);
+          buf_puts(&res, "lem_set_empty()");
+          return res.data;
+        }
+        if (find_enum_var(q) && !cg_in_scope(cg, e->a->op)) {
+          buf_puts(&res, "lem_mk_enum(lem_intern_sym(");
+          emit_c_str(&res, q);
+          buf_puts(&res, "), 0u, NULL)");
+          free(q);
+          return res.data;
+        }
+        free(q);
+      }
+      {
+        char *ac = emit_expr(cg, stmts, e->a);
+        if (strcmp(e->op, "length") == 0) {
+          buf_printf(&res, "lem_list_len(%s)", ac);
+        } else {
+          buf_printf(&res, "lem_rec_get(%s, lem_intern_sym(", ac);
+          emit_c_str(&res, e->op);
+          buf_puts(&res, "))");
+        }
+        free(ac);
+        return res.data;
+      }
+    }
+
+    case EK_TUPLE_PROJ: {
+      char *ac = emit_expr(cg, stmts, e->a);
+      buf_printf(&res, "lem_tuple_proj(%s, %luu)", ac, (unsigned long)e->proj_idx);
+      free(ac);
+      return res.data;
+    }
+
+    case EK_INDEX: {
+      size_t tid = cg_fresh(cg);
+      char *ac = emit_expr(cg, stmts, e->a);
+      char *bc = emit_expr(cg, stmts, e->b);
+      buf_printf(stmts, "LemVal _ix_%lu = lem_list_idx(%s, %s);\n", (unsigned long)tid, ac, bc);
+      free(ac);
+      free(bc);
+      buf_printf(&res, "_ix_%lu", (unsigned long)tid);
+      return res.data;
+    }
+
+    case EK_METHOD:
+    case EK_CALL: {
+      /* Distinguish:
+         1. Qualified built-ins: Int.ofNat, Int.natAbs, List.range, Map.*, Set.*, Result.Ok, Result.Err, some
+         2. Enum constructor calls: EnumName.VarName(...)
+         3. Capability calls: CapName.method(...)
+         4. Top-level def calls: def_name(...)
+         5. Postfix list methods: expr.map(fn), .foldl(fn, init), .filter(fn), .all(fn), .any(fn), .slice(lo, hi)
+         6. First-class closure call: f_var(...) */
+      size_t tid = cg_fresh(cg);
+      char *qname = NULL;
+      if (e->kind == EK_METHOD && e->a->kind == EK_VAR && !cg_in_scope(cg, e->a->op)) {
+        Buf qb;
+        buf_init(&qb);
+        buf_printf(&qb, "%s.%s", e->a->op, e->op);
+        qname = qb.data;
+      } else if (e->kind == EK_CALL) {
+        qname = qual_expr_name(e->a);
+      }
+
+      if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
+        const DemandFnDecl *df = find_demand_fn(e->a->op);
+        char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
+        for (i = 0; i < e->nargs; i++) {
+          if (df && i < df->nparams && df->params[i].is_mut) {
+            const char *vn = e->args[i]->op;
+            Buf pb;
+            buf_init(&pb);
+            if (cg_is_mut_ptr(cg, vn)) {
+              buf_puts(&pb, "lv_");
+              emit_mangled(&pb, vn);
+            } else {
+              buf_puts(&pb, "&lv_");
+              emit_mangled(&pb, vn);
+            }
+            arg_cs[i] = pb.data;
+          } else {
+            arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
+          }
+        }
+        buf_printf(stmts, "LemVal _mc_%lu = lem_demand_fn_", (unsigned long)tid);
+        emit_mangled(stmts, e->a->op);
+        buf_puts(stmts, "(");
+        for (i = 0; i < e->nargs; i++) {
+          if (i > 0) buf_puts(stmts, ", ");
+          buf_puts(stmts, arg_cs[i]);
+          free(arg_cs[i]);
+        }
+        buf_puts(stmts, ");\n");
+        free(arg_cs);
+        buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+        return res.data;
+      }
+
+      if (e->kind == EK_METHOD && !qname) {
+        char *rec_c = emit_expr(cg, stmts, e->a);
+        char *a0 = (e->nargs > 0) ? emit_expr(cg, stmts, e->args[0]) : NULL;
+        char *a1 = (e->nargs > 1) ? emit_expr(cg, stmts, e->args[1]) : NULL;
+        if (strcmp(e->op, "map") == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_map(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+        } else if (strcmp(e->op, "foldl") == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_foldl(%s, %s, %s);\n", (unsigned long)tid, rec_c, a0, a1);
+        } else if (strcmp(e->op, "filter") == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_filter(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+        } else if (strcmp(e->op, "all") == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_all(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+        } else if (strcmp(e->op, "any") == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_any(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+        } else if (strcmp(e->op, "slice") == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_slice(%s, %s, %s);\n", (unsigned long)tid, rec_c, a0, a1);
+        } else {
+          fprintf(stderr, "%s:%d: unknown postfix method .%s\n", e->file, e->line, e->op);
+          exit(1);
+        }
+        free(rec_c);
+        free(a0);
+        free(a1);
+        buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+        return res.data;
+      }
+
+      if (qname) {
+        /* Built-ins */
+        if (strcmp(qname, "some") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_mk_some(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "String.toBytes") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_str_to_bytes(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "String.fromBytes") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_str_from_bytes(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Int.ofNat") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_int_of_nat(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Int.natAbs") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_int_nat_abs(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "List.range") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_list_range(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Set.singleton") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_set_singleton(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Set.ofList") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_set_of_list(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Set.insert") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_set_insert(%s, %s);\n", (unsigned long)tid, a0, a1);
+          free(a0); free(a1); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Set.union") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_set_union(%s, %s);\n", (unsigned long)tid, a0, a1);
+          free(a0); free(a1); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Set.intersect") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_set_intersect(%s, %s);\n", (unsigned long)tid, a0, a1);
+          free(a0); free(a1); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Map.lookup") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_map_lookup(%s, %s);\n", (unsigned long)tid, a0, a1);
+          free(a0); free(a1); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Map.contains") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_map_contains(%s, %s);\n", (unsigned long)tid, a0, a1);
+          free(a0); free(a1); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Map.insert") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          char *a2 = emit_expr(cg, stmts, e->args[2]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_map_insert(%s, %s, %s);\n", (unsigned long)tid, a0, a1, a2);
+          free(a0); free(a1); free(a2); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Map.remove") == 0) {
+          char *a0 = emit_expr(cg, stmts, e->args[0]);
+          char *a1 = emit_expr(cg, stmts, e->args[1]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_map_remove(%s, %s);\n", (unsigned long)tid, a0, a1);
+          free(a0); free(a1); free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+
+        /* Enum constructor call (including Result.Ok / Result.Err) */
+        if (find_enum_var(qname)) {
+          if (e->nargs == 0) {
+            buf_printf(stmts, "LemVal _mc_%lu = lem_mk_enum(lem_intern_sym(", (unsigned long)tid);
+            emit_c_str(stmts, qname);
+            buf_puts(stmts, "), 0u, NULL);\n");
+          } else {
+            buf_printf(stmts, "LemVal _ea_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+            for (i = 0; i < e->nargs; i++) {
+              char *ai = emit_expr(cg, stmts, e->args[i]);
+              buf_printf(stmts, "_ea_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
+              free(ai);
+            }
+            buf_printf(stmts, "LemVal _mc_%lu = lem_mk_enum(lem_intern_sym(", (unsigned long)tid);
+            emit_c_str(stmts, qname);
+            buf_printf(stmts, "), %luu, _ea_%lu);\n", (unsigned long)e->nargs, (unsigned long)tid);
+          }
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+
+        /* Capability call `CapName.method(args)` */
+        if (e->kind == EK_METHOD && find_cap_method(e->a->op, e->op)) {
+          if (e->nargs == 0) {
+            buf_printf(stmts, "LemVal _mc_%lu = lem_cap_call(lem_intern_sym(", (unsigned long)tid);
+            emit_c_str(stmts, e->a->op);
+            buf_puts(stmts, "), lem_intern_sym(");
+            emit_c_str(stmts, e->op);
+            buf_puts(stmts, "), 0u, NULL);\n");
+          } else {
+            buf_printf(stmts, "LemVal _ca_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+            for (i = 0; i < e->nargs; i++) {
+              char *ai = emit_expr(cg, stmts, e->args[i]);
+              buf_printf(stmts, "_ca_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
+              free(ai);
+            }
+            buf_printf(stmts, "LemVal _mc_%lu = lem_cap_call(lem_intern_sym(", (unsigned long)tid);
+            emit_c_str(stmts, e->a->op);
+            buf_puts(stmts, "), lem_intern_sym(");
+            emit_c_str(stmts, e->op);
+            buf_printf(stmts, "), %luu, _ca_%lu);\n", (unsigned long)e->nargs, (unsigned long)tid);
+          }
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+
+        /* Top-level def call */
+        if (!cg_in_scope(cg, qname) && find_def(qname)) {
+          const DefDecl *dd = find_def(qname);
+          char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
+          for (i = 0; i < e->nargs; i++) {
+            if (i < dd->nparams && dd->params[i].is_mut) {
+              /* Pass pointer to mut variable */
+              const char *vn = e->args[i]->op;
+              Buf pb;
+              buf_init(&pb);
+              if (cg_is_mut_ptr(cg, vn)) {
+                buf_puts(&pb, "lv_");
+                emit_mangled(&pb, vn);
+              } else {
+                buf_puts(&pb, "&lv_");
+                emit_mangled(&pb, vn);
+              }
+              arg_cs[i] = pb.data;
+            } else {
+              arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
+            }
+          }
+          buf_printf(stmts, "LemVal _mc_%lu = lem_fn_", (unsigned long)tid);
+          emit_mangled(stmts, qname);
+          buf_puts(stmts, "(");
+          for (i = 0; i < e->nargs; i++) {
+            if (i > 0) buf_puts(stmts, ", ");
+            buf_puts(stmts, arg_cs[i]);
+            free(arg_cs[i]);
+          }
+          buf_puts(stmts, ");\n");
+          free(arg_cs);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        free(qname);
+      }
+
+      /* Closure call `f_expr(args)` */
+      {
+        char *fn_c = emit_expr(cg, stmts, e->a);
+        if (e->nargs == 0) {
+          buf_printf(stmts, "LemVal _mc_%lu = lem_call_clos(%s, 0u, NULL);\n", (unsigned long)tid, fn_c);
+        } else {
+          buf_printf(stmts, "LemVal _cla_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+          for (i = 0; i < e->nargs; i++) {
+            char *ai = emit_expr(cg, stmts, e->args[i]);
+            buf_printf(stmts, "_cla_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
+            free(ai);
+          }
+          buf_printf(stmts, "LemVal _mc_%lu = lem_call_clos(%s, %luu, _cla_%lu);\n",
+                     (unsigned long)tid, fn_c, (unsigned long)e->nargs, (unsigned long)tid);
+        }
+        free(fn_c);
+        buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+        return res.data;
+      }
+    }
+
+    case EK_UNOP: {
+      char *ac = emit_expr(cg, stmts, e->a);
+      if (strcmp(e->op, "¬") == 0) {
+        buf_printf(&res, "lem_mk_bool(!(%s).v.b)", ac);
+      } else {
+        buf_printf(&res, "lem_int_neg(%s)", ac);
+      }
+      free(ac);
+      return res.data;
+    }
+
+    case EK_BINOP: {
+      size_t tid = cg_fresh(cg);
+      if (strcmp(e->op, "∧") == 0) {
+        char *ac = emit_expr(cg, stmts, e->a);
+        buf_printf(stmts, "LemVal _and_%lu = lem_mk_bool(0);\nif ((%s).v.b) {\n", (unsigned long)tid, ac);
+        free(ac);
+        {
+          char *bc = emit_expr(cg, stmts, e->b);
+          buf_printf(stmts, "_and_%lu = lem_mk_bool((%s).v.b);\n}\n", (unsigned long)tid, bc);
+          free(bc);
+        }
+        buf_printf(&res, "_and_%lu", (unsigned long)tid);
+        return res.data;
+      }
+      if (strcmp(e->op, "∨") == 0 || strcmp(e->op, "→") == 0) {
+        int is_imp = (strcmp(e->op, "→") == 0);
+        char *ac = emit_expr(cg, stmts, e->a);
+        buf_printf(stmts, "LemVal _or_%lu = lem_mk_bool(1);\nif (%s(%s).v.b) {\n",
+                   (unsigned long)tid, is_imp ? "" : "!", ac);
+        free(ac);
+        {
+          char *bc = emit_expr(cg, stmts, e->b);
+          buf_printf(stmts, "_or_%lu = lem_mk_bool((%s).v.b);\n}\n", (unsigned long)tid, bc);
+          free(bc);
+        }
+        buf_printf(&res, "_or_%lu", (unsigned long)tid);
+        return res.data;
+      }
+      {
+        char *ac = emit_expr(cg, stmts, e->a);
+        char *bc = emit_expr(cg, stmts, e->b);
+        if (strcmp(e->op, "+") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_int_add(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "-") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_int_sub(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "*") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_int_mul(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "/") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_int_div(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "mod") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_int_mod(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "::") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_list_cons(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "++") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_concat(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "..") == 0) buf_printf(stmts, "LemVal _bo_%lu = lem_list_range2(%s, %s);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "==") == 0 || strcmp(e->op, "↔") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(lem_val_eq(%s, %s));\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "≠") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(!lem_val_eq(%s, %s));\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "<") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(lem_val_cmp(%s, %s) < 0);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "≤") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(lem_val_cmp(%s, %s) <= 0);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, ">") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(lem_val_cmp(%s, %s) > 0);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "≥") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(lem_val_cmp(%s, %s) >= 0);\n", (unsigned long)tid, ac, bc);
+        else if (strcmp(e->op, "∈") == 0)
+          buf_printf(stmts, "LemVal _bo_%lu = lem_mk_bool(lem_in_bool(%s, %s));\n", (unsigned long)tid, ac, bc);
+        else {
+          fprintf(stderr, "%s:%d: unhandled binop '%s'\n", e->file, e->line, e->op);
+          exit(1);
+        }
+        free(ac);
+        free(bc);
+        buf_printf(&res, "_bo_%lu", (unsigned long)tid);
+        return res.data;
+      }
+    }
+
+    case EK_IF: {
+      size_t tid = cg_fresh(cg);
+      char rvar[64];
+      char *cc = emit_expr(cg, stmts, e->a);
+      snprintf(rvar, sizeof(rvar), "_if_%lu", (unsigned long)tid);
+      buf_printf(stmts, "LemVal %s = lem_mk_unit();\nif ((%s).v.b) {\n", rvar, cc);
+      free(cc);
+      {
+        size_t old_sc = cg->scope_vars.len;
+        char *tc = emit_expr(cg, stmts, e->b);
+        buf_printf(stmts, "%s = %s;\n}\n", rvar, tc);
+        free(tc);
+        while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+      }
+      if (e->c) {
+        size_t old_sc = cg->scope_vars.len;
+        buf_puts(stmts, "else {\n");
+        {
+          char *ec = emit_expr(cg, stmts, e->c);
+          buf_printf(stmts, "%s = %s;\n}\n", rvar, ec);
+          free(ec);
+        }
+        while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+      }
+      buf_puts(&res, rvar);
+      return res.data;
+    }
+
+    case EK_MATCH: {
+      size_t tid = cg_fresh(cg);
+      char svar[64], rvar[64];
+      char *sc = emit_expr(cg, stmts, e->a);
+      snprintf(svar, sizeof(svar), "_ms_%lu", (unsigned long)tid);
+      snprintf(rvar, sizeof(rvar), "_mr_%lu", (unsigned long)tid);
+      buf_printf(stmts, "LemVal %s = %s;\nLemVal %s = lem_mk_unit();\n", svar, sc, rvar);
+      free(sc);
+      for (i = 0; i < e->narms; i++) {
+        size_t pi, old_sc = cg->scope_vars.len;
+        buf_printf(stmts, "%sif (", (i == 0) ? "" : "else ");
+        for (pi = 0; pi < e->arms[i].npats; pi++) {
+          if (pi > 0) buf_puts(stmts, " || ");
+          emit_pat_cond(stmts, e->arms[i].pats[pi], svar);
+        }
+        buf_puts(stmts, ") {\n");
+        if (e->arms[i].npats == 1u) {
+          emit_pat_binds(cg, stmts, e->arms[i].pats[0], svar);
+        }
+        {
+          char *bc = emit_expr(cg, stmts, e->arms[i].body);
+          buf_printf(stmts, "%s = %s;\n}\n", rvar, bc);
+          free(bc);
+        }
+        while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+      }
+      buf_printf(stmts, "else { fprintf(stderr, \"lemmy0: non-exhaustive match at %s:%d\\n\"); exit(2); }\n",
+                 e->file, e->line);
+      buf_puts(&res, rvar);
+      return res.data;
+    }
+
+    case EK_BLOCK: {
+      size_t tid = cg_fresh(cg);
+      char rvar[64];
+      size_t old_sc = cg->scope_vars.len;
+      snprintf(rvar, sizeof(rvar), "_blk_%lu", (unsigned long)tid);
+      buf_printf(stmts, "LemVal %s = lem_mk_unit();\n{\n", rvar);
+      emit_block_into(cg, stmts, e->stmts, e->nstmts, rvar);
+      buf_puts(stmts, "}\n");
+      while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+      buf_puts(&res, rvar);
+      return res.data;
+    }
+
+    case EK_FUN: {
+      size_t cid = ++cg->clos_id;
+      size_t tid = cg_fresh(cg);
+      StrList bound, fvs;
+      CodeGen sub_cg;
+      Buf fn_body;
+      char *body_c;
+      memset(&bound, 0, sizeof(bound));
+      memset(&fvs, 0, sizeof(fvs));
+      for (i = 0; i < e->fun_params.len; i++) sl_push(&bound, e->fun_params.items[i]);
+      collect_free_vars_expr(e->a, cg, &bound, &fvs);
+
+      memset(&sub_cg, 0, sizeof(sub_cg));
+      sub_cg.tmp_id = cg->tmp_id + 10000u;
+      sub_cg.clos_id = cg->clos_id;
+      buf_init(&sub_cg.hoisted);
+      for (i = 0; i < fvs.len; i++) sl_push(&sub_cg.scope_vars, fvs.items[i]);
+      for (i = 0; i < e->fun_params.len; i++) sl_push(&sub_cg.scope_vars, e->fun_params.items[i]);
+
+      buf_init(&fn_body);
+      buf_printf(&fn_body,
+                 "static LemVal lem_clos_fn_%lu(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
+                 "(void)lem_env; (void)lem_nargs; (void)lem_args;\n",
+                 (unsigned long)cid);
+      for (i = 0; i < fvs.len; i++) {
+        buf_puts(&fn_body, "LemVal lv_");
+        emit_mangled(&fn_body, fvs.items[i]);
+        buf_printf(&fn_body, " = lem_env[%luu]; (void)lv_", (unsigned long)i);
+        emit_mangled(&fn_body, fvs.items[i]);
+        buf_puts(&fn_body, ";\n");
+      }
+      for (i = 0; i < e->fun_params.len; i++) {
+        buf_puts(&fn_body, "LemVal lv_");
+        emit_mangled(&fn_body, e->fun_params.items[i]);
+        buf_printf(&fn_body, " = lem_args[%luu]; (void)lv_", (unsigned long)i);
+        emit_mangled(&fn_body, e->fun_params.items[i]);
+        buf_puts(&fn_body, ";\n");
+      }
+      body_c = emit_expr(&sub_cg, &fn_body, e->a);
+      buf_printf(&fn_body, "return %s;\n}\n\n", body_c);
+      free(body_c);
+
+      cg->clos_id = sub_cg.clos_id;
+      cg->tmp_id = sub_cg.tmp_id;
+      if (sub_cg.hoisted.len > 0) buf_put(&cg->hoisted, sub_cg.hoisted.data, sub_cg.hoisted.len);
+      buf_put(&cg->hoisted, fn_body.data, fn_body.len);
+      free(sub_cg.hoisted.data);
+      free(fn_body.data);
+      for (i = 0; i < sub_cg.scope_vars.len; i++) free(sub_cg.scope_vars.items[i]);
+      free(sub_cg.scope_vars.items);
+
+      if (fvs.len == 0) {
+        buf_printf(stmts, "LemVal _cl_%lu = lem_mk_clos(lem_clos_fn_%lu, 0u, NULL);\n",
+                   (unsigned long)tid, (unsigned long)cid);
+      } else {
+        buf_printf(stmts, "LemVal _cle_%lu[%luu];\n", (unsigned long)tid, (unsigned long)fvs.len);
+        for (i = 0; i < fvs.len; i++) {
+          buf_printf(stmts, "_cle_%lu[%luu] = %slv_",
+                     (unsigned long)tid, (unsigned long)i,
+                     cg_is_mut_ptr(cg, fvs.items[i]) ? "*" : "");
+          emit_mangled(stmts, fvs.items[i]);
+          buf_puts(stmts, ";\n");
+        }
+        buf_printf(stmts, "LemVal _cl_%lu = lem_mk_clos(lem_clos_fn_%lu, %luu, _cle_%lu);\n",
+                   (unsigned long)tid, (unsigned long)cid, (unsigned long)fvs.len, (unsigned long)tid);
+      }
+      for (i = 0; i < bound.len; i++) free(bound.items[i]);
+      free(bound.items);
+      for (i = 0; i < fvs.len; i++) free(fvs.items[i]);
+      free(fvs.items);
+
+      buf_printf(&res, "_cl_%lu", (unsigned long)tid);
+      return res.data;
+    }
+  }
+  return xstrdup("lem_mk_unit()");
+}
+
+static void emit_lval_assign(CodeGen *cg, Buf *stmts, const Stmt *s, const char *rhs_c) {
+  int is_ptr = cg_is_mut_ptr(cg, s->var_name);
+  if (s->lval_fields.len == 0) {
+    if (strcmp(s->assign_op, "+=") == 0) {
+      buf_printf(stmts, "%slv_", is_ptr ? "*" : "");
+      emit_mangled(stmts, s->var_name);
+      buf_printf(stmts, " = lem_int_add(%slv_", is_ptr ? "*" : "");
+      emit_mangled(stmts, s->var_name);
+      buf_printf(stmts, ", %s);\n", rhs_c);
+    } else {
+      buf_printf(stmts, "%slv_", is_ptr ? "*" : "");
+      emit_mangled(stmts, s->var_name);
+      buf_printf(stmts, " = %s;\n", rhs_c);
+    }
+  } else if (s->lval_fields.len == 1u) {
+    buf_printf(stmts, "lem_rec_set_field_mut(%slv_", is_ptr ? "" : "&");
+    emit_mangled(stmts, s->var_name);
+    buf_puts(stmts, ", lem_intern_sym(");
+    emit_c_str(stmts, s->lval_fields.items[0]);
+    buf_printf(stmts, "), %s);\n", rhs_c);
+  } else {
+    fprintf(stderr, "%s:%d: deep nested field assignment unsupported\n", s->file, s->line);
+    exit(1);
+  }
+}
+
+static void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    const Stmt *s = ss[i];
+    int is_last = (i + 1u == n);
+    switch (s->kind) {
+      case SK_LET: {
+        size_t tid = cg_fresh(cg);
+        char *rc = emit_expr(cg, stmts, s->expr);
+        char tmpv[64];
+        snprintf(tmpv, sizeof(tmpv), "_let_%lu", (unsigned long)tid);
+        buf_printf(stmts, "LemVal %s = %s;\n(void)%s;\n", tmpv, rc, tmpv);
+        free(rc);
+        emit_pat_binds(cg, stmts, s->let_pat, tmpv);
+        break;
+      }
+      case SK_VAR: {
+        char *rc = emit_expr(cg, stmts, s->expr);
+        buf_puts(stmts, "LemVal lv_");
+        emit_mangled(stmts, s->var_name);
+        buf_printf(stmts, " = %s;\n(void)lv_", rc);
+        emit_mangled(stmts, s->var_name);
+        buf_puts(stmts, ";\n");
+        free(rc);
+        if (!sl_contains(&cg->scope_vars, s->var_name)) sl_push(&cg->scope_vars, s->var_name);
+        break;
+      }
+      case SK_ASSIGN: {
+        char *rc = emit_expr(cg, stmts, s->expr);
+        emit_lval_assign(cg, stmts, s, rc);
+        free(rc);
+        break;
+      }
+      case SK_RETURN: {
+        char *rc = emit_expr(cg, stmts, s->expr);
+        if (cg->has_with) {
+          buf_puts(stmts, "lem_handler_top = _saved_htop;\n");
+        }
+        buf_printf(stmts, "return %s;\n", rc);
+        free(rc);
+        break;
+      }
+      case SK_FOR: {
+        size_t tid = cg_fresh(cg);
+        size_t old_sc = cg->scope_vars.len;
+        if (s->expr->kind == EK_BINOP && strcmp(s->expr->op, "..") == 0) {
+          char *lc = emit_expr(cg, stmts, s->expr->a);
+          char *hc = emit_expr(cg, stmts, s->expr->b);
+          buf_printf(stmts, "{\nuint64_t _flo_%lu = lem_big_to_u64((%s).v.big);\n"
+                            "uint64_t _fhi_%lu = lem_big_to_u64((%s).v.big);\n"
+                            "uint64_t _fk_%lu;\n"
+                            "for (_fk_%lu = _flo_%lu; _fk_%lu < _fhi_%lu; _fk_%lu++) {\n",
+                     (unsigned long)tid, lc, (unsigned long)tid, hc,
+                     (unsigned long)tid, (unsigned long)tid, (unsigned long)tid,
+                     (unsigned long)tid, (unsigned long)tid, (unsigned long)tid);
+          free(lc);
+          free(hc);
+          buf_puts(stmts, "LemVal lv_");
+          emit_mangled(stmts, s->var_name);
+          buf_printf(stmts, " = lem_mk_u64(_fk_%lu);\n(void)lv_", (unsigned long)tid);
+          emit_mangled(stmts, s->var_name);
+          buf_puts(stmts, ";\n");
+          sl_push(&cg->scope_vars, s->var_name);
+          emit_block_into(cg, stmts, s->body, s->nbody, NULL);
+          while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+          buf_puts(stmts, "}\n}\n");
+          break;
+        }
+        {
+          char *ic = emit_expr(cg, stmts, s->expr);
+          buf_printf(stmts, "{\nLemVal _fi_%lu = %s;\nsize_t _fk_%lu;\n"
+                            "for (_fk_%lu = 0; _fk_%lu < _fi_%lu.v.seq->len; _fk_%lu++) {\n",
+                     (unsigned long)tid, ic, (unsigned long)tid,
+                     (unsigned long)tid, (unsigned long)tid, (unsigned long)tid, (unsigned long)tid);
+          free(ic);
+          buf_puts(stmts, "LemVal lv_");
+          emit_mangled(stmts, s->var_name);
+          buf_printf(stmts, " = _fi_%lu.v.seq->items[_fk_%lu];\n(void)lv_",
+                     (unsigned long)tid, (unsigned long)tid);
+          emit_mangled(stmts, s->var_name);
+          buf_puts(stmts, ";\n");
+          sl_push(&cg->scope_vars, s->var_name);
+          emit_block_into(cg, stmts, s->body, s->nbody, NULL);
+          while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+          buf_puts(stmts, "}\n}\n");
+          break;
+        }
+      }
+      case SK_WITH: {
+        size_t tid = cg_fresh(cg);
+        size_t old_sc = cg->scope_vars.len;
+        const HandlerDecl *hd = find_handler(s->handler_name);
+        if (!hd) {
+          fprintf(stderr, "%s:%d: unknown handler @%s\n", s->file, s->line, s->handler_name);
+          exit(1);
+        }
+        buf_printf(stmts, "{\nLemHandlerFrame _hf_%lu;\n_hf_%lu.cap_sym = lem_intern_sym(",
+                   (unsigned long)tid, (unsigned long)tid);
+        emit_c_str(stmts, hd->cap_name);
+        buf_printf(stmts, ");\n_hf_%lu.state = %slv_",
+                   (unsigned long)tid, cg_is_mut_ptr(cg, s->handler_state_var) ? "" : "&");
+        emit_mangled(stmts, s->handler_state_var);
+        buf_printf(stmts, ";\n_hf_%lu.dispatch = lem_handler_", (unsigned long)tid);
+        emit_mangled(stmts, hd->name);
+        buf_printf(stmts, ";\n_hf_%lu.prev = lem_handler_top;\nlem_handler_top = &_hf_%lu;\n",
+                   (unsigned long)tid, (unsigned long)tid);
+        emit_block_into(cg, stmts, s->body, s->nbody, NULL);
+        while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+        buf_printf(stmts, "lem_handler_top = _hf_%lu.prev;\n}\n", (unsigned long)tid);
+        break;
+      }
+      case SK_IF:
+      case SK_EXPR: {
+        char *ec = emit_expr(cg, stmts, s->expr);
+        if (is_last && res_var) {
+          buf_printf(stmts, "%s = %s;\n", res_var, ec);
+        } else {
+          buf_printf(stmts, "(void)%s;\n", ec);
+        }
+        free(ec);
+        break;
+      }
+    }
+  }
+}
+
+static int stmts_use_with(Stmt *const *ss, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (ss[i]->kind == SK_WITH) return 1;
+    if (stmts_use_with(ss[i]->body, ss[i]->nbody)) return 1;
+  }
+  return 0;
+}
+
+static void emit_all_c99(Buf *hdr, Buf *src, const char *hdr_inc) {
+  size_t i, j;
+  CodeGen cg;
+  memset(&cg, 0, sizeof(cg));
+  buf_init(&cg.hoisted);
+
+  buf_puts(hdr, "/* Generated by lemmy0d from lemmyi demand files — ISO C99 */\n");
+  buf_puts(hdr, "#ifndef LEMMYI_GEN_H\n#define LEMMYI_GEN_H\n\n");
+  buf_puts(hdr, "#include \"bootstrap/lemmy0d_rt.h\"\n\n");
+
+  /* Prototypes for handlers */
+  for (i = 0; i < g_nhandlers; i++) {
+    buf_puts(hdr, "LemVal lem_handler_");
+    emit_mangled(hdr, g_handlers[i].name);
+    buf_puts(hdr, "(LemVal *state, uint32_t method_sym, size_t nargs, const LemVal *args);\n");
+  }
+
+  /* Prototypes for defs */
+  for (i = 0; i < g_ndefs; i++) {
+    const DefDecl *dd = &g_defs[i];
+    buf_puts(hdr, "LemVal lem_fn_");
+    emit_mangled(hdr, dd->name);
+    buf_puts(hdr, "(");
+    if (dd->nparams == 0) {
+      buf_puts(hdr, "void");
+    } else {
+      for (j = 0; j < dd->nparams; j++) {
+        if (j > 0) buf_puts(hdr, ", ");
+        buf_printf(hdr, "LemVal %slv_", dd->params[j].is_mut ? "*" : "");
+        emit_mangled(hdr, dd->params[j].name);
+      }
+    }
+    buf_puts(hdr, ");\n");
+  }
+
+  /* Prototypes for demand fn @... */
+  for (i = 0; i < g_ndemand_fns; i++) {
+    const DemandFnDecl *df = &g_demand_fns[i];
+    buf_puts(hdr, "LemVal lem_demand_fn_");
+    emit_mangled(hdr, df->sym_name);
+    buf_puts(hdr, "(");
+    if (df->nparams == 0) {
+      buf_puts(hdr, "void");
+    } else {
+      for (j = 0; j < df->nparams; j++) {
+        if (j > 0) buf_puts(hdr, ", ");
+        buf_printf(hdr, "LemVal %slv_", df->params[j].is_mut ? "*" : "");
+        emit_mangled(hdr, df->params[j].name);
+      }
+    }
+    buf_puts(hdr, ");\n");
+  }
+
+  buf_puts(hdr, "\nextern const LemDemandProp lem_demand_props[];\n");
+  buf_puts(hdr, "extern const size_t lem_ndemand_props;\n\n");
+  buf_puts(hdr, "#endif /* LEMMYI_GEN_H */\n");
+
+  /* Source file body */
+  Buf funcs;
+  buf_init(&funcs);
+
+  /* Emit handlers */
+  for (i = 0; i < g_nhandlers; i++) {
+    const HandlerDecl *hd = &g_handlers[i];
+    buf_puts(&funcs, "LemVal lem_handler_");
+    emit_mangled(&funcs, hd->name);
+    buf_puts(&funcs, "(LemVal *lv_");
+    emit_mangled(&funcs, hd->state_var);
+    buf_puts(&funcs, ", uint32_t method_sym, size_t nargs, const LemVal *args) {\n");
+    buf_puts(&funcs, "(void)nargs; (void)args; (void)lv_");
+    emit_mangled(&funcs, hd->state_var);
+    buf_puts(&funcs, ";\n");
+    for (j = 0; j < hd->nmethods; j++) {
+      const HandlerMethod *hm = &hd->methods[j];
+      size_t k;
+      cg.scope_vars.len = 0;
+      cg.mut_ptr_vars.len = 0;
+      cg.has_with = 0;
+      sl_push(&cg.mut_ptr_vars, hd->state_var);
+      buf_printf(&funcs, "%sif (method_sym == lem_intern_sym(", (j == 0) ? "" : "else ");
+      emit_c_str(&funcs, hm->name);
+      buf_puts(&funcs, ")) {\nLemVal _hret = lem_mk_unit();\n");
+      for (k = 0; k < hm->nparams; k++) {
+        buf_puts(&funcs, "LemVal lv_");
+        emit_mangled(&funcs, hm->params[k].name);
+        buf_printf(&funcs, " = args[%luu]; (void)lv_", (unsigned long)k);
+        emit_mangled(&funcs, hm->params[k].name);
+        buf_puts(&funcs, ";\n");
+        sl_push(&cg.scope_vars, hm->params[k].name);
+      }
+      emit_block_into(&cg, &funcs, hm->body, hm->nbody, "_hret");
+      buf_puts(&funcs, "return _hret;\n}\n");
+      for (k = 0; k < cg.scope_vars.len; k++) free(cg.scope_vars.items[k]);
+      for (k = 0; k < cg.mut_ptr_vars.len; k++) free(cg.mut_ptr_vars.items[k]);
+    }
+    buf_puts(&funcs, "fprintf(stderr, \"lemmy0: unknown handler method %s\\n\", lem_sym_str(method_sym));\nexit(2);\n}\n\n");
+  }
+
+  /* Emit defs */
+  for (i = 0; i < g_ndefs; i++) {
+    const DefDecl *dd = &g_defs[i];
+    size_t k;
+    cg.scope_vars.len = 0;
+    cg.mut_ptr_vars.len = 0;
+    cg.has_with = stmts_use_with(dd->body, dd->nbody);
+
+    buf_puts(&funcs, "LemVal lem_fn_");
+    emit_mangled(&funcs, dd->name);
+    buf_puts(&funcs, "(");
+    if (dd->nparams == 0) {
+      buf_puts(&funcs, "void");
+    } else {
+      for (j = 0; j < dd->nparams; j++) {
+        if (j > 0) buf_puts(&funcs, ", ");
+        buf_printf(&funcs, "LemVal %slv_", dd->params[j].is_mut ? "*" : "");
+        emit_mangled(&funcs, dd->params[j].name);
+        if (dd->params[j].is_mut) sl_push(&cg.mut_ptr_vars, dd->params[j].name);
+        else sl_push(&cg.scope_vars, dd->params[j].name);
+      }
+    }
+    buf_puts(&funcs, ") {\nLemVal _fn_ret = lem_mk_unit();\n");
+    if (cg.has_with) {
+      buf_puts(&funcs, "LemHandlerFrame *_saved_htop = lem_handler_top;\n");
+    }
+    for (j = 0; j < dd->nparams; j++) {
+      buf_puts(&funcs, "(void)lv_");
+      emit_mangled(&funcs, dd->params[j].name);
+      buf_puts(&funcs, ";\n");
+    }
+    emit_block_into(&cg, &funcs, dd->body, dd->nbody, "_fn_ret");
+    if (cg.has_with) {
+      buf_puts(&funcs, "lem_handler_top = _saved_htop;\n");
+    }
+    buf_puts(&funcs, "return _fn_ret;\n}\n\n");
+    for (k = 0; k < cg.scope_vars.len; k++) free(cg.scope_vars.items[k]);
+    for (k = 0; k < cg.mut_ptr_vars.len; k++) free(cg.mut_ptr_vars.items[k]);
+  }
+
+  /* Emit demand fn wrappers (§6.2 executable fallback when refines target is present) */
+  for (i = 0; i < g_ndemand_fns; i++) {
+    const DemandFnDecl *df = &g_demand_fns[i];
+    if (!df->target_name) continue;
+    buf_puts(&funcs, "LemVal lem_demand_fn_");
+    emit_mangled(&funcs, df->sym_name);
+    buf_puts(&funcs, "(");
+    if (df->nparams == 0) {
+      buf_puts(&funcs, "void");
+    } else {
+      for (j = 0; j < df->nparams; j++) {
+        if (j > 0) buf_puts(&funcs, ", ");
+        buf_printf(&funcs, "LemVal %slv_", df->params[j].is_mut ? "*" : "");
+        emit_mangled(&funcs, df->params[j].name);
+      }
+    }
+    buf_puts(&funcs, ") {\nreturn lem_fn_");
+    emit_mangled(&funcs, df->target_name);
+    buf_puts(&funcs, "(");
+    for (j = 0; j < df->nparams; j++) {
+      if (j > 0) buf_puts(&funcs, ", ");
+      buf_puts(&funcs, "lv_");
+      emit_mangled(&funcs, df->params[j].name);
+    }
+    buf_puts(&funcs, ");\n}\n\n");
+  }
+
+  /* Emit demand assertions & table */
+  for (i = 0; i < g_ndemand_props; i++) {
+    DemandPropDecl *dp = &g_demand_props[i];
+    size_t k;
+    infer_expr_types(dp, dp->prop);
+    infer_expr_types(dp, dp->guard);
+
+    /* Guard evaluator */
+    cg.scope_vars.len = 0;
+    cg.mut_ptr_vars.len = 0;
+    cg.has_with = 0;
+    buf_printf(&funcs, "static int lem_dprop_guard_%lu(const LemVal *vars) {\n(void)vars;\n", (unsigned long)i);
+    if (!dp->guard || dp->bound_pat != NULL) {
+      buf_puts(&funcs, "return 1;\n}\n\n");
+    } else {
+      char *gc;
+      for (j = 0; j < dp->var_names.len; j++) {
+        buf_puts(&funcs, "LemVal lv_");
+        emit_mangled(&funcs, dp->var_names.items[j]);
+        buf_printf(&funcs, " = vars[%luu]; (void)lv_", (unsigned long)j);
+        emit_mangled(&funcs, dp->var_names.items[j]);
+        buf_puts(&funcs, ";\n");
+        sl_push(&cg.scope_vars, dp->var_names.items[j]);
+      }
+      gc = emit_expr(&cg, &funcs, dp->guard);
+      buf_printf(&funcs, "return (%s).v.b;\n}\n\n", gc);
+      free(gc);
+      for (k = 0; k < cg.scope_vars.len; k++) free(cg.scope_vars.items[k]);
+    }
+
+    /* Body evaluator */
+    cg.scope_vars.len = 0;
+    cg.mut_ptr_vars.len = 0;
+    cg.has_with = 0;
+    buf_printf(&funcs, "static int lem_dprop_body_%lu(const LemVal *vars) {\n(void)vars;\n", (unsigned long)i);
+    for (j = 0; j < dp->var_names.len; j++) {
+      buf_puts(&funcs, "LemVal lv_");
+      emit_mangled(&funcs, dp->var_names.items[j]);
+      buf_printf(&funcs, " = vars[%luu]; (void)lv_", (unsigned long)j);
+      emit_mangled(&funcs, dp->var_names.items[j]);
+      buf_puts(&funcs, ";\n");
+      sl_push(&cg.scope_vars, dp->var_names.items[j]);
+    }
+    if (dp->bound_pat != NULL) {
+      char *dom_c = emit_expr(&cg, &funcs, dp->bound_domain);
+      buf_printf(&funcs, "LemVal _dom = %s;\nsize_t _di;\n", dom_c);
+      free(dom_c);
+      buf_puts(&funcs, "for (_di = 0u; _di < _dom.v.seq->len; _di++) {\nLemVal _it = _dom.v.seq->items[_di];\nif (");
+      emit_pat_cond(&funcs, dp->bound_pat, "_it");
+      buf_puts(&funcs, ") {\n");
+      emit_pat_binds(&cg, &funcs, dp->bound_pat, "_it");
+      if (dp->guard) {
+        char *gc = emit_expr(&cg, &funcs, dp->guard);
+        buf_printf(&funcs, "if ((%s).v.b) {\n", gc);
+        free(gc);
+      }
+      {
+        char *bc = emit_expr(&cg, &funcs, dp->prop);
+        if (dp->is_exists) {
+          buf_printf(&funcs, "if ((%s).v.b) return 1;\n", bc);
+        } else {
+          buf_printf(&funcs, "if (!(%s).v.b) {\nfprintf(stderr, \"  (bounded element #%%lu failed at %s:%d)\\n\", (unsigned long)_di);\nreturn 0;\n}\n",
+                     bc, dp->file, dp->line);
+        }
+        free(bc);
+      }
+      if (dp->guard) buf_puts(&funcs, "}\n");
+      buf_puts(&funcs, "}\n}\n");
+      buf_printf(&funcs, "return %d;\n}\n\n", dp->is_exists ? 0 : 1);
+    } else {
+      char *bc = emit_expr(&cg, &funcs, dp->prop);
+      buf_printf(&funcs, "return (%s).v.b;\n}\n\n", bc);
+      free(bc);
+    }
+    for (k = 0; k < cg.scope_vars.len; k++) free(cg.scope_vars.items[k]);
+
+    if (dp->var_names.len > 0) {
+      buf_printf(&funcs, "static const char *const lem_dprop_vnames_%lu[] = { ", (unsigned long)i);
+      for (j = 0; j < dp->var_names.len; j++) {
+        if (j > 0) buf_puts(&funcs, ", ");
+        emit_c_str(&funcs, dp->var_names.items[j]);
+      }
+      buf_puts(&funcs, " };\n");
+      buf_printf(&funcs, "static const char *const lem_dprop_vtypes_%lu[] = { ", (unsigned long)i);
+      for (j = 0; j < dp->var_types.len; j++) {
+        if (j > 0) buf_puts(&funcs, ", ");
+        emit_c_str(&funcs, dp->var_types.items[j]);
+      }
+      buf_puts(&funcs, " };\n\n");
+    }
+  }
+
+  buf_puts(&funcs, "const LemDemandProp lem_demand_props[] = {\n");
+  for (i = 0; i < g_ndemand_props; i++) {
+    const DemandPropDecl *dp = &g_demand_props[i];
+    buf_puts(&funcs, "  { ");
+    emit_c_str(&funcs, dp->file);
+    buf_printf(&funcs, ", %d, %d, %luu, ", dp->line, dp->is_exists, (unsigned long)dp->var_names.len);
+    if (dp->var_names.len > 0) {
+      buf_printf(&funcs, "lem_dprop_vnames_%lu, lem_dprop_vtypes_%lu, ", (unsigned long)i, (unsigned long)i);
+    } else {
+      buf_puts(&funcs, "NULL, NULL, ");
+    }
+    buf_printf(&funcs, "lem_dprop_guard_%lu, lem_dprop_body_%lu },\n", (unsigned long)i, (unsigned long)i);
+  }
+  buf_puts(&funcs, "  { NULL, 0, 0, 0u, NULL, NULL, NULL, NULL }\n};\n");
+  buf_printf(&funcs, "const size_t lem_ndemand_props = %luu;\n", (unsigned long)g_ndemand_props);
+
+  /* Assemble source with hoisted closures BEFORE functions */
+  buf_puts(src, "/* Generated by lemmy0d from lemmyi demand files — ISO C99 */\n");
+  buf_printf(src, "#include \"%s\"\n\n", hdr_inc);
+  if (cg.hoisted.len > 0) buf_put(src, cg.hoisted.data, cg.hoisted.len);
+  buf_put(src, funcs.data, funcs.len);
+
+  free(cg.hoisted.data);
+  free(funcs.data);
+}
+
+int main(int argc, char **argv) {
+  const char *out_c = "build/lemmyi_gen.c";
+  const char *out_h = "build/lemmyi_gen.h";
+  int i;
+  Buf hdr, src;
+  FILE *fc, *fh;
+
+  /* Register built-in enum constructors */
+  add_enum_var("Option", "none", "none", 0u);
+  add_enum_var("Option", "some", "some", 1u);
+  add_enum_var("Result", "Ok", "Result.Ok", 1u);
+  add_enum_var("Result", "Err", "Result.Err", 1u);
+
+  for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+      out_c = argv[++i];
+    } else if (strcmp(argv[i], "-h") == 0 && i + 1 < argc) {
+      out_h = argv[++i];
+    } else if (argv[i][0] == '-') {
+      fprintf(stderr, "usage: lemmy0d [-o out.c] [-h out.h] file1.demand ...\n");
+      return 1;
+    } else {
+      TokVec raw, filt;
+      Parser p;
+      memset(&raw, 0, sizeof(raw));
+      memset(&filt, 0, sizeof(filt));
+      lex_file(argv[i], &raw);
+      filter_tokens(&raw, &filt);
+      p.toks = filt.items;
+      p.len = filt.len;
+      p.pos = 0;
+      parse_file_decls(&p);
+      free(raw.items);
+      free(filt.items);
+    }
+  }
+
+  buf_init(&hdr);
+  buf_init(&src);
+  emit_all_c99(&hdr, &src, out_h);
+
+  fh = fopen(out_h, "wb");
+  if (!fh) {
+    fprintf(stderr, "lemmy0d: cannot write %s\n", out_h);
+    return 1;
+  }
+  fwrite(hdr.data, 1u, hdr.len, fh);
+  fclose(fh);
+
+  fc = fopen(out_c, "wb");
+  if (!fc) {
+    fprintf(stderr, "lemmy0d: cannot write %s\n", out_c);
+    return 1;
+  }
+  fwrite(src.data, 1u, src.len, fc);
+  fclose(fc);
+
+  free(hdr.data);
+  free(src.data);
+  return 0;
+}

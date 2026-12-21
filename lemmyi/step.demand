@@ -1,0 +1,2251 @@
+; Operational state, oracle inputs, and CoreMem-parameterized small-step sketches
+⚓docs/spec/01-core.md#15-lemmyi-operational-state-weak-memory-and-the-oracle
+
+enum Event {
+  Silent
+  IoLoad(addr : Nat, ty : CoreType, val : Val)
+  IoStore(addr : Nat, ty : CoreType, val : Val)
+  SysRead(fd : Int, ret_code : Int, bytes : List[Nat])
+  SysWrite(fd : Int, bytes : List[Nat], ret_code : Int)
+  SysOpen(path : List[Nat], flags : Int, mode : Int, ret_fd : Int)
+  SysClose(fd : Int, ret_code : Int)
+  SysClock(ns : Nat)
+  SysExit(code : Nat)
+  ForeignCall(sym : String, args : List[Val], rets : List[Val])
+}
+
+enum Status {
+  Running
+  Exited(code : Nat)
+  Trapped
+  Deadlocked
+  Stuck(reason : String)
+}
+
+def is_terminal(st : Status) → Bool {
+  match st {
+    Status.Running ⇒ false
+    _              ⇒ true
+  }
+}
+
+type Frame {
+  fn_name         : Symbol
+  block_idx       : Nat
+  pc              : Nat
+  locals          : Map[Symbol, Val]
+  frame_alloc_ids : List[Nat]
+  ret_dsts        : List[Symbol]
+  is_main_bottom  : Bool
+}
+
+enum ThreadState {
+  Runnable
+  BlockedOnJoin(target_tid : Nat, dst : Symbol)
+  Finished(ret_val : Option[Val])
+}
+
+type Thread {
+  tid          : Nat
+  step_no      : Nat
+  frames       : List[Frame]
+  join_claimed : Bool
+  state        : ThreadState
+}
+
+type OracleChoice {
+  sched_pick        : Nat
+  alloc_addr_hint   : Nat
+  addr_hints        : List[Nat]
+  pad_bytes         : List[Nat]
+  atomic_read_back  : Nat
+  atomic_store_back : Nat
+  flush_denorm_in   : Bool
+  flush_denorm_out  : Bool
+  qnan_payload      : Nat
+  fast_float_val    : Val
+  map_fail          : Bool
+  io_val            : Val
+  sys_ret           : Int
+  sys_bytes         : List[Nat]
+  clock_ns          : Nat
+  foreign_rets      : List[Val]
+}
+
+def default_sc_oracle() → OracleChoice {
+  OracleChoice {
+    sched_pick        := 0,
+    alloc_addr_hint   := 0,
+    addr_hints        := [],
+    pad_bytes         := [],
+    atomic_read_back  := 0,
+    atomic_store_back := 0,
+    flush_denorm_in   := false,
+    flush_denorm_out  := false,
+    qnan_payload      := 0,
+    fast_float_val    := Val.Bits(32, 0),
+    map_fail          := false,
+    io_val            := Val.Bits(32, 0),
+    sys_ret           := 0,
+    sys_bytes         := [],
+    clock_ns          := 0,
+    foreign_rets      := []
+  }
+}
+
+type ExecState {
+  tcfg           : TargetConfig
+  prog           : CoreProgram
+  sym_addrs      : Map[Symbol, Nat]
+  addr_to_sym    : Map[Nat, Symbol]
+  main_exit_code : Option[Nat]
+  next_tid       : Nat
+  threads        : Map[Nat, Thread]
+  status         : Status
+}
+
+type Config {
+  exec   : ExecState
+  mem    : Rc11Mem
+  status : Status
+}
+
+def hint_at(hints : List[Nat], idx : Nat, fallback : Nat) → Nat {
+  if idx < hints.length then hints[idx] else fallback
+}
+
+def find_fn_decl(fns : List[FnDecl], name : Symbol) → Option[FnDecl]
+  decreases fns.length
+{
+  match fns {
+    [] ⇒ none
+    f :: rest ⇒ if f.name == name then some(f) else find_fn_decl(rest, name)
+  }
+}
+
+def find_extern_decl(exts : List[ExternDecl], name : Symbol) → Option[ExternDecl]
+  decreases exts.length
+{
+  match exts {
+    [] ⇒ none
+    e :: rest ⇒ if e.name == name then some(e) else find_extern_decl(rest, name)
+  }
+}
+
+def find_main_fn(fns : List[FnDecl]) → Option[FnDecl]
+  decreases fns.length
+{
+  match fns {
+    [] ⇒ none
+    f :: rest ⇒
+      match f.export_info {
+        some(es) ⇒
+          if ¬es.is_c ∧ es.export_sym == "main" then some(f) else find_main_fn(rest)
+        none ⇒ find_main_fn(rest)
+      }
+  }
+}
+
+def find_block_idx_from(blocks : List[Block], lbl : Symbol, idx : Nat) → Option[Nat]
+  decreases (if blocks.length > idx then blocks.length - idx else 0)
+{
+  if idx ≥ blocks.length then none
+  else if blocks[idx].label == lbl then some(idx)
+  else find_block_idx_from(blocks, lbl, idx + 1)
+}
+
+def zero_val_of_type(w : Nat, ty : CoreType) → Val {
+  let sz = type_size(w, ty)
+  decode_val(w, ty, make_pad_buf(sz, [0], 0))
+}
+
+def coerce_or_zero_val(w : Nat, ty : CoreType, cand : Val) → Val {
+  if valid_val(w, ty, cand) then cand else zero_val_of_type(w, ty)
+}
+
+def eval_operand(w : Nat, sym_addrs : Map[Symbol, Nat], locals : Map[Symbol, Val], op : Operand) → Option[Val] {
+  match op {
+    Operand.Local(nm)  ⇒ Map.lookup(locals, nm)
+    Operand.Lit(_, v)  ⇒ some(v)
+    Operand.Sym(snm) ⇒
+      match Map.lookup(sym_addrs, snm) {
+        some(addr) ⇒ some(Val.Bits(w, addr mod pow2(w)))
+        none       ⇒ none
+      }
+  }
+}
+
+def eval_operands(w : Nat, sym_addrs : Map[Symbol, Nat], locals : Map[Symbol, Val], ops : List[Operand]) → Option[List[Val]] {
+  map_opt_list[Operand, Val](ops, fun (op : Operand) ⇒ eval_operand(w, sym_addrs, locals, op))
+}
+
+def bits_uval(v : Val) → Option[Nat] {
+  match v {
+    Val.Bits(_, u) ⇒ some(u)
+    _              ⇒ none
+  }
+}
+
+def bind_params(locals : Map[Symbol, Val], params : List[Param], vals : List[Val]) → Map[Symbol, Val] {
+  let n = min_nat(params.length, vals.length)
+  List.range(n).foldl(fun (m : Map[Symbol, Val], i : Nat) ⇒ Map.insert(m, params[i].name, vals[i]), locals)
+}
+
+def bind_symbols(locals : Map[Symbol, Val], syms : List[Symbol], vals : List[Val]) → Map[Symbol, Val] {
+  let n = min_nat(syms.length, vals.length)
+  List.range(n).foldl(fun (m : Map[Symbol, Val], i : Nat) ⇒ Map.insert(m, syms[i], vals[i]), locals)
+}
+
+def update_top_frame(thr : Thread, fr : Frame) → Thread {
+  if thr.frames.length == 0 then { thr with frames := [fr] }
+  else
+    let top_i = thr.frames.length - 1
+    { thr with frames := thr.frames.slice(0, top_i) ++ [fr] }
+}
+
+def advance_top_pc(thr : Thread, locals2 : Map[Symbol, Val], extra_allocs : List[Nat]) → Thread {
+  if thr.frames.length == 0 then thr
+  else
+    let top_i = thr.frames.length - 1
+    let fr = thr.frames[top_i]
+    let fr2 = { fr with
+      pc              := fr.pc + 1,
+      locals          := locals2,
+      frame_alloc_ids := fr.frame_alloc_ids ++ extra_allocs
+    }
+    update_top_frame(thr, fr2)
+}
+
+def all_threads_finished(next_tid : Nat, threads : Map[Nat, Thread]) → Bool {
+  List.range(next_tid).all(fun (i : Nat) ⇒
+    match Map.lookup(threads, i) {
+      some(t) ⇒ match t.state { ThreadState.Finished(_) ⇒ true, _ ⇒ false }
+      none    ⇒ true
+    })
+}
+
+; Startup initialization over capability CoreMem (01-core.md §1.5–§1.6)
+def init_core(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]],
+  ch   : OracleChoice
+) → Option[ExecState] / { CoreMem } {
+  if ¬check_program(tcfg, prog) {
+    return none
+  }
+  let w = tcfg.ptr_width
+  let ptr_bytes = w / 8
+  CoreMem.init_thread0()
+
+  var sym_addrs = Map.empty[Symbol, Nat]
+  var addr_to_sym = Map.empty[Nat, Symbol]
+  var h_idx = 0
+
+  for f in prog.fns {
+    let hint = hint_at(ch.addr_hints, h_idx, ch.alloc_addr_hint)
+    h_idx += 1
+    match CoreMem.alloc_code(w, hint) {
+      none ⇒ return none
+      some(a) ⇒ {
+        sym_addrs = Map.insert(sym_addrs, f.name, a)
+        addr_to_sym = Map.insert(addr_to_sym, a, f.name)
+      }
+    }
+  }
+
+  for e in prog.externs {
+    let hint = hint_at(ch.addr_hints, h_idx, ch.alloc_addr_hint)
+    h_idx += 1
+    match CoreMem.alloc_code(w, hint) {
+      none ⇒ return none
+      some(a) ⇒ {
+        sym_addrs = Map.insert(sym_addrs, e.name, a)
+        addr_to_sym = Map.insert(addr_to_sym, a, e.name)
+      }
+    }
+  }
+
+  for g in prog.globals {
+    let sz = type_size(w, g.ty)
+    let eff_a = max_nat(type_align(w, g.ty), g.align_opt)
+    let hint = hint_at(ch.addr_hints, h_idx, ch.alloc_addr_hint)
+    h_idx += 1
+    match CoreMem.alloc_data(w, sz, eff_a, g.writable, AllocKind.Global, make_pad_buf(sz, [0], 0), hint) {
+      none ⇒ return none
+      some((_, base)) ⇒ {
+        sym_addrs = Map.insert(sym_addrs, g.name, base)
+        addr_to_sym = Map.insert(addr_to_sym, base, g.name)
+      }
+    }
+  }
+
+  for g in prog.globals {
+    match Map.lookup(sym_addrs, g.name) {
+      none ⇒ return none
+      some(g_base) ⇒ {
+        let base_bs = encode_zero(w, g.ty, g.init_val)
+        let patched = g.sym_refs.foldl(fun (buf : List[Nat], sr : (Nat × Symbol)) ⇒
+          match Map.lookup(sym_addrs, sr.2) {
+            some(ta) ⇒ splice_bytes(buf, sr.1, le_bytes_of_nat(ptr_bytes, ta))
+            none     ⇒ buf
+          }, base_bs)
+        CoreMem.commit_write_plain(g_base, patched)
+      }
+    }
+  }
+
+  match find_main_fn(prog.fns) {
+    none ⇒ return none
+    some(main_f) ⇒ {
+      var entry_vals : List[Val] = []
+      if main_f.params.length == 2 {
+        var arg_ptrs : List[Nat] = []
+        for arg_bs in args {
+          let cstr = arg_bs.map(fun (b : Nat) ⇒ b mod 256) ++ [0]
+          match CoreMem.alloc_data(w, cstr.length, 1, false, AllocKind.Global, cstr, 0) {
+            none ⇒ return none
+            some((_, sp)) ⇒ {
+              arg_ptrs = arg_ptrs ++ [sp]
+            }
+          }
+        }
+        let ptr_words = arg_ptrs ++ [0]
+        let tbl_bs = ptr_words.foldl(fun (acc : List[Nat], p : Nat) ⇒ acc ++ le_bytes_of_nat(ptr_bytes, p), [])
+        match CoreMem.alloc_data(w, tbl_bs.length, ptr_bytes, false, AllocKind.Global, tbl_bs, 0) {
+          none ⇒ return none
+          some((_, argv_ptr)) ⇒ {
+            entry_vals = [Val.Bits(w, args.length mod pow2(w)), Val.Bits(w, argv_ptr)]
+          }
+        }
+      }
+
+      let init_locals = bind_params(Map.empty[Symbol, Val], main_f.params, entry_vals)
+      let frame0 = Frame {
+        fn_name         := main_f.name,
+        block_idx       := 0,
+        pc              := 0,
+        locals          := init_locals,
+        frame_alloc_ids := [],
+        ret_dsts        := [],
+        is_main_bottom  := true
+      }
+      let thr0 = Thread {
+        tid          := 0,
+        step_no      := 1,
+        frames       := [frame0],
+        join_claimed := false,
+        state        := ThreadState.Runnable
+      }
+      return some(ExecState {
+        tcfg           := tcfg,
+        prog           := prog,
+        sym_addrs      := sym_addrs,
+        addr_to_sym    := addr_to_sym,
+        main_exit_code := none,
+        next_tid       := 1,
+        threads        := Map.insert(Map.empty[Nat, Thread], 0, thr0),
+        status         := Status.Running
+      })
+    }
+  }
+}
+
+; Built-in §1.6 host externs and foreign C call execution over CoreMem
+def exec_extern_call(
+  mut exec : ExecState,
+  tid      : Nat,
+  thr      : Thread,
+  dsts     : List[Symbol],
+  ext      : ExternDecl,
+  vargs    : List[Val],
+  ch       : OracleChoice
+) → Event / { CoreMem } {
+  if thr.frames.length == 0 {
+    exec.status = Status.Stuck("empty_callstack")
+    return Event.Silent
+  }
+  let w = exec.tcfg.ptr_width
+  let top_fr = thr.frames[thr.frames.length - 1]
+  if ext.is_c {
+    let rets = List.range(ext.results.length).map(fun (i : Nat) ⇒
+      if i < ch.foreign_rets.length then coerce_or_zero_val(w, ext.results[i], ch.foreign_rets[i])
+      else zero_val_of_type(w, ext.results[i]))
+    let loc2 = bind_symbols(top_fr.locals, dsts, rets)
+    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+    exec.threads = Map.insert(exec.threads, tid, thr2)
+    return Event.ForeignCall(ext.extern_sym, vargs, rets)
+  }
+
+  if ext.extern_sym == "read" {
+    if vargs.length ≠ 3 {
+      exec.status = Status.Stuck("bad_extern_arity")
+      return Event.Silent
+    }
+    match (bits_uval(vargs[0]), bits_uval(vargs[1]), bits_uval(vargs[2])) {
+      (some(ufd), some(up), some(un)) ⇒ {
+        let sfd = s_val(32, ufd)
+        let sn = s_val(64, un)
+        if sn < 0 {
+          exec.status = Status.Stuck("bad_read_len")
+          return Event.Silent
+        }
+        let n_nat = Int.natAbs(sn)
+        if n_nat > 0 {
+          if up + n_nat > pow2(w) {
+            exec.status = Status.Stuck("oob_write")
+            return Event.Silent
+          }
+          match CoreMem.check_write_plain(up, n_nat) {
+            some(err) ⇒ {
+              exec.status = Status.Stuck(err)
+              return Event.Silent
+            }
+            none ⇒ {}
+          }
+        }
+        if ch.sys_ret < 0 {
+          let rv = Val.Bits(64, wrap_bits(64, ch.sys_ret))
+          let loc2 = bind_symbols(top_fr.locals, dsts, [rv])
+          let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+          exec.threads = Map.insert(exec.threads, tid, thr2)
+          return Event.SysRead(sfd, ch.sys_ret, [])
+        }
+        let k = min_nat(n_nat, min_nat(Int.natAbs(ch.sys_ret), ch.sys_bytes.length))
+        let payload = ch.sys_bytes.slice(0, k).map(fun (b : Nat) ⇒ b mod 256)
+        if k > 0 {
+          CoreMem.commit_write_plain(up, payload)
+        }
+        let loc2 = bind_symbols(top_fr.locals, dsts, [Val.Bits(64, k)])
+        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+        exec.threads = Map.insert(exec.threads, tid, thr2)
+        return Event.SysRead(sfd, Int.ofNat(k), payload)
+      }
+      _ ⇒ {
+        exec.status = Status.Stuck("bad_read_args")
+        return Event.Silent
+      }
+    }
+  }
+
+  if ext.extern_sym == "write" {
+    if vargs.length ≠ 3 {
+      exec.status = Status.Stuck("bad_extern_arity")
+      return Event.Silent
+    }
+    match (bits_uval(vargs[0]), bits_uval(vargs[1]), bits_uval(vargs[2])) {
+      (some(ufd), some(up), some(un)) ⇒ {
+        let sfd = s_val(32, ufd)
+        let sn = s_val(64, un)
+        if sn < 0 {
+          exec.status = Status.Stuck("bad_write_len")
+          return Event.Silent
+        }
+        let n_nat = Int.natAbs(sn)
+        var read_bs : List[Nat] = []
+        if n_nat > 0 {
+          if up + n_nat > pow2(w) {
+            exec.status = Status.Stuck("oob_read")
+            return Event.Silent
+          }
+          match CoreMem.read_plain(up, n_nat) {
+            Result.Err(err) ⇒ {
+              exec.status = Status.Stuck(err)
+              return Event.Silent
+            }
+            Result.Ok(bs) ⇒ {
+              read_bs = bs
+            }
+          }
+        }
+        if ch.sys_ret < 0 {
+          let rv = Val.Bits(64, wrap_bits(64, ch.sys_ret))
+          let loc2 = bind_symbols(top_fr.locals, dsts, [rv])
+          let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+          exec.threads = Map.insert(exec.threads, tid, thr2)
+          return Event.SysWrite(sfd, [], ch.sys_ret)
+        }
+        let k = min_nat(n_nat, Int.natAbs(ch.sys_ret))
+        let emitted = read_bs.slice(0, k)
+        let loc2 = bind_symbols(top_fr.locals, dsts, [Val.Bits(64, k)])
+        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+        exec.threads = Map.insert(exec.threads, tid, thr2)
+        return Event.SysWrite(sfd, emitted, Int.ofNat(k))
+      }
+      _ ⇒ {
+        exec.status = Status.Stuck("bad_write_args")
+        return Event.Silent
+      }
+    }
+  }
+
+  if ext.extern_sym == "open" {
+    if vargs.length ≠ 4 {
+      exec.status = Status.Stuck("bad_extern_arity")
+      return Event.Silent
+    }
+    match (bits_uval(vargs[0]), bits_uval(vargs[1]), bits_uval(vargs[2]), bits_uval(vargs[3])) {
+      (some(up), some(un), some(ufl), some(umd)) ⇒ {
+        let sn = s_val(64, un)
+        if sn < 0 {
+          exec.status = Status.Stuck("bad_open_len")
+          return Event.Silent
+        }
+        let n_nat = Int.natAbs(sn)
+        var path_bs : List[Nat] = []
+        if n_nat > 0 {
+          if up + n_nat > pow2(w) {
+            exec.status = Status.Stuck("oob_read")
+            return Event.Silent
+          }
+          match CoreMem.read_plain(up, n_nat) {
+            Result.Err(err) ⇒ {
+              exec.status = Status.Stuck(err)
+              return Event.Silent
+            }
+            Result.Ok(bs) ⇒ {
+              path_bs = bs
+            }
+          }
+        }
+        let rv = Val.Bits(32, wrap_bits(32, ch.sys_ret))
+        let loc2 = bind_symbols(top_fr.locals, dsts, [rv])
+        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+        exec.threads = Map.insert(exec.threads, tid, thr2)
+        return Event.SysOpen(path_bs, s_val(32, ufl), s_val(32, umd), s_val(32, wrap_bits(32, ch.sys_ret)))
+      }
+      _ ⇒ {
+        exec.status = Status.Stuck("bad_open_args")
+        return Event.Silent
+      }
+    }
+  }
+
+  if ext.extern_sym == "close" {
+    if vargs.length ≠ 1 {
+      exec.status = Status.Stuck("bad_extern_arity")
+      return Event.Silent
+    }
+    match bits_uval(vargs[0]) {
+      some(ufd) ⇒ {
+        let rc = if ch.sys_ret < 0 then ch.sys_ret else 0
+        let rv = Val.Bits(32, wrap_bits(32, rc))
+        let loc2 = bind_symbols(top_fr.locals, dsts, [rv])
+        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+        exec.threads = Map.insert(exec.threads, tid, thr2)
+        return Event.SysClose(s_val(32, ufd), s_val(32, wrap_bits(32, rc)))
+      }
+      none ⇒ {
+        exec.status = Status.Stuck("bad_close_args")
+        return Event.Silent
+      }
+    }
+  }
+
+  if ext.extern_sym == "map" {
+    if vargs.length ≠ 1 {
+      exec.status = Status.Stuck("bad_extern_arity")
+      return Event.Silent
+    }
+    match bits_uval(vargs[0]) {
+      some(un) ⇒ {
+        let sn = s_val(64, un)
+        if sn ≤ 0 {
+          exec.status = Status.Stuck("bad_map_len")
+          return Event.Silent
+        }
+        let sz = round_up(Int.natAbs(sn), 4096)
+        var res_ptr = 0
+        if ¬ch.map_fail {
+          match CoreMem.alloc_data(w, sz, 4096, true, AllocKind.Mapped, make_pad_buf(sz, [0], 0), ch.alloc_addr_hint) {
+            some((_, base)) ⇒ {
+              res_ptr = base
+            }
+            none ⇒ {
+              res_ptr = 0
+            }
+          }
+        }
+        let loc2 = bind_symbols(top_fr.locals, dsts, [Val.Bits(w, res_ptr)])
+        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+        exec.threads = Map.insert(exec.threads, tid, thr2)
+        return Event.Silent
+      }
+      none ⇒ {
+        exec.status = Status.Stuck("bad_map_args")
+        return Event.Silent
+      }
+    }
+  }
+
+  if ext.extern_sym == "unmap" {
+    if vargs.length ≠ 2 {
+      exec.status = Status.Stuck("bad_extern_arity")
+      return Event.Silent
+    }
+    match (bits_uval(vargs[0]), bits_uval(vargs[1])) {
+      (some(up), some(un)) ⇒ {
+        let sn = s_val(64, un)
+        if sn ≤ 0 {
+          exec.status = Status.Stuck("bad_unmap")
+          return Event.Silent
+        }
+        let sz = round_up(Int.natAbs(sn), 4096)
+        match CoreMem.unmap_mapped(up, sz) {
+          Result.Err(err) ⇒ {
+            exec.status = Status.Stuck(err)
+            return Event.Silent
+          }
+          Result.Ok(_) ⇒ {
+            let loc2 = bind_symbols(top_fr.locals, dsts, [Val.Bits(32, 0)])
+            let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+            exec.threads = Map.insert(exec.threads, tid, thr2)
+            return Event.Silent
+          }
+        }
+      }
+      _ ⇒ {
+        exec.status = Status.Stuck("bad_unmap")
+        return Event.Silent
+      }
+    }
+  }
+
+  if ext.extern_sym == "clock_ns" {
+    let ns = ch.clock_ns mod pow2(64)
+    let loc2 = bind_symbols(top_fr.locals, dsts, [Val.Bits(64, ns)])
+    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+    exec.threads = Map.insert(exec.threads, tid, thr2)
+    return Event.SysClock(ns)
+  }
+
+  if ext.extern_sym == "exit" {
+    match (if vargs.length == 1 then bits_uval(vargs[0]) else none) {
+      some(uc) ⇒ {
+        let c8 = uc mod 256
+        exec.main_exit_code = some(c8)
+        exec.status = Status.Exited(c8)
+        return Event.SysExit(c8)
+      }
+      none ⇒ {
+        exec.status = Status.Stuck("bad_exit_args")
+        return Event.Silent
+      }
+    }
+  }
+
+  exec.status = Status.Stuck("unknown_builtin_extern")
+  return Event.Silent
+}
+
+def dispatch_call(
+  mut exec : ExecState,
+  tid      : Nat,
+  thr      : Thread,
+  dsts     : List[Symbol],
+  callee   : Symbol,
+  vargs    : List[Val],
+  ch       : OracleChoice
+) → Event / { CoreMem } {
+  match find_fn_decl(exec.prog.fns, callee) {
+    some(fn_d) ⇒ {
+      if thr.frames.length == 0 ∨ vargs.length ≠ fn_d.params.length ∨ dsts.length ≠ fn_d.results.length {
+        exec.status = Status.Stuck("call_arity")
+        return Event.Silent
+      }
+      let top_i = thr.frames.length - 1
+      let caller_fr = thr.frames[top_i]
+      let caller_fr2 = { caller_fr with pc := caller_fr.pc + 1 }
+      let callee_locals = bind_params(Map.empty[Symbol, Val], fn_d.params, vargs)
+      let callee_fr = Frame {
+        fn_name         := fn_d.name,
+        block_idx       := 0,
+        pc              := 0,
+        locals          := callee_locals,
+        frame_alloc_ids := [],
+        ret_dsts        := dsts,
+        is_main_bottom  := false
+      }
+      let thr2 = { thr with
+        step_no := thr.step_no + 1,
+        frames  := thr.frames.slice(0, top_i) ++ [caller_fr2, callee_fr]
+      }
+      exec.threads = Map.insert(exec.threads, tid, thr2)
+      return Event.Silent
+    }
+    none ⇒ {
+      match find_extern_decl(exec.prog.externs, callee) {
+        some(ext_d) ⇒ return exec_extern_call(mut exec, tid, thr, dsts, ext_d, vargs, ch)
+        none ⇒ {
+          exec.status = Status.Stuck("unknown_callee")
+          return Event.Silent
+        }
+      }
+    }
+  }
+}
+
+; Single small-step transition over capability CoreMem (01-core.md §1.4–§1.6)
+def step_core(mut exec : ExecState, ch : OracleChoice) → Event / { CoreMem } {
+  if is_terminal(exec.status) {
+    return Event.Silent
+  }
+
+  let runnable = List.range(exec.next_tid).filter(fun (i : Nat) ⇒
+    match Map.lookup(exec.threads, i) {
+      some(t) ⇒ t.state == ThreadState.Runnable
+      none    ⇒ false
+    })
+
+  if runnable.length == 0 {
+    if all_threads_finished(exec.next_tid, exec.threads) {
+      let code = match exec.main_exit_code { some(c) ⇒ c, none ⇒ 0 }
+      exec.status = Status.Exited(code)
+    } else {
+      exec.status = Status.Deadlocked
+    }
+    return Event.Silent
+  }
+
+  let tid = runnable[ch.sched_pick mod runnable.length]
+  let thr_opt = Map.lookup(exec.threads, tid)
+  match thr_opt {
+    none ⇒ {
+      exec.status = Status.Stuck("missing_thread")
+      return Event.Silent
+    }
+    some(thr) ⇒ {
+      if thr.frames.length == 0 {
+        exec.status = Status.Stuck("empty_callstack")
+        return Event.Silent
+      }
+      CoreMem.begin_step(tid, thr.step_no)
+      let w = exec.tcfg.ptr_width
+      let fl_in = exec.tcfg.allow_denorm_flush ∧ ch.flush_denorm_in
+      let fl_out = exec.tcfg.allow_denorm_flush ∧ ch.flush_denorm_out
+      let top_i = thr.frames.length - 1
+      let fr = thr.frames[top_i]
+
+      match find_fn_decl(exec.prog.fns, fr.fn_name) {
+        none ⇒ {
+          exec.status = Status.Stuck("missing_fn")
+          return Event.Silent
+        }
+        some(fn_d) ⇒ {
+          if fr.block_idx ≥ fn_d.blocks.length {
+            exec.status = Status.Stuck("bad_block_idx")
+            return Event.Silent
+          }
+          let blk = fn_d.blocks[fr.block_idx]
+
+          ; Execute instruction at fr.pc when fr.pc < blk.instrs.length
+          if fr.pc < blk.instrs.length {
+            let ins = blk.instrs[fr.pc]
+            let ev_op = fun (op : Operand) ⇒ eval_operand(w, exec.sym_addrs, fr.locals, op)
+            let finish_val = fun (d : Symbol, v : Val) ⇒
+              advance_top_pc({ thr with step_no := thr.step_no + 1 }, Map.insert(fr.locals, d, v), [])
+
+            match ins {
+              Instr.IntBin(d, op, ty, a, b) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(va), some(vb)) ⇒ {
+                    match eval_int_bin(w, op, ty, va, vb) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("int_arith_requires")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.IntUn(d, op, ty, a) ⇒ {
+                match ev_op(a) {
+                  some(va) ⇒ {
+                    match eval_int_un(w, op, ty, va) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("int_un_requires")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.IntOvf(d1, d2, op, ty, a, b) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(va), some(vb)) ⇒ {
+                    match eval_int_ovf(w, op, ty, va, vb) {
+                      some((vr, vo)) ⇒ {
+                        let loc2 = Map.insert(Map.insert(fr.locals, d1, vr), d2, vo)
+                        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+                        exec.threads = Map.insert(exec.threads, tid, thr2)
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("int_ovf")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ICmp(d, pred, ty, a, b) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(va), some(vb)) ⇒ {
+                    match eval_icmp(w, pred, ty, va, vb) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("icmp")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Conv(d, op, sty, a, dty) ⇒ {
+                match ev_op(a) {
+                  some(va) ⇒ {
+                    match eval_conv(w, op, sty, va, dty) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("conv")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Bitpack(d, k, a) ⇒ {
+                match ev_op(a) {
+                  some(va) ⇒ {
+                    match eval_bitpack(k, va) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("bitpack")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Bitunpack(d, k, a) ⇒ {
+                match ev_op(a) {
+                  some(va) ⇒ {
+                    match eval_bitunpack(k, va) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("bitunpack")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Select(d, _, c, _, a, b) ⇒ {
+                match (ev_op(c), ev_op(a), ev_op(b)) {
+                  (some(vc), some(va), some(vb)) ⇒ {
+                    match eval_select(vc, va, vb) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("select")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Const(d, _, v) ⇒ {
+                exec.threads = Map.insert(exec.threads, tid, finish_val(d, v))
+                return Event.Silent
+              }
+
+              Instr.Addr(d, sym) ⇒ {
+                match Map.lookup(exec.sym_addrs, sym) {
+                  some(a) ⇒ {
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, Val.Bits(w, a mod pow2(w))))
+                    return Event.Silent
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("unknown_sym")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.PtrAdd(d, base, off, scale) ⇒ {
+                match (ev_op(base), ev_op(off)) {
+                  (some(vp), some(vo)) ⇒ {
+                    match eval_ptradd(w, vp, vo, scale) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("ptradd")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FieldPtr(d, sty, base, fidx) ⇒ {
+                match ev_op(base) {
+                  some(vp) ⇒ {
+                    match eval_fieldptr(w, sty, vp, fidx) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fieldptr")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ElemPtr(d, aty, base, idx) ⇒ {
+                match (ev_op(base), ev_op(idx)) {
+                  (some(vp), some(vi)) ⇒ {
+                    match eval_elemptr(w, aty, vp, vi) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("elemptr")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ExtractValue(d, _, agg, idx) ⇒ {
+                match ev_op(agg) {
+                  some(va) ⇒ {
+                    match eval_extractvalue(va, idx) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("extractvalue")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.InsertValue(d, _, agg, v, idx) ⇒ {
+                match (ev_op(agg), ev_op(v)) {
+                  (some(va), some(vv)) ⇒ {
+                    match eval_insertvalue(va, vv, idx) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("insertvalue")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Splat(d, k, _, v) ⇒ {
+                match ev_op(v) {
+                  some(vv) ⇒ {
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, eval_splat(k, vv)))
+                    return Event.Silent
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ExtractElement(d, _, vec, idx) ⇒ {
+                match (ev_op(vec), ev_op(idx)) {
+                  (some(vv), some(vi)) ⇒ {
+                    match eval_extractelement(vv, vi) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("vec_lane_oob")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.InsertElement(d, _, vec, v, idx) ⇒ {
+                match (ev_op(vec), ev_op(v), ev_op(idx)) {
+                  (some(vv), some(vx), some(vi)) ⇒ {
+                    match eval_insertelement(vv, vx, vi) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("vec_lane_oob")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Shuffle(d, _, a, b, mask) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(va), some(vb)) ⇒ {
+                    match eval_shuffle(va, vb, mask) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("shuffle")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Reduce(d, op, vty, vec) ⇒ {
+                match ev_op(vec) {
+                  some(vv) ⇒ {
+                    match eval_reduce(w, op, vty, vv) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("reduce")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Alloca(d, ty, align_opt) ⇒ {
+                let sz = type_size(w, ty)
+                let eff_a = max_nat(type_align(w, ty), align_opt)
+                let init_bs = make_pad_buf(sz, ch.pad_bytes, 0)
+                match CoreMem.alloc_data(w, sz, eff_a, true, AllocKind.Stack(tid, top_i), init_bs, ch.alloc_addr_hint) {
+                  some((aid, base)) ⇒ {
+                    let loc2 = Map.insert(fr.locals, d, Val.Bits(w, base))
+                    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [aid])
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.Silent
+                  }
+                  none ⇒ {
+                    exec.status = Status.Trapped
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Load(d, ty, ptr_op, align_opt) ⇒ {
+                match ev_op(ptr_op) {
+                  some(Val.Bits(_, up)) ⇒ {
+                    let eff_a = if align_opt == 0 then type_align(w, ty) else align_opt
+                    let sz = type_size(w, ty)
+                    if (up mod eff_a ≠ 0) ∨ (up + sz > pow2(w)) {
+                      exec.status = Status.Stuck("misaligned_or_oob_load")
+                      return Event.Silent
+                    }
+                    match CoreMem.read_plain(up, sz) {
+                      Result.Ok(bs) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, decode_val(w, ty, bs)))
+                        return Event.Silent
+                      }
+                      Result.Err(err) ⇒ {
+                        exec.status = Status.Stuck(err)
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Store(ty, val_op, ptr_op, align_opt) ⇒ {
+                match (ev_op(val_op), ev_op(ptr_op)) {
+                  (some(vv), some(Val.Bits(_, up))) ⇒ {
+                    let eff_a = if align_opt == 0 then type_align(w, ty) else align_opt
+                    let sz = type_size(w, ty)
+                    if (up mod eff_a ≠ 0) ∨ (up + sz > pow2(w)) {
+                      exec.status = Status.Stuck("misaligned_or_oob_store")
+                      return Event.Silent
+                    }
+                    let bs = encode_pad(w, ty, vv, ch.pad_bytes)
+                    match CoreMem.write_plain(up, bs) {
+                      Result.Ok(_) ⇒ {
+                        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                        exec.threads = Map.insert(exec.threads, tid, thr2)
+                        return Event.Silent
+                      }
+                      Result.Err(err) ⇒ {
+                        exec.status = Status.Stuck(err)
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Prefetch(_, _, _) ⇒ {
+                let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                exec.threads = Map.insert(exec.threads, tid, thr2)
+                return Event.Silent
+              }
+
+              Instr.LoadIo(d, ty, ptr_op) ⇒ {
+                match ev_op(ptr_op) {
+                  some(Val.Bits(_, up)) ⇒ {
+                    let al = type_align(w, ty)
+                    let sz = type_size(w, ty)
+                    if up == 0 ∨ (up mod al ≠ 0) ∨ ¬CoreMem.check_mmio(w, up, sz) {
+                      exec.status = Status.Stuck("bad_mmio_load")
+                      return Event.Silent
+                    }
+                    let v = coerce_or_zero_val(w, ty, ch.io_val)
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, v))
+                    return Event.IoLoad(up, ty, v)
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.StoreIo(ty, val_op, ptr_op) ⇒ {
+                match (ev_op(val_op), ev_op(ptr_op)) {
+                  (some(vv), some(Val.Bits(_, up))) ⇒ {
+                    let al = type_align(w, ty)
+                    let sz = type_size(w, ty)
+                    if up == 0 ∨ (up mod al ≠ 0) ∨ ¬CoreMem.check_mmio(w, up, sz) {
+                      exec.status = Status.Stuck("bad_mmio_store")
+                      return Event.Silent
+                    }
+                    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.IoStore(up, ty, vv)
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.LoadMask(d, vty, ptr_op, mask_op, pass_op, align_opt) ⇒ {
+                match (resolve_type(w, vty), ev_op(ptr_op), ev_op(mask_op), ev_op(pass_op)) {
+                  (CoreType.Vec(k, ety), some(Val.Bits(_, up)), some(Val.Agg(ms)), some(Val.Agg(ps))) ⇒ {
+                    if ms.length ≠ k ∨ ps.length ≠ k {
+                      exec.status = Status.Stuck("bad_operand")
+                      return Event.Silent
+                    }
+                    let eff_a = if align_opt == 0 then type_align(w, vty) else align_opt
+                    let esz = type_size(w, ety)
+                    let any_active = ms.any(fun (mv : Val) ⇒ match mv { Val.Bits(_, u) ⇒ u mod 2 == 1, _ ⇒ false })
+                    if any_active ∧ (up mod eff_a ≠ 0) {
+                      exec.status = Status.Stuck("misaligned_load_mask")
+                      return Event.Silent
+                    }
+                    var out_lanes : List[Val] = []
+                    for j in 0 .. k {
+                      let active = match ms[j] { Val.Bits(_, u) ⇒ u mod 2 == 1, _ ⇒ false }
+                      if active {
+                        let la = up + j * esz
+                        if la + esz > pow2(w) {
+                          exec.status = Status.Stuck("oob_read")
+                          return Event.Silent
+                        }
+                        match CoreMem.read_plain(la, esz) {
+                          Result.Ok(bs) ⇒ {
+                            out_lanes = out_lanes ++ [decode_val(w, ety, bs)]
+                          }
+                          Result.Err(err) ⇒ {
+                            exec.status = Status.Stuck(err)
+                            return Event.Silent
+                          }
+                        }
+                      } else {
+                        out_lanes = out_lanes ++ [ps[j]]
+                      }
+                    }
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, Val.Agg(out_lanes)))
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.StoreMask(vty, val_op, ptr_op, mask_op, align_opt) ⇒ {
+                match (resolve_type(w, vty), ev_op(val_op), ev_op(ptr_op), ev_op(mask_op)) {
+                  (CoreType.Vec(k, ety), some(Val.Agg(vs)), some(Val.Bits(_, up)), some(Val.Agg(ms))) ⇒ {
+                    if vs.length ≠ k ∨ ms.length ≠ k {
+                      exec.status = Status.Stuck("bad_operand")
+                      return Event.Silent
+                    }
+                    let eff_a = if align_opt == 0 then type_align(w, vty) else align_opt
+                    let esz = type_size(w, ety)
+                    let any_active = ms.any(fun (mv : Val) ⇒ match mv { Val.Bits(_, u) ⇒ u mod 2 == 1, _ ⇒ false })
+                    if any_active ∧ (up mod eff_a ≠ 0) {
+                      exec.status = Status.Stuck("misaligned_store_mask")
+                      return Event.Silent
+                    }
+                    for j in 0 .. k {
+                      let active = match ms[j] { Val.Bits(_, u) ⇒ u mod 2 == 1, _ ⇒ false }
+                      if active {
+                        let la = up + j * esz
+                        if la + esz > pow2(w) {
+                          exec.status = Status.Stuck("oob_write")
+                          return Event.Silent
+                        }
+                        match CoreMem.write_plain(la, encode_zero(w, ety, vs[j])) {
+                          Result.Ok(_) ⇒ {}
+                          Result.Err(err) ⇒ {
+                            exec.status = Status.Stuck(err)
+                            return Event.Silent
+                          }
+                        }
+                      }
+                    }
+                    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Gather(d, vty, ptrs_op, mask_op, pass_op, align_opt) ⇒ {
+                match (resolve_type(w, vty), ev_op(ptrs_op), ev_op(mask_op), ev_op(pass_op)) {
+                  (CoreType.Vec(k, ety), some(Val.Agg(ptrs)), some(Val.Agg(ms)), some(Val.Agg(ps))) ⇒ {
+                    if ptrs.length ≠ k ∨ ms.length ≠ k ∨ ps.length ≠ k {
+                      exec.status = Status.Stuck("bad_operand")
+                      return Event.Silent
+                    }
+                    let eff_a = if align_opt == 0 then type_align(w, ety) else align_opt
+                    let esz = type_size(w, ety)
+                    var out_lanes : List[Val] = []
+                    for j in 0 .. k {
+                      let active = match ms[j] { Val.Bits(_, u) ⇒ u mod 2 == 1, _ ⇒ false }
+                      if active {
+                        let la = match ptrs[j] { Val.Bits(_, u) ⇒ u, _ ⇒ 0 }
+                        if (la mod eff_a ≠ 0) ∨ (la + esz > pow2(w)) {
+                          exec.status = Status.Stuck("misaligned_or_oob_gather")
+                          return Event.Silent
+                        }
+                        match CoreMem.read_plain(la, esz) {
+                          Result.Ok(bs) ⇒ {
+                            out_lanes = out_lanes ++ [decode_val(w, ety, bs)]
+                          }
+                          Result.Err(err) ⇒ {
+                            exec.status = Status.Stuck(err)
+                            return Event.Silent
+                          }
+                        }
+                      } else {
+                        out_lanes = out_lanes ++ [ps[j]]
+                      }
+                    }
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, Val.Agg(out_lanes)))
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Scatter(vty, val_op, ptrs_op, mask_op, align_opt) ⇒ {
+                match (resolve_type(w, vty), ev_op(val_op), ev_op(ptrs_op), ev_op(mask_op)) {
+                  (CoreType.Vec(k, ety), some(Val.Agg(vs)), some(Val.Agg(ptrs)), some(Val.Agg(ms))) ⇒ {
+                    if vs.length ≠ k ∨ ptrs.length ≠ k ∨ ms.length ≠ k {
+                      exec.status = Status.Stuck("bad_operand")
+                      return Event.Silent
+                    }
+                    let eff_a = if align_opt == 0 then type_align(w, ety) else align_opt
+                    let esz = type_size(w, ety)
+                    let active_idxs = List.range(k).filter(fun (j : Nat) ⇒
+                      match ms[j] { Val.Bits(_, u) ⇒ u mod 2 == 1, _ ⇒ false })
+                    let disjoint_ok = active_idxs.all(fun (j1 : Nat) ⇒
+                      active_idxs.all(fun (j2 : Nat) ⇒
+                        if j1 == j2 then true
+                        else
+                          let a1 = match ptrs[j1] { Val.Bits(_, u) ⇒ u, _ ⇒ 0 }
+                          let a2 = match ptrs[j2] { Val.Bits(_, u) ⇒ u, _ ⇒ 0 }
+                          ranges_disjoint(a1, esz, a2, esz)))
+                    if ¬disjoint_ok {
+                      exec.status = Status.Stuck("scatter_overlap")
+                      return Event.Silent
+                    }
+                    for j in active_idxs {
+                      let la = match ptrs[j] { Val.Bits(_, u) ⇒ u, _ ⇒ 0 }
+                      if (la mod eff_a ≠ 0) ∨ (la + esz > pow2(w)) {
+                        exec.status = Status.Stuck("misaligned_or_oob_scatter")
+                        return Event.Silent
+                      }
+                      match CoreMem.write_plain(la, encode_zero(w, ety, vs[j])) {
+                        Result.Ok(_) ⇒ {}
+                        Result.Err(err) ⇒ {
+                          exec.status = Status.Stuck(err)
+                          return Event.Silent
+                        }
+                      }
+                    }
+                    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Memcpy(dst_op, src_op, len_op) ⇒ {
+                match (ev_op(dst_op), ev_op(src_op), ev_op(len_op)) {
+                  (some(Val.Bits(_, ud)), some(Val.Bits(_, us)), some(Val.Bits(_, un))) ⇒ {
+                    if un > 0 {
+                      if ud + un > pow2(w) ∨ us + un > pow2(w) ∨ ¬ranges_disjoint(ud, un, us, un) {
+                        exec.status = Status.Stuck("memcpy_overlap_or_oob")
+                        return Event.Silent
+                      }
+                      match CoreMem.read_plain(us, un) {
+                        Result.Err(err) ⇒ {
+                          exec.status = Status.Stuck(err)
+                          return Event.Silent
+                        }
+                        Result.Ok(bs) ⇒ {
+                          match CoreMem.write_plain(ud, bs) {
+                            Result.Err(err) ⇒ {
+                              exec.status = Status.Stuck(err)
+                              return Event.Silent
+                            }
+                            Result.Ok(_) ⇒ {}
+                          }
+                        }
+                      }
+                    }
+                    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Memset(dst_op, byte_op, len_op) ⇒ {
+                match (ev_op(dst_op), ev_op(byte_op), ev_op(len_op)) {
+                  (some(Val.Bits(_, ud)), some(Val.Bits(_, ub)), some(Val.Bits(_, un))) ⇒ {
+                    if un > 0 {
+                      if ud + un > pow2(w) {
+                        exec.status = Status.Stuck("oob_write")
+                        return Event.Silent
+                      }
+                      let bs = List.range(un).map(fun (_ : Nat) ⇒ ub mod 256)
+                      match CoreMem.write_plain(ud, bs) {
+                        Result.Err(err) ⇒ {
+                          exec.status = Status.Stuck(err)
+                          return Event.Silent
+                        }
+                        Result.Ok(_) ⇒ {}
+                      }
+                    }
+                    let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.AtomicLoad(d, ord, ty, ptr_op) ⇒ {
+                match ev_op(ptr_op) {
+                  some(Val.Bits(_, up)) ⇒ {
+                    let sz = type_size(w, ty)
+                    match CoreMem.atomic_load(ord, up, sz, ch.atomic_read_back) {
+                      Result.Ok(bs) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, decode_val(w, ty, bs)))
+                        return Event.Silent
+                      }
+                      Result.Err(err) ⇒ {
+                        exec.status = Status.Stuck(err)
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.AtomicStore(ord, ty, val_op, ptr_op) ⇒ {
+                match (ev_op(val_op), ev_op(ptr_op)) {
+                  (some(vv), some(Val.Bits(_, up))) ⇒ {
+                    let bs = encode_zero(w, ty, vv)
+                    match CoreMem.atomic_store(ord, up, bs, ch.atomic_store_back) {
+                      Result.Ok(_) ⇒ {
+                        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                        exec.threads = Map.insert(exec.threads, tid, thr2)
+                        return Event.Silent
+                      }
+                      Result.Err(err) ⇒ {
+                        exec.status = Status.Stuck(err)
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.AtomicRmw(d, ord, op, ty, ptr_op, val_op) ⇒ {
+                match (ev_op(ptr_op), ev_op(val_op)) {
+                  (some(Val.Bits(_, up)), some(vv)) ⇒ {
+                    match CoreMem.atomic_rmw(w, ord, op, ty, up, vv, ch.atomic_read_back) {
+                      Result.Ok(old_v) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, old_v))
+                        return Event.Silent
+                      }
+                      Result.Err(err) ⇒ {
+                        exec.status = Status.Stuck(err)
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.AtomicCmpxchg(d1, d2, os, of_ord, ty, ptr_op, exp_op, new_op) ⇒ {
+                match (ev_op(ptr_op), ev_op(exp_op), ev_op(new_op)) {
+                  (some(Val.Bits(_, up)), some(ve), some(vn)) ⇒ {
+                    match CoreMem.atomic_cmpxchg(w, os, of_ord, ty, up, ve, vn, ch.atomic_read_back) {
+                      Result.Ok((old_v, ok_v)) ⇒ {
+                        let loc2 = Map.insert(Map.insert(fr.locals, d1, old_v), d2, ok_v)
+                        let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
+                        exec.threads = Map.insert(exec.threads, tid, thr2)
+                        return Event.Silent
+                      }
+                      Result.Err(err) ⇒ {
+                        exec.status = Status.Stuck(err)
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.AtomicFence(ord) ⇒ {
+                CoreMem.atomic_fence(ord)
+                let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, fr.locals, [])
+                exec.threads = Map.insert(exec.threads, tid, thr2)
+                return Event.Silent
+              }
+
+              Instr.FhwBin(d, op, ty, a, b) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(va), some(vb)) ⇒ {
+                    match eval_fhw_bin(w, fl_in, fl_out, ch.qnan_payload, op, ty, va, vb) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fhw_bin")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwUn(d, op, ty, a) ⇒ {
+                match ev_op(a) {
+                  some(va) ⇒ {
+                    match eval_fhw_un(w, fl_in, fl_out, ch.qnan_payload, op, ty, va) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fhw_un")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwFma(d, ty, a, b, c) ⇒ {
+                match (ev_op(a), ev_op(b), ev_op(c)) {
+                  (some(va), some(vb), some(vc)) ⇒ {
+                    match eval_fhw_fma(w, fl_in, fl_out, ch.qnan_payload, ty, va, vb, vc) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fhw_fma")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwCmp(d, pred, ty, a, b) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(va), some(vb)) ⇒ {
+                    match eval_fhw_cmp(w, fl_in, pred, ty, va, vb) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fhw_cmp")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwCvt(d, op, sty, a, dty) ⇒ {
+                match ev_op(a) {
+                  some(va) ⇒ {
+                    match eval_fhw_cvt(w, fl_in, fl_out, ch.qnan_payload, op, sty, va, dty) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("float_cvt_oob")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwReduceSeq(d, vty, init_op, vec_op) ⇒ {
+                match (ev_op(init_op), ev_op(vec_op)) {
+                  (some(vi), some(vv)) ⇒ {
+                    match eval_fhw_reduce_seq(w, fl_in, fl_out, ch.qnan_payload, vty, vi, vv) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fhw_reduce_seq")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwReduceTree(d, vty, vec_op) ⇒ {
+                match ev_op(vec_op) {
+                  some(vv) ⇒ {
+                    match eval_fhw_reduce_tree(w, fl_in, fl_out, ch.qnan_payload, vty, vv) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("fhw_reduce_tree")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwFastBin(d, _, ty, a, b) ⇒ {
+                match (ev_op(a), ev_op(b)) {
+                  (some(_), some(_)) ⇒ {
+                    let vr = eval_fhw_fast_result(w, ty, ch.fast_float_val)
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                    return Event.Silent
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwFastUn(d, _, ty, a) ⇒ {
+                match ev_op(a) {
+                  some(_) ⇒ {
+                    let vr = eval_fhw_fast_result(w, ty, ch.fast_float_val)
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                    return Event.Silent
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.FhwFastReduceAdd(d, vty, vec_op) ⇒ {
+                match ev_op(vec_op) {
+                  some(_) ⇒ {
+                    let ety = match resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e, other ⇒ other }
+                    let vr = eval_fhw_fast_result(w, ety, ch.fast_float_val)
+                    exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                    return Event.Silent
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ArchOp(d, arch_t, feat, op_nm, ptys, rty, args) ⇒ {
+                match eval_operands(w, exec.sym_addrs, fr.locals, args) {
+                  some(vargs) ⇒ {
+                    match eval_arch_op(exec.tcfg, exec.prog.arch_defs, arch_t, feat, op_nm, ptys, rty, vargs) {
+                      some(vr) ⇒ {
+                        exec.threads = Map.insert(exec.threads, tid, finish_val(d, vr))
+                        return Event.Silent
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("missing_feature")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ThreadSpawn(d, fn_op, arg_op) ⇒ {
+                match (ev_op(fn_op), ev_op(arg_op)) {
+                  (some(Val.Bits(_, ufn)), some(varg)) ⇒ {
+                    match Map.lookup(exec.addr_to_sym, ufn) {
+                      some(sym) ⇒ {
+                        match find_fn_decl(exec.prog.fns, sym) {
+                          some(cf) ⇒ {
+                            let is_c = match cf.export_info { some(es) ⇒ es.is_c, none ⇒ false }
+                            let ptys = cf.params.map(fun (p : Param) ⇒ p.ty)
+                            if is_c ∨ ¬types_eq(w, ptys, [CoreType.Ptr]) ∨ ¬types_eq(w, cf.results, [CoreType.Ptr]) {
+                              exec.status = Status.Stuck("bad_spawn_fnptr")
+                              return Event.Silent
+                            }
+                            let ctid = exec.next_tid
+                            CoreMem.on_spawn(tid, ctid)
+                            let cfr = Frame {
+                              fn_name         := cf.name,
+                              block_idx       := 0,
+                              pc              := 0,
+                              locals          := bind_params(Map.empty[Symbol, Val], cf.params, [varg]),
+                              frame_alloc_ids := [],
+                              ret_dsts        := [],
+                              is_main_bottom  := false
+                            }
+                            let cthr = Thread {
+                              tid          := ctid,
+                              step_no      := 1,
+                              frames       := [cfr],
+                              join_claimed := false,
+                              state        := ThreadState.Runnable
+                            }
+                            exec.next_tid = ctid + 1
+                            let m1 = Map.insert(exec.threads, ctid, cthr)
+                            exec.threads = Map.insert(m1, tid, finish_val(d, Val.Bits(64, ctid mod pow2(64))))
+                            return Event.Silent
+                          }
+                          none ⇒ {
+                            exec.status = Status.Stuck("bad_spawn_fnptr")
+                            return Event.Silent
+                          }
+                        }
+                      }
+                      none ⇒ {
+                        exec.status = Status.Stuck("bad_spawn_fnptr")
+                        return Event.Silent
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.ThreadJoin(d, tid_op) ⇒ {
+                match ev_op(tid_op) {
+                  some(Val.Bits(_, utid)) ⇒ {
+                    if utid == 0 ∨ utid == tid {
+                      exec.status = Status.Stuck("bad_thread_join")
+                      return Event.Silent
+                    }
+                    match Map.lookup(exec.threads, utid) {
+                      none ⇒ {
+                        exec.status = Status.Stuck("unknown_thread_join")
+                        return Event.Silent
+                      }
+                      some(t_target) ⇒ {
+                        if t_target.join_claimed {
+                          exec.status = Status.Stuck("double_thread_join")
+                          return Event.Silent
+                        }
+                        let t_claimed = { t_target with join_claimed := true }
+                        let m1 = Map.insert(exec.threads, utid, t_claimed)
+                        match t_claimed.state {
+                          ThreadState.Finished(some(rv)) ⇒ {
+                            CoreMem.on_join(tid, utid)
+                            exec.threads = Map.insert(m1, tid, finish_val(d, rv))
+                            return Event.Silent
+                          }
+                          _ ⇒ {
+                            let thr_blk = { thr with
+                              step_no := thr.step_no + 1,
+                              state   := ThreadState.BlockedOnJoin(utid, d)
+                            }
+                            exec.threads = Map.insert(m1, tid, thr_blk)
+                            return Event.Silent
+                          }
+                        }
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.Call(ds, callee, args) ⇒ {
+                match eval_operands(w, exec.sym_addrs, fr.locals, args) {
+                  some(vargs) ⇒ return dispatch_call(mut exec, tid, thr, ds, callee, vargs, ch)
+                  none ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+
+              Instr.CallInd(ds, is_c, ptys, rtys, fn_op, args) ⇒ {
+                match (ev_op(fn_op), eval_operands(w, exec.sym_addrs, fr.locals, args)) {
+                  (some(Val.Bits(_, ufn)), some(vargs)) ⇒ {
+                    match Map.lookup(exec.addr_to_sym, ufn) {
+                      none ⇒ {
+                        exec.status = Status.Stuck("bad_fnptr")
+                        return Event.Silent
+                      }
+                      some(callee) ⇒ {
+                        let sig_ok = match find_fn_decl(exec.prog.fns, callee) {
+                          some(fd) ⇒
+                            let fd_c = match fd.export_info { some(es) ⇒ es.is_c, none ⇒ false }
+                            (fd_c == is_c) ∧ types_eq(w, fd.params.map(fun (p : Param) ⇒ p.ty), ptys) ∧ types_eq(w, fd.results, rtys)
+                          none ⇒
+                            match find_extern_decl(exec.prog.externs, callee) {
+                              some(ed) ⇒
+                                (ed.is_c == is_c) ∧ types_eq(w, ed.params.map(fun (p : Param) ⇒ p.ty), ptys) ∧ types_eq(w, ed.results, rtys)
+                              none ⇒ false
+                            }
+                        }
+                        if ¬sig_ok {
+                          exec.status = Status.Stuck("bad_fnptr")
+                          return Event.Silent
+                        }
+                        return dispatch_call(mut exec, tid, thr, ds, callee, vargs, ch)
+                      }
+                    }
+                  }
+                  _ ⇒ {
+                    exec.status = Status.Stuck("bad_operand")
+                    return Event.Silent
+                  }
+                }
+              }
+            }
+          }
+
+          ; Execute block terminator when fr.pc = blk.instrs.length
+          let jump_to = fun (lbl : Symbol, jargs : List[Operand]) ⇒
+            match (find_block_idx_from(fn_d.blocks, lbl, 0), eval_operands(w, exec.sym_addrs, fr.locals, jargs)) {
+              (some(bi), some(vargs)) ⇒
+                let dst_blk = fn_d.blocks[bi]
+                let fr2 = { fr with
+                  block_idx := bi,
+                  pc        := 0,
+                  locals    := bind_params(fr.locals, dst_blk.params, vargs)
+                }
+                some(update_top_frame({ thr with step_no := thr.step_no + 1 }, fr2))
+              _ ⇒ none
+            }
+
+          match blk.term {
+            Term.Jmp(lbl, jargs) ⇒ {
+              match jump_to(lbl, jargs) {
+                some(thr2) ⇒ {
+                  exec.threads = Map.insert(exec.threads, tid, thr2)
+                  return Event.Silent
+                }
+                none ⇒ {
+                  exec.status = Status.Stuck("bad_jmp")
+                  return Event.Silent
+                }
+              }
+            }
+
+            Term.Br(cond, tl, ta, fl, fa) ⇒ {
+              match eval_operand(w, exec.sym_addrs, fr.locals, cond) {
+                some(Val.Bits(_, uc)) ⇒ {
+                  let chosen = if uc mod 2 == 1 then jump_to(tl, ta) else jump_to(fl, fa)
+                  match chosen {
+                    some(thr2) ⇒ {
+                      exec.threads = Map.insert(exec.threads, tid, thr2)
+                      return Event.Silent
+                    }
+                    none ⇒ {
+                      exec.status = Status.Stuck("bad_br")
+                      return Event.Silent
+                    }
+                  }
+                }
+                _ ⇒ {
+                  exec.status = Status.Stuck("bad_br_cond")
+                  return Event.Silent
+                }
+              }
+            }
+
+            Term.Switch(_, scrut, dl, da, cs) ⇒ {
+              match eval_operand(w, exec.sym_addrs, fr.locals, scrut) {
+                some(Val.Bits(_, us)) ⇒ {
+                  let matched = cs.filter(fun (c : SwitchCase) ⇒ c.lit_val == us)
+                  let chosen = match matched {
+                    c0 :: _ ⇒ jump_to(c0.target, c0.args)
+                    []      ⇒ jump_to(dl, da)
+                  }
+                  match chosen {
+                    some(thr2) ⇒ {
+                      exec.threads = Map.insert(exec.threads, tid, thr2)
+                      return Event.Silent
+                    }
+                    none ⇒ {
+                      exec.status = Status.Stuck("bad_switch")
+                      return Event.Silent
+                    }
+                  }
+                }
+                _ ⇒ {
+                  exec.status = Status.Stuck("bad_switch_scrut")
+                  return Event.Silent
+                }
+              }
+            }
+
+            Term.Ret(rops) ⇒ {
+              match eval_operands(w, exec.sym_addrs, fr.locals, rops) {
+                none ⇒ {
+                  exec.status = Status.Stuck("bad_ret")
+                  return Event.Silent
+                }
+                some(rvals) ⇒ {
+                  match CoreMem.unmap_ids(fr.frame_alloc_ids) {
+                    Result.Err(e) ⇒ {
+                      exec.status = Status.Stuck(e)
+                      return Event.Silent
+                    }
+                    Result.Ok(_) ⇒ {}
+                  }
+                  if thr.frames.length > 1 {
+                    let caller_i = thr.frames.length - 2
+                    let caller_fr = thr.frames[caller_i]
+                    let caller_fr2 = { caller_fr with locals := bind_symbols(caller_fr.locals, fr.ret_dsts, rvals) }
+                    let thr2 = { thr with
+                      step_no := thr.step_no + 1,
+                      frames  := thr.frames.slice(0, caller_i) ++ [caller_fr2]
+                    }
+                    exec.threads = Map.insert(exec.threads, tid, thr2)
+                    return Event.Silent
+                  }
+
+                  ; Bottom frame exit
+                  if fr.is_main_bottom {
+                    let c8 = match rvals {
+                      Val.Bits(_, u) :: _ ⇒ u mod 256
+                      _                   ⇒ 0
+                    }
+                    exec.main_exit_code = some(c8)
+                    let thr_fin = { thr with step_no := thr.step_no + 1, frames := [], state := ThreadState.Finished(none) }
+                    exec.threads = Map.insert(exec.threads, tid, thr_fin)
+                  } else {
+                    let rv_opt = match rvals { v0 :: _ ⇒ some(v0), [] ⇒ none }
+                    let thr_fin = { thr with step_no := thr.step_no + 1, frames := [], state := ThreadState.Finished(rv_opt) }
+                    var m_thrs = Map.insert(exec.threads, tid, thr_fin)
+                    match rv_opt {
+                      some(rv) ⇒ {
+                        for wtid in 0 .. exec.next_tid {
+                          match Map.lookup(m_thrs, wtid) {
+                            some(wthr) ⇒ {
+                              match wthr.state {
+                                ThreadState.BlockedOnJoin(tt, wdst) ⇒ {
+                                  if tt == tid ∧ wthr.frames.length > 0 {
+                                    CoreMem.on_join(wtid, tid)
+                                    let wtop = wthr.frames[wthr.frames.length - 1]
+                                    let wloc2 = Map.insert(wtop.locals, wdst, rv)
+                                    let wthr2 = advance_top_pc({ wthr with state := ThreadState.Runnable }, wloc2, [])
+                                    m_thrs = Map.insert(m_thrs, wtid, wthr2)
+                                  }
+                                }
+                                _ ⇒ {}
+                              }
+                            }
+                            none ⇒ {}
+                          }
+                        }
+                      }
+                      none ⇒ {}
+                    }
+                    exec.threads = m_thrs
+                  }
+
+                  if all_threads_finished(exec.next_tid, exec.threads) {
+                    let exit_c = match exec.main_exit_code { some(c) ⇒ c, none ⇒ 0 }
+                    exec.status = Status.Exited(exit_c)
+                  }
+                  return Event.Silent
+                }
+              }
+            }
+
+            Term.Become(callee, bargs) ⇒ {
+              match (find_fn_decl(exec.prog.fns, callee), eval_operands(w, exec.sym_addrs, fr.locals, bargs)) {
+                (some(cf), some(vargs)) ⇒ {
+                  let is_c = match cf.export_info { some(es) ⇒ es.is_c, none ⇒ false }
+                  if is_c ∨ vargs.length ≠ cf.params.length ∨ ¬types_eq(w, cf.results, fn_d.results) {
+                    exec.status = Status.Stuck("bad_become")
+                    return Event.Silent
+                  }
+                  match CoreMem.unmap_ids(fr.frame_alloc_ids) {
+                    Result.Err(e) ⇒ {
+                      exec.status = Status.Stuck(e)
+                      return Event.Silent
+                    }
+                    Result.Ok(_) ⇒ {}
+                  }
+                  let fr2 = Frame {
+                    fn_name         := cf.name,
+                    block_idx       := 0,
+                    pc              := 0,
+                    locals          := bind_params(Map.empty[Symbol, Val], cf.params, vargs),
+                    frame_alloc_ids := [],
+                    ret_dsts        := fr.ret_dsts,
+                    is_main_bottom  := fr.is_main_bottom
+                  }
+                  let thr2 = update_top_frame({ thr with step_no := thr.step_no + 1 }, fr2)
+                  exec.threads = Map.insert(exec.threads, tid, thr2)
+                  return Event.Silent
+                }
+                _ ⇒ {
+                  exec.status = Status.Stuck("bad_become")
+                  return Event.Silent
+                }
+              }
+            }
+
+            Term.Trap ⇒ {
+              exec.status = Status.Trapped
+              return Event.Silent
+            }
+
+            Term.Unreachable ⇒ {
+              exec.status = Status.Stuck("unreachable")
+              return Event.Silent
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+; Closed normative RC11 transition installing @CoreMem.Rc11 over step_core
+def init_config(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]],
+  ch   : OracleChoice
+) → Option[Config] {
+  var m = empty_rc11_mem()
+  var res : Option[ExecState] = none
+  with @CoreMem.Rc11(mut m) {
+    res = init_core(tcfg, prog, args, ch)
+  }
+  match res {
+    none     ⇒ return none
+    some(ex) ⇒ return some(Config { exec := ex, mem := m, status := ex.status })
+  }
+}
+
+def step(cfg : Config, ch : OracleChoice) → (Event × Config) {
+  if is_terminal(cfg.status) {
+    return (Event.Silent, cfg)
+  }
+  var ex = { cfg.exec with status := cfg.status }
+  var m = cfg.mem
+  var ev = Event.Silent
+  with @CoreMem.Rc11(mut m) {
+    ev = step_core(mut ex, ch)
+  }
+  return (ev, Config { exec := ex, mem := m, status := ex.status })
+}
+
+def run_fuel(fuel : Nat, cfg : Config, tape : List[OracleChoice]) → (List[Event] × Config)
+  decreases fuel
+{
+  if fuel == 0 ∨ is_terminal(cfg.status) then ([], cfg)
+  else
+    let ch = match tape { h :: _ ⇒ h, [] ⇒ default_sc_oracle() }
+    let rest_tape = match tape { _ :: t ⇒ t, [] ⇒ [] }
+    let (ev, cfg1) = step(cfg, ch)
+    let (evs, cfg_fin) = run_fuel(fuel - 1, cfg1, rest_tape)
+    let out_evs = if ev == Event.Silent then evs else ev :: evs
+    (out_evs, cfg_fin)
+}
+
+def default_x86_64_tcfg() → TargetConfig {
+  TargetConfig {
+    target             := Target.X86_64,
+    ptr_width          := 64,
+    features           := Set.ofList([.sse2, .avx2]),
+    allow_denorm_flush := false,
+    spirv_int64        := true,
+    spirv_float64      := true
+  }
+}
+
+def stdout_bytes_of_events(evs : List[Event]) → List[Nat]
+  decreases evs.length
+{
+  match evs {
+    [] ⇒ []
+    ev :: rest ⇒
+      match ev {
+        Event.SysWrite(fd, bs, _) ⇒
+          if fd == 1 then bs ++ stdout_bytes_of_events(rest)
+          else stdout_bytes_of_events(rest)
+        _ ⇒ stdout_bytes_of_events(rest)
+      }
+  }
+}
+
+def run_rc11_loop(fuel : Nat, step_idx : Nat, sched_rr : Bool, cfg : Config) → (List[Event] × Status)
+  decreases fuel
+{
+  if fuel == 0 ∨ is_terminal(cfg.status) then ([], cfg.status)
+  else
+    let base_ch = default_sc_oracle()
+    let ch = { base_ch with sched_pick := (if sched_rr then step_idx else 0), sys_ret := 4096 }
+    let (ev, cfg1) = step(cfg, ch)
+    let (evs, st_fin) = run_rc11_loop(fuel - 1, step_idx + 1, sched_rr, cfg1)
+    let out_evs = if ev == Event.Silent then evs else ev :: evs
+    (out_evs, st_fin)
+}
+
+def run_rc11_default(
+  fuel     : Nat,
+  tcfg     : TargetConfig,
+  prog     : CoreProgram,
+  args     : List[List[Nat]],
+  sched_rr : Bool
+) → Option[(List[Nat] × Status)] {
+  let base_ch = default_sc_oracle()
+  let ch0 = { base_ch with sys_ret := 4096 }
+  match init_config(tcfg, prog, args, ch0) {
+    none ⇒ none
+    some(cfg0) ⇒
+      let (evs, st) = run_rc11_loop(fuel, 0, sched_rr, cfg0)
+      some((stdout_bytes_of_events(evs), st))
+  }
+}

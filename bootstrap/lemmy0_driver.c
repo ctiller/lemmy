@@ -1,0 +1,5196 @@
+/* Portable ISO C99 driver for lemmy0:
+   1. --check-demands : property-tests all demand assertions in lemmyi demand files
+   2. --rc11 / --host : executes .core directly through compiled lemmyi (@CoreMem.Rc11 / @CoreMem.HostC99)
+   3. <in.core> -o <out.c> : compiles .core to portable ISO C99 */
+
+#define LEMMY0D_RT_IMPL
+#include "bootstrap/lemmy0d_rt.h"
+#include "build/lemmyi_gen.h"
+
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static LemVal gen_core_program(uint64_t pw);
+
+/* ---- SplitMix64 PRNG and typed generators for --check-demands ---- */
+
+static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
+
+static uint64_t rng_next(void) {
+  uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
+static uint64_t rng_range(uint64_t mod) {
+  return (mod == 0) ? 0 : (rng_next() % mod);
+}
+
+static LemVal mk_rec_pairs(const char *tname, size_t n, const char *const *fns, const LemVal *fvs) {
+  uint32_t *ids = (uint32_t *)lem_alloc(n * sizeof(uint32_t));
+  size_t i;
+  for (i = 0; i < n; i++) ids[i] = lem_intern_sym(fns[i]);
+  return lem_mk_rec(lem_intern_sym(tname), n, ids, fvs);
+}
+
+static LemVal gen_symbol(void) {
+  static const char *const syms[] = { "a", "b", "c", "x", "y", "g0", "f0", "entry" };
+  return lem_mk_sym(syms[rng_range(8)]);
+}
+
+static LemVal gen_core_type(int depth, int float_only) {
+  if (float_only) {
+    uint64_t r = rng_range(4);
+    LemVal base = (r & 1u) ? lem_mk_enum(lem_intern_sym("CoreType.F64"), 0, NULL)
+                           : lem_mk_enum(lem_intern_sym("CoreType.F32"), 0, NULL);
+    if (r >= 2u) {
+      LemVal args[2];
+      args[0] = lem_mk_u64((rng_range(2) == 0) ? 2u : 4u);
+      args[1] = base;
+      return lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, args);
+    }
+    return base;
+  }
+  if (depth <= 0 || rng_range(3) != 0) {
+    static const char *const sc[] = {
+      "CoreType.I1", "CoreType.I8", "CoreType.I16", "CoreType.I32",
+      "CoreType.I64", "CoreType.I128", "CoreType.IPtr", "CoreType.F32",
+      "CoreType.F64", "CoreType.Ptr"
+    };
+    return lem_mk_enum(lem_intern_sym(sc[rng_range(10)]), 0, NULL);
+  }
+  switch (rng_range(4)) {
+    case 0: { /* Vec */
+      static const char *const ve[] = {
+        "CoreType.I8", "CoreType.I32", "CoreType.I64", "CoreType.F32", "CoreType.Ptr"
+      };
+      LemVal args[2];
+      args[0] = lem_mk_u64((rng_range(2) == 0) ? 2u : 4u);
+      args[1] = lem_mk_enum(lem_intern_sym(ve[rng_range(5)]), 0, NULL);
+      return lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, args);
+    }
+    case 1: { /* Struct */
+      size_t nf = (size_t)(1u + rng_range(3)), i;
+      LemVal *fs = (LemVal *)lem_alloc(nf * sizeof(LemVal));
+      static const char *const fn[2] = { "ty", "align_override" };
+      for (i = 0; i < nf; i++) {
+        LemVal fv[2];
+        fv[0] = gen_core_type(depth - 1, 0);
+        fv[1] = lem_mk_u64(0);
+        fs[i] = mk_rec_pairs("FieldType", 2, fn, fv);
+      }
+      {
+        LemVal lst = lem_mk_list(nf, fs);
+        return lem_mk_enum(lem_intern_sym("CoreType.Struct"), 1, &lst);
+      }
+    }
+    case 2: { /* PackedStruct */
+      size_t nf = (size_t)(1u + rng_range(3)), i;
+      LemVal *fs = (LemVal *)lem_alloc(nf * sizeof(LemVal));
+      for (i = 0; i < nf; i++) fs[i] = gen_core_type(depth - 1, 0);
+      {
+        LemVal lst = lem_mk_list(nf, fs);
+        return lem_mk_enum(lem_intern_sym("CoreType.PackedStruct"), 1, &lst);
+      }
+    }
+    default: { /* Array */
+      LemVal args[2];
+      args[0] = lem_mk_u64(1u + rng_range(3));
+      args[1] = gen_core_type(depth - 1, 0);
+      return lem_mk_enum(lem_intern_sym("CoreType.Array"), 2, args);
+    }
+  }
+}
+
+static LemVal gen_val_for_type(uint64_t w, LemVal ty) {
+  LemVal rty = lem_fn_resolve_type(lem_mk_u64(w), ty);
+  const char *vn = lem_sym_str(rty.v.en->var_sym);
+  if (strcmp(vn, "CoreType.I1") == 0) {
+    LemVal a[2]; a[0] = lem_mk_u64(1); a[1] = lem_mk_u64(rng_range(2));
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+  if (strcmp(vn, "CoreType.I8") == 0 || strcmp(vn, "CoreType.I16") == 0 ||
+      strcmp(vn, "CoreType.I32") == 0 || strcmp(vn, "CoreType.I64") == 0 ||
+      strcmp(vn, "CoreType.F32") == 0 || strcmp(vn, "CoreType.F64") == 0 ||
+      strcmp(vn, "CoreType.Ptr") == 0 || strcmp(vn, "CoreType.FnPtr") == 0) {
+    uint64_t bw = w;
+    uint64_t mask;
+    LemVal a[2];
+    if (strcmp(vn, "CoreType.I8") == 0) bw = 8;
+    else if (strcmp(vn, "CoreType.I16") == 0) bw = 16;
+    else if (strcmp(vn, "CoreType.I32") == 0 || strcmp(vn, "CoreType.F32") == 0) bw = 32;
+    else if (strcmp(vn, "CoreType.I64") == 0 || strcmp(vn, "CoreType.F64") == 0) bw = 64;
+    mask = (bw == 64) ? ~(uint64_t)0u : (((uint64_t)1u << bw) - 1u);
+    a[0] = lem_mk_u64(bw);
+    a[1] = lem_mk_u64(rng_next() & mask);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+  if (strcmp(vn, "CoreType.I128") == 0) {
+    LemBig *lo = lem_big_from_u64(rng_next());
+    LemBig *hi = lem_big_from_u64(rng_next());
+    LemBig *sh = lem_fn_pow2(lem_mk_u64(64)).v.big;
+    LemVal a[2];
+    a[0] = lem_mk_u64(128);
+    a[1] = lem_mk_big(lem_big_add(lem_big_mul(hi, sh), lo));
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+  if (strcmp(vn, "CoreType.Vec") == 0 || strcmp(vn, "CoreType.Array") == 0) {
+    size_t n = (size_t)lem_big_to_u64(rty.v.en->args[0].v.big), i;
+    LemVal ety = rty.v.en->args[1];
+    LemVal *es = (LemVal *)lem_alloc(n * sizeof(LemVal));
+    LemVal lst;
+    for (i = 0; i < n; i++) es[i] = gen_val_for_type(w, ety);
+    lst = lem_mk_list(n, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  if (strcmp(vn, "CoreType.Struct") == 0) {
+    LemVal flist = rty.v.en->args[0];
+    size_t n = flist.v.seq->len, i;
+    LemVal *es = (LemVal *)lem_alloc(n * sizeof(LemVal));
+    LemVal lst;
+    for (i = 0; i < n; i++) {
+      LemVal fty = lem_rec_get(flist.v.seq->items[i], lem_intern_sym("ty"));
+      es[i] = gen_val_for_type(w, fty);
+    }
+    lst = lem_mk_list(n, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  if (strcmp(vn, "CoreType.PackedStruct") == 0) {
+    LemVal flist = rty.v.en->args[0];
+    size_t n = flist.v.seq->len, i;
+    LemVal *es = (LemVal *)lem_alloc(n * sizeof(LemVal));
+    LemVal lst;
+    for (i = 0; i < n; i++) es[i] = gen_val_for_type(w, flist.v.seq->items[i]);
+    lst = lem_mk_list(n, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  {
+    LemVal a[2]; a[0] = lem_mk_u64(32); a[1] = lem_mk_u64(0);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+}
+
+static LemVal gen_tok(int allow_nl_anc) {
+  static const char *const fn[3] = { "kind", "text", "line" };
+  LemVal fv[3];
+  uint64_t pick = rng_range(allow_nl_anc ? 16 : 12);
+  const char *s = "x";
+  const char *k = "TokKind.Ident";
+  switch (pick) {
+    case 0: k = "TokKind.Ident"; s = "entry"; break;
+    case 1: k = "TokKind.Ident"; s = "with"; break;
+    case 2: k = "TokKind.Ident"; s = "requires"; break;
+    case 3: k = "TokKind.SsaName"; s = "%x"; break;
+    case 4: k = "TokKind.OpOrPunct"; s = ":"; break;
+    case 5: k = "TokKind.OpOrPunct"; s = "+"; break;
+    case 6: k = "TokKind.OpOrPunct"; s = "=="; break;
+    case 7: k = "TokKind.Delim"; s = "("; break;
+    case 8: k = "TokKind.Delim"; s = ")"; break;
+    case 9: k = "TokKind.Delim"; s = "["; break;
+    case 10: k = "TokKind.Delim"; s = "]"; break;
+    case 11: k = "TokKind.Delim"; s = (rng_range(2) == 0) ? "\xE2\x9F\xA6" : "\xE2\x9F\xA7"; break;
+    case 12: k = "TokKind.Delim"; s = "{"; break;
+    case 13: k = "TokKind.Delim"; s = "}"; break;
+    case 14: k = "TokKind.Anchor"; s = "docs/SPEC.md#1-purpose"; break;
+    default: k = "TokKind.Newline"; s = "\n"; break;
+  }
+  fv[0] = lem_mk_enum(lem_intern_sym(k), 0, NULL);
+  {
+    size_t n = strlen(s), i;
+    LemVal *bs = (LemVal *)lem_alloc(n * sizeof(LemVal));
+    for (i = 0; i < n; i++) bs[i] = lem_mk_u64((unsigned char)s[i]);
+    fv[1] = lem_mk_list(n, bs);
+  }
+  fv[2] = lem_mk_u64(1u + rng_range(6));
+  return mk_rec_pairs("Tok", 3, fn, fv);
+}
+
+static LemVal mk_fn_decl_sample(int make_bad_dead_cycle) {
+  static const char *const p_fn[2] = { "name", "ty" };
+  static const char *const b_fn[5] = { "label", "params", "cold", "instrs", "term" };
+  static const char *const f_fn[6] = { "name", "export_info", "inline_hint", "params", "results", "blocks" };
+  LemVal i64_ty = lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+  LemVal i1_ty = lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL);
+  LemVal p0_fv[2];
+  LemVal blks[5];
+  LemVal f_fv[6];
+
+  p0_fv[0] = lem_mk_sym("p0");
+  p0_fv[1] = i64_ty;
+
+  if (make_bad_dead_cycle) {
+    LemVal op_p0 = lem_mk_sym("p0");
+    LemVal loc_p0 = lem_mk_enum(lem_intern_sym("Operand.Local"), 1, &op_p0);
+    LemVal ret_vals = lem_mk_list(1, &loc_p0);
+    LemVal bfv[5];
+    LemVal sym_a = lem_mk_sym("a"), sym_b = lem_mk_sym("b");
+    LemVal op_a = lem_mk_enum(lem_intern_sym("Operand.Local"), 1, &sym_a);
+    LemVal op_b = lem_mk_enum(lem_intern_sym("Operand.Local"), 1, &sym_b);
+    LemVal add_op = lem_mk_enum(lem_intern_sym("IntBinOp.Add"), 0, NULL);
+    LemVal ins1_a[5], ins2_a[5], jmp1_a[2], jmp2_a[2], b1_fv[5], b2_fv[5];
+    LemVal ins1, ins2, p0_rec;
+
+    bfv[0] = lem_mk_sym("entry"); bfv[1] = lem_mk_list(0, NULL); bfv[2] = lem_mk_bool(0);
+    bfv[3] = lem_mk_list(0, NULL); bfv[4] = lem_mk_enum(lem_intern_sym("Term.Ret"), 1, &ret_vals);
+    blks[0] = mk_rec_pairs("Block", 5, b_fn, bfv);
+
+    ins1_a[0] = sym_a; ins1_a[1] = add_op; ins1_a[2] = i64_ty; ins1_a[3] = op_b; ins1_a[4] = op_b;
+    ins1 = lem_mk_enum(lem_intern_sym("Instr.IntBin"), 5, ins1_a);
+    jmp1_a[0] = lem_mk_sym("dead2"); jmp1_a[1] = lem_mk_list(0, NULL);
+    b1_fv[0] = lem_mk_sym("dead1"); b1_fv[1] = lem_mk_list(0, NULL); b1_fv[2] = lem_mk_bool(0);
+    b1_fv[3] = lem_mk_list(1, &ins1); b1_fv[4] = lem_mk_enum(lem_intern_sym("Term.Jmp"), 2, jmp1_a);
+    blks[1] = mk_rec_pairs("Block", 5, b_fn, b1_fv);
+
+    ins2_a[0] = sym_b; ins2_a[1] = add_op; ins2_a[2] = i64_ty; ins2_a[3] = op_a; ins2_a[4] = op_a;
+    ins2 = lem_mk_enum(lem_intern_sym("Instr.IntBin"), 5, ins2_a);
+    jmp2_a[0] = lem_mk_sym("dead1"); jmp2_a[1] = lem_mk_list(0, NULL);
+    b2_fv[0] = lem_mk_sym("dead2"); b2_fv[1] = lem_mk_list(0, NULL); b2_fv[2] = lem_mk_bool(0);
+    b2_fv[3] = lem_mk_list(1, &ins2); b2_fv[4] = lem_mk_enum(lem_intern_sym("Term.Jmp"), 2, jmp2_a);
+    blks[2] = mk_rec_pairs("Block", 5, b_fn, b2_fv);
+
+    p0_rec = mk_rec_pairs("Param", 2, p_fn, p0_fv);
+    f_fv[0] = lem_mk_sym("test_fn"); f_fv[1] = lem_mk_none();
+    f_fv[2] = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
+    f_fv[3] = lem_mk_list(1, &p0_rec); f_fv[4] = lem_mk_list(1, &i64_ty);
+    f_fv[5] = lem_mk_list(3u, blks);
+    return mk_rec_pairs("FnDecl", 6, f_fn, f_fv);
+  }
+
+  /* Generate diverse well-formed CFG topologies via parse_core */
+  {
+    char src[1536];
+    unsigned long k = (unsigned long)(1u + rng_range(50));
+    LemVal parsed, prog;
+    switch (rng_range(6)) {
+      case 0: /* Diamond CFG with merge block parameter */
+        snprintf(src, sizeof(src),
+          "fn @f(%%x : i64) → (i64) {\n"
+          "entry:\n"
+          "  %%c = icmp ugt i64 %%x, %lu\n"
+          "  br %%c, left, right\n"
+          "left:\n"
+          "  %%a = add i64 %%x, 1\n"
+          "  jmp merge(%%a)\n"
+          "right:\n"
+          "  %%b = sub i64 %%x, 1\n"
+          "  jmp merge(%%b)\n"
+          "merge(%%m : i64):\n"
+          "  ret(%%m)\n"
+          "}\n", k);
+        break;
+      case 1: /* Natural loop with back-edge and loop-carried block params */
+        snprintf(src, sizeof(src),
+          "fn @f(%%n : i64) → (i64) {\n"
+          "entry:\n"
+          "  jmp hdr(%%n, 0)\n"
+          "hdr(%%i : i64, %%acc : i64):\n"
+          "  %%z = icmp eq i64 %%i, 0\n"
+          "  br %%z, exit, body\n"
+          "body:\n"
+          "  %%i1 = sub i64 %%i, 1\n"
+          "  %%a1 = add i64 %%acc, %%i\n"
+          "  jmp hdr(%%i1, %%a1)\n"
+          "exit:\n"
+          "  ret(%%acc)\n"
+          "}\n");
+        break;
+      case 2: /* Multi-way switch + unreachable self-contained block */
+        snprintf(src, sizeof(src),
+          "fn @f(%%x : i32) → (i32) {\n"
+          "entry:\n"
+          "  switch i32 %%x, default dflt, [0: c0, 1: c1]\n"
+          "c0:\n"
+          "  ret(10)\n"
+          "c1:\n"
+          "  %%y = add i32 %%x, %lu\n"
+          "  ret(%%y)\n"
+          "dflt:\n"
+          "  ret(%%x)\n"
+          "dead(%%u : i32):\n"
+          "  %%u2 = mul i32 %%u, 2\n"
+          "  ret(%%u2)\n"
+          "}\n", k);
+        break;
+      case 3: /* Dominator chain entry -> b1 -> b2 -> b3 using defs from entry & b1 */
+        snprintf(src, sizeof(src),
+          "fn @f(%%x : i64, %%y : i64) → (i64) {\n"
+          "entry:\n"
+          "  %%s0 = add i64 %%x, %%y\n"
+          "  jmp b1\n"
+          "b1:\n"
+          "  %%s1 = mul i64 %%s0, %lu\n"
+          "  jmp b2\n"
+          "b2:\n"
+          "  %%s2 = xor i64 %%s0, %%s1\n"
+          "  ret(%%s2)\n"
+          "}\n", k);
+        break;
+      case 4: /* Tail-recursive become with branch */
+        snprintf(src, sizeof(src),
+          "fn @f(%%x : i64) → (i64) {\n"
+          "entry:\n"
+          "  %%done = icmp ule i64 %%x, 1\n"
+          "  br %%done, base, step\n"
+          "step:\n"
+          "  %%nx = sub i64 %%x, 1\n"
+          "  become @f(%%nx)\n"
+          "base:\n"
+          "  ret(%%x)\n"
+          "}\n");
+        break;
+      default: /* Multi-return CFG with unreachable diamond */
+        snprintf(src, sizeof(src),
+          "fn @f(%%x : i64) → (i64, i1) {\n"
+          "entry:\n"
+          "  %%r, %%ov = uadd.ovf i64 %%x, %lu\n"
+          "  ret(%%r, %%ov)\n"
+          "dead_e:\n"
+          "  %%dc = icmp eq i64 %%x, 0\n"
+          "  br %%dc, dl, dr\n"
+          "dl:\n"
+          "  ret(0, true)\n"
+          "dr:\n"
+          "  ret(1, false)\n"
+          "}\n", k);
+        break;
+    }
+    (void)i1_ty;
+    parsed = lem_demand_fn_parse_core(lem_mk_u64(64u), lem_mk_str(src));
+    prog = parsed.v.en->args[0];
+    return lem_rec_get(prog, lem_intern_sym("fns")).v.seq->items[0];
+  }
+}
+
+static LemVal gen_atomic_cell(void) {
+  static const char *const st_fn[2] = { "tid", "step_no" };
+  static const char *const m_fn[6] = { "ts", "bytes", "rel_view", "write_stamp", "updated_by_rmw", "from_rmw" };
+  static const char *const c_fn[5] = { "width", "base_a", "init_readers", "atomic_readers", "history" };
+  uint64_t width = (rng_range(2) == 0) ? 4u : 8u;
+  uint64_t base_a = (2u + rng_range(8)) * width;
+  size_t nmsg = (size_t)(1u + rng_range(3)), i;
+  LemVal *msgs = (LemVal *)lem_alloc(nmsg * sizeof(LemVal));
+  LemVal init_rs, atom_rs;
+  int prev_rmw = 0;
+
+  for (i = 0; i < nmsg; i++) {
+    LemVal qts = lem_fn_mk_qts(lem_mk_u64((uint64_t)(i + 1u)), lem_mk_u64(1u));
+    LemVal st_fv[2], m_fv[6];
+    LemVal *bs = (LemVal *)lem_alloc(width * sizeof(LemVal));
+    size_t bi;
+    int upd_rmw = (i + 1u < nmsg && rng_range(2) == 0) ? 1 : 0;
+    for (bi = 0; bi < width; bi++) bs[bi] = lem_mk_u64(rng_range(256));
+    st_fv[0] = lem_mk_u64(rng_range(3));
+    st_fv[1] = lem_mk_u64(1u + i);
+    m_fv[0] = qts;
+    m_fv[1] = lem_mk_list((size_t)width, bs);
+    m_fv[2] = lem_fn_view_bump_ts(
+                lem_fn_view_bump_step(lem_fn_empty_view(), mk_rec_pairs("Stamp", 2, st_fn, st_fv)),
+                lem_mk_u64(base_a), qts);
+    m_fv[3] = mk_rec_pairs("Stamp", 2, st_fn, st_fv);
+    m_fv[4] = lem_mk_bool(upd_rmw);
+    m_fv[5] = lem_mk_bool(prev_rmw ? 1 : (int)rng_range(2));
+    msgs[i] = mk_rec_pairs("AtomicMsg", 6, m_fn, m_fv);
+    prev_rmw = upd_rmw;
+  }
+
+  if (rng_range(2) == 0) {
+    LemVal st_fv[2];
+    LemVal s;
+    st_fv[0] = lem_mk_u64(1); st_fv[1] = lem_mk_u64(2);
+    s = mk_rec_pairs("Stamp", 2, st_fn, st_fv);
+    init_rs = lem_mk_list(1, &s);
+  } else {
+    init_rs = lem_mk_list(0, NULL);
+  }
+  if (rng_range(2) == 0) {
+    LemVal st_fv[2];
+    LemVal s;
+    st_fv[0] = lem_mk_u64(2); st_fv[1] = lem_mk_u64(3);
+    s = mk_rec_pairs("Stamp", 2, st_fn, st_fv);
+    atom_rs = lem_mk_list(1, &s);
+  } else {
+    atom_rs = lem_mk_list(0, NULL);
+  }
+
+  {
+    LemVal cfv[5];
+    cfv[0] = lem_mk_u64(width);
+    cfv[1] = lem_mk_u64(base_a);
+    cfv[2] = init_rs;
+    cfv[3] = atom_rs;
+    cfv[4] = lem_mk_list(nmsg, msgs);
+    return mk_rec_pairs("AtomicCellData", 5, c_fn, cfv);
+  }
+}
+
+static LemVal gen_terminal_config(void) {
+  static const char *const tc_fn[6] = {
+    "target", "ptr_width", "features", "allow_denorm_flush", "spirv_int64", "spirv_float64"
+  };
+  static const char *const cp_fn[4] = { "globals", "fns", "externs", "arch_defs" };
+  static const char *const ex_fn[8] = {
+    "tcfg", "prog", "sym_addrs", "addr_to_sym", "main_exit_code", "next_tid", "threads", "status"
+  };
+  static const char *const cf_fn[3] = { "exec", "mem", "status" };
+  LemVal tc_fv[6], cp_fv[4], ex_fv[8], cf_fv[3];
+  LemVal st;
+
+  switch (rng_range(4)) {
+    case 0: { LemVal c = lem_mk_u64(rng_range(256)); st = lem_mk_enum(lem_intern_sym("Status.Exited"), 1, &c); break; }
+    case 1: st = lem_mk_enum(lem_intern_sym("Status.Trapped"), 0, NULL); break;
+    case 2: st = lem_mk_enum(lem_intern_sym("Status.Deadlocked"), 0, NULL); break;
+    default: { LemVal r = lem_mk_str("test"); st = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1, &r); break; }
+  }
+
+  tc_fv[0] = lem_mk_enum(lem_intern_sym("Target.X86_64"), 0, NULL);
+  tc_fv[1] = lem_mk_u64(64);
+  tc_fv[2] = lem_set_empty();
+  tc_fv[3] = lem_mk_bool(0);
+  tc_fv[4] = lem_mk_bool(1);
+  tc_fv[5] = lem_mk_bool(1);
+
+  cp_fv[0] = lem_mk_list(0, NULL);
+  cp_fv[1] = lem_mk_list(0, NULL);
+  cp_fv[2] = lem_mk_list(0, NULL);
+  cp_fv[3] = lem_mk_list(0, NULL);
+
+  ex_fv[0] = mk_rec_pairs("TargetConfig", 6, tc_fn, tc_fv);
+  ex_fv[1] = mk_rec_pairs("CoreProgram", 4, cp_fn, cp_fv);
+  ex_fv[2] = lem_map_empty();
+  ex_fv[3] = lem_map_empty();
+  ex_fv[4] = lem_mk_none();
+  ex_fv[5] = lem_mk_u64(1);
+  ex_fv[6] = lem_map_empty();
+  ex_fv[7] = st;
+
+  cf_fv[0] = mk_rec_pairs("ExecState", 8, ex_fn, ex_fv);
+  cf_fv[1] = lem_fn_empty_rc11_mem();
+  cf_fv[2] = st;
+  return mk_rec_pairs("Config", 3, cf_fn, cf_fv);
+}
+
+static void gen_prop_sample(const LemDemandProp *dp, LemVal *vars) {
+  size_t i;
+  uint64_t cur_w = (rng_range(2) == 0) ? 64u : 32u;
+  LemVal last_ty = lem_mk_enum(lem_intern_sym("CoreType.I32"), 0, NULL);
+  int has_ty = 0;
+  LemVal last_cell;
+  int has_cell = 0;
+  LemVal last_row;
+  int has_row = 0;
+
+  /* Check if this demand involves float types or sym_refs */
+  int want_float = 0;
+  int want_sym_ref = 0;
+  for (i = 0; i < dp->nvars; i++) {
+    if (strcmp(dp->var_names[i], "cand") == 0 || strcmp(dp->var_names[i], "flt_ty") == 0) want_float = 1;
+    if (strcmp(dp->var_names[i], "sym_tys") == 0) want_sym_ref = 1;
+  }
+
+  for (i = 0; i < dp->nvars; i++) {
+    const char *vn = dp->var_names[i];
+    const char *vt = dp->var_types[i];
+
+    if (strcmp(vn, "w") == 0) {
+      vars[i] = lem_mk_u64(cur_w);
+    } else if (strcmp(vt, "Bool") == 0) {
+      vars[i] = lem_mk_bool((int)rng_range(2));
+    } else if (strcmp(vt, "Symbol") == 0) {
+      if (want_sym_ref) vars[i] = lem_mk_sym("g0");
+      else vars[i] = gen_symbol();
+    } else if (strcmp(vt, "String") == 0) {
+      if (has_row && rng_range(2) == 0) {
+        vars[i] = lem_rec_get(last_row, lem_intern_sym("text"));
+      } else {
+        static const char *const ss[] = {
+          "", "alpha", "note text", "!due",
+          "export \"main\" fn @main() → (i32) {\nentry:\n  %x = add i32 40, 2\n  ret(%x)\n}\n",
+          "global @g : iptr mut = 7\nexport \"main\" fn @main() → (i32) {\nentry:\n  %p = addr @g\n  %v = load iptr, %p\n  %b = trunc iptr %v to i8\n  %r = zext i8 %b to i32\n  ret(%r)\n}\n",
+          "export \"main\" fn @main() → (i32) {\nentry:\n  %p = alloca { i8, ptr }\n  %q = fieldptr { i8, ptr }, %p, 1\n  store ptr null, %q\n  ret(0)\n}\n",
+          "export \"main\" fn @main() → (i32) {\nentry:\n  %x = add %a, %b\n  ret(%x)\n}\n",
+          "global @bad : f32 const = 0f32:123\n"
+        };
+        const char *pick = ss[rng_range(9)];
+        if (pick[0] != '\0' && rng_range(3) == 0) {
+          char mbuf[512];
+          size_t sl = strlen(pick);
+          if (sl < sizeof(mbuf)) {
+            memcpy(mbuf, pick, sl + 1u);
+            mbuf[(size_t)rng_range((uint64_t)sl)] = (char)(33u + rng_range(90u));
+            vars[i] = lem_mk_str(mbuf);
+          } else {
+            vars[i] = lem_mk_str(pick);
+          }
+        } else {
+          vars[i] = lem_mk_str(pick);
+        }
+      }
+    } else if (strcmp(vt, "DeclKind") == 0) {
+      static const char *const dks[] = {
+        "DeclKind.Demand", "DeclKind.Def", "DeclKind.Instance", "DeclKind.Proof",
+        "DeclKind.DemandProp", "DeclKind.FormUse"
+      };
+      vars[i] = lem_mk_enum(lem_intern_sym((strcmp(vn, "nk") == 0) ? dks[rng_range(4)] : dks[rng_range(6)]), 0, NULL);
+    } else if (strcmp(vt, "List[List[Nat]]") == 0) {
+      /* CLI argv byte lists (non-NUL printable ASCII bytes) */
+      size_t ac = (size_t)rng_range(4), ai;
+      LemVal *av = (ac > 0) ? (LemVal *)lem_alloc(ac * sizeof(LemVal)) : NULL;
+      for (ai = 0; ai < ac; ai++) {
+        size_t alen = (size_t)(1u + rng_range(6)), bi;
+        LemVal *bs = (LemVal *)lem_alloc(alen * sizeof(LemVal));
+        for (bi = 0; bi < alen; bi++) bs[bi] = lem_mk_u64(97u + rng_range(26));
+        av[ai] = lem_mk_list(alen, bs);
+      }
+      vars[i] = lem_mk_list(ac, av);
+    } else if (strcmp(vt, "List[SourceItem]") == 0) {
+      static const char *const si_fn[8] = {
+        "file", "ord", "kind", "sym_opt", "id_hash", "pres_hash", "sem_bytes", "pres_bytes"
+      };
+      static const char *const dks[] = {
+        "DeclKind.Demand", "DeclKind.Def", "DeclKind.Instance", "DeclKind.Proof",
+        "DeclKind.DemandProp", "DeclKind.FormUse"
+      };
+      size_t n = (size_t)rng_range(5), k;
+      LemVal *its = (n > 0) ? (LemVal *)lem_alloc(n * sizeof(LemVal)) : NULL;
+      for (k = 0; k < n; k++) {
+        uint64_t kd = rng_range(6);
+        LemVal fv[8], b1[2], b2[2];
+        fv[0] = lem_mk_str((k & 1u) ? "lemmyi/check/grammar.demand" : "src/doc.lemmy");
+        fv[1] = lem_mk_u64((uint64_t)k);
+        fv[2] = lem_mk_enum(lem_intern_sym(dks[kd]), 0, NULL);
+        fv[3] = (kd == 0u || kd == 1u || kd == 3u || (kd == 2u && rng_range(2) == 0))
+                  ? lem_mk_some(gen_symbol()) : lem_mk_none();
+        fv[4] = lem_mk_u64(100u + (uint64_t)k);
+        fv[5] = lem_mk_u64(200u + (uint64_t)k);
+        b1[0] = lem_mk_u64(10u + (uint64_t)k); b1[1] = lem_mk_u64(20u + (uint64_t)k);
+        b2[0] = lem_mk_u64(30u + (uint64_t)k); b2[1] = lem_mk_u64(40u + (uint64_t)k);
+        fv[6] = lem_mk_list(2u, b1);
+        fv[7] = lem_mk_list(2u, b2);
+        its[k] = mk_rec_pairs("SourceItem", 8, si_fn, fv);
+      }
+      vars[i] = lem_mk_list(n, its);
+    } else if (strcmp(vt, "NoteRow") == 0) {
+      static const char *const nr_fn[5] = { "file", "ord", "site", "text", "reviewed_hash" };
+      LemVal nfv[5];
+      nfv[0] = lem_mk_str((rng_range(2) == 0) ? "src/doc.lemmy" : "lemmyi/check/store.demand");
+      nfv[1] = lem_mk_u64(rng_range(4));
+      nfv[2] = lem_mk_u64(rng_range(4));
+      nfv[3] = lem_mk_str("invariant holds");
+      nfv[4] = lem_mk_u64(10u + rng_range(4));
+      vars[i] = mk_rec_pairs("NoteRow", 5, nr_fn, nfv);
+      last_row = vars[i];
+      has_row = 1;
+    } else if (strcmp(vt, "CoreType") == 0) {
+      if (want_sym_ref) {
+        /* Generate Ptr or Struct containing Ptr so valid_sym_ref_at_offset hits true frequently */
+        LemVal pty = lem_mk_enum(lem_intern_sym("CoreType.Ptr"), 0, NULL);
+        if (rng_range(2) == 0) {
+          vars[i] = pty;
+        } else {
+          static const char *const fn[2] = { "ty", "align_override" };
+          LemVal f0[2], f1[2], fs[2], lst;
+          f0[0] = lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL); f0[1] = lem_mk_u64(0);
+          f1[0] = pty; f1[1] = lem_mk_u64(0);
+          fs[0] = mk_rec_pairs("FieldType", 2, fn, f0);
+          fs[1] = mk_rec_pairs("FieldType", 2, fn, f1);
+          lst = lem_mk_list(2, fs);
+          vars[i] = lem_mk_enum(lem_intern_sym("CoreType.Struct"), 1, &lst);
+        }
+      } else {
+        vars[i] = gen_core_type(2, want_float);
+      }
+      last_ty = vars[i];
+      has_ty = 1;
+    } else if (strcmp(vt, "Val") == 0) {
+      if (strcmp(vn, "cand") == 0 && rng_range(2) == 0) {
+        /* Deliberately mismatched Val to exercise fallback branch of eval_fhw_fast_result */
+        LemVal a[2]; a[0] = lem_mk_u64(8); a[1] = lem_mk_u64(7);
+        vars[i] = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+      } else if (has_ty) {
+        vars[i] = gen_val_for_type(cur_w, last_ty);
+      } else {
+        LemVal a[2]; a[0] = lem_mk_u64(32); a[1] = lem_mk_u64(rng_range(100));
+        vars[i] = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+      }
+    } else if (strcmp(vt, "List[Nat]") == 0) {
+      size_t len = (size_t)rng_range(12), k;
+      LemVal *bs = (len > 0) ? (LemVal *)lem_alloc(len * sizeof(LemVal)) : NULL;
+      for (k = 0; k < len; k++) bs[k] = lem_mk_u64(32u + rng_range(95));
+      vars[i] = lem_mk_list(len, bs);
+    } else if (strcmp(vt, "Tok") == 0) {
+      vars[i] = gen_tok(0);
+    } else if (strcmp(vt, "List[Tok]") == 0) {
+      size_t len = (size_t)rng_range(8), k;
+      LemVal *ts = (len > 0) ? (LemVal *)lem_alloc(len * sizeof(LemVal)) : NULL;
+      for (k = 0; k < len; k++) ts[k] = gen_tok(1);
+      vars[i] = lem_mk_list(len, ts);
+    } else if (strcmp(vt, "Map[Symbol, CoreType]") == 0) {
+      vars[i] = lem_map_insert(lem_map_empty(), lem_mk_sym("g0"),
+                               lem_mk_enum(lem_intern_sym("CoreType.Ptr"), 0, NULL));
+    } else if (strcmp(vt, "FnDecl") == 0) {
+      vars[i] = mk_fn_decl_sample(0);
+    } else if (strcmp(vt, "CoreProgram") == 0) {
+      vars[i] = gen_core_program(cur_w);
+    } else if (strcmp(vt, "AtomicCellData") == 0) {
+      vars[i] = gen_atomic_cell();
+      last_cell = vars[i];
+      has_cell = 1;
+    } else if (strcmp(vt, "View") == 0) {
+      if (has_cell && rng_range(2) == 0) {
+        vars[i] = lem_fn_atomic_cell_hist_view(last_cell);
+      } else {
+        vars[i] = lem_fn_empty_view();
+      }
+    } else if (strcmp(vt, "Config") == 0) {
+      vars[i] = gen_terminal_config();
+    } else if (strcmp(vt, "OracleChoice") == 0) {
+      vars[i] = lem_fn_default_sc_oracle();
+    } else { /* Nat */
+      if (has_cell && strcmp(vn, "addr") == 0) {
+        uint64_t ba = lem_big_to_u64(lem_rec_get(last_cell, lem_intern_sym("base_a")).v.big);
+        vars[i] = lem_mk_u64(ba + ((rng_range(2) == 0) ? 0u : 1u));
+      } else if (has_cell && strcmp(vn, "sz") == 0) {
+        uint64_t cw = lem_big_to_u64(lem_rec_get(last_cell, lem_intern_sym("width")).v.big);
+        uint64_t ba = lem_big_to_u64(lem_rec_get(last_cell, lem_intern_sym("base_a")).v.big);
+        uint64_t ad = (i > 0) ? lem_big_to_u64(vars[i - 1u].v.big) : ba;
+        uint64_t rem = (ba + cw > ad) ? (ba + cw - ad) : 1u;
+        vars[i] = lem_mk_u64((rng_range(2) == 0) ? rem : 1u);
+      } else if (has_cell && (strcmp(vn, "i") == 0 || strcmp(vn, "j") == 0)) {
+        size_t hlen = lem_rec_get(last_cell, lem_intern_sym("history")).v.seq->len;
+        if (hlen < 2u) vars[i] = lem_mk_u64(0);
+        else if (strcmp(vn, "i") == 0) vars[i] = lem_mk_u64(rng_range(hlen - 1u));
+        else {
+          uint64_t iv = lem_big_to_u64(vars[i - 1u].v.big);
+          vars[i] = lem_mk_u64(iv + 1u + rng_range(hlen - iv - 1u));
+        }
+      } else if (want_sym_ref && strcmp(vn, "off") == 0) {
+        vars[i] = lem_mk_u64((rng_range(2) == 0) ? 0u : 8u);
+      } else if (has_row && strcmp(vn, "new_h") == 0) {
+        vars[i] = lem_mk_u64(10u + rng_range(4));
+      } else if (strncmp(vn, "cf_", 3) == 0) {
+        vars[i] = lem_mk_u64(rng_range(3));
+      } else {
+        vars[i] = lem_mk_u64(rng_range(16));
+      }
+    }
+  }
+}
+
+static int run_check_demands(size_t target_samples) {
+  size_t i;
+  printf("Checking %lu demanded properties across lemmyi...\n", (unsigned long)lem_ndemand_props);
+  for (i = 0; i < lem_ndemand_props; i++) {
+    const LemDemandProp *dp = &lem_demand_props[i];
+    LemArenaMark mark = lem_arena_mark();
+    if (dp->nvars == 0) {
+      int ok = (!dp->eval_guard || dp->eval_guard(NULL)) ? dp->eval_body(NULL) : 1;
+      lem_arena_reset(mark);
+      if (!ok) {
+        fprintf(stderr, "[FAIL] %s:%d: closed demand refuted\n", dp->file, dp->line);
+        return 1;
+      }
+      printf("  [PASS] %s:%d (closed)\n", dp->file, dp->line);
+    } else if (dp->is_exists) {
+      size_t tries, found = 0;
+      for (tries = 0; tries < target_samples * 16u; tries++) {
+        LemVal vars[16];
+        gen_prop_sample(dp, vars);
+        if (dp->eval_guard(vars) && dp->eval_body(vars)) {
+          found = 1;
+          lem_arena_reset(mark);
+          break;
+        }
+        lem_arena_reset(mark);
+      }
+      if (!found) {
+        fprintf(stderr, "[FAIL] %s:%d: existential demand witness not found\n", dp->file, dp->line);
+        return 1;
+      }
+      printf("  [PASS] %s:%d (witness verified)\n", dp->file, dp->line);
+    } else {
+      size_t valid = 0, tries = 0, max_tries = target_samples * 64u;
+      while (valid < target_samples && tries < max_tries) {
+        LemVal vars[16];
+        tries++;
+        gen_prop_sample(dp, vars);
+        if (dp->eval_guard(vars)) {
+          valid++;
+          if (!dp->eval_body(vars)) {
+            fprintf(stderr, "[FAIL] %s:%d: universal demand refuted on sample %lu\n",
+                    dp->file, dp->line, (unsigned long)valid);
+            lem_arena_reset(mark);
+            return 1;
+          }
+        }
+        lem_arena_reset(mark);
+      }
+      if (valid == 0) {
+        fprintf(stderr, "[FAIL] %s:%d: vacuous universal guard (0/%lu samples matched)\n",
+                dp->file, dp->line, (unsigned long)tries);
+        return 1;
+      }
+      printf("  [PASS] %s:%d (%lu/%lu samples)\n",
+             dp->file, dp->line, (unsigned long)valid, (unsigned long)target_samples);
+    }
+  }
+
+  printf("All %lu demanded properties checked.\n", (unsigned long)lem_ndemand_props);
+  return 0;
+}
+
+/* ---- .core Lexer & Parser (docs/spec/01-core.md §1.1–§1.4) ---- */
+
+typedef enum CTokKind {
+  CT_EOF = 0,
+  CT_IDENT,
+  CT_SSA,
+  CT_SYM,
+  CT_INT,
+  CT_FLOAT,
+  CT_STR,
+  CT_PUNCT,
+  CT_NL
+} CTokKind;
+
+typedef struct CTok {
+  CTokKind kind;
+  char *text;
+  int line;
+} CTok;
+
+typedef struct CoreLex {
+  CTok *toks;
+  size_t len;
+  size_t cap;
+  size_t pos;
+  const char *file;
+  int trap_errors;
+  jmp_buf err_jmp;
+} CoreLex;
+
+static void free_core_lex(CoreLex *cl) {
+  size_t i;
+  for (i = 0; i < cl->len; i++) free(cl->toks[i].text);
+  free(cl->toks);
+  cl->toks = NULL;
+  cl->len = 0;
+  cl->cap = 0;
+}
+
+static void cl_push(CoreLex *cl, CTokKind k, const char *s, size_t n, int line) {
+  char *cp;
+  if (cl->len == cl->cap) {
+    size_t nc = cl->cap ? cl->cap * 2u : 512u;
+    CTok *nt = (CTok *)realloc(cl->toks, nc * sizeof(CTok));
+    if (!nt) exit(2);
+    cl->toks = nt;
+    cl->cap = nc;
+  }
+  cp = (char *)malloc(n + 1u);
+  if (!cp) exit(2);
+  if (n > 0) memcpy(cp, s, n);
+  cp[n] = '\0';
+  cl->toks[cl->len].kind = k;
+  cl->toks[cl->len].text = cp;
+  cl->toks[cl->len].line = line;
+  cl->len++;
+}
+
+static int is_core_id_ch(unsigned char c) {
+  return isalnum(c) || c == '_' || c == '.';
+}
+
+static void lex_core_buf(const char *raw_src, size_t n, const char *label, CoreLex *cl) {
+  char *src = (char *)malloc(n + 4u);
+  size_t i = 0;
+  int line = 1;
+  if (!src) exit(2);
+  if (n > 0) memcpy(src, raw_src, n);
+  memset(src + n, 0, 4u);
+  cl->file = label;
+
+  while (i < n) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+    if (c == '\n') { cl_push(cl, CT_NL, "\n", 1u, line++); i++; continue; }
+    if (c == ';') { while (i < n && src[i] != '\n') i++; continue; }
+
+    /* Bare ⚓... annotation */
+    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x9A && (unsigned char)src[i + 2] == 0x93) {
+      i += 3u;
+      while (i < n && (isalnum((unsigned char)src[i]) || strchr("_-./#@", src[i]) != NULL)) i++;
+      continue;
+    }
+    /* → ⟨ ⟩ × */
+    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x86 && (unsigned char)src[i + 2] == 0x92) {
+      cl_push(cl, CT_PUNCT, "→", 3u, line); i += 3u; continue;
+    }
+    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x9F && (unsigned char)src[i + 2] == 0xA8) {
+      cl_push(cl, CT_PUNCT, "⟨", 3u, line); i += 3u; continue;
+    }
+    if (c == 0xE2 && (unsigned char)src[i + 1] == 0x9F && (unsigned char)src[i + 2] == 0xA9) {
+      cl_push(cl, CT_PUNCT, "⟩", 3u, line); i += 3u; continue;
+    }
+    if (c == 0xC3 && (unsigned char)src[i + 1] == 0x97) {
+      cl_push(cl, CT_PUNCT, "×", 2u, line); i += 2u; continue;
+    }
+
+    if (c == '"') {
+      size_t cap = 64u, blen = 0;
+      char *buf = (char *)malloc(cap);
+      i++;
+      while (i < n && src[i] != '"') {
+        char ch = src[i++];
+        if (ch == '\\' && i < n) {
+          char e = src[i++];
+          if (e == 'n') ch = '\n';
+          else if (e == 't') ch = '\t';
+          else if (e == '"') ch = '"';
+          else if (e == '\\') ch = '\\';
+          else if (e == 'x' && isxdigit((unsigned char)src[i]) && isxdigit((unsigned char)src[i + 1])) {
+            char hx[3]; hx[0] = src[i]; hx[1] = src[i + 1]; hx[2] = '\0';
+            ch = (char)strtoul(hx, NULL, 16);
+            i += 2u;
+          } else ch = e;
+        }
+        if (blen + 2u >= cap) { cap *= 2u; buf = (char *)realloc(buf, cap); }
+        buf[blen++] = ch;
+      }
+      if (i < n && src[i] == '"') i++;
+      cl_push(cl, CT_STR, buf, blen, line);
+      free(buf);
+      continue;
+    }
+
+    if (c == '%' && (isalpha((unsigned char)src[i + 1]) || src[i + 1] == '_')) {
+      size_t st = i + 1u;
+      i += 2u;
+      while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+      cl_push(cl, CT_SSA, src + st, i - st, line);
+      continue;
+    }
+
+    if (c == '@' && (isalpha((unsigned char)src[i + 1]) || src[i + 1] == '_')) {
+      if (strncmp(src + i, "@align", 6) == 0 && !is_core_id_ch((unsigned char)src[i + 6])) {
+        cl_push(cl, CT_PUNCT, "@align", 6u, line); i += 6u; continue;
+      }
+      if (strncmp(src + i, "@inline", 7) == 0 && !is_core_id_ch((unsigned char)src[i + 7])) {
+        cl_push(cl, CT_PUNCT, "@inline", 7u, line); i += 7u; continue;
+      }
+      if (strncmp(src + i, "@cold", 5) == 0 && !is_core_id_ch((unsigned char)src[i + 5])) {
+        cl_push(cl, CT_PUNCT, "@cold", 5u, line); i += 5u; continue;
+      }
+      {
+        size_t st = i + 1u;
+        i += 2u;
+        while (i < n && is_core_id_ch((unsigned char)src[i])) i++;
+        cl_push(cl, CT_SYM, src + st, i - st, line);
+        continue;
+      }
+    }
+
+    /* Numeric literals: 0f32:XXXXXXXX, 0f64:XXXXXXXXXXXXXXXX, [-]0x..., [-]digits[.digits] */
+    if ((c >= '0' && c <= '9') || (c == '-' && isdigit((unsigned char)src[i + 1]))) {
+      size_t st = i;
+      int is_flt = 0;
+      if (strncmp(src + i, "0f32:", 5) == 0) {
+        i += 5u;
+        while (i < n && isxdigit((unsigned char)src[i])) i++;
+        cl_push(cl, CT_FLOAT, src + st, i - st, line);
+        continue;
+      }
+      if (strncmp(src + i, "0f64:", 5) == 0) {
+        i += 5u;
+        while (i < n && isxdigit((unsigned char)src[i])) i++;
+        cl_push(cl, CT_FLOAT, src + st, i - st, line);
+        continue;
+      }
+      if (src[i] == '-') i++;
+      if (src[i] == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
+        i += 2u;
+        while (i < n && (isxdigit((unsigned char)src[i]) || src[i] == '_')) i++;
+      } else {
+        while (i < n && (isdigit((unsigned char)src[i]) || src[i] == '_')) i++;
+        if (src[i] == '.' && isdigit((unsigned char)src[i + 1])) {
+          is_flt = 1;
+          i++;
+          while (i < n && (isdigit((unsigned char)src[i]) || src[i] == '_')) i++;
+          if (src[i] == 'e' || src[i] == 'E') {
+            i++;
+            if (src[i] == '+' || src[i] == '-') i++;
+            while (i < n && isdigit((unsigned char)src[i])) i++;
+          }
+        }
+      }
+      cl_push(cl, is_flt ? CT_FLOAT : CT_INT, src + st, i - st, line);
+      continue;
+    }
+
+    if (isalpha(c) || c == '_') {
+      size_t st = i;
+      i++;
+      while (i < n && is_core_id_ch((unsigned char)src[i])) i++;
+      cl_push(cl, CT_IDENT, src + st, i - st, line);
+      continue;
+    }
+
+    if (strchr("(),[]{}:=", (int)c) != NULL) {
+      cl_push(cl, CT_PUNCT, src + i, 1u, line);
+      i++;
+      continue;
+    }
+
+    if (cl->trap_errors) {
+      free(src);
+      longjmp(cl->err_jmp, 1);
+    }
+    fprintf(stderr, "%s:%d: unexpected character '%c' (0x%02X)\n", label, line, (int)c, (unsigned)c);
+    exit(1);
+  }
+  free(src);
+}
+
+static void lex_core_file(const char *path, CoreLex *cl) {
+  FILE *fp = fopen(path, "rb");
+  char *src;
+  long fsz;
+  size_t n;
+  memset(cl, 0, sizeof(*cl));
+  if (!fp) {
+    fprintf(stderr, "lemmy0: cannot open %s\n", path);
+    exit(1);
+  }
+  fseek(fp, 0, SEEK_END);
+  fsz = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  src = (char *)malloc((size_t)fsz + 1u);
+  if (!src) exit(2);
+  n = fread(src, 1u, (size_t)fsz, fp);
+  fclose(fp);
+  lex_core_buf(src, n, path, cl);
+  free(src);
+}
+
+static CTok cl_eof = { CT_EOF, "", 0 };
+
+static const CTok *cl_cur(const CoreLex *cl) {
+  return (cl->pos < cl->len) ? &cl->toks[cl->pos] : &cl_eof;
+}
+
+static void cl_skip_nl(CoreLex *cl) {
+  while (cl->pos < cl->len && cl->toks[cl->pos].kind == CT_NL) cl->pos++;
+}
+
+static void cl_err(CoreLex *cl, const char *msg) {
+  const CTok *t = cl_cur(cl);
+  if (cl->trap_errors) {
+    longjmp(cl->err_jmp, 1);
+  }
+  fprintf(stderr, "%s:%d: .core parse error near '%s': %s\n", cl->file, t->line, t->text, msg);
+  exit(1);
+}
+
+static int cl_is(const CoreLex *cl, const char *s) {
+  const CTok *t = cl_cur(cl);
+  return t->kind != CT_EOF && t->kind != CT_STR && t->kind != CT_SSA &&
+         t->kind != CT_SYM && strcmp(t->text, s) == 0;
+}
+
+static int cl_eat(CoreLex *cl, const char *s) {
+  if (cl_is(cl, s)) { cl->pos++; return 1; }
+  return 0;
+}
+
+static void cl_expect(CoreLex *cl, const char *s) {
+  if (!cl_eat(cl, s)) {
+    char m[128];
+    snprintf(m, sizeof(m), "expected '%s'", s);
+    cl_err(cl, m);
+  }
+}
+
+static LemVal parse_core_type(CoreLex *cl) {
+  const CTok *t = cl_cur(cl);
+  if (cl_eat(cl, "i1")) return lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL);
+  if (cl_eat(cl, "i8")) return lem_mk_enum(lem_intern_sym("CoreType.I8"), 0, NULL);
+  if (cl_eat(cl, "i16")) return lem_mk_enum(lem_intern_sym("CoreType.I16"), 0, NULL);
+  if (cl_eat(cl, "i32")) return lem_mk_enum(lem_intern_sym("CoreType.I32"), 0, NULL);
+  if (cl_eat(cl, "i64")) return lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+  if (cl_eat(cl, "i128")) return lem_mk_enum(lem_intern_sym("CoreType.I128"), 0, NULL);
+  if (cl_eat(cl, "iptr")) return lem_mk_enum(lem_intern_sym("CoreType.IPtr"), 0, NULL);
+  if (cl_eat(cl, "f32")) return lem_mk_enum(lem_intern_sym("CoreType.F32"), 0, NULL);
+  if (cl_eat(cl, "f64")) return lem_mk_enum(lem_intern_sym("CoreType.F64"), 0, NULL);
+  if (cl_eat(cl, "ptr")) return lem_mk_enum(lem_intern_sym("CoreType.Ptr"), 0, NULL);
+  if (cl_eat(cl, "fnptr")) {
+    int is_c = 0;
+    LemVal ps[64], rs[64], args[3];
+    size_t np = 0, nr = 0;
+    if (cl_cur(cl)->kind == CT_STR && strcmp(cl_cur(cl)->text, "C") == 0) {
+      is_c = 1;
+      cl->pos++;
+    }
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      ps[np++] = parse_core_type(cl);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    cl_expect(cl, "→");
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      rs[nr++] = parse_core_type(cl);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    args[0] = lem_mk_bool(is_c);
+    args[1] = lem_mk_list(np, ps);
+    args[2] = lem_mk_list(nr, rs);
+    return lem_mk_enum(lem_intern_sym("CoreType.FnPtr"), 3, args);
+  }
+  if (cl_eat(cl, "⟨")) {
+    LemVal args[2];
+    if (cl_cur(cl)->kind != CT_INT) cl_err(cl, "expected lane count");
+    args[0] = lem_mk_int_str(cl_cur(cl)->text);
+    cl->pos++;
+    cl_expect(cl, "×");
+    args[1] = parse_core_type(cl);
+    cl_expect(cl, "⟩");
+    return lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, args);
+  }
+  if (cl_eat(cl, "[")) {
+    LemVal args[2];
+    if (cl_cur(cl)->kind != CT_INT) cl_err(cl, "expected array length");
+    args[0] = lem_mk_int_str(cl_cur(cl)->text);
+    cl->pos++;
+    cl_expect(cl, "×");
+    args[1] = parse_core_type(cl);
+    cl_expect(cl, "]");
+    return lem_mk_enum(lem_intern_sym("CoreType.Array"), 2, args);
+  }
+  if (cl_eat(cl, "packed")) {
+    LemVal fs[128], lst;
+    size_t nf = 0;
+    cl_expect(cl, "{");
+    while (!cl_is(cl, "}") && cl_cur(cl)->kind != CT_EOF) {
+      fs[nf++] = parse_core_type(cl);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "}");
+    lst = lem_mk_list(nf, fs);
+    return lem_mk_enum(lem_intern_sym("CoreType.PackedStruct"), 1, &lst);
+  }
+  if (cl_eat(cl, "{")) {
+    static const char *const fn[2] = { "ty", "align_override" };
+    LemVal fs[128], lst;
+    size_t nf = 0;
+    while (!cl_is(cl, "}") && cl_cur(cl)->kind != CT_EOF) {
+      LemVal fv[2];
+      fv[0] = parse_core_type(cl);
+      fv[1] = lem_mk_u64(0);
+      if (cl_eat(cl, "@align")) {
+        cl_expect(cl, "(");
+        fv[1] = lem_mk_int_str(cl_cur(cl)->text);
+        cl->pos++;
+        cl_expect(cl, ")");
+      }
+      fs[nf++] = mk_rec_pairs("FieldType", 2, fn, fv);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "}");
+    lst = lem_mk_list(nf, fs);
+    return lem_mk_enum(lem_intern_sym("CoreType.Struct"), 1, &lst);
+  }
+  (void)t;
+  cl_err(cl, "expected Core IR type");
+  return lem_mk_unit();
+}
+
+static LemVal make_int_val_checked(CoreLex *cl, uint64_t w, LemVal ty, const char *lit_str) {
+  LemVal rty = lem_fn_resolve_type(lem_mk_u64(w), ty);
+  const char *vn = lem_sym_str(rty.v.en->var_sym);
+  uint64_t bw = 0;
+  LemBig *z = lem_big_from_str(lit_str);
+  LemVal args[2];
+
+  if (strcmp(vn, "CoreType.I1") == 0) bw = 1;
+  else if (strcmp(vn, "CoreType.I8") == 0) bw = 8;
+  else if (strcmp(vn, "CoreType.I16") == 0) bw = 16;
+  else if (strcmp(vn, "CoreType.I32") == 0) bw = 32;
+  else if (strcmp(vn, "CoreType.I64") == 0) bw = 64;
+  else if (strcmp(vn, "CoreType.I128") == 0) bw = 128;
+  else cl_err(cl, "integer literal requires integer type");
+
+  /* §1.3 rule 3: i1 literal in {0, 1}; for N >= 8, -2^(N-1) <= lit < 2^N */
+  if (bw == 1) {
+    if (lem_big_cmp(z, lem_big_zero()) < 0 || lem_big_cmp(z, lem_big_from_u64(1)) > 0) {
+      /* Return invalid width so check_program rejects if we want check_program to reject,
+         or reject at parse/check boundary! Returning out-of-range uval=2 makes valid_val false so check_program rejects! */
+      args[0] = lem_mk_u64(1);
+      args[1] = lem_mk_u64(2);
+      return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+    }
+  } else {
+    LemBig *lo = lem_fn_s_min(lem_mk_u64(bw)).v.big;
+    LemBig *hi = lem_fn_pow2(lem_mk_u64(bw)).v.big;
+    if (lem_big_cmp(z, lo) < 0 || lem_big_cmp(z, hi) >= 0) {
+      args[0] = lem_mk_u64(bw);
+      args[1] = lem_mk_big(hi); /* invalid uval == 2^bw -> check_program returns false! */
+      return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+    }
+  }
+  args[0] = lem_mk_u64(bw);
+  args[1] = lem_fn_wrap_bits(lem_mk_u64(bw), lem_mk_big(z));
+  return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+}
+
+static LemVal make_float_val(CoreLex *cl, uint64_t w, LemVal ty, const char *lit_str) {
+  LemVal rty = lem_fn_resolve_type(lem_mk_u64(w), ty);
+  const char *vn = lem_sym_str(rty.v.en->var_sym);
+  LemVal args[2];
+  if (strncmp(lit_str, "0f32:", 5) == 0) {
+    uint32_t bits = (uint32_t)strtoul(lit_str + 5, NULL, 16);
+    args[0] = lem_mk_u64(32);
+    args[1] = lem_mk_u64((uint64_t)bits);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+  }
+  if (strncmp(lit_str, "0f64:", 5) == 0) {
+    uint64_t bits = (uint64_t)strtoull(lit_str + 5, NULL, 16);
+    args[0] = lem_mk_u64(64);
+    args[1] = lem_mk_u64(bits);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+  }
+  if (strcmp(vn, "CoreType.F32") == 0) {
+    float fv = strtof(lit_str, NULL);
+    uint32_t bits = 0;
+    memcpy(&bits, &fv, sizeof(bits));
+    args[0] = lem_mk_u64(32);
+    args[1] = lem_mk_u64((uint64_t)bits);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+  }
+  if (strcmp(vn, "CoreType.F64") == 0) {
+    double dv = strtod(lit_str, NULL);
+    uint64_t bits = 0;
+    memcpy(&bits, &dv, sizeof(bits));
+    args[0] = lem_mk_u64(64);
+    args[1] = lem_mk_u64(bits);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+  }
+  cl_err(cl, "float literal requires f32 or f64 type");
+  return lem_mk_unit();
+}
+
+static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
+                             uint64_t cur_off, LemVal *sym_refs, size_t *nsym_refs) {
+  const CTok *t = cl_cur(cl);
+  LemVal rty = lem_fn_resolve_type(lem_mk_u64(w), ty);
+  const char *vn = lem_sym_str(rty.v.en->var_sym);
+
+  if (cl_eat(cl, "zero")) {
+    return lem_fn_zero_val_of_type(lem_mk_u64(w), ty);
+  }
+  if (cl_eat(cl, "null")) {
+    LemVal a[2]; a[0] = lem_mk_u64(w); a[1] = lem_mk_u64(0);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+  if (cl_eat(cl, "true")) {
+    LemVal a[2]; a[0] = lem_mk_u64(1); a[1] = lem_mk_u64(1);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+  if (cl_eat(cl, "false")) {
+    LemVal a[2]; a[0] = lem_mk_u64(1); a[1] = lem_mk_u64(0);
+    return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+  }
+  if (t->kind == CT_SYM) {
+    if (!allow_sym) cl_err(cl, "@sym not allowed in const_init (use addr @sym)");
+    {
+      LemVal pr[2];
+      pr[0] = lem_mk_u64(cur_off);
+      pr[1] = lem_mk_sym(t->text);
+      sym_refs[(*nsym_refs)++] = lem_mk_tuple(2, pr);
+    }
+    cl->pos++;
+    {
+      LemVal a[2]; a[0] = lem_mk_u64(w); a[1] = lem_mk_u64(0);
+      return lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+    }
+  }
+  if (t->kind == CT_INT) {
+    const char *s = t->text;
+    cl->pos++;
+    return make_int_val_checked(cl, w, ty, s);
+  }
+  if (t->kind == CT_FLOAT) {
+    const char *s = t->text;
+    cl->pos++;
+    return make_float_val(cl, w, ty, s);
+  }
+  if (t->kind == CT_STR) {
+    size_t n = strlen(t->text), i;
+    LemVal *es = (LemVal *)lem_alloc((n + 1u) * sizeof(LemVal));
+    LemVal lst;
+    for (i = 0; i < n; i++) {
+      LemVal a[2]; a[0] = lem_mk_u64(8); a[1] = lem_mk_u64((unsigned char)t->text[i]);
+      es[i] = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, a);
+    }
+    cl->pos++;
+    lst = lem_mk_list(n, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  if (cl_eat(cl, "{")) {
+    LemVal es[128], lst;
+    size_t ne = 0;
+    while (!cl_is(cl, "}") && cl_cur(cl)->kind != CT_EOF) {
+      LemVal fty = ty;
+      uint64_t foff = 0;
+      LemVal fo = lem_fn_struct_field_offset(lem_mk_u64(w), rty, lem_mk_u64(ne));
+      if (strcmp(lem_sym_str(fo.v.en->var_sym), "some") == 0) {
+        foff = lem_big_to_u64(lem_tuple_proj(fo.v.en->args[0], 1).v.big);
+        fty = lem_tuple_proj(fo.v.en->args[0], 2);
+      }
+      es[ne++] = parse_init_val(cl, w, fty, allow_sym, cur_off + foff, sym_refs, nsym_refs);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "}");
+    lst = lem_mk_list(ne, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  if (cl_eat(cl, "[")) {
+    LemVal es[256], lst;
+    size_t ne = 0;
+    LemVal ety = (strcmp(vn, "CoreType.Array") == 0) ? rty.v.en->args[1] : ty;
+    uint64_t strd = lem_big_to_u64(lem_fn_type_stride(lem_mk_u64(w), ety).v.big);
+    while (!cl_is(cl, "]") && cl_cur(cl)->kind != CT_EOF) {
+      es[ne] = parse_init_val(cl, w, ety, allow_sym, cur_off + ne * strd, sym_refs, nsym_refs);
+      ne++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "]");
+    lst = lem_mk_list(ne, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  if (cl_eat(cl, "⟨")) {
+    LemVal es[256], lst;
+    size_t ne = 0;
+    LemVal ety = (strcmp(vn, "CoreType.Vec") == 0) ? rty.v.en->args[1] : ty;
+    uint64_t esz = lem_big_to_u64(lem_fn_type_size(lem_mk_u64(w), ety).v.big);
+    while (!cl_is(cl, "⟩") && cl_cur(cl)->kind != CT_EOF) {
+      es[ne] = parse_init_val(cl, w, ety, allow_sym, cur_off + ne * esz, sym_refs, nsym_refs);
+      ne++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "⟩");
+    lst = lem_mk_list(ne, es);
+    return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
+  }
+  cl_err(cl, "expected initializer constant");
+  return lem_mk_unit();
+}
+
+static LemVal parse_operand(CoreLex *cl, uint64_t w, LemVal expected_ty) {
+  const CTok *t = cl_cur(cl);
+  if (t->kind == CT_SSA) {
+    LemVal s = lem_mk_sym(t->text);
+    cl->pos++;
+    return lem_mk_enum(lem_intern_sym("Operand.Local"), 1, &s);
+  }
+  if (t->kind == CT_SYM) {
+    LemVal s = lem_mk_sym(t->text);
+    cl->pos++;
+    return lem_mk_enum(lem_intern_sym("Operand.Sym"), 1, &s);
+  }
+  {
+    LemVal a[2];
+    a[0] = expected_ty;
+    a[1] = parse_init_val(cl, w, expected_ty, 0, 0, NULL, NULL);
+    return lem_mk_enum(lem_intern_sym("Operand.Lit"), 2, a);
+  }
+}
+
+static LemVal parse_mem_ord(CoreLex *cl) {
+  if (cl_eat(cl, "relaxed")) return lem_mk_enum(lem_intern_sym("MemOrd.Relaxed"), 0, NULL);
+  if (cl_eat(cl, "acquire")) return lem_mk_enum(lem_intern_sym("MemOrd.Acquire"), 0, NULL);
+  if (cl_eat(cl, "release")) return lem_mk_enum(lem_intern_sym("MemOrd.Release"), 0, NULL);
+  if (cl_eat(cl, "acq_rel")) return lem_mk_enum(lem_intern_sym("MemOrd.AcqRel"), 0, NULL);
+  if (cl_eat(cl, "seq_cst")) return lem_mk_enum(lem_intern_sym("MemOrd.SeqCst"), 0, NULL);
+  cl_err(cl, "expected memory ordering");
+  return lem_mk_unit();
+}
+
+static LemVal parse_opt_align(CoreLex *cl) {
+  if (cl_eat(cl, ",")) {
+    cl_expect(cl, "align");
+    if (cl_cur(cl)->kind != CT_INT) cl_err(cl, "expected alignment integer");
+    {
+      LemVal a = lem_mk_int_str(cl_cur(cl)->text);
+      cl->pos++;
+      return a;
+    }
+  }
+  return lem_mk_u64(0);
+}
+
+static const char *map_int_bin_op(const char *op) {
+  static const struct { const char *k; const char *v; } tab[] = {
+    {"add", "IntBinOp.Add"}, {"sub", "IntBinOp.Sub"}, {"mul", "IntBinOp.Mul"},
+    {"add.nuw", "IntBinOp.AddNuw"}, {"sub.nuw", "IntBinOp.SubNuw"}, {"mul.nuw", "IntBinOp.MulNuw"},
+    {"add.nsw", "IntBinOp.AddNsw"}, {"sub.nsw", "IntBinOp.SubNsw"}, {"mul.nsw", "IntBinOp.MulNsw"},
+    {"uadd.sat", "IntBinOp.UAddSat"}, {"usub.sat", "IntBinOp.USubSat"},
+    {"sadd.sat", "IntBinOp.SAddSat"}, {"ssub.sat", "IntBinOp.SSubSat"},
+    {"udiv", "IntBinOp.UDiv"}, {"udiv.exact", "IntBinOp.UDivExact"}, {"urem", "IntBinOp.URem"},
+    {"sdiv", "IntBinOp.SDiv"}, {"sdiv.exact", "IntBinOp.SDivExact"}, {"srem", "IntBinOp.SRem"},
+    {"umin", "IntBinOp.UMin"}, {"umax", "IntBinOp.UMax"}, {"smin", "IntBinOp.SMin"}, {"smax", "IntBinOp.SMax"},
+    {"and", "IntBinOp.And"}, {"or", "IntBinOp.Or"}, {"xor", "IntBinOp.Xor"},
+    {"shl", "IntBinOp.Shl"}, {"lshr", "IntBinOp.LShr"}, {"lshr.exact", "IntBinOp.LShrExact"},
+    {"ashr", "IntBinOp.AShr"}, {"ashr.exact", "IntBinOp.AShrExact"},
+    {"shl.mask", "IntBinOp.ShlMask"}, {"lshr.mask", "IntBinOp.LShrMask"}, {"ashr.mask", "IntBinOp.AShrMask"},
+    {NULL, NULL}
+  };
+  int i;
+  for (i = 0; tab[i].k; i++) if (strcmp(op, tab[i].k) == 0) return tab[i].v;
+  return NULL;
+}
+
+static const char *map_int_un_op(const char *op) {
+  static const struct { const char *k; const char *v; } tab[] = {
+    {"not", "IntUnOp.Not"}, {"ctpop", "IntUnOp.Ctpop"}, {"clz", "IntUnOp.Clz"},
+    {"ctz", "IntUnOp.Ctz"}, {"bswap", "IntUnOp.Bswap"}, {"bitreverse", "IntUnOp.Bitreverse"},
+    {NULL, NULL}
+  };
+  int i;
+  for (i = 0; tab[i].k; i++) if (strcmp(op, tab[i].k) == 0) return tab[i].v;
+  return NULL;
+}
+
+static const char *map_ovf_op(const char *op) {
+  static const struct { const char *k; const char *v; } tab[] = {
+    {"uadd.ovf", "OvfOp.UAddOvf"}, {"usub.ovf", "OvfOp.USubOvf"}, {"umul.ovf", "OvfOp.UMulOvf"},
+    {"sadd.ovf", "OvfOp.SAddOvf"}, {"ssub.ovf", "OvfOp.SSubOvf"}, {"smul.ovf", "OvfOp.SMulOvf"},
+    {NULL, NULL}
+  };
+  int i;
+  for (i = 0; tab[i].k; i++) if (strcmp(op, tab[i].k) == 0) return tab[i].v;
+  return NULL;
+}
+
+static const char *map_cmp_pred(const char *p) {
+  static const struct { const char *k; const char *v; } tab[] = {
+    {"eq", "CmpPred.Eq"}, {"ne", "CmpPred.Ne"}, {"ult", "CmpPred.Ult"}, {"ule", "CmpPred.Ule"},
+    {"ugt", "CmpPred.Ugt"}, {"uge", "CmpPred.Uge"}, {"slt", "CmpPred.Slt"}, {"sle", "CmpPred.Sle"},
+    {"sgt", "CmpPred.Sgt"}, {"sge", "CmpPred.Sge"}, {NULL, NULL}
+  };
+  int i;
+  for (i = 0; tab[i].k; i++) if (strcmp(p, tab[i].k) == 0) return tab[i].v;
+  return NULL;
+}
+
+static const char *map_conv_op(const char *op) {
+  static const struct { const char *k; const char *v; } tab[] = {
+    {"trunc", "ConvOp.Trunc"}, {"zext", "ConvOp.ZExt"}, {"sext", "ConvOp.SExt"},
+    {"bitcast", "ConvOp.Bitcast"}, {"ptrtoint", "ConvOp.PtrToInt"}, {"inttoptr", "ConvOp.IntToPtr"},
+    {NULL, NULL}
+  };
+  int i;
+  for (i = 0; tab[i].k; i++) if (strcmp(op, tab[i].k) == 0) return tab[i].v;
+  return NULL;
+}
+
+typedef struct SigEntry {
+  char *sym;
+  LemVal param_tys[32];
+  size_t nparams;
+} SigEntry;
+
+static LemVal lookup_local_ty(const char *nm, const char *const *lnames, const LemVal *ltys, size_t nlocals) {
+  size_t i;
+  for (i = 0; i < nlocals; i++) {
+    if (strcmp(lnames[i], nm) == 0) return ltys[i];
+  }
+  return lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+}
+
+static int is_term_kw(const char *s) {
+  return strcmp(s, "jmp") == 0 || strcmp(s, "br") == 0 || strcmp(s, "switch") == 0 ||
+         strcmp(s, "ret") == 0 || strcmp(s, "become") == 0 ||
+         strcmp(s, "trap") == 0 || strcmp(s, "unreachable") == 0;
+}
+
+static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs,
+                          const char **lnames, LemVal *ltys, size_t *nlocals) {
+  LemVal dsts[16];
+  const char *dst_strs[16];
+  size_t ndsts = 0;
+  const char *op;
+  const char *mapped;
+  LemVal ptr_ty = lem_mk_enum(lem_intern_sym("CoreType.Ptr"), 0, NULL);
+  LemVal iptr_ty = lem_mk_enum(lem_intern_sym("CoreType.IPtr"), 0, NULL);
+  LemVal i32_ty = lem_mk_enum(lem_intern_sym("CoreType.I32"), 0, NULL);
+  LemVal i64_ty = lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+  LemVal i8_ty = lem_mk_enum(lem_intern_sym("CoreType.I8"), 0, NULL);
+  LemVal i1_ty = lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL);
+
+  if (cl_cur(cl)->kind == CT_SSA) {
+    while (cl_cur(cl)->kind == CT_SSA) {
+      dst_strs[ndsts] = cl_cur(cl)->text;
+      dsts[ndsts] = lem_mk_sym(cl_cur(cl)->text);
+      ndsts++;
+      cl->pos++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "=");
+  }
+
+  if (cl_cur(cl)->kind != CT_IDENT) cl_err(cl, "expected instruction mnemonic");
+  op = cl_cur(cl)->text;
+  cl->pos++;
+
+  #define REC_LOCAL(idx, ty_v) do { \
+    if ((idx) < ndsts && *nlocals < 1024u) { \
+      lnames[*nlocals] = dst_strs[(idx)]; \
+      ltys[*nlocals] = (ty_v); \
+      (*nlocals)++; \
+    } \
+  } while (0)
+
+  if ((mapped = map_int_bin_op(op)) != NULL) {
+    LemVal a[5];
+    a[0] = dsts[0];
+    a[1] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+    a[2] = parse_core_type(cl);
+    a[3] = parse_operand(cl, w, a[2]);
+    cl_expect(cl, ",");
+    a[4] = parse_operand(cl, w, a[2]);
+    REC_LOCAL(0, a[2]);
+    return lem_mk_enum(lem_intern_sym("Instr.IntBin"), 5, a);
+  }
+  if ((mapped = map_int_un_op(op)) != NULL) {
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+    a[2] = parse_core_type(cl);
+    a[3] = parse_operand(cl, w, a[2]);
+    REC_LOCAL(0, a[2]);
+    return lem_mk_enum(lem_intern_sym("Instr.IntUn"), 4, a);
+  }
+  if ((mapped = map_ovf_op(op)) != NULL) {
+    LemVal a[6];
+    a[0] = dsts[0];
+    a[1] = dsts[1];
+    a[2] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+    a[3] = parse_core_type(cl);
+    a[4] = parse_operand(cl, w, a[3]);
+    cl_expect(cl, ",");
+    a[5] = parse_operand(cl, w, a[3]);
+    REC_LOCAL(0, a[3]);
+    REC_LOCAL(1, i1_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.IntOvf"), 6, a);
+  }
+  if (strcmp(op, "icmp") == 0) {
+    const char *pm = map_cmp_pred(cl_cur(cl)->text);
+    LemVal a[5];
+    if (!pm) cl_err(cl, "expected icmp predicate");
+    cl->pos++;
+    a[0] = dsts[0];
+    a[1] = lem_mk_enum(lem_intern_sym(pm), 0, NULL);
+    a[2] = parse_core_type(cl);
+    a[3] = parse_operand(cl, w, a[2]);
+    cl_expect(cl, ",");
+    a[4] = parse_operand(cl, w, a[2]);
+    REC_LOCAL(0, i1_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.ICmp"), 5, a);
+  }
+  if ((mapped = map_conv_op(op)) != NULL) {
+    LemVal a[5];
+    a[0] = dsts[0];
+    a[1] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+    a[2] = parse_core_type(cl);
+    a[3] = parse_operand(cl, w, a[2]);
+    cl_expect(cl, "to");
+    a[4] = parse_core_type(cl);
+    REC_LOCAL(0, a[4]);
+    return lem_mk_enum(lem_intern_sym("Instr.Conv"), 5, a);
+  }
+  if (strcmp(op, "bitpack") == 0) {
+    LemVal vty = parse_core_type(cl);
+    LemVal a[3];
+    uint64_t k = (strcmp(lem_sym_str(vty.v.en->var_sym), "CoreType.Vec") == 0)
+                   ? lem_big_to_u64(vty.v.en->args[0].v.big) : 0u;
+    a[0] = dsts[0];
+    a[1] = lem_mk_u64(k);
+    a[2] = parse_operand(cl, w, vty);
+    REC_LOCAL(0, i64_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.Bitpack"), 3, a);
+  }
+  if (strcmp(op, "bitunpack") == 0) {
+    LemVal sty = parse_core_type(cl);
+    LemVal op_a = parse_operand(cl, w, sty);
+    LemVal dty, a[3];
+    uint64_t k;
+    cl_expect(cl, "to");
+    dty = parse_core_type(cl);
+    k = (strcmp(lem_sym_str(dty.v.en->var_sym), "CoreType.Vec") == 0)
+          ? lem_big_to_u64(dty.v.en->args[0].v.big) : 0u;
+    a[0] = dsts[0];
+    a[1] = lem_mk_u64(k);
+    a[2] = op_a;
+    REC_LOCAL(0, dty);
+    return lem_mk_enum(lem_intern_sym("Instr.Bitunpack"), 3, a);
+  }
+  if (strcmp(op, "select") == 0) {
+    LemVal a[6];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    a[2] = parse_operand(cl, w, a[1]);
+    cl_expect(cl, ",");
+    a[3] = parse_core_type(cl);
+    a[4] = parse_operand(cl, w, a[3]);
+    cl_expect(cl, ",");
+    a[5] = parse_operand(cl, w, a[3]);
+    REC_LOCAL(0, a[3]);
+    return lem_mk_enum(lem_intern_sym("Instr.Select"), 6, a);
+  }
+  if (strcmp(op, "const") == 0) {
+    LemVal a[3];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    a[2] = parse_init_val(cl, w, a[1], 0, 0, NULL, NULL);
+    REC_LOCAL(0, a[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.Const"), 3, a);
+  }
+  if (strcmp(op, "addr") == 0) {
+    LemVal a[2];
+    if (cl_cur(cl)->kind != CT_SYM) cl_err(cl, "expected @sym after addr");
+    a[0] = dsts[0];
+    a[1] = lem_mk_sym(cl_cur(cl)->text);
+    cl->pos++;
+    REC_LOCAL(0, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.Addr"), 2, a);
+  }
+  if (strcmp(op, "ptradd") == 0) {
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, iptr_ty);
+    a[3] = lem_mk_u64(1);
+    if (cl_eat(cl, ",")) {
+      cl_expect(cl, "scale");
+      a[3] = lem_mk_int_str(cl_cur(cl)->text);
+      cl->pos++;
+    }
+    REC_LOCAL(0, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.PtrAdd"), 4, a);
+  }
+  if (strcmp(op, "fieldptr") == 0) {
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[3] = lem_mk_int_str(cl_cur(cl)->text);
+    cl->pos++;
+    REC_LOCAL(0, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.FieldPtr"), 4, a);
+  }
+  if (strcmp(op, "elemptr") == 0) {
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, iptr_ty);
+    REC_LOCAL(0, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.ElemPtr"), 4, a);
+  }
+  if (strcmp(op, "extractvalue") == 0) {
+    LemVal a[4], ety;
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    (void)cl_eat(cl, ",");
+    a[2] = parse_operand(cl, w, a[1]);
+    cl_expect(cl, ",");
+    a[3] = lem_mk_int_str(cl_cur(cl)->text);
+    cl->pos++;
+    ety = lem_fn_agg_elem_type(lem_mk_u64(w), a[1], a[3]);
+    if (strcmp(lem_sym_str(ety.v.en->var_sym), "some") == 0) REC_LOCAL(0, ety.v.en->args[0]);
+    return lem_mk_enum(lem_intern_sym("Instr.ExtractValue"), 4, a);
+  }
+  if (strcmp(op, "insertvalue") == 0) {
+    LemVal a[5], op_agg, idx_v, fty = i64_ty;
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    (void)cl_eat(cl, ",");
+    op_agg = parse_operand(cl, w, a[1]);
+    cl_expect(cl, ",");
+    /* Peek index after `,` to type literal element if needed */
+    {
+      size_t sv = cl->pos;
+      /* skip 1 operand token/group to find `, idx` */
+      int d = 0;
+      while (sv < cl->len) {
+        const char *tx = cl->toks[sv].text;
+        if (strcmp(tx, "{") == 0 || strcmp(tx, "[") == 0 || strcmp(tx, "⟨") == 0 || strcmp(tx, "(") == 0) d++;
+        else if (strcmp(tx, "}") == 0 || strcmp(tx, "]") == 0 || strcmp(tx, "⟩") == 0 || strcmp(tx, ")") == 0) d--;
+        else if (d == 0 && strcmp(tx, ",") == 0 && sv + 1u < cl->len && cl->toks[sv + 1u].kind == CT_INT) {
+          LemVal eo = lem_fn_agg_elem_type(lem_mk_u64(w), a[1], lem_mk_int_str(cl->toks[sv + 1u].text));
+          if (strcmp(lem_sym_str(eo.v.en->var_sym), "some") == 0) fty = eo.v.en->args[0];
+          break;
+        }
+        sv++;
+      }
+    }
+    a[2] = op_agg;
+    a[3] = parse_operand(cl, w, fty);
+    cl_expect(cl, ",");
+    idx_v = lem_mk_int_str(cl_cur(cl)->text);
+    cl->pos++;
+    a[4] = idx_v;
+    REC_LOCAL(0, a[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.InsertValue"), 5, a);
+  }
+  if (strcmp(op, "splat") == 0) {
+    LemVal vty = parse_core_type(cl);
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = vty.v.en->args[0];
+    a[2] = vty.v.en->args[1];
+    a[3] = parse_operand(cl, w, a[2]);
+    REC_LOCAL(0, vty);
+    return lem_mk_enum(lem_intern_sym("Instr.Splat"), 4, a);
+  }
+  if (strcmp(op, "extractelement") == 0) {
+    LemVal vty = parse_core_type(cl);
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = vty;
+    a[2] = parse_operand(cl, w, vty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, i32_ty);
+    REC_LOCAL(0, vty.v.en->args[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.ExtractElement"), 4, a);
+  }
+  if (strcmp(op, "insertelement") == 0) {
+    LemVal vty = parse_core_type(cl);
+    LemVal a[5];
+    a[0] = dsts[0];
+    a[1] = vty;
+    a[2] = parse_operand(cl, w, vty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, vty.v.en->args[1]);
+    cl_expect(cl, ",");
+    a[4] = parse_operand(cl, w, i32_ty);
+    REC_LOCAL(0, vty);
+    return lem_mk_enum(lem_intern_sym("Instr.InsertElement"), 5, a);
+  }
+  if (strcmp(op, "shuffle") == 0) {
+    LemVal vty = parse_core_type(cl);
+    LemVal a[5], masks[256];
+    size_t nm = 0;
+    a[0] = dsts[0];
+    a[1] = vty;
+    a[2] = parse_operand(cl, w, vty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, vty);
+    cl_expect(cl, ",");
+    if (!cl_eat(cl, "⟨")) cl_expect(cl, "[");
+    while (!cl_is(cl, "⟩") && !cl_is(cl, "]") && cl_cur(cl)->kind != CT_EOF) {
+      masks[nm++] = lem_mk_int_str(cl_cur(cl)->text);
+      cl->pos++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    if (!cl_eat(cl, "⟩")) cl_expect(cl, "]");
+    a[4] = lem_mk_list(nm, masks);
+    {
+      LemVal rva[2];
+      rva[0] = lem_mk_u64(nm);
+      rva[1] = vty.v.en->args[1];
+      REC_LOCAL(0, lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, rva));
+    }
+    return lem_mk_enum(lem_intern_sym("Instr.Shuffle"), 5, a);
+  }
+  if (strncmp(op, "reduce.", 7) == 0) {
+    const char *sub = op + 7;
+    const char *rop = "ReduceOp.Add";
+    LemVal vty, a[4];
+    if (strcmp(sub, "add") == 0) rop = "ReduceOp.Add";
+    else if (strcmp(sub, "and") == 0) rop = "ReduceOp.And";
+    else if (strcmp(sub, "or") == 0) rop = "ReduceOp.Or";
+    else if (strcmp(sub, "xor") == 0) rop = "ReduceOp.Xor";
+    else if (strcmp(sub, "umin") == 0) rop = "ReduceOp.UMin";
+    else if (strcmp(sub, "umax") == 0) rop = "ReduceOp.UMax";
+    else if (strcmp(sub, "smin") == 0) rop = "ReduceOp.SMin";
+    else if (strcmp(sub, "smax") == 0) rop = "ReduceOp.SMax";
+    else cl_err(cl, "unknown reduce op");
+    vty = parse_core_type(cl);
+    a[0] = dsts[0];
+    a[1] = lem_mk_enum(lem_intern_sym(rop), 0, NULL);
+    a[2] = vty;
+    a[3] = parse_operand(cl, w, vty);
+    REC_LOCAL(0, vty.v.en->args[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.Reduce"), 4, a);
+  }
+  if (strcmp(op, "alloca") == 0) {
+    LemVal a[3];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    a[2] = parse_opt_align(cl);
+    REC_LOCAL(0, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.Alloca"), 3, a);
+  }
+  if (strcmp(op, "load") == 0) {
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    a[3] = parse_opt_align(cl);
+    REC_LOCAL(0, a[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.Load"), 4, a);
+  }
+  if (strcmp(op, "store") == 0) {
+    LemVal a[4];
+    a[0] = parse_core_type(cl);
+    a[1] = parse_operand(cl, w, a[0]);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    a[3] = parse_opt_align(cl);
+    return lem_mk_enum(lem_intern_sym("Instr.Store"), 4, a);
+  }
+  if (strcmp(op, "prefetch") == 0) {
+    LemVal a[3];
+    a[0] = cl_eat(cl, "write") ? lem_mk_enum(lem_intern_sym("PrefetchRw.Write"), 0, NULL)
+                               : (cl_expect(cl, "read"), lem_mk_enum(lem_intern_sym("PrefetchRw.Read"), 0, NULL));
+    if (cl_eat(cl, "L1")) a[1] = lem_mk_enum(lem_intern_sym("PrefetchLvl.L1"), 0, NULL);
+    else if (cl_eat(cl, "L2")) a[1] = lem_mk_enum(lem_intern_sym("PrefetchLvl.L2"), 0, NULL);
+    else if (cl_eat(cl, "L3")) a[1] = lem_mk_enum(lem_intern_sym("PrefetchLvl.L3"), 0, NULL);
+    else { cl_expect(cl, "stream"); a[1] = lem_mk_enum(lem_intern_sym("PrefetchLvl.Stream"), 0, NULL); }
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.Prefetch"), 3, a);
+  }
+  if (strcmp(op, "load.io") == 0) {
+    LemVal a[3];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    REC_LOCAL(0, a[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.LoadIo"), 3, a);
+  }
+  if (strcmp(op, "store.io") == 0) {
+    LemVal a[3];
+    a[0] = parse_core_type(cl);
+    a[1] = parse_operand(cl, w, a[0]);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.StoreIo"), 3, a);
+  }
+  if (strcmp(op, "load.mask") == 0) {
+    LemVal a[6], mty, mva[2];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    mva[0] = a[1].v.en->args[0]; mva[1] = i1_ty;
+    mty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, mva);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, mty);
+    cl_expect(cl, ",");
+    a[4] = parse_operand(cl, w, a[1]);
+    a[5] = parse_opt_align(cl);
+    REC_LOCAL(0, a[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.LoadMask"), 6, a);
+  }
+  if (strcmp(op, "store.mask") == 0) {
+    LemVal a[5], mty, mva[2];
+    a[0] = parse_core_type(cl);
+    mva[0] = a[0].v.en->args[0]; mva[1] = i1_ty;
+    mty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, mva);
+    a[1] = parse_operand(cl, w, a[0]);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, mty);
+    a[4] = parse_opt_align(cl);
+    return lem_mk_enum(lem_intern_sym("Instr.StoreMask"), 5, a);
+  }
+  if (strcmp(op, "gather") == 0) {
+    LemVal a[6], pty, mty, va[2];
+    a[0] = dsts[0];
+    a[1] = parse_core_type(cl);
+    va[0] = a[1].v.en->args[0]; va[1] = ptr_ty;
+    pty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, va);
+    va[1] = i1_ty;
+    mty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, va);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, pty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, mty);
+    cl_expect(cl, ",");
+    a[4] = parse_operand(cl, w, a[1]);
+    a[5] = parse_opt_align(cl);
+    REC_LOCAL(0, a[1]);
+    return lem_mk_enum(lem_intern_sym("Instr.Gather"), 6, a);
+  }
+  if (strcmp(op, "scatter") == 0) {
+    LemVal a[5], pty, mty, va[2];
+    a[0] = parse_core_type(cl);
+    va[0] = a[0].v.en->args[0]; va[1] = ptr_ty;
+    pty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, va);
+    va[1] = i1_ty;
+    mty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, va);
+    a[1] = parse_operand(cl, w, a[0]);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, pty);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, mty);
+    a[4] = parse_opt_align(cl);
+    return lem_mk_enum(lem_intern_sym("Instr.Scatter"), 5, a);
+  }
+  if (strcmp(op, "memcpy") == 0) {
+    LemVal a[3];
+    a[0] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[1] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, iptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.Memcpy"), 3, a);
+  }
+  if (strcmp(op, "memset") == 0) {
+    LemVal a[3];
+    a[0] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[1] = parse_operand(cl, w, i8_ty);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, iptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.Memset"), 3, a);
+  }
+  if (strcmp(op, "atomic.load") == 0) {
+    LemVal a[4];
+    a[0] = dsts[0];
+    a[1] = parse_mem_ord(cl);
+    a[2] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, ptr_ty);
+    REC_LOCAL(0, a[2]);
+    return lem_mk_enum(lem_intern_sym("Instr.AtomicLoad"), 4, a);
+  }
+  if (strcmp(op, "atomic.store") == 0) {
+    LemVal a[4];
+    a[0] = parse_mem_ord(cl);
+    a[1] = parse_core_type(cl);
+    a[2] = parse_operand(cl, w, a[1]);
+    cl_expect(cl, ",");
+    a[3] = parse_operand(cl, w, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.AtomicStore"), 4, a);
+  }
+  if (strcmp(op, "atomic.rmw") == 0 || strncmp(op, "atomic.rmw.", 11) == 0) {
+    LemVal ord = parse_mem_ord(cl);
+    const char *rop_s = (strncmp(op, "atomic.rmw.", 11) == 0) ? (op + 11) : cl_cur(cl)->text;
+    const char *rm = "RmwOp.Add";
+    LemVal a[6];
+    if (strcmp(op, "atomic.rmw") == 0) cl->pos++;
+    if (strcmp(rop_s, "xchg") == 0) rm = "RmwOp.Xchg";
+    else if (strcmp(rop_s, "add") == 0) rm = "RmwOp.Add";
+    else if (strcmp(rop_s, "sub") == 0) rm = "RmwOp.Sub";
+    else if (strcmp(rop_s, "and") == 0) rm = "RmwOp.And";
+    else if (strcmp(rop_s, "nand") == 0) rm = "RmwOp.Nand";
+    else if (strcmp(rop_s, "or") == 0) rm = "RmwOp.Or";
+    else if (strcmp(rop_s, "xor") == 0) rm = "RmwOp.Xor";
+    else if (strcmp(rop_s, "umin") == 0) rm = "RmwOp.UMin";
+    else if (strcmp(rop_s, "umax") == 0) rm = "RmwOp.UMax";
+    else if (strcmp(rop_s, "smin") == 0) rm = "RmwOp.SMin";
+    else if (strcmp(rop_s, "smax") == 0) rm = "RmwOp.SMax";
+    else cl_err(cl, "unknown atomic.rmw op");
+    a[0] = dsts[0];
+    a[1] = ord;
+    a[2] = lem_mk_enum(lem_intern_sym(rm), 0, NULL);
+    a[3] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[4] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[5] = parse_operand(cl, w, a[3]);
+    REC_LOCAL(0, a[3]);
+    return lem_mk_enum(lem_intern_sym("Instr.AtomicRmw"), 6, a);
+  }
+  if (strcmp(op, "atomic.cmpxchg") == 0) {
+    LemVal a[8];
+    a[0] = dsts[0];
+    a[1] = dsts[1];
+    a[2] = parse_mem_ord(cl);
+    a[3] = parse_mem_ord(cl);
+    a[4] = parse_core_type(cl);
+    cl_expect(cl, ",");
+    a[5] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[6] = parse_operand(cl, w, a[4]);
+    cl_expect(cl, ",");
+    a[7] = parse_operand(cl, w, a[4]);
+    REC_LOCAL(0, a[4]);
+    REC_LOCAL(1, i1_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.AtomicCmpxchg"), 8, a);
+  }
+  if (strcmp(op, "atomic.fence") == 0) {
+    LemVal ord = parse_mem_ord(cl);
+    return lem_mk_enum(lem_intern_sym("Instr.AtomicFence"), 1, &ord);
+  }
+  if (strncmp(op, "fhw.fast.", 9) == 0) {
+    const char *sub = op + 9;
+    if (strcmp(sub, "reduce.add") == 0) {
+      LemVal a[3];
+      a[0] = dsts[0];
+      a[1] = parse_core_type(cl);
+      a[2] = parse_operand(cl, w, a[1]);
+      REC_LOCAL(0, a[1].v.en->args[1]);
+      return lem_mk_enum(lem_intern_sym("Instr.FhwFastReduceAdd"), 3, a);
+    }
+    {
+      static const struct { const char *k; const char *v; } fb[] = {
+        {"add", "FhwFastBinOp.Add"}, {"sub", "FhwFastBinOp.Sub"}, {"mul", "FhwFastBinOp.Mul"},
+        {"div", "FhwFastBinOp.Div"}, {"rem", "FhwFastBinOp.Rem"}, {"min", "FhwFastBinOp.Min"},
+        {"max", "FhwFastBinOp.Max"}, {NULL, NULL}
+      };
+      static const struct { const char *k; const char *v; } fu[] = {
+        {"sqrt", "FhwFastUnOp.Sqrt"}, {"rcp", "FhwFastUnOp.Rcp"}, {"rsqrt", "FhwFastUnOp.Rsqrt"},
+        {"sin", "FhwFastUnOp.Sin"}, {"cos", "FhwFastUnOp.Cos"}, {"exp2", "FhwFastUnOp.Exp2"},
+        {"log2", "FhwFastUnOp.Log2"}, {NULL, NULL}
+      };
+      int i;
+      for (i = 0; fb[i].k; i++) {
+        if (strcmp(sub, fb[i].k) == 0) {
+          LemVal a[5];
+          a[0] = dsts[0];
+          a[1] = lem_mk_enum(lem_intern_sym(fb[i].v), 0, NULL);
+          a[2] = parse_core_type(cl);
+          a[3] = parse_operand(cl, w, a[2]);
+          cl_expect(cl, ",");
+          a[4] = parse_operand(cl, w, a[2]);
+          REC_LOCAL(0, a[2]);
+          return lem_mk_enum(lem_intern_sym("Instr.FhwFastBin"), 5, a);
+        }
+      }
+      for (i = 0; fu[i].k; i++) {
+        if (strcmp(sub, fu[i].k) == 0) {
+          LemVal a[4];
+          a[0] = dsts[0];
+          a[1] = lem_mk_enum(lem_intern_sym(fu[i].v), 0, NULL);
+          a[2] = parse_core_type(cl);
+          a[3] = parse_operand(cl, w, a[2]);
+          REC_LOCAL(0, a[2]);
+          return lem_mk_enum(lem_intern_sym("Instr.FhwFastUn"), 4, a);
+        }
+      }
+    }
+    cl_err(cl, "unknown fhw.fast op");
+  }
+  if (strncmp(op, "fhw.", 4) == 0) {
+    const char *sub = op + 4;
+    if (strcmp(sub, "fma") == 0) {
+      LemVal a[5];
+      a[0] = dsts[0];
+      a[1] = parse_core_type(cl);
+      a[2] = parse_operand(cl, w, a[1]);
+      cl_expect(cl, ",");
+      a[3] = parse_operand(cl, w, a[1]);
+      cl_expect(cl, ",");
+      a[4] = parse_operand(cl, w, a[1]);
+      REC_LOCAL(0, a[1]);
+      return lem_mk_enum(lem_intern_sym("Instr.FhwFma"), 5, a);
+    }
+    if (strcmp(sub, "cmp") == 0) {
+      static const struct { const char *k; const char *v; } fp[] = {
+        {"oeq", "FCmpPred.Oeq"}, {"one", "FCmpPred.One"}, {"olt", "FCmpPred.Olt"}, {"ole", "FCmpPred.Ole"},
+        {"ogt", "FCmpPred.Ogt"}, {"oge", "FCmpPred.Oge"}, {"ord", "FCmpPred.Ord"}, {"uno", "FCmpPred.Uno"},
+        {"ueq", "FCmpPred.Ueq"}, {"une", "FCmpPred.Une"}, {"ult", "FCmpPred.Ult"}, {"ule", "FCmpPred.Ule"},
+        {"ugt", "FCmpPred.Ugt"}, {"uge", "FCmpPred.Uge"}, {NULL, NULL}
+      };
+      int i;
+      const char *pn = NULL;
+      LemVal a[5];
+      for (i = 0; fp[i].k; i++) if (strcmp(cl_cur(cl)->text, fp[i].k) == 0) pn = fp[i].v;
+      if (!pn) cl_err(cl, "expected fhw.cmp predicate");
+      cl->pos++;
+      a[0] = dsts[0];
+      a[1] = lem_mk_enum(lem_intern_sym(pn), 0, NULL);
+      a[2] = parse_core_type(cl);
+      a[3] = parse_operand(cl, w, a[2]);
+      cl_expect(cl, ",");
+      a[4] = parse_operand(cl, w, a[2]);
+      REC_LOCAL(0, i1_ty);
+      return lem_mk_enum(lem_intern_sym("Instr.FhwCmp"), 5, a);
+    }
+    if (strcmp(sub, "reduce.add.seq") == 0) {
+      LemVal vty = parse_core_type(cl);
+      LemVal a[4];
+      a[0] = dsts[0];
+      a[1] = vty;
+      a[2] = parse_operand(cl, w, vty.v.en->args[1]);
+      cl_expect(cl, ",");
+      a[3] = parse_operand(cl, w, vty);
+      REC_LOCAL(0, vty.v.en->args[1]);
+      return lem_mk_enum(lem_intern_sym("Instr.FhwReduceSeq"), 4, a);
+    }
+    if (strcmp(sub, "reduce.add.tree") == 0) {
+      LemVal vty = parse_core_type(cl);
+      LemVal a[3];
+      a[0] = dsts[0];
+      a[1] = vty;
+      a[2] = parse_operand(cl, w, vty);
+      REC_LOCAL(0, vty.v.en->args[1]);
+      return lem_mk_enum(lem_intern_sym("Instr.FhwReduceTree"), 3, a);
+    }
+    {
+      static const struct { const char *k; const char *v; } fb[] = {
+        {"add", "FhwBinOp.Add"}, {"sub", "FhwBinOp.Sub"}, {"mul", "FhwBinOp.Mul"},
+        {"div", "FhwBinOp.Div"}, {"rem", "FhwBinOp.Rem"}, {"min", "FhwBinOp.Min"},
+        {"max", "FhwBinOp.Max"}, {NULL, NULL}
+      };
+      static const struct { const char *k; const char *v; } fu[] = {
+        {"neg", "FhwUnOp.Neg"}, {"abs", "FhwUnOp.Abs"}, {"sqrt", "FhwUnOp.Sqrt"}, {NULL, NULL}
+      };
+      static const struct { const char *k; const char *v; } fc[] = {
+        {"fptrunc", "FhwCvtOp.FpTrunc"}, {"fpext", "FhwCvtOp.FpExt"},
+        {"uitofp", "FhwCvtOp.UiToFp"}, {"sitofp", "FhwCvtOp.SiToFp"},
+        {"fptoui", "FhwCvtOp.FpToUi"}, {"fptosi", "FhwCvtOp.FpToSi"},
+        {"fptoui.sat", "FhwCvtOp.FpToUiSat"}, {"fptosi.sat", "FhwCvtOp.FpToSiSat"},
+        {NULL, NULL}
+      };
+      int i;
+      for (i = 0; fb[i].k; i++) {
+        if (strcmp(sub, fb[i].k) == 0) {
+          LemVal a[5];
+          a[0] = dsts[0];
+          a[1] = lem_mk_enum(lem_intern_sym(fb[i].v), 0, NULL);
+          a[2] = parse_core_type(cl);
+          a[3] = parse_operand(cl, w, a[2]);
+          cl_expect(cl, ",");
+          a[4] = parse_operand(cl, w, a[2]);
+          REC_LOCAL(0, a[2]);
+          return lem_mk_enum(lem_intern_sym("Instr.FhwBin"), 5, a);
+        }
+      }
+      for (i = 0; fu[i].k; i++) {
+        if (strcmp(sub, fu[i].k) == 0) {
+          LemVal a[4];
+          a[0] = dsts[0];
+          a[1] = lem_mk_enum(lem_intern_sym(fu[i].v), 0, NULL);
+          a[2] = parse_core_type(cl);
+          a[3] = parse_operand(cl, w, a[2]);
+          REC_LOCAL(0, a[2]);
+          return lem_mk_enum(lem_intern_sym("Instr.FhwUn"), 4, a);
+        }
+      }
+      for (i = 0; fc[i].k; i++) {
+        if (strcmp(sub, fc[i].k) == 0) {
+          LemVal a[5];
+          a[0] = dsts[0];
+          a[1] = lem_mk_enum(lem_intern_sym(fc[i].v), 0, NULL);
+          a[2] = parse_core_type(cl);
+          a[3] = parse_operand(cl, w, a[2]);
+          cl_expect(cl, "to");
+          a[4] = parse_core_type(cl);
+          REC_LOCAL(0, a[4]);
+          return lem_mk_enum(lem_intern_sym("Instr.FhwCvt"), 5, a);
+        }
+      }
+    }
+    cl_err(cl, "unknown fhw op");
+  }
+  if (strncmp(op, "arch.", 5) == 0) {
+    /* arch.<target>.<feature>.<op> (T1, ...) -> R (args) */
+    char copy[128];
+    char *p1, *p2, *p3;
+    const char *tenum = "Target.X86_64";
+    LemVal ptys[16], args[16], rty, ia[7];
+    size_t npt = 0, na = 0;
+    snprintf(copy, sizeof(copy), "%s", op + 5);
+    p1 = copy;
+    p2 = strchr(p1, '.');
+    if (!p2) cl_err(cl, "expected arch.<target>.<feature>.<op>");
+    *p2++ = '\0';
+    p3 = strchr(p2, '.');
+    if (!p3) cl_err(cl, "expected arch.<target>.<feature>.<op>");
+    *p3++ = '\0';
+    if (strcmp(p1, "x86_64") == 0) tenum = "Target.X86_64";
+    else if (strcmp(p1, "aarch64") == 0) tenum = "Target.Aarch64";
+    else if (strcmp(p1, "spirv") == 0) tenum = "Target.SpirV";
+    else if (strcmp(p1, "wgsl") == 0) tenum = "Target.Wgsl";
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      ptys[npt++] = parse_core_type(cl);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    cl_expect(cl, "→");
+    rty = parse_core_type(cl);
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      LemVal et = (na < npt) ? ptys[na] : i64_ty;
+      args[na] = parse_operand(cl, w, et);
+      na++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    ia[0] = dsts[0];
+    ia[1] = lem_mk_enum(lem_intern_sym(tenum), 0, NULL);
+    ia[2] = lem_mk_sym(p2);
+    ia[3] = lem_mk_sym(p3);
+    ia[4] = lem_mk_list(npt, ptys);
+    ia[5] = rty;
+    ia[6] = lem_mk_list(na, args);
+    REC_LOCAL(0, rty);
+    return lem_mk_enum(lem_intern_sym("Instr.ArchOp"), 7, ia);
+  }
+  if (strcmp(op, "thread.spawn") == 0) {
+    LemVal a[3];
+    a[0] = dsts[0];
+    a[1] = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, ",");
+    a[2] = parse_operand(cl, w, ptr_ty);
+    REC_LOCAL(0, i64_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.ThreadSpawn"), 3, a);
+  }
+  if (strcmp(op, "thread.join") == 0) {
+    LemVal a[2];
+    a[0] = dsts[0];
+    a[1] = parse_operand(cl, w, i64_ty);
+    REC_LOCAL(0, ptr_ty);
+    return lem_mk_enum(lem_intern_sym("Instr.ThreadJoin"), 2, a);
+  }
+  if (strcmp(op, "call") == 0) {
+    const char *callee;
+    const SigEntry *se = NULL;
+    LemVal args[32], ia[3];
+    size_t na = 0, si;
+    if (cl_cur(cl)->kind != CT_SYM) cl_err(cl, "expected @callee after call");
+    callee = cl_cur(cl)->text;
+    cl->pos++;
+    for (si = 0; si < nsigs; si++) if (strcmp(sigs[si].sym, callee) == 0) se = &sigs[si];
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      LemVal et = (se && na < se->nparams) ? se->param_tys[na] : i64_ty;
+      args[na] = parse_operand(cl, w, et);
+      na++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    ia[0] = lem_mk_list(ndsts, dsts);
+    ia[1] = lem_mk_sym(callee);
+    ia[2] = lem_mk_list(na, args);
+    return lem_mk_enum(lem_intern_sym("Instr.Call"), 3, ia);
+  }
+  if (strcmp(op, "call.ind") == 0) {
+    int is_c = 0;
+    LemVal ptys[32], rtys[32], args[32], fn_op, ia[6];
+    size_t np = 0, nr = 0, na = 0, ri;
+    if (cl_cur(cl)->kind == CT_STR && strcmp(cl_cur(cl)->text, "C") == 0) {
+      is_c = 1;
+      cl->pos++;
+    }
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      ptys[np++] = parse_core_type(cl);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    cl_expect(cl, "→");
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      rtys[nr++] = parse_core_type(cl);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    fn_op = parse_operand(cl, w, ptr_ty);
+    cl_expect(cl, "(");
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      LemVal et = (na < np) ? ptys[na] : i64_ty;
+      args[na] = parse_operand(cl, w, et);
+      na++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+    for (ri = 0; ri < ndsts && ri < nr; ri++) REC_LOCAL(ri, rtys[ri]);
+    ia[0] = lem_mk_list(ndsts, dsts);
+    ia[1] = lem_mk_bool(is_c);
+    ia[2] = lem_mk_list(np, ptys);
+    ia[3] = lem_mk_list(nr, rtys);
+    ia[4] = fn_op;
+    ia[5] = lem_mk_list(na, args);
+    return lem_mk_enum(lem_intern_sym("Instr.CallInd"), 6, ia);
+  }
+
+  #undef REC_LOCAL
+  cl_err(cl, "unknown .core instruction");
+  return lem_mk_unit();
+}
+
+static void parse_edge(CoreLex *cl, uint64_t w, const SigEntry *bsigs, size_t nbsigs,
+                       LemVal *lbl_out, LemVal *args_out) {
+  const char *lbl;
+  const SigEntry *se = NULL;
+  LemVal args[32];
+  size_t na = 0, i;
+  LemVal i64_ty = lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+  if (cl_cur(cl)->kind != CT_IDENT) cl_err(cl, "expected target block label");
+  lbl = cl_cur(cl)->text;
+  *lbl_out = lem_mk_sym(lbl);
+  cl->pos++;
+  for (i = 0; i < nbsigs; i++) if (strcmp(bsigs[i].sym, lbl) == 0) se = &bsigs[i];
+  if (cl_eat(cl, "(")) {
+    while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
+      LemVal et = (se && na < se->nparams) ? se->param_tys[na] : i64_ty;
+      args[na] = parse_operand(cl, w, et);
+      na++;
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, ")");
+  }
+  *args_out = lem_mk_list(na, args);
+}
+
+static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames, size_t np) {
+  const CTok *t = cl_cur(cl);
+  if (t->kind == CT_SSA) {
+    size_t i;
+    cl->pos++;
+    for (i = 0; i < np; i++) {
+      if (strcmp(pnames[i], t->text) == 0) {
+        LemVal iv = lem_mk_u64((uint64_t)i);
+        return lem_mk_enum(lem_intern_sym("ArchExpr.Arg"), 1, &iv);
+      }
+    }
+    cl_err(cl, "unknown arch_def parameter");
+  }
+  if (cl_eat(cl, "(")) {
+    LemVal r = parse_arch_expr(cl, w, pnames, np);
+    cl_expect(cl, ")");
+    return r;
+  }
+  if (cl_eat(cl, "⟨")) {
+    LemVal elems[128];
+    size_t ne = 0;
+    LemVal lst;
+    while (!cl_is(cl, "⟩") && cl_cur(cl)->kind != CT_EOF) {
+      elems[ne++] = parse_arch_expr(cl, w, pnames, np);
+      if (!cl_eat(cl, ",")) break;
+    }
+    cl_expect(cl, "⟩");
+    lst = lem_mk_list(ne, elems);
+    return lem_mk_enum(lem_intern_sym("ArchExpr.VecPack"), 1, &lst);
+  }
+  if (t->kind == CT_IDENT) {
+    const char *op = t->text;
+    const char *ib = map_int_bin_op(op);
+    const char *iu = map_int_un_op(op);
+    const char *cv = map_conv_op(op);
+    cl->pos++;
+    if (strcmp(op, "const") == 0) {
+      LemVal a[2];
+      a[0] = parse_core_type(cl);
+      a[1] = parse_init_val(cl, w, a[0], 0, 0, NULL, NULL);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.ConstVal"), 2, a);
+    }
+    if (ib) {
+      LemVal a[4];
+      a[0] = lem_mk_enum(lem_intern_sym(ib), 0, NULL);
+      a[1] = parse_core_type(cl);
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      a[3] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.IntBin"), 4, a);
+    }
+    if (iu) {
+      LemVal a[3];
+      a[0] = lem_mk_enum(lem_intern_sym(iu), 0, NULL);
+      a[1] = parse_core_type(cl);
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.IntUn"), 3, a);
+    }
+    if (strcmp(op, "icmp") == 0) {
+      const char *pm = map_cmp_pred(cl_cur(cl)->text);
+      LemVal a[4];
+      if (!pm) cl_err(cl, "expected icmp predicate in arch_def");
+      cl->pos++;
+      a[0] = lem_mk_enum(lem_intern_sym(pm), 0, NULL);
+      a[1] = parse_core_type(cl);
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      a[3] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.ICmp"), 4, a);
+    }
+    if (cv) {
+      LemVal a[4];
+      a[0] = lem_mk_enum(lem_intern_sym(cv), 0, NULL);
+      a[1] = parse_core_type(cl);
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, "to");
+      a[3] = parse_core_type(cl);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.Conv"), 4, a);
+    }
+    if (strcmp(op, "select") == 0) {
+      LemVal a[3];
+      (void)parse_core_type(cl);
+      a[0] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      (void)parse_core_type(cl);
+      a[1] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.Select"), 3, a);
+    }
+    if (strcmp(op, "extractelement") == 0) {
+      LemVal a[2];
+      (void)parse_core_type(cl);
+      a[0] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      a[1] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.ExtractElem"), 2, a);
+    }
+    if (strncmp(op, "reduce.", 7) == 0) {
+      const char *sub = op + 7;
+      const char *rop = NULL;
+      LemVal a[3];
+      if (strcmp(sub, "add") == 0) rop = "ReduceOp.Add";
+      else if (strcmp(sub, "and") == 0) rop = "ReduceOp.And";
+      else if (strcmp(sub, "or") == 0) rop = "ReduceOp.Or";
+      else if (strcmp(sub, "xor") == 0) rop = "ReduceOp.Xor";
+      else if (strcmp(sub, "umin") == 0) rop = "ReduceOp.UMin";
+      else if (strcmp(sub, "umax") == 0) rop = "ReduceOp.UMax";
+      else if (strcmp(sub, "smin") == 0) rop = "ReduceOp.SMin";
+      else if (strcmp(sub, "smax") == 0) rop = "ReduceOp.SMax";
+      else cl_err(cl, "unsupported reduce op in arch_def");
+      a[0] = lem_mk_enum(lem_intern_sym(rop), 0, NULL);
+      a[1] = parse_core_type(cl);
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.Reduce"), 3, a);
+    }
+    if (strcmp(op, "fhw.fma") == 0) {
+      LemVal a[4];
+      a[0] = parse_core_type(cl);
+      a[1] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      a[2] = parse_arch_expr(cl, w, pnames, np);
+      cl_expect(cl, ",");
+      a[3] = parse_arch_expr(cl, w, pnames, np);
+      return lem_mk_enum(lem_intern_sym("ArchExpr.FhwFma"), 4, a);
+    }
+    if (strncmp(op, "fhw.", 4) == 0) {
+      const char *sub = op + 4;
+      const char *fb = NULL;
+      LemVal a[4];
+      if (strcmp(sub, "add") == 0) fb = "FhwBinOp.Add";
+      else if (strcmp(sub, "sub") == 0) fb = "FhwBinOp.Sub";
+      else if (strcmp(sub, "mul") == 0) fb = "FhwBinOp.Mul";
+      else if (strcmp(sub, "div") == 0) fb = "FhwBinOp.Div";
+      else if (strcmp(sub, "rem") == 0) fb = "FhwBinOp.Rem";
+      else if (strcmp(sub, "min") == 0) fb = "FhwBinOp.Min";
+      else if (strcmp(sub, "max") == 0) fb = "FhwBinOp.Max";
+      if (fb) {
+        a[0] = lem_mk_enum(lem_intern_sym(fb), 0, NULL);
+        a[1] = parse_core_type(cl);
+        a[2] = parse_arch_expr(cl, w, pnames, np);
+        cl_expect(cl, ",");
+        a[3] = parse_arch_expr(cl, w, pnames, np);
+        return lem_mk_enum(lem_intern_sym("ArchExpr.FhwBin"), 4, a);
+      }
+    }
+  }
+  cl_err(cl, "unsupported arch_def expression");
+  return lem_mk_unit();
+}
+
+static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
+  SigEntry fsigs[256];
+  size_t nfsigs = 0;
+  LemVal globals[256], fns[256], externs[256], arch_defs[64];
+  size_t ng = 0, nf = 0, ne = 0, nad = 0;
+  static const char *const p_fn[2] = { "name", "ty" };
+  #define cl (*pc_cl)
+
+  /* Quick pre-pass to collect fn and extern parameter types so literal call args get exact types */
+  {
+    size_t save = 0;
+    while (cl.pos < cl.len) {
+      cl_skip_nl(&cl);
+      if (cl_cur(&cl)->kind == CT_EOF) break;
+      if (cl_is(&cl, "extern") || cl_is(&cl, "export") || cl_is(&cl, "@inline") || cl_is(&cl, "fn")) {
+        if (cl_eat(&cl, "extern") || cl_eat(&cl, "export")) {
+          if (cl_cur(&cl)->kind == CT_STR) cl.pos++;
+          if (cl_cur(&cl)->kind == CT_STR) cl.pos++;
+        }
+        while (cl_eat(&cl, "@inline")) {
+          cl_expect(&cl, "("); cl.pos++; cl_expect(&cl, ")");
+        }
+        if (cl_eat(&cl, "fn") && cl_cur(&cl)->kind == CT_SYM) {
+          SigEntry *se = &fsigs[nfsigs++];
+          se->sym = cl_cur(&cl)->text;
+          se->nparams = 0;
+          cl.pos++;
+          cl_expect(&cl, "(");
+          while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+            cl.pos++; /* %p */
+            cl_expect(&cl, ":");
+            se->param_tys[se->nparams++] = parse_core_type(&cl);
+            if (!cl_eat(&cl, ",")) break;
+          }
+        }
+      }
+      if (cl_is(&cl, "{")) {
+        int d = 1;
+        cl.pos++;
+        while (cl.pos < cl.len && d > 0) {
+          if (cl_is(&cl, "{")) d++;
+          else if (cl_is(&cl, "}")) d--;
+          cl.pos++;
+        }
+      } else {
+        while (cl.pos < cl.len && cl_cur(&cl)->kind != CT_NL) cl.pos++;
+      }
+    }
+    cl.pos = save;
+  }
+
+  cl_skip_nl(&cl);
+  while (cl_cur(&cl)->kind != CT_EOF) {
+    cl_skip_nl(&cl);
+    if (cl_cur(&cl)->kind == CT_EOF) break;
+
+    if (cl_eat(&cl, "global")) {
+      static const char *const g_fn[6] = { "name", "ty", "writable", "align_opt", "init_val", "sym_refs" };
+      LemVal gfv[6], srefs[64];
+      size_t nsrefs = 0;
+      if (cl_cur(&cl)->kind != CT_SYM) cl_err(&cl, "expected @name after global");
+      gfv[0] = lem_mk_sym(cl_cur(&cl)->text);
+      cl.pos++;
+      cl_expect(&cl, ":");
+      gfv[1] = parse_core_type(&cl);
+      if (cl_eat(&cl, "mut")) gfv[2] = lem_mk_bool(1);
+      else { cl_expect(&cl, "const"); gfv[2] = lem_mk_bool(0); }
+      gfv[3] = lem_mk_u64(0);
+      if (cl_eat(&cl, "@align")) {
+        cl_expect(&cl, "(");
+        gfv[3] = lem_mk_int_str(cl_cur(&cl)->text);
+        cl.pos++;
+        cl_expect(&cl, ")");
+      }
+      cl_expect(&cl, "=");
+      gfv[4] = parse_init_val(&cl, w, gfv[1], 1, 0, srefs, &nsrefs);
+      gfv[5] = lem_mk_list(nsrefs, srefs);
+      globals[ng++] = mk_rec_pairs("GlobalDecl", 6, g_fn, gfv);
+      continue;
+    }
+
+    if (cl_eat(&cl, "extern")) {
+      static const char *const e_fn[5] = { "name", "is_c", "extern_sym", "params", "results" };
+      LemVal efv[5], ps[32], rs[32];
+      size_t np = 0, nr = 0;
+      int is_c = 0;
+      const char *esym;
+      if (cl_cur(&cl)->kind == CT_STR && strcmp(cl_cur(&cl)->text, "C") == 0) {
+        is_c = 1;
+        cl.pos++;
+      }
+      if (cl_cur(&cl)->kind != CT_STR) cl_err(&cl, "expected extern string symbol");
+      esym = cl_cur(&cl)->text;
+      cl.pos++;
+      cl_expect(&cl, "fn");
+      if (cl_cur(&cl)->kind != CT_SYM) cl_err(&cl, "expected @name");
+      efv[0] = lem_mk_sym(cl_cur(&cl)->text);
+      cl.pos++;
+      cl_expect(&cl, "(");
+      while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+        LemVal pfv[2];
+        pfv[0] = lem_mk_sym(cl_cur(&cl)->text);
+        cl.pos++;
+        cl_expect(&cl, ":");
+        pfv[1] = parse_core_type(&cl);
+        ps[np++] = mk_rec_pairs("Param", 2, p_fn, pfv);
+        if (!cl_eat(&cl, ",")) break;
+      }
+      cl_expect(&cl, ")");
+      cl_expect(&cl, "→");
+      cl_expect(&cl, "(");
+      while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+        rs[nr++] = parse_core_type(&cl);
+        if (!cl_eat(&cl, ",")) break;
+      }
+      cl_expect(&cl, ")");
+      efv[1] = lem_mk_bool(is_c);
+      efv[2] = lem_mk_str(esym);
+      efv[3] = lem_mk_list(np, ps);
+      efv[4] = lem_mk_list(nr, rs);
+      externs[ne++] = mk_rec_pairs("ExternDecl", 5, e_fn, efv);
+      continue;
+    }
+
+    if (cl_eat(&cl, "arch_def")) {
+      static const char *const ad_fn[6] = { "arch_target", "feature", "op_name", "param_tys", "res_ty", "body" };
+      char copy[128], *p1, *p2, *p3;
+      const char *tenum = "Target.X86_64";
+      const char *pnames[16];
+      LemVal ptys[16], adfv[6];
+      size_t np = 0;
+      snprintf(copy, sizeof(copy), "%s", cl_cur(&cl)->text);
+      cl.pos++;
+      p1 = copy; p2 = strchr(p1, '.'); if (!p2) cl_err(&cl, "expected target.feature.op");
+      *p2++ = '\0'; p3 = strchr(p2, '.'); if (!p3) cl_err(&cl, "expected target.feature.op");
+      *p3++ = '\0';
+      if (strcmp(p1, "aarch64") == 0) tenum = "Target.Aarch64";
+      else if (strcmp(p1, "spirv") == 0) tenum = "Target.SpirV";
+      else if (strcmp(p1, "wgsl") == 0) tenum = "Target.Wgsl";
+      cl_expect(&cl, "(");
+      while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+        pnames[np] = cl_cur(&cl)->text;
+        cl.pos++;
+        cl_expect(&cl, ":");
+        ptys[np++] = parse_core_type(&cl);
+        if (!cl_eat(&cl, ",")) break;
+      }
+      cl_expect(&cl, ")");
+      cl_expect(&cl, "→");
+      adfv[4] = parse_core_type(&cl);
+      cl_skip_nl(&cl);
+      cl_expect(&cl, "{");
+      cl_skip_nl(&cl);
+      adfv[5] = parse_arch_expr(&cl, w, pnames, np);
+      cl_skip_nl(&cl);
+      cl_expect(&cl, "}");
+      adfv[0] = lem_mk_enum(lem_intern_sym(tenum), 0, NULL);
+      adfv[1] = lem_mk_sym(p2);
+      adfv[2] = lem_mk_sym(p3);
+      adfv[3] = lem_mk_list(np, ptys);
+      arch_defs[nad++] = mk_rec_pairs("ArchOpDef", 6, ad_fn, adfv);
+      continue;
+    }
+
+    /* Function declaration */
+    {
+      static const char *const ex_fn[2] = { "is_c", "export_sym" };
+      static const char *const b_fn[5] = { "label", "params", "cold", "instrs", "term" };
+      static const char *const f_fn[6] = { "name", "export_info", "inline_hint", "params", "results", "blocks" };
+      LemVal exp_opt = lem_mk_none();
+      LemVal inl = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
+      LemVal ps[32], rs[32], blks[128], ffv[6];
+      const char *lnames[1024];
+      LemVal ltys[1024];
+      size_t np = 0, nr = 0, nb = 0, nlocals = 0;
+      SigEntry bsigs[128];
+      size_t nbsigs = 0;
+
+      if (cl_eat(&cl, "export")) {
+        int is_c = 0;
+        LemVal exfv[2], exr;
+        if (cl_cur(&cl)->kind == CT_STR && strcmp(cl_cur(&cl)->text, "C") == 0) {
+          is_c = 1;
+          cl.pos++;
+        }
+        if (cl_cur(&cl)->kind != CT_STR) cl_err(&cl, "expected export name");
+        exfv[0] = lem_mk_bool(is_c);
+        exfv[1] = lem_mk_str(cl_cur(&cl)->text);
+        cl.pos++;
+        exr = mk_rec_pairs("ExportSpec", 2, ex_fn, exfv);
+        exp_opt = lem_mk_some(exr);
+      }
+      while (cl_eat(&cl, "@inline")) {
+        cl_expect(&cl, "(");
+        if (cl_eat(&cl, "always")) inl = lem_mk_enum(lem_intern_sym("InlineHint.Always"), 0, NULL);
+        else { cl_expect(&cl, "never"); inl = lem_mk_enum(lem_intern_sym("InlineHint.Never"), 0, NULL); }
+        cl_expect(&cl, ")");
+      }
+      cl_expect(&cl, "fn");
+      if (cl_cur(&cl)->kind != CT_SYM) cl_err(&cl, "expected @fn_name");
+      ffv[0] = lem_mk_sym(cl_cur(&cl)->text);
+      cl.pos++;
+      cl_expect(&cl, "(");
+      while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+        LemVal pfv[2];
+        lnames[nlocals] = cl_cur(&cl)->text;
+        pfv[0] = lem_mk_sym(cl_cur(&cl)->text);
+        cl.pos++;
+        cl_expect(&cl, ":");
+        pfv[1] = parse_core_type(&cl);
+        ltys[nlocals++] = pfv[1];
+        ps[np++] = mk_rec_pairs("Param", 2, p_fn, pfv);
+        if (!cl_eat(&cl, ",")) break;
+      }
+      cl_expect(&cl, ")");
+      cl_expect(&cl, "→");
+      cl_expect(&cl, "(");
+      while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+        rs[nr++] = parse_core_type(&cl);
+        if (!cl_eat(&cl, ",")) break;
+      }
+      cl_expect(&cl, ")");
+      cl_skip_nl(&cl);
+      cl_expect(&cl, "{");
+      cl_skip_nl(&cl);
+
+      /* Pre-scan block headers inside this function for block-parameter types */
+      {
+        size_t bsave = cl.pos;
+        int d = 1;
+        while (cl.pos < cl.len && d > 0) {
+          if (cl_is(&cl, "{")) { d++; cl.pos++; continue; }
+          if (cl_is(&cl, "}")) { d--; if (d == 0) break; cl.pos++; continue; }
+          if (d == 1 && cl_cur(&cl)->kind == CT_IDENT && !is_term_kw(cl_cur(&cl)->text)) {
+            /* Check if `label [(params)] [@cold] :` */
+            size_t k = cl.pos + 1u;
+            if (k < cl.len && strcmp(cl.toks[k].text, "(") == 0) {
+              int pd = 1; k++;
+              while (k < cl.len && pd > 0) {
+                if (strcmp(cl.toks[k].text, "(") == 0) pd++;
+                else if (strcmp(cl.toks[k].text, ")") == 0) pd--;
+                k++;
+              }
+            }
+            if (k < cl.len && strcmp(cl.toks[k].text, "@cold") == 0) k++;
+            if (k < cl.len && strcmp(cl.toks[k].text, ":") == 0) {
+              SigEntry *bse = &bsigs[nbsigs++];
+              bse->sym = cl_cur(&cl)->text;
+              bse->nparams = 0;
+              cl.pos++;
+              if (cl_eat(&cl, "(")) {
+                while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+                  cl.pos++;
+                  cl_expect(&cl, ":");
+                  bse->param_tys[bse->nparams++] = parse_core_type(&cl);
+                  if (!cl_eat(&cl, ",")) break;
+                }
+                cl_expect(&cl, ")");
+              }
+              continue;
+            }
+          }
+          cl.pos++;
+        }
+        cl.pos = bsave;
+      }
+
+      while (!cl_is(&cl, "}") && cl_cur(&cl)->kind != CT_EOF) {
+        LemVal bps[32], ins_arr[512], term_v, bfv[5];
+        size_t nbp = 0, nins = 0;
+        int cold = 0;
+        cl_skip_nl(&cl);
+        if (cl_is(&cl, "}")) break;
+        if (cl_cur(&cl)->kind != CT_IDENT) cl_err(&cl, "expected block label");
+        bfv[0] = lem_mk_sym(cl_cur(&cl)->text);
+        cl.pos++;
+        if (cl_eat(&cl, "(")) {
+          while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+            LemVal pfv[2];
+            lnames[nlocals] = cl_cur(&cl)->text;
+            pfv[0] = lem_mk_sym(cl_cur(&cl)->text);
+            cl.pos++;
+            cl_expect(&cl, ":");
+            pfv[1] = parse_core_type(&cl);
+            ltys[nlocals++] = pfv[1];
+            bps[nbp++] = mk_rec_pairs("Param", 2, p_fn, pfv);
+            if (!cl_eat(&cl, ",")) break;
+          }
+          cl_expect(&cl, ")");
+        }
+        if (cl_eat(&cl, "@cold")) cold = 1;
+        cl_expect(&cl, ":");
+        cl_skip_nl(&cl);
+
+        while (cl_cur(&cl)->kind != CT_EOF && !is_term_kw(cl_cur(&cl)->text)) {
+          ins_arr[nins++] = parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals);
+          cl_skip_nl(&cl);
+        }
+
+        /* Terminator */
+        if (cl_eat(&cl, "jmp")) {
+          LemVal a[2];
+          parse_edge(&cl, w, bsigs, nbsigs, &a[0], &a[1]);
+          term_v = lem_mk_enum(lem_intern_sym("Term.Jmp"), 2, a);
+        } else if (cl_eat(&cl, "br")) {
+          LemVal a[5];
+          a[0] = parse_operand(&cl, w, lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL));
+          cl_expect(&cl, ",");
+          parse_edge(&cl, w, bsigs, nbsigs, &a[1], &a[2]);
+          cl_expect(&cl, ",");
+          parse_edge(&cl, w, bsigs, nbsigs, &a[3], &a[4]);
+          term_v = lem_mk_enum(lem_intern_sym("Term.Br"), 5, a);
+        } else if (cl_eat(&cl, "switch")) {
+          static const char *const sc_fn[3] = { "lit_val", "target", "args" };
+          LemVal a[5], cases[128];
+          size_t nc = 0;
+          a[0] = parse_core_type(&cl);
+          a[1] = parse_operand(&cl, w, a[0]);
+          cl_expect(&cl, ",");
+          cl_expect(&cl, "default");
+          parse_edge(&cl, w, bsigs, nbsigs, &a[2], &a[3]);
+          cl_expect(&cl, ",");
+          cl_expect(&cl, "[");
+          cl_skip_nl(&cl);
+          while (!cl_is(&cl, "]") && cl_cur(&cl)->kind != CT_EOF) {
+            LemVal scfv[3], lv;
+            cl_skip_nl(&cl);
+            lv = make_int_val_checked(&cl, w, a[0], cl_cur(&cl)->text);
+            scfv[0] = lv.v.en->args[1];
+            cl.pos++;
+            cl_expect(&cl, ":");
+            parse_edge(&cl, w, bsigs, nbsigs, &scfv[1], &scfv[2]);
+            cases[nc++] = mk_rec_pairs("SwitchCase", 3, sc_fn, scfv);
+            cl_skip_nl(&cl);
+            if (!cl_eat(&cl, ",")) break;
+            cl_skip_nl(&cl);
+          }
+          cl_expect(&cl, "]");
+          a[4] = lem_mk_list(nc, cases);
+          term_v = lem_mk_enum(lem_intern_sym("Term.Switch"), 5, a);
+        } else if (cl_eat(&cl, "ret")) {
+          LemVal rvals[32], lst;
+          size_t nrv = 0;
+          cl_expect(&cl, "(");
+          while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+            LemVal et = (nrv < nr) ? rs[nrv]
+                                    : ((cl_cur(&cl)->kind == CT_SSA)
+                                         ? lookup_local_ty(cl_cur(&cl)->text, lnames, ltys, nlocals)
+                                         : rs[0]);
+            rvals[nrv] = parse_operand(&cl, w, et);
+            nrv++;
+            if (!cl_eat(&cl, ",")) break;
+          }
+          cl_expect(&cl, ")");
+          lst = lem_mk_list(nrv, rvals);
+          term_v = lem_mk_enum(lem_intern_sym("Term.Ret"), 1, &lst);
+        } else if (cl_eat(&cl, "become")) {
+          const char *callee;
+          const SigEntry *se = NULL;
+          LemVal args[32], a[2];
+          size_t na = 0, si;
+          if (cl_cur(&cl)->kind != CT_SYM) cl_err(&cl, "expected @callee after become");
+          callee = cl_cur(&cl)->text;
+          cl.pos++;
+          for (si = 0; si < nfsigs; si++) if (strcmp(fsigs[si].sym, callee) == 0) se = &fsigs[si];
+          cl_expect(&cl, "(");
+          while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+            LemVal et = (se && na < se->nparams) ? se->param_tys[na] : rs[0];
+            args[na] = parse_operand(&cl, w, et);
+            na++;
+            if (!cl_eat(&cl, ",")) break;
+          }
+          cl_expect(&cl, ")");
+          a[0] = lem_mk_sym(callee);
+          a[1] = lem_mk_list(na, args);
+          term_v = lem_mk_enum(lem_intern_sym("Term.Become"), 2, a);
+        } else if (cl_eat(&cl, "trap")) {
+          term_v = lem_mk_enum(lem_intern_sym("Term.Trap"), 0, NULL);
+        } else if (cl_eat(&cl, "unreachable")) {
+          term_v = lem_mk_enum(lem_intern_sym("Term.Unreachable"), 0, NULL);
+        } else {
+          cl_err(&cl, "expected block terminator");
+          term_v = lem_mk_unit();
+        }
+        cl_skip_nl(&cl);
+        bfv[1] = lem_mk_list(nbp, bps);
+        bfv[2] = lem_mk_bool(cold);
+        bfv[3] = lem_mk_list(nins, ins_arr);
+        bfv[4] = term_v;
+        blks[nb++] = mk_rec_pairs("Block", 5, b_fn, bfv);
+      }
+      cl_expect(&cl, "}");
+
+      ffv[1] = exp_opt;
+      ffv[2] = inl;
+      ffv[3] = lem_mk_list(np, ps);
+      ffv[4] = lem_mk_list(nr, rs);
+      ffv[5] = lem_mk_list(nb, blks);
+      fns[nf++] = mk_rec_pairs("FnDecl", 6, f_fn, ffv);
+      continue;
+    }
+  }
+
+  #undef cl
+  {
+    static const char *const cp_fn[4] = { "globals", "fns", "externs", "arch_defs" };
+    LemVal cpfv[4];
+    cpfv[0] = lem_mk_list(ng, globals);
+    cpfv[1] = lem_mk_list(nf, fns);
+    cpfv[2] = lem_mk_list(ne, externs);
+    cpfv[3] = lem_mk_list(nad, arch_defs);
+    return mk_rec_pairs("CoreProgram", 4, cp_fn, cpfv);
+  }
+}
+
+static LemVal parse_core_program(const char *path, uint64_t w) {
+  CoreLex cl;
+  LemVal prog;
+  {
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    char *buf;
+    size_t n;
+    int ok;
+    if (!fp) {
+      fprintf(stderr, "lemmy0: cannot open %s\n", path);
+      exit(1);
+    }
+    fseek(fp, 0, SEEK_END);
+    sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    buf = (char *)malloc((size_t)(sz > 0 ? sz : 0) + 1u);
+    n = (sz > 0) ? fread(buf, 1u, (size_t)sz, fp) : 0u;
+    fclose(fp);
+    ok = lem_fn_accepts_core(lem_mk_str_n(buf, n)).v.b;
+    free(buf);
+    if (!ok) {
+      fprintf(stderr, "lemmy0: syntax rejected by lemmyi accepts_core in %s\n", path);
+      exit(1);
+    }
+  }
+  lex_core_file(path, &cl);
+  prog = parse_core_from_lex(&cl, w);
+  free_core_lex(&cl);
+  return prog;
+}
+
+LemVal lem_demand_fn_parse_core(LemVal lv_w, LemVal lv_src) {
+  CoreLex cl;
+  LemVal prog;
+  uint64_t w = lem_big_to_u64(lv_w.v.big);
+  if (!lem_fn_accepts_core(lv_src).v.b) {
+    return lem_mk_none();
+  }
+  memset(&cl, 0, sizeof(cl));
+  cl.trap_errors = 1;
+  if (setjmp(cl.err_jmp) != 0) {
+    free_core_lex(&cl);
+    return lem_mk_none();
+  }
+  lex_core_buf(lv_src.v.str.data, lv_src.v.str.len, "<demand>", &cl);
+  prog = parse_core_from_lex(&cl, w);
+  free_core_lex(&cl);
+  return lem_mk_some(prog);
+}
+
+static LemVal make_default_tcfg(void) {
+  static const char *const tc_fn[6] = {
+    "target", "ptr_width", "features", "allow_denorm_flush", "spirv_int64", "spirv_float64"
+  };
+  LemVal fv[6], feats = lem_set_empty();
+  feats = lem_set_insert(feats, lem_mk_sym("sse2"));
+  feats = lem_set_insert(feats, lem_mk_sym("avx2"));
+  fv[0] = lem_mk_enum(lem_intern_sym("Target.X86_64"), 0, NULL);
+  fv[1] = lem_mk_u64(64);
+  fv[2] = feats;
+  fv[3] = lem_mk_bool(0);
+  fv[4] = lem_mk_bool(1);
+  fv[5] = lem_mk_bool(1);
+  return mk_rec_pairs("TargetConfig", 6, tc_fn, fv);
+}
+
+static void handle_event_io(LemVal ev) {
+  const char *vn = lem_sym_str(ev.v.en->var_sym);
+  if (strcmp(vn, "Event.SysWrite") == 0) {
+    int64_t fd = lem_big_to_i64(ev.v.en->args[0].v.big);
+    LemVal bs = ev.v.en->args[1];
+    FILE *out = (fd == 2) ? stderr : stdout;
+    size_t i;
+    for (i = 0; i < bs.v.seq->len; i++) {
+      unsigned char b = (unsigned char)lem_big_to_u64(bs.v.seq->items[i].v.big);
+      fputc((int)b, out);
+    }
+    fflush(out);
+  }
+}
+
+static int exit_for_status(LemVal st) {
+  const char *vn = lem_sym_str(st.v.en->var_sym);
+  if (strcmp(vn, "Status.Exited") == 0) {
+    return (int)(lem_big_to_u64(st.v.en->args[0].v.big) & 0xFFu);
+  }
+  if (strcmp(vn, "Status.Trapped") == 0) {
+    fprintf(stderr, "STATUS: Trapped\n");
+    return 134;
+  }
+  if (strcmp(vn, "Status.Deadlocked") == 0) {
+    fprintf(stderr, "STATUS: Deadlocked\n");
+    return 125;
+  }
+  if (strcmp(vn, "Status.Stuck") == 0) {
+    fprintf(stderr, "STATUS: Stuck(%s)\n", st.v.en->args[0].v.str.data);
+    return 126;
+  }
+  fprintf(stderr, "STATUS: Diverged\n");
+  return 124;
+}
+
+static LemVal make_step_oracle(uint64_t step_idx, int sched_rr) {
+  LemVal ch = lem_fn_default_sc_oracle();
+  uint32_t fn[2];
+  LemVal fv[2];
+  fn[0] = lem_intern_sym("sched_pick");
+  fv[0] = lem_mk_u64(sched_rr ? step_idx : 0u);
+  fn[1] = lem_intern_sym("sys_ret");
+  fv[1] = lem_mk_u64(4096u);
+  return lem_rec_with(ch, 2u, fn, fv);
+}
+
+static LemVal make_argv_val(int argc, char **argv) {
+  LemVal *items = (argc > 0) ? (LemVal *)lem_alloc((size_t)argc * sizeof(LemVal)) : NULL;
+  int i;
+  for (i = 0; i < argc; i++) {
+    size_t slen = strlen(argv[i]), j;
+    LemVal *bs = (slen > 0) ? (LemVal *)lem_alloc(slen * sizeof(LemVal)) : NULL;
+    for (j = 0; j < slen; j++) bs[j] = lem_mk_u64((unsigned char)argv[i][j]);
+    items[i] = lem_mk_list(slen, bs);
+  }
+  return lem_mk_list((size_t)(argc > 0 ? argc : 0), items);
+}
+
+/* ---- Mode B1: Reference @CoreMem.Rc11 execution ---- */
+
+static int run_rc11_mode(LemVal tcfg, LemVal prog, int argc, char **argv, int sched_rr) {
+  LemVal args_v = make_argv_val(argc, argv);
+  LemVal ch0 = make_step_oracle(0, sched_rr);
+  LemVal cfg_opt = lem_demand_fn_init_config(tcfg, prog, args_v, ch0);
+  LemVal cfg;
+  uint64_t step_i;
+  if (strcmp(lem_sym_str(cfg_opt.v.en->var_sym), "some") != 0) {
+    fprintf(stderr, "lemmy0: init_config returned none\n");
+    return 1;
+  }
+  cfg = cfg_opt.v.en->args[0];
+  for (step_i = 0; step_i < 2000000ULL; step_i++) {
+    LemVal st = lem_rec_get(cfg, lem_intern_sym("status"));
+    if (lem_fn_is_terminal(st).v.b) {
+      return exit_for_status(st);
+    }
+    {
+      LemVal ch = make_step_oracle(step_i, sched_rr);
+      LemVal res = lem_fn_step(cfg, ch);
+      LemVal ev = lem_tuple_proj(res, 1);
+      cfg = lem_tuple_proj(res, 2);
+      handle_event_io(ev);
+    }
+  }
+  return exit_for_status(lem_rec_get(cfg, lem_intern_sym("status")));
+}
+
+/* ---- Mode B2: @CoreMem.HostC99 handler over direct host malloc buffers ---- */
+
+typedef struct HostAlloc {
+  uint64_t id;
+  uint64_t base;
+  uint8_t *raw;
+  uint8_t *ptr;
+  size_t size;
+  int writable;
+  int is_mapped;
+  int live;
+} HostAlloc;
+
+static HostAlloc host_allocs[4096];
+static size_t nhost_allocs = 0;
+static uint64_t host_next_id = 1;
+static uint64_t host_vbase32 = 0x10000ULL;
+
+static void free_host_allocs(void) {
+  size_t i;
+  for (i = 0; i < nhost_allocs; i++) free(host_allocs[i].raw);
+  nhost_allocs = 0;
+  host_next_id = 1;
+  host_vbase32 = 0x10000ULL;
+}
+
+static HostAlloc *find_host_alloc(uint64_t addr, size_t sz) {
+  size_t i;
+  for (i = 0; i < nhost_allocs; i++) {
+    if (host_allocs[i].live) {
+      uint64_t base = host_allocs[i].base;
+      if (addr >= base && addr + sz >= addr && addr + sz <= base + host_allocs[i].size) {
+        return &host_allocs[i];
+      }
+    }
+  }
+  return NULL;
+}
+
+static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, const LemVal *args) {
+  const char *m = lem_sym_str(msym);
+  (void)state; (void)nargs;
+  if (strcmp(m, "init_thread0") == 0 || strcmp(m, "begin_step") == 0 ||
+      strcmp(m, "on_spawn") == 0 || strcmp(m, "on_join") == 0 ||
+      strcmp(m, "atomic_fence") == 0) {
+    return lem_mk_unit();
+  }
+  if (strcmp(m, "alloc_data") == 0) {
+    uint64_t w = lem_big_to_u64(args[0].v.big);
+    size_t sz = (size_t)lem_big_to_u64(args[1].v.big);
+    size_t al = (size_t)lem_big_to_u64(args[2].v.big);
+    int wr = args[3].v.b;
+    const char *kn = lem_sym_str(args[4].v.en->var_sym);
+    LemVal init_bs = args[5];
+    size_t i, raw_sz = sz + (al > 8u ? al : 8u);
+    uint8_t *raw = (uint8_t *)calloc(1u, raw_sz);
+    uintptr_t aligned;
+    uint64_t aid = host_next_id++;
+    uint64_t vbase;
+    LemVal pr[2], tup;
+    if (!raw || nhost_allocs >= 4096u) { free(raw); return lem_mk_none(); }
+    if (al <= 1u) aligned = (uintptr_t)raw;
+    else aligned = ((uintptr_t)raw + (al - 1u)) & ~(uintptr_t)(al - 1u);
+    if (w == 32ULL) {
+      uint64_t mal = (al > 8u) ? (uint64_t)al : 8ULL;
+      uint64_t span = (sz > 0u) ? (uint64_t)sz : 1ULL;
+      vbase = (host_vbase32 + (mal - 1ULL)) & ~(mal - 1ULL);
+      if (vbase + span >= 0x100000000ULL) { free(raw); return lem_mk_none(); }
+      host_vbase32 = vbase + span + 64ULL;
+    } else {
+      vbase = (uint64_t)aligned;
+    }
+    for (i = 0; i < sz && i < init_bs.v.seq->len; i++) {
+      ((uint8_t *)aligned)[i] = (uint8_t)(lem_big_to_u64(init_bs.v.seq->items[i].v.big) & 0xFFu);
+    }
+    host_allocs[nhost_allocs].id = aid;
+    host_allocs[nhost_allocs].base = vbase;
+    host_allocs[nhost_allocs].raw = raw;
+    host_allocs[nhost_allocs].ptr = (uint8_t *)aligned;
+    host_allocs[nhost_allocs].size = sz;
+    host_allocs[nhost_allocs].writable = wr;
+    host_allocs[nhost_allocs].is_mapped = (strcmp(kn, "AllocKind.Mapped") == 0);
+    host_allocs[nhost_allocs].live = 1;
+    nhost_allocs++;
+    pr[0] = lem_mk_u64(aid);
+    pr[1] = lem_mk_u64(vbase);
+    tup = lem_mk_tuple(2, pr);
+    return lem_mk_some(tup);
+  }
+  if (strcmp(m, "alloc_code") == 0) {
+    uint64_t w = lem_big_to_u64(args[0].v.big);
+    uint8_t *p = (uint8_t *)calloc(1u, 8u);
+    uint64_t vbase;
+    if (!p || nhost_allocs >= 4096u) { free(p); return lem_mk_none(); }
+    if (w == 32ULL) {
+      vbase = (host_vbase32 + 7ULL) & ~7ULL;
+      host_vbase32 = vbase + 64ULL;
+    } else {
+      vbase = (uint64_t)(uintptr_t)p;
+    }
+    host_allocs[nhost_allocs].id = host_next_id++;
+    host_allocs[nhost_allocs].base = vbase;
+    host_allocs[nhost_allocs].raw = p;
+    host_allocs[nhost_allocs].ptr = p;
+    host_allocs[nhost_allocs].size = 1u;
+    host_allocs[nhost_allocs].writable = 0;
+    host_allocs[nhost_allocs].is_mapped = 0;
+    host_allocs[nhost_allocs].live = 1;
+    nhost_allocs++;
+    return lem_mk_some(lem_mk_u64(vbase));
+  }
+  if (strcmp(m, "unmap_ids") == 0) {
+    LemVal ids = args[0];
+    size_t i, j;
+    for (i = 0; i < ids.v.seq->len; i++) {
+      uint64_t tid = lem_big_to_u64(ids.v.seq->items[i].v.big);
+      for (j = 0; j < nhost_allocs; j++) {
+        if (host_allocs[j].live && host_allocs[j].id == tid) host_allocs[j].live = 0;
+      }
+    }
+    { LemVal u = lem_mk_unit(); return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &u); }
+  }
+  if (strcmp(m, "unmap_mapped") == 0) {
+    uint64_t addr = lem_big_to_u64(args[0].v.big);
+    size_t sz = (size_t)lem_big_to_u64(args[1].v.big), j;
+    for (j = 0; j < nhost_allocs; j++) {
+      if (host_allocs[j].live && host_allocs[j].is_mapped &&
+          host_allocs[j].base == addr && host_allocs[j].size == sz) {
+        host_allocs[j].live = 0;
+        { LemVal u = lem_mk_unit(); return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &u); }
+      }
+    }
+    { LemVal e = lem_mk_str("bad_unmap"); return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e); }
+  }
+  if (strcmp(m, "check_mmio") == 0) {
+    uint64_t addr = lem_big_to_u64(args[1].v.big);
+    size_t sz = (size_t)lem_big_to_u64(args[2].v.big);
+    return lem_mk_bool(addr != 0 && find_host_alloc(addr, sz) == NULL);
+  }
+  if (strcmp(m, "read_plain") == 0 || strcmp(m, "atomic_load") == 0) {
+    int is_at = (strcmp(m, "atomic_load") == 0);
+    uint64_t addr = lem_big_to_u64(args[is_at ? 1 : 0].v.big);
+    size_t sz = (size_t)lem_big_to_u64(args[is_at ? 2 : 1].v.big), i;
+    HostAlloc *ha;
+    if (is_at && (sz == 0u || (addr % sz) != 0ULL)) {
+      LemVal e = lem_mk_str("misaligned_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    ha = find_host_alloc(addr, sz);
+    if (!ha) {
+      LemVal e = lem_mk_str(is_at ? "oob_atomic" : "oob_read");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    {
+      uint8_t *p = ha->ptr + (size_t)(addr - ha->base);
+      LemVal *bs = (sz > 0) ? (LemVal *)lem_alloc(sz * sizeof(LemVal)) : NULL;
+      LemVal lst;
+      for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);
+      lst = lem_mk_list(sz, bs);
+      return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &lst);
+    }
+  }
+  if (strcmp(m, "check_write_plain") == 0) {
+    uint64_t addr = lem_big_to_u64(args[0].v.big);
+    size_t sz = (size_t)lem_big_to_u64(args[1].v.big);
+    HostAlloc *ha;
+    if (sz == 0) return lem_mk_none();
+    ha = find_host_alloc(addr, sz);
+    if (!ha) return lem_mk_some(lem_mk_str("oob_write"));
+    if (!ha->writable) return lem_mk_some(lem_mk_str("readonly_write"));
+    return lem_mk_none();
+  }
+  if (strcmp(m, "commit_write_plain") == 0) {
+    uint64_t addr = lem_big_to_u64(args[0].v.big);
+    LemVal bs = args[1];
+    size_t sz = bs.v.seq->len, i;
+    if (sz > 0) {
+      HostAlloc *ha = find_host_alloc(addr, sz);
+      if (ha) {
+        uint8_t *p = ha->ptr + (size_t)(addr - ha->base);
+        for (i = 0; i < sz; i++) p[i] = (uint8_t)(lem_big_to_u64(bs.v.seq->items[i].v.big) & 0xFFu);
+      }
+    }
+    return lem_mk_unit();
+  }
+  if (strcmp(m, "write_plain") == 0 || strcmp(m, "atomic_store") == 0) {
+    int is_at = (strcmp(m, "atomic_store") == 0);
+    uint64_t addr = lem_big_to_u64(args[is_at ? 1 : 0].v.big);
+    LemVal bs = args[is_at ? 2 : 1];
+    size_t sz = bs.v.seq->len, i;
+    HostAlloc *ha;
+    if (is_at && (sz == 0u || (addr % sz) != 0ULL)) {
+      LemVal e = lem_mk_str("misaligned_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    ha = (sz == 0) ? NULL : find_host_alloc(addr, sz);
+    if (sz > 0 && !ha) {
+      LemVal e = lem_mk_str(is_at ? "oob_atomic" : "oob_write");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (sz > 0 && !ha->writable) {
+      LemVal e = lem_mk_str(is_at ? "readonly_atomic" : "readonly_write");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (sz > 0) {
+      uint8_t *p = ha->ptr + (size_t)(addr - ha->base);
+      for (i = 0; i < sz; i++) p[i] = (uint8_t)(lem_big_to_u64(bs.v.seq->items[i].v.big) & 0xFFu);
+    }
+    { LemVal u = lem_mk_unit(); return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &u); }
+  }
+  if (strcmp(m, "atomic_rmw") == 0) {
+    LemVal wv = args[0], op = args[2], ty = args[3];
+    uint64_t addr = lem_big_to_u64(args[4].v.big);
+    LemVal arg_v = args[5];
+    size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(wv, ty).v.big), i;
+    HostAlloc *ha;
+    uint8_t *p;
+    LemVal *bs;
+    LemVal old_v, nv_opt, nbs;
+    if (sz == 0u || (addr % sz) != 0ULL) {
+      LemVal e = lem_mk_str("misaligned_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    ha = find_host_alloc(addr, sz);
+    if (!ha) {
+      LemVal e = lem_mk_str("oob_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (!ha->writable) {
+      LemVal e = lem_mk_str("readonly_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    p = ha->ptr + (size_t)(addr - ha->base);
+    bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));
+    for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);
+    old_v = lem_fn_decode_val(wv, ty, lem_mk_list(sz, bs));
+    nv_opt = lem_fn_eval_rmw_val(wv, op, ty, old_v, arg_v);
+    nbs = lem_fn_encode_zero(wv, ty, nv_opt.v.en->args[0]);
+    for (i = 0; i < sz; i++) p[i] = (uint8_t)lem_big_to_u64(nbs.v.seq->items[i].v.big);
+    return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &old_v);
+  }
+  if (strcmp(m, "atomic_cmpxchg") == 0) {
+    LemVal wv = args[0], ty = args[3];
+    uint64_t addr = lem_big_to_u64(args[4].v.big);
+    LemVal exp_v = args[5], new_v = args[6];
+    size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(wv, ty).v.big), i;
+    HostAlloc *ha;
+    uint8_t *p;
+    LemVal *bs;
+    LemVal cur_bs, exp_bs, old_v, ok_b, pr[2], tup;
+    if (sz == 0u || (addr % sz) != 0ULL) {
+      LemVal e = lem_mk_str("misaligned_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    ha = find_host_alloc(addr, sz);
+    if (!ha) {
+      LemVal e = lem_mk_str("oob_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (!ha->writable) {
+      LemVal e = lem_mk_str("readonly_atomic");
+      return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    p = ha->ptr + (size_t)(addr - ha->base);
+    bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));
+    for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);
+    cur_bs = lem_mk_list(sz, bs);
+    old_v = lem_fn_decode_val(wv, ty, cur_bs);
+    exp_bs = lem_fn_encode_zero(wv, ty, exp_v);
+    if (lem_val_eq(cur_bs, exp_bs)) {
+      LemVal nbs = lem_fn_encode_zero(wv, ty, new_v);
+      for (i = 0; i < sz; i++) p[i] = (uint8_t)lem_big_to_u64(nbs.v.seq->items[i].v.big);
+      { LemVal ba[2]; ba[0] = lem_mk_u64(1); ba[1] = lem_mk_u64(1); ok_b = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, ba); }
+    } else {
+      { LemVal ba[2]; ba[0] = lem_mk_u64(1); ba[1] = lem_mk_u64(0); ok_b = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, ba); }
+    }
+    pr[0] = old_v; pr[1] = ok_b;
+    tup = lem_mk_tuple(2, pr);
+    return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &tup);
+  }
+  return lem_mk_unit();
+}
+
+static int run_host_mode(LemVal tcfg, LemVal prog, int argc, char **argv) {
+  LemHandlerFrame hf;
+  LemVal dummy = lem_mk_unit();
+  LemVal args_v = make_argv_val(argc, argv);
+  LemVal ch0 = make_step_oracle(0, 0);
+  LemVal ex_opt, ex;
+  uint64_t step_i;
+
+  free_host_allocs();
+  hf.cap_sym = lem_intern_sym("CoreMem");
+  hf.state = &dummy;
+  hf.dispatch = host_c99_dispatch;
+  hf.prev = lem_handler_top;
+  lem_handler_top = &hf;
+
+  ex_opt = lem_demand_fn_init_exec(tcfg, prog, args_v, ch0);
+  if (strcmp(lem_sym_str(ex_opt.v.en->var_sym), "some") != 0) {
+    lem_handler_top = hf.prev;
+    fprintf(stderr, "lemmy0 --host: init_exec failed\n");
+    return 1;
+  }
+  ex = ex_opt.v.en->args[0];
+  for (step_i = 0; step_i < 2000000ULL; step_i++) {
+    LemVal st = lem_rec_get(ex, lem_intern_sym("status"));
+    if (lem_fn_is_terminal(st).v.b) {
+      lem_handler_top = hf.prev;
+      free_host_allocs();
+      return exit_for_status(st);
+    }
+    {
+      LemVal ev = lem_demand_fn_step_exec(&ex, make_step_oracle(step_i, 0));
+      handle_event_io(ev);
+    }
+  }
+  lem_handler_top = hf.prev;
+  free_host_allocs();
+  return exit_for_status(lem_rec_get(ex, lem_intern_sym("status")));
+}
+
+LemVal lem_demand_fn_run_host(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
+  LemHandlerFrame hf;
+  LemVal dummy = lem_mk_unit();
+  LemVal ch0 = make_step_oracle(0, 0);
+  LemVal ex_opt, ex, st;
+  LemVal *out_bytes = NULL;
+  size_t nout = 0, out_cap = 0;
+  uint64_t step_i;
+  LemVal pair[2];
+
+  free_host_allocs();
+  hf.cap_sym = lem_intern_sym("CoreMem");
+  hf.state = &dummy;
+  hf.dispatch = host_c99_dispatch;
+  hf.prev = lem_handler_top;
+  lem_handler_top = &hf;
+
+  ex_opt = lem_demand_fn_init_exec(lv_tcfg, lv_prog, lv_args, ch0);
+  if (strcmp(lem_sym_str(ex_opt.v.en->var_sym), "some") != 0) {
+    LemVal r = lem_mk_str("init_failed");
+    lem_handler_top = hf.prev;
+    free_host_allocs();
+    pair[0] = lem_mk_list(0u, NULL);
+    pair[1] = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
+    return lem_mk_tuple(2u, pair);
+  }
+  ex = ex_opt.v.en->args[0];
+  for (step_i = 0; step_i < 200000ULL; step_i++) {
+    st = lem_rec_get(ex, lem_intern_sym("status"));
+    if (lem_fn_is_terminal(st).v.b) break;
+    {
+      LemVal ev = lem_demand_fn_step_exec(&ex, make_step_oracle(step_i, 0));
+      if (strcmp(lem_sym_str(ev.v.en->var_sym), "Event.SysWrite") == 0 &&
+          lem_big_to_i64(ev.v.en->args[0].v.big) == 1) {
+        LemVal bs = ev.v.en->args[1];
+        size_t bi;
+        for (bi = 0; bi < bs.v.seq->len; bi++) {
+          if (nout == out_cap) {
+            out_cap = out_cap ? out_cap * 2u : 64u;
+            out_bytes = (LemVal *)realloc(out_bytes, out_cap * sizeof(LemVal));
+          }
+          out_bytes[nout++] = bs.v.seq->items[bi];
+        }
+      }
+    }
+  }
+  st = lem_rec_get(ex, lem_intern_sym("status"));
+  lem_handler_top = hf.prev;
+  free_host_allocs();
+  pair[0] = lem_mk_list(nout, out_bytes);
+  pair[1] = st;
+  free(out_bytes);
+  return lem_mk_tuple(2u, pair);
+}
+
+/* ---- Mode C: Compiled .core -> ISO C99 Emitter ----
+   Emits per-function, per-basic-block ISO C99 functions for CoreProgram. */
+
+static void emit_c_ident(FILE *fp, const char *s) {
+  while (*s) {
+    unsigned char c = (unsigned char)*s++;
+    if (isalnum(c) || c == '_') fputc((int)c, fp);
+    else fprintf(fp, "_%02x", (unsigned)c);
+  }
+}
+
+static void emit_val_c(FILE *fp, LemVal v) {
+  const char *vn = lem_sym_str(v.v.en->var_sym);
+  if (strcmp(vn, "Val.Bits") == 0) {
+    uint64_t bw = lem_big_to_u64(v.v.en->args[0].v.big);
+    if (bw <= 64u) {
+      uint64_t uv = lem_big_to_u64(v.v.en->args[1].v.big);
+      fprintf(fp, "c99_bits(%luu, (uint64_t)%luULL)", (unsigned long)bw, (unsigned long)uv);
+    } else {
+      /* 128-bit literal */
+      LemBig *b = v.v.en->args[1].v.big;
+      uint64_t lo = (b->len > 0) ? ((uint64_t)b->limbs[0] | ((b->len > 1 ? (uint64_t)b->limbs[1] : 0ULL) << 32)) : 0ULL;
+      uint64_t hi = (b->len > 2) ? ((uint64_t)b->limbs[2] | ((b->len > 3 ? (uint64_t)b->limbs[3] : 0ULL) << 32)) : 0ULL;
+      fprintf(fp, "c99_bits128((uint64_t)%luULL, (uint64_t)%luULL)", (unsigned long)lo, (unsigned long)hi);
+    }
+  } else {
+    LemVal es = v.v.en->args[0];
+    size_t i;
+    fprintf(fp, "c99_agg(%luu", (unsigned long)es.v.seq->len);
+    if (es.v.seq->len > 0) {
+      fprintf(fp, ", (LemVal[]){ ");
+      for (i = 0; i < es.v.seq->len; i++) {
+        if (i > 0) fprintf(fp, ", ");
+        emit_val_c(fp, es.v.seq->items[i]);
+      }
+      fprintf(fp, " }");
+    } else {
+      fprintf(fp, ", NULL");
+    }
+    fprintf(fp, ")");
+  }
+}
+
+static void emit_type_c(FILE *fp, LemVal ty) {
+  const char *vn = lem_sym_str(ty.v.en->var_sym);
+  if (ty.v.en->nargs == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL)", vn);
+    return;
+  }
+  if (strcmp(vn, "CoreType.Vec") == 0 || strcmp(vn, "CoreType.Array") == 0) {
+    uint64_t n = lem_big_to_u64(ty.v.en->args[0].v.big);
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"%s\"), 2u, (LemVal[]){ lem_mk_u64(%luULL), ", vn, (unsigned long)n);
+    emit_type_c(fp, ty.v.en->args[1]);
+    fprintf(fp, " })");
+    return;
+  }
+  if (strcmp(vn, "CoreType.FnPtr") == 0) {
+    int is_c = ty.v.en->args[0].v.b;
+    LemVal ps = ty.v.en->args[1], rs = ty.v.en->args[2];
+    size_t i;
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"CoreType.FnPtr\"), 3u, (LemVal[]){ lem_mk_bool(%d), ", is_c);
+    if (ps.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL), ");
+    else {
+      fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)ps.v.seq->len);
+      for (i = 0; i < ps.v.seq->len; i++) { if (i) fprintf(fp, ", "); emit_type_c(fp, ps.v.seq->items[i]); }
+      fprintf(fp, " }), ");
+    }
+    if (rs.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL) })");
+    else {
+      fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)rs.v.seq->len);
+      for (i = 0; i < rs.v.seq->len; i++) { if (i) fprintf(fp, ", "); emit_type_c(fp, rs.v.seq->items[i]); }
+      fprintf(fp, " }) })");
+    }
+    return;
+  }
+  if (strcmp(vn, "CoreType.Struct") == 0) {
+    LemVal fs = ty.v.en->args[0];
+    size_t i;
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"CoreType.Struct\"), 1u, (LemVal[]){ lem_mk_list(%luu, (LemVal[]){ ",
+            (unsigned long)fs.v.seq->len);
+    for (i = 0; i < fs.v.seq->len; i++) {
+      LemVal fty = lem_rec_get(fs.v.seq->items[i], lem_intern_sym("ty"));
+      uint64_t ao = lem_big_to_u64(lem_rec_get(fs.v.seq->items[i], lem_intern_sym("align_override")).v.big);
+      if (i) fprintf(fp, ", ");
+      fprintf(fp, "c99_field_ty(");
+      emit_type_c(fp, fty);
+      fprintf(fp, ", %luULL)", (unsigned long)ao);
+    }
+    fprintf(fp, " }) })");
+    return;
+  }
+  if (strcmp(vn, "CoreType.PackedStruct") == 0) {
+    LemVal fs = ty.v.en->args[0];
+    size_t i;
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"CoreType.PackedStruct\"), 1u, (LemVal[]){ lem_mk_list(%luu, (LemVal[]){ ",
+            (unsigned long)fs.v.seq->len);
+    for (i = 0; i < fs.v.seq->len; i++) { if (i) fprintf(fp, ", "); emit_type_c(fp, fs.v.seq->items[i]); }
+    fprintf(fp, " }) })");
+    return;
+  }
+}
+
+static void emit_operand_c(FILE *fp, LemVal op) {
+  const char *vn = lem_sym_str(op.v.en->var_sym);
+  if (strcmp(vn, "Operand.Local") == 0) {
+    fprintf(fp, "r_");
+    emit_c_ident(fp, lem_sym_str(op.v.en->args[0].v.sym));
+  } else if (strcmp(vn, "Operand.Lit") == 0) {
+    emit_val_c(fp, op.v.en->args[1]);
+  } else {
+    fprintf(fp, "c99_bits(C99_PW, addr_sym_");
+    emit_c_ident(fp, lem_sym_str(op.v.en->args[0].v.sym));
+    fprintf(fp, ")");
+  }
+}
+
+static void emit_arch_expr_c(FILE *fp, LemVal e) {
+  const char *vn = lem_sym_str(e.v.en->var_sym);
+  LemVal *a = e.v.en->args;
+  if (strcmp(vn, "ArchExpr.Arg") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.Arg\"), 1u, (LemVal[]){ lem_mk_u64(%luULL) })",
+            (unsigned long)lem_big_to_u64(a[0].v.big));
+  } else if (strcmp(vn, "ArchExpr.ConstVal") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.ConstVal\"), 2u, (LemVal[]){ ");
+    emit_type_c(fp, a[0]); fprintf(fp, ", "); emit_val_c(fp, a[1]); fprintf(fp, " })");
+  } else if (strcmp(vn, "ArchExpr.IntBin") == 0 || strcmp(vn, "ArchExpr.ICmp") == 0 || strcmp(vn, "ArchExpr.FhwBin") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"%s\"), 4u, (LemVal[]){ lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+            vn, lem_sym_str(a[0].v.en->var_sym));
+    emit_type_c(fp, a[1]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[2]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[3]); fprintf(fp, " })");
+  } else if (strcmp(vn, "ArchExpr.IntUn") == 0 || strcmp(vn, "ArchExpr.Reduce") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"%s\"), 3u, (LemVal[]){ lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+            vn, lem_sym_str(a[0].v.en->var_sym));
+    emit_type_c(fp, a[1]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[2]); fprintf(fp, " })");
+  } else if (strcmp(vn, "ArchExpr.Conv") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.Conv\"), 4u, (LemVal[]){ lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+            lem_sym_str(a[0].v.en->var_sym));
+    emit_type_c(fp, a[1]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[2]); fprintf(fp, ", ");
+    emit_type_c(fp, a[3]); fprintf(fp, " })");
+  } else if (strcmp(vn, "ArchExpr.Select") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.Select\"), 3u, (LemVal[]){ ");
+    emit_arch_expr_c(fp, a[0]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[1]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[2]); fprintf(fp, " })");
+  } else if (strcmp(vn, "ArchExpr.ExtractElem") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.ExtractElem\"), 2u, (LemVal[]){ ");
+    emit_arch_expr_c(fp, a[0]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[1]); fprintf(fp, " })");
+  } else if (strcmp(vn, "ArchExpr.VecPack") == 0) {
+    LemVal es = a[0];
+    size_t i;
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.VecPack\"), 1u, (LemVal[]){ lem_mk_list(%luu",
+            (unsigned long)es.v.seq->len);
+    if (es.v.seq->len == 0) fprintf(fp, ", NULL) })");
+    else {
+      fprintf(fp, ", (LemVal[]){ ");
+      for (i = 0; i < es.v.seq->len; i++) { if (i) fprintf(fp, ", "); emit_arch_expr_c(fp, es.v.seq->items[i]); }
+      fprintf(fp, " }) })");
+    }
+  } else if (strcmp(vn, "ArchExpr.FhwFma") == 0) {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.FhwFma\"), 4u, (LemVal[]){ ");
+    emit_type_c(fp, a[0]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[1]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[2]); fprintf(fp, ", ");
+    emit_arch_expr_c(fp, a[3]); fprintf(fp, " })");
+  } else {
+    fprintf(fp, "lem_mk_enum(lem_intern_sym(\"ArchExpr.Arg\"), 1u, (LemVal[]){ lem_mk_u64(0ULL) })");
+  }
+}
+
+static int find_blk_index(LemVal blks, uint32_t lbl_sym) {
+  size_t i;
+  for (i = 0; i < blks.v.seq->len; i++) {
+    LemVal bl = lem_rec_get(blks.v.seq->items[i], lem_intern_sym("label"));
+    if (bl.v.sym == lbl_sym) return (int)i;
+  }
+  return 0;
+}
+
+static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
+  FILE *fp = fopen(out_path, "wb");
+  LemVal globals = lem_rec_get(prog, lem_intern_sym("globals"));
+  LemVal fns = lem_rec_get(prog, lem_intern_sym("fns"));
+  LemVal externs = lem_rec_get(prog, lem_intern_sym("externs"));
+  LemVal arch_defs = lem_rec_get(prog, lem_intern_sym("arch_defs"));
+  uint64_t pw = lem_big_to_u64(lem_rec_get(tcfg, lem_intern_sym("ptr_width")).v.big);
+  LemVal pw_v = lem_mk_u64(pw);
+  const char *tgt_sym = lem_sym_str(lem_rec_get(tcfg, lem_intern_sym("target")).v.en->var_sym);
+  int denorm_fl = lem_rec_get(tcfg, lem_intern_sym("allow_denorm_flush")).v.b;
+  int spv_i64 = lem_rec_get(tcfg, lem_intern_sym("spirv_int64")).v.b;
+  int spv_f64 = lem_rec_get(tcfg, lem_intern_sym("spirv_float64")).v.b;
+  size_t i, j, k;
+  if (!fp) {
+    fprintf(stderr, "lemmy0: cannot open %s for writing\n", out_path);
+    return 1;
+  }
+
+  fprintf(fp, "/* Generated by lemmy0 (.core -> ISO C99) */\n");
+  fprintf(fp, "#define C99_PW %luULL\n", (unsigned long)pw);
+  fprintf(fp, "#ifdef LEM_PTHREADS\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#include <pthread.h>\n#endif\n");
+  fprintf(fp, "#define LEMMY0D_RT_IMPL\n");
+  fprintf(fp, "#include \"bootstrap/lemmy0d_rt.h\"\n");
+  fprintf(fp, "#include \"build/lemmyi_gen.h\"\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_parse_core(LemVal w, LemVal s) { (void)w; (void)s; return lem_mk_none(); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_run_host(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_run_c99(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n\n");
+
+  fputs(
+    "static inline LemVal c99_bits(uint64_t bw, uint64_t u) {\n"
+    "  LemVal a[2]; a[0] = lem_mk_u64(bw); a[1] = lem_mk_u64(u);\n"
+    "  return lem_mk_enum(lem_intern_sym(\"Val.Bits\"), 2u, a);\n"
+    "}\n"
+    "static inline LemVal c99_bits128(uint64_t lo, uint64_t hi) {\n"
+    "  LemBig *b = lem_big_add(lem_big_mul(lem_big_from_u64(hi), lem_fn_pow2(lem_mk_u64(64u)).v.big), lem_big_from_u64(lo));\n"
+    "  LemVal a[2]; a[0] = lem_mk_u64(128u); a[1] = lem_mk_big(b);\n"
+    "  return lem_mk_enum(lem_intern_sym(\"Val.Bits\"), 2u, a);\n"
+    "}\n"
+    "static inline LemVal c99_agg(size_t n, const LemVal *es) {\n"
+    "  LemVal l = lem_mk_list(n, es);\n"
+    "  return lem_mk_enum(lem_intern_sym(\"Val.Agg\"), 1u, &l);\n"
+    "}\n"
+    "static inline LemVal c99_field_ty(LemVal ty, uint64_t ao) {\n"
+    "  uint32_t fn[2]; LemVal fv[2];\n"
+    "  fn[0] = lem_intern_sym(\"ty\"); fv[0] = ty;\n"
+    "  fn[1] = lem_intern_sym(\"align_override\"); fv[1] = lem_mk_u64(ao);\n"
+    "  return lem_mk_rec(lem_intern_sym(\"FieldType\"), 2u, fn, fv);\n"
+    "}\n"
+    "static inline LemVal c99_unwrap(LemVal opt, const char *why) {\n"
+    "  if (strcmp(lem_sym_str(opt.v.en->var_sym), \"some\") != 0) {\n"
+    "    fprintf(stderr, \"STATUS: Stuck(%s)\\n\", why); exit(126);\n"
+    "  }\n"
+    "  return opt.v.en->args[0];\n"
+    "}\n"
+    "typedef struct { uint64_t base; uint8_t *ptr; size_t size; void *raw; int writable; int is_mapped; int live; } C99Alloc;\n"
+    "static C99Alloc c99_allocs[4096];\n"
+    "static size_t c99_nallocs = 0;\n"
+    "static uint64_t c99_vbase32 = 0x10000ULL;\n"
+    "static inline uint64_t c99_next_addr(const void *aligned_p, size_t sz, size_t al) {\n"
+    "  if (C99_PW == 32ULL) {\n"
+    "    uint64_t mal = (al > 8u) ? (uint64_t)al : 8ULL;\n"
+    "    uint64_t vb = (c99_vbase32 + (mal - 1ULL)) & ~(mal - 1ULL);\n"
+    "    c99_vbase32 = vb + ((sz > 0u) ? (uint64_t)sz : 1ULL) + 64ULL;\n"
+    "    return vb;\n"
+    "  }\n"
+    "  return (uint64_t)(uintptr_t)aligned_p;\n"
+    "}\n"
+    "static inline void c99_reg_alloc(uint64_t base, uint8_t *ptr, size_t size, void *raw, int wr, int mapped) {\n"
+    "  if (c99_nallocs < 4096u) {\n"
+    "    c99_allocs[c99_nallocs].base = base; c99_allocs[c99_nallocs].ptr = ptr; c99_allocs[c99_nallocs].size = size;\n"
+    "    c99_allocs[c99_nallocs].raw = raw; c99_allocs[c99_nallocs].writable = wr;\n"
+    "    c99_allocs[c99_nallocs].is_mapped = mapped; c99_allocs[c99_nallocs].live = 1;\n"
+    "    c99_nallocs++;\n"
+    "  }\n"
+    "}\n"
+    "static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {\n"
+    "  size_t i;\n"
+    "  for (i = 0; i < c99_nallocs; i++) {\n"
+    "    if (c99_allocs[i].live && addr >= c99_allocs[i].base && addr + sz >= addr && addr + sz <= c99_allocs[i].base + c99_allocs[i].size)\n"
+    "      return &c99_allocs[i];\n"
+    "  }\n"
+    "  return NULL;\n"
+    "}\n", fp);
+  fputs(
+    "static inline void c99_load_mem(uint64_t addr, LemVal ty, uint64_t req_al, const char *al_err, LemVal *out) {\n"
+    "  size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(lem_mk_u64(C99_PW), ty).v.big), i;\n"
+    "  C99Alloc *al;\n"
+    "  const uint8_t *p;\n"
+    "  LemVal *bs;\n"
+    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(%s)\\n\", al_err); exit(126); }\n"
+    "  al = c99_find_alloc(addr, sz);\n"
+    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+    "  p = al->ptr + (size_t)(addr - al->base);\n"
+    "  bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));\n"
+    "  for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);\n"
+    "  *out = lem_fn_decode_val(lem_mk_u64(C99_PW), ty, lem_mk_list(sz, bs));\n"
+    "}\n"
+    "static inline void c99_store_mem(uint64_t addr, LemVal ty, uint64_t req_al, const char *al_err, LemVal v) {\n"
+    "  LemVal bs = lem_fn_encode_zero(lem_mk_u64(C99_PW), ty, v);\n"
+    "  uint8_t *p;\n"
+    "  size_t i;\n"
+    "  C99Alloc *al;\n"
+    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(%s)\\n\", al_err); exit(126); }\n"
+    "  al = c99_find_alloc(addr, bs.v.seq->len);\n"
+    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+    "  if (!al->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
+    "  p = al->ptr + (size_t)(addr - al->base);\n"
+    "  for (i = 0; i < bs.v.seq->len; i++) p[i] = (uint8_t)lem_big_to_u64(bs.v.seq->items[i].v.big);\n"
+    "}\n"
+    "static inline void c99_atomic_load_mem(uint64_t addr, LemVal ty, uint64_t req_al, LemVal *out) {\n"
+    "  size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(lem_mk_u64(C99_PW), ty).v.big), i;\n"
+    "  C99Alloc *al;\n"
+    "  const uint8_t *p;\n"
+    "  LemVal *bs;\n"
+    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_atomic)\\n\"); exit(126); }\n"
+    "  al = c99_find_alloc(addr, sz);\n"
+    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_atomic)\\n\"); exit(126); }\n"
+    "  p = al->ptr + (size_t)(addr - al->base);\n"
+    "  bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));\n"
+    "  for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);\n"
+    "  *out = lem_fn_decode_val(lem_mk_u64(C99_PW), ty, lem_mk_list(sz, bs));\n"
+    "}\n"
+    "static inline void c99_atomic_store_mem(uint64_t addr, LemVal ty, uint64_t req_al, LemVal v) {\n"
+    "  LemVal bs = lem_fn_encode_zero(lem_mk_u64(C99_PW), ty, v);\n"
+    "  uint8_t *p;\n"
+    "  size_t i;\n"
+    "  C99Alloc *al;\n"
+    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_atomic)\\n\"); exit(126); }\n"
+    "  al = c99_find_alloc(addr, bs.v.seq->len);\n"
+    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_atomic)\\n\"); exit(126); }\n"
+    "  if (!al->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_atomic)\\n\"); exit(126); }\n"
+    "  p = al->ptr + (size_t)(addr - al->base);\n"
+    "  for (i = 0; i < bs.v.seq->len; i++) p[i] = (uint8_t)lem_big_to_u64(bs.v.seq->items[i].v.big);\n"
+    "}\n"
+    "static inline void c99_free_allocas(void **arr, size_t n) {\n"
+    "  size_t i, j;\n"
+    "  for (i = 0; i < n; i++) {\n"
+    "    for (j = 0; j < c99_nallocs; j++) if (c99_allocs[j].live && c99_allocs[j].raw == arr[i]) c99_allocs[j].live = 0;\n"
+    "    free(arr[i]);\n"
+    "  }\n"
+    "}\n", fp);
+  fputs(
+    "typedef void (*C99FnPtr)(const LemVal *, LemVal *);\n"
+    "typedef struct { uint64_t addr; const C99FnPtr *fp; int is_c; int is_def; LemVal ptys; LemVal rtys; } C99FnMeta;\n"
+    "static C99FnMeta c99_fns[512];\n"
+    "static size_t c99_nfns = 0;\n"
+    "static inline void c99_reg_fn(uint64_t addr, const C99FnPtr *fp, int is_c, int is_def, LemVal ptys, LemVal rtys) {\n"
+    "  if (c99_nfns < 512u) {\n"
+    "    c99_fns[c99_nfns].addr = addr; c99_fns[c99_nfns].fp = fp;\n"
+    "    c99_fns[c99_nfns].is_c = is_c; c99_fns[c99_nfns].is_def = is_def;\n"
+    "    c99_fns[c99_nfns].ptys = ptys; c99_fns[c99_nfns].rtys = rtys;\n"
+    "    c99_nfns++;\n"
+    "  }\n"
+    "}\n"
+    "static inline C99FnMeta *c99_find_fn(uint64_t addr) {\n"
+    "  size_t i;\n"
+    "  for (i = 0; i < c99_nfns; i++) if (c99_fns[i].addr == addr) return &c99_fns[i];\n"
+    "  return NULL;\n"
+    "}\n"
+    "static LemVal c99_tcfg;\n"
+    "static LemVal c99_arch_defs;\n"
+    "#ifdef LEM_PTHREADS\n"
+    "static pthread_mutex_t c99_mtx = PTHREAD_MUTEX_INITIALIZER;\n"
+    "static size_t c99_cur_tid = 0;\n"
+    "#define C99_LOCK(tid_v)   do { pthread_mutex_lock(&c99_mtx); c99_cur_tid = (tid_v); } while (0)\n"
+    "#define C99_UNLOCK()      pthread_mutex_unlock(&c99_mtx)\n"
+    "typedef struct { const C99FnPtr *fp; uint64_t arg_ptr; uint64_t ret_ptr; pthread_t pt; int live; int joined; } C99Thread;\n"
+    "static C99Thread c99_threads[256];\n"
+    "static size_t c99_nthreads = 1;\n"
+    "static void *c99_thread_entry(void *vp) {\n"
+    "  size_t tid = (size_t)(uintptr_t)vp;\n"
+    "  LemVal a, r;\n"
+    "  C99_LOCK(tid);\n"
+    "  a = c99_bits(C99_PW, c99_threads[tid].arg_ptr);\n"
+    "  (*c99_threads[tid].fp)(&a, &r);\n"
+    "  c99_threads[tid].ret_ptr = lem_big_to_u64(r.v.en->args[1].v.big);\n"
+    "  C99_UNLOCK();\n"
+    "  return NULL;\n"
+    "}\n"
+    "#endif\n\n", fp);
+
+  /* Emit global storage & function symbol tags */
+  for (i = 0; i < globals.v.seq->len; i++) {
+    LemVal g = globals.v.seq->items[i];
+    const char *nm = lem_sym_str(lem_rec_get(g, lem_intern_sym("name")).v.sym);
+    LemVal ty = lem_rec_get(g, lem_intern_sym("ty"));
+    uint64_t sz = lem_big_to_u64(lem_fn_type_size(pw_v, ty).v.big);
+    uint64_t al = lem_big_to_u64(lem_fn_type_align(pw_v, ty).v.big);
+    uint64_t ao = lem_big_to_u64(lem_rec_get(g, lem_intern_sym("align_opt")).v.big);
+    if (ao > al) al = ao;
+    if (al < 1u) al = 1u;
+    fprintf(fp, "static uint8_t raw_sym_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, "[%luu];\nstatic uint8_t *ptr_sym_", (unsigned long)((sz ? sz : 1u) + al));
+    emit_c_ident(fp, nm);
+    fprintf(fp, ";\nstatic uint64_t addr_sym_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, ";\n");
+  }
+
+  for (i = 0; i < fns.v.seq->len; i++) {
+    LemVal f = fns.v.seq->items[i];
+    const char *nm = lem_sym_str(lem_rec_get(f, lem_intern_sym("name")).v.sym);
+    fprintf(fp, "static void cfn_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, "(const LemVal *_args, LemVal *_rets);\n");
+    fprintf(fp, "static const C99FnPtr sym_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, " = cfn_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, ";\nstatic uint64_t addr_sym_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, ";\n");
+  }
+
+  /* Emit built-in extern wrappers */
+  for (i = 0; i < externs.v.seq->len; i++) {
+    LemVal e = externs.v.seq->items[i];
+    const char *nm = lem_sym_str(lem_rec_get(e, lem_intern_sym("name")).v.sym);
+    const char *es = lem_rec_get(e, lem_intern_sym("extern_sym")).v.str.data;
+    fprintf(fp, "static void cfn_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, "(const LemVal *_args, LemVal *_rets) {\n  (void)_args; (void)_rets;\n");
+    if (strcmp(es, "write") == 0) {
+      fprintf(fp,
+        "  int64_t fd = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[0].v.en->args[1]).v.big);\n"
+        "  uint64_t p = lem_big_to_u64(_args[1].v.en->args[1].v.big);\n"
+        "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[2].v.en->args[1]).v.big);\n"
+        "  C99Alloc *_al = NULL;\n"
+        "  size_t wn;\n"
+        "  if (n < 0) { fprintf(stderr, \"STATUS: Stuck(bad_write_len)\\n\"); exit(126); }\n"
+        "  if (n > 0) { _al = c99_find_alloc(p, (size_t)n); if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); } }\n"
+        "  wn = (n > 4096) ? 4096u : (size_t)n;\n"
+        "  if (wn > 0u) fwrite((const void *)(_al->ptr + (size_t)(p - _al->base)), 1u, wn, (fd == 2) ? stderr : stdout);\n"
+        "  fflush((fd == 2) ? stderr : stdout);\n"
+        "  _rets[0] = c99_bits(64u, (uint64_t)wn);\n");
+    } else if (strcmp(es, "read") == 0) {
+      fprintf(fp,
+        "  uint64_t p = lem_big_to_u64(_args[1].v.en->args[1].v.big);\n"
+        "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[2].v.en->args[1]).v.big);\n"
+        "  if (n < 0) { fprintf(stderr, \"STATUS: Stuck(bad_read_len)\\n\"); exit(126); }\n"
+        "  if (n > 0) {\n"
+        "    C99Alloc *_al = c99_find_alloc(p, (size_t)n);\n"
+        "    if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+        "    if (!_al->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
+        "  }\n"
+        "  _rets[0] = c99_bits(64u, 0ULL);\n");
+    } else if (strcmp(es, "open") == 0) {
+      fprintf(fp,
+        "  uint64_t p = lem_big_to_u64(_args[0].v.en->args[1].v.big);\n"
+        "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[1].v.en->args[1]).v.big);\n"
+        "  if (n < 0) { fprintf(stderr, \"STATUS: Stuck(bad_open_len)\\n\"); exit(126); }\n"
+        "  if (n > 0 && !c99_find_alloc(p, (size_t)n)) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+        "  _rets[0] = c99_bits(32u, 4096ULL);\n");
+    } else if (strcmp(es, "close") == 0) {
+      fprintf(fp, "  _rets[0] = c99_bits(32u, 0ULL);\n");
+    } else if (strcmp(es, "map") == 0) {
+      fprintf(fp,
+        "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[0].v.en->args[1]).v.big);\n"
+        "  size_t r = ((size_t)n + 4095u) & ~(size_t)4095u;\n"
+        "  void *raw; uintptr_t mp; uint64_t vb;\n"
+        "  if (n <= 0) { fprintf(stderr, \"STATUS: Stuck(bad_map_len)\\n\"); exit(126); }\n"
+        "  raw = calloc(1u, r + 4096u);\n"
+        "  mp = ((uintptr_t)raw + 4095u) & ~(uintptr_t)4095u;\n"
+        "  vb = c99_next_addr((const void *)mp, r, 4096u);\n"
+        "  c99_reg_alloc(vb, (uint8_t *)mp, r, raw, 1, 1);\n"
+        "  _rets[0] = c99_bits(C99_PW, vb);\n");
+    } else if (strcmp(es, "unmap") == 0) {
+      fprintf(fp,
+        "  uint64_t p = lem_big_to_u64(_args[0].v.en->args[1].v.big);\n"
+        "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[1].v.en->args[1]).v.big);\n"
+        "  size_t r = ((size_t)n + 4095u) & ~(size_t)4095u, j; int ok = 0;\n"
+        "  if (n <= 0) { fprintf(stderr, \"STATUS: Stuck(bad_unmap)\\n\"); exit(126); }\n"
+        "  for (j = 0; j < c99_nallocs; j++) {\n"
+        "    if (c99_allocs[j].live && c99_allocs[j].is_mapped && c99_allocs[j].base == p && c99_allocs[j].size == r) {\n"
+        "      c99_allocs[j].live = 0; free(c99_allocs[j].raw); ok = 1; break;\n"
+        "    }\n"
+        "  }\n"
+        "  if (!ok) { fprintf(stderr, \"STATUS: Stuck(bad_unmap)\\n\"); exit(126); }\n"
+        "  _rets[0] = c99_bits(32u, 0ULL);\n");
+    } else if (strcmp(es, "exit") == 0) {
+      fprintf(fp, "  exit((int)(lem_big_to_u64(_args[0].v.en->args[1].v.big) & 0xFFu));\n");
+    } else if (strcmp(es, "clock_ns") == 0) {
+      fprintf(fp, "  _rets[0] = c99_bits(64u, 0ULL);\n");
+    } else {
+      fprintf(fp, "  _rets[0] = c99_bits(64u, 0ULL);\n");
+    }
+    fprintf(fp, "}\n");
+    fprintf(fp, "static const C99FnPtr sym_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, " = cfn_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, ";\nstatic uint64_t addr_sym_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, ";\n\n");
+  }
+
+  /* Emit each .core function as direct C99 basic-block switch + SSA registers */
+  for (i = 0; i < fns.v.seq->len; i++) {
+    LemVal f = fns.v.seq->items[i];
+    const char *nm = lem_sym_str(lem_rec_get(f, lem_intern_sym("name")).v.sym);
+    LemVal ps = lem_rec_get(f, lem_intern_sym("params"));
+    LemVal blks = lem_rec_get(f, lem_intern_sym("blocks"));
+
+    fprintf(fp, "static void cfn_");
+    emit_c_ident(fp, nm);
+    fprintf(fp, "(const LemVal *_args, LemVal *_rets) {\n");
+    fprintf(fp, "  void *_allocas[256]; size_t _nallocas = 0;\n");
+    fprintf(fp, "  int _blk = 0;\n  LemArenaMark _fmark;\n  (void)_args; (void)_rets;\n");
+
+    /* Declare all SSA registers in this function */
+    for (j = 0; j < ps.v.seq->len; j++) {
+      const char *pn = lem_sym_str(lem_rec_get(ps.v.seq->items[j], lem_intern_sym("name")).v.sym);
+      fprintf(fp, "  LemVal r_");
+      emit_c_ident(fp, pn);
+      fprintf(fp, " = _args[%luu]; (void)r_", (unsigned long)j);
+      emit_c_ident(fp, pn);
+      fprintf(fp, ";\n");
+    }
+    for (j = 0; j < blks.v.seq->len; j++) {
+      LemVal b = blks.v.seq->items[j];
+      LemVal bps = lem_rec_get(b, lem_intern_sym("params"));
+      LemVal ins = lem_rec_get(b, lem_intern_sym("instrs"));
+      for (k = 0; k < bps.v.seq->len; k++) {
+        const char *pn = lem_sym_str(lem_rec_get(bps.v.seq->items[k], lem_intern_sym("name")).v.sym);
+        fprintf(fp, "  LemVal r_"); emit_c_ident(fp, pn);
+        fprintf(fp, " = lem_mk_unit(); (void)r_"); emit_c_ident(fp, pn); fprintf(fp, ";\n");
+      }
+      for (k = 0; k < ins.v.seq->len; k++) {
+        LemVal dn = lem_fn_instr_def_names(ins.v.seq->items[k]);
+        size_t di;
+        for (di = 0; di < dn.v.seq->len; di++) {
+          const char *rn = lem_sym_str(dn.v.seq->items[di].v.sym);
+          fprintf(fp, "  LemVal r_"); emit_c_ident(fp, rn);
+          fprintf(fp, " = lem_mk_unit(); (void)r_"); emit_c_ident(fp, rn); fprintf(fp, ";\n");
+        }
+      }
+    }
+    fprintf(fp, "  _fmark = lem_arena_mark();\n  (void)_fmark;\n");
+    fprintf(fp,
+      "  #ifdef LEM_PTHREADS\n"
+      "  { size_t _my_tid = c99_cur_tid;\n"
+      "  #endif\n"
+      "  for (;;) {\n"
+      "    #ifdef LEM_PTHREADS\n"
+      "    C99_UNLOCK(); C99_LOCK(_my_tid);\n"
+      "    #endif\n"
+      "    switch (_blk) {\n");
+
+    for (j = 0; j < blks.v.seq->len; j++) {
+      LemVal b = blks.v.seq->items[j];
+      LemVal ins = lem_rec_get(b, lem_intern_sym("instrs"));
+      LemVal term = lem_rec_get(b, lem_intern_sym("term"));
+      fprintf(fp, "      case %lu: {\n", (unsigned long)j);
+
+      for (k = 0; k < ins.v.seq->len; k++) {
+        LemVal in = ins.v.seq->items[k];
+        const char *ivn = lem_sym_str(in.v.en->var_sym);
+        LemVal *ia = in.v.en->args;
+
+        if (strcmp(ivn, "Instr.IntBin") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_int_bin(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"int_arith_requires\");\n");
+        } else if (strcmp(ivn, "Instr.IntUn") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_int_un(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, "), \"int_un\");\n");
+        } else if (strcmp(ivn, "Instr.IntOvf") == 0) {
+          fprintf(fp, "        { LemVal _ov = c99_unwrap(lem_fn_eval_int_ovf(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[2].v.en->var_sym));
+          emit_type_c(fp, ia[3]); fprintf(fp, ", "); emit_operand_c(fp, ia[4]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[5]); fprintf(fp, "), \"int_ovf\");\n");
+          fprintf(fp, "          r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, " = lem_tuple_proj(_ov, 1u);\n");
+          fprintf(fp, "          r_"); emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, " = lem_tuple_proj(_ov, 2u); }\n");
+        } else if (strcmp(ivn, "Instr.ICmp") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_icmp(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"icmp\");\n");
+        } else if (strcmp(ivn, "Instr.Conv") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_conv(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_type_c(fp, ia[4]); fprintf(fp, "), \"conv\");\n");
+        } else if (strcmp(ivn, "Instr.Bitpack") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_bitpack(lem_mk_u64(%luULL), ",
+                  (unsigned long)lem_big_to_u64(ia[1].v.big));
+          emit_operand_c(fp, ia[2]); fprintf(fp, "), \"bitpack\");\n");
+        } else if (strcmp(ivn, "Instr.Bitunpack") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_bitunpack(lem_mk_u64(%luULL), ",
+                  (unsigned long)lem_big_to_u64(ia[1].v.big));
+          emit_operand_c(fp, ia[2]); fprintf(fp, "), \"bitunpack\");\n");
+        } else if (strcmp(ivn, "Instr.Select") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_select(");
+          emit_operand_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[4]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[5]); fprintf(fp, "), \"select\");\n");
+        } else if (strcmp(ivn, "Instr.Const") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = "); emit_val_c(fp, ia[2]); fprintf(fp, ";\n");
+        } else if (strcmp(ivn, "Instr.Addr") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_bits(C99_PW, addr_sym_");
+          emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, ");\n");
+        } else if (strcmp(ivn, "Instr.PtrAdd") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_ptradd(lem_mk_u64(C99_PW), ");
+          emit_operand_c(fp, ia[1]); fprintf(fp, ", "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ", lem_mk_u64(%luULL)), \"ptradd\");\n", (unsigned long)lem_big_to_u64(ia[3].v.big));
+        } else if (strcmp(ivn, "Instr.FieldPtr") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fieldptr(lem_mk_u64(C99_PW), ");
+          emit_type_c(fp, ia[1]); fprintf(fp, ", "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ", lem_mk_u64(%luULL)), \"fieldptr\");\n", (unsigned long)lem_big_to_u64(ia[3].v.big));
+        } else if (strcmp(ivn, "Instr.ElemPtr") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_elemptr(lem_mk_u64(C99_PW), ");
+          emit_type_c(fp, ia[1]); fprintf(fp, ", "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, "), \"elemptr\");\n");
+        } else if (strcmp(ivn, "Instr.ExtractValue") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_extractvalue(");
+          emit_operand_c(fp, ia[2]); fprintf(fp, ", lem_mk_u64(%luULL)), \"extractvalue\");\n",
+                  (unsigned long)lem_big_to_u64(ia[3].v.big));
+        } else if (strcmp(ivn, "Instr.InsertValue") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_insertvalue(");
+          emit_operand_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", lem_mk_u64(%luULL)), \"insertvalue\");\n", (unsigned long)lem_big_to_u64(ia[4].v.big));
+        } else if (strcmp(ivn, "Instr.Splat") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = lem_fn_eval_splat(lem_mk_u64(%luULL), ", (unsigned long)lem_big_to_u64(ia[1].v.big));
+          emit_operand_c(fp, ia[3]); fprintf(fp, ");\n");
+        } else if (strcmp(ivn, "Instr.ExtractElement") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_extractelement(");
+          emit_operand_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, "), \"vec_lane_oob\");\n");
+        } else if (strcmp(ivn, "Instr.InsertElement") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_insertelement(");
+          emit_operand_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"vec_lane_oob\");\n");
+        } else if (strcmp(ivn, "Instr.Shuffle") == 0) {
+          LemVal ms = ia[4]; size_t mi;
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_shuffle(");
+          emit_operand_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)ms.v.seq->len);
+          for (mi = 0; mi < ms.v.seq->len; mi++) {
+            if (mi) fprintf(fp, ", ");
+            fprintf(fp, "lem_mk_u64(%luULL)", (unsigned long)lem_big_to_u64(ms.v.seq->items[mi].v.big));
+          }
+          fprintf(fp, " })), \"shuffle\");\n");
+        } else if (strcmp(ivn, "Instr.Reduce") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_reduce(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, "), \"reduce\");\n");
+        } else if (strcmp(ivn, "Instr.Alloca") == 0) {
+          uint64_t sz = lem_big_to_u64(lem_fn_type_size(pw_v, ia[1]).v.big);
+          uint64_t al = lem_big_to_u64(lem_fn_type_align(pw_v, ia[1]).v.big);
+          uint64_t ao = lem_big_to_u64(ia[2].v.big);
+          if (ao > al) al = ao;
+          fprintf(fp, "        { void *_raw = calloc(1u, %luu); uintptr_t _ap = ((uintptr_t)_raw + %luu) & ~(uintptr_t)%luu;\n",
+                  (unsigned long)(sz + al), (unsigned long)(al - 1u), (unsigned long)(al - 1u));
+          fprintf(fp, "          uint64_t _vb = c99_next_addr((const void *)_ap, %luu, %luu);\n", (unsigned long)sz, (unsigned long)al);
+          fprintf(fp, "          c99_reg_alloc(_vb, (uint8_t *)_ap, %luu, _raw, 1, 0);\n", (unsigned long)sz);
+          fprintf(fp, "          _allocas[_nallocas++] = _raw;\n          r_");
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_bits(C99_PW, _vb); }\n");
+        } else if (strcmp(ivn, "Instr.Load") == 0) {
+          LemVal lty = ia[1];
+          uint64_t nat_a = lem_big_to_u64(lem_fn_type_align(pw_v, lty).v.big);
+          uint64_t eff_a = (lem_big_to_u64(ia[3].v.big) != 0ULL) ? lem_big_to_u64(ia[3].v.big) : nat_a;
+          fprintf(fp, "        c99_load_mem(lem_big_to_u64((");
+          emit_operand_c(fp, ia[2]);
+          fprintf(fp, ").v.en->args[1].v.big), ");
+          emit_type_c(fp, lty);
+          fprintf(fp, ", %luULL, \"misaligned_or_oob_load\", &r_", (unsigned long)eff_a);
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, ");\n");
+        } else if (strcmp(ivn, "Instr.AtomicLoad") == 0) {
+          LemVal lty = ia[2];
+          uint64_t asz = lem_big_to_u64(lem_fn_type_size(pw_v, lty).v.big);
+          fprintf(fp, "        c99_atomic_load_mem(lem_big_to_u64((");
+          emit_operand_c(fp, ia[3]);
+          fprintf(fp, ").v.en->args[1].v.big), ");
+          emit_type_c(fp, lty);
+          fprintf(fp, ", %luULL, &r_", (unsigned long)asz);
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, ");\n");
+        } else if (strcmp(ivn, "Instr.Store") == 0) {
+          LemVal sty = ia[0];
+          uint64_t nat_a = lem_big_to_u64(lem_fn_type_align(pw_v, sty).v.big);
+          uint64_t eff_a = (lem_big_to_u64(ia[3].v.big) != 0ULL) ? lem_big_to_u64(ia[3].v.big) : nat_a;
+          fprintf(fp, "        c99_store_mem(lem_big_to_u64((");
+          emit_operand_c(fp, ia[2]);
+          fprintf(fp, ").v.en->args[1].v.big), ");
+          emit_type_c(fp, sty);
+          fprintf(fp, ", %luULL, \"misaligned_or_oob_store\", ", (unsigned long)eff_a);
+          emit_operand_c(fp, ia[1]); fprintf(fp, ");\n");
+        } else if (strcmp(ivn, "Instr.AtomicStore") == 0) {
+          LemVal sty = ia[1];
+          uint64_t asz = lem_big_to_u64(lem_fn_type_size(pw_v, sty).v.big);
+          fprintf(fp, "        c99_atomic_store_mem(lem_big_to_u64((");
+          emit_operand_c(fp, ia[3]);
+          fprintf(fp, ").v.en->args[1].v.big), ");
+          emit_type_c(fp, sty);
+          fprintf(fp, ", %luULL, ", (unsigned long)asz);
+          emit_operand_c(fp, ia[2]); fprintf(fp, ");\n");
+        } else if (strcmp(ivn, "Instr.AtomicRmw") == 0) {
+          uint64_t asz = lem_big_to_u64(lem_fn_type_size(pw_v, ia[3]).v.big);
+          fprintf(fp, "        { uint64_t _a = lem_big_to_u64(("); emit_operand_c(fp, ia[4]);
+          fprintf(fp, ").v.en->args[1].v.big); LemVal _ty = "); emit_type_c(fp, ia[3]);
+          fprintf(fp, "; LemVal _old; c99_atomic_load_mem(_a, _ty, %luULL, &_old);\n", (unsigned long)asz);
+          fprintf(fp, "          LemVal _nv = c99_unwrap(lem_fn_eval_rmw_val(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), _ty, _old, ",
+                  lem_sym_str(ia[2].v.en->var_sym));
+          emit_operand_c(fp, ia[5]); fprintf(fp, "), \"rmw\");\n          c99_atomic_store_mem(_a, _ty, %luULL, _nv);\n          r_", (unsigned long)asz);
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, " = _old; }\n");
+        } else if (strcmp(ivn, "Instr.AtomicCmpxchg") == 0) {
+          uint64_t asz = lem_big_to_u64(lem_fn_type_size(pw_v, ia[4]).v.big);
+          fprintf(fp, "        { uint64_t _a = lem_big_to_u64(("); emit_operand_c(fp, ia[5]);
+          fprintf(fp, ").v.en->args[1].v.big); LemVal _ty = "); emit_type_c(fp, ia[4]);
+          fprintf(fp, "; LemVal _old; C99Alloc *_cal = c99_find_alloc(_a, %luu);\n", (unsigned long)asz);
+          fprintf(fp, "          if (!_cal) { fprintf(stderr, \"STATUS: Stuck(oob_atomic)\\n\"); exit(126); }\n");
+          fprintf(fp, "          if (!_cal->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_atomic)\\n\"); exit(126); }\n");
+          fprintf(fp, "          c99_atomic_load_mem(_a, _ty, %luULL, &_old);\n", (unsigned long)asz);
+          fprintf(fp, "          { int _eq = lem_val_eq(lem_fn_encode_zero(lem_mk_u64(C99_PW), _ty, _old), lem_fn_encode_zero(lem_mk_u64(C99_PW), _ty, ");
+          emit_operand_c(fp, ia[6]); fprintf(fp, "));\n            if (_eq) c99_atomic_store_mem(_a, _ty, %luULL, ", (unsigned long)asz);
+          emit_operand_c(fp, ia[7]); fprintf(fp, ");\n            r_");
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, " = _old;\n            r_");
+          emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, " = c99_bits(1u, _eq ? 1ULL : 0ULL); } }\n");
+        } else if (strcmp(ivn, "Instr.AtomicFence") == 0 || strcmp(ivn, "Instr.Prefetch") == 0) {
+          fprintf(fp, "        /* no-op */\n");
+        } else if (strcmp(ivn, "Instr.Memcpy") == 0) {
+          fprintf(fp, "        { uint64_t _dst = lem_big_to_u64(("); emit_operand_c(fp, ia[0]);
+          fprintf(fp, ").v.en->args[1].v.big); uint64_t _src = lem_big_to_u64(("); emit_operand_c(fp, ia[1]);
+          fprintf(fp, ").v.en->args[1].v.big); size_t _n = (size_t)lem_big_to_u64(("); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ").v.en->args[1].v.big);\n          if (_n > 0u) {\n"
+                      "            C99Alloc *_sal, *_dal;\n"
+                      "            if ((_dst + _n < _dst) || (_src + _n < _src) || !(_dst + _n <= _src || _src + _n <= _dst)) {\n"
+                      "              fprintf(stderr, \"STATUS: Stuck(memcpy_overlap_or_oob)\\n\"); exit(126);\n"
+                      "            }\n"
+                      "            _sal = c99_find_alloc(_src, _n);\n"
+                      "            if (!_sal) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+                      "            _dal = c99_find_alloc(_dst, _n);\n"
+                      "            if (!_dal) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+                      "            if (!_dal->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
+                      "            memcpy(_dal->ptr + (size_t)(_dst - _dal->base), _sal->ptr + (size_t)(_src - _sal->base), _n);\n          } }\n");
+        } else if (strcmp(ivn, "Instr.Memset") == 0) {
+          fprintf(fp, "        { uint64_t _dst = lem_big_to_u64(("); emit_operand_c(fp, ia[0]);
+          fprintf(fp, ").v.en->args[1].v.big); uint64_t _bv = lem_big_to_u64(("); emit_operand_c(fp, ia[1]);
+          fprintf(fp, ").v.en->args[1].v.big); size_t _n = (size_t)lem_big_to_u64(("); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ").v.en->args[1].v.big);\n          if (_n > 0u) {\n"
+                      "            C99Alloc *_dal;\n"
+                      "            if (_dst + _n < _dst) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+                      "            _dal = c99_find_alloc(_dst, _n);\n"
+                      "            if (!_dal) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+                      "            if (!_dal->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
+                      "            memset(_dal->ptr + (size_t)(_dst - _dal->base), (int)(_bv & 0xFFu), _n);\n          } }\n");
+        } else if (strcmp(ivn, "Instr.LoadMask") == 0) {
+          LemVal ety = ia[1].v.en->args[1];
+          uint64_t klanes = lem_big_to_u64(ia[1].v.en->args[0].v.big);
+          uint64_t esz = lem_big_to_u64(lem_fn_type_size(pw_v, ety).v.big);
+          uint64_t eff_a = lem_big_to_u64(ia[5].v.big);
+          if (eff_a == 0ULL) eff_a = lem_big_to_u64(lem_fn_type_align(pw_v, ia[1]).v.big);
+          fprintf(fp, "        { uint64_t _up = lem_big_to_u64(("); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ").v.en->args[1].v.big); LemVal _m = "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, "; LemVal _ps = "); emit_operand_c(fp, ia[4]);
+          fprintf(fp, "; LemVal _ety = "); emit_type_c(fp, ety);
+          fprintf(fp, "; LemVal _out[%luu]; size_t _j; int _act = 0;\n", (unsigned long)klanes);
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) _act = 1;\n", (unsigned long)klanes);
+          fprintf(fp, "          if (_act && (_up %% %luULL) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_load_mask)\\n\"); exit(126); }\n", (unsigned long)eff_a);
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
+          fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_load_mem(_up + _j * %luULL, _ety, 1ULL, \"oob_read\", &_out[_j]);\n", (unsigned long)esz);
+          fprintf(fp, "            else _out[_j] = _ps.v.en->args[0].v.seq->items[_j];\n          }\n          r_");
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_agg(%luu, _out); }\n", (unsigned long)klanes);
+        } else if (strcmp(ivn, "Instr.StoreMask") == 0) {
+          LemVal ety = ia[0].v.en->args[1];
+          uint64_t klanes = lem_big_to_u64(ia[0].v.en->args[0].v.big);
+          uint64_t esz = lem_big_to_u64(lem_fn_type_size(pw_v, ety).v.big);
+          uint64_t eff_a = lem_big_to_u64(ia[4].v.big);
+          if (eff_a == 0ULL) eff_a = lem_big_to_u64(lem_fn_type_align(pw_v, ia[0]).v.big);
+          fprintf(fp, "        { LemVal _vs = "); emit_operand_c(fp, ia[1]);
+          fprintf(fp, "; uint64_t _up = lem_big_to_u64(("); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ").v.en->args[1].v.big); LemVal _m = "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, "; LemVal _ety = "); emit_type_c(fp, ety);
+          fprintf(fp, "; size_t _j; int _act = 0;\n");
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) _act = 1;\n", (unsigned long)klanes);
+          fprintf(fp, "          if (_act && (_up %% %luULL) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_store_mask)\\n\"); exit(126); }\n", (unsigned long)eff_a);
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
+          fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_store_mem(_up + _j * %luULL, _ety, 1ULL, \"oob_write\", _vs.v.en->args[0].v.seq->items[_j]);\n          } }\n", (unsigned long)esz);
+        } else if (strcmp(ivn, "Instr.Gather") == 0) {
+          LemVal ety = ia[1].v.en->args[1];
+          uint64_t klanes = lem_big_to_u64(ia[1].v.en->args[0].v.big);
+          uint64_t eff_a = lem_big_to_u64(ia[5].v.big);
+          if (eff_a == 0ULL) eff_a = lem_big_to_u64(lem_fn_type_align(pw_v, ety).v.big);
+          fprintf(fp, "        { LemVal _ptrs = "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, "; LemVal _m = "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, "; LemVal _ps = "); emit_operand_c(fp, ia[4]);
+          fprintf(fp, "; LemVal _ety = "); emit_type_c(fp, ety);
+          fprintf(fp, "; LemVal _out[%luu]; size_t _j;\n", (unsigned long)klanes);
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
+          fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_load_mem(lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big), _ety, %luULL, \"misaligned_or_oob_gather\", &_out[_j]);\n", (unsigned long)eff_a);
+          fprintf(fp, "            else _out[_j] = _ps.v.en->args[0].v.seq->items[_j];\n          }\n          r_");
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_agg(%luu, _out); }\n", (unsigned long)klanes);
+        } else if (strcmp(ivn, "Instr.Scatter") == 0) {
+          LemVal ety = ia[0].v.en->args[1];
+          uint64_t klanes = lem_big_to_u64(ia[0].v.en->args[0].v.big);
+          uint64_t esz = lem_big_to_u64(lem_fn_type_size(pw_v, ety).v.big);
+          uint64_t eff_a = lem_big_to_u64(ia[4].v.big);
+          if (eff_a == 0ULL) eff_a = lem_big_to_u64(lem_fn_type_align(pw_v, ety).v.big);
+          fprintf(fp, "        { LemVal _vs = "); emit_operand_c(fp, ia[1]);
+          fprintf(fp, "; LemVal _ptrs = "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, "; LemVal _m = "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, "; LemVal _ety = "); emit_type_c(fp, ety);
+          fprintf(fp, "; size_t _j, _j2;\n");
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) {\n", (unsigned long)klanes);
+          fprintf(fp, "            uint64_t _a1 = lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big);\n");
+          fprintf(fp, "            for (_j2 = _j + 1u; _j2 < %luu; _j2++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j2].v.en->args[1].v.big) & 1ULL) {\n", (unsigned long)klanes);
+          fprintf(fp, "              uint64_t _a2 = lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j2].v.en->args[1].v.big);\n");
+          fprintf(fp, "              if (!(_a1 + %luULL <= _a2 || _a2 + %luULL <= _a1)) { fprintf(stderr, \"STATUS: Stuck(scatter_overlap)\\n\"); exit(126); }\n            }\n          }\n", (unsigned long)esz, (unsigned long)esz);
+          fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
+          fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_store_mem(lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big), _ety, %luULL, \"misaligned_or_oob_scatter\", _vs.v.en->args[0].v.seq->items[_j]);\n          } }\n", (unsigned long)eff_a);
+        } else if (strcmp(ivn, "Instr.FhwReduceSeq") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_reduce_seq(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), ");
+          emit_type_c(fp, ia[1]); fprintf(fp, ", "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, "), \"fhw_reduce_seq\");\n");
+        } else if (strcmp(ivn, "Instr.FhwReduceTree") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_reduce_tree(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), ");
+          emit_type_c(fp, ia[1]); fprintf(fp, ", "); emit_operand_c(fp, ia[2]); fprintf(fp, "), \"fhw_reduce_tree\");\n");
+        } else if (strcmp(ivn, "Instr.FhwBin") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_bin(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"fhw_bin\");\n");
+        } else if (strcmp(ivn, "Instr.FhwUn") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_un(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, "), \"fhw_un\");\n");
+        } else if (strcmp(ivn, "Instr.FhwFma") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_fma(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), ");
+          emit_type_c(fp, ia[1]); fprintf(fp, ", "); emit_operand_c(fp, ia[2]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[3]); fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"fhw_fma\");\n");
+        } else if (strcmp(ivn, "Instr.FhwCmp") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_cmp(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"fhw_cmp\");\n");
+        } else if (strcmp(ivn, "Instr.FhwCvt") == 0) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_cvt(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
+                  lem_sym_str(ia[1].v.en->var_sym));
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_type_c(fp, ia[4]); fprintf(fp, "), \"float_cvt_oob\");\n");
+        } else if (strcmp(ivn, "Instr.FhwFastBin") == 0) {
+          /* Under default deterministic codegen, evaluate exact IEEE or zero fallback */
+          const char *fop = strchr(lem_sym_str(ia[1].v.en->var_sym), '.');
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_fhw_bin(lem_mk_u64(C99_PW), lem_mk_bool(0), lem_mk_bool(0), lem_mk_u64(0u), lem_mk_enum(lem_intern_sym(\"FhwBinOp%s\"), 0u, NULL), ",
+                  fop ? fop : ".Add");
+          emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
+          fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"fhw_fast\");\n");
+        } else if (strcmp(ivn, "Instr.FhwFastUn") == 0 || strcmp(ivn, "Instr.FhwFastReduceAdd") == 0) {
+          LemVal rty = (strcmp(ivn, "Instr.FhwFastUn") == 0) ? ia[2] : ia[1].v.en->args[1];
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = lem_fn_eval_fhw_fast_result(lem_mk_u64(C99_PW), ");
+          emit_type_c(fp, rty); fprintf(fp, ", c99_bits(32u, 0ULL));\n");
+        } else if (strcmp(ivn, "Instr.ArchOp") == 0) {
+          LemVal ptys = ia[4], aops = ia[6];
+          size_t ai;
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_unwrap(lem_fn_eval_arch_op(c99_tcfg, c99_arch_defs, lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), lem_mk_sym(\"%s\"), lem_mk_sym(\"%s\"), ",
+                  lem_sym_str(ia[1].v.en->var_sym), lem_sym_str(ia[2].v.sym), lem_sym_str(ia[3].v.sym));
+          fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)ptys.v.seq->len);
+          for (ai = 0; ai < ptys.v.seq->len; ai++) { if (ai) fprintf(fp, ", "); emit_type_c(fp, ptys.v.seq->items[ai]); }
+          fprintf(fp, " }), "); emit_type_c(fp, ia[5]);
+          fprintf(fp, ", lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)aops.v.seq->len);
+          for (ai = 0; ai < aops.v.seq->len; ai++) { if (ai) fprintf(fp, ", "); emit_operand_c(fp, aops.v.seq->items[ai]); }
+          fprintf(fp, " })), \"missing_feature\");\n");
+        } else if (strcmp(ivn, "Instr.Call") == 0) {
+          LemVal dsts = ia[0], args = ia[2];
+          size_t ai;
+          fprintf(fp, "        { LemVal _ca[%luu], _cr[%luu];\n",
+                  (unsigned long)(args.v.seq->len ? args.v.seq->len : 1u),
+                  (unsigned long)(dsts.v.seq->len ? dsts.v.seq->len : 1u));
+          for (ai = 0; ai < args.v.seq->len; ai++) {
+            fprintf(fp, "          _ca[%luu] = ", (unsigned long)ai);
+            emit_operand_c(fp, args.v.seq->items[ai]);
+            fprintf(fp, ";\n");
+          }
+          fprintf(fp, "          cfn_"); emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, "(_ca, _cr);\n");
+          for (ai = 0; ai < dsts.v.seq->len; ai++) {
+            fprintf(fp, "          r_"); emit_c_ident(fp, lem_sym_str(dsts.v.seq->items[ai].v.sym));
+            fprintf(fp, " = _cr[%luu];\n", (unsigned long)ai);
+          }
+          fprintf(fp, "        }\n");
+        } else if (strcmp(ivn, "Instr.CallInd") == 0) {
+          LemVal dsts = ia[0], cps = ia[2], crs = ia[3], args = ia[5];
+          int ic = ia[1].v.b;
+          size_t ai;
+          fprintf(fp, "        { LemVal _ca[%luu], _cr[%luu];\n",
+                  (unsigned long)(args.v.seq->len ? args.v.seq->len : 1u),
+                  (unsigned long)(dsts.v.seq->len ? dsts.v.seq->len : 1u));
+          fprintf(fp, "          uint64_t _faddr = lem_big_to_u64((");
+          emit_operand_c(fp, ia[4]); fprintf(fp, ").v.en->args[1].v.big);\n");
+          fprintf(fp, "          C99FnMeta *_fm = c99_find_fn(_faddr);\n");
+          fprintf(fp, "          LemVal _cps = ");
+          if (cps.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL);\n");
+          else {
+            fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)cps.v.seq->len);
+            for (ai = 0; ai < cps.v.seq->len; ai++) { if (ai) fprintf(fp, ", "); emit_type_c(fp, cps.v.seq->items[ai]); }
+            fprintf(fp, " });\n");
+          }
+          fprintf(fp, "          LemVal _crs = ");
+          if (crs.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL);\n");
+          else {
+            fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)crs.v.seq->len);
+            for (ai = 0; ai < crs.v.seq->len; ai++) { if (ai) fprintf(fp, ", "); emit_type_c(fp, crs.v.seq->items[ai]); }
+            fprintf(fp, " });\n");
+          }
+          fprintf(fp, "          if (!_fm || _fm->is_c != %d || !lem_fn_types_eq(lem_mk_u64(C99_PW), _fm->ptys, _cps).v.b || !lem_fn_types_eq(lem_mk_u64(C99_PW), _fm->rtys, _crs).v.b) {\n"
+                      "            fprintf(stderr, \"STATUS: Stuck(bad_fnptr)\\n\"); exit(126);\n          }\n", ic);
+          for (ai = 0; ai < args.v.seq->len; ai++) {
+            fprintf(fp, "          _ca[%luu] = ", (unsigned long)ai);
+            emit_operand_c(fp, args.v.seq->items[ai]);
+            fprintf(fp, ";\n");
+          }
+          fprintf(fp, "          (*_fm->fp)(_ca, _cr);\n");
+          for (ai = 0; ai < dsts.v.seq->len; ai++) {
+            fprintf(fp, "          r_"); emit_c_ident(fp, lem_sym_str(dsts.v.seq->items[ai].v.sym));
+            fprintf(fp, " = _cr[%luu];\n", (unsigned long)ai);
+          }
+          fprintf(fp, "        }\n");
+        } else if (strcmp(ivn, "Instr.ThreadSpawn") == 0) {
+          fprintf(fp,
+            "        #ifdef LEM_PTHREADS\n"
+            "        { uint64_t _faddr = lem_big_to_u64((");
+          emit_operand_c(fp, ia[1]);
+          fprintf(fp,
+            ").v.en->args[1].v.big);\n"
+            "          uint64_t _aptr = lem_big_to_u64((");
+          emit_operand_c(fp, ia[2]);
+          fprintf(fp,
+            ").v.en->args[1].v.big);\n"
+            "          C99FnMeta *_fm = c99_find_fn(_faddr);\n"
+            "          size_t _ntid;\n"
+            "          if (!_fm || !_fm->is_def || _fm->is_c || c99_nthreads >= 256u ||\n"
+            "              !lem_fn_types_eq(lem_mk_u64(C99_PW), _fm->ptys, lem_mk_list(1u, (LemVal[]){ lem_mk_enum(lem_intern_sym(\"CoreType.Ptr\"), 0u, NULL) })).v.b ||\n"
+            "              !lem_fn_types_eq(lem_mk_u64(C99_PW), _fm->rtys, lem_mk_list(1u, (LemVal[]){ lem_mk_enum(lem_intern_sym(\"CoreType.Ptr\"), 0u, NULL) })).v.b) {\n"
+            "            fprintf(stderr, \"STATUS: Stuck(bad_spawn_fnptr)\\n\"); exit(126);\n"
+            "          }\n"
+            "          _ntid = c99_nthreads++;\n"
+            "          c99_threads[_ntid].fp = _fm->fp;\n"
+            "          c99_threads[_ntid].arg_ptr = _aptr;\n"
+            "          c99_threads[_ntid].ret_ptr = 0ULL;\n"
+            "          c99_threads[_ntid].live = 1;\n"
+            "          c99_threads[_ntid].joined = 0;\n"
+            "          if (pthread_create(&c99_threads[_ntid].pt, NULL, c99_thread_entry, (void *)(uintptr_t)_ntid) != 0) {\n"
+            "            fprintf(stderr, \"STATUS: Stuck(bad_spawn)\\n\"); exit(126);\n"
+            "          }\n"
+            "          r_");
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp,
+            " = c99_bits(64u, (uint64_t)_ntid); }\n"
+            "        #else\n"
+            "        fprintf(stderr, \"thread.spawn requires -DLEM_PTHREADS\\n\"); exit(125);\n"
+            "        #endif\n");
+        } else if (strcmp(ivn, "Instr.ThreadJoin") == 0) {
+          fprintf(fp,
+            "        #ifdef LEM_PTHREADS\n"
+            "        { uint64_t _jtid = lem_big_to_u64((");
+          emit_operand_c(fp, ia[1]);
+          fprintf(fp,
+            ").v.en->args[1].v.big);\n"
+            "          pthread_t _jpt;\n"
+            "          if (_jtid < 1ULL || _jtid >= (uint64_t)c99_nthreads || !c99_threads[_jtid].live || c99_threads[_jtid].joined || _jtid == (uint64_t)_my_tid) {\n"
+            "            fprintf(stderr, \"STATUS: Stuck(bad_join)\\n\"); exit(126);\n"
+            "          }\n"
+            "          c99_threads[_jtid].joined = 1;\n"
+            "          _jpt = c99_threads[_jtid].pt;\n"
+            "          C99_UNLOCK();\n"
+            "          pthread_join(_jpt, NULL);\n"
+            "          C99_LOCK(_my_tid);\n"
+            "          r_");
+          emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp,
+            " = c99_bits(C99_PW, c99_threads[_jtid].ret_ptr); }\n"
+            "        #else\n"
+            "        fprintf(stderr, \"thread.join requires -DLEM_PTHREADS\\n\"); exit(125);\n"
+            "        #endif\n");
+        }
+      }
+
+      /* Emit terminator */
+      {
+        const char *tvn = lem_sym_str(term.v.en->var_sym);
+        LemVal *ta = term.v.en->args;
+        if (strcmp(tvn, "Term.Jmp") == 0) {
+          int tidx = find_blk_index(blks, ta[0].v.sym);
+          LemVal tbps = lem_rec_get(blks.v.seq->items[tidx], lem_intern_sym("params"));
+          LemVal eargs = ta[1];
+          size_t ei;
+          if (eargs.v.seq->len > 0) {
+            fprintf(fp, "        { LemVal _e[%luu];\n", (unsigned long)eargs.v.seq->len);
+            for (ei = 0; ei < eargs.v.seq->len; ei++) {
+              fprintf(fp, "          _e[%luu] = ", (unsigned long)ei);
+              emit_operand_c(fp, eargs.v.seq->items[ei]); fprintf(fp, ";\n");
+            }
+            for (ei = 0; ei < tbps.v.seq->len; ei++) {
+              fprintf(fp, "          r_");
+              emit_c_ident(fp, lem_sym_str(lem_rec_get(tbps.v.seq->items[ei], lem_intern_sym("name")).v.sym));
+              fprintf(fp, " = _e[%luu];\n", (unsigned long)ei);
+            }
+            fprintf(fp, "        }\n");
+          }
+          fprintf(fp, "        _blk = %d; break;\n", tidx);
+        } else if (strcmp(tvn, "Term.Br") == 0) {
+          int t_idx = find_blk_index(blks, ta[1].v.sym);
+          int f_idx = find_blk_index(blks, ta[3].v.sym);
+          LemVal tbps = lem_rec_get(blks.v.seq->items[t_idx], lem_intern_sym("params"));
+          LemVal fbps = lem_rec_get(blks.v.seq->items[f_idx], lem_intern_sym("params"));
+          size_t ei;
+          fprintf(fp, "        if (lem_big_to_u64(("); emit_operand_c(fp, ta[0]); fprintf(fp, ").v.en->args[1].v.big) != 0ULL) {\n");
+          if (ta[2].v.seq->len > 0) {
+            fprintf(fp, "          LemVal _e[%luu];\n", (unsigned long)ta[2].v.seq->len);
+            for (ei = 0; ei < ta[2].v.seq->len; ei++) {
+              fprintf(fp, "          _e[%luu] = ", (unsigned long)ei);
+              emit_operand_c(fp, ta[2].v.seq->items[ei]); fprintf(fp, ";\n");
+            }
+            for (ei = 0; ei < tbps.v.seq->len; ei++) {
+              fprintf(fp, "          r_");
+              emit_c_ident(fp, lem_sym_str(lem_rec_get(tbps.v.seq->items[ei], lem_intern_sym("name")).v.sym));
+              fprintf(fp, " = _e[%luu];\n", (unsigned long)ei);
+            }
+          }
+          fprintf(fp, "          _blk = %d; break;\n        } else {\n", t_idx);
+          if (ta[4].v.seq->len > 0) {
+            fprintf(fp, "          LemVal _e[%luu];\n", (unsigned long)ta[4].v.seq->len);
+            for (ei = 0; ei < ta[4].v.seq->len; ei++) {
+              fprintf(fp, "          _e[%luu] = ", (unsigned long)ei);
+              emit_operand_c(fp, ta[4].v.seq->items[ei]); fprintf(fp, ";\n");
+            }
+            for (ei = 0; ei < fbps.v.seq->len; ei++) {
+              fprintf(fp, "          r_");
+              emit_c_ident(fp, lem_sym_str(lem_rec_get(fbps.v.seq->items[ei], lem_intern_sym("name")).v.sym));
+              fprintf(fp, " = _e[%luu];\n", (unsigned long)ei);
+            }
+          }
+          fprintf(fp, "          _blk = %d; break;\n        }\n", f_idx);
+        } else if (strcmp(tvn, "Term.Switch") == 0) {
+          LemVal cases = ta[4];
+          size_t ci, ei;
+          fprintf(fp, "        { LemBig *_sv = ("); emit_operand_c(fp, ta[1]); fprintf(fp, ").v.en->args[1].v.big;\n");
+          for (ci = 0; ci < cases.v.seq->len; ci++) {
+            LemVal cs = cases.v.seq->items[ci];
+            LemBig *lb = lem_rec_get(cs, lem_intern_sym("lit_val")).v.big;
+            uint64_t lo = (lb->len > 0) ? ((uint64_t)lb->limbs[0] | ((lb->len > 1 ? (uint64_t)lb->limbs[1] : 0ULL) << 32)) : 0ULL;
+            uint64_t hi = (lb->len > 2) ? ((uint64_t)lb->limbs[2] | ((lb->len > 3 ? (uint64_t)lb->limbs[3] : 0ULL) << 32)) : 0ULL;
+            int cidx = find_blk_index(blks, lem_rec_get(cs, lem_intern_sym("target")).v.sym);
+            LemVal cbps = lem_rec_get(blks.v.seq->items[cidx], lem_intern_sym("params"));
+            LemVal cargs = lem_rec_get(cs, lem_intern_sym("args"));
+            if (hi == 0ULL) {
+              fprintf(fp, "          %sif (lem_big_cmp(_sv, lem_big_from_u64(%luULL)) == 0) {\n",
+                      ci ? "else " : "", (unsigned long)lo);
+            } else {
+              fprintf(fp, "          %sif (lem_big_cmp(_sv, c99_bits128(%luULL, %luULL).v.en->args[1].v.big) == 0) {\n",
+                      ci ? "else " : "", (unsigned long)lo, (unsigned long)hi);
+            }
+            if (cargs.v.seq->len > 0) {
+              fprintf(fp, "            LemVal _e[%luu];\n", (unsigned long)cargs.v.seq->len);
+              for (ei = 0; ei < cargs.v.seq->len; ei++) {
+                fprintf(fp, "            _e[%luu] = ", (unsigned long)ei);
+                emit_operand_c(fp, cargs.v.seq->items[ei]); fprintf(fp, ";\n");
+              }
+              for (ei = 0; ei < cbps.v.seq->len; ei++) {
+                fprintf(fp, "            r_");
+                emit_c_ident(fp, lem_sym_str(lem_rec_get(cbps.v.seq->items[ei], lem_intern_sym("name")).v.sym));
+                fprintf(fp, " = _e[%luu];\n", (unsigned long)ei);
+              }
+            }
+            fprintf(fp, "            _blk = %d; break;\n          }\n", cidx);
+          }
+          {
+            int didx = find_blk_index(blks, ta[2].v.sym);
+            LemVal dbps = lem_rec_get(blks.v.seq->items[didx], lem_intern_sym("params"));
+            if (cases.v.seq->len > 0) fprintf(fp, "          else {\n");
+            else fprintf(fp, "          {\n");
+            if (ta[3].v.seq->len > 0) {
+              fprintf(fp, "            LemVal _e[%luu];\n", (unsigned long)ta[3].v.seq->len);
+              for (ei = 0; ei < ta[3].v.seq->len; ei++) {
+                fprintf(fp, "            _e[%luu] = ", (unsigned long)ei);
+                emit_operand_c(fp, ta[3].v.seq->items[ei]); fprintf(fp, ";\n");
+              }
+              for (ei = 0; ei < dbps.v.seq->len; ei++) {
+                fprintf(fp, "            r_");
+                emit_c_ident(fp, lem_sym_str(lem_rec_get(dbps.v.seq->items[ei], lem_intern_sym("name")).v.sym));
+                fprintf(fp, " = _e[%luu];\n", (unsigned long)ei);
+              }
+            }
+            fprintf(fp, "            _blk = %d; break;\n          }\n        }\n", didx);
+          }
+        } else if (strcmp(tvn, "Term.Ret") == 0) {
+          LemVal rvs = ta[0];
+          size_t ri;
+          for (ri = 0; ri < rvs.v.seq->len; ri++) {
+            fprintf(fp, "        _rets[%luu] = ", (unsigned long)ri);
+            emit_operand_c(fp, rvs.v.seq->items[ri]);
+            fprintf(fp, ";\n");
+          }
+          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas);\n        return;\n");
+        } else if (strcmp(tvn, "Term.Become") == 0) {
+          const char *callee = lem_sym_str(ta[0].v.sym);
+          LemVal bargs = ta[1];
+          size_t ai;
+          if (strcmp(callee, nm) == 0) {
+            /* Direct self-tail-call in constant stack space! */
+            if (bargs.v.seq->len > 0) {
+              fprintf(fp, "        { LemVal _ba[%luu];\n", (unsigned long)bargs.v.seq->len);
+              for (ai = 0; ai < bargs.v.seq->len; ai++) {
+                fprintf(fp, "          _ba[%luu] = ", (unsigned long)ai);
+                emit_operand_c(fp, bargs.v.seq->items[ai]); fprintf(fp, ";\n");
+              }
+              for (ai = 0; ai < ps.v.seq->len; ai++) {
+                fprintf(fp, "          r_");
+                emit_c_ident(fp, lem_sym_str(lem_rec_get(ps.v.seq->items[ai], lem_intern_sym("name")).v.sym));
+                fprintf(fp, " = _ba[%luu];\n", (unsigned long)ai);
+              }
+              fprintf(fp, "        }\n");
+            }
+            fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); _nallocas = 0; _blk = 0; break;\n");
+          } else {
+            fprintf(fp, "        { LemVal _ba[%luu];\n", (unsigned long)(bargs.v.seq->len ? bargs.v.seq->len : 1u));
+            for (ai = 0; ai < bargs.v.seq->len; ai++) {
+              fprintf(fp, "          _ba[%luu] = ", (unsigned long)ai);
+              emit_operand_c(fp, bargs.v.seq->items[ai]); fprintf(fp, ";\n");
+            }
+            fprintf(fp, "          c99_free_allocas(_allocas, _nallocas);\n          cfn_");
+            emit_c_ident(fp, callee);
+            fprintf(fp, "(_ba, _rets);\n          return;\n        }\n");
+          }
+        } else if (strcmp(tvn, "Term.Trap") == 0) {
+          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); fprintf(stderr, \"STATUS: Trapped\\n\"); exit(134);\n");
+        } else {
+          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); fprintf(stderr, \"STATUS: Stuck(unreachable)\\n\"); exit(126);\n");
+        }
+      }
+      fprintf(fp, "      }\n");
+    }
+    fprintf(fp, "    }\n  }\n  #ifdef LEM_PTHREADS\n  }\n  #endif\n}\n\n");
+  }
+
+  /* Emit C99 main() initializing globals, arch_defs, and calling exported "main" */
+  {
+    LemVal main_opt = lem_fn_find_main_fn(fns);
+    const char *main_nm = "main";
+    size_t main_np = 0, main_nr = 0;
+    if (strcmp(lem_sym_str(main_opt.v.en->var_sym), "some") == 0) {
+      LemVal mf = main_opt.v.en->args[0];
+      main_nm = lem_sym_str(lem_rec_get(mf, lem_intern_sym("name")).v.sym);
+      main_np = lem_rec_get(mf, lem_intern_sym("params")).v.seq->len;
+      main_nr = lem_rec_get(mf, lem_intern_sym("results")).v.seq->len;
+    }
+
+    fprintf(fp, "int main(int argc, char **argv) {\n");
+    fprintf(fp, "  LemVal _margs[2], _mrets[2];\n");
+    fprintf(fp, "  (void)argc; (void)argv; (void)_margs; (void)_mrets; (void)c99_tcfg; (void)c99_arch_defs;\n");
+    for (i = 0; i < fns.v.seq->len; i++) {
+      LemVal f = fns.v.seq->items[i];
+      const char *fnm = lem_sym_str(lem_rec_get(f, lem_intern_sym("name")).v.sym);
+      LemVal exi = lem_rec_get(f, lem_intern_sym("export_info"));
+      int is_c = (strcmp(lem_sym_str(exi.v.en->var_sym), "some") == 0)
+                   ? lem_rec_get(exi.v.en->args[0], lem_intern_sym("is_c")).v.b : 0;
+      LemVal fps = lem_rec_get(f, lem_intern_sym("params"));
+      LemVal frs = lem_rec_get(f, lem_intern_sym("results"));
+      size_t pi;
+      fprintf(fp, "  addr_sym_"); emit_c_ident(fp, fnm); fprintf(fp, " = c99_next_addr((const void *)&sym_"); emit_c_ident(fp, fnm); fprintf(fp, ", 1u, 8u);\n");
+      fprintf(fp, "  c99_reg_fn(addr_sym_"); emit_c_ident(fp, fnm); fprintf(fp, ", &sym_"); emit_c_ident(fp, fnm);
+      fprintf(fp, ", %d, 1, ", is_c);
+      if (fps.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL), ");
+      else {
+        fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)fps.v.seq->len);
+        for (pi = 0; pi < fps.v.seq->len; pi++) { if (pi) fprintf(fp, ", "); emit_type_c(fp, lem_rec_get(fps.v.seq->items[pi], lem_intern_sym("ty"))); }
+        fprintf(fp, " }), ");
+      }
+      if (frs.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL));\n");
+      else {
+        fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)frs.v.seq->len);
+        for (pi = 0; pi < frs.v.seq->len; pi++) { if (pi) fprintf(fp, ", "); emit_type_c(fp, frs.v.seq->items[pi]); }
+        fprintf(fp, " }));\n");
+      }
+    }
+    for (i = 0; i < externs.v.seq->len; i++) {
+      LemVal e = externs.v.seq->items[i];
+      const char *enm = lem_sym_str(lem_rec_get(e, lem_intern_sym("name")).v.sym);
+      int is_c = lem_rec_get(e, lem_intern_sym("is_c")).v.b;
+      LemVal eps = lem_rec_get(e, lem_intern_sym("params"));
+      LemVal ers = lem_rec_get(e, lem_intern_sym("results"));
+      size_t pi;
+      fprintf(fp, "  addr_sym_"); emit_c_ident(fp, enm); fprintf(fp, " = c99_next_addr((const void *)&sym_"); emit_c_ident(fp, enm); fprintf(fp, ", 1u, 8u);\n");
+      fprintf(fp, "  c99_reg_fn(addr_sym_"); emit_c_ident(fp, enm); fprintf(fp, ", &sym_"); emit_c_ident(fp, enm);
+      fprintf(fp, ", %d, 0, ", is_c);
+      if (eps.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL), ");
+      else {
+        fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)eps.v.seq->len);
+        for (pi = 0; pi < eps.v.seq->len; pi++) { if (pi) fprintf(fp, ", "); emit_type_c(fp, lem_rec_get(eps.v.seq->items[pi], lem_intern_sym("ty"))); }
+        fprintf(fp, " }), ");
+      }
+      if (ers.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL));\n");
+      else {
+        fprintf(fp, "lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)ers.v.seq->len);
+        for (pi = 0; pi < ers.v.seq->len; pi++) { if (pi) fprintf(fp, ", "); emit_type_c(fp, ers.v.seq->items[pi]); }
+        fprintf(fp, " }));\n");
+      }
+    }
+
+    /* Initialize c99_tcfg and c99_arch_defs */
+    fprintf(fp, "  {\n    LemVal feats = lem_set_insert(lem_set_insert(lem_set_empty(), lem_mk_sym(\"sse2\")), lem_mk_sym(\"avx2\"));\n");
+    fprintf(fp, "    uint32_t fn[6]; LemVal fv[6];\n");
+    fprintf(fp, "    fn[0] = lem_intern_sym(\"target\"); fv[0] = lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL);\n", tgt_sym);
+    fprintf(fp, "    fn[1] = lem_intern_sym(\"ptr_width\"); fv[1] = lem_mk_u64(C99_PW);\n");
+    fprintf(fp, "    fn[2] = lem_intern_sym(\"features\"); fv[2] = feats;\n");
+    fprintf(fp, "    fn[3] = lem_intern_sym(\"allow_denorm_flush\"); fv[3] = lem_mk_bool(%d);\n", denorm_fl);
+    fprintf(fp, "    fn[4] = lem_intern_sym(\"spirv_int64\"); fv[4] = lem_mk_bool(%d);\n", spv_i64);
+    fprintf(fp, "    fn[5] = lem_intern_sym(\"spirv_float64\"); fv[5] = lem_mk_bool(%d);\n", spv_f64);
+    fprintf(fp, "    c99_tcfg = lem_mk_rec(lem_intern_sym(\"TargetConfig\"), 6u, fn, fv);\n  }\n");
+
+    if (arch_defs.v.seq->len == 0) {
+      fprintf(fp, "  c99_arch_defs = lem_mk_list(0u, NULL);\n");
+    } else {
+      fprintf(fp, "  {\n    LemVal ads[%luu];\n", (unsigned long)arch_defs.v.seq->len);
+      for (i = 0; i < arch_defs.v.seq->len; i++) {
+        LemVal ad = arch_defs.v.seq->items[i];
+        const char *atn = lem_sym_str(lem_rec_get(ad, lem_intern_sym("arch_target")).v.en->var_sym);
+        const char *ft = lem_sym_str(lem_rec_get(ad, lem_intern_sym("feature")).v.sym);
+        const char *on = lem_sym_str(lem_rec_get(ad, lem_intern_sym("op_name")).v.sym);
+        LemVal ptys = lem_rec_get(ad, lem_intern_sym("param_tys"));
+        LemVal rty = lem_rec_get(ad, lem_intern_sym("res_ty"));
+        LemVal body = lem_rec_get(ad, lem_intern_sym("body"));
+        size_t pi;
+        fprintf(fp, "    { uint32_t fn[6]; LemVal fv[6];\n");
+        fprintf(fp, "      fn[0] = lem_intern_sym(\"arch_target\"); fv[0] = lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL);\n", atn);
+        fprintf(fp, "      fn[1] = lem_intern_sym(\"feature\"); fv[1] = lem_mk_sym(\"%s\");\n", ft);
+        fprintf(fp, "      fn[2] = lem_intern_sym(\"op_name\"); fv[2] = lem_mk_sym(\"%s\");\n", on);
+        fprintf(fp, "      fn[3] = lem_intern_sym(\"param_tys\"); fv[3] = lem_mk_list(%luu, (LemVal[]){ ", (unsigned long)ptys.v.seq->len);
+        for (pi = 0; pi < ptys.v.seq->len; pi++) { if (pi) fprintf(fp, ", "); emit_type_c(fp, ptys.v.seq->items[pi]); }
+        fprintf(fp, " });\n      fn[4] = lem_intern_sym(\"res_ty\"); fv[4] = ");
+        emit_type_c(fp, rty);
+        fprintf(fp, ";\n      fn[5] = lem_intern_sym(\"body\"); fv[5] = ");
+        emit_arch_expr_c(fp, body);
+        fprintf(fp, ";\n      ads[%luu] = lem_mk_rec(lem_intern_sym(\"ArchOpDef\"), 6u, fn, fv); }\n", (unsigned long)i);
+      }
+      fprintf(fp, "    c99_arch_defs = lem_mk_list(%luu, ads);\n  }\n", (unsigned long)arch_defs.v.seq->len);
+    }
+
+    /* Initialize global addresses & register allocations before writing relocations */
+    for (i = 0; i < globals.v.seq->len; i++) {
+      LemVal g = globals.v.seq->items[i];
+      const char *nm = lem_sym_str(lem_rec_get(g, lem_intern_sym("name")).v.sym);
+      LemVal ty = lem_rec_get(g, lem_intern_sym("ty"));
+      int wr = lem_rec_get(g, lem_intern_sym("writable")).v.b;
+      uint64_t sz = lem_big_to_u64(lem_fn_type_size(pw_v, ty).v.big);
+      uint64_t al = lem_big_to_u64(lem_fn_type_align(pw_v, ty).v.big);
+      uint64_t ao = lem_big_to_u64(lem_rec_get(g, lem_intern_sym("align_opt")).v.big);
+      if (ao > al) al = ao;
+      if (al < 1u) al = 1u;
+      fprintf(fp, "  ptr_sym_"); emit_c_ident(fp, nm);
+      fprintf(fp, " = (uint8_t *)(((uintptr_t)raw_sym_"); emit_c_ident(fp, nm);
+      fprintf(fp, " + %luu) & ~(uintptr_t)%luu);\n", (unsigned long)(al - 1u), (unsigned long)(al - 1u));
+      fprintf(fp, "  addr_sym_"); emit_c_ident(fp, nm);
+      fprintf(fp, " = c99_next_addr((const void *)ptr_sym_"); emit_c_ident(fp, nm);
+      fprintf(fp, ", %luu, %luu);\n", (unsigned long)sz, (unsigned long)al);
+      fprintf(fp, "  c99_reg_alloc(addr_sym_"); emit_c_ident(fp, nm);
+      fprintf(fp, ", ptr_sym_"); emit_c_ident(fp, nm);
+      fprintf(fp, ", %luu, NULL, %d, 0);\n", (unsigned long)sz, wr);
+    }
+    for (i = 0; i < globals.v.seq->len; i++) {
+      LemVal g = globals.v.seq->items[i];
+      const char *nm = lem_sym_str(lem_rec_get(g, lem_intern_sym("name")).v.sym);
+      LemVal ty = lem_rec_get(g, lem_intern_sym("ty"));
+      LemVal iv = lem_rec_get(g, lem_intern_sym("init_val"));
+      LemVal bs = lem_fn_encode_zero(pw_v, ty, iv);
+      LemVal srefs = lem_rec_get(g, lem_intern_sym("sym_refs"));
+      for (j = 0; j < bs.v.seq->len; j++) {
+        uint64_t b = lem_big_to_u64(bs.v.seq->items[j].v.big);
+        if (b != 0) {
+          fprintf(fp, "  ptr_sym_"); emit_c_ident(fp, nm);
+          fprintf(fp, "[%luu] = %luu;\n", (unsigned long)j, (unsigned long)b);
+        }
+      }
+      for (j = 0; j < srefs.v.seq->len; j++) {
+        LemVal pr = srefs.v.seq->items[j];
+        uint64_t off = lem_big_to_u64(lem_tuple_proj(pr, 1).v.big);
+        const char *tsym = lem_sym_str(lem_tuple_proj(pr, 2).v.sym);
+        fprintf(fp, "  { uint64_t _p = addr_sym_"); emit_c_ident(fp, tsym);
+        fprintf(fp, "; size_t _bi; for (_bi = 0; _bi < (size_t)(C99_PW / 8ULL); _bi++) ptr_sym_");
+        emit_c_ident(fp, nm);
+        fprintf(fp, "[%luu + _bi] = (uint8_t)((_p >> (_bi * 8u)) & 0xFFULL); }\n", (unsigned long)off);
+      }
+    }
+
+    if (main_np == 2u) {
+      fprintf(fp,
+        "  if (getenv(\"LEM_SKIP_ARGV0\") != NULL && argc >= 1) { argc -= 1; argv += 1; }\n"
+        "  { size_t _pb = (size_t)(C99_PW / 8ULL), _ai, _bi;\n"
+        "    uint8_t *_av_raw = (uint8_t *)calloc(1u, ((size_t)argc + 1u) * _pb + 16u);\n"
+        "    uint8_t *_av_ptr = (uint8_t *)(((uintptr_t)_av_raw + 7u) & ~(uintptr_t)7u);\n"
+        "    uint64_t _av_vb = c99_next_addr((const void *)_av_ptr, ((size_t)argc + 1u) * _pb, _pb);\n"
+        "    c99_reg_alloc(_av_vb, _av_ptr, ((size_t)argc + 1u) * _pb, NULL, 0, 0);\n"
+        "    for (_ai = 0; _ai < (size_t)argc; _ai++) {\n"
+        "      size_t _slen = strlen(argv[_ai]) + 1u;\n"
+        "      uint64_t _svb = c99_next_addr((const void *)argv[_ai], _slen, 1u);\n"
+        "      c99_reg_alloc(_svb, (uint8_t *)argv[_ai], _slen, NULL, 0, 0);\n"
+        "      for (_bi = 0; _bi < _pb; _bi++) _av_ptr[_ai * _pb + _bi] = (uint8_t)((_svb >> (_bi * 8u)) & 0xFFULL);\n"
+        "    }\n"
+        "    _margs[0] = c99_bits(C99_PW, (uint64_t)argc);\n"
+        "    _margs[1] = c99_bits(C99_PW, _av_vb);\n"
+        "  }\n");
+    }
+    fprintf(fp, "  #ifdef LEM_PTHREADS\n  C99_LOCK(0u);\n  #endif\n");
+    fprintf(fp, "  cfn_"); emit_c_ident(fp, main_nm); fprintf(fp, "(_margs, _mrets);\n");
+    fprintf(fp,
+      "  #ifdef LEM_PTHREADS\n"
+      "  { size_t _ti;\n"
+      "    C99_UNLOCK();\n"
+      "    for (_ti = 1u; _ti < c99_nthreads; _ti++) {\n"
+      "      if (c99_threads[_ti].live && !c99_threads[_ti].joined) {\n"
+      "        c99_threads[_ti].joined = 1;\n"
+      "        pthread_join(c99_threads[_ti].pt, NULL);\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "  #endif\n");
+    if (main_nr >= 1u) {
+      fprintf(fp, "  return (int)(lem_big_to_u64(_mrets[0].v.en->args[1].v.big) & 0xFFu);\n");
+    } else {
+      fprintf(fp, "  return 0;\n");
+    }
+    fprintf(fp, "}\n");
+  }
+
+  fclose(fp);
+  return 0;
+}
+
+static int prog_uses_threads(LemVal prog) {
+  LemVal fns = lem_rec_get(prog, lem_intern_sym("fns"));
+  size_t i, j, k;
+  for (i = 0; i < fns.v.seq->len; i++) {
+    LemVal blks = lem_rec_get(fns.v.seq->items[i], lem_intern_sym("blocks"));
+    for (j = 0; j < blks.v.seq->len; j++) {
+      LemVal ins = lem_rec_get(blks.v.seq->items[j], lem_intern_sym("instrs"));
+      for (k = 0; k < ins.v.seq->len; k++) {
+        const char *vn = lem_sym_str(ins.v.seq->items[k].v.en->var_sym);
+        if (strcmp(vn, "Instr.ThreadSpawn") == 0 || strcmp(vn, "Instr.ThreadJoin") == 0) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
+  const char *cc = getenv("CC");
+  char cmd[2048];
+  char arg_str[768];
+  size_t arg_pos = 0, ai, bi;
+  int use_pt = prog_uses_threads(lv_prog);
+  int rc = 1;
+  FILE *fp;
+  LemVal out_list = lem_mk_list(0u, NULL);
+  LemVal st, pair[2];
+
+  if (!cc || !cc[0]) cc = "gcc";
+  if (emit_core_to_c99("build/_tmp_check.c", lv_tcfg, lv_prog) != 0) {
+    LemVal r = lem_mk_str("emit_c99_failed");
+    pair[0] = out_list;
+    pair[1] = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
+    return lem_mk_tuple(2u, pair);
+  }
+  snprintf(cmd, sizeof(cmd),
+           "%s -std=c99 -pedantic -Wall -Wextra -Werror -O0%s -I. build/_tmp_check.c build/lemmyi_gen.o -o build/_tmp_check_bin%s",
+           cc,
+           use_pt ? " -DLEM_PTHREADS" : "",
+           use_pt ? " -lpthread" : "");
+  if (system(cmd) != 0) {
+    LemVal r = lem_mk_str("compile_c99_failed");
+    pair[0] = out_list;
+    pair[1] = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
+    return lem_mk_tuple(2u, pair);
+  }
+
+  arg_str[0] = '\0';
+  for (ai = 0; ai < lv_args.v.seq->len && arg_pos + 16u < sizeof(arg_str); ai++) {
+    LemVal bs = lv_args.v.seq->items[ai];
+    arg_str[arg_pos++] = ' ';
+    arg_str[arg_pos++] = '\'';
+    for (bi = 0; bi < bs.v.seq->len && arg_pos + 8u < sizeof(arg_str); bi++) {
+      unsigned char ch = (unsigned char)(lem_big_to_u64(bs.v.seq->items[bi].v.big) & 0xFFu);
+      if (ch == 0u || ch == '\'') continue;
+      arg_str[arg_pos++] = (char)ch;
+    }
+    arg_str[arg_pos++] = '\'';
+    arg_str[arg_pos] = '\0';
+  }
+  snprintf(cmd, sizeof(cmd),
+           "(LEM_SKIP_ARGV0=1 ./build/_tmp_check_bin%s > build/_tmp_check.out 2> build/_tmp_check.err; printf '%%d\\n' $? > build/_tmp_check.rc)",
+           arg_str);
+  if (system(cmd) < 0) {
+    rc = 1;
+  }
+
+  fp = fopen("build/_tmp_check.rc", "rb");
+  if (fp) {
+    if (fscanf(fp, "%d", &rc) != 1) rc = 1;
+    fclose(fp);
+  }
+  fp = fopen("build/_tmp_check.out", "rb");
+  if (fp) {
+    long fsz;
+    fseek(fp, 0, SEEK_END);
+    fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz > 0) {
+      unsigned char *buf = (unsigned char *)malloc((size_t)fsz);
+      size_t n = fread(buf, 1u, (size_t)fsz, fp), i;
+      LemVal *items = (LemVal *)lem_alloc(n * sizeof(LemVal));
+      for (i = 0; i < n; i++) items[i] = lem_mk_u64((uint64_t)buf[i]);
+      out_list = lem_mk_list(n, items);
+      free(buf);
+    }
+    fclose(fp);
+  }
+
+  st = lem_mk_unit();
+  if (rc == 134 || rc == 126 || rc == 125) {
+    char errbuf[256];
+    size_t en = 0;
+    errbuf[0] = '\0';
+    fp = fopen("build/_tmp_check.err", "rb");
+    if (fp) {
+      en = fread(errbuf, 1u, sizeof(errbuf) - 1u, fp);
+      errbuf[en] = '\0';
+      fclose(fp);
+    }
+    if (rc == 134 && strstr(errbuf, "STATUS: Trapped") != NULL) {
+      st = lem_mk_enum(lem_intern_sym("Status.Trapped"), 0u, NULL);
+    } else if (rc == 125 && strstr(errbuf, "STATUS: Deadlocked") != NULL) {
+      st = lem_mk_enum(lem_intern_sym("Status.Deadlocked"), 0u, NULL);
+    } else if (rc == 126 && strncmp(errbuf, "STATUS: Stuck(", 14) == 0) {
+      char *rp = strchr(errbuf + 14, ')');
+      LemVal r;
+      if (rp) *rp = '\0';
+      r = lem_mk_str(errbuf + 14);
+      st = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
+    }
+  }
+  if (st.tag == LEM_UNIT) {
+    LemVal ec = lem_mk_u64((uint64_t)(rc & 0xFF));
+    st = lem_mk_enum(lem_intern_sym("Status.Exited"), 1u, &ec);
+  }
+
+  (void)remove("build/_tmp_check.c");
+  (void)remove("build/_tmp_check_bin");
+  (void)remove("build/_tmp_check.out");
+  (void)remove("build/_tmp_check.err");
+  (void)remove("build/_tmp_check.rc");
+
+  pair[0] = out_list;
+  pair[1] = st;
+  return lem_mk_tuple(2u, pair);
+}
+
+static LemVal gen_core_program(uint64_t pw) {
+  static const char *const bops[] = { "add", "sub", "mul", "xor", "or", "and", "umin", "umax" };
+  const char *bop = bops[rng_range(8)];
+  unsigned long a = (unsigned long)rng_range(10000);
+  unsigned long b = (unsigned long)(1u + rng_range(1000));
+  unsigned long c = (unsigned long)rng_range(120);
+  unsigned long sh = (unsigned long)rng_range(64);
+  char src[3072];
+  LemVal parsed;
+
+  switch (rng_range(15)) {
+    case 0:
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%a = const i64 %lu\n"
+        "  %%b = const i64 %lu\n"
+        "  %%r0 = %s i64 %%a, %%b\n"
+        "  %%sh = shl.mask i64 %%r0, %lu\n"
+        "  %%w, %%ov = uadd.ovf i64 %%sh, %%b\n"
+        "  %%x128 = zext i64 %%w to i128\n"
+        "  %%y128 = add i128 %%x128, %lu\n"
+        "  %%lo = trunc i128 %%y128 to i32\n"
+        "  %%cond = icmp ugt i64 %%a, %%b\n"
+        "  br %%cond, left(%%lo), right(%%lo)\n"
+        "left(%%p : i32):\n"
+        "  %%lp = ctpop i32 %%p\n"
+        "  jmp done(%%lp)\n"
+        "right(%%q : i32):\n"
+        "  %%rq = add i32 %%q, %lu\n"
+        "  jmp done(%%rq)\n"
+        "done(%%res : i32):\n"
+        "  %%ov32 = zext i1 %%ov to i32\n"
+        "  %%out = add i32 %%res, %%ov32\n"
+        "  ret(%%out)\n"
+        "}\n",
+        a, b, bop, sh, c, c);
+      break;
+    case 1:
+      /* 128-bit switch literal > 2^64 */
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%one = const i128 1\n"
+        "  %%hi = shl i128 %%one, 70\n"
+        "  %%x = add i128 %%hi, %lu\n"
+        "  switch i128 %%x, default miss, [1180591620717411303429: hit]\n"
+        "hit:\n"
+        "  ret(77)\n"
+        "miss:\n"
+        "  ret(%lu)\n"
+        "}\n",
+        (unsigned long)rng_range(10), c);
+      break;
+    case 2:
+      /* Division and .nuw including Stuck("int_arith_requires") when divisor == 0 */
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%n = const i32 %lu\n"
+        "  %%d = const i32 %lu\n"
+        "  %%q = udiv i32 %%n, %%d\n"
+        "  %%r = add.nuw i32 %%q, %lu\n"
+        "  ret(%%r)\n"
+        "}\n",
+        a, (unsigned long)rng_range(4), c);
+      break;
+    case 3:
+      /* Conditional trap branch */
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%x = const i32 %lu\n"
+        "  %%bad = icmp eq i32 %%x, 0\n"
+        "  br %%bad, fault, ok\n"
+        "fault:\n"
+        "  trap\n"
+        "ok:\n"
+        "  ret(%%x)\n"
+        "}\n",
+        (unsigned long)rng_range(4));
+      break;
+    case 4:
+      /* Tail-call become loop + indirect call */
+      snprintf(src, sizeof(src),
+        "fn @loop_sum(%%n : i32, %%acc : i32) → (i32) {\n"
+        "entry:\n"
+        "  %%z = icmp eq i32 %%n, 0\n"
+        "  br %%z, done, step\n"
+        "step:\n"
+        "  %%n1 = sub i32 %%n, 1\n"
+        "  %%a1 = add i32 %%acc, %%n\n"
+        "  become @loop_sum(%%n1, %%a1)\n"
+        "done:\n"
+        "  ret(%%acc)\n"
+        "}\n"
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%fp = addr @loop_sum\n"
+        "  %%r = call.ind (i32, i32) → (i32) %%fp(%lu, %lu)\n"
+        "  ret(%%r)\n"
+        "}\n",
+        (unsigned long)(1u + rng_range(25)), c);
+      break;
+    case 5:
+      /* sys_map + sys_unmap (including occasional double unmap -> Stuck("bad_unmap")) */
+      snprintf(src, sizeof(src),
+        "extern \"map\" fn @sys_map(%%n : i64) → (ptr)\n"
+        "extern \"unmap\" fn @sys_unmap(%%p : ptr, %%n : i64) → (i32)\n"
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%pg = call @sys_map(4096)\n"
+        "  store i32 %lu, %%pg\n"
+        "  %%v = load i32, %%pg\n"
+        "  %%u1 = call @sys_unmap(%%pg, 4096)\n"
+        "  %s"
+        "  %%r = add i32 %%v, %%u1\n"
+        "  ret(%%r)\n"
+        "}\n",
+        c, (rng_range(3) == 0) ? "%_u2 = call @sys_unmap(%pg, 4096)\n" : "");
+      break;
+    case 6:
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%slot = alloca { i8, i64 }\n"
+        "  %%s0 = const { i8, i64 } { %lu, %lu }\n"
+        "  %%s1 = insertvalue { i8, i64 } %%s0, %lu, 1\n"
+        "  store { i8, i64 } %%s1, %%slot\n"
+        "  %%fp = fieldptr { i8, i64 }, %%slot, 1\n"
+        "  %%f1 = load i64, %%fp\n"
+        "  %%full = load { i8, i64 }, %%slot\n"
+        "  %%f0 = extractvalue { i8, i64 } %%full, 0\n"
+        "  %%f0_64 = zext i8 %%f0 to i64\n"
+        "  %%sum = %s i64 %%f1, %%f0_64\n"
+        "  %%v0 = splat ⟨4 × i32⟩ %lu\n"
+        "  %%v1 = insertelement ⟨4 × i32⟩ %%v0, %lu, %lu\n"
+        "  %%vs = reduce.add ⟨4 × i32⟩ %%v1\n"
+        "  %%ia = trunc i64 %%sum to i32\n"
+        "  %%fa = fhw.sitofp i32 %%ia to f64\n"
+        "  %%fi = fhw.fptosi.sat f64 %%fa to i32\n"
+        "  %%r = add i32 %%vs, %%fi\n"
+        "  ret(%%r)\n"
+        "}\n",
+        c, a, b, bop, c, b, (unsigned long)rng_range(4));
+      break;
+    case 7:
+      /* PackedStruct (unaligned align 1 vs misaligned Stuck) + Array + elemptr + memcpy + stdout write */
+      snprintf(src, sizeof(src),
+        "extern \"write\" fn @sys_write(%%fd : i32, %%p : ptr, %%n : i64) → (i64)\n"
+        "global @msg : [3 × i8] const = [%lu, %lu, 10]\n"
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%pk = alloca packed { i8, i32 }, align 4\n"
+        "  store packed { i8, i32 } { %lu, %lu }, %%pk\n"
+        "  %%fp = fieldptr packed { i8, i32 }, %%pk, 1\n"
+        "  %%v1 = load i32, %%fp%s\n"
+        "  %%arr = alloca [3 × i8]\n"
+        "  %%mp = addr @msg\n"
+        "  memcpy %%arr, %%mp, 3\n"
+        "  %%ep = elemptr [3 × i8], %%arr, 1\n"
+        "  %%b1 = load i8, %%ep\n"
+        "  %%nw = call @sys_write(1, %%arr, 3)\n"
+        "  %%b32 = zext i8 %%b1 to i32\n"
+        "  %%n32 = trunc i64 %%nw to i32\n"
+        "  %%s0 = add i32 %%v1, %%b32\n"
+        "  %%s1 = add i32 %%s0, %%n32\n"
+        "  ret(%%s1)\n"
+        "}\n",
+        (unsigned long)(65u + rng_range(26)), (unsigned long)(97u + rng_range(26)), c, b,
+        (rng_range(3) == 0) ? "" : ", align 1");
+      break;
+    case 8:
+      /* Vector shuffle, 16-byte aligned masked load/store, and strict fhw.fma + fhw.reduce.add.tree */
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%buf = alloca [4 × i32], align 16\n"
+        "  store [4 × i32] [10, 20, 30, 40], %%buf\n"
+        "  %%m = const ⟨4 × i1⟩ ⟨true, false, true, false⟩\n"
+        "  %%ps = splat ⟨4 × i32⟩ %lu\n"
+        "  %%ld = load.mask ⟨4 × i32⟩, %%buf, %%m, %%ps\n"
+        "  %%sh = shuffle ⟨4 × i32⟩ %%ld, %%ps, ⟨3, 2, 1, 0⟩\n"
+        "  store.mask ⟨4 × i32⟩ %%sh, %%buf, %%m\n"
+        "  %%rd = reduce.umax ⟨4 × i32⟩ %%sh\n"
+        "  %%fv = const ⟨2 × f32⟩ ⟨1.5, 2.5⟩\n"
+        "  %%fm = fhw.fma ⟨2 × f32⟩ %%fv, ⟨2.0, 4.0⟩, ⟨0.5, 1.0⟩\n"
+        "  %%fr = fhw.reduce.add.tree ⟨2 × f32⟩ %%fm\n"
+        "  %%fi = fhw.fptosi f32 %%fr to i32\n"
+        "  %%out = add i32 %%rd, %%fi\n"
+        "  ret(%%out)\n"
+        "}\n",
+        c);
+      break;
+    case 9:
+      /* Gather / scatter across array elements + bitpack / bitunpack */
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%arr = alloca [4 × i32]\n"
+        "  store [4 × i32] [%lu, %lu, 7, 9], %%arr\n"
+        "  %%p0 = elemptr [4 × i32], %%arr, 0\n"
+        "  %%p2 = elemptr [4 × i32], %%arr, 2\n"
+        "  %%vp0 = splat ⟨2 × ptr⟩ %%p0\n"
+        "  %%vp = insertelement ⟨2 × ptr⟩ %%vp0, %%p2, 1\n"
+        "  %%m = const ⟨2 × i1⟩ ⟨true, true⟩\n"
+        "  %%z = splat ⟨2 × i32⟩ 0\n"
+        "  %%g = gather ⟨2 × i32⟩, %%vp, %%m, %%z\n"
+        "  %%g2 = add ⟨2 × i32⟩ %%g, ⟨1, 2⟩\n"
+        "  scatter ⟨2 × i32⟩ %%g2, %%vp, %%m\n"
+        "  %%bm = bitunpack i8 %lu to ⟨8 × i1⟩\n"
+        "  %%bp = bitpack ⟨8 × i1⟩ %%bm\n"
+        "  %%bp32 = zext i8 %%bp to i32\n"
+        "  %%rs = reduce.add ⟨2 × i32⟩ %%g2\n"
+        "  %%out = xor i32 %%rs, %%bp32\n"
+        "  ret(%%out)\n"
+        "}\n",
+        c, b, (unsigned long)(1u + rng_range(250)));
+      break;
+    case 10:
+      /* Overlapping vs disjoint memcpy (Stuck("memcpy_overlap_or_oob") when off < 4) */
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%buf = alloca [16 × i8]\n"
+        "  memset %%buf, %lu, 16\n"
+        "  %%q = ptradd %%buf, %lu\n"
+        "  memcpy %%q, %%buf, 4\n"
+        "  %%b0 = load i8, %%q\n"
+        "  %%r = zext i8 %%b0 to i32\n"
+        "  ret(%%r)\n"
+        "}\n",
+        (unsigned long)(1u + rng_range(100)), (unsigned long)(1u + rng_range(8)));
+      break;
+    case 11:
+      /* Read-only global write/memcpy rejection (Stuck("readonly_write")) */
+      snprintf(src, sizeof(src),
+        "global @ro_data : [4 × i8] const = [1, 2, 3, 4]\n"
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%src = alloca [4 × i8]\n"
+        "  memset %%src, %lu, 4\n"
+        "  %%ro = addr @ro_data\n"
+        "  memcpy %%ro, %%src, 4\n"
+        "  ret(0)\n"
+        "}\n",
+        c);
+      break;
+    case 12:
+      /* High-alignment @align(64) global + align 64 load */
+      snprintf(src, sizeof(src),
+        "global @hi_buf : [2 × i32] mut @align(64) = [%lu, %lu]\n"
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%p = addr @hi_buf\n"
+        "  %%v = load i32, %%p, align 64\n"
+        "  ret(%%v)\n"
+        "}\n",
+        c, b);
+      break;
+    case 13:
+      /* arch_def with select, VecPack ⟨...⟩, extractelement, and fhw.fma */
+      snprintf(src, sizeof(src),
+        "arch_def x86_64.avx2.vmaxadd(%%a : ⟨4 × i32⟩, %%b : ⟨4 × i32⟩) → ⟨4 × i32⟩ {\n"
+        "  select ⟨4 × i1⟩ (icmp sgt ⟨4 × i32⟩ %%a, %%b), ⟨4 × i32⟩ (add ⟨4 × i32⟩ %%a, %%b), %%b\n"
+        "}\n"
+        "arch_def x86_64.avx2.vfma_lane0(%%a : ⟨2 × f32⟩, %%b : ⟨2 × f32⟩) → ⟨2 × f32⟩ {\n"
+        "  fhw.fma ⟨2 × f32⟩ %%a, %%b, ⟨const f32 0f32:3f800000, extractelement ⟨2 × f32⟩ %%a, const i32 0⟩\n"
+        "}\n"
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%va = splat ⟨4 × i32⟩ %lu\n"
+        "  %%vb = splat ⟨4 × i32⟩ %lu\n"
+        "  %%vc = arch.x86_64.avx2.vmaxadd (⟨4 × i32⟩, ⟨4 × i32⟩) → ⟨4 × i32⟩ (%%va, %%vb)\n"
+        "  %%s = reduce.add ⟨4 × i32⟩ %%vc\n"
+        "  %%fa = const ⟨2 × f32⟩ ⟨2.0, 3.0⟩\n"
+        "  %%fb = const ⟨2 × f32⟩ ⟨4.0, 5.0⟩\n"
+        "  %%fc = arch.x86_64.avx2.vfma_lane0 (⟨2 × f32⟩, ⟨2 × f32⟩) → ⟨2 × f32⟩ (%%fa, %%fb)\n"
+        "  %%f0 = extractelement ⟨2 × f32⟩ %%fc, 0\n"
+        "  %%fi = fhw.fptosi f32 %%f0 to i32\n"
+        "  %%r = add i32 %%s, %%fi\n"
+        "  ret(%%r)\n"
+        "}\n",
+        c, b);
+      break;
+    default:
+      snprintf(src, sizeof(src),
+        "export \"main\" fn @main() → (i32) {\n"
+        "entry:\n"
+        "  %%p = alloca i32\n"
+        "  prefetch read stream, %%p\n"
+        "  atomic.store seq_cst i32 %lu, %%p\n"
+        "  %%old = atomic.rmw acq_rel smin i32, %%p, %lu\n"
+        "  %%cur = atomic.load acquire i32, %%p\n"
+        "  %%nxt = %s i32 %%old, %%cur\n"
+        "  store i32 %%nxt, %%p\n"
+        "  %%fin = load i32, %%p\n"
+        "  ret(%%fin)\n"
+        "}\n",
+        a, b, bop);
+      break;
+  }
+
+  parsed = lem_demand_fn_parse_core(lem_mk_u64(pw), lem_mk_str(src));
+  return parsed.v.en->args[0];
+}
+
+int main(int argc, char **argv) {
+  int i;
+  int mode_check = 0;
+  int mode_rc11 = 0;
+  int mode_host = 0;
+  int sched_rr = 0;
+  size_t samples = 32u;
+  const char *in_core = NULL;
+  const char *out_c = NULL;
+  int prog_argc = 0;
+  char **prog_argv = NULL;
+
+  for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--check-demands") == 0) {
+      mode_check = 1;
+    } else if (strcmp(argv[i], "--samples") == 0 && i + 1 < argc) {
+      samples = (size_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--rc11") == 0) {
+      mode_rc11 = 1;
+    } else if (strcmp(argv[i], "--host") == 0) {
+      mode_host = 1;
+    } else if (strcmp(argv[i], "--sched-rr") == 0) {
+      sched_rr = 1;
+    } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+      out_c = argv[++i];
+    } else if (!in_core && argv[i][0] != '-') {
+      in_core = argv[i];
+      if (mode_rc11 || mode_host) {
+        prog_argc = argc - i;
+        prog_argv = argv + i;
+        break;
+      }
+    } else {
+      fprintf(stderr, "usage: lemmy0 [--check-demands | --rc11 <in.core> [args...] | --host <in.core> [args...] | <in.core> -o <out.c>]\n");
+      return 1;
+    }
+  }
+
+  if (mode_check) {
+    return run_check_demands(samples);
+  }
+  if (!in_core) {
+    fprintf(stderr, "lemmy0: missing input .core file\n");
+    return 1;
+  }
+
+  {
+    LemVal tcfg = make_default_tcfg();
+    LemVal prog = parse_core_program(in_core, 64u);
+    LemVal ok = lem_demand_fn_check_program(tcfg, prog);
+    if (!ok.v.b) {
+      fprintf(stderr, "lemmy0: check_program rejected %s\n", in_core);
+      return 1;
+    }
+    if (mode_rc11) {
+      return run_rc11_mode(tcfg, prog, prog_argc, prog_argv, sched_rr);
+    }
+    if (mode_host) {
+      return run_host_mode(tcfg, prog, prog_argc, prog_argv);
+    }
+    if (out_c) {
+      return emit_core_to_c99(out_c, tcfg, prog);
+    }
+    /* Validate-only when neither --rc11, --host, nor -o is specified */
+    return 0;
+  }
+}

@@ -1,0 +1,1958 @@
+; Shared lexical tokenizer, anchor stripping, line continuations, GFM slugs, formal grammar, and executable acceptor
+⚓docs/SPEC.md#2-shared-lexical-and-syntactic-foundation
+
+; 1. Token and formal grammar data shapes
+enum TokKind {
+  Ident
+  SsaName
+  SymName
+  MetaName
+  SymbolLit
+  HashPin
+  IntLit
+  FloatLit
+  StrLit
+  Delim
+  OpOrPunct
+  Anchor
+  Newline
+}
+
+type Tok {
+  kind : TokKind
+  text : List[Nat]
+  line : Nat
+}
+
+enum RuleExpr {
+  Eps
+  Kw(word : String)
+  KwIn(words : List[String])
+  StrEq(val : String)
+  TokCat(cat : Symbol)
+  NotKw(banned : List[String], inner : RuleExpr)
+  BodyBlock(inner : RuleExpr)
+  Ref(nt : Symbol)
+  Seq(items : List[RuleExpr])
+  Alt(choices : List[RuleExpr])
+  Opt(inner : RuleExpr)
+  Star(inner : RuleExpr)
+  Plus(inner : RuleExpr)
+  SepBy(elem : RuleExpr, sep : String, allow_empty : Bool)
+}
+
+type Production {
+  name : Symbol
+  rhs  : RuleExpr
+}
+
+; 2. Demanded lexical, grammar, and parser-acceptor operations
+demand def heading_slug_bytes(bs : List[Nat]) → List[Nat]
+demand def strip_anchors(toks : List[Tok]) → List[Tok]
+demand def filter_effective_newlines(toks : List[Tok]) → List[Tok]
+demand def lex_lemmy(bs : List[Nat]) → Option[List[Tok]]
+demand def check_grammar_closed(prods : List[Production]) → Bool
+demand def lemmy_grammar() → List[Production]
+demand def accepts_grammar(prods : List[Production], start : Symbol, src : String) → Bool
+demand def accepts_core(src : String) → Bool
+demand def accepts_lemmy(src : String) → Bool
+
+; 3. Character classes and GFM heading slugification (§8.3)
+def is_ascii_alpha(b : Nat) → Bool {
+  (65 ≤ b ∧ b ≤ 90) ∨ (97 ≤ b ∧ b ≤ 122)
+}
+
+def is_ascii_digit(b : Nat) → Bool {
+  48 ≤ b ∧ b ≤ 57
+}
+
+def is_hex_digit(b : Nat) → Bool {
+  is_ascii_digit(b) ∨ (65 ≤ b ∧ b ≤ 70) ∨ (97 ≤ b ∧ b ≤ 102)
+}
+
+def hex_val(b : Nat) → Nat {
+  if 48 ≤ b ∧ b ≤ 57 then b - 48
+  else if 65 ≤ b ∧ b ≤ 70 then b - 55
+  else b - 87
+}
+
+def is_ascii_alnum(b : Nat) → Bool {
+  is_ascii_alpha(b) ∨ is_ascii_digit(b)
+}
+
+def is_ident_start(b : Nat) → Bool {
+  is_ascii_alpha(b) ∨ b == 95
+}
+
+def is_ident_cont(b : Nat) → Bool {
+  is_ascii_alnum(b) ∨ b == 95 ∨ b == 39
+}
+
+def ident_start_len(bs : List[Nat], idx : Nat) → Nat {
+  if idx < bs.length ∧ is_ident_start(bs[idx]) then 1
+  else if idx + 1 < bs.length ∧
+          ((bs[idx] == 206 ∧ 145 ≤ bs[idx + 1] ∧ bs[idx + 1] ≤ 191) ∨
+           (bs[idx] == 207 ∧ 128 ≤ bs[idx + 1] ∧ bs[idx + 1] ≤ 137)) then 2
+  else 0
+}
+
+def ident_cont_len(bs : List[Nat], idx : Nat) → Nat {
+  let sl = ident_start_len(bs, idx)
+  if sl > 0 then sl
+  else if idx < bs.length ∧ (is_ascii_digit(bs[idx]) ∨ bs[idx] == 39) then 1
+  else 0
+}
+
+def scan_ident_cont(bs : List[Nat], idx : Nat) → Nat {
+  var k = idx
+  for _ in idx .. bs.length {
+    let step = ident_cont_len(bs, k)
+    if step > 0 {
+      k += step
+    } else {
+      return k
+    }
+  }
+  return k
+}
+
+def is_anchor_char(b : Nat) → Bool {
+  is_ascii_alnum(b) ∨ b == 95 ∨ b == 45 ∨ b == 46 ∨ b == 47 ∨ b == 35 ∨ b == 64
+}
+
+def to_ascii_lower(b : Nat) → Nat {
+  if 65 ≤ b ∧ b ≤ 90 then b + 32 else b
+}
+
+def slug_walk(bs : List[Nat], idx : Nat, in_dash : Bool, acc : List[Nat]) → List[Nat]
+  decreases (if bs.length > idx then bs.length - idx else 0)
+{
+  if idx ≥ bs.length then
+    if acc.length > 0 ∧ acc[acc.length - 1] == 45 then acc.slice(0, acc.length - 1)
+    else acc
+  else
+    let b = to_ascii_lower(bs[idx])
+    if is_ascii_alnum(b) ∨ b == 95 then
+      let acc1 = if in_dash ∧ acc.length > 0 then acc ++ [45, b] else acc ++ [b]
+      slug_walk(bs, idx + 1, false, acc1)
+    else if b == 32 ∨ b == 9 ∨ b == 45 then
+      slug_walk(bs, idx + 1, acc.length > 0, acc)
+    else
+      slug_walk(bs, idx + 1, in_dash, acc)
+}
+
+def heading_slug_bytes(bs : List[Nat]) → List[Nat] {
+  slug_walk(bs, 0, false, [])
+}
+
+def valid_gfm_slug(s : List[Nat]) → Bool {
+  s.all(fun (b : Nat) ⇒ (97 ≤ b ∧ b ≤ 122) ∨ is_ascii_digit(b) ∨ b == 95 ∨ b == 45) ∧
+  (s.length == 0 ∨ (s[0] ≠ 45 ∧ s[s.length - 1] ≠ 45)) ∧
+  (s.length ≤ 1 ∨ List.range(s.length - 1).all(fun (i : Nat) ⇒ ¬(s[i] == 45 ∧ s[i + 1] == 45)))
+}
+
+; 4. Anchor stripping and §2.1 line-continuation filtering
+def strip_anchors(toks : List[Tok]) → List[Tok] {
+  toks.filter(fun (t : Tok) ⇒ t.kind ≠ TokKind.Anchor)
+}
+
+def insert_tok_at(toks : List[Tok], pos : Nat, t : Tok) → List[Tok] {
+  let k = min_nat(pos, toks.length)
+  toks.slice(0, k) ++ [t] ++ toks.slice(k, toks.length)
+}
+
+def is_rule2_trailing_tok(t : Tok) → Bool {
+  if t.kind == TokKind.Delim ∨ t.kind == TokKind.Newline ∨ t.kind == TokKind.Anchor then false
+  else
+    let s = String.fromBytes(t.text)
+    s ∈ [
+      ",", "=", "/", "/u", "/s", "|", "+", "-", "*", "<", ">", "&", "^",
+      ":=", "++", "::", "==", "..", "+=", "-=", "*=",
+      "<<", ">>u", ">>s", "<<m", ">>um", ">>sm",
+      "<u", "≤u", ">u", "≥u", "<s", "≤s", ">s", "≥s",
+      "+f", "-f", "*f", "/f", "==f", "≠f", "<f", "≤f", ">f", "≥f",
+      "mod", "rem", "urem", "srem", "then", "else", "with", "in",
+      "→", "⇒", "↔", "∧", "∨", "≠", "≤", "≥", "∈", "∉", "∪", "∩",
+      "⊆", "⊑", "⊒", "⊔", "×", "·", "∗", "==∗", "⊢"
+    ]
+}
+
+def is_rule3_leading_tok(t : Tok) → Bool {
+  if t.kind == TokKind.Delim ∨ t.kind == TokKind.Newline ∨ t.kind == TokKind.Anchor then false
+  else
+    let s = String.fromBytes(t.text)
+    s ∈ [
+      "|", ":", "/", "→", "⇒", "∀", "∃",
+      "ghost", "lin", "mask", "unwind", "cleanup", "catch",
+      "requires", "ensures", "decreases", "inv", "commits", "give", "take",
+      "refines", "fills", "under", "meets", "needs", "where", "by",
+      "handle", "to", "then", "else", "as", "sealed", "ends", "start", "on",
+      "write", "read", "close"
+    ]
+}
+
+def is_open_pba(t : Tok) → Bool {
+  t.kind == TokKind.Delim ∧
+  (t.text == [40] ∨ t.text == [91] ∨ t.text == [226, 159, 168] ∨ t.text == [226, 140, 156] ∨ t.text == [226, 159, 166])
+}
+
+def is_close_pba(t : Tok) → Bool {
+  t.kind == TokKind.Delim ∧
+  (t.text == [41] ∨ t.text == [93] ∨ t.text == [226, 159, 169] ∨ t.text == [226, 140, 157] ∨ t.text == [226, 159, 167])
+}
+
+def is_brace_delim(t : Tok) → Bool {
+  t.kind == TokKind.Delim ∧ (t.text == [123] ∨ t.text == [125])
+}
+
+def next_non_nl_idx(toks : List[Tok], idx : Nat) → Option[Nat] {
+  var k = idx
+  for _ in idx .. toks.length {
+    if k < toks.length ∧ toks[k].kind ≠ TokKind.Newline {
+      return some(k)
+    }
+    k += 1
+  }
+  return none
+}
+
+def starts_rule3_at(toks : List[Tok], k : Nat) → Bool {
+  if k ≥ toks.length then false
+  else
+    let nt = toks[k]
+    if ¬is_rule3_leading_tok(nt) then false
+    else
+      let s = String.fromBytes(nt.text)
+      if s == "ghost" ∨ s == "inv" then
+        ¬(k + 1 < toks.length ∧ toks[k + 1].line == nt.line ∧
+          toks[k + 1].kind == TokKind.OpOrPunct ∧ toks[k + 1].text == [46])
+      else if s == "unwind" then
+        k + 1 < toks.length ∧ toks[k + 1].line == nt.line ∧ toks[k + 1].kind == TokKind.Ident
+      else if s == "write" then
+        k + 1 < toks.length ∧ toks[k + 1].line == nt.line ∧ String.fromBytes(toks[k + 1].text) == "while"
+      else if s == "read" then
+        k + 1 < toks.length ∧ toks[k + 1].line == nt.line ∧ String.fromBytes(toks[k + 1].text) == "from"
+      else if s == "close" then
+        k + 1 < toks.length ∧ toks[k + 1].line == nt.line ∧ toks[k + 1].kind == TokKind.SsaName
+      else true
+}
+
+def filter_effective_newlines(toks : List[Tok]) → List[Tok] {
+  let clean = strip_anchors(toks)
+  var dstack : List[Nat] = []
+  var prev_t : Option[Tok] = none
+  var acc : List[Tok] = []
+  for idx in 0 .. clean.length {
+    let cur = clean[idx]
+    if cur.kind == TokKind.Newline {
+      let r1 = dstack.length > 0 ∧ dstack[0] == 1
+      let r2 = match prev_t { some(pt) ⇒ is_rule2_trailing_tok(pt), none ⇒ true }
+      let r3 = match next_non_nl_idx(clean, idx + 1) { some(nk) ⇒ starts_rule3_at(clean, nk), none ⇒ true }
+      if ¬(r1 ∨ r2 ∨ r3) {
+        if acc.length == 0 ∨ acc[acc.length - 1].kind ≠ TokKind.Newline {
+          acc = acc ++ [cur]
+        }
+        prev_t = none
+      }
+    } else {
+      if is_open_pba(cur) {
+        dstack = 1 :: dstack
+      } else {
+        if cur.kind == TokKind.Delim ∧ cur.text == [123] {
+          dstack = 2 :: dstack
+        } else {
+          if is_close_pba(cur) ∧ dstack.length > 0 ∧ dstack[0] == 1 {
+            dstack = dstack.slice(1, dstack.length)
+          } else {
+            if cur.kind == TokKind.Delim ∧ cur.text == [125] ∧ dstack.length > 0 ∧ dstack[0] == 2 {
+              dstack = dstack.slice(1, dstack.length)
+            }
+          }
+        }
+      }
+      prev_t = some(cur)
+      acc = acc ++ [cur]
+    }
+  }
+  return acc
+}
+
+; 5. Shared UTF-8 lexer (§2.1–§2.3)
+def has_prefix_bytes(bs : List[Nat], idx : Nat, pat : List[Nat]) → Bool {
+  idx + pat.length ≤ bs.length ∧ bs.slice(idx, idx + pat.length) == pat
+}
+
+def has_prefix_str(bs : List[Nat], idx : Nat, s : String) → Bool {
+  has_prefix_bytes(bs, idx, String.toBytes(s))
+}
+
+def scan_while(bs : List[Nat], idx : Nat, pred : Nat → Bool) → Nat {
+  var k = idx
+  for _ in idx .. bs.length {
+    if k < bs.length ∧ pred(bs[k]) {
+      k += 1
+    } else {
+      return k
+    }
+  }
+  return k
+}
+
+def scan_sym_path(bs : List[Nat], idx : Nat) → Nat {
+  var k = scan_ident_cont(bs, idx)
+  for _ in idx .. bs.length {
+    if k < bs.length ∧ bs[k] == 46 ∧ ident_start_len(bs, k + 1) > 0 {
+      k = scan_ident_cont(bs, k + 1)
+    } else {
+      return k
+    }
+  }
+  return k
+}
+
+def tok_ends_expr(t : Tok) → Bool {
+  t.kind == TokKind.Ident ∨ t.kind == TokKind.IntLit ∨ t.kind == TokKind.FloatLit ∨
+  t.kind == TokKind.StrLit ∨ t.kind == TokKind.SymbolLit ∨ t.kind == TokKind.SsaName ∨
+  t.kind == TokKind.SymName ∨ t.kind == TokKind.MetaName ∨ is_close_pba(t) ∨
+  (t.kind == TokKind.Delim ∧ t.text == [125])
+}
+
+def lex_triple_str(bs : List[Nat], start_idx : Nat, start_ln : Nat) → Option[(List[Nat] × Nat × Nat)] {
+  var k = start_idx
+  var ln = start_ln
+  for _ in start_idx .. bs.length {
+    if k + 3 ≤ bs.length ∧ bs[k] == 34 ∧ bs[k + 1] == 34 ∧ bs[k + 2] == 34 {
+      return some((bs.slice(start_idx, k), k + 3, ln))
+    }
+    if k ≥ bs.length {
+      return none
+    }
+    if bs[k] == 10 {
+      ln += 1
+    }
+    k += 1
+  }
+  return none
+}
+
+def lex_single_str(bs : List[Nat], start_idx : Nat) → Option[(List[Nat] × Nat)] {
+  var k = start_idx
+  var acc : List[Nat] = []
+  for _ in start_idx .. bs.length {
+    if k ≥ bs.length ∨ bs[k] == 10 {
+      return none
+    }
+    if bs[k] == 34 {
+      return some((acc, k + 1))
+    }
+    if bs[k] == 92 {
+      if k + 1 ≥ bs.length {
+        return none
+      }
+      let e = bs[k + 1]
+      if e == 110 {
+        acc = acc ++ [10]
+        k += 2
+      } else {
+        if e == 116 {
+          acc = acc ++ [9]
+          k += 2
+        } else {
+          if e == 34 {
+            acc = acc ++ [34]
+            k += 2
+          } else {
+            if e == 92 {
+              acc = acc ++ [92]
+              k += 2
+            } else {
+              if e == 120 ∧ k + 3 < bs.length ∧ is_hex_digit(bs[k + 2]) ∧ is_hex_digit(bs[k + 3]) {
+                let hv = hex_val(bs[k + 2]) * 16 + hex_val(bs[k + 3])
+                acc = acc ++ [hv]
+                k += 4
+              } else {
+                return none
+              }
+            }
+          }
+        }
+      }
+    } else {
+      acc = acc ++ [bs[k]]
+      k += 1
+    }
+  }
+  return none
+}
+
+def match_first_prefix(bs : List[Nat], idx : Nat, ops : List[String]) → Option[List[Nat]] {
+  for op in ops {
+    let pat = String.toBytes(op)
+    if has_prefix_bytes(bs, idx, pat) ∧
+       (pat.length == 0 ∨ ¬is_ascii_alpha(pat[pat.length - 1]) ∨ ident_cont_len(bs, idx + pat.length) == 0) {
+      return some(pat)
+    }
+  }
+  return none
+}
+
+def multi_ops_table() → List[String] {
+  [
+    "⚠️🎲", "⚠️", "🎲", "↦ₐ", "↦□", "==∗",
+    "≤u", "≥u", "≤s", "≥s", "≠f", "≤f", "≥f",
+    "<<m", ">>um", ">>sm", ">>u", ">>s", "<<",
+    "<u", ">u", "<s", ">s", "==f", "+f", "-f", "*f", "/f", "<f", ">f", "/u", "/s",
+    ":=", "::", "++", "==", "..", "+=", "-=", "*=",
+    "→", "⇒", "↔", "∀", "∃", "∧", "∨", "¬", "≠", "≤", "≥",
+    "∈", "∉", "∪", "∩", "⊆", "⊑", "⊒", "⊔", "⊤", "∅",
+    "×", "·", "↦", "∗", "▷", "⊢"
+  ]
+}
+
+def lex_lemmy(bs : List[Nat]) → Option[List[Tok]] {
+  let ops = multi_ops_table()
+  var idx = 0
+  var ln = 1
+  var prev_opt : Option[Tok] = none
+  var acc : List[Tok] = []
+  for _ in 0 .. bs.length {
+    if idx ≥ bs.length {
+      return some(acc)
+    }
+    let b = bs[idx]
+    if b == 32 ∨ b == 9 ∨ b == 13 {
+      idx += 1
+    } else {
+      if b == 10 {
+        let tk = Tok { kind := TokKind.Newline, text := [10], line := ln }
+        acc = acc ++ [tk]
+        prev_opt = some(tk)
+        ln += 1
+        idx += 1
+      } else {
+        if b == 59 {
+          idx = scan_while(bs, idx + 1, fun (c : Nat) ⇒ c ≠ 10)
+        } else {
+          if has_prefix_bytes(bs, idx, [226, 154, 147]) {
+            let j = scan_while(bs, idx + 3, is_anchor_char)
+            let tk = Tok { kind := TokKind.Anchor, text := bs.slice(idx + 3, j), line := ln }
+            acc = acc ++ [tk]
+            idx = j
+          } else {
+            if idx + 3 ≤ bs.length ∧ b == 34 ∧ bs[idx + 1] == 34 ∧ bs[idx + 2] == 34 {
+              let st0 = if idx + 3 < bs.length ∧ bs[idx + 3] == 10 then idx + 4 else idx + 3
+              let ln0 = if idx + 3 < bs.length ∧ bs[idx + 3] == 10 then ln + 1 else ln
+              match lex_triple_str(bs, st0, ln0) {
+                none ⇒ return none
+                some((sbytes, nxt, ln1)) ⇒ {
+                  let tk = Tok { kind := TokKind.StrLit, text := sbytes, line := ln }
+                  acc = acc ++ [tk]
+                  prev_opt = some(tk)
+                  ln = ln1
+                  idx = nxt
+                }
+              }
+            } else {
+              if b == 34 {
+                match lex_single_str(bs, idx + 1) {
+                  none ⇒ return none
+                  some((sbytes, nxt)) ⇒ {
+                    let tk = Tok { kind := TokKind.StrLit, text := sbytes, line := ln }
+                    acc = acc ++ [tk]
+                    prev_opt = some(tk)
+                    idx = nxt
+                  }
+                }
+              } else {
+                if b == 40 ∨ b == 41 ∨ b == 91 ∨ b == 93 ∨ b == 123 ∨ b == 125 {
+                  let tk = Tok { kind := TokKind.Delim, text := [b], line := ln }
+                  acc = acc ++ [tk]
+                  prev_opt = some(tk)
+                  idx += 1
+                } else {
+                  if has_prefix_bytes(bs, idx, [226, 159, 168]) ∨ has_prefix_bytes(bs, idx, [226, 159, 169]) ∨
+                     has_prefix_bytes(bs, idx, [226, 140, 156]) ∨ has_prefix_bytes(bs, idx, [226, 140, 157]) ∨
+                     has_prefix_bytes(bs, idx, [226, 159, 166]) ∨ has_prefix_bytes(bs, idx, [226, 159, 167]) {
+                    let tk = Tok { kind := TokKind.Delim, text := bs.slice(idx, idx + 3), line := ln }
+                    acc = acc ++ [tk]
+                    prev_opt = some(tk)
+                    idx += 3
+                  } else {
+                    if b == 37 ∧ ident_start_len(bs, idx + 1) > 0 {
+                      let j = scan_ident_cont(bs, idx + 1 + ident_start_len(bs, idx + 1))
+                      let tk = Tok { kind := TokKind.SsaName, text := bs.slice(idx, j), line := ln }
+                      acc = acc ++ [tk]
+                      prev_opt = some(tk)
+                      idx = j
+                    } else {
+                      if b == 64 ∧ ident_start_len(bs, idx + 1) > 0 {
+                        if has_prefix_str(bs, idx, "@align") ∧ ident_cont_len(bs, idx + 6) == 0 {
+                          let tk = Tok { kind := TokKind.OpOrPunct, text := String.toBytes("@align"), line := ln }
+                          acc = acc ++ [tk]
+                          prev_opt = some(tk)
+                          idx += 6
+                        } else {
+                          if has_prefix_str(bs, idx, "@inline") ∧ ident_cont_len(bs, idx + 7) == 0 {
+                            let tk = Tok { kind := TokKind.OpOrPunct, text := String.toBytes("@inline"), line := ln }
+                            acc = acc ++ [tk]
+                            prev_opt = some(tk)
+                            idx += 7
+                          } else {
+                            if has_prefix_str(bs, idx, "@cold") ∧ ident_cont_len(bs, idx + 5) == 0 {
+                              let tk = Tok { kind := TokKind.OpOrPunct, text := String.toBytes("@cold"), line := ln }
+                              acc = acc ++ [tk]
+                              prev_opt = some(tk)
+                              idx += 5
+                            } else {
+                              let j = scan_sym_path(bs, idx + 1)
+                              let tk = Tok { kind := TokKind.SymName, text := bs.slice(idx, j), line := ln }
+                              acc = acc ++ [tk]
+                              prev_opt = some(tk)
+                              idx = j
+                            }
+                          }
+                        }
+                      } else {
+                        if b == 63 ∧ ident_start_len(bs, idx + 1) > 0 {
+                          let j = scan_ident_cont(bs, idx + 1 + ident_start_len(bs, idx + 1))
+                          let tk = Tok { kind := TokKind.MetaName, text := bs.slice(idx, j), line := ln }
+                          acc = acc ++ [tk]
+                          prev_opt = some(tk)
+                          idx = j
+                        } else {
+                          if b == 35 ∧ idx + 1 < bs.length ∧ is_hex_digit(bs[idx + 1]) {
+                            let j = scan_while(bs, idx + 1, is_hex_digit)
+                            let hlen = j - (idx + 1)
+                            if hlen < 8 ∨ hlen > 64 ∨ ident_cont_len(bs, j) > 0 {
+                              return none
+                            }
+                            let tk = Tok { kind := TokKind.HashPin, text := bs.slice(idx, j), line := ln }
+                            acc = acc ++ [tk]
+                            prev_opt = some(tk)
+                            idx = j
+                          } else {
+                            if b == 46 ∧ ident_start_len(bs, idx + 1) > 0 ∧
+                               (match prev_opt { some(pt) ⇒ ¬tok_ends_expr(pt), none ⇒ true }) {
+                              let j = scan_ident_cont(bs, idx + 1 + ident_start_len(bs, idx + 1))
+                              let tk = Tok { kind := TokKind.SymbolLit, text := bs.slice(idx, j), line := ln }
+                              acc = acc ++ [tk]
+                              prev_opt = some(tk)
+                              idx = j
+                            } else {
+                              if is_ascii_digit(b) {
+                                if has_prefix_str(bs, idx, "0f32:") ∨ has_prefix_str(bs, idx, "0f64:") {
+                                  let req_hex = if has_prefix_str(bs, idx, "0f32:") then 8 else 16
+                                  let j = scan_while(bs, idx + 5, is_hex_digit)
+                                  if j - (idx + 5) ≠ req_hex ∨ ident_cont_len(bs, j) > 0 {
+                                    return none
+                                  }
+                                  let tk = Tok { kind := TokKind.FloatLit, text := bs.slice(idx, j), line := ln }
+                                  acc = acc ++ [tk]
+                                  prev_opt = some(tk)
+                                  idx = j
+                                } else {
+                                  if b == 48 ∧ idx + 1 < bs.length ∧ (bs[idx + 1] == 120 ∨ bs[idx + 1] == 88) {
+                                    let j = scan_while(bs, idx + 2, fun (c : Nat) ⇒ is_hex_digit(c) ∨ c == 95)
+                                    if j == idx + 2 ∨ ident_cont_len(bs, j) > 0 {
+                                      return none
+                                    }
+                                    let tk = Tok { kind := TokKind.IntLit, text := bs.slice(idx, j), line := ln }
+                                    acc = acc ++ [tk]
+                                    prev_opt = some(tk)
+                                    idx = j
+                                  } else {
+                                    let j0 = scan_while(bs, idx + 1, fun (c : Nat) ⇒ is_ascii_digit(c) ∨ c == 95)
+                                    if j0 + 1 < bs.length ∧ bs[j0] == 46 ∧ is_ascii_digit(bs[j0 + 1]) {
+                                      let j1 = scan_while(bs, j0 + 1, fun (c : Nat) ⇒ is_ascii_digit(c) ∨ c == 95)
+                                      if j1 < bs.length ∧ (bs[j1] == 101 ∨ bs[j1] == 69) {
+                                        let k0 = if j1 + 1 < bs.length ∧ (bs[j1 + 1] == 43 ∨ bs[j1 + 1] == 45) then j1 + 2 else j1 + 1
+                                        let j2 = scan_while(bs, k0, is_ascii_digit)
+                                        if j2 == k0 ∨ ident_cont_len(bs, j2) > 0 {
+                                          return none
+                                        }
+                                        let tk = Tok { kind := TokKind.FloatLit, text := bs.slice(idx, j2), line := ln }
+                                        acc = acc ++ [tk]
+                                        prev_opt = some(tk)
+                                        idx = j2
+                                      } else {
+                                        if ident_cont_len(bs, j1) > 0 {
+                                          return none
+                                        }
+                                        let tk = Tok { kind := TokKind.FloatLit, text := bs.slice(idx, j1), line := ln }
+                                        acc = acc ++ [tk]
+                                        prev_opt = some(tk)
+                                        idx = j1
+                                      }
+                                    } else {
+                                      if ident_cont_len(bs, j0) > 0 {
+                                        return none
+                                      }
+                                      let tk = Tok { kind := TokKind.IntLit, text := bs.slice(idx, j0), line := ln }
+                                      acc = acc ++ [tk]
+                                      prev_opt = some(tk)
+                                      idx = j0
+                                    }
+                                  }
+                                }
+                              } else {
+                                if ident_start_len(bs, idx) > 0 {
+                                  let j = scan_ident_cont(bs, idx + ident_start_len(bs, idx))
+                                  let tk = Tok { kind := TokKind.Ident, text := bs.slice(idx, j), line := ln }
+                                  acc = acc ++ [tk]
+                                  prev_opt = some(tk)
+                                  idx = j
+                                } else {
+                                  if has_prefix_bytes(bs, idx, [226, 154, 160]) {
+                                    let after_warn =
+                                      if has_prefix_bytes(bs, idx + 3, [239, 184, 143]) then idx + 6 else idx + 3
+                                    if has_prefix_bytes(bs, after_warn, [240, 159, 142, 178]) {
+                                      let tk = Tok { kind := TokKind.OpOrPunct, text := String.toBytes("⚠️🎲"), line := ln }
+                                      acc = acc ++ [tk]
+                                      prev_opt = some(tk)
+                                      idx = after_warn + 4
+                                    } else {
+                                      let tk = Tok { kind := TokKind.OpOrPunct, text := String.toBytes("⚠️"), line := ln }
+                                      acc = acc ++ [tk]
+                                      prev_opt = some(tk)
+                                      idx = after_warn
+                                    }
+                                  } else {
+                                    match match_first_prefix(bs, idx, ops) {
+                                      some(pat) ⇒ {
+                                        let tk = Tok { kind := TokKind.OpOrPunct, text := pat, line := ln }
+                                        acc = acc ++ [tk]
+                                        prev_opt = some(tk)
+                                        idx += pat.length
+                                      }
+                                      none ⇒ {
+                                        if b ∈ [44, 61, 58, 124, 43, 45, 42, 47, 60, 62, 46, 38, 94, 126, 33, 63, 64] {
+                                          let tk = Tok { kind := TokKind.OpOrPunct, text := [b], line := ln }
+                                          acc = acc ++ [tk]
+                                          prev_opt = some(tk)
+                                          idx += 1
+                                        } else {
+                                          return none
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return some(acc)
+}
+
+; 6. Grammar well-formedness check
+def rule_list_rank(rs : List[RuleExpr]) → Nat
+  decreases rs
+{
+  match rs {
+    []        ⇒ 0
+    r :: rest ⇒ 1 + rule_rank(r) + rule_list_rank(rest)
+  }
+}
+
+def rule_rank(r : RuleExpr) → Nat
+  decreases r
+{
+  match r {
+    RuleExpr.NotKw(_, x)    ⇒ 1 + rule_rank(x)
+    RuleExpr.BodyBlock(x)   ⇒ 1 + rule_rank(x)
+    RuleExpr.Seq(xs)        ⇒ 1 + rule_list_rank(xs)
+    RuleExpr.Alt(xs)        ⇒ 1 + rule_list_rank(xs)
+    RuleExpr.Opt(x)         ⇒ 1 + rule_rank(x)
+    RuleExpr.Star(x)        ⇒ 1 + rule_rank(x)
+    RuleExpr.Plus(x)        ⇒ 1 + rule_rank(x)
+    RuleExpr.SepBy(x, _, _) ⇒ 1 + rule_rank(x)
+    _                       ⇒ 1
+  }
+}
+
+def valid_tok_cat(cat : Symbol) → Bool {
+  cat == .ident ∨ cat == .path ∨ cat == .arch_op ∨ cat == .ssa_name ∨ cat == .sym_name ∨
+  cat == .meta_name ∨ cat == .symbol_lit ∨ cat == .hash_pin ∨
+  cat == .int_lit ∨ cat == .float_lit ∨ cat == .str_lit ∨
+  cat == .op_tok ∨ cat == .newline ∨ cat == .line_break
+}
+
+def rule_well_formed(defined_nts : Set[Symbol], r : RuleExpr) → Bool
+  decreases rule_rank(r)
+{
+  match r {
+    RuleExpr.Eps               ⇒ true
+    RuleExpr.Kw(w)             ⇒ w ≠ ""
+    RuleExpr.KwIn(ws)          ⇒ ws.length ≥ 1 ∧ ws.all(fun (w : String) ⇒ w ≠ "")
+    RuleExpr.StrEq(_)          ⇒ true
+    RuleExpr.TokCat(cat)       ⇒ valid_tok_cat(cat)
+    RuleExpr.NotKw(bs, x)      ⇒ bs.length ≥ 1 ∧ rule_well_formed(defined_nts, x)
+    RuleExpr.BodyBlock(x)      ⇒ rule_well_formed(defined_nts, x)
+    RuleExpr.Ref(nt)           ⇒ nt ∈ defined_nts
+    RuleExpr.Seq(xs)           ⇒ xs.length ≥ 1 ∧ xs.all(fun (x : RuleExpr) ⇒ rule_well_formed(defined_nts, x))
+    RuleExpr.Alt(xs)           ⇒ xs.length ≥ 2 ∧ xs.all(fun (x : RuleExpr) ⇒ rule_well_formed(defined_nts, x))
+    RuleExpr.Opt(x)            ⇒ rule_well_formed(defined_nts, x)
+    RuleExpr.Star(x)           ⇒ rule_well_formed(defined_nts, x)
+    RuleExpr.Plus(x)           ⇒ rule_well_formed(defined_nts, x)
+    RuleExpr.SepBy(x, sep, _)  ⇒ sep ≠ "" ∧ rule_well_formed(defined_nts, x)
+  }
+}
+
+def check_grammar_closed(prods : List[Production]) → Bool {
+  let names = prods.map(fun (p : Production) ⇒ p.name)
+  let name_set = Set.ofList(names)
+  prods.length ≥ 1 ∧
+  all_distinct[Symbol](names) ∧
+  prods.all(fun (p : Production) ⇒ rule_well_formed(name_set, p.rhs))
+}
+
+; 7. Executable total grammar acceptor over filtered token streams
+def dedup_nats(xs : List[Nat]) → List[Nat] {
+  xs.foldl(fun (acc : List[Nat], x : Nat) ⇒ if x ∈ acc then acc else acc ++ [x], [])
+}
+
+def skip_nls(toks : List[Tok], pos : Nat) → Nat
+  decreases (if toks.length > pos then toks.length - pos else 0)
+{
+  if pos < toks.length ∧ toks[pos].kind == TokKind.Newline then skip_nls(toks, pos + 1)
+  else pos
+}
+
+def scan_dotted_prefixes(
+  toks : List[Tok],
+  pos  : Nat,
+  ln   : Nat,
+  cur  : List[Nat],
+  segs : Nat,
+  acc  : List[(String × Nat × Nat)]
+) → List[(String × Nat × Nat)]
+  decreases (if toks.length > pos then toks.length - pos else 0)
+{
+  if pos + 1 < toks.length ∧ toks[pos].kind == TokKind.OpOrPunct ∧ toks[pos].text == [46] ∧
+     toks[pos + 1].kind == TokKind.Ident ∧ toks[pos + 1].line == ln then
+    let cur1 = cur ++ [46] ++ toks[pos + 1].text
+    let segs1 = segs + 1
+    scan_dotted_prefixes(toks, pos + 2, ln, cur1, segs1, acc ++ [(String.fromBytes(cur1), pos + 2, segs1)])
+  else acc
+}
+
+def dotted_candidates(toks : List[Tok], pos : Nat) → List[(String × Nat × Nat)] {
+  if pos < toks.length ∧ toks[pos].kind == TokKind.Ident then
+    let s0 = String.fromBytes(toks[pos].text)
+    scan_dotted_prefixes(toks, pos + 1, toks[pos].line, toks[pos].text, 1, [(s0, pos + 1, 1)])
+  else []
+}
+
+def match_kw_at(toks : List[Tok], pos : Nat, w : String) → List[Nat] {
+  if w == "{" then
+    if pos < toks.length ∧ toks[pos].kind == TokKind.Delim ∧ toks[pos].text == [123] then
+      [skip_nls(toks, pos + 1)]
+    else []
+  else if w == "}" then
+    let p = skip_nls(toks, pos)
+    if p < toks.length ∧ toks[p].kind == TokKind.Delim ∧ toks[p].text == [125] then
+      [p + 1]
+    else []
+  else if pos ≥ toks.length then []
+  else
+    let cands = dotted_candidates(toks, pos)
+    let hit = cands.filter(fun (tr : (String × Nat × Nat)) ⇒ tr.1 == w)
+    if hit.length > 0 then [hit[0].2]
+    else
+      let t = toks[pos]
+      if (t.kind == TokKind.Ident ∨ t.kind == TokKind.OpOrPunct ∨ t.kind == TokKind.Delim) ∧
+         String.fromBytes(t.text) == w then [pos + 1]
+      else []
+}
+
+def is_expr_binop_str(s : String) → Bool {
+  s ∈ [
+    "+", "-", "*", "/", "/u", "/s", "mod", "rem", "urem", "srem",
+    "&", "|", "^", "<<", ">>u", ">>s", "<<m", ">>um", ">>sm",
+    "+f", "-f", "*f", "/f", "++", "::", "..",
+    "==", "≠", "<", "≤", ">", "≥",
+    "<u", "≤u", ">u", "≥u", "<s", "≤s", ">s", "≥s",
+    "==f", "≠f", "<f", "≤f", ">f", "≥f",
+    "∈", "∉", "∪", "∩", "⊆", "⊑", "⊒", "⊔", "×", "·",
+    "∧", "∨", "→", "↔", "∗", "==∗", "⊢"
+  ]
+}
+
+def match_tok_cat(toks : List[Tok], pos : Nat, cat : Symbol) → List[Nat] {
+  if pos ≥ toks.length then []
+  else
+    let t = toks[pos]
+    if cat == .ident then
+      if t.kind == TokKind.Ident then [pos + 1] else []
+    else if cat == .path then
+      let cands = dotted_candidates(toks, pos)
+      cands.map(fun (tr : (String × Nat × Nat)) ⇒ tr.2)
+    else if cat == .arch_op then
+      let cands = dotted_candidates(toks, pos)
+      let hits = cands.filter(fun (tr : (String × Nat × Nat)) ⇒
+        tr.3 == 4 ∧ has_prefix_str(String.toBytes(tr.1), 0, "arch."))
+      hits.map(fun (tr : (String × Nat × Nat)) ⇒ tr.2)
+    else if cat == .ssa_name then
+      if t.kind == TokKind.SsaName then [pos + 1] else []
+    else if cat == .sym_name then
+      if t.kind == TokKind.SymName then [pos + 1] else []
+    else if cat == .meta_name then
+      if t.kind == TokKind.MetaName then [pos + 1] else []
+    else if cat == .symbol_lit then
+      if t.kind == TokKind.SymbolLit then [pos + 1] else []
+    else if cat == .hash_pin then
+      if t.kind == TokKind.HashPin then [pos + 1] else []
+    else if cat == .int_lit then
+      if t.kind == TokKind.IntLit then [pos + 1] else []
+    else if cat == .float_lit then
+      if t.kind == TokKind.FloatLit then [pos + 1] else []
+    else if cat == .str_lit then
+      if t.kind == TokKind.StrLit then [pos + 1] else []
+    else if cat == .op_tok then
+      if (t.kind == TokKind.OpOrPunct ∨ t.kind == TokKind.Ident) ∧
+         is_expr_binop_str(String.fromBytes(t.text)) then [pos + 1]
+      else []
+    else if cat == .newline then
+      if t.kind == TokKind.Newline then [pos + 1] else []
+    else if cat == .line_break then
+      if t.kind == TokKind.Newline then [skip_nls(toks, pos)]
+      else if pos > 0 ∧ t.line > toks[pos - 1].line then [pos]
+      else []
+    else []
+}
+
+def eval_star_from(
+  fuel       : Nat,
+  pmap       : Map[Symbol, RuleExpr],
+  inner      : RuleExpr,
+  toks       : List[Tok],
+  init_all   : List[Nat],
+  init_front : List[Nat],
+  max_iters  : Nat
+) → List[Nat]
+  decreases fuel
+{
+  if fuel == 0 ∨ init_front.length == 0 {
+    return init_all
+  }
+  var all_ps = init_all
+  var frontier = init_front
+  for _ in 0 .. max_iters {
+    if frontier.length == 0 {
+      return all_ps
+    }
+    let nxt = dedup_nats(frontier.foldl(fun (acc : List[Nat], p1 : Nat) ⇒
+      acc ++ eval_rule(fuel - 1, pmap, inner, toks, p1).filter(fun (p2 : Nat) ⇒ p2 > p1 ∧ ¬(p2 ∈ all_ps)), []))
+    all_ps = all_ps ++ nxt
+    frontier = nxt
+  }
+  return all_ps
+}
+
+def eval_rule(
+  fuel : Nat,
+  pmap : Map[Symbol, RuleExpr],
+  r    : RuleExpr,
+  toks : List[Tok],
+  pos  : Nat
+) → List[Nat]
+  decreases fuel
+{
+  if fuel == 0 then []
+  else
+    let f1 = fuel - 1
+    match r {
+      RuleExpr.Eps ⇒ [pos]
+      RuleExpr.Kw(w) ⇒ match_kw_at(toks, pos, w)
+      RuleExpr.KwIn(ws) ⇒
+        dedup_nats(ws.foldl(fun (acc : List[Nat], w : String) ⇒ acc ++ match_kw_at(toks, pos, w), []))
+      RuleExpr.StrEq(v) ⇒
+        if pos < toks.length ∧ toks[pos].kind == TokKind.StrLit ∧
+           String.fromBytes(toks[pos].text) == v then [pos + 1]
+        else []
+      RuleExpr.TokCat(cat) ⇒ match_tok_cat(toks, pos, cat)
+      RuleExpr.NotKw(banned, inner) ⇒
+        let cands = dotted_candidates(toks, pos)
+        let blocked =
+          (pos < toks.length ∧ String.fromBytes(toks[pos].text) ∈ banned) ∨
+          cands.any(fun (tr : (String × Nat × Nat)) ⇒ tr.1 ∈ banned)
+        if blocked then [] else eval_rule(f1, pmap, inner, toks, pos)
+      RuleExpr.BodyBlock(inner) ⇒
+        let p0 = skip_nls(toks, pos)
+        match match_kw_at(toks, p0, "{") {
+          [] ⇒ []
+          p_in :: _ ⇒
+            let ends = eval_rule(f1, pmap, inner, toks, p_in)
+            dedup_nats(ends.foldl(fun (acc : List[Nat], pe : Nat) ⇒ acc ++ match_kw_at(toks, pe, "}"), []))
+        }
+      RuleExpr.Ref(nt) ⇒
+        match Map.lookup(pmap, nt) {
+          some(rhs) ⇒ eval_rule(f1, pmap, rhs, toks, pos)
+          none      ⇒ []
+        }
+      RuleExpr.Seq(items) ⇒
+        items.foldl(fun (cur_ps : List[Nat], item : RuleExpr) ⇒
+          dedup_nats(cur_ps.foldl(fun (acc : List[Nat], p : Nat) ⇒
+            acc ++ eval_rule(f1, pmap, item, toks, p), [])), [pos])
+      RuleExpr.Alt(choices) ⇒
+        dedup_nats(choices.foldl(fun (acc : List[Nat], ch : RuleExpr) ⇒
+          acc ++ eval_rule(f1, pmap, ch, toks, pos), []))
+      RuleExpr.Opt(inner) ⇒
+        dedup_nats([pos] ++ eval_rule(f1, pmap, inner, toks, pos))
+      RuleExpr.Star(inner) ⇒
+        let rem = if toks.length > pos then toks.length - pos else 0
+        let step1 = dedup_nats(eval_rule(f1, pmap, inner, toks, pos).filter(fun (p2 : Nat) ⇒ p2 > pos))
+        eval_star_from(f1, pmap, inner, toks, [pos] ++ step1, step1, rem)
+      RuleExpr.Plus(inner) ⇒
+        let rem = if toks.length > pos then toks.length - pos else 0
+        let step1 = dedup_nats(eval_rule(f1, pmap, inner, toks, pos))
+        let adv = step1.filter(fun (p2 : Nat) ⇒ p2 > pos)
+        eval_star_from(f1, pmap, inner, toks, step1, adv, rem)
+      RuleExpr.SepBy(elem, sep, allow_empty) ⇒
+        let first = eval_rule(f1, pmap, elem, toks, pos)
+        let tail_rule = RuleExpr.Star(RuleExpr.Seq([RuleExpr.Kw(sep), elem]))
+        let full = dedup_nats(first.foldl(fun (acc : List[Nat], p1 : Nat) ⇒
+          acc ++ eval_rule(f1, pmap, tail_rule, toks, p1), []))
+        if allow_empty then dedup_nats([pos] ++ full) else full
+    }
+}
+
+def accepts_grammar(prods : List[Production], start : Symbol, src : String) → Bool {
+  if ¬check_grammar_closed(prods) then false
+  else
+    match lex_lemmy(String.toBytes(src)) {
+      none ⇒ false
+      some(raw_toks) ⇒
+        let toks = filter_effective_newlines(raw_toks)
+        let p0 = skip_nls(toks, 0)
+        let pmap = prods.foldl(fun (m : Map[Symbol, RuleExpr], p : Production) ⇒
+          Map.insert(m, p.name, p.rhs), Map.empty[Symbol, RuleExpr])
+        let fuel = toks.length * 16 + 128
+        let ends = eval_rule(fuel, pmap, RuleExpr.Ref(start), toks, p0)
+        ends.any(fun (pe : Nat) ⇒ skip_nls(toks, pe) == toks.length)
+    }
+}
+
+def accepts_core(src : String) → Bool {
+  accepts_grammar(lemmy_grammar(), .core_program, src)
+}
+
+def accepts_lemmy(src : String) → Bool {
+  accepts_grammar(lemmy_grammar(), .lemmy_file, src)
+}
+
+; 8. Single normative multi-layer grammar (SPEC.md §2, 01-core.md .. 07-targets-and-models.md)
+def nl_sep() → RuleExpr {
+  RuleExpr.Plus(RuleExpr.TokCat(.newline))
+}
+
+def item_list(elem : RuleExpr, allow_empty : Bool) → RuleExpr {
+  let body = RuleExpr.Seq([elem, RuleExpr.Star(RuleExpr.Seq([nl_sep(), elem]))])
+  if allow_empty then RuleExpr.Opt(body) else body
+}
+
+def field_list(elem : RuleExpr, allow_empty : Bool) → RuleExpr {
+  let sep = RuleExpr.Plus(RuleExpr.Alt([RuleExpr.TokCat(.newline), RuleExpr.Kw(",")]))
+  let body = RuleExpr.Seq([elem, RuleExpr.Star(RuleExpr.Seq([sep, elem])), RuleExpr.Opt(RuleExpr.Kw(","))])
+  if allow_empty then RuleExpr.Opt(body) else body
+}
+
+def match_arm_list() → RuleExpr {
+  let sep = RuleExpr.Alt([
+    RuleExpr.Seq([RuleExpr.Plus(RuleExpr.Alt([RuleExpr.TokCat(.newline), RuleExpr.Kw(",")])), RuleExpr.Opt(RuleExpr.Kw("|"))]),
+    RuleExpr.Kw("|")
+  ])
+  RuleExpr.Seq([
+    RuleExpr.Opt(RuleExpr.Kw("|")),
+    RuleExpr.Ref(.match_arm),
+    RuleExpr.Star(RuleExpr.Seq([sep, RuleExpr.Ref(.match_arm)])),
+    RuleExpr.Opt(RuleExpr.Kw(","))
+  ])
+}
+
+def core_bin_mnemonics() → List[String] {
+  [
+    "add", "sub", "mul", "add.nuw", "sub.nuw", "mul.nuw", "add.nsw", "sub.nsw", "mul.nsw",
+    "uadd.sat", "usub.sat", "sadd.sat", "ssub.sat",
+    "udiv", "udiv.exact", "urem", "sdiv", "sdiv.exact", "srem",
+    "umin", "umax", "smin", "smax", "and", "or", "xor",
+    "shl", "lshr", "lshr.exact", "ashr", "ashr.exact", "shl.mask", "lshr.mask", "ashr.mask",
+    "fhw.add", "fhw.sub", "fhw.mul", "fhw.div", "fhw.rem", "fhw.min", "fhw.max",
+    "fhw.fast.add", "fhw.fast.sub", "fhw.fast.mul", "fhw.fast.div",
+    "fhw.fast.rem", "fhw.fast.min", "fhw.fast.max"
+  ]
+}
+
+def core_un_mnemonics() → List[String] {
+  [
+    "not", "ctpop", "clz", "ctz", "bswap", "bitreverse",
+    "fhw.neg", "fhw.abs", "fhw.sqrt",
+    "fhw.fast.sqrt", "fhw.fast.rcp", "fhw.fast.rsqrt",
+    "fhw.fast.sin", "fhw.fast.cos", "fhw.fast.exp2", "fhw.fast.log2"
+  ]
+}
+
+def core_ovf_mnemonics() → List[String] {
+  ["uadd.ovf", "usub.ovf", "umul.ovf", "sadd.ovf", "ssub.ovf", "smul.ovf"]
+}
+
+def core_conv_mnemonics() → List[String] {
+  [
+    "trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr",
+    "fhw.fptrunc", "fhw.fpext", "fhw.uitofp", "fhw.sitofp",
+    "fhw.fptoui", "fhw.fptosi", "fhw.fptoui.sat", "fhw.fptosi.sat"
+  ]
+}
+
+def core_reduce_mnemonics() → List[String] {
+  [
+    "reduce.add", "reduce.and", "reduce.or", "reduce.xor",
+    "reduce.umin", "reduce.umax", "reduce.smin", "reduce.smax",
+    "fhw.reduce.add.tree", "fhw.fast.reduce.add"
+  ]
+}
+
+def reserved_stmt_kws() → List[String] {
+  [
+    "jmp", "br", "switch", "ret", "become", "trap", "unreachable",
+    "resume", "unwind", "unwind.resume", "close", "else", "catch", "cleanup",
+    "demand", "def", "fn", "shell", "type", "struct", "enum", "theorem", "proof",
+    "place", "impl", "resource", "capability", "handler", "form", "global", "extern",
+    "include", "slot"
+  ]
+}
+
+def jux_excluded_kws() → List[String] {
+  reserved_stmt_kws() ++ [
+    "let", "var", "return", "while", "for", "defer", "assert", "break", "continue",
+    "if", "match", "fun",
+    "where", "requires", "ensures", "decreases", "commits", "give", "take",
+    "mask", "ghost", "lin", "borrow", "inv", "refines", "fills", "under",
+    "with", "meets", "needs", "by", "using", "as", "to", "then", "else",
+    "in", "for", "models", "preordered", "sealed", "ends", "handle",
+    "collapse", "on", "start", "while", "from", "no",
+    "mod", "rem", "urem", "srem"
+  ]
+}
+
+def ssa_seq(xs : List[RuleExpr], omit_ty : Bool, tail_r : RuleExpr) → RuleExpr {
+  if omit_ty then RuleExpr.Seq(xs ++ [tail_r]) else RuleExpr.Seq(xs)
+}
+
+def ssa_instr_body(ty_r : RuleExpr, op_r : RuleExpr, omit_ty : Bool, tail_r : RuleExpr) → List[RuleExpr] {
+  let align_val =
+    if omit_ty then RuleExpr.Alt([RuleExpr.TokCat(.int_lit), RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.term), RuleExpr.Kw(")")])])
+    else RuleExpr.TokCat(.int_lit)
+  let opt_align = RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(","), RuleExpr.Kw("align"), align_val]))
+  let opt_ty = if omit_ty then RuleExpr.Opt(ty_r) else ty_r
+  let opt_ty_comma =
+    if omit_ty then RuleExpr.Opt(RuleExpr.Seq([ty_r, RuleExpr.Kw(",")]))
+    else RuleExpr.Seq([ty_r, RuleExpr.Kw(",")])
+  let opt_ty_optc =
+    if omit_ty then RuleExpr.Opt(RuleExpr.Seq([ty_r, RuleExpr.Opt(RuleExpr.Kw(","))]))
+    else RuleExpr.Seq([ty_r, RuleExpr.Opt(RuleExpr.Kw(","))])
+  let const_init = if omit_ty then RuleExpr.Ref(.term) else RuleExpr.Ref(.core_const_init)
+  let fld_idx =
+    if omit_ty then RuleExpr.Alt([RuleExpr.TokCat(.int_lit), RuleExpr.TokCat(.symbol_lit)])
+    else RuleExpr.TokCat(.int_lit)
+  let shuf_idx = if omit_ty then RuleExpr.Ref(.term) else RuleExpr.TokCat(.int_lit)
+  [
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.KwIn(core_bin_mnemonics()), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.KwIn(core_un_mnemonics()), opt_ty, op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(","), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.KwIn(core_ovf_mnemonics()), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("icmp"), RuleExpr.KwIn(["eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"]), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("fhw.cmp"), RuleExpr.KwIn(["oeq", "one", "olt", "ole", "ogt", "oge", "ord", "uno", "ueq", "une", "ult", "ule", "ugt", "uge"]), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.KwIn(core_conv_mnemonics()), opt_ty, op_r, RuleExpr.Kw("to"), ty_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("bitpack"), opt_ty, op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("bitunpack"), opt_ty, op_r, RuleExpr.Kw("to"), ty_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("select"), opt_ty, op_r, RuleExpr.Kw(","), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("fhw.fma"), opt_ty, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("const"), ty_r, const_init], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("addr"), RuleExpr.TokCat(.sym_name)], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("ptradd"), op_r, RuleExpr.Kw(","), op_r, RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(","), RuleExpr.Kw("scale"), align_val]))], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("fieldptr"), ty_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), fld_idx], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("elemptr"), opt_ty_comma, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("extractvalue"), opt_ty_optc, op_r, RuleExpr.Kw(","), fld_idx], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("insertvalue"), opt_ty_optc, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), fld_idx], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("splat"), opt_ty, op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("extractelement"), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("insertelement"), opt_ty, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("shuffle"), opt_ty, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","),
+      RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.SepBy(shuf_idx, ",", false), RuleExpr.Kw("⟩")]),
+        RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(shuf_idx, ",", false), RuleExpr.Kw("]")])
+      ])], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.KwIn(core_reduce_mnemonics()), opt_ty, op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("fhw.reduce.add.seq"), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("alloca"), ty_r, opt_align], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("load"), opt_ty_comma, op_r, opt_align], omit_ty, tail_r),
+    ssa_seq([RuleExpr.Kw("store"), opt_ty, op_r, RuleExpr.Kw(","), op_r, opt_align], omit_ty, tail_r),
+    ssa_seq([RuleExpr.Kw("prefetch"), RuleExpr.KwIn(["read", "write"]), RuleExpr.KwIn(["L1", "L2", "L3", "stream"]), RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("load.io"), opt_ty_comma, op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.Kw("store.io"), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.KwIn(["load.mask", "gather"]), opt_ty_comma, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), op_r, opt_align], omit_ty, tail_r),
+    ssa_seq([RuleExpr.KwIn(["store.mask", "scatter"]), opt_ty, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), op_r, opt_align], omit_ty, tail_r),
+    ssa_seq([RuleExpr.KwIn(["memcpy", "memset"]), op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("atomic.load"), RuleExpr.Ref(.mem_ord), opt_ty_comma, op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.Kw("atomic.store"), RuleExpr.Ref(.mem_ord), opt_ty, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("atomic.rmw"), RuleExpr.Ref(.mem_ord), RuleExpr.KwIn(["xchg", "add", "sub", "and", "nand", "or", "xor", "smin", "smax", "umin", "umax"]), opt_ty_comma, op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(","), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("atomic.cmpxchg"), RuleExpr.Ref(.mem_ord), RuleExpr.Ref(.mem_ord), opt_ty_comma, op_r, RuleExpr.Kw(","), op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.Kw("atomic.fence"), RuleExpr.Ref(.mem_ord)], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("thread.spawn"), op_r, RuleExpr.Kw(","), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("thread.join"), op_r], omit_ty, tail_r),
+    ssa_seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.TokCat(.arch_op),
+      RuleExpr.Kw("("), RuleExpr.SepBy(ty_r, ",", true), RuleExpr.Kw(")"),
+      RuleExpr.Kw("→"), ty_r,
+      RuleExpr.Kw("("), RuleExpr.SepBy(op_r, ",", true), RuleExpr.Kw(")")], omit_ty, tail_r)
+  ]
+}
+
+def lemmy_grammar() → List[Production] {
+  let signed_int = RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Kw("-")), RuleExpr.TokCat(.int_lit)])
+  let signed_flt = RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Kw("-")), RuleExpr.TokCat(.float_lit)])
+  [
+    ; Common attributes and ABI tags (01-core.md §1.1)
+    Production { name := .align_attr, rhs := RuleExpr.Seq([RuleExpr.Kw("@align"), RuleExpr.Kw("("), RuleExpr.TokCat(.int_lit), RuleExpr.Kw(")")]) },
+    Production { name := .fn_attr, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("@inline"), RuleExpr.Kw("("), RuleExpr.Kw("always"), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("@inline"), RuleExpr.Kw("("), RuleExpr.Kw("never"), RuleExpr.Kw(")")])
+    ]) },
+    Production { name := .blk_attr, rhs := RuleExpr.Kw("@cold") },
+    Production { name := .abi_tag, rhs := RuleExpr.StrEq("C") },
+
+    ; Layer 1: Erased Core IR (.core, 01-core.md §1.1–§1.4)
+    Production { name := .core_program, rhs := item_list(RuleExpr.Ref(.core_decl), true) },
+    Production { name := .core_decl, rhs := RuleExpr.Alt([
+      RuleExpr.Ref(.core_global), RuleExpr.Ref(.core_fn), RuleExpr.Ref(.core_extern), RuleExpr.Ref(.core_arch_def)
+    ]) },
+    Production { name := .core_global, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("global"), RuleExpr.TokCat(.sym_name), RuleExpr.Kw(":"), RuleExpr.Ref(.core_type),
+      RuleExpr.KwIn(["const", "mut"]), RuleExpr.Opt(RuleExpr.Ref(.align_attr)),
+      RuleExpr.Kw("="), RuleExpr.Ref(.core_global_init)
+    ]) },
+    Production { name := .core_fn, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("export"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)), RuleExpr.TokCat(.str_lit)])),
+      RuleExpr.Star(RuleExpr.Ref(.fn_attr)), RuleExpr.Kw("fn"), RuleExpr.TokCat(.sym_name),
+      RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_param), ",", true), RuleExpr.Kw(")"),
+      RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", true), RuleExpr.Kw(")"),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.core_block), false))
+    ]) },
+    Production { name := .core_extern, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("extern"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)), RuleExpr.TokCat(.str_lit),
+      RuleExpr.Kw("fn"), RuleExpr.TokCat(.sym_name),
+      RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_param), ",", true), RuleExpr.Kw(")"),
+      RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", true), RuleExpr.Kw(")")
+    ]) },
+    Production { name := .core_arch_def, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("arch_def"), RuleExpr.TokCat(.path),
+      RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_param), ",", true), RuleExpr.Kw(")"),
+      RuleExpr.Kw("→"), RuleExpr.Ref(.core_type),
+      RuleExpr.BodyBlock(RuleExpr.Ref(.core_arch_expr))
+    ]) },
+    Production { name := .core_arch_expr, rhs := RuleExpr.Alt([
+      RuleExpr.TokCat(.ssa_name),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("const"), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_const_init)]),
+      RuleExpr.Seq([RuleExpr.KwIn(core_bin_mnemonics()), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","), RuleExpr.Ref(.core_arch_expr)]),
+      RuleExpr.Seq([RuleExpr.KwIn(core_un_mnemonics()), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr)]),
+      RuleExpr.Seq([RuleExpr.Kw("icmp"), RuleExpr.KwIn(["eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"]),
+        RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","), RuleExpr.Ref(.core_arch_expr)]),
+      RuleExpr.Seq([RuleExpr.KwIn(core_conv_mnemonics()), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw("to"), RuleExpr.Ref(.core_type)]),
+      RuleExpr.Seq([RuleExpr.Kw("select"), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","),
+        RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","), RuleExpr.Ref(.core_arch_expr)]),
+      RuleExpr.Seq([RuleExpr.Kw("extractelement"), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","), RuleExpr.Ref(.core_arch_expr)]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.SepBy(RuleExpr.Ref(.core_arch_expr), ",", false), RuleExpr.Kw("⟩")]),
+      RuleExpr.Seq([RuleExpr.KwIn(core_reduce_mnemonics()), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr)]),
+      RuleExpr.Seq([RuleExpr.Kw("fhw.fma"), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","), RuleExpr.Ref(.core_arch_expr), RuleExpr.Kw(","), RuleExpr.Ref(.core_arch_expr)])
+    ]) },
+    Production { name := .core_param, rhs := RuleExpr.Seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(":"), RuleExpr.Ref(.core_type)]) },
+    Production { name := .core_block, rhs := RuleExpr.Seq([
+      RuleExpr.TokCat(.ident),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_param), ",", true), RuleExpr.Kw(")")])),
+      RuleExpr.Opt(RuleExpr.Ref(.blk_attr)), RuleExpr.Kw(":"),
+      RuleExpr.Opt(nl_sep()),
+      RuleExpr.Star(RuleExpr.Seq([RuleExpr.Ref(.core_instr), nl_sep()])),
+      RuleExpr.Ref(.core_term)
+    ]) },
+    Production { name := .core_type, rhs := RuleExpr.Alt([
+      RuleExpr.KwIn(["i1", "i8", "i16", "i32", "i64", "i128", "iptr", "f32", "f64", "ptr"]),
+      RuleExpr.Seq([RuleExpr.Kw("fnptr"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)),
+        RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", true), RuleExpr.Kw(")"),
+        RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", true), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.TokCat(.int_lit), RuleExpr.Kw("×"), RuleExpr.Ref(.core_type), RuleExpr.Kw("⟩")]),
+      RuleExpr.Seq([RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.core_field_type), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("packed"), RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.TokCat(.int_lit), RuleExpr.Kw("×"), RuleExpr.Ref(.core_type), RuleExpr.Kw("]")])
+    ]) },
+    Production { name := .core_field_type, rhs := RuleExpr.Seq([RuleExpr.Ref(.core_type), RuleExpr.Opt(RuleExpr.Ref(.align_attr))]) },
+    Production { name := .core_const_init, rhs := RuleExpr.Alt([
+      RuleExpr.KwIn(["zero", "null", "true", "false"]),
+      signed_int, signed_flt, RuleExpr.TokCat(.str_lit),
+      RuleExpr.Seq([RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.core_const_init), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.core_const_init), ",", false), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.SepBy(RuleExpr.Ref(.core_const_init), ",", false), RuleExpr.Kw("⟩")])
+    ]) },
+    Production { name := .core_global_init, rhs := RuleExpr.Alt([
+      RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.core_const_init),
+      RuleExpr.Seq([RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.core_global_init), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.core_global_init), ",", false), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.SepBy(RuleExpr.Ref(.core_global_init), ",", false), RuleExpr.Kw("⟩")])
+    ]) },
+    Production { name := .core_operand, rhs := RuleExpr.Alt([RuleExpr.TokCat(.ssa_name), RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.core_const_init)]) },
+    Production { name := .mem_ord, rhs := RuleExpr.KwIn(["relaxed", "acquire", "release", "acq_rel", "seq_cst"]) },
+    Production { name := .core_instr, rhs := RuleExpr.Alt(
+      ssa_instr_body(RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_operand), false, RuleExpr.Eps) ++ [
+        RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Seq([RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw("=")])),
+          RuleExpr.Kw("call"), RuleExpr.TokCat(.sym_name), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_operand), ",", true), RuleExpr.Kw(")")]),
+        RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Seq([RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw("=")])),
+          RuleExpr.Kw("call.ind"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)),
+          RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", true), RuleExpr.Kw(")"),
+          RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_type), ",", true), RuleExpr.Kw(")"),
+          RuleExpr.Ref(.core_operand), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_operand), ",", true), RuleExpr.Kw(")")])
+      ]) },
+    Production { name := .core_term, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("jmp"), RuleExpr.Ref(.core_edge)]),
+      RuleExpr.Seq([RuleExpr.Kw("br"), RuleExpr.Ref(.core_operand), RuleExpr.Kw(","), RuleExpr.Ref(.core_edge), RuleExpr.Kw(","), RuleExpr.Ref(.core_edge)]),
+      RuleExpr.Seq([RuleExpr.Kw("switch"), RuleExpr.Ref(.core_type), RuleExpr.Ref(.core_operand), RuleExpr.Kw(","), RuleExpr.Kw("default"), RuleExpr.Ref(.core_edge),
+        RuleExpr.Kw(","), RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Seq([signed_int, RuleExpr.Kw(":"), RuleExpr.Ref(.core_edge)]), ",", true), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("ret"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_operand), ",", true), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("become"), RuleExpr.TokCat(.sym_name), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_operand), ",", true), RuleExpr.Kw(")")]),
+      RuleExpr.KwIn(["trap", "unreachable"])
+    ]) },
+    Production { name := .core_edge, rhs := RuleExpr.Seq([
+      RuleExpr.TokCat(.ident),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.core_operand), ",", true), RuleExpr.Kw(")")]))
+    ]) },
+
+    ; Layer 2: Pure & Proof Stratum (05-proofs-and-evidence.md §5.1)
+    Production { name := .static_params, rhs := RuleExpr.Star(RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("static"), RuleExpr.Plus(RuleExpr.Ref(.static_binder))]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.TokCat(.ident), RuleExpr.Kw(":")])), RuleExpr.Ref(.term), RuleExpr.Kw("]")])
+    ])) },
+    Production { name := .static_binder, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("("),
+      RuleExpr.SepBy(RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Kw("ghost")), RuleExpr.TokCat(.ident), RuleExpr.Kw(":"), RuleExpr.Ref(.term)]), ",", false),
+      RuleExpr.Kw(")")
+    ]) },
+    Production { name := .type_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Kw("packed")), RuleExpr.Kw("type"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.BodyBlock(RuleExpr.Seq([
+        field_list(RuleExpr.Ref(.field_decl), true),
+        RuleExpr.Opt(RuleExpr.TokCat(.newline)),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("where"), RuleExpr.Ref(.term)]))
+      ]))
+    ]) },
+    Production { name := .field_decl, rhs := RuleExpr.Seq([RuleExpr.TokCat(.ident), RuleExpr.Kw(":"), RuleExpr.Ref(.term), RuleExpr.Opt(RuleExpr.Ref(.align_attr))]) },
+    Production { name := .enum_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("enum"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.BodyBlock(field_list(RuleExpr.Ref(.variant_decl), true))
+    ]) },
+    Production { name := .variant_decl, rhs := RuleExpr.Seq([
+      RuleExpr.TokCat(.ident),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("),
+        RuleExpr.SepBy(RuleExpr.Alt([RuleExpr.Ref(.pure_param), RuleExpr.Ref(.term)]), ",", true),
+        RuleExpr.Kw(")")])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("where"), RuleExpr.Ref(.term)]))
+    ]) },
+    Production { name := .def_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Kw("opaque")), RuleExpr.Kw("def"), RuleExpr.TokCat(.path), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Kw("→"), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("requires"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ensures"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("decreases"), RuleExpr.Ref(.term)])),
+      RuleExpr.Ref(.block)
+    ]) },
+    Production { name := .thm_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("theorem"), RuleExpr.TokCat(.path), RuleExpr.Ref(.static_params),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")")])),
+      RuleExpr.Kw(":"), RuleExpr.Ref(.term), RuleExpr.Kw("by"), RuleExpr.Ref(.proof)
+    ]) },
+    Production { name := .proof_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("proof"), RuleExpr.Alt([RuleExpr.TokCat(.sym_name), RuleExpr.TokCat(.path)]),
+      RuleExpr.Alt([RuleExpr.Seq([RuleExpr.Kw("by"), RuleExpr.Ref(.proof)]), RuleExpr.Ref(.block)])
+    ]) },
+    Production { name := .binder_name, rhs := RuleExpr.Alt([RuleExpr.TokCat(.ident), RuleExpr.TokCat(.sym_name), RuleExpr.TokCat(.ssa_name)]) },
+    Production { name := .param_list, rhs := RuleExpr.SepBy(RuleExpr.Ref(.pure_param), ",", true) },
+    Production { name := .pure_param, rhs := RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Kw("mut")), RuleExpr.Ref(.binder_name), RuleExpr.Kw(":"), RuleExpr.Ref(.term)]) },
+    Production { name := .fun_param, rhs := RuleExpr.Seq([RuleExpr.Ref(.binder_name), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)]))]) },
+    Production { name := .field_init, rhs := RuleExpr.Seq([RuleExpr.TokCat(.ident), RuleExpr.Kw(":="), RuleExpr.Ref(.term)]) },
+    Production { name := .pat, rhs := RuleExpr.SepBy(RuleExpr.Ref(.pat_atom), "::", false) },
+    Production { name := .pat_atom, rhs := RuleExpr.Alt([
+      RuleExpr.KwIn(["_", "true", "false"]),
+      signed_int, RuleExpr.TokCat(.str_lit), RuleExpr.TokCat(.symbol_lit), RuleExpr.TokCat(.ssa_name),
+      RuleExpr.Seq([RuleExpr.TokCat(.path), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.pat), ",", true), RuleExpr.Kw(")")]))]),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.pat), ",", true), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.pat), ",", true), RuleExpr.Kw("]")])
+    ]) },
+    Production { name := .term, rhs := RuleExpr.Seq([
+      RuleExpr.Star(RuleExpr.KwIn(["¬", "-f", "-", "~", "!", "▷", "*"])),
+      RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("let"), RuleExpr.Ref(.pat), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)])),
+          RuleExpr.Kw("="), RuleExpr.Ref(.term), RuleExpr.TokCat(.line_break), RuleExpr.Ref(.term)]),
+        RuleExpr.Seq([RuleExpr.Kw("if"), RuleExpr.Ref(.term), RuleExpr.Kw("then"), RuleExpr.Ref(.term), RuleExpr.Kw("else"), RuleExpr.Ref(.term)]),
+        RuleExpr.Seq([RuleExpr.Kw("fun"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.fun_param), ",", true), RuleExpr.Kw(")"), RuleExpr.Kw("⇒"), RuleExpr.Ref(.term)]),
+        RuleExpr.Seq([RuleExpr.KwIn(["∀", "∃"]), RuleExpr.Ref(.quant_binders), RuleExpr.Kw(","), RuleExpr.Ref(.term)]),
+        RuleExpr.Ref(.fn_sig_type),
+        RuleExpr.Seq([
+          RuleExpr.Ref(.term_postfix),
+          RuleExpr.Opt(RuleExpr.Alt([
+            RuleExpr.Seq([
+              RuleExpr.Alt([
+                RuleExpr.TokCat(.op_tok),
+                RuleExpr.Seq([RuleExpr.KwIn(["↦", "↦ₐ", "↦□"]),
+                  RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("}")])),
+                  RuleExpr.Ref(.term_atom),
+                  RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("]")]))])
+              ]),
+              RuleExpr.Ref(.term)
+            ]),
+            RuleExpr.Seq([RuleExpr.Kw("?"), RuleExpr.Ref(.term), RuleExpr.Kw(":"), RuleExpr.Ref(.term)])
+          ]))
+        ])
+      ])
+    ]) },
+    Production { name := .fn_sig_type, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("("),
+      RuleExpr.SepBy(RuleExpr.Alt([RuleExpr.Ref(.fn_param), RuleExpr.Ref(.demand_param), RuleExpr.Ref(.pure_param)]), ",", true),
+      RuleExpr.Kw(")"),
+      RuleExpr.Ref(.fn_ghost_lin),
+      RuleExpr.Kw("→"),
+      RuleExpr.Alt([RuleExpr.Kw("never"), RuleExpr.Ref(.demand_ret)]),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)]))
+    ]) },
+    Production { name := .jux_arg, rhs := RuleExpr.Alt([
+      RuleExpr.NotKw(jux_excluded_kws(), RuleExpr.TokCat(.ident)),
+      RuleExpr.TokCat(.ssa_name),
+      RuleExpr.TokCat(.meta_name),
+      RuleExpr.TokCat(.symbol_lit),
+      RuleExpr.TokCat(.int_lit),
+      RuleExpr.Kw("?"),
+      RuleExpr.Seq([RuleExpr.Kw("⌜"), RuleExpr.Ref(.term), RuleExpr.Kw("⌝")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟦"), RuleExpr.Ref(.term), RuleExpr.Kw("⟧")])
+    ]) },
+    Production { name := .term_postfix, rhs := RuleExpr.Seq([
+      RuleExpr.Ref(.term_atom),
+      RuleExpr.Star(RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("."), RuleExpr.Alt([RuleExpr.TokCat(.ident), RuleExpr.TokCat(.int_lit)])]),
+        RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("]")]),
+        RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")")]),
+        RuleExpr.Ref(.align_attr),
+        RuleExpr.Ref(.jux_arg)
+      ]))
+    ]) },
+    Production { name := .term_atom, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("match"), RuleExpr.Ref(.term),
+        RuleExpr.BodyBlock(match_arm_list())]),
+      RuleExpr.Seq([RuleExpr.Kw("with"), RuleExpr.SepBy(RuleExpr.Ref(.handler_expr), ",", false), RuleExpr.Ref(.block)]),
+      RuleExpr.Seq([RuleExpr.Kw("⌜"), RuleExpr.Ref(.term), RuleExpr.Kw("⌝")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟦"), RuleExpr.Ref(.term), RuleExpr.Kw("⟧")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Ref(.term_atom), RuleExpr.Kw("×"), RuleExpr.Ref(.term)]),
+        RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true)
+      ]), RuleExpr.Kw("⟩")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.Ref(.term_atom), RuleExpr.Kw("×"), RuleExpr.Ref(.term), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("packed"), RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("fnptr"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)),
+        RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw(")"),
+        RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.TokCat(.path), RuleExpr.Kw("{"), field_list(RuleExpr.Ref(.field_init), true), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("{"),
+        RuleExpr.Ref(.binder_name), RuleExpr.Kw(":"), RuleExpr.Ref(.term),
+        RuleExpr.Kw("|"), RuleExpr.Ref(.term), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("{"),
+        RuleExpr.Ref(.term_postfix),
+        RuleExpr.Kw("with"), field_list(RuleExpr.Ref(.field_init), false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("{"),
+        RuleExpr.SepBy(RuleExpr.Seq([RuleExpr.Ref(.term), RuleExpr.Opt(RuleExpr.Ref(.align_attr))]), ",", true),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("|"), RuleExpr.TokCat(.ident)])),
+        RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.KwIn(["mut", "consume"]), RuleExpr.Ref(.binder_name),
+        RuleExpr.Kw(":"), RuleExpr.Ref(.term),
+        RuleExpr.Star(RuleExpr.Seq([RuleExpr.Kw(","), RuleExpr.Alt([RuleExpr.Ref(.demand_param), RuleExpr.Ref(.pure_param)])])),
+        RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Ref(.term),
+        RuleExpr.Alt([
+          RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term), RuleExpr.Star(RuleExpr.Seq([RuleExpr.Kw(","), RuleExpr.Alt([RuleExpr.Ref(.demand_param), RuleExpr.Ref(.pure_param)])]))]),
+          RuleExpr.Star(RuleExpr.Seq([RuleExpr.Kw(","), RuleExpr.Ref(.term)]))
+        ])])), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("@"), RuleExpr.Kw("("), RuleExpr.Ref(.term), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("cpu.has"), RuleExpr.TokCat(.path)]),
+      RuleExpr.Ref(.lower_expr),
+      RuleExpr.KwIn(["⊤", "∅", "emp", "true", "false", "null", "zero", "_", "?"]),
+      RuleExpr.NotKw(reserved_stmt_kws(), RuleExpr.TokCat(.ident)),
+      RuleExpr.TokCat(.ssa_name), RuleExpr.TokCat(.sym_name),
+      RuleExpr.TokCat(.meta_name), RuleExpr.TokCat(.symbol_lit), RuleExpr.TokCat(.int_lit),
+      RuleExpr.TokCat(.float_lit), RuleExpr.TokCat(.str_lit)
+    ]) },
+    Production { name := .match_arm, rhs := RuleExpr.Seq([
+      RuleExpr.SepBy(RuleExpr.Ref(.pat), "|", false), RuleExpr.Kw("⇒"),
+      RuleExpr.Alt([RuleExpr.Ref(.block), RuleExpr.Ref(.term)])
+    ]) },
+    Production { name := .proof, rhs := RuleExpr.Alt([RuleExpr.Ref(.block), RuleExpr.Ref(.tactic_block_call), RuleExpr.Ref(.term)]) },
+    Production { name := .calc_step, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Kw("_")),
+      RuleExpr.Opt(RuleExpr.TokCat(.op_tok)),
+      RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([
+        RuleExpr.TokCat(.op_tok),
+        RuleExpr.Ref(.term)
+      ])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("by"), RuleExpr.Ref(.proof)]))
+    ]) },
+    Production { name := .tactic_body, rhs := RuleExpr.BodyBlock(RuleExpr.Alt([
+      match_arm_list(),
+      item_list(RuleExpr.Ref(.calc_step), false),
+      item_list(RuleExpr.Ref(.fn_stmt), true)
+    ])) },
+    Production { name := .tactic_block_call, rhs := RuleExpr.Seq([
+      RuleExpr.NotKw(["let", "var", "return", "while", "for", "defer", "assert", "break", "continue", "if", "match", "with", "open"], RuleExpr.TokCat(.path)),
+      RuleExpr.Alt([
+        RuleExpr.Seq([
+          RuleExpr.TokCat(.hash_pin),
+          RuleExpr.Star(RuleExpr.Alt([
+            RuleExpr.Ref(.jux_arg),
+            RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")")]),
+            RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw("]")]),
+            RuleExpr.Kw(",")
+          ])),
+          RuleExpr.Opt(RuleExpr.Ref(.tactic_body))
+        ]),
+        RuleExpr.Seq([
+          RuleExpr.Star(RuleExpr.Alt([
+            RuleExpr.Ref(.jux_arg),
+            RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")")]),
+            RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw("]")]),
+            RuleExpr.Kw(",")
+          ])),
+          RuleExpr.Ref(.tactic_body)
+        ])
+      ])
+    ]) },
+
+    ; Layer 3: Demands, Shells, Bundles, Choices, and Traces (06-demands-and-shells.md)
+    Production { name := .demand_decl, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("demand"), RuleExpr.Opt(RuleExpr.Kw("packed")), RuleExpr.Kw("type"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+        RuleExpr.Opt(RuleExpr.BodyBlock(RuleExpr.Seq([
+          field_list(RuleExpr.Ref(.field_decl), true),
+          RuleExpr.Opt(RuleExpr.Alt([RuleExpr.TokCat(.newline), RuleExpr.Kw(",")])),
+          RuleExpr.Opt(RuleExpr.Kw("..")),
+          RuleExpr.Opt(RuleExpr.TokCat(.newline)),
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("where"), RuleExpr.Ref(.term)]))
+        ])))]),
+      RuleExpr.Seq([RuleExpr.Kw("demand"), RuleExpr.Kw("enum"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+        RuleExpr.Opt(RuleExpr.BodyBlock(RuleExpr.Seq([
+          field_list(RuleExpr.Ref(.variant_decl), true),
+          RuleExpr.Opt(RuleExpr.Alt([RuleExpr.TokCat(.newline), RuleExpr.Kw(",")])),
+          RuleExpr.Opt(RuleExpr.Kw(".."))
+        ])))]),
+      RuleExpr.Seq([RuleExpr.Kw("demand"), RuleExpr.Kw("bundle"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+        RuleExpr.Kw("models"), RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("demand"), RuleExpr.Kw("def"), RuleExpr.TokCat(.path), RuleExpr.Ref(.static_params),
+        RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Kw("→"), RuleExpr.Ref(.term),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("requires"), RuleExpr.Ref(.term)])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ensures"), RuleExpr.Ref(.term)]))]),
+      RuleExpr.Seq([
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("export"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)), RuleExpr.TokCat(.str_lit)])),
+        RuleExpr.Star(RuleExpr.Ref(.fn_attr)), RuleExpr.Kw("demand"), RuleExpr.Kw("fn"), RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.static_params),
+        RuleExpr.Kw("("), RuleExpr.Ref(.demand_params), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_ghost_lin),
+        RuleExpr.Kw("→"), RuleExpr.Ref(.demand_ret), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+        RuleExpr.Ref(.fn_clauses),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("refines"), RuleExpr.Ref(.term),
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("under"), RuleExpr.TokCat(.path)])),
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("with"), RuleExpr.SepBy(RuleExpr.Ref(.handler_expr), ",", false)]))])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("meets"), RuleExpr.SepBy(RuleExpr.Ref(.gate), ",", false)]))]),
+      RuleExpr.Seq([
+        RuleExpr.Kw("demand"), RuleExpr.Ref(.term),
+        RuleExpr.Star(RuleExpr.Seq([RuleExpr.KwIn(["∀", "∃"]), RuleExpr.Ref(.quant_binders)])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("where"), RuleExpr.Ref(.term)])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("needs"), RuleExpr.Alt([RuleExpr.Kw("proved"), RuleExpr.Ref(.fuzz_gate)])]))
+      ])
+    ]) },
+    Production { name := .quant_binders, rhs := RuleExpr.SepBy(RuleExpr.Ref(.quant_binder), ",", false) },
+    Production { name := .quant_binder, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Ref(.pat), RuleExpr.Kw("∈"), RuleExpr.Ref(.term)]),
+      RuleExpr.Seq([RuleExpr.Ref(.binder_name), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)]))]),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")")])
+    ]) },
+    Production { name := .demand_params, rhs := RuleExpr.SepBy(RuleExpr.Ref(.demand_param), ",", true) },
+    Production { name := .demand_param, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Opt(RuleExpr.KwIn(["mut", "consume"])), RuleExpr.TokCat(.ident),
+        RuleExpr.Kw(":"), RuleExpr.Ref(.term), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("as"), RuleExpr.Ref(.term)]))]),
+      RuleExpr.Ref(.fn_param)
+    ]) },
+    Production { name := .demand_ret, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("ret"), RuleExpr.Kw("("), RuleExpr.Ref(.fn_params), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_ghost_lin)]),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.demand_params), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Ref(.term), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("as"), RuleExpr.Ref(.term)]))])
+    ]) },
+    Production { name := .row, rhs := RuleExpr.Alt([
+      RuleExpr.Kw("_"),
+      RuleExpr.Seq([
+        RuleExpr.Kw("{"),
+        RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("|"), RuleExpr.TokCat(.ident)])),
+        RuleExpr.Kw("}")
+      ])
+    ]) },
+    Production { name := .handler_expr, rhs := RuleExpr.Seq([
+      RuleExpr.TokCat(.sym_name),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")")]))
+    ]) },
+    Production { name := .arg_expr, rhs := RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Kw("mut")), RuleExpr.Ref(.term)]) },
+    Production { name := .fuzz_gate, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("🎲"),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.fuzz_opt), ",", false), RuleExpr.Kw(")")]))
+    ]) },
+    Production { name := .fuzz_opt, rhs := RuleExpr.Seq([RuleExpr.KwIn(["samples", "seed", "gen"]), RuleExpr.Kw(":="), RuleExpr.Ref(.term)]) },
+    Production { name := .gate, rhs := RuleExpr.Alt([
+      RuleExpr.KwIn(["safe", "proved", "no_trap", "verified_codegen", "total", "low_level"]),
+      RuleExpr.Seq([RuleExpr.Kw("no"), RuleExpr.Kw("⚠️")]),
+      RuleExpr.Ref(.fuzz_gate)
+    ]) },
+    Production { name := .shell_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Kw("total")), RuleExpr.Kw("shell"), RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Kw("→"), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("requires"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ensures"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("decreases"), RuleExpr.Ref(.term)])),
+      RuleExpr.Ref(.block)
+    ]) },
+    Production { name := .block, rhs := RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.shell_stmt), true)) },
+    Production { name := .shell_stmt, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("let"), RuleExpr.Ref(.pat), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)])), RuleExpr.Kw("="), RuleExpr.Ref(.term)]),
+      RuleExpr.Seq([RuleExpr.Kw("var"), RuleExpr.TokCat(.ident), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)])), RuleExpr.Kw("="), RuleExpr.Ref(.term)]),
+      RuleExpr.Seq([RuleExpr.Kw("slot"), RuleExpr.TokCat(.ssa_name), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)])), RuleExpr.Kw("="), RuleExpr.Ref(.term)]),
+      RuleExpr.Seq([RuleExpr.Kw("*"), RuleExpr.Ref(.term_postfix), RuleExpr.KwIn(["=", "+=", "-=", "*="]), RuleExpr.Ref(.term)]),
+      RuleExpr.Seq([RuleExpr.Ref(.lval), RuleExpr.KwIn(["=", "+=", "-=", "*="]), RuleExpr.Ref(.term)]),
+      RuleExpr.Ref(.if_stmt),
+      RuleExpr.Seq([RuleExpr.Kw("while"), RuleExpr.Ref(.term), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("inv"), RuleExpr.Ref(.term)])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("decreases"), RuleExpr.Ref(.term)])), RuleExpr.Ref(.block)]),
+      RuleExpr.Seq([RuleExpr.Kw("for"), RuleExpr.Ref(.binder_name), RuleExpr.Kw("in"), RuleExpr.Ref(.term),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("inv"), RuleExpr.Ref(.term)])), RuleExpr.Ref(.block)]),
+      RuleExpr.Seq([RuleExpr.Kw("with"), RuleExpr.SepBy(RuleExpr.Ref(.handler_expr), ",", false), RuleExpr.Ref(.block),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("catch"), RuleExpr.Kw("("), RuleExpr.TokCat(.ident), RuleExpr.Kw(")"), RuleExpr.Kw("⇒"), RuleExpr.Ref(.block)]))]),
+      RuleExpr.Seq([RuleExpr.Kw("defer"), RuleExpr.Ref(.block)]),
+      RuleExpr.Seq([RuleExpr.Kw("assert"), RuleExpr.Ref(.term),
+        RuleExpr.Opt(RuleExpr.Alt([RuleExpr.Seq([RuleExpr.Kw("by"), RuleExpr.Ref(.proof)]), RuleExpr.KwIn(["⚠️", "⚠️🎲"]), RuleExpr.Ref(.fuzz_gate)]))]),
+      RuleExpr.Seq([RuleExpr.Kw("return"), RuleExpr.Opt(RuleExpr.Ref(.term))]),
+      RuleExpr.KwIn(["break", "continue"]),
+      RuleExpr.Ref(.tactic_block_call),
+      RuleExpr.NotKw(["let", "var", "slot", "return", "while", "for", "defer", "assert", "break", "continue"], RuleExpr.Ref(.term))
+    ]) },
+    Production { name := .if_stmt, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("if"), RuleExpr.Ref(.term), RuleExpr.Ref(.block),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("else"), RuleExpr.Alt([RuleExpr.Ref(.block), RuleExpr.Ref(.if_stmt)])]))
+    ]) },
+    Production { name := .lval, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([
+        RuleExpr.NotKw(reserved_stmt_kws(), RuleExpr.TokCat(.ident)),
+        RuleExpr.Star(RuleExpr.Alt([
+          RuleExpr.Seq([RuleExpr.Kw("."), RuleExpr.TokCat(.ident)]),
+          RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.Ref(.term), RuleExpr.Kw("]")])
+        ]))
+      ]),
+      RuleExpr.Seq([
+        RuleExpr.TokCat(.ssa_name),
+        RuleExpr.Plus(RuleExpr.Alt([
+          RuleExpr.Seq([RuleExpr.Kw("."), RuleExpr.TokCat(.ident)]),
+          RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.Ref(.term), RuleExpr.Kw("]")])
+        ]))
+      ])
+    ]) },
+    Production { name := .bundle_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("bundle"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("models"), RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"),
+      RuleExpr.BodyBlock(RuleExpr.Seq([
+        RuleExpr.Kw("machine"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Seq([RuleExpr.Opt(RuleExpr.Kw("var")), RuleExpr.Ref(.core_param)]), ",", true), RuleExpr.Kw(")"),
+        RuleExpr.Opt(nl_sep()),
+        RuleExpr.Ref(.fn_ghost_lin)
+      ]))
+    ]) },
+    Production { name := .choices_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("choices"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.mvs_member), true))
+    ]) },
+    Production { name := .trace_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("trace"), RuleExpr.TokCat(.path), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("for"), RuleExpr.Ref(.term), RuleExpr.Kw("models"), RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"),
+      RuleExpr.BodyBlock(RuleExpr.Seq([
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("start"), RuleExpr.Kw(":="), RuleExpr.Ref(.term), RuleExpr.Opt(nl_sep())])),
+        RuleExpr.Star(RuleExpr.Seq([RuleExpr.Opt(nl_sep()), RuleExpr.Kw("on"), RuleExpr.TokCat(.ident),
+          RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"),
+          RuleExpr.Alt([RuleExpr.Seq([RuleExpr.Kw("→"), RuleExpr.TokCat(.ident)]), RuleExpr.Seq([RuleExpr.Kw("collapse"), RuleExpr.Ref(.term)])]),
+          RuleExpr.Kw("⇒"), RuleExpr.Ref(.term)]))
+      ]))
+    ]) },
+
+    ; Layer 4: Generics, Effects, Typed SSA, Places, Forms, and lower (02, 03, 04, 07)
+    Production { name := .class_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("class"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.BodyBlock(field_list(RuleExpr.Ref(.field_decl), true))
+    ]) },
+    Production { name := .instance_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("instance"), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.TokCat(.ident), RuleExpr.Kw(":")])),
+      RuleExpr.Ref(.term), RuleExpr.Ref(.static_params),
+      RuleExpr.BodyBlock(field_list(RuleExpr.Ref(.field_init), true))
+    ]) },
+    Production { name := .mvs_cap, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("capability"), RuleExpr.TokCat(.path), RuleExpr.Ref(.static_params),
+      RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("="), RuleExpr.Ref(.row)]),
+        RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.mvs_member), true))
+      ])
+    ]) },
+    Production { name := .mvs_member, rhs := RuleExpr.Seq([
+      RuleExpr.KwIn(["fn", "ctl"]), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Kw("→"), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("requires"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ensures"), RuleExpr.Ref(.term)]))
+    ]) },
+    Production { name := .mvs_handler, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Kw("total")), RuleExpr.Opt(RuleExpr.KwIn(["opaque", "tcb"])),
+      RuleExpr.Kw("handler"), RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Kw("for"), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("inv"), RuleExpr.Ref(.term)])),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.mvs_method), true))
+    ]) },
+    Production { name := .mvs_method, rhs := RuleExpr.Seq([
+      RuleExpr.KwIn(["fn", "ctl"]), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Kw("→"), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Ref(.block)
+    ]) },
+    Production { name := .fn_ghost_lin, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ghost"), RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"), RuleExpr.Opt(nl_sep())])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("lin"), RuleExpr.Opt(RuleExpr.Kw("borrow")),
+        RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(":"), RuleExpr.Ref(.term)]), ",", true), RuleExpr.Kw(")")]))
+    ]) },
+    Production { name := .fn_clauses, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("mask"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("requires"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ensures"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("decreases"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("commits"), RuleExpr.Kw("("), RuleExpr.Ref(.term), RuleExpr.Kw(")")])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("give"), RuleExpr.Ref(.term)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("take"), RuleExpr.Ref(.term)]))
+    ]) },
+    Production { name := .fn_param, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(":"), RuleExpr.Ref(.term)]),
+      RuleExpr.Seq([RuleExpr.Kw("block"), RuleExpr.Opt(RuleExpr.Kw("ctl_free")), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(":"), RuleExpr.Ref(.term)])
+    ]) },
+    Production { name := .fn_params, rhs := RuleExpr.SepBy(RuleExpr.Ref(.fn_param), ",", true) },
+    Production { name := .ssa_cap, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("capability"), RuleExpr.TokCat(.path), RuleExpr.Ref(.static_params),
+      RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("="), RuleExpr.Ref(.row)]),
+        RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.ssa_cap_mem), true))
+      ])
+    ]) },
+    Production { name := .ssa_cap_mem, rhs := RuleExpr.Seq([
+      RuleExpr.KwIn(["fn", "ctl"]), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.fn_params), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_ghost_lin),
+      RuleExpr.Kw("→"), RuleExpr.Alt([RuleExpr.Kw("never"), RuleExpr.Ref(.demand_ret)]),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)]))
+    ]) },
+    Production { name := .ssa_handler, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.KwIn(["opaque", "tcb"])),
+      RuleExpr.Kw("handler"), RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.fn_params), RuleExpr.Kw(")"), RuleExpr.Kw("for"), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("inv"), RuleExpr.Kw("("), RuleExpr.Ref(.term), RuleExpr.Kw(")")])),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.ssa_method), true))
+    ]) },
+    Production { name := .ssa_method, rhs := RuleExpr.Seq([
+      RuleExpr.Ref(.ssa_cap_mem), RuleExpr.BodyBlock(RuleExpr.Alt([
+        item_list(RuleExpr.Ref(.fn_block), false),
+        item_list(RuleExpr.Ref(.fn_stmt), true)
+      ]))
+    ]) },
+    Production { name := .fn_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("export"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)), RuleExpr.TokCat(.str_lit)])),
+      RuleExpr.Star(RuleExpr.Ref(.fn_attr)), RuleExpr.Opt(RuleExpr.Kw("total")),
+      RuleExpr.Kw("fn"), RuleExpr.TokCat(.sym_name), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.fn_params), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_ghost_lin),
+      RuleExpr.Kw("→"), RuleExpr.Ref(.demand_ret), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("/"), RuleExpr.Ref(.row)])),
+      RuleExpr.Ref(.fn_clauses),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("fills"), RuleExpr.Ref(.term), RuleExpr.Kw("by"), RuleExpr.Ref(.handler_expr)])),
+      RuleExpr.BodyBlock(RuleExpr.Alt([
+        item_list(RuleExpr.Ref(.fn_block), false),
+        item_list(RuleExpr.Ref(.fn_stmt), true)
+      ]))
+    ]) },
+    Production { name := .fn_block, rhs := RuleExpr.Seq([
+      RuleExpr.TokCat(.ident),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.fn_params), RuleExpr.Kw(")")])),
+      RuleExpr.Ref(.fn_ghost_lin), RuleExpr.Opt(RuleExpr.Ref(.blk_attr)), RuleExpr.Kw(":"),
+      RuleExpr.Opt(nl_sep()),
+      RuleExpr.Alt([
+        RuleExpr.Seq([
+          RuleExpr.Star(RuleExpr.Seq([RuleExpr.Ref(.fn_stmt), nl_sep()])),
+          RuleExpr.Ref(.fn_term)
+        ]),
+        item_list(RuleExpr.Ref(.fn_stmt), false)
+      ])
+    ]) },
+    Production { name := .ssa_proof_tail, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("using"), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("as"), RuleExpr.Alt([
+        RuleExpr.TokCat(.ssa_name),
+        RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.binder_name), ",", false), RuleExpr.Kw(")")])
+      ])])),
+      RuleExpr.Opt(RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("by"), RuleExpr.Ref(.proof)]),
+        RuleExpr.KwIn(["⚠️", "⚠️🎲"]),
+        RuleExpr.Ref(.fuzz_gate)
+      ])),
+      RuleExpr.Opt(RuleExpr.Ref(.commit_shift))
+    ]) },
+    Production { name := .ssa_type, rhs := RuleExpr.Alt([
+      RuleExpr.KwIn(["i1", "i8", "i16", "i32", "i64", "i128", "iptr", "f32", "f64", "ptr"]),
+      RuleExpr.Seq([RuleExpr.Kw("fnptr"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)),
+        RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.ssa_type), ",", true), RuleExpr.Kw(")"),
+        RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.ssa_type), ",", true), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.Ref(.term), RuleExpr.Kw("×"), RuleExpr.Ref(.ssa_type), RuleExpr.Kw("⟩")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.Ref(.term), RuleExpr.Kw("×"), RuleExpr.Ref(.ssa_type), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Seq([RuleExpr.Ref(.ssa_type), RuleExpr.Opt(RuleExpr.Ref(.align_attr))]), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("packed"), RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.ssa_type), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([
+        RuleExpr.NotKw(reserved_stmt_kws() ++ ["i1", "i8", "i16", "i32", "i64", "i128", "iptr", "f32", "f64", "ptr", "zero", "null", "true", "false", "packed", "fnptr", "to", "using", "as", "by", "align", "scale", "commit"], RuleExpr.TokCat(.path)),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("]")]))
+      ])
+    ]) },
+    Production { name := .ssa_operand, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.TokCat(.ssa_name),
+        RuleExpr.Star(RuleExpr.Seq([RuleExpr.Kw("."), RuleExpr.Alt([RuleExpr.TokCat(.ident), RuleExpr.TokCat(.int_lit)])]))]),
+      RuleExpr.TokCat(.sym_name),
+      RuleExpr.KwIn(["zero", "null", "true", "false"]),
+      signed_int, signed_flt, RuleExpr.TokCat(.str_lit),
+      RuleExpr.NotKw(reserved_stmt_kws() ++ ["zero", "null", "true", "false", "to", "using", "as", "by", "align", "scale", "commit"], RuleExpr.TokCat(.path)),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.term), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("{"), RuleExpr.SepBy(RuleExpr.Ref(.ssa_operand), ",", false), RuleExpr.Kw("}")]),
+      RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.ssa_operand), ",", false), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("⟨"), RuleExpr.SepBy(RuleExpr.Ref(.ssa_operand), ",", false), RuleExpr.Kw("⟩")])
+    ]) },
+    Production { name := .typed_ssa_instr, rhs := RuleExpr.Alt(
+      ssa_instr_body(RuleExpr.Ref(.ssa_type), RuleExpr.Ref(.ssa_operand), true, RuleExpr.Ref(.ssa_proof_tail)) ++ [
+        RuleExpr.Seq([
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw("=")])),
+          RuleExpr.Kw("call"),
+          RuleExpr.Alt([RuleExpr.TokCat(.sym_name), RuleExpr.TokCat(.ssa_name), RuleExpr.TokCat(.path)]),
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("]")])),
+          RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")"),
+          RuleExpr.Ref(.fn_edge_lin),
+          RuleExpr.Ref(.ssa_proof_tail)
+        ]),
+        RuleExpr.Seq([
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw("=")])),
+          RuleExpr.Kw("call.ind"), RuleExpr.Opt(RuleExpr.Ref(.abi_tag)),
+          RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.ssa_type), ",", true), RuleExpr.Kw(")"),
+          RuleExpr.Kw("→"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.ssa_type), ",", true), RuleExpr.Kw(")"),
+          RuleExpr.Ref(.ssa_operand), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")"),
+          RuleExpr.Ref(.fn_edge_lin),
+          RuleExpr.Ref(.ssa_proof_tail)
+        ]),
+        RuleExpr.Seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("cpu.has"), RuleExpr.TokCat(.path), RuleExpr.Ref(.ssa_proof_tail)]),
+        RuleExpr.Seq([RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("="), RuleExpr.Kw("eval"), RuleExpr.Ref(.term), RuleExpr.Ref(.ssa_proof_tail)]),
+        RuleExpr.Seq([RuleExpr.Kw("shift"), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw("⇒"), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false),
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("by"), RuleExpr.Ref(.proof)]))]),
+        RuleExpr.Seq([RuleExpr.Kw("unpack"), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("as"),
+          RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.binder_name), ",", false), RuleExpr.Kw(")")]),
+        RuleExpr.Seq([RuleExpr.Kw("pack"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw(")"),
+          RuleExpr.Kw("as"), RuleExpr.TokCat(.ssa_name), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":"), RuleExpr.Ref(.term)]))]),
+        RuleExpr.Seq([RuleExpr.Kw("have"), RuleExpr.Ref(.binder_name), RuleExpr.Kw(":"), RuleExpr.Ref(.term), RuleExpr.Kw(":="), RuleExpr.Ref(.term)]),
+        RuleExpr.Seq([RuleExpr.Kw("dup"), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("as"),
+          RuleExpr.Kw("("), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(","), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(")")]),
+        RuleExpr.Seq([RuleExpr.Kw("drop"), RuleExpr.TokCat(.ssa_name)]),
+        RuleExpr.Seq([RuleExpr.Kw("ghost.alloc"), RuleExpr.Ref(.term), RuleExpr.Kw("as"),
+          RuleExpr.Kw("("), RuleExpr.Ref(.binder_name), RuleExpr.Kw(","), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw(")")]),
+        RuleExpr.Seq([RuleExpr.Kw("inv.alloc"), RuleExpr.TokCat(.path), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("as"), RuleExpr.TokCat(.ssa_name)])
+      ]) },
+    Production { name := .fn_body_block, rhs := RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.fn_stmt), true)) },
+    Production { name := .fn_if_stmt, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("if"), RuleExpr.Ref(.term), RuleExpr.Ref(.fn_body_block),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("else"), RuleExpr.Alt([RuleExpr.Ref(.fn_body_block), RuleExpr.Ref(.fn_if_stmt)])]))
+    ]) },
+    Production { name := .fn_stmt, rhs := RuleExpr.Alt([
+      RuleExpr.Ref(.with_stmt), RuleExpr.Ref(.open_stmt), RuleExpr.Ref(.commit_stmt),
+      RuleExpr.Ref(.fn_if_stmt),
+      RuleExpr.Seq([RuleExpr.Kw("while"), RuleExpr.Ref(.term), RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("inv"), RuleExpr.Ref(.term)])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("decreases"), RuleExpr.Ref(.term)])), RuleExpr.Ref(.fn_body_block)]),
+      RuleExpr.Seq([RuleExpr.Kw("for"), RuleExpr.Ref(.binder_name), RuleExpr.Kw("in"), RuleExpr.Ref(.term),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("inv"), RuleExpr.Ref(.term)])), RuleExpr.Ref(.fn_body_block)]),
+      RuleExpr.Seq([RuleExpr.Kw("defer"), RuleExpr.Ref(.fn_body_block)]),
+      RuleExpr.Ref(.typed_ssa_instr), RuleExpr.Ref(.fn_term), RuleExpr.Ref(.shell_stmt)
+    ]) },
+    Production { name := .fn_edge_lin, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ghost"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw(")")])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("lin"), RuleExpr.Opt(RuleExpr.Kw("borrow")),
+        RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")")]))
+    ]) },
+    Production { name := .fn_edge, rhs := RuleExpr.Seq([
+      RuleExpr.TokCat(.ident),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")")])),
+      RuleExpr.Ref(.fn_edge_lin)
+    ]) },
+    Production { name := .fn_term, rhs := RuleExpr.Alt([
+      RuleExpr.Seq([RuleExpr.Kw("jmp"), RuleExpr.Ref(.fn_edge)]),
+      RuleExpr.Seq([RuleExpr.Kw("br"), RuleExpr.Ref(.term), RuleExpr.Kw(","), RuleExpr.Ref(.fn_edge), RuleExpr.Kw(","), RuleExpr.Ref(.fn_edge)]),
+      RuleExpr.Seq([RuleExpr.Kw("switch"), RuleExpr.Opt(RuleExpr.Ref(.ssa_type)), RuleExpr.Ref(.ssa_operand), RuleExpr.Kw(","), RuleExpr.Kw("default"), RuleExpr.Ref(.fn_edge),
+        RuleExpr.Kw(","), RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Seq([signed_int, RuleExpr.Kw(":"), RuleExpr.Ref(.fn_edge)]), ",", true), RuleExpr.Kw("]")]),
+      RuleExpr.Seq([RuleExpr.Kw("ret"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_edge_lin)]),
+      RuleExpr.Seq([RuleExpr.Kw("become"), RuleExpr.TokCat(.sym_name),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("]")])),
+        RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.arg_expr), ",", true), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_edge_lin)]),
+      RuleExpr.Seq([RuleExpr.KwIn(["resume", "unwind"]), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", true), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_edge_lin)]),
+      RuleExpr.Seq([RuleExpr.Kw("unwind.resume"), RuleExpr.Kw("("), RuleExpr.Ref(.term), RuleExpr.Kw(")")]),
+      RuleExpr.KwIn(["trap", "unreachable"])
+    ]) },
+    Production { name := .with_stmt, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw("=")])),
+      RuleExpr.Kw("with"), RuleExpr.Ref(.handler_expr),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("lin"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")"),
+        RuleExpr.Kw("as"), RuleExpr.Kw("lin"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")")])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("unwind"), RuleExpr.TokCat(.ident),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")")])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("lin"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")")]))])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("cleanup"), RuleExpr.TokCat(.ident),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")")])),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("lin"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", true), RuleExpr.Kw(")")]))])),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.fn_stmt), true))
+    ]) },
+    Production { name := .resource_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("resource"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Kw("("), RuleExpr.Ref(.fn_params), RuleExpr.Kw(")"), RuleExpr.Ref(.fn_ghost_lin),
+      RuleExpr.Kw(":="), RuleExpr.Ref(.term),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("sealed"), RuleExpr.Kw("to"), RuleExpr.SepBy(RuleExpr.TokCat(.sym_name), ",", false)])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ends"), RuleExpr.Kw("by"), RuleExpr.SepBy(RuleExpr.TokCat(.sym_name), "|", false)]))
+    ]) },
+    Production { name := .open_stmt, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("open"), RuleExpr.TokCat(.ssa_name), RuleExpr.Kw("as"), RuleExpr.TokCat(.ssa_name),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Ref(.fn_stmt), true)),
+      RuleExpr.Opt(nl_sep()),
+      RuleExpr.Kw("close"), RuleExpr.TokCat(.ssa_name)
+    ]) },
+    Production { name := .place_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("place"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Plus(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.demand_param), RuleExpr.Kw(")")])),
+      RuleExpr.Kw(":"), RuleExpr.KwIn(["shared", "exclusive", "mmio"]),
+      RuleExpr.BodyBlock(item_list(RuleExpr.Alt([
+        RuleExpr.Seq([RuleExpr.Kw("layout"), RuleExpr.BodyBlock(RuleExpr.Seq([
+          field_list(RuleExpr.Ref(.field_decl), true),
+          RuleExpr.Opt(RuleExpr.Alt([RuleExpr.TokCat(.newline), RuleExpr.Kw(",")])),
+          RuleExpr.Opt(RuleExpr.Kw(".."))
+        ]))]),
+        RuleExpr.Seq([RuleExpr.Kw("states"), RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")"),
+          RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("preordered"), RuleExpr.Kw("by"), RuleExpr.Ref(.term)]))]),
+        RuleExpr.Ref(.guard_decl),
+        RuleExpr.Ref(.demand_decl)
+      ]), false))
+    ]) },
+    Production { name := .guard_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("guard"), RuleExpr.TokCat(.ident), RuleExpr.Kw(":"),
+      RuleExpr.Plus(RuleExpr.Seq([
+        RuleExpr.Opt(nl_sep()),
+        RuleExpr.Alt([
+          RuleExpr.Seq([RuleExpr.Kw("write"), RuleExpr.Kw("while"), RuleExpr.Ref(.term), RuleExpr.Kw("using"), RuleExpr.Ref(.term)]),
+          RuleExpr.Seq([RuleExpr.Kw("read"), RuleExpr.Kw("from"), RuleExpr.Ref(.term), RuleExpr.Kw("using"), RuleExpr.Ref(.term)])
+        ])
+      ]))
+    ]) },
+    Production { name := .impl_place, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("impl"), RuleExpr.Kw("place"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Plus(RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Ref(.demand_param), RuleExpr.Kw(")")])),
+      RuleExpr.BodyBlock(RuleExpr.Seq([
+        RuleExpr.Kw("layout"), RuleExpr.BodyBlock(field_list(RuleExpr.Ref(.field_decl), true)),
+        RuleExpr.Opt(nl_sep()),
+        RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("ghost"), RuleExpr.Kw("("), RuleExpr.Ref(.param_list), RuleExpr.Kw(")")])),
+        RuleExpr.Opt(nl_sep()),
+        RuleExpr.Kw("repr"), RuleExpr.Kw(":="), RuleExpr.Ref(.term)
+      ]))
+    ]) },
+    Production { name := .commit_stmt, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("commit"), RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw(")"),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("give"), RuleExpr.Star(RuleExpr.TokCat(.ssa_name))])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("take"), RuleExpr.Star(RuleExpr.TokCat(.ssa_name))])),
+      RuleExpr.Opt(RuleExpr.Ref(.commit_shift))
+    ]) },
+    Production { name := .commit_shift, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("commit"), RuleExpr.Kw("shift"),
+      RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw(")"),
+      RuleExpr.Kw("⇒"),
+      RuleExpr.Kw("("), RuleExpr.SepBy(RuleExpr.TokCat(.ssa_name), ",", false), RuleExpr.Kw(")"),
+      RuleExpr.Kw("by"), RuleExpr.Ref(.proof)
+    ]) },
+    Production { name := .form_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("form"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.Star(RuleExpr.Ref(.pattern_item)),
+      RuleExpr.Kw(":"), RuleExpr.Kw("Elab"), RuleExpr.KwIn(["Unit", "Expr", "Term", "Proof", "Decl"]),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw(":="), RuleExpr.Ref(.term)]))
+    ]) },
+    Production { name := .pattern_item, rhs := RuleExpr.Alt([
+      RuleExpr.TokCat(.str_lit),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.TokCat(.ident), RuleExpr.Kw(":"),
+        RuleExpr.KwIn(["Name", "Op", "Expr", "Type", "Pat", "Stmt", "Block", "Binders", "Sig", "Term", "Tree"]), RuleExpr.Kw(")")]),
+      RuleExpr.Seq([RuleExpr.Kw("("), RuleExpr.Plus(RuleExpr.Ref(.pattern_item)), RuleExpr.Kw(")"),
+        RuleExpr.KwIn(["?", "*", "+", ",*", ",+"])])
+    ]) },
+    Production { name := .form_use_decl, rhs := RuleExpr.Seq([
+      RuleExpr.NotKw(reserved_stmt_kws(), RuleExpr.TokCat(.path)),
+      RuleExpr.Opt(RuleExpr.TokCat(.hash_pin)),
+      RuleExpr.Alt([
+        RuleExpr.Seq([
+          RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false),
+          RuleExpr.Opt(RuleExpr.Ref(.tactic_body))
+        ]),
+        RuleExpr.Ref(.tactic_body)
+      ])
+    ]) },
+    Production { name := .surface_global, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("global"), RuleExpr.TokCat(.sym_name), RuleExpr.Kw(":"),
+      RuleExpr.Ref(.term), RuleExpr.KwIn(["const", "mut"]),
+      RuleExpr.Opt(RuleExpr.Ref(.align_attr)),
+      RuleExpr.Kw("="), RuleExpr.Ref(.term)
+    ]) },
+    Production { name := .lower_expr, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("lower"), RuleExpr.TokCat(.sym_name),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("["), RuleExpr.SepBy(RuleExpr.Ref(.term), ",", false), RuleExpr.Kw("]")])),
+      RuleExpr.Opt(RuleExpr.Seq([RuleExpr.Kw("handle"),
+        RuleExpr.SepBy(RuleExpr.Seq([RuleExpr.Ref(.term), RuleExpr.Kw("by"), RuleExpr.Ref(.handler_expr)]), ",", false)])),
+      RuleExpr.Kw("to"), RuleExpr.TokCat(.path),
+      RuleExpr.Opt(RuleExpr.BodyBlock(field_list(RuleExpr.Ref(.field_init), true)))
+    ]) },
+    Production { name := .include_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Kw("include"), RuleExpr.TokCat(.str_lit)
+    ]) },
+    Production { name := .struct_decl, rhs := RuleExpr.Seq([
+      RuleExpr.Opt(RuleExpr.Kw("packed")), RuleExpr.Kw("struct"), RuleExpr.TokCat(.ident), RuleExpr.Ref(.static_params),
+      RuleExpr.BodyBlock(field_list(RuleExpr.Ref(.field_decl), true))
+    ]) },
+    Production { name := .lemmy_file, rhs := item_list(RuleExpr.Alt([
+      RuleExpr.Ref(.include_decl), RuleExpr.Ref(.struct_decl),
+      RuleExpr.Ref(.type_decl), RuleExpr.Ref(.enum_decl), RuleExpr.Ref(.def_decl),
+      RuleExpr.Ref(.thm_decl), RuleExpr.Ref(.proof_decl), RuleExpr.Ref(.demand_decl),
+      RuleExpr.Ref(.shell_decl), RuleExpr.Ref(.bundle_decl), RuleExpr.Ref(.choices_decl),
+      RuleExpr.Ref(.trace_decl), RuleExpr.Ref(.class_decl), RuleExpr.Ref(.instance_decl),
+      RuleExpr.Ref(.mvs_cap), RuleExpr.Ref(.mvs_handler), RuleExpr.Ref(.ssa_cap),
+      RuleExpr.Ref(.ssa_handler), RuleExpr.Ref(.fn_decl), RuleExpr.Ref(.resource_decl),
+      RuleExpr.Ref(.place_decl), RuleExpr.Ref(.impl_place), RuleExpr.Ref(.form_decl),
+      RuleExpr.Ref(.surface_global), RuleExpr.Ref(.core_decl), RuleExpr.Ref(.form_use_decl)
+    ]), true) }
+  ]
+}

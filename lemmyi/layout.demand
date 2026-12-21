@@ -1,0 +1,1537 @@
+; Layout, byte encoding/decoding, and static well-formedness sketches
+⚓docs/spec/01-core.md#12-types-layout-and-byte-encoding
+
+def is_pow2(n : Nat) → Bool
+  decreases n
+{
+  if n == 0 then false
+  else if n == 1 then true
+  else if n mod 2 ≠ 0 then false
+  else is_pow2(n / 2)
+}
+
+def next_pow2_acc(target : Nat, acc : Nat) → Nat
+  decreases (if target > acc then target - acc else 0)
+{
+  if acc ≥ target then acc
+  else next_pow2_acc(target, acc * 2)
+}
+
+def next_pow2(n : Nat) → Nat {
+  if n ≤ 1 then 1 else next_pow2_acc(n, 1)
+}
+
+def round_up(n : Nat, a : Nat) → Nat {
+  if a ≤ 1 then n
+  else
+    let rem_v = n mod a
+    if rem_v == 0 then n else n + (a - rem_v)
+}
+
+def max_nat(a : Nat, b : Nat) → Nat {
+  if a ≥ b then a else b
+}
+
+def min_nat(a : Nat, b : Nat) → Nat {
+  if a ≤ b then a else b
+}
+
+def pow2(k : Nat) → Nat
+  decreases k
+{
+  if k == 0 then 1 else 2 * pow2(k - 1)
+}
+
+; Structural AST rank measures invariant under resolve_type
+def field_list_rank(fs : List[FieldType]) → Nat
+  decreases fs
+{
+  match fs {
+    []        ⇒ 0
+    f :: rest ⇒ 1 + type_rank(f.ty) + field_list_rank(rest)
+  }
+}
+
+def type_list_rank(ts : List[CoreType]) → Nat
+  decreases ts
+{
+  match ts {
+    []        ⇒ 0
+    t :: rest ⇒ 1 + type_rank(t) + type_list_rank(rest)
+  }
+}
+
+def type_rank(ty : CoreType) → Nat
+  decreases ty
+{
+  match ty {
+    CoreType.FnPtr(_, ps, rs) ⇒ 1 + type_list_rank(ps) + type_list_rank(rs)
+    CoreType.Vec(_, e)        ⇒ 1 + type_rank(e)
+    CoreType.Struct(fs)       ⇒ 1 + field_list_rank(fs)
+    CoreType.PackedStruct(ts) ⇒ 1 + type_list_rank(ts)
+    CoreType.Array(_, e)      ⇒ 1 + type_rank(e)
+    _                         ⇒ 1
+  }
+}
+
+def val_list_rank(vs : List[Val]) → Nat
+  decreases vs
+{
+  match vs {
+    []        ⇒ 0
+    v :: rest ⇒ 1 + val_rank(v) + val_list_rank(rest)
+  }
+}
+
+def val_rank(v : Val) → Nat
+  decreases v
+{
+  match v {
+    Val.Bits(_, _) ⇒ 1
+    Val.Agg(vs)    ⇒ 1 + val_list_rank(vs)
+  }
+}
+
+def arch_expr_list_rank(es : List[ArchExpr]) → Nat
+  decreases es
+{
+  match es {
+    []        ⇒ 0
+    e :: rest ⇒ 1 + arch_expr_rank(e) + arch_expr_list_rank(rest)
+  }
+}
+
+def arch_expr_rank(e : ArchExpr) → Nat
+  decreases e
+{
+  match e {
+    ArchExpr.Arg(_)             ⇒ 1
+    ArchExpr.ConstVal(_, _)     ⇒ 1
+    ArchExpr.IntBin(_, _, a, b) ⇒ 1 + arch_expr_rank(a) + arch_expr_rank(b)
+    ArchExpr.IntUn(_, _, a)     ⇒ 1 + arch_expr_rank(a)
+    ArchExpr.ICmp(_, _, a, b)   ⇒ 1 + arch_expr_rank(a) + arch_expr_rank(b)
+    ArchExpr.Conv(_, _, a, _)   ⇒ 1 + arch_expr_rank(a)
+    ArchExpr.Select(c, a, b)    ⇒ 1 + arch_expr_rank(c) + arch_expr_rank(a) + arch_expr_rank(b)
+    ArchExpr.ExtractElem(v, i)  ⇒ 1 + arch_expr_rank(v) + arch_expr_rank(i)
+    ArchExpr.VecPack(es)        ⇒ 1 + arch_expr_list_rank(es)
+    ArchExpr.Reduce(_, _, v)    ⇒ 1 + arch_expr_rank(v)
+    ArchExpr.FhwBin(_, _, a, b) ⇒ 1 + arch_expr_rank(a) + arch_expr_rank(b)
+    ArchExpr.FhwFma(_, a, b, c) ⇒ 1 + arch_expr_rank(a) + arch_expr_rank(b) + arch_expr_rank(c)
+  }
+}
+
+def resolve_type(w : Nat, ty : CoreType) → CoreType
+  decreases type_rank(ty)
+{
+  match ty {
+    CoreType.IPtr ⇒ if w == 64 then CoreType.I64 else CoreType.I32
+    CoreType.FnPtr(is_c, ps, rs) ⇒
+      CoreType.FnPtr(is_c, ps.map(fun (t : CoreType) ⇒ resolve_type(w, t)), rs.map(fun (t : CoreType) ⇒ resolve_type(w, t)))
+    CoreType.Vec(k, e) ⇒ CoreType.Vec(k, resolve_type(w, e))
+    CoreType.Struct(fs) ⇒
+      CoreType.Struct(fs.map(fun (f : FieldType) ⇒ FieldType { ty := resolve_type(w, f.ty), align_override := f.align_override }))
+    CoreType.PackedStruct(ts) ⇒
+      CoreType.PackedStruct(ts.map(fun (t : CoreType) ⇒ resolve_type(w, t)))
+    CoreType.Array(n, e) ⇒ CoreType.Array(n, resolve_type(w, e))
+    other ⇒ other
+  }
+}
+
+def scalar_bit_width(w : Nat, ty : CoreType) → Option[Nat] {
+  match resolve_type(w, ty) {
+    CoreType.I1              ⇒ some(1)
+    CoreType.I8              ⇒ some(8)
+    CoreType.I16             ⇒ some(16)
+    CoreType.I32             ⇒ some(32)
+    CoreType.I64             ⇒ some(64)
+    CoreType.I128            ⇒ some(128)
+    CoreType.F32             ⇒ some(32)
+    CoreType.F64             ⇒ some(64)
+    CoreType.Ptr             ⇒ some(w)
+    CoreType.FnPtr(_, _, _)  ⇒ some(w)
+    _                        ⇒ none
+  }
+}
+
+def is_int_scalar(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.I1 | CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.I64 | CoreType.I128 ⇒ true
+    _ ⇒ false
+  }
+}
+
+def is_float_scalar(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.F32 | CoreType.F64 ⇒ true
+    _ ⇒ false
+  }
+}
+
+def is_vec_elem(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.I1 | CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.I64 | CoreType.I128 |
+    CoreType.F32 | CoreType.F64 | CoreType.Ptr ⇒ true
+    _ ⇒ false
+  }
+}
+
+def type_align(w : Nat, ty : CoreType) → Nat
+  decreases type_rank(ty)
+{
+  match resolve_type(w, ty) {
+    CoreType.I1             ⇒ 1
+    CoreType.I8             ⇒ 1
+    CoreType.I16            ⇒ 2
+    CoreType.I32            ⇒ 4
+    CoreType.I64            ⇒ 8
+    CoreType.I128           ⇒ 16
+    CoreType.F32            ⇒ 4
+    CoreType.F64            ⇒ 8
+    CoreType.Ptr            ⇒ w / 8
+    CoreType.FnPtr(_, _, _) ⇒ w / 8
+    CoreType.Vec(n, e)      ⇒
+      let ea = type_align(w, e)
+      min_nat(max_nat(16, ea), next_pow2(n) * ea)
+    CoreType.Struct(fs)     ⇒
+      fs.foldl(fun (acc : Nat, f : FieldType) ⇒
+        max_nat(acc, max_nat(type_align(w, f.ty), max_nat(1, f.align_override))), 1)
+    CoreType.PackedStruct(_) ⇒ 1
+    CoreType.Array(_, e)     ⇒ type_align(w, e)
+    CoreType.IPtr            ⇒ w / 8
+  }
+}
+
+def struct_layout_walk(w : Nat, fs : List[FieldType], cur_off : Nat, acc : List[Nat]) → (List[Nat] × Nat)
+  decreases field_list_rank(fs)
+{
+  match fs {
+    [] ⇒ (acc, cur_off)
+    f :: rest ⇒
+      let fa = max_nat(type_align(w, f.ty), max_nat(1, f.align_override))
+      let off = round_up(cur_off, fa)
+      let end_off = off + type_size(w, f.ty)
+      struct_layout_walk(w, rest, end_off, acc ++ [off])
+  }
+}
+
+def packed_offsets_walk(w : Nat, ts : List[CoreType], cur_off : Nat, acc : List[Nat]) → (List[Nat] × Nat)
+  decreases type_list_rank(ts)
+{
+  match ts {
+    [] ⇒ (acc, cur_off)
+    t :: rest ⇒
+      packed_offsets_walk(w, rest, cur_off + type_size(w, t), acc ++ [cur_off])
+  }
+}
+
+def type_size(w : Nat, ty : CoreType) → Nat
+  decreases type_rank(ty)
+{
+  match resolve_type(w, ty) {
+    CoreType.I1              ⇒ 1
+    CoreType.I8              ⇒ 1
+    CoreType.I16             ⇒ 2
+    CoreType.I32             ⇒ 4
+    CoreType.I64             ⇒ 8
+    CoreType.I128            ⇒ 16
+    CoreType.F32             ⇒ 4
+    CoreType.F64             ⇒ 8
+    CoreType.Ptr             ⇒ w / 8
+    CoreType.FnPtr(_, _, _)  ⇒ w / 8
+    CoreType.Vec(n, e)       ⇒ n * type_size(w, e)
+    CoreType.Struct(fs)      ⇒
+      let (_, end_last) = struct_layout_walk(w, fs, 0, [])
+      round_up(end_last, type_align(w, CoreType.Struct(fs)))
+    CoreType.PackedStruct(ts) ⇒
+      let (_, total) = packed_offsets_walk(w, ts, 0, [])
+      total
+    CoreType.Array(n, e)     ⇒ n * round_up(type_size(w, e), type_align(w, e))
+    CoreType.IPtr            ⇒ w / 8
+  }
+}
+
+def type_stride(w : Nat, ty : CoreType) → Nat {
+  round_up(type_size(w, ty), type_align(w, ty))
+}
+
+def struct_field_offset(w : Nat, ty : CoreType, idx : Nat) → Option[(Nat × CoreType)] {
+  match resolve_type(w, ty) {
+    CoreType.Struct(fs) ⇒
+      let (offs, _) = struct_layout_walk(w, fs, 0, [])
+      if idx < fs.length ∧ idx < offs.length then some((offs[idx], fs[idx].ty)) else none
+    CoreType.PackedStruct(ts) ⇒
+      let (offs, _) = packed_offsets_walk(w, ts, 0, [])
+      if idx < ts.length ∧ idx < offs.length then some((offs[idx], ts[idx])) else none
+    _ ⇒ none
+  }
+}
+
+; Value validity and little-endian byte encoding/decoding (01-core.md §1.2)
+def valid_val(w : Nat, ty : CoreType, v : Val) → Bool
+  decreases type_rank(ty)
+{
+  match (resolve_type(w, ty), v) {
+    (CoreType.Vec(n, e), Val.Agg(vs)) ⇒
+      vs.length == n ∧ vs.all(fun (x : Val) ⇒ valid_val(w, e, x))
+    (CoreType.Array(n, e), Val.Agg(vs)) ⇒
+      vs.length == n ∧ vs.all(fun (x : Val) ⇒ valid_val(w, e, x))
+    (CoreType.Struct(fs), Val.Agg(vs)) ⇒
+      vs.length == fs.length ∧ List.range(fs.length).all(fun (i : Nat) ⇒ valid_val(w, fs[i].ty, vs[i]))
+    (CoreType.PackedStruct(ts), Val.Agg(vs)) ⇒
+      vs.length == ts.length ∧ List.range(ts.length).all(fun (i : Nat) ⇒ valid_val(w, ts[i], vs[i]))
+    (sty, Val.Bits(bw, uv)) ⇒
+      match scalar_bit_width(w, sty) {
+        some(sw) ⇒ bw == sw ∧ uv < pow2(sw)
+        none     ⇒ false
+      }
+    _ ⇒ false
+  }
+}
+
+def pad_byte_at(pad : List[Nat], i : Nat) → Nat {
+  if pad.length == 0 then 0 else pad[i mod pad.length] mod 256
+}
+
+def make_pad_buf(sz : Nat, pad : List[Nat], base_idx : Nat) → List[Nat] {
+  List.range(sz).map(fun (k : Nat) ⇒ pad_byte_at(pad, base_idx + k))
+}
+
+def splice_bytes(buf : List[Nat], off : Nat, patch : List[Nat]) → List[Nat] {
+  List.range(buf.length).map(fun (i : Nat) ⇒
+    if off ≤ i ∧ i < off + patch.length then patch[i - off] else buf[i])
+}
+
+def le_bytes_of_nat(nbytes : Nat, uval : Nat) → List[Nat]
+  decreases nbytes
+{
+  if nbytes == 0 then []
+  else (uval mod 256) :: le_bytes_of_nat(nbytes - 1, uval / 256)
+}
+
+def nat_of_le_bytes(bs : List[Nat]) → Nat
+  decreases bs.length
+{
+  match bs {
+    []        ⇒ 0
+    b :: rest ⇒ (b mod 256) + 256 * nat_of_le_bytes(rest)
+  }
+}
+
+def encode_pad_at(w : Nat, ty : CoreType, v : Val, pad : List[Nat], pbase : Nat) → List[Nat]
+  decreases type_rank(ty)
+{
+  let rty = resolve_type(w, ty)
+  let sz = type_size(w, rty)
+  match (rty, v) {
+    (CoreType.I1, Val.Bits(_, uv)) ⇒ [if uv mod 2 == 1 then 1 else 0]
+    (CoreType.Vec(_, e), Val.Agg(vs)) ⇒
+      let esz = type_size(w, e)
+      List.range(vs.length).foldl(fun (acc : List[Nat], i : Nat) ⇒
+        acc ++ encode_pad_at(w, e, vs[i], pad, pbase + i * esz), [])
+    (CoreType.Struct(fs), Val.Agg(vs)) ⇒
+      let (offs, _) = struct_layout_walk(w, fs, 0, [])
+      let init_b = make_pad_buf(sz, pad, pbase)
+      let n_f = min_nat(fs.length, min_nat(offs.length, vs.length))
+      List.range(n_f).foldl(fun (buf : List[Nat], i : Nat) ⇒
+        splice_bytes(buf, offs[i], encode_pad_at(w, fs[i].ty, vs[i], pad, pbase + offs[i])), init_b)
+    (CoreType.PackedStruct(ts), Val.Agg(vs)) ⇒
+      let (offs, _) = packed_offsets_walk(w, ts, 0, [])
+      let init_b = make_pad_buf(sz, pad, pbase)
+      let n_t = min_nat(ts.length, min_nat(offs.length, vs.length))
+      List.range(n_t).foldl(fun (buf : List[Nat], i : Nat) ⇒
+        splice_bytes(buf, offs[i], encode_pad_at(w, ts[i], vs[i], pad, pbase + offs[i])), init_b)
+    (CoreType.Array(_, e), Val.Agg(vs)) ⇒
+      let str = type_stride(w, e)
+      let init_b = make_pad_buf(sz, pad, pbase)
+      List.range(vs.length).foldl(fun (buf : List[Nat], i : Nat) ⇒
+        splice_bytes(buf, i * str, encode_pad_at(w, e, vs[i], pad, pbase + i * str)), init_b)
+    (_, Val.Bits(_, uv)) ⇒ le_bytes_of_nat(sz, uv)
+    _ ⇒ make_pad_buf(sz, [0], 0)
+  }
+}
+
+def encode_pad(w : Nat, ty : CoreType, v : Val, pad : List[Nat]) → List[Nat] {
+  encode_pad_at(w, ty, v, pad, 0)
+}
+
+def encode_zero(w : Nat, ty : CoreType, v : Val) → List[Nat] {
+  encode_pad_at(w, ty, v, [0], 0)
+}
+
+def decode_val(w : Nat, ty : CoreType, bs : List[Nat]) → Val
+  decreases type_rank(ty)
+{
+  let rty = resolve_type(w, ty)
+  match rty {
+    CoreType.I1 ⇒ Val.Bits(1, if bs.length == 0 then 0 else bs[0] mod 2)
+    CoreType.Vec(n, e) ⇒
+      let esz = type_size(w, e)
+      Val.Agg(List.range(n).map(fun (i : Nat) ⇒
+        decode_val(w, e, bs.slice(i * esz, (i + 1) * esz))))
+    CoreType.Struct(fs) ⇒
+      let (offs, _) = struct_layout_walk(w, fs, 0, [])
+      let n_f = min_nat(fs.length, offs.length)
+      Val.Agg(List.range(n_f).map(fun (i : Nat) ⇒
+        let fsz = type_size(w, fs[i].ty)
+        decode_val(w, fs[i].ty, bs.slice(offs[i], offs[i] + fsz))))
+    CoreType.PackedStruct(ts) ⇒
+      let (offs, _) = packed_offsets_walk(w, ts, 0, [])
+      let n_t = min_nat(ts.length, offs.length)
+      Val.Agg(List.range(n_t).map(fun (i : Nat) ⇒
+        let tsz = type_size(w, ts[i])
+        decode_val(w, ts[i], bs.slice(offs[i], offs[i] + tsz))))
+    CoreType.Array(n, e) ⇒
+      let str = type_stride(w, e)
+      let esz = type_size(w, e)
+      Val.Agg(List.range(n).map(fun (i : Nat) ⇒
+        decode_val(w, e, bs.slice(i * str, i * str + esz))))
+    _ ⇒
+      match scalar_bit_width(w, rty) {
+        some(sw) ⇒ Val.Bits(sw, nat_of_le_bytes(bs.slice(0, type_size(w, rty))) mod pow2(sw))
+        none     ⇒ Val.Bits(8, 0)
+      }
+  }
+}
+
+; §1.3 Well-formedness rules (types, uniqueness, CFG dominance, atomics, arities)
+def check_align_attr(natural_a : Nat, opt_a : Nat) → Bool {
+  if opt_a == 0 then true
+  else is_pow2(opt_a) ∧ opt_a ≤ 4096 ∧ opt_a ≥ natural_a
+}
+
+def check_mem_align_attr(opt_a : Nat) → Bool {
+  if opt_a == 0 then true
+  else is_pow2(opt_a) ∧ opt_a ≤ 4096
+}
+
+def type_eq(w : Nat, a : CoreType, b : CoreType) → Bool {
+  resolve_type(w, a) == resolve_type(w, b)
+}
+
+def types_eq(w : Nat, xs : List[CoreType], ys : List[CoreType]) → Bool {
+  xs.length == ys.length ∧ List.range(xs.length).all(fun (i : Nat) ⇒ type_eq(w, xs[i], ys[i]))
+}
+
+def check_type(w : Nat, ty : CoreType) → Bool
+  decreases type_rank(ty)
+{
+  let rty = resolve_type(w, ty)
+  let ok_shape = match rty {
+    CoreType.Vec(n, e) ⇒ 1 ≤ n ∧ n ≤ 1024 ∧ is_vec_elem(w, e) ∧ check_type(w, e)
+    CoreType.Struct(fs) ⇒
+      fs.length ≥ 1 ∧ fs.all(fun (f : FieldType) ⇒
+        check_type(w, f.ty) ∧ check_align_attr(type_align(w, f.ty), f.align_override))
+    CoreType.PackedStruct(ts) ⇒
+      ts.length ≥ 1 ∧ ts.all(fun (t : CoreType) ⇒ check_type(w, t))
+    CoreType.Array(n, e) ⇒ n ≥ 1 ∧ check_type(w, e)
+    CoreType.FnPtr(_, ps, rs) ⇒
+      ps.all(fun (t : CoreType) ⇒ check_type(w, t)) ∧ rs.all(fun (t : CoreType) ⇒ check_type(w, t))
+    _ ⇒ true
+  }
+  ok_shape ∧ 1 ≤ type_size(w, rty) ∧ type_size(w, rty) < 2147483648
+}
+
+def all_distinct static (T : VType) [Eq[T]] (xs : List[T]) → Bool
+  decreases xs.length
+{
+  match xs {
+    []        ⇒ true
+    x :: rest ⇒ ¬(x ∈ rest) ∧ all_distinct[T](rest)
+  }
+}
+
+def is_atomic_type(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.I64 | CoreType.Ptr ⇒ true
+    CoreType.I128 ⇒ w == 64
+    _ ⇒ false
+  }
+}
+
+def is_io_scalar(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.I64 | CoreType.I128 |
+    CoreType.F32 | CoreType.F64 | CoreType.Ptr ⇒ true
+    _ ⇒ false
+  }
+}
+
+def is_int_or_int_vec(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.Vec(_, e) ⇒ is_int_scalar(w, e)
+    other              ⇒ is_int_scalar(w, other)
+  }
+}
+
+def is_int_ptr_or_vec(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.Ptr       ⇒ true
+    CoreType.Vec(_, e) ⇒ is_int_scalar(w, e) ∨ e == CoreType.Ptr
+    other              ⇒ is_int_scalar(w, other)
+  }
+}
+
+def is_float_or_float_vec(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.Vec(_, e) ⇒ is_float_scalar(w, e)
+    other              ⇒ is_float_scalar(w, other)
+  }
+}
+
+def int_type_of_bits(k : Nat) → Option[CoreType] {
+  if k == 1 then some(CoreType.I1)
+  else if k == 8 then some(CoreType.I8)
+  else if k == 16 then some(CoreType.I16)
+  else if k == 32 then some(CoreType.I32)
+  else if k == 64 then some(CoreType.I64)
+  else if k == 128 then some(CoreType.I128)
+  else none
+}
+
+def agg_elem_type(w : Nat, agg_ty : CoreType, idx : Nat) → Option[CoreType] {
+  match resolve_type(w, agg_ty) {
+    CoreType.Struct(_) | CoreType.PackedStruct(_) ⇒
+      match struct_field_offset(w, agg_ty, idx) {
+        some((_, fty)) ⇒ some(fty)
+        none           ⇒ none
+      }
+    CoreType.Array(n, ety) ⇒
+      if idx < n then some(ety) else none
+    _ ⇒ none
+  }
+}
+
+def ord_strength(ord : MemOrd) → Nat {
+  match ord {
+    MemOrd.Relaxed ⇒ 0
+    MemOrd.Acquire ⇒ 1
+    MemOrd.Release ⇒ 1
+    MemOrd.AcqRel  ⇒ 2
+    MemOrd.SeqCst  ⇒ 3
+  }
+}
+
+def valid_cmpxchg_ords(ord_s : MemOrd, ord_f : MemOrd) → Bool {
+  let fail_ok = match ord_f {
+    MemOrd.Relaxed | MemOrd.Acquire | MemOrd.SeqCst ⇒ true
+    _ ⇒ false
+  }
+  let weakened_s = match ord_s {
+    MemOrd.Release ⇒ MemOrd.Relaxed
+    MemOrd.AcqRel  ⇒ MemOrd.Acquire
+    other          ⇒ other
+  }
+  fail_ok ∧ ord_strength(ord_f) ≤ ord_strength(weakened_s)
+}
+
+def valid_bitcast_endpoint(w : Nat, ty : CoreType) → Bool {
+  match resolve_type(w, ty) {
+    CoreType.I1 | CoreType.FnPtr(_, _, _) ⇒ false
+    CoreType.Vec(_, e) ⇒
+      match e {
+        CoreType.I1 | CoreType.FnPtr(_, _, _) ⇒ false
+        _ ⇒ is_vec_elem(w, e)
+      }
+    CoreType.Struct(_) | CoreType.PackedStruct(_) | CoreType.Array(_, _) ⇒ false
+    _ ⇒ true
+  }
+}
+
+def valid_conv_types(w : Nat, cop : ConvOp, sty : CoreType, dty : CoreType) → Bool {
+  let rs = resolve_type(w, sty)
+  let rd = resolve_type(w, dty)
+  let pair_ok = fun (es : CoreType, ed : CoreType) ⇒
+    match cop {
+      ConvOp.Trunc ⇒
+        is_int_scalar(w, es) ∧ is_int_scalar(w, ed) ∧
+        match (scalar_bit_width(w, es), scalar_bit_width(w, ed)) {
+          (some(bs), some(bd)) ⇒ bd < bs
+          _ ⇒ false
+        }
+      ConvOp.ZExt | ConvOp.SExt ⇒
+        is_int_scalar(w, es) ∧ is_int_scalar(w, ed) ∧
+        match (scalar_bit_width(w, es), scalar_bit_width(w, ed)) {
+          (some(bs), some(bd)) ⇒ bd > bs
+          _ ⇒ false
+        }
+      ConvOp.PtrToInt ⇒ es == CoreType.Ptr ∧ ed == resolve_type(w, CoreType.IPtr)
+      ConvOp.IntToPtr ⇒ es == resolve_type(w, CoreType.IPtr) ∧ ed == CoreType.Ptr
+      ConvOp.Bitcast  ⇒ false
+    }
+  match cop {
+    ConvOp.Bitcast ⇒
+      valid_bitcast_endpoint(w, rs) ∧ valid_bitcast_endpoint(w, rd) ∧ type_size(w, rs) == type_size(w, rd)
+    _ ⇒
+      match (rs, rd) {
+        (CoreType.Vec(k1, e1), CoreType.Vec(k2, e2)) ⇒ k1 == k2 ∧ pair_ok(e1, e2)
+        _ ⇒ pair_ok(rs, rd)
+      }
+  }
+}
+
+def valid_fhw_cvt_types(w : Nat, cop : FhwCvtOp, sty : CoreType, dty : CoreType) → Bool {
+  let rs = resolve_type(w, sty)
+  let rd = resolve_type(w, dty)
+  let pair_ok = fun (es : CoreType, ed : CoreType) ⇒
+    match cop {
+      FhwCvtOp.FpTrunc ⇒ es == CoreType.F64 ∧ ed == CoreType.F32
+      FhwCvtOp.FpExt   ⇒ es == CoreType.F32 ∧ ed == CoreType.F64
+      FhwCvtOp.UiToFp | FhwCvtOp.SiToFp ⇒
+        is_int_scalar(w, es) ∧ is_float_scalar(w, ed)
+      FhwCvtOp.FpToUi | FhwCvtOp.FpToSi | FhwCvtOp.FpToUiSat | FhwCvtOp.FpToSiSat ⇒
+        is_float_scalar(w, es) ∧ is_int_scalar(w, ed)
+    }
+  match (rs, rd) {
+    (CoreType.Vec(k1, e1), CoreType.Vec(k2, e2)) ⇒ k1 == k2 ∧ pair_ok(e1, e2)
+    _ ⇒ pair_ok(rs, rd)
+  }
+}
+
+def term_succs(t : Term) → List[Symbol] {
+  match t {
+    Term.Jmp(lbl, _)              ⇒ [lbl]
+    Term.Br(_, l1, _, l2, _)      ⇒ [l1, l2]
+    Term.Switch(_, _, dl, _, cs)  ⇒ dl :: cs.map(fun (c : SwitchCase) ⇒ c.target)
+    _                             ⇒ []
+  }
+}
+
+type FnSig {
+  is_c    : Bool
+  is_def  : Bool
+  params  : List[CoreType]
+  results : List[CoreType]
+}
+
+def instr_def_names(ins : Instr) → List[Symbol] {
+  match ins {
+    Instr.IntBin(d, _, _, _, _)                    ⇒ [d]
+    Instr.IntUn(d, _, _, _)                        ⇒ [d]
+    Instr.IntOvf(d1, d2, _, _, _, _)               ⇒ [d1, d2]
+    Instr.ICmp(d, _, _, _, _)                      ⇒ [d]
+    Instr.Conv(d, _, _, _, _)                      ⇒ [d]
+    Instr.Bitpack(d, _, _)                         ⇒ [d]
+    Instr.Bitunpack(d, _, _)                       ⇒ [d]
+    Instr.Select(d, _, _, _, _, _)                 ⇒ [d]
+    Instr.Const(d, _, _)                           ⇒ [d]
+    Instr.Addr(d, _)                               ⇒ [d]
+    Instr.PtrAdd(d, _, _, _)                       ⇒ [d]
+    Instr.FieldPtr(d, _, _, _)                     ⇒ [d]
+    Instr.ElemPtr(d, _, _, _)                      ⇒ [d]
+    Instr.ExtractValue(d, _, _, _)                 ⇒ [d]
+    Instr.InsertValue(d, _, _, _, _)               ⇒ [d]
+    Instr.Splat(d, _, _, _)                        ⇒ [d]
+    Instr.ExtractElement(d, _, _, _)               ⇒ [d]
+    Instr.InsertElement(d, _, _, _, _)             ⇒ [d]
+    Instr.Shuffle(d, _, _, _, _)                   ⇒ [d]
+    Instr.Reduce(d, _, _, _)                       ⇒ [d]
+    Instr.Alloca(d, _, _)                          ⇒ [d]
+    Instr.Load(d, _, _, _)                         ⇒ [d]
+    Instr.LoadIo(d, _, _)                          ⇒ [d]
+    Instr.LoadMask(d, _, _, _, _, _)               ⇒ [d]
+    Instr.Gather(d, _, _, _, _, _)                 ⇒ [d]
+    Instr.AtomicLoad(d, _, _, _)                   ⇒ [d]
+    Instr.AtomicRmw(d, _, _, _, _, _)              ⇒ [d]
+    Instr.AtomicCmpxchg(d1, d2, _, _, _, _, _, _)  ⇒ [d1, d2]
+    Instr.FhwBin(d, _, _, _, _)                    ⇒ [d]
+    Instr.FhwUn(d, _, _, _)                        ⇒ [d]
+    Instr.FhwFma(d, _, _, _, _)                    ⇒ [d]
+    Instr.FhwCmp(d, _, _, _, _)                    ⇒ [d]
+    Instr.FhwCvt(d, _, _, _, _)                    ⇒ [d]
+    Instr.FhwReduceSeq(d, _, _, _)                 ⇒ [d]
+    Instr.FhwReduceTree(d, _, _)                   ⇒ [d]
+    Instr.FhwFastBin(d, _, _, _, _)                ⇒ [d]
+    Instr.FhwFastUn(d, _, _, _)                    ⇒ [d]
+    Instr.FhwFastReduceAdd(d, _, _)                ⇒ [d]
+    Instr.ArchOp(d, _, _, _, _, _, _)              ⇒ [d]
+    Instr.ThreadSpawn(d, _, _)                     ⇒ [d]
+    Instr.ThreadJoin(d, _)                         ⇒ [d]
+    Instr.Call(ds, _, _)                           ⇒ ds
+    Instr.CallInd(ds, _, _, _, _, _)               ⇒ ds
+    _                                              ⇒ []
+  }
+}
+
+def instr_defs_typed(
+  w        : Nat,
+  sym_tys  : Map[Symbol, CoreType],
+  sym_sigs : Map[Symbol, FnSig],
+  ins      : Instr
+) → Option[List[(Symbol × CoreType)]] {
+  match ins {
+    Instr.IntBin(d, _, ty, _, _)              ⇒ some([(d, ty)])
+    Instr.IntUn(d, _, ty, _)                  ⇒ some([(d, ty)])
+    Instr.IntOvf(d1, d2, _, ty, _, _)         ⇒
+      let ovf_ty = match resolve_type(w, ty) { CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1), _ ⇒ CoreType.I1 }
+      some([(d1, ty), (d2, ovf_ty)])
+    Instr.ICmp(d, _, ty, _, _)                ⇒
+      let cmp_ty = match resolve_type(w, ty) { CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1), _ ⇒ CoreType.I1 }
+      some([(d, cmp_ty)])
+    Instr.Conv(d, _, _, _, dty)               ⇒ some([(d, dty)])
+    Instr.Bitpack(d, k, _)                    ⇒
+      match int_type_of_bits(k) {
+        some(ity) ⇒ if k ≥ 8 then some([(d, ity)]) else none
+        none      ⇒ none
+      }
+    Instr.Bitunpack(d, k, _)                  ⇒
+      if k == 8 ∨ k == 16 ∨ k == 32 ∨ k == 64 ∨ k == 128 then some([(d, CoreType.Vec(k, CoreType.I1))]) else none
+    Instr.Select(d, _, _, vty, _, _)          ⇒ some([(d, vty)])
+    Instr.Const(d, ty, _)                     ⇒ some([(d, ty)])
+    Instr.Addr(d, sym)                        ⇒
+      match Map.lookup(sym_tys, sym) {
+        some(sty) ⇒ some([(d, sty)])
+        none      ⇒ none
+      }
+    Instr.PtrAdd(d, _, _, _)                  ⇒ some([(d, CoreType.Ptr)])
+    Instr.FieldPtr(d, _, _, _)                ⇒ some([(d, CoreType.Ptr)])
+    Instr.ElemPtr(d, _, _, _)                 ⇒ some([(d, CoreType.Ptr)])
+    Instr.ExtractValue(d, aty, _, idx)        ⇒
+      match agg_elem_type(w, aty, idx) {
+        some(ety) ⇒ some([(d, ety)])
+        none      ⇒ none
+      }
+    Instr.InsertValue(d, aty, _, _, _)        ⇒ some([(d, aty)])
+    Instr.Splat(d, k, ety, _)                 ⇒ some([(d, CoreType.Vec(k, ety))])
+    Instr.ExtractElement(d, vty, _, _)        ⇒
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ some([(d, ety)])
+        _                    ⇒ none
+      }
+    Instr.InsertElement(d, vty, _, _, _)      ⇒ some([(d, vty)])
+    Instr.Shuffle(d, vty, _, _, _)            ⇒ some([(d, vty)])
+    Instr.Reduce(d, _, vty, _)                ⇒
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ some([(d, ety)])
+        _                    ⇒ none
+      }
+    Instr.Alloca(d, _, _)                     ⇒ some([(d, CoreType.Ptr)])
+    Instr.Load(d, ty, _, _)                   ⇒ some([(d, ty)])
+    Instr.LoadIo(d, ty, _)                    ⇒ some([(d, ty)])
+    Instr.LoadMask(d, vty, _, _, _, _)        ⇒ some([(d, vty)])
+    Instr.Gather(d, vty, _, _, _, _)          ⇒ some([(d, vty)])
+    Instr.AtomicLoad(d, _, ty, _)             ⇒ some([(d, ty)])
+    Instr.AtomicRmw(d, _, _, ty, _, _)        ⇒ some([(d, ty)])
+    Instr.AtomicCmpxchg(d1, d2, _, _, ty, _, _, _) ⇒ some([(d1, ty), (d2, CoreType.I1)])
+    Instr.FhwBin(d, _, ty, _, _)              ⇒ some([(d, ty)])
+    Instr.FhwUn(d, _, ty, _)                  ⇒ some([(d, ty)])
+    Instr.FhwFma(d, ty, _, _, _)              ⇒ some([(d, ty)])
+    Instr.FhwCmp(d, _, ty, _, _)              ⇒
+      let cty = match resolve_type(w, ty) { CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1), _ ⇒ CoreType.I1 }
+      some([(d, cty)])
+    Instr.FhwCvt(d, _, _, _, dty)             ⇒ some([(d, dty)])
+    Instr.FhwReduceSeq(d, vty, _, _)          ⇒
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ some([(d, ety)])
+        _                    ⇒ none
+      }
+    Instr.FhwReduceTree(d, vty, _)            ⇒
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ some([(d, ety)])
+        _                    ⇒ none
+      }
+    Instr.FhwFastBin(d, _, ty, _, _)          ⇒ some([(d, ty)])
+    Instr.FhwFastUn(d, _, ty, _)              ⇒ some([(d, ty)])
+    Instr.FhwFastReduceAdd(d, vty, _)         ⇒
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ some([(d, ety)])
+        _                    ⇒ none
+      }
+    Instr.ArchOp(d, _, _, _, _, rty, _)       ⇒ some([(d, rty)])
+    Instr.ThreadSpawn(d, _, _)                ⇒ some([(d, CoreType.I64)])
+    Instr.ThreadJoin(d, _)                    ⇒ some([(d, CoreType.Ptr)])
+    Instr.Call(ds, callee, _)                 ⇒
+      match Map.lookup(sym_sigs, callee) {
+        some(sig) ⇒
+          if ds.length == sig.results.length then
+            some(List.range(ds.length).map(fun (i : Nat) ⇒ (ds[i], sig.results[i])))
+          else none
+        none ⇒ none
+      }
+    Instr.CallInd(ds, _, _, rtys, _, _)       ⇒
+      if ds.length == rtys.length then
+        some(List.range(ds.length).map(fun (i : Nat) ⇒ (ds[i], rtys[i])))
+      else none
+    _                                         ⇒ some([])
+  }
+}
+
+def instr_uses(ins : Instr) → List[Operand] {
+  match ins {
+    Instr.IntBin(_, _, _, a, b)                   ⇒ [a, b]
+    Instr.IntUn(_, _, _, a)                       ⇒ [a]
+    Instr.IntOvf(_, _, _, _, a, b)                ⇒ [a, b]
+    Instr.ICmp(_, _, _, a, b)                     ⇒ [a, b]
+    Instr.Conv(_, _, _, a, _)                     ⇒ [a]
+    Instr.Bitpack(_, _, a)                        ⇒ [a]
+    Instr.Bitunpack(_, _, a)                      ⇒ [a]
+    Instr.Select(_, _, c, _, a, b)                ⇒ [c, a, b]
+    Instr.PtrAdd(_, p, o, _)                      ⇒ [p, o]
+    Instr.FieldPtr(_, _, p, _)                    ⇒ [p]
+    Instr.ElemPtr(_, _, p, i)                     ⇒ [p, i]
+    Instr.ExtractValue(_, _, a, _)                ⇒ [a]
+    Instr.InsertValue(_, _, a, v, _)              ⇒ [a, v]
+    Instr.Splat(_, _, _, v)                       ⇒ [v]
+    Instr.ExtractElement(_, _, v, i)              ⇒ [v, i]
+    Instr.InsertElement(_, _, v, x, i)            ⇒ [v, x, i]
+    Instr.Shuffle(_, _, a, b, _)                  ⇒ [a, b]
+    Instr.Reduce(_, _, _, v)                      ⇒ [v]
+    Instr.Load(_, _, p, _)                        ⇒ [p]
+    Instr.Store(_, v, p, _)                       ⇒ [v, p]
+    Instr.Prefetch(_, _, p)                       ⇒ [p]
+    Instr.LoadIo(_, _, p)                         ⇒ [p]
+    Instr.StoreIo(_, v, p)                        ⇒ [v, p]
+    Instr.LoadMask(_, _, p, m, ps, _)             ⇒ [p, m, ps]
+    Instr.StoreMask(_, v, p, m, _)                ⇒ [v, p, m]
+    Instr.Gather(_, _, ps, m, pass, _)            ⇒ [ps, m, pass]
+    Instr.Scatter(_, v, ps, m, _)                 ⇒ [v, ps, m]
+    Instr.Memcpy(d, s, n)                         ⇒ [d, s, n]
+    Instr.Memset(d, b, n)                         ⇒ [d, b, n]
+    Instr.AtomicLoad(_, _, _, p)                  ⇒ [p]
+    Instr.AtomicStore(_, _, v, p)                 ⇒ [v, p]
+    Instr.AtomicRmw(_, _, _, _, p, v)             ⇒ [p, v]
+    Instr.AtomicCmpxchg(_, _, _, _, _, p, e, n)   ⇒ [p, e, n]
+    Instr.FhwBin(_, _, _, a, b)                   ⇒ [a, b]
+    Instr.FhwUn(_, _, _, a)                       ⇒ [a]
+    Instr.FhwFma(_, _, a, b, c)                   ⇒ [a, b, c]
+    Instr.FhwCmp(_, _, _, a, b)                   ⇒ [a, b]
+    Instr.FhwCvt(_, _, _, a, _)                   ⇒ [a]
+    Instr.FhwReduceSeq(_, _, i, v)                ⇒ [i, v]
+    Instr.FhwReduceTree(_, _, v)                  ⇒ [v]
+    Instr.FhwFastBin(_, _, _, a, b)               ⇒ [a, b]
+    Instr.FhwFastUn(_, _, _, a)                   ⇒ [a]
+    Instr.FhwFastReduceAdd(_, _, v)               ⇒ [v]
+    Instr.ArchOp(_, _, _, _, _, _, args)          ⇒ args
+    Instr.ThreadSpawn(_, f, a)                    ⇒ [f, a]
+    Instr.ThreadJoin(_, t)                        ⇒ [t]
+    Instr.Call(_, _, args)                        ⇒ args
+    Instr.CallInd(_, _, _, _, f, args)            ⇒ f :: args
+    _                                             ⇒ []
+  }
+}
+
+def term_uses(t : Term) → List[Operand] {
+  match t {
+    Term.Jmp(_, args)                 ⇒ args
+    Term.Br(c, _, ta, _, fa)          ⇒ c :: (ta ++ fa)
+    Term.Switch(_, s, _, da, cs)      ⇒
+      s :: (da ++ cs.foldl(fun (acc : List[Operand], c : SwitchCase) ⇒ acc ++ c.args, []))
+    Term.Ret(vs)                      ⇒ vs
+    Term.Become(_, args)              ⇒ args
+    _                                 ⇒ []
+  }
+}
+
+; Iterative CFG reachability and dominance computation over block indices 0 .. B-1
+def reach_step(blocks : List[Block], reach : Set[Nat]) → Set[Nat] {
+  List.range(blocks.length).foldl(fun (acc : Set[Nat], p : Nat) ⇒
+    if p ∈ reach then
+      let succ_lbls = term_succs(blocks[p].term)
+      List.range(blocks.length).foldl(fun (acc2 : Set[Nat], q : Nat) ⇒
+        if blocks[q].label ∈ succ_lbls then Set.insert(acc2, q) else acc2, acc)
+    else acc, reach)
+}
+
+def compute_reach_iter(blocks : List[Block], reach : Set[Nat], fuel : Nat) → Set[Nat]
+  decreases fuel
+{
+  if fuel == 0 then reach
+  else
+    let nxt = reach_step(blocks, reach)
+    if nxt == reach then reach else compute_reach_iter(blocks, nxt, fuel - 1)
+}
+
+def compute_reachable(blocks : List[Block]) → Set[Nat] {
+  if blocks.length == 0 then Set.empty[Nat]
+  else compute_reach_iter(blocks, Set.singleton(0), blocks.length + 1)
+}
+
+def dom_step(blocks : List[Block], reach : Set[Nat], doms : List[Set[Nat]]) → List[Set[Nat]] {
+  List.range(blocks.length).map(fun (i : Nat) ⇒
+    if i == 0 then Set.singleton(0)
+    else if ¬(i ∈ reach) then Set.singleton(i)
+    else
+      let lbl = blocks[i].label
+      let preds = List.range(blocks.length).filter(fun (p : Nat) ⇒
+        (p ∈ reach) ∧ (lbl ∈ term_succs(blocks[p].term)))
+      let inter = match preds {
+        []        ⇒ Set.empty[Nat]
+        p0 :: prs ⇒ prs.foldl(fun (acc : Set[Nat], p : Nat) ⇒ Set.intersect(acc, doms[p]), doms[p0])
+      }
+      Set.insert(inter, i))
+}
+
+def compute_doms_iter(blocks : List[Block], reach : Set[Nat], doms : List[Set[Nat]], fuel : Nat) → List[Set[Nat]]
+  decreases fuel
+{
+  if fuel == 0 then doms
+  else
+    let nxt = dom_step(blocks, reach, doms)
+    if nxt == doms then doms else compute_doms_iter(blocks, reach, nxt, fuel - 1)
+}
+
+def compute_doms(blocks : List[Block], reach : Set[Nat]) → List[Set[Nat]] {
+  let init_d = List.range(blocks.length).map(fun (i : Nat) ⇒
+    if i == 0 then Set.singleton(0)
+    else if i ∈ reach then reach
+    else Set.singleton(i))
+  compute_doms_iter(blocks, reach, init_d, blocks.length + 1)
+}
+
+def check_fn_dominance_and_ssa(f : FnDecl) → Bool {
+  if f.blocks.length == 0 then false
+  else if f.blocks[0].params.length ≠ 0 then false
+  else
+    let param_names = f.params.map(fun (p : Param) ⇒ p.name)
+    let blk_param_names = f.blocks.foldl(fun (acc : List[Symbol], b : Block) ⇒
+      acc ++ b.params.map(fun (p : Param) ⇒ p.name), [])
+    let ins_def_names = f.blocks.foldl(fun (acc : List[Symbol], b : Block) ⇒
+      acc ++ b.instrs.foldl(fun (a2 : List[Symbol], ins : Instr) ⇒
+        a2 ++ instr_def_names(ins), []), [])
+    let all_locals = param_names ++ blk_param_names ++ ins_def_names
+    let lbls = f.blocks.map(fun (b : Block) ⇒ b.label)
+    if ¬all_distinct[Symbol](lbls) ∨ ¬all_distinct[Symbol](all_locals) then false
+    else
+      let reach = compute_reachable(f.blocks)
+      let doms = compute_doms(f.blocks, reach)
+      let entry_scope = Set.ofList(param_names)
+      let blk_exit_defs = List.range(f.blocks.length).map(fun (bi : Nat) ⇒
+        let b = f.blocks[bi]
+        let b_in = b.params.foldl(fun (s : Set[Symbol], p : Param) ⇒ Set.insert(s, p.name), entry_scope)
+        b.instrs.foldl(fun (s : Set[Symbol], ins : Instr) ⇒
+          instr_def_names(ins).foldl(fun (s2 : Set[Symbol], nm : Symbol) ⇒ Set.insert(s2, nm), s), b_in))
+      List.range(f.blocks.length).all(fun (bi : Nat) ⇒
+        let b = f.blocks[bi]
+        let strict_dom_defs = if bi ∈ reach then
+          List.range(f.blocks.length).foldl(fun (s : Set[Symbol], d : Nat) ⇒
+            if (d ∈ reach) ∧ d ≠ bi ∧ (d ∈ doms[bi]) then Set.union(s, blk_exit_defs[d]) else s, entry_scope)
+        else entry_scope
+        let start_avail = b.params.foldl(fun (s : Set[Symbol], p : Param) ⇒ Set.insert(s, p.name), strict_dom_defs)
+        let (ok_ins, end_avail) = b.instrs.foldl(fun (st : (Bool × Set[Symbol]), ins : Instr) ⇒
+          let uses_ok = instr_uses(ins).all(fun (op : Operand) ⇒
+            match op { Operand.Local(nm) ⇒ nm ∈ st.2, _ ⇒ true })
+          let nxt_s = instr_def_names(ins).foldl(fun (s2 : Set[Symbol], nm : Symbol) ⇒ Set.insert(s2, nm), st.2)
+          (st.1 ∧ uses_ok, nxt_s), (true, start_avail))
+        let term_ok = term_uses(b.term).all(fun (op : Operand) ⇒
+          match op { Operand.Local(nm) ⇒ nm ∈ end_avail, _ ⇒ true })
+        let succs_ok = term_succs(b.term).all(fun (sl : Symbol) ⇒ sl ∈ lbls)
+        ok_ins ∧ term_ok ∧ succs_ok)
+}
+
+def unreachable_blocks_self_contained(f : FnDecl) → Bool {
+  let reach = compute_reachable(f.blocks)
+  let entry_scope = Set.ofList(f.params.map(fun (p : Param) ⇒ p.name))
+  List.range(f.blocks.length).all(fun (bi : Nat) ⇒
+    if bi ∈ reach then true
+    else
+      let b = f.blocks[bi]
+      let start_s = b.params.foldl(fun (s : Set[Symbol], p : Param) ⇒ Set.insert(s, p.name), entry_scope)
+      let (ok_ins, end_s) = b.instrs.foldl(fun (st : (Bool × Set[Symbol]), ins : Instr) ⇒
+        let u_ok = instr_uses(ins).all(fun (op : Operand) ⇒
+          match op { Operand.Local(nm) ⇒ nm ∈ st.2, _ ⇒ true })
+        let nxt_s = instr_def_names(ins).foldl(fun (s2 : Set[Symbol], nm : Symbol) ⇒ Set.insert(s2, nm), st.2)
+        (st.1 ∧ u_ok, nxt_s), (true, start_s))
+      let t_ok = term_uses(b.term).all(fun (op : Operand) ⇒
+        match op { Operand.Local(nm) ⇒ nm ∈ end_s, _ ⇒ true })
+      ok_ins ∧ t_ok)
+}
+
+def operand_type(
+  w         : Nat,
+  sym_tys   : Map[Symbol, CoreType],
+  local_tys : Map[Symbol, CoreType],
+  op        : Operand
+) → Option[CoreType] {
+  match op {
+    Operand.Local(nm) ⇒ Map.lookup(local_tys, nm)
+    Operand.Lit(ty, v) ⇒
+      if check_type(w, ty) ∧ valid_val(w, ty, v) then some(ty) else none
+    Operand.Sym(snm) ⇒ Map.lookup(sym_tys, snm)
+  }
+}
+
+def operand_has_type(
+  w         : Nat,
+  sym_tys   : Map[Symbol, CoreType],
+  local_tys : Map[Symbol, CoreType],
+  op        : Operand,
+  expected  : CoreType
+) → Bool {
+  match operand_type(w, sym_tys, local_tys, op) {
+    some(actual) ⇒ type_eq(w, actual, expected)
+    none         ⇒ false
+  }
+}
+
+def operands_have_types(
+  w         : Nat,
+  sym_tys   : Map[Symbol, CoreType],
+  local_tys : Map[Symbol, CoreType],
+  ops       : List[Operand],
+  expected  : List[CoreType]
+) → Bool {
+  ops.length == expected.length ∧
+  List.range(ops.length).all(fun (i : Nat) ⇒ operand_has_type(w, sym_tys, local_tys, ops[i], expected[i]))
+}
+
+def check_instr_typed(
+  w         : Nat,
+  sym_tys   : Map[Symbol, CoreType],
+  sym_sigs  : Map[Symbol, FnSig],
+  local_tys : Map[Symbol, CoreType],
+  ins       : Instr
+) → Bool {
+  let has_ty = fun (op : Operand, t : CoreType) ⇒ operand_has_type(w, sym_tys, local_tys, op, t)
+  match ins {
+    Instr.IntBin(_, _, ty, a, b) ⇒
+      check_type(w, ty) ∧ is_int_or_int_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty)
+    Instr.IntUn(_, uop, ty, a) ⇒
+      let bswap_ok = if uop == IntUnOp.Bswap then
+        let ety = match resolve_type(w, ty) { CoreType.Vec(_, e) ⇒ e, other ⇒ other }
+        match scalar_bit_width(w, ety) {
+          some(bw) ⇒ bw == 16 ∨ bw == 32 ∨ bw == 64 ∨ bw == 128
+          none     ⇒ false
+        }
+      else true
+      check_type(w, ty) ∧ is_int_or_int_vec(w, ty) ∧ bswap_ok ∧ has_ty(a, ty)
+    Instr.IntOvf(_, _, _, ty, a, b) ⇒
+      check_type(w, ty) ∧ is_int_or_int_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty)
+    Instr.ICmp(_, _, ty, a, b) ⇒
+      check_type(w, ty) ∧ is_int_ptr_or_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty)
+    Instr.Conv(_, cop, sty, a, dty) ⇒
+      check_type(w, sty) ∧ check_type(w, dty) ∧ valid_conv_types(w, cop, sty, dty) ∧ has_ty(a, sty)
+    Instr.Bitpack(_, k, a) ⇒
+      (k == 8 ∨ k == 16 ∨ k == 32 ∨ k == 64 ∨ k == 128) ∧ has_ty(a, CoreType.Vec(k, CoreType.I1))
+    Instr.Bitunpack(_, k, a) ⇒
+      (k == 8 ∨ k == 16 ∨ k == 32 ∨ k == 64 ∨ k == 128) ∧
+      match int_type_of_bits(k) {
+        some(ity) ⇒ has_ty(a, ity)
+        none      ⇒ false
+      }
+    Instr.Select(_, cty, c, vty, a, b) ⇒
+      let shape_ok = match resolve_type(w, cty) {
+        CoreType.I1 ⇒ true
+        CoreType.Vec(k, CoreType.I1) ⇒
+          match resolve_type(w, vty) { CoreType.Vec(k2, _) ⇒ k == k2, _ ⇒ false }
+        _ ⇒ false
+      }
+      check_type(w, cty) ∧ check_type(w, vty) ∧ shape_ok ∧ has_ty(c, cty) ∧ has_ty(a, vty) ∧ has_ty(b, vty)
+    Instr.Const(_, ty, val) ⇒
+      check_type(w, ty) ∧ valid_val(w, ty, val)
+    Instr.Addr(_, sym) ⇒
+      Map.contains(sym_tys, sym)
+    Instr.PtrAdd(_, base, off, scale) ⇒
+      has_ty(base, CoreType.Ptr) ∧ has_ty(off, CoreType.IPtr) ∧ 1 ≤ scale ∧ scale < 2147483648
+    Instr.FieldPtr(_, sty, base, fidx) ⇒
+      check_type(w, sty) ∧ has_ty(base, CoreType.Ptr) ∧
+      match struct_field_offset(w, sty, fidx) { some(_) ⇒ true, none ⇒ false }
+    Instr.ElemPtr(_, aty, base, idx) ⇒
+      check_type(w, aty) ∧ has_ty(base, CoreType.Ptr) ∧ has_ty(idx, CoreType.IPtr) ∧
+      match resolve_type(w, aty) { CoreType.Array(_, _) ⇒ true, _ ⇒ false }
+    Instr.ExtractValue(_, aty, agg, idx) ⇒
+      check_type(w, aty) ∧ has_ty(agg, aty) ∧
+      match agg_elem_type(w, aty, idx) { some(_) ⇒ true, none ⇒ false }
+    Instr.InsertValue(_, aty, agg, v, idx) ⇒
+      check_type(w, aty) ∧ has_ty(agg, aty) ∧
+      match agg_elem_type(w, aty, idx) { some(ety) ⇒ has_ty(v, ety), none ⇒ false }
+    Instr.Splat(_, k, ety, v) ⇒
+      check_type(w, CoreType.Vec(k, ety)) ∧ has_ty(v, ety)
+    Instr.ExtractElement(_, vty, vec, idx) ⇒
+      check_type(w, vty) ∧ has_ty(vec, vty) ∧ has_ty(idx, CoreType.I32) ∧
+      match resolve_type(w, vty) { CoreType.Vec(_, _) ⇒ true, _ ⇒ false }
+    Instr.InsertElement(_, vty, vec, v, idx) ⇒
+      check_type(w, vty) ∧ has_ty(vec, vty) ∧ has_ty(idx, CoreType.I32) ∧
+      match resolve_type(w, vty) { CoreType.Vec(_, ety) ⇒ has_ty(v, ety), _ ⇒ false }
+    Instr.Shuffle(_, vty, a, b, mask) ⇒
+      check_type(w, vty) ∧ has_ty(a, vty) ∧ has_ty(b, vty) ∧
+      match resolve_type(w, vty) {
+        CoreType.Vec(k, _) ⇒ mask.length == k ∧ mask.all(fun (m : Nat) ⇒ m < 2 * k)
+        _ ⇒ false
+      }
+    Instr.Reduce(_, _, vty, vec) ⇒
+      check_type(w, vty) ∧ has_ty(vec, vty) ∧
+      match resolve_type(w, vty) { CoreType.Vec(_, ety) ⇒ is_int_scalar(w, ety), _ ⇒ false }
+    Instr.Alloca(_, ty, align_opt) ⇒
+      check_type(w, ty) ∧ check_mem_align_attr(align_opt)
+    Instr.Load(_, ty, p, align_opt) ⇒
+      check_type(w, ty) ∧ has_ty(p, CoreType.Ptr) ∧ check_mem_align_attr(align_opt)
+    Instr.Store(ty, v, p, align_opt) ⇒
+      check_type(w, ty) ∧ has_ty(v, ty) ∧ has_ty(p, CoreType.Ptr) ∧ check_mem_align_attr(align_opt)
+    Instr.Prefetch(_, _, p) ⇒
+      has_ty(p, CoreType.Ptr)
+    Instr.LoadIo(_, ty, p) ⇒
+      check_type(w, ty) ∧ is_io_scalar(w, ty) ∧ has_ty(p, CoreType.Ptr)
+    Instr.StoreIo(ty, v, p) ⇒
+      check_type(w, ty) ∧ is_io_scalar(w, ty) ∧ has_ty(v, ty) ∧ has_ty(p, CoreType.Ptr)
+    Instr.LoadMask(_, vty, p, m, pass, align_opt) ⇒
+      check_type(w, vty) ∧ has_ty(p, CoreType.Ptr) ∧ has_ty(pass, vty) ∧ check_mem_align_attr(align_opt) ∧
+      match resolve_type(w, vty) { CoreType.Vec(k, _) ⇒ has_ty(m, CoreType.Vec(k, CoreType.I1)), _ ⇒ false }
+    Instr.StoreMask(vty, v, p, m, align_opt) ⇒
+      check_type(w, vty) ∧ has_ty(v, vty) ∧ has_ty(p, CoreType.Ptr) ∧ check_mem_align_attr(align_opt) ∧
+      match resolve_type(w, vty) { CoreType.Vec(k, _) ⇒ has_ty(m, CoreType.Vec(k, CoreType.I1)), _ ⇒ false }
+    Instr.Gather(_, vty, ptrs, m, pass, align_opt) ⇒
+      check_type(w, vty) ∧ has_ty(pass, vty) ∧ check_mem_align_attr(align_opt) ∧
+      match resolve_type(w, vty) {
+        CoreType.Vec(k, _) ⇒ has_ty(ptrs, CoreType.Vec(k, CoreType.Ptr)) ∧ has_ty(m, CoreType.Vec(k, CoreType.I1))
+        _ ⇒ false
+      }
+    Instr.Scatter(vty, v, ptrs, m, align_opt) ⇒
+      check_type(w, vty) ∧ has_ty(v, vty) ∧ check_mem_align_attr(align_opt) ∧
+      match resolve_type(w, vty) {
+        CoreType.Vec(k, _) ⇒ has_ty(ptrs, CoreType.Vec(k, CoreType.Ptr)) ∧ has_ty(m, CoreType.Vec(k, CoreType.I1))
+        _ ⇒ false
+      }
+    Instr.Memcpy(d, s, n) ⇒
+      has_ty(d, CoreType.Ptr) ∧ has_ty(s, CoreType.Ptr) ∧ has_ty(n, CoreType.IPtr)
+    Instr.Memset(d, b, n) ⇒
+      has_ty(d, CoreType.Ptr) ∧ has_ty(b, CoreType.I8) ∧ has_ty(n, CoreType.IPtr)
+    Instr.AtomicLoad(_, ord, ty, p) ⇒
+      is_atomic_type(w, ty) ∧ (ord == MemOrd.Relaxed ∨ ord == MemOrd.Acquire ∨ ord == MemOrd.SeqCst) ∧ has_ty(p, CoreType.Ptr)
+    Instr.AtomicStore(ord, ty, v, p) ⇒
+      is_atomic_type(w, ty) ∧ (ord == MemOrd.Relaxed ∨ ord == MemOrd.Release ∨ ord == MemOrd.SeqCst) ∧ has_ty(v, ty) ∧ has_ty(p, CoreType.Ptr)
+    Instr.AtomicRmw(_, _, _, ty, p, v) ⇒
+      is_atomic_type(w, ty) ∧ has_ty(p, CoreType.Ptr) ∧ has_ty(v, ty)
+    Instr.AtomicCmpxchg(_, _, os, of_ord, ty, p, e, n) ⇒
+      is_atomic_type(w, ty) ∧ valid_cmpxchg_ords(os, of_ord) ∧ has_ty(p, CoreType.Ptr) ∧ has_ty(e, ty) ∧ has_ty(n, ty)
+    Instr.AtomicFence(ord) ⇒
+      ord ≠ MemOrd.Relaxed
+    Instr.FhwBin(_, _, ty, a, b) ⇒
+      check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty)
+    Instr.FhwUn(_, _, ty, a) ⇒
+      check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ has_ty(a, ty)
+    Instr.FhwFma(_, ty, a, b, c) ⇒
+      check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty) ∧ has_ty(c, ty)
+    Instr.FhwCmp(_, _, ty, a, b) ⇒
+      check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty)
+    Instr.FhwCvt(_, cop, sty, a, dty) ⇒
+      check_type(w, sty) ∧ check_type(w, dty) ∧ valid_fhw_cvt_types(w, cop, sty, dty) ∧ has_ty(a, sty)
+    Instr.FhwReduceSeq(_, vty, init_op, vec_op) ⇒
+      check_type(w, vty) ∧
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ is_float_scalar(w, ety) ∧ has_ty(init_op, ety) ∧ has_ty(vec_op, vty)
+        _ ⇒ false
+      }
+    Instr.FhwReduceTree(_, vty, vec_op) ⇒
+      check_type(w, vty) ∧
+      match resolve_type(w, vty) {
+        CoreType.Vec(k, ety) ⇒ is_pow2(k) ∧ is_float_scalar(w, ety) ∧ has_ty(vec_op, vty)
+        _ ⇒ false
+      }
+    Instr.FhwFastBin(_, _, ty, a, b) ⇒
+      check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ has_ty(a, ty) ∧ has_ty(b, ty)
+    Instr.FhwFastUn(_, _, ty, a) ⇒
+      check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ has_ty(a, ty)
+    Instr.FhwFastReduceAdd(_, vty, vec_op) ⇒
+      check_type(w, vty) ∧
+      match resolve_type(w, vty) {
+        CoreType.Vec(_, ety) ⇒ is_float_scalar(w, ety) ∧ has_ty(vec_op, vty)
+        _ ⇒ false
+      }
+    Instr.ArchOp(_, _, _, _, ptys, rty, args) ⇒
+      ptys.all(fun (t : CoreType) ⇒ check_type(w, t)) ∧
+      check_type(w, rty) ∧
+      operands_have_types(w, sym_tys, local_tys, args, ptys)
+    Instr.ThreadSpawn(_, fn_op, arg_op) ⇒
+      has_ty(fn_op, CoreType.FnPtr(false, [CoreType.Ptr], [CoreType.Ptr])) ∧ has_ty(arg_op, CoreType.Ptr)
+    Instr.ThreadJoin(_, tid_op) ⇒
+      has_ty(tid_op, CoreType.I64)
+    Instr.Call(ds, callee, args) ⇒
+      match Map.lookup(sym_sigs, callee) {
+        some(sig) ⇒
+          ds.length == sig.results.length ∧ operands_have_types(w, sym_tys, local_tys, args, sig.params)
+        none ⇒ false
+      }
+    Instr.CallInd(ds, is_c, ptys, rtys, fn_op, args) ⇒
+      ptys.all(fun (t : CoreType) ⇒ check_type(w, t)) ∧
+      rtys.all(fun (t : CoreType) ⇒ check_type(w, t)) ∧
+      ds.length == rtys.length ∧
+      has_ty(fn_op, CoreType.FnPtr(is_c, ptys, rtys)) ∧
+      operands_have_types(w, sym_tys, local_tys, args, ptys)
+  }
+}
+
+def check_term_typed(
+  w             : Nat,
+  sym_tys       : Map[Symbol, CoreType],
+  sym_sigs      : Map[Symbol, FnSig],
+  local_tys     : Map[Symbol, CoreType],
+  blk_param_tys : Map[Symbol, List[CoreType]],
+  fn_results    : List[CoreType],
+  term          : Term
+) → Bool {
+  let edge_ok = fun (lbl : Symbol, args : List[Operand]) ⇒
+    match Map.lookup(blk_param_tys, lbl) {
+      some(ptys) ⇒ operands_have_types(w, sym_tys, local_tys, args, ptys)
+      none       ⇒ false
+    }
+  match term {
+    Term.Jmp(lbl, args) ⇒ edge_ok(lbl, args)
+    Term.Br(cond, tl, ta, fl, fa) ⇒
+      operand_has_type(w, sym_tys, local_tys, cond, CoreType.I1) ∧ edge_ok(tl, ta) ∧ edge_ok(fl, fa)
+    Term.Switch(sty, scrut, dl, da, cs) ⇒
+      let bw_opt = scalar_bit_width(w, sty)
+      is_int_scalar(w, sty) ∧
+      operand_has_type(w, sym_tys, local_tys, scrut, sty) ∧
+      edge_ok(dl, da) ∧
+      all_distinct[Nat](cs.map(fun (c : SwitchCase) ⇒ c.lit_val)) ∧
+      cs.all(fun (c : SwitchCase) ⇒
+        edge_ok(c.target, c.args) ∧
+        match bw_opt { some(bw) ⇒ c.lit_val < pow2(bw), none ⇒ false })
+    Term.Ret(vals) ⇒
+      operands_have_types(w, sym_tys, local_tys, vals, fn_results)
+    Term.Become(callee, args) ⇒
+      match Map.lookup(sym_sigs, callee) {
+        some(sig) ⇒
+          sig.is_def ∧ ¬sig.is_c ∧
+          types_eq(w, sig.results, fn_results) ∧
+          operands_have_types(w, sym_tys, local_tys, args, sig.params)
+        none ⇒ false
+      }
+    Term.Trap        ⇒ true
+    Term.Unreachable ⇒ true
+  }
+}
+
+def check_builtin_extern_sig(w : Nat, e : ExternDecl) → Bool {
+  if e.is_c then true
+  else
+    let ptys = e.params.map(fun (p : Param) ⇒ p.ty)
+    let rtys = e.results
+    if e.extern_sym == "read" then
+      types_eq(w, ptys, [CoreType.I32, CoreType.Ptr, CoreType.I64]) ∧ types_eq(w, rtys, [CoreType.I64])
+    else if e.extern_sym == "write" then
+      types_eq(w, ptys, [CoreType.I32, CoreType.Ptr, CoreType.I64]) ∧ types_eq(w, rtys, [CoreType.I64])
+    else if e.extern_sym == "open" then
+      types_eq(w, ptys, [CoreType.Ptr, CoreType.I64, CoreType.I32, CoreType.I32]) ∧ types_eq(w, rtys, [CoreType.I32])
+    else if e.extern_sym == "close" then
+      types_eq(w, ptys, [CoreType.I32]) ∧ types_eq(w, rtys, [CoreType.I32])
+    else if e.extern_sym == "map" then
+      types_eq(w, ptys, [CoreType.I64]) ∧ types_eq(w, rtys, [CoreType.Ptr])
+    else if e.extern_sym == "unmap" then
+      types_eq(w, ptys, [CoreType.Ptr, CoreType.I64]) ∧ types_eq(w, rtys, [CoreType.I32])
+    else if e.extern_sym == "clock_ns" then
+      ptys.length == 0 ∧ types_eq(w, rtys, [CoreType.I64])
+    else if e.extern_sym == "exit" then
+      types_eq(w, ptys, [CoreType.I32]) ∧ rtys.length == 0
+    else false
+}
+
+def check_main_export_sig(w : Nat, f : FnDecl) → Bool {
+  match f.export_info {
+    some(es) ⇒
+      if ¬es.is_c ∧ es.export_sym == "main" then
+        let ptys = f.params.map(fun (p : Param) ⇒ p.ty)
+        let rtys = f.results
+        (types_eq(w, ptys, [CoreType.IPtr, CoreType.Ptr]) ∧ types_eq(w, rtys, [CoreType.I32])) ∨
+        (ptys.length == 0 ∧ types_eq(w, rtys, [CoreType.I32])) ∨
+        (ptys.length == 0 ∧ rtys.length == 0)
+      else true
+    none ⇒ true
+  }
+}
+
+def build_fn_local_types(
+  w        : Nat,
+  sym_tys  : Map[Symbol, CoreType],
+  sym_sigs : Map[Symbol, FnSig],
+  f        : FnDecl
+) → Option[Map[Symbol, CoreType]] {
+  let m0 = f.params.foldl(fun (m : Map[Symbol, CoreType], p : Param) ⇒ Map.insert(m, p.name, p.ty), Map.empty[Symbol, CoreType])
+  let m1 = f.blocks.foldl(fun (m : Map[Symbol, CoreType], b : Block) ⇒
+    b.params.foldl(fun (mb : Map[Symbol, CoreType], p : Param) ⇒ Map.insert(mb, p.name, p.ty), m), m0)
+  f.blocks.foldl(fun (acc : Option[Map[Symbol, CoreType]], b : Block) ⇒
+    b.instrs.foldl(fun (acc2 : Option[Map[Symbol, CoreType]], ins : Instr) ⇒
+      match acc2 {
+        none    ⇒ none
+        some(m) ⇒
+          match instr_defs_typed(w, sym_tys, sym_sigs, ins) {
+            none     ⇒ none
+            some(ds) ⇒ some(ds.foldl(fun (md : Map[Symbol, CoreType], pr : (Symbol × CoreType)) ⇒ Map.insert(md, pr.1, pr.2), m))
+          }
+      }, acc), some(m1))
+}
+
+def find_arch_op_def(
+  defs        : List[ArchOpDef],
+  arch_target : Target,
+  feature     : Symbol,
+  op_name     : Symbol
+) → Option[ArchOpDef]
+  decreases defs.length
+{
+  match defs {
+    [] ⇒ none
+    d :: rest ⇒
+      if d.arch_target == arch_target ∧ d.feature == feature ∧ d.op_name == op_name then some(d)
+      else find_arch_op_def(rest, arch_target, feature, op_name)
+  }
+}
+
+def arch_expr_type(w : Nat, ptys : List[CoreType], expr : ArchExpr) → Option[CoreType]
+  decreases arch_expr_rank(expr)
+{
+  match expr {
+    ArchExpr.Arg(idx) ⇒ if idx < ptys.length then some(ptys[idx]) else none
+    ArchExpr.ConstVal(ty, v) ⇒ if check_type(w, ty) ∧ valid_val(w, ty, v) then some(ty) else none
+    ArchExpr.IntBin(_, ty, a, b) ⇒
+      match (arch_expr_type(w, ptys, a), arch_expr_type(w, ptys, b)) {
+        (some(ta), some(tb)) ⇒
+          if check_type(w, ty) ∧ is_int_or_int_vec(w, ty) ∧ type_eq(w, ta, ty) ∧ type_eq(w, tb, ty) then some(ty) else none
+        _ ⇒ none
+      }
+    ArchExpr.IntUn(_, ty, a) ⇒
+      match arch_expr_type(w, ptys, a) {
+        some(ta) ⇒ if check_type(w, ty) ∧ is_int_or_int_vec(w, ty) ∧ type_eq(w, ta, ty) then some(ty) else none
+        none     ⇒ none
+      }
+    ArchExpr.ICmp(_, ty, a, b) ⇒
+      match (arch_expr_type(w, ptys, a), arch_expr_type(w, ptys, b)) {
+        (some(ta), some(tb)) ⇒
+          if check_type(w, ty) ∧ is_int_ptr_or_vec(w, ty) ∧ type_eq(w, ta, ty) ∧ type_eq(w, tb, ty) then
+            some(match resolve_type(w, ty) { CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1), _ ⇒ CoreType.I1 })
+          else none
+        _ ⇒ none
+      }
+    ArchExpr.Conv(cop, sty, a, dty) ⇒
+      match arch_expr_type(w, ptys, a) {
+        some(ta) ⇒
+          if check_type(w, sty) ∧ check_type(w, dty) ∧ valid_conv_types(w, cop, sty, dty) ∧ type_eq(w, ta, sty) then some(dty) else none
+        none ⇒ none
+      }
+    ArchExpr.Select(c, a, b) ⇒
+      match (arch_expr_type(w, ptys, c), arch_expr_type(w, ptys, a), arch_expr_type(w, ptys, b)) {
+        (some(tc), some(ta), some(tb)) ⇒
+          if type_eq(w, ta, tb) ∧ (type_eq(w, tc, CoreType.I1) ∨
+            (match (resolve_type(w, tc), resolve_type(w, ta)) {
+              (CoreType.Vec(k1, CoreType.I1), CoreType.Vec(k2, _)) ⇒ k1 == k2
+              _ ⇒ false
+            })) then some(ta)
+          else none
+        _ ⇒ none
+      }
+    ArchExpr.ExtractElem(v, i) ⇒
+      match (arch_expr_type(w, ptys, v), arch_expr_type(w, ptys, i)) {
+        (some(tv), some(ti)) ⇒
+          match resolve_type(w, tv) {
+            CoreType.Vec(_, ety) ⇒ if type_eq(w, ti, CoreType.I32) then some(ety) else none
+            _ ⇒ none
+          }
+        _ ⇒ none
+      }
+    ArchExpr.VecPack(es) ⇒
+      match es {
+        [] ⇒ none
+        e0 :: rest ⇒
+          match arch_expr_type(w, ptys, e0) {
+            some(ety) ⇒
+              if es.length ≤ 1024 ∧ is_vec_elem(w, ety) ∧
+                 rest.all(fun (x : ArchExpr) ⇒ match arch_expr_type(w, ptys, x) { some(tx) ⇒ type_eq(w, tx, ety), none ⇒ false }) then
+                some(CoreType.Vec(es.length, ety))
+              else none
+            none ⇒ none
+          }
+      }
+    ArchExpr.Reduce(_, vty, v) ⇒
+      match arch_expr_type(w, ptys, v) {
+        some(tv) ⇒
+          match resolve_type(w, vty) {
+            CoreType.Vec(_, ety) ⇒ if type_eq(w, tv, vty) ∧ is_int_scalar(w, ety) then some(ety) else none
+            _ ⇒ none
+          }
+        none ⇒ none
+      }
+    ArchExpr.FhwBin(_, ty, a, b) ⇒
+      match (arch_expr_type(w, ptys, a), arch_expr_type(w, ptys, b)) {
+        (some(ta), some(tb)) ⇒
+          if check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ type_eq(w, ta, ty) ∧ type_eq(w, tb, ty) then some(ty) else none
+        _ ⇒ none
+      }
+    ArchExpr.FhwFma(ty, a, b, c) ⇒
+      match (arch_expr_type(w, ptys, a), arch_expr_type(w, ptys, b), arch_expr_type(w, ptys, c)) {
+        (some(ta), some(tb), some(tc)) ⇒
+          if check_type(w, ty) ∧ is_float_or_float_vec(w, ty) ∧ type_eq(w, ta, ty) ∧ type_eq(w, tb, ty) ∧ type_eq(w, tc, ty) then some(ty) else none
+        _ ⇒ none
+      }
+  }
+}
+
+def check_c_abi_type(tcfg : TargetConfig, ty : CoreType) → Bool
+  decreases type_rank(ty)
+{
+  let w = tcfg.ptr_width
+  let rty = resolve_type(w, ty)
+  match rty {
+    CoreType.I1 | CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.I64 | CoreType.I128 |
+    CoreType.F32 | CoreType.F64 | CoreType.Ptr | CoreType.IPtr ⇒ true
+    CoreType.FnPtr(is_c, ps, rs) ⇒
+      is_c ∧ rs.length ≤ 1 ∧
+      ps.all(fun (t : CoreType) ⇒ check_c_abi_type(tcfg, t)) ∧
+      rs.all(fun (t : CoreType) ⇒ check_c_abi_type(tcfg, t))
+    CoreType.Struct(fs) ⇒
+      fs.all(fun (f : FieldType) ⇒ check_c_abi_type(tcfg, f.ty))
+    CoreType.PackedStruct(ts) ⇒
+      ts.all(fun (t : CoreType) ⇒ check_c_abi_type(tcfg, t))
+    CoreType.Array(_, e) ⇒
+      check_c_abi_type(tcfg, e)
+    CoreType.Vec(_, e) ⇒
+      let sz = type_size(w, rty)
+      let elem_ok = check_c_abi_type(tcfg, e) ∧ (e ≠ CoreType.I1)
+      let width_ok = match tcfg.target {
+        Target.X86_64 ⇒
+          sz == 16 ∨
+          (sz == 32 ∧ (.avx ∈ tcfg.features ∨ .avx2 ∈ tcfg.features ∨ .avx512f ∈ tcfg.features)) ∨
+          (sz == 64 ∧ .avx512f ∈ tcfg.features)
+        Target.Aarch64 ⇒ sz == 8 ∨ sz == 16
+        _              ⇒ false
+      }
+      elem_ok ∧ width_ok
+  }
+}
+
+def check_c_abi_sig(tcfg : TargetConfig, ptys : List[CoreType], rtys : List[CoreType]) → Bool {
+  rtys.length ≤ 1 ∧
+  ptys.all(fun (t : CoreType) ⇒ check_c_abi_type(tcfg, t)) ∧
+  rtys.all(fun (t : CoreType) ⇒ check_c_abi_type(tcfg, t))
+}
+
+def check_type_target(tcfg : TargetConfig, ty : CoreType) → Bool
+  decreases type_rank(ty)
+{
+  let w = tcfg.ptr_width
+  check_type(w, ty) ∧
+  match resolve_type(w, ty) {
+    CoreType.FnPtr(is_c, ps, rs) ⇒
+      (¬is_c ∨ check_c_abi_sig(tcfg, ps, rs)) ∧
+      ps.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t)) ∧
+      rs.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t))
+    CoreType.Struct(fs) ⇒
+      fs.all(fun (f : FieldType) ⇒ check_type_target(tcfg, f.ty))
+    CoreType.PackedStruct(ts) ⇒
+      ts.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t))
+    CoreType.Array(_, e) ⇒
+      check_type_target(tcfg, e)
+    CoreType.Vec(_, e) ⇒
+      check_type_target(tcfg, e)
+    _ ⇒ true
+  }
+}
+
+def valid_sym_ref_at_offset(
+  w          : Nat,
+  sym_tys    : Map[Symbol, CoreType],
+  ty         : CoreType,
+  cur_off    : Nat,
+  target_off : Nat,
+  ref_sym    : Symbol
+) → Bool
+  decreases type_rank(ty)
+{
+  let rty = resolve_type(w, ty)
+  match rty {
+    CoreType.Ptr | CoreType.FnPtr(_, _, _) ⇒
+      cur_off == target_off ∧
+      match Map.lookup(sym_tys, ref_sym) {
+        some(sty) ⇒ type_eq(w, rty, sty)
+        none      ⇒ false
+      }
+    CoreType.Struct(fs) ⇒
+      let (offs, _) = struct_layout_walk(w, fs, 0, [])
+      let n_f = min_nat(fs.length, offs.length)
+      List.range(n_f).any(fun (i : Nat) ⇒
+        valid_sym_ref_at_offset(w, sym_tys, fs[i].ty, cur_off + offs[i], target_off, ref_sym))
+    CoreType.PackedStruct(ts) ⇒
+      let (offs, _) = packed_offsets_walk(w, ts, 0, [])
+      let n_t = min_nat(ts.length, offs.length)
+      List.range(n_t).any(fun (i : Nat) ⇒
+        valid_sym_ref_at_offset(w, sym_tys, ts[i], cur_off + offs[i], target_off, ref_sym))
+    CoreType.Array(n, ety) ⇒
+      let str = type_stride(w, ety)
+      if target_off < cur_off ∨ str == 0 then false
+      else
+        let idx = (target_off - cur_off) / str
+        idx < n ∧ valid_sym_ref_at_offset(w, sym_tys, ety, cur_off + idx * str, target_off, ref_sym)
+    CoreType.Vec(n, ety) ⇒
+      let esz = type_size(w, ety)
+      if target_off < cur_off ∨ esz == 0 then false
+      else
+        let idx = (target_off - cur_off) / esz
+        idx < n ∧ valid_sym_ref_at_offset(w, sym_tys, ety, cur_off + idx * esz, target_off, ref_sym)
+    _ ⇒ false
+  }
+}
+
+def check_program(tcfg : TargetConfig, prog : CoreProgram) → Bool {
+  let w = tcfg.ptr_width
+  let g_names = prog.globals.map(fun (g : GlobalDecl) ⇒ g.name)
+  let f_names = prog.fns.map(fun (f : FnDecl) ⇒ f.name)
+  let e_names = prog.externs.map(fun (e : ExternDecl) ⇒ e.name)
+  let export_syms = prog.fns.foldl(fun (acc : List[String], f : FnDecl) ⇒
+    match f.export_info { some(es) ⇒ acc ++ [es.export_sym], none ⇒ acc }, [])
+  let main_cnt = prog.fns.filter(fun (f : FnDecl) ⇒
+    match f.export_info { some(es) ⇒ ¬es.is_c ∧ es.export_sym == "main", none ⇒ false }).length
+  let syms_ok = all_distinct[Symbol](g_names ++ f_names ++ e_names) ∧
+                all_distinct[String](export_syms) ∧
+                main_cnt == 1
+  let arch_keys = prog.arch_defs.map(fun (ad : ArchOpDef) ⇒ (ad.arch_target, ad.feature, ad.op_name))
+  let arch_defs_ok = all_distinct[(Target × Symbol × Symbol)](arch_keys) ∧
+    prog.arch_defs.all(fun (ad : ArchOpDef) ⇒
+      ad.param_tys.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t)) ∧
+      check_type_target(tcfg, ad.res_ty) ∧
+      match arch_expr_type(w, ad.param_tys, ad.body) {
+        some(bty) ⇒ type_eq(w, bty, ad.res_ty)
+        none      ⇒ false
+      })
+  let sym_tys_g = prog.globals.foldl(fun (m : Map[Symbol, CoreType], g : GlobalDecl) ⇒
+    Map.insert(m, g.name, CoreType.Ptr), Map.empty[Symbol, CoreType])
+  let sym_tys_gf = prog.fns.foldl(fun (m : Map[Symbol, CoreType], f : FnDecl) ⇒
+    let is_c = match f.export_info { some(es) ⇒ es.is_c, none ⇒ false }
+    Map.insert(m, f.name, CoreType.FnPtr(is_c, f.params.map(fun (p : Param) ⇒ p.ty), f.results)), sym_tys_g)
+  let sym_tys = prog.externs.foldl(fun (m : Map[Symbol, CoreType], e : ExternDecl) ⇒
+    Map.insert(m, e.name, CoreType.FnPtr(e.is_c, e.params.map(fun (p : Param) ⇒ p.ty), e.results)), sym_tys_gf)
+  let sym_sigs_f = prog.fns.foldl(fun (m : Map[Symbol, FnSig], f : FnDecl) ⇒
+    let is_c = match f.export_info { some(es) ⇒ es.is_c, none ⇒ false }
+    Map.insert(m, f.name, FnSig { is_c := is_c, is_def := true, params := f.params.map(fun (p : Param) ⇒ p.ty), results := f.results }), Map.empty[Symbol, FnSig])
+  let sym_sigs = prog.externs.foldl(fun (m : Map[Symbol, FnSig], e : ExternDecl) ⇒
+    Map.insert(m, e.name, FnSig { is_c := e.is_c, is_def := false, params := e.params.map(fun (p : Param) ⇒ p.ty), results := e.results }), sym_sigs_f)
+  let globals_ok = prog.globals.all(fun (g : GlobalDecl) ⇒
+    check_type_target(tcfg, g.ty) ∧
+    check_align_attr(type_align(w, g.ty), g.align_opt) ∧
+    valid_val(w, g.ty, g.init_val) ∧
+    all_distinct[Nat](g.sym_refs.map(fun (sr : (Nat × Symbol)) ⇒ sr.1)) ∧
+    g.sym_refs.all(fun (sr : (Nat × Symbol)) ⇒
+      valid_sym_ref_at_offset(w, sym_tys, g.ty, 0, sr.1, sr.2)))
+  let externs_ok = prog.externs.all(fun (e : ExternDecl) ⇒
+    let ptys = e.params.map(fun (p : Param) ⇒ p.ty)
+    ptys.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t)) ∧
+    e.results.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t)) ∧
+    (¬e.is_c ∨ check_c_abi_sig(tcfg, ptys, e.results)) ∧
+    check_builtin_extern_sig(w, e))
+  let fns_ok = prog.fns.all(fun (f : FnDecl) ⇒
+    let ptys = f.params.map(fun (p : Param) ⇒ p.ty)
+    let is_c = match f.export_info { some(es) ⇒ es.is_c, none ⇒ false }
+    ptys.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t)) ∧
+    f.results.all(fun (t : CoreType) ⇒ check_type_target(tcfg, t)) ∧
+    (¬is_c ∨ check_c_abi_sig(tcfg, ptys, f.results)) ∧
+    check_main_export_sig(w, f) ∧
+    check_fn_dominance_and_ssa(f) ∧
+    match build_fn_local_types(w, sym_tys, sym_sigs, f) {
+      none ⇒ false
+      some(local_tys) ⇒
+        let blk_param_tys = f.blocks.foldl(fun (m : Map[Symbol, List[CoreType]], b : Block) ⇒
+          Map.insert(m, b.label, b.params.map(fun (p : Param) ⇒ p.ty)), Map.empty[Symbol, List[CoreType]])
+        f.blocks.all(fun (b : Block) ⇒
+          b.params.all(fun (p : Param) ⇒ check_type_target(tcfg, p.ty)) ∧
+          b.instrs.all(fun (ins : Instr) ⇒
+            check_instr_typed(w, sym_tys, sym_sigs, local_tys, ins) ∧
+            match ins {
+              Instr.CallInd(_, ic, cps, crs, _, _) ⇒ ¬ic ∨ check_c_abi_sig(tcfg, cps, crs)
+              Instr.ArchOp(_, atgt, feat, opnm, apts, arts, _) ⇒
+                match find_arch_op_def(prog.arch_defs, atgt, feat, opnm) {
+                  some(ad) ⇒ types_eq(w, ad.param_tys, apts) ∧ type_eq(w, ad.res_ty, arts)
+                  none     ⇒ false
+                }
+              _ ⇒ true
+            }) ∧
+          check_term_typed(w, sym_tys, sym_sigs, local_tys, blk_param_tys, f.results, b.term))
+    })
+  syms_ok ∧ arch_defs_ok ∧ globals_ok ∧ externs_ok ∧ fns_ok
+}

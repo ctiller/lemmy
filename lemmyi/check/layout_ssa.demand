@@ -1,0 +1,208 @@
+; Checked assumptions on layout, byte encoding, symbol relocations, C ABI signatures, SSA dominance, and program well-formedness
+⚓docs/spec/01-core.md#13-well-formedness
+
+demand type_rank(resolve_type(w, ty)) == type_rank(ty) ∧
+       (¬check_type(w, ty) ∨
+        (1 ≤ type_size(w, ty) ∧ type_size(w, ty) < 2147483648 ∧
+         is_pow2(type_align(w, ty)) ∧ type_stride(w, ty) mod type_align(w, ty) == 0))
+  ∀ w, ty
+  where w == 32 ∨ w == 64
+
+demand encode_pad(w, ty, v, pad).length == type_size(w, ty) ∧
+       decode_val(w, ty, encode_pad(w, ty, v, pad)) == v
+  ∀ w, ty, v, pad
+  where (w == 32 ∨ w == 64) ∧ check_type(w, ty) ∧ valid_val(w, ty, v)
+
+demand off + (w / 8) ≤ type_size(w, ty) ∧ ¬is_int_scalar(w, ty) ∧ ¬is_float_scalar(w, ty)
+  ∀ w, sym_tys, ty, off, sym
+  where (w == 32 ∨ w == 64) ∧ check_type(w, ty) ∧ valid_sym_ref_at_offset(w, sym_tys, ty, 0, off, sym)
+
+demand (0 ∈ compute_reachable(f.blocks)) ∧ unreachable_blocks_self_contained(f)
+  ∀ f
+  where check_fn_dominance_and_ssa(f)
+
+demand (let tcfg = default_x86_64_tcfg()
+        check_c_abi_sig(tcfg, [ty], [ty]) == check_c_abi_type(tcfg, ty) ∧
+        ¬check_c_abi_sig(tcfg, [CoreType.I32], [CoreType.I32, CoreType.I32]) ∧
+        ¬check_c_abi_type(tcfg, CoreType.Vec(4, CoreType.I1)) ∧
+        ¬check_c_abi_type(tcfg, CoreType.FnPtr(false, [CoreType.I32], [CoreType.I32])))
+  ∀ (ty : CoreType)
+  where check_type(64, ty)
+
+demand (match @parse_core(64, src) {
+          some(prog) ⇒ @check_program(default_x86_64_tcfg(), prog) == expected_ok
+          none       ⇒ false
+        })
+  ∀ (src, expected_ok) ∈ [
+    ; Valid C-ABI export/extern + 32-byte AVX2 vector + multi-block SSA
+    ("""
+      extern "C" "puts" fn @c_puts(%s : ptr) → (i32)
+      export "C" "add_vec" fn @add_vec(%a : ⟨8 × i32⟩, %b : ⟨8 × i32⟩) → (⟨8 × i32⟩) {
+      entry:
+        %s = add ⟨8 × i32⟩ %a, %b
+        ret(%s)
+      }
+      export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+      entry:
+        %c = icmp ugt iptr %argc, 0
+        br %c, has_arg, empty
+      has_arg:
+        %s0 = load ptr, %argv
+        %r = call @c_puts(%s0)
+        ret(%r)
+      empty:
+        ret(0)
+      }
+    """, true),
+    ; Forbidden C-ABI multi-return on export "C" (§1.3)
+    ("""
+      export "C" "pair" fn @pair(%x : i32) → (i32, i32) {
+      entry:
+        ret(%x, %x)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        ret(0)
+      }
+    """, false),
+    ; Forbidden bitcast endpoint: i1 (§1.4.2)
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %b = bitcast i8 1 to i1
+        %r = zext i1 %b to i32
+        ret(%r)
+      }
+    """, false),
+    ; Forbidden bitcast endpoint: fnptr (§1.4.2)
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %fp = bitcast ptr null to fnptr () → (i32)
+        %r = call.ind () → (i32) %fp()
+        ret(%r)
+      }
+    """, false),
+    ; Unreachable cyclic SSA definitions dead1 <-> dead2 (§1.3 rule 2)
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        ret(0)
+      dead1:
+        %a = add i32 %b, 1
+        jmp dead2
+      dead2:
+        %b = add i32 %a, 1
+        jmp dead1
+      }
+    """, false),
+    ; Invalid cmpxchg ordering pair (release, acquire) (§1.4.4)
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = alloca i32
+        atomic.store seq_cst i32 0, %p
+        %old, %ok = atomic.cmpxchg release acquire i32, %p, 0, 1
+        ret(%old)
+      }
+    """, false),
+    ; Non-pointer global symbol relocation at i64 field (§1.1 / §1.3)
+    ("""
+      global @bad_reloc : { i64, ptr } const = { @main, null }
+      export "main" fn @main() → (i32) {
+      entry:
+        ret(0)
+      }
+    """, false),
+    ; Out-of-range i1 literal 2 (§1.3 rule 3)
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %c = const i1 2
+        %r = zext i1 %c to i32
+        ret(%r)
+      }
+    """, false),
+    ; Missing non-"C" export "main" (§1.3 rule 1 / §1.6)
+    ("""
+      fn @helper() → () {
+      entry:
+        ret()
+      }
+    """, false),
+    ; Duplicate export "main" (§1.3 rule 1)
+    ("""
+      export "main" fn @m1() → (i32) {
+      entry:
+        ret(1)
+      }
+      export "main" fn @m2() → (i32) {
+      entry:
+        ret(2)
+      }
+    """, false),
+    ; Duplicate C export symbol name (§1.3 rule 1)
+    ("""
+      export "C" "dup" fn @f1() → (i32) {
+      entry:
+        ret(1)
+      }
+      export "C" "dup" fn @f2() → (i32) {
+      entry:
+        ret(2)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        ret(0)
+      }
+    """, false),
+    ; Non-dominated cross-block SSA %x use in reachable diamond/branch (§1.3 rule 2)
+    ("""
+      export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+      entry:
+        %c = icmp ugt iptr %argc, 1
+        br %c, left, merge
+      left:
+        %x = const i32 42
+        jmp merge
+      merge:
+        ret(%x)
+      }
+    """, false)
+  ]
+
+; W = 32 pointer width: iptr resolves to i32 (4 bytes), i64/iptr atomics are valid, and i128 atomics are rejected on W = 32 while accepted on W = 64 (§1.3 rule 6)
+demand (let tcfg64 = default_x86_64_tcfg()
+        let tcfg32 = { tcfg64 with ptr_width := 32 }
+        resolve_type(32, CoreType.IPtr) == CoreType.I32 ∧
+        type_size(32, CoreType.IPtr) == 4 ∧
+        type_size(32, CoreType.Ptr) == 4 ∧
+        match (@parse_core(32, """
+          export "main" fn @main() → (i32) {
+          entry:
+            %p = alloca iptr
+            atomic.store seq_cst iptr 9, %p
+            %v = atomic.load acquire iptr, %p
+            %p64 = alloca i64
+            atomic.store seq_cst i64 5, %p64
+            %v64 = atomic.load acquire i64, %p64
+            %v64_32 = trunc i64 %v64 to i32
+            %r = add i32 %v, %v64_32
+            ret(%r)
+          }
+        """), @parse_core(64, """
+          export "main" fn @main() → (i32) {
+          entry:
+            %p = alloca i128, align 16
+            atomic.store seq_cst i128 1, %p
+            %v = atomic.load seq_cst i128, %p
+            %r = trunc i128 %v to i32
+            ret(%r)
+          }
+        """)) {
+          (some(prog32_ok), some(prog_i128)) ⇒
+            @check_program(tcfg32, prog32_ok) ∧
+            @check_program(tcfg64, prog_i128) ∧
+            ¬@check_program(tcfg32, prog_i128)
+          _ ⇒ false
+        })

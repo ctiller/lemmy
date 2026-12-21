@@ -1,0 +1,264 @@
+; Codebase manifest round-tripping, note-due transitions, rename detection, and commit conflict classification
+⚓docs/spec/08-codebase-and-bootstrap.md#82-checkout-manifest-lemmymanifest-and-git-round-trip-identity
+
+; 1. Manifest and store data shapes
+enum DeclKind {
+  Demand
+  Def
+  Instance
+  Proof
+  DemandProp
+  FormUse
+}
+
+type SourceItem {
+  file       : String
+  ord        : Nat
+  kind       : DeclKind
+  sym_opt    : Option[Symbol]
+  id_hash    : Nat
+  pres_hash  : Nat
+  sem_bytes  : List[Nat]
+  pres_bytes : List[Nat]
+}
+
+type ManifestDeclRow {
+  file      : String
+  ord       : Nat
+  kind      : DeclKind
+  sym_opt   : Option[Symbol]
+  id_hash   : Nat
+  pres_hash : Nat
+}
+
+type StoreSnapshot {
+  manifest : List[ManifestDeclRow]
+  sem_db   : Map[Nat, List[Nat]]
+  pres_db  : Map[Nat, List[Nat]]
+}
+
+enum ConflictKey {
+  Named(kind : DeclKind, sym : Symbol)
+  Anon(file : String, ord : Nat, kind : DeclKind)
+}
+
+type DeclObj {
+  key        : ConflictKey
+  id_hash    : Nat
+  iface_hash : Nat
+}
+
+enum NoteState {
+  Current
+  Due
+}
+
+type NoteRow {
+  file          : String
+  ord           : Nat
+  site          : Nat
+  text          : String
+  reviewed_hash : Nat
+}
+
+type DepEdge {
+  user_key : ConflictKey
+  used_sym : Symbol
+}
+
+type ConflictReport {
+  written  : List[ConflictKey]
+  read     : List[ConflictKey]
+  affected : List[ConflictKey]
+}
+
+; 2. Demanded manifest and store operations
+demand def ingest_items(items : List[SourceItem]) → StoreSnapshot
+demand def checkout_items(snap : StoreSnapshot) → Option[List[SourceItem]]
+demand def conflict_key_of_item(it : SourceItem) → ConflictKey
+demand def same_note_slot(a : NoteRow, b : NoteRow) → Bool
+demand def note_state(row : NoteRow, cur_decl_hash : Nat) → NoteState
+demand def edit_decl_note(row : NoteRow, new_decl_hash : Nat, new_text : String, ack : Bool) → NoteRow
+demand def detect_renames(old_decls : List[DeclObj], new_decls : List[DeclObj]) → List[(Symbol × Symbol)]
+demand def classify_commit_conflicts(
+  base_decls : List[DeclObj],
+  head_decls : List[DeclObj],
+  cand_decls : List[DeclObj],
+  deps       : List[DepEdge]
+) → ConflictReport
+
+; 3. Reference implementation sketches
+def conflict_key_of_item(it : SourceItem) → ConflictKey {
+  match it.sym_opt {
+    some(s) ⇒ ConflictKey.Named(it.kind, s)
+    none    ⇒ ConflictKey.Anon(it.file, it.ord, it.kind)
+  }
+}
+
+def valid_source_items(items : List[SourceItem]) → Bool {
+  items.all(fun (it : SourceItem) ⇒
+    ((it.kind ≠ DeclKind.Demand ∧ it.kind ≠ DeclKind.Def ∧ it.kind ≠ DeclKind.Proof) ∨ (it.sym_opt ≠ none)) ∧
+    ((it.kind ≠ DeclKind.DemandProp ∧ it.kind ≠ DeclKind.FormUse) ∨ (it.sym_opt == none))) ∧
+  List.range(items.length).all(fun (i : Nat) ⇒
+    List.range(items.length).all(fun (j : Nat) ⇒
+      ((items[i].id_hash ≠ items[j].id_hash) ∨ (items[i].sem_bytes == items[j].sem_bytes)) ∧
+      ((items[i].pres_hash ≠ items[j].pres_hash) ∨ (items[i].pres_bytes == items[j].pres_bytes))))
+}
+
+def ingest_items(items : List[SourceItem]) → StoreSnapshot {
+  let rows = items.map(fun (it : SourceItem) ⇒
+    ManifestDeclRow {
+      file      := it.file,
+      ord       := it.ord,
+      kind      := it.kind,
+      sym_opt   := it.sym_opt,
+      id_hash   := it.id_hash,
+      pres_hash := it.pres_hash
+    })
+  let sdb = items.foldl(fun (m : Map[Nat, List[Nat]], it : SourceItem) ⇒
+    Map.insert(m, it.id_hash, it.sem_bytes), Map.empty[Nat, List[Nat]])
+  let pdb = items.foldl(fun (m : Map[Nat, List[Nat]], it : SourceItem) ⇒
+    Map.insert(m, it.pres_hash, it.pres_bytes), Map.empty[Nat, List[Nat]])
+  StoreSnapshot { manifest := rows, sem_db := sdb, pres_db := pdb }
+}
+
+def checkout_items(snap : StoreSnapshot) → Option[List[SourceItem]] {
+  map_opt_list[ManifestDeclRow, SourceItem](snap.manifest, fun (r : ManifestDeclRow) ⇒
+    match (Map.lookup(snap.sem_db, r.id_hash), Map.lookup(snap.pres_db, r.pres_hash)) {
+      (some(sb), some(pb)) ⇒
+        some(SourceItem {
+          file       := r.file,
+          ord        := r.ord,
+          kind       := r.kind,
+          sym_opt    := r.sym_opt,
+          id_hash    := r.id_hash,
+          pres_hash  := r.pres_hash,
+          sem_bytes  := sb,
+          pres_bytes := pb
+        })
+      _ ⇒ none
+    })
+}
+
+def same_note_slot(a : NoteRow, b : NoteRow) → Bool {
+  a.file == b.file ∧ a.ord == b.ord ∧ a.site == b.site
+}
+
+def note_state(row : NoteRow, cur_decl_hash : Nat) → NoteState {
+  if row.reviewed_hash == cur_decl_hash then NoteState.Current else NoteState.Due
+}
+
+def edit_decl_note(row : NoteRow, new_decl_hash : Nat, new_text : String, ack : Bool) → NoteRow {
+  if ack ∨ new_text ≠ row.text then
+    { row with text := new_text, reviewed_hash := new_decl_hash }
+  else
+    row
+}
+
+def find_decl_by_key(ds : List[DeclObj], ck : ConflictKey) → Option[DeclObj]
+  decreases ds.length
+{
+  match ds {
+    []        ⇒ none
+    d :: rest ⇒ if d.key == ck then some(d) else find_decl_by_key(rest, ck)
+  }
+}
+
+def named_info(d : DeclObj) → Option[(DeclKind × Symbol)] {
+  match d.key {
+    ConflictKey.Named(k, s) ⇒ some((k, s))
+    _                       ⇒ none
+  }
+}
+
+def detect_renames(old_decls : List[DeclObj], new_decls : List[DeclObj]) → List[(Symbol × Symbol)] {
+  let removed = old_decls.filter(fun (od : DeclObj) ⇒
+    match named_info(od) {
+      some((k, s)) ⇒
+        match find_decl_by_key(new_decls, ConflictKey.Named(k, s)) {
+          some(_) ⇒ false
+          none    ⇒ true
+        }
+      none ⇒ false
+    })
+  let added = new_decls.filter(fun (nd : DeclObj) ⇒
+    match named_info(nd) {
+      some((k, s)) ⇒
+        match find_decl_by_key(old_decls, ConflictKey.Named(k, s)) {
+          some(_) ⇒ false
+          none    ⇒ true
+        }
+      none ⇒ false
+    })
+  removed.foldl(fun (acc : List[(Symbol × Symbol)], od : DeclObj) ⇒
+    match named_info(od) {
+      none ⇒ acc
+      some((ok_kind, old_s)) ⇒
+        let rem_same = removed.filter(fun (r : DeclObj) ⇒
+          match named_info(r) {
+            some((rk, _)) ⇒ rk == ok_kind ∧ r.id_hash == od.id_hash
+            none          ⇒ false
+          })
+        let add_same = added.filter(fun (a : DeclObj) ⇒
+          match named_info(a) {
+            some((ak, _)) ⇒ ak == ok_kind ∧ a.id_hash == od.id_hash
+            none          ⇒ false
+          })
+        if rem_same.length == 1 ∧ add_same.length == 1 then
+          match named_info(add_same[0]) {
+            some((_, new_s)) ⇒ acc ++ [(old_s, new_s)]
+            none             ⇒ acc
+          }
+        else acc
+    }, [])
+}
+
+def decl_key_id_changed(base_ds : List[DeclObj], target_ds : List[DeclObj], ck : ConflictKey) → Bool {
+  match (find_decl_by_key(base_ds, ck), find_decl_by_key(target_ds, ck)) {
+    (some(b), some(t)) ⇒ b.id_hash ≠ t.id_hash
+    (none, some(_))    ⇒ true
+    (some(_), none)    ⇒ true
+    (none, none)       ⇒ false
+  }
+}
+
+def sym_iface_changed(base_ds : List[DeclObj], target_ds : List[DeclObj], s : Symbol) → Bool {
+  let check_k = fun (k : DeclKind) ⇒
+    let ck = ConflictKey.Named(k, s)
+    match (find_decl_by_key(base_ds, ck), find_decl_by_key(target_ds, ck)) {
+      (some(b), some(t)) ⇒ b.iface_hash ≠ t.iface_hash
+      (none, some(_))    ⇒ true
+      (some(_), none)    ⇒ true
+      (none, none)       ⇒ false
+    }
+  check_k(DeclKind.Demand) ∨ check_k(DeclKind.Def)
+}
+
+def dedup_keys(xs : List[ConflictKey]) → List[ConflictKey] {
+  xs.foldl(fun (acc : List[ConflictKey], ck : ConflictKey) ⇒ if ck ∈ acc then acc else acc ++ [ck], [])
+}
+
+def classify_commit_conflicts(
+  base_decls : List[DeclObj],
+  head_decls : List[DeclObj],
+  cand_decls : List[DeclObj],
+  deps       : List[DepEdge]
+) → ConflictReport {
+  let all_keys = dedup_keys(
+    base_decls.map(fun (d : DeclObj) ⇒ d.key) ++
+    head_decls.map(fun (d : DeclObj) ⇒ d.key) ++
+    cand_decls.map(fun (d : DeclObj) ⇒ d.key))
+  let written = all_keys.filter(fun (ck : ConflictKey) ⇒
+    decl_key_id_changed(base_decls, head_decls, ck) ∧
+    decl_key_id_changed(base_decls, cand_decls, ck) ∧
+    (find_decl_by_key(head_decls, ck) ≠ find_decl_by_key(cand_decls, ck)))
+  let cand_edited = all_keys.filter(fun (ck : ConflictKey) ⇒
+    decl_key_id_changed(base_decls, cand_decls, ck))
+  let head_untouched = dedup_keys(head_decls.map(fun (d : DeclObj) ⇒ d.key)).filter(fun (ck : ConflictKey) ⇒
+    ¬(ck ∈ cand_edited))
+  let read_c = cand_edited.filter(fun (uk : ConflictKey) ⇒
+    deps.any(fun (e : DepEdge) ⇒ e.user_key == uk ∧ sym_iface_changed(base_decls, head_decls, e.used_sym)))
+  let aff_c = head_untouched.filter(fun (uk : ConflictKey) ⇒
+    deps.any(fun (e : DepEdge) ⇒ e.user_key == uk ∧ sym_iface_changed(base_decls, cand_decls, e.used_sym)))
+  ConflictReport { written := written, read := read_c, affected := aff_c }
+}

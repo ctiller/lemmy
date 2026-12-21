@@ -1,0 +1,290 @@
+; Stage-0 differential harness demands cross-checking @CoreMem.HostC99 and compiled ISO C99 (+ optional LEM_PTHREADS) against lemmyi
+⚓docs/spec/08-codebase-and-bootstrap.md#84-live-in-tree-c99-forced-knot-hillclimb-bootstrap
+
+demand fn @run_host(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]]
+) → (res : (List[Nat] × Status)) / { Sys, Alloc, Oom }
+  requires check_program(tcfg, prog)
+  meets    🎲
+
+demand fn @run_c99(
+  tcfg : TargetConfig,
+  prog : CoreProgram,
+  args : List[List[Nat]]
+) → (res : (List[Nat] × Status)) / { Sys, Alloc, Oom }
+  requires check_program(tcfg, prog)
+  meets    🎲
+
+; 1. Differential refinement over randomized 15-family single-threaded .core programs across both W = 32 and W = 64 (including Stuck and Trapped outcomes)
+demand (let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+        match run_rc11_default(50000, tcfg, prog, [], false) {
+          none ⇒ true
+          some(expected) ⇒
+            @run_host(tcfg, prog, []) == expected ∧
+            @run_c99(tcfg, prog, []) == expected
+        })
+  ∀ (w : Nat, prog : CoreProgram)
+  where (w == 32 ∨ w == 64) ∧
+        check_program({ default_x86_64_tcfg() with ptr_width := w }, prog) ∧
+        is_det_single_thread(prog)
+  needs 🎲
+
+; 2. Differential refinement over randomized CLI argc/argv byte vectors across both W = 32 and W = 64
+demand (match @parse_core(w, """
+  export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+  entry:
+    %zero = icmp eq iptr %argc, 0
+    br %zero, empty, first
+  empty:
+    ret(0)
+  first:
+    %a0 = load ptr, %argv
+    %b0 = load i8, %a0
+    %b32 = zext i8 %b0 to i32
+    %ac8 = trunc iptr %argc to i8
+    %ac32 = zext i8 %ac8 to i32
+    %r = add i32 %b32, %ac32
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒
+    let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+    match run_rc11_default(50000, tcfg, prog, cli_args, false) {
+      none ⇒ false
+      some(expected) ⇒
+        @run_host(tcfg, prog, cli_args) == expected ∧
+        @run_c99(tcfg, prog, cli_args) == expected
+    }
+})
+  ∀ (w : Nat, cli_args : List[List[Nat]])
+  where w == 32 ∨ w == 64
+  needs 🎲
+
+; 3. Multi-threaded (-DLEM_PTHREADS) and tail-call/mapped-memory differential refinement
+demand (match @parse_core(64, src) {
+          none ⇒ false
+          some(prog) ⇒
+            let tcfg = default_x86_64_tcfg()
+            check_program(tcfg, prog) ∧
+            run_rc11_default(200000, tcfg, prog, [], false) == some(expected) ∧
+            run_rc11_default(200000, tcfg, prog, [], true) == some(expected) ∧
+            @run_host(tcfg, prog, []) == expected ∧
+            @run_c99(tcfg, prog, []) == expected
+        })
+  ∀ (src, expected) ∈ [
+    ; Multi-threaded spawn + release/acquire + thread.join returning 42 under --rc11, --host, and C99 -DLEM_PTHREADS
+    ("""
+      global @box : i32 mut = 0
+      fn @worker(%p : ptr) → (ptr) {
+      entry:
+        atomic.store release i32 42, %p
+        ret(%p)
+      }
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = addr @box
+        %wf = addr @worker
+        %tid = thread.spawn %wf, %p
+        %rptr = thread.join %tid
+        %v = atomic.load acquire i32, %rptr
+        ret(%v)
+      }
+    """, ([], Status.Exited(42))),
+
+    ; Constant-stack become tail loop + indirect call + sys_map / sys_unmap
+    ("""
+      extern "map" fn @sys_map(%n : i64) → (ptr)
+      extern "unmap" fn @sys_unmap(%p : ptr, %n : i64) → (i32)
+
+      fn @sum_tail(%n : i64, %acc : i64) → (i64) {
+      entry:
+        %done = icmp eq i64 %n, 0
+        br %done, finish, step
+      step:
+        %n1 = sub i64 %n, 1
+        %acc1 = add i64 %acc, %n
+        become @sum_tail(%n1, %acc1)
+      finish:
+        ret(%acc)
+      }
+
+      fn @double_it(%x : i64) → (i64) {
+      entry:
+        %r = mul i64 %x, 2
+        ret(%r)
+      }
+
+      export "main" fn @main() → (i32) {
+      entry:
+        %s = call @sum_tail(200, 0)
+        %fp = addr @double_it
+        %d = call.ind (i64) → (i64) %fp(%s)
+        %pg = call @sys_map(4096)
+        store i64 %d, %pg
+        %loaded = load i64, %pg
+        %uok = call @sys_unmap(%pg, 4096)
+        %q = udiv i64 %loaded, 1000
+        %q32 = trunc i64 %q to i32
+        %res = add i32 %q32, %uok
+        ret(%res)
+      }
+    """, ([], Status.Exited(40))),
+
+    ; Overlapping memcpy traps as Status.Stuck("memcpy_overlap_or_oob") across --rc11, --host, and C99
+    ("""
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = alloca [8 × i8]
+        memset %p, 7, 8
+        %q = ptradd %p, 1
+        memcpy %q, %p, 4
+        ret(1)
+      }
+    """, ([], Status.Stuck("memcpy_overlap_or_oob"))),
+
+    ; Read-only const global memcpy traps as Status.Stuck("readonly_write") across --rc11, --host, and C99
+    ("""
+      global @ro : [4 × i8] const = [1, 2, 3, 4]
+      export "main" fn @main() → (i32) {
+      entry:
+        %src = alloca [4 × i8]
+        memset %src, 9, 4
+        %dst = addr @ro
+        memcpy %dst, %src, 4
+        ret(0)
+      }
+    """, ([], Status.Stuck("readonly_write"))),
+
+    ; @align(64) global with align 64 load + rich arch_def (select, VecPack, extractelement, fhw.fma)
+    ("""
+      arch_def x86_64.avx2.vmaxadd(%a : ⟨4 × i32⟩, %b : ⟨4 × i32⟩) → ⟨4 × i32⟩ {
+        select ⟨4 × i1⟩ (icmp sgt ⟨4 × i32⟩ %a, %b), ⟨4 × i32⟩ (add ⟨4 × i32⟩ %a, %b), %b
+      }
+      arch_def x86_64.avx2.vfma2(%a : ⟨2 × f32⟩, %b : ⟨2 × f32⟩) → ⟨2 × f32⟩ {
+        fhw.fma ⟨2 × f32⟩ %a, %b, ⟨const f32 0f32:3f800000, extractelement ⟨2 × f32⟩ %a, const i32 0⟩
+      }
+      global @aligned64 : [2 × i32] mut @align(64) = [17, 25]
+      export "main" fn @main() → (i32) {
+      entry:
+        %gp = addr @aligned64
+        %g0 = load i32, %gp, align 64
+        %va = splat ⟨4 × i32⟩ 3
+        %vb = splat ⟨4 × i32⟩ 2
+        %vc = arch.x86_64.avx2.vmaxadd (⟨4 × i32⟩, ⟨4 × i32⟩) → ⟨4 × i32⟩ (%va, %vb)
+        %vs = reduce.add ⟨4 × i32⟩ %vc
+        %fa = const ⟨2 × f32⟩ ⟨2.0, 3.0⟩
+        %fb = const ⟨2 × f32⟩ ⟨4.0, 5.0⟩
+        %fc = arch.x86_64.avx2.vfma2 (⟨2 × f32⟩, ⟨2 × f32⟩) → ⟨2 × f32⟩ (%fa, %fb)
+        %f1 = extractelement ⟨2 × f32⟩ %fc, 1
+        %fi = fhw.fptosi f32 %f1 to i32
+        %s0 = add i32 %g0, %vs
+        %s1 = add i32 %s0, %fi
+        ret(%s1)
+      }
+    """, ([], Status.Exited(54))),
+
+    ; Negative-length extern "open" traps as Status.Stuck("bad_open_len") across --rc11, --host, and C99
+    ("""
+      extern "open" fn @sys_open(%path : ptr, %n : i64, %flags : i32, %mode : i32) → (i32)
+      export "main" fn @main() → (i32) {
+      entry:
+        %fd = call @sys_open(null, -1, 0, 0)
+        ret(%fd)
+      }
+    """, ([], Status.Stuck("bad_open_len")))
+  ]
+  needs 🎲
+
+; 4. Pointer-address-observing programs (bitcast ptr->i64, pointer memory punning, relational ptr icmp) are excluded from is_det_single_thread
+demand (match @parse_core(64, src) {
+          some(prog) ⇒ check_program(default_x86_64_tcfg(), prog) ∧ ¬is_det_single_thread(prog)
+          none       ⇒ false
+        })
+  ∀ src ∈ [
+    """
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = alloca i32
+        %x = bitcast ptr %p to i64
+        %r = trunc i64 %x to i32
+        ret(%r)
+      }
+    """,
+    """
+      export "main" fn @main() → (i32) {
+      entry:
+        %slot = alloca ptr
+        store ptr %slot, %slot
+        %x = load i64, %slot
+        %r = trunc i64 %x to i32
+        ret(%r)
+      }
+    """,
+    """
+      export "main" fn @main() → (i32) {
+      entry:
+        %p = alloca i32
+        %q = alloca i32
+        %c = icmp ult ptr %p, %q
+        %r = zext i1 %c to i32
+        ret(%r)
+      }
+    """
+  ]
+
+; 5. Dedicated 32-bit target (Target.Aarch64 ILP32, ptr_width = 32) differential refinement verifying 4-byte ptr layout, 32-bit ptradd wraparound, global ptr relocations, and 32-bit atomics
+demand (let tcfg32 = TargetConfig {
+          target             := Target.Aarch64,
+          ptr_width          := 32,
+          features           := Set.empty[Symbol],
+          allow_denorm_flush := false,
+          spirv_int64        := true,
+          spirv_float64      := true
+        }
+        match @parse_core(32, src) {
+          none ⇒ false
+          some(prog) ⇒
+            check_program(tcfg32, prog) ∧
+            run_rc11_default(100000, tcfg32, prog, [[65], [67]], false) == some(expected) ∧
+            run_rc11_default(100000, tcfg32, prog, [[65], [67]], true) == some(expected) ∧
+            @run_host(tcfg32, prog, [[65], [67]]) == expected ∧
+            @run_c99(tcfg32, prog, [[65], [67]]) == expected
+        })
+  ∀ (src, expected) ∈ [
+    ("""
+      global @g0 : i32 const = 11
+      global @g1 : i32 mut = 29
+      global @ptrs : [2 × ptr] const = [@g0, @g1]
+
+      export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+      entry:
+        %tp = addr @ptrs
+        %ep1 = elemptr [2 × ptr], %tp, 1
+        %a0 = ptrtoint ptr %tp to iptr
+        %a1 = ptrtoint ptr %ep1 to iptr
+        %stride = sub iptr %a1, %a0
+        %p0 = load ptr, %tp
+        %p1 = load ptr, %ep1
+        %p1_plus1 = ptradd %p1, 1
+        %p1_wrap = ptradd %p1_plus1, 4294967295
+        %v0 = load i32, %p0
+        %old, %ok = atomic.cmpxchg seq_cst acquire i32, %p1_wrap, 29, 31
+        %v1 = atomic.load acquire i32, %p1
+        %av1_slot = elemptr [2 × ptr], %argv, 1
+        %av1 = load ptr, %av1_slot
+        %ch = load i8, %av1
+        %ch32 = zext i8 %ch to i32
+        %s0 = add i32 %stride, %v0
+        %s1 = add i32 %s0, %v1
+        %s2 = add i32 %s1, %argc
+        %ok32 = zext i1 %ok to i32
+        %s3 = add i32 %s2, %ok32
+        %res = add i32 %s3, %ch32
+        ret(%res)
+      }
+    """, ([], Status.Exited(116)))
+  ]
+  needs 🎲
