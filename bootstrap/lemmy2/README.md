@@ -1,9 +1,10 @@
 # Stage 2 implementation
 
-`lexer.lemmy1` and `reader.lemmy1` start the Bootstrap-Lemmy frontend specified in
+The scanner, delimiter reader, and machine-type index start the frontend specified in
 [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: parsing, elaboration, evidence checking, and lowering remain to implement.
+yet: declaration/expression parsing, elaboration, evidence checking, and
+lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
 [executable demands](../../lemmyi/check/bootstrap_lemmy2_lexer.demand) compare
@@ -82,4 +83,56 @@ exits 3; lexical failure exits 1. Run its demands with:
 ```sh
 make build/lemmy2-read-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_reader.demand
+```
+
+`types.lemmy1` indexes the concrete machine-type syntax in the shared
+grammar's `.core_type` production. `@type.index(count, kinds, spans, text,
+mates, tags, nodes)` consumes a balanced token view after anchor/newline
+filtering. That continuation pass remains unimplemented; IDs address the
+supplied view. The type index neither moves those tokens nor chooses line
+continuation semantics.
+
+The caller supplies a disjoint byte tag array and an aligned array of seven
+`iptr` words per token, also disjoint from the borrowed input. All regions
+must fit the target address space. A zero tag means no type begins there.
+Tags 1–10 are `i1`, `i8`, `i16`, `i32`, `i64`, `i128`, `iptr`, `f32`, `f64`,
+and `ptr`; tags 11–15 are array, vector, struct, packed struct, and function
+pointer. Node fields are:
+
+| Field | Meaning |
+| --- | --- |
+| 0 | Exclusive end token ID of the type prefix |
+| 1 | First child type token ID |
+| 2 | Next sibling type token ID |
+| 3 | Array length or vector lane-count token ID |
+| 4 | Field alignment literal token ID |
+| 5 | First function result type token ID |
+| 6 | C ABI string token ID |
+
+`count` denotes an absent link. Function children list parameters followed
+by results; field 5 marks the partition. Traverse only children reachable
+from the selected root. Ignore that root's sibling and alignment fields:
+they may describe an enclosing candidate. Fields of a zero-tag node are
+unspecified. A root whose end equals the view length consumes the whole view.
+
+The reverse pass indexes children before parents and skips child spans when
+checking lists. It makes no recursive parser calls and uses fixed-size local
+scratch slots. Edges are committed only after a complete candidate validates,
+so rejected alternatives cannot erase an accepted prefix's alignment.
+Dimension and alignment tokens retain their original spelling. This is a
+syntax index, not type/layout validation: zero lengths, oversized vectors,
+non-scalar vector elements, and invalid alignment values still require the
+normative semantic checker.
+
+The [type demands](../../lemmyi/check/bootstrap_lemmy2_types.demand) compare
+syntax recognition with the shared grammar and inspect child links, signature
+partitions, literal references, and rejected-candidate isolation. The test
+adapter exits 4 for unfiltered anchors/newlines, 3 for delimiter errors, and 1
+for lexical errors. Otherwise it emits a little-endian 64-bit token count,
+then a tag byte and seven 64-bit fields per token. It shares the stream I/O,
+effect declarations, input-size limit, and CPU guard of the other adapters.
+
+```sh
+make build/lemmy2-types-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_types.demand
 ```

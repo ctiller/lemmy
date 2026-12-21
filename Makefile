@@ -41,7 +41,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_blocks.demand \
 	lemmyi/check/bootstrap_equality.demand \
 	lemmyi/check/bootstrap_lemmy2_lexer.demand \
-	lemmyi/check/bootstrap_lemmy2_reader.demand
+	lemmyi/check/bootstrap_lemmy2_reader.demand \
+	lemmyi/check/bootstrap_lemmy2_types.demand
 
 .PHONY: all check check-streams clean
 
@@ -99,7 +100,17 @@ build/lemmy2-read.c: build/lemmy2-read.core build/lemmy0
 build/lemmy2-read-quick: bootstrap/check/lemmy2-read-budget.c bootstrap/check/cpu-budget.h build/lemmy2-read.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-read-budget.c build/lemmyi_gen.o -o $@
 
-check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick
+build/lemmy2-types.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/types.lemmy1 bootstrap/check/lemmy2-types.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/types.lemmy1 bootstrap/check/lemmy2-types.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2-types.c: build/lemmy2-types.core build/lemmy0
+	./build/lemmy0 $< -o $@
+
+build/lemmy2-types-quick: bootstrap/check/lemmy2-types-budget.c bootstrap/check/cpu-budget.h build/lemmy2-types.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-types-budget.c build/lemmyi_gen.o -o $@
+
+check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands

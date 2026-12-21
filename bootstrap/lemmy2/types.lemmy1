@@ -1,0 +1,307 @@
+; Concrete machine-type syntax, after anchor/newline filtering.
+; Each token ID can start a type prefix. Tag zero means no type starts there.
+; Tags: i1 i8 i16 i32 i64 i128 iptr f32 f64 ptr = 1..10,
+; array vector struct packed fnptr = 11..15.
+; Nodes are seven iptr words: end, first_child, next_sibling, dimension_token,
+; field_alignment_token, first_result, C_abi_token. Missing links are count.
+; Only children reachable from a chosen root belong to that type; ignore the
+; root's sibling/alignment fields, which may describe an enclosing candidate.
+; Input tables come from a successful reader. Output regions are caller-owned.
+
+fn @type.get(%nodes : ptr, %id : iptr, %field : iptr) → (iptr) {
+e:
+  let %index : iptr = ((%id * 7) + %field)
+  %p = elemptr [1 × iptr], %nodes, %index
+  %value = load iptr, %p
+  return(%value)
+}
+
+fn @type.set(%nodes : ptr, %id : iptr, %field : iptr, %value : iptr) → () {
+e:
+  let %index : iptr = ((%id * 7) + %field)
+  %p = elemptr [1 × iptr], %nodes, %index
+  store iptr %value, %p
+  return()
+}
+
+fn @type.kind(%kinds : ptr, %id : iptr) → (i8) {
+e:
+  %p = ptradd %kinds, %id
+  %kind = load i8, %p
+  return(%kind)
+}
+
+fn @type.text(%spans : ptr, %text : ptr, %id : iptr, %word : ptr, %size : iptr) → (i1) {
+e:
+  %row = elemptr [1 × {iptr, iptr, iptr, iptr, iptr}], %spans, %id
+  %op = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 3
+  %lp = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 4
+  %offset = load iptr, %op
+  %length = load iptr, %lp
+  if (%length ≠ %size) { return(false) }
+  let %end : iptr = (%offset + %size)
+  %same = call @lex.prefix(%text, %end, %offset, %word, %size)
+  return(%same)
+}
+
+fn @type.word(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %id : iptr, %word : ptr, %size : iptr) → (i1) {
+e:
+  if (%id ≥u %count) { return(false) }
+  %kind = call @type.kind(%kinds, %id)
+  if (((%kind ≠ 0) & (%kind ≠ 9)) & (%kind ≠ 10)) { return(false) }
+  %same = call @type.text(%spans, %text, %id, %word, %size)
+  return(%same)
+}
+
+global @type.scalars : [10 × {[4 × i8], iptr}] const = [
+  {"i1  ",2}, {"i8  ",2}, {"i16 ",3}, {"i32 ",3}, {"i64 ",3},
+  {"i128",4}, {"iptr",4}, {"f32 ",3}, {"f64 ",3}, {"ptr ",3}
+]
+global @type.fnptr : [5 × i8] const = "fnptr"
+global @type.packed : [6 × i8] const = "packed"
+global @type.align : [6 × i8] const = "@align"
+global @type.c : [1 × i8] const = "C"
+global @type.comma : [1 × i8] const = [44]
+global @type.times : [2 × i8] const = [195,151]
+global @type.arrow : [3 × i8] const = [226,134,146]
+
+fn @type.scalar(%kinds : ptr, %spans : ptr, %text : ptr, %id : iptr) → (iptr) {
+e:
+  %kind = call @type.kind(%kinds, %id)
+  if (%kind ≠ 0) { return(0) }
+  %table = addr @type.scalars
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == 10) { return(0) }
+    %row = elemptr [10 × {[4 × i8], iptr}], %table, %i
+    %word = fieldptr {[4 × i8], iptr}, %row, 0
+    %lp = fieldptr {[4 × i8], iptr}, %row, 1
+    %size = load iptr, %lp
+    %same = call @type.text(%spans, %text, %id, %word, %size)
+    if %same { return((%i + 1)) }
+    *%cursor = (%i + 1)
+  }
+}
+
+fn @type.mate(%mates : ptr, %id : iptr) → (iptr) {
+e:
+  %p = elemptr [1 × iptr], %mates, %id
+  %value = load iptr, %p
+  return(%value)
+}
+
+; Parse immediate children using already indexed prefixes. Return first/last,
+; or count/count for an empty list; -1/-1 denotes failure.
+fn @type.list(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %nodes : ptr, %begin : iptr, %end : iptr, %aligned : i1) → (iptr, iptr) {
+e:
+  if (%begin == %end) { return(%count, %count) }
+  %align_word = addr @type.align
+  %comma_word = addr @type.comma
+  slot %cursor : iptr = %begin
+  while true {
+    %id = load iptr, %cursor
+    if (%id ≥u %end) { return(-1, -1) }
+    %next = call @type.get(%nodes, %id, 0)
+    if ((%next ≤u %id) | (%next >u %end)) { return(-1, -1) }
+    *%cursor = %next
+    %is_alignment = call @type.word(%count, %kinds, %spans, %text, %next, %align_word, 6)
+    if (%aligned & %is_alignment) {
+      let %op : iptr = (%next + 1)
+      let %literal : iptr = (%next + 2)
+      let %cl : iptr = (%next + 3)
+      if (%cl ≥u %end) { return(-1, -1) }
+      %delim = call @read.delimiter(%kinds, %spans, %text, %op)
+      if (%delim ≠ 1) { return(-1, -1) }
+      %close = call @type.mate(%mates, %op)
+      %kind = call @type.kind(%kinds, %literal)
+      if ((%close ≠ %cl) | (%kind ≠ 6)) { return(-1, -1) }
+      *%cursor = (%cl + 1)
+    }
+    %after = load iptr, %cursor
+    if (%after == %end) { return(%begin, %id) }
+    if (%after >u %end) { return(-1, -1) }
+    %matches1 = call @type.word(%count, %kinds, %spans, %text, %after, %comma_word, 1)
+    if (!%matches1) { return(-1, -1) }
+    *%cursor = (%after + 1)
+  }
+}
+
+; Commit edges only after the complete candidate has validated. In
+; particular, a failed packed candidate must not erase a bare struct's alignment.
+fn @type.link(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %nodes : ptr, %begin : iptr, %end : iptr, %aligned : i1) → () {
+e:
+  %align_word = addr @type.align
+  slot %cursor : iptr = %begin
+  slot %following : iptr = 0
+  while true {
+    %id = load iptr, %cursor
+    if (%id == %end) { return() }
+    %next = call @type.get(%nodes, %id, 0)
+    call @type.set(%nodes, %id, 4, %count)
+    *%following = %next
+    %is_alignment = call @type.word(%count, %kinds, %spans, %text, %next, %align_word, 6)
+    if (%aligned & %is_alignment) {
+      let %literal : iptr = (%next + 2)
+      call @type.set(%nodes, %id, 4, %literal)
+      *%following = (%next + 4)
+    }
+    %after = load iptr, %following
+    if (%after == %end) {
+      call @type.set(%nodes, %id, 2, %count)
+      return()
+    }
+    let %sibling : iptr = (%after + 1)
+    call @type.set(%nodes, %id, 2, %sibling)
+    *%cursor = %sibling
+  }
+}
+
+fn @type.sequence(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %nodes : ptr, %id : iptr, %delim : iptr) → (iptr) {
+e:
+  %close = call @type.mate(%mates, %id)
+  let %literal : iptr = (%id + 1)
+  let %times : iptr = (%id + 2)
+  let %child : iptr = (%id + 3)
+  if (%child ≥u %close) { return(0) }
+  %kind = call @type.kind(%kinds, %literal)
+  if (%kind ≠ 6) { return(0) }
+  %word = addr @type.times
+  %matches2 = call @type.word(%count, %kinds, %spans, %text, %times, %word, 2)
+  if (!%matches2) { return(0) }
+  %end = call @type.get(%nodes, %child, 0)
+  if (%end ≠ %close) { return(0) }
+  let %after : iptr = (%close + 1)
+  call @type.set(%nodes, %id, 0, %after)
+  call @type.set(%nodes, %id, 1, %child)
+  call @type.set(%nodes, %id, 3, %literal)
+  if (%delim == 3) { return(11) }
+  return(12)
+}
+
+fn @type.aggregate(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %nodes : ptr, %id : iptr, %packed : i1) → (iptr) {
+e:
+  slot %opening : iptr = %id
+  if %packed {
+    let %next : iptr = (%id + 1)
+    if (%next == %count) { return(0) }
+    %pd = call @read.delimiter(%kinds, %spans, %text, %next)
+    if (%pd ≠ 5) { return(0) }
+    *%opening = %next
+  }
+  %open = load iptr, %opening
+  %close = call @type.mate(%mates, %open)
+  let %begin : iptr = (%open + 1)
+  let %aligned : i1 = (!%packed)
+  %first, %last = call @type.list(%count, %kinds, %spans, %text, %mates, %nodes, %begin, %close, %aligned)
+  if ((%first == -1) | (%first == %count)) { return(0) }
+  call @type.link(%count, %kinds, %spans, %text, %nodes, %begin, %close, %aligned)
+  let %after : iptr = (%close + 1)
+  call @type.set(%nodes, %id, 0, %after)
+  call @type.set(%nodes, %id, 1, %first)
+  if %packed { return(14) }
+  return(13)
+}
+
+fn @type.function(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %nodes : ptr, %id : iptr) → (iptr) {
+e:
+  slot %opening : iptr = (%id + 1)
+  %next = load iptr, %opening
+  if (%next == %count) { return(0) }
+  %kind = call @type.kind(%kinds, %next)
+  if (%kind == 8) {
+    %c = addr @type.c
+    %matches4 = call @type.text(%spans, %text, %next, %c, 1)
+    if (!%matches4) { return(0) }
+    call @type.set(%nodes, %id, 6, %next)
+    *%opening = (%next + 1)
+  }
+  %open = load iptr, %opening
+  if (%open == %count) { return(0) }
+  %pd = call @read.delimiter(%kinds, %spans, %text, %open)
+  if (%pd ≠ 1) { return(0) }
+  %close = call @type.mate(%mates, %open)
+  let %arrow : iptr = (%close + 1)
+  let %result_open : iptr = (%close + 2)
+  if (%result_open ≥u %count) { return(0) }
+  %arrow_word = addr @type.arrow
+  %matches5 = call @type.word(%count, %kinds, %spans, %text, %arrow, %arrow_word, 3)
+  if (!%matches5) { return(0) }
+  %rd = call @read.delimiter(%kinds, %spans, %text, %result_open)
+  if (%rd ≠ 1) { return(0) }
+  %result_close = call @type.mate(%mates, %result_open)
+  let %begin : iptr = (%open + 1)
+  let %result_begin : iptr = (%result_open + 1)
+  %first, %last = call @type.list(%count, %kinds, %spans, %text, %mates, %nodes, %begin, %close, false)
+  if (%first == -1) { return(0) }
+  %result, %result_last = call @type.list(%count, %kinds, %spans, %text, %mates, %nodes, %result_begin, %result_close, false)
+  if (%result == -1) { return(0) }
+  call @type.link(%count, %kinds, %spans, %text, %nodes, %begin, %close, false)
+  call @type.link(%count, %kinds, %spans, %text, %nodes, %result_begin, %result_close, false)
+  slot %children : iptr = %first
+  if (%first == %count) { *%children = %result }
+  else { call @type.set(%nodes, %last, 2, %result) }
+  %child = load iptr, %children
+  let %after : iptr = (%result_close + 1)
+  call @type.set(%nodes, %id, 0, %after)
+  call @type.set(%nodes, %id, 1, %child)
+  call @type.set(%nodes, %id, 5, %result)
+  return(15)
+}
+
+; Children always start later than their parent, so a reverse pass needs no
+; recursive parser stack. Lists skip complete child spans in constant time.
+fn @type.one(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %nodes : ptr, %id : iptr) → (iptr) {
+e:
+  %scalar = call @type.scalar(%kinds, %spans, %text, %id)
+  if (%scalar ≠ 0) {
+    let %after : iptr = (%id + 1)
+    call @type.set(%nodes, %id, 0, %after)
+    return(%scalar)
+  }
+  %delim = call @read.delimiter(%kinds, %spans, %text, %id)
+  if ((%delim == 3) | (%delim == 7)) {
+    %sequence = call @type.sequence(%count, %kinds, %spans, %text, %mates, %nodes, %id, %delim)
+    return(%sequence)
+  }
+  %packed_word = addr @type.packed
+  %packed = call @type.word(%count, %kinds, %spans, %text, %id, %packed_word, 6)
+  if ((%delim == 5) | %packed) {
+    %aggregate = call @type.aggregate(%count, %kinds, %spans, %text, %mates, %nodes, %id, %packed)
+    return(%aggregate)
+  }
+  %fn_word = addr @type.fnptr
+  %is_function = call @type.word(%count, %kinds, %spans, %text, %id, %fn_word, 5)
+  if (!%is_function) { return(0) }
+  %function = call @type.function(%count, %kinds, %spans, %text, %mates, %nodes, %id)
+  return(%function)
+}
+
+fn @type.index(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %tags : ptr, %nodes : ptr) → () {
+e:
+  slot %cursor : iptr = %count
+  while true {
+    %remaining = load iptr, %cursor
+    if (%remaining == 0) { return() }
+    let %id : iptr = (%remaining - 1)
+    call @type.set(%nodes, %id, 0, 0)
+    call @type.set(%nodes, %id, 1, %count)
+    call @type.set(%nodes, %id, 2, %count)
+    call @type.set(%nodes, %id, 3, %count)
+    call @type.set(%nodes, %id, 4, %count)
+    call @type.set(%nodes, %id, 5, %count)
+    call @type.set(%nodes, %id, 6, %count)
+    %tag = call @type.one(%count, %kinds, %spans, %text, %mates, %nodes, %id)
+    %tag_byte = trunc iptr %tag to i8
+    %tp = ptradd %tags, %id
+    store i8 %tag_byte, %tp
+    *%cursor = %id
+  }
+}
