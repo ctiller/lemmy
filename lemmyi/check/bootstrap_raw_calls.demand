@@ -1,0 +1,149 @@
+; Raw direct and indirect calls expose every scalar integer result width.
+; A Boolean result following another integer keeps its own width.
+demand ["i1", "i8", "i16", "i32", "i64", "i128", "iptr"].all(fun (width : String) ⇒
+  [false, true].all(fun (indirect : Bool) ⇒
+    let instruction = if indirect then
+      "call . ind (" ++ width ++ ") → (" ++ width ++ ",i1) %fp(1)"
+      else "call @values(1)"
+    let lowered = @lower_lemmy1_quick("fn @values(%x:" ++ width ++ ") → (" ++ width ++
+      ",i1) {\ne:\nret(%x,true)\n}\nexport \"main\" fn @main() → (i32) {\ne:\n" ++
+      "%fp=addr @values\n%value,%flag=" ++ instruction ++ "\nlet %copied:i1=%flag\n" ++
+      "if ((%value == 1) & %copied) { return(42) } else { return(1) }\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    }))) needs 🎲
+
+; Integer results after pointers and aggregates keep their signature positions.
+demand [false, true].all(fun (indirect : Bool) ⇒
+  let instruction = if indirect then
+    "call.ind () → (i8,ptr,{i16,i16},i128,i1) %fp()" else "call @mixed()"
+  let lowered = @lower_lemmy1_quick("fn @mixed() → (i8,ptr,{i16,i16},i128,i1) {\ne:\n" ++
+    "ret(17,null,{4,5},25,true)\n}\nexport \"main\" fn @main() → (i32) {\ne:\n" ++
+    "%fp=addr @mixed\n%a,%p,%pair,%b,%ok=" ++ instruction ++ "\n" ++
+    "if (%ok ≠ 1) { return(3) }\nif (%a ≠ 17) { return(1) }\n" ++
+    "if (%b ≠ 25) { return(2) }\nreturn(42)\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; The explicit indirect-call signature retains its ABI tag.
+demand (let lowered = @lower_lemmy1_quick("""
+  export "C" "value" fn @value(%x:i32) → (i32) {
+  e:
+    ret(%x)
+  }
+  export "main" fn @main() → (i32) {
+  e:
+    %fp=addr @value
+    %v=call.ind "C" (i32) → (i32) %fp(42)
+    if (%v == 42) { return(42) } else { return(1) }
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Later textual calls supply widths, but Core still enforces dominance.
+demand [("jmp later", true), ("jmp use", false)].all(fun (test : (String × Bool)) ⇒
+  let lowered = @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ test.1 ++
+    "\nuse:\nif (%x == 42) { return(42) } else { return(1) }\n" ++
+    "later:\n%a,%p,%x=call @value()\njmp use\n}\nfn @value() → (i8,ptr,i16) {\ne:\nret(7,null,42)\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ check_program(default_x86_64_tcfg(), prog) == test.2 ∧
+      (if test.2 then @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42)) else true)
+  })) needs 🎲
+
+; Known raw-call result widths reject incompatible surface bindings.
+demand [
+  "fn @value() → (i8) {\ne:\nret(42)\n}\nfn @f() → (i32) {\ne:\n%x=call @value()\nlet %bad:i16=%x\nreturn(42)\n}\n",
+  "fn @value() → (i8,i1) {\ne:\nret(42,true)\n}\nfn @f() → (i32) {\ne:\n%x,%flag=call @value()\nlet %bad:i8=%flag\nreturn(42)\n}\n"
+].all(fun (source : String) ⇒ @lower_lemmy1_quick(source).2 == 1) needs 🎲
+
+; Repeated raw calls retain the existing lowering budget.
+demand [1000, 3000].all(fun (count : Nat) ⇒
+  let head = String.toBytes("%v")
+  let tail = String.toBytes("=call @value()\n")
+  let body = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ head ++ [97 + i mod 26, 97 + (i / 26) mod 26, 97 + i / 676] ++ tail, []))
+  @lower_lemmy1_quick("fn @value() → (i32) {\ne:\nret(42)\n}\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n" ++ body ++
+    "if (%vaaa == 42) { return(42) } else { return(1) }\n}\n").2 == 0) needs 🎲
+
+; A previously accepted context-typed raw call keeps the 100 ms budget even
+; when its forward callee follows a large body. Discovery skips that body.
+demand (let count = 10000
+  let head = String.toBytes("%v")
+  let tail = String.toBytes("=call @value()\n")
+  let body = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ head ++ [97 + i mod 26, 97 + (i / 26) mod 26,
+      97 + (i / 676) mod 26, 97 + i / 17576] ++ tail, []))
+  @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ body ++
+    "let %copy:i32=%vaaaa\nreturn(%copy)\n}\n" ++
+    "fn @value() → (i32) {\ne:\nret(42)\n}\n").2 == 0) needs 🎲
+
+; Looking up many distinct forward callees must not repeatedly scan the
+; declaration stack. Keep the same guard as context-typed raw calls on main.
+demand (let count = 1000
+  let names = List.range(count).map(fun (i : Nat) ⇒
+    [97 + i mod 26, 97 + (i / 26) mod 26, 97 + i / 676])
+  let calls = String.fromBytes(names.foldl(fun (acc : List[Nat], name : List[Nat]) ⇒
+    acc ++ String.toBytes("%v") ++ name ++ String.toBytes("=call @f") ++ name ++
+    String.toBytes("()\nlet %c") ++ name ++ String.toBytes(":i32=%v") ++ name ++
+    String.toBytes("\n"), []))
+  let functions = String.fromBytes(names.foldl(fun (acc : List[Nat], name : List[Nat]) ⇒
+    acc ++ String.toBytes("fn @f") ++ name ++ String.toBytes("() → (i32) {\ne:\nret(42)\n}\n"), []))
+  @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ calls ++
+    "return(%caaa)\n}\n" ++ functions).2 == 0) needs 🎲
+
+; Quoted braces and notes do not expose fake declarations during discovery.
+; Aggregate parameter types and nested function-pointer signatures remain intact.
+demand (let lowered = @lower_lemmy1_quick(
+  "global @box:{[4 × i8]} const={\"\\\"}{;\"}\n" ++
+  "export \"main\" fn @main() → (i32) {\ne:\n%x=call @good()\n" ++
+  "if (%x == 42) { return(42) } else { return(1) }\n}\n" ++
+  "fn @noise(%p:{i8,fnptr (i8) → (i16,i1)}) → () {\ne:\n" ++
+  "%raw=const [4 × i8] \"\"\"}\";{\"\"\"\n; } fn @pretend() → (i8) {\nret()\n}\n" ++
+  "fn @good() → (i16) {\ne:\nret(42)\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Nested function-pointer signatures in parameters and earlier results do not
+; change the position of a later integer result, for either call form.
+demand [false, true].all(fun (indirect : Bool) ⇒
+  let callback = "fnptr (i8) → (i16,i1)"
+  let instruction = if indirect then "call.ind (" ++ callback ++ ",{i32,i32}) → (" ++
+    callback ++ ",i32) %pick(%callback,{1,2})" else "call @pick(%callback,{1,2})"
+  let lowered = @lower_lemmy1_quick("fn @callback(%x:i8) → (i16,i1) {\ne:\nret(42,true)\n}\n" ++
+    "fn @pick(%f:" ++ callback ++ ",%pair:{i32,i32}) → (" ++ callback ++ ",i32) {\ne:\nret(%f,42)\n}\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n%callback=addr @callback\n%pick=addr @pick\n" ++
+    "%returned,%value=" ++ instruction ++ "\nif (%value == 42) { return(42) } else { return(1) }\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Looking up every result must scan a call's destinations and signature once,
+; rather than once per use. Reverse use order makes the first lookup the last
+; destination, and all copies retain the same lowering budget.
+demand [300, 600].all(fun (count : Nat) ⇒
+  let types = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ (if i == 0 then [] else [44]) ++ String.toBytes("i8"), []))
+  let values = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ (if i == 0 then [] else [44]) ++ String.toBytes("42"), []))
+  let destinations = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ (if i == 0 then [] else [44]) ++ String.toBytes("%v") ++
+      [97 + i mod 26, 97 + (i / 26) mod 26, 97 + i / 676], []))
+  let copies = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    let index = count - 1 - i
+    let name = [97 + index mod 26, 97 + (index / 26) mod 26, 97 + index / 676]
+    acc ++ String.toBytes("let %c") ++ name ++ String.toBytes(":i8=%v") ++ name ++
+      String.toBytes("\n"), []))
+  @lower_lemmy1_quick("fn @values() → (" ++ types ++ ") {\ne:\nret(" ++ values ++ ")\n}\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n" ++ destinations ++ "=call @values()\n" ++
+    copies ++ "return(42)\n}\n").2 == 0) needs 🎲

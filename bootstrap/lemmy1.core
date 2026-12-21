@@ -23,6 +23,8 @@ global @signatures : ptr mut = null
 global @signatures_used : iptr mut = 0
 global @signatures_capacity : iptr mut = 4096
 global @signatures_ready : i1 mut = false
+global @signature_buckets : ptr mut = null
+global @signature_bucket_capacity : iptr mut = 0
 global @signature_parens : iptr mut = 0
 global @current_results : iptr mut = 0
 global @arguments : ptr mut = null
@@ -94,10 +96,11 @@ global @kw_slot : [4 × i8] const = "slot"
 global @kw_add : [3 × i8] const = "add"
 ; Raw instruction families describe where their result type is written.
 ; Each entry is {padded opcode, byte length, form}. Forms: 1 typed,
-; 2 comparison, 3 conversion, 4 select, 5 order+type, 6 order+word+type.
+; 2 comparison, 3 conversion, 4 select, 5 order+type, 6 order+word+type,
+; 7 direct call, 8 indirect call.
 ; Sorted by length, then bytes, for bounded binary lookup.
 global @raw_name : [16 × i8] mut = zero
-global @raw_ops : [65 × {[16 × i8], i8, i8}] const = [
+global @raw_ops : [67 × {[16 × i8], i8, i8}] const = [
   {"or              ", 2, 1},
   {"add             ", 3, 1},
   {"and             ", 3, 1},
@@ -109,6 +112,7 @@ global @raw_ops : [65 × {[16 × i8], i8, i8}] const = [
   {"sub             ", 3, 1},
   {"xor             ", 3, 1},
   {"ashr            ", 4, 1},
+  {"call            ", 4, 7},
   {"icmp            ", 4, 2},
   {"load            ", 4, 1},
   {"lshr            ", 4, 1},
@@ -136,6 +140,7 @@ global @raw_ops : [65 × {[16 × i8], i8, i8}] const = [
   {"mul.nuw         ", 7, 1},
   {"sub.nsw         ", 7, 1},
   {"sub.nuw         ", 7, 1},
+  {"call.ind        ", 8, 8},
   {"inttoptr        ", 8, 3},
   {"ptrtoint        ", 8, 3},
   {"sadd.ovf        ", 8, 1},
@@ -668,12 +673,13 @@ bb_fail:
 
 ; The hash index holds offsets into the declaration stack, never pointers into
 ; movable storage. Buckets grow with that stack and collisions retain all names.
-fn @type_bucket(%lo : iptr, %hi : iptr) → (ptr) {
+; Source-span names share one byte hash across function and local indexes.
+fn @name_hash(%lo : iptr, %hi : iptr) → (iptr) {
 bb_entry:
   jmp bb_hash(%lo, 2166136261)
 bb_hash(%at : iptr, %hash : iptr):
   %done = icmp eq iptr %at, %hi
-  br %done, bb_bucket, bb_byte
+  br %done, bb_done, bb_byte
 bb_byte:
   %byte = call @byte(%at)
   %wide = zext i8 %byte to iptr
@@ -681,7 +687,13 @@ bb_byte:
   %next_hash = mul iptr %mixed, 16777619
   %next = add iptr %at, 1
   jmp bb_hash(%next, %next_hash)
-bb_bucket:
+bb_done:
+  ret(%hash)
+}
+
+fn @type_bucket(%lo : iptr, %hi : iptr) → (ptr) {
+bb_entry:
+  %hash = call @name_hash(%lo, %hi)
   %capacity_slot = addr @type_buckets_capacity
   %capacity = load iptr, %capacity_slot
   %count = udiv iptr %capacity, 8
@@ -689,6 +701,21 @@ bb_bucket:
   %index = and iptr %hash, %mask
   %offset = mul iptr %index, 8
   %buffer = addr @type_buckets
+  %base = load ptr, %buffer
+  %bucket = ptradd %base, %offset
+  ret(%bucket)
+}
+
+fn @signature_bucket(%lo : iptr, %hi : iptr) → (ptr) {
+bb_entry:
+  %hash = call @name_hash(%lo, %hi)
+  %capacity_slot = addr @signature_bucket_capacity
+  %capacity = load iptr, %capacity_slot
+  %count = udiv iptr %capacity, 8
+  %mask = sub iptr %count, 1
+  %index = and iptr %hash, %mask
+  %offset = mul iptr %index, 8
+  %buffer = addr @signature_buckets
   %base = load ptr, %buffer
   %bucket = ptradd %base, %offset
   ret(%bucket)
@@ -876,13 +903,11 @@ bb_raw:
   ; Kinds 1..7 are integers, 8 is an unclassified raw result, and larger
   ; values encode a raw definition's source offset plus nine.
   %raw = sub iptr %kind, 9
-  %first = icmp eq iptr %raw, %name
   %pp = addr @position
   %saved = load iptr, %pp
   store iptr %raw, %pp
   call @next()
-  %value_kind, %flag_kind = call @raw_result_types()
-  %raw_kind = select i1 %first, iptr %value_kind, %flag_kind
+  %raw_kind = call @raw_result_kind(%name, %offset)
   %unclassified = icmp eq iptr %raw_kind, 0
   %cached = select i1 %unclassified, iptr 8, %raw_kind
   store iptr %cached, %kind_slot
@@ -984,7 +1009,7 @@ bb_index:
   store iptr %start, %bp
   store iptr %last, %ep
   %ops = addr @raw_ops
-  jmp bb_search(0, 65)
+  jmp bb_search(0, 67)
 bb_search(%low : iptr, %high : iptr):
   %empty = icmp eq iptr %low, %high
   br %empty, bb_unknown, bb_test
@@ -1023,32 +1048,92 @@ bb_unknown:
   ret(0)
 }
 
-; Resolve explicit scalar integer result types only when a name is used.
-; Two-result arithmetic and cmpxchg additionally return an i1 flag.
-fn @raw_result_types() → (iptr, iptr) {
+; Resolve one integer result only when its destination is used. Calls select
+; the corresponding signature result; arithmetic and cmpxchg flags have i1.
+fn @raw_result_kind(%wanted : iptr, %record_offset : iptr) → (iptr) {
 bb_entry:
   %bp = addr @begin
   %ep = addr @end
   call @next()
+  jmp bb_destination(1, 0, 0)
+bb_destination(%count : iptr, %which : iptr, %flag : iptr):
   %comma = call @is(44)
-  br %comma, bb_second, bb_equals(0, 0)
-bb_second:
+  br %comma, bb_another, bb_equals
+bb_another:
   call @next()
-  %second = load iptr, %bp
-  %second_end = load iptr, %ep
-  %second_ssa = call @valid_ssa(%second, %second_end)
-  br %second_ssa, bb_after_second, bb_unknown
-bb_after_second:
+  %destination = load iptr, %bp
+  %destination_end = load iptr, %ep
+  %valid = call @valid_ssa(%destination, %destination_end)
+  br %valid, bb_name, bb_unknown
+bb_name:
+  %match = icmp eq iptr %wanted, %destination
+  %selected = select i1 %match, iptr %count, %which
+  %second = icmp eq iptr %count, 1
+  %flag_name = select i1 %second, iptr %destination, %flag
+  %more = add iptr %count, 1
   call @next()
-  jmp bb_equals(%second, %second_end)
-bb_equals(%flag : iptr, %flag_end : iptr):
+  jmp bb_destination(%more, %selected, %flag_name)
+bb_equals:
   %equals = call @is(61)
   br %equals, bb_opcode, bb_unknown
 bb_opcode:
   call @next()
   %form = call @raw_opcode_form()
   %unknown = icmp eq iptr %form, 0
-  br %unknown, bb_unknown, bb_operands
+  br %unknown, bb_unknown, bb_form
+bb_form:
+  %direct_call = icmp eq iptr %form, 7
+  %indirect_call = icmp eq iptr %form, 8
+  %call = or i1 %direct_call, %indirect_call
+  br %call, bb_call, bb_operands
+bb_call:
+  ; Destination records from one instruction are contiguous in the stack.
+  ; Cache the whole result list once, including noninteger results, so later
+  ; uses do not rescan either the destinations or the signature.
+  %preceding = mul iptr %which, 32
+  %first_record = sub iptr %record_offset, %preceding
+  %records_slot = addr @local_types
+  %records = load ptr, %records_slot
+  %call_source_slot = addr @source
+  %call_source = load ptr, %call_source_slot
+  call @next()
+  br %direct_call, bb_direct, bb_indirect
+bb_direct:
+  %callee, %callee_end = call @symbol_span()
+  %params, %results = call @function_signature(%callee, %callee_end)
+  jmp bb_call_result(%results, 0, 0)
+bb_indirect:
+  %indirect_results = call @indirect_results()
+  jmp bb_call_result(%indirect_results, 0, 0)
+bb_call_result(%cursor : iptr, %index : iptr, %requested_kind : iptr):
+  %complete = icmp eq iptr %index, %count
+  br %complete, bb_call_done, bb_call_cursor
+bb_call_cursor:
+  %has_cursor = icmp ne iptr %cursor, 0
+  br %has_cursor, bb_call_type, bb_call_cache(0, 0)
+bb_call_type:
+  %type_lo_call, %type_hi_call, %after = call @result_type(%cursor)
+  %present = icmp ne iptr %type_lo_call, 0
+  br %present, bb_call_kind, bb_call_cache(0, 0)
+bb_call_kind:
+  %call_text = ptradd %call_source, %type_lo_call
+  %call_size = sub iptr %type_hi_call, %type_lo_call
+  %call_kind = call @try_integer_kind(%call_text, %call_size)
+  jmp bb_call_cache(%call_kind, %after)
+bb_call_cache(%result_type : iptr, %next_cursor : iptr):
+  %result_offset = mul iptr %index, 32
+  %record_at = add iptr %first_record, %result_offset
+  %kind_at = add iptr %record_at, 16
+  %kind_slot = ptradd %records, %kind_at
+  %unclassified = icmp eq iptr %result_type, 0
+  %cached_kind = select i1 %unclassified, iptr 8, %result_type
+  store iptr %cached_kind, %kind_slot
+  %chosen = icmp eq iptr %index, %which
+  %selected_kind = select i1 %chosen, iptr %result_type, %requested_kind
+  %next_index = add iptr %index, 1
+  jmp bb_call_result(%next_cursor, %next_index, %selected_kind)
+bb_call_done:
+  ret(%requested_kind)
 bb_operands:
   call @next()
   %direct = icmp eq iptr %form, 1
@@ -1116,16 +1201,76 @@ bb_pointer_flag:
 bb_remember(%result_kind : iptr):
   %has_flag = icmp ne iptr %flag, 0
   %flag_kind = select i1 %has_flag, iptr 1, 0
-  ret(%result_kind, %flag_kind)
+  %primary = icmp eq iptr %which, 0
+  %requested = select i1 %primary, iptr %result_kind, %flag_kind
+  ret(%requested)
 bb_flag:
-  ret(0, 1)
+  %flag_result = icmp ne iptr %which, 0
+  %success_kind = select i1 %flag_result, iptr 1, 0
+  ret(%success_kind)
 bb_unknown:
-  ret(0, 0)
+  ret(0)
+}
+
+; Skip a parameter list, including nested function-pointer signatures, then
+; return the first result's source position. The caller restores its scanner.
+fn @signature_results(%params : iptr) → (iptr) {
+bb_entry:
+  %pp = addr @position
+  %bp = addr @begin
+  store iptr %params, %pp
+  call @next()
+  jmp bb_skip(1)
+bb_skip(%nest : iptr):
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, bb_fail, bb_token
+bb_token:
+  %left = call @is(40)
+  %right = call @is(41)
+  %more = add iptr %nest, 1
+  %less = sub iptr %nest, 1
+  %n0 = select i1 %left, iptr %more, %nest
+  %n1 = select i1 %right, iptr %less, %n0
+  %done = icmp eq iptr %n1, 0
+  call @next()
+  br %done, bb_result, bb_skip(%n1)
+bb_result:
+  call @expect(226)
+  call @expect(134)
+  call @expect(146)
+  call @expect(40)
+  %result = load iptr, %bp
+  ret(%result)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Indirect calls carry their signature directly, with an optional ABI tag.
+fn @indirect_results() → (iptr) {
+bb_entry:
+  %bp = addr @begin
+  %at = load iptr, %bp
+  %first = call @byte(%at)
+  %abi = icmp eq i8 %first, 34
+  br %abi, bb_abi, bb_open
+bb_abi:
+  call @next()
+  jmp bb_open
+bb_open:
+  call @expect(40)
+  %params = load iptr, %bp
+  %results = call @signature_results(%params)
+  ret(%results)
 }
 
 ; Index raw destinations without interpreting their instructions. The kind
 ; field temporarily holds the first destination's source offset plus nine.
 ; One reusable function-local stack serves both lazy and resolved entries.
+; Keep each instruction's destination records adjacent for bulk type resolution.
 fn @note_raw_type(%lo : iptr, %hi : iptr) → () {
 bb_entry:
   %ssa = call @valid_ssa(%lo, %hi)
@@ -1149,7 +1294,35 @@ bb_after_second:
   jmp bb_equals(%second, %second_end)
 bb_equals(%flag : iptr, %flag_end : iptr):
   %equals = call @is(61)
-  br %equals, bb_remember, bb_restore
+  br %equals, bb_remember, bb_many_check
+bb_many_check:
+  %more_destinations = call @is(44)
+  br %more_destinations, bb_many_name, bb_restore
+bb_many_name:
+  call @next()
+  %name = load iptr, %bp
+  %name_end = load iptr, %ep
+  %valid_name = call @valid_ssa(%name, %name_end)
+  br %valid_name, bb_many_next, bb_restore
+bb_many_next:
+  call @next()
+  %many_equals = call @is(61)
+  br %many_equals, bb_many_start, bb_many_check
+bb_many_start:
+  store iptr %lo, %pp
+  call @next()
+  %many_kind = add iptr %lo, 9
+  jmp bb_many_record
+bb_many_record:
+  %record_lo = load iptr, %bp
+  %record_hi = load iptr, %ep
+  call @remember_local_type(%record_lo, %record_hi, %many_kind)
+  call @next()
+  %next_name = call @is(44)
+  br %next_name, bb_many_advance, bb_done
+bb_many_advance:
+  call @next()
+  jmp bb_many_record
 bb_remember:
   %lazy_kind = add iptr %lo, 9
   call @remember_local_type(%lo, %hi, %lazy_kind)
@@ -1599,6 +1772,61 @@ bb_fail:
   trap
 }
 
+; Signature discovery needs no tokens inside a brace-delimited body. Scan
+; those bytes directly, using the ordinary lexer for quoted strings so their
+; braces and escaped quotes remain inert. Notes end at the next newline.
+fn @skip_braces() → () {
+bb_entry:
+  %pp = addr @position
+  %start = load iptr, %pp
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %length_slot = addr @length
+  %length = load iptr, %length_slot
+  jmp bb_scan(%start, 1)
+bb_scan(%at : iptr, %depth : iptr):
+  %eof = icmp eq iptr %at, %length
+  br %eof, bb_fail, bb_byte
+bb_byte:
+  %p = ptradd %source, %at
+  %byte = load i8, %p
+  %next = add iptr %at, 1
+  %quote = icmp eq i8 %byte, 34
+  br %quote, bb_string, bb_note_check
+bb_string:
+  store iptr %at, %pp
+  call @next()
+  %after_string = load iptr, %pp
+  jmp bb_scan(%after_string, %depth)
+bb_note_check:
+  %note = icmp eq i8 %byte, 59
+  br %note, bb_note(%next), bb_brace
+bb_note(%cursor : iptr):
+  %end = icmp eq iptr %cursor, %length
+  br %end, bb_fail, bb_note_byte
+bb_note_byte:
+  %note_at = ptradd %source, %cursor
+  %note_byte = load i8, %note_at
+  %newline = icmp eq i8 %note_byte, 10
+  %after_note = add iptr %cursor, 1
+  br %newline, bb_scan(%after_note, %depth), bb_note(%after_note)
+bb_brace:
+  %open = icmp eq i8 %byte, 123
+  %close = icmp eq i8 %byte, 125
+  %more = add iptr %depth, 1
+  %less = sub iptr %depth, 1
+  %n0 = select i1 %open, iptr %more, %depth
+  %n1 = select i1 %close, iptr %less, %n0
+  %done = icmp eq iptr %n1, 0
+  br %done, bb_done, bb_scan(%next, %n1)
+bb_done:
+  store iptr %next, %pp
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
 ; Index declaration names and parameter-list positions once. Quoted text and
 ; notes do not affect brace depth; lookup does not depend on declaration order.
 fn @index_signatures() → () {
@@ -1618,26 +1846,22 @@ bb_start:
   %capacity_slot = addr @signatures_capacity
   %fn_text = addr @kw_fn
   store iptr 0, %pp
-  jmp bb_scan(0)
-bb_scan(%depth : iptr):
+  jmp bb_scan
+bb_scan:
   call @next()
   %lo = load iptr, %bp
   %hi = load iptr, %ep
   %eof = icmp eq iptr %lo, %hi
   br %eof, bb_restore, bb_token
 bb_token:
-  %top = icmp eq iptr %depth, 0
   %fn = call @equal(%fn_text, 2)
-  %declaration = and i1 %top, %fn
-  br %declaration, bb_name, bb_braces
+  br %fn, bb_name, bb_braces
 bb_braces:
   %open = call @is(123)
-  %close = call @is(125)
-  %plus = add iptr %depth, 1
-  %minus = sub iptr %depth, 1
-  %d0 = select i1 %open, iptr %plus, %depth
-  %d1 = select i1 %close, iptr %minus, %d0
-  jmp bb_scan(%d1)
+  br %open, bb_skip_body, bb_scan
+bb_skip_body:
+  call @skip_braces()
+  jmp bb_scan
 bb_name:
   call @next()
   %name, %name_end = call @symbol_span()
@@ -1645,7 +1869,7 @@ bb_name:
   call @expect(40)
   %params = load iptr, %bp
   %used = load iptr, %used_slot
-  %needed = add iptr %used, 24
+  %needed = add iptr %used, 32
   %overflow = icmp ult iptr %needed, %used
   br %overflow, bb_fail, bb_record
 bb_record:
@@ -1658,8 +1882,9 @@ bb_record:
   store iptr %name_end, %end_slot
   store iptr %params, %params_slot
   store iptr %needed, %used_slot
-  jmp bb_scan(0)
+  jmp bb_scan
 bb_restore:
+  call @build_signature_index()
   store iptr %saved_lo, %bp
   store iptr %saved_hi, %ep
   store iptr %saved_pos, %pp
@@ -1672,9 +1897,58 @@ bb_fail:
   trap
 }
 
-; Find the indexed signature and require one integer result. Restore the
-; caller's scanner after checking the signature; argument types are read later.
-fn @signature(%name : iptr, %name_end : iptr) → (iptr, iptr, iptr) {
+; Function declarations live for the whole source file. Build the bucket
+; array once after collecting their records, so growth never rebuilds it.
+fn @build_signature_index() → () {
+bb_entry:
+  %capacity_slot = addr @signatures_capacity
+  %capacity = load iptr, %capacity_slot
+  %buckets = call @map(%capacity)
+  %nil = icmp eq ptr %buckets, null
+  br %nil, bb_fail, bb_initialize
+bb_initialize:
+  %bucket_slot = addr @signature_buckets
+  %bucket_capacity_slot = addr @signature_bucket_capacity
+  store ptr %buckets, %bucket_slot
+  store iptr %capacity, %bucket_capacity_slot
+  %used_slot = addr @signatures_used
+  %used = load iptr, %used_slot
+  %buffer_slot = addr @signatures
+  %buffer = load ptr, %buffer_slot
+  jmp bb_zero(0)
+bb_zero(%offset : iptr):
+  %cleared = icmp eq iptr %offset, %capacity
+  br %cleared, bb_link(0), bb_clear
+bb_clear:
+  %at = ptradd %buckets, %offset
+  store iptr 0, %at
+  %next = add iptr %offset, 8
+  jmp bb_zero(%next)
+bb_link(%record_at : iptr):
+  %done = icmp eq iptr %record_at, %used
+  br %done, bb_done, bb_record
+bb_record:
+  %record = ptradd %buffer, %record_at
+  %name = load iptr, %record
+  %end_slot = ptradd %record, 8
+  %name_end = load iptr, %end_slot
+  %bucket = call @signature_bucket(%name, %name_end)
+  %head = load iptr, %bucket
+  %next_slot = ptradd %record, 24
+  store iptr %head, %next_slot
+  %id = add iptr %record_at, 32
+  store iptr %id, %bucket
+  jmp bb_link(%id)
+bb_done:
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Locate a declaration and return its parameter and result cursors without
+; consuming the caller's tokens. The declaration may occur later in the file.
+fn @function_signature(%name : iptr, %name_end : iptr) → (iptr, iptr) {
 bb_entry:
   call @index_signatures()
   %bp = addr @begin
@@ -1685,21 +1959,23 @@ bb_entry:
   %saved_pos = load iptr, %pp
   %buffer_slot = addr @signatures
   %buffer = load ptr, %buffer_slot
-  %used_slot = addr @signatures_used
-  %used = load iptr, %used_slot
+  %bucket = call @signature_bucket(%name, %name_end)
+  %head = load iptr, %bucket
   %length = sub iptr %name_end, %name
-  jmp bb_scan(0)
-bb_scan(%record_at : iptr):
-  %done = icmp eq iptr %record_at, %used
+  jmp bb_scan(%head)
+bb_scan(%id : iptr):
+  %done = icmp eq iptr %id, 0
   br %done, bb_fail, bb_record
 bb_record:
+  %record_at = sub iptr %id, 32
   %record = ptradd %buffer, %record_at
   %candidate = load iptr, %record
   %end_slot = ptradd %record, 8
   %candidate_end = load iptr, %end_slot
   %candidate_length = sub iptr %candidate_end, %candidate
   %same_length = icmp eq iptr %length, %candidate_length
-  %next_record = add iptr %record_at, 24
+  %next_slot = ptradd %record, 24
+  %next_record = load iptr, %next_slot
   br %same_length, bb_compare(0), bb_scan(%next_record)
 bb_compare(%i : iptr):
   %done_bytes = icmp eq iptr %i, %length
@@ -1715,43 +1991,37 @@ bb_byte:
 bb_params:
   %params_slot = ptradd %record, 16
   %params = load iptr, %params_slot
-  store iptr %params, %pp
-  call @next()
-  jmp bb_skip(1)
-bb_skip(%nest : iptr):
-  %at = load iptr, %bp
-  %end = load iptr, %ep
-  %empty = icmp eq iptr %at, %end
-  br %empty, bb_fail, bb_delimiter
-bb_delimiter:
-  %left = call @is(40)
-  %right = call @is(41)
-  %more = add iptr %nest, 1
-  %less = sub iptr %nest, 1
-  %n0 = select i1 %left, iptr %more, %nest
-  %n1 = select i1 %right, iptr %less, %n0
-  %finished = icmp eq iptr %n1, 0
-  call @next()
-  br %finished, bb_result, bb_skip(%n1)
-bb_result:
-  call @expect(226)
-  call @expect(134)
-  call @expect(146)
-  call @expect(40)
-  %result = load iptr, %bp
-  %first = call @byte(%result)
-  %integer = icmp eq i8 %first, 105
-  br %integer, bb_result_end, bb_fail
-bb_result_end:
-  %result_end = load iptr, %ep
-  call @next()
-  %one_result = call @is(41)
-  br %one_result, bb_restore, bb_fail
+  %result = call @signature_results(%params)
+  jmp bb_restore
 bb_restore:
   store iptr %saved_lo, %bp
   store iptr %saved_hi, %ep
   store iptr %saved_pos, %pp
-  ret(%params, %result, %result_end)
+  ret(%params, %result)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Surface expression calls currently require exactly one integer result.
+fn @signature(%name : iptr, %name_end : iptr) → (iptr, iptr, iptr) {
+bb_entry:
+  %params, %results = call @function_signature(%name, %name_end)
+  %lo, %hi, %after = call @result_type(%results)
+  %one = icmp eq iptr %after, 0
+  %present = icmp ne iptr %lo, 0
+  %single = and i1 %one, %present
+  br %single, bb_type, bb_fail
+bb_type:
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %text = ptradd %source, %lo
+  %length = sub iptr %hi, %lo
+  %kind = call @try_integer_kind(%text, %length)
+  %integer = icmp ne iptr %kind, 0
+  br %integer, bb_done, bb_fail
+bb_done:
+  ret(%params, %lo, %hi)
 bb_fail:
   call @fail()
   trap
