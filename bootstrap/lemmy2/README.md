@@ -656,7 +656,7 @@ make build/lemmy2-terminals-quick
 
 `parser.lemmy1` recognizes an immutable grammar instruction graph over token
 views indexed by `syntax.index`. `grammar.lemmy1` supplies the shared grammar's
-110 productions as a packed graph, with a readable production inventory.
+112 productions as a packed graph, with a readable production inventory.
 The [parser demands](../../lemmyi/check/bootstrap_lemmy2_parser.demand) compare
 complete endpoint sets with `eval_rule`, require a positive fixture for each
 production, and exercise ambiguity, nullable cycles, exhaustion, and reused
@@ -804,10 +804,10 @@ checked-in image; regeneration remains a maintenance step.
 `core-source.lemmy1` composes the continuation filter, dense line projection,
 delimiter and syntax indexes, and Core program assembly. `@source.core` takes
 successful raw lexer tables plus an aligned, disjoint caller-owned region of
-`68 * (raw_count + 1)` `iptr` words; that size and its byte size must fit the
+`69 * (raw_count + 1)` `iptr` words; that size and its byte size must fit the
 target address space. The region is reusable between files. Inputs remain
-immutable. `@source.table(storage, raw_count + 1, field)` addresses the 19
-sections listed beside `@source.offsets`; `field` must be in `0..18`.
+immutable. `@source.table(storage, raw_count + 1, field)` addresses the 20
+sections listed beside `@source.offsets`; `field` must be in `0..19`.
 
 The result is `(status, dense_count, item_count, body_count, event_count)`.
 Status zero publishes the tables. Nonzero status discards all tables and
@@ -821,15 +821,20 @@ and emits the existing program table protocol under a 100 ms CPU guard.
 
 `@source.assemble(kept, capacity, kinds, spans, text, storage)` accepts an
 already effective token view. It shares assembly with `@source.core`, using
-`68 * capacity` `iptr` words with `capacity >= kept + 1`. Input tables must
-be disjoint from sections 4–18; sections 0–3 are untouched. All sizes must
+`69 * capacity` `iptr` words with `capacity >= kept + 1`. Input tables must
+be disjoint from sections 4–19; sections 0–3 are untouched. All sizes must
 fit the target address space. This lets `lemmy0-tables` retain effective
 tokens for the seed AST reader without filtering twice. Its bridge allocates
 one source-lifetime region and calls the compiled assembler for syntax acceptance.
-Section 18 preserves type kind tags separately from initializer/architecture
-scratch tags. The bridge transfers the region to the AST reader, which converts
-indexed types bottom-up into the existing validator representation. It follows
-Lemmy's child links and literal positions, with no recursive type syntax parser.
+Sections 18 and 19 preserve type and initializer tags separately from
+architecture scratch tags. The bridge transfers the region to the AST reader,
+which converts indexed types bottom-up into the existing validator representation.
+Initializer conversion follows Lemmy's child links and literal positions using
+a reusable traversal stack; expected types and relocation offsets flow down,
+and values flow back up. Layout and literal checks use the existing helpers.
+Neither conversion reparses syntax. The
+[initializer value demands](../../lemmyi/check/bootstrap_core_init_values.demand)
+check exact values, relocation offsets, retained newlines, and storage lifetime.
 Dense token IDs remain mapped through dotted-opcode and signed-literal packing.
 The region is released when parsing finishes; resulting values belong to the
 ordinary value arena. Other AST construction and semantic validation remain

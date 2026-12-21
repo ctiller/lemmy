@@ -58,10 +58,10 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
   nfn_continue_2ecopy(args, result);
   native_scratch_free(stack); native_scratch_free(selected);
 #ifdef LEM_CORE_TABLES
-  if (n >= SIZE_MAX / 544u) {
+  if (n >= SIZE_MAX / 552u) {
     fprintf(stderr, "lemmy0: native Core tables exceed address space\n"); exit(2);
   }
-  storage = native_scratch((n + 1u) * 544u);
+  storage = native_scratch((n + 1u) * 552u);
   args[0] = n; args[1] = n + 1u; args[2] = tags; args[3] = spans;
   args[4] = text; args[5] = native_address(storage);
   nfn_source_2eassemble(args, result);
@@ -78,6 +78,12 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
     args[2] = 18u;
     nfn_source_2etable(args, result);
     tables->type_tags = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 11u;
+    nfn_source_2etable(args, result);
+    tables->inits = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 19u;
+    nfn_source_2etable(args, result);
+    tables->init_tags = (const uint8_t *)(uintptr_t)result[0];
     /* The generated passes are finished; C now owns this read-only snapshot. */
     c99_allocs[storage.registration].live = 0;
   } else native_scratch_free(storage);

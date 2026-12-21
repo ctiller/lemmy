@@ -1,0 +1,103 @@
+; Observe initializer values and relocations through the shipping AST entry.
+; The oracle below spells out values and offsets independently of its tables.
+def bootstrap_init_value(w : Nat, ty : String, value : String)
+    → Option[(Val × List[(Nat × Symbol)])] / { Alloc, Oom } {
+  match @parse_core(w, "global @g:" ++ ty ++ " const=" ++ value) {
+    none ⇒ none
+    some(p) ⇒ if p.globals.length == 1 then
+      some((p.globals[0].init_val, p.globals[0].sym_refs)) else none
+  }
+}
+
+; The old C reader rejected retained newlines inside record initializers.
+demand (let value = "{\n42\n}"
+  accepts_grammar(lemmy_grammar(), .core_global_init, value) ∧
+  bootstrap_init_value(64, "{i32}", value) == some((Val.Agg([Val.Bits(32, 42)]), []))) needs 🎲
+
+demand [("i1", "true", Val.Bits(1, 1)), ("i1", "false", Val.Bits(1, 0)),
+  ("i8", "-128", Val.Bits(8, 128)), ("i16", "0x_fF01", Val.Bits(16, 65281)),
+  ("i32", "- 42", Val.Bits(32, 4294967254)),
+  ("i64", "18446744073709551615", Val.Bits(64, 18446744073709551615)),
+  ("i128", "0xfedcba98765432100123456789abcdef", Val.Bits(128, 0xfedcba98765432100123456789abcdef)),
+  ("ptr", "null", Val.Bits(64, 0)), ("fnptr ()→()", "null", Val.Bits(64, 0)),
+  ("f32", "-0.0", Val.Bits(32, 2147483648)),
+  ("f64", "1.5", Val.Bits(64, 4609434218613702656)),
+  ("f32", "0f32:7fc00042", Val.Bits(32, 2143289410)),
+  ("f64", "0f64:8000000000000000", Val.Bits(64, 9223372036854775808))].all(
+    fun (p : (String × String × Val)) ⇒ bootstrap_init_value(64, p.1, p.2) == some((p.3, []))) needs 🎲
+
+demand bootstrap_init_value(64, "[5×i8]", "\"A\\x00B\\xffC\"") ==
+  some((Val.Agg([Val.Bits(8, 65), Val.Bits(8, 0), Val.Bits(8, 66), Val.Bits(8, 255), Val.Bits(8, 67)]), [])) ∧
+  bootstrap_init_value(64, "[4×i8]", "\"zero\"") ==
+  some((Val.Agg([Val.Bits(8, 122), Val.Bits(8, 101), Val.Bits(8, 114), Val.Bits(8, 111)]), [])) needs 🎲
+
+demand [32,64].all(fun (w : Nat) ⇒
+  bootstrap_init_value(w, "{iptr,[2×packed {i8,i16}],⟨2×i1⟩}",
+    "{\n-1, [{1,2}, zero], ⟨true,false⟩\n}") == some((Val.Agg([
+      Val.Bits(w, pow2(w) - 1),
+      Val.Agg([Val.Agg([Val.Bits(8, 1), Val.Bits(16, 2)]),
+               Val.Agg([Val.Bits(8, 0), Val.Bits(16, 0)])]),
+      Val.Agg([Val.Bits(1, 1), Val.Bits(1, 0)])]), []))) needs 🎲
+
+; Packed parents, aligned record fields, array stride and vector lane size
+; all contribute to global symbol offsets. Function and data symbols coexist.
+demand [32,64].all(fun (w : Nat) ⇒
+  bootstrap_init_value(w, "packed {i8,[2×{i8,ptr @align(16),fnptr ()→()}],⟨2×ptr⟩}",
+    "{9,[{3,@a,@f},{4,@b,@h}],⟨@c,@d⟩}") == some((Val.Agg([
+      Val.Bits(8, 9), Val.Agg([
+        Val.Agg([Val.Bits(8, 3), Val.Bits(w, 0), Val.Bits(w, 0)]),
+        Val.Agg([Val.Bits(8, 4), Val.Bits(w, 0), Val.Bits(w, 0)])]),
+      Val.Agg([Val.Bits(w, 0), Val.Bits(w, 0)])]),
+      [(17, .a), (17 + w / 8, .f), (49, .b), (49 + w / 8, .h), (65, .c), (65 + w / 8, .d)]))) needs 🎲
+
+; Cursor advancement must work for literals inside instructions and call
+; arguments as well as globals, even after dotted opcode and signed-token packing.
+demand (match @parse_core(64, """
+  fn @take(%v:{i8,i32})→(i32){e:
+    %r=extractvalue {i8,i32} %v,1
+    ret(%r)
+  }
+  export "main" fn @main()→(i32){e:
+    %a=add . nuw i32 0,0
+    %v=const {i8,i32} {
+      -1,42
+    }
+    %p=alloca {i8,i32}
+    store {i8,i32} {0,1},%p
+    %r=call @take({
+      7,42
+    })
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒ check_program(default_x86_64_tcfg(), p) ∧
+    @run_c99(default_x86_64_tcfg(), p, []) == ([], Status.Exited(42))
+}) needs 🎲
+
+; Traversal grows beyond its initial stack and keeps the parsed result alive
+; while later valid and invalid sources recycle the syntax-table storage.
+demand (let nested = List.range(80).foldl(
+    fun (p : (String × String × Val), i : Nat) ⇒
+      ("{" ++ p.1 ++ "}", "{" ++ p.2 ++ "}", Val.Agg([p.3])),
+    ("i8", "42", Val.Bits(8, 42)))
+  let saved = bootstrap_init_value(64, nested.1, nested.2)
+  List.range(32).all(fun (i : Nat) ⇒ bootstrap_init_value(64, "i8",
+      if i mod 2 == 0 then "7" else "{") ==
+      (if i mod 2 == 0 then some((Val.Bits(8, 7), [])) else none)) ∧
+  saved == some((nested.3, []))) needs 🎲
+
+; Grammar acceptance does not replace semantic checks of width or shape.
+demand [("i8", "256"), ("i8", "-129"), ("i1", "2"),
+  ("[2×i8]", "[1]"), ("{i8,i32}", "{1}"),
+  ("[2×i8]", "\"abc\""), ("⟨2×i16⟩", "⟨1⟩")].all(
+    fun (p : (String × String)) ⇒
+      match @parse_core(64, "global @g:" ++ p.1 ++ " const=" ++ p.2 ++
+        "\nexport \"main\" fn @main()→(i32){e:ret(0)}") {
+        none ⇒ false
+        some(program) ⇒ ¬check_program(default_x86_64_tcfg(), program)
+      }) needs 🎲
+
+demand ["{}", "[1,]", "⟨⟩", "{1,,2}", "nope", "@", "{1"].all(
+  fun (s : String) ⇒ bootstrap_init_value(64, "{i32}", s) == none) ∧
+  @parse_core(64, "fn @f()→(){e:\n%x=const {ptr} {@g}\nret()}") == none needs 🎲

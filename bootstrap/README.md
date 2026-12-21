@@ -5,7 +5,7 @@
 `lemmy0-front` with compiled Lemmy lexing, continuation filtering, and grammar
 recognition, then `lemmy0-tables` with the specialized Core syntax assembler.
 The latter translates the Stage-2 adapters and runs the full demand suite;
-indexed Lemmy types supply its type AST values. The remaining C AST reader
+indexed Lemmy types and initializers supply their AST values. The remaining C AST reader
 and normative semantic validator still follow syntax assembly.
 The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
@@ -186,3 +186,9 @@ Comparing two independently built trees with internally shared descendants
 still exceeds the guard. [Its demand](../lemmyi/check/known_bootstrap_equality_sharing.demand)
 is excluded while [the finding](../docs/findings/bootstrap-equality-independent-sharing-cost.md)
 remains open.
+
+Indexed initializer conversion handles deep records without recursive syntax
+parsing, but normative validation of nested record layouts still exceeds the
+translation guard. [Its demand](../lemmyi/check/known_bootstrap_nested_layout.demand)
+remains excluded while [the finding](../docs/findings/bootstrap-nested-layout-validation-cost.md)
+is open; the passing AST checks do not establish fast complete translation.

@@ -783,6 +783,10 @@ typedef struct CTok {
 #endif
 } CTok;
 
+#ifdef LEM_CORE_TABLES
+typedef struct CoreInitFrame CoreInitFrame;
+#endif
+
 typedef struct CoreLex {
   CTok *toks;
   size_t len;
@@ -795,6 +799,8 @@ typedef struct CoreLex {
   LemNativeCoreTables native;
   size_t *dense_tokens, *dense_ends;
   LemVal *type_values;
+  CoreInitFrame *init_frames;
+  size_t init_capacity;
 #endif
 } CoreLex;
 
@@ -1330,6 +1336,141 @@ static LemVal make_float_val(CoreLex *cl, uint64_t w, LemVal ty, const char *lit
   return lem_mk_unit();
 }
 
+#ifdef LEM_CORE_TABLES
+/* Expected types and relocation offsets flow down the indexed tree; values
+   flow back up. This stack is reused by every initializer in the source.
+   Delimiters, children, literal positions and endpoints come from Lemmy. */
+struct CoreInitFrame {
+  LemVal type, fields, offsets, values;
+  size_t child, index;
+  uint64_t offset, stride;
+  int ordinary;
+};
+
+static void core_init_child(const CoreInitFrame *frame, LemVal *ty, uint64_t *offset) {
+  *ty = frame->type;
+  *offset = frame->offset + frame->index * frame->stride;
+  if (frame->index < frame->fields.v.seq->len) {
+    LemVal field = frame->fields.v.seq->items[frame->index];
+    *ty = frame->ordinary ? lem_rec_get(field, lem_intern_sym("ty")) : field;
+  }
+  if (frame->index < frame->offsets.v.seq->len) {
+    *offset = frame->offset + lem_big_to_u64(frame->offsets.v.seq->items[frame->index].v.big);
+  }
+}
+
+static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
+                             uint64_t cur_off, LemVal **sym_refs, size_t *nsym_refs) {
+  size_t id, after, depth = 0, count = cl->native.count;
+  if (cl_cur(cl)->kind == CT_EOF || cl_cur(cl)->kind == CT_NL)
+    cl_err(cl, "expected initializer constant");
+  id = cl_cur(cl)->dense_begin;
+  if (!cl->native.init_tags[id]) cl_err(cl, "expected initializer constant");
+  after = cl->dense_ends[lem_native_init_field(&cl->native, id, 0u)];
+  if (!allow_sym && !lem_native_init_field(&cl->native, id, 4u))
+    cl_err(cl, "@sym not allowed in const_init (use addr @sym)");
+  for (;;) {
+    unsigned tag = cl->native.init_tags[id];
+    LemVal value;
+    cl->pos = cl->dense_tokens[id];
+    if (tag >= 11u) {
+      CoreInitFrame frame;
+      LemVal rty = ty;
+      const char *name = lem_sym_str(rty.v.en->var_sym);
+      size_t child, n = 0;
+      int relocations = !lem_native_init_field(&cl->native, id, 4u);
+      frame.type = ty;
+      frame.fields = lem_mk_list(0u, NULL);
+      frame.offsets = frame.fields;
+      frame.offset = cur_off;
+      frame.stride = 0;
+      frame.index = 0;
+      frame.ordinary = strcmp(name, "CoreType.Struct") == 0;
+      if (tag == 11u && (frame.ordinary || strcmp(name, "CoreType.PackedStruct") == 0)) {
+        frame.fields = rty.v.en->args[0];
+        if (relocations) {
+          LemVal layout = frame.ordinary
+            ? lem_fn_struct_layout_walk(lem_mk_u64(w), frame.fields, lem_mk_u64(0), frame.offsets)
+            : lem_fn_packed_offsets_walk(lem_mk_u64(w), frame.fields, lem_mk_u64(0), frame.offsets);
+          frame.offsets = lem_tuple_proj(layout, 1);
+        }
+      } else if (tag == 12u || tag == 13u) {
+        const char *expected = tag == 12u ? "CoreType.Array" : "CoreType.Vec";
+        if (strcmp(name, expected) == 0) frame.type = rty.v.en->args[1];
+        if (relocations) frame.stride = lem_big_to_u64((tag == 12u
+          ? lem_fn_type_stride(lem_mk_u64(w), frame.type)
+          : lem_fn_type_size(lem_mk_u64(w), frame.type)).v.big);
+      }
+      frame.child = (size_t)lem_native_init_field(&cl->native, id, 1u);
+      for (child = frame.child; child != count;
+           child = (size_t)lem_native_init_field(&cl->native, child, 2u)) n++;
+      frame.values = lem_mk_list(n, NULL);
+      if (depth == cl->init_capacity) {
+        size_t capacity = cl->init_capacity ? cl->init_capacity * 2u : 16u;
+        CoreInitFrame *grown;
+        if (capacity < cl->init_capacity || capacity > SIZE_MAX / sizeof(*grown))
+          cl_err(cl, "initializer stack too large");
+        grown = lem_alloc(capacity * sizeof(*grown));
+        if (depth) memcpy(grown, cl->init_frames, depth * sizeof(*grown));
+        cl->init_frames = grown;
+        cl->init_capacity = capacity;
+      }
+      cl->init_frames[depth++] = frame;
+      id = frame.child;
+      core_init_child(&frame, &ty, &cur_off);
+      continue;
+    }
+    if (tag == 1u) value = lem_fn_zero_val_of_type(lem_mk_u64(w), ty);
+    else if (tag >= 2u && tag <= 4u) {
+      LemVal args[2];
+      args[0] = lem_mk_u64(tag == 2u ? w : 1u);
+      args[1] = lem_mk_u64(tag == 3u ? 1u : 0u);
+      value = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+    } else {
+      size_t literal = (size_t)lem_native_init_field(&cl->native, id, 3u);
+      const CTok *token = &cl->toks[cl->dense_tokens[literal]];
+      if (tag == 5u || tag == 6u) value = make_int_val_checked(cl, w, ty, token->text);
+      else if (tag == 7u || tag == 8u) value = make_float_val(cl, w, ty, token->text);
+      else if (tag == 9u) {
+        size_t i;
+        LemVal list = lem_mk_list(token->length, NULL);
+        for (i = 0; i < token->length; i++) {
+          LemVal args[2];
+          args[0] = lem_mk_u64(8);
+          args[1] = lem_mk_u64((unsigned char)token->text[i]);
+          list.v.seq->items[i] = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+        }
+        value = lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &list);
+      } else {
+        LemVal pair[2], args[2];
+        if (tag != 10u || !allow_sym) cl_err(cl, "expected initializer constant");
+        pair[0] = lem_mk_u64(cur_off);
+        pair[1] = lem_mk_sym(token->text);
+        CORE_APPEND(*sym_refs, *nsym_refs, lem_mk_tuple(2, pair));
+        args[0] = lem_mk_u64(w);
+        args[1] = lem_mk_u64(0);
+        value = lem_mk_enum(lem_intern_sym("Val.Bits"), 2, args);
+      }
+    }
+    while (depth) {
+      CoreInitFrame *frame = &cl->init_frames[depth - 1u];
+      frame->values.v.seq->items[frame->index++] = value;
+      frame->child = (size_t)lem_native_init_field(&cl->native, frame->child, 2u);
+      if (frame->child != count) {
+        id = frame->child;
+        core_init_child(frame, &ty, &cur_off);
+        break;
+      }
+      value = lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &frame->values);
+      depth--;
+    }
+    if (!depth) {
+      cl->pos = after;
+      return value;
+    }
+  }
+}
+#else
 static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
                              uint64_t cur_off, LemVal **sym_refs, size_t *nsym_refs) {
   const CTok *t = cl_cur(cl);
@@ -1450,6 +1591,7 @@ static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
   cl_err(cl, "expected initializer constant");
   return lem_mk_unit();
 }
+#endif
 
 static LemVal parse_operand(CoreLex *cl, uint64_t w, LemVal expected_ty) {
   const CTok *t = cl_cur(cl);
