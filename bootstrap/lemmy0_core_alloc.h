@@ -79,12 +79,34 @@ static inline void c99_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
   }
 }
 
+#ifndef LEM_PTHREADS
+/* Cache one-based registry indices: registry growth may move the array.
+   Each hit rechecks the current entry, including after frame exit or unmap.
+   Zero-byte lookups retain registry order at adjacent allocation boundaries.
+   The pthread runtime keeps its existing synchronized registry path. */
+static size_t c99_hot_allocs[128];
+#endif
+
 static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {
   size_t i;
+#ifndef LEM_PTHREADS
+  size_t slot = (size_t)(((addr >> 3) ^ (addr >> 10)) & 127u);
+  size_t cached = c99_hot_allocs[slot];
+  if (sz && cached && cached <= c99_nallocs) {
+    C99Alloc *a = &c99_allocs[cached - 1u];
+    if (a->live && addr >= a->base && addr - a->base <= a->size &&
+        sz <= a->size - (size_t)(addr - a->base)) return a;
+  }
+#endif
   for (i = 0; i < c99_nallocs; i++) {
     C99Alloc *a = &c99_allocs[i];
     if (a->live && addr >= a->base && addr - a->base <= a->size &&
-        sz <= a->size - (size_t)(addr - a->base)) return a;
+        sz <= a->size - (size_t)(addr - a->base)) {
+#ifndef LEM_PTHREADS
+      if (sz) c99_hot_allocs[slot] = i + 1u;
+#endif
+      return a;
+    }
   }
   return NULL;
 }

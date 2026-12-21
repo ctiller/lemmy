@@ -34,6 +34,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_conditions.demand \
 	lemmyi/check/bootstrap_lists.demand \
 	lemmyi/check/bootstrap_comparisons.demand \
+	lemmyi/check/bootstrap_local_types.demand \
 	lemmyi/check/bootstrap_blocks.demand \
 	lemmyi/check/bootstrap_equality.demand
 

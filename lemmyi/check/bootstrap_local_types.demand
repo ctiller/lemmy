@@ -1,0 +1,99 @@
+; Function parameters, let bindings, and block parameters supply comparison
+; widths independently of the i1 result, including through grouped arithmetic.
+demand [("i1", "1"), ("i8", "128"), ("i16", "32768"),
+        ("i32", "2147483648"), ("i64", "9223372036854775808"),
+        ("i128", "170141183460469231731687303715884105728"),
+        ("iptr", "9223372036854775808")].all(
+  fun (width : (String × String)) ⇒
+    let lowered = @lower_lemmy1_quick(
+      "fn @test(%arg:" ++ width.1 ++ ") → (i32) {\nentry:\n" ++
+      "if (%arg ≥s 0) { return(1) }\n" ++
+      "if (0 ≥u %arg) { return(2) }\n" ++
+      "let %v:" ++ width.1 ++ "=(%arg + %arg)\n" ++
+      "if (%v ≠ 0) { return(3) }\n" ++
+      "jmp out(%arg)\nout(%block:" ++ width.1 ++ "):\n" ++
+      "if ((%block + %block) ≠ 0) { return(4) }\n" ++
+      "if (0 ≥u %block) { return(5) }\nreturn(42)\n}\n" ++
+      "export \"main\" fn @main() → (i32) {\nentry:\n" ++
+      "return(@test(" ++ width.2 ++ "))\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    })) needs 🎲
+
+; Aggregate braces in parameter and result lists do not end a function's
+; type lifetime. Reusing a name in a later function must get its new width.
+demand (let lowered = @lower_lemmy1_quick("""
+  fn @first(%v:i8, %pair:{i16,i16}) → (i32, {i8,i8}) {
+  entry:
+    if (%v <s 0) { return(17, {1,2}) } else { return(1, {3,4}) }
+  }
+  fn @second(%v:i128, %p:ptr, %a:[2 × i8]) → (i32) {
+  entry:
+    if (%v == 18446744073709551616) { return(25) } else { return(2) }
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %first,%pair=call @first(128,{17,25})
+    %second=call @second(18446744073709551616,null,[1,2])
+    return((%first + %second))
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Grow the declaration stack beyond its first mapping, retain old and new
+; names, then reuse the extent for the same names with a different width.
+demand (let names = List.range(180).map(fun (i : Nat) ⇒
+    "%v" ++ String.fromBytes([97 + i mod 26, 97 + i / 26]))
+  let functions = [("first", "i8", "17"), ("second", "i128", "25")].foldl(
+    fun (acc : String, spec : (String × String × String)) ⇒
+      acc ++ "fn @" ++ spec.1 ++ "() → (i32) {\nentry:\n" ++
+      names.foldl(fun (decls : String, name : String) ⇒
+        decls ++ "let " ++ name ++ ":" ++ spec.2 ++ "=" ++ spec.3 ++ "\n", "") ++
+      "if (" ++ names[0] ++ " ≠ " ++ spec.3 ++ ") { return(1) }\n" ++
+      "if (" ++ names[179] ++ " ≠ " ++ spec.3 ++ ") { return(2) }\n" ++
+      "return(" ++ spec.3 ++ ")\n}\n", "")
+  let lowered = @lower_lemmy1_quick(functions ++
+    "export \"main\" fn @main() → (i32) {\nentry:\nreturn((@first() + @second()))\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Known widths cannot be silently coerced, and names from an earlier function
+; must not supply a width for an undeclared operand in the next function.
+demand [
+  "fn @test(%x:i8,%y:i16) → (i1) {\ne:\nreturn((%x == %y))\n}\n",
+  "fn @test(%x:i8) → (i16) {\ne:\nreturn(%x)\n}\n",
+  "fn @test(%x:i8) → (i32) {\ne:\nlet %y:i16=%x\nreturn(42)\n}\n",
+  "fn @first(%x:i8) → () {\ne:\nreturn()\n}\nfn @second() → (i1) {\ne:\nreturn((%x == 0))\n}\n",
+  "extern \"unused\" fn @first(%x:i8) → ()\nfn @second() → (i1) {\ne:\nreturn((%x == 0))\n}\n"
+].all(fun (source : String) ⇒ @lower_lemmy1_quick(source).2 == 1) needs 🎲
+
+; Repeated references to an early declaration must stay within the existing
+; 100 ms lowering guard as the declaration stack and its index grow.
+demand [1000, 3000].all(fun (count : Nat) ⇒
+  let head = String.toBytes("let %v")
+  let tail = String.toBytes(":i32=(%zero + 0)\n")
+  let bindings = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ head ++ [97 + i mod 26, 97 + (i / 26) mod 26, 97 + i / 676] ++ tail, []))
+  @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++
+    "let %zero:i32=0\n" ++ bindings ++ "return(42)\n}\n").2 == 0) needs 🎲
+
+; Dominance is independent of textual block order. Later parameter declarations
+; supply widths, while the ordinary Core checker still rejects invalid scope.
+demand [("jmp later(42)", true), ("jmp use", false)].all(
+  fun (test : (String × Bool)) ⇒
+    let lowered = @lower_lemmy1_quick(
+      "export \"main\" fn @main() → (i32) {\ne:\n" ++ test.1 ++ "\n" ++
+      "use:\nif (%x == 42) { return(42) } else { return(1) }\n" ++
+      "later(%x:i32):\njmp use\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ check_program(default_x86_64_tcfg(), prog) == test.2 ∧
+        (if test.2 then @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+         else true)
+    })) needs 🎲

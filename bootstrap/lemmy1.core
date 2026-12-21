@@ -32,6 +32,16 @@ global @kw_fn : [2 × i8] const = "fn"
 global @call_text : [5 × i8] const = "call "
 global @open_paren : [1 × i8] const = "("
 global @close_call : [2 × i8] const = ")\n"
+; Integer SSA declarations live through one function. Source offsets survive
+; buffer growth; resetting the extent reuses storage for the next function.
+global @local_types : ptr mut = null
+global @local_types_used : iptr mut = 0
+global @local_types_capacity : iptr mut = 4096
+global @type_buckets : ptr mut = null
+global @type_buckets_capacity : iptr mut = 4096
+global @header_active : i1 mut = false
+global @block_types_start : iptr mut = 0
+global @block_types_pending : i1 mut = false
 global @slots : ptr mut = null
 global @slots_used : iptr mut = 0
 global @slots_capacity : iptr mut = 4096
@@ -589,6 +599,284 @@ bb_fail:
   trap
 }
 
+; The hash index holds offsets into the declaration stack, never pointers into
+; movable storage. Buckets grow with that stack and collisions retain all names.
+fn @type_bucket(%lo : iptr, %hi : iptr) → (ptr) {
+bb_entry:
+  jmp bb_hash(%lo, 2166136261)
+bb_hash(%at : iptr, %hash : iptr):
+  %done = icmp eq iptr %at, %hi
+  br %done, bb_bucket, bb_byte
+bb_byte:
+  %byte = call @byte(%at)
+  %wide = zext i8 %byte to iptr
+  %mixed = xor iptr %hash, %wide
+  %next_hash = mul iptr %mixed, 16777619
+  %next = add iptr %at, 1
+  jmp bb_hash(%next, %next_hash)
+bb_bucket:
+  %capacity_slot = addr @type_buckets_capacity
+  %capacity = load iptr, %capacity_slot
+  %count = udiv iptr %capacity, 8
+  %mask = sub iptr %count, 1
+  %index = and iptr %hash, %mask
+  %offset = mul iptr %index, 8
+  %buffer = addr @type_buckets
+  %base = load ptr, %buffer
+  %bucket = ptradd %base, %offset
+  ret(%bucket)
+}
+
+fn @link_local_type(%offset : iptr) → () {
+bb_entry:
+  %buffer = addr @local_types
+  %base = load ptr, %buffer
+  %record = ptradd %base, %offset
+  %name = load iptr, %record
+  %end_slot = ptradd %record, 8
+  %end = load iptr, %end_slot
+  %bucket = call @type_bucket(%name, %end)
+  %previous = load iptr, %bucket
+  %next_slot = ptradd %record, 24
+  store iptr %previous, %next_slot
+  %id = add iptr %offset, 32
+  store iptr %id, %bucket
+  ret()
+}
+
+fn @reindex_local_types() → () {
+bb_entry:
+  %buffer = addr @type_buckets
+  %base = load ptr, %buffer
+  %capacity_slot = addr @type_buckets_capacity
+  %capacity = load iptr, %capacity_slot
+  %used_slot = addr @local_types_used
+  %used = load iptr, %used_slot
+  jmp bb_clear(0)
+bb_clear(%offset : iptr):
+  %done = icmp eq iptr %offset, %capacity
+  br %done, bb_link(0), bb_zero
+bb_zero:
+  %at = ptradd %base, %offset
+  store iptr 0, %at
+  %next = add iptr %offset, 8
+  jmp bb_clear(%next)
+bb_link(%record : iptr):
+  %complete = icmp eq iptr %record, %used
+  br %complete, bb_done, bb_record
+bb_record:
+  call @link_local_type(%record)
+  %after = add iptr %record, 32
+  jmp bb_link(%after)
+bb_done:
+  ret()
+}
+
+; Clear only buckets touched by this function, so a large preceding function
+; does not make every subsequent small function clear its retained capacity.
+fn @reset_local_types() → () {
+bb_entry:
+  %used_slot = addr @local_types_used
+  %used = load iptr, %used_slot
+  %buffer = addr @local_types
+  %base = load ptr, %buffer
+  jmp bb_scan(0)
+bb_scan(%offset : iptr):
+  %done = icmp eq iptr %offset, %used
+  br %done, bb_done, bb_record
+bb_record:
+  %record = ptradd %base, %offset
+  %name = load iptr, %record
+  %end_slot = ptradd %record, 8
+  %end = load iptr, %end_slot
+  %bucket = call @type_bucket(%name, %end)
+  store iptr 0, %bucket
+  %next = add iptr %offset, 32
+  jmp bb_scan(%next)
+bb_done:
+  store iptr 0, %used_slot
+  ret()
+}
+
+fn @remember_local_type(%name : iptr, %name_end : iptr, %kind : iptr) → () {
+bb_entry:
+  %used_slot = addr @local_types_used
+  %used = load iptr, %used_slot
+  %needed = add iptr %used, 32
+  %overflow = icmp ult iptr %needed, %used
+  br %overflow, bb_fail, bb_grow
+bb_grow:
+  %buffer = addr @local_types
+  %capacity = addr @local_types_capacity
+  %old_capacity = load iptr, %capacity
+  call @reserve(%buffer, %capacity, %used, %needed)
+  %new_capacity = load iptr, %capacity
+  %grown = icmp ne iptr %old_capacity, %new_capacity
+  br %grown, bb_reindex, bb_store
+bb_reindex:
+  %buckets = addr @type_buckets
+  %bucket_capacity = addr @type_buckets_capacity
+  call @reserve(%buckets, %bucket_capacity, 0, %new_capacity)
+  call @reindex_local_types()
+  jmp bb_store
+bb_store:
+  %base = load ptr, %buffer
+  %record = ptradd %base, %used
+  %name_end_slot = ptradd %record, 8
+  %kind_slot = ptradd %record, 16
+  store iptr %name, %record
+  store iptr %name_end, %name_end_slot
+  store iptr %kind, %kind_slot
+  call @link_local_type(%used)
+  store iptr %needed, %used_slot
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+; The current token may name an annotated parameter or an earlier let.
+; Raw instruction results without a known declaration retain contextual typing.
+fn @local_kind() → (iptr) {
+bb_entry:
+  jmp bb_lookup
+bb_lookup:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %bucket = call @type_bucket(%lo, %hi)
+  %head = load iptr, %bucket
+  %buffer = addr @local_types
+  %base = load ptr, %buffer
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp bb_search(%head)
+bb_search(%id : iptr):
+  %empty = icmp eq iptr %id, 0
+  br %empty, bb_unknown, bb_record
+bb_record:
+  %offset = sub iptr %id, 32
+  %record = ptradd %base, %offset
+  %name = load iptr, %record
+  %name_end_slot = ptradd %record, 8
+  %name_end = load iptr, %name_end_slot
+  %text = ptradd %source, %name
+  %length = sub iptr %name_end, %name
+  %match = call @equal(%text, %length)
+  %next_slot = ptradd %record, 24
+  %next = load iptr, %next_slot
+  br %match, bb_found, bb_search(%next)
+bb_found:
+  %kind_slot = ptradd %record, 16
+  %kind = load iptr, %kind_slot
+  ret(%kind)
+bb_unknown:
+  %pending_slot = addr @block_types_pending
+  %pending = load i1, %pending_slot
+  br %pending, bb_collect, bb_missing
+bb_collect:
+  store i1 false, %pending_slot
+  call @collect_block_types()
+  jmp bb_lookup
+bb_missing:
+  ret(0)
+}
+
+; Inspect a raw SSA annotation without consuming the caller's token stream.
+; This covers function and block parameters; noninteger annotations are left
+; to Core validation and do not supply an integer expression width.
+fn @note_annotation(%lo : iptr, %hi : iptr) → () {
+bb_entry:
+  %ssa = call @valid_ssa(%lo, %hi)
+  br %ssa, bb_probe, bb_done
+bb_probe:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %saved_pos = load iptr, %pp
+  call @next()
+  %colon = call @is(58)
+  br %colon, bb_type, bb_restore
+bb_type:
+  call @next()
+  %type_lo = load iptr, %bp
+  %type_hi = load iptr, %ep
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %text = ptradd %source, %type_lo
+  %size = sub iptr %type_hi, %type_lo
+  %kind = call @try_integer_kind(%text, %size)
+  %known = icmp ne iptr %kind, 0
+  br %known, bb_remember, bb_restore
+bb_remember:
+  call @remember_local_type(%lo, %hi, %kind)
+  jmp bb_restore
+bb_restore:
+  store iptr %saved_pos, %pp
+  store iptr %lo, %bp
+  store iptr %hi, %ep
+  ret()
+bb_done:
+  ret()
+}
+
+; A dominating block may occur later in the file. On the first unresolved
+; reference, collect block parameters without changing the token stream.
+; Known references avoid this pass; bindings are recorded as they are lowered.
+fn @collect_block_types() → () {
+bb_entry:
+  %pp = addr @position
+  %bp = addr @begin
+  %ep = addr @end
+  %saved_pos = load iptr, %pp
+  %saved_lo = load iptr, %bp
+  %saved_hi = load iptr, %ep
+  %start_slot = addr @block_types_start
+  %start = load iptr, %start_slot
+  store iptr %start, %pp
+  call @next()
+  %body = call @is(123)
+  br %body, bb_scan(1, 0), bb_restore
+bb_scan(%braces : iptr, %parens : iptr):
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, bb_restore, bb_token
+bb_token:
+  %length = sub iptr %hi, %lo
+  %one = icmp eq iptr %length, 1
+  br %one, bb_punctuation, bb_annotation
+bb_punctuation:
+  %byte = call @byte(%lo)
+  %lb = icmp eq i8 %byte, 123
+  %rb = icmp eq i8 %byte, 125
+  %lp = icmp eq i8 %byte, 40
+  %rp = icmp eq i8 %byte, 41
+  %deeper = add iptr %braces, 1
+  %shallower = sub iptr %braces, 1
+  %b0 = select i1 %lb, iptr %deeper, %braces
+  %b1 = select i1 %rb, iptr %shallower, %b0
+  %nested = add iptr %parens, 1
+  %outer = sub iptr %parens, 1
+  %p0 = select i1 %lp, iptr %nested, %parens
+  %p1 = select i1 %rp, iptr %outer, %p0
+  %closed = icmp eq iptr %b1, 0
+  br %closed, bb_restore, bb_scan(%b1, %p1)
+bb_annotation:
+  %in_list = icmp ugt iptr %parens, 0
+  br %in_list, bb_note, bb_scan(%braces, %parens)
+bb_note:
+  call @note_annotation(%lo, %hi)
+  jmp bb_scan(%braces, %parens)
+bb_restore:
+  store iptr %saved_pos, %pp
+  store iptr %saved_lo, %bp
+  store iptr %saved_hi, %ep
+  ret()
+}
+
 ; Token spans exclude strings and notes, so their braces do not affect scope.
 fn @scope_token(%lo : iptr, %hi : iptr) → () {
 bb_entry:
@@ -616,6 +904,11 @@ bb_function_name:
   %head = and i1 %fn, %plain
   br %head, bb_function, bb_done
 bb_function:
+  call @reset_local_types()
+  %pending_slot = addr @block_types_pending
+  store i1 false, %pending_slot
+  %active_slot = addr @header_active
+  store i1 true, %active_slot
   %header_slot = addr @signature_parens
   %results_slot = addr @current_results
   store iptr 2, %header_slot
@@ -624,7 +917,31 @@ bb_function:
 bb_byte:
   %b = call @byte(%lo)
   %left = icmp eq i8 %b, 40
-  br %left, bb_signature, bb_brace
+  br %left, bb_signature, bb_result_close_check
+bb_result_close_check:
+  %right = icmp eq i8 %b, 41
+  br %right, bb_result_close, bb_brace
+bb_result_close:
+  %active_slot2 = addr @header_active
+  %active = load i1, %active_slot2
+  %paren_slot3 = addr @paren_depth
+  %paren3 = load iptr, %paren_slot3
+  %outer_result = icmp eq iptr %paren3, 1
+  %remaining_slot2 = addr @signature_parens
+  %remaining2 = load iptr, %remaining_slot2
+  %results = icmp eq iptr %remaining2, 0
+  %closed_result = and i1 %outer_result, %results
+  %complete = and i1 %active, %closed_result
+  br %complete, bb_collect, bb_done
+bb_collect:
+  store i1 false, %active_slot2
+  %pending_slot2 = addr @block_types_pending
+  store i1 true, %pending_slot2
+  %position_slot = addr @position
+  %position = load iptr, %position_slot
+  %start_slot = addr @block_types_start
+  store iptr %position, %start_slot
+  ret()
 bb_signature:
   %remaining_slot = addr @signature_parens
   %remaining = load iptr, %remaining_slot
@@ -657,6 +974,18 @@ bb_close:
   %outer = icmp ule iptr %depth, 1
   br %outer, bb_clear, bb_nested
 bb_clear:
+  ; Aggregate types in a function header also have braces. Their closing
+  ; brace must preserve parameters already recorded in the surrounding list.
+  %paren_slot2 = addr @paren_depth
+  %paren2 = load iptr, %paren_slot2
+  %outside_params = icmp eq iptr %paren2, 0
+  br %outside_params, bb_clear_types, bb_clear_slots
+bb_clear_types:
+  call @reset_local_types()
+  %pending_slot3 = addr @block_types_pending
+  store i1 false, %pending_slot3
+  jmp bb_clear_slots
+bb_clear_slots:
   %used_slot = addr @slots_used
   store iptr 0, %used_slot
   store iptr 0, %depth_slot
@@ -1391,6 +1720,18 @@ bb_entry:
 ; Type code zero means no width has been supplied by this subtree.
 fn @integer_kind(%text : ptr, %size : iptr) → (iptr) {
 bb_entry:
+  %kind = call @try_integer_kind(%text, %size)
+  %known = icmp ne iptr %kind, 0
+  br %known, bb_done, bb_fail
+bb_done:
+  ret(%kind)
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @try_integer_kind(%text : ptr, %size : iptr) → (iptr) {
+bb_entry:
   %types = addr @integer_types
   %sizes = addr @integer_sizes
   jmp bb_kind(0)
@@ -1420,8 +1761,7 @@ bb_byte:
 bb_found:
   ret(%next)
 bb_fail:
-  call @fail()
-  trap
+  ret(0)
 }
 
 fn @source_kind(%lo : iptr, %hi : iptr) → (iptr) {
@@ -1567,7 +1907,8 @@ bb_entry:
   %ssa = call @valid_ssa(%lo, %hi)
   br %ssa, bb_reference, bb_call_check
 bb_reference:
-  %reference = call @node(0, 1, 0, 0, %lo, %hi, 0, 0)
+  %reference_type = call @local_kind()
+  %reference = call @node(0, 1, 0, 0, %lo, %hi, %reference_type, 0)
   ret(%reference)
 bb_call_check:
   %first = call @byte(%lo)
@@ -1944,6 +2285,8 @@ bb_stack:
   call @remember_slot(%dest, %dest_end, %tylo, %tyhi)
   ret()
 bb_emit:
+  %local_type = call @source_kind(%tylo, %tyhi)
+  call @remember_local_type(%dest, %dest_end, %local_type)
   call @append(%space, 1)
   call @span(%tylo, %tyhi)
   call @append(%space, 1)
@@ -2556,6 +2899,16 @@ bb_raw_terminator:
 bb_ordinary:
   jmp bb_copy(%terminated)
 bb_copy(%was_terminated : i1):
+  %brace_slot = addr @brace_depth
+  %brace_count = load iptr, %brace_slot
+  %in_header = icmp eq iptr %brace_count, 0
+  %in_params = icmp ugt iptr %paren, 0
+  %may_annotate = or i1 %in_header, %in_params
+  br %may_annotate, bb_annotation, bb_scoped
+bb_annotation:
+  call @note_annotation(%lo, %hi)
+  jmp bb_scoped
+bb_scoped:
   call @scope_token(%lo, %hi)
   call @span(%lo, %hi)
   %open = call @is(123)
@@ -2592,6 +2945,12 @@ bb_entry:
   %arguments_slot = addr @arguments
   %arguments = call @map(4096)
   store ptr %arguments, %arguments_slot
+  %types_slot = addr @local_types
+  %types = call @map(4096)
+  store ptr %types, %types_slot
+  %buckets_slot = addr @type_buckets
+  %buckets = call @map(4096)
+  store ptr %buckets, %buckets_slot
   %slots_slot = addr @slots
   %slots = call @map(4096)
   store ptr %slots, %slots_slot
@@ -2610,8 +2969,15 @@ bb_entry:
   %tables_nil = or i1 %tables0_nil, %signatures_nil
   %nodes_nil = icmp eq ptr %nodes, null
   %tables1_nil = or i1 %tables_nil, %nodes_nil
-  %no_memory = or i1 %stream_nil, %tables1_nil
-  br %no_memory, bb_fail, bb_read(0)
+  %types_nil = icmp eq ptr %types, null
+  %tables2_nil = or i1 %tables1_nil, %types_nil
+  %buckets_nil = icmp eq ptr %buckets, null
+  %tables3_nil = or i1 %tables2_nil, %buckets_nil
+  %no_memory = or i1 %stream_nil, %tables3_nil
+  br %no_memory, bb_fail, bb_types
+bb_types:
+  call @reindex_local_types()
+  jmp bb_read(0)
 bb_read(%total : iptr):
   %needed = add iptr %total, 1
   call @reserve(%source_slot, %cap_slot, %total, %needed)
