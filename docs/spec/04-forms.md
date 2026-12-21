@@ -77,7 +77,8 @@ A `form` body is a total pure-stratum function returning `Elab Out`, where
 
 - `context : Elab Context` — inspects SSA `%locals` or shell locals and their
   types, active `ghost` hypotheses, held `lin` resources (`List[SSAName × Res]`),
-  invariant mask `ℰ`, enclosing `static` parameters, active capability row,
+  invariant mask `ℰ`, high-level `static` parameters or concrete low-level
+  specialization arguments, active capability row,
   expected return telescope, and (in `Elab Proof` positions) the target `Goal`.
 - `fresh (hint : Symbol) : Elab SSAName` — mints a hygienic binder with an
   invocation-private scope mark preventing capture or collision.
@@ -153,3 +154,28 @@ resolved span-to-hash links plus the hashes of every `form` invoked
 ([08-codebase-and-bootstrap.md](08-codebase-and-bootstrap.md) §8.1–§8.2).
 Updating a `form` leaves existing definitions intact as `stale-form` (rendered
 with `form_name#old_hash` pins until re-expanded via `lemmy reexpand`).
+
+---
+
+## 4.5 Specialization and Refinement Tactics
+
+`apply_spec (proof : Term)` is an ordinary `Elab Proof` form for theorem
+application. It elaborates the supplied term, instantiates its universally
+quantified parameters against the current goal by unification, and returns
+unresolved premises as subgoals. Ambiguous parameters require explicit
+arguments. It neither searches for a different implementation nor assumes
+unproved premises. Each generated proof term is checked by `lemmyk`.
+
+Handler, block, loop, and whole-generator refinement are ordinary library
+theorems used through this one form, together with `simp`, `omega`,
+`bv_decide`, and `frame`. In particular, applying a theorem about a generator
+must match the goal's **actual code**, not merely its name or signature
+([05-proofs-and-evidence.md](05-proofs-and-evidence.md) §5.6). A mismatching body
+requires a checked equality or a separate refinement proof. Multi-operation
+and whole-algorithm lemmas permit fusion and changed control structures.
+
+Declaration forms may inspect concrete types and emit concrete functions plus
+theorem applications. Their output is checked against the demand instance and
+its ordinary resource, effect, and evidence gates. The generator may be
+untrusted; a proved theorem about its output makes routine instances automatic.
+This adds no trusted compiler pass and does not waive verified code generation.

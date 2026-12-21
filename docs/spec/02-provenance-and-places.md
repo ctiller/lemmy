@@ -23,13 +23,17 @@ one of three modes:
 | linear | `lin %o : R` (`R : Res`) | erased | consumed once on every exit path (`lin borrow (%o : R)` borrows and auto-returns `%o`) |
 
 ```text
-fn_decl   = ["export" [abi_tag] str_lit] fn_attr* ["total"] "fn" sym_name static_params
+fn_decl   = ["export" [abi_tag] str_lit] fn_attr* ["total"] "fn" sym_name specialization_args
             "(" [fn_params] ")" [fn_ghost_lin]
             "→" demand_ret ["/" row] [fn_clauses]
             ["fills" term "by" handler_expr] "{" fn_block+ "}"
 fn_params = fn_param ("," fn_param)*
 fn_param  = ssa_name ":" type | "block" ["ctl_free"] ssa_name ":" fn_sig
 ```
+
+Concrete specialization arguments and the prohibition on low-level static
+binders are specified in [03-generics-and-effects.md](03-generics-and-effects.md) §3.1.
+Machine signatures are concrete; ghost contracts may remain universally quantified.
 
 Each typed `fn` also carries an erased **invariant mask** `mask ℰ` (`ℰ : Set[Namespace]`,
 defaulting to `⊤` — all invariant namespaces closed and available — when
@@ -135,8 +139,9 @@ inv.alloc N %o as %i               ; requires Objective R; consumes %o : R, bind
 
 ```text
 resource_decl = "resource" ident static_params "(" [fn_params] ")" [fn_ghost_lin] ":=" term
-                ["sealed" "to" sym_name ("," sym_name)*]
-                ["ends" "by" sym_name ("|" sym_name)*]
+                ["sealed" "to" function_target ("," function_target)*]
+                ["ends" "by" function_target ("|" function_target)*]
+function_target = sym_name specialization_args
 
 resource Open (%fd : i32) := ⌜%fd ≥ 0⌝ ∗ FdTicket %fd
   sealed to @open, @read, @write
@@ -145,6 +150,41 @@ resource Open (%fd : i32) := ⌜%fd ≥ 0⌝ ∗ FdTicket %fd
 
 Outside `sealed to` and `ends by`, `Open %fd` is opaque; every exit path must
 pass `%o` out or invoke an `ends by` target.
+
+Targets use the same instance resolution as calls (§3.1). In a generic resource,
+target arguments may refer to its non-ghost static parameters; substitution
+at the resource instance must produce a closed target key. A target naming a
+generic function must supply all its non-ghost arguments: a bare name is not a
+family wildcard. Ghost parameters cannot select an authorized executable.
+A non-generic function, or one with only ghost static parameters, keeps its
+bare target and universally quantified ghost contracts.
+
+For example, `resource R static (T : MType) (%p : ptr) := emp sealed to
+@make[T] ends by @drop[T]` authorizes only the selected implementations of
+`@make[i16]` and `@drop[i16]` to unfold `R[i16]`. `@drop[i32]` cannot unfold
+or end it. Merely calling an authorized function does not grant its caller
+unfolding permission; it must use the function's contract and pass the token.
+An ender must consume that resource instance under its checked contract on
+every normal or exceptional exit, as with a non-generic ender.
+
+Authorization compares resolved demand identity and canonical arguments, then
+uses the build's selected implementation hash. Sealed-group identities and
+dependencies (§8.1) include the instantiated resource, resolved targets, and
+selected bodies; replacing a body rechecks its sealing and ender obligations.
+Missing, ambiguous, wrong-arity, or non-closing targets reject checking. Target
+resolution participates in the mutual sealed group, so forward references to
+its own defining functions are permitted.
+
+Required semantic acceptance cases (beyond grammar recognition):
+
+| Resource declaration / attempted use | Result |
+|---|---|
+| `R[T]` lists `@make[T]` / `@drop[T]`; matching instance unfolds / consumes it | Accept after ordinary contract checks |
+| `R[i16]` lists `@drop[i16]`; `@drop[i32]` tries to unfold or end it | Reject |
+| Bare `@drop` refers to a function with a non-ghost static parameter | Reject; no wildcard or inferred argument mapping |
+| Two selected bodies for the listed instance, or no available listed target | Reject |
+| Ordinary non-generic `Open` and `@close` above | Preserve the existing rule |
+
 
 ---
 
@@ -262,7 +302,7 @@ place_decl = "place" ident static_params ("(" param_or_ssa ")")+ ":" ("shared" |
                demand_decl*
              "}"
 guard_decl = "guard" ident ":" ("write" "while" term "using" term | "read" "from" term "using" term)+
-impl_place = "impl" "place" ident static_params ("(" param_or_ssa ")")+ "{"
+impl_place = "impl" "place" ident specialization_args ("(" param_or_ssa ")")+ "{"
                "layout" "{" field_decl* "}"
                ["ghost" "(" param_list ")"]
                "repr" ":=" term

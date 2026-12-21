@@ -5,13 +5,19 @@ shells, and demand files without external prover subprocesses. Surface
 specifications, refinement types, separation-logic steps, and `form` tactics
 elaborate into a standalone, DAG-shared **Calculus of Inductive Constructions
 (Lean 4 CIC)** proof artifact checked by an embedded kernel checker (`lemmyk`).
+Authors write proofs and tactics in Lemmy. The kernel format does not require
+Lean source, a Lean installation, or an external prover in the build.
+Specialization uses this same proof path and evidence store.
 
 ---
 
 ## 5.1 The Pure Stratum and Surface Proof Syntax
 
-Pure declarations carry no capability row, emit no runtime code unless called
-inside an executable `shell`, and must be total:
+Pure declarations elaborate to total CIC terms. Capability-parameterized
+sketches elaborate with explicit abstract-machine models or pure handlers
+([03-generics-and-effects.md](03-generics-and-effects.md) §3.1); proof checking
+performs no ambient runtime effects. Executable uses of sketches lower through
+the shell or specialization machinery:
 
 ```text
 def wsum(xs : List[BitVec[64]]) → BitVec[64] {
@@ -121,7 +127,8 @@ Each proof obligation at a site (excluding `⚠️`, §5.4) closes universally o
 its free typed context to form `∀ ctx, hyps → Goal`, identified by the content
 hash of its elaborated CIC proposition (**statement hash**). Function bodies
 store statement hashes rather than proof terms, so inline proofs (`by term`,
-`by { … }`) and out-of-line proofs (`proof @fn_name { … }`, `proof thm by { … }`,
+`by { … }`) and out-of-line proofs (`proof @fn_name[args] { … }` for a
+specialization, `proof @fn_name { … }`, `proof thm by { … }`,
 `lemmy prove <stmt-hash> <file>`) never change code identity or interface hashes.
 
 ---
@@ -195,3 +202,156 @@ specification demand (`demand wp_adequacy(f, args) ∀ f, args`), requiring
 sites) never enters `Stuck` and satisfies its postcondition telescope on `ret`.
 All verified definitions and proofs serialize to a self-contained, DAG-shared
 Lean 4 CIC kernel format (`Level`, `Expr`, `ConstantInfo`) checked by `lemmyk`.
+
+---
+
+## 5.6 Reusing Generic Proofs for Concrete Specializations
+
+A generic sketch theorem is proved once under explicit abstract-machine
+contracts and laws. Representation, instruction, and handler lemmas connect
+those contracts to concrete code. `apply_spec` (§4.5 of
+[04-forms.md](04-forms.md)) composes these ordinary library theorems.
+
+For a pure code generator `emit`, the reusable certificate has the shape:
+
+```text
+∀ config, Side(config) → Cert(emit(config), Demand(config))
+```
+
+Here code is ordinary immutable data. `Cert` abbreviates the existing `wp`,
+resource, effect, termination, and demanded observation/evidence obligations;
+it introduces no new kernel judgment or evidence gate. `Side` contains the
+remaining layout, instruction, model, and security premises. A generated body
+`B` can use this theorem only with a checked equality `B = emit(config)`
+(definitional equality suffices). A handwritten or optimized body that does
+not match requires its own refinement theorem. Matching a name, signature,
+layout, or sketch does not establish this equality.
+
+Thus a certified recipe requires **no newly authored algorithm invariant or
+induction per specialization**: supply its configuration and discharge its
+side conditions, commonly by computation or existing lemmas. This is the
+incremental proof-burden criterion. A new representation or primitive may need
+a reusable refinement lemma; a new algorithm or observation contract may need
+a new algorithm proof. Neither generated proof size nor kernel checking time
+is claimed constant. Evidence always identifies the actual code, demand,
+representation, and handlers by content identity; dependency changes follow
+[08-codebase-and-bootstrap.md](08-codebase-and-bootstrap.md) §8.1.
+
+### Worked Stateful Family: Fill
+
+The [native Lemmy example](examples/fill-refinement.lemmy) models a heap as
+`Nat → T`. `writeBlock(slots, h, v)` changes exactly the listed addresses;
+`runBlocks` applies a sequence of these writes. The capability operation for
+this abstract machine requires ownership of the addressed cells and ensures
+this update while preserving the caller's frame. A machine handler must
+establish that contract against its representation.
+
+The generic theorem `run_at` states, for every initial heap and address, that
+the final value is `v` if any block contains that address, and is unchanged
+otherwise. Its induction generalizes over the heap so it applies after each
+write. Structural recursion over the remaining blocks establishes termination.
+`scalar_fill` and `batch_fill` derive the same footprint for singleton writes
+and one batch; `fuse_writes` equates their final heaps pointwise. Dense and
+padded layouts instantiate `scalar_fill` at strides 4 and 16; `fused_four`
+instantiates `fuse_writes` for four adjacent cells. Each instance uses one
+`apply_spec`, with no new invariant or induction.
+
+These are abstract-address theorems, not certificates for emitted instructions.
+A machine realization still needs reusable lemmas for disjoint storage,
+alignment, address bounds, encoding, and linear ownership. A vector store can
+realize one four-cell batch after proving its packing and memory effects.
+Final-heap equivalence permits fusion only when intermediate writes are not
+observable under the demand; MMIO, concurrency, or an observed write trace
+requires the appropriate stronger relation.
+
+| Proof work | Reuse boundary |
+|---|---|
+| Stateful traversal and preservation of untouched addresses | Once for `runBlocks` |
+| Singleton/batch footprint equality | Once for `fuse_writes` |
+| Storage layout and scalar/vector instruction refinement | Once per representation and instruction recipe |
+| Concrete arguments and remaining size/alignment/bounds premises | Per instance by theorem application and side-condition proofs |
+| Additional security or observation contract | Include in the family certificate, or prove separately when it differs |
+
+### Concrete Machine Family
+
+[emit-fill.lemmy](examples/emit-fill.lemmy) defines the pure `emitFill(name, W, T)`
+generator using `FnDecl`, `Block`, and `Instr` from `lemmyi/ast.demand`.
+[fill-machine.lemmy](examples/fill-machine.lemmy) gives actual `@fill[i32]` and
+`@fill[i64]` definitions, their generic demand, and the generated loop invariant.
+Both bodies erase to that exact graph after substituting their resolved symbol,
+target pointer width, and `CoreType.I32` or `CoreType.I64`; no optimizer or
+unverified translation is part of this code-equality step.
+
+The family theorem is indexed by this graph. For `W ∈ {32, 64}` and
+`T ∈ {i32, i64}`, let `s = stride(T)` and let `P` be the demand's entry
+ownership, `xs.length = u(n)`, and `u(p) + u(n)*s ≤ 2^W`. Let `Q` be the
+returned ownership `p ↦ [T] replicate(u(n), v)`. The certificate's body
+component is `wp(emitFill(name, W, T), P, Q)` plus termination. Its one-time
+derivation is:
+
+1. At `loop`, use `0 ≤ u(i) ≤ u(n)` and
+   `p ↦ [T] (replicate(u(i), v) ++ xs.drop(u(i)))`. Initialization at zero
+   is list reduction. The resource has length `u(n)` throughout.
+2. On the true branch, `u(i) < u(n)`. Expand the slice's separating conjunction
+   (§2.2) at index `u(i)` to obtain exclusive ownership of that cell and the
+   other cells as a frame. `elemptr` computes `u(p) + u(i)*s` without wrapping:
+   its entire cell ends at most at `u(p) + u(n)*s ≤ 2^W`. Alignment follows
+   from the slice's aligned base and `s mod align(T) = 0`.
+3. The §2.2 `Writable` rule for that points-to cell authorizes the exact
+   `store T v, q`, preserves the frame and live-allocation/view obligations,
+   and replaces that cell's value by `v`. Recombine the slice. The list
+   identity is `update(replicate(i,v) ++ drop(xs,i), i, v) =
+   replicate(i+1,v) ++ drop(xs,i+1)` for `i < xs.length`. Prove it once by
+   induction on `i`, reducing the head/tail cases; no property of `T` is used.
+4. `u(i)+1 ≤ u(n) ≤ 2^W-1` discharges `add.nuw`. The updated slice is the
+   next loop invariant, and `u(n)-u(i)` strictly decreases.
+5. On the false branch, the invariant gives `u(i) = u(n)`; `drop(xs,u(n))=[]`
+   reduces the resource to `Q`. No writes occur when `n=0`. Every exit returns
+   ownership, and the only memory operation is the proved plain store.
+
+This derivation uses the existing slice definition, integer rules, store rule,
+and `wp` sequencing/loop rule; it assumes no new storage oracle. It is a native
+library theorem obligation, not an axiom justified by the prose. The generated
+invariant annotations are substitutions of one template, not separately
+invented per-instance invariants.
+
+The complete instance certificate consists of that body theorem, the exact
+code match, signature/resource/effect checking, the syntactic absence of traps,
+termination, and the demanded `verified_codegen` evidence. The latter remains
+the existing requirement for grounded proofs of every selected compiler pass
+and target lowering; this example neither supplies nor waives those proofs.
+
+| Remaining obligation | `@fill[i32]` | `@fill[i64]` | Discharge |
+|---|---|---|---|
+| Family type premise | `T=i32` | `T=i64` | Constructor equality |
+| Layout facts | size/stride/align = 4/4/4 | size/stride/align = 8/8/8 | Existing layout definitions |
+| Pointer width | `W=32` or `64` | `W=32` or `64` | Target configuration |
+| Body identity | `emitFill(symbol,W,I32)` | `emitFill(symbol,W,I64)` | Exact graph comparison, including constants and operands |
+| Entry ownership, length, address extent | Demand preconditions | Demand preconditions | Hypotheses of the universally quantified certificate; caller must supply them |
+| Loop/store/arithmetic/frame/termination | Same family theorem | Same family theorem | Theorem instantiation, no new invariant or induction |
+| ABI, empty effect row, no traps | `ptr,iptr,i32 → ()` | `ptr,iptr,i64 → ()` | Signature and instruction checking |
+| Verified code generation | Selected pass/backend certificates | Selected pass/backend certificates | Existing grounded gate, checked on the actual output |
+
+A changed store operand, element type, increment, or edge fails the exact
+code match; changing both the emitter and body invalidates the family theorem's
+content dependency. The proof-burden claim applies to new instances of this
+certified family. It does not count a new instruction recipe or a missing
+compiler proof as a discharged side condition.
+
+### Native Acceptance and Current Evidence
+
+The abstract example includes native `needs proved` demands; the concrete
+instances demand `safe, total, low_level`. All three files are specification
+fixtures awaiting Lemmy's surface proof elaborator and `lemmyk`; current
+bootstrap grammar recognition and finite model execution are not proof evidence.
+Native acceptance must check the original proofs, reject a changed write that
+omits a requested cell, and reject a certificate attached to a different graph.
+No external proof artifact substitutes for those checks. The incremental burden
+above is a derivation and obligation count, not an end-to-end tool measurement.
+
+Functional refinement alone does not establish additional security properties.
+Those properties must occur in `Cert` and be proved for the concrete code.
+Specialization imposes no runtime abstraction boundary: fusion, vectorization,
+and replacement algorithms remain eligible when they meet the complete demand.
+This preserves implementation freedom; it does not promise that a search has
+found a globally optimal implementation.

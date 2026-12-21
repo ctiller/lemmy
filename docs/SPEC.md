@@ -7,7 +7,7 @@ normative specification of Lemmy:
 |---|---|
 | [01-core.md](spec/01-core.md) | Erased Core IR (types, layout, instructions, atomics, TCB primitives) and `lemmyi`'s operational semantics |
 | [02-provenance-and-places.md](spec/02-provenance-and-places.md) | Linear/fractional memory provenance, mutability, sealed resources, enders, view-based weak-memory rules, and `place` protocols |
-| [03-generics-and-effects.md](spec/03-generics-and-effects.md) | Checked-once static generics, lexical capabilities and handlers, handler substitution for proofs, and auditable TCB handlers |
+| [03-generics-and-effects.md](spec/03-generics-and-effects.md) | Generic sketches and contracts, concrete low-level specializations, lexical capabilities and handlers, and auditable TCB handlers |
 | [04-forms.md](spec/04-forms.md) | Typed hygienic `form` elaborators, declarative syntax patterns, tactic forms, and elaborator auto-supply |
 | [05-proofs-and-evidence.md](spec/05-proofs-and-evidence.md) | Dependent/refinement logic, automation floor, inline and out-of-line proofs, Lean 4 CIC proof artifact (`lemmyk`), and the evidence ladder |
 | [06-demands-and-shells.md](spec/06-demands-and-shells.md) | Human-readable demand files, `meets safe`, self-demands, mutable-value shells, RC+COW lowering over `Alloc`, and representation bundles |
@@ -30,7 +30,7 @@ and linear provenance/proof terms — lowers and erases into one narrow waist:
 | Low-level IR & speed | Deterministic SSA with block parameters, explicit layout, unaligned SWAR/SIMD, `*.ovf` carry/overflow ops, `*.exact` shifts/divs, `bitpack`/`bitunpack`, non-zeroed aggregate padding stores, `fhw.fast.*` opt-in fast-math, and proof-directed backend scheduling; no `undef` and no `poison`. |
 | Provenance & mutability | At run time `ptr` is a plain address; statically, erased linear/fractional resources (`p ↦ T v`, `p ↦{q} T v`, `block p n A`, sealed resources with explicit enders) enforce provenance and mutability and inform backend alias/range scheduling. |
 | Concurrency | View-based operational weak memory (per-location message histories and thread views, no speculative write promises), paired with `@V` / `Objective` / `Subjective` resource rules, namespace-masked invariants, and `place`s whose operations are `demand fn` contracts refined by ordinary sealed `fn` code. |
-| Generics | Checked-once static parameters over `MType`, `VType`, constants, trait/function records with laws, resource predicates, and capability rows; always monomorphized before Core IR. |
+| Generics & specialization | Generic sketches, contracts, abstract-machine capabilities, and proofs; concrete low-level implementations satisfy instantiated demands through reusable refinement tactics. |
 | Effects & TCB | Lexical capabilities (`fn` and `ctl` members, no escaping continuations). Demands and callers prove against deterministic transparent handlers; runtime environment and hardware handlers (`@Float.Hw`, `@Float.FastMath`, `@Alloc.SysMap`, SIMD extensions, `@Sys.Posix`, `@Thread.Posix`) substitute in as an explicit, auditable TCB. |
 | Forms | Untrusted, total, hygienic compile-time elaborators over structured syntax patterns with full access to local SSA types, held linear resources, and proof goals. |
 | Proofs & evidence | Native Lemmy dependent/refinement syntax and tactic forms elaborate to a standalone DAG-shared Lean 4 CIC kernel artifact checked by `lemmyk`. Evidence tiers: `refuted < unimplemented < sorry < ⚠️ < ⚠️🎲 < 🎲 < proved`. |
@@ -188,9 +188,10 @@ A Lemmy codebase spans four logical strata sharing one store:
    lowering to Core IR via deterministic RC+COW over `Alloc`.
 3. **Typed low-level stratum** ([02-provenance-and-places.md](spec/02-provenance-and-places.md),
    [03-generics-and-effects.md](spec/03-generics-and-effects.md),
-   [04-forms.md](spec/04-forms.md)): `form`-elaborated, statically generic,
+   [04-forms.md](spec/04-forms.md)): `form`-elaborated, concretely specialized,
    capability-typed SSA functions carrying `ghost` propositions and `lin`
-   resources (`Res`) over raw pointers and `place`s.
+   resources (`Res`) over raw pointers and `place`s; generic proofs remain
+   available to establish each specialization’s refinement obligations.
 4. **Erased Core IR** ([01-core.md](spec/01-core.md)): monomorphic, form-free,
    handler-lowered, ghost-free SSA executed by `lemmyi` and compiled by
    `lemmy0` (generated from `lemmyi/*.demand` by `lemmy0d` in portable C99 → C99)
