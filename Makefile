@@ -39,7 +39,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_raw_calls.demand \
 	lemmyi/check/bootstrap_raw_extracts.demand \
 	lemmyi/check/bootstrap_blocks.demand \
-	lemmyi/check/bootstrap_equality.demand
+	lemmyi/check/bootstrap_equality.demand \
+	lemmyi/check/bootstrap_lemmy2_lexer.demand
 
 .PHONY: all check check-streams clean
 
@@ -59,7 +60,7 @@ build/lemmyi_gen.h: build/lemmyi_gen.c
 build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
 
-build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(CFLAGS) -I. bootstrap/lemmy0_driver.c build/lemmyi_gen.o -o build/lemmy0
 
 build/lemmy1.c: bootstrap/lemmy1.core build/lemmy0
@@ -77,7 +78,17 @@ build/lemmy0-quick: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h b
 build/lemmy0-scoped: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
 	$(CC) $(CFLAGS) -DLEM_ARENA_LIMIT=117440512 -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
 
-check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped
+build/lemmy2-lex.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/check/lemmy2-lex.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/check/lemmy2-lex.lemmy1 | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2-lex.c: build/lemmy2-lex.core build/lemmy0
+	./build/lemmy0 $< -o $@
+
+build/lemmy2-lex-quick: bootstrap/check/lemmy2-lex-budget.c bootstrap/check/cpu-budget.h build/lemmy2-lex.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-lex-budget.c build/lemmyi_gen.o -o $@
+
+check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands

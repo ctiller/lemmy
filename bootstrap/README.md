@@ -49,6 +49,10 @@ and contiguous dotted symbol names. The unresolved
 [operator grouping contract](../docs/findings/surface-operator-grouping-unspecified.md)
 is recorded separately.
 
+The [Stage-2 frontend](lemmy2/README.md) now has a scanner authored in
+`.lemmy1`, built through this rung and checked against the shared lexer.
+The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
+
 Includes, named types, field assignments, general pointer type lookup,
 `match`, and surface calls beyond integer signatures with one result remain
 unimplemented.
@@ -95,8 +99,9 @@ target is 20 ms; CPU accounting tolerates shared-host scheduling delays.
 
 The C99 emitter uses native unsigned registers for supported scalar functions,
 including the lowerer, and adapters when calling the general boxed emitter.
-Unsigned arithmetic preserves Core wrapping; memory access still checks the
-allocation registry. Single-threaded access caches registry indices, rechecking
+Field and element address calculations use the compiled normative layouts
+and stay in scalar frames. Unsigned arithmetic preserves Core wrapping; memory
+access still checks the allocation registry. Single-threaded access caches registry indices, rechecking
 liveness and bounds on every hit. Aggregates, i128, unsupported operators and pthread
 execution retain the general emitter. `-DLEM_BOXED_CORE` selects general frames
 for comparison.

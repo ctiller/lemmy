@@ -1,0 +1,552 @@
+; Stage-2 lexical scanner. The caller owns all storage for one source file.
+; No external calls or buffer growth: storage is reused at file boundaries.
+; Token IDs index kinds (i8) and spans ({iptr start,end,line,text_offset,length}).
+; Decoded token text occupies a separate byte stack, at most 2*source_length.
+; Kinds follow TokKind in lemmyi/grammar.demand, numbered 0 through 12.
+; @lex.scan returns token count, or -1 for an invalid lexical spelling.
+
+fn @lex.byte(%source : ptr, %length : iptr, %at : iptr) → (iptr) {
+e:
+  if (%at ≥u %length) { return(256) }
+  %p = ptradd %source, %at
+  %b = load i8, %p
+  %wide = zext i8 %b to iptr
+  return(%wide)
+}
+
+fn @lex.digit(%b : iptr) → (i1) {
+e:
+  return(((%b ≥u 48) & (%b ≤u 57)))
+}
+
+fn @lex.alpha(%b : iptr) → (i1) {
+e:
+  return((((%b ≥u 65) & (%b ≤u 90)) | ((%b ≥u 97) & (%b ≤u 122))))
+}
+
+fn @lex.hex(%b : iptr) → (i1) {
+e:
+  return(((@lex.digit(%b) | ((%b ≥u 65) & (%b ≤u 70))) | ((%b ≥u 97) & (%b ≤u 102))))
+}
+
+fn @lex.hex_value(%b : iptr) → (iptr) {
+e:
+  if (%b ≤u 57) { return((%b - 48)) }
+  if (%b ≤u 70) { return((%b - 55)) }
+  return((%b - 87))
+}
+
+fn @lex.ident_start(%source : ptr, %length : iptr, %at : iptr) → (iptr) {
+e:
+  %b = call @lex.byte(%source, %length, %at)
+  if (@lex.alpha(%b) | (%b == 95)) { return(1) }
+  let %next : iptr = (%at + 1)
+  %c = call @lex.byte(%source, %length, %next)
+  if (((%b == 206) & ((%c ≥u 145) & (%c ≤u 191))) | ((%b == 207) & ((%c ≥u 128) & (%c ≤u 137)))) { return(2) }
+  return(0)
+}
+
+fn @lex.ident_cont(%source : ptr, %length : iptr, %at : iptr) → (iptr) {
+e:
+  %step = call @lex.ident_start(%source, %length, %at)
+  if (%step ≠ 0) { return(%step) }
+  %b = call @lex.byte(%source, %length, %at)
+  if (@lex.digit(%b) | (%b == 39)) { return(1) }
+  return(0)
+}
+
+fn @lex.ident_end(%source : ptr, %length : iptr, %start : iptr, %path : i1) → (iptr) {
+e:
+  slot %cursor : iptr = %start
+  while true {
+    %at = load iptr, %cursor
+    %step = call @lex.ident_cont(%source, %length, %at)
+    if (%step ≠ 0) {
+      *%cursor = (%at + %step) }
+    else {
+      %b = call @lex.byte(%source, %length, %at)
+      let %next : iptr = (%at + 1)
+      %after = call @lex.ident_start(%source, %length, %next)
+      if ((%path & (%b == 46)) & (%after ≠ 0)) {
+        *%cursor = %next }
+      else { return(%at) }
+    }
+  }
+}
+
+; Modes: 0 decimal, 1 decimal with underscores, 2 hex, 3 hex with underscores.
+fn @lex.number_end(%source : ptr, %length : iptr, %start : iptr, %mode : iptr) → (iptr) {
+e:
+  slot %cursor : iptr = %start
+  while true {
+    %at = load iptr, %cursor
+    %b = call @lex.byte(%source, %length, %at)
+    let %valid : i1 = (@lex.digit(%b) | ((%mode ≥u 2) & @lex.hex(%b)))
+    if (%valid | (((%mode & 1) ≠ 0) & (%b == 95))) {
+      *%cursor = (%at + 1) }
+    else { return(%at) }
+  }
+}
+
+fn @lex.prefix(%source : ptr, %length : iptr, %at : iptr, %pattern : ptr, %size : iptr) → (i1) {
+e:
+  if (%size >u (%length - %at)) { return(false) }
+  slot %index : iptr = 0
+  while true {
+    %i = load iptr, %index
+    if (%i == %size) { return(true) }
+    let %pos : iptr = (%at + %i)
+    %p = ptradd %source, %pos
+    %q = ptradd %pattern, %i
+    %a = load i8, %p
+    %b = load i8, %q
+    if (%a ≠ %b) { return(false) }
+    *%index = (%i + 1)
+  }
+}
+
+; Ordered prefixes grouped by first byte; lookup skips unrelated groups.
+global @lex.operators : [67 × {[10 × i8], i8}] const = [
+  {"*f        ", 2},
+  {"*=        ", 2},
+  {"+f        ", 2},
+  {"++        ", 2},
+  {"+=        ", 2},
+  {"-f        ", 2},
+  {"-=        ", 2},
+  {"..        ", 2},
+  {"/f        ", 2},
+  {"/u        ", 2},
+  {"/s        ", 2},
+  {":=        ", 2},
+  {"::        ", 2},
+  {"<<m       ", 3},
+  {"<<        ", 2},
+  {"<u        ", 2},
+  {"<s        ", 2},
+  {"<f        ", 2},
+  {"==∗     ", 5},
+  {"==f       ", 3},
+  {"==        ", 2},
+  {">>um      ", 4},
+  {">>sm      ", 4},
+  {">>u       ", 3},
+  {">>s       ", 3},
+  {">u        ", 2},
+  {">s        ", 2},
+  {">f        ", 2},
+  {"¬        ", 2},
+  {"·        ", 2},
+  {"×        ", 2},
+  {"⚠️🎲", 10},
+  {"⚠️    ", 6},
+  {"↦ₐ    ", 6},
+  {"↦□    ", 6},
+  {"≤u      ", 4},
+  {"≥u      ", 4},
+  {"≤s      ", 4},
+  {"≥s      ", 4},
+  {"≠f      ", 4},
+  {"≤f      ", 4},
+  {"≥f      ", 4},
+  {"→       ", 3},
+  {"⇒       ", 3},
+  {"↔       ", 3},
+  {"∀       ", 3},
+  {"∃       ", 3},
+  {"∧       ", 3},
+  {"∨       ", 3},
+  {"≠       ", 3},
+  {"≤       ", 3},
+  {"≥       ", 3},
+  {"∈       ", 3},
+  {"∉       ", 3},
+  {"∪       ", 3},
+  {"∩       ", 3},
+  {"⊆       ", 3},
+  {"⊑       ", 3},
+  {"⊒       ", 3},
+  {"⊔       ", 3},
+  {"⊤       ", 3},
+  {"∅       ", 3},
+  {"↦       ", 3},
+  {"∗       ", 3},
+  {"▷       ", 3},
+  {"⊢       ", 3},
+  {"🎲      ", 4}
+]
+global @lex.op0 : [10 × i8] const = [226, 154, 160, 239, 184, 143, 240, 159, 142, 178]
+global @lex.op1 : [6 × i8] const = [226, 154, 160, 239, 184, 143]
+global @lex.op2 : [4 × i8] const = [240, 159, 142, 178]
+
+fn @lex.operator(%source : ptr, %length : iptr, %at : iptr, %first : iptr) → (iptr) {
+e:
+  %table = addr @lex.operators
+  slot %lower : iptr = 0
+  slot %upper : iptr = 67
+  while true {
+    %lo = load iptr, %lower
+    %hi = load iptr, %upper
+    if (%lo == %hi) { break }
+    let %middle : iptr = ((%lo + %hi) /u 2)
+    %probe = elemptr [67 × {[10 × i8], i8}], %table, %middle
+    %byte = load i8, %probe
+    %wide = zext i8 %byte to iptr
+    if (%wide <u %first) { *%lower = (%middle + 1) }
+    else { *%upper = %middle }
+  }
+  while true {
+    %index = load iptr, %lower
+    if (%index == 67) { return(0) }
+    %row = elemptr [67 × {[10 × i8], i8}], %table, %index
+    %leading = load i8, %row
+    %head = zext i8 %leading to iptr
+    if (%head ≠ %first) { return(0) }
+    %lenp = fieldptr {[10 × i8], i8}, %row, 1
+    %length_byte = load i8, %lenp
+    %size = zext i8 %length_byte to iptr
+    %matches = call @lex.prefix(%source, %length, %at, %row, %size)
+    if %matches {
+      let %last_index : iptr = (%size - 1)
+      %lastp = ptradd %row, %last_index
+      %last_byte = load i8, %lastp
+      %last = zext i8 %last_byte to iptr
+      if (!@lex.alpha(%last)) { return(%size) }
+      let %after : iptr = (%at + %size)
+      %cont = call @lex.ident_cont(%source, %length, %after)
+      if (%cont == 0) { return(%size) }
+    }
+    *%lower = (%index + 1)
+  }
+}
+
+; Copying only decoded text makes all parser references stable offsets.
+fn @lex.copy(%source : ptr, %start : iptr, %end : iptr, %text : ptr, %used : iptr) → () {
+e:
+  slot %cursor : iptr = %start
+  while true {
+    %at = load iptr, %cursor
+    if (%at == %end) { return() }
+    %p = ptradd %source, %at
+    %b = load i8, %p
+    let %offset : iptr = (%used + (%at - %start))
+    %q = ptradd %text, %offset
+    store i8 %b, %q
+    *%cursor = (%at + 1)
+  }
+}
+
+; Returns end offset, number of physical LFs, decoded length, and success.
+fn @lex.string(%source : ptr, %length : iptr, %start : iptr, %text : ptr, %used : iptr) → (iptr, iptr, iptr, i1) {
+e:
+  let %one : iptr = (%start + 1)
+  let %two : iptr = (%start + 2)
+  %b = call @lex.byte(%source, %length, %one)
+  %c = call @lex.byte(%source, %length, %two)
+  let %triple : i1 = ((%b == 34) & (%c == 34))
+  slot %cursor : iptr = %one
+  slot %lines : iptr = 0
+  slot %count : iptr = 0
+  slot %decoded : iptr = 0
+  if %triple {
+    let %three : iptr = (%start + 3)
+    *%cursor = %three
+    %first = call @lex.byte(%source, %length, %three)
+    if (%first == 10) {
+      *%cursor = (%three + 1)
+      *%lines = 1 }
+  }
+  while true {
+    %at = load iptr, %cursor
+    %n = load iptr, %count
+    %ln = load iptr, %lines
+    %ch = call @lex.byte(%source, %length, %at)
+    if (%ch == 256) { ret(0, 0, 0, false) }
+    let %next : iptr = (%at + 1)
+    if %triple {
+      let %next2 : iptr = (%at + 2)
+      %q = call @lex.byte(%source, %length, %next)
+      %r = call @lex.byte(%source, %length, %next2)
+      if (((%ch == 34) & (%q == 34)) & (%r == 34)) {
+        let %end : iptr = (%at + 3)
+        ret(%end, %ln, %n, true)
+      }
+      if (%ch == 10) {
+        *%lines = (%ln + 1) }
+    } else {
+      if (%ch == 34) { ret(%next, 0, %n, true) }
+      if (%ch == 10) { ret(0, 0, 0, false) }
+    }
+    *%decoded = %ch
+    *%cursor = %next
+    if ((!%triple) & (%ch == 92)) {
+      %escape = call @lex.byte(%source, %length, %next)
+      *%cursor = (%at + 2)
+      if (%escape == 110) {
+        *%decoded = 10 }
+      else { if (%escape == 116) {
+          *%decoded = 9 }
+        else { if ((%escape == 34) | (%escape == 92)) {
+            *%decoded = %escape }
+          else { if (%escape == 120) {
+              let %hpos : iptr = (%at + 2)
+              let %lpos : iptr = (%at + 3)
+              %h = call @lex.byte(%source, %length, %hpos)
+              %l = call @lex.byte(%source, %length, %lpos)
+              if (!(@lex.hex(%h) & @lex.hex(%l))) { ret(0, 0, 0, false) }
+              *%decoded = ((@lex.hex_value(%h) * 16) + @lex.hex_value(%l))
+              *%cursor = (%at + 4)
+            } else { ret(0, 0, 0, false) } } } }
+    }
+    %value = load iptr, %decoded
+    %byte = trunc iptr %value to i8
+    let %dest : iptr = (%used + %n)
+    %p = ptradd %text, %dest
+    store i8 %byte, %p
+    *%count = (%n + 1)
+  }
+}
+
+; Returns kind and end offset; kind 255 marks invalid input.
+fn @lex.number(%source : ptr, %length : iptr, %start : iptr) → (iptr, iptr) {
+e:
+  %p32 = addr @lex.float32
+  %p64 = addr @lex.float64
+  %f32 = call @lex.prefix(%source, %length, %start, %p32, 5)
+  %f64 = call @lex.prefix(%source, %length, %start, %p64, 5)
+  if (%f32 | %f64) {
+    let %bits_digits : iptr = (%start + 5)
+    %bits_end = call @lex.number_end(%source, %length, %bits_digits, 2)
+    %bits_cont = call @lex.ident_cont(%source, %length, %bits_end)
+    %required = select i1 %f32, iptr 8, 16
+    if (((%bits_end - %bits_digits) ≠ %required) | (%bits_cont ≠ 0)) { ret(255, %bits_end) }
+    ret(7, %bits_end)
+  }
+  let %next : iptr = (%start + 1)
+  %first = call @lex.byte(%source, %length, %start)
+  %second = call @lex.byte(%source, %length, %next)
+  if ((%first == 48) & ((%second == 120) | (%second == 88))) {
+    let %hex_digits : iptr = (%start + 2)
+    %hex_end = call @lex.number_end(%source, %length, %hex_digits, 3)
+    %hex_cont = call @lex.ident_cont(%source, %length, %hex_end)
+    if ((%hex_end == %hex_digits) | (%hex_cont ≠ 0)) { ret(255, %hex_end) }
+    ret(6, %hex_end)
+  }
+  %whole = call @lex.number_end(%source, %length, %start, 1)
+  %dot = call @lex.byte(%source, %length, %whole)
+  let %fraction : iptr = (%whole + 1)
+  %first_fraction = call @lex.byte(%source, %length, %fraction)
+  if ((%dot == 46) & @lex.digit(%first_fraction)) {
+    %frac_end = call @lex.number_end(%source, %length, %fraction, 1)
+    %exp = call @lex.byte(%source, %length, %frac_end)
+    slot %end_slot : iptr = %frac_end
+    if ((%exp == 101) | (%exp == 69)) {
+      let %epos : iptr = (%frac_end + 1)
+      %sign = call @lex.byte(%source, %length, %epos)
+      let %has_sign : i1 = ((%sign == 43) | (%sign == 45))
+      %sign_size = zext i1 %has_sign to iptr
+      let %digits : iptr = (%epos + %sign_size)
+      %exponent_end = call @lex.number_end(%source, %length, %digits, 0)
+      if (%exponent_end == %digits) { ret(255, %exponent_end) }
+      *%end_slot = %exponent_end
+    }
+    %float_end = load iptr, %end_slot
+    %float_cont = call @lex.ident_cont(%source, %length, %float_end)
+    if (%float_cont ≠ 0) { ret(255, %float_end) }
+    ret(7, %float_end)
+  }
+  %cont = call @lex.ident_cont(%source, %length, %whole)
+  if (%cont ≠ 0) { ret(255, %whole) }
+  ret(6, %whole)
+}
+global @lex.float32 : [5 × i8] const = "0f32:"
+global @lex.float64 : [5 × i8] const = "0f64:"
+global @lex.align : [6 × i8] const = "@align"
+global @lex.inline : [7 × i8] const = "@inline"
+global @lex.cold : [5 × i8] const = "@cold"
+
+; Classify one token, preserving the previous expression boundary for dots.
+; Returns kind, end offset, physical LF count, text size, and expression end.
+fn @lex.token(%source : ptr, %length : iptr, %at : iptr, %text : ptr, %used : iptr, %prev : i1) → (iptr, iptr, iptr, iptr, i1) {
+e:
+  %b = call @lex.byte(%source, %length, %at)
+  let %next : iptr = (%at + 1)
+  let %two : iptr = (%at + 2)
+  %c = call @lex.byte(%source, %length, %next)
+  %d = call @lex.byte(%source, %length, %two)
+  if (%b == 10) { jmp plain(12, %at, %next, false) }
+  if (((%b == 226) & (%c == 154)) & (%d == 147)) {
+    let %anchor_start : iptr = (%at + 3)
+    slot %anchor_end : iptr = %anchor_start
+    while true {
+      %pos = load iptr, %anchor_end
+      %ch = call @lex.byte(%source, %length, %pos)
+      let %word : i1 = (@lex.alpha(%ch) | @lex.digit(%ch))
+      let %path : i1 = (((%ch == 95) | (%ch == 45)) | ((%ch == 46) | (%ch == 47)))
+      if (!((%word | %path) | ((%ch == 35) | (%ch == 64)))) { break }
+      *%anchor_end = (%pos + 1)
+    }
+    %anchor_stop = load iptr, %anchor_end
+    jmp plain(11, %anchor_start, %anchor_stop, false)
+  }
+  if (%b == 34) {
+    %str_end, %lines, %string_size, %ok = call @lex.string(%source, %length, %at, %text, %used)
+    if (!%ok) { ret(255, 0, 0, 0, false) }
+    ret(8, %str_end, %lines, %string_size, true)
+  }
+  if (((%b == 40) | (%b == 41)) | (((%b == 91) | (%b == 93)) | ((%b == 123) | (%b == 125)))) {
+    let %close : i1 = (((%b == 41) | (%b == 93)) | (%b == 125))
+    jmp plain(9, %at, %next, %close)
+  }
+  if ((%b == 226) & (((%c == 159) & ((%d ≥u 166) & (%d ≤u 169))) | ((%c == 140) & ((%d == 156) | (%d == 157))))) {
+    let %delim_end : iptr = (%at + 3)
+    let %close_unicode : i1 = ((%d & 1) ≠ 0)
+    jmp plain(9, %at, %delim_end, %close_unicode)
+  }
+  %start_len = call @lex.ident_start(%source, %length, %next)
+  if ((((%b == 37) | (%b == 64)) | (%b == 63)) & (%start_len ≠ 0)) {
+    %attr_align = addr @lex.align
+    %match_align = call @lex.prefix(%source, %length, %at, %attr_align, 6)
+    if %match_align {
+      let %after_align : iptr = (%at + 6)
+      %cont_align = call @lex.ident_cont(%source, %length, %after_align)
+      if (%cont_align == 0) { jmp plain(10, %at, %after_align, false) }
+    }
+    %attr_inline = addr @lex.inline
+    %match_inline = call @lex.prefix(%source, %length, %at, %attr_inline, 7)
+    if %match_inline {
+      let %after_inline : iptr = (%at + 7)
+      %cont_inline = call @lex.ident_cont(%source, %length, %after_inline)
+      if (%cont_inline == 0) { jmp plain(10, %at, %after_inline, false) }
+    }
+    %attr_cold = addr @lex.cold
+    %match_cold = call @lex.prefix(%source, %length, %at, %attr_cold, 5)
+    if %match_cold {
+      let %after_cold : iptr = (%at + 5)
+      %cont_cold = call @lex.ident_cont(%source, %length, %after_cold)
+      if (%cont_cold == 0) { jmp plain(10, %at, %after_cold, false) }
+    }
+    let %path_name : i1 = (%b == 64)
+    %name_end = call @lex.ident_end(%source, %length, %next, %path_name)
+    if (%b == 37) { jmp plain(1, %at, %name_end, true) }
+    if (%b == 63) { jmp plain(3, %at, %name_end, true) }
+    jmp plain(2, %at, %name_end, true)
+  }
+  if ((%b == 35) & @lex.hex(%c)) {
+    %hash_end = call @lex.number_end(%source, %length, %next, 2)
+    let %hash_size : iptr = (%hash_end - %next)
+    %cont = call @lex.ident_cont(%source, %length, %hash_end)
+    if (((%hash_size <u 8) | (%hash_size >u 64)) | (%cont ≠ 0)) { ret(255, 0, 0, 0, false) }
+    jmp plain(5, %at, %hash_end, false)
+  }
+  if (((%b == 46) & (%start_len ≠ 0)) & (!%prev)) {
+    %symbol_end = call @lex.ident_end(%source, %length, %next, false)
+    jmp plain(4, %at, %symbol_end, true)
+  }
+  if @lex.digit(%b) {
+    %number_kind, %number_end = call @lex.number(%source, %length, %at)
+    if (%number_kind == 255) { ret(255, 0, 0, 0, false) }
+    jmp plain(%number_kind, %at, %number_end, true)
+  }
+  %ident_len = call @lex.ident_start(%source, %length, %at)
+  if (%ident_len ≠ 0) {
+    %ident_end = call @lex.ident_end(%source, %length, %at, false)
+    jmp plain(0, %at, %ident_end, true)
+  }
+  if (((%b == 226) & (%c == 154)) & (%d == 160)) {
+    ; Both warning spellings normalize to U+26A0 U+FE0F.
+    %warning = addr @lex.op1
+    %canonical = call @lex.prefix(%source, %length, %at, %warning, 6)
+    %warn_size = select i1 %canonical, iptr 6, 3
+    let %dice_at : iptr = (%at + %warn_size)
+    %dice = addr @lex.op2
+    %has_dice = call @lex.prefix(%source, %length, %dice_at, %dice, 4)
+    %extra = select i1 %has_dice, iptr 4, 0
+    let %input_end : iptr = (%dice_at + %extra)
+    let %output_size : iptr = (6 + %extra)
+    %normalized = addr @lex.op0
+    call @lex.copy(%normalized, 0, %output_size, %text, %used)
+    ret(10, %input_end, 0, %output_size, false)
+  }
+  %op_size = call @lex.operator(%source, %length, %at, %b)
+  if (%op_size ≠ 0) {
+    let %op_end : iptr = (%at + %op_size)
+    jmp plain(10, %at, %op_end, false)
+  }
+  ; Single-byte fallback punctuation, after ordered operator matching.
+  %punctuation = addr @lex.punctuation
+  slot %index : iptr = 0
+  while true {
+    %i = load iptr, %index
+    if (%i == 17) { ret(255, 0, 0, 0, false) }
+    %ptr = ptradd %punctuation, %i
+    %byte = load i8, %ptr
+    %wide = zext i8 %byte to iptr
+    if (%b == %wide) { jmp plain(10, %at, %next, false) }
+    *%index = (%i + 1)
+  }
+plain(%kind : iptr, %begin : iptr, %end : iptr, %ends : i1):
+  call @lex.copy(%source, %begin, %end, %text, %used)
+  let %size : iptr = (%end - %begin)
+  let %newline : i1 = (%kind == 12)
+  %line_count = zext i1 %newline to iptr
+  ret(%kind, %end, %line_count, %size, %ends)
+}
+global @lex.punctuation : [17 × i8] const = ",=:|+-*/<>.&^~!?@"
+
+fn @lex.scan(%source : ptr, %length : iptr, %kinds : ptr, %spans : ptr, %text : ptr) → (iptr) {
+e:
+  slot %cursor : iptr = 0
+  slot %line : iptr = 1
+  slot %count : iptr = 0
+  slot %used : iptr = 0
+  slot %previous_ends : i1 = false
+  while true {
+    %at = load iptr, %cursor
+    if (%at == %length) {
+      %total = load iptr, %count
+      return(%total)
+    }
+    %b = call @lex.byte(%source, %length, %at)
+    let %next : iptr = (%at + 1)
+    if (((%b == 32) | (%b == 9)) | (%b == 13)) {
+      *%cursor = %next
+      continue
+    }
+    if (%b == 59) {
+      *%cursor = %next
+      while true {
+        %pos = load iptr, %cursor
+        %ch = call @lex.byte(%source, %length, %pos)
+        if ((%ch == 10) | (%ch == 256)) { break }
+        *%cursor = (%pos + 1)
+      }
+      continue
+    }
+    %ln = load iptr, %line
+    %id = load iptr, %count
+    %used_now = load iptr, %used
+    %prev = load i1, %previous_ends
+    %kind, %stop, %newlines, %size, %ends = call @lex.token(%source, %length, %at, %text, %used_now, %prev)
+    if (%kind == 255) { return(-1) }
+    %kind_byte = trunc iptr %kind to i8
+    %kp = ptradd %kinds, %id
+    store i8 %kind_byte, %kp
+    %row = elemptr [1 × {iptr, iptr, iptr, iptr, iptr}], %spans, %id
+    %f0 = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 0
+    %f1 = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 1
+    %f2 = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 2
+    %f3 = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 3
+    %f4 = fieldptr {iptr, iptr, iptr, iptr, iptr}, %row, 4
+    store iptr %at, %f0
+    store iptr %stop, %f1
+    store iptr %ln, %f2
+    store iptr %used_now, %f3
+    store iptr %size, %f4
+    if (%kind ≠ 11) { *%previous_ends = %ends }
+    *%cursor = %stop
+    *%line = (%ln + %newlines)
+    *%count = (%id + 1)
+    *%used = (%used_now + %size)
+  }
+}

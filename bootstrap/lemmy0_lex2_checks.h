@@ -1,0 +1,86 @@
+/* Test-only observation of the scanner built from Stage-2 source. */
+#ifndef LEMMY0_LEX2_CHECKS_H
+#define LEMMY0_LEX2_CHECKS_H
+
+static int lex2_word(FILE *fp, uint64_t *value) {
+  unsigned i;
+  *value = 0;
+  for (i = 0; i < 8; i++) {
+    int b = fgetc(fp);
+    if (b == EOF) return 0;
+    *value |= (uint64_t)(unsigned)b << (8u * i);
+  }
+  return 1;
+}
+
+LemVal lem_demand_fn_scan_lemmy2(LemVal source) {
+  static const char *const kinds[] = {
+    "TokKind.Ident", "TokKind.SsaName", "TokKind.SymName",
+    "TokKind.MetaName", "TokKind.SymbolLit", "TokKind.HashPin",
+    "TokKind.IntLit", "TokKind.FloatLit", "TokKind.StrLit", "TokKind.Delim",
+    "TokKind.OpOrPunct", "TokKind.Anchor", "TokKind.Newline"
+  };
+  LemVal result[2], *rows = NULL;
+  FILE *fp = NULL;
+  size_t count = 0, capacity = 0;
+  int code = -1, kind;
+  result[0] = lem_mk_none();
+  result[1] = lem_mk_i64(-1);
+  fp = fopen("build/_tmp_lex2_input", "wb");
+  if (!fp) goto finish;
+  if (fwrite(source.v.str.data, 1u, source.v.str.len, fp) != source.v.str.len)
+    goto finish;
+  if (fclose(fp) != 0) { fp = NULL; goto finish; }
+  fp = NULL;
+  if (system("(timeout 2s ./build/lemmy2-lex-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)") != 0) goto finish;
+  fp = fopen("build/_tmp_lex2_status", "rb");
+  if (!fp) goto finish;
+  if (fscanf(fp, "%d", &code) != 1) goto finish;
+  fclose(fp); fp = NULL;
+  result[1] = lem_mk_i64(code);
+  if (code != 0) goto finish;
+  fp = fopen("build/_tmp_lex2_output", "rb");
+  if (!fp) goto invalid;
+  while ((kind = fgetc(fp)) != EOF) {
+    uint64_t start, end, line, length, i;
+    uint32_t names[3];
+    LemVal fields[3], row[3];
+    if ((unsigned)kind >= sizeof(kinds) / sizeof(kinds[0]) ||
+        !lex2_word(fp, &start) || !lex2_word(fp, &end) ||
+        !lex2_word(fp, &line) || !lex2_word(fp, &length) ||
+        length > source.v.str.len * 2u || count >= source.v.str.len) goto invalid;
+    fields[0] = lem_mk_enum(lem_intern_sym(kinds[kind]), 0u, NULL);
+    fields[1] = lem_mk_list((size_t)length, NULL);
+    fields[2] = lem_mk_u64(line);
+    for (i = 0; i < length; i++) {
+      int b = fgetc(fp);
+      if (b == EOF) goto invalid;
+      fields[1].v.seq->items[i] = lem_mk_u64((unsigned)b);
+    }
+    names[0] = lem_intern_sym("kind"); names[1] = lem_intern_sym("text");
+    names[2] = lem_intern_sym("line");
+    row[0] = lem_mk_rec(lem_intern_sym("Tok"), 3u, names, fields);
+    row[1] = lem_mk_u64(start); row[2] = lem_mk_u64(end);
+    if (count == capacity) {
+      size_t next = capacity ? capacity * 2u : 64u;
+      LemVal *grown;
+      if (next <= capacity || next > SIZE_MAX / sizeof(*rows)) goto invalid;
+      grown = (LemVal *)realloc(rows, next * sizeof(*rows));
+      if (!grown) goto invalid;
+      rows = grown; capacity = next;
+    }
+    rows[count++] = lem_mk_tuple(3u, row);
+  }
+  if (ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list(count, rows));
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(rows);
+  return lem_mk_tuple(2u, result);
+}
+#endif

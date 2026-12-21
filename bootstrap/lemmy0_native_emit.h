@@ -65,7 +65,8 @@ static int native_function(LemVal fn, LemVal prog, uint64_t pw) {
       } else if (!strcmp(op, "Instr.Call")) {
         if (!native_signature(native_decl(prog, a[1].v.sym), pw)) return 0;
       } else if (strcmp(op, "Instr.Addr") && strcmp(op, "Instr.PtrAdd") &&
-                 strcmp(op, "Instr.Alloca") && strcmp(op, "Instr.Memcpy")) return 0;
+                 strcmp(op, "Instr.Alloca") && strcmp(op, "Instr.Memcpy") &&
+                 strcmp(op, "Instr.FieldPtr") && strcmp(op, "Instr.ElemPtr")) return 0;
     }
   }
   return 1;
@@ -166,6 +167,17 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
       } else if (!strcmp(op, "Instr.PtrAdd")) {
         native_reg(fp, a[0]); fputs(" = (", fp); native_operand(fp, a[1]); fputs(" + ", fp); native_operand(fp, a[2]);
         fprintf(fp, " * %luULL) & c99_scalar_mask(C99_PW);\n", (unsigned long)lem_big_to_u64(a[3].v.big));
+      } else if (!strcmp(op, "Instr.FieldPtr")) {
+        LemVal field = lem_fn_struct_field_offset(lem_mk_u64(pw), a[1], a[3]);
+        uint64_t offset = lem_big_to_u64(field.v.en->args[0].v.seq->items[0].v.big);
+        native_reg(fp, a[0]); fputs(" = (", fp); native_operand(fp, a[2]);
+        fprintf(fp, " + %luULL) & c99_scalar_mask(C99_PW);\n", (unsigned long)offset);
+      } else if (!strcmp(op, "Instr.ElemPtr")) {
+        LemVal array = lem_fn_resolve_type(lem_mk_u64(pw), a[1]);
+        uint64_t stride = lem_big_to_u64(lem_fn_type_stride(lem_mk_u64(pw), array.v.en->args[1]).v.big);
+        native_reg(fp, a[0]); fputs(" = (", fp); native_operand(fp, a[2]); fputs(" + ", fp);
+        native_operand(fp, a[3]);
+        fprintf(fp, " * %luULL) & c99_scalar_mask(C99_PW);\n", (unsigned long)stride);
       } else if (!strcmp(op, "Instr.Load") || !strcmp(op, "Instr.Store")) {
         int load = !strcmp(op, "Instr.Load");
         LemVal ty = a[load ? 1 : 0];
