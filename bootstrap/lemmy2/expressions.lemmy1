@@ -281,6 +281,87 @@ e:
   }
 }
 
+; Definition component nodes become ordered graph edges. Static binders and
+; effect rows remain explicit opaque ranges; no effect-row boundary is chosen.
+fn @declaration.emit(%output : ptr, %nodes : ptr, %n : iptr) → (i1, iptr) {
+e:
+  %root = elemptr [1 × DefinitionNode], %nodes, 0
+  %kp = fieldptr DefinitionNode, %root, 0
+  %np = fieldptr DefinitionNode, %root, 3
+  %nep = fieldptr DefinitionNode, %root, 4
+  %sp = fieldptr DefinitionNode, %root, 5
+  %sep = fieldptr DefinitionNode, %root, 6
+  %fp = fieldptr DefinitionNode, %root, 7
+  %root_kind = load iptr, %kp
+  %name = load iptr, %np
+  %name_end = load iptr, %nep
+  %statics = load iptr, %sp
+  %statics_end = load iptr, %sep
+  %flags = load iptr, %fp
+  let %tag : iptr = (((%root_kind * 2) - 1) + %flags)
+  %name_stored = call @expression.edge(%output, 1, %name, %name_end, 0, 0)
+  if (!%name_stored) { return(false, 0) }
+  if (%statics <u %statics_end) {
+    %statics_stored = call @expression.edge(%output, 2, %statics, %statics_end, 0, 0)
+    if (!%statics_stored) { return(false, 0) }
+  }
+  slot %cursor : iptr = 1
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %n) { return(true, %tag) }
+    %row = elemptr [1 × DefinitionNode], %nodes, %i
+    %kindp = fieldptr DefinitionNode, %row, 0
+    %beginp = fieldptr DefinitionNode, %row, 1
+    %endp = fieldptr DefinitionNode, %row, 2
+    %valuep = fieldptr DefinitionNode, %row, 5
+    %value_endp = fieldptr DefinitionNode, %row, 6
+    %flagp = fieldptr DefinitionNode, %row, 7
+    %kind = load iptr, %kindp
+    %begin = load iptr, %beginp
+    %end = load iptr, %endp
+    %value = load iptr, %valuep
+    %value_end = load iptr, %value_endp
+    %flag = load iptr, %flagp
+    slot %first : iptr = %value
+    slot %last : iptr = %value_end
+    slot %family : iptr = 1
+    slot %child_kind : iptr = 0
+    if (%kind == 3) {
+      *%first = %begin
+      *%last = %end
+      *%family = 11
+      *%child_kind = (%flag + 1)
+    }
+    if (%kind == 5) { *%family = 0 }
+    if (%kind == 9) {
+      *%first = %begin
+      *%last = %end
+      *%family = 8
+    }
+    %at = load iptr, %first
+    %after = load iptr, %last
+    %child = load iptr, %family
+    %child_tag = load iptr, %child_kind
+    %stored = call @expression.edge(%output, %kind, %at, %after, %child, %child_tag)
+    if (!%stored) { return(false, 0) }
+    *%cursor = (%i + 1)
+  }
+}
+
+; Parameter kinds plain=1/mutable=2; roles name=1/type=2. A binder named
+; `mut` is plain when followed by a colon, as selected by definition.build.
+fn @declaration.parameter(%output : ptr, %kind : iptr,
+  %begin : iptr, %end : iptr) → (i1) {
+e:
+  let %name : iptr = ((%begin + %kind) - 1)
+  let %name_end : iptr = (%name + 1)
+  let %type_begin : iptr = (%name + 2)
+  %stored_name = call @expression.edge(%output, 1, %name, %name_end, 0, 0)
+  if (!%stored_name) { return(false) }
+  %stored_type = call @expression.edge(%output, 2, %type_begin, %end, 1, 0)
+  return(%stored_type)
+}
+
 fn @expression.prepare(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
   %mates : ptr, %parents : ptr, %rows : ptr, %used : iptr,
   %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr) → () {
@@ -304,7 +385,7 @@ e:
 ; recursive construction calls, or heap allocations.
 ;
 ; Return (status, node_count, part_count): 0 constructed, 1 output exhausted,
-; 5 absent, 6 ambiguous root. Internal root_family is 1 (term) or 8 (block). Failures return zero counts; discard output.
+; 5 absent, 6 ambiguous root. Internal root_family is 1 (term), 8 (block), or 10 (declaration). Failures return zero counts; discard output.
 ; A constructed graph may contain unresolved status-6 descendant nodes, whose
 ; kind/first/parts are zero. No alternatives are silently selected.
 fn @expression.graph(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
@@ -314,17 +395,26 @@ fn @expression.graph(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
   %begin : iptr, %end : iptr, %nodes : ptr, %node_capacity : iptr,
   %parts : ptr, %part_capacity : iptr, %root_family : iptr,
   %blocks : ptr, %statement_spans : ptr, %statement_nodes : ptr,
-  %statement_parts : ptr) → (iptr, iptr, iptr) {
+  %statement_parts : ptr, %definition_scratch : ptr,
+  %definition_nodes : ptr) → (iptr, iptr, iptr) {
 e:
   if ((%begin ≥u %end) | (%end >u %count)) { return(5, 0, 0) }
   if (%root_family == 1) {
     %complete = call @term.has(%rows, %term_scratch, %begin, %end, 0)
     if (!%complete) { return(5, 0, 0) }
-  } else {
+  }
+  if (%root_family == 8) {
     %block_end = call @block.field(%blocks, %begin, 0)
     if (%block_end ≠ %end) { return(5, 0, 0) }
   }
-  let %bodies : i1 = (%root_family == 8)
+  if (%root_family == 10) {
+    %def_call = call @definition.get(%definition_scratch, %begin, 8)
+    %shell_call = call @definition.get(%definition_scratch, %begin, 9)
+    %def_complete = call @definition.has_end(%rows, %def_call, %end)
+    %shell_complete = call @definition.has_end(%rows, %shell_call, %end)
+    if ((!%def_complete) & (!%shell_complete)) { return(5, 0, 0) }
+  }
+  let %bodies : i1 = (%root_family ≠ 1)
   if (%node_capacity == 0) { return(1, 0, 0) }
   %output = alloca ExpressionOutput
   %output_nodesp = fieldptr ExpressionOutput, %output, 0
@@ -435,6 +525,21 @@ e:
       *%status = %statement_status
       *%kind = %statement_kind
     }
+    if (%family == 10) {
+      %definition_status, %definition_n = call @definition.build(%count, %kinds,
+        %spans, %text, %mates, %index, %rows, %definition_scratch, %at, %last,
+        %definition_nodes)
+      *%status = %definition_status
+      if (%definition_status == 0) {
+        %definition_stored, %definition_kind = call @declaration.emit(%output, %definition_nodes, %definition_n)
+        *%stored = %definition_stored
+        *%kind = %definition_kind
+      }
+    }
+    if (%family == 11) {
+      %parameter_stored = call @declaration.parameter(%output, %initial_kind, %at, %last)
+      *%stored = %parameter_stored
+    }
     %okay = load i1, %stored
     if (!%okay) { return(1, 0, 0) }
     %result = load iptr, %status
@@ -467,7 +572,7 @@ e:
   %status, %n, %p = call @expression.graph(%count, %kinds, %spans, %text,
     %mates, %rows, %index, %term_scratch, %postfix_scratch, %atom_scratch,
     %components, %steps, %arguments, %begin, %end, %nodes, %node_capacity,
-    %parts, %part_capacity, 1, null, null, null, null)
+    %parts, %part_capacity, 1, null, null, null, null, null, null)
   return(%status, %n, %p)
 }
 
@@ -504,6 +609,43 @@ e:
     %mates, %rows, %index, %term_scratch, %postfix_scratch, %atom_scratch,
     %components, %steps, %arguments, %begin, %end, %nodes, %node_capacity,
     %parts, %part_capacity, 8, %blocks, %statement_spans, %statement_nodes,
-    %statement_parts)
+    %statement_parts, null, null)
+  return(%status, %n, %p)
+}
+
+; Prepare a completed file/declaration arena once. Additional definition scratch
+; has 10*(count+1) words; temporary definition nodes have 8*(count+1) words.
+fn @declaration.prepare(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %index : ptr, %rows : ptr, %used : iptr,
+  %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr,
+  %scratch : ptr, %blocks : ptr, %statement_spans : ptr,
+  %statement_nodes : ptr, %statement_parts : ptr, %definition_scratch : ptr) → () {
+e:
+  call @body.prepare(%count, %kinds, %spans, %text, %mates, %parents, %index,
+    %rows, %used, %term_scratch, %postfix_scratch, %atom_scratch, %scratch,
+    %blocks, %statement_spans, %statement_nodes, %statement_parts)
+  call @definition.prepare(%count, %rows, %used, %definition_scratch)
+  return()
+}
+
+; Declaration family=10; kinds def=1, opaque_def=2, shell=3, total_shell=4.
+; Roles name=1, statics=2, parameter=3, result=4, effects=5, requires=6,
+; ensures=7, decreases=8, body=9. Parameter family=11; other families unchanged.
+; Repeated queries reuse the prepared indexes. Same output-capacity and failure
+; rules as expression.build; this is syntax, not binding or elaboration.
+fn @declaration.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %rows : ptr, %index : ptr,
+  %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr,
+  %components : ptr, %steps : ptr, %arguments : ptr,
+  %blocks : ptr, %statement_spans : ptr, %statement_nodes : ptr,
+  %statement_parts : ptr, %definition_scratch : ptr, %definition_nodes : ptr,
+  %begin : iptr, %end : iptr, %nodes : ptr, %node_capacity : iptr,
+  %parts : ptr, %part_capacity : iptr) → (iptr, iptr, iptr) {
+e:
+  %status, %n, %p = call @expression.graph(%count, %kinds, %spans, %text,
+    %mates, %rows, %index, %term_scratch, %postfix_scratch, %atom_scratch,
+    %components, %steps, %arguments, %begin, %end, %nodes, %node_capacity,
+    %parts, %part_capacity, 10, %blocks, %statement_spans, %statement_nodes,
+    %statement_parts, %definition_scratch, %definition_nodes)
   return(%status, %n, %p)
 }

@@ -26,17 +26,18 @@ e:
 }
 
 ; Scratch columns: term, row, static_params, pure_param, param_list call IDs+1;
-; suffix ways capped at two; chosen endpoint; optional-clause rank.
+; suffix ways capped at two; chosen endpoint; optional-clause rank;
+; def_decl and shell_decl call IDs+1. Only columns 5..7 change per query.
 fn @definition.get(%scratch : ptr, %id : iptr, %field : iptr) → (iptr) {
 e:
-  let %offset : iptr = ((%id * 8) + %field)
+  let %offset : iptr = ((%id * 10) + %field)
   %p = elemptr [1 × iptr], %scratch, %offset
   %v = load iptr, %p
   return(%v)
 }
 fn @definition.set(%scratch : ptr, %id : iptr, %field : iptr, %v : iptr) → () {
 e:
-  let %offset : iptr = ((%id * 8) + %field)
+  let %offset : iptr = ((%id * 10) + %field)
   %p = elemptr [1 × iptr], %scratch, %offset
   store iptr %v, %p
   return()
@@ -102,7 +103,7 @@ e:
   }
 }
 
-fn @definition.calls(%count : iptr, %rows : ptr, %used : iptr, %scratch : ptr) → () {
+fn @definition.prepare(%count : iptr, %rows : ptr, %used : iptr, %scratch : ptr) → () {
 e:
   %term_word = addr @definition.term_rule
   %term = call @grammar.find(%term_word, 4)
@@ -114,10 +115,14 @@ e:
   %param = call @grammar.find(%param_word, 10)
   %params_word = addr @definition.params_rule
   %params = call @grammar.find(%params_word, 10)
+  %def_word = addr @definition.def_rule
+  %def_entry = call @grammar.find(%def_word, 8)
+  %shell_word = addr @definition.shell_rule
+  %shell_entry = call @grammar.find(%shell_word, 10)
   slot %cursor : iptr = 0
   while true {
     %clear = load iptr, %cursor
-    if (%clear == ((%count + 1) * 8)) { break }
+    if (%clear == ((%count + 1) * 10)) { break }
     %p = elemptr [1 × iptr], %scratch, %clear
     store iptr 0, %p
     *%cursor = (%clear + 1)
@@ -137,14 +142,25 @@ e:
     if (%entry == %statics) { call @definition.set(%scratch, %begin, 2, %encoded) }
     if (%entry == %param) { call @definition.set(%scratch, %begin, 3, %encoded) }
     if (%entry == %params) { call @definition.set(%scratch, %begin, 4, %encoded) }
+    if (%entry == %def_entry) { call @definition.set(%scratch, %begin, 8, %encoded) }
+    if (%entry == %shell_entry) { call @definition.set(%scratch, %begin, 9, %encoded) }
   }
 }
 
 ; Optional clauses form a forward graph: their ranks must strictly increase.
 ; Backward suffix counts discard endpoints that cannot reach the final body.
 fn @definition.clauses(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
-  %rows : ptr, %body : iptr, %scratch : ptr) → () {
+  %rows : ptr, %first : iptr, %body : iptr, %scratch : ptr) → () {
 e:
+  slot %clear : iptr = %first
+  while true {
+    %at = load iptr, %clear
+    call @definition.set(%scratch, %at, 5, 0)
+    call @definition.set(%scratch, %at, 6, 0)
+    call @definition.set(%scratch, %at, 7, 0)
+    if (%at == %body) { break }
+    *%clear = (%at + 1)
+  }
   call @definition.set(%scratch, %body, 5, 1)
   call @definition.set(%scratch, %body, 7, 5)
   slot %cursor : iptr = %body
@@ -153,7 +169,7 @@ e:
   slot %column : iptr = 0
   while true {
     %after = load iptr, %cursor
-    if (%after == 0) { return() }
+    if (%after == %first) { return() }
     let %begin : iptr = (%after - 1)
     *%cursor = %begin
     %rank = call @definition.rank(%count, %kinds, %spans, %text, %begin)
@@ -294,25 +310,24 @@ e:
   }
 }
 
-; Balanced effective tokens, mates, terminal index and parse.run storage are
-; borrowed. Scratch and nodes each have count+1 eight-word rows. All writable
-; regions are disjoint and caller owned. No allocation or external interaction.
-; Statuses 0/1/2 follow parse.run; 5 rejects syntax; 6 means multiple complete
-; signature or parameter boundaries. Discard nodes on every nonzero status.
-fn @definition.parse(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
-  %mates : ptr, %index : ptr, %rows : ptr, %capacity : iptr,
-  %buckets : ptr, %bucket_count : iptr, %ends : ptr, %scratch : ptr,
-  %nodes : ptr) → (iptr, iptr) {
+; Prepare once, then construct selected completed def_decl/shell_decl ranges.
+; Scratch has 10*(count+1) words; nodes has count+1 eight-word rows. All
+; writable buffers are disjoint. Borrowed inputs and prepared call columns
+; remain unchanged. Status 5 means absent, 6 ambiguous; discard failed output.
+fn @definition.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %index : ptr, %rows : ptr, %scratch : ptr,
+  %begin : iptr, %end : iptr, %nodes : ptr) → (iptr, iptr) {
 e:
-  if (%count <u 8) { return(5, 0) }
+  if ((%begin ≥u %end) | (%end >u %count)) { return(5, 0) }
+  if ((%end - %begin) <u 8) { return(5, 0) }
   %opaque_word = addr @definition.opaque
   %total_word = addr @definition.total
-  %opaque = call @token.word(%count, %kinds, %spans, %text, 0, %opaque_word, 6)
-  %total = call @token.word(%count, %kinds, %spans, %text, 0, %total_word, 5)
-  slot %keyword : iptr = 0
+  %opaque = call @token.word(%count, %kinds, %spans, %text, %begin, %opaque_word, 6)
+  %total = call @token.word(%count, %kinds, %spans, %text, %begin, %total_word, 5)
+  slot %keyword : iptr = %begin
   slot %flags : iptr = 0
   if (%opaque | %total) {
-    *%keyword = 1
+    *%keyword = (%begin + 1)
     *%flags = 1
   }
   %kw = load iptr, %keyword
@@ -321,46 +336,36 @@ e:
   %is_def = call @token.word(%count, %kinds, %spans, %text, %kw, %def_word, 3)
   %is_shell = call @token.word(%count, %kinds, %spans, %text, %kw, %shell_word, 5)
   if (((!%is_def) & (!%is_shell)) | ((%opaque & %is_shell) | (%total & %is_def))) { return(5, 0) }
-  slot %entry : iptr = 0
   slot %tag : iptr = 1
   let %name_begin : iptr = (%kw + 1)
   slot %name_end : iptr = (%name_begin + 1)
   if %is_def {
-    %def_rule = addr @definition.def_rule
-    %def_entry = call @grammar.find(%def_rule, 8)
-    *%entry = %def_entry
     %path_end = call @syntax.get(%index, %name_begin, 0)
     *%name_end = %path_end
   } else {
-    %shell_rule = addr @definition.shell_rule
-    %shell_entry = call @grammar.find(%shell_rule, 10)
-    *%entry = %shell_entry
     *%tag = 2
   }
-  %production = load iptr, %entry
-  %code, %code_count, %words, %word_size = call @grammar.image()
-  %status, %used = call @parse.run(%count, %kinds, %spans, %text, %index, %code, %code_count,
-    %words, %word_size, %production, 0, %rows, %capacity, %buckets, %bucket_count, %ends)
-  if (%status ≠ 0) { return(%status, 0) }
-  %endp = ptradd %ends, %count
-  %matched = load i8, %endp
-  if (%matched == 0) { return(5, 0) }
-  let %body_close : iptr = (%count - 1)
+  slot %root_column : iptr = 8
+  if %is_shell { *%root_column = 9 }
+  %column = load iptr, %root_column
+  %root_call = call @definition.get(%scratch, %begin, %column)
+  %matched = call @definition.has_end(%rows, %root_call, %end)
+  if (!%matched) { return(5, 0) }
+  let %body_close : iptr = (%end - 1)
   %body = call @token.mate(%mates, %body_close)
   ; BodyBlock accepts physical newlines before its opening brace. They do not
   ; belong to the preceding result or contract term.
   slot %header_limit : iptr = %body
   while true {
     %limit = load iptr, %header_limit
-    if (%limit == 0) { break }
+    if (%limit == %begin) { break }
     let %before : iptr = (%limit - 1)
     %kind = call @token.kind(%kinds, %before)
     if (%kind ≠ 12) { break }
     *%header_limit = %before
   }
   %header_end = load iptr, %header_limit
-  call @definition.calls(%count, %rows, %used, %scratch)
-  call @definition.clauses(%count, %kinds, %spans, %text, %rows, %header_end, %scratch)
+  call @definition.clauses(%count, %kinds, %spans, %text, %rows, %begin, %header_end, %scratch)
   %statics_begin = load iptr, %name_end
   %statics_call = call @definition.get(%scratch, %statics_begin, 2)
   %statics_results = call @definition.results(%rows, %statics_call)
@@ -406,7 +411,7 @@ e:
   %result_limit = load iptr, %chosen_result
   %root_tag = load iptr, %tag
   %root_flags = load iptr, %flags
-  call @definition.node(%nodes, 0, %root_tag, 0, %count, %name_begin, %statics_begin,
+  call @definition.node(%nodes, 0, %root_tag, %begin, %end, %name_begin, %statics_begin,
     %statics_begin, %param_open, %root_flags)
   let %param_begin : iptr = (%param_open + 1)
   %param_status, %param_count = call @definition.parameters(%count, %kinds, %spans, %text,
@@ -422,7 +427,7 @@ e:
     %n = load iptr, %written
     if (%clause_begin == %header_end) {
       let %body_begin : iptr = (%body + 1)
-      call @definition.node(%nodes, %n, 9, %body, %count, %count, %count, %body_begin, %body_close, 0)
+      call @definition.node(%nodes, %n, 9, %body, %end, %count, %count, %body_begin, %body_close, 0)
       return(0, (%n + 1))
     }
     %rank = call @definition.get(%scratch, %clause_begin, 7)
@@ -434,4 +439,53 @@ e:
     *%cursor = %clause_end
     *%written = (%n + 1)
   }
+}
+
+; Balanced effective tokens, mates, terminal index and parse.run storage are
+; borrowed. Scratch has 10*(count+1) words; nodes has count+1 eight-word rows. All writable
+; regions are disjoint and caller owned. No allocation or external interaction.
+; Statuses 0/1/2 follow parse.run; 5 rejects syntax; 6 means multiple complete
+; signature or parameter boundaries. Discard nodes on every nonzero status.
+fn @definition.parse(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %index : ptr, %rows : ptr, %capacity : iptr,
+  %buckets : ptr, %bucket_count : iptr, %ends : ptr, %scratch : ptr,
+  %nodes : ptr) → (iptr, iptr) {
+e:
+  if (%count <u 8) { return(5, 0) }
+  %opaque_word = addr @definition.opaque
+  %total_word = addr @definition.total
+  %opaque = call @token.word(%count, %kinds, %spans, %text, 0, %opaque_word, 6)
+  %total = call @token.word(%count, %kinds, %spans, %text, 0, %total_word, 5)
+  slot %keyword : iptr = 0
+  if (%opaque | %total) {
+    *%keyword = 1
+  }
+  %kw = load iptr, %keyword
+  %def_word = addr @definition.def
+  %shell_word = addr @definition.shell
+  %is_def = call @token.word(%count, %kinds, %spans, %text, %kw, %def_word, 3)
+  %is_shell = call @token.word(%count, %kinds, %spans, %text, %kw, %shell_word, 5)
+  if (((!%is_def) & (!%is_shell)) | ((%opaque & %is_shell) | (%total & %is_def))) { return(5, 0) }
+  slot %entry : iptr = 0
+  if %is_def {
+    %def_rule = addr @definition.def_rule
+    %def_entry = call @grammar.find(%def_rule, 8)
+    *%entry = %def_entry
+  } else {
+    %shell_rule = addr @definition.shell_rule
+    %shell_entry = call @grammar.find(%shell_rule, 10)
+    *%entry = %shell_entry
+  }
+  %production = load iptr, %entry
+  %code, %code_count, %words, %word_size = call @grammar.image()
+  %status, %used = call @parse.run(%count, %kinds, %spans, %text, %index, %code, %code_count,
+    %words, %word_size, %production, 0, %rows, %capacity, %buckets, %bucket_count, %ends)
+  if (%status ≠ 0) { return(%status, 0) }
+  %endp = ptradd %ends, %count
+  %matched = load i8, %endp
+  if (%matched == 0) { return(5, 0) }
+  call @definition.prepare(%count, %rows, %used, %scratch)
+  %built, %written = call @definition.build(%count, %kinds, %spans, %text,
+    %mates, %index, %rows, %scratch, 0, %count, %nodes)
+  return(%built, %written)
 }

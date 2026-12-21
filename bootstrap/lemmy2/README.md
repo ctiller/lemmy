@@ -886,8 +886,9 @@ retain their original tokens. Newlines preceding a body do not extend a
 return-type or contract range.
 
 `@definition.parse` has the same borrowed input and parser-storage arguments
-as `@data.parse`. Its scratch and output each require `count+1` aligned rows
-of eight `iptr` words, disjoint from each other and all other writable regions.
+as `@data.parse`. Its scratch requires `10*(count+1)` aligned words and its
+output requires `count+1` eight-word rows, disjoint from each other and all
+other writable regions.
 It returns `(status, node_count)`, with 0 for success, 1/2 for recognizer
 exhaustion/configuration failure, 5 for syntax rejection, and 6 for multiple
 complete signature or parameter boundaries. Discard nodes on failure. The
@@ -1230,3 +1231,42 @@ cover exact links, nested control flow and with expressions, opaque proof
 interiors, local ambiguity, enclosing-definition queries, capacity exhaustion,
 and flat/deep growth through effect-declared observers. The existing 100 ms
 frontend CPU guard remains unchanged; 20 ms remains the target.
+
+### Definition and shell graphs
+
+`@definition.prepare(count, rows, used, scratch)` indexes completed grammar
+calls once. `@definition.build(count, kinds, spans, text, mates, index, rows,
+scratch, begin, end, nodes)` constructs a selected `.def_decl` or `.shell_decl`
+range without reparsing. Scratch has ten words per token including the
+sentinel; output nodes retain their eight-word layout. Prepared call columns
+remain immutable; query-local suffix columns are reset within the selected
+header. Repeated queries can therefore share a whole-file arena. The existing
+standalone `@definition.parse` now delegates to these constructors.
+
+`@declaration.prepare` extends `@body.prepare` with a final
+`definition_scratch` argument. `@declaration.build` extends `@body.build` with
+`definition_scratch, definition_nodes` immediately before `begin, end`.
+The temporary definition nodes require `count+1` eight-word rows. All other
+storage sizes, disjointness rules, capacities, and failure statuses are those
+of the body graph. No construction call allocates, interacts externally,
+recurses, or reparses children.
+
+The graph adds family 10 (`declaration`) and family 11 (`parameter`).
+Declaration kinds are definition=1, opaque_definition=2, shell=3, and
+total_shell=4. Its ordered roles are name=1, statics=2, parameter=3, result=4,
+effects=5, requires=6, ensures=7, decreases=8, and body=9. Empty static headers
+have no edge. Names, static binders, and effect rows remain opaque. Parameter
+edges point to family 11, result/contract edges to terms, and body edges to
+selected blocks. Parameter kinds are plain=1 and mutable=2, with name=1
+(opaque) and type=2 (term) roles. A plain parameter named `mut` stays plain.
+
+Root signature ambiguity still returns 6 and invalidates the graph; local
+expression/statement/block ambiguity remains an unresolved descendant. The
+existing effect-row boundary finding is not resolved by this constructor.
+These graphs do not yet bind names or check types, effects, or evidence.
+
+The [declaration graph demands](../../lemmyi/check/bootstrap_lemmy2_declaration_graph.demand)
+check exact connections, flags, opaque headers, contextual binders, newline
+boundaries, ambiguity, selected declarations from mixed files, rejected ranges,
+capacity exhaustion, and parameter/body growth. External observations declare
+`Sys`, `Alloc`, and `Oom`; the 100 ms CPU guard is unchanged, with 20 ms the target.
