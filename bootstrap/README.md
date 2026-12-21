@@ -106,3 +106,11 @@ component under the existing 250 ms translation budget. Long conditional
 chains still exceed that budget; [their regression demand](../lemmyi/check/known_bootstrap_block_validation.demand)
 is excluded from `DEMAND_SRCS` while [the performance finding](../docs/findings/bootstrap-block-validation-cost.md)
 remains open. Shipping validation calls the compiled normative `check_program`.
+
+`bootstrap_equality.demand` checks equality of shared immutable trees under
+the same arena and CPU limits. Comparison skips identical storage while
+retaining structural comparison for separately constructed values and keys.
+Comparing two independently built trees with internally shared descendants
+still exceeds the guard. [Its demand](../lemmyi/check/known_bootstrap_equality_sharing.demand)
+is excluded while [the finding](../docs/findings/bootstrap-equality-independent-sharing-cost.md)
+remains open.

@@ -34,7 +34,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_conditions.demand \
 	lemmyi/check/bootstrap_lists.demand \
 	lemmyi/check/bootstrap_comparisons.demand \
-	lemmyi/check/bootstrap_blocks.demand
+	lemmyi/check/bootstrap_blocks.demand \
+	lemmyi/check/bootstrap_equality.demand
 
 .PHONY: all check check-streams clean
 
@@ -74,6 +75,7 @@ build/lemmy0-scoped: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h 
 
 check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
+	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands
 
 check-streams: all

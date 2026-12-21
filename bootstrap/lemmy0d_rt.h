@@ -982,6 +982,8 @@ static inline LemVal lem_call_clos(LemVal c, size_t nargs, const LemVal *args) {
 
 /* ---- Total structural ordering & equality on LemVal ---- */
 
+/* Shared immutable storage is equal without walking its descendants. Separate
+   representations still compare structurally, including map and set keys. */
 static inline int lem_val_cmp(LemVal a, LemVal b) {
   size_t i, mn;
   int c;
@@ -994,8 +996,10 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
     case LEM_BOOL:
       return (a.v.b == b.v.b) ? 0 : (a.v.b < b.v.b ? -1 : 1);
     case LEM_INT:
+      if (a.v.big == b.v.big) return 0;
       return lem_big_cmp(a.v.big, b.v.big);
     case LEM_SYM:
+      if (a.v.sym == b.v.sym) return 0;
       return strcmp(lem_sym_str(a.v.sym), lem_sym_str(b.v.sym));
     case LEM_STR:
       mn = (a.v.str.len < b.v.str.len) ? a.v.str.len : b.v.str.len;
@@ -1006,6 +1010,7 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
     case LEM_TUPLE:
     case LEM_LIST:
     case LEM_SET:
+      if (a.v.seq == b.v.seq) return 0;
       mn = (a.v.seq->len < b.v.seq->len) ? a.v.seq->len : b.v.seq->len;
       for (i = 0; i < mn; i++) {
         c = lem_val_cmp(a.v.seq->items[i], b.v.seq->items[i]);
@@ -1014,6 +1019,7 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
       if (a.v.seq->len != b.v.seq->len) return (a.v.seq->len < b.v.seq->len) ? -1 : 1;
       return 0;
     case LEM_MAP:
+      if (a.v.map == b.v.map) return 0;
       mn = (a.v.map->len < b.v.map->len) ? a.v.map->len : b.v.map->len;
       for (i = 0; i < mn; i++) {
         c = lem_val_cmp(a.v.map->keys[i], b.v.map->keys[i]);
@@ -1024,6 +1030,7 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
       if (a.v.map->len != b.v.map->len) return (a.v.map->len < b.v.map->len) ? -1 : 1;
       return 0;
     case LEM_REC:
+      if (a.v.rec == b.v.rec) return 0;
       if (a.v.rec->type_sym != b.v.rec->type_sym) {
         return strcmp(lem_sym_str(a.v.rec->type_sym), lem_sym_str(b.v.rec->type_sym));
       }
@@ -1034,6 +1041,7 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
       }
       return 0;
     case LEM_ENUM:
+      if (a.v.en == b.v.en) return 0;
       if (a.v.en->var_sym != b.v.en->var_sym) {
         return strcmp(lem_sym_str(a.v.en->var_sym), lem_sym_str(b.v.en->var_sym));
       }
@@ -1051,6 +1059,11 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
 }
 
 static inline int lem_val_eq(LemVal a, LemVal b) {
+  if (a.tag != b.tag) return 0;
+  if (a.tag == LEM_SYM) return a.v.sym == b.v.sym;
+  if (a.tag == LEM_LIST || a.tag == LEM_SET || a.tag == LEM_TUPLE) {
+    if (a.v.seq->len != b.v.seq->len) return 0;
+  }
   return lem_val_cmp(a, b) == 0;
 }
 
