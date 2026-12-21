@@ -120,39 +120,77 @@ static inline void lem_arena_reset(LemArenaMark m) {
 char **lem_sym_tab = NULL;
 size_t lem_sym_cnt = 0;
 size_t lem_sym_cap = 0;
+uint32_t *lem_sym_index = NULL;
+size_t lem_sym_index_cap = 0;
 #else
 extern char **lem_sym_tab;
 extern size_t lem_sym_cnt;
 extern size_t lem_sym_cap;
+extern uint32_t *lem_sym_index;
+extern size_t lem_sym_index_cap;
 #endif
 
-static inline uint32_t lem_intern_sym(const char *name) {
+static inline uint64_t lem_symbol_hash(const char *name) {
+  uint64_t hash = UINT64_C(14695981039346656037);
+  while (*name) { hash ^= (unsigned char)*name++; hash *= UINT64_C(1099511628211); }
+  return hash;
+}
+
+static inline void lem_symbol_index_grow(void) {
+  size_t capacity = lem_sym_index_cap ? lem_sym_index_cap * 2u : 512u;
   size_t i;
-  size_t nlen;
-  char *copy;
+  uint32_t *index;
+  if (capacity < lem_sym_index_cap || capacity > SIZE_MAX / sizeof(*index)) {
+    fprintf(stderr, "lemmy0: symbol table too large\n"); exit(2);
+  }
+  index = (uint32_t *)calloc(capacity, sizeof(*index));
+  if (!index) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
   for (i = 0; i < lem_sym_cnt; i++) {
-    if (strcmp(lem_sym_tab[i], name) == 0) {
-      return (uint32_t)i;
-    }
+    size_t slot = (size_t)lem_symbol_hash(lem_sym_tab[i]) & (capacity - 1u);
+    while (index[slot]) slot = (slot + 1u) & (capacity - 1u);
+    index[slot] = (uint32_t)i + 1u;
+  }
+  free(lem_sym_index);
+  lem_sym_index = index;
+  lem_sym_index_cap = capacity;
+}
+
+static inline uint32_t lem_intern_sym(const char *name) {
+  uint64_t hash = lem_symbol_hash(name);
+  size_t slot, nlen;
+  char *copy;
+  if (!lem_sym_index_cap) lem_symbol_index_grow();
+  slot = (size_t)hash & (lem_sym_index_cap - 1u);
+  while (lem_sym_index[slot]) {
+    uint32_t id = lem_sym_index[slot] - 1u;
+    if (!strcmp(lem_sym_tab[id], name)) return id;
+    slot = (slot + 1u) & (lem_sym_index_cap - 1u);
+  }
+  if (lem_sym_cnt == UINT32_MAX) {
+    fprintf(stderr, "lemmy0: symbol table too large\n"); exit(2);
+  }
+  if (lem_sym_cnt >= lem_sym_index_cap / 2u) {
+    lem_symbol_index_grow();
+    slot = (size_t)hash & (lem_sym_index_cap - 1u);
+    while (lem_sym_index[slot]) slot = (slot + 1u) & (lem_sym_index_cap - 1u);
   }
   if (lem_sym_cnt == lem_sym_cap) {
     size_t ncap = lem_sym_cap ? lem_sym_cap * 2u : 256u;
-    char **ntab = (char **)realloc(lem_sym_tab, ncap * sizeof(char *));
-    if (!ntab) {
-      fprintf(stderr, "lemmy0: out of memory\n");
-      exit(2);
+    char **ntab;
+    if (ncap < lem_sym_cap || ncap > SIZE_MAX / sizeof(*ntab)) {
+      fprintf(stderr, "lemmy0: symbol table too large\n"); exit(2);
     }
+    ntab = (char **)realloc(lem_sym_tab, ncap * sizeof(*ntab));
+    if (!ntab) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
     lem_sym_tab = ntab;
     lem_sym_cap = ncap;
   }
   nlen = strlen(name);
   copy = (char *)malloc(nlen + 1u);
-  if (!copy) {
-    fprintf(stderr, "lemmy0: out of memory\n");
-    exit(2);
-  }
+  if (!copy) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
   memcpy(copy, name, nlen + 1u);
   lem_sym_tab[lem_sym_cnt] = copy;
+  lem_sym_index[slot] = (uint32_t)lem_sym_cnt + 1u;
   return (uint32_t)(lem_sym_cnt++);
 }
 
@@ -475,8 +513,10 @@ static inline LemBig *lem_big_mod(const LemBig *a, const LemBig *b) {
 static inline LemBig *lem_big_from_str(const char *s) {
   int neg = 0;
   int base = 10;
-  LemBig *acc = lem_big_zero();
+  LemBig *acc;
   LemBig *b_mul;
+  const char *digits;
+  uint64_t small = 0;
   if (*s == '-') {
     neg = 1;
     s++;
@@ -485,6 +525,24 @@ static inline LemBig *lem_big_from_str(const char *s) {
     base = 16;
     s += 2;
   }
+  digits = s;
+  while (*s) {
+    unsigned char c = (unsigned char)*s++;
+    uint64_t d;
+    if (c == '_') continue;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = 10u + c - 'a';
+    else if (c >= 'A' && c <= 'F') d = 10u + c - 'A';
+    else break;
+    if (small > (UINT64_MAX - d) / (uint64_t)base) goto wide;
+    small = small * (uint64_t)base + d;
+  }
+  acc = lem_big_from_u64(small);
+  if (neg && acc->sign) acc->sign = -1;
+  return acc;
+wide:
+  s = digits;
+  acc = lem_big_zero();
   b_mul = lem_big_from_u64((uint64_t)base);
   while (*s) {
     uint64_t d = 0;
@@ -663,6 +721,7 @@ struct LemVal {
 
 struct LemSeq {
   size_t len;
+  size_t append_capacity;
   LemVal *items;
 };
 
@@ -781,6 +840,7 @@ static inline LemVal lem_mk_seq(LemTag tag, size_t len, const LemVal *items) {
   LemVal r;
   LemSeq *sq = (LemSeq *)lem_alloc(sizeof(LemSeq));
   sq->len = len;
+  sq->append_capacity = len;
   if (len > 0) {
     sq->items = (LemVal *)lem_alloc(len * sizeof(LemVal));
     if (items) {
@@ -1064,10 +1124,27 @@ static inline LemVal lem_concat(LemVal a, LemVal b) {
     return lem_mk_str_n(buf, na + nb);
   }
   {
-    size_t na = a.v.seq->len, nb = b.v.seq->len;
-    LemVal r = lem_mk_list(na + nb, NULL);
-    if (na > 0) memcpy(r.v.seq->items, a.v.seq->items, na * sizeof(LemVal));
-    if (nb > 0) memcpy(r.v.seq->items + na, b.v.seq->items, nb * sizeof(LemVal));
+    size_t na = a.v.seq->len, nb = b.v.seq->len, capacity;
+    LemVal r = lem_mk_list(0u, NULL);
+    if (nb > SIZE_MAX / sizeof(LemVal) || na > SIZE_MAX / sizeof(LemVal) - nb) {
+      fprintf(stderr, "lemmy0: list too large\n"); exit(2);
+    }
+    if (na + nb <= a.v.seq->append_capacity) {
+      /* Only the newest header may append to this buffer. Older aliases keep
+         their original length and elements, but lose append permission. */
+      r.v.seq->items = a.v.seq->items;
+      r.v.seq->append_capacity = a.v.seq->append_capacity;
+      a.v.seq->append_capacity = 0u;
+    } else {
+      capacity = na + nb;
+      if (capacity < 8u) capacity = 8u;
+      else if (capacity <= SIZE_MAX / sizeof(LemVal) / 2u) capacity *= 2u;
+      r.v.seq->items = (LemVal *)lem_alloc(capacity * sizeof(LemVal));
+      r.v.seq->append_capacity = capacity;
+      if (na) memcpy(r.v.seq->items, a.v.seq->items, na * sizeof(LemVal));
+    }
+    r.v.seq->len = na + nb;
+    if (nb) memmove(r.v.seq->items + na, b.v.seq->items, nb * sizeof(LemVal));
     return r;
   }
 }

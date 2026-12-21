@@ -51,7 +51,7 @@ the regression demands declare their effects explicitly.
 [the expression checks](../lemmyi/check/bootstrap_expressions.demand),
 [the call checks](../lemmyi/check/bootstrap_calls.demand), and
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
-For focused iterations, run `make all build/lemmy1-quick`, then select a demand file:
+For focused iterations, run `make all build/lemmy1-quick build/lemmy0-quick`, then select a demand file:
 `./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_calls.demand`.
 An unmatched path fails. The call checks use a POSIX CPU timer to stop lowering
 after 100 ms and `timeout` from GNU coreutils to stop blocked I/O after two seconds. The working
@@ -71,3 +71,7 @@ excluded from `DEMAND_SRCS` while their findings remain unresolved. Currently
 [this string/newline demand](../lemmyi/check/known_grammar_string_newline.demand)
 records a defect in the normative continuation predicates; it is not passing
 evidence for the bootstrap.
+
+`bootstrap_speed.demand` guards full Core parsing, validation, and C99 emission
+with 250 ms of CPU time. Lowering retains its 100 ms CPU guard. Both target
+20 ms and use a separate wall timeout for blocked I/O.

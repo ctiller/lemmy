@@ -27,7 +27,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_control.demand \
 	lemmyi/check/bootstrap_expressions.demand \
 	lemmyi/check/bootstrap_calls.demand \
-	lemmyi/check/bootstrap_scalar.demand
+	lemmyi/check/bootstrap_scalar.demand \
+	lemmyi/check/bootstrap_speed.demand
 
 .PHONY: all check check-streams clean
 
@@ -56,10 +57,13 @@ build/lemmy1.c: bootstrap/lemmy1.core build/lemmy0
 build/lemmy1: build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. build/lemmy1.c build/lemmyi_gen.o -o $@
 
-build/lemmy1-quick: bootstrap/check/lowering-budget.c build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+build/lemmy1-quick: bootstrap/check/lowering-budget.c bootstrap/check/cpu-budget.h build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lowering-budget.c build/lemmyi_gen.o -o $@
 
-check: all build/lemmy1-quick
+build/lemmy0-quick: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
+	$(CC) $(CFLAGS) -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
+
+check: all build/lemmy1-quick build/lemmy0-quick
 	./build/lemmy0 --check-demands
 
 check-streams: all
