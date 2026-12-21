@@ -1,0 +1,668 @@
+; Hand-written first-rung source, currently lowering integer bindings and slots.
+; This is an incremental Stage-1 implementation; other rung-one forms remain.
+; Input and output are byte streams; the generated Core is checked by lemmy0.
+extern "read" fn @read(%fd : i32, %p : ptr, %n : i64) → (i64)
+extern "write" fn @write(%fd : i32, %p : ptr, %n : i64) → (i64)
+extern "map" fn @map(%n : i64) → (ptr)
+extern "unmap" fn @unmap(%p : ptr, %n : i64) → (i32)
+extern "exit" fn @exit(%status : i32) → ()
+
+global @source : ptr mut = null
+global @output : ptr mut = null
+global @length : iptr mut = 0
+global @position : iptr mut = 0
+global @begin : iptr mut = 0
+global @end : iptr mut = 0
+global @used : iptr mut = 0
+global @source_capacity : iptr mut = 4096
+global @output_capacity : iptr mut = 4096
+global @kw_let : [3 × i8] const = "let"
+global @kw_slot : [4 × i8] const = "slot"
+global @kw_add : [3 × i8] const = "add"
+global @kw_const : [5 × i8] const = "const"
+global @kw_alloca : [6 × i8] const = "alloca"
+global @newline_store : [8 × i8] const = "\n  store"
+global @assign : [3 × i8] const = " = "
+global @space : [1 × i8] const = " "
+global @comma : [2 × i8] const = ", "
+global @zero : [1 × i8] const = "0"
+global @error : [37 × i8] const = "lemmy1: unsupported or invalid input\n"
+
+fn @fail() → () {
+bb_entry:
+  %message = addr @error
+  %ignored = call @write(2, %message, 37)
+  call @exit(1)
+  trap
+}
+
+fn @byte(%at : iptr) → (i8) {
+bb_entry:
+  %lp = addr @length
+  %n = load iptr, %lp
+  %within = icmp ult iptr %at, %n
+  br %within, bb_read, bb_eof
+bb_read:
+  %base_slot = addr @source
+  %base = load ptr, %base_slot
+  %p = ptradd %base, %at
+  %b = load i8, %p
+  ret(%b)
+bb_eof:
+  ret(0)
+}
+
+fn @reserve(%buffer : ptr, %capacity : ptr, %used : iptr, %needed : iptr) → () {
+bb_entry:
+  %old_capacity = load iptr, %capacity
+  %fits = icmp ule iptr %needed, %old_capacity
+  br %fits, bb_done, bb_grow(%old_capacity)
+bb_grow(%size : iptr):
+  %safe = icmp ule iptr %size, 4611686018427387903
+  br %safe, bb_double, bb_fail
+bb_double:
+  %larger = mul iptr %size, 2
+  %enough = icmp uge iptr %larger, %needed
+  br %enough, bb_allocate, bb_grow(%larger)
+bb_allocate:
+  %fresh = call @map(%larger)
+  %nil = icmp eq ptr %fresh, null
+  br %nil, bb_fail, bb_copy
+bb_copy:
+  %old = load ptr, %buffer
+  memcpy %fresh, %old, %used
+  %unmapped = call @unmap(%old, %old_capacity)
+  %ok = icmp eq i32 %unmapped, 0
+  br %ok, bb_install, bb_fail
+bb_install:
+  store ptr %fresh, %buffer
+  store iptr %larger, %capacity
+  ret()
+bb_done:
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @append(%p : ptr, %n : iptr) → () {
+bb_entry:
+  %up = addr @used
+  %old = load iptr, %up
+  %new = add iptr %old, %n
+  %overflow = icmp ult iptr %new, %old
+  br %overflow, bb_fail, bb_copy
+bb_copy:
+  %base_slot = addr @output
+  %cap_slot = addr @output_capacity
+  call @reserve(%base_slot, %cap_slot, %old, %new)
+  %base = load ptr, %base_slot
+  %dest = ptradd %base, %old
+  memcpy %dest, %p, %n
+  store iptr %new, %up
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @span(%lo : iptr, %hi : iptr) → () {
+bb_entry:
+  %base_slot = addr @source
+  %base = load ptr, %base_slot
+  %p = ptradd %base, %lo
+  %n = sub iptr %hi, %lo
+  call @append(%p, %n)
+  ret()
+}
+
+fn @token() → () {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  call @span(%lo, %hi)
+  ret()
+}
+
+fn @equal(%p : ptr, %n : iptr) → (i1) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %len = sub iptr %hi, %lo
+  %same = icmp eq iptr %len, %n
+  br %same, bb_loop(0), bb_no
+bb_loop(%i : iptr):
+  %done = icmp eq iptr %i, %n
+  br %done, bb_yes, bb_compare
+bb_compare:
+  %at = add iptr %lo, %i
+  %a = call @byte(%at)
+  %q = ptradd %p, %i
+  %b = load i8, %q
+  %eq = icmp eq i8 %a, %b
+  %next = add iptr %i, 1
+  br %eq, bb_loop(%next), bb_no
+bb_yes:
+  ret(true)
+bb_no:
+  ret(false)
+}
+
+fn @word_byte(%b : i8) → (i1) {
+bb_entry:
+  %a = icmp uge i8 %b, 65
+  %z = icmp ule i8 %b, 90
+  %upper = and i1 %a, %z
+  %la = icmp uge i8 %b, 97
+  %lz = icmp ule i8 %b, 122
+  %lower = and i1 %la, %lz
+  %d0 = icmp uge i8 %b, 48
+  %d9 = icmp ule i8 %b, 57
+  %digit = and i1 %d0, %d9
+  %under = icmp eq i8 %b, 95
+  %letters = or i1 %upper, %lower
+  %apostrophe = icmp eq i8 %b, 39
+  %ascii_other = or i1 %digit, %under
+  %other = or i1 %ascii_other, %apostrophe
+  %result = or i1 %letters, %other
+  ret(%result)
+}
+
+; Shared grammar identifier continuation: ASCII and the specified Greek range.
+fn @word_size(%at : iptr) → (iptr) {
+bb_entry:
+  %b = call @byte(%at)
+  %ascii = call @word_byte(%b)
+  br %ascii, bb_one, bb_greek
+bb_one:
+  ret(1)
+bb_greek:
+  %next = add iptr %at, 1
+  %c = call @byte(%next)
+  %ce = icmp eq i8 %b, 206
+  %cf = icmp eq i8 %b, 207
+  %lo1 = icmp uge i8 %c, 145
+  %hi1 = icmp ule i8 %c, 191
+  %range1 = and i1 %lo1, %hi1
+  %part1 = and i1 %ce, %range1
+  %lo2 = icmp uge i8 %c, 128
+  %hi2 = icmp ule i8 %c, 137
+  %range2 = and i1 %lo2, %hi2
+  %part2 = and i1 %cf, %range2
+  %greek = or i1 %part1, %part2
+  br %greek, bb_two, bb_none
+bb_two:
+  ret(2)
+bb_none:
+  ret(0)
+}
+
+fn @anchor_byte(%b : i8) → (i1) {
+bb_entry:
+  %word = call @word_byte(%b)
+  %ascii = icmp ult i8 %b, 128
+  %letter = and i1 %word, %ascii
+  %apostrophe = icmp eq i8 %b, 39
+  %name = xor i1 %letter, %apostrophe
+  %dash = icmp eq i8 %b, 45
+  %dot = icmp eq i8 %b, 46
+  %slash = icmp eq i8 %b, 47
+  %hash = icmp eq i8 %b, 35
+  %at = icmp eq i8 %b, 64
+  %p1 = or i1 %dash, %dot
+  %p2 = or i1 %slash, %hash
+  %p3 = or i1 %p1, %p2
+  %p4 = or i1 %p3, %at
+  %result = or i1 %name, %p4
+  ret(%result)
+}
+
+fn @same_line(%lo : iptr, %hi : iptr) → (i1) {
+bb_entry:
+  jmp bb_scan(%lo)
+bb_scan(%at : iptr):
+  %done = icmp uge iptr %at, %hi
+  br %done, bb_yes, bb_byte
+bb_byte:
+  %b = call @byte(%at)
+  %nl = icmp eq i8 %b, 10
+  %next = add iptr %at, 1
+  br %nl, bb_no, bb_scan(%next)
+bb_yes:
+  ret(true)
+bb_no:
+  ret(false)
+}
+
+fn @valid_ssa(%lo : iptr, %hi : iptr) → (i1) {
+bb_entry:
+  %sigil = call @byte(%lo)
+  %percent = icmp eq i8 %sigil, 37
+  %start = add iptr %lo, 1
+  %nonempty = icmp ult iptr %start, %hi
+  %prefix = and i1 %percent, %nonempty
+  br %prefix, bb_first, bb_no
+bb_first:
+  %b = call @byte(%start)
+  %d0 = icmp uge i8 %b, 48
+  %d9 = icmp ule i8 %b, 57
+  %digit = and i1 %d0, %d9
+  %apostrophe = icmp eq i8 %b, 39
+  %bad_start = or i1 %digit, %apostrophe
+  br %bad_start, bb_no, bb_scan(%start)
+bb_scan(%at : iptr):
+  %done = icmp eq iptr %at, %hi
+  br %done, bb_yes, bb_char
+bb_char:
+  %step = call @word_size(%at)
+  %recognized = icmp ugt iptr %step, 0
+  %next = add iptr %at, %step
+  %within = icmp ule iptr %next, %hi
+  %ok = and i1 %recognized, %within
+  br %ok, bb_scan(%next), bb_no
+bb_yes:
+  ret(true)
+bb_no:
+  ret(false)
+}
+
+; The minus sign is a separate token. Underscores follow the shared lexer.
+fn @valid_integer(%lo : iptr, %hi : iptr) → (i1) {
+bb_entry:
+  %first = call @byte(%lo)
+  %next = add iptr %lo, 1
+  %second = call @byte(%next)
+  %zero = icmp eq i8 %first, 48
+  %lower_x = icmp eq i8 %second, 120
+  %upper_x = icmp eq i8 %second, 88
+  %x = or i1 %lower_x, %upper_x
+  %hex = and i1 %zero, %x
+  %after_prefix = add iptr %lo, 2
+  br %hex, bb_hex, bb_decimal
+bb_hex:
+  %hex_nonempty = icmp ult iptr %after_prefix, %hi
+  br %hex_nonempty, bb_scan(%after_prefix), bb_no
+bb_decimal:
+  %d0 = icmp uge i8 %first, 48
+  %d9 = icmp ule i8 %first, 57
+  %digit = and i1 %d0, %d9
+  %nonempty = icmp ult iptr %lo, %hi
+  %decimal_ok = and i1 %digit, %nonempty
+  br %decimal_ok, bb_scan(%lo), bb_no
+bb_scan(%at : iptr):
+  %done = icmp eq iptr %at, %hi
+  br %done, bb_yes, bb_char
+bb_char:
+  %b = call @byte(%at)
+  %lo_digit = icmp uge i8 %b, 48
+  %hi_digit = icmp ule i8 %b, 57
+  %is_digit = and i1 %lo_digit, %hi_digit
+  %under = icmp eq i8 %b, 95
+  %numeric = or i1 %is_digit, %under
+  %lo_a = icmp uge i8 %b, 97
+  %hi_f = icmp ule i8 %b, 102
+  %lower = and i1 %lo_a, %hi_f
+  %lo_A = icmp uge i8 %b, 65
+  %hi_F = icmp ule i8 %b, 70
+  %upper = and i1 %lo_A, %hi_F
+  %letter = or i1 %lower, %upper
+  %hex_letter = and i1 %hex, %letter
+  %valid = or i1 %numeric, %hex_letter
+  %following = add iptr %at, 1
+  br %valid, bb_scan(%following), bb_no
+bb_yes:
+  ret(true)
+bb_no:
+  ret(false)
+}
+
+; Token spans keep names, strings, and notes intact while locating bindings.
+; The emitted Core is checked with the shared grammar by lemmy0.
+fn @next() → () {
+bb_entry:
+  %pp = addr @position
+  %bp = addr @begin
+  %ep = addr @end
+  %pos = load iptr, %pp
+  %lp = addr @length
+  %input_length = load iptr, %lp
+  jmp bb_skip(%pos)
+bb_skip(%i : iptr):
+  %c = call @byte(%i)
+  %sp = icmp eq i8 %c, 32
+  %tab = icmp eq i8 %c, 9
+  %nl = icmp eq i8 %c, 10
+  %cr = icmp eq i8 %c, 13
+  %ws0 = or i1 %sp, %tab
+  %line_ws = or i1 %cr, %nl
+  %ws = or i1 %ws0, %line_ws
+  %inc = add iptr %i, 1
+  br %ws, bb_skip(%inc), bb_note
+bb_note:
+  %comment = icmp eq i8 %c, 59
+  br %comment, bb_comment(%inc), bb_anchor
+bb_anchor:
+  %anchor_first = icmp eq i8 %c, 226
+  br %anchor_first, bb_anchor_check, bb_start
+bb_anchor_check:
+  %anchor_second = call @byte(%inc)
+  %third_index = add iptr %i, 2
+  %anchor_third = call @byte(%third_index)
+  %second_ok = icmp eq i8 %anchor_second, 154
+  %third_ok = icmp eq i8 %anchor_third, 147
+  %anchor_ok = and i1 %second_ok, %third_ok
+  %anchor_text = add iptr %i, 3
+  br %anchor_ok, bb_anchor_scan(%anchor_text), bb_start
+bb_anchor_scan(%target : iptr):
+  %anchor_char = call @byte(%target)
+  %target_more = call @anchor_byte(%anchor_char)
+  %target_next = add iptr %target, 1
+  br %target_more, bb_anchor_scan(%target_next), bb_skip(%target)
+bb_comment(%j : iptr):
+  %cb = call @byte(%j)
+  %ceof = icmp uge iptr %j, %input_length
+  %cnl = icmp eq i8 %cb, 10
+  %stop = or i1 %ceof, %cnl
+  %jn = add iptr %j, 1
+  br %stop, bb_skip(%j), bb_comment(%jn)
+bb_start:
+  store iptr %i, %bp
+  %eof = icmp uge iptr %i, %input_length
+  br %eof, bb_finish(%i), bb_check_zero
+bb_check_zero:
+  %zero_byte = icmp eq i8 %c, 0
+  br %zero_byte, bb_invalid, bb_classify
+bb_classify:
+  %quote = icmp eq i8 %c, 34
+  br %quote, bb_quote, bb_name
+bb_quote:
+  %q2 = call @byte(%inc)
+  %q3at = add iptr %inc, 1
+  %q3 = call @byte(%q3at)
+  %q2yes = icmp eq i8 %q2, 34
+  %q3yes = icmp eq i8 %q3, 34
+  %triple = and i1 %q2yes, %q3yes
+  %raw_start = add iptr %q3at, 1
+  br %triple, bb_raw(%raw_start), bb_string(%inc)
+bb_raw(%r : iptr):
+  %rb = call @byte(%r)
+  %rend = icmp uge iptr %r, %input_length
+  br %rend, bb_invalid, bb_raw_check
+bb_raw_check:
+  %rn = add iptr %r, 1
+  %rn2 = add iptr %r, 2
+  %rb2 = call @byte(%rn)
+  %rb3 = call @byte(%rn2)
+  %rq1 = icmp eq i8 %rb, 34
+  %rq2 = icmp eq i8 %rb2, 34
+  %rq3 = icmp eq i8 %rb3, 34
+  %rq12 = and i1 %rq1, %rq2
+  %raw_closed = and i1 %rq12, %rq3
+  %raw_end = add iptr %r, 3
+  br %raw_closed, bb_finish(%raw_end), bb_raw(%rn)
+bb_name:
+  %step = call @word_size(%i)
+  %word = icmp ugt iptr %step, 0
+  %ssa = icmp eq i8 %c, 37
+  %sym = icmp eq i8 %c, 64
+  %sigil = or i1 %ssa, %sym
+  br %sigil, bb_scan(%inc), bb_plain_name
+bb_plain_name:
+  br %word, bb_scan(%i), bb_finish(%inc)
+bb_scan(%k : iptr):
+  %name_step = call @word_size(%k)
+  %more = icmp ugt iptr %name_step, 0
+  %kn = add iptr %k, %name_step
+  br %more, bb_scan(%kn), bb_finish(%k)
+bb_string(%s : iptr):
+  %sb = call @byte(%s)
+  %seof = icmp uge iptr %s, %input_length
+  br %seof, bb_invalid, bb_string_byte
+bb_string_byte:
+  %sn = add iptr %s, 1
+  %closed = icmp eq i8 %sb, 34
+  br %closed, bb_finish(%sn), bb_escape
+bb_escape:
+  %slash = icmp eq i8 %sb, 92
+  br %slash, bb_escaped, bb_string(%sn)
+bb_escaped:
+  %eeof = icmp uge iptr %sn, %input_length
+  %en = add iptr %sn, 1
+  br %eeof, bb_invalid, bb_string(%en)
+bb_finish(%end : iptr):
+  store iptr %end, %ep
+  store iptr %end, %pp
+  ret()
+bb_invalid:
+  call @fail()
+  trap
+}
+
+fn @expect(%wanted : i8) → () {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %len = sub iptr %hi, %lo
+  %one = icmp eq iptr %len, 1
+  %b = call @byte(%lo)
+  %same = icmp eq i8 %b, %wanted
+  %ok = and i1 %one, %same
+  br %ok, bb_done, bb_fail
+bb_done:
+  call @next()
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Integer let bindings and slots accept a numeric literal or SSA RHS.
+; Arithmetic and the remaining rung-one constructs are added in later rounds.
+; Within this production, LF continues before ':' and after '=' or '-';
+; the other interior token boundaries must stay on one line.
+fn @binding(%slot : i1) → () {
+bb_entry:
+  %pp = addr @position
+  %keyword_end = load iptr, %pp
+  call @next()
+  %bp = addr @begin
+  %ep = addr @end
+  %dest = load iptr, %bp
+  %dest_end = load iptr, %ep
+  %ssa = call @valid_ssa(%dest, %dest_end)
+  %same_line = call @same_line(%keyword_end, %dest)
+  %valid_destination = and i1 %ssa, %same_line
+  br %valid_destination, bb_destination, bb_fail
+bb_destination:
+  call @token()
+  %assign = addr @assign
+  call @append(%assign, 3)
+  call @next()
+  %colon_end = load iptr, %ep
+  call @expect(58)
+  %tylo = load iptr, %bp
+  %tyhi = load iptr, %ep
+  %first = call @byte(%tylo)
+  %integer = icmp eq i8 %first, 105
+  %type_line = call @same_line(%colon_end, %tylo)
+  %type_ok = and i1 %integer, %type_line
+  br %type_ok, bb_value, bb_fail
+bb_value:
+  call @next()
+  %equals_begin = load iptr, %bp
+  %equals_line = call @same_line(%tyhi, %equals_begin)
+  br %equals_line, bb_equals, bb_fail
+bb_equals:
+  call @expect(61)
+  %vlo = load iptr, %bp
+  %vfirst = call @byte(%vlo)
+  %vssa = icmp eq i8 %vfirst, 37
+  br %vssa, bb_copy, bb_literal
+bb_copy:
+  %copy_end = load iptr, %ep
+  %copy_valid = call @valid_ssa(%vlo, %copy_end)
+  br %copy_valid, bb_valid_copy, bb_fail
+bb_valid_copy:
+  br %slot, bb_stack, bb_add
+bb_add:
+  %add = addr @kw_add
+  call @append(%add, 3)
+  jmp bb_emit
+bb_literal:
+  %d0 = icmp uge i8 %vfirst, 48
+  %d9 = icmp ule i8 %vfirst, 57
+  %digit = and i1 %d0, %d9
+  %minus = icmp eq i8 %vfirst, 45
+  br %minus, bb_negative, bb_unsigned
+bb_negative:
+  call @next()
+  %negative_lo = load iptr, %bp
+  %negative_first = call @byte(%negative_lo)
+  %nd0 = icmp uge i8 %negative_first, 48
+  %nd9 = icmp ule i8 %negative_first, 57
+  %ndigit = and i1 %nd0, %nd9
+  br %ndigit, bb_constant, bb_fail
+bb_unsigned:
+  br %digit, bb_constant, bb_fail
+bb_constant:
+  %number_begin = load iptr, %bp
+  %number_end = load iptr, %ep
+  %number_valid = call @valid_integer(%number_begin, %number_end)
+  br %number_valid, bb_valid_constant, bb_fail
+bb_valid_constant:
+  br %slot, bb_stack, bb_const
+bb_const:
+  %const = addr @kw_const
+  call @append(%const, 5)
+  jmp bb_emit
+bb_stack:
+  %value_end = load iptr, %ep
+  %alloca = addr @kw_alloca
+  %stack_space = addr @space
+  %store = addr @newline_store
+  %stack_comma = addr @comma
+  call @append(%alloca, 6)
+  call @append(%stack_space, 1)
+  call @span(%tylo, %tyhi)
+  call @append(%store, 8)
+  call @append(%stack_space, 1)
+  call @span(%tylo, %tyhi)
+  call @append(%stack_space, 1)
+  call @span(%vlo, %value_end)
+  call @append(%stack_comma, 2)
+  call @span(%dest, %dest_end)
+  ret()
+bb_emit:
+  %vhi = load iptr, %ep
+  %space = addr @space
+  call @append(%space, 1)
+  call @span(%tylo, %tyhi)
+  call @append(%space, 1)
+  call @span(%vlo, %vhi)
+  br %vssa, bb_suffix, bb_done
+bb_suffix:
+  %comma = addr @comma
+  %zero = addr @zero
+  call @append(%comma, 2)
+  call @append(%zero, 1)
+  jmp bb_done
+bb_done:
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+export "main" fn @main() → (i32) {
+bb_entry:
+  %source_slot = addr @source
+  %source = call @map(4096)
+  store ptr %source, %source_slot
+  %output_slot = addr @output
+  %output = call @map(4096)
+  store ptr %output, %output_slot
+  %lp = addr @length
+  %cap_slot = addr @source_capacity
+  %source_nil = icmp eq ptr %source, null
+  %output_nil = icmp eq ptr %output, null
+  %no_memory = or i1 %source_nil, %output_nil
+  br %no_memory, bb_fail, bb_read(0)
+bb_read(%total : iptr):
+  %needed = add iptr %total, 1
+  call @reserve(%source_slot, %cap_slot, %total, %needed)
+  %capacity = load iptr, %cap_slot
+  %room = sub iptr %capacity, %total
+  %input = load ptr, %source_slot
+  %dest = ptradd %input, %total
+  %n = call @read(0, %dest, %room)
+  %bad = icmp slt i64 %n, 0
+  br %bad, bb_fail, bb_result
+bb_result:
+  %eof = icmp eq i64 %n, 0
+  %sum = add iptr %total, %n
+  br %eof, bb_ready, bb_read(%sum)
+bb_ready:
+  store iptr %total, %lp
+  jmp bb_start
+bb_start:
+  %bp = addr @begin
+  %ep = addr @end
+  %let = addr @kw_let
+  %slot_word = addr @kw_slot
+  jmp bb_scan(0)
+bb_scan(%previous : iptr):
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  call @span(%previous, %lo)
+  %finished = icmp eq iptr %lo, %hi
+  br %finished, bb_flush, bb_keyword
+bb_keyword:
+  %let_binding = call @equal(%let, 3)
+  %slot_binding = call @equal(%slot_word, 4)
+  %binding = or i1 %let_binding, %slot_binding
+  br %binding, bb_possible_binding, bb_ordinary
+bb_possible_binding:
+  call @next()
+  %following = load iptr, %bp
+  %fbyte = call @byte(%following)
+  %ssa = icmp eq i8 %fbyte, 37
+  %position_slot = addr @position
+  store iptr %hi, %position_slot
+  br %ssa, bb_bind, bb_ordinary
+bb_bind:
+  call @binding(%slot_binding)
+  %after = load iptr, %ep
+  jmp bb_scan(%after)
+bb_ordinary:
+  call @span(%lo, %hi)
+  jmp bb_scan(%hi)
+bb_flush:
+  %up = addr @used
+  %out_slot = addr @output
+  %out = load ptr, %out_slot
+  %count = load iptr, %up
+  jmp bb_write(%out, %count)
+bb_write(%p : ptr, %left : iptr):
+  %empty = icmp eq iptr %left, 0
+  br %empty, bb_finish, bb_output
+bb_output:
+  %written = call @write(1, %p, %left)
+  %error = icmp sle i64 %written, 0
+  br %error, bb_fail, bb_advance
+bb_advance:
+  %np = ptradd %p, %written
+  %remaining = sub iptr %left, %written
+  jmp bb_write(%np, %remaining)
+bb_finish:
+  ret(0)
+bb_fail:
+  call @fail()
+  trap
+}

@@ -3506,6 +3506,8 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_parallel_outputs(void) { return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_map_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_registry_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_seed_accepts_demand(LemVal s) { (void)s; return lem_mk_bool(0); }\n\n");
 
   fputs(
     "static inline LemVal c99_bits(uint64_t bw, uint64_t u) {\n"
@@ -5111,6 +5113,8 @@ static LemVal gen_core_program(uint64_t pw) {
 }
 
 #include "bootstrap/lemmy0_stream_checks.h"
+#include "bootstrap/lemmy0_lowering_checks.h"
+#include "bootstrap/lemmy0_seed_checks.h"
 
 static LemVal run_c99_alloc_failure(LemVal tcfg, LemVal prog, int metadata) {
   const char *cc = getenv("CC");

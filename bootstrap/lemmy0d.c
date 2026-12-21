@@ -105,6 +105,7 @@ typedef struct Tok {
   char *text;
   const char *file;
   int line;
+  size_t string_length;
 } Tok;
 
 typedef struct TokVec {
@@ -166,6 +167,7 @@ static void lex_file(const char *path, TokVec *raw) {
   while (i < n) {
     unsigned char c = (unsigned char)src[i];
     Tok tk;
+    tk.string_length = 0;
     tk.file = path;
     tk.line = line;
 
@@ -272,6 +274,7 @@ static void lex_file(const char *path, TokVec *raw) {
       i += 3u;
       tk.kind = TK_STR;
       tk.text = sb.data ? sb.data : xstrdup("");
+      tk.string_length = sb.len;
       tv_push(raw, tk);
       continue;
     }
@@ -300,7 +303,7 @@ static void lex_file(const char *path, TokVec *raw) {
             buf_put(&sb, (const char *)&bv, 1u);
             i += 2u;
           } else {
-            buf_put(&sb, src + i, 1u);
+            lex_error(path, line, "invalid string escape");
           }
           i++;
         } else {
@@ -312,6 +315,7 @@ static void lex_file(const char *path, TokVec *raw) {
       i++;
       tk.kind = TK_STR;
       tk.text = sb.data ? sb.data : xstrdup("");
+      tk.string_length = sb.len;
       tv_push(raw, tk);
       continue;
     }
@@ -567,6 +571,7 @@ typedef struct Pat Pat;
 struct Pat {
   PatKind kind;
   char *text;
+  size_t string_length;
   Pat **subs;
   size_t nsubs;
 };
@@ -610,6 +615,7 @@ struct Expr {
   const char *file;
   int line;
   char *op;           /* var name, field name, method name, unop/binop, rec type */
+  size_t string_length;
   Expr *a;
   Expr *b;
   Expr *c;
@@ -817,7 +823,7 @@ typedef struct Parser {
   size_t pos;
 } Parser;
 
-static Tok p_eof_tok = { TK_EOF, "", "<eof>", 0 };
+static Tok p_eof_tok = { TK_EOF, "", "<eof>", 0, 0 };
 
 static const Tok *p_peek(const Parser *p, size_t off) {
   if (p->pos + off >= p->len) return &p_eof_tok;
@@ -1090,7 +1096,8 @@ static Pat *parse_pat_atom(Parser *p) {
   }
   if (t->kind == TK_STR) {
     pt->kind = PK_STR;
-    pt->text = xstrdup(t->text);
+    pt->text = xstrndup(t->text, t->string_length);
+    pt->string_length = t->string_length;
     p->pos++;
     return pt;
   }
@@ -1242,7 +1249,8 @@ static Expr *parse_atom(Parser *p) {
   }
   if (t->kind == TK_STR) {
     Expr *e = new_expr(EK_STR, p);
-    e->op = xstrdup(t->text);
+    e->op = xstrndup(t->text, t->string_length);
+    e->string_length = t->string_length;
     p->pos++;
     return e;
   }
@@ -2377,10 +2385,11 @@ static void emit_mangled(Buf *b, const char *s) {
   }
 }
 
-static void emit_c_str(Buf *b, const char *s) {
+static void emit_c_str_n(Buf *b, const char *s, size_t length) {
+  size_t i;
   buf_puts(b, "\"");
-  while (*s) {
-    unsigned char c = (unsigned char)*s++;
+  for (i = 0; i < length; i++) {
+    unsigned char c = (unsigned char)s[i];
     if (c == '"') buf_puts(b, "\\\"");
     else if (c == '\\') buf_puts(b, "\\\\");
     else if (c == '\n') buf_puts(b, "\\n");
@@ -2389,6 +2398,10 @@ static void emit_c_str(Buf *b, const char *s) {
     else buf_put(b, (const char *)&c, 1u);
   }
   buf_puts(b, "\"");
+}
+
+static void emit_c_str(Buf *b, const char *s) {
+  emit_c_str_n(b, s, strlen(s));
 }
 
 typedef struct CodeGen {
@@ -2509,9 +2522,9 @@ static void emit_pat_cond(Buf *out, const Pat *pt, const char *val_c) {
       buf_puts(out, "))");
       break;
     case PK_STR:
-      buf_printf(out, "lem_val_eq((%s), lem_mk_str(", val_c);
-      emit_c_str(out, pt->text);
-      buf_puts(out, "))");
+      buf_printf(out, "lem_val_eq((%s), lem_mk_str_n(", val_c);
+      emit_c_str_n(out, pt->text, pt->string_length);
+      buf_printf(out, ", %luu))", (unsigned long)pt->string_length);
       break;
     case PK_SYMLIT:
       buf_printf(out, "((%s).tag == LEM_SYM && (%s).v.sym == lem_intern_sym(", val_c, val_c);
@@ -2649,7 +2662,7 @@ static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
       buf_puts(&res, ")");
       return res.data;
     case EK_STR: {
-      size_t slen = strlen(e->op);
+      size_t slen = e->string_length;
       if (slen > 256u) {
         size_t tid = cg_fresh(cg), si;
         buf_printf(stmts, "static const char _sb_%lu[%luu] = {", (unsigned long)tid, (unsigned long)(slen + 1u));
@@ -2662,7 +2675,7 @@ static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
         return res.data;
       }
       buf_printf(&res, "lem_mk_str_n(");
-      emit_c_str(&res, e->op);
+      emit_c_str_n(&res, e->op, slen);
       buf_printf(&res, ", %luu)", (unsigned long)slen);
       return res.data;
     }

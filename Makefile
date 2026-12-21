@@ -21,11 +21,13 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_parser.demand \
 	lemmyi/check/bootstrap_build.demand \
 	lemmyi/check/bootstrap_allocations.demand \
-	lemmyi/check/bootstrap_lexer.demand
+	lemmyi/check/bootstrap_lexer.demand \
+	lemmyi/check/bootstrap_literals.demand \
+	lemmyi/check/bootstrap_lemmy1.demand
 
 .PHONY: all check check-streams clean
 
-all: build/lemmy0d build/lemmy0
+all: build/lemmy0d build/lemmy0 build/lemmy1
 
 build/lemmy0d: bootstrap/lemmy0d.c
 	@mkdir -p build
@@ -41,8 +43,14 @@ build/lemmyi_gen.h: build/lemmyi_gen.c
 build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
 
-build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(CFLAGS) -I. bootstrap/lemmy0_driver.c build/lemmyi_gen.o -o build/lemmy0
+
+build/lemmy1.c: bootstrap/lemmy1.core build/lemmy0
+	./build/lemmy0 bootstrap/lemmy1.core -o $@
+
+build/lemmy1: build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. build/lemmy1.c build/lemmyi_gen.o -o $@
 
 check: all
 	./build/lemmy0 --check-demands

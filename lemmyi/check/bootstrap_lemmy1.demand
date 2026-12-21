@@ -1,0 +1,163 @@
+; The first incremental rung lowers integer bindings and slots over byte streams.
+; Other Stage-1 constructs are not yet implemented. The host observation
+; includes stdout and process status from the built bootstrap/lemmy1.core.
+demand fn @lower_lemmy1(source : String) → (res : (String × Int)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+; Lowering a signed literal and a subsequent SSA binding preserves execution.
+; Annotations and continued lines may separate tokens inside the binding.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    let ⚓@main %α' : i32 = - ⚓@main
+      17
+    let %β' : i32 = %α'
+    %result = add i32 %β', 59
+    ret(%result)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; A slot initialized from an SSA value has mutable stack storage.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    let %start : i32 = 17
+    slot %p : i32 = %start
+    %a = load i32, %p
+    %next = add i32 %a, 25
+    store i32 %next, %p
+    %answer = load i32, %p
+    ret(%answer)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Narrow signed and wide integer initializers retain their type and bits.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    slot %narrow : i8 = -1
+    slot %wide : i128 = 1267650600228229401496703205376
+    %n = load i8, %narrow
+    %n_ok = icmp eq i8 %n, -1
+    %w = load i128, %wide
+    %w_ok = icmp eq i128 %w, 1267650600228229401496703205376
+    %ok = and i1 %n_ok, %w_ok
+    br %ok, success, failure
+  success:
+    ret(42)
+  failure:
+    ret(1)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; The slot keyword is also a valid raw Core label and quoted content.
+demand (let source = """
+  global @name : [4 × i8] const = "slot"
+  export "main" fn @main() → (i32) {
+  slot:
+    ret(42)
+  }
+"""
+  @lower_lemmy1(source) == (source, 0))
+  needs 🎲
+
+; Raw Core stays byte-identical, even when a label is a rung-one keyword.
+demand (let source = """
+  ; let %hidden : i32 = 99
+  export "main" fn @main() → (i32) {
+  let:
+    %x = const i32 42
+    ret(%x)
+  }
+"""
+  @lower_lemmy1(source) == (source, 0))
+  needs 🎲
+
+; Triple-quoted strings may contain isolated quotes and binding-like text.
+; Normal strings may contain escaped quotes. Neither is lowered as code.
+demand (let source = "global @raw : [22 × i8] const = \"\"\"\na\"let %x : i32 = 7\"tail\"\"\"\nglobal @quoted : [20 × i8] const = \"a\\\"let %x : i32 = 7\\\"b\"\n"
+  @lower_lemmy1(source) == (source, 0))
+  needs 🎲
+
+; Both input and output storage grow beyond their initial 4096 bytes.
+demand (let source = ";" ++ String.fromBytes(List.range(20000).map(fun (i : Nat) ⇒ 97 + i mod 26)) ++ "\n"
+  @lower_lemmy1(source) == (source, 0))
+  needs 🎲
+
+; CR is whitespace inside bindings, and hexadecimal spelling is preserved.
+demand (let lowered = @lower_lemmy1("let\x0d%x\x0d:\x0di32\x0d=\x0d0x2a\nlet %y : i32 = %x\n")
+  lowered == ("%x = const i32 0x2a\n%y = add i32 %x, 0\n", 0))
+  needs 🎲
+
+; An adjacent anchor ends an identifier; its UTF-8 bytes are not name bytes.
+demand @lower_lemmy1("let⚓@main %α' : i32 = 42\n") == ("%α' = const i32 42\n", 0)
+  needs 🎲
+
+; Expanding many bindings must grow output independently of input storage.
+demand (let source = List.range(1000).foldl(fun (acc : String, i : Nat) ⇒ acc ++ "let%x:i32=42\n", "")
+  let expected = List.range(1000).foldl(fun (acc : String, i : Nat) ⇒ acc ++ "%x = const i32 42\n", "")
+  @lower_lemmy1(source) == (expected, 0))
+  needs 🎲
+
+; Zero bytes in strings and notes are content, not an end-of-input sentinel.
+demand (let source = ";before\x00after\nglobal @normal : [1 × i8] const = \"\x00\"\nglobal @raw : [1 × i8] const = \"\"\"\x00\"\"\"\n"
+  @lower_lemmy1(source) == (source, 0))
+  needs 🎲
+
+; Missing binding values, unterminated strings, and zero bytes outside tokens fail.
+demand @lower_lemmy1("let %x : i32 =").2 == 1 ∧
+       @lower_lemmy1("\"unclosed").2 == 1 ∧
+       @lower_lemmy1("\"\"\"unclosed").2 == 1 ∧
+       @lower_lemmy1("let %x : i32 = 1\x00").2 == 1
+  needs 🎲
+
+; Lowering must not erase a significant newline to make invalid source valid.
+demand (let source = "export \"main\" fn @main() → (i32) {\nentry:\nlet\n%x:i32=42\nret(%x)\n}\n"
+  ¬accepts_lemmy(source) ∧ @lower_lemmy1(source).2 == 1)
+  needs 🎲
+
+; Neither ':' nor a type name permits a trailing-line continuation here.
+demand @lower_lemmy1("let %x :\ni32 = 42\n").2 == 1 ∧
+       @lower_lemmy1("let %x : i32\n= 42\n").2 == 1 ∧
+       @lower_lemmy1("slot ; note\n%p : i32 = 42\n").2 == 1
+  needs 🎲
+
+; A leading ':' and trailing '=' or '-' do permit continuation.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    let %x
+      : i32 =
+      -
+      17
+    %answer = add i32 %x, 59
+    ret(%answer)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Destination and RHS tokens must be complete, including sigils and hex digits.
+demand ["let %x:i32=%", "let %x:i32=0x", "let %:i32=42",
+        "let %1:i32=42", "let %x:i32=%1", "let %x:i32=-0x",
+        "let %x:i32=12bad", "slot %p:i32=0xQ"].all(
+  fun (source : String) ⇒ @lower_lemmy1(source).2 == 1)
+  needs 🎲
