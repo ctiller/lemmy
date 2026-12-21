@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 7 ?
+  if (system(mode == 8 ?
+      "(./build/lemmy2-headers-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 7 ?
       "(./build/lemmy2-arch-expressions-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 6 ?
@@ -341,6 +344,10 @@ LemVal lem_demand_fn_read_core_terminator_lemmy2(LemVal source) {
 }
 LemVal lem_demand_fn_read_core_instruction_lemmy2(LemVal source) {
   return lex2_syntax_events(source, 6, 42, 14);
+}
+
+LemVal lem_demand_fn_read_core_header_lemmy2(LemVal source) {
+  return lex2_syntax_events(source, 8, 3, 19);
 }
 
 #endif

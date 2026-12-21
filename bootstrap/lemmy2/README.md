@@ -1,9 +1,9 @@
 # Stage 2 implementation
 
 The scanner, delimiter reader, type/initializer/declaration/architecture-expression indexes, and
-instruction/terminator parsers start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+instruction/terminator/header parsers start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: block/function and higher-stratum parsing, elaboration, evidence checking,
+yet: block/function bodies and higher-stratum parsing, elaboration, evidence checking,
 and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
@@ -376,4 +376,55 @@ then one tag byte and eight 64-bit fields per token.
 ```sh
 make build/lemmy2-arch-expressions-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_arch_expressions.demand
+```
+
+`headers.lemmy1` parses complete function, block, and architecture-definition
+headers from `01-core.md` §1.1. `@head.parse(count, kinds, spans, text, mates,
+types, begin, limit, events)` borrows the reader and type tables for the same
+balanced, normalized view. Function and architecture headers exclude body
+braces; block headers include their final colon. This pass does not parse
+bodies or choose continuation semantics.
+
+The result is `(tag, used)`, with function=1, block=2, architecture=3. Failure
+returns `(0, 0)`; discard partial event bytes. It requires exactly `[begin,
+limit)`; invalid or empty bounds fail before buffer access. The caller supplies
+a disjoint aligned `{iptr role, iptr token_id}` array with `limit - begin`
+records, also disjoint from borrowed input. All storage must fit the target
+address space. Inputs are preserved, output is reusable, and IDs address the
+full view even when `begin` is nonzero.
+
+Events are ordered, distinct token references. Roles reuse type=1, symbol=7,
+SSA binder=8, list opener=12, and ABI=14, and add:
+
+| Role | Token reference |
+| --- | --- |
+| 15 | Exported name string |
+| 16 | Inline attribute value (`always` or `never`) |
+| 17 | Block label |
+| 18 | Cold attribute |
+| 19 | Architecture path's first identifier |
+
+Parameter and result lists retain openers even when empty. Each parameter
+emits its SSA binder followed by its type root; results emit type roots.
+Existing type tables retain nested structure. Architecture paths can have
+arbitrarily many or long identifiers, subject to caller storage, with the
+same dotted-name physical-line check as the grammar. The input retains their
+full spelling. Repeated inline attributes preserve their order. Export name
+`"C"` alone has no ABI marker; decoded `"C"` followed by another string does.
+Keyword-shaped block labels remain valid identifiers.
+
+The parser reuses declaration parameter validation and instruction type-list
+parsing. It uses fixed local scratch without recursive parsing, allocation,
+or external calls. Name resolution, duplicate binders, type/layout checks,
+and attribute policy remain separate semantic work.
+
+The [header demands](../../lemmyi/check/bootstrap_lemmy2_headers.demand) append
+fixed bodies to compare headers against the existing grammar productions,
+check exact event references, and exercise deep/wide inputs. Its stream
+adapter shares the instruction adapter's protocol, effects, guards, size
+limit, and rejection codes; the tag word identifies the header kind.
+
+```sh
+make build/lemmy2-headers-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_headers.demand
 ```
