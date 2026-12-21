@@ -1,0 +1,287 @@
+; Rung-1 record names specify layouts; field assignments use those layouts.
+; These observations execute the built lowerer and its resulting Core.
+def record_program_exits(source : String, code : Int) → Bool / { Sys, Alloc, Oom } {
+  let lowered = @lower_lemmy1_quick(source)
+  accepts_lemmy(source) ∧ lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(code))
+  })
+}
+
+; Array element pointers retain record identity. Different widths and layout
+; padding make a wrong field ordinal or inferred RHS width observable.
+demand record_program_exits("""
+  struct Row { flag : i8, count : i32, offset : iptr, tail : i16 }
+  export "main" fn @main() → (i32) {
+  entry:
+    %rows = alloca [2 × Row]
+    store [2 × Row] zero, %rows
+    %row = elemptr [2 × Row], %rows, 1
+    %row.flag = 7
+    %row.count = 11
+    %row.offset = 19
+    %row.tail = 5
+    %a = fieldptr Row, %row, 0
+    %b = fieldptr Row, %row, 1
+    %c = fieldptr Row, %row, 2
+    %d = fieldptr Row, %row, 3
+    %av = load i8, %a
+    %bv = load i32, %b
+    %cv = load iptr, %c
+    %dv = load i16, %d
+    %ai = zext i8 %av to i32
+    %ci = trunc iptr %cv to i32
+    %di = zext i16 %dv to i32
+    return(((%ai + %bv) + (%ci + %di)))
+  }
+""", 42) needs 🎲
+
+; Record declarations accept field-list newlines, anchors, and a trailing
+; comma. Expansion must not carry the next field's name into the Core type.
+demand record_program_exits("""
+  struct Position {
+    first : i32
+    ⚓@main last : i32,
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca Position
+    %p.first = 17
+    %p.last = 42
+    %last = fieldptr Position, %p, 1
+    %answer = load i32, %last
+    return(%answer)
+  }
+""", 42) needs 🎲
+
+; A later record can occur inside arrays and anonymous aggregate fields.
+demand record_program_exits("""
+  struct Outer { rows : [2 × Inner], more : {Inner, i8} }
+  struct Inner { value : i32 }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca Outer
+    store Outer zero, %p
+    %rows = fieldptr Outer, %p, 0
+    %row = elemptr [2 × Inner], %rows, 1
+    %row.value = 42
+    %v = fieldptr Inner, %row, 0
+    %answer = load i32, %v
+    return(%answer)
+  }
+""", 42) needs 🎲
+
+; Type names also work in globals, signatures, block parameters, and function
+; pointer types. Value names and raw opcodes with that spelling stay intact.
+demand record_program_exits("""
+  struct add { value : i32 }
+  global @add : add const = {40}
+  global @fp : fnptr (add) → (add) const = @identity
+  fn @identity(%x : add) → (add) {
+  add:
+    ret(%x)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = addr @add
+    %x = load add, %p
+    %y = call @identity(%x)
+    jmp add(%y)
+  add(%v : add):
+    %a = extractvalue add %v, 0
+    %answer = add i32 %a, 2
+    return(%answer)
+  }
+""", 42) needs 🎲
+
+; Reusing a local pointer spelling in another function cannot reuse its
+; layout. Store is a valid block/edge name, not always an instruction word.
+demand record_program_exits("""
+  struct First { answer : i32, unused : i8 }
+  struct Second { unused : i8, answer : i32 }
+  fn @one() → (i32) {
+  entry:
+    %p = alloca First
+    %p.answer = 17
+    %a = fieldptr First, %p, 0
+    %v = load i32, %a
+    ret(%v)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca Second
+    %p.answer = (@one() + 25)
+    br true,
+      store,
+      wrong
+  wrong:
+    ret(1)
+  store:
+    %a = fieldptr Second, %p, 1
+    %v = load i32, %a
+    ret(%v)
+  }
+""", 42) needs 🎲
+
+; Unknown fields and pointers reject; the assigned value is not a source of
+; pointee-type information. Unknown or cyclic layouts also reject.
+demand [
+  "struct R { x : i32 }\nfn @f(%p : ptr) → () {\ne:\n%p.x = 1\nret()\n}",
+  "struct R { x : i32 }\nfn @f() → () {\ne:\n%p = alloca R\n%p.y = 1\nret()\n}",
+  "struct R { x : Missing }", "struct R { x : R }",
+  "struct R { x : S }\nstruct S { x : R }",
+  "struct R { x : i32, x : i8 }", "struct R {}\nstruct R {}",
+  "struct 7Bad { x : i32 }", "struct R { 7bad : i32 }",
+  "struct\nR { x : i32 }", "struct R { x :\ni32 }",
+  "struct fn { x : i32 }\nfn @f() → () {\ne:\n%p = alloca fn\nret()\n}"
+].all(fun (s : String) ⇒ @lower_lemmy1_quick(s).2 == 1) needs 🎲
+
+; Physical LF does not join a field projection or its assignment operator.
+; LF after '=' is a continuation and remains accepted.
+demand ["%p\n.x = 1", "%p.\nx = 1", "%p.x\n= 1"].all(fun (body : String) ⇒
+  @lower_lemmy1_quick("struct R { x : i32 }\nfn @f() → () {\ne:\n%p = alloca R\n" ++
+    body ++ "\nret()\n}").2 == 1) ∧
+  record_program_exits("struct R { x : i32 }\nexport \"main\" fn @main() → (i32) {\ne:\n" ++
+    "%p = alloca R\n%p.x =\n42\n%a = fieldptr R, %p, 0\n%v = load i32, %a\nret(%v)\n}", 42) needs 🎲
+
+; A wide row uses field ordinals above one digit. Repeated writes use one
+; function-local pointer identity and remain within the quick-lowering guard.
+demand (let fields = List.range(16).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ", ") ++ "f" ++ String.fromBytes([97 + i]) ++ " : i32", "")
+  let source = "struct Wide { " ++ fields ++ " }\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n%p = alloca Wide\n" ++
+    List.range(300).foldl(fun (s : String, i : Nat) ⇒ s ++ "%p.fp = 42\n", "") ++
+    "%a = fieldptr Wide, %p, 15\n%v = load i32, %a\nret(%v)\n}"
+  record_program_exits(source, 42)) needs 🎲
+
+; Declaration keywords are context-sensitive: a raw architecture path can
+; contain struct. The path component must retain its spelling.
+demand record_program_exits("""
+  struct Named { value : i32 }
+  arch_def x86_64.struct.one(%x : i32) →
+    i32 { %x }
+  arch_def x86_64.avx2.struct(%x : i32) → i32 { %x }
+  fn @id(%v : Named) → (Named) { e: ret(%v) }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca Named
+    %p.value = 42
+    %value = load Named, %p
+    %copy = call @id(%value)
+    %answer = extractvalue Named %copy, 0
+    ret(%answer)
+  }
+""", 42) needs 🎲
+
+; Regression: a block's @cold attribute followed by ':' is not a global
+; type annotation. Enabling records must preserve ordinary Core headers.
+demand record_program_exits("""
+  struct Unused { value : i32 }
+  export "main" fn @main() → (i32) {
+  entry:
+    jmp final(42)
+  final(%value : i32) @cold:
+    ret(%value)
+  }
+""", 42) needs 🎲
+
+; Type-site expansion precedes binding/control recognition and signature
+; discovery. Keyword spellings in the type namespace retain their layout.
+demand record_program_exits("""
+  struct fn { value : i32 }
+  struct let { value : i32 }
+  fn @identity(%x : let) → (let) { e: ret(%x) }
+  fn @put(%p : ptr, %v : let) → () { e:
+    store let %v, %p
+    ret()
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca let
+    %p.value = @answer()
+    %v = load let, %p
+    %copy = call @identity(%v)
+    %result = extractvalue let %copy, 0
+    ret(%result)
+  }
+  fn @answer() → (i32) { e: ret(42) }
+""", 42) needs 🎲
+
+; Regression: packed declarations must lower too. Raw byte offsets observe
+; the five-byte stride, so expanding Pair to an unpacked layout cannot pass.
+; Forward references preserve packing inside a surrounding record's array.
+demand record_program_exits("""
+  struct Envelope { rows : [2 × Pair], tail : i8 }
+  packed struct Pair { small : i8, wide : i32 }
+  export "main" fn @main() → (i32) {
+  e:
+    %envelope = alloca Envelope
+    store Envelope zero, %envelope
+    %rows = fieldptr Envelope, %envelope, 0
+    %row = elemptr [2 × Pair], %rows, 1
+    %row.small = 7
+    %row.wide = 35
+    %small_ptr = ptradd %rows, 5
+    %wide_ptr = ptradd %rows, 6
+    %small = load i8, %small_ptr
+    %wide = load i32, %wide_ptr, align 1
+    %small32 = zext i8 %small to i32
+    return((%small32 + %wide))
+  }
+""", 42) needs 🎲
+
+; Regression: an unpacked row can inherit byte alignment from a packed
+; parent. Field stores must not assume the row's natural alignment.
+demand record_program_exits("""
+  packed struct Outer { tag : i8, rows : [2 × Row] }
+  struct Row { value : i32 }
+  export "main" fn @main() → (i32) {
+  e:
+    %outer = alloca Outer
+    store Outer zero, %outer
+    %rows = fieldptr Outer, %outer, 1
+    %row = elemptr [2 × Row], %rows, 1
+    %row.value = 42
+    %value_ptr = ptradd %outer, 5
+    %value = load i32, %value_ptr, align 1
+    ret(%value)
+  }
+""", 42) needs 🎲
+
+; Regression: explicit field alignment affects both byte offset and array
+; stride. The raw offset observes the second record's aligned value field.
+demand record_program_exits("""
+  struct Row { small : i8, value : i32 @align(16) }
+  export "main" fn @main() → (i32) {
+  e:
+    %rows = alloca [2 × Row]
+    store [2 × Row] zero, %rows
+    %row = elemptr [2 × Row], %rows, 1
+    %row.value = 42
+    %value_ptr = ptradd %rows, 48
+    %value = load i32, %value_ptr
+    ret(%value)
+  }
+""", 42) needs 🎲
+
+; Regression: insertvalue's aggregate result is not an integer inference
+; opcode, but its explicit type is still a record expansion site.
+demand record_program_exits("""
+  struct Row { other : i8, value : i32 }
+  export "main" fn @main() → (i32) {
+  e:
+    %row = insertvalue Row zero, 42, 1
+    %value = extractvalue Row %row, 1
+    ret(%value)
+  }
+""", 42) needs 🎲
+
+; Regression: comparisons discover the selected integer field's width
+; through a named layout, including packed layouts and an optional comma.
+demand ["i1", "i8", "i16", "i32", "i64", "i128", "iptr"].all(fun (width : String) ⇒
+  record_program_exits("struct Row { other : ptr, value : " ++ width ++ " }\n" ++
+    "packed struct Packed { other : i8, value : " ++ width ++ " }\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n" ++
+    "%row = const Row {null,1}\n%x = extractvalue Row %row, 1\n" ++
+    "%packed = const Packed {0,1}\n%y = extractvalue Packed, %packed, 1\n" ++
+    "if ((%x == 1) & (%y == 1)) { return(42) } else { return(1) }\n}", 42)) needs 🎲

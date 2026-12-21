@@ -1,4 +1,4 @@
-; Hand-written first-rung lowering for integer expressions, slots, and control.
+; Hand-written first-rung lowering for records, integer expressions, and control.
 ; This is an incremental Stage-1 implementation; other rung-one forms remain.
 ; Input and output are byte streams; the generated Core is checked by lemmy0.
 extern "read" fn @read(%fd : i32, %p : ptr, %n : i64) → (i64)
@@ -1295,16 +1295,26 @@ bb_count:
   jmp bb_kind
 bb_struct:
   %open = call @is(123)
-  br %open, bb_fields, bb_packed
+  br %open, bb_fields, bb_named_check
+bb_named_check:
+  %type_lo = load iptr, %bp
+  %record = call @r.site(%type_lo)
+  %named = icmp ne iptr %record, 0
+  br %named, bb_named, bb_packed
+bb_named:
+  call @next()
+  jmp bb_value(0, %record)
 bb_packed:
   ; The only remaining Core aggregate spelling is packed { ... }.
   call @next()
   %packed_open = call @is(123)
   br %packed_open, bb_fields, bb_unknown
 bb_fields:
-  %fields = load iptr, %pp
+  %field_start = load iptr, %pp
   call @skip_braces()
   call @next()
+  jmp bb_value(%field_start, 0)
+bb_value(%fields : iptr, %record_id : iptr):
   %comma = call @is(44)
   br %comma, bb_optional_comma, bb_operand
 bb_optional_comma:
@@ -1315,6 +1325,27 @@ bb_operand:
   call @next()
   call @expect(44)
   %index = call @field_index()
+  %record_field = icmp ne iptr %record_id, 0
+  br %record_field, bb_named_field, bb_anonymous_field
+bb_named_field:
+  %first = call @r.get(%record_id, 4)
+  %last = call @r.get(%record_id, 5)
+  %bytes = sub iptr %last, %first
+  %count = udiv iptr %bytes, 32
+  %in_range = icmp ult iptr %index, %count
+  br %in_range, bb_named_type, bb_unknown
+bb_named_type:
+  %row_offset = mul iptr %index, 32
+  %row_at = add iptr %first, %row_offset
+  %type_at = add iptr %row_at, 16
+  %buffer_slot = addr @r.fields
+  %buffer = load ptr, %buffer_slot
+  %type_ptr = ptradd %buffer, %type_at
+  %field_type = load iptr, %type_ptr
+  store iptr %field_type, %pp
+  call @next()
+  jmp bb_kind
+bb_anonymous_field:
   store iptr %fields, %pp
   call @next()
   jmp bb_field(%index)
@@ -1555,6 +1586,8 @@ bb_function_name:
   %head = and i1 %fn, %plain
   br %head, bb_function, bb_done
 bb_function:
+  %record_function = addr @r.function
+  store iptr %lo, %record_function
   call @reset_local_types()
   %pending_slot = addr @local_types_pending
   store i1 false, %pending_slot
@@ -1904,6 +1937,12 @@ bb_fail:
 ; those bytes directly, using the ordinary lexer for quoted strings so their
 ; braces and escaped quotes remain inert. Notes end at the next newline.
 fn @skip_braces() → () {
+e:
+  call @skip_group(123, 125)
+  ret()
+}
+
+fn @skip_group(%opening : i8, %closing : i8) → () {
 bb_entry:
   %pp = addr @position
   %start = load iptr, %pp
@@ -1939,8 +1978,8 @@ bb_note_byte:
   %after_note = add iptr %cursor, 1
   br %newline, bb_scan(%after_note, %depth), bb_note(%after_note)
 bb_brace:
-  %open = icmp eq i8 %byte, 123
-  %close = icmp eq i8 %byte, 125
+  %open = icmp eq i8 %byte, %opening
+  %close = icmp eq i8 %byte, %closing
   %more = add iptr %depth, 1
   %less = sub iptr %depth, 1
   %n0 = select i1 %open, iptr %more, %depth
@@ -1991,8 +2030,19 @@ bb_skip_symbol:
   %ignored_start, %ignored_end = call @symbol_span()
   jmp bb_scan
 bb_keyword:
+  %record_decl_id = call @r.declaration(%lo)
+  %record_declaration = icmp ne iptr %record_decl_id, 0
+  br %record_declaration, bb_skip_record, bb_fn_keyword
+bb_skip_record:
+  %record_end = call @r.get(%record_decl_id, 3)
+  store iptr %record_end, %pp
+  jmp bb_scan
+bb_fn_keyword:
   %fn = call @equal(%fn_text, 2)
-  br %fn, bb_name, bb_braces
+  %alias = call @r.site(%lo)
+  %not_alias = icmp eq iptr %alias, 0
+  %declaration = and i1 %fn, %not_alias
+  br %declaration, bb_name, bb_braces
 bb_braces:
   %open = call @is(123)
   br %open, bb_skip_body, bb_scan
@@ -3521,6 +3571,9 @@ bb_entry:
   %copied_slot = addr @copied
   %statement_slot = addr @at_statement
   %continuation_slot = addr @continues
+  %record_slot = addr @r.sites
+  %record_sites = load ptr, %record_slot
+  %has_records = icmp ne ptr %record_sites, null
   jmp bb_scan(0, false)
 bb_scan(%depth : iptr, %terminated : i1):
   %previous = load iptr, %copied_slot
@@ -3570,6 +3623,14 @@ bb_line:
   %old_start = load i1, %statement_slot
   %start = or i1 %old_start, %new_statement
   store i1 %start, %statement_slot
+  br %has_records, bb_alias_check, bb_classify
+bb_alias_check:
+  %site_offset = mul iptr %lo, 8
+  %site = ptradd %record_sites, %site_offset
+  %type_alias = load iptr, %site
+  %named_type = icmp ne iptr %type_alias, 0
+  br %named_type, bb_copy(%terminated, %type_alias), bb_classify
+bb_classify:
   ; Filter binding words before comparing their bytes. Most ordinary Core
   ; tokens cannot begin a surface binding or control statement.
   %three = icmp eq iptr %token_size, 3
@@ -3579,6 +3640,40 @@ bb_line:
   %maybe_let = and i1 %three, %l
   %maybe_slot = and i1 %four, %s
   %maybe_binding = or i1 %maybe_let, %maybe_slot
+  br %has_records, bb_record, bb_after_record
+bb_record:
+  %record_braces = addr @brace_depth
+  %record_depth = load iptr, %record_braces
+  %record_top = icmp eq iptr %record_depth, 0
+  br %record_top, bb_record_declaration, bb_record_assignment
+bb_record_declaration:
+  %struct_size = icmp eq iptr %token_size, 6
+  %struct_first = icmp eq i8 %token_byte, 115
+  %packed_first = icmp eq i8 %token_byte, 112
+  %record_first = or i1 %struct_first, %packed_first
+  %possible_struct = and i1 %struct_size, %record_first
+  br %possible_struct, bb_record_lookup, bb_after_record
+bb_record_lookup:
+  %record_id = call @r.declaration(%lo)
+  %struct = icmp ne iptr %record_id, 0
+  br %struct, bb_record_skip, bb_after_record
+bb_record_skip:
+  %record_end = call @r.get(%record_id, 3)
+  %record_position = addr @position
+  store iptr %record_end, %record_position
+  store iptr %record_end, %ep
+  store iptr %record_end, %copied_slot
+  jmp bb_scan(%depth, %terminated)
+bb_record_assignment:
+  %record_ssa = call @valid_ssa(%lo, %hi)
+  %record_lhs = and i1 %start, %record_ssa
+  br %record_lhs, bb_record_probe, bb_after_record
+bb_record_probe:
+  %assigned = call @r.assignment()
+  br %assigned, bb_record_consumed, bb_after_record
+bb_record_consumed:
+  br %terminated, bb_fail, bb_consumed(false)
+bb_after_record:
   br %maybe_binding, bb_binding_word, bb_assignment_check
 bb_binding_word:
   %let_text = addr @kw_let
@@ -3689,10 +3784,10 @@ bb_raw_terminator:
   %t4 = or i1 %t2, %become
   %term = or i1 %t3, %t4
   %now_terminated = or i1 %terminated, %term
-  jmp bb_copy(%now_terminated)
+  jmp bb_copy(%now_terminated, 0)
 bb_ordinary:
-  jmp bb_copy(%terminated)
-bb_copy(%was_terminated : i1):
+  jmp bb_copy(%terminated, 0)
+bb_copy(%was_terminated : i1, %copy_alias : iptr):
   %brace_slot = addr @brace_depth
   %brace_count = load iptr, %brace_slot
   %in_header = icmp eq iptr %brace_count, 0
@@ -3716,8 +3811,16 @@ bb_raw_declaration:
   store iptr %hi, %ep
   jmp bb_scoped
 bb_scoped:
+  %expand_alias = icmp ne iptr %copy_alias, 0
+  br %expand_alias, bb_emit_alias, bb_emit_raw
+bb_emit_alias:
+  call @r.emit(%copy_alias, 0)
+  jmp bb_after_copy
+bb_emit_raw:
   call @scope_token(%lo, %hi)
   call @span(%lo, %hi)
+  jmp bb_after_copy
+bb_after_copy:
   %left_brace = icmp eq i8 %token_byte, 123
   %open = and i1 %single, %left_brace
   %depth_plus = add iptr %depth, 1
@@ -3735,6 +3838,1290 @@ bb_consumed(%result : i1):
   store i1 false, %continuation_slot
   jmp bb_scan(%depth, %result)
 bb_fail:
+  call @fail()
+  trap
+}
+
+; Named record declarations and their fields live for the input's lifetime.
+; Type sites are indexed by source byte offset: names in labels, values, and
+; opcodes are never rewritten. All tables use offsets into movable buffers.
+global @r.records : ptr mut = null
+global @r.records_used : iptr mut = 0
+global @r.records_capacity : iptr mut = 4096
+global @r.fields : ptr mut = null
+global @r.fields_used : iptr mut = 0
+global @r.fields_capacity : iptr mut = 4096
+global @r.pointers : ptr mut = null
+global @r.pointers_used : iptr mut = 0
+global @r.pointers_capacity : iptr mut = 4096
+global @r.sites : ptr mut = null
+global @r.function : iptr mut = 0
+global @r.type_end : iptr mut = 0
+global @r.struct : [6 × i8] const = "struct"
+global @r.fnptr : [5 × i8] const = "fnptr"
+global @r.packed : [6 × i8] const = "packed"
+global @r.float32 : [3 × i8] const = "f32"
+global @r.float64 : [3 × i8] const = "f64"
+global @r.align : [6 × i8] const = "@align"
+global @r.elemptr : [7 × i8] const = "elemptr"
+global @r.fieldptr : [8 × i8] const = "fieldptr"
+global @r.store : [5 × i8] const = "store"
+global @r.insertvalue : [11 × i8] const = "insertvalue"
+global @r.left : [1 × i8] const = "{"
+global @r.right : [1 × i8] const = "}"
+global @r.unaligned : [9 × i8] const = ", align 1"
+
+fn @r.push(%buffer : ptr, %used_slot : ptr, %capacity : ptr, %size : iptr) → (ptr, iptr) {
+e:
+  %used = load iptr, %used_slot
+  %end = add iptr %used, %size
+  %overflow = icmp ult iptr %end, %used
+  br %overflow, fail, grow
+grow:
+  call @reserve(%buffer, %capacity, %used, %end)
+  %base = load ptr, %buffer
+  %row = ptradd %base, %used
+  memset %row, 0, %size
+  store iptr %end, %used_slot
+  ret(%row, %used)
+fail:
+  call @fail()
+  trap
+}
+
+; A record row is {name begin, name end, body begin, declaration end,
+; first field byte offset, exclusive field byte offset, declaration begin, packed}.
+; IDs are one-based.
+fn @r.get(%id : iptr, %field : iptr) → (iptr) {
+e:
+  %slot = addr @r.records
+  %base = load ptr, %slot
+  %index = sub iptr %id, 1
+  %row = mul iptr %index, 64
+  %col = mul iptr %field, 8
+  %offset = add iptr %row, %col
+  %p = ptradd %base, %offset
+  %v = load iptr, %p
+  ret(%v)
+}
+
+fn @r.set(%id : iptr, %field : iptr, %value : iptr) → () {
+e:
+  %slot = addr @r.records
+  %base = load ptr, %slot
+  %index = sub iptr %id, 1
+  %row = mul iptr %index, 64
+  %col = mul iptr %field, 8
+  %offset = add iptr %row, %col
+  %p = ptradd %base, %offset
+  store iptr %value, %p
+  ret()
+}
+
+fn @r.find() → (iptr) {
+e:
+  %used_slot = addr @r.records_used
+  %used = load iptr, %used_slot
+  %count = udiv iptr %used, 64
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp search(%count)
+search(%id : iptr):
+  %done = icmp eq iptr %id, 0
+  br %done, absent, row
+row:
+  %lo = call @r.get(%id, 0)
+  %hi = call @r.get(%id, 1)
+  %p = ptradd %source, %lo
+  %n = sub iptr %hi, %lo
+  %same = call @equal(%p, %n)
+  %previous = sub iptr %id, 1
+  br %same, found, search(%previous)
+found:
+  ret(%id)
+absent:
+  ret(0)
+}
+
+fn @r.declaration(%lo : iptr) → (iptr) {
+e:
+  %used_slot = addr @r.records_used
+  %used = load iptr, %used_slot
+  %count = udiv iptr %used, 64
+  jmp search(%count)
+search(%id : iptr):
+  %done = icmp eq iptr %id, 0
+  br %done, absent, row
+row:
+  %start = call @r.get(%id, 6)
+  %same = icmp eq iptr %start, %lo
+  %previous = sub iptr %id, 1
+  br %same, found, search(%previous)
+found:
+  ret(%id)
+absent:
+  ret(0)
+}
+
+fn @r.site(%lo : iptr) → (iptr) {
+e:
+  %slot = addr @r.sites
+  %base = load ptr, %slot
+  %none = icmp eq ptr %base, null
+  br %none, absent, lookup
+lookup:
+  %offset = mul iptr %lo, 8
+  %p = ptradd %base, %offset
+  %id = load iptr, %p
+  ret(%id)
+absent:
+  ret(0)
+}
+
+fn @r.next() → () {
+e:
+  %ep = addr @end
+  %end = load iptr, %ep
+  %slot = addr @r.type_end
+  store iptr %end, %slot
+  call @next()
+  ret()
+}
+
+fn @r.expect(%byte : i8) → () {
+e:
+  %yes = call @is(%byte)
+  br %yes, next, fail
+next:
+  call @r.next()
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+; Consume a punctuation spelling split into byte tokens by the seed scanner.
+fn @r.unicode(%a : i8, %b : i8, %c : i8, %size : iptr) → () {
+e:
+  %bp = addr @begin
+  %lo = load iptr, %bp
+  %at1 = add iptr %lo, 1
+  %at2 = add iptr %lo, 2
+  %x = call @byte(%lo)
+  %y = call @byte(%at1)
+  %z = call @byte(%at2)
+  %aok = icmp eq i8 %x, %a
+  %bok = icmp eq i8 %y, %b
+  %cok = icmp eq i8 %z, %c
+  %two = icmp eq iptr %size, 2
+  %last = or i1 %cok, %two
+  %first = and i1 %aok, %bok
+  %valid = and i1 %first, %last
+  br %valid, advance, fail
+advance:
+  %pp = addr @position
+  %end = add iptr %lo, %size
+  store iptr %end, %pp
+  %ep = addr @end
+  store iptr %end, %ep
+  call @r.next()
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+; Keywords excluded from type terms by reserved_stmt_kws. Declaration names
+; are identifiers, but a reserved spelling cannot be used as a type term.
+global @r.reserved_types : [33 × {[16 × i8], i8}] const = [
+  {"jmp             ", 3},
+  {"br              ", 2},
+  {"switch          ", 6},
+  {"ret             ", 3},
+  {"become          ", 6},
+  {"trap            ", 4},
+  {"unreachable     ", 11},
+  {"resume          ", 6},
+  {"unwind          ", 6},
+  {"unwind.resume   ", 13},
+  {"close           ", 5},
+  {"else            ", 4},
+  {"catch           ", 5},
+  {"cleanup         ", 7},
+  {"demand          ", 6},
+  {"def             ", 3},
+  {"fn              ", 2},
+  {"shell           ", 5},
+  {"type            ", 4},
+  {"struct          ", 6},
+  {"enum            ", 4},
+  {"theorem         ", 7},
+  {"proof           ", 5},
+  {"place           ", 5},
+  {"impl            ", 4},
+  {"resource        ", 8},
+  {"capability      ", 10},
+  {"handler         ", 7},
+  {"form            ", 4},
+  {"global          ", 6},
+  {"extern          ", 6},
+  {"include         ", 7},
+  {"slot            ", 4}
+]
+
+fn @r.reserved_type() → (i1) {
+e:
+  %table = addr @r.reserved_types
+  jmp search(0)
+search(%id : iptr):
+  %done = icmp eq iptr %id, 33
+  br %done, absent, row
+row:
+  %row = elemptr [1 × {[16 × i8], i8}], %table, %id
+  %length_p = ptradd %row, 16
+  %length8 = load i8, %length_p
+  %length = zext i8 %length8 to iptr
+  %same = call @equal(%row, %length)
+  %next = add iptr %id, 1
+  br %same, found, search(%next)
+found:
+  ret(true)
+absent:
+  ret(false)
+}
+
+; Consume one machine type, recording only aliases in type positions. The
+; result identifies a named root, and a named immediate array element.
+fn @r.type() → (iptr, iptr) {
+e:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %text = ptradd %source, %lo
+  %length = sub iptr %hi, %lo
+  %integer = call @try_integer_kind(%text, %length)
+  %int = icmp ne iptr %integer, 0
+  %ptr_text = addr @ptr_type
+  %f32_text = addr @r.float32
+  %f64_text = addr @r.float64
+  %ptr = call @equal(%ptr_text, 3)
+  %f32 = call @equal(%f32_text, 3)
+  %f64 = call @equal(%f64_text, 3)
+  %simple0 = or i1 %int, %ptr
+  %simple1 = or i1 %f32, %f64
+  %simple = or i1 %simple0, %simple1
+  br %simple, scalar, array_check
+scalar:
+  call @r.next()
+  ret(0, 0)
+array_check:
+  %array = call @is(91)
+  br %array, array, struct_check
+array:
+  call @r.next()
+  %number = load iptr, %bp
+  %number_end = load iptr, %ep
+  %valid_number = call @valid_integer(%number, %number_end)
+  br %valid_number, array_element, fail
+array_element:
+  call @r.next()
+  call @r.unicode(195, 151, 0, 2)
+  %element, %nested = call @r.type()
+  call @r.expect(93)
+  ret(0, %element)
+struct_check:
+  %struct = call @is(123)
+  br %struct, structure, packed_check
+packed_check:
+  %packed_text = addr @r.packed
+  %packed = call @equal(%packed_text, 6)
+  br %packed, packed, fnptr_check
+packed:
+  call @r.next()
+  %open = call @is(123)
+  br %open, structure, fail
+structure:
+  call @r.next()
+  call @r.type_list(125)
+  ret(0, 0)
+fnptr_check:
+  %fnptr_text = addr @r.fnptr
+  %fnptr = call @equal(%fnptr_text, 5)
+  br %fnptr, function, vector_check
+function:
+  call @r.next()
+  %abi = call @is(34)
+  ; A quoted ABI is a whole token, so inspect its first byte instead.
+  %abi_lo = load iptr, %bp
+  %abi_byte = call @byte(%abi_lo)
+  %quoted = icmp eq i8 %abi_byte, 34
+  br %quoted, skip_abi, function_params
+skip_abi:
+  call @r.next()
+  jmp function_params
+function_params:
+  call @r.expect(40)
+  call @r.type_list(41)
+  call @r.unicode(226, 134, 146, 3)
+  call @r.expect(40)
+  call @r.type_list(41)
+  ret(0, 0)
+vector_check:
+  %byte = call @byte(%lo)
+  %unicode = icmp eq i8 %byte, 226
+  br %unicode, vector, named
+vector:
+  call @r.unicode(226, 159, 168, 3)
+  %lanes = load iptr, %bp
+  %lanes_end = load iptr, %ep
+  %valid_lanes = call @valid_integer(%lanes, %lanes_end)
+  br %valid_lanes, vector_element, fail
+vector_element:
+  call @r.next()
+  call @r.unicode(195, 151, 0, 2)
+  %vroot, %velement = call @r.type()
+  call @r.unicode(226, 159, 169, 3)
+  ret(0, 0)
+named:
+  %reserved = call @r.reserved_type()
+  br %reserved, fail, named_lookup
+named_lookup:
+  %id = call @r.find()
+  %found = icmp ne iptr %id, 0
+  br %found, remember, fail
+remember:
+  %sites_slot = addr @r.sites
+  %sites = load ptr, %sites_slot
+  %offset = mul iptr %lo, 8
+  %site = ptradd %sites, %offset
+  store iptr %id, %site
+  call @r.next()
+  ret(%id, 0)
+fail:
+  call @fail()
+  trap
+}
+
+; Keep a field's explicit alignment in its exact layout span.
+fn @r.alignment() → () {
+e:
+  %align_text = addr @r.align
+  %align = call @equal(%align_text, 6)
+  br %align, attribute, done
+attribute:
+  call @r.next()
+  call @r.expect(40)
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %integer = call @valid_integer(%lo, %hi)
+  br %integer, value, fail
+value:
+  call @r.next()
+  call @r.expect(41)
+  jmp done
+done:
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+fn @r.type_list(%close : i8) → () {
+e:
+  %end = call @is(%close)
+  br %end, done, item
+item:
+  %root, %element = call @r.type()
+  call @r.alignment()
+  %closed = call @is(%close)
+  br %closed, done, comma
+comma:
+  call @r.expect(44)
+  jmp item
+done:
+  call @r.next()
+  ret()
+}
+
+; Index declarations first, so field types may name a later record.
+fn @r.identifier(%lo : iptr) → (i1) {
+e:
+  %step = call @word_size(%lo)
+  %word = icmp ugt iptr %step, 0
+  %first = call @byte(%lo)
+  %digit_lo = icmp uge i8 %first, 48
+  %digit_hi = icmp ule i8 %first, 57
+  %digit = and i1 %digit_lo, %digit_hi
+  %apostrophe = icmp eq i8 %first, 39
+  %bad = or i1 %digit, %apostrophe
+  %start = xor i1 %bad, true
+  %valid = and i1 %word, %start
+  ret(%valid)
+}
+
+fn @r.index() → () {
+e:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %word = addr @r.struct
+  jmp scan(0, 0, 0)
+scan(%previous : iptr, %parens : iptr, %squares : iptr):
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, done, token
+token:
+  %lp = call @is(40)
+  %rp = call @is(41)
+  %ls = call @is(91)
+  %rs = call @is(93)
+  %pplus = add iptr %parens, 1
+  %pminus = sub iptr %parens, 1
+  %splus = add iptr %squares, 1
+  %sminus = sub iptr %squares, 1
+  %p0 = select i1 %lp, iptr %pplus, %parens
+  %p1 = select i1 %rp, iptr %pminus, %p0
+  %s0 = select i1 %ls, iptr %splus, %squares
+  %s1 = select i1 %rs, iptr %sminus, %s0
+  %first = call @byte(%lo)
+  %symbol = icmp eq i8 %first, 64
+  br %symbol, symbol, keyword
+symbol:
+  %ignored, %ignored_end = call @symbol_span()
+  jmp scan(%ignored_end, %p1, %s1)
+keyword:
+  %struct = call @equal(%word, 6)
+  %same_line = call @same_line(%previous, %lo)
+  %new_line = xor i1 %same_line, true
+  %initial = icmp eq iptr %previous, 0
+  %boundary = or i1 %new_line, %initial
+  %prev_at = sub iptr %previous, 1
+  %prev_byte = call @byte(%prev_at)
+  %colon = icmp eq i8 %prev_byte, 58
+  %equals = icmp eq i8 %prev_byte, 61
+  %arrow_tail = icmp eq i8 %prev_byte, 146
+  %continued0 = or i1 %colon, %equals
+  %continued = or i1 %continued0, %arrow_tail
+  %not_continued = xor i1 %continued, true
+  %no_parens = icmp eq iptr %parens, 0
+  %no_squares = icmp eq iptr %squares, 0
+  %outside = and i1 %no_parens, %no_squares
+  %start0 = and i1 %boundary, %not_continued
+  %start = and i1 %start0, %outside
+  %declaration = and i1 %struct, %start
+  br %declaration, declaration(%hi, 0), packed_check
+packed_check:
+  %packed_word = addr @r.packed
+  %packed = call @equal(%packed_word, 6)
+  %packed_start = and i1 %packed, %start
+  br %packed_start, packed_struct, brace
+packed_struct:
+  call @next()
+  %struct_word = call @equal(%word, 6)
+  %struct_lo = load iptr, %bp
+  %struct_hi = load iptr, %ep
+  %packed_line = call @same_line(%hi, %struct_lo)
+  %packed_declaration = and i1 %struct_word, %packed_line
+  br %packed_declaration, declaration(%struct_hi, 1), restore_packed
+restore_packed:
+  store iptr %hi, %pp
+  jmp scan(%hi, %p1, %s1)
+brace:
+  %open = call @is(123)
+  %group0 = or i1 %lp, %ls
+  %group = or i1 %group0, %open
+  br %group, skip, scan(%hi, %p1, %s1)
+skip:
+  %close0 = select i1 %lp, i8 41, 93
+  %close = select i1 %open, i8 125, %close0
+  call @skip_group(%first, %close)
+  %after_body = load iptr, %pp
+  jmp scan(%after_body, %parens, %squares)
+declaration(%keyword_end : iptr, %is_packed : iptr):
+  call @next()
+  %name = load iptr, %bp
+  %name_end = load iptr, %ep
+  %valid = call @r.identifier(%name)
+  %name_line = call @same_line(%keyword_end, %name)
+  %valid_name = and i1 %valid, %name_line
+  br %valid_name, duplicate, fail
+duplicate:
+  %existing = call @r.find()
+  %fresh = icmp eq iptr %existing, 0
+  br %fresh, body, fail
+body:
+  call @next()
+  %open_body = call @is(123)
+  br %open_body, save, fail
+save:
+  %body = load iptr, %ep
+  call @skip_braces()
+  %end = load iptr, %pp
+  %buffer_slot = addr @r.records
+  %used_slot = addr @r.records_used
+  %capacity_slot = addr @r.records_capacity
+  %row, %offset = call @r.push(%buffer_slot, %used_slot, %capacity_slot, 64)
+  %name_end_p = ptradd %row, 8
+  %p2 = ptradd %row, 16
+  %p3 = ptradd %row, 24
+  store iptr %name, %row
+  store iptr %name_end, %name_end_p
+  store iptr %body, %p2
+  store iptr %end, %p3
+  %start_p = ptradd %row, 48
+  store iptr %lo, %start_p
+  %packed_p = ptradd %row, 56
+  store iptr %is_packed, %packed_p
+  jmp scan(%end, %p1, %s1)
+done:
+  store iptr 0, %pp
+  store iptr 0, %bp
+  store iptr 0, %ep
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+; Duplicate field names would otherwise select the first layout silently.
+fn @r.unique_field(%first : iptr) → () {
+e:
+  %used_slot = addr @r.fields_used
+  %end = load iptr, %used_slot
+  %buffer_slot = addr @r.fields
+  %base = load ptr, %buffer_slot
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp search(%first)
+search(%at : iptr):
+  %done = icmp eq iptr %at, %end
+  br %done, done, row
+row:
+  %p = ptradd %base, %at
+  %lo = load iptr, %p
+  %endp = ptradd %p, 8
+  %hi = load iptr, %endp
+  %text = ptradd %source, %lo
+  %size = sub iptr %hi, %lo
+  %same = call @equal(%text, %size)
+  %next = add iptr %at, 32
+  br %same, fail, search(%next)
+done:
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+; Once fields are indexed, record column 2 is reused for DFS state. Check
+; all definitions, including unused ones, without expanding their layouts.
+fn @r.validate(%id : iptr) → () {
+e:
+  %state = call @r.get(%id, 2)
+  %done = icmp eq iptr %state, 2
+  br %done, done, cycle
+cycle:
+  %active = icmp eq iptr %state, 1
+  br %active, fail, begin
+begin:
+  call @r.set(%id, 2, 1)
+  %first = call @r.get(%id, 4)
+  %end = call @r.get(%id, 5)
+  %buffer_slot = addr @r.fields
+  %base = load ptr, %buffer_slot
+  jmp field(%first)
+field(%at : iptr):
+  %finished = icmp eq iptr %at, %end
+  br %finished, finish, row
+row:
+  %row = ptradd %base, %at
+  %lop = ptradd %row, 16
+  %hip = ptradd %row, 24
+  %lo = load iptr, %lop
+  %hi = load iptr, %hip
+  jmp site(%lo)
+site(%pos : iptr):
+  %past = icmp eq iptr %pos, %hi
+  br %past, next_field, check
+check:
+  %child = call @r.site(%pos)
+  %named = icmp ne iptr %child, 0
+  br %named, visit, next_byte
+visit:
+  call @r.validate(%child)
+  jmp next_byte
+next_byte:
+  %next = add iptr %pos, 1
+  jmp site(%next)
+next_field:
+  %after = add iptr %at, 32
+  jmp field(%after)
+finish:
+  call @r.set(%id, 2, 2)
+  ret()
+done:
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+fn @r.index_fields(%id : iptr) → () {
+e:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %body = call @r.get(%id, 2)
+  %used_slot = addr @r.fields_used
+  %first = load iptr, %used_slot
+  call @r.set(%id, 4, %first)
+  store iptr %body, %pp
+  call @next()
+  jmp field
+field:
+  %close = call @is(125)
+  br %close, done, name
+name:
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %valid = call @r.identifier(%lo)
+  br %valid, type, fail
+type:
+  call @r.unique_field(%first)
+  call @next()
+  %colon_end = load iptr, %ep
+  call @expect(58)
+  %ty = load iptr, %bp
+  %type_line = call @same_line(%colon_end, %ty)
+  br %type_line, field_type, fail
+field_type:
+  %root, %element = call @r.type()
+  call @r.alignment()
+  %type_end_slot = addr @r.type_end
+  %ty_end = load iptr, %type_end_slot
+  %buffer = addr @r.fields
+  %capacity = addr @r.fields_capacity
+  %row, %offset = call @r.push(%buffer, %used_slot, %capacity, 32)
+  %p1 = ptradd %row, 8
+  %p2 = ptradd %row, 16
+  %p3 = ptradd %row, 24
+  store iptr %lo, %row
+  store iptr %hi, %p1
+  store iptr %ty, %p2
+  store iptr %ty_end, %p3
+  %closed = call @is(125)
+  br %closed, done, separator
+separator:
+  %comma = call @is(44)
+  br %comma, after_comma, field_line
+after_comma:
+  call @next()
+  jmp field
+field_line:
+  %next_field = load iptr, %bp
+  %same_line = call @same_line(%ty_end, %next_field)
+  br %same_line, fail, field
+done:
+  %end = load iptr, %used_slot
+  call @r.set(%id, 5, %end)
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+; Emit anonymous Core layout through the same recorded type sites used by
+; ordinary source copying. A declaration cycle exceeds the record count.
+fn @r.emit(%id : iptr, %depth : iptr) → () {
+e:
+  %used_slot = addr @r.records_used
+  %used = load iptr, %used_slot
+  %count = udiv iptr %used, 64
+  %cycle = icmp uge iptr %depth, %count
+  br %cycle, fail, layout
+layout:
+  %packed = call @r.get(%id, 7)
+  %is_packed = icmp ne iptr %packed, 0
+  br %is_packed, packed_prefix, fields
+packed_prefix:
+  %packed_word = addr @r.packed
+  %space = addr @space
+  call @append(%packed_word, 6)
+  call @append(%space, 1)
+  jmp fields
+fields:
+  %deeper = add iptr %depth, 1
+  %left = addr @r.left
+  call @append(%left, 1)
+  %first = call @r.get(%id, 4)
+  %end = call @r.get(%id, 5)
+  %buffer_slot = addr @r.fields
+  %buffer = load ptr, %buffer_slot
+  jmp field(%first)
+field(%at : iptr):
+  %done = icmp eq iptr %at, %end
+  br %done, close, row
+row:
+  %lo_at = add iptr %at, 16
+  %hi_at = add iptr %at, 24
+  %lo_p = ptradd %buffer, %lo_at
+  %hi_p = ptradd %buffer, %hi_at
+  %lo = load iptr, %lo_p
+  %hi = load iptr, %hi_p
+  %initial = icmp eq iptr %at, %first
+  br %initial, copy, comma
+comma:
+  %separator = addr @comma
+  call @append(%separator, 2)
+  jmp copy
+copy:
+  call @r.copy(%lo, %hi, %deeper)
+  %next = add iptr %at, 32
+  jmp field(%next)
+close:
+  %right = addr @r.right
+  call @append(%right, 1)
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+fn @r.copy(%lo : iptr, %hi : iptr, %depth : iptr) → () {
+e:
+  jmp scan(%lo, %lo)
+scan(%at : iptr, %start : iptr):
+  %done = icmp uge iptr %at, %hi
+  br %done, tail, site
+site:
+  %id = call @r.site(%at)
+  %named = icmp ne iptr %id, 0
+  br %named, replace, byte
+byte:
+  %next = add iptr %at, 1
+  jmp scan(%next, %start)
+replace:
+  call @span(%start, %at)
+  call @r.emit(%id, %depth)
+  %name = call @r.get(%id, 0)
+  %name_end = call @r.get(%id, 1)
+  %size = sub iptr %name_end, %name
+  %after = add iptr %at, %size
+  jmp scan(%after, %after)
+tail:
+  call @span(%start, %hi)
+  ret()
+}
+
+fn @r.remember_pointer(%name : iptr, %end : iptr, %id : iptr, %function : iptr) → () {
+e:
+  %known = icmp ne iptr %id, 0
+  br %known, save, done
+save:
+  %buffer = addr @r.pointers
+  %used = addr @r.pointers_used
+  %capacity = addr @r.pointers_capacity
+  %row, %offset = call @r.push(%buffer, %used, %capacity, 32)
+  %p1 = ptradd %row, 8
+  %p2 = ptradd %row, 16
+  %p3 = ptradd %row, 24
+  store iptr %name, %row
+  store iptr %end, %p1
+  store iptr %id, %p2
+  store iptr %function, %p3
+  ret()
+done:
+  ret()
+}
+
+; Inspect raw instruction type prefixes. Alloca and elemptr establish the
+; record addressed by their destination, independent of values stored later.
+fn @r.instruction(%name : iptr, %end : iptr, %function : iptr) → () {
+e:
+  %alloca_text = addr @kw_alloca
+  %element_text = addr @r.elemptr
+  %field_text = addr @r.fieldptr
+  %store_text = addr @r.store
+  %insert_text = addr @r.insertvalue
+  %insert = call @equal(%insert_text, 11)
+  %alloca = call @equal(%alloca_text, 6)
+  %element = call @equal(%element_text, 7)
+  %field = call @equal(%field_text, 8)
+  %store = call @equal(%store_text, 5)
+  %a = or i1 %alloca, %element
+  %b = or i1 %field, %store
+  %storage = or i1 %a, %b
+  %special = or i1 %storage, %insert
+  br %special, simple, classify
+simple:
+  call @next()
+  jmp type
+classify:
+  %form = call @raw_opcode_form()
+  %ordinary = icmp eq iptr %form, 1
+  %comparison = icmp eq iptr %form, 2
+  %conversion = icmp eq iptr %form, 3
+  %select = icmp eq iptr %form, 4
+  %atomic = icmp eq iptr %form, 5
+  %rmw = icmp eq iptr %form, 6
+  %extract = icmp uge iptr %form, 9
+  %x = or i1 %ordinary, %conversion
+  %y = or i1 %select, %extract
+  %z = or i1 %comparison, %atomic
+  %w = or i1 %z, %rmw
+  %xy = or i1 %x, %y
+  %typed = or i1 %xy, %w
+  br %typed, prefix, done
+prefix:
+  call @next()
+  br %w, skip_word, type
+skip_word:
+  call @next()
+  br %rmw, skip_order, type
+skip_order:
+  call @next()
+  jmp type
+type:
+  %root, %child = call @r.type()
+  %id = select i1 %alloca, iptr %root, %child
+  %pointer = or i1 %alloca, %element
+  br %pointer, remember, done
+remember:
+  call @r.remember_pointer(%name, %end, %id, %function)
+  ret()
+done:
+  ret()
+}
+
+; Discover type positions without changing the existing lowering cursor.
+; Delimited types are consumed as units, so their braces cannot be mistaken
+; for function bodies. Symbols consume their whole dotted path.
+fn @r.type_start() → (i1) {
+e:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %text = ptradd %source, %lo
+  %size = sub iptr %hi, %lo
+  %integer = call @try_integer_kind(%text, %size)
+  %int = icmp ne iptr %integer, 0
+  %id = call @r.find()
+  %record = icmp ne iptr %id, 0
+  %first = call @byte(%lo)
+  %array = icmp eq i8 %first, 91
+  %structure = icmp eq i8 %first, 123
+  %vector = icmp eq i8 %first, 226
+  %ptr_text = addr @ptr_type
+  %f32_text = addr @r.float32
+  %f64_text = addr @r.float64
+  %packed_text = addr @r.packed
+  %fnptr_text = addr @r.fnptr
+  %ptr = call @equal(%ptr_text, 3)
+  %f32 = call @equal(%f32_text, 3)
+  %f64 = call @equal(%f64_text, 3)
+  %packed = call @equal(%packed_text, 6)
+  %fnptr = call @equal(%fnptr_text, 5)
+  %a = or i1 %int, %record
+  %b = or i1 %array, %structure
+  %c = or i1 %vector, %ptr
+  %d = or i1 %f32, %f64
+  %e = or i1 %packed, %fnptr
+  %ab = or i1 %a, %b
+  %cd = or i1 %c, %d
+  %abcd = or i1 %ab, %cd
+  %result = or i1 %abcd, %e
+  ret(%result)
+}
+
+fn @r.scan() → () {
+e:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  store iptr 0, %pp
+  call @next()
+  jmp token(0, 0, 0)
+token(%depth : iptr, %function : iptr, %previous : iptr):
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, done, name
+name:
+  %first = call @byte(%lo)
+  %ssa = icmp eq i8 %first, 37
+  br %ssa, ssa, symbol_check
+ssa:
+  call @next()
+  %colon = call @is(58)
+  br %colon, annotation, definition
+annotation:
+  call @next()
+  %root, %element = call @r.type()
+  jmp token(%depth, %function, %hi)
+definition:
+  %equals = call @is(61)
+  br %equals, instruction, token(%depth, %function, %hi)
+instruction:
+  call @next()
+  call @r.instruction(%lo, %hi, %function)
+  jmp token(%depth, %function, %hi)
+symbol_check:
+  %sym = icmp eq i8 %first, 64
+  br %sym, symbol, arrow_check
+symbol:
+  %symbol, %symbol_end = call @symbol_span()
+  call @next()
+  %symbol_colon = call @is(58)
+  %top_symbol = icmp eq iptr %depth, 0
+  %global_annotation = and i1 %symbol_colon, %top_symbol
+  br %global_annotation, annotation, token(%depth, %function, %hi)
+arrow_check:
+  %second_at = add iptr %lo, 1
+  %third_at = add iptr %lo, 2
+  %second = call @byte(%second_at)
+  %third = call @byte(%third_at)
+  %a = icmp eq i8 %first, 226
+  %b = icmp eq i8 %second, 134
+  %c = icmp eq i8 %third, 146
+  %ab = and i1 %a, %b
+  %arrow = and i1 %ab, %c
+  br %arrow, result, keyword
+result:
+  call @r.unicode(226, 134, 146, 3)
+  %list = call @is(40)
+  br %list, results, one_result
+results:
+  call @next()
+  call @r.type_list(41)
+  jmp token(%depth, %function, %hi)
+one_result:
+  %result_root, %result_child = call @r.type()
+  jmp token(%depth, %function, %hi)
+keyword:
+  %top = icmp eq iptr %depth, 0
+  br %top, top_keyword, body_keyword
+top_keyword:
+  %record = call @r.declaration(%lo)
+  %struct = icmp ne iptr %record, 0
+  br %struct, declaration, fn_check
+declaration:
+  %end = call @r.get(%record, 3)
+  store iptr %end, %pp
+  call @next()
+  jmp token(%depth, %function, %hi)
+fn_check:
+  %fn_text = addr @kw_fn
+  %fn = call @equal(%fn_text, 2)
+  br %fn, function, punctuation
+function:
+  call @next()
+  jmp token(%depth, %lo, %hi)
+body_keyword:
+  %store_text = addr @r.store
+  %store = call @equal(%store_text, 5)
+  %same_line = call @same_line(%previous, %lo)
+  %new_line = xor i1 %same_line, true
+  %before_at = sub iptr %previous, 1
+  %before = call @byte(%before_at)
+  %label_end = icmp eq i8 %before, 58
+  %body_open = icmp eq i8 %before, 123
+  %boundary0 = or i1 %new_line, %label_end
+  %boundary = or i1 %boundary0, %body_open
+  %store_start = and i1 %store, %boundary
+  br %store_start, store_check, punctuation
+store_check:
+  call @next()
+  %type_start = call @r.type_start()
+  %type_begin = load iptr, %bp
+  %same_store_line = call @same_line(%hi, %type_begin)
+  %store_type = and i1 %type_start, %same_store_line
+  br %store_type, store_type, token(%depth, %function, %hi)
+store_type:
+  %store_root, %store_child = call @r.type()
+  jmp token(%depth, %function, %hi)
+punctuation:
+  %array = call @is(91)
+  %top_array = and i1 %array, %top
+  br %top_array, skip_array, braces
+skip_array:
+  call @skip_group(91, 93)
+  %array_end = load iptr, %pp
+  call @next()
+  jmp token(%depth, %function, %array_end)
+braces:
+  %open = call @is(123)
+  %close = call @is(125)
+  %more = add iptr %depth, 1
+  %less = sub iptr %depth, 1
+  %d0 = select i1 %open, iptr %more, %depth
+  %d1 = select i1 %close, iptr %less, %d0
+  call @next()
+  jmp token(%d1, %function, %hi)
+done:
+  store iptr 0, %pp
+  store iptr 0, %bp
+  store iptr 0, %ep
+  ret()
+}
+
+fn @r.prepare() → () {
+e:
+  %record_slot = addr @r.records
+  %records = call @map(4096)
+  store ptr %records, %record_slot
+  %nil = icmp eq ptr %records, null
+  br %nil, fail, index
+index:
+  call @r.index()
+  %used_slot = addr @r.records_used
+  %used = load iptr, %used_slot
+  %none = icmp eq iptr %used, 0
+  br %none, done, allocate
+allocate:
+  %length_slot = addr @length
+  %length = load iptr, %length_slot
+  %count = add iptr %length, 1
+  %bytes = mul iptr %count, 8
+  %restored = udiv iptr %bytes, 8
+  %valid = icmp eq iptr %restored, %count
+  br %valid, storage, fail
+storage:
+  %sites_slot = addr @r.sites
+  %sites = call @map(%bytes)
+  %fields_slot = addr @r.fields
+  %fields = call @map(4096)
+  %pointers_slot = addr @r.pointers
+  %pointers = call @map(4096)
+  %no_sites = icmp eq ptr %sites, null
+  %no_fields = icmp eq ptr %fields, null
+  %no_pointers = icmp eq ptr %pointers, null
+  %no0 = or i1 %no_sites, %no_fields
+  %no = or i1 %no0, %no_pointers
+  br %no, fail, initialize
+initialize:
+  memset %sites, 0, %bytes
+  store ptr %sites, %sites_slot
+  store ptr %fields, %fields_slot
+  store ptr %pointers, %pointers_slot
+  %record_count = udiv iptr %used, 64
+  jmp fields(1)
+fields(%id : iptr):
+  %end = icmp ugt iptr %id, %record_count
+  br %end, clear_states(1), field
+field:
+  call @r.index_fields(%id)
+  %next = add iptr %id, 1
+  jmp fields(%next)
+clear_states(%clear_id : iptr):
+  %cleared = icmp ugt iptr %clear_id, %record_count
+  br %cleared, validate(1), clear_state
+clear_state:
+  call @r.set(%clear_id, 2, 0)
+  %next_clear = add iptr %clear_id, 1
+  jmp clear_states(%next_clear)
+validate(%validate_id : iptr):
+  %validated = icmp ugt iptr %validate_id, %record_count
+  br %validated, scan, validate_record
+validate_record:
+  call @r.validate(%validate_id)
+  %next_validate = add iptr %validate_id, 1
+  jmp validate(%next_validate)
+scan:
+  call @r.scan()
+  ret()
+done:
+  ret()
+fail:
+  call @fail()
+  trap
+}
+
+fn @r.pointer() → (iptr) {
+e:
+  %used_slot = addr @r.pointers_used
+  %used = load iptr, %used_slot
+  %buffer_slot = addr @r.pointers
+  %base = load ptr, %buffer_slot
+  %function_slot = addr @r.function
+  %function = load iptr, %function_slot
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp search(%used)
+search(%end : iptr):
+  %none = icmp eq iptr %end, 0
+  br %none, fail, row
+row:
+  %offset = sub iptr %end, 32
+  %row = ptradd %base, %offset
+  %fp = ptradd %row, 24
+  %owner = load iptr, %fp
+  %same_function = icmp eq iptr %owner, %function
+  br %same_function, name, search(%offset)
+name:
+  %lo = load iptr, %row
+  %hi_p = ptradd %row, 8
+  %hi = load iptr, %hi_p
+  %p = ptradd %source, %lo
+  %n = sub iptr %hi, %lo
+  %same = call @equal(%p, %n)
+  br %same, found, search(%offset)
+found:
+  %idp = ptradd %row, 16
+  %id = load iptr, %idp
+  ret(%id)
+fail:
+  call @fail()
+  trap
+}
+
+; The current token is a field name. Return its ordinal and declared type.
+fn @r.field(%id : iptr) → (iptr, iptr, iptr) {
+e:
+  %first = call @r.get(%id, 4)
+  %end = call @r.get(%id, 5)
+  %buffer_slot = addr @r.fields
+  %base = load ptr, %buffer_slot
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp search(%first, 0)
+search(%at : iptr, %ordinal : iptr):
+  %done = icmp eq iptr %at, %end
+  br %done, fail, field
+field:
+  %row = ptradd %base, %at
+  %lo = load iptr, %row
+  %hi_p = ptradd %row, 8
+  %hi = load iptr, %hi_p
+  %p = ptradd %source, %lo
+  %n = sub iptr %hi, %lo
+  %same = call @equal(%p, %n)
+  %next = add iptr %at, 32
+  %next_ordinal = add iptr %ordinal, 1
+  br %same, found, search(%next, %next_ordinal)
+found:
+  %typ = ptradd %row, 16
+  %endp = ptradd %row, 24
+  %ty = load iptr, %typ
+  %ty_end = load iptr, %endp
+  ; The stored span includes inter-token whitespace. Scalar expressions need
+  ; the exact first token, which the caller recovers with the ordinary lexer.
+  ret(%ordinal, %ty, %ty_end)
+fail:
+  call @fail()
+  trap
+}
+
+fn @r.number(%number : iptr) → () {
+e:
+  %digits = alloca [32 × i8]
+  jmp digit(%number, 32)
+digit(%value : iptr, %end : iptr):
+  %at = sub iptr %end, 1
+  %rem = urem iptr %value, 10
+  %ascii = add iptr %rem, 48
+  %byte = trunc iptr %ascii to i8
+  %p = ptradd %digits, %at
+  store i8 %byte, %p
+  %quotient = udiv iptr %value, 10
+  %last = icmp eq iptr %quotient, 0
+  br %last, write, digit(%quotient, %at)
+write:
+  %length = sub iptr 32, %at
+  call @append(%p, %length)
+  ret()
+}
+
+; Probe a field assignment without consuming an ordinary SSA instruction.
+fn @r.assignment() → (i1) {
+e:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %name = load iptr, %bp
+  %name_end = load iptr, %ep
+  call @next()
+  %dot = call @is(46)
+  br %dot, dot_line, restore
+dot_line:
+  %dot_begin = load iptr, %bp
+  %same_dot = call @same_line(%name_end, %dot_begin)
+  br %same_dot, record, fail
+restore:
+  store iptr %name, %bp
+  store iptr %name_end, %ep
+  store iptr %name_end, %pp
+  ret(false)
+record:
+  store iptr %name, %bp
+  store iptr %name_end, %ep
+  %record = call @r.pointer()
+  store iptr %name_end, %pp
+  call @next()
+  %dot_end = load iptr, %ep
+  call @expect(46)
+  %field_begin = load iptr, %bp
+  %field_end = load iptr, %ep
+  %same_field = call @same_line(%dot_end, %field_begin)
+  br %same_field, field, fail
+field:
+  %ordinal, %ty, %ty_end = call @r.field(%record)
+  call @next()
+  %equals_begin = load iptr, %bp
+  %same_equals = call @same_line(%field_end, %equals_begin)
+  br %same_equals, equals, fail
+equals:
+  call @expect(61)
+  %expression_begin = load iptr, %bp
+  %expression_end = load iptr, %ep
+  %expression_pos = load iptr, %pp
+  store iptr %ty, %pp
+  call @next()
+  %type_end = load iptr, %ep
+  store iptr %expression_begin, %bp
+  store iptr %expression_end, %ep
+  store iptr %expression_pos, %pp
+  %value, %value_lo, %value_hi, %ref = call @expression(%ty, %type_end)
+  call @statement_end()
+  %pointer = call @fresh_label()
+  %assign = addr @assign
+  %fieldptr = addr @r.fieldptr
+  %space = addr @space
+  %comma = addr @comma
+  %line = addr @line
+  %store = addr @r.store
+  call @operand(%pointer, 0, 0)
+  call @append(%assign, 3)
+  call @append(%fieldptr, 8)
+  call @append(%space, 1)
+  call @r.emit(%record, 0)
+  call @append(%comma, 2)
+  call @span(%name, %name_end)
+  call @append(%comma, 2)
+  call @r.number(%ordinal)
+  call @append(%line, 1)
+  call @append(%store, 5)
+  call @append(%space, 1)
+  call @span(%ty, %type_end)
+  call @append(%space, 1)
+  call @operand(%value, %value_lo, %value_hi)
+  call @append(%comma, 2)
+  call @operand(%pointer, 0, 0)
+  ; A raw element pointer can originate inside a packed parent even when
+  ; its own record is unpacked. Do not invent a stronger alignment.
+  %alignment = addr @r.unaligned
+  call @append(%alignment, 9)
+  ret(true)
+fail:
   call @fail()
   trap
 }
@@ -3804,6 +5191,7 @@ bb_ready:
   store iptr %total, %lp
   jmp bb_start
 bb_start:
+  call @r.prepare()
   call @prepare_labels()
   %terminated = call @sequence(false, 0, 0)
   jmp bb_flush

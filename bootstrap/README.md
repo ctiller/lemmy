@@ -66,9 +66,23 @@ Separate demands check lexical agreement, effective newlines, balanced trees, so
 syntax prefixes and child links over stable token IDs.
 The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
 
-Includes, named types, field assignments, general pointer type lookup,
-`match`, and surface calls beyond integer signatures with one result remain
-unimplemented.
+Non-generic named records, including `packed struct`, lower to anonymous
+Core layouts with packing and field alignment preserved. Type-position
+indexing preserves unrelated labels, opcodes, and symbols with the same name;
+record fields can name later declarations. Integer field assignments such as
+`%row.kind = %kind` use record identities established by raw `alloca Record`
+or `elemptr [N × Record]`. Definitions and type sites have file lifetime;
+pointer identities are scoped to their declaring function. Unknown fields,
+unknown pointee types, duplicate fields, and cyclic layouts are rejected.
+The compiler's program-item writer uses this path.
+
+Includes, enums, record constructors and slots, field-value expressions,
+general pointer type propagation, `match`, and surface calls beyond integer
+signatures with one result remain unimplemented. Record aliases in raw Core
+currently cover signatures, globals, and the type operands of `const`,
+`alloca`, `load`, `store`, `fieldptr`, `elemptr`, `extractvalue`, and `insertvalue`.
+Additional type positions in conversions, selects, indirect calls, and
+architecture instructions remain.
 Comparisons without a typed operand are rejected;
 the [literal-only width rule](../docs/findings/comparison-literal-width-unspecified.md)
 is unresolved. Always pass the output
@@ -92,6 +106,7 @@ the regression demands declare their effects explicitly.
 
 `make check` runs executable demands, including
 [the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
+[the record checks](../lemmyi/check/bootstrap_records.demand),
 [the control checks](../lemmyi/check/bootstrap_control.demand),
 [the condition checks](../lemmyi/check/bootstrap_conditions.demand),
 [the comparison checks](../lemmyi/check/bootstrap_comparisons.demand),
