@@ -1,6 +1,6 @@
 # Stage 2 implementation
 
-The scanner, delimiter reader, type/initializer/declaration indexes, and
+The scanner, delimiter reader, type/initializer/declaration/architecture-expression indexes, and
 instruction/terminator parsers start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
 yet: block/function and higher-stratum parsing, elaboration, evidence checking,
@@ -325,4 +325,55 @@ the tag word carries the instruction shape.
 ```sh
 make build/lemmy2-instructions-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_instructions.demand
+```
+
+`arch-expressions.lemmy1` indexes `.core_arch_expr` prefixes. `@arch.index(count,
+kinds, spans, text, mates, types, inits, tags, nodes)` borrows the reader,
+type, and initializer tables for the same balanced, normalized token view.
+Inputs are preserved. The caller supplies disjoint output arrays of one tag
+byte and eight aligned `iptr` words per token, also disjoint from input.
+All regions must fit the target address space; empty input accesses no buffers.
+Outputs may be reused for the next file.
+
+Tags 1–12 follow the grammar alternatives: SSA, group, constant, binary,
+unary, integer comparison, conversion, select, extractelement, vector,
+reduction, and fused multiply-add. Tag zero and end zero mean no expression
+begins there. Fields are:
+
+| Field | Token reference |
+| --- | --- |
+| 0 | Exclusive end of the expression prefix |
+| 1 | First child expression |
+| 2 | Second child expression |
+| 3 | Primary type root |
+| 4 | Conversion result type or select arm type |
+| 5 | Constant initializer root |
+| 6 | Integer comparison predicate |
+| 7 | Third child expression |
+
+Absent references are `count`. Each root owns its fixed-arity child references,
+including overlapping dotted prefixes such as `reduce.add` and `add`.
+Vectors store their first child; advance from a child's exclusive end past
+the comma until that end equals the vector's closing token (`root.end - 1`).
+Groups retain their sole child. SSA leaves use their own token ID; opcode
+spellings remain in the input tables. Type and initializer roots retain their
+internal shapes in the borrowed indexes.
+
+The reverse pass uses fixed local scratch, without recursive parsing,
+per-node allocation, or external calls. It skips indexed type, initializer,
+and child spans, publishing only validated expression roots. This is syntax
+only: type agreement, literal ranges, name resolution, and architecture
+semantics remain later checks. Whole-view recognition requires a nonzero tag
+at token zero whose end equals `count`.
+
+The [architecture-expression demands](../../lemmyi/check/bootstrap_lemmy2_arch_expressions.demand)
+compare recognition with the grammar, check root-owned references and failed
+candidate isolation, and exercise deep and wide inputs. Its adapter shares
+the existing stream limits, effects, CPU/wall guards, and lexical/delimiter/
+normalization rejection codes. Success emits a little-endian 64-bit count,
+then one tag byte and eight 64-bit fields per token.
+
+```sh
+make build/lemmy2-arch-expressions-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_arch_expressions.demand
 ```
