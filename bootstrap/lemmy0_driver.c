@@ -807,6 +807,27 @@ static void cl_push(CoreLex *cl, CTokKind k, const char *s, size_t n, int line) 
   cl->len++;
 }
 
+/* Token-input counterpart of accepts_grammar in lemmyi/grammar.demand.
+   Keep grammar closure, fuel, start position, and complete-input acceptance;
+   all recognition still runs through the compiled normative evaluator. */
+static int core_tokens_accepted(LemVal toks) {
+  LemVal prods = lem_fn_lemmy_grammar(), pmap = lem_map_empty();
+  LemVal start = lem_mk_sym("core_program"), rule, fuel, ends;
+  size_t i;
+  if (!lem_fn_check_grammar_closed(prods).v.b) return 0;
+  for (i = 0; i < prods.v.seq->len; i++) {
+    LemVal p = prods.v.seq->items[i];
+    pmap = lem_map_insert(pmap, lem_rec_get(p, lem_intern_sym("name")),
+                         lem_rec_get(p, lem_intern_sym("rhs")));
+  }
+  rule = lem_mk_enum(lem_intern_sym("RuleExpr.Ref"), 1u, &start);
+  fuel = lem_int_add(lem_int_mul(lem_list_len(toks), lem_mk_u64(16)), lem_mk_u64(128));
+  ends = lem_fn_eval_rule(fuel, pmap, rule, toks, lem_fn_skip_nls(toks, lem_mk_u64(0)));
+  for (i = 0; i < ends.v.seq->len; i++)
+    if (lem_val_eq(lem_fn_skip_nls(toks, ends.v.seq->items[i]), lem_list_len(toks))) return 1;
+  return 0;
+}
+
 /* The demand lexer owns token spelling and string decoding. This adapter only
    packs dotted opcodes and signed literals for the existing Core AST reader. */
 static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *cl) {
@@ -823,6 +844,12 @@ static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *
     exit(1);
   }
   toks = lem_fn_filter_effective_newlines(parsed.v.en->args[0]);
+  if (!core_tokens_accepted(toks)) {
+    lem_arena_reset(mark);
+    if (cl->trap_errors) longjmp(cl->err_jmp, 1);
+    fprintf(stderr, "lemmy0: syntax rejected by lemmyi grammar in %s\n", label);
+    exit(1);
+  }
   for (i = 0; i < toks.v.seq->len; i++) {
     LemVal t = toks.v.seq->items[i];
     LemVal kind = lem_rec_get(t, lem_intern_sym("kind"));
@@ -2784,35 +2811,6 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
 static LemVal parse_core_program(const char *path, uint64_t w) {
   CoreLex cl;
   LemVal prog;
-  {
-    FILE *fp = fopen(path, "rb");
-    long sz;
-    char *buf;
-    size_t n;
-    int ok;
-    if (!fp) {
-      fprintf(stderr, "lemmy0: cannot open %s\n", path);
-      exit(1);
-    }
-    fseek(fp, 0, SEEK_END);
-    sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    buf = (char *)malloc((size_t)(sz > 0 ? sz : 0) + 1u);
-    n = (sz > 0) ? fread(buf, 1u, (size_t)sz, fp) : 0u;
-    fclose(fp);
-    /* Grammar recognition returns only a Boolean. Its temporary values do
-       not escape, so reuse their storage for token adaptation and the AST. */
-    {
-      LemArenaMark grammar_mark = lem_arena_mark();
-      ok = lem_fn_accepts_core(lem_mk_str_n(buf, n)).v.b;
-      lem_arena_reset(grammar_mark);
-    }
-    free(buf);
-    if (!ok) {
-      fprintf(stderr, "lemmy0: syntax rejected by lemmyi accepts_core in %s\n", path);
-      exit(1);
-    }
-  }
   lex_core_file(path, &cl);
   prog = parse_core_from_lex(&cl, w);
   free_core_lex(&cl);
@@ -2822,10 +2820,6 @@ static LemVal parse_core_program(const char *path, uint64_t w) {
 LemVal lem_demand_fn_parse_core(LemVal lv_w, LemVal lv_src) {
   CoreLex cl;
   LemVal prog;
-  LemArenaMark grammar_mark = lem_arena_mark();
-  int accepted = lem_fn_accepts_core(lv_src).v.b;
-  lem_arena_reset(grammar_mark);
-  if (!accepted) return lem_mk_none();
   memset(&cl, 0, sizeof(cl));
   cl.trap_errors = 1;
   if (setjmp(cl.err_jmp) != 0) {
@@ -3550,6 +3544,52 @@ static void emit_return_collect(FILE *fp, size_t n) {
 }
 
 #include "bootstrap/lemmy0_native_emit.h"
+
+/* Globals start zeroed. Visit each initialized leaf once, sharing normative
+   layout and scalar encoding, instead of splicing a whole aggregate buffer
+   for every field. This is called only after check_program succeeds. */
+static void emit_global_init(FILE *fp, const char *name, LemVal w,
+                             LemVal ty, LemVal value, uint64_t base) {
+  LemVal rty = lem_fn_resolve_type(w, ty);
+  const char *kind = lem_sym_str(rty.v.en->var_sym);
+  size_t i;
+  if (strcmp(lem_sym_str(value.v.en->var_sym), "Val.Agg") == 0) {
+    LemVal values = value.v.en->args[0];
+    if (strcmp(kind, "CoreType.Array") == 0 || strcmp(kind, "CoreType.Vec") == 0) {
+      LemVal element = rty.v.en->args[1];
+      uint64_t stride = lem_big_to_u64((strcmp(kind, "CoreType.Array") == 0
+        ? lem_fn_type_stride(w, element) : lem_fn_type_size(w, element)).v.big);
+      for (i = 0; i < values.v.seq->len; i++)
+        emit_global_init(fp, name, w, element, values.v.seq->items[i], base + i * stride);
+      return;
+    }
+    if (strcmp(kind, "CoreType.Struct") == 0 || strcmp(kind, "CoreType.PackedStruct") == 0) {
+      int ordinary = strcmp(kind, "CoreType.Struct") == 0;
+      LemVal fields = rty.v.en->args[0], empty = lem_mk_list(0u, NULL);
+      LemVal layout = ordinary
+        ? lem_fn_struct_layout_walk(w, fields, lem_mk_u64(0), empty)
+        : lem_fn_packed_offsets_walk(w, fields, lem_mk_u64(0), empty);
+      LemVal offsets = lem_tuple_proj(layout, 1);
+      for (i = 0; i < values.v.seq->len; i++) {
+        LemVal field = ordinary ? lem_rec_get(fields.v.seq->items[i], lem_intern_sym("ty"))
+                                : fields.v.seq->items[i];
+        uint64_t offset = lem_big_to_u64(offsets.v.seq->items[i].v.big);
+        emit_global_init(fp, name, w, field, values.v.seq->items[i], base + offset);
+      }
+      return;
+    }
+  }
+  {
+    LemVal bytes = lem_fn_encode_zero(w, rty, value);
+    for (i = 0; i < bytes.v.seq->len; i++) {
+      uint64_t byte = lem_big_to_u64(bytes.v.seq->items[i].v.big);
+      if (byte != 0) {
+        fprintf(fp, "  ptr_sym_"); emit_c_ident(fp, name);
+        fprintf(fp, "[%luu] = %luu;\n", (unsigned long)(base + i), (unsigned long)byte);
+      }
+    }
+  }
+}
 
 static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   FILE *fp = fopen(out_path, "wb");
@@ -4734,15 +4774,8 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
       const char *nm = lem_sym_str(lem_rec_get(g, lem_intern_sym("name")).v.sym);
       LemVal ty = lem_rec_get(g, lem_intern_sym("ty"));
       LemVal iv = lem_rec_get(g, lem_intern_sym("init_val"));
-      LemVal bs = lem_fn_encode_zero(pw_v, ty, iv);
       LemVal srefs = lem_rec_get(g, lem_intern_sym("sym_refs"));
-      for (j = 0; j < bs.v.seq->len; j++) {
-        uint64_t b = lem_big_to_u64(bs.v.seq->items[j].v.big);
-        if (b != 0) {
-          fprintf(fp, "  ptr_sym_"); emit_c_ident(fp, nm);
-          fprintf(fp, "[%luu] = %luu;\n", (unsigned long)j, (unsigned long)b);
-        }
-      }
+      emit_global_init(fp, nm, pw_v, ty, iv, 0);
       for (j = 0; j < srefs.v.seq->len; j++) {
         LemVal pr = srefs.v.seq->items[j];
         uint64_t off = lem_big_to_u64(lem_tuple_proj(pr, 1).v.big);

@@ -19,6 +19,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_streams.demand \
 	lemmyi/check/bootstrap_memory.demand \
 	lemmyi/check/bootstrap_parser.demand \
+	lemmyi/check/bootstrap_global_data.demand \
+	lemmyi/check/bootstrap_wide_globals.demand \
 	lemmyi/check/bootstrap_build.demand \
 	lemmyi/check/bootstrap_budgets.demand \
 	lemmyi/check/bootstrap_allocations.demand \
