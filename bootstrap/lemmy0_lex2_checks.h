@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 9 ?
+  if (system(mode == 10 ?
+      "(./build/lemmy2-programs-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 9 ?
       "(./build/lemmy2-bodies-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 8 ?
@@ -406,6 +409,70 @@ finish:
   if (fp) fclose(fp);
   free(rows); free(events);
   return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_core_program_lemmy2(LemVal source) {
+  LemVal result[4], *items = NULL, *bodies = NULL, *events = NULL;
+  uint64_t count, ni, nb, ne, i, end = 0, body_end = 0, event_end = 0, previous = 0;
+  FILE *fp;
+  int code;
+  result[0] = lem_mk_none(); result[1] = lem_mk_none(); result[2] = lem_mk_none();
+  fp = lex2_observe(source, 10, &code); result[3] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &ni) || ni > count || !lex2_word(fp, &nb) || nb > count ||
+      !lex2_word(fp, &ne) || ne > count || ni > SIZE_MAX / sizeof(*items) ||
+      nb > SIZE_MAX / sizeof(*bodies) || ne > SIZE_MAX / sizeof(*events)) goto invalid;
+  items = (LemVal *)malloc((size_t)(ni ? ni : 1u) * sizeof(*items));
+  bodies = (LemVal *)malloc((size_t)(nb ? nb : 1u) * sizeof(*bodies));
+  events = (LemVal *)malloc((size_t)(ne ? ne : 1u) * sizeof(*events));
+  if (!items || !bodies || !events) goto invalid;
+  for (i = 0; i < ni; i++) {
+    uint64_t f[8], j; LemVal row[8];
+    for (j = 0; j < 8; j++) {
+      if (!lex2_word(fp, &f[j])) goto invalid;
+      row[j] = lem_mk_u64(f[j]);
+    }
+    if (!f[0] || f[0] > 5 || f[1] != end || f[2] <= f[1] || f[2] > count ||
+        f[3] != body_end || f[4] < f[3] || f[4] > nb ||
+        f[5] != event_end || f[6] < f[5] || f[6] > ne ||
+        (f[0] == 4 ? f[4] == f[3] : f[4] != f[3]) ||
+        (f[0] == 5 ? f[7] <= f[1] || f[7] >= f[2] : f[7] != count)) goto invalid;
+    end = f[2]; body_end = f[4]; event_end = f[6];
+    items[i] = lem_mk_tuple(8u, row);
+  }
+  if (end != count || body_end != nb || event_end != ne) goto invalid;
+  for (i = 0; i < nb; i++) {
+    uint64_t f[7], j; LemVal row[7];
+    for (j = 0; j < 7; j++) {
+      if (!lex2_word(fp, &f[j])) goto invalid;
+      row[j] = lem_mk_u64(f[j]);
+    }
+    if (!f[0] || f[0] > 4 || !f[1] ||
+        f[1] > (f[0] == 1 ? 1u : f[0] == 2 ? 2u : f[0] == 3 ? 42u : 7u) ||
+        f[2] >= f[3] || f[3] > count || (i && f[2] <= previous) ||
+        (f[0] == 1 ? f[4] != count : f[4] >= i) || f[5] > f[6] || f[6] > ne) goto invalid;
+    previous = f[2]; bodies[i] = lem_mk_tuple(7u, row);
+  }
+  previous = 0;
+  for (i = 0; i < ne; i++) {
+    uint64_t role, token; LemVal row[2];
+    if (!lex2_word(fp, &role) || !role || role > 19 ||
+        !lex2_word(fp, &token) || token >= count || (i && token <= previous)) goto invalid;
+    previous = token; row[0] = lem_mk_u64(role); row[1] = lem_mk_u64(token);
+    events[i] = lem_mk_tuple(2u, row);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)ni, items));
+  result[1] = lem_mk_some(lem_mk_list((size_t)nb, bodies));
+  result[2] = lem_mk_some(lem_mk_list((size_t)ne, events));
+  goto finish;
+invalid:
+  result[3] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(items); free(bodies); free(events);
+  return lem_mk_tuple(4u, result);
 }
 
 #endif

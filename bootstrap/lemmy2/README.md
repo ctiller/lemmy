@@ -1,9 +1,9 @@
 # Stage 2 implementation
 
 The scanner, delimiter reader, type/initializer/declaration/architecture-expression indexes, and
-instruction/terminator/header parsers and function-body assembler start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+instruction/terminator/header parsers and Core body/program assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: file assembly, continuation filtering, higher-stratum parsing, elaboration, evidence checking,
+yet: continuation filtering, higher-stratum parsing, elaboration, evidence checking,
 and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
@@ -487,4 +487,54 @@ working target.
 ```sh
 make build/lemmy2-bodies-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_bodies.demand
+```
+
+`programs.lemmy1` assembles the `.core_program` grammar from the same dense
+token view and effective gap table. `@program.parse(count, kinds, spans, text,
+mates, gaps, types, inits, decl_tags, decls, arch, items, bodies, events)`
+borrows successful delimiter, type, initializer, declaration, and architecture
+indexes for that view. It requires a separator between declarations, permits
+an empty program, and checks each declaration's internal gaps. Architecture
+headers locate the indexed result type before finding the body brace, so a
+struct result cannot be mistaken for a body. This remains syntax assembly:
+continuation filtering, the recorded prose layout discrepancy, name/type/SSA
+checking, and compilation remain separate.
+
+The result is `(item_count, body_count, event_count)`; `(-1,0,0)` means failure
+and discards all partial output. Empty input returns `(0,0,0)` without buffer
+access. Output tables are disjoint from each other and all inputs, aligned,
+caller-owned, and reusable. Reserve `count` eight-word items, `count` seven-word
+body rows, and `count` two-word events; all sizes must fit the target address
+space. Inputs are preserved. Item fields are:
+
+| Field | Meaning |
+| --- | --- |
+| 0 | Kind: const global 1, mutable global 2, extern 3, function 4, architecture definition 5 |
+| 1–2 | Begin and exclusive end token IDs |
+| 3–4 | First and exclusive end row indices in the shared body table |
+| 5–6 | First and exclusive end indices in the shared event table |
+| 7 | Architecture-expression root token ID, or `count` when absent |
+
+Global/extern details remain in `decls` at the item's begin token; those items
+have empty body/event ranges. Architecture items retain header events and an
+expression-root reference, with empty body ranges. Function items retain all
+of their body rows and events. The function parser's local owner and event
+indices are rebased into the shared tables; token IDs and the `count` sentinel
+remain unchanged. Item ranges cover the complete dense view in source order.
+The assembler uses fixed local scratch, with no recursive parsing, per-node
+allocation, or external calls.
+
+The [program demands](../../lemmyi/check/bootstrap_lemmy2_programs.demand)
+compare effective-token fixtures directly with the existing grammar evaluator
+and check exact tables, separators, failed-prefix discard, 1,000 globals,
+500 functions/architecture definitions, and 1,000 nested result types. The
+adapter retains the shared input limit, effects, CPU/wall guards, and failure
+codes. Its successful stream has four little-endian 64-bit counts (tokens,
+items, bodies, events), followed by eight-word items, seven-word bodies, and
+two-word events. An empty program emits four zero counts. As with the body
+adapter, supplied Newlines are already effective; this is not a compiler CLI.
+
+```sh
+make build/lemmy2-programs-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_programs.demand
 ```
