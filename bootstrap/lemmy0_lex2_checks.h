@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 16 ?
+  if (system(mode == 17 ?
+      "(./build/lemmy2-data-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 16 ?
       "(./build/lemmy2-core-source-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 15 ?
@@ -627,6 +630,82 @@ LemVal lem_demand_fn_read_core_terminator_lemmy2(LemVal source) {
 }
 LemVal lem_demand_fn_read_core_instruction_lemmy2(LemVal source) {
   return lex2_syntax_events(source, 6, 42, 14);
+}
+
+static LemVal lex2_range(uint64_t begin, uint64_t end) {
+  LemVal values[2];
+  values[0] = lem_mk_u64(begin); values[1] = lem_mk_u64(end);
+  return lem_mk_tuple(2u, values);
+}
+
+LemVal lem_demand_fn_read_data_lemmy2(LemVal source) {
+  static const char *const fields[] = {"begin", "end", "syntax"};
+  LemVal result[3], *nodes = NULL;
+  uint64_t count, written, i, previous = 0;
+  FILE *fp;
+  int code;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 17, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &written) || !written || written > count ||
+      written > SIZE_MAX / sizeof(*nodes)) goto invalid;
+  nodes = (LemVal *)malloc((size_t)written * sizeof(*nodes));
+  if (!nodes) goto invalid;
+  for (i = 0; i < written; i++) {
+    uint64_t f[8], j;
+    LemVal values[3], args[4];
+    const char *tag;
+    size_t arity;
+    for (j = 0; j < 8; j++) if (!lex2_word(fp, &f[j])) goto invalid;
+    if (f[0] < 1 || f[0] > 5 || f[1] >= f[2] || f[2] > count ||
+        f[3] > count || f[4] > f[5] || f[5] > count || f[6] > count || f[7] > 1 ||
+        (i ? f[0] < 3 || f[1] < previous : f[0] > 2 || f[1] || f[2] != count)) goto invalid;
+    previous = i ? f[2] : 0;
+    values[0] = lem_mk_u64(f[1]); values[1] = lem_mk_u64(f[2]);
+    if (f[0] <= 2) {
+      if (f[3] >= f[4] || f[5] != f[6] || f[6] >= count - 1u) goto invalid;
+      if (f[0] == 1) {
+        tag = "DataSyntax.Record"; arity = 4;
+        args[0] = lem_mk_bool((int)f[7]); args[1] = lem_mk_u64(f[3]);
+        args[2] = lex2_range(f[4], f[5]); args[3] = lex2_range(f[6] + 1u, count - 1u);
+      } else {
+        if (f[7]) goto invalid;
+        tag = "DataSyntax.Enumeration"; arity = 3;
+        args[0] = lem_mk_u64(f[3]); args[1] = lex2_range(f[4], f[5]);
+        args[2] = lex2_range(f[6] + 1u, count - 1u);
+      }
+    } else if (f[0] == 3) {
+      if (f[3] != f[1] || f[4] <= f[1] || f[5] != f[2] || f[7]) goto invalid;
+      tag = "DataSyntax.Field"; arity = 2;
+      args[0] = lem_mk_u64(f[3]); args[1] = lex2_range(f[4], f[5]);
+    } else if (f[0] == 4) {
+      if (f[3] != f[1] ||
+          (f[7] ? f[4] <= f[1] || f[5] >= f[2] : f[4] != count || f[5] != count) ||
+          (f[6] != count && (f[6] <= f[1] || f[6] >= f[2]))) goto invalid;
+      tag = "DataSyntax.Variant"; arity = 3;
+      args[0] = lem_mk_u64(f[3]);
+      args[1] = f[7] ? lem_mk_some(lex2_range(f[4], f[5])) : lem_mk_none();
+      args[2] = f[6] != count ? lem_mk_some(lex2_range(f[6], f[2])) : lem_mk_none();
+    } else {
+      if (f[3] != count || f[4] <= f[1] || f[5] != f[2] || f[7]) goto invalid;
+      tag = "DataSyntax.Invariant"; arity = 1;
+      args[0] = lex2_range(f[4], f[5]);
+    }
+    values[2] = lem_mk_enum(lem_intern_sym(tag), arity, args);
+    nodes[i] = mk_rec_pairs("DataSyntaxNode", 3u, fields, values);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)written, nodes));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(nodes);
+  return lem_mk_tuple(3u, result);
 }
 
 LemVal lem_demand_fn_read_core_header_lemmy2(LemVal source) {

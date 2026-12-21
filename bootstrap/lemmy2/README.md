@@ -849,3 +849,29 @@ they derive literal types from signatures and instruction annotations without a
 fixed local-type cache. The [parameter demand](../../lemmyi/check/bootstrap_core_parameters.demand)
 runs against both the seed and indexed readers. Semantic validation remains in
 the compiled normative definitions; this is not yet the filesystem compiler.
+
+`data.lemmy1` starts surface syntax construction with complete `type` and `enum`
+declarations. It uses the shared grammar recognizer, then builds named
+`DataNode` rows: one declaration followed by its fields or variants and optional
+record invariant. Generic headers, field type phrases, variant payloads, and
+predicates remain token ranges for elaboration. Absent variant payloads and
+empty `()` remain distinct; alignment syntax stays in the field type range.
+The effective token tables retain the lexer's original source spans.
+
+`@data.parse` borrows a balanced effective view, its delimiter mates and terminal
+index, and the parser storage described above. It additionally requires four
+scratch words and one eight-word `DataNode` per token, including the count
+sentinel. These writable regions are disjoint and caller owned. It returns
+`(status, node_count)`: 0 succeeds, 1/2 preserve parser exhaustion/configuration
+failures, 5 rejects syntax, and 6 reports multiple complete member-boundary
+choices. Discard nodes on failure. The builder allocates nothing and performs
+no external interaction. It does not select expression grouping, resolve names,
+or elaborate types.
+
+The [data syntax demands](../../lemmyi/check/bootstrap_lemmy2_data.demand) observe
+the compiled implementation through an effect-declared stream adapter. They
+check exact nodes, generic and quantified types, invariants, keyword-shaped
+names, malformed declarations, and 256-field storage growth. The adapter uses
+the same 100 ms CPU guard as other grammar-based frontend checks; 20 ms remains
+the target. Surface definitions, statements, elaboration, evidence checking,
+and lowering remain before this becomes a `lemmy2` compiler executable.
