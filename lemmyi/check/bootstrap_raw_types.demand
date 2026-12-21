@@ -1,0 +1,209 @@
+; Raw integer instruction results supply comparison widths at every integer
+; width. Combine the comparisons so the generated program has short CFGs.
+demand ["i1", "i8", "i16", "i32", "i64", "i128", "iptr"].all(
+  fun (width : String) ⇒
+    let cases = [
+      ("const", "1", "1"), ("add", "1, 0", "1"),
+      ("sub", "1, 0", "1"), ("mul", "1, 1", "1"),
+      ("add.nuw", "0, 0", "0"), ("sub.nuw", "0, 0", "0"),
+      ("mul.nuw", "0, 0", "0"), ("add.nsw", "0, 0", "0"),
+      ("sub.nsw", "0, 0", "0"), ("mul.nsw", "0, 0", "0"),
+      ("uadd.sat", "0, 0", "0"), ("usub.sat", "0, 0", "0"),
+      ("sadd.sat", "0, 0", "0"), ("ssub.sat", "0, 0", "0"),
+      ("udiv", "1, 1", "1"), ("sdiv", "0, 1", "0"),
+      ("udiv.exact", "1, 1", "1"), ("sdiv.exact", "0, 1", "0"),
+      ("urem", "1, 1", "0"), ("srem", "0, 1", "0"),
+      ("umin", "0, 0", "0"), ("umax", "0, 0", "0"),
+      ("smin", "0, 0", "0"), ("smax", "0, 0", "0"),
+      ("and", "1, 1", "1"), ("or", "0, 1", "1"),
+      ("xor", "0, 1", "1"), ("not", "0", "(0 - 1)"),
+      ("shl", "1, 0", "1"), ("lshr", "1, 0", "1"),
+      ("ashr", "1, 0", "1"), ("shl.mask", "1, 0", "1"),
+      ("lshr.mask", "1, 0", "1"), ("ashr.mask", "1, 0", "1"),
+      ("lshr.exact", "1, 0", "1"), ("ashr.exact", "1, 0", "1"),
+      ("ctpop", "0", "0"), ("clz", "-1", "0"),
+      ("ctz", "-1", "0"), ("bitreverse", "0", "0")
+    ]
+    let body = List.range(cases.length).foldl(fun (acc : String, i : Nat) ⇒
+      let suffix = String.fromBytes([97 + i mod 26, 97 + i / 26])
+      let prior = if i == 0 then "true" else
+        "%ok" ++ String.fromBytes([97 + (i - 1) mod 26, 97 + (i - 1) / 26])
+      let test = cases[i]
+      let operands = if width == "i1" ∧ test.2 == "-1" then "1" else test.2
+      acc ++ "%v" ++ suffix ++ " = " ++ test.1 ++ " " ++ width ++ " " ++ operands ++ "\n" ++
+        "let %ok" ++ suffix ++ ":i1=((%v" ++ suffix ++ " == " ++ test.3 ++ ") & " ++ prior ++ ")\n", "")
+    let lowered = @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++
+      body ++ "if %oknb { return(42) } else { return(1) }\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    })) needs 🎲
+
+; The second destination of overflow arithmetic is i1, not the first result's
+; integer width. Scanning it again must not overwrite its flag type.
+demand ["uadd.ovf", "usub.ovf", "umul.ovf", "sadd.ovf", "ssub.ovf", "smul.ovf"].all(
+  fun (op : String) ⇒
+    let lowered = @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++
+      "%value,%flag=" ++ op ++ " i8 0,0\n" ++
+      "let %flag_copy:i1=%flag\n" ++
+      "if (%value ≠ 0) { return(1) }\nif %flag_copy { return(2) }\nreturn(42)\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    })) needs 🎲
+
+; Conversions use destination widths; select uses the selected value type;
+; scalar comparisons produce i1 even when comparing wider values.
+demand (let lowered = @lower_lemmy1_quick("""
+  export "main" fn @main() → (i32) {
+  e:
+    %small = const i8 128
+    %signed = sext i8 %small to i128
+    %unsigned = zext i8 %small to i64
+    %narrow = trunc i64 %unsigned to i16
+    %bits = bitcast f32 0f32:3f800000 to i32
+    %address = ptrtoint ptr null to iptr
+    %chosen = select i1 true, i16 %narrow, 0
+    %integer_cmp = icmp eq i64 %unsigned, 128
+    %float_cmp = fhw.cmp oeq f32 0f32:3f800000, 0f32:3f800000
+    %a = fhw.fptoui f32 0f32:42280000 to i8
+    %b = fhw.fptosi f32 0f32:42280000 to i16
+    %c = fhw.fptoui.sat f32 0f32:42280000 to i64
+    %d = fhw.fptosi.sat f32 0f32:42280000 to i128
+    %swapped = bswap i16 10752
+    if (%signed ≥s 0) { return(1) }
+    if (%unsigned ≠ 128) { return(2) }
+    if (%chosen ≠ 128) { return(3) }
+    if (%bits ≠ 1065353216) { return(4) }
+    if (%address ≠ 0) { return(5) }
+    if (!%integer_cmp) { return(6) }
+    if (!%float_cmp) { return(7) }
+    if (%a ≠ 42) { return(8) }
+    if (%b ≠ 42) { return(9) }
+    if (%c ≠ 42) { return(10) }
+    if (%d ≠ 42) { return(11) }
+    if (%swapped ≠ 42) { return(12) }
+    return(42)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Plain and atomic loads and RMWs expose the loaded integer width. The flag
+; from cmpxchg retains i1 even when the first destination has a wider type.
+demand (let lowered = @lower_lemmy1_quick("""
+  export "main" fn @main() → (i32) {
+  e:
+    %p = alloca i16
+    store i16 17, %p
+    %plain = load i16, %p
+    %loaded = atomic.load relaxed i16, %p
+    %old = atomic.rmw relaxed add i16, %p, 25
+    %prior,%ok = atomic.cmpxchg seq_cst acquire i16, %p, 42, 43
+    let %copied:i1=%ok
+    if (%plain ≠ 17) { return(1) }
+    if (%loaded ≠ 17) { return(2) }
+    if (%old ≠ 17) { return(3) }
+    if (%prior ≠ 42) { return(4) }
+    if (!%copied) { return(5) }
+    %pointer = alloca ptr
+    store ptr null, %pointer
+    %previous,%success = atomic.cmpxchg seq_cst acquire ptr, %pointer, null, null
+    if (%success ≠ 1) { return(6) }
+    return(42)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Raw definitions can occur in later textual blocks, provided they dominate
+; their uses. The ordinary Core checker remains responsible for dominance.
+demand [("jmp later", true), ("jmp use", false)].all(fun (test : (String × Bool)) ⇒
+  let lowered = @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ test.1 ++ "\n" ++
+    "use:\nif (%x == 42) { return(42) } else { return(1) }\n" ++
+    "later:\n%x = add i32 40,2\njmp use\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ check_program(default_x86_64_tcfg(), prog) == test.2 ∧
+      (if test.2 then @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42)) else true)
+  })) needs 🎲
+
+; Raw widths must reject incompatible bindings and cannot leak across functions.
+demand [
+  "fn @f() → (i32) {\ne:\n%x=const i8 42\nlet %bad:i16=%x\nreturn(42)\n}\n",
+  "fn @f() → (i32) {\ne:\n%x=icmp eq i64 1,1\nlet %bad:i8=%x\nreturn(42)\n}\n",
+  "fn @first() → (i32) {\ne:\n%x=const i8 42\nif (%x == 42) { return(42) } else { return(1) }\n}\nfn @next() → (i1) {\ne:\nreturn((%x == 42))\n}\n"
+].all(fun (source : String) ⇒ @lower_lemmy1_quick(source).2 == 1) needs 🎲
+
+; Looking up an early raw declaration among many raw instructions must remain
+; within the unchanged 100 ms lowering guard, including opcode classification.
+demand [1000, 3000].all(fun (count : Nat) ⇒
+  let head = String.toBytes("%v")
+  let tail = String.toBytes("=bitreverse i32 0\n")
+  let body = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ head ++ [97 + i mod 26, 97 + (i / 26) mod 26, 97 + i / 676] ++ tail, []))
+  @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ body ++
+    "if (%vaaa == 0) { return(42) } else { return(1) }\n}\n").2 == 0) needs 🎲
+
+; Device reads retain their effectful Core instruction and expose its width.
+; This checks typing only: the environment is free to choose the read value.
+demand (let lowered = @lower_lemmy1_quick("""
+  export "main" fn @main() → (i32) {
+  e:
+    return(42)
+  }
+  fn @read_port(%p:ptr) → (i1) {
+  e:
+    %value = load.io i8, %p
+    return((%value == 42))
+  }
+""")
+  let output = String.toBytes(lowered.1)
+  let instruction = String.toBytes("%value = load.io i8, %p")
+  lowered.2 == 0 ∧ List.range(output.length).any(fun (i : Nat) ⇒
+    output.slice(i, i + instruction.length) == instruction) ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ check_program(default_x86_64_tcfg(), prog)
+  })) needs 🎲
+
+; Context-typed references in a long raw function must retain the existing
+; 100 ms guard. Exercise both ends of the declaration index in one lowering.
+; Eagerly classifying every instruction used to exhaust that guard.
+demand (let count = 10000
+  let head = String.toBytes("%v")
+  let tail = String.toBytes("=bitreverse i32 0\n")
+  let body = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ head ++ [97 + i mod 26, 97 + (i / 26) mod 26,
+      97 + (i / 676) mod 26, 97 + i / 17576] ++ tail, []))
+  let last = "%v" ++ String.fromBytes([97 + (count - 1) mod 26,
+    97 + ((count - 1) / 26) mod 26, 97 + ((count - 1) / 676) mod 26,
+    97 + (count - 1) / 17576])
+  @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ body ++
+    "let %first:i32=%vaaaa\nlet %last:i32=" ++ last ++ "\nreturn((%first + %last))\n}\n").2 == 0) needs 🎲
+
+; Dotted opcodes consist of tokens, allowing spaces, tabs, and anchors
+; between components. Normalization must also handle more than one suffix.
+demand ["add . nuw", "add⚓raw .nuw", "add.⚓raw nuw",
+  "add\t.\tnuw"].all(fun (opcode : String) ⇒
+  let lowered = @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++
+    "%value=" ++ opcode ++ " i32 41,1\n" ++
+    "%converted=fhw .⚓cast fptosi . sat f32 0f32:42280000 to i8\n" ++
+    "if ((%value == 42) & (%converted == 42)) { return(42) } else { return(1) }\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Raw-only functions must not pay to build unused result-type indexes.
+demand (let count = 14000
+  let head = String.toBytes("%v")
+  let tail = String.toBytes("=bitreverse i32 0\n")
+  let body = String.fromBytes(List.range(count).foldl(fun (acc : List[Nat], i : Nat) ⇒
+    acc ++ head ++ [97 + i mod 26, 97 + (i / 26) mod 26,
+      97 + (i / 676) mod 26, 97 + i / 17576] ++ tail, []))
+  @lower_lemmy1_quick("export \"main\" fn @main() → (i32) {\ne:\n" ++ body ++
+    "ret(0)\n}\n").2 == 0) needs 🎲

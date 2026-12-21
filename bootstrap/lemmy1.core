@@ -36,12 +36,13 @@ global @close_call : [2 × i8] const = ")\n"
 ; buffer growth; resetting the extent reuses storage for the next function.
 global @local_types : ptr mut = null
 global @local_types_used : iptr mut = 0
+global @local_types_indexed : iptr mut = 0
 global @local_types_capacity : iptr mut = 4096
 global @type_buckets : ptr mut = null
 global @type_buckets_capacity : iptr mut = 4096
 global @header_active : i1 mut = false
-global @block_types_start : iptr mut = 0
-global @block_types_pending : i1 mut = false
+global @local_types_start : iptr mut = 0
+global @local_types_pending : i1 mut = false
 global @slots : ptr mut = null
 global @slots_used : iptr mut = 0
 global @slots_capacity : iptr mut = 4096
@@ -91,6 +92,80 @@ global @branch_text : [3 × i8] const = "br "
 global @kw_let : [3 × i8] const = "let"
 global @kw_slot : [4 × i8] const = "slot"
 global @kw_add : [3 × i8] const = "add"
+; Raw instruction families describe where their result type is written.
+; Each entry is {padded opcode, byte length, form}. Forms: 1 typed,
+; 2 comparison, 3 conversion, 4 select, 5 order+type, 6 order+word+type.
+; Sorted by length, then bytes, for bounded binary lookup.
+global @raw_name : [16 × i8] mut = zero
+global @raw_ops : [65 × {[16 × i8], i8, i8}] const = [
+  {"or              ", 2, 1},
+  {"add             ", 3, 1},
+  {"and             ", 3, 1},
+  {"clz             ", 3, 1},
+  {"ctz             ", 3, 1},
+  {"mul             ", 3, 1},
+  {"not             ", 3, 1},
+  {"shl             ", 3, 1},
+  {"sub             ", 3, 1},
+  {"xor             ", 3, 1},
+  {"ashr            ", 4, 1},
+  {"icmp            ", 4, 2},
+  {"load            ", 4, 1},
+  {"lshr            ", 4, 1},
+  {"sdiv            ", 4, 1},
+  {"sext            ", 4, 3},
+  {"smax            ", 4, 1},
+  {"smin            ", 4, 1},
+  {"srem            ", 4, 1},
+  {"udiv            ", 4, 1},
+  {"umax            ", 4, 1},
+  {"umin            ", 4, 1},
+  {"urem            ", 4, 1},
+  {"zext            ", 4, 3},
+  {"bswap           ", 5, 1},
+  {"const           ", 5, 1},
+  {"ctpop           ", 5, 1},
+  {"trunc           ", 5, 3},
+  {"select          ", 6, 4},
+  {"add.nsw         ", 7, 1},
+  {"add.nuw         ", 7, 1},
+  {"bitcast         ", 7, 3},
+  {"fhw.cmp         ", 7, 2},
+  {"load.io         ", 7, 1},
+  {"mul.nsw         ", 7, 1},
+  {"mul.nuw         ", 7, 1},
+  {"sub.nsw         ", 7, 1},
+  {"sub.nuw         ", 7, 1},
+  {"inttoptr        ", 8, 3},
+  {"ptrtoint        ", 8, 3},
+  {"sadd.ovf        ", 8, 1},
+  {"sadd.sat        ", 8, 1},
+  {"shl.mask        ", 8, 1},
+  {"smul.ovf        ", 8, 1},
+  {"ssub.ovf        ", 8, 1},
+  {"ssub.sat        ", 8, 1},
+  {"uadd.ovf        ", 8, 1},
+  {"uadd.sat        ", 8, 1},
+  {"umul.ovf        ", 8, 1},
+  {"usub.ovf        ", 8, 1},
+  {"usub.sat        ", 8, 1},
+  {"ashr.mask       ", 9, 1},
+  {"lshr.mask       ", 9, 1},
+  {"ashr.exact      ", 10, 1},
+  {"atomic.rmw      ", 10, 6},
+  {"bitreverse      ", 10, 1},
+  {"fhw.fptosi      ", 10, 3},
+  {"fhw.fptoui      ", 10, 3},
+  {"lshr.exact      ", 10, 1},
+  {"sdiv.exact      ", 10, 1},
+  {"udiv.exact      ", 10, 1},
+  {"atomic.load     ", 11, 5},
+  {"atomic.cmpxchg  ", 14, 6},
+  {"fhw.fptosi.sat  ", 14, 3},
+  {"fhw.fptoui.sat  ", 14, 3}
+]
+global @kw_to : [2 × i8] const = "to"
+global @ptr_type : [3 × i8] const = "ptr"
 global @kw_const : [5 × i8] const = "const"
 global @kw_alloca : [6 × i8] const = "alloca"
 global @newline_store : [8 × i8] const = "\n  store"
@@ -326,17 +401,9 @@ bb_first:
   %digit = and i1 %d0, %d9
   %apostrophe = icmp eq i8 %b, 39
   %bad_start = or i1 %digit, %apostrophe
-  br %bad_start, bb_no, bb_scan(%start)
-bb_scan(%at : iptr):
-  %done = icmp eq iptr %at, %hi
-  br %done, bb_yes, bb_char
-bb_char:
-  %step = call @word_size(%at)
-  %recognized = icmp ugt iptr %step, 0
-  %next = add iptr %at, %step
-  %within = icmp ule iptr %next, %hi
-  %ok = and i1 %recognized, %within
-  br %ok, bb_scan(%next), bb_no
+  ; The caller supplies one scanner token; next already checked every
+  ; continuation byte. Only the identifier's initial-character rule remains.
+  br %bad_start, bb_no, bb_yes
 bb_yes:
   ret(true)
 bb_no:
@@ -669,6 +736,8 @@ bb_record:
   %after = add iptr %record, 32
   jmp bb_link(%after)
 bb_done:
+  %indexed_slot = addr @local_types_indexed
+  store iptr %used, %indexed_slot
   ret()
 }
 
@@ -677,7 +746,8 @@ bb_done:
 fn @reset_local_types() → () {
 bb_entry:
   %used_slot = addr @local_types_used
-  %used = load iptr, %used_slot
+  %indexed_slot = addr @local_types_indexed
+  %used = load iptr, %indexed_slot
   %buffer = addr @local_types
   %base = load ptr, %buffer
   jmp bb_scan(0)
@@ -695,6 +765,7 @@ bb_record:
   jmp bb_scan(%next)
 bb_done:
   store iptr 0, %used_slot
+  store iptr 0, %indexed_slot
   ret()
 }
 
@@ -708,18 +779,7 @@ bb_entry:
 bb_grow:
   %buffer = addr @local_types
   %capacity = addr @local_types_capacity
-  %old_capacity = load iptr, %capacity
   call @reserve(%buffer, %capacity, %used, %needed)
-  %new_capacity = load iptr, %capacity
-  %grown = icmp ne iptr %old_capacity, %new_capacity
-  br %grown, bb_reindex, bb_store
-bb_reindex:
-  %buckets = addr @type_buckets
-  %bucket_capacity = addr @type_buckets_capacity
-  call @reserve(%buckets, %bucket_capacity, 0, %new_capacity)
-  call @reindex_local_types()
-  jmp bb_store
-bb_store:
   %base = load ptr, %buffer
   %record = ptradd %base, %used
   %name_end_slot = ptradd %record, 8
@@ -727,7 +787,6 @@ bb_store:
   store iptr %name, %record
   store iptr %name_end, %name_end_slot
   store iptr %kind, %kind_slot
-  call @link_local_type(%used)
   store iptr %needed, %used_slot
   ret()
 bb_fail:
@@ -735,12 +794,49 @@ bb_fail:
   trap
 }
 
-; The current token may name an annotated parameter or an earlier let.
-; Raw instruction results without a known declaration retain contextual typing.
+; Build only the portion needed since the last lookup. Raw-only functions
+; never allocate or fill a hash index for their unused result declarations.
+fn @index_local_types() → () {
+bb_entry:
+  %used_slot = addr @local_types_used
+  %used = load iptr, %used_slot
+  %indexed_slot = addr @local_types_indexed
+  %indexed = load iptr, %indexed_slot
+  %ready = icmp eq iptr %used, %indexed
+  br %ready, bb_done, bb_capacity
+bb_capacity:
+  %capacity_slot = addr @local_types_capacity
+  %capacity = load iptr, %capacity_slot
+  %bucket_capacity_slot = addr @type_buckets_capacity
+  %bucket_capacity = load iptr, %bucket_capacity_slot
+  %fits = icmp ule iptr %capacity, %bucket_capacity
+  br %fits, bb_link(%indexed), bb_grow
+bb_grow:
+  %buckets = addr @type_buckets
+  call @reserve(%buckets, %bucket_capacity_slot, 0, %capacity)
+  call @reindex_local_types()
+  ret()
+bb_link(%record : iptr):
+  %complete = icmp eq iptr %record, %used
+  br %complete, bb_indexed, bb_record
+bb_record:
+  call @link_local_type(%record)
+  %after = add iptr %record, 32
+  jmp bb_link(%after)
+bb_indexed:
+  store iptr %used, %indexed_slot
+  ret()
+bb_done:
+  ret()
+}
+
+; Resolve annotated parameters, let bindings, and known raw instruction results.
+; Unclassified results retain contextual typing.
 fn @local_kind() → (iptr) {
 bb_entry:
   jmp bb_lookup
 bb_lookup:
+  call @index_local_types()
   %bp = addr @begin
   %ep = addr @end
   %lo = load iptr, %bp
@@ -770,14 +866,37 @@ bb_record:
 bb_found:
   %kind_slot = ptradd %record, 16
   %kind = load iptr, %kind_slot
-  ret(%kind)
+  %resolved = icmp ule iptr %kind, 8
+  br %resolved, bb_result(%kind), bb_raw
+bb_result(%result : iptr):
+  %unknown = icmp eq iptr %result, 8
+  %known_kind = select i1 %unknown, iptr 0, %result
+  ret(%known_kind)
+bb_raw:
+  ; Kinds 1..7 are integers, 8 is an unclassified raw result, and larger
+  ; values encode a raw definition's source offset plus nine.
+  %raw = sub iptr %kind, 9
+  %first = icmp eq iptr %raw, %name
+  %pp = addr @position
+  %saved = load iptr, %pp
+  store iptr %raw, %pp
+  call @next()
+  %value_kind, %flag_kind = call @raw_result_types()
+  %raw_kind = select i1 %first, iptr %value_kind, %flag_kind
+  %unclassified = icmp eq iptr %raw_kind, 0
+  %cached = select i1 %unclassified, iptr 8, %raw_kind
+  store iptr %cached, %kind_slot
+  store iptr %saved, %pp
+  store iptr %lo, %bp
+  store iptr %hi, %ep
+  ret(%raw_kind)
 bb_unknown:
-  %pending_slot = addr @block_types_pending
+  %pending_slot = addr @local_types_pending
   %pending = load i1, %pending_slot
   br %pending, bb_collect, bb_missing
 bb_collect:
   store i1 false, %pending_slot
-  call @collect_block_types()
+  call @collect_local_types()
   jmp bb_lookup
 bb_missing:
   ret(0)
@@ -821,10 +940,238 @@ bb_done:
   ret()
 }
 
+; Normalize dotted tokens in reusable scratch storage. The ordinary scanner
+; strips whitespace, comments, and anchors. No instruction allocates storage.
+fn @raw_opcode_form() → (iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %start = load iptr, %bp
+  %scratch = addr @raw_name
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp bb_part(0)
+bb_part(%used : iptr):
+  %part = load iptr, %bp
+  %last = load iptr, %ep
+  %size = sub iptr %last, %part
+  %room = sub iptr 16, %used
+  %fits = icmp ule iptr %size, %room
+  br %fits, bb_copy, bb_unknown
+bb_copy:
+  %from = ptradd %source, %part
+  %to = ptradd %scratch, %used
+  memcpy %to, %from, %size
+  %count = add iptr %used, %size
+  call @next()
+  %dot = call @is(46)
+  br %dot, bb_suffix, bb_index
+bb_suffix:
+  %space = icmp ult iptr %count, 16
+  br %space, bb_dot, bb_unknown
+bb_dot:
+  %dot_at = ptradd %scratch, %count
+  store i8 46, %dot_at
+  %after_dot = add iptr %count, 1
+  call @next()
+  %suffix = load iptr, %bp
+  %step = call @word_size(%suffix)
+  %word = icmp ugt iptr %step, 0
+  br %word, bb_part(%after_dot), bb_unknown
+bb_index:
+  store iptr %last, %pp
+  store iptr %start, %bp
+  store iptr %last, %ep
+  %ops = addr @raw_ops
+  jmp bb_search(0, 65)
+bb_search(%low : iptr, %high : iptr):
+  %empty = icmp eq iptr %low, %high
+  br %empty, bb_unknown, bb_test
+bb_test:
+  %sum = add iptr %low, %high
+  %mid = lshr iptr %sum, 1
+  %offset = mul iptr %mid, 18
+  %op = ptradd %ops, %offset
+  %size_at = ptradd %op, 16
+  %size8 = load i8, %size_at
+  %op_size = zext i8 %size8 to iptr
+  %shorter = icmp ult iptr %count, %op_size
+  %same = icmp eq iptr %count, %op_size
+  br %same, bb_compare(0), bb_order(%shorter)
+bb_compare(%i : iptr):
+  %done = icmp eq iptr %i, %count
+  br %done, bb_found, bb_byte
+bb_byte:
+  %left_at = ptradd %scratch, %i
+  %right_at = ptradd %op, %i
+  %left = load i8, %left_at
+  %right = load i8, %right_at
+  %equal = icmp eq i8 %left, %right
+  %before = icmp ult i8 %left, %right
+  %next = add iptr %i, 1
+  br %equal, bb_compare(%next), bb_order(%before)
+bb_order(%less : i1):
+  %after = add iptr %mid, 1
+  br %less, bb_search(%low, %mid), bb_search(%after, %high)
+bb_found:
+  %form_at = ptradd %op, 17
+  %form8 = load i8, %form_at
+  %form = zext i8 %form8 to iptr
+  ret(%form)
+bb_unknown:
+  ret(0)
+}
+
+; Resolve explicit scalar integer result types only when a name is used.
+; Two-result arithmetic and cmpxchg additionally return an i1 flag.
+fn @raw_result_types() → (iptr, iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_second, bb_equals(0, 0)
+bb_second:
+  call @next()
+  %second = load iptr, %bp
+  %second_end = load iptr, %ep
+  %second_ssa = call @valid_ssa(%second, %second_end)
+  br %second_ssa, bb_after_second, bb_unknown
+bb_after_second:
+  call @next()
+  jmp bb_equals(%second, %second_end)
+bb_equals(%flag : iptr, %flag_end : iptr):
+  %equals = call @is(61)
+  br %equals, bb_opcode, bb_unknown
+bb_opcode:
+  call @next()
+  %form = call @raw_opcode_form()
+  %unknown = icmp eq iptr %form, 0
+  br %unknown, bb_unknown, bb_operands
+bb_operands:
+  call @next()
+  %direct = icmp eq iptr %form, 1
+  br %direct, bb_type, bb_compare_check
+bb_compare_check:
+  %comparison = icmp eq iptr %form, 2
+  br %comparison, bb_compare, bb_cast_check
+bb_compare:
+  call @next()
+  ; Scalar comparison operands have a word type. Vector punctuation must not
+  ; be mistaken for the scalar i1 result of an integer or hardware comparison.
+  %compare_lo = load iptr, %bp
+  %first = call @word_size(%compare_lo)
+  %scalar = icmp ugt iptr %first, 0
+  br %scalar, bb_remember(1), bb_unknown
+bb_cast_check:
+  %cast = icmp eq iptr %form, 3
+  br %cast, bb_to, bb_select_check
+bb_to:
+  %at = load iptr, %bp
+  %end = load iptr, %ep
+  %eof = icmp eq iptr %at, %end
+  %close = call @is(125)
+  %stop = or i1 %eof, %close
+  br %stop, bb_unknown, bb_to_word
+bb_to_word:
+  %to = addr @kw_to
+  %found = call @equal(%to, 2)
+  call @next()
+  br %found, bb_type, bb_to
+bb_select_check:
+  %select = icmp eq iptr %form, 4
+  br %select, bb_select, bb_order
+bb_select:
+  %cond_lo, %cond_hi = call @item_span()
+  call @next()
+  call @next()
+  jmp bb_type
+bb_order:
+  call @next()
+  %two = icmp eq iptr %form, 6
+  br %two, bb_second_order, bb_type
+bb_second_order:
+  call @next()
+  jmp bb_type
+bb_type:
+  %type_lo = load iptr, %bp
+  %type_hi = load iptr, %ep
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %text = ptradd %source, %type_lo
+  %size_type = sub iptr %type_hi, %type_lo
+  %kind = call @try_integer_kind(%text, %size_type)
+  %known = icmp ne iptr %kind, 0
+  br %known, bb_remember(%kind), bb_pointer_flag
+bb_pointer_flag:
+  ; Pointer cmpxchg still has a scalar Boolean success result.
+  %ptr_word = addr @ptr_type
+  %pointer = call @equal(%ptr_word, 3)
+  %atomic = icmp eq iptr %form, 6
+  %has_pointer_flag = icmp ne iptr %flag, 0
+  %pointer_atomic = and i1 %pointer, %atomic
+  %flag_only = and i1 %pointer_atomic, %has_pointer_flag
+  br %flag_only, bb_flag, bb_unknown
+bb_remember(%result_kind : iptr):
+  %has_flag = icmp ne iptr %flag, 0
+  %flag_kind = select i1 %has_flag, iptr 1, 0
+  ret(%result_kind, %flag_kind)
+bb_flag:
+  ret(0, 1)
+bb_unknown:
+  ret(0, 0)
+}
+
+; Index raw destinations without interpreting their instructions. The kind
+; field temporarily holds the first destination's source offset plus nine.
+; One reusable function-local stack serves both lazy and resolved entries.
+fn @note_raw_type(%lo : iptr, %hi : iptr) → () {
+bb_entry:
+  %ssa = call @valid_ssa(%lo, %hi)
+  br %ssa, bb_probe, bb_done
+bb_probe:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %saved_pos = load iptr, %pp
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_second, bb_equals(0, 0)
+bb_second:
+  call @next()
+  %second = load iptr, %bp
+  %second_end = load iptr, %ep
+  %second_ssa = call @valid_ssa(%second, %second_end)
+  br %second_ssa, bb_after_second, bb_restore
+bb_after_second:
+  call @next()
+  jmp bb_equals(%second, %second_end)
+bb_equals(%flag : iptr, %flag_end : iptr):
+  %equals = call @is(61)
+  br %equals, bb_remember, bb_restore
+bb_remember:
+  %lazy_kind = add iptr %lo, 9
+  call @remember_local_type(%lo, %hi, %lazy_kind)
+  %has_flag = icmp ne iptr %flag, 0
+  br %has_flag, bb_flag, bb_done
+bb_flag:
+  call @remember_local_type(%flag, %flag_end, %lazy_kind)
+  jmp bb_done
+bb_restore:
+  store iptr %saved_pos, %pp
+  store iptr %lo, %bp
+  store iptr %hi, %ep
+  ret()
+bb_done:
+  ret()
+}
+
 ; A dominating block may occur later in the file. On the first unresolved
-; reference, collect block parameters without changing the token stream.
-; Known references avoid this pass; bindings are recorded as they are lowered.
-fn @collect_block_types() → () {
+; reference, index block parameters and raw declarations without
+; changing the token stream. Known references avoid this pass; bindings are
+; recorded as they are lowered.
+fn @collect_local_types() → () {
 bb_entry:
   %pp = addr @position
   %bp = addr @begin
@@ -832,7 +1179,7 @@ bb_entry:
   %saved_pos = load iptr, %pp
   %saved_lo = load iptr, %bp
   %saved_hi = load iptr, %ep
-  %start_slot = addr @block_types_start
+  %start_slot = addr @local_types_start
   %start = load iptr, %start_slot
   store iptr %start, %pp
   call @next()
@@ -866,7 +1213,10 @@ bb_punctuation:
   br %closed, bb_restore, bb_scan(%b1, %p1)
 bb_annotation:
   %in_list = icmp ugt iptr %parens, 0
-  br %in_list, bb_note, bb_scan(%braces, %parens)
+  br %in_list, bb_note, bb_raw
+bb_raw:
+  call @note_raw_type(%lo, %hi)
+  jmp bb_scan(%braces, %parens)
 bb_note:
   call @note_annotation(%lo, %hi)
   jmp bb_scan(%braces, %parens)
@@ -905,7 +1255,7 @@ bb_function_name:
   br %head, bb_function, bb_done
 bb_function:
   call @reset_local_types()
-  %pending_slot = addr @block_types_pending
+  %pending_slot = addr @local_types_pending
   store i1 false, %pending_slot
   %active_slot = addr @header_active
   store i1 true, %active_slot
@@ -935,11 +1285,11 @@ bb_result_close:
   br %complete, bb_collect, bb_done
 bb_collect:
   store i1 false, %active_slot2
-  %pending_slot2 = addr @block_types_pending
+  %pending_slot2 = addr @local_types_pending
   store i1 true, %pending_slot2
   %position_slot = addr @position
   %position = load iptr, %position_slot
-  %start_slot = addr @block_types_start
+  %start_slot = addr @local_types_start
   store iptr %position, %start_slot
   ret()
 bb_signature:
@@ -982,7 +1332,7 @@ bb_clear:
   br %outside_params, bb_clear_types, bb_clear_slots
 bb_clear_types:
   call @reset_local_types()
-  %pending_slot3 = addr @block_types_pending
+  %pending_slot3 = addr @local_types_pending
   store i1 false, %pending_slot3
   jmp bb_clear_slots
 bb_clear_slots:
@@ -2904,9 +3254,22 @@ bb_copy(%was_terminated : i1):
   %in_header = icmp eq iptr %brace_count, 0
   %in_params = icmp ugt iptr %paren, 0
   %may_annotate = or i1 %in_header, %in_params
-  br %may_annotate, bb_annotation, bb_scoped
+  br %may_annotate, bb_annotation, bb_raw_index
 bb_annotation:
   call @note_annotation(%lo, %hi)
+  jmp bb_scoped
+bb_raw_index:
+  ; Index ordinary raw definitions while copying them. A later-reference
+  ; prepass is only needed if the name has not already appeared in the stream.
+  %pending_slot = addr @local_types_pending
+  %pending = load i1, %pending_slot
+  br %pending, bb_raw_declaration, bb_scoped
+bb_raw_declaration:
+  call @note_raw_type(%lo, %hi)
+  ; The recognized destination prefix has no scope punctuation. Its bytes
+  ; are copied as the gap before the next token; keep this token's span.
+  store iptr %lo, %bp
+  store iptr %hi, %ep
   jmp bb_scoped
 bb_scoped:
   call @scope_token(%lo, %hi)

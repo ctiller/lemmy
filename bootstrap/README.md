@@ -23,23 +23,28 @@ and `!` for `i1`. Each operation needs its own parentheses, such as
 or slot supplies the operand type. Comparisons support `==`, `≠`, `<u`, `<s`,
 `≤u`, `≤s`, `>u`, `>s`, `≥u`, and `≥s`. Operand widths are inferred from
 integer function and block parameters, earlier integer `let` bindings,
-callee result types, Boolean literals, `!`, or nested comparisons. Their result is
-`i1`; operand widths propagate through grouped arithmetic independently.
-The target-specific `iptr` alias is checked by subsequent Core validation.
+explicit integer results of raw arithmetic, loads, comparisons, casts, selects,
+and atomics, callee result types, Boolean literals, `!`, or nested comparisons.
+Their result is `i1`; operand widths propagate through grouped arithmetic independently.
+Other raw instruction results still need contextual typing. The target-specific
+`iptr` alias is checked by subsequent Core validation.
 Expressions are parsed into a temporary stack before emission, then that stack
 is reclaimed. Integer declaration types use a growable stack whose extent resets
-at each function boundary; a hash index avoids scanning all declarations on each
-reference. A scan on the first unresolved reference finds later block parameters,
-so their widths do not depend on textual block order. Calls obtain argument types from callee
-signatures and evaluate arguments left-to-right. Integer parameters and a single
-integer result are supported, including forward declarations, recursive calls,
+at each function boundary; a hash index is built lazily for references. Raw
+declarations are recorded while copied, and their result types are resolved and
+cached only when used. A scan on the first unresolved reference finds later
+block parameters and raw declarations, independent of textual block order.
+Dotted opcodes accept spaces, tabs, and anchors between their tokens.
+Calls obtain argument types from callee signatures and evaluate arguments
+left-to-right. Integer parameters and a single integer result are supported, including forward declarations, recursive calls,
 and contiguous dotted symbol names. The unresolved
 [operator grouping contract](../docs/findings/surface-operator-grouping-unspecified.md)
 is recorded separately.
 
 Includes, named types, field assignments, general pointer type lookup,
-`match`, type discovery for raw Core instruction results, and calls
-beyond integer signatures with one result remain unimplemented. Comparisons without a typed operand are rejected;
+`match`, type discovery for raw calls and aggregate/vector extraction, and
+surface calls beyond integer signatures with one result remain unimplemented.
+Comparisons without a typed operand are rejected;
 the [literal-only width rule](../docs/findings/comparison-literal-width-unspecified.md)
 is unresolved. Always pass the output
 through `lemmy0` to parse and validate the resulting Core program.
@@ -66,6 +71,7 @@ the regression demands declare their effects explicitly.
 [the condition checks](../lemmyi/check/bootstrap_conditions.demand),
 [the comparison checks](../lemmyi/check/bootstrap_comparisons.demand),
 [the local type checks](../lemmyi/check/bootstrap_local_types.demand),
+[the raw result checks](../lemmyi/check/bootstrap_raw_types.demand),
 [the expression checks](../lemmyi/check/bootstrap_expressions.demand),
 [the call checks](../lemmyi/check/bootstrap_calls.demand),
 [the return checks](../lemmyi/check/bootstrap_returns.demand), and
