@@ -975,3 +975,43 @@ including keyword-shaped lvalues, multiline initializers, storage growth, and
 unresolved alternatives. The frontend CPU guard remains 100 ms; 20 ms is the
 target. [Seed data demands](../../lemmyi/check/bootstrap_seed_data.demand)
 cover the comma-separated field/variant syntax needed by the observer's types.
+
+`postfix.lemmy1` constructs an atom followed by ordered field, call, bracket,
+alignment, and juxtaposition operations. It retains atom and argument interiors
+as effective-token ranges. Brackets do not choose indexing versus static
+application; call arguments retain the complete `arg_expr`, including any
+contextual `mut`. These are syntax components, not expression grouping,
+name resolution, or type checking.
+
+`@postfix.prepare(count, kinds, spans, text, mates, parents, rows, used, scratch)`
+borrows a complete grammar arena, including one for an enclosing declaration.
+It indexes six grammar-call families and comma-list suffixes. Supply
+`11*(count+1)` aligned scratch words, disjoint from the borrowed inputs. A single
+reverse pass uses delimiter ownership to build nested list boundaries without
+rescanning enclosing lists. Choice counts saturate at two.
+
+After preparation, `@postfix.build(count, kinds, spans, text, mates, rows,
+scratch, begin, end, steps, arguments)` constructs exactly `[begin,end)`.
+It returns `(status, step_count, argument_count)`: status 0 means unique,
+5 means no complete postfix decomposition, and 6 means multiple decompositions.
+Both counts are zero on failure; output storage is then unspecified. The caller
+supplies `count+1` `PostfixStep` rows (five words) and `count+1`
+`PostfixArgument` rows (two words), aligned and disjoint from scratch, each other,
+and inputs. Only returned rows are meaningful. Each step records kind, begin,
+end, first argument index, and argument count; arguments record begin and end.
+Step kinds are atom=1, field=2, call=3, brackets=4, alignment=5, juxtaposition=6.
+The first step is the atom; later steps partition the remaining source range.
+Only calls and brackets have argument rows. Operation ranges include their
+punctuation; argument ranges exclude the enclosing brackets and separator commas.
+
+Prepared storage supports repeated and overlapping root queries without another
+grammar run. Construction changes only scratch suffix columns and output rows;
+list choices remain reusable. Both entry points have no heap allocation,
+external calls, or recursive construction. `@postfix.parse` is the standalone
+recognizer wrapper and preserves parser statuses 1/2 before construction.
+
+The [postfix demands](../../lemmyi/check/bootstrap_lemmy2_postfix.demand) check
+exact chains and argument bounds, mixed nested syntax, effective newlines,
+rejection, and growth under the unchanged 100 ms CPU guard (20 ms target).
+The [quantifier argument partition](../../docs/findings/quantifier-argument-partition.md)
+is preserved as ambiguity rather than assigned a boundary policy.

@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 20 ?
+  if (system(mode == 21 ?
+      "(./build/lemmy2-postfix-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 20 ?
       "(./build/lemmy2-statements-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 19 ?
@@ -778,6 +781,70 @@ invalid:
 finish:
   if (fp) fclose(fp);
   free(nodes);
+  return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_postfix_lemmy2(LemVal source) {
+  static const char *const fields[] = {"kind", "begin", "end", "arguments"};
+  static const char *const kinds[] = {
+    "", "atom", "field", "call", "brackets", "alignment", "juxtaposition"
+  };
+  LemVal result[3], *nodes = NULL, *arguments = NULL;
+  uint64_t count, written, i, previous = 0;
+  FILE *fp;
+  int code;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 21, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || !count || count > source.v.str.len ||
+      !lex2_word(fp, &written) || !written || written > count ||
+      written > SIZE_MAX / sizeof(*nodes)) goto invalid;
+  nodes = (LemVal *)malloc((size_t)written * sizeof(*nodes));
+  if (!nodes) goto invalid;
+  for (i = 0; i < written; i++) {
+    uint64_t kind, begin, end, n, j, next;
+    LemVal values[4];
+    if (!lex2_word(fp, &kind) || !lex2_word(fp, &begin) ||
+        !lex2_word(fp, &end) || !lex2_word(fp, &n) ||
+        begin != previous || begin >= end || end > count ||
+        (i ? kind < 2 || kind > 6 : kind != 1) ||
+        ((kind != 3 && kind != 4) && n) || n > end - begin ||
+        (kind == 2 && end - begin != 2) ||
+        (kind == 5 && end - begin != 4) ||
+        ((kind == 3 || kind == 4) && end - begin < 2) ||
+        (kind == 4 && !n) || n > SIZE_MAX / sizeof(*arguments)) goto invalid;
+    previous = end;
+    values[0] = lem_mk_sym(kinds[kind]); values[1] = lem_mk_u64(begin);
+    values[2] = lem_mk_u64(end);
+    if (n) {
+      arguments = (LemVal *)malloc((size_t)n * sizeof(*arguments));
+      if (!arguments) goto invalid;
+    }
+    next = begin + 1;
+    for (j = 0; j < n; j++) {
+      uint64_t a, b;
+      LemVal pair[2];
+      if (!lex2_word(fp, &a) || !lex2_word(fp, &b) ||
+          a != next || a >= b || b >= end) goto invalid;
+      pair[0] = lem_mk_u64(a); pair[1] = lem_mk_u64(b);
+      arguments[j] = lem_mk_tuple(2u, pair);
+      next = b + 1;
+    }
+    if ((kind == 3 || kind == 4) && (n ? next != end : begin + 2 != end)) goto invalid;
+    values[3] = lem_mk_list((size_t)n, arguments);
+    free(arguments); arguments = NULL;
+    nodes[i] = mk_rec_pairs("PostfixSyntax", 4u, fields, values);
+  }
+  if (previous != count || fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)written, nodes));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(arguments); free(nodes);
   return lem_mk_tuple(3u, result);
 }
 

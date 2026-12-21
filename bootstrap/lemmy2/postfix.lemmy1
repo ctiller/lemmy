@@ -1,0 +1,352 @@
+; Ordered postfix operations from a completed shared-grammar arena.
+; Atom=1, field=2, call=3, brackets=4, alignment=5, juxtaposition=6.
+; Brackets do not choose indexing versus static application. Arguments retain
+; the complete arg_expr/term range, including any contextual `mut` spelling.
+struct PostfixStep { kind : iptr, begin : iptr, end : iptr, first : iptr, arguments : iptr }
+struct PostfixArgument { begin : iptr, end : iptr }
+struct PostfixRule { text : [15 × i8], length : i8 }
+
+global @postfix.rules : [6 × PostfixRule] const = [
+  {"term_atom      ", 9},
+  {"term_postfix   ", 12},
+  {"term           ", 4},
+  {"arg_expr       ", 8},
+  {"align_attr     ", 10},
+  {"jux_arg        ", 7}
+]
+global @postfix.dot : [1 × i8] const = [46]
+global @postfix.comma : [1 × i8] const = [44]
+
+; Scratch columns 0..5 index grammar calls, 6..8 hold postfix suffix choices,
+; and 9..10 hold comma-list suffix choices. Counts of choices saturate at two.
+fn @postfix.get(%scratch : ptr, %id : iptr, %column : iptr) → (iptr) {
+e:
+  let %offset : iptr = ((%id * 11) + %column)
+  %p = elemptr [1 × iptr], %scratch, %offset
+  %v = load iptr, %p
+  return(%v)
+}
+fn @postfix.set(%scratch : ptr, %id : iptr, %column : iptr, %v : iptr) → () {
+e:
+  let %offset : iptr = ((%id * 11) + %column)
+  %p = elemptr [1 × iptr], %scratch, %offset
+  store iptr %v, %p
+  return()
+}
+fn @postfix.ends(%rows : ptr, %scratch : ptr, %begin : iptr, %rule : iptr) → (iptr) {
+e:
+  %encoded = call @postfix.get(%scratch, %begin, %rule)
+  if (%encoded == 0) { return(0) }
+  let %id : iptr = (%encoded - 1)
+  %head = call @parse.get(%rows, %id, 5)
+  return(%head)
+}
+fn @postfix.has(%rows : ptr, %scratch : ptr, %begin : iptr, %end : iptr,
+  %rule : iptr) → (i1) {
+e:
+  %head = call @postfix.ends(%rows, %scratch, %begin, %rule)
+  slot %link : iptr = %head
+  while true {
+    %encoded = load iptr, %link
+    if (%encoded == 0) { return(false) }
+    let %id : iptr = (%encoded - 1)
+    %at = call @parse.get(%rows, %id, 2)
+    if (%at == %end) { return(true) }
+    %rest = call @parse.get(%rows, %id, 4)
+    *%link = %rest
+  }
+}
+fn @postfix.step(%steps : ptr, %id : iptr, %kind : iptr, %begin : iptr,
+  %end : iptr, %first : iptr, %arguments : iptr) → () {
+e:
+  %row = elemptr [1 × PostfixStep], %steps, %id
+  %row.kind = %kind
+  %row.begin = %begin
+  %row.end = %end
+  %row.first = %first
+  %row.arguments = %arguments
+  return()
+}
+
+; Index all comma-list suffixes in one reverse token pass. Lexical delimiter
+; ownership prevents nested lists from rescanning their enclosing list. A
+; closing delimiter's terminal seed must survive its outer-parent ownership.
+fn @postfix.lists(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %rows : ptr, %scratch : ptr) → () {
+e:
+  slot %cursor : iptr = %count
+  slot %column : iptr = 0
+  slot %link : iptr = 0
+  slot %ways : iptr = 0
+  while true {
+    %after = load iptr, %cursor
+    if (%after == 0) { return() }
+    let %at : iptr = (%after - 1)
+    *%cursor = %at
+    %delimiter = call @read.delimiter(%kinds, %spans, %text, %at)
+    if ((%delimiter == 2) | (%delimiter == 4)) {
+      call @postfix.set(%scratch, %at, 9, 1)
+      continue
+    }
+    %parent = call @token.mate(%parents, %at)
+    if (%parent == %count) { continue }
+    %owner = call @read.delimiter(%kinds, %spans, %text, %parent)
+    if ((%owner ≠ 1) & (%owner ≠ 3)) { continue }
+    %close = call @token.mate(%mates, %parent)
+    *%column = 2
+    if (%owner == 1) { *%column = 3 }
+    %rule = load iptr, %column
+    %head = call @postfix.ends(%rows, %scratch, %at, %rule)
+    *%link = %head
+    *%ways = 0
+    while true {
+      %encoded = load iptr, %link
+      if (%encoded == 0) { break }
+      let %id : iptr = (%encoded - 1)
+      %end = call @parse.get(%rows, %id, 2)
+      %rest = call @parse.get(%rows, %id, 4)
+      *%link = %rest
+      if ((%end ≤u %at) | (%end >u %close)) { continue }
+      slot %following : iptr = %end
+      if (%end ≠ %close) {
+        %comma_word = addr @postfix.comma
+        %comma = call @token.word(%count, %kinds, %spans, %text, %end, %comma_word, 1)
+        if ((!%comma) | ((%end + 1) == %close)) { continue }
+        *%following = (%end + 1)
+      }
+      %next = load iptr, %following
+      %suffix = call @postfix.get(%scratch, %next, 9)
+      if (%suffix == 0) { continue }
+      %prior = load iptr, %ways
+      if ((%prior + %suffix) >u 1) { *%ways = 2 } else { *%ways = 1 }
+      call @postfix.set(%scratch, %at, 10, %end)
+    }
+    %total = load iptr, %ways
+    call @postfix.set(%scratch, %at, 9, %total)
+  }
+}
+
+; Borrow a complete parse arena and its effective token/delimiter tables.
+; scratch has 11*(count+1) aligned words, disjoint from all borrowed inputs.
+; Preparation is shared by any number of selected postfix roots in that arena.
+fn @postfix.prepare(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %rows : ptr, %used : iptr, %scratch : ptr) → () {
+e:
+  %entries = alloca [6 × iptr]
+  %names = addr @postfix.rules
+  slot %cursor : iptr = 0
+  slot %column : iptr = 0
+  while true {
+    %rule_i = load iptr, %cursor
+    if (%rule_i == 6) { break }
+    %name = elemptr [1 × PostfixRule], %names, %rule_i
+    %lp = fieldptr PostfixRule, %name, 1
+    %byte = load i8, %lp
+    %length = zext i8 %byte to iptr
+    %entry = call @grammar.find(%name, %length)
+    %ep = elemptr [1 × iptr], %entries, %rule_i
+    store iptr %entry, %ep
+    *%cursor = (%rule_i + 1)
+  }
+  *%cursor = 0
+  while true {
+    %clear_i = load iptr, %cursor
+    if (%clear_i == ((%count + 1) * 11)) { break }
+    %p = elemptr [1 × iptr], %scratch, %clear_i
+    store iptr 0, %p
+    *%cursor = (%clear_i + 1)
+  }
+  *%cursor = 0
+  while true {
+    %row_i = load iptr, %cursor
+    if (%row_i == %used) { break }
+    *%cursor = (%row_i + 1)
+    %tag = call @parse.get(%rows, %row_i, 0)
+    if (%tag ≠ 1) { continue }
+    %row_entry = call @parse.get(%rows, %row_i, 1)
+    %begin = call @parse.get(%rows, %row_i, 2)
+    *%column = 0
+    while true {
+      %col = load iptr, %column
+      if (%col == 6) { break }
+      %expectedp = elemptr [1 × iptr], %entries, %col
+      %expected = load iptr, %expectedp
+      if (%row_entry == %expected) {
+        let %encoded : iptr = (%row_i + 1)
+        call @postfix.set(%scratch, %begin, %col, %encoded)
+        break
+      }
+      *%column = (%col + 1)
+    }
+  }
+  call @postfix.lists(%count, %kinds, %spans, %text, %mates, %parents, %rows, %scratch)
+  return()
+}
+
+; Add a suffix edge only if it reaches a complete suffix. An ambiguous list
+; remains ambiguous even when the remaining postfix operations are unique.
+fn @postfix.edge(%scratch : ptr, %at : iptr, %end : iptr, %kind : iptr,
+  %choices : iptr) → () {
+e:
+  %suffix = call @postfix.get(%scratch, %end, 6)
+  if ((%choices == 0) | (%suffix == 0)) { return() }
+  %prior = call @postfix.get(%scratch, %at, 6)
+  if ((%prior ≠ 0) | ((%choices >u 1) | (%suffix >u 1))) {
+    call @postfix.set(%scratch, %at, 6, 2)
+  } else { call @postfix.set(%scratch, %at, 6, 1) }
+  call @postfix.set(%scratch, %at, 7, %end)
+  call @postfix.set(%scratch, %at, 8, %kind)
+  return()
+}
+
+; Construct exactly [begin,end), with one atom then ordered postfix steps.
+; steps: count+1 PostfixStep rows; arguments: count+1 PostfixArgument rows.
+; Outputs and scratch are aligned, mutually disjoint and disjoint from inputs.
+; Return (status, step_count, argument_count): 0 unique, 5 absent, 6 ambiguous.
+; On failure counts are zero; output storage is unspecified. No heap allocation,
+; external calls, or recursive construction. Argument interiors remain ranges.
+fn @postfix.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %rows : ptr, %scratch : ptr, %begin : iptr, %end : iptr,
+  %steps : ptr, %arguments : ptr) → (iptr, iptr, iptr) {
+e:
+  if ((%begin ≥u %end) | (%end >u %count)) { return(5, 0, 0) }
+  %complete = call @postfix.has(%rows, %scratch, %begin, %end, 1)
+  if (!%complete) { return(5, 0, 0) }
+  call @postfix.set(%scratch, %end, 6, 1)
+  slot %cursor : iptr = %end
+  slot %rule : iptr = 4
+  slot %link : iptr = 0
+  while true {
+    %after = load iptr, %cursor
+    if (%after == %begin) { break }
+    let %at : iptr = (%after - 1)
+    *%cursor = %at
+    call @postfix.set(%scratch, %at, 6, 0)
+    call @postfix.set(%scratch, %at, 7, 0)
+    call @postfix.set(%scratch, %at, 8, 0)
+    if ((%at + 2) ≤u %end) {
+      %dot_word = addr @postfix.dot
+      %dot = call @token.word(%count, %kinds, %spans, %text, %at, %dot_word, 1)
+      %field_kind = call @token.kind(%kinds, %after)
+      if (%dot & ((%field_kind == 0) | (%field_kind == 6))) {
+        let %field_end : iptr = (%at + 2)
+        call @postfix.edge(%scratch, %at, %field_end, 2, 1)
+      }
+    }
+    %delimiter = call @read.delimiter(%kinds, %spans, %text, %at)
+    if ((%delimiter == 1) | (%delimiter == 3)) {
+      %close = call @token.mate(%mates, %at)
+      if (%close <u %end) {
+        if ((%delimiter == 1) | (%after ≠ %close)) {
+          %list_ways = call @postfix.get(%scratch, %after, 9)
+          let %group_end : iptr = (%close + 1)
+          slot %group_kind : iptr = 3
+          if (%delimiter == 3) { *%group_kind = 4 }
+          %group_tag = load iptr, %group_kind
+          call @postfix.edge(%scratch, %at, %group_end, %group_tag, %list_ways)
+        }
+      }
+    }
+    *%rule = 4
+    while true {
+      %col = load iptr, %rule
+      if (%col == 6) { break }
+      %head = call @postfix.ends(%rows, %scratch, %at, %col)
+      *%link = %head
+      while true {
+        %encoded = load iptr, %link
+        if (%encoded == 0) { break }
+        let %id : iptr = (%encoded - 1)
+        %candidate_end = call @parse.get(%rows, %id, 2)
+        %rest = call @parse.get(%rows, %id, 4)
+        *%link = %rest
+        if ((%candidate_end >u %at) & (%candidate_end ≤u %end)) {
+          let %candidate_kind : iptr = (%col + 1)
+          call @postfix.edge(%scratch, %at, %candidate_end, %candidate_kind, 1)
+        }
+      }
+      *%rule = (%col + 1)
+    }
+  }
+  %atoms = call @postfix.ends(%rows, %scratch, %begin, 0)
+  *%link = %atoms
+  slot %ways : iptr = 0
+  slot %chosen : iptr = 0
+  while true {
+    %atom_encoded = load iptr, %link
+    if (%atom_encoded == 0) { break }
+    let %atom_id : iptr = (%atom_encoded - 1)
+    %atom_end = call @parse.get(%rows, %atom_id, 2)
+    %atom_rest = call @parse.get(%rows, %atom_id, 4)
+    *%link = %atom_rest
+    if ((%atom_end ≤u %begin) | (%atom_end >u %end)) { continue }
+    %suffix = call @postfix.get(%scratch, %atom_end, 6)
+    if (%suffix == 0) { continue }
+    %prior = load iptr, %ways
+    if ((%prior + %suffix) >u 1) { return(6, 0, 0) }
+    *%ways = 1
+    *%chosen = %atom_end
+  }
+  %total = load iptr, %ways
+  if (%total == 0) { return(5, 0, 0) }
+  %first_end = load iptr, %chosen
+  call @postfix.step(%steps, 0, 1, %begin, %first_end, 0, 0)
+  *%cursor = %first_end
+  slot %out : iptr = 1
+  slot %arg_out : iptr = 0
+  slot %arg_cursor : iptr = 0
+  while true {
+    %step_begin = load iptr, %cursor
+    %step_id = load iptr, %out
+    %first_arg = load iptr, %arg_out
+    if (%step_begin == %end) { return(0, %step_id, %first_arg) }
+    %step_end = call @postfix.get(%scratch, %step_begin, 7)
+    %step_kind = call @postfix.get(%scratch, %step_begin, 8)
+    if ((%step_kind == 3) | (%step_kind == 4)) {
+      *%arg_cursor = (%step_begin + 1)
+      let %arg_limit : iptr = (%step_end - 1)
+      while true {
+        %arg_begin = load iptr, %arg_cursor
+        if (%arg_begin == %arg_limit) { break }
+        %arg_end = call @postfix.get(%scratch, %arg_begin, 10)
+        %arg_id = load iptr, %arg_out
+        %arg_row = elemptr [1 × PostfixArgument], %arguments, %arg_id
+        %arg_row.begin = %arg_begin
+        %arg_row.end = %arg_end
+        *%arg_out = (%arg_id + 1)
+        if (%arg_end == %arg_limit) { *%arg_cursor = %arg_end }
+        else { *%arg_cursor = (%arg_end + 1) }
+      }
+    }
+    %arg_count = load iptr, %arg_out
+    let %written : iptr = (%arg_count - %first_arg)
+    call @postfix.step(%steps, %step_id, %step_kind, %step_begin, %step_end, %first_arg, %written)
+    *%out = (%step_id + 1)
+    *%cursor = %step_end
+  }
+}
+
+; Standalone observer entry. An enclosing declaration's complete arena can
+; instead be prepared once, then queried for any selected postfix ranges.
+fn @postfix.parse(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %index : ptr, %rows : ptr, %capacity : iptr,
+  %buckets : ptr, %bucket_count : iptr, %ends : ptr, %scratch : ptr,
+  %steps : ptr, %arguments : ptr) → (iptr, iptr, iptr) {
+e:
+  if (%count == 0) { return(5, 0, 0) }
+  %names = addr @postfix.rules
+  %name = elemptr [1 × PostfixRule], %names, 1
+  %entry = call @grammar.find(%name, 12)
+  %code, %code_count, %words, %word_size = call @grammar.image()
+  %status, %used = call @parse.run(%count, %kinds, %spans, %text, %index, %code,
+    %code_count, %words, %word_size, %entry, 0, %rows, %capacity, %buckets,
+    %bucket_count, %ends)
+  if (%status ≠ 0) { return(%status, 0, 0) }
+  %endp = ptradd %ends, %count
+  %matched = load i8, %endp
+  if (%matched == 0) { return(5, 0, 0) }
+  call @postfix.prepare(%count, %kinds, %spans, %text, %mates, %parents, %rows, %used, %scratch)
+  %built, %written, %arg_count = call @postfix.build(%count, %kinds, %spans, %text,
+    %mates, %rows, %scratch, 0, %count, %steps, %arguments)
+  return(%built, %written, %arg_count)
+}
