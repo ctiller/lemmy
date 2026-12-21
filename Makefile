@@ -40,7 +40,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_raw_extracts.demand \
 	lemmyi/check/bootstrap_blocks.demand \
 	lemmyi/check/bootstrap_equality.demand \
-	lemmyi/check/bootstrap_lemmy2_lexer.demand
+	lemmyi/check/bootstrap_lemmy2_lexer.demand \
+	lemmyi/check/bootstrap_lemmy2_reader.demand
 
 .PHONY: all check check-streams clean
 
@@ -78,8 +79,8 @@ build/lemmy0-quick: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h b
 build/lemmy0-scoped: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
 	$(CC) $(CFLAGS) -DLEM_ARENA_LIMIT=117440512 -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
 
-build/lemmy2-lex.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/check/lemmy2-lex.lemmy1 build/lemmy1
-	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/check/lemmy2-lex.lemmy1 | ./build/lemmy1 > $@.tmp
+build/lemmy2-lex.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/check/lemmy2-lex.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/check/lemmy2-lex.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
 	mv $@.tmp $@
 
 build/lemmy2-lex.c: build/lemmy2-lex.core build/lemmy0
@@ -88,7 +89,17 @@ build/lemmy2-lex.c: build/lemmy2-lex.core build/lemmy0
 build/lemmy2-lex-quick: bootstrap/check/lemmy2-lex-budget.c bootstrap/check/cpu-budget.h build/lemmy2-lex.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-lex-budget.c build/lemmyi_gen.o -o $@
 
-check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick
+build/lemmy2-read.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/check/lemmy2-read.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/check/lemmy2-read.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2-read.c: build/lemmy2-read.core build/lemmy0
+	./build/lemmy0 $< -o $@
+
+build/lemmy2-read-quick: bootstrap/check/lemmy2-read-budget.c bootstrap/check/cpu-budget.h build/lemmy2-read.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-read-budget.c build/lemmyi_gen.o -o $@
+
+check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands

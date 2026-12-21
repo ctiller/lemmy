@@ -1,0 +1,94 @@
+; Observe delimiter trees built in Lemmy after the Stage-2 lexical scanner.
+; Rows are (mate token ID, parent opening token ID). Root parent is token count.
+; Status 0 succeeds, 1 rejects lexical input, 3 rejects delimiters; the final
+; value is token count on success or the offending token ID for status 3.
+demand fn @read_lemmy2(source : String) → (res : (Option[List[(Nat × Nat)]] × Int × Nat)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+def stage2_openings() → List[String] { ["(", "[", "{", "⟨", "⌜", "⟦"] }
+def stage2_closings() → List[String] { [")", "]", "}", "⟩", "⌝", "⟧"] }
+
+; Reciprocal mates have matching spellings and the same parent. Every token
+; belongs to its nearest strictly enclosing pair; together these forbid crossing.
+def stage2_tree_rows(toks : List[Tok], rows : List[(Nat × Nat)]) → Bool {
+  let n = toks.length
+  rows.length == n ∧
+  List.range(n).all(fun (i : Nat) ⇒
+    let mate = rows[i].1
+    let enclosing = List.range(i).filter(fun (p : Nat) ⇒ rows[p].1 > i)
+    mate < n ∧ rows[mate].1 == i ∧ rows[mate].2 == rows[i].2 ∧
+    rows[i].2 == (if enclosing.length == 0 then n else enclosing[enclosing.length - 1]) ∧
+    (if toks[i].kind == TokKind.Delim then
+      List.range(6).any(fun (k : Nat) ⇒
+        (String.fromBytes(toks[i].text) == stage2_openings()[k] ∧ mate > i ∧
+          toks[mate].kind == TokKind.Delim ∧ String.fromBytes(toks[mate].text) == stage2_closings()[k]) ∨
+        (String.fromBytes(toks[i].text) == stage2_closings()[k] ∧ mate < i ∧
+          toks[mate].kind == TokKind.Delim ∧ String.fromBytes(toks[mate].text) == stage2_openings()[k]))
+    else mate == i))
+}
+
+def stage2_tree_matches(source : String) → Bool / { Sys, Alloc, Oom } {
+  let observed = @read_lemmy2(source)
+  match (lex_lemmy(String.toBytes(source)), observed.1) {
+    (some(toks), some(rows)) ⇒ observed.2 == 0 ∧ observed.3 == toks.length ∧ stage2_tree_rows(toks, rows)
+    _ ⇒ false
+  }
+}
+
+; The oracle itself must reject crossing pairs even when every mate has the
+; correct spelling and each reported parent is the nearest enclosing opener.
+demand (match lex_lemmy(String.toBytes("([)]")) {
+  some(toks) ⇒ ¬stage2_tree_rows(toks, [(2,4), (3,0), (0,1), (1,4)])
+  none ⇒ false
+}) needs proved
+
+def stage2_tree_rejects(source : String, id : Nat) → Bool / { Sys, Alloc, Oom } {
+  let observed = @read_lemmy2(source)
+  observed == (none, 3, id)
+}
+
+; Non-delimiters retain IDs, including anchors and physical newlines. Quoted
+; delimiters, comments, signed comparisons, and ordinary angle operators are leaves.
+demand ["", " ; () ] note", "a\n⚓@name\n%v <s 2 >s 0", "\"(\" \"}\" \"⟧\"", "\"\"\"[\n)\"\"\"", "a < b > c"].all(stage2_tree_matches) needs 🎲
+
+demand ["() [] {} ⟨⟩ ⌜⌝ ⟦⟧", "({[⟨⌜⟦ leaf ⟧⌝⟩]})", "{\nx(a, [b])\ny(⟨c⟩)\n}",
+  "{ ⚓@x ; unmatched [ in note\n\"}\" (a) }"].all(stage2_tree_matches) needs 🎲
+
+; Group endpoints have the same parent; the opening token identifies the node.
+demand @read_lemmy2("a(b[c]d)e") ==
+  (some([(0,9), (7,9), (2,1), (5,1), (4,3), (3,1), (6,1), (1,9), (8,9)]), 0, 9) needs 🎲
+
+; All mismatched pairs reject at the close, even if a different outer group
+; could have matched it. No search through the delimiter stack is permitted.
+demand List.range(6).all(fun (i : Nat) ⇒ List.range(6).all(fun (j : Nat) ⇒
+  if i == j then stage2_tree_matches(stage2_openings()[i] ++ stage2_closings()[j])
+  else stage2_tree_rejects(stage2_openings()[i] ++ stage2_closings()[j], 1))) needs 🎲
+
+; First unexpected closer wins; EOF identifies the innermost unclosed opener.
+demand stage2_tree_rejects(") (", 0) ∧ stage2_tree_rejects("a ]", 1) ∧
+  stage2_tree_rejects("([)]", 2) ∧ stage2_tree_rejects("{(x)", 0) ∧
+  stage2_tree_rejects("{(x", 1) ∧ stage2_tree_rejects("()[]}", 4) ∧
+  @read_lemmy2("\"unterminated").2 == 1 needs 🎲
+
+; Parent links act as the stack. Nesting has no recursion-depth limit.
+; These linear workloads run under the unchanged 100 ms CPU guard.
+demand (let depth = 4096
+  let source = List.range(depth).foldl(fun (s : String, i : Nat) ⇒ s ++ "(", "") ++ "x" ++
+    List.range(depth).foldl(fun (s : String, i : Nat) ⇒ s ++ ")", "")
+  let observed = @read_lemmy2(source)
+  observed.2 == 0 ∧ observed.3 == depth * 2 + 1 ∧ (match observed.1 {
+    some(rows) ⇒ rows.length == depth * 2 + 1 ∧
+      List.range(rows.length).all(fun (i : Nat) ⇒ rows[i] ==
+        (depth * 2 - i, if i == 0 ∨ i == depth * 2 then rows.length
+          else if i ≤ depth then i - 1 else depth * 2 - i - 1))
+    none ⇒ false
+  })) needs 🎲
+
+demand (let source = List.range(1000).foldl(fun (s : String, i : Nat) ⇒ s ++ "(x)", "")
+  let observed = @read_lemmy2(source)
+  observed.2 == 0 ∧ observed.3 == 3000 ∧ (match observed.1 {
+    some(rows) ⇒ rows.length == 3000 ∧ List.range(1000).all(fun (i : Nat) ⇒
+      rows[i * 3] == (i * 3 + 2, 3000) ∧ rows[i * 3 + 1] == (i * 3 + 1, i * 3) ∧
+      rows[i * 3 + 2] == (i * 3, 3000))
+    none ⇒ false
+  })) needs 🎲

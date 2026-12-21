@@ -49,8 +49,9 @@ and contiguous dotted symbol names. The unresolved
 [operator grouping contract](../docs/findings/surface-operator-grouping-unspecified.md)
 is recorded separately.
 
-The [Stage-2 frontend](lemmy2/README.md) now has a scanner authored in
-`.lemmy1`, built through this rung and checked against the shared lexer.
+The [Stage-2 frontend](lemmy2/README.md) now has a scanner and delimiter reader authored in
+`.lemmy1`, built through this rung. Separate demands check lexical agreement,
+balanced trees, source spans, and stable token IDs.
 The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
 
 Includes, named types, field assignments, general pointer type lookup,

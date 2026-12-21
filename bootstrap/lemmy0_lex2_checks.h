@@ -1,4 +1,4 @@
-/* Test-only observation of the scanner built from Stage-2 source. */
+/* Test-only observations of the scanner and reader built from Stage-2 source. */
 #ifndef LEMMY0_LEX2_CHECKS_H
 #define LEMMY0_LEX2_CHECKS_H
 
@@ -11,6 +11,37 @@ static int lex2_word(FILE *fp, uint64_t *value) {
     *value |= (uint64_t)(unsigned)b << (8u * i);
   }
   return 1;
+}
+
+/* Only the test adapter owns external interaction; both frontend passes are
+   called inside the compiled Lemmy process. */
+static FILE *lex2_observe(LemVal source, int reader, int *code) {
+  FILE *fp = NULL;
+  *code = -1;
+  fp = fopen("build/_tmp_lex2_input", "wb");
+  if (!fp) goto finish;
+  if (fwrite(source.v.str.data, 1u, source.v.str.len, fp) != source.v.str.len)
+    goto finish;
+  if (fclose(fp) != 0) { fp = NULL; goto finish; }
+  fp = NULL;
+  if (system(reader ?
+      "(timeout 2s ./build/lemmy2-read-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" :
+      "(timeout 2s ./build/lemmy2-lex-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)") != 0) goto finish;
+  fp = fopen("build/_tmp_lex2_status", "rb");
+  if (!fp) goto finish;
+  if (fscanf(fp, "%d", code) != 1) goto finish;
+  fclose(fp); fp = NULL;
+  if (*code != 0 && !(reader && *code == 3)) return NULL;
+  fp = fopen("build/_tmp_lex2_output", "rb");
+  if (fp) return fp;
+finish:
+  if (fp) fclose(fp);
+  *code = -1;
+  return NULL;
 }
 
 LemVal lem_demand_fn_scan_lemmy2(LemVal source) {
@@ -26,23 +57,9 @@ LemVal lem_demand_fn_scan_lemmy2(LemVal source) {
   int code = -1, kind;
   result[0] = lem_mk_none();
   result[1] = lem_mk_i64(-1);
-  fp = fopen("build/_tmp_lex2_input", "wb");
-  if (!fp) goto finish;
-  if (fwrite(source.v.str.data, 1u, source.v.str.len, fp) != source.v.str.len)
-    goto finish;
-  if (fclose(fp) != 0) { fp = NULL; goto finish; }
-  fp = NULL;
-  if (system("(timeout 2s ./build/lemmy2-lex-quick < build/_tmp_lex2_input "
-      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
-      "printf '%d\\n' $? > build/_tmp_lex2_status)") != 0) goto finish;
-  fp = fopen("build/_tmp_lex2_status", "rb");
-  if (!fp) goto finish;
-  if (fscanf(fp, "%d", &code) != 1) goto finish;
-  fclose(fp); fp = NULL;
+  fp = lex2_observe(source, 0, &code);
   result[1] = lem_mk_i64(code);
-  if (code != 0) goto finish;
-  fp = fopen("build/_tmp_lex2_output", "rb");
-  if (!fp) goto invalid;
+  if (!fp) goto finish;
   while ((kind = fgetc(fp)) != EOF) {
     uint64_t start, end, line, length, i;
     uint32_t names[3];
@@ -82,5 +99,41 @@ finish:
   if (fp) fclose(fp);
   free(rows);
   return lem_mk_tuple(2u, result);
+}
+
+LemVal lem_demand_fn_read_lemmy2(LemVal source) {
+  LemVal result[3], *rows = NULL;
+  FILE *fp;
+  uint64_t count, i;
+  int code;
+  result[0] = lem_mk_none();
+  result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 1, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len) goto invalid;
+  result[2] = lem_mk_u64(count);
+  if (code == 0) {
+    if (count > SIZE_MAX / sizeof(*rows)) goto invalid;
+    rows = (LemVal *)malloc((size_t)(count ? count : 1u) * sizeof(*rows));
+    if (!rows) goto invalid;
+    for (i = 0; i < count; i++) {
+      uint64_t mate, parent;
+      LemVal row[2];
+      if (!lex2_word(fp, &mate) || !lex2_word(fp, &parent) ||
+          mate >= count || parent > count) goto invalid;
+      row[0] = lem_mk_u64(mate); row[1] = lem_mk_u64(parent);
+      rows[i] = lem_mk_tuple(2u, row);
+    }
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  if (code == 0) result[0] = lem_mk_some(lem_mk_list((size_t)count, rows));
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(rows);
+  return lem_mk_tuple(3u, result);
 }
 #endif
