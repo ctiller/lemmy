@@ -1,0 +1,67 @@
+; The original crash had 140 conditionals: 281 blocks. Inspect retained AST
+; data after both block tables grow, including the first branch and last return.
+; This checks parsing only: long-chain validation has a separate performance finding.
+demand (let checks = List.range(140).foldl(fun (acc : String, i : Nat) ⇒
+    let suffix = String.fromBytes([97 + (i / 26), 97 + (i mod 26)])
+    acc ++ "%a" ++ suffix ++ "=add i1 0,0\n%b" ++ suffix ++
+      "=icmp eq i1 %a" ++ suffix ++ ",0\nbr %b" ++ suffix ++
+      ", yes" ++ suffix ++ ", no" ++ suffix ++ "\nno" ++ suffix ++
+      ":\nret(7)\nyes" ++ suffix ++ ":\n", "")
+  match @parse_core(64, "export \"main\" fn @main() → (i32) {\ne:\n" ++
+    checks ++ "ret(42)\n}\n") {
+    none ⇒ false
+    some(prog) ⇒
+      let blocks = prog.fns[0].blocks
+      blocks.length == 281 ∧ blocks[0].label == .e ∧
+      blocks[0].instrs.length == 2 ∧
+      blocks[0].term == Term.Br(Operand.Local(instr_def_names(blocks[0].instrs[1])[0]), .yesaa, [], .noaa, []) ∧
+      blocks[280].label == .yesfj ∧
+      blocks[280].term == Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 42))])
+  }) needs 🎲
+
+; Definitions must precede uses within a block. Reachable predecessors must
+; all establish a cross-block definition. Unreachable blocks retain only their own scope and
+; function parameters. Duplicate names and unknown destinations are invalid.
+demand [
+  ("entry:\n%a=const i32 1\njmp out\nout:\nret(%a)\n", true),
+  ("entry:\nbr true,left,right\nleft:\n%a=const i32 1\njmp out\nright:\njmp out\nout:\nret(%a)\n", false),
+  ("entry:\nret(%arg)\ndead:\nret(%arg)\n", true),
+  ("entry:\n%a=const i32 1\nret(%a)\ndead:\nret(%a)\n", false),
+  ("entry:\nret(%arg)\ndead:\n%a=const i32 1\nret(%a)\n", true),
+  ("entry:\n%a=add i32 %a,1\nret(%a)\n", false),
+  ("entry:\n%a=add i32 %b,1\n%b=const i32 1\nret(%a)\n", false),
+  ("entry:\n%arg=const i32 1\nret(%arg)\n", false),
+  ("entry:\nret(%arg)\nentry:\nret(%arg)\n", false),
+  ("entry:\njmp missing\n", false),
+  ("entry(%x:i32):\nret(%x)\n", false),
+  ("entry:\njmp loop(0)\nloop(%n:i32):\n%next=add i32 %n,1\nbr true,loop(%next),out(%next)\nout(%answer:i32):\nret(%answer)\n", true)
+].all(fun (test : (String × Bool)) ⇒
+  match @parse_core(64, "fn @test(%arg:i32) → (i32) {\n" ++ test.1 ++ "}\n") {
+    none ⇒ false
+    some(prog) ⇒ check_fn_dominance_and_ssa(prog.fns[0]) == test.2
+  }) needs 🎲
+
+; Full-program validation also checks instruction and edge argument types.
+demand [
+  ("entry:\n%v=const i32 42\nret(%v)\n", true),
+  ("entry:\n%v=const i8 42\nret(%v)\n", false),
+  ("entry:\njmp out(42)\nout(%v:i32):\nret(%v)\n", true),
+  ("entry:\njmp out(42)\nout(%v:i8):\nret(%v)\n", false),
+  ("entry:\n%v=const i32 42\njmp loop\nloop:\nbr false,loop,out\nout:\nret(%v)\n", true)
+].all(fun (test : (String × Bool)) ⇒
+  match @parse_core(64, "export \"main\" fn @main() → (i32) {\n" ++ test.1 ++ "}\n") {
+    none ⇒ false
+    some(prog) ⇒ check_program(default_x86_64_tcfg(), prog) == test.2
+  }) needs 🎲
+
+; A second growth beyond 256 records preserves a forward edge's parameter
+; type and all earlier blocks. Execute the target to check its argument value.
+demand (let unused = List.range(260).foldl(fun (acc : String, i : Nat) ⇒
+    acc ++ "b" ++ String.fromBytes([97 + i mod 26, 97 + i / 26]) ++ ":\nret(1)\n", "")
+  let source = "export \"main\" fn @main() → (i32) {\nentry:\njmp last(42)\n" ++
+    unused ++ "last(%answer:i8):\n%result=zext i8 %answer to i32\nret(%result)\n}\n"
+  @core_translation_quick(source) ∧ (match @parse_core(64, source) {
+    none ⇒ false
+    some(prog) ⇒ prog.fns[0].blocks.length == 262 ∧
+      @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲

@@ -98,3 +98,11 @@ the same 250 ms CPU budget, and checks retained results across later parses.
 
 `bootstrap_lists.demand` checks empty-list concatenation and shared-prefix
 appends under the same arena and CPU limits before the full demand suite.
+
+[The block checks](../lemmyi/check/bootstrap_blocks.demand) exercise parser
+storage growth beyond 128 and 256 blocks. They inspect the 281-block crash
+reproducer's AST and compile a 262-block function with a small reachable
+component under the existing 250 ms translation budget. Long conditional
+chains still exceed that budget; [their regression demand](../lemmyi/check/known_bootstrap_block_validation.demand)
+is excluded from `DEMAND_SRCS` while [the performance finding](../docs/findings/bootstrap-block-validation-cost.md)
+remains open. Shipping validation calls the compiled normative `check_program`.

@@ -2519,11 +2519,11 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       static const char *const f_fn[6] = { "name", "export_info", "inline_hint", "params", "results", "blocks" };
       LemVal exp_opt = lem_mk_none();
       LemVal inl = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
-      LemVal *ps = NULL, *rs = NULL, blks[128], ffv[6];
+      LemVal *ps = NULL, *rs = NULL, *blks = NULL, ffv[6];
       const char *lnames[1024];
       LemVal ltys[1024];
       size_t np = 0, nr = 0, nb = 0, nlocals = 0;
-      SigEntry bsigs[128];
+      SigEntry *bsigs = NULL;
       size_t nbsigs = 0;
 
       if (cl_eat(&cl, "export")) {
@@ -2595,7 +2595,9 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
             }
             if (k < cl.len && strcmp(cl.toks[k].text, "@cold") == 0) k++;
             if (k < cl.len && strcmp(cl.toks[k].text, ":") == 0) {
-              SigEntry *bse = &bsigs[nbsigs++];
+              SigEntry *bse;
+              bsigs = core_grow(bsigs, nbsigs, sizeof(*bsigs));
+              bse = &bsigs[nbsigs++];
               bse->sym = cl_cur(&cl)->text;
               bse->nparams = 0;
               bse->param_tys = NULL;
@@ -2739,7 +2741,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
         bfv[2] = lem_mk_bool(cold);
         bfv[3] = lem_mk_list(nins, ins_arr);
         bfv[4] = term_v;
-        blks[nb++] = mk_rec_pairs("Block", 5, b_fn, bfv);
+        CORE_APPEND(blks, nb, mk_rec_pairs("Block", 5, b_fn, bfv));
       }
       cl_expect(&cl, "}");
 

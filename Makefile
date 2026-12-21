@@ -33,7 +33,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_scopes.demand \
 	lemmyi/check/bootstrap_conditions.demand \
 	lemmyi/check/bootstrap_lists.demand \
-	lemmyi/check/bootstrap_comparisons.demand
+	lemmyi/check/bootstrap_comparisons.demand \
+	lemmyi/check/bootstrap_blocks.demand
 
 .PHONY: all check check-streams clean
 
