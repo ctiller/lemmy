@@ -854,7 +854,8 @@ the compiled normative definitions; this is not yet the filesystem compiler.
 declarations. It uses the shared grammar recognizer, then builds named
 `DataNode` rows: one declaration followed by its fields or variants and optional
 record invariant. Generic headers, field type phrases, variant payloads, and
-predicates remain token ranges for elaboration. Absent variant payloads and
+predicates remain token ranges for elaboration. Static-parameter ranges exclude
+the newline separating the header from its body. Absent variant payloads and
 empty `()` remain distinct; alignment syntax stays in the field type range.
 The effective token tables retain the lexer's original source spans.
 
@@ -882,7 +883,7 @@ The [data range demands](../../lemmyi/check/bootstrap_lemmy2_data_ranges.demand)
 check selected declarations in mixed files, exact offsets and absent payloads,
 body-local invariants, invalid bounds, whole-file rejection, and growth. Their
 stream adapter declares `Sys`, `Alloc`, and `Oom`; construction has no external
-interaction. Field and variant contents still await graph construction.
+interaction. Field and variant contents are connected by the declaration graph described below.
 
 The [data syntax demands](../../lemmyi/check/bootstrap_lemmy2_data.demand) observe
 the compiled implementation through an effect-declared stream adapter. They
@@ -1248,7 +1249,7 @@ interiors, local ambiguity, enclosing-definition queries, capacity exhaustion,
 and flat/deep growth through effect-declared observers. The existing 100 ms
 frontend CPU guard remains unchanged; 20 ms remains the target.
 
-### Definition and shell graphs
+### Declaration graphs
 
 `@definition.prepare(count, rows, used, scratch)` indexes completed grammar
 calls once. `@definition.build(count, kinds, spans, text, mates, index, rows,
@@ -1260,9 +1261,11 @@ header. Repeated queries can therefore share a whole-file arena. The existing
 standalone `@definition.parse` now delegates to these constructors.
 
 `@declaration.prepare` extends `@body.prepare` with a final
-`definition_scratch` argument. `@declaration.build` extends `@body.build` with
-`definition_scratch, definition_nodes` immediately before `begin, end`.
-The temporary definition nodes require `count+1` eight-word rows. All other
+`definition_scratch, data_scratch` pair. `@declaration.build` extends
+`@body.build` with `definition_scratch, definition_nodes, data_scratch`
+immediately before `begin, end`. Data scratch has seven words per token plus
+sentinel. The temporary `definition_nodes` buffer has `count+1` eight-word
+rows and is reused for data-declaration components. All other
 storage sizes, disjointness rules, capacities, and failure statuses are those
 of the body graph. No construction call allocates, interacts externally,
 recurses, or reparses children.
@@ -1286,3 +1289,29 @@ check exact connections, flags, opaque headers, contextual binders, newline
 boundaries, ambiguity, selected declarations from mixed files, rejected ranges,
 capacity exhaustion, and parameter/body growth. External observations declare
 `Sys`, `Alloc`, and `Oom`; the 100 ms CPU guard is unchanged, with 20 ms the target.
+
+The same API now constructs selected `type_decl` and `enum_decl` ranges.
+Declaration kinds record=5, packed_record=6, enumeration=7 add ordered roles
+field=10, variant=11, invariant=12. Static headers remain opaque. Invariant
+edges point to terms; field and variant edges point to these additional families:
+
+| Family | Kinds | Ordered roles and child families |
+|---|---|---|
+| 12 field | named=1 | name=1 opaque; type=2 aggregate_element |
+| 13 variant | bare=1, payload=2 | name=1 opaque; payload=2 payload; invariant=3 term |
+| 14 payload | list=1 | element=1 payload_item |
+| 15 payload_item | value=1, parameter=2 | value=1 term; parameter=2 parameter |
+
+Payload nodes include parentheses, so `A()` retains an empty list while `A`
+has no payload edge. Payload items use the grammar's union of `term` and
+`pure_param`, deduplicating identical endpoints before counting complete lists.
+Multiple partitions leave the payload unresolved; field-alignment ambiguity
+leaves an unresolved aggregate-element child. Neither discards the unambiguous
+surrounding declaration. Ambiguous member lists still invalidate the root.
+The existing quantifier-comma and field-alignment findings describe these cases.
+
+The [data graph demands](../../lemmyi/check/bootstrap_lemmy2_data_graph.demand)
+observe exact nodes, payload presence, contextual and sigiled binders,
+invariants, local and root ambiguity, mixed-file ranges, capacity boundaries,
+and growth. These are syntax graphs; names, types, effects and evidence still
+require elaboration.

@@ -707,7 +707,7 @@ static LemVal lex2_data_observe(LemVal source, int ranged, uint64_t begin, uint6
     previous = i ? f[2] : 0;
     values[0] = lem_mk_u64(f[1]); values[1] = lem_mk_u64(f[2]);
     if (f[0] <= 2) {
-      if (f[3] >= f[4] || f[5] != f[6] || f[6] >= end - 1u) goto invalid;
+      if (f[3] >= f[4] || f[5] > f[6] || f[6] >= end - 1u) goto invalid;
       if (f[0] == 1) {
         tag = "DataSyntax.Record"; arity = 4;
         args[0] = lem_mk_bool((int)f[7]); args[1] = lem_mk_u64(f[3]);
@@ -908,8 +908,12 @@ static const char *lex2_expression_kind(uint64_t family, uint64_t kind) {
   static const char *const steps[] = {"", "", "field", "call", "brackets", "alignment"};
   static const char *const jux[] = {"", "leaf", "pure_quote", "semantic_quote"};
   static const char *const statements[] = {"", "let", "var", "slot", "if", "while", "for", "with", "defer", "assert", "return", "break", "continue", "assign", "store", "expression", "form"};
-  static const char *const declarations[] = {"", "definition", "opaque_definition", "shell", "total_shell"};
-  if (family == 10 && kind >= 1 && kind <= 4) return declarations[kind];
+  static const char *const declarations[] = {"", "definition", "opaque_definition", "shell", "total_shell", "record", "packed_record", "enumeration"};
+  if (family == 10 && kind >= 1 && kind <= 7) return declarations[kind];
+  if (family == 12 && kind == 1) return "named";
+  if (family == 13 && (kind == 1 || kind == 2)) return kind == 1 ? "bare" : "payload";
+  if (family == 14 && kind == 1) return "list";
+  if (family == 15 && (kind == 1 || kind == 2)) return kind == 1 ? "value" : "parameter";
   if (family == 11 && (kind == 1 || kind == 2)) return kind == 1 ? "plain" : "mutable";
   if (family == 8 && kind == 1) return "list";
   if (family == 9 && kind >= 1 && kind <= 16) return statements[kind];
@@ -928,8 +932,12 @@ static const char *lex2_expression_role(uint64_t family, uint64_t role) {
   static const char *const atoms[] = {"", "leaf", "head", "element", "field_name", "value", "base", "binder", "type", "predicate", "extent", "element_type", "", "row_tail", "parameter", "result", "abi", "body", "handler", "scrutinee", "arm", "feature", "lower_clause"};
   static const char *const steps[] = {"", "field_name", "argument", "alignment"};
   static const char *const statements[] = {"", "binder", "type", "value", "place", "operator", "condition", "body", "otherwise", "invariant", "decreases", "iterable", "handler", "catch_name", "catch_body", "predicate", "proof", "gate", "expression", "form"};
-  static const char *const declarations[] = {"", "name", "statics", "parameter", "result", "effects", "requires", "ensures", "decreases", "body"};
-  if (family == 10 && role >= 1 && role <= 9) return declarations[role];
+  static const char *const declarations[] = {"", "name", "statics", "parameter", "result", "effects", "requires", "ensures", "decreases", "body", "field", "variant", "invariant"};
+  if (family == 10 && role >= 1 && role <= 12) return declarations[role];
+  if (family == 12 && (role == 1 || role == 2)) return role == 1 ? "name" : "type";
+  if (family == 13 && role >= 1 && role <= 3) return role == 1 ? "name" : role == 2 ? "payload" : "invariant";
+  if (family == 14 && role == 1) return "element";
+  if (family == 15 && (role == 1 || role == 2)) return role == 1 ? "value" : "parameter";
   if (family == 11 && (role == 1 || role == 2)) return role == 1 ? "name" : "type";
   if (family == 8 && role == 1) return "statement";
   if (family == 9 && role >= 1 && role <= 19) return statements[role];
@@ -943,7 +951,7 @@ static const char *lex2_expression_role(uint64_t family, uint64_t role) {
   return NULL;
 }
 static LemVal lex2_graph_observe(LemVal source, int graph_kind, const char *production, uint64_t begin, uint64_t end, uint64_t node_limit, uint64_t part_limit) {
-  static const char *const families[] = {"", "term", "postfix", "atom", "step", "argument", "juxtaposition", "aggregate_element", "block", "statement", "declaration", "parameter"};
+  static const char *const families[] = {"", "term", "postfix", "atom", "step", "argument", "juxtaposition", "aggregate_element", "block", "statement", "declaration", "parameter", "field", "variant", "payload", "payload_item"};
   static const char *const node_fields[] = {"family", "kind", "begin", "end", "status", "parts"};
   static const char *const part_fields[] = {"role", "begin", "end", "child"};
   LemVal result[3], *nodes = NULL, *parts = NULL;
@@ -979,7 +987,7 @@ static LemVal lex2_graph_observe(LemVal source, int graph_kind, const char *prod
     uint64_t *row = words+i*7u, family=row[0], kind=row[1], b=row[2], e=row[3], status=row[4], first=row[5], size=row[6], previous=b;
     const char *kind_name;
     LemVal values[6];
-    if (family < 1 || family > (graph_kind == 2 ? 11u : graph_kind ? 9u : 7u) || b < begin || b >= e || e > end || (status != 0 && status != 6)) goto invalid;
+    if (family < 1 || family > (graph_kind == 2 ? 15u : graph_kind ? 9u : 7u) || b < begin || b >= e || e > end || (status != 0 && status != 6)) goto invalid;
     if (status == 6) {
       if (kind || first || size) goto invalid;
       kind_name = "unresolved";
