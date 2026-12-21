@@ -78,3 +78,9 @@ evidence for the bootstrap.
 `bootstrap_speed.demand` guards full Core parsing, validation, and C99 emission
 with 250 ms of CPU time. Lowering retains its 100 ms CPU guard. Both target
 20 ms and use a separate wall timeout for blocked I/O.
+
+Grammar recognition uses a scoped scratch checkpoint: after its Boolean result
+is known, its temporary storage is reused for token adaptation and AST work.
+Caller-owned source and AST values remain outside that checkpoint.
+`bootstrap_scopes.demand` exercises translation with a 112 MiB arena cap and
+the same 250 ms CPU budget, and checks retained results across later parses.

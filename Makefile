@@ -29,7 +29,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_calls.demand \
 	lemmyi/check/bootstrap_scalar.demand \
 	lemmyi/check/bootstrap_speed.demand \
-	lemmyi/check/bootstrap_returns.demand
+	lemmyi/check/bootstrap_returns.demand \
+	lemmyi/check/bootstrap_scopes.demand
 
 .PHONY: all check check-streams clean
 
@@ -64,7 +65,10 @@ build/lemmy1-quick: bootstrap/check/lowering-budget.c bootstrap/check/cpu-budget
 build/lemmy0-quick: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
 	$(CC) $(CFLAGS) -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
 
-check: all build/lemmy1-quick build/lemmy0-quick
+build/lemmy0-scoped: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
+	$(CC) $(CFLAGS) -DLEM_ARENA_LIMIT=117440512 -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
+
+check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped
 	./build/lemmy0 --check-demands
 
 check-streams: all

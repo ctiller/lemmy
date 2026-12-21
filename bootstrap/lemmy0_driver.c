@@ -2784,7 +2784,13 @@ static LemVal parse_core_program(const char *path, uint64_t w) {
     buf = (char *)malloc((size_t)(sz > 0 ? sz : 0) + 1u);
     n = (sz > 0) ? fread(buf, 1u, (size_t)sz, fp) : 0u;
     fclose(fp);
-    ok = lem_fn_accepts_core(lem_mk_str_n(buf, n)).v.b;
+    /* Grammar recognition returns only a Boolean. Its temporary values do
+       not escape, so reuse their storage for token adaptation and the AST. */
+    {
+      LemArenaMark grammar_mark = lem_arena_mark();
+      ok = lem_fn_accepts_core(lem_mk_str_n(buf, n)).v.b;
+      lem_arena_reset(grammar_mark);
+    }
     free(buf);
     if (!ok) {
       fprintf(stderr, "lemmy0: syntax rejected by lemmyi accepts_core in %s\n", path);
@@ -2801,9 +2807,10 @@ LemVal lem_demand_fn_parse_core(LemVal lv_w, LemVal lv_src) {
   CoreLex cl;
   LemVal prog;
   uint64_t w = lem_big_to_u64(lv_w.v.big);
-  if (!lem_fn_accepts_core(lv_src).v.b) {
-    return lem_mk_none();
-  }
+  LemArenaMark grammar_mark = lem_arena_mark();
+  int accepted = lem_fn_accepts_core(lv_src).v.b;
+  lem_arena_reset(grammar_mark);
+  if (!accepted) return lem_mk_none();
   memset(&cl, 0, sizeof(cl));
   cl.trap_errors = 1;
   if (setjmp(cl.err_jmp) != 0) {
@@ -3565,6 +3572,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_run_c99_registry_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_quick(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_core_translation_scoped(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1_quick(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_seed_accepts_demand(LemVal s) { (void)s; return lem_mk_bool(0); }\n\n");
 
