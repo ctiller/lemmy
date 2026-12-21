@@ -1070,3 +1070,51 @@ arena, including non-maximal `cpu.has` feature paths. Its count is the enclosing
 source's effective token count. The native test adapter accepts a header
 `"production" begin end,` before source; `"term_atom" 0 0,` selects the complete
 standalone atom. The range adapter declares the same `Sys/Alloc/Oom` effects.
+
+### Term components
+
+`terms.lemmy1` constructs immediate `.term` clauses: prefixes, `let`, `if`,
+lambda parameters and body, quantifier binders and body, signatures, postfix
+expressions, and operator/ternary suffixes. Child spans remain opaque. This is
+neither a complete expression tree nor a choice of semantic operator grouping;
+`a+b*c` retains `a`, `+`, and `b*c` as grammar components.
+
+`@term.prepare(count, rows, used, scratch)` indexes seven grammar-call families
+from the immutable completed arena. Supply `11*(count+1)` aligned words of
+scratch. Columns 0–6 hold grammar calls, 7–9 hold list suffix choices, and 10
+holds resource-operator endpoints. Preparation initializes all columns.
+
+`@term.build(count, kinds, spans, text, mates, index, rows, scratch, begin, end,
+parts)` returns `(status, kind, part_count)` for `[begin,end)`. Status 0 means
+unique component boundaries, 5 absent, and 6 multiple. Failure zeroes kind and
+count; output is then unspecified. Supply `count+1` aligned `TermPart` rows
+(three words each), disjoint from scratch and borrowed inputs. Only the returned
+prefix is meaningful. Each row contains role, begin, and end; ranges are
+nonempty, ordered, disjoint, and inside the selected term.
+
+| Kind | Meaning |
+|---|---|
+| 1–4 | Postfix, binding, conditional, lambda |
+| 5–9 | Forall, exists, signature, operator, ternary |
+
+| Role | Meaning |
+|---|---|
+| 1–5 | Prefix, postfix, pattern, type, value |
+| 6–10 | Body, condition, then branch, else branch, parameter |
+| 11–14 | Binders, signature, operator, right operand |
+
+Whole parameter, binder, signature, and resource-operator spans retain their
+internal syntax for later binding and elaboration. Distinct points-to modifier
+boundaries return 6; see the [finding](../../docs/findings/resource-operator-component-boundaries.md).
+Equivalent grammar derivations with the same component boundaries count once.
+Construction uses caller-owned arrays, no external calls or heap allocation,
+and no recursive construction. Repeated and overlapping queries reuse scratch
+without changing its grammar-call columns or the borrowed arena.
+
+`@term.parse` recognizes a standalone term, preserving parser statuses 1/2,
+then prepares and constructs its components. The [term demands](../../lemmyi/check/bootstrap_lemmy2_terms.demand)
+check exact clauses, rejection, ambiguity, enclosing-definition queries, and
+64-element or 64-level growth under the existing 100 ms CPU guard (20 ms target).
+The effect-declared observation adapter accepts `"production" begin end,` before
+source; `"term" 0 0,` selects a whole standalone term. Range observations use
+an enclosing `.def_decl` arena and return the enclosing effective token count.
