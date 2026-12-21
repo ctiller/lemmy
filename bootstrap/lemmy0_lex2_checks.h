@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 27 ?
+  if (system(mode == 28 ?
+      "(./build/lemmy2-files-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 27 ?
       "(./build/lemmy2-data-ranges-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 26 ?
@@ -761,6 +764,73 @@ LemVal lem_demand_fn_read_data_range_lemmy2(LemVal source, LemVal begin, LemVal 
     return lem_mk_tuple(3u, result);
   }
   return lex2_data_observe(source, 1, lem_big_to_u64(begin.v.big), lem_big_to_u64(end.v.big));
+}
+
+/* File-level syntax observations keep all productions for each item span. */
+static LemVal lex2_file_items(LemVal source, uint64_t capacity) {
+  static const char *const productions[] = {
+    "include_decl", "struct_decl", "type_decl", "enum_decl", "def_decl",
+    "thm_decl", "proof_decl", "demand_decl", "shell_decl", "bundle_decl",
+    "choices_decl", "trace_decl", "class_decl", "instance_decl", "mvs_cap",
+    "mvs_handler", "ssa_cap", "ssa_handler", "fn_decl", "resource_decl",
+    "place_decl", "impl_place", "form_decl", "surface_global", "core_decl", "form_use_decl"
+  };
+  LemVal result[3], *items = NULL;
+  uint32_t names[3];
+  uint64_t count, written, i, previous = 0;
+  char header[80], *input = NULL;
+  int header_size, code;
+  FILE *fp = NULL;
+  result[0] = lem_mk_none(); result[1] = lem_mk_i64(-1); result[2] = lem_mk_u64(0);
+  header_size = snprintf(header, sizeof(header), "\"lemmy_file\" %llu,",
+    (unsigned long long)capacity);
+  if (header_size < 0 || (size_t)header_size >= sizeof(header) ||
+      source.v.str.len > SIZE_MAX - (size_t)header_size) goto invalid;
+  input = (char *)malloc((size_t)header_size + source.v.str.len);
+  if (!input) goto invalid;
+  memcpy(input, header, (size_t)header_size);
+  memcpy(input + header_size, source.v.str.data, source.v.str.len);
+  fp = lex2_observe(lem_mk_str_n(input, (size_t)header_size + source.v.str.len), 28, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &written) || written > count || written > capacity ||
+      written > SIZE_MAX / sizeof(*items)) goto invalid;
+  items = (LemVal *)malloc((size_t)(written ? written : 1) * sizeof(*items));
+  if (!items) goto invalid;
+  names[0] = lem_intern_sym("begin"); names[1] = lem_intern_sym("end");
+  names[2] = lem_intern_sym("productions");
+  for (i = 0; i < written; i++) {
+    uint64_t begin, end, mask;
+    LemVal fields[3], alternatives[26];
+    size_t n = 0, j;
+    if (!lex2_word(fp, &begin) || !lex2_word(fp, &end) || !lex2_word(fp, &mask) ||
+        begin < previous || begin >= end || end > count || mask == 0 ||
+        mask >= (UINT64_C(1) << 26)) goto invalid;
+    for (j = 0; j < 26; j++)
+      if (mask & (UINT64_C(1) << j)) alternatives[n++] = lem_mk_sym(productions[j]);
+    fields[0] = lem_mk_u64(begin); fields[1] = lem_mk_u64(end);
+    fields[2] = lem_mk_list(n, alternatives);
+    items[i] = lem_mk_rec(lem_intern_sym("FileSyntaxItem"), 3u, names, fields);
+    previous = end;
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)written, items)); result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(items); free(input);
+  return lem_mk_tuple(3u, result);
+}
+LemVal lem_demand_fn_read_file_items_lemmy2(LemVal source) {
+  return lex2_file_items(source, 99999999u);
+}
+LemVal lem_demand_fn_read_file_items_limited_lemmy2(LemVal source, LemVal capacity) {
+  LemBig *limit = lem_big_from_u64(99999999u);
+  uint64_t n = lem_big_cmp(capacity.v.big, limit) > 0 ? 99999999u : lem_big_to_u64(capacity.v.big);
+  return lex2_file_items(source, n);
 }
 
 LemVal lem_demand_fn_read_definition_lemmy2(LemVal source) {

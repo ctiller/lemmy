@@ -1315,3 +1315,38 @@ observe exact nodes, payload presence, contextual and sigiled binders,
 invariants, local and root ambiguity, mixed-file ranges, capacity boundaries,
 and growth. These are syntax graphs; names, types, effects and evidence still
 require elaboration.
+
+### File item index
+
+`files.lemmy1` enumerates top-level item spans from one completed `.lemmy_file`
+arena. It retains all matching grammar productions for each span, including
+surface/Core and MVS/SSA overlaps. These alternatives do not duplicate items.
+Different complete partitions return status 6; the index assigns no production
+priority or meaning to names, types, effects, or forms. Item interiors remain
+opaque and can be passed to the selected declaration constructors.
+
+`@file.index(count, kinds, rows, used, calls, suffix, items, capacity)` borrows
+the effective token kinds and an arena from a successful `@parse.run` with
+the shared grammar image. Its root must be `.lemmy_file` at token 0 and reach
+`count`; another root or an incomplete file returns 5. Supply `26*(count+1)` aligned
+words for `calls`, `count+1` four-word `FileSuffix` rows, and `capacity`
+three-word `FileItem` rows. Writable regions must be mutually disjoint and
+disjoint from inputs; all regions and size products must fit the target address
+space. The pass uses a fixed 4096-byte local instruction dispatch
+map and no heap allocation, recursive calls, external interaction, or reparsing.
+Repeated calls reset scratch and leave the borrowed arena unchanged.
+
+The result is `(status, item_count)`: 0 succeeds, 1 exhausts output capacity,
+5 means no complete file, and 6 means ambiguous item boundaries. Failure
+returns zero count and invalidates output. Empty files succeed with zero output
+capacity. Only the returned prefix of `items` is meaningful; rows contain
+`begin`, `end`, and a nonzero `productions` bitset. Ranges exclude inter-item
+newlines and use absolute effective-token IDs. Bit positions 0–25 follow the
+alternatives of `.lemmy_file` in `lemmyi/grammar.demand`, in declaration order;
+they are syntax alternatives, not elaborated declaration kinds.
+
+The [file demands](../../lemmyi/check/bootstrap_lemmy2_files.demand) observe
+item spans and named production lists through an adapter declaring
+`Sys`, `Alloc`, and `Oom`. Its header is `"production" item_limit,` before
+source; `99999999` uses its full allocation. The production must be
+`lemmy_file`. The existing 100 ms CPU guard remains unchanged; 20 ms is the target.
