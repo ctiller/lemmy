@@ -3702,6 +3702,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_read_core_header_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_core_function_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_core_program_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_read_core_source_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_index_core_declarations_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_seed_accepts_demand(LemVal s) { (void)s; return lem_mk_bool(0); }\n\n");
   fprintf(fp, "#endif\n");

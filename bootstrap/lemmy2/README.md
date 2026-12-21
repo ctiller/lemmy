@@ -798,3 +798,21 @@ The grammar image generator factors identical alternative prefixes and
 packs keyword choices into sets. This shares recognition work without choosing a derivation or
 changing the normative production inventory. Normal compilation uses the
 checked-in image; regeneration remains a maintenance step.
+
+`core-source.lemmy1` composes the continuation filter, dense line projection,
+delimiter and syntax indexes, and Core program assembly. `@source.core` takes
+successful raw lexer tables plus an aligned, disjoint caller-owned region of
+`67 * (raw_count + 1)` `iptr` words; that size and its byte size must fit the
+target address space. The region is reusable between files. Inputs remain
+immutable. `@source.table(storage, raw_count + 1, field)` addresses the 18
+sections listed beside `@source.offsets`; `field` must be in `0..17`.
+
+The result is `(status, dense_count, item_count, body_count, event_count)`.
+Status zero publishes the tables. Nonzero status discards all tables and
+returns zero counts: 3 denotes delimiter failure, 4 an invalid projected
+view, and 5 invalid Core syntax. Token IDs address the dense view, with
+original source/text spans and physical lines retained; the gaps table
+records effective newlines. This pass performs no semantic validation or
+external calls. Its test stream adapter declares effects through
+[`bootstrap_lemmy2_core_source.demand`](../../lemmyi/check/bootstrap_lemmy2_core_source.demand)
+and emits the existing program table protocol under a 100 ms CPU guard.

@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 15 ?
+  if (system(mode == 16 ?
+      "(./build/lemmy2-core-source-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 15 ?
       "(./build/lemmy2-continuations-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 14 ?
@@ -685,13 +688,13 @@ finish:
   return lem_mk_tuple(3u, result);
 }
 
-LemVal lem_demand_fn_read_core_program_lemmy2(LemVal source) {
+static LemVal lex2_core_program(LemVal source, int mode) {
   LemVal result[4], *items = NULL, *bodies = NULL, *events = NULL;
   uint64_t count, ni, nb, ne, i, end = 0, body_end = 0, event_end = 0, previous = 0;
   FILE *fp;
   int code;
   result[0] = lem_mk_none(); result[1] = lem_mk_none(); result[2] = lem_mk_none();
-  fp = lex2_observe(source, 10, &code); result[3] = lem_mk_i64(code);
+  fp = lex2_observe(source, mode, &code); result[3] = lem_mk_i64(code);
   if (!fp) goto finish;
   if (!lex2_word(fp, &count) || count > source.v.str.len ||
       !lex2_word(fp, &ni) || ni > count || !lex2_word(fp, &nb) || nb > count ||
@@ -747,6 +750,14 @@ finish:
   if (fp) fclose(fp);
   free(items); free(bodies); free(events);
   return lem_mk_tuple(4u, result);
+}
+
+LemVal lem_demand_fn_read_core_program_lemmy2(LemVal source) {
+  return lex2_core_program(source, 10);
+}
+
+LemVal lem_demand_fn_read_core_source_lemmy2(LemVal source) {
+  return lex2_core_program(source, 16);
 }
 
 #endif
