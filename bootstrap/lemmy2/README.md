@@ -8,8 +8,8 @@ lexer for `lemmy0-native`, which builds the frontend library for `lemmy0-front`.
 That compiler uses compiled Lemmy lexing, continuation filtering, terminal
 indexing, and grammar recognition to build the Core table library for
 `lemmy0-tables`. The latter uses specialized Core syntax assembly during
-compilation; the generalized recognizer remains separately exercised. The C AST reader
-and normative semantic validator remain in place.
+compilation; the generalized recognizer remains separately exercised. C converts
+the indexed values to the seed AST ABI, then the normative semantic validator runs.
 There is no `lemmy2` compiler executable yet: surface tree construction,
 elaboration, evidence checking, and lowering remain to implement.
 
@@ -842,5 +842,10 @@ function headers consume header events. A signature prepass uses these same
 values to type literal arguments in forward calls. Top-level AST lists grow
 with the source. The [declaration value demands](../../lemmyi/check/bootstrap_core_decl_values.demand)
 check names, ABI markers, signatures, metadata, growth, and storage lifetime.
-Block and instruction AST construction, architecture definitions, and semantic
-validation remain in the seed; this is not yet the filesystem compiler.
+Block headers, instructions, terminators, and architecture definitions likewise
+consume indexed rows, events, and expression links. Architecture conversion uses
+a reusable traversal stack. The earlier seed readers remain for bootstrapping;
+they derive literal types from signatures and instruction annotations without a
+fixed local-type cache. The [parameter demand](../../lemmyi/check/bootstrap_core_parameters.demand)
+runs against both the seed and indexed readers. Semantic validation remains in
+the compiled normative definitions; this is not yet the filesystem compiler.

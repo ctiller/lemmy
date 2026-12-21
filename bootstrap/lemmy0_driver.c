@@ -1728,24 +1728,14 @@ typedef struct SigEntry {
 } SigEntry;
 
 #ifndef LEM_CORE_TABLES
-static LemVal lookup_local_ty(const char *nm, const char *const *lnames, const LemVal *ltys, size_t nlocals) {
-  size_t i;
-  for (i = 0; i < nlocals; i++) {
-    if (strcmp(lnames[i], nm) == 0) return ltys[i];
-  }
-  return lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
-}
-
 static int is_term_kw(const char *s) {
   return strcmp(s, "jmp") == 0 || strcmp(s, "br") == 0 || strcmp(s, "switch") == 0 ||
          strcmp(s, "ret") == 0 || strcmp(s, "become") == 0 ||
          strcmp(s, "trap") == 0 || strcmp(s, "unreachable") == 0;
 }
 
-static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs,
-                          const char **lnames, LemVal *ltys, size_t *nlocals) {
+static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs) {
   LemVal *dsts = core_grow(NULL, 0, sizeof(LemVal));
-  const char **dst_strs = NULL;
   size_t ndsts = 0;
   const char *op;
   const char *mapped;
@@ -1758,8 +1748,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
 
   if (cl_cur(cl)->kind == CT_SSA) {
     while (cl_cur(cl)->kind == CT_SSA) {
-      dst_strs = core_grow(dst_strs, ndsts, sizeof(*dst_strs));
-      dst_strs[ndsts] = cl_cur(cl)->text;
       CORE_APPEND(dsts, ndsts, lem_mk_sym(cl_cur(cl)->text));
       cl->pos++;
       if (!cl_eat(cl, ",")) break;
@@ -1771,14 +1759,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   op = cl_cur(cl)->text;
   cl->pos++;
 
-  #define REC_LOCAL(idx, ty_v) do { \
-    if ((idx) < ndsts && *nlocals < 1024u) { \
-      lnames[*nlocals] = dst_strs[(idx)]; \
-      ltys[*nlocals] = (ty_v); \
-      (*nlocals)++; \
-    } \
-  } while (0)
-
   if ((mapped = map_int_bin_op(op)) != NULL) {
     LemVal a[5];
     a[0] = dsts[0];
@@ -1787,7 +1767,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[3] = parse_operand(cl, w, a[2]);
     cl_expect(cl, ",");
     a[4] = parse_operand(cl, w, a[2]);
-    REC_LOCAL(0, a[2]);
     return lem_mk_enum(lem_intern_sym("Instr.IntBin"), 5, a);
   }
   if ((mapped = map_int_un_op(op)) != NULL) {
@@ -1796,7 +1775,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[1] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
     a[2] = parse_core_type(cl);
     a[3] = parse_operand(cl, w, a[2]);
-    REC_LOCAL(0, a[2]);
     return lem_mk_enum(lem_intern_sym("Instr.IntUn"), 4, a);
   }
   if ((mapped = map_ovf_op(op)) != NULL) {
@@ -1808,8 +1786,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[4] = parse_operand(cl, w, a[3]);
     cl_expect(cl, ",");
     a[5] = parse_operand(cl, w, a[3]);
-    REC_LOCAL(0, a[3]);
-    REC_LOCAL(1, i1_ty);
     return lem_mk_enum(lem_intern_sym("Instr.IntOvf"), 6, a);
   }
   if (strcmp(op, "icmp") == 0) {
@@ -1823,7 +1799,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[3] = parse_operand(cl, w, a[2]);
     cl_expect(cl, ",");
     a[4] = parse_operand(cl, w, a[2]);
-    REC_LOCAL(0, i1_ty);
     return lem_mk_enum(lem_intern_sym("Instr.ICmp"), 5, a);
   }
   if ((mapped = map_conv_op(op)) != NULL) {
@@ -1834,7 +1809,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[3] = parse_operand(cl, w, a[2]);
     cl_expect(cl, "to");
     a[4] = parse_core_type(cl);
-    REC_LOCAL(0, a[4]);
     return lem_mk_enum(lem_intern_sym("Instr.Conv"), 5, a);
   }
   if (strcmp(op, "bitpack") == 0) {
@@ -1844,7 +1818,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[0] = dsts[0];
     a[1] = lanes;
     a[2] = parse_operand(cl, w, vty);
-    REC_LOCAL(0, i64_ty);
     return lem_mk_enum(lem_intern_sym("Instr.Bitpack"), 3, a);
   }
   if (strcmp(op, "bitunpack") == 0) {
@@ -1856,7 +1829,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[0] = dsts[0];
     a[1] = bitunpack_lanes(cl, w, sty, dty);
     a[2] = op_a;
-    REC_LOCAL(0, dty);
     return lem_mk_enum(lem_intern_sym("Instr.Bitunpack"), 3, a);
   }
   if (strcmp(op, "select") == 0) {
@@ -1869,7 +1841,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[4] = parse_operand(cl, w, a[3]);
     cl_expect(cl, ",");
     a[5] = parse_operand(cl, w, a[3]);
-    REC_LOCAL(0, a[3]);
     return lem_mk_enum(lem_intern_sym("Instr.Select"), 6, a);
   }
   if (strcmp(op, "const") == 0) {
@@ -1877,7 +1848,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[0] = dsts[0];
     a[1] = parse_core_type(cl);
     a[2] = parse_init_val(cl, w, a[1], 0, 0, NULL, NULL);
-    REC_LOCAL(0, a[1]);
     return lem_mk_enum(lem_intern_sym("Instr.Const"), 3, a);
   }
   if (strcmp(op, "addr") == 0) {
@@ -1886,7 +1856,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[0] = dsts[0];
     a[1] = lem_mk_sym(cl_cur(cl)->text);
     cl->pos++;
-    REC_LOCAL(0, ptr_ty);
     return lem_mk_enum(lem_intern_sym("Instr.Addr"), 2, a);
   }
   if (strcmp(op, "ptradd") == 0) {
@@ -1901,7 +1870,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       a[3] = lem_mk_int_str(cl_cur(cl)->text);
       cl->pos++;
     }
-    REC_LOCAL(0, ptr_ty);
     return lem_mk_enum(lem_intern_sym("Instr.PtrAdd"), 4, a);
   }
   if (strcmp(op, "fieldptr") == 0) {
@@ -1913,7 +1881,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     cl_expect(cl, ",");
     a[3] = lem_mk_int_str(cl_cur(cl)->text);
     cl->pos++;
-    REC_LOCAL(0, ptr_ty);
     return lem_mk_enum(lem_intern_sym("Instr.FieldPtr"), 4, a);
   }
   if (strcmp(op, "elemptr") == 0) {
@@ -1924,11 +1891,10 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[2] = parse_operand(cl, w, ptr_ty);
     cl_expect(cl, ",");
     a[3] = parse_operand(cl, w, iptr_ty);
-    REC_LOCAL(0, ptr_ty);
     return lem_mk_enum(lem_intern_sym("Instr.ElemPtr"), 4, a);
   }
   if (strcmp(op, "extractvalue") == 0) {
-    LemVal a[4], ety;
+    LemVal a[4];
     a[0] = dsts[0];
     a[1] = parse_core_type(cl);
     (void)cl_eat(cl, ",");
@@ -1936,8 +1902,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     cl_expect(cl, ",");
     a[3] = lem_mk_int_str(cl_cur(cl)->text);
     cl->pos++;
-    ety = lem_fn_agg_elem_type(lem_mk_u64(w), a[1], a[3]);
-    if (strcmp(lem_sym_str(ety.v.en->var_sym), "some") == 0) REC_LOCAL(0, ety.v.en->args[0]);
     return lem_mk_enum(lem_intern_sym("Instr.ExtractValue"), 4, a);
   }
   if (strcmp(op, "insertvalue") == 0) {
@@ -1970,7 +1934,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     idx_v = lem_mk_int_str(cl_cur(cl)->text);
     cl->pos++;
     a[4] = idx_v;
-    REC_LOCAL(0, a[1]);
     return lem_mk_enum(lem_intern_sym("Instr.InsertValue"), 5, a);
   }
   if (strcmp(op, "splat") == 0) {
@@ -1980,7 +1943,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[1] = vty.v.en->args[0];
     a[2] = vty.v.en->args[1];
     a[3] = parse_operand(cl, w, a[2]);
-    REC_LOCAL(0, vty);
     return lem_mk_enum(lem_intern_sym("Instr.Splat"), 4, a);
   }
   if (strcmp(op, "extractelement") == 0) {
@@ -1991,7 +1953,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[2] = parse_operand(cl, w, vty);
     cl_expect(cl, ",");
     a[3] = parse_operand(cl, w, i32_ty);
-    REC_LOCAL(0, vty.v.en->args[1]);
     return lem_mk_enum(lem_intern_sym("Instr.ExtractElement"), 4, a);
   }
   if (strcmp(op, "insertelement") == 0) {
@@ -2004,7 +1965,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[3] = parse_operand(cl, w, vty.v.en->args[1]);
     cl_expect(cl, ",");
     a[4] = parse_operand(cl, w, i32_ty);
-    REC_LOCAL(0, vty);
     return lem_mk_enum(lem_intern_sym("Instr.InsertElement"), 5, a);
   }
   if (strcmp(op, "shuffle") == 0) {
@@ -2025,12 +1985,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     }
     if (!cl_eat(cl, "⟩")) cl_expect(cl, "]");
     a[4] = lem_mk_list(nm, masks);
-    {
-      LemVal rva[2];
-      rva[0] = lem_mk_u64(nm);
-      rva[1] = vty.v.en->args[1];
-      REC_LOCAL(0, lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, rva));
-    }
     return lem_mk_enum(lem_intern_sym("Instr.Shuffle"), 5, a);
   }
   if (strncmp(op, "reduce.", 7) == 0) {
@@ -2051,7 +2005,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[1] = lem_mk_enum(lem_intern_sym(rop), 0, NULL);
     a[2] = vty;
     a[3] = parse_operand(cl, w, vty);
-    REC_LOCAL(0, vty.v.en->args[1]);
     return lem_mk_enum(lem_intern_sym("Instr.Reduce"), 4, a);
   }
   if (strcmp(op, "alloca") == 0) {
@@ -2059,7 +2012,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[0] = dsts[0];
     a[1] = parse_core_type(cl);
     a[2] = parse_opt_align(cl);
-    REC_LOCAL(0, ptr_ty);
     return lem_mk_enum(lem_intern_sym("Instr.Alloca"), 3, a);
   }
   if (strcmp(op, "load") == 0) {
@@ -2069,7 +2021,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     cl_expect(cl, ",");
     a[2] = parse_operand(cl, w, ptr_ty);
     a[3] = parse_opt_align(cl);
-    REC_LOCAL(0, a[1]);
     return lem_mk_enum(lem_intern_sym("Instr.Load"), 4, a);
   }
   if (strcmp(op, "store") == 0) {
@@ -2099,7 +2050,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[1] = parse_core_type(cl);
     cl_expect(cl, ",");
     a[2] = parse_operand(cl, w, ptr_ty);
-    REC_LOCAL(0, a[1]);
     return lem_mk_enum(lem_intern_sym("Instr.LoadIo"), 3, a);
   }
   if (strcmp(op, "store.io") == 0) {
@@ -2123,7 +2073,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     cl_expect(cl, ",");
     a[4] = parse_operand(cl, w, a[1]);
     a[5] = parse_opt_align(cl);
-    REC_LOCAL(0, a[1]);
     return lem_mk_enum(lem_intern_sym("Instr.LoadMask"), 6, a);
   }
   if (strcmp(op, "store.mask") == 0) {
@@ -2154,7 +2103,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     cl_expect(cl, ",");
     a[4] = parse_operand(cl, w, a[1]);
     a[5] = parse_opt_align(cl);
-    REC_LOCAL(0, a[1]);
     return lem_mk_enum(lem_intern_sym("Instr.Gather"), 6, a);
   }
   if (strcmp(op, "scatter") == 0) {
@@ -2197,7 +2145,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[2] = parse_core_type(cl);
     cl_expect(cl, ",");
     a[3] = parse_operand(cl, w, ptr_ty);
-    REC_LOCAL(0, a[2]);
     return lem_mk_enum(lem_intern_sym("Instr.AtomicLoad"), 4, a);
   }
   if (strcmp(op, "atomic.store") == 0) {
@@ -2235,7 +2182,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[4] = parse_operand(cl, w, ptr_ty);
     cl_expect(cl, ",");
     a[5] = parse_operand(cl, w, a[3]);
-    REC_LOCAL(0, a[3]);
     return lem_mk_enum(lem_intern_sym("Instr.AtomicRmw"), 6, a);
   }
   if (strcmp(op, "atomic.cmpxchg") == 0) {
@@ -2251,8 +2197,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[6] = parse_operand(cl, w, a[4]);
     cl_expect(cl, ",");
     a[7] = parse_operand(cl, w, a[4]);
-    REC_LOCAL(0, a[4]);
-    REC_LOCAL(1, i1_ty);
     return lem_mk_enum(lem_intern_sym("Instr.AtomicCmpxchg"), 8, a);
   }
   if (strcmp(op, "atomic.fence") == 0) {
@@ -2266,7 +2210,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       a[0] = dsts[0];
       a[1] = parse_vector_type(cl);
       a[2] = parse_operand(cl, w, a[1]);
-      REC_LOCAL(0, a[1].v.en->args[1]);
       return lem_mk_enum(lem_intern_sym("Instr.FhwFastReduceAdd"), 3, a);
     }
     {
@@ -2290,7 +2233,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
           a[3] = parse_operand(cl, w, a[2]);
           cl_expect(cl, ",");
           a[4] = parse_operand(cl, w, a[2]);
-          REC_LOCAL(0, a[2]);
           return lem_mk_enum(lem_intern_sym("Instr.FhwFastBin"), 5, a);
         }
       }
@@ -2301,7 +2243,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
           a[1] = lem_mk_enum(lem_intern_sym(fu[i].v), 0, NULL);
           a[2] = parse_core_type(cl);
           a[3] = parse_operand(cl, w, a[2]);
-          REC_LOCAL(0, a[2]);
           return lem_mk_enum(lem_intern_sym("Instr.FhwFastUn"), 4, a);
         }
       }
@@ -2319,7 +2260,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       a[3] = parse_operand(cl, w, a[1]);
       cl_expect(cl, ",");
       a[4] = parse_operand(cl, w, a[1]);
-      REC_LOCAL(0, a[1]);
       return lem_mk_enum(lem_intern_sym("Instr.FhwFma"), 5, a);
     }
     if (strcmp(sub, "cmp") == 0) {
@@ -2341,7 +2281,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       a[3] = parse_operand(cl, w, a[2]);
       cl_expect(cl, ",");
       a[4] = parse_operand(cl, w, a[2]);
-      REC_LOCAL(0, i1_ty);
       return lem_mk_enum(lem_intern_sym("Instr.FhwCmp"), 5, a);
     }
     if (strcmp(sub, "reduce.add.seq") == 0) {
@@ -2352,7 +2291,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       a[2] = parse_operand(cl, w, vty.v.en->args[1]);
       cl_expect(cl, ",");
       a[3] = parse_operand(cl, w, vty);
-      REC_LOCAL(0, vty.v.en->args[1]);
       return lem_mk_enum(lem_intern_sym("Instr.FhwReduceSeq"), 4, a);
     }
     if (strcmp(sub, "reduce.add.tree") == 0) {
@@ -2361,7 +2299,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       a[0] = dsts[0];
       a[1] = vty;
       a[2] = parse_operand(cl, w, vty);
-      REC_LOCAL(0, vty.v.en->args[1]);
       return lem_mk_enum(lem_intern_sym("Instr.FhwReduceTree"), 3, a);
     }
     {
@@ -2390,7 +2327,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
           a[3] = parse_operand(cl, w, a[2]);
           cl_expect(cl, ",");
           a[4] = parse_operand(cl, w, a[2]);
-          REC_LOCAL(0, a[2]);
           return lem_mk_enum(lem_intern_sym("Instr.FhwBin"), 5, a);
         }
       }
@@ -2401,7 +2337,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
           a[1] = lem_mk_enum(lem_intern_sym(fu[i].v), 0, NULL);
           a[2] = parse_core_type(cl);
           a[3] = parse_operand(cl, w, a[2]);
-          REC_LOCAL(0, a[2]);
           return lem_mk_enum(lem_intern_sym("Instr.FhwUn"), 4, a);
         }
       }
@@ -2414,7 +2349,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
           a[3] = parse_operand(cl, w, a[2]);
           cl_expect(cl, "to");
           a[4] = parse_core_type(cl);
-          REC_LOCAL(0, a[4]);
           return lem_mk_enum(lem_intern_sym("Instr.FhwCvt"), 5, a);
         }
       }
@@ -2463,7 +2397,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     ia[4] = lem_mk_list(npt, ptys);
     ia[5] = rty;
     ia[6] = lem_mk_list(na, args);
-    REC_LOCAL(0, rty);
     return lem_mk_enum(lem_intern_sym("Instr.ArchOp"), 7, ia);
   }
   if (strcmp(op, "thread.spawn") == 0) {
@@ -2472,14 +2405,12 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     a[1] = parse_operand(cl, w, ptr_ty);
     cl_expect(cl, ",");
     a[2] = parse_operand(cl, w, ptr_ty);
-    REC_LOCAL(0, i64_ty);
     return lem_mk_enum(lem_intern_sym("Instr.ThreadSpawn"), 3, a);
   }
   if (strcmp(op, "thread.join") == 0) {
     LemVal a[2];
     a[0] = dsts[0];
     a[1] = parse_operand(cl, w, i64_ty);
-    REC_LOCAL(0, ptr_ty);
     return lem_mk_enum(lem_intern_sym("Instr.ThreadJoin"), 2, a);
   }
   if (strcmp(op, "call") == 0) {
@@ -2506,7 +2437,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   if (strcmp(op, "call.ind") == 0) {
     int is_c = 0;
     LemVal *ptys = NULL, *rtys = NULL, *args = NULL, fn_op, ia[6];
-    size_t np = 0, nr = 0, na = 0, ri;
+    size_t np = 0, nr = 0, na = 0;
     if (cl_cur(cl)->kind == CT_STR && strcmp(cl_cur(cl)->text, "C") == 0) {
       is_c = 1;
       cl->pos++;
@@ -2532,7 +2463,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, ")");
-    for (ri = 0; ri < ndsts && ri < nr; ri++) REC_LOCAL(ri, rtys[ri]);
     ia[0] = lem_mk_list(ndsts, dsts);
     ia[1] = lem_mk_bool(is_c);
     ia[2] = lem_mk_list(np, ptys);
@@ -2542,7 +2472,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     return lem_mk_enum(lem_intern_sym("Instr.CallInd"), 6, ia);
   }
 
-  #undef REC_LOCAL
   cl_err(cl, "unknown .core instruction");
   return lem_mk_unit();
 }
@@ -3734,11 +3663,6 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       LemVal inl = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
       LemVal *ps = NULL, *rs = NULL, *blks = NULL, ffv[6];
       size_t np = 0, nr = 0, nb = 0;
-#ifndef LEM_CORE_TABLES
-      const char *lnames[1024];
-      LemVal ltys[1024];
-      size_t nlocals = 0;
-#endif
       SigEntry *bsigs = NULL;
       size_t nbsigs = 0;
 #ifdef LEM_CORE_TABLES
@@ -3785,13 +3709,10 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       cl_expect(&cl, "(");
       while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
         LemVal pfv[2];
-        if (nlocals == 1024u) cl_err(&cl, "too many local types");
-        lnames[nlocals] = cl_cur(&cl)->text;
         pfv[0] = lem_mk_sym(cl_cur(&cl)->text);
         cl.pos++;
         cl_expect(&cl, ":");
         pfv[1] = parse_core_type(&cl);
-        ltys[nlocals++] = pfv[1];
         CORE_APPEND(ps, np, mk_rec_pairs("Param", 2, p_fn, pfv));
         if (!cl_eat(&cl, ",")) break;
       }
@@ -3895,13 +3816,10 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
         if (cl_eat(&cl, "(")) {
           while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
             LemVal pfv[2];
-            if (nlocals == 1024u) cl_err(&cl, "too many local types");
-            lnames[nlocals] = cl_cur(&cl)->text;
             pfv[0] = lem_mk_sym(cl_cur(&cl)->text);
             cl.pos++;
             cl_expect(&cl, ":");
             pfv[1] = parse_core_type(&cl);
-            ltys[nlocals++] = pfv[1];
             CORE_APPEND(bps, nbp, mk_rec_pairs("Param", 2, p_fn, pfv));
             if (!cl_eat(&cl, ",")) break;
           }
@@ -3913,7 +3831,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
 
         while (cl_cur(&cl)->kind != CT_EOF &&
                !(cl_cur(&cl)->kind == CT_IDENT && is_term_kw(cl_cur(&cl)->text))) {
-          CORE_APPEND(ins_arr, nins, parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals));
+          CORE_APPEND(ins_arr, nins, parse_instr(&cl, w, fsigs, nfsigs));
           cl_skip_nl(&cl);
         }
 
@@ -3963,10 +3881,10 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
           size_t nrv = 0;
           cl_expect(&cl, "(");
           while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
+            /* Locals retain their names; only literals need a contextual type.
+               The validator checks result arity and resolves local types. */
             LemVal et = (nrv < nr) ? rs[nrv]
-                                    : ((cl_cur(&cl)->kind == CT_SSA)
-                                         ? lookup_local_ty(cl_cur(&cl)->text, lnames, ltys, nlocals)
-                                         : lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL));
+              : lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
             CORE_APPEND(rvals, nrv, parse_operand(&cl, w, et));
             if (!cl_eat(&cl, ",")) break;
           }
