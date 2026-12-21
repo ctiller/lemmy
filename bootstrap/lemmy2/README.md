@@ -1015,3 +1015,58 @@ exact chains and argument bounds, mixed nested syntax, effective newlines,
 rejection, and growth under the unchanged 100 ms CPU guard (20 ms target).
 The [quantifier argument partition](../../docs/findings/quantifier-argument-partition.md)
 is preserved as ambiguity rather than assigned a boundary policy.
+
+### Atom components
+
+`atoms.lemmy1` constructs the parts of a selected `.term_atom`, preserving child
+ranges for later expression construction and elaboration. Parameters, match
+arms, handlers, and bodies remain whole ranges; a lower expression remains one
+whole clause for the lowering pass. Syntactic alternatives with different parts
+return ambiguity rather than choose type meaning or operator grouping.
+
+`@atom.prepare(count, rows, used, scratch)` indexes thirteen grammar-call families
+in a completed arena, including an enclosing declaration's arena. Supply
+`17*(count+1)` aligned scratch words, disjoint from borrowed inputs.
+`@atom.build(count, kinds, spans, text, mates, index, rows, scratch, begin, end,
+parts)` constructs `[begin,end)` and returns `(status, kind, part_count)`.
+Status 0 means unique, 5 absent, and 6 multiple component decompositions. Failure
+zeroes kind and count; output storage is then unspecified. Supply `2*(count+1)`
+`AtomPart` rows (three words each), aligned and disjoint from scratch and inputs.
+Only the returned prefix is meaningful. Each row records role, begin, and end;
+ranges are nonempty, ordered, disjoint, and bounded by the selected atom.
+
+| Kind | Meaning |
+|---|---|
+| 1–9 | Word, SSA name, symbol name, metavariable, symbol literal, integer, float, string, special token |
+| 10–15 | Parentheses, typed parentheses, list, angle brackets, array shape, vector shape |
+| 16–20 | Aggregate, packed aggregate, named record, record update, refinement |
+| 21–24 | Pure quote, semantic quote, address, function-pointer signature |
+| 25–28 | Match, with, CPU feature, lower clause |
+
+| Role | Meaning |
+|---|---|
+| 1–6 | Leaf, record head, element, field name, value, update base |
+| 7–11 | Binder, type, predicate, extent, element type |
+| 13–17 | Row tail, parameter, result, ABI, body |
+| 18–22 | Handler, scrutinee, arm, feature, lower clause |
+
+Role 12 is unused. List elements exclude separators and enclosing delimiters;
+whole parameters, arms, handlers, bodies, and lower clauses retain their internal
+punctuation. Equal item spans from equivalent derivations count once. For
+example, `[4×i8]` currently has both list and array-shaped decompositions;
+`packed {}` has packed and named-record decompositions. Both return status 6.
+
+Preparation and construction use no heap allocation, external calls, or recursive
+construction. Repeated and overlapping root queries reuse the arena and scratch;
+construction changes only scratch suffix columns and output rows.
+`@atom.parse` is the standalone recognizer wrapper and preserves parser statuses
+1/2 before construction. The [atom demands](../../lemmyi/check/bootstrap_lemmy2_atoms.demand)
+observe exact parts, ambiguous and rejected input, and 64-element or 64-level
+cases through an effect-declared adapter under the unchanged 100 ms CPU guard
+(20 ms target).
+
+The range observation demand selects token bounds from an enclosing `.def_decl`
+arena, including non-maximal `cpu.has` feature paths. Its count is the enclosing
+source's effective token count. The native test adapter accepts a header
+`"production" begin end,` before source; `"term_atom" 0 0,` selects the complete
+standalone atom. The range adapter declares the same `Sys/Alloc/Oom` effects.

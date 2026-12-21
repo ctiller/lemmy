@@ -931,9 +931,13 @@ static char *parse_type_str(Parser *p) {
       }
     }
   }
-  if (p_eat(p, "→")) {
+  /* Retain product/arrow spelling without assigning grouping here. The seed
+     erases lambda annotations; demand domains receive the normalized string. */
+  if (p_is(p, "×") || p_is(p, "→")) {
+    int product = p_eat(p, "×");
+    if (!product) p_expect(p, "→");
     char *rhs = parse_type_str(p);
-    buf_puts(&b, " → ");
+    buf_puts(&b, product ? "×" : " → ");
     buf_puts(&b, rhs);
     free(rhs);
   }

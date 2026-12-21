@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 21 ?
+  if (system(mode == 22 ?
+      "(./build/lemmy2-atoms-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 21 ?
       "(./build/lemmy2-postfix-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 20 ?
@@ -782,6 +785,81 @@ finish:
   if (fp) fclose(fp);
   free(nodes);
   return lem_mk_tuple(3u, result);
+}
+
+static LemVal lex2_atom_observe(LemVal source, const char *production, uint64_t query_begin, uint64_t query_end) {
+  static const char *const fields[] = {"kind", "parts"};
+  static const char *const part_fields[] = {"role", "begin", "end"};
+  static const char *const kinds[] = {
+    "", "word", "ssa", "symbol_name", "meta", "symbol_literal", "integer", "float", "string", "special",
+    "parentheses", "typed_parentheses", "list", "angle", "array_shape", "vector_shape", "aggregate",
+    "packed", "record", "update", "refinement", "pure_quote", "semantic_quote", "address",
+    "fnptr", "match", "with", "cpu", "lower"
+  };
+  static const char *const roles[] = {
+    "", "leaf", "head", "element", "field_name", "value", "base", "binder", "type", "predicate",
+    "extent", "element_type", "", "row_tail", "parameter", "result", "abi", "body", "handler",
+    "scrutinee", "arm", "feature", "lower_clause"
+  };
+  LemVal result[3], values[2], *parts = NULL;
+  uint64_t count, kind, n, i, previous = query_begin;
+  FILE *fp = NULL;
+  char *input = NULL;
+  int code, header;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  result[1] = lem_mk_i64(-1);
+  if (source.v.str.len > 1048576u) goto finish;
+  input = (char *)malloc(source.v.str.len + 96u);
+  if (!input) goto finish;
+  header = snprintf(input, 96u, "\"%s\" %llu %llu,", production,
+                    (unsigned long long)query_begin, (unsigned long long)query_end);
+  if (header < 0 || header >= 96) goto finish;
+  memcpy(input + header, source.v.str.data, source.v.str.len);
+  fp = lex2_observe(lem_mk_str_n(input, (size_t)header + source.v.str.len), 22, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || !count || count > source.v.str.len ||
+      !lex2_word(fp, &kind) || !kind || kind > 28 ||
+      !lex2_word(fp, &n) || n > count || n > SIZE_MAX / sizeof(*parts)) goto invalid;
+  if (query_end && (query_begin >= query_end || query_end > count)) goto invalid;
+  if (n) {
+    parts = (LemVal *)malloc((size_t)n * sizeof(*parts));
+    if (!parts) goto invalid;
+  }
+  for (i = 0; i < n; i++) {
+    uint64_t role, begin, end;
+    LemVal pv[3];
+    if (!lex2_word(fp, &role) || !lex2_word(fp, &begin) || !lex2_word(fp, &end) ||
+        role < 1 || role > 22 || role == 12 || begin < previous || begin >= end || end > (query_end ? query_end : count)) goto invalid;
+    previous = end;
+    pv[0] = lem_mk_sym(roles[role]); pv[1] = lem_mk_u64(begin); pv[2] = lem_mk_u64(end);
+    parts[i] = mk_rec_pairs("AtomPartSyntax", 3u, part_fields, pv);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  values[0] = lem_mk_sym(kinds[kind]); values[1] = lem_mk_list((size_t)n, parts);
+  result[0] = lem_mk_some(mk_rec_pairs("AtomSyntax", 2u, fields, values));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(parts);
+  free(input);
+  return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_atom_lemmy2(LemVal source) {
+  return lex2_atom_observe(source, "term_atom", 0, 0);
+}
+
+LemVal lem_demand_fn_read_atom_range_lemmy2(LemVal source, LemVal begin, LemVal end) {
+  LemBig *limit = lem_big_from_u64(source.v.str.len);
+  if (lem_big_cmp(begin.v.big, end.v.big) >= 0 || lem_big_cmp(end.v.big, limit) > 0) {
+    LemVal result[3] = {lem_mk_none(), lem_mk_i64(5), lem_mk_u64(0)};
+    return lem_mk_tuple(3u, result);
+  }
+  return lex2_atom_observe(source, "def_decl", lem_big_to_u64(begin.v.big), lem_big_to_u64(end.v.big));
 }
 
 LemVal lem_demand_fn_read_postfix_lemmy2(LemVal source) {
