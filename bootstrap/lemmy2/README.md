@@ -1,9 +1,9 @@
 # Stage 2 implementation
 
 The scanner, delimiter reader, type/initializer/declaration/architecture-expression indexes, and
-instruction/terminator/header parsers start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+instruction/terminator/header parsers and function-body assembler start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: block/function bodies and higher-stratum parsing, elaboration, evidence checking,
+yet: file assembly, continuation filtering, higher-stratum parsing, elaboration, evidence checking,
 and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
@@ -427,4 +427,64 @@ limit, and rejection codes; the tag word identifies the header kind.
 ```sh
 make build/lemmy2-headers-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_headers.demand
+```
+
+`lines.lemmy1` preserves effective line separators while providing the dense
+view used by the syntax indexes. `@lines.pack(count, kinds, spans, out_kinds,
+out_spans, gaps)` takes tokens **after** continuation filtering; it does not
+implement or choose those rules. It removes Newline tokens and records a byte
+at each gap: `gaps[id]` is one when a newline preceded dense token `id`, and
+`gaps[result]` records trailing newlines. Repeated newlines share one gap.
+Other tokens retain all five span fields and borrow the original decoded text.
+An Anchor returns `-1`; discard partial output. The result otherwise is the
+dense token count. Caller-owned output capacities are `count` kind bytes,
+`count` aligned five-word span records, and `count+1` gap bytes, all disjoint
+from each other and the input. Even empty input writes its single gap byte.
+
+`@body.function(count, kinds, spans, text, mates, gaps, types, inits, begin,
+limit, rows, events)` assembles the existing `.core_fn` grammar over an exact
+`[begin, limit)` interval of that dense view. The caller first pairs its
+delimiters and indexes types/initializers. All IDs refer to this same view;
+physical lines remain available for dotted names. Internal gaps are permitted
+only immediately after `{` or before `}`, as consumed by the grammar's
+`match_kw_at`. Instructions require separators, blocks require terminators,
+and the function requires at least one block. The existing
+[own-line discrepancy](../../docs/findings/rule3-identifier-collision-and-core-lines.md)
+remains unresolved: this grammar assembly does not decide the additional prose
+layout rule. It does not validate names, SSA, types, or control-flow edges.
+
+The result is `(row_count, event_count)`, or `(0,0)` on failure, whose partial
+output must be discarded. Empty/out-of-range intervals fail before buffer
+access. Both outputs are caller-owned, aligned, disjoint from each other and
+all input, and reusable; reserve `limit-begin` seven-word rows and that many
+two-word events. All byte sizes must fit the target address space. Inputs are
+preserved. Rows appear in source order:
+
+| Field | Meaning |
+| --- | --- |
+| 0 | Kind: function 1, block 2, instruction 3, terminator 4 |
+| 1 | Tag from the corresponding header/instruction/terminator parser |
+| 2–3 | Begin and exclusive end token IDs; functions/blocks include children |
+| 4 | Owner row: function uses `count`, blocks use 0, instructions/terminators use their block row |
+| 5–6 | First and exclusive end event indices for this row's own syntax |
+
+Events concatenate the existing parsers' `(role, token ID)` records, preserving
+source order. Function/block event ranges describe only their headers. Dense
+rows and stable indices keep ownership separate from token and type tables;
+there are no recursive parser calls, per-node allocations, or external calls.
+Scratch slots have call lifetimes; storage is supplied at file/pass lifetime.
+
+The [body demands](../../lemmyi/check/bootstrap_lemmy2_bodies.demand) supply
+already effective token fixtures, compare with `eval_rule` on those tokens,
+and inspect rows, ownership, event ranges, and 1,000-instruction/block/depth
+cases. The stream adapter treats every input Newline as effective; it is not a
+source compiler. It emits three little-endian 64-bit counts (tokens, rows,
+events), then seven-word rows and two-word events. Lexical, delimiter, anchor,
+and syntax failures exit 1, 3, 4, and 5 respectively. It retains the shared
+I/O effects, input limit, 100 ms CPU guard, and wall guard; 20 ms remains the
+working target.
+
+```sh
+make build/lemmy2-bodies-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_bodies.demand
 ```

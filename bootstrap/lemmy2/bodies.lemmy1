@@ -1,0 +1,135 @@
+; Assemble one exact .core_fn grammar candidate from dense tokens and gaps.
+; Rows: kind, tag, begin, end, owner row, first event, exclusive event end.
+; Kinds: function=1 block=2 instruction=3 terminator=4. Tags reuse the
+; respective header/instruction/terminator parsers. Function owner is count.
+; Caller owns disjoint row/event buffers, each with capacity limit-begin.
+; Return row/event counts, or (0,0) on failure; discard partial output.
+
+fn @body.set(%rows : ptr, %id : iptr, %field : iptr, %value : iptr) → () {
+e:
+  let %index : iptr = ((%id * 7) + %field)
+  %p = elemptr [1 × iptr], %rows, %index
+  store iptr %value, %p
+  return()
+}
+
+fn @body.row(%rows : ptr, %id : iptr, %kind : iptr, %tag : iptr,
+  %begin : iptr, %end : iptr, %owner : iptr, %first : iptr, %last : iptr) → () {
+e:
+  call @body.set(%rows, %id, 0, %kind)
+  call @body.set(%rows, %id, 1, %tag)
+  call @body.set(%rows, %id, 2, %begin)
+  call @body.set(%rows, %id, 3, %end)
+  call @body.set(%rows, %id, 4, %owner)
+  call @body.set(%rows, %id, 5, %first)
+  call @body.set(%rows, %id, 6, %last)
+  return()
+}
+
+; Locate a top-level header delimiter, skipping balanced nested groups.
+fn @body.boundary(%kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %begin : iptr, %limit : iptr, %block : i1) → (iptr) {
+e:
+  slot %cursor : iptr = %begin
+  %separator = addr @decl.colon
+  while true {
+    %id = load iptr, %cursor
+    if (%id == %limit) { return(%limit) }
+    %delim = call @read.delimiter(%kinds, %spans, %text, %id)
+    %colon = call @token.word(%limit, %kinds, %spans, %text, %id, %separator, 1)
+    if ((%block & %colon) | ((!%block) & (%delim == 5))) { return(%id) }
+    %mate = call @token.mate(%mates, %id)
+    if (%mate >u %id) {
+      if (%mate ≥u %limit) { return(%limit) }
+      *%cursor = (%mate + 1)
+    } else {
+      *%cursor = (%id + 1)
+    }
+  }
+}
+
+; An instruction/terminator ends at the next gap outside nested delimiters.
+fn @body.line_end(%mates : ptr, %gaps : ptr, %begin : iptr, %limit : iptr) → (iptr) {
+e:
+  slot %cursor : iptr = %begin
+  while true {
+    %id = load iptr, %cursor
+    if (%id == %limit) { return(%id) }
+    %gap = call @token.kind(%gaps, %id)
+    if ((%id ≠ %begin) & (%gap ≠ 0)) { return(%id) }
+    %mate = call @token.mate(%mates, %id)
+    if (%mate >u %id) {
+      if (%mate ≥u %limit) { return(%begin) }
+      *%cursor = (%mate + 1)
+    } else {
+      *%cursor = (%id + 1)
+    }
+  }
+}
+
+fn @body.function(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %gaps : ptr, %types : ptr, %inits : ptr,
+  %begin : iptr, %limit : iptr, %rows : ptr, %events : ptr) → (iptr, iptr) {
+e:
+  if ((%limit >u %count) | (%begin ≥u %limit)) { return(0, 0) }
+  %open = call @body.boundary(%kinds, %spans, %text, %mates, %begin, %limit, false)
+  if ((%open == %limit) | (%open == %begin)) { return(0, 0) }
+  %close = call @token.mate(%mates, %open)
+  if ((%close + 1) ≠ %limit) { return(0, 0) }
+  %header_layout = call @lines.phrase(%kinds, %spans, %text, %gaps, %begin, %open)
+  if (!%header_layout) { return(0, 0) }
+  %header_tag, %header_events = call @head.parse(%count, %kinds, %spans, %text, %mates, %types, %begin, %open, %events)
+  if (%header_tag ≠ 1) { return(0, 0) }
+  call @body.row(%rows, 0, 1, 1, %begin, %limit, %count, 0, %header_events)
+  slot %cursor : iptr = (%open + 1)
+  slot %written : iptr = 1
+  slot %used : iptr = %header_events
+  while true {
+    %label = load iptr, %cursor
+    if (%label == %close) { return(0, 0) }
+    %colon = call @body.boundary(%kinds, %spans, %text, %mates, %label, %close, true)
+    if (%colon == %close) { return(0, 0) }
+    let %after_header : iptr = (%colon + 1)
+    %block_layout = call @lines.phrase(%kinds, %spans, %text, %gaps, %label, %after_header)
+    if (!%block_layout) { return(0, 0) }
+    %block = load iptr, %written
+    %first_block_event = load iptr, %used
+    %block_events = elemptr [1 × {iptr, iptr}], %events, %first_block_event
+    %block_tag, %block_used = call @head.parse(%count, %kinds, %spans, %text, %mates, %types, %label, %after_header, %block_events)
+    if (%block_tag ≠ 2) { return(0, 0) }
+    let %after_block_event : iptr = (%first_block_event + %block_used)
+    call @body.row(%rows, %block, 2, 2, %label, %after_header, 0, %first_block_event, %after_block_event)
+    *%written = (%block + 1)
+    *%used = %after_block_event
+    *%cursor = %after_header
+    while true {
+      %start = load iptr, %cursor
+      if (%start == %close) { return(0, 0) }
+      %end = call @body.line_end(%mates, %gaps, %start, %close)
+      if (%end == %start) { return(0, 0) }
+      %layout = call @lines.phrase(%kinds, %spans, %text, %gaps, %start, %end)
+      if (!%layout) { return(0, 0) }
+      %row_id = load iptr, %written
+      %first = load iptr, %used
+      %phrase_events = elemptr [1 × {iptr, iptr}], %events, %first
+      %term_tag, %term_used = call @flow.parse(%count, %kinds, %spans, %text, %mates, %types, %inits, %start, %end, %phrase_events)
+      if (%term_tag ≠ 0) {
+        let %term_last : iptr = (%first + %term_used)
+        call @body.row(%rows, %row_id, 4, %term_tag, %start, %end, %block, %first, %term_last)
+        call @body.set(%rows, %block, 3, %end)
+        *%written = (%row_id + 1)
+        *%used = %term_last
+        *%cursor = %end
+        if (%end == %close) { return((%row_id + 1), %term_last) }
+        break
+      }
+      %instr_tag, %instr_used = call @ins.parse(%count, %kinds, %spans, %text, %mates, %types, %inits, %start, %end, %phrase_events)
+      if (%instr_tag == 0) { return(0, 0) }
+      let %last : iptr = (%first + %instr_used)
+      call @body.row(%rows, %row_id, 3, %instr_tag, %start, %end, %block, %first, %last)
+      *%written = (%row_id + 1)
+      *%used = %last
+      *%cursor = %end
+    }
+  }
+}

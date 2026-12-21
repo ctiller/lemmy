@@ -1,0 +1,147 @@
+; Fixtures supply an effective token stream: every literal Newline is already
+; significant. This observer does not implement continuation filtering.
+; IDs index non-Newline tokens. Rows: kind, tag, begin, end, owner row,
+; first event, exclusive event end. Kinds: function=1 block=2 instruction=3
+; terminator=4. Tags/events reuse the corresponding syntax parsers.
+demand fn @read_core_function_lemmy2(effective_source : String) →
+  (res : (Option[List[(Nat × Nat × Nat × Nat × Nat × Nat × Nat)]] ×
+    Option[List[(Nat × Nat)]] × Int)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+; Invoke the existing production directly on these effective-token fixtures.
+; Running filter_effective_newlines again would change the supplied input.
+def stage2_body_grammar(source : String) → Bool {
+  match lex_lemmy(String.toBytes(source)) {
+    none ⇒ false
+    some(toks) ⇒
+      let grammar = lemmy_grammar()
+      let pmap = grammar.foldl(fun (m : Map[Symbol, RuleExpr], p : Production) ⇒
+        Map.insert(m, p.name, p.rhs), Map.empty[Symbol, RuleExpr])
+      let ends = eval_rule(toks.length * 16 + 128, pmap, RuleExpr.Ref(.core_fn), toks, skip_nls(toks, 0))
+      check_grammar_closed(grammar) ∧ ends.any(fun (end : Nat) ⇒ skip_nls(toks, end) == toks.length)
+  }
+}
+
+def stage2_body_accepts(source : String) → Bool / { Sys, Alloc, Oom } {
+  let observed = @read_core_function_lemmy2(source)
+  observed.3 == 0 ∧ observed.1 ≠ none ∧ observed.2 ≠ none ∧ stage2_body_grammar(source)
+}
+
+def stage2_body_rejects(source : String) → Bool / { Sys, Alloc, Oom } {
+  let observed = @read_core_function_lemmy2(source)
+  observed.1 == none ∧ observed.2 == none ∧
+    (observed.3 == 1 ∨ observed.3 == 3 ∨ observed.3 == 4 ∨ observed.3 == 5) ∧ ¬stage2_body_grammar(source)
+}
+
+demand ["fn @f()→()\n{\ne:\nunreachable\n}",
+  "\n\nfn @f()→()\n\n{\n\ne:\n\nret()\n\n}\n\n",
+  "export \"C\" \"f\" @inline(always) fn @f(%x:i32)→(i32)\n{\ne(%y:i32) @cold:\nret(%y)\n}",
+  "fn @f(%x:fnptr \"C\"(i32)→(ptr))→({i32,ptr})\n{\ne:\nret({1,null})\n}"].all(stage2_body_accepts) needs 🎲
+
+; Grammar candidates preserve the existing inline-header behavior. This is
+; not a decision about the prose own-line rule recorded in findings.
+demand ["fn @f()→(){e:ret()}", "fn @f()→(){e: %x=const i32 1\nret(%x)}",
+  "fn @f()→(){fn:trap\nexport:unreachable\narch_def:ret()}",
+  "fn @f()→(){start: jmp to\nto: ret()}",
+  "fn @f()→(){e:ret()\ne:ret()}"].all(stage2_body_accepts) needs 🎲
+
+demand ["jmp missing", "br %c, a(1), b", "switch i32 %x, default a, [-1:b(2),0:a]",
+  "ret()", "ret({1,2},@g,%v)", "become @g(%x)", "trap", "unreachable"].all(fun (term : String) ⇒
+  stage2_body_accepts("fn @f()→()\n{\ne:\n" ++ term ++ "\n}")) needs 🎲
+
+demand stage2_body_accepts("fn @f()→()\n{\ne:\n%x=add i32 1,2\n%y=icmp eq i32 %x,0\nstore i32 %x,%p\ncall @g(%x)\nbr %y, a(%x), b\na(%z:i32):\nret(%z)\nb:\ntrap\n}") needs 🎲
+
+demand stage2_body_accepts("fn @f()→()\n{\ne:\n%r=arch.a.b.c (i32)→i32(%x)\n%q=call.ind \"C\" (i32)→(i32) %fp(%r)\nret(%q)\n}") needs 🎲
+
+; Brace-edge gaps are legal inside types and aggregate operands, including
+; braces nested inside parentheses and square/angle delimiters.
+demand ["fn @f(%p:{\ni32\n})→({\nptr\n})\n{\ne:\nret({\nnull\n})\n}",
+  "fn @f(%p:[2×{\ni32,{\nptr\n}\n}])→()\n{\ne(%v:{\ni32\n}):\nret([{\n1\n}])\n}",
+  "fn @f()→()\n{\ne:\n%x=const {\ni32\n} {\n1\n}\nret(%x)\n}"].all(stage2_body_accepts) needs 🎲
+
+; Effective newlines cannot silently join an opcode, operand, signature, or
+; list element. Only brace edges consume internal gaps in these productions.
+demand ["fn\n@f()→(){e:ret()}", "fn @f(\n)→(){e:ret()}",
+  "fn @f()→(\ni32){e:ret()}", "fn @f()→(){e\n:ret()}",
+  "fn @f()→(){e:\n%x=add i32 1,\n2\nret()}",
+  "fn @f()→(){e:\n%x=add\ni32 1,2\nret()}",
+  "fn @f()→(){e:\nret(\n)}", "fn @f()→(){e:\nret([\n1])}",
+  "fn @f()→(){e:\nret({1,\n2})}", "fn @f(%x:{i32\n,ptr})→(){e:ret()}",
+  "fn @f(%x:packed\n{i32})→(){e:ret()}", "fn @f()→(){e:\njmp\na}",
+  "fn @f()→(){e:\n%x=arch.a\n.b.c ()→i32()\nret()}"].all(stage2_body_rejects) needs 🎲
+
+demand ["", "\n\n", "fn @f()→()", "fn @f()→(){}", "fn @f()→(){\n}",
+  "fn @f()→(){e:}", "fn @f()→(){ret()}", "fn @f()→(){e:\n%x=const i32 0\n}",
+  "fn @f()→(){e:\n%x=const i32 0\nnext:ret()}", "fn @f()→(){e:ret()\n%x=const i32 0}",
+  "fn @f()→(){e:ret()\nret()}", "fn @f()→(){e:ret()\nnext:}"].all(stage2_body_rejects) needs 🎲
+
+demand ["fn @f()→(){e:%x=const i32 0 ret()}", "fn @f()→(){e:ret() next:ret()}",
+  "fn @f()→(){e:trap unreachable}", "fn @f()→(){e:ret()} extra",
+  "fn @f()→(){e:ret()}\nfn @g()→(){e:ret()}", "extern \"f\" fn @f()→()",
+  "arch_def x()→i32{%x}", "global @x:i32 const=0", "fn @f()→(){e:ret(]}",
+  "\"bad", "⚓@f fn @f()→(){e:ret()}"].all(stage2_body_rejects) needs 🎲
+
+demand (let observed = @read_core_function_lemmy2("fn @f()→()\n{\ne:\nunreachable\n}")
+  observed.3 == 0 ∧ observed.1 == some([
+    (1,1,0,12,12,0,3),(2,2,8,11,0,3,4),(4,7,10,11,1,4,4)]) ∧
+  observed.2 == some([(7,1),(12,2),(12,5),(17,8)])) needs 🎲
+
+demand (let observed = @read_core_function_lemmy2("fn @f()→() { e: %x = add i32 1,2\nret(%x)\nnext: jmp e }")
+  observed.3 == 0 ∧ observed.1 == some([
+    (1,1,0,26,26,0,3),(2,2,8,21,0,3,4),(3,1,10,17,1,4,9),
+    (4,4,17,21,1,9,11),(2,2,21,25,0,11,12),(4,1,23,25,4,12,13)]) ∧
+  observed.2 == some([(7,1),(12,2),(12,5),(17,8),(8,10),(9,12),(1,13),
+    (2,14),(2,16),(4,18),(2,19),(17,21),(3,24)])) needs 🎲
+
+demand (let observed = @read_core_function_lemmy2("fn @f(%x:{\ni32\n})→()\n{\ne:\nret({\n0\n})\n}")
+  observed.3 == 0 ∧ observed.1 == some([
+    (1,1,0,22,22,0,5),(2,2,13,21,0,5,6),(4,4,15,21,1,6,8)]) ∧
+  observed.2 == some([(7,1),(12,2),(8,3),(1,5),(12,10),(17,13),(4,16),(2,17)])) needs 🎲
+
+; Repeated names are syntax; name resolution and SSA validation come later.
+demand (let source = "fn @f()→(){e:\n" ++ List.range(1000).foldl(fun (s : String, i : Nat) ⇒
+    s ++ "%x=add i32 1,2\n", "") ++ "ret()}"
+  let observed = @read_core_function_lemmy2(source)
+  observed.3 == 0 ∧ (match observed.1 {
+    some(rows) ⇒ rows.length == 1003 ∧ rows[0] == (1,1,0,7014,7014,0,3) ∧
+      rows[1] == (2,2,8,7013,0,3,4) ∧ List.range(1000).all(fun (i : Nat) ⇒
+        rows[2+i] == (3,1,10+7*i,17+7*i,1,4+5*i,9+5*i)) ∧
+      rows[1002] == (4,4,7010,7013,1,5004,5005)
+    none ⇒ false
+  }) ∧ (match observed.2 {
+    some(events) ⇒ events.length == 5005 ∧ List.range(1000).all(fun (i : Nat) ⇒
+      events[4+5*i] == (8,10+7*i) ∧ events[5+5*i] == (9,12+7*i) ∧
+      events[6+5*i] == (1,13+7*i) ∧ events[7+5*i] == (2,14+7*i) ∧ events[8+5*i] == (2,16+7*i))
+    none ⇒ false
+  })) needs 🎲
+
+demand (let source = "fn @f()→(){\n" ++ List.range(1000).foldl(fun (s : String, i : Nat) ⇒
+    s ++ "e:ret()\n", "") ++ "}"
+  let observed = @read_core_function_lemmy2(source)
+  observed.3 == 0 ∧ (match observed.1 {
+    some(rows) ⇒ rows.length == 2001 ∧ rows[0] == (1,1,0,5009,5009,0,3) ∧
+      List.range(1000).all(fun (i : Nat) ⇒ rows[1+2*i] == (2,2,8+5*i,13+5*i,0,3+2*i,4+2*i) ∧
+        rows[2+2*i] == (4,4,10+5*i,13+5*i,1+2*i,4+2*i,5+2*i))
+    none ⇒ false
+  }) ∧ (match observed.2 {
+    some(events) ⇒ events.length == 2003 ∧ List.range(1000).all(fun (i : Nat) ⇒
+      events[3+2*i] == (17,8+5*i) ∧ events[4+2*i] == (4,11+5*i))
+    none ⇒ false
+  })) needs 🎲
+
+demand (let source = "fn @f(%x:" ++ List.range(1000).foldl(fun (s : String, i : Nat) ⇒ s ++ "{\n", "") ++
+    "i32" ++ List.range(1000).foldl(fun (s : String, i : Nat) ⇒ s ++ "\n}", "") ++ ")→(){e:ret()}"
+  let observed = @read_core_function_lemmy2(source)
+  observed.3 == 0 ∧ observed.1 == some([
+    (1,1,0,2017,2017,0,5),(2,2,2011,2016,0,5,6),(4,4,2013,2016,1,6,7)]) ∧
+  observed.2 == some([(7,1),(12,2),(8,3),(1,5),(12,2008),(17,2011),(4,2014)])) needs 🎲
+
+demand @read_core_function_lemmy2("fn @f()→(){e:ret()}").1 ==
+    @read_core_function_lemmy2("\nfn @f()→()\n{\n\ne:\nret()\n}\n").1 ∧
+  @read_core_function_lemmy2("fn @f()→(){e:ret()}").2 ==
+    @read_core_function_lemmy2("\nfn @f()→()\n{\n\ne:\nret()\n}\n").2 needs 🎲
+
+demand @read_core_function_lemmy2("⚓@mark fn @f()→(){e:ret()}").3 == 4 ∧
+  @read_core_function_lemmy2("fn @f(]").3 == 3 ∧
+  @read_core_function_lemmy2("\"bad").3 == 1 ∧
+  @read_core_function_lemmy2("fn @f()→(){}").3 == 5 needs 🎲
