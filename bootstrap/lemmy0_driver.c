@@ -1707,6 +1707,7 @@ typedef struct SigEntry {
   size_t nparams;
 } SigEntry;
 
+#ifndef LEM_CORE_TABLES
 static LemVal lookup_local_ty(const char *nm, const char *const *lnames, const LemVal *ltys, size_t nlocals) {
   size_t i;
   for (i = 0; i < nlocals; i++) {
@@ -1720,6 +1721,8 @@ static int is_term_kw(const char *s) {
          strcmp(s, "ret") == 0 || strcmp(s, "become") == 0 ||
          strcmp(s, "trap") == 0 || strcmp(s, "unreachable") == 0;
 }
+
+#endif
 
 static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs,
                           const char **lnames, LemVal *ltys, size_t *nlocals) {
@@ -2529,6 +2532,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   return lem_mk_unit();
 }
 
+#ifndef LEM_CORE_TABLES
 static void parse_edge(CoreLex *cl, uint64_t w, const SigEntry *bsigs, size_t nbsigs,
                        LemVal *lbl_out, LemVal *args_out) {
   const char *lbl;
@@ -2551,6 +2555,8 @@ static void parse_edge(CoreLex *cl, uint64_t w, const SigEntry *bsigs, size_t nb
   }
   *args_out = lem_mk_list(na, args);
 }
+
+#endif
 
 static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames, size_t np) {
   const CTok *t = cl_cur(cl);
@@ -2712,6 +2718,7 @@ typedef struct {
   LemVal *param_types, *params, *results;
   size_t nparams, nresults;
   LemVal export_info, inline_hint;
+  int cold;
 } CoreSignature;
 
 static const CTok *core_token(CoreLex *cl, size_t id) {
@@ -2736,51 +2743,174 @@ static void core_parameter(CoreLex *cl, CoreSignature *sig, size_t binder, size_
   CORE_APPEND(sig->params, sig->nparams, mk_rec_pairs("Param", 2, names, fields));
 }
 
-static CoreSignature core_signature(CoreLex *cl, size_t item) {
+static CoreSignature core_header(CoreLex *cl, size_t body) {
   CoreSignature sig;
-  size_t id, count = cl->native.count;
+  size_t id, end = lem_native_body_field(&cl->native, body, 6u);
+  size_t binder = cl->native.count, lists = 0;
+  int is_c = 0;
   memset(&sig, 0, sizeof(sig));
   sig.export_info = lem_mk_none();
   sig.inline_hint = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
-  if (lem_native_item_field(&cl->native, item, 0u) == 3u) {
-    size_t begin = lem_native_item_field(&cl->native, item, 1u);
-    sig.symbol = core_token(cl, lem_native_decl_field(&cl->native, begin, 1u))->text;
-    for (id = lem_native_decl_field(&cl->native, begin, 7u); id != count;
-         id = lem_native_decl_field(&cl->native, id, 10u))
-      core_parameter(cl, &sig, id, lem_native_decl_field(&cl->native, id, 9u));
-    for (id = lem_native_decl_field(&cl->native, begin, 8u); id != count;
-         id = lem_native_decl_field(&cl->native, id, 10u))
-      CORE_APPEND(sig.results, sig.nresults, cl->type_values[id]);
-  } else {
-    size_t body = lem_native_item_field(&cl->native, item, 3u);
-    size_t end = lem_native_body_field(&cl->native, body, 6u);
-    size_t binder = count, lists = 0;
-    int is_c = 0;
-    for (id = lem_native_body_field(&cl->native, body, 5u); id < end; id++) {
-      size_t role = (size_t)lem_native_table_word(cl->native.events, id * 2u);
-      size_t token = (size_t)lem_native_table_word(cl->native.events, id * 2u + 1u);
-      if (role == 7u) sig.symbol = core_token(cl, token)->text;
-      else if (role == 14u) is_c = 1;
-      else if (role == 15u) {
-        static const char *const names[2] = { "is_c", "export_sym" };
-        LemVal fields[2];
-        fields[0] = lem_mk_bool(is_c);
-        fields[1] = core_string(cl, token);
-        sig.export_info = lem_mk_some(mk_rec_pairs("ExportSpec", 2, names, fields));
-      } else if (role == 16u) {
-        sig.inline_hint = lem_mk_enum(lem_intern_sym(
-          strcmp(core_token(cl, token)->text, "always") == 0 ?
-          "InlineHint.Always" : "InlineHint.Never"), 0, NULL);
-      } else if (role == 12u) lists++;
-      else if (role == 8u) binder = token;
-      else if (role == 1u) {
-        if (lists == 1u) core_parameter(cl, &sig, binder, token);
-        else CORE_APPEND(sig.results, sig.nresults, cl->type_values[token]);
-      }
+  for (id = lem_native_body_field(&cl->native, body, 5u); id < end; id++) {
+    size_t role = (size_t)lem_native_table_word(cl->native.events, id * 2u);
+    size_t token = (size_t)lem_native_table_word(cl->native.events, id * 2u + 1u);
+    if (role == 7u || role == 17u) sig.symbol = core_token(cl, token)->text;
+    else if (role == 14u) is_c = 1;
+    else if (role == 15u) {
+      static const char *const names[2] = { "is_c", "export_sym" };
+      LemVal fields[2];
+      fields[0] = lem_mk_bool(is_c);
+      fields[1] = core_string(cl, token);
+      sig.export_info = lem_mk_some(mk_rec_pairs("ExportSpec", 2, names, fields));
+    } else if (role == 16u) {
+      sig.inline_hint = lem_mk_enum(lem_intern_sym(
+        strcmp(core_token(cl, token)->text, "always") == 0 ?
+        "InlineHint.Always" : "InlineHint.Never"), 0, NULL);
+    } else if (role == 18u) sig.cold = 1;
+    else if (role == 12u) lists++;
+    else if (role == 8u) binder = token;
+    else if (role == 1u) {
+      if (lists == 1u) core_parameter(cl, &sig, binder, token);
+      else CORE_APPEND(sig.results, sig.nresults, cl->type_values[token]);
     }
   }
   return sig;
 }
+
+static CoreSignature core_signature(CoreLex *cl, size_t item) {
+  CoreSignature sig;
+  size_t id, begin, count = cl->native.count;
+  if (lem_native_item_field(&cl->native, item, 0u) == 4u)
+    return core_header(cl, lem_native_item_field(&cl->native, item, 3u));
+  memset(&sig, 0, sizeof(sig));
+  begin = lem_native_item_field(&cl->native, item, 1u);
+  sig.symbol = core_token(cl, lem_native_decl_field(&cl->native, begin, 1u))->text;
+  for (id = lem_native_decl_field(&cl->native, begin, 7u); id != count;
+       id = lem_native_decl_field(&cl->native, id, 10u))
+    core_parameter(cl, &sig, id, lem_native_decl_field(&cl->native, id, 9u));
+  for (id = lem_native_decl_field(&cl->native, begin, 8u); id != count;
+       id = lem_native_decl_field(&cl->native, id, 10u))
+    CORE_APPEND(sig.results, sig.nresults, cl->type_values[id]);
+  return sig;
+}
+
+typedef struct {
+  CoreSignature header;
+  size_t row;
+} CoreBlockHeader;
+
+typedef struct {
+  CoreLex *lex;
+  size_t at, end;
+  uint64_t width;
+} CoreFlow;
+
+static size_t core_event_role(const CoreFlow *flow) {
+  return flow->at == flow->end ? 0u :
+    (size_t)lem_native_table_word(flow->lex->native.events, flow->at * 2u);
+}
+
+static size_t core_event_take(CoreFlow *flow, size_t role) {
+  size_t token;
+  if (core_event_role(flow) != role) cl_err(flow->lex, "invalid indexed control-flow event");
+  token = (size_t)lem_native_table_word(flow->lex->native.events, flow->at * 2u + 1u);
+  flow->at++;
+  return token;
+}
+
+static const SigEntry *core_find_signature(const SigEntry *sigs, size_t count, const char *name) {
+  const SigEntry *found = NULL;
+  size_t i;
+  for (i = 0; i < count; i++) if (strcmp(sigs[i].sym, name) == 0) found = &sigs[i];
+  return found;
+}
+
+static LemVal core_flow_operand(CoreFlow *flow, LemVal type) {
+  size_t token = core_event_take(flow, 2u);
+  flow->lex->pos = flow->lex->dense_tokens[token];
+  return parse_operand(flow->lex, flow->width, type);
+}
+
+/* Operand roots are single events even for nested aggregate constants.
+   The next non-operand event ends an argument list; optional empty lists
+   retain their opener, but both forms produce the same empty AST list. */
+static LemVal core_flow_arguments(CoreFlow *flow, const LemVal *types, size_t ntypes) {
+  LemVal *args = NULL;
+  size_t count = 0;
+  if (core_event_role(flow) == 4u) {
+    (void)core_event_take(flow, 4u);
+    while (core_event_role(flow) == 2u) {
+      LemVal type = count < ntypes ? types[count] :
+        lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+      CORE_APPEND(args, count, core_flow_operand(flow, type));
+    }
+  }
+  return lem_mk_list(count, args);
+}
+
+static void core_flow_edge(CoreFlow *flow, const SigEntry *sigs, size_t count,
+                           LemVal *label, LemVal *args) {
+  size_t token = core_event_take(flow, 3u);
+  const char *name = core_token(flow->lex, token)->text;
+  const SigEntry *sig = core_find_signature(sigs, count, name);
+  *label = lem_mk_sym(name);
+  *args = core_flow_arguments(flow, sig ? sig->param_tys : NULL, sig ? sig->nparams : 0);
+}
+
+static LemVal core_terminator(CoreLex *cl, uint64_t width, size_t row,
+    const SigEntry *blocks, size_t nblocks, const SigEntry *fns, size_t nfns,
+    const LemVal *results, size_t nresults) {
+  static const char *const tags[] = { "", "Term.Jmp", "Term.Br", "Term.Switch",
+    "Term.Ret", "Term.Become", "Term.Trap", "Term.Unreachable" };
+  CoreFlow flow;
+  LemVal args[5];
+  size_t nargs = 0, tag = lem_native_body_field(&cl->native, row, 1u);
+  flow.lex = cl; flow.width = width;
+  flow.at = lem_native_body_field(&cl->native, row, 5u);
+  flow.end = lem_native_body_field(&cl->native, row, 6u);
+  if (tag == 1u) {
+    core_flow_edge(&flow, blocks, nblocks, &args[0], &args[1]);
+    nargs = 2;
+  } else if (tag == 2u) {
+    args[0] = core_flow_operand(&flow, lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL));
+    core_flow_edge(&flow, blocks, nblocks, &args[1], &args[2]);
+    core_flow_edge(&flow, blocks, nblocks, &args[3], &args[4]);
+    nargs = 5;
+  } else if (tag == 3u) {
+    static const char *const names[3] = { "lit_val", "target", "args" };
+    LemVal *cases = NULL;
+    size_t count = 0;
+    args[0] = cl->type_values[core_event_take(&flow, 1u)];
+    args[1] = core_flow_operand(&flow, args[0]);
+    core_flow_edge(&flow, blocks, nblocks, &args[2], &args[3]);
+    (void)core_event_take(&flow, 6u);
+    while (core_event_role(&flow) == 5u) {
+      size_t token = core_event_take(&flow, 5u);
+      LemVal fields[3], value;
+      cl->pos = cl->dense_tokens[token];
+      value = make_int_val_checked(cl, width, args[0], cl_cur(cl)->text);
+      fields[0] = value.v.en->args[1];
+      core_flow_edge(&flow, blocks, nblocks, &fields[1], &fields[2]);
+      CORE_APPEND(cases, count, mk_rec_pairs("SwitchCase", 3, names, fields));
+    }
+    args[4] = lem_mk_list(count, cases);
+    nargs = 5;
+  } else if (tag == 4u) {
+    args[0] = core_flow_arguments(&flow, results, nresults);
+    nargs = 1;
+  } else if (tag == 5u) {
+    size_t token = core_event_take(&flow, 7u);
+    const char *name = core_token(cl, token)->text;
+    const SigEntry *sig = core_find_signature(fns, nfns, name);
+    args[0] = lem_mk_sym(name);
+    args[1] = core_flow_arguments(&flow, sig ? sig->param_tys : NULL, sig ? sig->nparams : 0);
+    nargs = 2;
+  } else if (tag != 6u && tag != 7u) cl_err(cl, "invalid indexed terminator tag");
+  if (flow.at != flow.end) cl_err(cl, "unused indexed control-flow events");
+  cl->pos = cl->dense_ends[lem_native_body_field(&cl->native, row, 3u)];
+  return lem_mk_enum(lem_intern_sym(tags[tag]), nargs, args);
+}
+
 #endif
 
 static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
@@ -2788,7 +2918,9 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
   size_t nfsigs = 0;
   LemVal *globals = NULL, *fns = NULL, *externs = NULL, *arch_defs = NULL;
   size_t ng = 0, nf = 0, ne = 0, nad = 0;
+#ifndef LEM_CORE_TABLES
   static const char *const p_fn[2] = { "name", "ty" };
+#endif
   #define cl (*pc_cl)
 
 #ifdef LEM_CORE_TABLES
@@ -3017,6 +3149,10 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       size_t np = 0, nr = 0, nb = 0, nlocals = 0;
       SigEntry *bsigs = NULL;
       size_t nbsigs = 0;
+#ifdef LEM_CORE_TABLES
+      CoreBlockHeader *block_headers = NULL;
+      size_t body_end = lem_native_item_field(&cl.native, item, 4u), bi, row;
+#endif
 
 #ifdef LEM_CORE_TABLES
       {
@@ -3087,7 +3223,23 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       cl_skip_nl(&cl);
 
 #endif
-      /* Pre-scan block headers inside this function for block-parameter types */
+#ifdef LEM_CORE_TABLES
+      for (row = lem_native_item_field(&cl.native, item, 3u) + 1u; row < body_end; row++) {
+        if (lem_native_body_field(&cl.native, row, 0u) == 2u) {
+          SigEntry sig;
+          CoreBlockHeader block;
+          block.header = core_header(&cl, row);
+          block.row = row;
+          block_headers = core_grow(block_headers, nbsigs, sizeof(*block_headers));
+          block_headers[nbsigs] = block;
+          sig.sym = block.header.symbol;
+          sig.param_tys = block.header.param_types;
+          sig.nparams = block.header.nparams;
+          CORE_APPEND(bsigs, nbsigs, sig);
+        }
+      }
+#else
+      /* Seed-stage fallback scans block headers for parameter types. */
       {
         size_t bsave = cl.pos;
         int d = 1;
@@ -3131,10 +3283,34 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
         cl.pos = bsave;
       }
 
+#endif
+#ifdef LEM_CORE_TABLES
+      for (bi = 0; bi < nbsigs; bi++) {
+#else
       while (!cl_is(&cl, "}") && cl_cur(&cl)->kind != CT_EOF) {
-        LemVal *bps = NULL, ins_arr[512], term_v, bfv[5];
+#endif
+        LemVal *bps = NULL, *ins_arr = NULL, term_v, bfv[5];
         size_t nbp = 0, nins = 0;
         int cold = 0;
+#ifdef LEM_CORE_TABLES
+        CoreSignature *header = &block_headers[bi].header;
+        size_t row_end = bi + 1u < nbsigs ? block_headers[bi + 1u].row : body_end;
+        size_t i;
+        bfv[0] = lem_mk_sym(header->symbol);
+        bps = header->params; nbp = header->nparams; cold = header->cold;
+        if (nbp > 1024u - nlocals) cl_err(&cl, "too many local types");
+        for (i = 0; i < nbp; i++) {
+          lnames[nlocals] = header->param_names[i];
+          ltys[nlocals++] = header->param_types[i];
+        }
+        for (row = block_headers[bi].row + 1u; row + 1u < row_end; row++) {
+          cl.pos = cl.dense_tokens[lem_native_body_field(&cl.native, row, 2u)];
+          CORE_APPEND(ins_arr, nins, parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals));
+          if (cl.pos != cl.dense_ends[lem_native_body_field(&cl.native, row, 3u)])
+            cl_err(&cl, "instruction reader did not consume indexed row");
+        }
+        term_v = core_terminator(&cl, w, row, bsigs, nbsigs, fsigs, nfsigs, rs, nr);
+#else
         cl_skip_nl(&cl);
         if (cl_is(&cl, "}")) break;
         if (cl_cur(&cl)->kind != CT_IDENT) cl_err(&cl, "expected block label");
@@ -3161,7 +3337,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
 
         while (cl_cur(&cl)->kind != CT_EOF &&
                !(cl_cur(&cl)->kind == CT_IDENT && is_term_kw(cl_cur(&cl)->text))) {
-          ins_arr[nins++] = parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals);
+          CORE_APPEND(ins_arr, nins, parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals));
           cl_skip_nl(&cl);
         }
 
@@ -3180,7 +3356,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
           term_v = lem_mk_enum(lem_intern_sym("Term.Br"), 5, a);
         } else if (cl_eat(&cl, "switch")) {
           static const char *const sc_fn[3] = { "lit_val", "target", "args" };
-          LemVal a[5], cases[128];
+          LemVal a[5], *cases = NULL;
           size_t nc = 0;
           a[0] = parse_core_type(&cl);
           a[1] = parse_operand(&cl, w, a[0]);
@@ -3198,7 +3374,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
             cl.pos++;
             cl_expect(&cl, ":");
             parse_edge(&cl, w, bsigs, nbsigs, &scfv[1], &scfv[2]);
-            cases[nc++] = mk_rec_pairs("SwitchCase", 3, sc_fn, scfv);
+            CORE_APPEND(cases, nc, mk_rec_pairs("SwitchCase", 3, sc_fn, scfv));
             cl_skip_nl(&cl);
             if (!cl_eat(&cl, ",")) break;
             cl_skip_nl(&cl);
@@ -3248,6 +3424,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
           cl_err(&cl, "expected block terminator");
           term_v = lem_mk_unit();
         }
+#endif
         cl_skip_nl(&cl);
         bfv[1] = lem_mk_list(nbp, bps);
         bfv[2] = lem_mk_bool(cold);
@@ -3255,7 +3432,11 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
         bfv[4] = term_v;
         CORE_APPEND(blks, nb, mk_rec_pairs("Block", 5, b_fn, bfv));
       }
+#ifdef LEM_CORE_TABLES
+      cl.pos = cl.dense_ends[lem_native_item_field(&cl.native, item, 2u)];
+#else
       cl_expect(&cl, "}");
+#endif
 
       ffv[1] = exp_opt;
       ffv[2] = inl;

@@ -5,8 +5,10 @@
 `lemmy0-front` with compiled Lemmy lexing, continuation filtering, and grammar
 recognition, then `lemmy0-tables` with the specialized Core syntax assembler.
 The latter translates the Stage-2 adapters and runs the full demand suite;
-indexed Lemmy types and initializers supply their AST values. The remaining C AST reader
-and normative semantic validator still follow syntax assembly.
+indexed Lemmy types, initializers, declarations, and function/block headers
+supply their AST values. Terminator events supply control flow, and indexed
+body rows delimit instructions. C still reads instruction contents and architecture
+expressions; the normative semantic validator follows AST construction.
 The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 

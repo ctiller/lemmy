@@ -1,0 +1,110 @@
+; A block label is an identifier even when it spells a terminator. The old
+; signature prepass skipped these headers and typed edge literals as i64.
+demand ["jmp","br","switch","ret","become","trap","unreachable"].all(
+  fun (label : String) ⇒ match @parse_core(64,
+    "export \"main\" fn @main()→(i32){\nentry:\njmp " ++ label ++
+    "(42)\n" ++ label ++ "(%v:i8) @cold:\n%r=zext i8 %v to i32\nret(%r)\n}") {
+    none ⇒ false
+    some(p) ⇒ p.fns[0].blocks[1].cold ∧
+      p.fns[0].blocks[1].params == [Param { name := .v, ty := CoreType.I8 }] ∧
+      check_program(default_x86_64_tcfg(),p) ∧
+      @run_c99(default_x86_64_tcfg(),p,[]) == ([],Status.Exited(42))
+  }) needs 🎲
+
+; Every terminator's event range constructs its complete AST. Empty edge
+; argument lists have the same value whether their parentheses are present.
+demand [32,64].all(fun (w : Nat) ⇒ match @parse_core(w, """
+  fn @f()→(i8,ptr){
+  entry: jmp ret(-1,null)
+  ret(%n:i8,%p:ptr) @cold: br true,left(),right
+  left: switch i8 -1,default right,[-1:done(7),0:done(8)]
+  right: become @g(3)
+  done(%answer:i8): ret(%answer,null)
+  dead: trap
+  dead2: unreachable
+  }
+  fn @g(%n:i8)→(i8,ptr){e:ret(%n,null)}
+""") {
+  none ⇒ false
+  some(p) ⇒ p.fns.length == 2 ∧ p.fns[0].blocks.length == 7 ∧
+    p.fns[0].blocks.map(fun (b : Block) ⇒ b.term) == [
+      Term.Jmp(.ret,[Operand.Lit(CoreType.I8,Val.Bits(8,255)),
+        Operand.Lit(CoreType.Ptr,Val.Bits(w,0))]),
+      Term.Br(Operand.Lit(CoreType.I1,Val.Bits(1,1)),.left,[],.right,[]),
+      Term.Switch(CoreType.I8,Operand.Lit(CoreType.I8,Val.Bits(8,255)),.right,[],[
+        SwitchCase { lit_val := 255, target := .done, args := [Operand.Lit(CoreType.I8,Val.Bits(8,7))] },
+        SwitchCase { lit_val := 0, target := .done, args := [Operand.Lit(CoreType.I8,Val.Bits(8,8))] }]),
+      Term.Become(.g,[Operand.Lit(CoreType.I8,Val.Bits(8,3))]),
+      Term.Ret([Operand.Local(.answer),Operand.Lit(CoreType.Ptr,Val.Bits(w,0))]),
+      Term.Trap,Term.Unreachable] ∧
+    p.fns[1].blocks[0].term == Term.Ret([Operand.Local(.n),Operand.Lit(CoreType.Ptr,Val.Bits(w,0))])
+}) needs 🎲
+
+; Nested constants are one argument each, including across physical lines.
+; The block's signature may also span lines; the next function starts afresh.
+demand (let ty = CoreType.Struct([FieldType { ty := CoreType.I8, align_override := 0 },
+    FieldType { ty := CoreType.Array(2,CoreType.I16), align_override := 0 }])
+  let literal = Operand.Lit(ty,Val.Agg([Val.Bits(8,255),Val.Agg([Val.Bits(16,2),Val.Bits(16,3)])]))
+  match @parse_core(64, """
+    fn @f()→({i8,[2 × i16]}){
+    e: jmp out({-1,
+      [2,3]})
+    out(
+      %x:{i8,[2 × i16]}
+    ) @cold: ret({-1,[2,
+      3]})
+    }
+    fn @g()→(i16){e:jmp out(9)
+    out(%x:i16):ret(%x)}
+  """) {
+    none ⇒ false
+    some(p) ⇒ p.fns[0].blocks[0].term == Term.Jmp(.out,[literal]) ∧
+      p.fns[0].blocks[1].params == [Param { name := .x, ty := ty }] ∧
+      p.fns[0].blocks[1].term == Term.Ret([literal]) ∧
+      p.fns[1].blocks[0].term == Term.Jmp(.out,[Operand.Lit(CoreType.I16,Val.Bits(16,9))])
+  }) needs 🎲
+
+; Backward and forward edges carry the same typed values through the complete
+; validator and HostC99 observation, including a signed switch case.
+demand (match @parse_core(64, """
+  export "main" fn @main()→(i32){
+  e:jmp loop(0)
+  loop(%n:i8):
+    %next=add i8 %n,1
+    %more=icmp ult i8 %next,4
+    br %more,loop(%next),choose(-1)
+  choose(%v:i8): switch i8 %v,default wrong(),[-1:answer(42),0:wrong]
+  wrong: ret(1)
+  answer(%answer:i32): ret(%answer)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒ check_program(default_x86_64_tcfg(),p) ∧
+    @run_c99(default_x86_64_tcfg(),p,[]) == ([],Status.Exited(42))
+}) needs 🎲
+
+; Syntax assembly does not waive semantic edge, case, or return checks.
+demand [
+  "e:jmp missing",
+  "e:jmp out\nout(%x:i8):ret(0)",
+  "e:jmp out(1)\nout:ret(0)",
+  "e:%x=const i32 1\njmp out(%x)\nout(%v:i8):ret(0)",
+  "e:switch i8 0,default out,[0:out,0:out]\nout:ret(0)",
+  "e:ret()",
+  "e:ret(0,1)",
+  "e:%x=const i8 1\nret(%x)",
+  "e:become @missing()"
+].all(fun (body : String) ⇒ match @parse_core(64,
+    "export \"main\" fn @main()→(i32){\n" ++ body ++ "\n}") {
+  none ⇒ false
+  some(p) ⇒ ¬check_program(default_x86_64_tcfg(),p)
+}) needs 🎲
+
+; Returned control flow owns its names, operands, and nested case lists.
+demand (let source = "fn @f()→(i8){e:switch i8 -1,default out(2),[-1:out(3)]\nout(%x:i8):ret(%x)}"
+  let saved = @parse_core(64,source)
+  List.range(32).all(fun (i : Nat) ⇒ match @parse_core(64,
+      if i mod 2 == 0 then "fn @g()→(){e:trap}" else "fn @bad()→(){e:br}") {
+    none ⇒ i mod 2 == 1
+    some(p) ⇒ i mod 2 == 0 ∧ p.fns[0].blocks[0].term == Term.Trap
+  }) ∧ saved ≠ none ∧ saved == @parse_core(64,source)) needs 🎲
