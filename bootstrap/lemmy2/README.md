@@ -3,10 +3,12 @@
 The scanner, continuation filter, delimiter reader, type/initializer/declaration/architecture-expression
 and pattern indexes, shared grammar terminals and generalized recognizer,
 instruction/terminator/header parsers, and Core body/program assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
-`lemmy1 → lemmy0-front → C99` path. The original seed `lemmy0` builds the
+`lemmy1 → lemmy0-tables → C99` path. The original seed `lemmy0` builds the
 lexer for `lemmy0-native`, which builds the frontend library for `lemmy0-front`.
-The latter uses compiled Lemmy lexing, continuation filtering, terminal
-indexing, and grammar recognition during Core compilation. The C AST reader
+That compiler uses compiled Lemmy lexing, continuation filtering, terminal
+indexing, and grammar recognition to build the Core table library for
+`lemmy0-tables`. The latter uses specialized Core syntax assembly during
+compilation; the generalized recognizer remains separately exercised. The C AST reader
 and normative semantic validator remain in place.
 There is no `lemmy2` compiler executable yet: surface tree construction,
 elaboration, evidence checking, and lowering remain to implement.
@@ -816,3 +818,13 @@ records effective newlines. This pass performs no semantic validation or
 external calls. Its test stream adapter declares effects through
 [`bootstrap_lemmy2_core_source.demand`](../../lemmyi/check/bootstrap_lemmy2_core_source.demand)
 and emits the existing program table protocol under a 100 ms CPU guard.
+
+`@source.assemble(kept, capacity, kinds, spans, text, storage)` accepts an
+already effective token view. It shares assembly with `@source.core`, using
+`67 * capacity` `iptr` words with `capacity >= kept + 1`. Input tables must
+be disjoint from sections 4–17; sections 0–3 are untouched. All sizes must
+fit the target address space. This lets `lemmy0-tables` retain effective
+tokens for the seed AST reader without filtering twice. Its bridge allocates
+one source-lifetime region, calls the compiled assembler, uses its status
+for syntax acceptance, then releases the region. The AST reader and semantic
+validator remain necessary; this is not yet the filesystem compiler.

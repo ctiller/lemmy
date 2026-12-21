@@ -1,7 +1,9 @@
 /* Internal bridge from the compiled Lemmy frontend to seed token values.
    Source-language decisions remain in the compiled Lemmy passes. */
 #define LEM_CORE_EMBEDDED
-#ifdef LEM_NATIVE_FRONTEND
+#ifdef LEM_CORE_TABLES
+#include "build/lemmy2-core-library.c"
+#elif defined(LEM_NATIVE_FRONTEND)
 #include "build/lemmy2-frontend-library.c"
 #else
 #include "build/lemmy2-lexer-library.c"
@@ -32,9 +34,15 @@ static void native_scratch_free(NativeScratch s) {
 static uint64_t native_address(NativeScratch s) { return (uint64_t)(uintptr_t)s.bytes; }
 static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint64_t text, int *accepted) {
   NativeScratch stack = native_scratch(count), selected = native_scratch(count * 8u);
+  uint64_t args[16], result[5];
+  size_t n;
+#ifdef LEM_CORE_TABLES
+  NativeScratch storage;
+#else
   NativeScratch index, ends, rows, buckets;
-  uint64_t args[16], result[4], grammar[4];
-  size_t n, capacity = 4096u, bucket_count = 8192u;
+  uint64_t grammar[4];
+  size_t capacity = 4096u, bucket_count = 8192u;
+#endif
   args[0] = count; args[1] = tags; args[2] = spans; args[3] = text;
   args[4] = native_address(stack); args[5] = native_address(selected);
   nfn_continue_2eselect(args, result);
@@ -44,6 +52,20 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
   args[3] = spans; args[4] = tags; args[5] = spans;
   nfn_continue_2ecopy(args, result);
   native_scratch_free(stack); native_scratch_free(selected);
+#ifdef LEM_CORE_TABLES
+  if (n >= SIZE_MAX / 536u) {
+    fprintf(stderr, "lemmy0: native Core tables exceed address space\n"); exit(2);
+  }
+  storage = native_scratch((n + 1u) * 536u);
+  args[0] = n; args[1] = n + 1u; args[2] = tags; args[3] = spans;
+  args[4] = text; args[5] = native_address(storage);
+  nfn_source_2eassemble(args, result);
+  if (result[0] != 0u && result[0] != 3u && result[0] != 5u) {
+    fprintf(stderr, "lemmy0: invalid native Core table status\n"); exit(2);
+  }
+  *accepted = result[0] == 0u;
+  native_scratch_free(storage);
+#else
   index = native_scratch(n * 16u); ends = native_scratch(n + 1u);
   args[0] = n; args[1] = tags; args[2] = spans; args[3] = text;
   args[4] = native_address(index);
@@ -84,6 +106,7 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
   if (result[0] != 0u) { fprintf(stderr, "lemmy0: invalid native grammar image\n"); exit(2); }
   *accepted = ((const uint8_t *)ends.bytes)[n] != 0;
   native_scratch_free(index); native_scratch_free(ends);
+#endif
   return n;
 }
 #endif

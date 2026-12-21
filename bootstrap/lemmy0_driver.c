@@ -3685,6 +3685,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_source_tokens(LemVal s) { (void)s; return lem_mk_none(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_core_frontend(LemVal s) { (void)s; return lem_mk_unit(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_frontend(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_core_translation_tables(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1_quick(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_scan_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
