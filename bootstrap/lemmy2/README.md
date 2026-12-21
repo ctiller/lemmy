@@ -1,10 +1,10 @@
 # Stage 2 implementation
 
-The scanner, delimiter reader, machine-type index, and initializer index start
-the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+The scanner, delimiter reader, and type, initializer, and declaration indexes
+start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: declaration/expression parsing, elaboration, evidence checking, and
-lowering remain to implement.
+yet: function/body and higher-stratum parsing, elaboration, evidence checking,
+and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
 [executable demands](../../lemmyi/check/bootstrap_lemmy2_lexer.demand) compare
@@ -172,4 +172,59 @@ and five 64-bit fields per token.
 ```sh
 make build/lemmy2-initializers-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_initializers.demand
+```
+
+`declarations.lemmy1` composes the type and initializer indexes to recognize
+`.core_global` and `.core_extern` prefixes. `@decl.index(count, kinds, spans,
+text, mates, types, inits, tags, nodes)` borrows the successful reader tables
+and the two syntax-node arrays for the same normalized view. It preserves
+all input arrays. The caller supplies disjoint output storage of `count`
+bytes for tags and eleven aligned `iptr` words per token, also disjoint from
+the input; all regions must fit the target address space. Empty input accesses
+no buffers. Outputs can be reused on the next invocation.
+
+Tags 1, 2, and 3 denote const globals, mutable globals, and externs. Tag zero
+means neither declaration starts there. Fields are:
+
+| Field | Meaning |
+| --- | --- |
+| 0 | Exclusive end token ID |
+| 1 | Declared symbol token ID |
+| 2 | Global's type root |
+| 3 | Global's initializer root |
+| 4 | Global's alignment literal |
+| 5 | External name string |
+| 6 | C ABI string, when present |
+| 7 | First parameter SSA token |
+| 8 | First result type root |
+| 9 | Type root for a parameter SSA token |
+| 10 | Next signature item |
+
+Absent fields are `count`. Fields 0–8 belong to declaration roots; fields
+9–10 live on signature items even though their declaration tag is zero.
+Follow field 10 from the first parameter or result, with separate list tails.
+Result items are type roots; parameter items carry their type in field 9.
+These links are independent of the type index's nested child/sibling links.
+All signature links remain absent unless the entire extern validates.
+An external name of `"C"` without a second string has no ABI marker; with a
+second string, the first decoded `"C"` is the ABI marker.
+
+The pass uses fixed local scratch and scans complete indexed type/initializer
+spans without recursive parsing or allocation. It neither resolves symbols nor
+checks layout, initializer conformance, duplicate parameter names, or foreign
+symbol availability. It indexes prefixes wherever they start; it does not
+check program separators or parse function definitions. Continuation filtering
+and those later checks remain separate frontend work.
+
+The [declaration demands](../../lemmyi/check/bootstrap_lemmy2_declarations.demand)
+compare both productions with the grammar and inspect retained references,
+ordered signature lists, rejected-candidate isolation, and deep/wide inputs.
+The adapter composes lexer, reader, type, initializer, and declaration passes,
+with the existing input limit, effects, CPU/wall guards, and rejection codes.
+It emits a little-endian 64-bit count, then a tag byte and eleven 64-bit fields
+per token.
+
+```sh
+make build/lemmy2-declarations-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_declarations.demand
 ```

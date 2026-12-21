@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 3 ?
+  if (system(mode == 4 ?
+      "(./build/lemmy2-declarations-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 3 ?
       "(./build/lemmy2-initializers-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 2 ?
@@ -204,6 +207,42 @@ LemVal lem_demand_fn_index_core_initializers_lemmy2(LemVal source) {
       row[field] = lem_mk_u64(value);
     }
     rows[i] = lem_mk_tuple(6u, row);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)count, rows));
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(rows);
+  return lem_mk_tuple(2u, result);
+}
+LemVal lem_demand_fn_index_core_declarations_lemmy2(LemVal source) {
+  LemVal result[2], *rows = NULL;
+  FILE *fp;
+  uint64_t count, i;
+  int code;
+  result[0] = lem_mk_none();
+  fp = lex2_observe(source, 4, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      count > SIZE_MAX / sizeof(*rows)) goto invalid;
+  rows = (LemVal *)malloc((size_t)(count ? count : 1u) * sizeof(*rows));
+  if (!rows) goto invalid;
+  for (i = 0; i < count; i++) {
+    LemVal row[12];
+    unsigned field;
+    int tag = fgetc(fp);
+    if (tag < 0 || tag > 3) goto invalid;
+    row[0] = lem_mk_u64((unsigned)tag);
+    for (field = 1; field < 12; field++) {
+      uint64_t value;
+      if (!lex2_word(fp, &value) || value > count) goto invalid;
+      row[field] = lem_mk_u64(value);
+    }
+    rows[i] = lem_mk_tuple(12u, row);
   }
   if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
   result[0] = lem_mk_some(lem_mk_list((size_t)count, rows));
