@@ -1,19 +1,19 @@
 # Stage 2 implementation
 
-The scanner, delimiter reader, type/initializer/declaration/architecture-expression
+The scanner, continuation filter, delimiter reader, type/initializer/declaration/architecture-expression
 and pattern indexes, shared grammar terminals and generalized recognizer,
 instruction/terminator/header parsers, and Core body/program assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 `lemmy1 → lemmy0-native → C99` path. `lemmy0-native` uses the compiled
 Stage-2 lexer; the lexer itself is built through the original seed `lemmy0`.
-There is no `lemmy2` compiler executable yet: continuation filtering, surface
-tree construction, elaboration, evidence checking, and lowering remain to implement.
+There is no `lemmy2` compiler executable yet: surface tree construction,
+elaboration, evidence checking, and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
 [executable demands](../../lemmyi/check/bootstrap_lemmy2_lexer.demand) compare
 its token kinds, decoded bytes, and physical lines with that definition,
 and check retained source spans. It follows the executable integer spellings;
 the existing [spelling finding](../../docs/findings/integer-token-spelling-disagreement.md)
-remains unresolved. Effective-newline filtering is a later frontend pass.
+remains unresolved. Effective-newline filtering is a separate frontend pass.
 
 `@lex.scan(source, length, kinds, spans, text)` borrows a source byte buffer
 and three disjoint writable buffers from its caller. For `n` source bytes,
@@ -90,8 +90,7 @@ make build/lemmy2-read-quick
 `types.lemmy1` indexes the concrete machine-type syntax in the shared
 grammar's `.core_type` production. `@type.index(count, kinds, spans, text,
 mates, tags, nodes)` consumes a balanced token view after anchor/newline
-filtering. That continuation pass remains unimplemented; IDs address the
-supplied view. The type index neither moves those tokens nor chooses line
+filtering. IDs address the supplied view. The type index neither moves those tokens nor chooses line
 continuation semantics.
 
 The caller supplies a disjoint byte tag array and an aligned array of seven
@@ -701,7 +700,9 @@ begin, capacity, bucket count, comma, and source; it emits engine status,
 used records, token count, endpoint count, and sorted endpoints. It runs the
 same call twice with reused buffers and requires matching status/count.
 Both adapters use the existing input and CPU/wall limits; their observations
-declare `Sys`, `Alloc`, and `Oom`. Neither applies continuation filtering.
+declare `Sys`, `Alloc`, and `Oom`. The production adapter also accepts flag
+`2` to apply `continue.select` and `continue.copy` before indexing; flags
+`0` and `1` retain their physical-token test views.
 
 ```sh
 make build/lemmy2-parser-quick build/lemmy2-parse-graph-quick
@@ -718,4 +719,51 @@ make build/grammar-source
 ./build/grammar-source > build/grammar-source.json
 python3 bootstrap/grammar-image.py < build/grammar-source.json > build/grammar-image.lemmy1
 cmp bootstrap/lemmy2/grammar.lemmy1 build/grammar-image.lemmy1
+```
+
+
+`continuations.lemmy1` implements `strip_anchors` and
+`filter_effective_newlines` before syntactic parsing. It follows the executable
+grammar's decoded-token comparisons, including the behavior recorded in the
+[string-content finding](../../docs/findings/string-content-controls-line-continuation.md)
+and [clause-keyword finding](../../docs/findings/rule3-identifier-collision-and-core-lines.md).
+It does not validate delimiter pairing: the normative filter uses two broad
+stack classes, with braces restoring newline termination inside parentheses.
+
+`@continue.select(count, kinds, spans, text, stack, selected)` returns the
+number of retained tokens. Inputs are immutable successful lexer tables.
+The caller supplies `count` stack bytes and `count` aligned `iptr` output
+entries, disjoint from each other and the inputs. All sizes and addresses
+must fit the target address space. The output is a strictly increasing list
+of original token IDs; anchors and suppressed newlines are absent. Empty
+input accesses no buffers. Storage can be reused across calls.
+
+The forward pass caches the next non-anchor/non-newline token across each
+newline run, so blank and note-only lines do not cause repeated lookahead.
+Fixed keyword tables use exact byte keys; all local scratch is outside loops.
+The pass takes linear time, makes no recursive calls, allocates no memory,
+and performs no external interaction.
+
+`@continue.copy(used, selected, kinds, spans, out_kinds, out_spans)` materializes
+that selection into dense tables, preserving all five span fields, including
+physical line and decoded-text offset. Each output may exactly alias its
+corresponding input, or be disjoint. Otherwise all regions, including the
+selection, must be disjoint. The borrowed text buffer remains unchanged.
+
+The [continuation demands](../../lemmyi/check/bootstrap_lemmy2_continuations.demand)
+compare selected tokens with the normative filter, covering every leading
+and trailing spelling, compound clauses, anchors, physical-line boundaries,
+delimiter classes, and long newline runs. Whole-source demands compose the
+lexer, effective view, terminal index, and grammar recognizer and compare
+all accepted endpoints. These endpoints address the effective view.
+
+The filter adapter emits little-endian 64-bit raw/retained counts followed
+by original token IDs. It repeats selection using the same storage; lexical
+failure exits 1. Both observations declare `Sys`, `Alloc`, and `Oom` and use
+the existing input limit and 100 ms CPU guard. They are test interfaces, not
+a compiler CLI.
+
+```sh
+make build/lemmy2-continuations-quick build/lemmy2-parser-quick
+./build/lemmy0-native --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_continuations.demand
 ```

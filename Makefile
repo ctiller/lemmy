@@ -58,7 +58,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_programs.demand \
 	lemmyi/check/bootstrap_lemmy2_patterns.demand \
 	lemmyi/check/bootstrap_lemmy2_terminals.demand \
-	lemmyi/check/bootstrap_lemmy2_parser.demand
+	lemmyi/check/bootstrap_lemmy2_parser.demand \
+	lemmyi/check/bootstrap_lemmy2_continuations.demand
 
 .PHONY: all check check-streams clean
 
@@ -149,6 +150,16 @@ build/lemmy2-types-quick: bootstrap/check/lemmy2-types-budget.c bootstrap/check/
 build/grammar-source: bootstrap/check/grammar-source.c build/lemmy0 build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(CFLAGS) -I. bootstrap/check/grammar-source.c build/lemmyi_gen.o -o $@
 
+build/lemmy2-continuations.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/continuations.lemmy1 bootstrap/check/lemmy2-continuations.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/continuations.lemmy1 bootstrap/check/lemmy2-continuations.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2-continuations.c: build/lemmy2-continuations.core build/lemmy0-native
+	./build/lemmy0-native $< -o $@
+
+build/lemmy2-continuations-quick: bootstrap/check/lemmy2-continuations-budget.c bootstrap/check/cpu-budget.h build/lemmy2-continuations.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-continuations-budget.c build/lemmyi_gen.o -o $@
+
 build/lemmy2-parse-graph.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/check/lemmy2-parse-graph.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
 	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/check/lemmy2-parse-graph.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
 	mv $@.tmp $@
@@ -159,8 +170,8 @@ build/lemmy2-parse-graph.c: build/lemmy2-parse-graph.core build/lemmy0-native
 build/lemmy2-parse-graph-quick: bootstrap/check/lemmy2-parse-graph-budget.c bootstrap/check/cpu-budget.h build/lemmy2-parse-graph.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-parse-graph-budget.c build/lemmyi_gen.o -o $@
 
-build/lemmy2-parser.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/lemmy2/grammar.lemmy1 bootstrap/check/lemmy2-parser.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
-	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/lemmy2/grammar.lemmy1 bootstrap/check/lemmy2-parser.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+build/lemmy2-parser.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/continuations.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/lemmy2/grammar.lemmy1 bootstrap/check/lemmy2-parser.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/continuations.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/lemmy2/grammar.lemmy1 bootstrap/check/lemmy2-parser.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
 	mv $@.tmp $@
 
 build/lemmy2-parser.c: build/lemmy2-parser.core build/lemmy0-native
@@ -273,7 +284,7 @@ build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
 
-check: all build/lemmy0-native-quick build/lemmy0-sanitized build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick build/lemmy2-parser-quick build/lemmy2-parse-graph-quick
+check: all build/lemmy0-native-quick build/lemmy0-sanitized build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick build/lemmy2-parser-quick build/lemmy2-parse-graph-quick build/lemmy2-continuations-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0-native --check-demands

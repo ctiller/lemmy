@@ -1,0 +1,362 @@
+; Effective-newline selection over immutable lexer tables. Output stores
+; original token IDs. Caller storage is count stack bytes and count iptr IDs.
+; Anchors never reach the output or lookahead.
+; The executable grammar controls decoded-text matching, including strings.
+
+; Exact keys: first eight UTF-8 bytes, then (length << 8) | ninth byte.
+; Sorted by the second word, then the first. No hashes or collisions.
+
+global @continue.trailing : [74 × {i64, i64}] const = [
+  {38, 256}, ; &
+  {42, 256}, ; *
+  {43, 256}, ; +
+  {44, 256}, ; ,
+  {45, 256}, ; -
+  {47, 256}, ; /
+  {60, 256}, ; <
+  {61, 256}, ; =
+  {62, 256}, ; >
+  {94, 256}, ; ^
+  {124, 256}, ; |
+  {11051, 512}, ; ++
+  {11822, 512}, ; ..
+  {14906, 512}, ; ::
+  {15420, 512}, ; <<
+  {15658, 512}, ; *=
+  {15659, 512}, ; +=
+  {15661, 512}, ; -=
+  {15674, 512}, ; :=
+  {15677, 512}, ; ==
+  {26154, 512}, ; *f
+  {26155, 512}, ; +f
+  {26157, 512}, ; -f
+  {26159, 512}, ; /f
+  {26172, 512}, ; <f
+  {26174, 512}, ; >f
+  {28265, 512}, ; in
+  {29487, 512}, ; /s
+  {29500, 512}, ; <s
+  {29502, 512}, ; >s
+  {29999, 512}, ; /u
+  {30012, 512}, ; <u
+  {30014, 512}, ; >u
+  {38851, 512}, ; ×
+  {47042, 512}, ; ·
+  {6582125, 768}, ; mod
+  {6700349, 768}, ; ==f
+  {7158844, 768}, ; <<m
+  {7169394, 768}, ; rem
+  {7552574, 768}, ; >>s
+  {7683646, 768}, ; >>u
+  {8817378, 768}, ; ⊆
+  {8947938, 768}, ; ∈
+  {9013474, 768}, ; ∉
+  {9538274, 768}, ; ⊑
+  {9602786, 768}, ; →
+  {9603042, 768}, ; ⇒
+  {9603810, 768}, ; ⊒
+  {9733858, 768}, ; ↔
+  {9734882, 768}, ; ⊔
+  {9930978, 768}, ; ∗
+  {10521058, 768}, ; ≠
+  {10652386, 768}, ; ⊢
+  {10783202, 768}, ; ≤
+  {10848738, 768}, ; ≥
+  {10979554, 768}, ; ∧
+  {11045090, 768}, ; ∨
+  {11110626, 768}, ; ∩
+  {11176162, 768}, ; ∪
+  {1702063205, 1024}, ; else
+  {1721797090, 1024}, ; ≠f
+  {1722059234, 1024}, ; ≤f
+  {1722124770, 1024}, ; ≥f
+  {1752459639, 1024}, ; with
+  {1835364979, 1024}, ; srem
+  {1835364981, 1024}, ; urem
+  {1836269118, 1024}, ; >>sm
+  {1836400190, 1024}, ; >>um
+  {1852139636, 1024}, ; then
+  {1940163042, 1024}, ; ≤s
+  {1940228578, 1024}, ; ≥s
+  {1973717474, 1024}, ; ≤u
+  {1973783010, 1024}, ; ≥u
+  {650836589885, 1280} ; ==∗
+]
+
+global @continue.leading : [39 × {i64, i64}] const = [
+  {47, 256}, ; /
+  {58, 256}, ; :
+  {124, 256}, ; |
+  {28271, 512}, ; on
+  {28532, 512}, ; to
+  {29537, 512}, ; as
+  {31074, 512}, ; by
+  {7235948, 768}, ; lin
+  {7761513, 768}, ; inv
+  {8423650, 768}, ; ∀
+  {8620258, 768}, ; ∃
+  {9602786, 768}, ; →
+  {9603042, 768}, ; ⇒
+  {1684104562, 1024}, ; read
+  {1701536116, 1024}, ; take
+  {1702063205, 1024}, ; else
+  {1702259047, 1024}, ; give
+  {1802723693, 1024}, ; mask
+  {1852139636, 1024}, ; then
+  {1935961701, 1024}, ; ends
+  {435710945399, 1280}, ; where
+  {435728378979, 1280}, ; close
+  {435744764535, 1280}, ; write
+  {448345170275, 1280}, ; catch
+  {491327352437, 1280}, ; under
+  {495605605742, 1280}, ; needs
+  {495740283238, 1280}, ; fills
+  {495874041197, 1280}, ; meets
+  {500135195763, 1280}, ; start
+  {500152887399, 1280}, ; ghost
+  {110386772796787, 1536}, ; sealed
+  {110425378614901, 1536}, ; unwind
+  {111516215828840, 1536}, ; handle
+  {31654314332482659, 1792}, ; cleanup
+  {32481147210851698, 1792}, ; refines
+  {32481164592901733, 1792}, ; ensures
+  {32497618478002019, 1792}, ; commits
+  {8315178084276987250, 2048}, ; requires
+  {7310293708491154788, 2419} ; decreases
+]
+
+fn @continue.key(%spans : ptr, %text : ptr, %id : iptr) → (i64, i64) {
+e:
+  %offset = call @syntax.span(%spans, %id, 3)
+  %size = call @syntax.span(%spans, %id, 4)
+  if ((%size == 0) | (%size >u 9)) { return(0, 0) }
+  slot %cursor : iptr = 0
+  slot %low : i64 = 0
+  %size_byte = trunc iptr %size to i8
+  %size_word = zext i8 %size_byte to i64
+  slot %high : i64 = (%size_word << 8)
+  while true {
+    %i = load iptr, %cursor
+    %lo = load i64, %low
+    %hi = load i64, %high
+    if (%i == %size) { return(%lo, %hi) }
+    let %at : iptr = (%offset + %i)
+    %p = ptradd %text, %at
+    %byte = load i8, %p
+    %word = zext i8 %byte to i64
+    if (%i == 8) { *%high = (%hi | %word) }
+    else {
+      %small_i = trunc iptr %i to i8
+      %wide_i = zext i8 %small_i to i64
+      let %shift : i64 = (%wide_i * 8)
+      *%low = (%lo | (%word << %shift))
+    }
+    *%cursor = (%i + 1)
+  }
+}
+
+fn @continue.member(%table : ptr, %count : iptr, %key_low : i64, %key_high : i64) → (i1) {
+e:
+  slot %low : iptr = 0
+  slot %high : iptr = %count
+  while true {
+    %l = load iptr, %low
+    %h = load iptr, %high
+    if (%l == %h) { return(false) }
+    let %mid : iptr = (%l + ((%h - %l) /u 2))
+    %row = elemptr [1 × {i64, i64}], %table, %mid
+    %lp = fieldptr {i64, i64}, %row, 0
+    %hp = fieldptr {i64, i64}, %row, 1
+    %lo = load i64, %lp
+    %hi = load i64, %hp
+    if ((%lo == %key_low) & (%hi == %key_high)) { return(true) }
+    if ((%hi <u %key_high) | ((%hi == %key_high) & (%lo <u %key_low))) { *%low = (%mid + 1) }
+    else { *%high = %mid }
+  }
+}
+
+fn @continue.trailing_token(%kinds : ptr, %spans : ptr, %text : ptr, %id : iptr) → (i1) {
+e:
+  %kind = call @token.kind(%kinds, %id)
+  if ((%kind == 9) | ((%kind == 11) | (%kind == 12))) { return(false) }
+  %lo, %hi = call @continue.key(%spans, %text, %id)
+  %table = addr @continue.trailing
+  %found = call @continue.member(%table, 74, %lo, %hi)
+  return(%found)
+}
+
+global @continue.ghost : [5 × i8] const = "ghost"
+global @continue.inv : [3 × i8] const = "inv"
+global @continue.unwind : [6 × i8] const = "unwind"
+global @continue.write : [5 × i8] const = "write"
+global @continue.read : [4 × i8] const = "read"
+global @continue.close : [5 × i8] const = "close"
+global @continue.dot : [1 × i8] const = "."
+global @continue.while : [5 × i8] const = "while"
+global @continue.from : [4 × i8] const = "from"
+
+; The following token is adjacent after anchor stripping, on the same physical
+; line. Newlines are not skipped here; the compound rule needs adjacency.
+fn @continue.leading_token(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %id : iptr) → (i1) {
+e:
+  %kind = call @token.kind(%kinds, %id)
+  if ((%kind == 9) | ((%kind == 11) | (%kind == 12))) { return(false) }
+  %lo, %hi = call @continue.key(%spans, %text, %id)
+  %table = addr @continue.leading
+  %found = call @continue.member(%table, 39, %lo, %hi)
+  if (!%found) { return(false) }
+  %ghost = addr @continue.ghost
+  %inv = addr @continue.inv
+  %unwind = addr @continue.unwind
+  %write = addr @continue.write
+  %read = addr @continue.read
+  %close = addr @continue.close
+  %is_ghost = call @token.text(%spans, %text, %id, %ghost, 5)
+  %is_inv = call @token.text(%spans, %text, %id, %inv, 3)
+  %is_unwind = call @token.text(%spans, %text, %id, %unwind, 6)
+  %is_write = call @token.text(%spans, %text, %id, %write, 5)
+  %is_read = call @token.text(%spans, %text, %id, %read, 4)
+  %is_close = call @token.text(%spans, %text, %id, %close, 5)
+  let %dotted : i1 = (%is_ghost | %is_inv)
+  if (!((%dotted | %is_unwind) | ((%is_write | %is_read) | %is_close))) { return(true) }
+  slot %cursor : iptr = (%id + 1)
+  while true {
+    %next = load iptr, %cursor
+    if (%next == %count) { return(%dotted) }
+    %next_kind = call @token.kind(%kinds, %next)
+    if (%next_kind == 11) { *%cursor = (%next + 1) }
+    else { break }
+  }
+  %after = load iptr, %cursor
+  %line = call @syntax.span(%spans, %id, 2)
+  %next_line = call @syntax.span(%spans, %after, 2)
+  if (%line ≠ %next_line) { return(%dotted) }
+  %after_kind = call @token.kind(%kinds, %after)
+  if %dotted {
+    if (%after_kind ≠ 10) { return(true) }
+    %dot = addr @continue.dot
+    %is_dot = call @token.text(%spans, %text, %after, %dot, 1)
+    return((!%is_dot))
+  }
+  if %is_unwind { return((%after_kind == 0)) }
+  if %is_close { return((%after_kind == 1)) }
+  if %is_write {
+    %while = addr @continue.while
+    %is_while = call @token.text(%spans, %text, %after, %while, 5)
+    return(%is_while)
+  }
+  %from = addr @continue.from
+  %is_from = call @token.text(%spans, %text, %after, %from, 4)
+  return(%is_from)
+}
+
+fn @continue.select(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %stack : ptr, %selected : ptr) → (iptr) {
+e:
+  slot %cursor : iptr = 0
+  slot %written : iptr = 0
+  slot %depth : iptr = 0
+  slot %previous : iptr = %count
+  slot %lookahead : iptr = 0
+  slot %leading : i1 = true
+  slot %scan : iptr = 0
+  slot %top : i8 = 0
+  slot %trailing : i1 = true
+  while true {
+    %id = load iptr, %cursor
+    %used = load iptr, %written
+    %d = load iptr, %depth
+    %prev = load iptr, %previous
+    if (%id == %count) { return(%used) }
+    *%cursor = (%id + 1)
+    %kind = call @token.kind(%kinds, %id)
+    if (%kind == 11) { continue }
+    *%top = 0
+    if (%d ≠ 0) {
+      let %top_id : iptr = (%d - 1)
+      %top_p = ptradd %stack, %top_id
+      %top_value = load i8, %top_p
+      *%top = %top_value
+    }
+    %stack_top = load i8, %top
+    if (%kind == 12) {
+      ; Lookahead is shared by the entire newline/anchor run.
+      %cached = load iptr, %lookahead
+      if (%cached ≤u %id) {
+        *%scan = (%id + 1)
+        while true {
+          %probe = load iptr, %scan
+          if (%probe == %count) { break }
+          %probe_kind = call @token.kind(%kinds, %probe)
+          if ((%probe_kind ≠ 11) & (%probe_kind ≠ 12)) { break }
+          *%scan = (%probe + 1)
+        }
+        %next_id = load iptr, %scan
+        *%lookahead = %next_id
+        *%leading = true
+        if (%next_id ≠ %count) {
+          %starts = call @continue.leading_token(%count, %kinds, %spans, %text, %next_id)
+          *%leading = %starts
+        }
+      }
+      *%trailing = true
+      if (%prev ≠ %count) {
+        %ends = call @continue.trailing_token(%kinds, %spans, %text, %prev)
+        *%trailing = %ends
+      }
+      %r2 = load i1, %trailing
+      %r3 = load i1, %leading
+      if ((%stack_top == 1) | (%r2 | %r3)) { continue }
+      ; Resetting previous suppresses the remaining NLs in this run.
+      *%previous = %count
+    } else {
+      %delim = call @read.delimiter(%kinds, %spans, %text, %id)
+      if ((%delim & 1) == 1) {
+        %push_p = ptradd %stack, %d
+        if (%delim == 5) { store i8 2, %push_p }
+        else { store i8 1, %push_p }
+        *%depth = (%d + 1)
+      } else {
+        if (%delim ≠ 0) {
+          if (((%delim == 6) & (%stack_top == 2)) | ((%delim ≠ 6) & (%stack_top == 1))) {
+            *%depth = (%d - 1)
+          }
+        }
+      }
+      *%previous = %id
+    }
+    %out = elemptr [1 × iptr], %selected, %used
+    store iptr %id, %out
+    *%written = (%used + 1)
+  }
+}
+
+; Materialize a selected view, retaining original source/text/line spans.
+; Output may be disjoint or exactly alias its corresponding input table:
+; increasing selected IDs ensure every destination precedes its source.
+fn @continue.copy(%used : iptr, %selected : ptr, %kinds : ptr, %spans : ptr,
+  %out_kinds : ptr, %out_spans : ptr) → () {
+e:
+  slot %cursor : iptr = 0
+  slot %field : iptr = 0
+  while true {
+    %out = load iptr, %cursor
+    if (%out == %used) { return() }
+    %sp = elemptr [1 × iptr], %selected, %out
+    %id = load iptr, %sp
+    %kind = call @token.kind(%kinds, %id)
+    %kp = ptradd %out_kinds, %out
+    store i8 %kind, %kp
+    *%field = 0
+    while true {
+      %f = load iptr, %field
+      if (%f == 5) { break }
+      %value = call @syntax.span(%spans, %id, %f)
+      let %dest : iptr = ((%out * 5) + %f)
+      %p = elemptr [1 × iptr], %out_spans, %dest
+      store iptr %value, %p
+      *%field = (%f + 1)
+    }
+    *%cursor = (%out + 1)
+  }
+}

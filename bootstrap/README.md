@@ -49,12 +49,14 @@ and contiguous dotted symbol names. The unresolved
 [operator grouping contract](../docs/findings/surface-operator-grouping-unspecified.md)
 is recorded separately.
 
-The [Stage-2 frontend](lemmy2/README.md) has a scanner, delimiter reader, and
+The [Stage-2 frontend](lemmy2/README.md) has a scanner, continuation filter, delimiter reader, and
 type, initializer, global/extern, and architecture-expression indexes plus
 instruction/terminator/header parsers, Core body/program assembly, and a pure-language
 pattern index and generalized grammar recognizer authored in `.lemmy1`,
 built through this rung. The recognizer retains every accepted prefix for all
-shared grammar productions; it does not yet construct elaborated surface trees. Separate demands check lexical agreement, balanced trees, source spans,
+shared grammar productions, including whole-source recognition after anchor
+and newline filtering; it does not yet construct elaborated surface trees.
+Separate demands check lexical agreement, effective newlines, balanced trees, source spans,
 syntax prefixes and child links over stable token IDs.
 The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
 

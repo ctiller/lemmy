@@ -3657,6 +3657,8 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_read_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_index_core_types_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_index_core_initializers_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_filter_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_parse_source_lemmy2(LemVal s, LemVal p) { (void)s; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_parse_graph_lemmy2(LemVal s, LemVal c, LemVal w, LemVal e, LemVal b, LemVal n, LemVal k) { (void)s; (void)c; (void)w; (void)e; (void)b; (void)n; (void)k; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_parse_lemmy2(LemVal s, LemVal p, LemVal d) { (void)s; (void)p; (void)d; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_match_terminals_lemmy2(LemVal s, LemVal w, LemVal d) { (void)s; (void)w; (void)d; return lem_mk_unit(); }\n\n");

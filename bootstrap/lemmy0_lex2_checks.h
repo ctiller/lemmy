@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 14 ?
+  if (system(mode == 15 ?
+      "(./build/lemmy2-continuations-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 14 ?
       "(./build/lemmy2-parse-graph-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 13 ?
@@ -303,7 +306,7 @@ finish:
   free(rows);
   return lem_mk_tuple(2u, result);
 }
-LemVal lem_demand_fn_parse_lemmy2(LemVal source, LemVal production, LemVal drop) {
+static LemVal lex2_parse_production(LemVal source, LemVal production, unsigned view) {
   static const char hex[] = "0123456789abcdef";
   LemVal result[4], *rows = NULL;
   LemVal word = lem_mk_str(lem_sym_str(production.v.sym));
@@ -328,7 +331,7 @@ LemVal lem_demand_fn_parse_lemmy2(LemVal source, LemVal production, LemVal drop)
     input[3u + 4u*j] = hex[b >> 4]; input[4u + 4u*j] = hex[b & 15u];
   }
   j = 1u + 4u * word.v.str.len;
-  input[j++] = '"'; input[j++] = ' '; input[j++] = drop.v.b ? '1' : '0'; input[j++] = ','; input[j++] = ' ';
+  input[j++] = '"'; input[j++] = ' '; input[j++] = (char)('0' + view); input[j++] = ','; input[j++] = ' ';
   memcpy(input + j, source.v.str.data, source.v.str.len);
   fp = lex2_observe(lem_mk_str_n(input, n), 13, &code);
   result[1] = lem_mk_i64(code);
@@ -357,6 +360,13 @@ finish:
   free(input);
   free(rows);
   return lem_mk_tuple(4u, result);
+}
+
+LemVal lem_demand_fn_parse_lemmy2(LemVal source, LemVal production, LemVal drop) {
+  return lex2_parse_production(source, production, drop.v.b ? 1u : 0u);
+}
+LemVal lem_demand_fn_parse_source_lemmy2(LemVal source, LemVal production) {
+  return lex2_parse_production(source, production, 2u);
 }
 
 /* Instruction graph observations exercise the same compiled parser with tiny
@@ -431,6 +441,37 @@ finish:
   if (fp) fclose(fp);
   free(input); free(ends);
   return lem_mk_tuple(4u, result);
+}
+
+LemVal lem_demand_fn_filter_lemmy2(LemVal source) {
+  LemVal result[3], *ids = NULL;
+  FILE *fp;
+  uint64_t count, used, i, previous = 0;
+  int code;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 15, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &used) || used > count ||
+      used >= SIZE_MAX / sizeof(*ids)) goto invalid;
+  ids = (LemVal *)malloc(((size_t)used + 1u) * sizeof(*ids));
+  if (!ids) goto invalid;
+  for (i = 0; i < used; i++) {
+    uint64_t id;
+    if (!lex2_word(fp, &id) || id >= count || (i && id <= previous)) goto invalid;
+    ids[i] = lem_mk_u64(id); previous = id;
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)used, ids));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(ids);
+  return lem_mk_tuple(3u, result);
 }
 
 LemVal lem_demand_fn_index_patterns_lemmy2(LemVal source) {
