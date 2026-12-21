@@ -22,10 +22,44 @@ static LemVal core_translation_observe(LemVal source, int scoped) {
   if (fclose(fp) != 0) ok = 0;
   if (!ok) return lem_mk_bool(0);
   return lem_mk_bool(system(scoped
-      ? "timeout 2s ./build/lemmy0-scoped build/_tmp_speed.core "
+      ? "./build/lemmy0-scoped build/_tmp_speed.core "
         "-o build/_tmp_speed.c > build/_tmp_speed.log 2>&1"
-      : "timeout 2s ./build/lemmy0-quick build/_tmp_speed.core "
+      : "./build/lemmy0-quick build/_tmp_speed.core "
         "-o build/_tmp_speed.c > build/_tmp_speed.log 2>&1") == 0);
+}
+
+/* The POSIX-only probe reports status and monotonic elapsed time; the seed
+   itself stays ISO C99 and does not implement another watchdog. */
+LemVal lem_demand_fn_bootstrap_budget_probe(LemVal mode) {
+  static const char *const commands[] = {
+    "./build/budget-probe 0 > build/_tmp_budget_result",
+    "./build/budget-probe 1 > build/_tmp_budget_result",
+    "./build/budget-probe 2 > build/_tmp_budget_result",
+    "./build/budget-probe 3 > build/_tmp_budget_result",
+    "./build/budget-probe 4 > build/_tmp_budget_result",
+    "./build/budget-probe 5 > build/_tmp_budget_result",
+    "./build/budget-probe 6 > build/_tmp_budget_result",
+    "./build/budget-probe 7 > build/_tmp_budget_result",
+    "./build/budget-probe 8 > build/_tmp_budget_result",
+    "./build/budget-probe 9 > build/_tmp_budget_result",
+    "./build/budget-probe 10 > build/_tmp_budget_result"
+  };
+  LemVal result[2] = {lem_mk_i64(-1), lem_mk_u64(0)};
+  uint64_t selected = lem_big_to_u64(mode.v.big);
+  FILE *fp;
+  int code;
+  unsigned long elapsed;
+  if (selected < 11u && system(commands[selected]) == 0) {
+    fp = fopen("build/_tmp_budget_result", "rb");
+    if (fp) {
+      if (fscanf(fp, "%d %lu", &code, &elapsed) == 2) {
+        result[0] = lem_mk_i64(code);
+        result[1] = lem_mk_u64(elapsed);
+      }
+      fclose(fp);
+    }
+  }
+  return lem_mk_tuple(2u, result);
 }
 
 LemVal lem_demand_fn_core_translation_quick(LemVal source) {

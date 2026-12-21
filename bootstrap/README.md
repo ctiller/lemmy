@@ -94,9 +94,17 @@ the regression demands declare their effects explicitly.
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
 For focused iterations, run `make all build/lemmy1-quick build/lemmy0-quick`, then select a demand file:
 `./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_calls.demand`.
-An unmatched path fails. The call checks use a POSIX CPU timer to stop lowering
-after 100 ms and `timeout` from GNU coreutils to stop blocked I/O after two seconds. The working
-target is 20 ms; CPU accounting tolerates shared-host scheduling delays.
+An unmatched path fails. The guarded test executables install POSIX timers:
+100 ms CPU for lowering and two seconds wall time for blocked I/O. They exit
+124 on either limit and retain ordinary exit codes on completion. The watchdog
+unblocks both signals and leaves the timers armed through exit-time stream
+flushing. Compiler observations invoke these executables directly, with no
+external timeout process or polling interval. The working target is 20 ms;
+CPU accounting tolerates shared-host scheduling delays. The
+[watchdog demands](../lemmyi/check/bootstrap_budgets.demand) exercise normal
+returns, CPU loops, blocked I/O, final flushing, and inherited signal masks
+with short test limits. A separate test supervisor uses a monotonic deadline
+to reap stalled probes even when the timer mechanism under test fails.
 `make check-streams` additionally exercises compiled stream failures.
 
 The C99 emitter uses native unsigned registers for supported scalar functions,

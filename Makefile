@@ -20,6 +20,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_memory.demand \
 	lemmyi/check/bootstrap_parser.demand \
 	lemmyi/check/bootstrap_build.demand \
+	lemmyi/check/bootstrap_budgets.demand \
 	lemmyi/check/bootstrap_allocations.demand \
 	lemmyi/check/bootstrap_lexer.demand \
 	lemmyi/check/bootstrap_literals.demand \
@@ -110,7 +111,11 @@ build/lemmy2-types.c: build/lemmy2-types.core build/lemmy0
 build/lemmy2-types-quick: bootstrap/check/lemmy2-types-budget.c bootstrap/check/cpu-budget.h build/lemmy2-types.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-types-budget.c build/lemmyi_gen.o -o $@
 
-check: all build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick
+build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
+
+check: all build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands

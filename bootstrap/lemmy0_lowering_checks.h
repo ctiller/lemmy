@@ -18,7 +18,7 @@ static LemVal lower_lemmy1_observe(LemVal source, int quick) {
   }
   if (fclose(fp) != 0) goto finish;
   if (system(quick
-      ? "(timeout 2s ./build/lemmy1-quick < build/_tmp_lemmy1_input > build/_tmp_lemmy1_output "
+      ? "(./build/lemmy1-quick < build/_tmp_lemmy1_input > build/_tmp_lemmy1_output "
         "2> build/_tmp_lemmy1_error; printf '%d\\n' $? > build/_tmp_lemmy1_status)"
       : "(./build/lemmy1 < build/_tmp_lemmy1_input > build/_tmp_lemmy1_output "
         "2> build/_tmp_lemmy1_error; printf '%d\\n' $? > build/_tmp_lemmy1_status)") != 0)

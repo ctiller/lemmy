@@ -25,13 +25,13 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
   if (system(mode == 2 ?
-      "(timeout 2s ./build/lemmy2-types-quick < build/_tmp_lex2_input "
+      "(./build/lemmy2-types-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 1 ?
-      "(timeout 2s ./build/lemmy2-read-quick < build/_tmp_lex2_input "
+      "(./build/lemmy2-read-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" :
-      "(timeout 2s ./build/lemmy2-lex-quick < build/_tmp_lex2_input "
+      "(./build/lemmy2-lex-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)") != 0) goto finish;
   fp = fopen("build/_tmp_lex2_status", "rb");
