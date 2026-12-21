@@ -7,8 +7,9 @@ recognition, then `lemmy0-tables` with the specialized Core syntax assembler.
 The latter translates the Stage-2 adapters and runs the full demand suite;
 indexed Lemmy types, initializers, declarations, and function/block headers
 supply their AST values. Terminator events supply control flow, and indexed
-instruction events supply their typed AST values. C still reads architecture
-definition expressions; the normative semantic validator follows AST construction.
+instruction events supply their typed AST values. Indexed architecture headers
+and expression trees supply architecture definitions. C adapts these values to
+the seed runtime ABI; the normative semantic validator follows AST construction.
 The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 

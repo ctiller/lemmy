@@ -785,6 +785,7 @@ typedef struct CTok {
 
 #ifdef LEM_CORE_TABLES
 typedef struct CoreInitFrame CoreInitFrame;
+typedef struct CoreArchFrame CoreArchFrame;
 #endif
 
 typedef struct CoreLex {
@@ -801,6 +802,8 @@ typedef struct CoreLex {
   LemVal *type_values;
   CoreInitFrame *init_frames;
   size_t init_capacity;
+  CoreArchFrame *arch_frames;
+  size_t arch_capacity;
 #endif
 } CoreLex;
 
@@ -1041,6 +1044,7 @@ static void cl_err(CoreLex *cl, const char *msg) {
   exit(1);
 }
 
+#ifndef LEM_CORE_TABLES
 static int cl_is(const CoreLex *cl, const char *s) {
   const CTok *t = cl_cur(cl);
   return t->kind != CT_EOF && t->kind != CT_STR && t->kind != CT_SSA &&
@@ -1059,6 +1063,7 @@ static void cl_expect(CoreLex *cl, const char *s) {
     cl_err(cl, m);
   }
 }
+#endif
 
 /* Geometric arena vectors for source-length parameter and operand lists. */
 static void *core_grow(void *items, size_t count, size_t item_size) {
@@ -1147,15 +1152,6 @@ static void core_table_types(CoreLex *cl) {
   }
 }
 
-static LemVal parse_core_type(CoreLex *cl) {
-  size_t id;
-  if (cl_cur(cl)->kind == CT_EOF || cl_cur(cl)->kind == CT_NL)
-    cl_err(cl, "expected Core IR type");
-  id = cl_cur(cl)->dense_begin;
-  if (!cl->native.type_tags[id]) cl_err(cl, "expected Core IR type");
-  cl->pos = cl->dense_ends[lem_native_type_field(&cl->native, id, 0u)];
-  return cl->type_values[id];
-}
 #else
 static LemVal parse_core_type(CoreLex *cl) {
   const CTok *t = cl_cur(cl);
@@ -2576,6 +2572,7 @@ static void parse_edge(CoreLex *cl, uint64_t w, const SigEntry *bsigs, size_t nb
 
 #endif
 
+#ifndef LEM_CORE_TABLES
 static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames, size_t np) {
   const CTok *t = cl_cur(cl);
   if (t->kind == CT_SSA) {
@@ -2595,11 +2592,11 @@ static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames
     return r;
   }
   if (cl_eat(cl, "⟨")) {
-    LemVal elems[128];
+    LemVal *elems = NULL;
     size_t ne = 0;
     LemVal lst;
     while (!cl_is(cl, "⟩") && cl_cur(cl)->kind != CT_EOF) {
-      elems[ne++] = parse_arch_expr(cl, w, pnames, np);
+      CORE_APPEND(elems, ne, parse_arch_expr(cl, w, pnames, np));
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, "⟩");
@@ -2727,7 +2724,7 @@ static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames
   return lem_mk_unit();
 }
 
-#ifdef LEM_CORE_TABLES
+#else
 /* Header values are copied into the AST arena before the native snapshot dies.
    Only compiled Lemmy decides declaration boundaries and signature structure. */
 typedef struct {
@@ -3270,6 +3267,178 @@ static LemVal core_instruction(CoreLex *cl, uint64_t width, size_t row,
   return lem_mk_enum(lem_intern_sym(tag), nargs, a);
 }
 
+/* Only reachable expression nodes are materialized. The stack is reused by
+   definitions in this source; indexed child links replace C recursion. */
+struct CoreArchFrame {
+  size_t id, child, index, arity;
+  LemVal args[3], vector;
+};
+
+static LemVal core_arch_finish(CoreLex *cl, const CoreArchFrame *frame) {
+  size_t id = frame->id, tag = cl->native.arch_tags[id], n = 0;
+  const char *op = core_token(cl, id)->text, *mapped, *name = NULL;
+  LemVal a[4], type = lem_mk_unit();
+  if (tag != 2u && tag != 10u)
+    type = cl->type_values[lem_native_arch_field(&cl->native, id, 3u)];
+  switch (tag) {
+    case 2: return frame->args[0];
+    case 4:
+      mapped = map_int_bin_op(op);
+      if (mapped) {
+        name = "ArchExpr.IntBin";
+        a[0] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+      } else {
+        name = "ArchExpr.FhwBin";
+        a[0] = core_instruction_choice(cl, "FhwBinOp", op + 4);
+      }
+      n = 4; a[1] = type; a[2] = frame->args[0]; a[3] = frame->args[1];
+      break;
+    case 5:
+      mapped = map_int_un_op(op);
+      if (!mapped) cl_err(cl, "unsupported arch_def unary expression");
+      name = "ArchExpr.IntUn"; n = 3;
+      a[0] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+      a[1] = type; a[2] = frame->args[0];
+      break;
+    case 6:
+      mapped = map_cmp_pred(core_token(cl, lem_native_arch_field(&cl->native, id, 6u))->text);
+      name = "ArchExpr.ICmp"; n = 4;
+      a[0] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+      a[1] = type; a[2] = frame->args[0]; a[3] = frame->args[1];
+      break;
+    case 7:
+      mapped = map_conv_op(op);
+      if (!mapped) cl_err(cl, "unsupported arch_def conversion expression");
+      name = "ArchExpr.Conv"; n = 4;
+      a[0] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+      a[1] = type; a[2] = frame->args[0];
+      a[3] = cl->type_values[lem_native_arch_field(&cl->native, id, 4u)];
+      break;
+    case 8:
+      name = "ArchExpr.Select"; n = 3;
+      a[0] = frame->args[0]; a[1] = frame->args[1]; a[2] = frame->args[2];
+      break;
+    case 9:
+      name = "ArchExpr.ExtractElem"; n = 2;
+      a[0] = frame->args[0]; a[1] = frame->args[1];
+      break;
+    case 10:
+      name = "ArchExpr.VecPack"; n = 1; a[0] = frame->vector;
+      break;
+    case 11:
+      if (strncmp(op, "reduce.", 7u)) cl_err(cl, "unsupported arch_def reduction expression");
+      name = "ArchExpr.Reduce"; n = 3;
+      a[0] = core_instruction_choice(cl, "ReduceOp", op + 7);
+      a[1] = type; a[2] = frame->args[0];
+      break;
+    case 12:
+      name = "ArchExpr.FhwFma"; n = 4;
+      a[0] = type; a[1] = frame->args[0]; a[2] = frame->args[1]; a[3] = frame->args[2];
+      break;
+    default: cl_err(cl, "invalid indexed architecture expression");
+  }
+  return lem_mk_enum(lem_intern_sym(name), n, a);
+}
+
+static LemVal core_arch_expression(CoreLex *cl, uint64_t width, size_t id,
+                                    const char *const *names, size_t nparams) {
+  size_t depth = 0;
+  for (;;) {
+    unsigned tag = cl->native.arch_tags[id];
+    LemVal value;
+    if (tag == 1u) {
+      const char *name = core_token(cl, id)->text;
+      size_t param;
+      for (param = 0; param < nparams; param++) if (!strcmp(name, names[param])) break;
+      if (param == nparams) cl_err(cl, "unknown arch_def parameter");
+      value = lem_mk_u64(param);
+      value = lem_mk_enum(lem_intern_sym("ArchExpr.Arg"), 1, &value);
+    } else if (tag == 3u) {
+      LemVal a[2];
+      a[0] = cl->type_values[lem_native_arch_field(&cl->native, id, 3u)];
+      cl->pos = cl->dense_tokens[lem_native_arch_field(&cl->native, id, 5u)];
+      a[1] = parse_init_val(cl, width, a[0], 0, 0, NULL, NULL);
+      value = lem_mk_enum(lem_intern_sym("ArchExpr.ConstVal"), 2, a);
+    } else {
+      CoreArchFrame frame;
+      memset(&frame, 0, sizeof(frame));
+      if (tag < 2u || tag > 12u) cl_err(cl, "invalid indexed architecture expression");
+      frame.id = id;
+      frame.child = lem_native_arch_field(&cl->native, id, 1u);
+      frame.arity = tag == 8u || tag == 12u ? 3u :
+        tag == 4u || tag == 6u || tag == 9u ? 2u : 1u;
+      if (tag == 10u) {
+        size_t child = frame.child, close = lem_native_arch_field(&cl->native, id, 0u) - 1u;
+        frame.arity = 0;
+        while (child < close) {
+          frame.arity++;
+          child = lem_native_arch_field(&cl->native, child, 0u) + 1u;
+        }
+        frame.vector = lem_mk_list(frame.arity, NULL);
+      }
+      if (depth == cl->arch_capacity) {
+        size_t capacity = cl->arch_capacity ? cl->arch_capacity * 2u : 16u;
+        CoreArchFrame *grown;
+        if (capacity < cl->arch_capacity || capacity > SIZE_MAX / sizeof(*grown))
+          cl_err(cl, "architecture expression stack too large");
+        grown = lem_alloc(capacity * sizeof(*grown));
+        if (depth) memcpy(grown, cl->arch_frames, depth * sizeof(*grown));
+        cl->arch_frames = grown; cl->arch_capacity = capacity;
+      }
+      cl->arch_frames[depth++] = frame;
+      id = frame.child;
+      continue;
+    }
+    while (depth) {
+      CoreArchFrame *frame = &cl->arch_frames[depth - 1u];
+      if (cl->native.arch_tags[frame->id] == 10u) {
+        frame->vector.v.seq->items[frame->index++] = value;
+        frame->child = lem_native_arch_field(&cl->native, frame->child, 0u) + 1u;
+      } else {
+        frame->args[frame->index++] = value;
+        if (frame->index < frame->arity)
+          frame->child = lem_native_arch_field(&cl->native, frame->id, frame->index == 1u ? 2u : 7u);
+      }
+      if (frame->index < frame->arity) { id = frame->child; break; }
+      value = core_arch_finish(cl, frame);
+      depth--;
+    }
+    if (!depth) return value;
+  }
+}
+
+static LemVal core_arch_definition(CoreLex *cl, uint64_t width, size_t item) {
+  static const char *const fields[6] = { "arch_target", "feature", "op_name", "param_tys", "res_ty", "body" };
+  CoreFlow flow;
+  LemVal a[6], *types = NULL;
+  const char **names = NULL, *spelling;
+  char *path, *feature, *operation;
+  size_t nparams = 0;
+  flow.lex = cl; flow.width = width;
+  flow.at = lem_native_item_field(&cl->native, item, 5u);
+  flow.end = lem_native_item_field(&cl->native, item, 6u);
+  spelling = core_event_text(&flow, 19u);
+  path = lem_alloc(strlen(spelling) + 1u); strcpy(path, spelling);
+  feature = strchr(path, '.');
+  if (!feature) cl_err(cl, "expected target.feature.op");
+  *feature++ = '\0'; operation = strchr(feature, '.');
+  if (!operation) cl_err(cl, "expected target.feature.op");
+  *operation++ = '\0';
+  a[0] = core_instruction_choice(cl, "Target", path);
+  a[1] = lem_mk_sym(feature); a[2] = lem_mk_sym(operation);
+  (void)core_event_take(&flow, 12u);
+  while (core_event_role(&flow) == 8u) {
+    names = core_grow(names, nparams, sizeof(*names));
+    names[nparams] = core_event_text(&flow, 8u);
+    CORE_APPEND(types, nparams, core_event_type(&flow));
+  }
+  a[3] = lem_mk_list(nparams, types); a[4] = core_event_type(&flow);
+  if (flow.at != flow.end) cl_err(cl, "unused indexed architecture header events");
+  a[5] = core_arch_expression(cl, width, lem_native_item_field(&cl->native, item, 7u), names, nparams);
+  cl->pos = cl->dense_ends[lem_native_item_field(&cl->native, item, 2u)];
+  return mk_rec_pairs("ArchOpDef", 6, fields, a);
+}
+
 static LemVal core_terminator(CoreLex *cl, uint64_t width, size_t row,
     const SigEntry *blocks, size_t nblocks, const SigEntry *fns, size_t nfns,
     const LemVal *results, size_t nresults) {
@@ -3436,6 +3605,10 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       cl.pos = cl.dense_ends[lem_native_item_field(&cl.native, item, 2u)];
       continue;
     }
+    if (lem_native_item_field(&cl.native, item, 0u) == 5u) {
+      CORE_APPEND(arch_defs, nad, core_arch_definition(&cl, w, item));
+      continue;
+    }
 #else
     if (cl_eat(&cl, "global")) {
       static const char *const g_fn[6] = { "name", "ty", "writable", "align_opt", "init_val", "sym_refs" };
@@ -3505,7 +3678,6 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       continue;
     }
 
-#endif
     if (cl_eat(&cl, "arch_def")) {
       static const char *const ad_fn[6] = { "arch_target", "feature", "op_name", "param_tys", "res_ty", "body" };
       char *copy, *p1, *p2, *p3;
@@ -3549,6 +3721,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       CORE_APPEND(arch_defs, nad, mk_rec_pairs("ArchOpDef", 6, ad_fn, adfv));
       continue;
     }
+#endif
 
     /* Function declaration */
     {

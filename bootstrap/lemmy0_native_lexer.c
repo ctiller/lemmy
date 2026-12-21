@@ -91,6 +91,12 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
     args[2] = 13u;
     nfn_source_2etable(args, result);
     tables->decls = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 14u;
+    nfn_source_2etable(args, result);
+    tables->arch = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 9u;
+    nfn_source_2etable(args, result);
+    tables->arch_tags = (const uint8_t *)(uintptr_t)result[0];
     args[2] = 15u;
     nfn_source_2etable(args, result);
     tables->items = (const uint8_t *)(uintptr_t)result[0];

@@ -14,6 +14,8 @@ typedef struct {
   const uint8_t *inits;
   const uint8_t *init_tags;
   const uint8_t *decls;
+  const uint8_t *arch;
+  const uint8_t *arch_tags;
   const uint8_t *items;
   const uint8_t *bodies;
   const uint8_t *events;
@@ -41,6 +43,11 @@ static inline uint64_t lem_native_init_field(const LemNativeCoreTables *tables,
 static inline size_t lem_native_decl_field(const LemNativeCoreTables *tables,
                                           size_t id, size_t field) {
   return (size_t)lem_native_table_word(tables->decls, id * 11u + field);
+}
+
+static inline size_t lem_native_arch_field(const LemNativeCoreTables *tables,
+                                          size_t id, size_t field) {
+  return (size_t)lem_native_table_word(tables->arch, id * 8u + field);
 }
 
 static inline size_t lem_native_item_field(const LemNativeCoreTables *tables,
