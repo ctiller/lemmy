@@ -1,0 +1,220 @@
+; Parse one complete Core terminator in a balanced, normalized token interval.
+; Tags: jmp br switch ret become trap unreachable = 1..7; zero means failure.
+; Events are (role, token ID) iptr pairs in source order. Roles: type=1,
+; operand=2, destination label=3, argument-list opener=4, signed case=5,
+; case-table opener=6, become symbol=7. Delimiter mates supply list boundaries.
+; Output is caller-owned; discard partial events when parsing fails.
+
+global @flow.words : [7 × {[11 × i8], iptr}] const = [
+  {"jmp        ",3}, {"br         ",2}, {"switch     ",6},
+  {"ret        ",3}, {"become     ",6}, {"trap       ",4}, {"unreachable",11}
+]
+global @flow.comma : [1 × i8] const = [44]
+global @flow.colon : [1 × i8] const = [58]
+global @flow.minus : [1 × i8] const = [45]
+global @flow.default : [7 × i8] const = "default"
+
+fn @flow.event(%events : ptr, %used : iptr, %role : iptr, %id : iptr) → (iptr) {
+e:
+  %row = elemptr [1 × {iptr, iptr}], %events, %used
+  %rp = fieldptr {iptr, iptr}, %row, 0
+  %tp = fieldptr {iptr, iptr}, %row, 1
+  store iptr %role, %rp
+  store iptr %id, %tp
+  return((%used + 1))
+}
+
+fn @flow.operand(%limit : iptr, %kinds : ptr, %inits : ptr, %id : iptr) → (iptr) {
+e:
+  if (%id ≥u %limit) { return(0) }
+  %kind = call @token.kind(%kinds, %id)
+  if ((%kind == 1) | (%kind == 2)) { return((%id + 1)) }
+  %end = call @init.get(%inits, %id, 0)
+  %constant = call @init.get(%inits, %id, 4)
+  if (((%end ≤u %id) | (%end >u %limit)) | (%constant ≠ 1)) { return(0) }
+  return(%end)
+}
+
+fn @flow.arguments(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %inits : ptr, %open : iptr, %events : ptr, %used : iptr) → (iptr, iptr) {
+e:
+  if (%open ≥u %limit) { return(0, %used) }
+  %delim = call @read.delimiter(%kinds, %spans, %text, %open)
+  if (%delim ≠ 1) { return(0, %used) }
+  %close = call @token.mate(%mates, %open)
+  if (%close ≥u %limit) { return(0, %used) }
+  %start_used = call @flow.event(%events, %used, 4, %open)
+  slot %written : iptr = %start_used
+  slot %cursor : iptr = (%open + 1)
+  %comma_word = addr @flow.comma
+  while true {
+    %id = load iptr, %cursor
+    %n = load iptr, %written
+    if (%id == %close) { return((%close + 1), %n) }
+    %end = call @flow.operand(%close, %kinds, %inits, %id)
+    if (%end == 0) { return(0, %n) }
+    %more = call @flow.event(%events, %n, 2, %id)
+    *%written = %more
+    if (%end == %close) { return((%close + 1), %more) }
+    %comma = call @token.word(%close, %kinds, %spans, %text, %end, %comma_word, 1)
+    if (!%comma) { return(0, %more) }
+    let %next : iptr = (%end + 1)
+    if (%next == %close) { return(0, %more) }
+    *%cursor = %next
+  }
+}
+
+fn @flow.edge(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %inits : ptr, %id : iptr, %events : ptr, %used : iptr) → (iptr, iptr) {
+e:
+  if (%id ≥u %limit) { return(0, %used) }
+  %kind = call @token.kind(%kinds, %id)
+  if (%kind ≠ 0) { return(0, %used) }
+  %more = call @flow.event(%events, %used, 3, %id)
+  let %next : iptr = (%id + 1)
+  if (%next == %limit) { return(%next, %more) }
+  %delim = call @read.delimiter(%kinds, %spans, %text, %next)
+  if (%delim ≠ 1) { return(%next, %more) }
+  %after, %total = call @flow.arguments(%limit, %kinds, %spans, %text, %mates, %inits, %next, %events, %more)
+  return(%after, %total)
+}
+
+; The switch's case list is not an initializer: each signed integer belongs
+; to a destination, whose optional arguments are ordinary Core operands.
+fn @flow.cases(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %inits : ptr, %open : iptr, %events : ptr, %used : iptr) → (iptr, iptr) {
+e:
+  if (%open ≥u %limit) { return(0, %used) }
+  %delim = call @read.delimiter(%kinds, %spans, %text, %open)
+  if (%delim ≠ 3) { return(0, %used) }
+  %close = call @token.mate(%mates, %open)
+  if (%close ≥u %limit) { return(0, %used) }
+  %start_used = call @flow.event(%events, %used, 6, %open)
+  slot %written : iptr = %start_used
+  slot %cursor : iptr = (%open + 1)
+  slot %literal : iptr = 0
+  %minus_word = addr @flow.minus
+  %colon_word = addr @flow.colon
+  %comma_word = addr @flow.comma
+  while true {
+    %id = load iptr, %cursor
+    %n = load iptr, %written
+    if (%id == %close) { return((%close + 1), %n) }
+    *%literal = %id
+    %negative = call @token.word(%close, %kinds, %spans, %text, %id, %minus_word, 1)
+    if %negative { *%literal = (%id + 1) }
+    %value = load iptr, %literal
+    if (%value ≥u %close) { return(0, %n) }
+    %kind = call @token.kind(%kinds, %value)
+    if (%kind ≠ 6) { return(0, %n) }
+    let %colon : iptr = (%value + 1)
+    %has_colon = call @token.word(%close, %kinds, %spans, %text, %colon, %colon_word, 1)
+    if (!%has_colon) { return(0, %n) }
+    %with_case = call @flow.event(%events, %n, 5, %id)
+    let %label : iptr = (%colon + 1)
+    %after, %with_edge = call @flow.edge(%close, %kinds, %spans, %text, %mates, %inits, %label, %events, %with_case)
+    if (%after == 0) { return(0, %with_edge) }
+    *%written = %with_edge
+    if (%after == %close) { return((%close + 1), %with_edge) }
+    %comma = call @token.word(%close, %kinds, %spans, %text, %after, %comma_word, 1)
+    if (!%comma) { return(0, %with_edge) }
+    let %next : iptr = (%after + 1)
+    if (%next == %close) { return(0, %with_edge) }
+    *%cursor = %next
+  }
+}
+
+fn @flow.tag(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %id : iptr) → (iptr) {
+e:
+  if (%id ≥u %limit) { return(0) }
+  %kind = call @token.kind(%kinds, %id)
+  if (%kind ≠ 0) { return(0) }
+  %table = addr @flow.words
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == 7) { return(0) }
+    %row = elemptr [7 × {[11 × i8], iptr}], %table, %i
+    %word = fieldptr {[11 × i8], iptr}, %row, 0
+    %lp = fieldptr {[11 × i8], iptr}, %row, 1
+    %size = load iptr, %lp
+    %same = call @token.text(%spans, %text, %id, %word, %size)
+    if %same { return((%i + 1)) }
+    *%cursor = (%i + 1)
+  }
+}
+
+fn @flow.parse(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %types : ptr, %inits : ptr, %begin : iptr, %limit : iptr,
+  %events : ptr) → (iptr, iptr) {
+e:
+  if ((%limit >u %count) | (%begin ≥u %limit)) { return(0, 0) }
+  %tag = call @flow.tag(%limit, %kinds, %spans, %text, %begin)
+  if (%tag == 0) { return(0, 0) }
+  let %next : iptr = (%begin + 1)
+  if ((%tag == 6) | (%tag == 7)) {
+    if (%next == %limit) { return(%tag, 0) }
+    return(0, 0)
+  }
+  if (%tag == 1) {
+    %jump_end, %jump_used = call @flow.edge(%limit, %kinds, %spans, %text, %mates, %inits, %next, %events, 0)
+    if (%jump_end == %limit) { return(%tag, %jump_used) }
+    return(0, 0)
+  }
+  if (%tag == 4) {
+    %ret_end, %ret_used = call @flow.arguments(%limit, %kinds, %spans, %text, %mates, %inits, %next, %events, 0)
+    if (%ret_end == %limit) { return(%tag, %ret_used) }
+    return(0, 0)
+  }
+  if (%tag == 5) {
+    if (%next == %limit) { return(0, 0) }
+    %kind = call @token.kind(%kinds, %next)
+    if (%kind ≠ 2) { return(0, 0) }
+    %with_symbol = call @flow.event(%events, 0, 7, %next)
+    let %args : iptr = (%next + 1)
+    %become_end, %become_used = call @flow.arguments(%limit, %kinds, %spans, %text, %mates, %inits, %args, %events, %with_symbol)
+    if (%become_end == %limit) { return(%tag, %become_used) }
+    return(0, 0)
+  }
+  ; br and switch start with a condition; switch additionally specifies a type.
+  slot %condition : iptr = %next
+  slot %written : iptr = 0
+  if (%tag == 3) {
+    if (%next == %limit) { return(0, 0) }
+    %type_end = call @type.get(%types, %next, 0)
+    if ((%type_end ≤u %next) | (%type_end ≥u %limit)) { return(0, 0) }
+    *%condition = %type_end
+    %with_type = call @flow.event(%events, 0, 1, %next)
+    *%written = %with_type
+  }
+  %cond = load iptr, %condition
+  %cond_end = call @flow.operand(%limit, %kinds, %inits, %cond)
+  if (%cond_end == 0) { return(0, 0) }
+  %used = load iptr, %written
+  %with_cond = call @flow.event(%events, %used, 2, %cond)
+  %comma_word = addr @flow.comma
+  %comma = call @token.word(%limit, %kinds, %spans, %text, %cond_end, %comma_word, 1)
+  if (!%comma) { return(0, 0) }
+  slot %destination : iptr = (%cond_end + 1)
+  if (%tag == 3) {
+    %default_word = addr @flow.default
+    %default_id = load iptr, %destination
+    %has_default = call @token.word(%limit, %kinds, %spans, %text, %default_id, %default_word, 7)
+    if (!%has_default) { return(0, 0) }
+    *%destination = (%default_id + 1)
+  }
+  %first = load iptr, %destination
+  %first_end, %with_first = call @flow.edge(%limit, %kinds, %spans, %text, %mates, %inits, %first, %events, %with_cond)
+  if (%first_end == 0) { return(0, 0) }
+  %separator = call @token.word(%limit, %kinds, %spans, %text, %first_end, %comma_word, 1)
+  if (!%separator) { return(0, 0) }
+  let %last : iptr = (%first_end + 1)
+  if (%tag == 2) {
+    %br_end, %br_used = call @flow.edge(%limit, %kinds, %spans, %text, %mates, %inits, %last, %events, %with_first)
+    if (%br_end == %limit) { return(%tag, %br_used) }
+    return(0, 0)
+  }
+  %switch_end, %switch_used = call @flow.cases(%limit, %kinds, %spans, %text, %mates, %inits, %last, %events, %with_first)
+  if (%switch_end == %limit) { return(%tag, %switch_used) }
+  return(0, 0)
+}

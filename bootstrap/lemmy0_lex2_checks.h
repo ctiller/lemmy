@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 4 ?
+  if (system(mode == 5 ?
+      "(./build/lemmy2-control-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 4 ?
       "(./build/lemmy2-declarations-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 3 ?
@@ -253,5 +256,42 @@ finish:
   if (fp) fclose(fp);
   free(rows);
   return lem_mk_tuple(2u, result);
+}
+LemVal lem_demand_fn_read_core_terminator_lemmy2(LemVal source) {
+  LemVal result[3], *rows = NULL;
+  FILE *fp;
+  uint64_t count, tag, used, i, previous = 0;
+  int code;
+  result[0] = lem_mk_none();
+  result[1] = lem_mk_u64(0);
+  fp = lex2_observe(source, 5, &code);
+  result[2] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &tag) || tag < 1 || tag > 7 ||
+      !lex2_word(fp, &used) || used > count ||
+      used > SIZE_MAX / sizeof(*rows)) goto invalid;
+  rows = (LemVal *)malloc((size_t)(used ? used : 1u) * sizeof(*rows));
+  if (!rows) goto invalid;
+  for (i = 0; i < used; i++) {
+    uint64_t role, token;
+    LemVal row[2];
+    if (!lex2_word(fp, &role) || role < 1 || role > 7 ||
+        !lex2_word(fp, &token) || token >= count ||
+        (i && token <= previous)) goto invalid;
+    previous = token;
+    row[0] = lem_mk_u64(role); row[1] = lem_mk_u64(token);
+    rows[i] = lem_mk_tuple(2u, row);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)used, rows));
+  result[1] = lem_mk_u64(tag);
+  goto finish;
+invalid:
+  result[2] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(rows);
+  return lem_mk_tuple(3u, result);
 }
 #endif

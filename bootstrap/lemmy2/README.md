@@ -1,7 +1,7 @@
 # Stage 2 implementation
 
-The scanner, delimiter reader, and type, initializer, and declaration indexes
-start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+The scanner, delimiter reader, type/initializer/declaration indexes, and
+terminator parser start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
 yet: function/body and higher-stratum parsing, elaboration, evidence checking,
 and lowering remain to implement.
@@ -227,4 +227,50 @@ per token.
 ```sh
 make build/lemmy2-declarations-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_declarations.demand
+```
+
+`control.lemmy1` parses one complete `.core_term` interval. `@flow.parse(count,
+kinds, spans, text, mates, types, inits, begin, limit, events)` borrows the
+reader, type, and initializer tables for the same balanced, normalized view.
+It consumes exactly `[begin, limit)`, where IDs still address the full view.
+The result is `(tag, used)`: tags 1–7 denote `jmp`, `br`, `switch`, `ret`,
+`become`, `trap`, and `unreachable`. Failure returns `(0, 0)`; discard partial
+event bytes. An empty interval or a limit outside `count` fails without buffer
+accesses.
+
+The caller supplies a disjoint aligned array of `{iptr role, iptr token_id}`
+records, also disjoint from the input. Capacity `limit - begin` suffices for a
+valid interval; all storage must fit the target address space. Events retain
+source order, with distinct token IDs and these roles:
+
+| Role | Token reference |
+| --- | --- |
+| 1 | Type root |
+| 2 | Operand root |
+| 3 | Destination label |
+| 4 | Argument-list opening parenthesis |
+| 5 | Signed switch-case value start (minus, when present) |
+| 6 | Case-table opening bracket |
+| 7 | Become callee symbol |
+
+Delimiter mates identify list boundaries; the existing type and initializer
+tables retain internal shapes. Thus bare `label` and `label()` are distinct,
+and nested aggregate operands need only one event. This pass preserves all
+inputs, reuses caller-owned output, and uses fixed local scratch without
+recursive parsing, allocation, or external calls. It skips indexed operand
+and type spans and visits argument/case lists in source order. Symbol operands
+are accepted, but aggregates containing symbol references are global
+initializers and are rejected here. Destination resolution, case uniqueness,
+operand typing, and call/edge arity remain semantic checks.
+
+The [terminator demands](../../lemmyi/check/bootstrap_lemmy2_control.demand)
+compare syntax with the grammar, inspect events, and exercise deep operands
+and wide argument/case lists. The adapter uses the existing stream limits,
+effects, and guards. It exits 5 for syntax failure, with no output; other
+rejection codes match the syntax adapters. Success emits little-endian 64-bit
+words: token count, tag, event count, then `(role, token ID)` pairs.
+
+```sh
+make build/lemmy2-control-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_control.demand
 ```
