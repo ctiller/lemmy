@@ -24,8 +24,8 @@ or slot supplies the operand type. Comparisons support `==`, `≠`, `<u`, `<s`,
 `≤u`, `≤s`, `>u`, `>s`, `≥u`, and `≥s`. Operand widths are inferred from
 integer function and block parameters, earlier integer `let` bindings,
 explicit integer results of raw arithmetic, loads, comparisons, casts, selects,
-and atomics, direct and indirect call result types, Boolean literals, `!`, or
-nested comparisons.
+and atomics, direct and indirect calls, aggregate/vector extraction, Boolean
+literals, `!`, or nested comparisons.
 Their result is `i1`; operand widths propagate through grouped arithmetic independently.
 Other raw instruction results still need contextual typing. The target-specific
 `iptr` alias is checked by subsequent Core validation.
@@ -38,9 +38,10 @@ block parameters and raw declarations, independent of textual block order.
 Dotted opcodes accept spaces, tabs, and anchors between their tokens. Raw calls
 retain multiple results, including integer results after noninteger results;
 direct calls use the callee declaration and indirect calls their explicit
-signature. The first use resolves all results of that call together. Declaration
+signature. The first use resolves all results of a call together. Declaration
 lookup uses a file-lifetime hash index, and discovery
-skips function bodies while respecting quoted text and notes.
+skips function bodies while respecting quoted text and notes. Extraction uses
+the selected field or element of its explicit Core type.
 Surface calls obtain argument types from callee signatures and evaluate
 arguments left-to-right. Integer parameters and a single integer result are
 supported, including forward declarations, recursive calls,
@@ -49,8 +50,8 @@ and contiguous dotted symbol names. The unresolved
 is recorded separately.
 
 Includes, named types, field assignments, general pointer type lookup,
-`match`, type discovery for aggregate/vector extraction, and
-surface calls beyond integer signatures with one result remain unimplemented.
+`match`, and surface calls beyond integer signatures with one result remain
+unimplemented.
 Comparisons without a typed operand are rejected;
 the [literal-only width rule](../docs/findings/comparison-literal-width-unspecified.md)
 is unresolved. Always pass the output
@@ -80,6 +81,7 @@ the regression demands declare their effects explicitly.
 [the local type checks](../lemmyi/check/bootstrap_local_types.demand),
 [the raw result checks](../lemmyi/check/bootstrap_raw_types.demand),
 [the raw call checks](../lemmyi/check/bootstrap_raw_calls.demand),
+[the extraction checks](../lemmyi/check/bootstrap_raw_extracts.demand),
 [the expression checks](../lemmyi/check/bootstrap_expressions.demand),
 [the call checks](../lemmyi/check/bootstrap_calls.demand),
 [the return checks](../lemmyi/check/bootstrap_returns.demand), and

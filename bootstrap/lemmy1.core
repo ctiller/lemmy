@@ -97,10 +97,10 @@ global @kw_add : [3 × i8] const = "add"
 ; Raw instruction families describe where their result type is written.
 ; Each entry is {padded opcode, byte length, form}. Forms: 1 typed,
 ; 2 comparison, 3 conversion, 4 select, 5 order+type, 6 order+word+type,
-; 7 direct call, 8 indirect call.
+; 7 direct call, 8 indirect call, 9 aggregate extraction, 10 vector extraction.
 ; Sorted by length, then bytes, for bounded binary lookup.
 global @raw_name : [16 × i8] mut = zero
-global @raw_ops : [67 × {[16 × i8], i8, i8}] const = [
+global @raw_ops : [69 × {[16 × i8], i8, i8}] const = [
   {"or              ", 2, 1},
   {"add             ", 3, 1},
   {"and             ", 3, 1},
@@ -165,7 +165,9 @@ global @raw_ops : [67 × {[16 × i8], i8, i8}] const = [
   {"sdiv.exact      ", 10, 1},
   {"udiv.exact      ", 10, 1},
   {"atomic.load     ", 11, 5},
+  {"extractvalue    ", 12, 9},
   {"atomic.cmpxchg  ", 14, 6},
+  {"extractelement  ", 14, 10},
   {"fhw.fptosi.sat  ", 14, 3},
   {"fhw.fptoui.sat  ", 14, 3}
 ]
@@ -1009,7 +1011,7 @@ bb_index:
   store iptr %start, %bp
   store iptr %last, %ep
   %ops = addr @raw_ops
-  jmp bb_search(0, 67)
+  jmp bb_search(0, 69)
 bb_search(%low : iptr, %high : iptr):
   %empty = icmp eq iptr %low, %high
   br %empty, bb_unknown, bb_test
@@ -1136,6 +1138,12 @@ bb_call_done:
   ret(%requested_kind)
 bb_operands:
   call @next()
+  %extract = icmp uge iptr %form, 9
+  br %extract, bb_extracted, bb_typed
+bb_extracted:
+  %extracted = call @raw_extracted_kind(%form)
+  ret(%extracted)
+bb_typed:
   %direct = icmp eq iptr %form, 1
   br %direct, bb_type, bb_compare_check
 bb_compare_check:
@@ -1208,6 +1216,126 @@ bb_flag:
   %flag_result = icmp ne iptr %which, 0
   %success_kind = select i1 %flag_result, iptr 1, 0
   ret(%success_kind)
+bb_unknown:
+  ret(0)
+}
+
+; A field index is bounded by the Core type-size limit. Decode its spelling
+; without allocating an integer object; Core validation checks its actual range.
+fn @field_index() → (iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %valid = call @valid_integer(%lo, %hi)
+  br %valid, bb_prefix, bb_fail
+bb_prefix:
+  %second_at = add iptr %lo, 1
+  %second = call @byte(%second_at)
+  %lower = icmp eq i8 %second, 120
+  %upper = icmp eq i8 %second, 88
+  %hex = or i1 %lower, %upper
+  %digits = add iptr %lo, 2
+  %start = select i1 %hex, iptr %digits, %lo
+  %radix = select i1 %hex, iptr 16, 10
+  jmp bb_scan(%start, 0)
+bb_scan(%at : iptr, %value : iptr):
+  %done = icmp eq iptr %at, %hi
+  br %done, bb_done, bb_byte
+bb_byte:
+  %byte = call @byte(%at)
+  %next = add iptr %at, 1
+  %underscore = icmp eq i8 %byte, 95
+  br %underscore, bb_scan(%next, %value), bb_digit
+bb_digit:
+  %wide = zext i8 %byte to iptr
+  %decimal = sub iptr %wide, 48
+  %low = sub iptr %wide, 87
+  %up = sub iptr %wide, 55
+  %is_lower = icmp uge i8 %byte, 97
+  %is_upper = icmp uge i8 %byte, 65
+  %letter = select i1 %is_lower, iptr %low, %up
+  %digit = select i1 %is_upper, iptr %letter, %decimal
+  %scaled = mul iptr %value, %radix
+  %result = add iptr %scaled, %digit
+  %fits = icmp ule iptr %result, 2147483647
+  br %fits, bb_scan(%next, %result), bb_fail
+bb_done:
+  ret(%value)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Extracted scalar widths come from the explicit aggregate or vector type.
+; Resolve only a used result, keeping raw-only translation independent of it.
+fn @raw_extracted_kind(%form : iptr) → (iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %vector = icmp eq iptr %form, 10
+  br %vector, bb_vector, bb_aggregate
+bb_vector:
+  call @expect(226)
+  call @expect(159)
+  call @expect(168)
+  jmp bb_count
+bb_aggregate:
+  %array = call @is(91)
+  br %array, bb_array, bb_struct
+bb_array:
+  call @next()
+  jmp bb_count
+bb_count:
+  call @next()
+  call @expect(195)
+  call @expect(151)
+  jmp bb_kind
+bb_struct:
+  %open = call @is(123)
+  br %open, bb_fields, bb_packed
+bb_packed:
+  ; The only remaining Core aggregate spelling is packed { ... }.
+  call @next()
+  %packed_open = call @is(123)
+  br %packed_open, bb_fields, bb_unknown
+bb_fields:
+  %fields = load iptr, %pp
+  call @skip_braces()
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_optional_comma, bb_operand
+bb_optional_comma:
+  call @next()
+  jmp bb_operand
+bb_operand:
+  %operand_lo, %operand_hi = call @item_span()
+  call @next()
+  call @expect(44)
+  %index = call @field_index()
+  store iptr %fields, %pp
+  call @next()
+  jmp bb_field(%index)
+bb_field(%left : iptr):
+  %chosen = icmp eq iptr %left, 0
+  br %chosen, bb_kind, bb_next_field
+bb_next_field:
+  %field_lo, %field_hi = call @item_span()
+  call @next()
+  call @expect(44)
+  %less = sub iptr %left, 1
+  jmp bb_field(%less)
+bb_kind:
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  %text = ptradd %source, %lo
+  %length = sub iptr %hi, %lo
+  %kind = call @try_integer_kind(%text, %length)
+  ret(%kind)
 bb_unknown:
   ret(0)
 }
@@ -2089,50 +2217,59 @@ bb_entry:
 bb_scan(%depth : iptr, %last_lo : iptr, %last_hi : iptr):
   %lo = load iptr, %bp
   %hi = load iptr, %ep
-  %comma = call @is(44)
-  %right = call @is(41)
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, bb_fail, bb_token
+bb_token:
+  ; Punctuation occupies one scanner token byte. Whole words and strings
+  ; cannot affect nesting, so classify the first byte only for these tokens.
+  %length = sub iptr %hi, %lo
+  %one = icmp eq iptr %length, 1
+  br %one, bb_punctuation, bb_advance(%depth)
+bb_punctuation:
+  %byte = call @byte(%lo)
+  %comma = icmp eq i8 %byte, 44
+  %right = icmp eq i8 %byte, 41
   %separator = or i1 %comma, %right
   %outer = icmp eq iptr %depth, 0
   %stop = and i1 %separator, %outer
-  br %stop, bb_done, bb_token
-bb_token:
-  %eof = icmp eq iptr %lo, %hi
-  br %eof, bb_fail, bb_delimiters
+  br %stop, bb_done, bb_delimiters
 bb_delimiters:
-  %lp = call @is(40)
-  %ls = call @is(91)
-  %lb = call @is(123)
-  %rs = call @is(93)
-  %rb = call @is(125)
+  %lp = icmp eq i8 %byte, 40
+  %ls = icmp eq i8 %byte, 91
+  %lb = icmp eq i8 %byte, 123
+  %rs = icmp eq i8 %byte, 93
+  %rb = icmp eq i8 %byte, 125
   %o0 = or i1 %lp, %ls
-  %o1 = or i1 %o0, %lb
+  %open_ascii = or i1 %o0, %lb
   %c0 = or i1 %right, %rs
-  %c1 = or i1 %c0, %rb
-  ; The scanner splits Unicode punctuation into bytes. Count the leading
-  ; byte of each complete vector delimiter; continuation bytes are neutral.
-  %v0 = call @byte(%lo)
+  %close_ascii = or i1 %c0, %rb
+  %unicode = icmp eq i8 %byte, 226
+  br %unicode, bb_vector, bb_nesting(%open_ascii, %close_ascii)
+bb_vector:
+  ; Only a vector delimiter's leading byte changes the depth. Its two
+  ; continuation bytes and other Unicode punctuation remain neutral.
   %v1_at = add iptr %lo, 1
   %v2_at = add iptr %lo, 2
   %v1 = call @byte(%v1_at)
   %v2 = call @byte(%v2_at)
-  %v0_ok = icmp eq i8 %v0, 226
-  %v1_ok = icmp eq i8 %v1, 159
-  %vector_prefix = and i1 %v0_ok, %v1_ok
+  %prefix = icmp eq i8 %v1, 159
   %left_angle = icmp eq i8 %v2, 168
   %right_angle = icmp eq i8 %v2, 169
-  %vector_open = and i1 %vector_prefix, %left_angle
-  %vector_close = and i1 %vector_prefix, %right_angle
-  %open = or i1 %o1, %vector_open
-  %close = or i1 %c1, %vector_close
+  %vector_open = and i1 %prefix, %left_angle
+  %vector_close = and i1 %prefix, %right_angle
+  jmp bb_nesting(%vector_open, %vector_close)
+bb_nesting(%open : i1, %close : i1):
   %unmatched = and i1 %close, %outer
-  br %unmatched, bb_fail, bb_next
-bb_next:
+  br %unmatched, bb_fail, bb_depth
+bb_depth:
   %more = add iptr %depth, 1
   %less = sub iptr %depth, 1
   %d0 = select i1 %open, iptr %more, %depth
   %d1 = select i1 %close, iptr %less, %d0
+  jmp bb_advance(%d1)
+bb_advance(%next_depth : iptr):
   call @next()
-  jmp bb_scan(%d1, %lo, %hi)
+  jmp bb_scan(%next_depth, %lo, %hi)
 bb_done:
   store iptr %last_lo, %bp
   store iptr %last_hi, %ep
@@ -3095,16 +3232,27 @@ bb_restore(%result : i1):
 
 ; Track enough raw-Core statement context to avoid treating edge labels or
 ; dotted names as surface statements. The shared parser validates emitted Core.
-fn @context_token() → (i1) {
+fn @context_token(%lo : iptr, %hi : iptr) → (i1) {
 bb_entry:
+  %statement = addr @at_statement
+  %continuation_slot = addr @continues
+  %length = sub iptr %hi, %lo
+  %one = icmp eq iptr %length, 1
+  br %one, bb_punctuation, bb_word
+bb_word:
+  store i1 false, %statement
+  store i1 false, %continuation_slot
+  ret(false)
+bb_punctuation:
+  %byte = call @byte(%lo)
   %paren_slot = addr @paren_depth
   %square_slot = addr @square_depth
   %paren = load iptr, %paren_slot
   %square = load iptr, %square_slot
-  %lp = call @is(40)
-  %rp = call @is(41)
-  %ls = call @is(91)
-  %rs = call @is(93)
+  %lp = icmp eq i8 %byte, 40
+  %rp = icmp eq i8 %byte, 41
+  %ls = icmp eq i8 %byte, 91
+  %rs = icmp eq i8 %byte, 93
   %paren_plus = add iptr %paren, 1
   %paren_minus = sub iptr %paren, 1
   %square_plus = add iptr %square, 1
@@ -3115,23 +3263,21 @@ bb_entry:
   %square1 = select i1 %rs, iptr %square_minus, %square0
   store iptr %paren1, %paren_slot
   store iptr %square1, %square_slot
-  %colon = call @is(58)
-  %brace = call @is(123)
+  %colon = icmp eq i8 %byte, 58
+  %brace = icmp eq i8 %byte, 123
   %pzero = icmp eq iptr %paren1, 0
   %szero = icmp eq iptr %square1, 0
   %outside = and i1 %pzero, %szero
   %label = and i1 %colon, %outside
   %start = or i1 %label, %brace
-  %statement = addr @at_statement
   store i1 %start, %statement
-  %comma = call @is(44)
-  %equals = call @is(61)
-  %minus = call @is(45)
-  %bar = call @is(124)
+  %comma = icmp eq i8 %byte, 44
+  %equals = icmp eq i8 %byte, 61
+  %minus = icmp eq i8 %byte, 45
+  %bar = icmp eq i8 %byte, 124
   %a = or i1 %comma, %equals
   %b = or i1 %minus, %bar
   %continuation = or i1 %a, %b
-  %continuation_slot = addr @continues
   store i1 %continuation, %continuation_slot
   ret(%label)
 }
@@ -3382,7 +3528,11 @@ bb_eof:
 bb_done:
   ret(%terminated)
 bb_close_check:
-  %close = call @is(125)
+  %token_size = sub iptr %hi, %lo
+  %single = icmp eq iptr %token_size, 1
+  %token_byte = call @byte(%lo)
+  %right_brace = icmp eq i8 %token_byte, 125
+  %close = and i1 %single, %right_brace
   %outer = icmp eq iptr %depth, 0
   %end_body = and i1 %close, %outer
   %stop = and i1 %stop_at_close, %end_body
@@ -3411,6 +3561,17 @@ bb_line:
   %old_start = load i1, %statement_slot
   %start = or i1 %old_start, %new_statement
   store i1 %start, %statement_slot
+  ; Filter binding words before comparing their bytes. Most ordinary Core
+  ; tokens cannot begin a surface binding or control statement.
+  %three = icmp eq iptr %token_size, 3
+  %four = icmp eq iptr %token_size, 4
+  %l = icmp eq i8 %token_byte, 108
+  %s = icmp eq i8 %token_byte, 115
+  %maybe_let = and i1 %three, %l
+  %maybe_slot = and i1 %four, %s
+  %maybe_binding = or i1 %maybe_let, %maybe_slot
+  br %maybe_binding, bb_binding_word, bb_assignment_check
+bb_binding_word:
   %let_text = addr @kw_let
   %slot_text = addr @kw_slot
   %is_let = call @equal(%let_text, 3)
@@ -3433,7 +3594,8 @@ bb_binding:
   call @binding(%is_slot)
   jmp bb_consumed(false)
 bb_assignment_check:
-  %star = call @is(42)
+  %asterisk = icmp eq i8 %token_byte, 42
+  %star = and i1 %single, %asterisk
   br %star, bb_assignment_ready, bb_control_check
 bb_assignment_ready:
   br %terminated, bb_fail, bb_assignment
@@ -3441,7 +3603,10 @@ bb_assignment:
   call @assignment()
   jmp bb_consumed(false)
 bb_control_check:
-  br %start, bb_keywords, bb_ordinary
+  %ssa_prefix = icmp eq i8 %token_byte, 37
+  %not_ssa = xor i1 %ssa_prefix, true
+  %keyword_start = and i1 %start, %not_ssa
+  br %keyword_start, bb_keywords, bb_ordinary
 bb_keywords:
   %if_text = addr @kw_if
   %while_text = addr @kw_while
@@ -3544,12 +3709,13 @@ bb_raw_declaration:
 bb_scoped:
   call @scope_token(%lo, %hi)
   call @span(%lo, %hi)
-  %open = call @is(123)
+  %left_brace = icmp eq i8 %token_byte, 123
+  %open = and i1 %single, %left_brace
   %depth_plus = add iptr %depth, 1
   %depth_minus = sub iptr %depth, 1
   %depth0 = select i1 %open, iptr %depth_plus, %depth
   %depth1 = select i1 %close, iptr %depth_minus, %depth0
-  %new_label = call @context_token()
+  %new_label = call @context_token(%lo, %hi)
   %next_terminated = select i1 %new_label, i1 false, %was_terminated
   store iptr %hi, %copied_slot
   jmp bb_scan(%depth1, %next_terminated)
