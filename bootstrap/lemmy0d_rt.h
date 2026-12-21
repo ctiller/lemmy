@@ -1125,7 +1125,12 @@ static inline LemVal lem_concat(LemVal a, LemVal b) {
   }
   {
     size_t na = a.v.seq->len, nb = b.v.seq->len, capacity;
-    LemVal r = lem_mk_list(0u, NULL);
+    LemVal r;
+    /* The empty list is an identity. Returning the existing header preserves
+       value semantics: any later append transfers its spare capacity once. */
+    if (na == 0u) return b;
+    if (nb == 0u) return a;
+    r = lem_mk_list(0u, NULL);
     if (nb > SIZE_MAX / sizeof(LemVal) || na > SIZE_MAX / sizeof(LemVal) - nb) {
       fprintf(stderr, "lemmy0: list too large\n"); exit(2);
     }

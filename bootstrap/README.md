@@ -86,3 +86,6 @@ is known, its temporary storage is reused for token adaptation and AST work.
 Caller-owned source and AST values remain outside that checkpoint.
 `bootstrap_scopes.demand` exercises translation with a 112 MiB arena cap and
 the same 250 ms CPU budget, and checks retained results across later parses.
+
+`bootstrap_lists.demand` checks empty-list concatenation and shared-prefix
+appends under the same arena and CPU limits before the full demand suite.
