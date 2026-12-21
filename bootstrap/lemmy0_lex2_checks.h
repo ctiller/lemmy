@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 17 ?
+  if (system(mode == 18 ?
+      "(./build/lemmy2-definitions-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 17 ?
       "(./build/lemmy2-data-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 16 ?
@@ -695,6 +698,70 @@ LemVal lem_demand_fn_read_data_lemmy2(LemVal source) {
     }
     values[2] = lem_mk_enum(lem_intern_sym(tag), arity, args);
     nodes[i] = mk_rec_pairs("DataSyntaxNode", 3u, fields, values);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)written, nodes));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(nodes);
+  return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_definition_lemmy2(LemVal source) {
+  static const char *const fields[] = {"begin", "end", "syntax"};
+  static const char *const tags[] = {
+    "DefinitionSyntax.Definition", "DefinitionSyntax.Shell", "DefinitionSyntax.Parameter",
+    "DefinitionSyntax.ReturnType", "DefinitionSyntax.Effects", "DefinitionSyntax.Requires",
+    "DefinitionSyntax.Ensures", "DefinitionSyntax.Decreases", "DefinitionSyntax.Body"
+  };
+  LemVal result[3], *nodes = NULL;
+  uint64_t count, written, i, previous = 0;
+  FILE *fp;
+  int code;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 18, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &written) || written < 3 || written > count ||
+      written > SIZE_MAX / sizeof(*nodes)) goto invalid;
+  nodes = (LemVal *)malloc((size_t)written * sizeof(*nodes));
+  if (!nodes) goto invalid;
+  for (i = 0; i < written; i++) {
+    uint64_t f[8], j;
+    LemVal values[3], args[3];
+    size_t arity;
+    for (j = 0; j < 8; j++) if (!lex2_word(fp, &f[j])) goto invalid;
+    if (f[0] < 1 || f[0] > 9 || f[1] >= f[2] || f[2] > count ||
+        f[3] > f[4] || f[4] > count || f[5] > f[6] || f[6] > count || f[7] > 1 ||
+        (i ? f[0] < 3 || f[1] < previous : f[0] > 2 || f[1] || f[2] != count)) goto invalid;
+    previous = i ? f[2] : 0;
+    values[0] = lem_mk_u64(f[1]); values[1] = lem_mk_u64(f[2]);
+    if (f[0] <= 2) {
+      if (f[3] >= f[4] || f[4] != f[5]) goto invalid;
+      arity = 3;
+      args[0] = lem_mk_bool((int)f[7]); args[1] = lex2_range(f[3], f[4]);
+      args[2] = lex2_range(f[5], f[6]);
+    } else if (f[0] == 3) {
+      if (f[3] != f[1] + f[7] || f[4] != f[3] + 1u ||
+          f[5] != f[4] + 1u || f[6] != f[2]) goto invalid;
+      arity = 3;
+      args[0] = lem_mk_bool((int)f[7]); args[1] = lem_mk_u64(f[3]);
+      args[2] = lex2_range(f[5], f[6]);
+    } else {
+      if (f[3] != count || f[4] != count || f[7]) goto invalid;
+      if (f[0] == 9) {
+        if (i + 1u != written || f[2] != count || f[5] != f[1] + 1u || f[6] != count - 1u) goto invalid;
+      } else if (f[5] != f[1] + (f[0] == 4 ? 0u : 1u) || f[6] != f[2]) goto invalid;
+      arity = 1;
+      args[0] = lex2_range(f[5], f[6]);
+    }
+    values[2] = lem_mk_enum(lem_intern_sym(tags[f[0] - 1u]), arity, args);
+    nodes[i] = mk_rec_pairs("DefinitionSyntaxNode", 3u, fields, values);
   }
   if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
   result[0] = lem_mk_some(lem_mk_list((size_t)written, nodes));

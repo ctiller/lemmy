@@ -875,3 +875,30 @@ names, malformed declarations, and 256-field storage growth. The adapter uses
 the same 100 ms CPU guard as other grammar-based frontend checks; 20 ms remains
 the target. Surface definitions, statements, elaboration, evidence checking,
 and lowering remain before this becomes a `lemmy2` compiler executable.
+
+`definitions.lemmy1` constructs signatures for complete `.def_decl` and
+`.shell_decl` inputs. Named `DefinitionNode` rows retain the declaration name,
+static header, ordered parameters and their `mut` flags, return-type term,
+contracts, and final body. Static headers, terms, and body interiors remain
+ranges in the effective token view; statement construction and elaboration
+remain separate work. Dotted definition names and sigiled parameter names
+retain their original tokens. Newlines preceding a body do not extend a
+return-type or contract range.
+
+`@definition.parse` has the same borrowed input and parser-storage arguments
+as `@data.parse`. Its scratch and output each require `count+1` aligned rows
+of eight `iptr` words, disjoint from each other and all other writable regions.
+It returns `(status, node_count)`, with 0 for success, 1/2 for recognizer
+exhaustion/configuration failure, 5 for syntax rejection, and 6 for multiple
+complete signature or parameter boundaries. Discard nodes on failure. The
+implementation allocates nothing and makes no external calls. A suffix pass
+over completed grammar calls preserves quantified parameter types and clause
+order without selecting expression grouping.
+
+The [signature demands](../../lemmyi/check/bootstrap_lemmy2_definitions.demand)
+check exact nodes, contracts, names, physical line boundaries, malformed input,
+and storage beyond small fixed buffers through an effect-declared observer.
+The observer has the existing 100 ms CPU guard; 20 ms remains the target.
+Explicit effect rows currently expose the recorded
+[result-term/row ambiguity](../../docs/findings/definition-effect-row-boundary.md)
+and return status 6. The builder does not choose a contract resolution.
