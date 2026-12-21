@@ -1,7 +1,7 @@
 # Stage 2 implementation
 
-The scanner, delimiter reader, and machine-type index start the frontend specified in
-[§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+The scanner, delimiter reader, machine-type index, and initializer index start
+the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
 yet: declaration/expression parsing, elaboration, evidence checking, and
 lowering remain to implement.
@@ -135,4 +135,41 @@ effect declarations, input-size limit, and CPU guard of the other adapters.
 ```sh
 make build/lemmy2-types-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_types.demand
+```
+
+`initializers.lemmy1` indexes `.core_const_init` and `.core_global_init` in
+one reverse pass. `@init.index(count, kinds, spans, text, mates, tags, nodes)`
+uses the same balanced, normalized input view as the type pass. Shared token
+access lives in `tokens.lemmy1`; neither pass allocates or interacts with the
+external system. This is syntax only: literal range checks, symbol resolution,
+and conformance to an expected machine type remain for elaboration.
+
+The caller supplies disjoint output regions: one tag byte and five aligned
+`iptr` words per token, also disjoint from the input. All regions must fit the
+target address space. Tags 1–13 denote zero, null, true, false, integer,
+negative integer, float, negative float, string, symbol, struct, array, and
+vector; tag zero means no initializer starts there. The five fields are
+exclusive end, first child, next sibling, literal token, and constant flag.
+Absent links are `count`. The constant flag is one exactly when the valid
+initializer contains no symbol reference, distinguishing the two productions.
+Leaf literal references point to the value token (after the optional minus);
+aggregate literal references are absent. Fields of zero-tag nodes are unspecified.
+Ignore the selected root's sibling link, which can belong to an enclosing
+initializer. A nonzero root ending at `count` consumes the whole view.
+
+Aggregate lists are nonempty. Their child links are committed only after the
+whole candidate validates. Children are indexed before their parents; lists
+skip entire child spans. The pass uses fixed-size scratch and no recursive
+calls, with linear work in token count and storage reusable for the next file.
+
+The [initializer demands](../../lemmyi/check/bootstrap_lemmy2_initializers.demand)
+compare both classifications with the shared grammar, inspect literal and
+child links, and exercise deep and wide aggregates. The adapter shares the
+other syntax adapter's input limit, effects, CPU/wall guards, and exit codes.
+Successful output is a little-endian 64-bit token count followed by a tag byte
+and five 64-bit fields per token.
+
+```sh
+make build/lemmy2-initializers-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_initializers.demand
 ```
