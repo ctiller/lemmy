@@ -74,14 +74,20 @@ Core layouts with packing and field alignment preserved. Type-position
 indexing preserves unrelated labels, opcodes, and symbols with the same name;
 record fields can name later declarations. Integer field assignments such as
 `%row.kind = %kind` use record identities established by raw `alloca Record`
-or `elemptr [N × Record]`. Definitions and type sites have file lifetime;
-pointer identities are scoped to their declaring function. Unknown fields,
+or `elemptr [N × Record]`. A pointer binding such as
+`let %field : ptr = %row.kind` lowers to the named field's address, as
+specified by [§2.2](../docs/spec/02-provenance-and-places.md) and
+[§8.4](../docs/spec/08-codebase-and-bootstrap.md); reading its value still
+requires an explicit `load`. Grouped projections allow continuation newlines. This works for any
+field type, including aggregates, and introduces no alignment assertion.
+Definitions and type sites have file lifetime; pointer identities are scoped
+to their declaring function. Unknown fields,
 unknown pointee types, duplicate fields, and cyclic layouts are rejected.
 The compiler's program-item writer uses this path.
 
-Includes, enums, record constructors and slots, field-value expressions,
-general pointer type propagation, `match`, and surface calls beyond integer
-signatures with one result remain unimplemented. Record aliases in raw Core
+Includes, enums, record constructors and slots, chained projections,
+general pointer bindings and type propagation, `match`, and surface calls
+beyond integer signatures with one result remain unimplemented. Record aliases in raw Core
 currently cover signatures, globals, and the type operands of `const`,
 `alloca`, `load`, `store`, `fieldptr`, `elemptr`, `extractvalue`, and `insertvalue`.
 Additional type positions in conversions, selects, indirect calls, and

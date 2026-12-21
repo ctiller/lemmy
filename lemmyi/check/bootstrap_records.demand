@@ -285,3 +285,135 @@ demand ["i1", "i8", "i16", "i32", "i64", "i128", "iptr"].all(fun (width : String
     "%row = const Row {null,1}\n%x = extractvalue Row %row, 1\n" ++
     "%packed = const Packed {0,1}\n%y = extractvalue Packed, %packed, 1\n" ++
     "if ((%x == 1) & (%y == 1)) { return(42) } else { return(1) }\n}", 42)) needs 🎲
+
+; Named projections denote addresses (§2.2, §8.4), for every field type.
+; Comparing pointers before initializing a field must not read its contents.
+demand ["i1", "i8", "i16", "i32", "i64", "i128", "iptr", "ptr", "f32", "f64", "[2 × i32]"].all(fun (ty : String) ⇒
+  record_program_exits("struct Row { prefix : i8, value : " ++ ty ++ " }\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n%row = alloca Row\n" ++
+    "let %address : ptr = %row.value\n%expected = fieldptr Row, %row, 1\n" ++
+    "%same = icmp eq ptr %address, %expected\nif %same { return(42) } else { return(1) }\n}", 42)) needs 🎲
+
+; A bound address observes later mutations and supports explicit stores.
+; Its value is neither a snapshot nor an implicitly loaded integer.
+demand record_program_exits("""
+  struct Row { value : i32 }
+  export "main" fn @main() → (i32) {
+  e:
+    %row = alloca Row
+    %row.value = 7
+    let %address : ptr = %row.value
+    %row.value = 19
+    %before = load i32, %address
+    if (%before ≠ 19) { return(1) }
+    store i32 23, %address
+    %raw = fieldptr Row, %row, 0
+    %after = load i32, %raw
+    if (%after ≠ 23) { return(2) }
+    return((%before + %after))
+  }
+""", 42) needs 🎲
+
+; Explicit field alignment and packed-parent placement determine the address.
+; The subsequent load states its alignment separately.
+demand record_program_exits("""
+  struct Row { small : i8, value : i32 @align(16) }
+  packed struct Outer { prefix : i8, rows : [2 × Row] }
+  export "main" fn @main() → (i32) {
+  e:
+    %outer = alloca Outer
+    %rows = fieldptr Outer, %outer, 1
+    %row = elemptr [2 × Row], %rows, 1
+    let %address : ptr = %row.value
+    %raw = ptradd %outer, 49
+    %same = icmp eq ptr %address, %raw
+    if (!%same) { return(1) }
+    store i32 42, %raw, align 1
+    %value = load i32, %address, align 1
+    return(%value)
+  }
+""", 42) needs 🎲
+
+; Aggregate fields remain addressable without an implicit aggregate load.
+demand record_program_exits("""
+  struct Row { prefix : i8, values : [2 × i32] }
+  export "main" fn @main() → (i32) {
+  e:
+    %row = alloca Row
+    let %values : ptr = %row.values
+    %second = elemptr [2 × i32], %values, 1
+    store i32 42, %second
+    %raw = ptradd %row, 8
+    %value = load i32, %raw
+    return(%value)
+  }
+""", 42) needs 🎲
+
+; Pointer identity is function-local and independent of textual block order.
+demand record_program_exits("""
+  struct A { value : i32, other : i8 }
+  struct B { other : i8, value : i32 }
+  fn @first() → (i32) {
+  e:
+    %row = alloca A
+    %row.value = 17
+    let %address : ptr = %row.value
+    %value = load i32, %address
+    return(%value)
+  }
+  export "main" fn @main() → (i32) {
+  e:
+    jmp init
+  done:
+    let %address : ptr = %row.value
+    %value = load i32, %address
+    return((%value + @first()))
+  init:
+    %row = alloca B
+    %row.value = 25
+    jmp done
+  }
+""", 42) needs 🎲
+
+; Grouping controls projection continuation; anchors do not change identity.
+demand ["%row\n.value", "%row.\nvalue", "%row ⚓tag . value"].all(fun (expr : String) ⇒
+  record_program_exits("struct Row { value : i32 }\nexport \"main\" fn @main() → (i32) {\ne:\n" ++
+    "%row = alloca Row\n%row.value = 42\nlet %address : ptr = ((" ++ expr ++ "))\n" ++
+    "%value = load i32, %address\nreturn(%value)\n}", 42)) needs 🎲
+
+demand [
+  "fn @f(%row : ptr) → () { e: let %address : ptr = %row.value\nret() }",
+  "fn @f() → () { e: %row = alloca Row\nlet %address : ptr = %row.missing\nret() }",
+  "fn @f() → () { e: %row = alloca Row\nlet %address : ptr = %row\n.value\nret() }",
+  "fn @f() → () { e: %row = alloca Row\nlet %address : ptr = %row.\nvalue\nret() }",
+  "fn @f() → () { e: %row = alloca Row\nlet %address : ptr = %row.value.other\nret() }",
+  "fn @f() → (i32) { e: %row = alloca Row\nreturn(%row.value) }",
+  "fn @f() → () { e: %row = alloca Row\nlet %value : i32 = %row.value\nret() }"
+].all(fun (body : String) ⇒ @lower_lemmy1_quick("struct Row { value : i32 }\n" ++ body).2 == 1) needs 🎲
+
+; Wide ordinals, repeated bindings, and output growth retain field identity.
+; Every bound address participates in the final accumulated result.
+demand (let fields = List.range(16).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ", ") ++ "f" ++ String.fromBytes([97+i]) ++ " : i32", "")
+  let body = List.range(128).foldl(fun (s : String, i : Nat) ⇒
+    let n = String.fromBytes([97 + i / 26, 97 + i mod 26])
+    s ++ "let %a" ++ n ++ " : ptr = %row.fp\n" ++
+    "%v" ++ n ++ " = load i32, %a" ++ n ++ "\n" ++
+    "%n" ++ n ++ " = add i32 %v" ++ n ++ ", 1\n" ++
+    "store i32 %n" ++ n ++ ", %a" ++ n ++ "\n", "")
+  record_program_exits("struct Wide { " ++ fields ++ " }\nexport \"main\" fn @main() → (i32) {\ne:\n" ++
+    "%row = alloca Wide\n%row.fp = 0\n" ++ body ++
+    "let %last : ptr = %row.fp\n%value = load i32, %last\nreturn((%value - 86))\n}", 42)) needs 🎲
+
+; Independent byte offsets check the target-sized field and array stride.
+demand [32,64].all(fun (width : Nat) ⇒
+  let lowered = @lower_lemmy1_quick("struct Row { prefix : i8, value : iptr }\n" ++
+    "export \"main\" fn @main() → (i32) {\ne:\n%rows = alloca [2 × Row]\n" ++
+    "%row = elemptr [2 × Row], %rows, 1\nlet %address : ptr = %row.value\n" ++
+    "%raw = ptradd %rows, " ++ (if width == 32 then "12" else "24") ++ "\n" ++
+    "%same = icmp eq ptr %address, %raw\nif %same { return(42) } else { return(1) }\n}")
+  lowered.2 == 0 ∧ (match @parse_core(width, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99({ default_x86_64_tcfg() with ptr_width := width }, prog, []) ==
+      ([], Status.Exited(42))
+  })) needs 🎲
