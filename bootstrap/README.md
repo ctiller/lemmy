@@ -9,8 +9,9 @@ with numeric literals, SSA references, or explicitly parenthesized integer
 arithmetic or nested calls, plus `*%p = value` assignments to
 previously declared integer slots in the same function. Inside explicit Core
 blocks it also lowers nested `if`/`else`, `while`, `break`, `continue`, and
-`return`. Conditions currently accept boolean SSA references or `true`/`false`;
-integer return arguments support the same grouped expressions and calls, using
+`return`. Conditions accept grouped `i1` expressions and calls; loop conditions are
+re-evaluated at the header on each iteration.
+Integer return arguments support the same grouped expressions and calls, using
 the enclosing function’s result types. Other return arguments remain Core
 operands. Raw Core can be mixed with
 these statements, and untouched source spans are preserved.
@@ -27,8 +28,8 @@ and contiguous dotted symbol names. The unresolved
 is recorded separately.
 
 Includes, named types, field assignments, general pointer type lookup,
-`match`, comparison expressions, calls beyond integer signatures with one
-result, and expressions in conditions remain unimplemented. Always pass the output
+`match`, comparison expressions, and calls beyond integer signatures with one
+result remain unimplemented. Always pass the output
 through `lemmy0` to parse and validate the resulting Core program.
 
 For a source file using the supported subset:
@@ -50,6 +51,7 @@ the regression demands declare their effects explicitly.
 `make check` runs executable demands, including
 [the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
 [the control checks](../lemmyi/check/bootstrap_control.demand),
+[the condition checks](../lemmyi/check/bootstrap_conditions.demand),
 [the expression checks](../lemmyi/check/bootstrap_expressions.demand),
 [the call checks](../lemmyi/check/bootstrap_calls.demand),
 [the return checks](../lemmyi/check/bootstrap_returns.demand), and

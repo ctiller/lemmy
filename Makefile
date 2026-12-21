@@ -30,7 +30,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_scalar.demand \
 	lemmyi/check/bootstrap_speed.demand \
 	lemmyi/check/bootstrap_returns.demand \
-	lemmyi/check/bootstrap_scopes.demand
+	lemmyi/check/bootstrap_scopes.demand \
+	lemmyi/check/bootstrap_conditions.demand
 
 .PHONY: all check check-streams clean
 
