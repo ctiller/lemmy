@@ -22,6 +22,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_build.demand \
 	lemmyi/check/bootstrap_budgets.demand \
 	lemmyi/check/bootstrap_allocations.demand \
+	lemmyi/check/bootstrap_native_stack.demand \
 	lemmyi/check/bootstrap_lexer.demand \
 	lemmyi/check/bootstrap_literals.demand \
 	lemmyi/check/bootstrap_lemmy1.demand \

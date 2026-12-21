@@ -48,8 +48,9 @@ static inline uint64_t c99_next_addr(const void *aligned_p, size_t sz, size_t al
   return (uint64_t)(uintptr_t)aligned_p;
 }
 
-static inline int c99_try_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
-                                  void *raw, int wr, int mapped) {
+static inline int c99_try_reg_alloc_at(uint64_t base, uint8_t *ptr, size_t size,
+                                     void *raw, int wr, int mapped,
+                                     size_t *index) {
   size_t i;
   if (!base || !ptr) return 0;
   for (i = 0; i < c99_nallocs; i++) if (!c99_allocs[i].live) break;
@@ -68,7 +69,13 @@ static inline int c99_try_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
   c99_allocs[i].writable = wr;
   c99_allocs[i].is_mapped = mapped;
   c99_allocs[i].live = 1;
+  if (index) *index = i;
   return 1;
+}
+
+static inline int c99_try_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
+                                  void *raw, int wr, int mapped) {
+  return c99_try_reg_alloc_at(base, ptr, size, raw, wr, mapped, NULL);
 }
 
 static inline void c99_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
@@ -127,5 +134,94 @@ static inline void c99_free_allocas(void **items, size_t count) {
   }
   free(items);
 }
+
+#ifndef LEM_PTHREADS
+/* Native scalar frames nest synchronously. Their allocas share reusable byte
+   chunks and an ownership stack, independent of boxed-value arena collection.
+   Registry entries remain separate allocations: adjacency never widens bounds.
+   A mark restores both storage and liveness, including after nested calls. */
+typedef struct C99StackChunk {
+  struct C99StackChunk *next;
+  uint8_t *data;
+  size_t capacity, used;
+} C99StackChunk;
+
+typedef struct {
+  C99StackChunk *chunk;
+  size_t used, entries;
+} C99StackMark;
+
+static C99StackChunk *c99_stack_chunks, *c99_stack_current;
+static size_t *c99_stack_entries;
+static size_t c99_stack_count, c99_stack_capacity;
+
+static inline C99StackMark c99_stack_mark(void) {
+  C99StackMark mark;
+  mark.chunk = c99_stack_current;
+  mark.used = mark.chunk ? mark.chunk->used : 0u;
+  mark.entries = c99_stack_count;
+  return mark;
+}
+
+static inline void c99_stack_restore(C99StackMark mark) {
+  while (c99_stack_count > mark.entries)
+    c99_allocs[c99_stack_entries[--c99_stack_count]].live = 0;
+  c99_stack_current = mark.chunk;
+  if (mark.chunk) mark.chunk->used = mark.used;
+}
+
+static inline uint64_t c99_stack_alloc(uint64_t size, uint64_t align) {
+  C99StackChunk *chunk = c99_stack_current;
+  size_t bytes, needed, padding = 0, index;
+  uint8_t *ptr;
+  uint64_t base;
+  if (size > SIZE_MAX || !align || align > SIZE_MAX ||
+      (align & (align - 1u))) goto failure;
+  bytes = size ? (size_t)size : 1u;
+  if (bytes > SIZE_MAX - ((size_t)align - 1u)) goto failure;
+  needed = bytes + (size_t)align - 1u;
+  if (chunk)
+    padding = (size_t)(-(uintptr_t)(chunk->data + chunk->used) &
+                       (uintptr_t)(align - 1u));
+  if (!chunk || padding > chunk->capacity - chunk->used ||
+      bytes > chunk->capacity - chunk->used - padding) {
+    C99StackChunk **next = chunk ? &chunk->next : &c99_stack_chunks;
+    if (!*next) {
+      *next = (C99StackChunk *)calloc(1u, sizeof(**next));
+      if (!*next) goto failure;
+    }
+    chunk = *next;
+    if (chunk->capacity < needed) {
+      size_t capacity = chunk->capacity ? chunk->capacity : 65536u;
+      uint8_t *grown;
+      while (capacity < needed) {
+        if (capacity > SIZE_MAX / 2u) { capacity = needed; break; }
+        capacity *= 2u;
+      }
+      grown = (uint8_t *)realloc(chunk->data, capacity);
+      if (!grown) goto failure;
+      chunk->data = grown;
+      chunk->capacity = capacity;
+    }
+    chunk->used = 0;
+    c99_stack_current = chunk;
+    padding = (size_t)(-(uintptr_t)chunk->data & (uintptr_t)(align - 1u));
+  }
+  ptr = chunk->data + chunk->used + padding;
+  chunk->used += padding + bytes;
+  memset(ptr, 0, (size_t)size);
+  base = c99_next_addr(ptr, (size_t)size, (size_t)align);
+  if (!c99_try_reg_alloc_at(base, ptr, (size_t)size, NULL, 1, 0, &index))
+    goto failure;
+  if (c99_stack_count == c99_stack_capacity)
+    c99_stack_entries = (size_t *)c99_grow(c99_stack_entries,
+      &c99_stack_capacity, sizeof(*c99_stack_entries));
+  c99_stack_entries[c99_stack_count++] = index;
+  return base;
+failure:
+  fprintf(stderr, "lemmy0: cannot allocate Core stack storage\n");
+  exit(2);
+}
+#endif
 
 #endif

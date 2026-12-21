@@ -108,9 +108,16 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
   LemVal rs = lem_rec_get(fn, lem_intern_sym("results"));
   LemVal blocks = lem_rec_get(fn, lem_intern_sym("blocks"));
   size_t i, j, k;
+  int has_alloca = 0;
+  for (i = 0; i < blocks.v.seq->len; i++) {
+    LemVal ins = lem_rec_get(blocks.v.seq->items[i], lem_intern_sym("instrs"));
+    for (j = 0; j < ins.v.seq->len; j++)
+      if (!strcmp(lem_sym_str(ins.v.seq->items[j].v.en->var_sym), "Instr.Alloca"))
+        has_alloca = 1;
+  }
   fputs("static void nfn_", fp); emit_c_ident(fp, lem_sym_str(name.v.sym));
-  fputs("(const uint64_t *args, uint64_t *rets) {\n(void)args; (void)rets;\n"
-        "void **allocas = NULL; size_t nallocas = 0, capacity = 0; (void)capacity;\n", fp);
+  fputs("(const uint64_t *args, uint64_t *rets) {\n(void)args; (void)rets;\n", fp);
+  if (has_alloca) fputs("C99StackMark stack_mark = c99_stack_mark();\n", fp);
   for (i = 0; i < ps.v.seq->len; i++) {
     LemVal n = lem_rec_get(ps.v.seq->items[i], lem_intern_sym("name"));
     fputs("uint64_t ", fp); native_reg(fp, n); fprintf(fp, " = args[%luu]; (void)", (unsigned long)i);
@@ -193,11 +200,9 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
         uint64_t align = lem_big_to_u64(lem_fn_type_align(lem_mk_u64(pw), a[1]).v.big);
         uint64_t override = lem_big_to_u64(a[2].v.big);
         if (override > align) align = override;
-        fprintf(fp, "{ void *raw = calloc(1u, %luu); uintptr_t p = ((uintptr_t)raw + %luu) & ~(uintptr_t)%luu;\n",
-          (unsigned long)(size + align), (unsigned long)(align - 1u), (unsigned long)(align - 1u));
-        fprintf(fp, "uint64_t addr = c99_next_addr((const void *)p, %luu, %luu);\n", (unsigned long)size, (unsigned long)align);
-        fprintf(fp, "c99_reg_alloc(addr, (uint8_t *)p, %luu, raw, 1, 0);\n", (unsigned long)size);
-        fputs("c99_push_alloca(&allocas, &nallocas, &capacity, raw);\n", fp); native_reg(fp, a[0]); fputs(" = addr; }\n", fp);
+        native_reg(fp, a[0]);
+        fprintf(fp, " = c99_stack_alloc(%luULL, %luULL);\n",
+          (unsigned long)size, (unsigned long)align);
       } else if (!strcmp(op, "Instr.Memcpy")) {
         fputs("c99_native_copy(", fp); native_operand(fp, a[0]); fputs(", ", fp);
         native_operand(fp, a[1]); fputs(", ", fp); native_operand(fp, a[2]); fputs(");\n", fp);
@@ -230,9 +235,11 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
       for (k = 0; k < t[0].v.seq->len; k++) {
         fprintf(fp, "rets[%luu] = ", (unsigned long)k); native_operand(fp, t[0].v.seq->items[k]); fputs(";\n", fp);
       }
-      fputs("c99_free_allocas(allocas, nallocas); return;\n", fp);
+      if (has_alloca) fputs("c99_stack_restore(stack_mark);\n", fp);
+      fputs("return;\n", fp);
     } else {
-      fprintf(fp, "c99_free_allocas(allocas, nallocas); fprintf(stderr, \"STATUS: %s\\n\"); exit(%d);\n",
+      if (has_alloca) fputs("c99_stack_restore(stack_mark);\n", fp);
+      fprintf(fp, "fprintf(stderr, \"STATUS: %s\\n\"); exit(%d);\n",
         !strcmp(tk, "Term.Trap") ? "Trapped" : "Stuck(unreachable)", !strcmp(tk, "Term.Trap") ? 134 : 126);
     }
   }

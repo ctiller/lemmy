@@ -1,0 +1,111 @@
+; Scalar generated frames must reuse host storage across calls while retaining
+; separate allocation bounds and lifetimes. The observation compiles normally,
+; counts malloc/calloc/realloc calls in the generated translation unit, and
+; requires exit 42 with at most 128 such calls. It also probes nested storage,
+; alignment, zero-sized allocations, reuse initialization, and coexistence with
+; mappings and boxed-frame ownership. Execution has the 100 ms CPU guard.
+demand fn @run_c99_stack_reuse(tcfg : TargetConfig, prog : CoreProgram) → (ok : Bool) / { Sys, Alloc, Oom }
+  requires check_program(tcfg, prog)
+  meets 🎲
+
+demand [32,64].all(fun (w : Nat) ⇒
+  let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+  match @parse_core(w, """
+    fn @nested(%parent:ptr) → () {
+    e:
+      %p = alloca [81920 × i8], align 4096
+      %last = ptradd %p, 81919
+      store i8 25, %last
+      %before = load i32, %parent
+      %after = add i32 %before, 1
+      store i32 %after, %parent
+      ret()
+    }
+    fn @iteration(%n:i32) → (i32) {
+    e:
+      %p = alloca i32
+      %buf = alloca [8192 × i8], align 4096
+      store i8 17, %buf
+      store i32 %n, %p
+      call @nested(%p)
+      %saved = load i8, %buf
+      %ok = icmp eq i8 %saved, 17
+      br %ok, good, bad
+    good:
+      %value = load i32, %p
+      ret(%value)
+    bad:
+      ret(0)
+    }
+    export "main" fn @main() → (i32) {
+    e:
+      %keep = alloca i32
+      store i32 42, %keep
+      jmp again(0)
+    again(%n:i32):
+      %result = call @iteration(%n)
+      %expected = add i32 %n, 1
+      %ok = icmp eq i32 %result, %expected
+      br %ok, advance(%expected), bad
+    advance(%next:i32):
+      %done = icmp eq i32 %next, 1000
+      br %done, finish, again(%next)
+    finish:
+      %saved = load i32, %keep
+      ret(%saved)
+    bad:
+      ret(1)
+    }
+  """) {
+    none ⇒ false
+    some(prog) ⇒ check_program(tcfg, prog) ∧ @run_c99_stack_reuse(tcfg, prog)
+  }) needs 🎲
+
+; Every execution of an alloca inside a loop retains distinct live storage
+; until return. Keep a linked chain across chunk and registry growth, then
+; walk every link after a nested call has returned.
+demand [32,64].all(fun (w : Nat) ⇒
+  let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+  match @parse_core(w, """
+    fn @nested() → () {
+    e:
+      %p = alloca [81920 × i8], align 4096
+      store i32 99, %p
+      ret()
+    }
+    export "main" fn @main() → (i32) {
+    e:
+      jmp allocate(0,null)
+    allocate(%n:i32,%previous:ptr):
+      %p = alloca [1024 × i8], align 64
+      store ptr %previous, %p
+      %vp = ptradd %p, 8
+      store i32 %n, %vp
+      %next = add i32 %n, 1
+      %done = icmp eq i32 %next, 300
+      br %done, ready(%p), allocate(%next,%p)
+    ready(%last:ptr):
+      call @nested()
+      jmp inspect(%last,300)
+    inspect(%q:ptr,%remaining:i32):
+      %want = sub i32 %remaining, 1
+      %value_ptr = ptradd %q, 8
+      %got = load i32, %value_ptr
+      %ok = icmp eq i32 %got, %want
+      br %ok, advance(%q,%want), bad
+    advance(%current:ptr,%left:i32):
+      %prior = load ptr, %current
+      %empty = icmp eq i32 %left, 0
+      br %empty, finish(%prior), inspect(%prior,%left)
+    finish(%end:ptr):
+      %nil = icmp eq ptr %end, null
+      br %nil, good, bad
+    good:
+      ret(42)
+    bad:
+      ret(1)
+    }
+  """) {
+    none ⇒ false
+    some(prog) ⇒ check_program(tcfg, prog) ∧ @run_c99_stack_reuse(tcfg, prog)
+  }) needs 🎲

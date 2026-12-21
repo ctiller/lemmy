@@ -117,6 +117,15 @@ access still checks the allocation registry. Single-threaded access caches regis
 liveness and bounds on every hit. Aggregates, i128, unsupported operators and pthread
 execution retain the general emitter. `-DLEM_BOXED_CORE` selects general frames
 for comparison.
+Scalar-frame stack allocations use reusable byte chunks and a separate ownership
+stack. Each call checkpoints that storage and releases its allocation-registry
+entries on return; loops retain distinct allocations until their frame ends.
+Each allocation keeps its own bounds, alignment, and zero initialization.
+Chunks grow as needed and retain capacity for reuse. Mappings and boxed-frame
+allocations keep their separate ownership. The
+[`bootstrap_native_stack.demand`](../lemmyi/check/bootstrap_native_stack.demand)
+checks nested and loop allocations at both pointer widths, with a host-allocation
+bound and the existing 100 ms CPU guard.
 These sampled and executable checks are bootstrap evidence, not Stage 3 proofs.
 
 Known failing contract regressions live beside the executable checks but are
