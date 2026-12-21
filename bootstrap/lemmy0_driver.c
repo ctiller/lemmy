@@ -3583,6 +3583,8 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_run_c99_stream(LemVal t, LemVal p, LemVal i, LemVal m, LemVal f) { (void)t; (void)p; (void)i; (void)m; (void)f; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_bounded(LemVal t, LemVal p, LemVal a, LemVal n) { (void)t; (void)p; (void)a; (void)n; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_parallel_outputs(void) { return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_run_c99_map_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_run_c99_registry_failure(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
 
   fputs(
     "static inline LemVal c99_bits(uint64_t bw, uint64_t u) {\n"
@@ -3610,35 +3612,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     "  }\n"
     "  return opt.v.en->args[0];\n"
     "}\n"
-    "typedef struct { uint64_t base; uint8_t *ptr; size_t size; void *raw; int writable; int is_mapped; int live; } C99Alloc;\n"
-    "static C99Alloc c99_allocs[4096];\n"
-    "static size_t c99_nallocs = 0;\n"
-    "static uint64_t c99_vbase32 = 0x10000ULL;\n"
-    "static inline uint64_t c99_next_addr(const void *aligned_p, size_t sz, size_t al) {\n"
-    "  if (C99_PW == 32ULL) {\n"
-    "    uint64_t mal = (al > 8u) ? (uint64_t)al : 8ULL;\n"
-    "    uint64_t vb = (c99_vbase32 + (mal - 1ULL)) & ~(mal - 1ULL);\n"
-    "    c99_vbase32 = vb + ((sz > 0u) ? (uint64_t)sz : 1ULL) + 64ULL;\n"
-    "    return vb;\n"
-    "  }\n"
-    "  return (uint64_t)(uintptr_t)aligned_p;\n"
-    "}\n"
-    "static inline void c99_reg_alloc(uint64_t base, uint8_t *ptr, size_t size, void *raw, int wr, int mapped) {\n"
-    "  if (c99_nallocs < 4096u) {\n"
-    "    c99_allocs[c99_nallocs].base = base; c99_allocs[c99_nallocs].ptr = ptr; c99_allocs[c99_nallocs].size = size;\n"
-    "    c99_allocs[c99_nallocs].raw = raw; c99_allocs[c99_nallocs].writable = wr;\n"
-    "    c99_allocs[c99_nallocs].is_mapped = mapped; c99_allocs[c99_nallocs].live = 1;\n"
-    "    c99_nallocs++;\n"
-    "  }\n"
-    "}\n"
-    "static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {\n"
-    "  size_t i;\n"
-    "  for (i = 0; i < c99_nallocs; i++) {\n"
-    "    if (c99_allocs[i].live && addr >= c99_allocs[i].base && addr + sz >= addr && addr + sz <= c99_allocs[i].base + c99_allocs[i].size)\n"
-    "      return &c99_allocs[i];\n"
-    "  }\n"
-    "  return NULL;\n"
-    "}\n", fp);
+    "#include \"bootstrap/lemmy0_core_alloc.h\"\n", fp);
   fputs(
     "static inline void c99_load_mem(uint64_t addr, LemVal ty, uint64_t req_al, const char *al_err, LemVal *out) {\n"
     "  size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(lem_mk_u64(C99_PW), ty).v.big), i;\n"
@@ -3690,13 +3664,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     "  p = al->ptr + (size_t)(addr - al->base);\n"
     "  for (i = 0; i < bs.v.seq->len; i++) p[i] = (uint8_t)lem_big_to_u64(bs.v.seq->items[i].v.big);\n"
     "}\n"
-    "static inline void c99_free_allocas(void **arr, size_t n) {\n"
-    "  size_t i, j;\n"
-    "  for (i = 0; i < n; i++) {\n"
-    "    for (j = 0; j < c99_nallocs; j++) if (c99_allocs[j].live && c99_allocs[j].raw == arr[i]) c99_allocs[j].live = 0;\n"
-    "    free(arr[i]);\n"
-    "  }\n"
-    "}\n", fp);
+    "\n", fp);
   fputs(
     "typedef void (*C99FnPtr)(const LemVal *, LemVal *);\n"
     "typedef struct { uint64_t addr; const C99FnPtr *fp; int is_c; int is_def; LemVal ptys; LemVal rtys; } C99FnMeta;\n"
@@ -3830,13 +3798,19 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     } else if (strcmp(es, "map") == 0) {
       fprintf(fp,
         "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[0].v.en->args[1]).v.big);\n"
-        "  size_t r = ((size_t)n + 4095u) & ~(size_t)4095u;\n"
+        "  size_t r;\n"
         "  void *raw; uintptr_t mp; uint64_t vb;\n"
         "  if (n <= 0) { fprintf(stderr, \"STATUS: Stuck(bad_map_len)\\n\"); exit(126); }\n"
+        "  _rets[0] = c99_bits(C99_PW, 0ULL);\n"
+        "  if ((uint64_t)n > (uint64_t)SIZE_MAX - 8191u) return;\n"
+        "  r = ((size_t)n + 4095u) & ~(size_t)4095u;\n"
+        "  if (C99_PW == 32ULL && (uint64_t)r >= 0x100000000ULL) return;\n"
         "  raw = calloc(1u, r + 4096u);\n"
+        "  if (!raw) return;\n"
         "  mp = ((uintptr_t)raw + 4095u) & ~(uintptr_t)4095u;\n"
         "  vb = c99_next_addr((const void *)mp, r, 4096u);\n"
-        "  c99_reg_alloc(vb, (uint8_t *)mp, r, raw, 1, 1);\n"
+        "  if (!vb) { free(raw); return; }\n"
+        "  if (!c99_try_reg_alloc(vb, (uint8_t *)mp, r, raw, 1, 1)) { free(raw); return; }\n"
         "  _rets[0] = c99_bits(C99_PW, vb);\n");
     } else if (strcmp(es, "unmap") == 0) {
       fprintf(fp,
@@ -3878,7 +3852,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     fprintf(fp, "static void cfn_");
     emit_c_ident(fp, nm);
     fprintf(fp, "(const LemVal *_args, LemVal *_rets) {\n");
-    fprintf(fp, "  void *_allocas[256]; size_t _nallocas = 0;\n");
+    fprintf(fp, "  void **_allocas = NULL; size_t _nallocas = 0, _alloca_cap = 0; (void)_alloca_cap;\n");
     fprintf(fp, "  int _blk = 0;\n  LemArenaMark _fmark;\n  (void)_args; (void)_rets;\n");
 
     /* Declare all SSA registers in this function */
@@ -4075,7 +4049,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
                   (unsigned long)(sz + al), (unsigned long)(al - 1u), (unsigned long)(al - 1u));
           fprintf(fp, "          uint64_t _vb = c99_next_addr((const void *)_ap, %luu, %luu);\n", (unsigned long)sz, (unsigned long)al);
           fprintf(fp, "          c99_reg_alloc(_vb, (uint8_t *)_ap, %luu, _raw, 1, 0);\n", (unsigned long)sz);
-          fprintf(fp, "          _allocas[_nallocas++] = _raw;\n          r_");
+          fprintf(fp, "          c99_push_alloca(&_allocas, &_nallocas, &_alloca_cap, _raw);\n          r_");
           emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
           fprintf(fp, " = c99_bits(C99_PW, _vb); }\n");
         } else if (strcmp(ivn, "Instr.Load") == 0) {
@@ -4546,7 +4520,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
               }
               fprintf(fp, "        }\n");
             }
-            fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); _nallocas = 0; _blk = 0; break;\n");
+            fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); _allocas = NULL; _nallocas = 0; _alloca_cap = 0; _blk = 0; break;\n");
           } else {
             fprintf(fp, "        { LemVal _ba[%luu];\n", (unsigned long)(bargs.v.seq->len ? bargs.v.seq->len : 1u));
             for (ai = 0; ai < bargs.v.seq->len; ai++) {
@@ -5216,6 +5190,61 @@ static LemVal gen_core_program(uint64_t pw) {
 }
 
 #include "bootstrap/lemmy0_stream_checks.h"
+
+static LemVal run_c99_alloc_failure(LemVal tcfg, LemVal prog, int metadata) {
+  const char *cc = getenv("CC");
+  char command[1024];
+  FILE *fp;
+  if (!cc || !cc[0]) cc = "cc";
+  if (emit_core_to_c99("build/_tmp_map.c", tcfg, prog) != 0) return lem_mk_bool(0);
+  fp = fopen("build/_tmp_map_wrapper.c", "wb");
+  if (!fp) return lem_mk_bool(0);
+  if (metadata) {
+    fputs(
+      "#include <stdlib.h>\n"
+      "static unsigned registry_failures;\n"
+      "static void *registry_realloc(void *, size_t);\n"
+      "#define realloc registry_realloc\n#define main core_main\n"
+      "#include \"_tmp_map.c\"\n#undef main\n#undef realloc\n"
+      "static void *registry_realloc(void *p, size_t n) {\n"
+      "  if (n == 32u * sizeof(C99Alloc) && registry_failures == 0u) {\n"
+      "    registry_failures++; return NULL;\n"
+      "  }\n"
+      "  return realloc(p, n);\n"
+      "}\n"
+      "int main(int argc, char **argv) {\n"
+      "  int status = core_main(argc, argv);\n"
+      "  return status == 0 && registry_failures == 1u ? 0 : 1;\n"
+      "}\n", fp);
+  } else {
+  fputs(
+    "#include <stdlib.h>\n"
+    "static unsigned map_calls;\n"
+    "static void *map_calloc(size_t n, size_t size) {\n"
+    "  if (n == 1u && size == 8192u && ++map_calls == 2u) return NULL;\n"
+    "  return calloc(n, size);\n"
+    "}\n"
+    "#define calloc map_calloc\n#define main core_main\n"
+    "#include \"_tmp_map.c\"\n#undef main\n"
+    "int main(int argc, char **argv) {\n"
+    "  int status = core_main(argc, argv);\n"
+    "  return status == 0 && map_calls == 3u ? 0 : 1;\n"
+    "}\n", fp);
+  }
+  if (fclose(fp) != 0) return lem_mk_bool(0);
+  snprintf(command, sizeof(command),
+    "%s -std=c99 -pedantic -Wall -Wextra -Werror -O0 -I. "
+    "build/_tmp_map_wrapper.c build/lemmyi_gen.o -o build/_tmp_map_bin && ./build/_tmp_map_bin", cc);
+  return lem_mk_bool(system(command) == 0);
+}
+
+LemVal lem_demand_fn_run_c99_map_failure(LemVal tcfg, LemVal prog) {
+  return run_c99_alloc_failure(tcfg, prog, 0);
+}
+
+LemVal lem_demand_fn_run_c99_registry_failure(LemVal tcfg, LemVal prog) {
+  return run_c99_alloc_failure(tcfg, prog, 1);
+}
 
 LemVal lem_demand_fn_bootstrap_parallel_outputs(void) {
   return lem_mk_bool(system("sh bootstrap/check/parallel-generation.sh") == 0);

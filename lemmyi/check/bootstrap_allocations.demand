@@ -1,0 +1,181 @@
+; Compiler buffers must be able to reuse released mappings without exhausting
+; allocation metadata. Also exercise more than the old 4096 simultaneously
+; live entries, and more than the old 256 per-frame stack allocations.
+demand (match @parse_core(64, """
+  extern "map" fn @map(%n : i64) → (ptr)
+  extern "unmap" fn @unmap(%p : ptr, %n : i64) → (i32)
+  fn @stack() → (i32) {
+  entry:
+    jmp allocate(0, null)
+  allocate(%i : i32, %previous : ptr):
+    %p = alloca {ptr, i32}
+    store {ptr, i32} zero, %p
+    %link = fieldptr {ptr, i32}, %p, 0
+    store ptr %previous, %link
+    %value = fieldptr {ptr, i32}, %p, 1
+    store i32 %i, %value
+    %next = add i32 %i, 1
+    %done = icmp eq i32 %next, 5000
+    br %done, inspect(%p, 5000), allocate(%next, %p)
+  inspect(%q : ptr, %remaining : i32):
+    %wanted = sub i32 %remaining, 1
+    %vp = fieldptr {ptr, i32}, %q, 1
+    %v = load i32, %vp
+    %ok = icmp eq i32 %v, %wanted
+    br %ok, advance, fail
+  advance:
+    %prior = load ptr, %q
+    %empty = icmp eq i32 %wanted, 0
+    br %empty, success, inspect(%prior, %wanted)
+  success:
+    ret(42)
+  fail:
+    ret(1)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    jmp again(0)
+  again(%i : i32):
+    %p = call @map(1)
+    %nil = icmp eq ptr %p, null
+    br %nil, fail, use
+  use:
+    store i8 42, %p
+    %byte = load i8, %p
+    %good = icmp eq i8 %byte, 42
+    br %good, release, fail
+  release:
+    %status = call @unmap(%p, 1)
+    %released = icmp eq i32 %status, 0
+    br %released, advance, fail
+  advance:
+    %next = add i32 %i, 1
+    %done = icmp eq i32 %next, 5000
+    br %done, stack, again(%next)
+  stack:
+    %r = call @stack()
+    %r2 = call @stack()
+    %both = and i32 %r, %r2
+    ret(%both)
+  fail:
+    ret(1)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒ @run_c99_bounded(default_x86_64_tcfg(), prog, [], 8388608) == ([], Status.Exited(42))
+})
+  needs 🎲
+
+; Map failure is observable as a null pointer. A failed host allocation must
+; neither register nonexistent storage nor prevent a later successful map.
+; The harness runs the supplied program at both pointer widths and injects a
+; failure into exactly the second map allocation.
+demand fn @run_c99_map_failure(tcfg : TargetConfig, prog : CoreProgram) → (ok : Bool) / { Sys, Alloc, Oom }
+  requires check_program(tcfg, prog)
+  meets 🎲
+
+demand (match @parse_core(w, """
+  extern "map" fn @map(%n : i64) → (ptr)
+  extern "unmap" fn @unmap(%p : ptr, %n : i64) → (i32)
+  export "main" fn @main() → (i32) {
+  entry:
+    %first = call @map(1)
+    %first_nil = icmp eq ptr %first, null
+    br %first_nil, fail, inject
+  inject:
+    store i32 17, %first
+    %second = call @map(1)
+    %second_nil = icmp eq ptr %second, null
+    br %second_nil, recover, fail
+  recover:
+    %third = call @map(1)
+    %third_nil = icmp eq ptr %third, null
+    br %third_nil, fail, check
+  check:
+    store i32 25, %third
+    %a = load i32, %first
+    %b = load i32, %third
+    %sum = add i32 %a, %b
+    %correct = icmp eq i32 %sum, 42
+    br %correct, release, fail
+  release:
+    %u1 = call @unmap(%first, 1)
+    %u3 = call @unmap(%third, 1)
+    %status = or i32 %u1, %u3
+    %ok = icmp eq i32 %status, 0
+    br %ok, success, fail
+  success:
+    ret(0)
+  fail:
+    ret(1)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒
+    let tcfg = if w == 64 then default_x86_64_tcfg()
+               else { default_x86_64_tcfg() with target := Target.SpirV, ptr_width := 32 }
+    @run_c99_map_failure(tcfg, prog)
+})
+  ∀ w ∈ [32, 64]
+  needs 🎲
+
+; A mapping larger than the target address space must fail even on a wider host.
+demand (match @parse_core(32, """
+  extern "map" fn @map(%n : i64) → (ptr)
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = call @map(4294967296)
+    %nil = icmp eq ptr %p, null
+    br %nil, success, fail
+  success:
+    ret(42)
+  fail:
+    ret(1)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒ @run_c99({ default_x86_64_tcfg() with target := Target.SpirV, ptr_width := 32 }, prog, []) == ([], Status.Exited(42))
+})
+  needs 🎲
+
+; Failure to allocate map bookkeeping is still map failure, not process exit.
+; Inject failure into the first registry allocation, then allow recovery.
+demand fn @run_c99_registry_failure(tcfg : TargetConfig, prog : CoreProgram) → (ok : Bool) / { Sys, Alloc, Oom }
+  requires check_program(tcfg, prog)
+  meets 🎲
+
+demand (match @parse_core(w, """
+  extern "map" fn @map(%n : i64) → (ptr)
+  extern "unmap" fn @unmap(%p : ptr, %n : i64) → (i32)
+  export "main" fn @main() → (i32) {
+  entry:
+    %failed = call @map(1)
+    %nil = icmp eq ptr %failed, null
+    br %nil, recover, fail
+  recover:
+    %p = call @map(1)
+    %again_nil = icmp eq ptr %p, null
+    br %again_nil, fail, use
+  use:
+    store i32 42, %p
+    %value = load i32, %p
+    %ok = icmp eq i32 %value, 42
+    br %ok, release, fail
+  release:
+    %result = call @unmap(%p, 1)
+    %released = icmp eq i32 %result, 0
+    br %released, success, fail
+  success:
+    ret(0)
+  fail:
+    ret(1)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒
+    let tcfg = if w == 64 then default_x86_64_tcfg()
+               else { default_x86_64_tcfg() with target := Target.SpirV, ptr_width := 32 }
+    @run_c99_registry_failure(tcfg, prog)
+})
+  ∀ w ∈ [32, 64]
+  needs 🎲

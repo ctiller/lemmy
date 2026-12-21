@@ -19,7 +19,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_streams.demand \
 	lemmyi/check/bootstrap_memory.demand \
 	lemmyi/check/bootstrap_parser.demand \
-	lemmyi/check/bootstrap_build.demand
+	lemmyi/check/bootstrap_build.demand \
+	lemmyi/check/bootstrap_allocations.demand
 
 .PHONY: all check check-streams clean
 
