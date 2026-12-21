@@ -4,13 +4,17 @@
 `lemmy1`. The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
-The current `lemmy1` accepts integer `let` and `slot` declarations initialized
+The current `lemmy1` lowers integer `let` and `slot` declarations initialized
 with numeric literals or SSA references, plus `*%p = value` assignments to
-previously declared integer slots in the same function. It preserves other
-source spans. It does not yet lower includes, named types, field assignments,
-assignments through other pointers, structured control, or nested expressions.
-Always pass its output through `lemmy0` to parse and validate the resulting
-Core program.
+previously declared integer slots in the same function. Inside explicit Core
+blocks it also lowers nested `if`/`else`, `while`, `break`, `continue`, and
+`return`. Conditions currently accept boolean SSA references or `true`/`false`;
+return arguments must already be Core operands. Raw Core can be mixed with
+these statements, and untouched source spans are preserved.
+
+Includes, named types, field assignments, general pointer type lookup,
+`match`, and nested expressions remain unimplemented. Always pass the output
+through `lemmy0` to parse and validate the resulting Core program.
 
 For a source file using the supported subset:
 
@@ -29,7 +33,14 @@ Core programs use the erased external-call boundary; host observations in
 the regression demands declare their effects explicitly.
 
 `make check` runs executable demands, including
-[the lowerer checks](../lemmyi/check/bootstrap_lemmy1.demand) and
+[the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
+[the control checks](../lemmyi/check/bootstrap_control.demand), and
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
 `make check-streams` additionally exercises compiled stream failures.
 These sampled and executable checks are bootstrap evidence, not Stage 3 proofs.
+
+Known failing contract regressions live beside the executable checks but are
+excluded from `DEMAND_SRCS` while their findings remain unresolved. Currently
+[this string/newline demand](../lemmyi/check/known_grammar_string_newline.demand)
+records a defect in the normative continuation predicates; it is not passing
+evidence for the bootstrap.

@@ -1,4 +1,4 @@
-; Hand-written first-rung source, currently lowering integer bindings and slots.
+; Hand-written first-rung lowering for integer bindings, slots, and control.
 ; This is an incremental Stage-1 implementation; other rung-one forms remain.
 ; Input and output are byte streams; the generated Core is checked by lemmy0.
 extern "read" fn @read(%fd : i32, %p : ptr, %n : i64) → (i64)
@@ -20,6 +20,36 @@ global @end : iptr mut = 0
 global @used : iptr mut = 0
 global @source_capacity : iptr mut = 4096
 global @output_capacity : iptr mut = 4096
+global @copied : iptr mut = 0
+global @at_statement : i1 mut = true
+global @paren_depth : iptr mut = 0
+global @square_depth : iptr mut = 0
+global @continues : i1 mut = false
+global @loop_break_used : i1 mut = false
+global @label_counter : iptr mut = 0
+global @label_underscores : iptr mut = 1
+global @underscore : [1 × i8] const = "_"
+global @label_letter : [1 × i8] const = "l"
+global @kw_if : [2 × i8] const = "if"
+global @kw_else : [4 × i8] const = [101, 108, 115, 101]
+global @kw_while : [5 × i8] const = "while"
+global @kw_break : [5 × i8] const = "break"
+global @kw_continue : [8 × i8] const = "continue"
+global @kw_return : [6 × i8] const = "return"
+global @kw_true : [4 × i8] const = "true"
+global @kw_false : [5 × i8] const = "false"
+global @kw_ret : [3 × i8] const = "ret"
+global @kw_jmp : [3 × i8] const = "jmp"
+global @kw_br : [2 × i8] const = "br"
+global @kw_switch : [6 × i8] const = "switch"
+global @kw_trap : [4 × i8] const = "trap"
+global @kw_unreachable : [11 × i8] const = "unreachable"
+global @kw_become : [6 × i8] const = "become"
+global @kw_cold : [5 × i8] const = "@cold"
+global @line : [1 × i8] const = "\n"
+global @label_end : [2 × i8] const = ":\n"
+global @jump_text : [4 × i8] const = "jmp "
+global @branch_text : [3 × i8] const = "br "
 global @kw_let : [3 × i8] const = "let"
 global @kw_slot : [4 × i8] const = "slot"
 global @kw_add : [3 × i8] const = "add"
@@ -740,6 +770,620 @@ bb_fail:
   trap
 }
 
+; A generated label starts with more consecutive underscores than occur
+; anywhere in the input. This makes every generated name fresh, even against
+; later raw Core labels, parameters, and identifiers in other functions.
+fn @prepare_labels() → () {
+bb_entry:
+  %lp = addr @length
+  %length = load iptr, %lp
+  jmp bb_scan(0, 0, 0)
+bb_scan(%at : iptr, %run : iptr, %longest : iptr):
+  %done = icmp eq iptr %at, %length
+  br %done, bb_done, bb_byte
+bb_byte:
+  %b = call @byte(%at)
+  %underscore = icmp eq i8 %b, 95
+  %longer = add iptr %run, 1
+  %next_run = select i1 %underscore, iptr %longer, 0
+  %new_max = icmp ugt iptr %next_run, %longest
+  %maximum = select i1 %new_max, iptr %next_run, %longest
+  %next = add iptr %at, 1
+  jmp bb_scan(%next, %next_run, %maximum)
+bb_done:
+  %prefix = add iptr %longest, 1
+  %slot = addr @label_underscores
+  store iptr %prefix, %slot
+  ret()
+}
+
+fn @fresh_label() → (iptr) {
+bb_entry:
+  %slot = addr @label_counter
+  %old = load iptr, %slot
+  %next = add iptr %old, 1
+  %overflow = icmp eq iptr %next, 0
+  br %overflow, bb_fail, bb_done
+bb_done:
+  store iptr %next, %slot
+  ret(%next)
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @write_label(%id : iptr) → () {
+bb_entry:
+  %count_slot = addr @label_underscores
+  %count = load iptr, %count_slot
+  %under = addr @underscore
+  %letter = addr @label_letter
+  %digits = alloca [32 × i8]
+  jmp bb_prefix(%count)
+bb_prefix(%left : iptr):
+  %done = icmp eq iptr %left, 0
+  br %done, bb_number, bb_under
+bb_under:
+  call @append(%under, 1)
+  %less = sub iptr %left, 1
+  jmp bb_prefix(%less)
+bb_number:
+  call @append(%letter, 1)
+  jmp bb_digit(%id, 32)
+bb_digit(%value : iptr, %end : iptr):
+  %at = sub iptr %end, 1
+  %rem = urem iptr %value, 10
+  %ascii = add iptr %rem, 48
+  %byte = trunc iptr %ascii to i8
+  %p = ptradd %digits, %at
+  store i8 %byte, %p
+  %quotient = udiv iptr %value, 10
+  %last = icmp eq iptr %quotient, 0
+  br %last, bb_write, bb_digit(%quotient, %at)
+bb_write:
+  %length = sub iptr 32, %at
+  call @append(%p, %length)
+  ret()
+}
+
+fn @jump_to(%id : iptr) → () {
+bb_entry:
+  %jump = addr @jump_text
+  %line = addr @line
+  call @append(%line, 1)
+  call @append(%jump, 4)
+  call @write_label(%id)
+  call @append(%line, 1)
+  ret()
+}
+
+fn @label_block(%id : iptr) → () {
+bb_entry:
+  %line = addr @line
+  %end = addr @label_end
+  call @append(%line, 1)
+  call @write_label(%id)
+  call @append(%end, 2)
+  %statement = addr @at_statement
+  %continuation = addr @continues
+  store i1 true, %statement
+  store i1 false, %continuation
+  ret()
+}
+
+fn @is(%wanted : i8) → (i1) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %size = sub iptr %hi, %lo
+  %one = icmp eq iptr %size, 1
+  %byte = call @byte(%lo)
+  %same = icmp eq i8 %byte, %wanted
+  %result = and i1 %one, %same
+  ret(%result)
+}
+
+; Look ahead without consuming: a keyword can also name a raw Core label,
+; including a parameterized or cold label. Never rewrite that label's name.
+fn @is_label() → (i1) {
+bb_entry:
+  %pp = addr @position
+  %bp = addr @begin
+  %ep = addr @end
+  %saved_position = load iptr, %pp
+  %saved_begin = load iptr, %bp
+  %saved_end = load iptr, %ep
+  call @next()
+  %open = call @is(40)
+  br %open, bb_params(1), bb_suffix
+bb_params(%depth : iptr):
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, bb_restore(false), bb_delimiter
+bb_delimiter:
+  %left = call @is(40)
+  %right = call @is(41)
+  %plus = add iptr %depth, 1
+  %minus = sub iptr %depth, 1
+  %after_left = select i1 %left, iptr %plus, %depth
+  %after = select i1 %right, iptr %minus, %after_left
+  %done = icmp eq iptr %after, 0
+  br %done, bb_after_params, bb_params(%after)
+bb_after_params:
+  call @next()
+  jmp bb_suffix
+bb_suffix:
+  %cold = addr @kw_cold
+  %is_cold = call @equal(%cold, 5)
+  br %is_cold, bb_cold, bb_colon
+bb_cold:
+  call @next()
+  jmp bb_colon
+bb_colon:
+  %colon = call @is(58)
+  jmp bb_restore(%colon)
+bb_restore(%result : i1):
+  store iptr %saved_position, %pp
+  store iptr %saved_begin, %bp
+  store iptr %saved_end, %ep
+  ret(%result)
+}
+
+; Track enough raw-Core statement context to avoid treating edge labels or
+; dotted names as surface statements. The shared parser validates emitted Core.
+fn @context_token() → (i1) {
+bb_entry:
+  %paren_slot = addr @paren_depth
+  %square_slot = addr @square_depth
+  %paren = load iptr, %paren_slot
+  %square = load iptr, %square_slot
+  %lp = call @is(40)
+  %rp = call @is(41)
+  %ls = call @is(91)
+  %rs = call @is(93)
+  %paren_plus = add iptr %paren, 1
+  %paren_minus = sub iptr %paren, 1
+  %square_plus = add iptr %square, 1
+  %square_minus = sub iptr %square, 1
+  %paren0 = select i1 %lp, iptr %paren_plus, %paren
+  %paren1 = select i1 %rp, iptr %paren_minus, %paren0
+  %square0 = select i1 %ls, iptr %square_plus, %square
+  %square1 = select i1 %rs, iptr %square_minus, %square0
+  store iptr %paren1, %paren_slot
+  store iptr %square1, %square_slot
+  %colon = call @is(58)
+  %brace = call @is(123)
+  %pzero = icmp eq iptr %paren1, 0
+  %szero = icmp eq iptr %square1, 0
+  %outside = and i1 %pzero, %szero
+  %label = and i1 %colon, %outside
+  %start = or i1 %label, %brace
+  %statement = addr @at_statement
+  store i1 %start, %statement
+  %comma = call @is(44)
+  %equals = call @is(61)
+  %minus = call @is(45)
+  %bar = call @is(124)
+  %a = or i1 %comma, %equals
+  %b = or i1 %minus, %bar
+  %continuation = or i1 %a, %b
+  %continuation_slot = addr @continues
+  store i1 %continuation, %continuation_slot
+  ret(%label)
+}
+
+; Conditions currently use a boolean SSA reference or true/false. General
+; expressions will be lowered at the head, so while re-evaluates them there.
+; This consumes the opening brace but leaves the first body token unread.
+fn @condition() → (iptr, iptr, i1) {
+bb_entry:
+  %pp = addr @position
+  %keyword_end = load iptr, %pp
+  %bp = addr @begin
+  %ep = addr @end
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %same_line = call @same_line(%keyword_end, %lo)
+  %ssa = call @valid_ssa(%lo, %hi)
+  %true_text = addr @kw_true
+  %false_text = addr @kw_false
+  %true = call @equal(%true_text, 4)
+  %false = call @equal(%false_text, 5)
+  %literal = or i1 %true, %false
+  %condition = or i1 %ssa, %literal
+  %valid = and i1 %same_line, %condition
+  br %valid, bb_brace, bb_fail
+bb_brace:
+  call @next()
+  %brace = call @is(123)
+  br %brace, bb_open, bb_fail
+bb_open:
+  call @open_body()
+  ret(%lo, %hi, %true)
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @open_body() → () {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  call @scope_token(%lo, %hi)
+  %copied = addr @copied
+  store iptr %hi, %copied
+  %statement = addr @at_statement
+  %continuation = addr @continues
+  store i1 true, %statement
+  store i1 false, %continuation
+  ret()
+}
+
+fn @branch_to(%lo : iptr, %hi : iptr, %yes : iptr, %no : iptr) → () {
+bb_entry:
+  %branch = addr @branch_text
+  %comma = addr @comma
+  %line = addr @line
+  call @append(%branch, 3)
+  call @span(%lo, %hi)
+  call @append(%comma, 2)
+  call @write_label(%yes)
+  call @append(%comma, 2)
+  call @write_label(%no)
+  call @append(%line, 1)
+  ret()
+}
+
+; An inserted terminator must not manufacture a missing statement separator.
+; Peek at the following token; a closing brace or EOF also ends the statement.
+fn @statement_end() → () {
+bb_entry:
+  %pp = addr @position
+  %bp = addr @begin
+  %ep = addr @end
+  %saved_position = load iptr, %pp
+  %saved_begin = load iptr, %bp
+  %saved_end = load iptr, %ep
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  %close = call @is(125)
+  %same_line = call @same_line(%saved_position, %lo)
+  %newline = xor i1 %same_line, true
+  %end0 = or i1 %eof, %close
+  %end = or i1 %end0, %newline
+  br %end, bb_restore, bb_fail
+bb_restore:
+  store iptr %saved_position, %pp
+  store iptr %saved_begin, %bp
+  store iptr %saved_end, %ep
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @if_control(%break : iptr, %continue : iptr) → (i1) {
+bb_entry:
+  %yes = call @fresh_label()
+  %no = call @fresh_label()
+  %join = call @fresh_label()
+  %lo, %hi, %literal_true = call @condition()
+  call @branch_to(%lo, %hi, %yes, %no)
+  call @label_block(%yes)
+  %then_terminated = call @sequence(true, %break, %continue)
+  %copied_slot = addr @copied
+  %after_then = load iptr, %copied_slot
+  call @next()
+  %else_text = addr @kw_else
+  %has_else = call @equal(%else_text, 4)
+  br %has_else, bb_else, bb_without_else
+bb_without_else:
+  %pp = addr @position
+  store iptr %after_then, %pp
+  call @statement_end()
+  br %then_terminated, bb_no_label, bb_then_jump_no
+bb_then_jump_no:
+  call @jump_to(%no)
+  jmp bb_no_label
+bb_no_label:
+  call @label_block(%no)
+  ret(false)
+bb_else:
+  br %then_terminated, bb_else_label, bb_then_jump_join
+bb_then_jump_join:
+  call @jump_to(%join)
+  jmp bb_else_label
+bb_else_label:
+  call @label_block(%no)
+  call @next()
+  %brace = call @is(123)
+  br %brace, bb_else_body, bb_else_if
+bb_else_body:
+  call @open_body()
+  %else_terminated = call @sequence(true, %break, %continue)
+  jmp bb_join(%else_terminated)
+bb_else_if:
+  %if_text = addr @kw_if
+  %is_if = call @equal(%if_text, 2)
+  br %is_if, bb_nested_if, bb_fail
+bb_nested_if:
+  %nested_terminated = call @if_control(%break, %continue)
+  jmp bb_join(%nested_terminated)
+bb_join(%terminated : i1):
+  call @statement_end()
+  %both = and i1 %then_terminated, %terminated
+  br %both, bb_terminated, bb_falls_through
+bb_falls_through:
+  br %terminated, bb_join_label, bb_else_jump
+bb_else_jump:
+  call @jump_to(%join)
+  jmp bb_join_label
+bb_join_label:
+  call @label_block(%join)
+  ret(false)
+bb_terminated:
+  ret(true)
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @while_control() → (i1) {
+bb_entry:
+  %head = call @fresh_label()
+  %body = call @fresh_label()
+  %end = call @fresh_label()
+  %lo, %hi, %literal_true = call @condition()
+  ; A true loop falls through only via its own breaks. Save this flag
+  ; across nested loops so an inner break cannot open an outer exit.
+  %break_slot = addr @loop_break_used
+  %outer_break = load i1, %break_slot
+  store i1 false, %break_slot
+  call @jump_to(%head)
+  call @label_block(%head)
+  call @branch_to(%lo, %hi, %body, %end)
+  call @label_block(%body)
+  %terminated = call @sequence(true, %end, %head)
+  br %terminated, bb_end, bb_back
+bb_back:
+  call @jump_to(%head)
+  jmp bb_end
+bb_end:
+  call @statement_end()
+  %has_break = load i1, %break_slot
+  store i1 %outer_break, %break_slot
+  %condition_exit = xor i1 %literal_true, true
+  %has_exit = or i1 %condition_exit, %has_break
+  call @label_block(%end)
+  br %has_exit, bb_fallthrough, bb_boundary
+bb_boundary:
+  ; Preserve the condition edge when statements follow: Core checks even
+  ; unreachable blocks for SSA scope. Seal only an otherwise empty exit.
+  %pp = addr @position
+  %bp = addr @begin
+  %ep = addr @end
+  %saved_position = load iptr, %pp
+  %saved_begin = load iptr, %bp
+  %saved_end = load iptr, %ep
+  call @next()
+  %next_begin = load iptr, %bp
+  %next_end = load iptr, %ep
+  %eof = icmp eq iptr %next_begin, %next_end
+  %close = call @is(125)
+  %label = call @is_label()
+  %end0 = or i1 %eof, %close
+  %boundary = or i1 %end0, %label
+  store iptr %saved_position, %pp
+  store iptr %saved_begin, %bp
+  store iptr %saved_end, %ep
+  br %boundary, bb_no_exit, bb_fallthrough
+bb_no_exit:
+  %unreachable = addr @kw_unreachable
+  %line = addr @line
+  call @append(%unreachable, 11)
+  call @append(%line, 1)
+  ret(true)
+bb_fallthrough:
+  ret(false)
+}
+
+; Lower one structured body, or the whole file. Raw Core is copied token for
+; token. Recursion gives each loop its own break/continue destinations.
+fn @sequence(%stop_at_close : i1, %break : iptr, %continue : iptr) → (i1) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %copied_slot = addr @copied
+  %statement_slot = addr @at_statement
+  %continuation_slot = addr @continues
+  jmp bb_scan(0, false)
+bb_scan(%depth : iptr, %terminated : i1):
+  %previous = load iptr, %copied_slot
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  call @span(%previous, %lo)
+  %finished = icmp eq iptr %lo, %hi
+  br %finished, bb_eof, bb_close_check
+bb_eof:
+  %unclosed = icmp ugt iptr %depth, 0
+  %incomplete = or i1 %unclosed, %stop_at_close
+  br %incomplete, bb_fail, bb_done
+bb_done:
+  ret(%terminated)
+bb_close_check:
+  %close = call @is(125)
+  %outer = icmp eq iptr %depth, 0
+  %end_body = and i1 %close, %outer
+  %stop = and i1 %stop_at_close, %end_body
+  br %stop, bb_closed, bb_unmatched_close
+bb_unmatched_close:
+  br %end_body, bb_fail, bb_line
+bb_closed:
+  call @scope_token(%lo, %hi)
+  store iptr %hi, %copied_slot
+  store i1 false, %statement_slot
+  ret(%terminated)
+bb_line:
+  %same_line = call @same_line(%previous, %lo)
+  %paren_slot = addr @paren_depth
+  %square_slot = addr @square_depth
+  %paren = load iptr, %paren_slot
+  %square = load iptr, %square_slot
+  %no_paren = icmp eq iptr %paren, 0
+  %no_square = icmp eq iptr %square, 0
+  %outside = and i1 %no_paren, %no_square
+  %continued = load i1, %continuation_slot
+  %no_continuation = xor i1 %continued, true
+  %line_break = xor i1 %same_line, true
+  %line0 = and i1 %outside, %no_continuation
+  %new_statement = and i1 %line0, %line_break
+  %old_start = load i1, %statement_slot
+  %start = or i1 %old_start, %new_statement
+  store i1 %start, %statement_slot
+  %let_text = addr @kw_let
+  %slot_text = addr @kw_slot
+  %is_let = call @equal(%let_text, 3)
+  %is_slot = call @equal(%slot_text, 4)
+  %binding = or i1 %is_let, %is_slot
+  br %binding, bb_possible_binding, bb_assignment_check
+bb_possible_binding:
+  call @next()
+  %following = load iptr, %bp
+  %first = call @byte(%following)
+  %ssa = icmp eq i8 %first, 37
+  %pp = addr @position
+  store iptr %hi, %pp
+  store iptr %lo, %bp
+  store iptr %hi, %ep
+  br %ssa, bb_binding_check, bb_control_check
+bb_binding_check:
+  br %terminated, bb_fail, bb_binding
+bb_binding:
+  call @binding(%is_slot)
+  jmp bb_consumed(false)
+bb_assignment_check:
+  %star = call @is(42)
+  br %star, bb_assignment_ready, bb_control_check
+bb_assignment_ready:
+  br %terminated, bb_fail, bb_assignment
+bb_assignment:
+  call @assignment()
+  jmp bb_consumed(false)
+bb_control_check:
+  br %start, bb_keywords, bb_ordinary
+bb_keywords:
+  %if_text = addr @kw_if
+  %while_text = addr @kw_while
+  %break_text = addr @kw_break
+  %continue_text = addr @kw_continue
+  %return_text = addr @kw_return
+  %if = call @equal(%if_text, 2)
+  %while = call @equal(%while_text, 5)
+  %is_break = call @equal(%break_text, 5)
+  %is_continue = call @equal(%continue_text, 8)
+  %return = call @equal(%return_text, 6)
+  %control0 = or i1 %if, %while
+  %control1 = or i1 %is_break, %is_continue
+  %control2 = or i1 %control0, %control1
+  %control = or i1 %control2, %return
+  br %control, bb_label_check, bb_raw_terminator
+bb_label_check:
+  %label = call @is_label()
+  br %label, bb_ordinary, bb_control_ready
+bb_control_ready:
+  br %terminated, bb_fail, bb_if_check
+bb_if_check:
+  br %if, bb_if, bb_while_check
+bb_if:
+  %if_terminated = call @if_control(%break, %continue)
+  jmp bb_scan(%depth, %if_terminated)
+bb_while_check:
+  br %while, bb_while, bb_return_check
+bb_while:
+  %while_terminated = call @while_control()
+  jmp bb_scan(%depth, %while_terminated)
+bb_return_check:
+  br %return, bb_return, bb_loop_exit
+bb_return:
+  %ret_text = addr @kw_ret
+  call @append(%ret_text, 3)
+  store iptr %hi, %copied_slot
+  store i1 false, %statement_slot
+  store i1 false, %continuation_slot
+  jmp bb_scan(%depth, true)
+bb_loop_exit:
+  %target = select i1 %is_break, iptr %break, %continue
+  %in_loop = icmp ugt iptr %target, 0
+  br %in_loop, bb_exit, bb_fail
+bb_exit:
+  %break_slot = addr @loop_break_used
+  %previous_break = load i1, %break_slot
+  %has_break = or i1 %previous_break, %is_break
+  store i1 %has_break, %break_slot
+  call @statement_end()
+  call @jump_to(%target)
+  store iptr %hi, %copied_slot
+  store i1 false, %statement_slot
+  store i1 false, %continuation_slot
+  jmp bb_scan(%depth, true)
+bb_raw_terminator:
+  %ret_text2 = addr @kw_ret
+  %jmp_text = addr @kw_jmp
+  %br_text = addr @kw_br
+  %switch_text = addr @kw_switch
+  %trap_text = addr @kw_trap
+  %unreachable_text = addr @kw_unreachable
+  %become_text = addr @kw_become
+  %ret = call @equal(%ret_text2, 3)
+  %jmp = call @equal(%jmp_text, 3)
+  %br = call @equal(%br_text, 2)
+  %switch = call @equal(%switch_text, 6)
+  %trap = call @equal(%trap_text, 4)
+  %unreachable = call @equal(%unreachable_text, 11)
+  %become = call @equal(%become_text, 6)
+  %t0 = or i1 %ret, %jmp
+  %t1 = or i1 %br, %switch
+  %t2 = or i1 %trap, %unreachable
+  %t3 = or i1 %t0, %t1
+  %t4 = or i1 %t2, %become
+  %term = or i1 %t3, %t4
+  %now_terminated = or i1 %terminated, %term
+  jmp bb_copy(%now_terminated)
+bb_ordinary:
+  jmp bb_copy(%terminated)
+bb_copy(%was_terminated : i1):
+  call @scope_token(%lo, %hi)
+  call @span(%lo, %hi)
+  %open = call @is(123)
+  %depth_plus = add iptr %depth, 1
+  %depth_minus = sub iptr %depth, 1
+  %depth0 = select i1 %open, iptr %depth_plus, %depth
+  %depth1 = select i1 %close, iptr %depth_minus, %depth0
+  %new_label = call @context_token()
+  %next_terminated = select i1 %new_label, i1 false, %was_terminated
+  store iptr %hi, %copied_slot
+  jmp bb_scan(%depth1, %next_terminated)
+bb_consumed(%result : i1):
+  %after = load iptr, %ep
+  store iptr %after, %copied_slot
+  store i1 false, %statement_slot
+  store i1 false, %continuation_slot
+  jmp bb_scan(%depth, %result)
+bb_fail:
+  call @fail()
+  trap
+}
+
 export "main" fn @main() → (i32) {
 bb_entry:
   %source_slot = addr @source
@@ -777,50 +1421,9 @@ bb_ready:
   store iptr %total, %lp
   jmp bb_start
 bb_start:
-  %bp = addr @begin
-  %ep = addr @end
-  %let = addr @kw_let
-  %slot_word = addr @kw_slot
-  jmp bb_scan(0)
-bb_scan(%previous : iptr):
-  call @next()
-  %lo = load iptr, %bp
-  %hi = load iptr, %ep
-  call @span(%previous, %lo)
-  %finished = icmp eq iptr %lo, %hi
-  br %finished, bb_flush, bb_keyword
-bb_keyword:
-  %let_binding = call @equal(%let, 3)
-  %slot_binding = call @equal(%slot_word, 4)
-  %binding = or i1 %let_binding, %slot_binding
-  br %binding, bb_possible_binding, bb_possible_assignment
-bb_possible_binding:
-  call @next()
-  %following = load iptr, %bp
-  %fbyte = call @byte(%following)
-  %ssa = icmp eq i8 %fbyte, 37
-  %position_slot = addr @position
-  store iptr %hi, %position_slot
-  br %ssa, bb_bind, bb_ordinary
-bb_bind:
-  call @binding(%slot_binding)
-  %after = load iptr, %ep
-  jmp bb_scan(%after)
-bb_possible_assignment:
-  %token_length = sub iptr %hi, %lo
-  %one = icmp eq iptr %token_length, 1
-  %first = call @byte(%lo)
-  %star = icmp eq i8 %first, 42
-  %deref = and i1 %one, %star
-  br %deref, bb_assign, bb_ordinary
-bb_assign:
-  call @assignment()
-  %assignment_end = load iptr, %ep
-  jmp bb_scan(%assignment_end)
-bb_ordinary:
-  call @scope_token(%lo, %hi)
-  call @span(%lo, %hi)
-  jmp bb_scan(%hi)
+  call @prepare_labels()
+  %terminated = call @sequence(false, 0, 0)
+  jmp bb_flush
 bb_flush:
   %up = addr @used
   %out_slot = addr @output

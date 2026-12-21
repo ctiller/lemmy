@@ -1,0 +1,184 @@
+; Structured control is lowered by the built handwritten first-rung compiler.
+; Conditions here are boolean SSA references or true/false; return arguments
+; are Core operands. General expression lowering is a separate remaining step.
+
+; Inline bodies need an instruction/terminator separator even when the source
+; places its closing brace immediately after the final assignment.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    slot %p:i32=1
+    %condition = icmp eq i32 1, 2
+    if %condition { *%p=7 } else { *%p=42 }
+    %value=load i32, %p
+    return(%value)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Returning arms need no synthetic fall-through; absent and empty arms join.
+; The opening body brace may be on the next line, and else-if may nest.
+demand ["if true { return(42) } else { return(1) }",
+        "if false { return(1) }\nreturn(42)",
+        "if false {} else {}\nreturn(42)",
+        "if false\n{ return(1) }\nelse if false { return(2) } else { return(42) }"].all(
+  fun (body : String) ⇒
+    let lowered = @lower_lemmy1("export \"main\" fn @main() → (i32) {\nentry:\n" ++ body ++ "\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    }))
+  needs 🎲
+
+; Continue returns to the loop header; break leaves the nearest loop.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    slot %p:i32=0
+    while true {
+      %v=load i32, %p
+      %next=add i32 %v, 1
+      *%p=%next
+      while true { break }
+      %done=icmp eq i32 %next, 42
+      if %done { break }
+      continue
+    }
+    %answer=load i32, %p
+    return(%answer)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; A false loop skips its body; a boolean SSA condition reaches a returning body.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    while false { return(1) }
+    %yes=const i1 true
+    while %yes { return(42) }
+    return(2)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Raw branches in an arm stay terminators and may target an outer Core label.
+; Existing names with several underscores cannot collide with generated labels.
+demand (let lowered = @lower_lemmy1("""
+  export "main" fn @main() → (i32) {
+  entry:
+    jmp _l1
+  _l1:
+    %___l3=const i32 42
+    if true { jmp __l2(%___l3) } else { trap }
+  __l2(%value:i32):
+    return(%value)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Return preserves an existing Core operand list, including multiple results.
+demand (let lowered = @lower_lemmy1("""
+  fn @pair(%choose:i1) → (i8, i32) {
+  entry:
+    if %choose { return(7, 35) } else { return(1, 2) }
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %a, %b=call @pair(true)
+    %wide=zext i8 %a to i32
+    %sum=add i32 %wide, %b
+    return(%sum)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Surface keywords can also be raw Core labels and edge targets. A continued
+; edge list is not a new statement, and parameterized cold labels remain intact.
+demand (let source = """
+  export "main" fn @main() → (i32) {
+  entry:
+    br true,
+      return(42),
+      if(1)
+  return(%value:i32) @cold:
+    jmp while(%value)
+  if(%other:i32):
+    jmp break(%other)
+  while(%answer:i32):
+    ret(%answer)
+  break(%bad:i32):
+    jmp continue(%bad)
+  continue(%last:i32):
+    ret(%last)
+  }
+"""
+  @lower_lemmy1(source) == (source, 0))
+  needs 🎲
+
+; Inserting a jump must not turn a missing source separator into valid Core.
+; Closed structured statements likewise need LF before the next statement.
+demand ["while true { break next:\nret(42) }",
+        "while true { continue next:\nret(42) }",
+        "while false {} return(42)",
+        "if true {} return(42)",
+        "if true {} else {} return(42)"].all(
+  fun (body : String) ⇒
+    let source = "export \"main\" fn @main() → (i32) {\nentry:\n" ++ body ++ "\n}\n"
+    ¬accepts_lemmy(source) ∧ @lower_lemmy1(source).2 == 1)
+  needs 🎲
+
+; Conditions cannot start on a new statement; loop exits need a loop; braces
+; and else bodies must be complete. Unsupported conditions fail explicitly.
+demand ["if\ntrue {}", "while\ntrue {}", "if % {}", "while {}", "if true {",
+        "if true {} else", "if true {} else return(42)", "break", "continue", "}"].all(
+  fun (body : String) ⇒ @lower_lemmy1("export \"main\" fn @main() → (i32) {\nentry:\n" ++ body ++ "\n}\n").2 == 1)
+  needs 🎲
+
+; A terminal true loop without its own breaks seals its synthetic exit.
+; Inner-loop breaks must not leave an empty exit for the enclosing loop.
+demand ["while true { return(42) }",
+        "%v=const i32 1\nwhile true { return(42) }\nreturn(%v)",
+        "while true { while true { break }\nreturn(42) }",
+        "if true { while true { return(42) } } else { return(1) }",
+        "while true { jmp done }\ndone:\nreturn(42)"].all(
+  fun (body : String) ⇒
+    let lowered = @lower_lemmy1("export \"main\" fn @main() → (i32) {\nentry:\n" ++ body ++ "\n}\n")
+    lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+    }))
+  needs 🎲
+
+; Trapping and nonterminating true loops still have well-formed Core blocks.
+; Validate infinite loops without executing a native program that cannot exit.
+demand ["while true { trap }", "while true { continue }", "while true {}",
+        "while true { while true { break }\ncontinue }",
+        "if true { while true { continue } } else { while true {} }"].all(
+  fun (body : String) ⇒
+    let lowered = @lower_lemmy1("export \"main\" fn @main() → (i32) {\nentry:\n" ++ body ++ "\n}\n")
+    lowered.2 == 0 ∧ accepts_core(lowered.1) ∧ (match @parse_core(64, lowered.1) {
+      none ⇒ false
+      some(prog) ⇒ @check_program(default_x86_64_tcfg(), prog)
+    }))
+  needs 🎲
