@@ -5,15 +5,25 @@
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
 The current `lemmy1` lowers integer `let` and `slot` declarations initialized
-with numeric literals or SSA references, plus `*%p = value` assignments to
+with numeric literals, SSA references, or explicitly parenthesized integer
+arithmetic, plus `*%p = value` assignments to
 previously declared integer slots in the same function. Inside explicit Core
 blocks it also lowers nested `if`/`else`, `while`, `break`, `continue`, and
 `return`. Conditions currently accept boolean SSA references or `true`/`false`;
 return arguments must already be Core operands. Raw Core can be mixed with
 these statements, and untouched source spans are preserved.
 
+Grouped expressions in bindings and assignments support `+`, `-`, `*`, `/u`,
+`/s`, `urem`, `srem`, `&`, `|`, `^`, `<<`, `>>u`, `>>s`, unary `-` and `~`,
+and `!` for `i1`. Each operation needs its own parentheses, such as
+`((%x * 5) + (21 /u 3))`; redundant grouping is also accepted. The declaration
+or slot supplies the operand type. The unresolved
+[operator grouping contract](../docs/findings/surface-operator-grouping-unspecified.md)
+is recorded separately.
+
 Includes, named types, field assignments, general pointer type lookup,
-`match`, and nested expressions remain unimplemented. Always pass the output
+`match`, comparison and call expressions, and expressions in conditions or
+return operands remain unimplemented. Always pass the output
 through `lemmy0` to parse and validate the resulting Core program.
 
 For a source file using the supported subset:
@@ -34,7 +44,8 @@ the regression demands declare their effects explicitly.
 
 `make check` runs executable demands, including
 [the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
-[the control checks](../lemmyi/check/bootstrap_control.demand), and
+[the control checks](../lemmyi/check/bootstrap_control.demand),
+[the expression checks](../lemmyi/check/bootstrap_expressions.demand), and
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
 `make check-streams` additionally exercises compiled stream failures.
 These sampled and executable checks are bootstrap evidence, not Stage 3 proofs.

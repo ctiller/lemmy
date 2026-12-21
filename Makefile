@@ -24,7 +24,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lexer.demand \
 	lemmyi/check/bootstrap_literals.demand \
 	lemmyi/check/bootstrap_lemmy1.demand \
-	lemmyi/check/bootstrap_control.demand
+	lemmyi/check/bootstrap_control.demand \
+	lemmyi/check/bootstrap_expressions.demand
 
 .PHONY: all check check-streams clean
 
