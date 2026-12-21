@@ -804,10 +804,10 @@ checked-in image; regeneration remains a maintenance step.
 `core-source.lemmy1` composes the continuation filter, dense line projection,
 delimiter and syntax indexes, and Core program assembly. `@source.core` takes
 successful raw lexer tables plus an aligned, disjoint caller-owned region of
-`67 * (raw_count + 1)` `iptr` words; that size and its byte size must fit the
+`68 * (raw_count + 1)` `iptr` words; that size and its byte size must fit the
 target address space. The region is reusable between files. Inputs remain
-immutable. `@source.table(storage, raw_count + 1, field)` addresses the 18
-sections listed beside `@source.offsets`; `field` must be in `0..17`.
+immutable. `@source.table(storage, raw_count + 1, field)` addresses the 19
+sections listed beside `@source.offsets`; `field` must be in `0..18`.
 
 The result is `(status, dense_count, item_count, body_count, event_count)`.
 Status zero publishes the tables. Nonzero status discards all tables and
@@ -821,10 +821,16 @@ and emits the existing program table protocol under a 100 ms CPU guard.
 
 `@source.assemble(kept, capacity, kinds, spans, text, storage)` accepts an
 already effective token view. It shares assembly with `@source.core`, using
-`67 * capacity` `iptr` words with `capacity >= kept + 1`. Input tables must
-be disjoint from sections 4–17; sections 0–3 are untouched. All sizes must
+`68 * capacity` `iptr` words with `capacity >= kept + 1`. Input tables must
+be disjoint from sections 4–18; sections 0–3 are untouched. All sizes must
 fit the target address space. This lets `lemmy0-tables` retain effective
 tokens for the seed AST reader without filtering twice. Its bridge allocates
-one source-lifetime region, calls the compiled assembler, uses its status
-for syntax acceptance, then releases the region. The AST reader and semantic
-validator remain necessary; this is not yet the filesystem compiler.
+one source-lifetime region and calls the compiled assembler for syntax acceptance.
+Section 18 preserves type kind tags separately from initializer/architecture
+scratch tags. The bridge transfers the region to the AST reader, which converts
+indexed types bottom-up into the existing validator representation. It follows
+Lemmy's child links and literal positions, with no recursive type syntax parser.
+Dense token IDs remain mapped through dotted-opcode and signed-literal packing.
+The region is released when parsing finishes; resulting values belong to the
+ordinary value arena. Other AST construction and semantic validation remain
+in the seed; this is not yet the filesystem compiler.

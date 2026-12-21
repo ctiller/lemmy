@@ -1,0 +1,87 @@
+; Read types through the shipping Core AST entry, including the signature
+; prepass. This does not run layout or impose target-specific ABI restrictions.
+def bootstrap_type_value(source : String) → Option[CoreType] / { Alloc, Oom } {
+  match @parse_core(64, "extern \"test\" fn @test(%p:" ++ source ++ ")→()") {
+    none ⇒ none
+    some(p) ⇒ if p.externs.length == 1 ∧ p.externs[0].params.length == 1 then
+      some(p.externs[0].params[0].ty) else none
+  }
+}
+
+demand [("i1", CoreType.I1), ("i8", CoreType.I8), ("i16", CoreType.I16),
+  ("i32", CoreType.I32), ("i64", CoreType.I64), ("i128", CoreType.I128),
+  ("iptr", CoreType.IPtr), ("f32", CoreType.F32), ("f64", CoreType.F64),
+  ("ptr", CoreType.Ptr), ("[0x_2 × i16]", CoreType.Array(2, CoreType.I16)),
+  ("⟨4 × f32⟩", CoreType.Vec(4, CoreType.F32))].all(
+    fun (p : (String × CoreType)) ⇒ bootstrap_type_value(p.1) == some(p.2)) needs 🎲
+
+demand bootstrap_type_value("{i8,packed {i16,i32} @align(16),[3 × ptr]}") ==
+  some(CoreType.Struct([
+    FieldType { ty := CoreType.I8, align_override := 0 },
+    FieldType { ty := CoreType.PackedStruct([CoreType.I16, CoreType.I32]), align_override := 16 },
+    FieldType { ty := CoreType.Array(3, CoreType.Ptr), align_override := 0 }])) needs 🎲
+
+demand [("fnptr ()→()", CoreType.FnPtr(false, [], [])),
+  ("fnptr \"\\x43\" ()→(ptr,i1)", CoreType.FnPtr(true, [], [CoreType.Ptr, CoreType.I1])),
+  ("fnptr (i8,fnptr ()→(i32))→()", CoreType.FnPtr(false,
+    [CoreType.I8, CoreType.FnPtr(false, [], [CoreType.I32])], [])),
+  ("fnptr \"C\" (ptr,i32)→(i8,i64)", CoreType.FnPtr(true,
+    [CoreType.Ptr, CoreType.I32], [CoreType.I8, CoreType.I64]))].all(
+      fun (p : (String × CoreType)) ⇒ bootstrap_type_value(p.1) == some(p.2)) needs 🎲
+
+; Dense token IDs survive newline removal, anchors, and dotted-op packing.
+demand (match @parse_core(64, """
+  global @g : [2 × {i8, i32 @align(8)}] const = [{1,2},{3,4}]
+  export "main" fn @main() → (i32) {
+  e:
+    %a = add . nuw i32 0, 0
+    %b = const ⚓@g {i8,
+      fnptr "C" ()→(i32)} {1, null}
+    ret(0)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒ p.globals[0].ty == CoreType.Array(2, CoreType.Struct([
+    FieldType { ty := CoreType.I8, align_override := 0 },
+    FieldType { ty := CoreType.I32, align_override := 8 }])) ∧
+    check_program(default_x86_64_tcfg(), p) ∧
+    @run_c99(default_x86_64_tcfg(), p, []) == ([], Status.Exited(0))
+}) needs 🎲
+
+; A parsed value owns its data after the source tables are reclaimed.
+demand (let saved = bootstrap_type_value("{fnptr (i8)→(i32),[2 × i64]}")
+  List.range(64).all(fun (i : Nat) ⇒
+    bootstrap_type_value(if i mod 2 == 0 then "i16" else "fnptr (]") ==
+      (if i mod 2 == 0 then some(CoreType.I16) else none)) ∧
+  saved == some(CoreType.Struct([
+    FieldType { ty := CoreType.FnPtr(false, [CoreType.I8], [CoreType.I32]), align_override := 0 },
+    FieldType { ty := CoreType.Array(2, CoreType.I64), align_override := 0 }]))) needs 🎲
+
+; Static layout restrictions are not syntax decisions, and integer spelling
+; is decoded without truncation to the host word size.
+demand bootstrap_type_value("[18446744073709551616000000000 × i8]") ==
+  some(CoreType.Array(18446744073709551616000000000, CoreType.I8)) ∧
+  bootstrap_type_value("{i32 @align(3)}") == some(CoreType.Struct([
+    FieldType { ty := CoreType.I32, align_override := 3 }])) needs 🎲
+
+demand ["i7", "@i32", "\"i32\"", "i32.extra", "{}", "packed {i8 @align(8)}",
+  "fnptr \"D\" ()→()", "fnptr (i32,)→()", "[1 × i32,]"].all(
+    fun (s : String) ⇒ bootstrap_type_value(s) == none) needs 🎲
+
+; The grammar permits physical newlines inside types. The old C AST reader
+; rejected a retained newline immediately inside a record or fnptr delimiter.
+demand [("packed {\nptr}", CoreType.PackedStruct([CoreType.Ptr])),
+  ("{\ni8,\ni32 @align(8)\n}", CoreType.Struct([
+    FieldType { ty := CoreType.I8, align_override := 0 },
+    FieldType { ty := CoreType.I32, align_override := 8 }])),
+  ("fnptr (\ni8)→(\ni32)", CoreType.FnPtr(false, [CoreType.I8], [CoreType.I32]))].all(
+    fun (p : (String × CoreType)) ⇒
+      accepts_grammar(lemmy_grammar(), .core_type, p.1) ∧
+      bootstrap_type_value(p.1) == some(p.2)) needs 🎲
+
+; Vector instructions must reject nonvector types before inspecting lane or
+; element fields. Such inputs previously reached invalid AST payload accesses.
+demand ["splat i8 0", "extractelement i8 zero,0", "insertelement i8 zero,0,0",
+  "shuffle i8 zero,zero,[0]", "reduce.add i8 zero", "fhw.reduce.add.seq f32 0.0,zero",
+  "fhw.reduce.add.tree f32 zero", "splat [2 × i8] 0"].all(fun (s : String) ⇒
+    @parse_core(64, "fn @f()→(){e:\n%x=" ++ s ++ "\nret()}") == none) needs 🎲

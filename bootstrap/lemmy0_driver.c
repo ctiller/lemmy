@@ -6,6 +6,9 @@
 #define LEMMY0D_RT_IMPL
 #include "bootstrap/lemmy0d_rt.h"
 #include "build/lemmyi_gen.h"
+#ifdef LEM_CORE_TABLES
+#include "bootstrap/lemmy0_native_core.h"
+#endif
 
 #ifdef LEM_NATIVE_LEXER
 void lem_native_lexer_init(void);
@@ -775,6 +778,9 @@ typedef struct CTok {
   char *text;
   size_t length;
   int line;
+#ifdef LEM_CORE_TABLES
+  size_t dense_begin, dense_end;
+#endif
 } CTok;
 
 typedef struct CoreLex {
@@ -785,12 +791,25 @@ typedef struct CoreLex {
   const char *file;
   int trap_errors;
   jmp_buf err_jmp;
+#ifdef LEM_CORE_TABLES
+  LemNativeCoreTables native;
+  size_t *dense_tokens, *dense_ends;
+  LemVal *type_values;
+#endif
 } CoreLex;
+
+#ifdef LEM_CORE_TABLES
+static void core_table_types(CoreLex *cl);
+#endif
 
 static void free_core_lex(CoreLex *cl) {
   size_t i;
   for (i = 0; i < cl->len; i++) free(cl->toks[i].text);
   free(cl->toks);
+#ifdef LEM_CORE_TABLES
+  free(cl->native.storage);
+  memset(&cl->native, 0, sizeof(cl->native));
+#endif
   cl->toks = NULL;
   cl->len = 0;
   cl->cap = 0;
@@ -883,8 +902,14 @@ LemVal lem_demand_fn_bootstrap_core_frontend(LemVal source) {
 static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *cl) {
   LemArenaMark mark = lem_arena_mark();
   int accepted;
-  LemVal parsed = bootstrap_core_frontend(src, n, &accepted), toks;
+  LemVal parsed, toks;
   size_t i, out;
+#ifdef LEM_CORE_TABLES
+  size_t dense = 0;
+  parsed = lem_native_core_frontend(src, n, &accepted, &cl->native);
+#else
+  parsed = bootstrap_core_frontend(src, n, &accepted);
+#endif
   cl->file = label;
   if (strcmp(lem_sym_str(parsed.v.en->var_sym), "some") != 0) {
     lem_arena_reset(mark);
@@ -920,6 +945,11 @@ static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *
     if (!spelling) exit(2);
     for (j = skip; j < len; j++) spelling[j - skip] = (char)lem_big_to_u64(text.v.seq->items[j].v.big);
     cl_push(cl, ck, spelling, len - skip, line);
+#ifdef LEM_CORE_TABLES
+    cl->toks[cl->len - 1u].dense_begin = dense;
+    if (ck != CT_NL) dense++;
+    cl->toks[cl->len - 1u].dense_end = dense;
+#endif
     free(spelling);
   }
   lem_arena_reset(mark);
@@ -936,6 +966,9 @@ static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *
         t.text[t.length] = '.';
         memcpy(t.text + t.length + 1u, next.text, next.length + 1u);
         t.length += next.length + 1u;
+#ifdef LEM_CORE_TABLES
+        t.dense_end = next.dense_end;
+#endif
         free(cl->toks[i + 1u].text);
         free(next.text);
         i += 2u;
@@ -949,11 +982,17 @@ static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *
       memcpy(t.text + 1u, next.text, next.length + 1u);
       t.length = next.length + 1u;
       t.kind = next.kind;
+#ifdef LEM_CORE_TABLES
+      t.dense_end = next.dense_end;
+#endif
       free(next.text);
     }
     cl->toks[out++] = t;
   }
   cl->len = out;
+#ifdef LEM_CORE_TABLES
+  core_table_types(cl);
+#endif
 }
 
 static void lex_core_file(const char *path, CoreLex *cl) {
@@ -977,7 +1016,7 @@ static void lex_core_file(const char *path, CoreLex *cl) {
   free(src);
 }
 
-static CTok cl_eof = { CT_EOF, "", 0, 0 };
+static CTok cl_eof = { .kind = CT_EOF, .text = "" };
 
 static const CTok *cl_cur(const CoreLex *cl) {
   return (cl->pos < cl->len) ? &cl->toks[cl->pos] : &cl_eof;
@@ -1035,6 +1074,83 @@ static void *core_grow(void *items, size_t count, size_t item_size) {
   (items)[(count)++] = (value); \
 } while (0)
 
+#ifdef LEM_CORE_TABLES
+/* Convert indexed nodes to the existing validator ABI. Syntax, child links,
+   alignment positions and ABI markers are supplied by compiled Lemmy.
+   Children have larger IDs: a reverse pass builds values without recursion. */
+static LemVal core_type_list(CoreLex *cl, size_t first, size_t stop, int fields) {
+  size_t id, n = 0, at = 0;
+  LemVal list;
+  for (id = first; id != stop; id = (size_t)lem_native_type_field(&cl->native, id, 2u)) n++;
+  list = lem_mk_list(n, NULL);
+  for (id = first; id != stop; id = (size_t)lem_native_type_field(&cl->native, id, 2u)) {
+    LemVal value = cl->type_values[id];
+    if (fields) {
+      static const char *const names[2] = { "ty", "align_override" };
+      size_t align = (size_t)lem_native_type_field(&cl->native, id, 4u);
+      LemVal pair[2];
+      pair[0] = value;
+      pair[1] = align == cl->native.count ? lem_mk_u64(0) :
+        lem_mk_int_str(cl->toks[cl->dense_tokens[align]].text);
+      value = mk_rec_pairs("FieldType", 2, names, pair);
+    }
+    list.v.seq->items[at++] = value;
+  }
+  return list;
+}
+
+static void core_table_types(CoreLex *cl) {
+  static const char *const names[] = {
+    "", "CoreType.I1", "CoreType.I8", "CoreType.I16", "CoreType.I32",
+    "CoreType.I64", "CoreType.I128", "CoreType.IPtr", "CoreType.F32",
+    "CoreType.F64", "CoreType.Ptr", "CoreType.Array", "CoreType.Vec",
+    "CoreType.Struct", "CoreType.PackedStruct", "CoreType.FnPtr"
+  };
+  size_t count = cl->native.count, i, id;
+  cl->dense_tokens = lem_alloc((count + 1u) * sizeof(size_t));
+  cl->dense_ends = lem_alloc((count + 1u) * sizeof(size_t));
+  cl->type_values = lem_alloc((count + 1u) * sizeof(LemVal));
+  for (i = 0; i < cl->len; i++) {
+    const CTok *t = &cl->toks[i];
+    if (t->kind == CT_NL) continue;
+    for (id = t->dense_begin; id < t->dense_end; id++) cl->dense_tokens[id] = i;
+    cl->dense_ends[t->dense_end] = i + 1u;
+  }
+  for (id = count; id > 0;) {
+    unsigned tag = cl->native.type_tags[--id];
+    size_t row[7], field;
+    LemVal args[3];
+    size_t nargs = 0;
+    if (!tag) continue;
+    for (field = 0; field < 7u; field++)
+      row[field] = (size_t)lem_native_type_field(&cl->native, id, field);
+    if (tag == 11u || tag == 12u) {
+      args[0] = lem_mk_int_str(cl->toks[cl->dense_tokens[row[3]]].text);
+      args[1] = cl->type_values[row[1]];
+      nargs = 2;
+    } else if (tag == 13u || tag == 14u) {
+      args[0] = core_type_list(cl, (size_t)row[1], count, tag == 13u);
+      nargs = 1;
+    } else if (tag == 15u) {
+      args[0] = lem_mk_bool(row[6] != count);
+      args[1] = core_type_list(cl, (size_t)row[1], (size_t)row[5], 0);
+      args[2] = core_type_list(cl, (size_t)row[5], count, 0);
+      nargs = 3;
+    }
+    cl->type_values[id] = lem_mk_enum(lem_intern_sym(names[tag]), nargs, args);
+  }
+}
+
+static LemVal parse_core_type(CoreLex *cl) {
+  size_t id;
+  if (cl_cur(cl)->kind == CT_EOF || cl_cur(cl)->kind == CT_NL)
+    cl_err(cl, "expected Core IR type");
+  id = cl_cur(cl)->dense_begin;
+  if (!cl->native.type_tags[id]) cl_err(cl, "expected Core IR type");
+  cl->pos = cl->dense_ends[lem_native_type_field(&cl->native, id, 0u)];
+  return cl->type_values[id];
+}
+#else
 static LemVal parse_core_type(CoreLex *cl) {
   const CTok *t = cl_cur(cl);
   if (cl_eat(cl, "i1")) return lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL);
@@ -1129,6 +1245,15 @@ static LemVal parse_core_type(CoreLex *cl) {
   (void)t;
   cl_err(cl, "expected Core IR type");
   return lem_mk_unit();
+}
+
+#endif
+
+static LemVal parse_vector_type(CoreLex *cl) {
+  LemVal ty = parse_core_type(cl);
+  if (strcmp(lem_sym_str(ty.v.en->var_sym), "CoreType.Vec") != 0)
+    cl_err(cl, "expected vector type");
+  return ty;
 }
 
 static LemVal make_int_val_checked(CoreLex *cl, uint64_t w, LemVal ty, const char *lit_str) {
@@ -1550,7 +1675,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     return lem_mk_enum(lem_intern_sym("Instr.Conv"), 5, a);
   }
   if (strcmp(op, "bitpack") == 0) {
-    LemVal vty = parse_core_type(cl);
+    LemVal vty = parse_vector_type(cl);
     LemVal a[3];
     uint64_t k = (strcmp(lem_sym_str(vty.v.en->var_sym), "CoreType.Vec") == 0)
                    ? lem_big_to_u64(vty.v.en->args[0].v.big) : 0u;
@@ -1690,7 +1815,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     return lem_mk_enum(lem_intern_sym("Instr.InsertValue"), 5, a);
   }
   if (strcmp(op, "splat") == 0) {
-    LemVal vty = parse_core_type(cl);
+    LemVal vty = parse_vector_type(cl);
     LemVal a[4];
     a[0] = dsts[0];
     a[1] = vty.v.en->args[0];
@@ -1700,7 +1825,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     return lem_mk_enum(lem_intern_sym("Instr.Splat"), 4, a);
   }
   if (strcmp(op, "extractelement") == 0) {
-    LemVal vty = parse_core_type(cl);
+    LemVal vty = parse_vector_type(cl);
     LemVal a[4];
     a[0] = dsts[0];
     a[1] = vty;
@@ -1711,7 +1836,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     return lem_mk_enum(lem_intern_sym("Instr.ExtractElement"), 4, a);
   }
   if (strcmp(op, "insertelement") == 0) {
-    LemVal vty = parse_core_type(cl);
+    LemVal vty = parse_vector_type(cl);
     LemVal a[5];
     a[0] = dsts[0];
     a[1] = vty;
@@ -1724,7 +1849,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     return lem_mk_enum(lem_intern_sym("Instr.InsertElement"), 5, a);
   }
   if (strcmp(op, "shuffle") == 0) {
-    LemVal vty = parse_core_type(cl);
+    LemVal vty = parse_vector_type(cl);
     LemVal a[5], masks[256];
     size_t nm = 0;
     a[0] = dsts[0];
@@ -1762,7 +1887,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     else if (strcmp(sub, "smin") == 0) rop = "ReduceOp.SMin";
     else if (strcmp(sub, "smax") == 0) rop = "ReduceOp.SMax";
     else cl_err(cl, "unknown reduce op");
-    vty = parse_core_type(cl);
+    vty = parse_vector_type(cl);
     a[0] = dsts[0];
     a[1] = lem_mk_enum(lem_intern_sym(rop), 0, NULL);
     a[2] = vty;
@@ -2061,7 +2186,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       return lem_mk_enum(lem_intern_sym("Instr.FhwCmp"), 5, a);
     }
     if (strcmp(sub, "reduce.add.seq") == 0) {
-      LemVal vty = parse_core_type(cl);
+      LemVal vty = parse_vector_type(cl);
       LemVal a[4];
       a[0] = dsts[0];
       a[1] = vty;
@@ -2072,7 +2197,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
       return lem_mk_enum(lem_intern_sym("Instr.FhwReduceSeq"), 4, a);
     }
     if (strcmp(sub, "reduce.add.tree") == 0) {
-      LemVal vty = parse_core_type(cl);
+      LemVal vty = parse_vector_type(cl);
       LemVal a[3];
       a[0] = dsts[0];
       a[1] = vty;

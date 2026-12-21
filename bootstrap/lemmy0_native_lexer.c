@@ -3,6 +3,7 @@
 #define LEM_CORE_EMBEDDED
 #ifdef LEM_CORE_TABLES
 #include "build/lemmy2-core-library.c"
+#include "bootstrap/lemmy0_native_core.h"
 #elif defined(LEM_NATIVE_FRONTEND)
 #include "build/lemmy2-frontend-library.c"
 #else
@@ -32,7 +33,11 @@ static void native_scratch_free(NativeScratch s) {
   free(s.bytes);
 }
 static uint64_t native_address(NativeScratch s) { return (uint64_t)(uintptr_t)s.bytes; }
-static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint64_t text, int *accepted) {
+static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint64_t text, int *accepted
+#ifdef LEM_CORE_TABLES
+    , LemNativeCoreTables *tables
+#endif
+    ) {
   NativeScratch stack = native_scratch(count), selected = native_scratch(count * 8u);
   uint64_t args[16], result[5];
   size_t n;
@@ -53,10 +58,10 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
   nfn_continue_2ecopy(args, result);
   native_scratch_free(stack); native_scratch_free(selected);
 #ifdef LEM_CORE_TABLES
-  if (n >= SIZE_MAX / 536u) {
+  if (n >= SIZE_MAX / 544u) {
     fprintf(stderr, "lemmy0: native Core tables exceed address space\n"); exit(2);
   }
-  storage = native_scratch((n + 1u) * 536u);
+  storage = native_scratch((n + 1u) * 544u);
   args[0] = n; args[1] = n + 1u; args[2] = tags; args[3] = spans;
   args[4] = text; args[5] = native_address(storage);
   nfn_source_2eassemble(args, result);
@@ -64,7 +69,18 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
     fprintf(stderr, "lemmy0: invalid native Core table status\n"); exit(2);
   }
   *accepted = result[0] == 0u;
-  native_scratch_free(storage);
+  if (*accepted && tables) {
+    tables->storage = storage.bytes;
+    tables->count = (size_t)result[1];
+    args[0] = native_address(storage); args[1] = n + 1u; args[2] = 10u;
+    nfn_source_2etable(args, result);
+    tables->types = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 18u;
+    nfn_source_2etable(args, result);
+    tables->type_tags = (const uint8_t *)(uintptr_t)result[0];
+    /* The generated passes are finished; C now owns this read-only snapshot. */
+    c99_allocs[storage.registration].live = 0;
+  } else native_scratch_free(storage);
 #else
   index = native_scratch(n * 16u); ends = native_scratch(n + 1u);
   args[0] = n; args[1] = tags; args[2] = spans; args[3] = text;
@@ -111,7 +127,11 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
 }
 #endif
 
-static LemVal native_source_tokens(const char *source, size_t length, int *accepted) {
+static LemVal native_source_tokens(const char *source, size_t length, int *accepted
+#ifdef LEM_CORE_TABLES
+    , LemNativeCoreTables *tables
+#endif
+    ) {
   static const char *const kinds[] = {
     "TokKind.Ident", "TokKind.SsaName", "TokKind.SymName",
     "TokKind.MetaName", "TokKind.SymbolLit", "TokKind.HashPin",
@@ -142,7 +162,11 @@ static LemVal native_source_tokens(const char *source, size_t length, int *accep
   if (result[0] != UINT64_MAX) {
     if (result[0] > length) goto invalid;
 #ifdef LEM_NATIVE_FRONTEND
-    if (accepted) result[0] = native_effective((size_t)result[0], args[2], args[3], args[4], accepted);
+    if (accepted) result[0] = native_effective((size_t)result[0], args[2], args[3], args[4], accepted
+#ifdef LEM_CORE_TABLES
+        , tables
+#endif
+        );
 #else
     (void)accepted;
 #endif
@@ -178,11 +202,28 @@ oom:
 }
 
 LemVal lem_native_lexer(const char *source, size_t length) {
-  return native_source_tokens(source, length, NULL);
+  return native_source_tokens(source, length, NULL
+#ifdef LEM_CORE_TABLES
+      , NULL
+#endif
+      );
 }
 #ifdef LEM_NATIVE_FRONTEND
 LemVal lem_native_frontend(const char *source, size_t length, int *accepted) {
   *accepted = 0;
-  return native_source_tokens(source, length, accepted);
+  return native_source_tokens(source, length, accepted
+#ifdef LEM_CORE_TABLES
+      , NULL
+#endif
+      );
+}
+#endif
+
+#ifdef LEM_CORE_TABLES
+LemVal lem_native_core_frontend(const char *source, size_t length,
+                               int *accepted, LemNativeCoreTables *tables) {
+  memset(tables, 0, sizeof(*tables));
+  *accepted = 0;
+  return native_source_tokens(source, length, accepted, tables);
 }
 #endif

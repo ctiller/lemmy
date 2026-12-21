@@ -62,7 +62,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_parser.demand \
 	lemmyi/check/bootstrap_lemmy2_continuations.demand \
 	lemmyi/check/bootstrap_lemmy2_core_source.demand \
-	lemmyi/check/bootstrap_core_tables.demand
+	lemmyi/check/bootstrap_core_tables.demand \
+	lemmyi/check/bootstrap_core_type_values.demand
 
 .PHONY: all check check-streams clean
 
@@ -128,7 +129,7 @@ build/lemmy2-core-library.core: $(CORE_ASSEMBLY_SRCS) bootstrap/lemmy2/lexer-lib
 build/lemmy2-core-library.c: build/lemmy2-core-library.core build/lemmy0-front
 	./build/lemmy0-front $< -o $@
 
-build/lemmy0_native_core.o: bootstrap/lemmy0_native_lexer.c build/lemmy2-core-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
+build/lemmy0_native_core.o: bootstrap/lemmy0_native_core.h bootstrap/lemmy0_native_lexer.c build/lemmy2-core-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
 build/lemmy0-tables: build/lemmy0-front build/lemmy0_native_core.o

@@ -5,7 +5,8 @@
 `lemmy0-front` with compiled Lemmy lexing, continuation filtering, and grammar
 recognition, then `lemmy0-tables` with the specialized Core syntax assembler.
 The latter translates the Stage-2 adapters and runs the full demand suite;
-the C AST reader and normative semantic validator still follow syntax assembly.
+indexed Lemmy types supply its type AST values. The remaining C AST reader
+and normative semantic validator still follow syntax assembly.
 The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
