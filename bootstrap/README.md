@@ -10,7 +10,9 @@ arithmetic or nested calls, plus `*%p = value` assignments to
 previously declared integer slots in the same function. Inside explicit Core
 blocks it also lowers nested `if`/`else`, `while`, `break`, `continue`, and
 `return`. Conditions currently accept boolean SSA references or `true`/`false`;
-return arguments must already be Core operands. Raw Core can be mixed with
+integer return arguments support the same grouped expressions and calls, using
+the enclosing function’s result types. Other return arguments remain Core
+operands. Raw Core can be mixed with
 these statements, and untouched source spans are preserved.
 
 Grouped expressions in bindings and assignments support `+`, `-`, `*`, `/u`,
@@ -26,7 +28,7 @@ is recorded separately.
 
 Includes, named types, field assignments, general pointer type lookup,
 `match`, comparison expressions, calls beyond integer signatures with one
-result, and expressions in conditions or return operands remain unimplemented. Always pass the output
+result, and expressions in conditions remain unimplemented. Always pass the output
 through `lemmy0` to parse and validate the resulting Core program.
 
 For a source file using the supported subset:
@@ -49,7 +51,8 @@ the regression demands declare their effects explicitly.
 [the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
 [the control checks](../lemmyi/check/bootstrap_control.demand),
 [the expression checks](../lemmyi/check/bootstrap_expressions.demand),
-[the call checks](../lemmyi/check/bootstrap_calls.demand), and
+[the call checks](../lemmyi/check/bootstrap_calls.demand),
+[the return checks](../lemmyi/check/bootstrap_returns.demand), and
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
 For focused iterations, run `make all build/lemmy1-quick build/lemmy0-quick`, then select a demand file:
 `./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_calls.demand`.

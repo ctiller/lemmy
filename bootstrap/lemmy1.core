@@ -14,6 +14,8 @@ global @signatures : ptr mut = null
 global @signatures_used : iptr mut = 0
 global @signatures_capacity : iptr mut = 4096
 global @signatures_ready : i1 mut = false
+global @signature_parens : iptr mut = 0
+global @current_results : iptr mut = 0
 global @arguments : ptr mut = null
 global @arguments_used : iptr mut = 0
 global @arguments_capacity : iptr mut = 4096
@@ -53,6 +55,7 @@ global @kw_continue : [8 × i8] const = "continue"
 global @kw_return : [6 × i8] const = "return"
 global @kw_true : [4 × i8] const = "true"
 global @kw_false : [5 × i8] const = "false"
+global @kw_zero : [4 × i8] const = "zero"
 global @kw_ret : [3 × i8] const = "ret"
 global @kw_jmp : [3 × i8] const = "jmp"
 global @kw_br : [2 × i8] const = "br"
@@ -581,11 +584,56 @@ fn @scope_token(%lo : iptr, %hi : iptr) → () {
 bb_entry:
   %length = sub iptr %hi, %lo
   %one = icmp eq iptr %length, 1
-  br %one, bb_byte, bb_done
-bb_byte:
-  %b = call @byte(%lo)
   %depth_slot = addr @brace_depth
   %depth = load iptr, %depth_slot
+  br %one, bb_byte, bb_function_check
+bb_function_check:
+  %two = icmp eq iptr %length, 2
+  %top = icmp eq iptr %depth, 0
+  %possible_fn = and i1 %two, %top
+  br %possible_fn, bb_function_name, bb_done
+bb_function_name:
+  %first = call @byte(%lo)
+  %second_at = add iptr %lo, 1
+  %second = call @byte(%second_at)
+  %f = icmp eq i8 %first, 102
+  %n = icmp eq i8 %second, 110
+  %fn = and i1 %f, %n
+  %previous_at = sub iptr %lo, 1
+  %previous = call @byte(%previous_at)
+  %dotted = icmp eq i8 %previous, 46
+  %plain = xor i1 %dotted, true
+  %head = and i1 %fn, %plain
+  br %head, bb_function, bb_done
+bb_function:
+  %header_slot = addr @signature_parens
+  %results_slot = addr @current_results
+  store iptr 2, %header_slot
+  store iptr 0, %results_slot
+  ret()
+bb_byte:
+  %b = call @byte(%lo)
+  %left = icmp eq i8 %b, 40
+  br %left, bb_signature, bb_brace
+bb_signature:
+  %remaining_slot = addr @signature_parens
+  %remaining = load iptr, %remaining_slot
+  %in_header = icmp ugt iptr %remaining, 0
+  %paren_slot = addr @paren_depth
+  %paren = load iptr, %paren_slot
+  %outer_paren = icmp eq iptr %paren, 0
+  %header_open = and i1 %in_header, %outer_paren
+  br %header_open, bb_header_open, bb_done
+bb_header_open:
+  %after = sub iptr %remaining, 1
+  store iptr %after, %remaining_slot
+  %result_list = icmp eq iptr %after, 0
+  br %result_list, bb_result_list, bb_done
+bb_result_list:
+  %cursor_slot = addr @current_results
+  store iptr %hi, %cursor_slot
+  ret()
+bb_brace:
   %open = icmp eq i8 %b, 123
   br %open, bb_open, bb_close_check
 bb_open:
@@ -1016,8 +1064,6 @@ bb_entry:
   %name, %name_end = call @symbol_span()
   %params = call @signature(%name, %name_end)
   %used_slot = addr @arguments_used
-  %buffer_slot = addr @arguments
-  %capacity_slot = addr @arguments_capacity
   %start = load iptr, %used_slot
   %nest_slot = addr @expression_nesting
   %nest = load iptr, %nest_slot
@@ -1044,20 +1090,7 @@ bb_value_check:
   br %close, bb_fail, bb_value
 bb_value:
   %id, %lo, %hi, %ref = call @expression(%ty, %ty_end)
-  %used = load iptr, %used_slot
-  %needed = add iptr %used, 24
-  %overflow = icmp ult iptr %needed, %used
-  br %overflow, bb_fail, bb_store
-bb_store:
-  call @reserve(%buffer_slot, %capacity_slot, %used, %needed)
-  %buffer = load ptr, %buffer_slot
-  %record = ptradd %buffer, %used
-  %lo_slot = ptradd %record, 8
-  %hi_slot = ptradd %record, 16
-  store iptr %id, %record
-  store iptr %lo, %lo_slot
-  store iptr %hi, %hi_slot
-  store iptr %needed, %used_slot
+  call @remember_argument(%id, %lo, %hi)
   call @next()
   %comma = call @is(44)
   br %comma, bb_more, bb_last_argument
@@ -1073,15 +1106,169 @@ bb_emit:
   %assign = addr @assign
   %call = addr @call_text
   %open = addr @open_paren
-  %separator = addr @comma
   %close_text = addr @close_call
   call @operand(%result, 0, 0)
   call @append(%assign, 3)
   call @append(%call, 5)
   call @span(%name, %name_end)
   call @append(%open, 1)
-  %end = load iptr, %used_slot
+  call @write_arguments(%start)
+  call @append(%close_text, 2)
+  store iptr %nest, %nest_slot
+  ret(%result)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Scan a comma-separated item, retaining nested type or value delimiters.
+; Leave the separator unread so expression callers retain their final token.
+fn @item_span() → (iptr, iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %start = load iptr, %bp
+  jmp bb_scan(0, %start, %start)
+bb_scan(%depth : iptr, %last_lo : iptr, %last_hi : iptr):
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %comma = call @is(44)
+  %right = call @is(41)
+  %separator = or i1 %comma, %right
+  %outer = icmp eq iptr %depth, 0
+  %stop = and i1 %separator, %outer
+  br %stop, bb_done, bb_token
+bb_token:
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, bb_fail, bb_delimiters
+bb_delimiters:
+  %lp = call @is(40)
+  %ls = call @is(91)
+  %lb = call @is(123)
+  %rs = call @is(93)
+  %rb = call @is(125)
+  %o0 = or i1 %lp, %ls
+  %o1 = or i1 %o0, %lb
+  %c0 = or i1 %right, %rs
+  %c1 = or i1 %c0, %rb
+  ; The scanner splits Unicode punctuation into bytes. Count the leading
+  ; byte of each complete vector delimiter; continuation bytes are neutral.
+  %v0 = call @byte(%lo)
+  %v1_at = add iptr %lo, 1
+  %v2_at = add iptr %lo, 2
+  %v1 = call @byte(%v1_at)
+  %v2 = call @byte(%v2_at)
+  %v0_ok = icmp eq i8 %v0, 226
+  %v1_ok = icmp eq i8 %v1, 159
+  %vector_prefix = and i1 %v0_ok, %v1_ok
+  %left_angle = icmp eq i8 %v2, 168
+  %right_angle = icmp eq i8 %v2, 169
+  %vector_open = and i1 %vector_prefix, %left_angle
+  %vector_close = and i1 %vector_prefix, %right_angle
+  %open = or i1 %o1, %vector_open
+  %close = or i1 %c1, %vector_close
+  %unmatched = and i1 %close, %outer
+  br %unmatched, bb_fail, bb_next
+bb_next:
+  %more = add iptr %depth, 1
+  %less = sub iptr %depth, 1
+  %d0 = select i1 %open, iptr %more, %depth
+  %d1 = select i1 %close, iptr %less, %d0
+  call @next()
+  jmp bb_scan(%d1, %lo, %hi)
+bb_done:
+  store iptr %last_lo, %bp
+  store iptr %last_hi, %ep
+  store iptr %last_hi, %pp
+  ret(%start, %last_hi)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Read one result type. A zero cursor or span denotes the end of the list.
+fn @result_type(%cursor : iptr) → (iptr, iptr, iptr) {
+bb_entry:
+  %finished = icmp eq iptr %cursor, 0
+  br %finished, bb_finished, bb_scan
+bb_finished:
+  ret(0, 0, 0)
+bb_scan:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %saved_lo = load iptr, %bp
+  %saved_hi = load iptr, %ep
+  %saved_pos = load iptr, %pp
+  store iptr %cursor, %pp
+  call @next()
+  %close = call @is(41)
+  br %close, bb_restore(0, 0, 0), bb_atom
+bb_atom:
+  %atom_lo = load iptr, %bp
+  %atom_hi = load iptr, %ep
+  %first = call @byte(%atom_lo)
+  %integer = icmp eq i8 %first, 105
+  br %integer, bb_separator(%atom_lo, %atom_hi), bb_type
+bb_type:
+  %lo, %hi = call @item_span()
+  %empty = icmp eq iptr %lo, %hi
+  br %empty, bb_fail, bb_separator(%lo, %hi)
+bb_separator(%type_lo : iptr, %type_hi : iptr):
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_more, bb_last
+bb_last:
+  %right = call @is(41)
+  br %right, bb_restore(%type_lo, %type_hi, 0), bb_fail
+bb_more:
+  call @next()
+  %next = load iptr, %bp
+  %trailing = call @is(41)
+  br %trailing, bb_fail, bb_restore(%type_lo, %type_hi, %next)
+bb_restore(%ty : iptr, %ty_end : iptr, %after : iptr):
+  store iptr %saved_lo, %bp
+  store iptr %saved_hi, %ep
+  store iptr %saved_pos, %pp
+  ret(%ty, %ty_end, %after)
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @remember_argument(%id : iptr, %lo : iptr, %hi : iptr) → () {
+bb_entry:
+  %used_slot = addr @arguments_used
+  %buffer_slot = addr @arguments
+  %capacity_slot = addr @arguments_capacity
+  %used = load iptr, %used_slot
+  %needed = add iptr %used, 24
+  %overflow = icmp ult iptr %needed, %used
+  br %overflow, bb_fail, bb_store
+bb_store:
+  call @reserve(%buffer_slot, %capacity_slot, %used, %needed)
+  %buffer = load ptr, %buffer_slot
+  %record = ptradd %buffer, %used
+  %lo_slot = ptradd %record, 8
+  %hi_slot = ptradd %record, 16
+  store iptr %id, %record
+  store iptr %lo, %lo_slot
+  store iptr %hi, %hi_slot
+  store iptr %needed, %used_slot
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+fn @write_arguments(%start : iptr) → () {
+bb_entry:
+  %buffer_slot = addr @arguments
+  %used_slot = addr @arguments_used
   %args = load ptr, %buffer_slot
+  %end = load iptr, %used_slot
+  %separator = addr @comma
   jmp bb_write(%start)
 bb_write(%at : iptr):
   %done = icmp eq iptr %at, %end
@@ -1103,10 +1290,78 @@ bb_operand:
   %next = add iptr %at, 24
   jmp bb_write(%next)
 bb_done:
-  call @append(%close_text, 2)
   store iptr %start, %used_slot
+  ret()
+}
+
+; Return expressions use the enclosing result types and evaluate left to right.
+; Raw operands for other Core types retain their existing spelling.
+fn @return_statement() → () {
+bb_entry:
+  %results_slot = addr @current_results
+  %cursor = load iptr, %results_slot
+  %no_results = icmp eq iptr %cursor, 0
+  br %no_results, bb_fail, bb_start
+bb_start:
+  %bp = addr @begin
+  %ep = addr @end
+  %keyword_end = load iptr, %ep
+  %used_slot = addr @arguments_used
+  %start = load iptr, %used_slot
+  %nest_slot = addr @expression_nesting
+  %nest = load iptr, %nest_slot
+  %deeper = add iptr %nest, 1
+  call @next()
+  %open_at = load iptr, %bp
+  %same_line = call @same_line(%keyword_end, %open_at)
+  br %same_line, bb_open, bb_fail
+bb_open:
+  call @expect(40)
+  store iptr %deeper, %nest_slot
+  jmp bb_result(%cursor)
+bb_result(%type_cursor : iptr):
+  %ty, %ty_end, %next_type = call @result_type(%type_cursor)
+  %done = icmp eq iptr %ty, 0
+  %close = call @is(41)
+  br %done, bb_finish, bb_value_check
+bb_finish:
+  br %close, bb_emit, bb_fail
+bb_value_check:
+  br %close, bb_fail, bb_type
+bb_type:
+  %first = call @byte(%ty)
+  %integer = icmp eq i8 %first, 105
+  br %integer, bb_expression, bb_raw
+bb_expression:
+  %id, %lo, %hi, %ref = call @expression(%ty, %ty_end)
+  jmp bb_store(%id, %lo, %hi)
+bb_raw:
+  %raw_lo, %raw_hi = call @item_span()
+  %empty = icmp eq iptr %raw_lo, %raw_hi
+  br %empty, bb_fail, bb_store(0, %raw_lo, %raw_hi)
+bb_store(%value_id : iptr, %value_lo : iptr, %value_hi : iptr):
+  call @remember_argument(%value_id, %value_lo, %value_hi)
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_more, bb_last
+bb_more:
+  call @next()
+  %trailing = call @is(41)
+  br %trailing, bb_fail, bb_result(%next_type)
+bb_last:
+  %last = call @is(41)
+  br %last, bb_result(%next_type), bb_fail
+bb_emit:
+  call @statement_end()
+  %ret_text = addr @kw_ret
+  %open_text = addr @open_paren
+  %close_text = addr @close_call
+  call @append(%ret_text, 3)
+  call @append(%open_text, 1)
+  call @write_arguments(%start)
+  call @append(%close_text, 2)
   store iptr %nest, %nest_slot
-  ret(%result)
+  ret()
 bb_fail:
   call @fail()
   trap
@@ -1159,7 +1414,28 @@ bb_integer:
   %number = load iptr, %bp
   %number_end = load iptr, %ep
   %valid = call @valid_integer(%number, %number_end)
-  br %valid, bb_literal, bb_fail
+  br %valid, bb_literal, bb_bool_atom
+bb_bool_atom:
+  %true_text = addr @kw_true
+  %false_text = addr @kw_false
+  %true = call @equal(%true_text, 4)
+  %false = call @equal(%false_text, 5)
+  %bool = or i1 %true, %false
+  %width = sub iptr %ty_end, %ty
+  %two_bytes = icmp eq iptr %width, 2
+  %digit_at = add iptr %ty, 1
+  %digit = call @byte(%digit_at)
+  %one_bit = icmp eq i8 %digit, 49
+  %i1 = and i1 %two_bytes, %one_bit
+  %positive = icmp eq iptr %lo, %number
+  %bool_type = and i1 %bool, %i1
+  %bool_ok = and i1 %bool_type, %positive
+  br %bool_ok, bb_literal, bb_zero_atom
+bb_zero_atom:
+  %zero_text = addr @kw_zero
+  %zero_atom = call @equal(%zero_text, 4)
+  %zero_ok = and i1 %zero_atom, %positive
+  br %zero_ok, bb_literal, bb_fail
 bb_literal:
   ret(0, %lo, %number_end, false)
 bb_group:
@@ -1926,12 +2202,8 @@ bb_while:
 bb_return_check:
   br %return, bb_return, bb_loop_exit
 bb_return:
-  %ret_text = addr @kw_ret
-  call @append(%ret_text, 3)
-  store iptr %hi, %copied_slot
-  store i1 false, %statement_slot
-  store i1 false, %continuation_slot
-  jmp bb_scan(%depth, true)
+  call @return_statement()
+  jmp bb_consumed(true)
 bb_loop_exit:
   %target = select i1 %is_break, iptr %break, %continue
   %in_loop = icmp ugt iptr %target, 0
