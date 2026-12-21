@@ -7,10 +7,15 @@
 typedef struct {
   void *storage;
   size_t count;
+  size_t item_count;
   const uint8_t *types;
   const uint8_t *type_tags;
   const uint8_t *inits;
   const uint8_t *init_tags;
+  const uint8_t *decls;
+  const uint8_t *items;
+  const uint8_t *bodies;
+  const uint8_t *events;
 } LemNativeCoreTables;
 
 /* Generated Core memory has little-endian words on every C host. */
@@ -30,6 +35,21 @@ static inline uint64_t lem_native_type_field(const LemNativeCoreTables *tables,
 static inline uint64_t lem_native_init_field(const LemNativeCoreTables *tables,
                                            size_t id, size_t field) {
   return lem_native_table_word(tables->inits, id * 5u + field);
+}
+
+static inline size_t lem_native_decl_field(const LemNativeCoreTables *tables,
+                                          size_t id, size_t field) {
+  return (size_t)lem_native_table_word(tables->decls, id * 11u + field);
+}
+
+static inline size_t lem_native_item_field(const LemNativeCoreTables *tables,
+                                          size_t id, size_t field) {
+  return (size_t)lem_native_table_word(tables->items, id * 8u + field);
+}
+
+static inline size_t lem_native_body_field(const LemNativeCoreTables *tables,
+                                          size_t id, size_t field) {
+  return (size_t)lem_native_table_word(tables->bodies, id * 7u + field);
 }
 
 LemVal lem_native_core_frontend(const char *source, size_t length,

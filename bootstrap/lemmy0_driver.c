@@ -1702,7 +1702,7 @@ static const char *map_conv_op(const char *op) {
 }
 
 typedef struct SigEntry {
-  char *sym;
+  const char *sym;
   LemVal *param_tys;
   size_t nparams;
 } SigEntry;
@@ -2703,15 +2703,110 @@ static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames
   return lem_mk_unit();
 }
 
+#ifdef LEM_CORE_TABLES
+/* Header values are copied into the AST arena before the native snapshot dies.
+   Only compiled Lemmy decides declaration boundaries and signature structure. */
+typedef struct {
+  const char *symbol;
+  const char **param_names;
+  LemVal *param_types, *params, *results;
+  size_t nparams, nresults;
+  LemVal export_info, inline_hint;
+} CoreSignature;
+
+static const CTok *core_token(CoreLex *cl, size_t id) {
+  return &cl->toks[cl->dense_tokens[id]];
+}
+
+static LemVal core_string(CoreLex *cl, size_t id) {
+  const CTok *token = core_token(cl, id);
+  return lem_mk_str_n(token->text, token->length);
+}
+
+static void core_parameter(CoreLex *cl, CoreSignature *sig, size_t binder, size_t type) {
+  static const char *const names[2] = { "name", "ty" };
+  LemVal fields[2];
+  const char *name = core_token(cl, binder)->text;
+  fields[0] = lem_mk_sym(name);
+  fields[1] = cl->type_values[type];
+  sig->param_names = core_grow(sig->param_names, sig->nparams, sizeof(*sig->param_names));
+  sig->param_types = core_grow(sig->param_types, sig->nparams, sizeof(*sig->param_types));
+  sig->param_names[sig->nparams] = name;
+  sig->param_types[sig->nparams] = fields[1];
+  CORE_APPEND(sig->params, sig->nparams, mk_rec_pairs("Param", 2, names, fields));
+}
+
+static CoreSignature core_signature(CoreLex *cl, size_t item) {
+  CoreSignature sig;
+  size_t id, count = cl->native.count;
+  memset(&sig, 0, sizeof(sig));
+  sig.export_info = lem_mk_none();
+  sig.inline_hint = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
+  if (lem_native_item_field(&cl->native, item, 0u) == 3u) {
+    size_t begin = lem_native_item_field(&cl->native, item, 1u);
+    sig.symbol = core_token(cl, lem_native_decl_field(&cl->native, begin, 1u))->text;
+    for (id = lem_native_decl_field(&cl->native, begin, 7u); id != count;
+         id = lem_native_decl_field(&cl->native, id, 10u))
+      core_parameter(cl, &sig, id, lem_native_decl_field(&cl->native, id, 9u));
+    for (id = lem_native_decl_field(&cl->native, begin, 8u); id != count;
+         id = lem_native_decl_field(&cl->native, id, 10u))
+      CORE_APPEND(sig.results, sig.nresults, cl->type_values[id]);
+  } else {
+    size_t body = lem_native_item_field(&cl->native, item, 3u);
+    size_t end = lem_native_body_field(&cl->native, body, 6u);
+    size_t binder = count, lists = 0;
+    int is_c = 0;
+    for (id = lem_native_body_field(&cl->native, body, 5u); id < end; id++) {
+      size_t role = (size_t)lem_native_table_word(cl->native.events, id * 2u);
+      size_t token = (size_t)lem_native_table_word(cl->native.events, id * 2u + 1u);
+      if (role == 7u) sig.symbol = core_token(cl, token)->text;
+      else if (role == 14u) is_c = 1;
+      else if (role == 15u) {
+        static const char *const names[2] = { "is_c", "export_sym" };
+        LemVal fields[2];
+        fields[0] = lem_mk_bool(is_c);
+        fields[1] = core_string(cl, token);
+        sig.export_info = lem_mk_some(mk_rec_pairs("ExportSpec", 2, names, fields));
+      } else if (role == 16u) {
+        sig.inline_hint = lem_mk_enum(lem_intern_sym(
+          strcmp(core_token(cl, token)->text, "always") == 0 ?
+          "InlineHint.Always" : "InlineHint.Never"), 0, NULL);
+      } else if (role == 12u) lists++;
+      else if (role == 8u) binder = token;
+      else if (role == 1u) {
+        if (lists == 1u) core_parameter(cl, &sig, binder, token);
+        else CORE_APPEND(sig.results, sig.nresults, cl->type_values[token]);
+      }
+    }
+  }
+  return sig;
+}
+#endif
+
 static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
-  SigEntry fsigs[256];
+  SigEntry *fsigs = NULL;
   size_t nfsigs = 0;
-  LemVal globals[256], fns[256], externs[256], arch_defs[64];
+  LemVal *globals = NULL, *fns = NULL, *externs = NULL, *arch_defs = NULL;
   size_t ng = 0, nf = 0, ne = 0, nad = 0;
   static const char *const p_fn[2] = { "name", "ty" };
   #define cl (*pc_cl)
 
-  /* Quick pre-pass to collect fn and extern parameter types so literal call args get exact types */
+#ifdef LEM_CORE_TABLES
+  size_t item, next_item = 0;
+  CoreSignature *signatures = lem_alloc(cl.native.item_count * sizeof(*signatures));
+  for (item = 0; item < cl.native.item_count; item++) {
+    size_t kind = lem_native_item_field(&cl.native, item, 0u);
+    if (kind == 3u || kind == 4u) {
+      SigEntry entry;
+      signatures[item] = core_signature(&cl, item);
+      entry.sym = signatures[item].symbol;
+      entry.param_tys = signatures[item].param_types;
+      entry.nparams = signatures[item].nparams;
+      CORE_APPEND(fsigs, nfsigs, entry);
+    }
+  }
+#else
+  /* Seed-stage fallback collects signatures by reading tokens. */
   {
     size_t save = 0;
     while (cl.pos < cl.len) {
@@ -2726,7 +2821,9 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
           cl_expect(&cl, "("); cl.pos++; cl_expect(&cl, ")");
         }
         if (cl_eat(&cl, "fn") && cl_cur(&cl)->kind == CT_SYM) {
-          SigEntry *se = &fsigs[nfsigs++];
+          SigEntry *se;
+          fsigs = core_grow(fsigs, nfsigs, sizeof(*fsigs));
+          se = &fsigs[nfsigs++];
           se->sym = cl_cur(&cl)->text;
           se->nparams = 0;
           se->param_tys = NULL;
@@ -2754,12 +2851,47 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
     }
     cl.pos = save;
   }
+#endif
 
   cl_skip_nl(&cl);
   while (cl_cur(&cl)->kind != CT_EOF) {
     cl_skip_nl(&cl);
     if (cl_cur(&cl)->kind == CT_EOF) break;
 
+#ifdef LEM_CORE_TABLES
+    item = next_item++;
+    if (lem_native_item_field(&cl.native, item, 0u) <= 2u) {
+      static const char *const names[6] = { "name", "ty", "writable", "align_opt", "init_val", "sym_refs" };
+      size_t begin = lem_native_item_field(&cl.native, item, 1u);
+      size_t align = lem_native_decl_field(&cl.native, begin, 4u), nrefs = 0;
+      LemVal fields[6], *refs = NULL;
+      fields[0] = lem_mk_sym(core_token(&cl, lem_native_decl_field(&cl.native, begin, 1u))->text);
+      fields[1] = cl.type_values[lem_native_decl_field(&cl.native, begin, 2u)];
+      fields[2] = lem_mk_bool(lem_native_item_field(&cl.native, item, 0u) == 2u);
+      fields[3] = align == cl.native.count ? lem_mk_u64(0) :
+        lem_mk_int_str(core_token(&cl, align)->text);
+      cl.pos = cl.dense_tokens[lem_native_decl_field(&cl.native, begin, 3u)];
+      fields[4] = parse_init_val(&cl, w, fields[1], 1, 0, &refs, &nrefs);
+      fields[5] = lem_mk_list(nrefs, refs);
+      CORE_APPEND(globals, ng, mk_rec_pairs("GlobalDecl", 6, names, fields));
+      cl.pos = cl.dense_ends[lem_native_item_field(&cl.native, item, 2u)];
+      continue;
+    }
+    if (lem_native_item_field(&cl.native, item, 0u) == 3u) {
+      static const char *const names[5] = { "name", "is_c", "extern_sym", "params", "results" };
+      size_t begin = lem_native_item_field(&cl.native, item, 1u);
+      CoreSignature *sig = &signatures[item];
+      LemVal fields[5];
+      fields[0] = lem_mk_sym(sig->symbol);
+      fields[1] = lem_mk_bool(lem_native_decl_field(&cl.native, begin, 6u) != cl.native.count);
+      fields[2] = core_string(&cl, lem_native_decl_field(&cl.native, begin, 5u));
+      fields[3] = lem_mk_list(sig->nparams, sig->params);
+      fields[4] = lem_mk_list(sig->nresults, sig->results);
+      CORE_APPEND(externs, ne, mk_rec_pairs("ExternDecl", 5, names, fields));
+      cl.pos = cl.dense_ends[lem_native_item_field(&cl.native, item, 2u)];
+      continue;
+    }
+#else
     if (cl_eat(&cl, "global")) {
       static const char *const g_fn[6] = { "name", "ty", "writable", "align_opt", "init_val", "sym_refs" };
       LemVal gfv[6], *srefs = NULL;
@@ -2781,7 +2913,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       cl_expect(&cl, "=");
       gfv[4] = parse_init_val(&cl, w, gfv[1], 1, 0, &srefs, &nsrefs);
       gfv[5] = lem_mk_list(nsrefs, srefs);
-      globals[ng++] = mk_rec_pairs("GlobalDecl", 6, g_fn, gfv);
+      CORE_APPEND(globals, ng, mk_rec_pairs("GlobalDecl", 6, g_fn, gfv));
       continue;
     }
 
@@ -2824,10 +2956,11 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       efv[2] = lem_mk_str(esym);
       efv[3] = lem_mk_list(np, ps);
       efv[4] = lem_mk_list(nr, rs);
-      externs[ne++] = mk_rec_pairs("ExternDecl", 5, e_fn, efv);
+      CORE_APPEND(externs, ne, mk_rec_pairs("ExternDecl", 5, e_fn, efv));
       continue;
     }
 
+#endif
     if (cl_eat(&cl, "arch_def")) {
       static const char *const ad_fn[6] = { "arch_target", "feature", "op_name", "param_tys", "res_ty", "body" };
       char copy[128], *p1, *p2, *p3;
@@ -2865,13 +2998,15 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       adfv[1] = lem_mk_sym(p2);
       adfv[2] = lem_mk_sym(p3);
       adfv[3] = lem_mk_list(np, ptys);
-      arch_defs[nad++] = mk_rec_pairs("ArchOpDef", 6, ad_fn, adfv);
+      CORE_APPEND(arch_defs, nad, mk_rec_pairs("ArchOpDef", 6, ad_fn, adfv));
       continue;
     }
 
     /* Function declaration */
     {
+#ifndef LEM_CORE_TABLES
       static const char *const ex_fn[2] = { "is_c", "export_sym" };
+#endif
       static const char *const b_fn[5] = { "label", "params", "cold", "instrs", "term" };
       static const char *const f_fn[6] = { "name", "export_info", "inline_hint", "params", "results", "blocks" };
       LemVal exp_opt = lem_mk_none();
@@ -2883,6 +3018,25 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       SigEntry *bsigs = NULL;
       size_t nbsigs = 0;
 
+#ifdef LEM_CORE_TABLES
+      {
+        CoreSignature *sig = &signatures[item];
+        size_t body = lem_native_item_field(&cl.native, item, 3u);
+        size_t i;
+        ffv[0] = lem_mk_sym(sig->symbol);
+        exp_opt = sig->export_info;
+        inl = sig->inline_hint;
+        ps = sig->params; np = sig->nparams;
+        rs = sig->results; nr = sig->nresults;
+        if (np > 1024u) cl_err(&cl, "too many local types");
+        for (i = 0; i < np; i++) {
+          lnames[i] = sig->param_names[i];
+          ltys[i] = sig->param_types[i];
+        }
+        nlocals = np;
+        cl.pos = cl.dense_tokens[lem_native_body_field(&cl.native, body + 1u, 2u)];
+      }
+#else
       if (cl_eat(&cl, "export")) {
         int is_c = 0;
         LemVal exfv[2], exr;
@@ -2932,6 +3086,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       cl_expect(&cl, "{");
       cl_skip_nl(&cl);
 
+#endif
       /* Pre-scan block headers inside this function for block-parameter types */
       {
         size_t bsave = cl.pos;
@@ -3107,7 +3262,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       ffv[3] = lem_mk_list(np, ps);
       ffv[4] = lem_mk_list(nr, rs);
       ffv[5] = lem_mk_list(nb, blks);
-      fns[nf++] = mk_rec_pairs("FnDecl", 6, f_fn, ffv);
+      CORE_APPEND(fns, nf, mk_rec_pairs("FnDecl", 6, f_fn, ffv));
       continue;
     }
   }

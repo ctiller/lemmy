@@ -72,6 +72,7 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
   if (*accepted && tables) {
     tables->storage = storage.bytes;
     tables->count = (size_t)result[1];
+    tables->item_count = (size_t)result[2];
     args[0] = native_address(storage); args[1] = n + 1u; args[2] = 10u;
     nfn_source_2etable(args, result);
     tables->types = (const uint8_t *)(uintptr_t)result[0];
@@ -84,6 +85,18 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
     args[2] = 19u;
     nfn_source_2etable(args, result);
     tables->init_tags = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 13u;
+    nfn_source_2etable(args, result);
+    tables->decls = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 15u;
+    nfn_source_2etable(args, result);
+    tables->items = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 16u;
+    nfn_source_2etable(args, result);
+    tables->bodies = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 17u;
+    nfn_source_2etable(args, result);
+    tables->events = (const uint8_t *)(uintptr_t)result[0];
     /* The generated passes are finished; C now owns this read-only snapshot. */
     c99_allocs[storage.registration].live = 0;
   } else native_scratch_free(storage);

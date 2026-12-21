@@ -1,0 +1,114 @@
+; Observe declaration ASTs through the active Core entry. ABI markers are
+; syntax facts; external names are length-bearing decoded strings.
+demand [false,true].all(fun (is_c : Bool) ⇒
+  match @parse_core(64, "extern " ++ (if is_c then "\"C\" " else "") ++ "\"C\" fn @f()→()") {
+    none ⇒ false
+    some(p) ⇒ p.externs == [ExternDecl { name := .f, is_c := is_c,
+      extern_sym := "C", params := [], results := [] }]
+  }) needs 🎲
+
+demand [false,true].all(fun (is_c : Bool) ⇒
+  match @parse_core(64, "export " ++ (if is_c then "\"C\" " else "") ++ "\"C\" fn @f()→(){e:ret()}") {
+    none ⇒ false
+    some(p) ⇒ p.fns.length == 1 ∧ p.fns[0].name == .f ∧
+      p.fns[0].export_info == some(ExportSpec { is_c := is_c, export_sym := "C" })
+  }) needs 🎲
+
+; A zero byte in a name must not truncate the AST string.
+demand [false,true].all(fun (is_c : Bool) ⇒
+  let prefix = if is_c then "\"\\x43\" " else ""
+  match @parse_core(64, "extern " ++ prefix ++ "\"A\\x00B\" fn @f()→()\nexport " ++
+    prefix ++ "\"X\\x00Y\" fn @g()→(){e:ret()}") {
+    none ⇒ false
+    some(p) ⇒ p.externs[0].extern_sym == "A\x00B" ∧ p.externs[0].is_c == is_c ∧
+      p.fns[0].export_info == some(ExportSpec { is_c := is_c, export_sym := "X\x00Y" })
+  }) needs 🎲
+
+; Signature parameter and result lists may span physical lines.
+; Nested function-pointer types must not become extra parameters or results.
+demand (match @parse_core(64, """
+  extern "host" fn @host(
+    %x:i8,
+    %cb:fnptr (i16)→(i32)
+  )→(
+    i64,ptr
+  )
+  @inline(never) fn @f(
+    %x:i8,
+    %cb:fnptr (i16)→(i32)
+  )→(
+    i64,ptr
+  ){e:ret(42,null)}
+  fn @empty()→(){e:ret()}
+""") {
+  none ⇒ false
+  some(p) ⇒ p.externs[0].params == [Param { name := .x, ty := CoreType.I8 },
+      Param { name := .cb, ty := CoreType.FnPtr(false,[CoreType.I16],[CoreType.I32]) }] ∧
+    p.externs[0].results == [CoreType.I64,CoreType.Ptr] ∧
+    p.fns[0].params == p.externs[0].params ∧ p.fns[0].results == p.externs[0].results ∧
+    p.fns[0].inline_hint == InlineHint.Never ∧ p.fns[0].export_info == none ∧
+    p.fns[1].params == [] ∧ p.fns[1].results == [] ∧
+    p.fns[1].inline_hint == InlineHint.Default ∧ p.fns[1].export_info == none
+}) needs 🎲
+
+; Metadata, signed literals, anchors, aggregate layout, and declaration cursors
+; share one dense token view; alignment is a Nat, not a host-sized word.
+demand (match @parse_core(32, """
+  global ⚓@g @g:packed {i8,ptr} mut @align(16)={-1,@other}
+  extern "host" fn @host()→()
+  global @other:i32 const @align(18446744073709551616)=42
+  fn @f()→(){e:ret()}
+""") {
+  none ⇒ false
+  some(p) ⇒ p.globals == [
+    GlobalDecl { name := .g, ty := CoreType.PackedStruct([CoreType.I8,CoreType.Ptr]),
+      writable := true, align_opt := 16,
+      init_val := Val.Agg([Val.Bits(8,255),Val.Bits(32,0)]), sym_refs := [(1,.other)] },
+    GlobalDecl { name := .other, ty := CoreType.I32, writable := false,
+      align_opt := 18446744073709551616, init_val := Val.Bits(32,42), sym_refs := [] }] ∧
+    p.externs.length == 1 ∧ p.fns.length == 1
+}) needs 🎲
+
+; Literal arguments of forward calls and tail calls get the declared width.
+demand (match @parse_core(64, """
+  export "main" fn @main()→(i32){e:
+    %r=call @next(11)
+    ret(%r)
+  }
+  fn @next(%v:i8)→(i32){e:become @last(42)}
+  fn @last(
+    %v:i8
+  )→(i32){e:
+    %r=zext i8 %v to i32
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒ check_program(default_x86_64_tcfg(),p) ∧
+    @run_c99(default_x86_64_tcfg(),p,[]) == ([],Status.Exited(42))
+}) needs 🎲
+
+; Parsing has no fixed top-level item limit. Duplicate names deliberately
+; exercise construction only; semantic uniqueness remains check_program's job.
+demand (let source = List.range(257).foldl(fun (s : String, i : Nat) ⇒ s ++
+    "global @g:i8 const=7\nextern \"host\" fn @host()→()\nfn @f()→(){e:ret()}\n", "")
+  let arches = List.range(65).foldl(fun (s : String, i : Nat) ⇒ s ++
+    "arch_def x86_64.avx2.test(%x:i32)→i32{%x}\n", "")
+  match @parse_core(64,source ++ arches) {
+    none ⇒ false
+    some(p) ⇒ p.globals.length == 257 ∧ p.externs.length == 257 ∧
+      p.fns.length == 257 ∧ p.arch_defs.length == 65 ∧
+      p.globals.all(fun (g : GlobalDecl) ⇒ g.name == .g ∧ g.init_val == Val.Bits(8,7)) ∧
+      p.externs.all(fun (e : ExternDecl) ⇒ e.name == .host ∧ e.extern_sym == "host") ∧
+      p.fns.all(fun (f : FnDecl) ⇒ f.name == .f ∧ f.blocks.length == 1) ∧
+      p.arch_defs.all(fun (a : ArchOpDef) ⇒ a.op_name == .test ∧ a.body == ArchExpr.Arg(0))
+  }) needs 🎲
+
+; Returned signatures and strings survive later source snapshot reclamation.
+demand (let source = "extern \"A\\x00B\" fn @f(%x:i16)→(i8)\nexport \"C\" fn @g()→(){e:ret()}"
+  let saved = @parse_core(64,source)
+  List.range(32).all(fun (i : Nat) ⇒
+    match @parse_core(64,if i mod 2 == 0 then "fn @other()→(){e:ret()}" else "extern \"x\" fn @bad(]") {
+      none ⇒ i mod 2 == 1
+      some(p) ⇒ i mod 2 == 0 ∧ p.fns[0].name == .other
+    }) ∧ saved ≠ none ∧ saved == @parse_core(64,source)) needs 🎲

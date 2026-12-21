@@ -65,7 +65,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_core_source.demand \
 	lemmyi/check/bootstrap_core_tables.demand \
 	lemmyi/check/bootstrap_core_type_values.demand \
-	lemmyi/check/bootstrap_core_init_values.demand
+	lemmyi/check/bootstrap_core_init_values.demand \
+	lemmyi/check/bootstrap_core_decl_values.demand
 
 .PHONY: all check check-streams clean
 

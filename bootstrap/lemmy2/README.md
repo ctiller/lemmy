@@ -837,5 +837,10 @@ Neither conversion reparses syntax. The
 check exact values, relocation offsets, retained newlines, and storage lifetime.
 Dense token IDs remain mapped through dotted-opcode and signed-literal packing.
 The region is released when parsing finishes; resulting values belong to the
-ordinary value arena. Other AST construction and semantic validation remain
-in the seed; this is not yet the filesystem compiler.
+ordinary value arena. Global and external declarations consume indexed fields;
+function headers consume header events. A signature prepass uses these same
+values to type literal arguments in forward calls. Top-level AST lists grow
+with the source. The [declaration value demands](../../lemmyi/check/bootstrap_core_decl_values.demand)
+check names, ABI markers, signatures, metadata, growth, and storage lifetime.
+Block and instruction AST construction, architecture definitions, and semantic
+validation remain in the seed; this is not yet the filesystem compiler.
