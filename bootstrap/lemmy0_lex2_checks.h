@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 23 ?
+  if (system(mode == 24 ?
+      "(./build/lemmy2-expressions-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 23 ?
       "(./build/lemmy2-terms-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 22 ?
@@ -863,6 +866,132 @@ LemVal lem_demand_fn_read_atom_range_lemmy2(LemVal source, LemVal begin, LemVal 
     return lem_mk_tuple(3u, result);
   }
   return lex2_atom_observe(source, "def_decl", lem_big_to_u64(begin.v.big), lem_big_to_u64(end.v.big));
+}
+
+static const char *lex2_expression_kind(uint64_t family, uint64_t kind) {
+  static const char *const terms[] = {"", "postfix", "binding", "conditional", "lambda", "forall", "exists", "signature", "operator", "ternary"};
+  static const char *const atoms[] = {"", "word", "ssa", "symbol_name", "meta", "symbol_literal", "integer", "float", "string", "special", "parentheses", "typed_parentheses", "list", "angle", "array_shape", "vector_shape", "aggregate", "packed", "record", "update", "refinement", "pure_quote", "semantic_quote", "address", "fnptr", "match", "with", "cpu", "lower"};
+  static const char *const steps[] = {"", "", "field", "call", "brackets", "alignment"};
+  static const char *const jux[] = {"", "leaf", "pure_quote", "semantic_quote"};
+  if (family == 1 && kind >= 1 && kind <= 9) return terms[kind];
+  if (family == 2 && kind == 1) return "chain";
+  if (family == 3 && kind >= 1 && kind <= 28) return atoms[kind];
+  if (family == 4 && kind >= 2 && kind <= 5) return steps[kind];
+  if (family == 5 && (kind == 1 || kind == 2)) return kind == 1 ? "plain" : "mut";
+  if (family == 6 && kind >= 1 && kind <= 3) return jux[kind];
+  if (family == 7 && (kind == 1 || kind == 2)) return kind == 1 ? "plain" : "aligned";
+  return NULL;
+}
+static const char *lex2_expression_role(uint64_t family, uint64_t role) {
+  static const char *const terms[] = {"", "prefix", "postfix", "pattern", "type", "value", "body", "condition", "then", "else", "parameter", "binders", "signature", "operator", "right"};
+  static const char *const posts[] = {"", "atom", "field", "call", "brackets", "alignment", "juxtaposition"};
+  static const char *const atoms[] = {"", "leaf", "head", "element", "field_name", "value", "base", "binder", "type", "predicate", "extent", "element_type", "", "row_tail", "parameter", "result", "abi", "body", "handler", "scrutinee", "arm", "feature", "lower_clause"};
+  static const char *const steps[] = {"", "field_name", "argument", "alignment"};
+  if (family == 1 && role >= 1 && role <= 14) return terms[role];
+  if (family == 2 && role >= 1 && role <= 6) return posts[role];
+  if (family == 3 && role >= 1 && role <= 22 && role != 12) return atoms[role];
+  if (family == 4 && role >= 1 && role <= 3) return steps[role];
+  if (family == 5 && role == 1) return "value";
+  if (family == 6 && (role == 1 || role == 2)) return role == 1 ? "leaf" : "body";
+  if (family == 7 && (role == 1 || role == 2)) return role == 1 ? "value" : "alignment";
+  return NULL;
+}
+static LemVal lex2_expression_observe(LemVal source, const char *production, uint64_t begin, uint64_t end, uint64_t node_limit, uint64_t part_limit) {
+  static const char *const families[] = {"", "term", "postfix", "atom", "step", "argument", "juxtaposition", "aggregate_element"};
+  static const char *const node_fields[] = {"family", "kind", "begin", "end", "status", "parts"};
+  static const char *const part_fields[] = {"role", "begin", "end", "child"};
+  LemVal result[3], *nodes = NULL, *parts = NULL;
+  uint64_t count, n, p, i, j, consumed = 0, next_child = 1, *words = NULL;
+  FILE *fp = NULL;
+  char *input = NULL;
+  int code, header;
+  result[0] = lem_mk_none(); result[1] = lem_mk_i64(-1); result[2] = lem_mk_u64(0);
+  if (source.v.str.len > 1048576u) goto finish;
+  input = (char *)malloc(source.v.str.len + 128u);
+  if (!input) goto finish;
+  header = snprintf(input, 128u, "\"%s\" %llu %llu %llu %llu,", production,
+                    (unsigned long long)begin, (unsigned long long)end,
+                    (unsigned long long)node_limit, (unsigned long long)part_limit);
+  if (header < 0 || header >= 128) goto finish;
+  memcpy(input + header, source.v.str.data, source.v.str.len);
+  fp = lex2_observe(lem_mk_str_n(input, (size_t)header + source.v.str.len), 24, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || !count || count > source.v.str.len ||
+      !lex2_word(fp, &n) || !n || n > 8u*(count+1u) ||
+      !lex2_word(fp, &p) || p > 16u*(count+1u) ||
+      n > SIZE_MAX/(7u*sizeof(*words)) || n > SIZE_MAX/sizeof(*nodes) || p > SIZE_MAX/sizeof(*parts)) goto invalid;
+  if (!end) end = count;
+  if (begin >= end || end > count) goto invalid;
+  words = (uint64_t *)malloc((size_t)n*7u*sizeof(*words));
+  nodes = (LemVal *)malloc((size_t)n*sizeof(*nodes));
+  parts = (LemVal *)malloc((size_t)(p ? p : 1u)*sizeof(*parts));
+  if (!words || !nodes || !parts) goto invalid;
+  for (i = 0; i < n*7u; i++) if (!lex2_word(fp, &words[i])) goto invalid;
+  if (words[0] != 1 || words[2] != begin || words[3] != end || words[4] != 0) goto invalid;
+  for (i = 0; i < n; i++) {
+    uint64_t *row = words+i*7u, family=row[0], kind=row[1], b=row[2], e=row[3], status=row[4], first=row[5], size=row[6], previous=b;
+    const char *kind_name;
+    LemVal values[6];
+    if (family < 1 || family > 7 || b < begin || b >= e || e > end || (status != 0 && status != 6)) goto invalid;
+    if (status == 6) {
+      if (kind || first || size) goto invalid;
+      kind_name = "unresolved";
+    } else {
+      kind_name = lex2_expression_kind(family,kind);
+      if (!kind_name || first != consumed || size > p-consumed) goto invalid;
+    }
+    for (j = 0; j < size; j++) {
+      uint64_t role, pb, pe, child;
+      const char *role_name;
+      LemVal pv[4];
+      if (!lex2_word(fp,&role) || !lex2_word(fp,&pb) || !lex2_word(fp,&pe) || !lex2_word(fp,&child) ||
+          pb < previous || pb >= pe || pe > e) goto invalid;
+      role_name = lex2_expression_role(family,role);
+      if (!role_name) goto invalid;
+      previous = pe;
+      pv[0]=lem_mk_sym(role_name); pv[1]=lem_mk_u64(pb); pv[2]=lem_mk_u64(pe); pv[3]=lem_mk_none();
+      if (child) {
+        if (child != next_child+1u || child > n || child <= i+1u || words[(child-1u)*7u+2u] != pb || words[(child-1u)*7u+3u] != pe) goto invalid;
+        next_child++;
+        pv[3]=lem_mk_some(lem_mk_u64(child-1u));
+      }
+      parts[j]=mk_rec_pairs("ExpressionPartSyntax",4u,part_fields,pv);
+    }
+    consumed += size;
+    values[0]=lem_mk_sym(families[family]); values[1]=lem_mk_sym(kind_name);
+    values[2]=lem_mk_u64(b); values[3]=lem_mk_u64(e); values[4]=lem_mk_u64(status);
+    values[5]=lem_mk_list((size_t)size,parts);
+    nodes[i]=mk_rec_pairs("ExpressionNodeSyntax",6u,node_fields,values);
+  }
+  if (consumed != p || next_child != n || fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0]=lem_mk_some(lem_mk_list((size_t)n,nodes)); result[2]=lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1]=lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(input); free(words); free(nodes); free(parts);
+  return lem_mk_tuple(3u,result);
+}
+LemVal lem_demand_fn_read_expression_lemmy2(LemVal source) {
+  return lex2_expression_observe(source,"term",0,0,99999999u,99999999u);
+}
+LemVal lem_demand_fn_read_expression_range_lemmy2(LemVal source, LemVal begin, LemVal end) {
+  LemBig *limit=lem_big_from_u64(source.v.str.len);
+  if (lem_big_cmp(begin.v.big,end.v.big)>=0 || lem_big_cmp(end.v.big,limit)>0) {
+    LemVal result[3]={lem_mk_none(),lem_mk_i64(5),lem_mk_u64(0)};
+    return lem_mk_tuple(3u,result);
+  }
+  return lex2_expression_observe(source,"def_decl",lem_big_to_u64(begin.v.big),lem_big_to_u64(end.v.big),99999999u,99999999u);
+}
+
+LemVal lem_demand_fn_read_expression_limited_lemmy2(LemVal source, LemVal nodes, LemVal parts) {
+  uint64_t n=99999999u, p=99999999u;
+  LemBig *limit=lem_big_from_u64(99999999u);
+  if (lem_big_cmp(nodes.v.big,limit)<0) n=lem_big_to_u64(nodes.v.big);
+  if (lem_big_cmp(parts.v.big,limit)<0) p=lem_big_to_u64(parts.v.big);
+  return lex2_expression_observe(source,"term",0,0,n,p);
 }
 
 static LemVal lex2_term_observe(LemVal source, const char *production, uint64_t query_begin, uint64_t query_end) {

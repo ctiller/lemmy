@@ -4802,6 +4802,9 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_read_blocks_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_atom_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_atom_range_lemmy2(LemVal s, LemVal b, LemVal e) { (void)s; (void)b; (void)e; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_read_expression_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_read_expression_limited_lemmy2(LemVal s, LemVal n, LemVal p) { (void)s; (void)n; (void)p; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_read_expression_range_lemmy2(LemVal s, LemVal b, LemVal e) { (void)s; (void)b; (void)e; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_term_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_term_range_lemmy2(LemVal s, LemVal b, LemVal e) { (void)s; (void)b; (void)e; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_postfix_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");

@@ -1118,3 +1118,69 @@ check exact clauses, rejection, ambiguity, enclosing-definition queries, and
 The effect-declared observation adapter accepts `"production" begin end,` before
 source; `"term" 0 0,` selects a whole standalone term. Range observations use
 an enclosing `.def_decl` arena and return the enclosing effective token count.
+
+### Expression syntax graph
+
+`expressions.lemmy1` connects term, postfix, and atom components through an
+iterative node queue. Node IDs and edge offsets refer to caller-owned arrays;
+construction makes no external calls, heap allocations, or recursive calls.
+This is syntax assembly. It does not assign semantic operator grouping, bind
+names, elaborate types, or lower code. Patterns, parameters, quantified binders,
+signatures, match arms, handlers, bodies, and resource/lowering clauses retain
+explicit opaque edges for those later passes.
+
+`@expression.prepare(count, kinds, spans, text, mates, parents, rows, used,
+term_scratch, postfix_scratch, atom_scratch)` prepares the existing component
+indexes once for a completed grammar arena. Scratch requires respectively
+11, 11, and 17 words per effective token including the sentinel.
+
+`@expression.build(count, kinds, spans, text, mates, rows, index, term_scratch,
+postfix_scratch, atom_scratch, components, steps, arguments, begin, end, nodes,
+node_capacity, parts, part_capacity)` builds the selected completed `.term`.
+Temporary components need `2*(count+1)` three-word rows; temporary steps and
+arguments need `count+1` rows of five and two words respectively. All writable
+buffers must be aligned, mutually disjoint, and disjoint from borrowed inputs.
+Repeated and overlapping root queries reuse the prepared scratch and arena;
+each result starts at node ID 0 and edge offset 0.
+
+The result is `(status, node_count, part_count)`: 0 constructed, 1 output
+capacity exhausted, 5 absent, 6 ambiguous root term. Failure returns zero
+counts and invalidates all output. Status 0 permits locally unresolved
+status-6 descendants: their kind, first edge, and edge count are zero. For
+example, `[4×i8]` constructs term/postfix nodes and an unresolved atom node.
+It does not claim that the expression is uniquely parsed or elaborated.
+
+`ExpressionNode` has seven words: family, kind, begin, end, status, first edge,
+edge count. `ExpressionPart` has four: role, begin, end, child. A child of zero
+is opaque; otherwise it is the child node ID plus one. Every non-root node
+has exactly one incoming edge. Child IDs increase in breadth-first insertion
+order and exceed their parent's ID. Child and edge spans agree; edges within
+each resolved node are ordered, nonempty, disjoint, and bounded by its span.
+
+| Family | Kinds and edge roles |
+|---|---|
+| 1 term | Existing term kinds and roles |
+| 2 postfix | Kind 1 chain; roles are existing postfix step kinds |
+| 3 atom | Existing atom kinds and roles |
+| 4 step | Kinds 2 field, 3 call, 4 brackets, 5 alignment; roles 1 field name, 2 argument, 3 alignment integer |
+| 5 argument | Kinds 1 plain, 2 mut; role 1 value |
+| 6 juxtaposition | Kinds 1 leaf, 2 pure quote, 3 semantic quote; roles 1 leaf, 2 body |
+| 7 aggregate element | Kinds 1 plain, 2 aligned; roles 1 value, 2 alignment attribute |
+
+Call arguments check both optional-`mut` derivations; aggregate elements check
+both term-level and field-level alignment boundaries. The
+[mut finding](../../docs/findings/contextual-mut-call-argument.md) and
+[alignment finding](../../docs/findings/aggregate-field-alignment-boundary.md)
+record the unresolved contract choices. Juxtaposition leaves are constructed
+from their own grammar production, which need not create `.term_atom` calls
+for the same span. Quoted juxtaposition arguments link to their inner terms.
+
+The [expression demands](../../lemmyi/check/bootstrap_lemmy2_expressions.demand)
+observe exact graphs, links, opaque/unresolved components, selected roots,
+exact/exhausted output capacities, and 64-item/level growth. Adapters declare
+`Sys/Alloc/Oom` and retain the 100 ms CPU guard, with a 20 ms target. The native
+observer header is `"production" begin end node_limit part_limit,`; `0 0`
+selects the whole term, and limits of `99999999` use its full allocation.
+The test adapter allocates eight nodes and sixteen edges per token including
+the sentinel, clamping explicit limits to those allocations. The library
+checks supplied capacities directly and does not depend on that allowance.
