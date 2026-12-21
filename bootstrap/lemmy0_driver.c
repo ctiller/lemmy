@@ -2699,7 +2699,8 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
         cl_expect(&cl, ":");
         cl_skip_nl(&cl);
 
-        while (cl_cur(&cl)->kind != CT_EOF && !is_term_kw(cl_cur(&cl)->text)) {
+        while (cl_cur(&cl)->kind != CT_EOF &&
+               !(cl_cur(&cl)->kind == CT_IDENT && is_term_kw(cl_cur(&cl)->text))) {
           ins_arr[nins++] = parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals);
           cl_skip_nl(&cl);
         }
@@ -3534,6 +3535,22 @@ static int find_blk_index(LemVal blks, uint32_t lbl_sym) {
   return 0;
 }
 
+static void emit_return_collect(FILE *fp, size_t n) {
+  size_t i;
+  fprintf(fp, "#ifndef LEM_PTHREADS\n        lem_core_collect(_fmark, %luu, ", (unsigned long)n);
+  if (n == 0) {
+    fprintf(fp, "NULL");
+  } else {
+    fprintf(fp, "(LemVal *[]){ ");
+    for (i = 0; i < n; i++) {
+      if (i) fprintf(fp, ", ");
+      fprintf(fp, "&_rets[%luu]", (unsigned long)i);
+    }
+    fprintf(fp, " }");
+  }
+  fprintf(fp, ");\n#endif\n");
+}
+
 static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   FILE *fp = fopen(out_path, "wb");
   LemVal globals = lem_rec_get(prog, lem_intern_sym("globals"));
@@ -3558,11 +3575,14 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "#define LEMMY0D_RT_IMPL\n");
   fprintf(fp, "#include \"bootstrap/lemmy0d_rt.h\"\n");
   fprintf(fp, "#include \"build/lemmyi_gen.h\"\n\n");
+  fprintf(fp, "#ifndef LEM_PTHREADS\n#include \"bootstrap/lemmy0_core_gc.h\"\n#endif\n");
   fprintf(fp, "#ifdef LEM_STDIO\n#include \"bootstrap/lemmy0_stdio.h\"\n#endif\n");
   fprintf(fp, "LemVal lem_demand_fn_parse_core(LemVal w, LemVal s) { (void)w; (void)s; return lem_mk_none(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_run_host(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_stream(LemVal t, LemVal p, LemVal i, LemVal m, LemVal f) { (void)t; (void)p; (void)i; (void)m; (void)f; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_run_c99_bounded(LemVal t, LemVal p, LemVal a, LemVal n) { (void)t; (void)p; (void)a; (void)n; return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_bootstrap_parallel_outputs(void) { return lem_mk_unit(); }\n\n");
 
   fputs(
     "static inline LemVal c99_bits(uint64_t bw, uint64_t u) {\n"
@@ -3889,12 +3909,41 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
         }
       }
     }
+    fprintf(fp, "#ifndef LEM_PTHREADS\n  LemVal *_roots[] = { ");
+    for (j = 0; j < ps.v.seq->len; j++) {
+      fprintf(fp, "&r_");
+      emit_c_ident(fp, lem_sym_str(lem_rec_get(ps.v.seq->items[j], lem_intern_sym("name")).v.sym));
+      fprintf(fp, ", ");
+    }
+    for (j = 0; j < blks.v.seq->len; j++) {
+      LemVal b = blks.v.seq->items[j];
+      LemVal bps = lem_rec_get(b, lem_intern_sym("params"));
+      LemVal ins = lem_rec_get(b, lem_intern_sym("instrs"));
+      for (k = 0; k < bps.v.seq->len; k++) {
+        fprintf(fp, "&r_");
+        emit_c_ident(fp, lem_sym_str(lem_rec_get(bps.v.seq->items[k], lem_intern_sym("name")).v.sym));
+        fprintf(fp, ", ");
+      }
+      for (k = 0; k < ins.v.seq->len; k++) {
+        LemVal names = lem_fn_instr_def_names(ins.v.seq->items[k]);
+        size_t ni;
+        for (ni = 0; ni < names.v.seq->len; ni++) {
+          fprintf(fp, "&r_");
+          emit_c_ident(fp, lem_sym_str(names.v.seq->items[ni].v.sym));
+          fprintf(fp, ", ");
+        }
+      }
+    }
+    fprintf(fp, "NULL };\n#endif\n");
     fprintf(fp, "  _fmark = lem_arena_mark();\n  (void)_fmark;\n");
     fprintf(fp,
       "  #ifdef LEM_PTHREADS\n"
       "  { size_t _my_tid = c99_cur_tid;\n"
       "  #endif\n"
       "  for (;;) {\n"
+      "    #ifndef LEM_PTHREADS\n"
+      "    lem_core_collect(_fmark, sizeof(_roots) / sizeof(*_roots) - 1u, _roots);\n"
+      "    #endif\n"
       "    #ifdef LEM_PTHREADS\n"
       "    C99_UNLOCK(); C99_LOCK(_my_tid);\n"
       "    #endif\n"
@@ -4475,7 +4524,9 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
             emit_operand_c(fp, rvs.v.seq->items[ri]);
             fprintf(fp, ";\n");
           }
-          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas);\n        return;\n");
+          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas);\n");
+          emit_return_collect(fp, rvs.v.seq->len);
+          fprintf(fp, "        return;\n");
         } else if (strcmp(tvn, "Term.Become") == 0) {
           const char *callee = lem_sym_str(ta[0].v.sym);
           LemVal bargs = ta[1];
@@ -4504,7 +4555,9 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
             }
             fprintf(fp, "          c99_free_allocas(_allocas, _nallocas);\n          cfn_");
             emit_c_ident(fp, callee);
-            fprintf(fp, "(_ba, _rets);\n          return;\n        }\n");
+            fprintf(fp, "(_ba, _rets);\n");
+            emit_return_collect(fp, lem_rec_get(f, lem_intern_sym("results")).v.seq->len);
+            fprintf(fp, "          return;\n        }\n");
           }
         } else if (strcmp(tvn, "Term.Trap") == 0) {
           fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); fprintf(stderr, \"STATUS: Trapped\\n\"); exit(134);\n");
@@ -4727,10 +4780,13 @@ static int prog_uses_threads(LemVal prog) {
   return 0;
 }
 
+static uint64_t c99_test_arena_limit = 0;
+
 LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
   const char *cc = getenv("CC");
   char cmd[2048];
   char arg_str[768];
+  char arena_flags[80] = "";
   size_t arg_pos = 0, ai, bi;
   int use_pt = prog_uses_threads(lv_prog);
   int rc = 1;
@@ -4739,6 +4795,10 @@ LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
   LemVal st, pair[2];
 
   if (!cc || !cc[0]) cc = "gcc";
+  if (c99_test_arena_limit) {
+    snprintf(arena_flags, sizeof(arena_flags), " -DLEM_ARENA_LIMIT=%luULL",
+             (unsigned long)c99_test_arena_limit);
+  }
   if (emit_core_to_c99("build/_tmp_check.c", lv_tcfg, lv_prog) != 0) {
     LemVal r = lem_mk_str("emit_c99_failed");
     pair[0] = out_list;
@@ -4746,9 +4806,10 @@ LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
     return lem_mk_tuple(2u, pair);
   }
   snprintf(cmd, sizeof(cmd),
-           "%s -std=c99 -pedantic -Wall -Wextra -Werror -O0%s -I. build/_tmp_check.c build/lemmyi_gen.o -o build/_tmp_check_bin%s",
+           "%s -std=c99 -pedantic -Wall -Wextra -Werror -O0%s%s -I. build/_tmp_check.c build/lemmyi_gen.o -o build/_tmp_check_bin%s",
            cc,
            use_pt ? " -DLEM_PTHREADS" : "",
+           arena_flags,
            use_pt ? " -lpthread" : "");
   if (system(cmd) != 0) {
     LemVal r = lem_mk_str("compile_c99_failed");
@@ -4836,6 +4897,15 @@ LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
   pair[0] = out_list;
   pair[1] = st;
   return lem_mk_tuple(2u, pair);
+}
+
+LemVal lem_demand_fn_run_c99_bounded(LemVal tcfg, LemVal prog, LemVal args, LemVal limit) {
+  uint64_t saved = c99_test_arena_limit;
+  LemVal result;
+  c99_test_arena_limit = lem_big_to_u64(limit.v.big);
+  result = lem_demand_fn_run_c99(tcfg, prog, args);
+  c99_test_arena_limit = saved;
+  return result;
 }
 
 static LemVal gen_core_program(uint64_t pw) {
@@ -5146,6 +5216,10 @@ static LemVal gen_core_program(uint64_t pw) {
 }
 
 #include "bootstrap/lemmy0_stream_checks.h"
+
+LemVal lem_demand_fn_bootstrap_parallel_outputs(void) {
+  return lem_mk_bool(system("sh bootstrap/check/parallel-generation.sh") == 0);
+}
 
 int main(int argc, char **argv) {
   int i;

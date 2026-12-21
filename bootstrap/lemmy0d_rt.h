@@ -25,9 +25,15 @@ typedef struct LemArenaMark {
 #ifdef LEMMY0D_RT_IMPL
 LemSlab *lem_arena_head = NULL;
 LemSlab *lem_arena_cur = NULL;
+#ifdef LEM_ARENA_LIMIT
+uint64_t lem_arena_limit = LEM_ARENA_LIMIT;
+#else
+uint64_t lem_arena_limit = 0;
+#endif
 #else
 extern LemSlab *lem_arena_head;
 extern LemSlab *lem_arena_cur;
+extern uint64_t lem_arena_limit;
 #endif
 
 static LemSlab *lem_new_slab(size_t min_bytes) {
@@ -35,6 +41,18 @@ static LemSlab *lem_new_slab(size_t min_bytes) {
   LemSlab *s;
   if (min_bytes > cap) {
     cap = min_bytes + 4096u;
+  }
+  if (lem_arena_limit) {
+    uint64_t remaining = lem_arena_limit;
+    LemSlab *existing;
+    for (existing = lem_arena_head; existing; existing = existing->next) {
+      if (existing->cap > remaining) break;
+      remaining -= existing->cap;
+    }
+    if (existing || cap > remaining) {
+      fprintf(stderr, "lemmy0: arena limit exceeded\n");
+      exit(2);
+    }
   }
   s = (LemSlab *)malloc(offsetof(LemSlab, data) + cap);
   if (!s) {

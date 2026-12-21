@@ -16,7 +16,10 @@ DEMAND_SRCS := \
 	lemmyi/check/ops_float.demand \
 	lemmyi/check/rc11_concurrency.demand \
 	lemmyi/check/c99_refinement.demand \
-	lemmyi/check/bootstrap_streams.demand
+	lemmyi/check/bootstrap_streams.demand \
+	lemmyi/check/bootstrap_memory.demand \
+	lemmyi/check/bootstrap_parser.demand \
+	lemmyi/check/bootstrap_build.demand
 
 .PHONY: all check check-streams clean
 
@@ -26,9 +29,12 @@ build/lemmy0d: bootstrap/lemmy0d.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) bootstrap/lemmy0d.c -o build/lemmy0d
 
-build/lemmyi_gen.c build/lemmyi_gen.h: build/lemmy0d $(DEMAND_SRCS)
+build/lemmyi_gen.c: build/lemmy0d $(DEMAND_SRCS)
 	@mkdir -p build
 	./build/lemmy0d -o build/lemmyi_gen.c -h build/lemmyi_gen.h $(DEMAND_SRCS)
+
+build/lemmyi_gen.h: build/lemmyi_gen.c
+	@test -f $@ || ./build/lemmy0d -o build/lemmyi_gen.c -h build/lemmyi_gen.h $(DEMAND_SRCS)
 
 build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
