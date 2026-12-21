@@ -14,14 +14,17 @@ LemVal lem_demand_fn_seed_accepts_demand(LemVal source) {
                            "build/_tmp_seed.demand > build/_tmp_seed.log 2>&1") == 0);
 }
 
-static LemVal core_translation_observe(LemVal source, int scoped) {
+static LemVal core_translation_observe(LemVal source, int mode) {
   FILE *fp = fopen("build/_tmp_speed.core", "wb");
   int ok;
   if (!fp) return lem_mk_bool(0);
   ok = fwrite(source.v.str.data, 1u, source.v.str.len, fp) == source.v.str.len;
   if (fclose(fp) != 0) ok = 0;
   if (!ok) return lem_mk_bool(0);
-  return lem_mk_bool(system(scoped
+  return lem_mk_bool(system(mode == 2
+      ? "ASAN_OPTIONS=detect_leaks=0 ./build/lemmy0-sanitized "
+        "build/_tmp_speed.core -o build/_tmp_speed.c > build/_tmp_speed.log 2>&1"
+      : mode == 1
       ? "./build/lemmy0-scoped build/_tmp_speed.core "
         "-o build/_tmp_speed.c > build/_tmp_speed.log 2>&1"
       : "./build/lemmy0-quick build/_tmp_speed.core "
@@ -68,6 +71,10 @@ LemVal lem_demand_fn_core_translation_quick(LemVal source) {
 
 LemVal lem_demand_fn_core_translation_scoped(LemVal source) {
   return core_translation_observe(source, 1);
+}
+
+LemVal lem_demand_fn_core_translation_sanitized(LemVal source) {
+  return core_translation_observe(source, 2);
 }
 
 #endif

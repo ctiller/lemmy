@@ -19,3 +19,77 @@ demand (match @parse_core(64, """
     @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
 })
   needs 🎲
+
+; Large grammar tables must retain every initializer element. The parser's
+; former fixed local buffers did not accommodate valid wide aggregates.
+def parser_initializer_values(n : Nat) → String {
+  List.range(n).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ",") ++ (if i mod 2 == 0 then "17" else "25"), "")
+}
+
+def parser_initializer_exact(ty : String, value : String, n : Nat) → Bool / { Sys, Alloc, Oom } {
+  [32,64].all(fun (w : Nat) ⇒
+    match @parse_core(w, "global @table : " ++ ty ++ " const = " ++ value ++ "\n") {
+      none ⇒ false
+      some(p) ⇒ p.globals.length == 1 ∧ p.globals[0].sym_refs == [] ∧
+        check_type(w, p.globals[0].ty) ∧ valid_val(w, p.globals[0].ty, p.globals[0].init_val) ∧
+        p.globals[0].init_val == Val.Agg(List.range(n).map(fun (i : Nat) ⇒
+          Val.Bits(32, if i mod 2 == 0 then 17 else 25)))
+    })
+}
+
+demand parser_initializer_exact("[512 × i32]", "[" ++ parser_initializer_values(512) ++ "]", 512)
+  needs 🎲
+
+demand parser_initializer_exact("⟨512 × i32⟩", "⟨" ++ parser_initializer_values(512) ++ "⟩", 512)
+  needs 🎲
+
+demand (let fields = List.range(160).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ",") ++ "i32", "")
+  parser_initializer_exact("{" ++ fields ++ "}", "{" ++ parser_initializer_values(160) ++ "}", 160))
+  needs 🎲
+
+; Relocation records also grow with the input, retaining byte offsets across
+; nested aggregates at both target widths.
+demand [32,64].all(fun (w : Nat) ⇒
+  let fields = List.range(160).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ",") ++ "{17,@target}", "")
+  match @parse_core(w, "global @target : i8 const = 42\n" ++
+    "global @table : [160 × {i8,ptr}] const = [" ++ fields ++ "]\n") {
+    none ⇒ false
+    some(p) ⇒ p.globals.length == 2 ∧
+      p.globals[1].init_val == Val.Agg(List.range(160).map(fun (i : Nat) ⇒
+        Val.Agg([Val.Bits(8,17), Val.Bits(w,0)]))) ∧
+      p.globals[1].sym_refs == List.range(160).map(fun (i : Nat) ⇒
+        ((i * 2 + 1) * (w / 8), .target))
+  }) needs 🎲
+
+; Packed fields have the same source-size freedom as ordinary struct fields.
+demand (let fields = List.range(160).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ",") ++ "i32", "")
+  parser_initializer_exact("packed {" ++ fields ++ "}", "{" ++ parser_initializer_values(160) ++ "}", 160))
+  needs 🎲
+
+; Bounds instrumentation must observe every relocation write: matching AST
+; values alone cannot detect a local-buffer overrun that leaves those values intact.
+demand fn @core_translation_sanitized(source : String) → Bool / { Sys, Alloc, Oom }
+  meets 🎲
+
+demand (let fields = List.range(160).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ",") ++ "{17,@target}", "")
+  @core_translation_sanitized("global @target : i8 const = 42\n" ++
+    "global @table : [160 × {i8,ptr}] const = [" ++ fields ++ "]\n" ++
+    "export \"main\" fn @main() → (i32) {\nentry:\nret(0)\n}\n")) needs 🎲
+
+; Layout work is shared across an initializer's fields. Both layouts must
+; finish the entire translation within the existing 250 ms CPU guard.
+def parser_wide_global_source(n : Nat, packed : Bool) → String {
+  let fields = List.range(n).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else ",") ++ "i32", "")
+  "global @table : " ++ (if packed then "packed " else "") ++ "{" ++ fields ++
+    "} const = {" ++ parser_initializer_values(n) ++ "}\n" ++
+    "export \"main\" fn @main() → (i32) {\nentry:\nret(0)\n}\n"
+}
+
+demand @core_translation_quick(parser_wide_global_source(512, false)) needs 🎲
+demand @core_translation_quick(parser_wide_global_source(512, true)) needs 🎲

@@ -89,6 +89,9 @@ build/lemmy1-quick: bootstrap/check/lowering-budget.c bootstrap/check/cpu-budget
 build/lemmy0-quick: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
 	$(CC) $(CFLAGS) -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
 
+build/lemmy0-sanitized: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
+	$(CC) $(CFLAGS) -fsanitize=address -fno-omit-frame-pointer -fno-pie -no-pie -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
+
 build/lemmy0-scoped: bootstrap/check/core-budget.c bootstrap/check/cpu-budget.h build/lemmy0
 	$(CC) $(CFLAGS) -DLEM_ARENA_LIMIT=117440512 -I. bootstrap/check/core-budget.c build/lemmyi_gen.o -o $@
 
@@ -226,7 +229,7 @@ build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
 
-check: all build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick
+check: all build/lemmy0-sanitized build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands

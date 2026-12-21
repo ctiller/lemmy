@@ -1018,11 +1018,11 @@ static LemVal parse_core_type(CoreLex *cl) {
     return lem_mk_enum(lem_intern_sym("CoreType.Array"), 2, args);
   }
   if (cl_eat(cl, "packed")) {
-    LemVal fs[128], lst;
+    LemVal *fs = NULL, lst;
     size_t nf = 0;
     cl_expect(cl, "{");
     while (!cl_is(cl, "}") && cl_cur(cl)->kind != CT_EOF) {
-      fs[nf++] = parse_core_type(cl);
+      CORE_APPEND(fs, nf, parse_core_type(cl));
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, "}");
@@ -1031,7 +1031,7 @@ static LemVal parse_core_type(CoreLex *cl) {
   }
   if (cl_eat(cl, "{")) {
     static const char *const fn[2] = { "ty", "align_override" };
-    LemVal fs[128], lst;
+    LemVal *fs = NULL, lst;
     size_t nf = 0;
     while (!cl_is(cl, "}") && cl_cur(cl)->kind != CT_EOF) {
       LemVal fv[2];
@@ -1043,7 +1043,7 @@ static LemVal parse_core_type(CoreLex *cl) {
         cl->pos++;
         cl_expect(cl, ")");
       }
-      fs[nf++] = mk_rec_pairs("FieldType", 2, fn, fv);
+      CORE_APPEND(fs, nf, mk_rec_pairs("FieldType", 2, fn, fv));
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, "}");
@@ -1130,7 +1130,7 @@ static LemVal make_float_val(CoreLex *cl, uint64_t w, LemVal ty, const char *lit
 }
 
 static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
-                             uint64_t cur_off, LemVal *sym_refs, size_t *nsym_refs) {
+                             uint64_t cur_off, LemVal **sym_refs, size_t *nsym_refs) {
   const CTok *t = cl_cur(cl);
   LemVal rty = lem_fn_resolve_type(lem_mk_u64(w), ty);
   const char *vn = lem_sym_str(rty.v.en->var_sym);
@@ -1156,7 +1156,7 @@ static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
       LemVal pr[2];
       pr[0] = lem_mk_u64(cur_off);
       pr[1] = lem_mk_sym(t->text);
-      sym_refs[(*nsym_refs)++] = lem_mk_tuple(2, pr);
+      CORE_APPEND(*sym_refs, *nsym_refs, lem_mk_tuple(2, pr));
     }
     cl->pos++;
     {
@@ -1187,17 +1187,31 @@ static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
     return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
   }
   if (cl_eat(cl, "{")) {
-    LemVal es[128], lst;
+    LemVal *es = NULL, lst, fields = lem_mk_list(0u, NULL), offsets = fields;
     size_t ne = 0;
+    int ordinary = strcmp(vn, "CoreType.Struct") == 0;
+    int packed = strcmp(vn, "CoreType.PackedStruct") == 0;
+    if (ordinary || packed) {
+      LemVal layout;
+      fields = rty.v.en->args[0];
+      /* Layout belongs to this initializer, not to each individual field. */
+      layout = ordinary
+        ? lem_fn_struct_layout_walk(lem_mk_u64(w), fields, lem_mk_u64(0), offsets)
+        : lem_fn_packed_offsets_walk(lem_mk_u64(w), fields, lem_mk_u64(0), offsets);
+      offsets = lem_tuple_proj(layout, 1);
+    }
     while (!cl_is(cl, "}") && cl_cur(cl)->kind != CT_EOF) {
       LemVal fty = ty;
       uint64_t foff = 0;
-      LemVal fo = lem_fn_struct_field_offset(lem_mk_u64(w), rty, lem_mk_u64(ne));
-      if (strcmp(lem_sym_str(fo.v.en->var_sym), "some") == 0) {
-        foff = lem_big_to_u64(lem_tuple_proj(fo.v.en->args[0], 1).v.big);
-        fty = lem_tuple_proj(fo.v.en->args[0], 2);
+      if (ne < fields.v.seq->len && ne < offsets.v.seq->len) {
+        foff = lem_big_to_u64(offsets.v.seq->items[ne].v.big);
+        fty = ordinary ? lem_rec_get(fields.v.seq->items[ne], lem_intern_sym("ty"))
+                       : fields.v.seq->items[ne];
       }
-      es[ne++] = parse_init_val(cl, w, fty, allow_sym, cur_off + foff, sym_refs, nsym_refs);
+      {
+        LemVal value = parse_init_val(cl, w, fty, allow_sym, cur_off + foff, sym_refs, nsym_refs);
+        CORE_APPEND(es, ne, value);
+      }
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, "}");
@@ -1205,13 +1219,13 @@ static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
     return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
   }
   if (cl_eat(cl, "[")) {
-    LemVal es[256], lst;
+    LemVal *es = NULL, lst;
     size_t ne = 0;
     LemVal ety = (strcmp(vn, "CoreType.Array") == 0) ? rty.v.en->args[1] : ty;
     uint64_t strd = lem_big_to_u64(lem_fn_type_stride(lem_mk_u64(w), ety).v.big);
     while (!cl_is(cl, "]") && cl_cur(cl)->kind != CT_EOF) {
-      es[ne] = parse_init_val(cl, w, ety, allow_sym, cur_off + ne * strd, sym_refs, nsym_refs);
-      ne++;
+      LemVal value = parse_init_val(cl, w, ety, allow_sym, cur_off + ne * strd, sym_refs, nsym_refs);
+      CORE_APPEND(es, ne, value);
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, "]");
@@ -1219,13 +1233,13 @@ static LemVal parse_init_val(CoreLex *cl, uint64_t w, LemVal ty, int allow_sym,
     return lem_mk_enum(lem_intern_sym("Val.Agg"), 1, &lst);
   }
   if (cl_eat(cl, "⟨")) {
-    LemVal es[256], lst;
+    LemVal *es = NULL, lst;
     size_t ne = 0;
     LemVal ety = (strcmp(vn, "CoreType.Vec") == 0) ? rty.v.en->args[1] : ty;
     uint64_t esz = lem_big_to_u64(lem_fn_type_size(lem_mk_u64(w), ety).v.big);
     while (!cl_is(cl, "⟩") && cl_cur(cl)->kind != CT_EOF) {
-      es[ne] = parse_init_val(cl, w, ety, allow_sym, cur_off + ne * esz, sym_refs, nsym_refs);
-      ne++;
+      LemVal value = parse_init_val(cl, w, ety, allow_sym, cur_off + ne * esz, sym_refs, nsym_refs);
+      CORE_APPEND(es, ne, value);
       if (!cl_eat(cl, ",")) break;
     }
     cl_expect(cl, "⟩");
@@ -2405,7 +2419,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
 
     if (cl_eat(&cl, "global")) {
       static const char *const g_fn[6] = { "name", "ty", "writable", "align_opt", "init_val", "sym_refs" };
-      LemVal gfv[6], srefs[64];
+      LemVal gfv[6], *srefs = NULL;
       size_t nsrefs = 0;
       if (cl_cur(&cl)->kind != CT_SYM) cl_err(&cl, "expected @name after global");
       gfv[0] = lem_mk_sym(cl_cur(&cl)->text);
@@ -2422,7 +2436,7 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
         cl_expect(&cl, ")");
       }
       cl_expect(&cl, "=");
-      gfv[4] = parse_init_val(&cl, w, gfv[1], 1, 0, srefs, &nsrefs);
+      gfv[4] = parse_init_val(&cl, w, gfv[1], 1, 0, &srefs, &nsrefs);
       gfv[5] = lem_mk_list(nsrefs, srefs);
       globals[ng++] = mk_rec_pairs("GlobalDecl", 6, g_fn, gfv);
       continue;
@@ -2808,7 +2822,6 @@ static LemVal parse_core_program(const char *path, uint64_t w) {
 LemVal lem_demand_fn_parse_core(LemVal lv_w, LemVal lv_src) {
   CoreLex cl;
   LemVal prog;
-  uint64_t w = lem_big_to_u64(lv_w.v.big);
   LemArenaMark grammar_mark = lem_arena_mark();
   int accepted = lem_fn_accepts_core(lv_src).v.b;
   lem_arena_reset(grammar_mark);
@@ -2820,7 +2833,7 @@ LemVal lem_demand_fn_parse_core(LemVal lv_w, LemVal lv_src) {
     return lem_mk_none();
   }
   lex_core_buf(lv_src.v.str.data, lv_src.v.str.len, "<demand>", &cl);
-  prog = parse_core_from_lex(&cl, w);
+  prog = parse_core_from_lex(&cl, lem_big_to_u64(lv_w.v.big));
   free_core_lex(&cl);
   return lem_mk_some(prog);
 }
@@ -3577,6 +3590,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_quick(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_scoped(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_core_translation_sanitized(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1_quick(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_scan_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
