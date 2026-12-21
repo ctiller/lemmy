@@ -73,7 +73,10 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
     tables->storage = storage.bytes;
     tables->count = (size_t)result[1];
     tables->item_count = (size_t)result[2];
-    args[0] = native_address(storage); args[1] = n + 1u; args[2] = 10u;
+    args[0] = native_address(storage); args[1] = n + 1u; args[2] = 7u;
+    nfn_source_2etable(args, result);
+    tables->mates = (const uint8_t *)(uintptr_t)result[0];
+    args[2] = 10u;
     nfn_source_2etable(args, result);
     tables->types = (const uint8_t *)(uintptr_t)result[0];
     args[2] = 18u;

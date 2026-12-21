@@ -68,7 +68,10 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_core_init_values.demand \
 	lemmyi/check/bootstrap_core_decl_values.demand \
 	lemmyi/check/bootstrap_core_flow_values.demand \
-	lemmyi/check/bootstrap_core_flow_growth.demand
+	lemmyi/check/bootstrap_core_flow_growth.demand \
+	lemmyi/check/bootstrap_core_instruction_values.demand \
+	lemmyi/check/bootstrap_core_instruction_float_values.demand \
+	lemmyi/check/bootstrap_core_instruction_storage.demand
 
 .PHONY: all check check-streams clean
 
@@ -344,6 +347,7 @@ check: all build/lemmy0-front-quick build/lemmy0-tables-quick build/lemmy0-nativ
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0-front --check-demands --demand-file lemmyi/check/bootstrap_native_frontend.demand
 	ASAN_OPTIONS=detect_leaks=0 ./build/lemmy0-sanitized --check-demands --demand-file lemmyi/check/bootstrap_core_flow_growth.demand
+	ASAN_OPTIONS=detect_leaks=0 ./build/lemmy0-sanitized --check-demands --demand-file lemmyi/check/bootstrap_core_instruction_storage.demand
 	./build/lemmy0-tables --check-demands
 
 check-streams: all

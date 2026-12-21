@@ -8,6 +8,7 @@ typedef struct {
   void *storage;
   size_t count;
   size_t item_count;
+  const uint8_t *mates;
   const uint8_t *types;
   const uint8_t *type_tags;
   const uint8_t *inits;

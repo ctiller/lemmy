@@ -1255,11 +1255,32 @@ static LemVal parse_core_type(CoreLex *cl) {
 
 #endif
 
+#ifndef LEM_CORE_TABLES
 static LemVal parse_vector_type(CoreLex *cl) {
   LemVal ty = parse_core_type(cl);
   if (strcmp(lem_sym_str(ty.v.en->var_sym), "CoreType.Vec") != 0)
     cl_err(cl, "expected vector type");
   return ty;
+}
+
+#endif
+
+/* These annotations are absent from the compact Bitpack/Bitunpack AST.
+   Check them before discarding them; SSA operands do not carry source types. */
+static LemVal bit_vector_lanes(CoreLex *cl, LemVal type) {
+  if (strcmp(lem_sym_str(type.v.en->var_sym), "CoreType.Vec") != 0 ||
+      strcmp(lem_sym_str(type.v.en->args[1].v.en->var_sym), "CoreType.I1") != 0)
+    cl_err(cl, "expected vector of i1");
+  return type.v.en->args[0];
+}
+
+static LemVal bitunpack_lanes(CoreLex *cl, uint64_t width, LemVal source, LemVal dest) {
+  LemVal lanes = bit_vector_lanes(cl, dest);
+  LemVal bits = lem_fn_scalar_bit_width(lem_mk_u64(width), source);
+  if (!lem_fn_is_int_scalar(lem_mk_u64(width), source).v.b ||
+      !lem_val_eq(bits, lem_mk_some(lanes)))
+    cl_err(cl, "bitunpack source width differs from destination lane count");
+  return lanes;
 }
 
 static LemVal make_int_val_checked(CoreLex *cl, uint64_t w, LemVal ty, const char *lit_str) {
@@ -1613,6 +1634,7 @@ static LemVal parse_operand(CoreLex *cl, uint64_t w, LemVal expected_ty) {
   }
 }
 
+#ifndef LEM_CORE_TABLES
 static LemVal parse_mem_ord(CoreLex *cl) {
   if (cl_eat(cl, "relaxed")) return lem_mk_enum(lem_intern_sym("MemOrd.Relaxed"), 0, NULL);
   if (cl_eat(cl, "acquire")) return lem_mk_enum(lem_intern_sym("MemOrd.Acquire"), 0, NULL);
@@ -1635,6 +1657,8 @@ static LemVal parse_opt_align(CoreLex *cl) {
   }
   return lem_mk_u64(0);
 }
+
+#endif
 
 static const char *map_int_bin_op(const char *op) {
   static const struct { const char *k; const char *v; } tab[] = {
@@ -1721,8 +1745,6 @@ static int is_term_kw(const char *s) {
          strcmp(s, "ret") == 0 || strcmp(s, "become") == 0 ||
          strcmp(s, "trap") == 0 || strcmp(s, "unreachable") == 0;
 }
-
-#endif
 
 static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs,
                           const char **lnames, LemVal *ltys, size_t *nlocals) {
@@ -1822,10 +1844,9 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   if (strcmp(op, "bitpack") == 0) {
     LemVal vty = parse_vector_type(cl);
     LemVal a[3];
-    uint64_t k = (strcmp(lem_sym_str(vty.v.en->var_sym), "CoreType.Vec") == 0)
-                   ? lem_big_to_u64(vty.v.en->args[0].v.big) : 0u;
+    LemVal lanes = bit_vector_lanes(cl, vty);
     a[0] = dsts[0];
-    a[1] = lem_mk_u64(k);
+    a[1] = lanes;
     a[2] = parse_operand(cl, w, vty);
     REC_LOCAL(0, i64_ty);
     return lem_mk_enum(lem_intern_sym("Instr.Bitpack"), 3, a);
@@ -1834,13 +1855,10 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     LemVal sty = parse_core_type(cl);
     LemVal op_a = parse_operand(cl, w, sty);
     LemVal dty, a[3];
-    uint64_t k;
     cl_expect(cl, "to");
-    dty = parse_core_type(cl);
-    k = (strcmp(lem_sym_str(dty.v.en->var_sym), "CoreType.Vec") == 0)
-          ? lem_big_to_u64(dty.v.en->args[0].v.big) : 0u;
+    dty = parse_vector_type(cl);
     a[0] = dsts[0];
-    a[1] = lem_mk_u64(k);
+    a[1] = bitunpack_lanes(cl, w, sty, dty);
     a[2] = op_a;
     REC_LOCAL(0, dty);
     return lem_mk_enum(lem_intern_sym("Instr.Bitunpack"), 3, a);
@@ -1995,7 +2013,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   }
   if (strcmp(op, "shuffle") == 0) {
     LemVal vty = parse_vector_type(cl);
-    LemVal a[5], masks[256];
+    LemVal a[5], *masks = NULL;
     size_t nm = 0;
     a[0] = dsts[0];
     a[1] = vty;
@@ -2005,7 +2023,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     cl_expect(cl, ",");
     if (!cl_eat(cl, "⟨")) cl_expect(cl, "[");
     while (!cl_is(cl, "⟩") && !cl_is(cl, "]") && cl_cur(cl)->kind != CT_EOF) {
-      masks[nm++] = lem_mk_int_str(cl_cur(cl)->text);
+      CORE_APPEND(masks, nm, lem_mk_int_str(cl_cur(cl)->text));
       cl->pos++;
       if (!cl_eat(cl, ",")) break;
     }
@@ -2099,7 +2117,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   if (strcmp(op, "load.mask") == 0) {
     LemVal a[6], mty, mva[2];
     a[0] = dsts[0];
-    a[1] = parse_core_type(cl);
+    a[1] = parse_vector_type(cl);
     mva[0] = a[1].v.en->args[0]; mva[1] = i1_ty;
     mty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, mva);
     cl_expect(cl, ",");
@@ -2114,7 +2132,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   }
   if (strcmp(op, "store.mask") == 0) {
     LemVal a[5], mty, mva[2];
-    a[0] = parse_core_type(cl);
+    a[0] = parse_vector_type(cl);
     mva[0] = a[0].v.en->args[0]; mva[1] = i1_ty;
     mty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, mva);
     a[1] = parse_operand(cl, w, a[0]);
@@ -2128,7 +2146,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   if (strcmp(op, "gather") == 0) {
     LemVal a[6], pty, mty, va[2];
     a[0] = dsts[0];
-    a[1] = parse_core_type(cl);
+    a[1] = parse_vector_type(cl);
     va[0] = a[1].v.en->args[0]; va[1] = ptr_ty;
     pty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, va);
     va[1] = i1_ty;
@@ -2145,7 +2163,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   }
   if (strcmp(op, "scatter") == 0) {
     LemVal a[5], pty, mty, va[2];
-    a[0] = parse_core_type(cl);
+    a[0] = parse_vector_type(cl);
     va[0] = a[0].v.en->args[0]; va[1] = ptr_ty;
     pty = lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, va);
     va[1] = i1_ty;
@@ -2250,7 +2268,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     if (strcmp(sub, "reduce.add") == 0) {
       LemVal a[3];
       a[0] = dsts[0];
-      a[1] = parse_core_type(cl);
+      a[1] = parse_vector_type(cl);
       a[2] = parse_operand(cl, w, a[1]);
       REC_LOCAL(0, a[1].v.en->args[1]);
       return lem_mk_enum(lem_intern_sym("Instr.FhwFastReduceAdd"), 3, a);
@@ -2409,12 +2427,12 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   }
   if (strncmp(op, "arch.", 5) == 0) {
     /* arch.<target>.<feature>.<op> (T1, ...) -> R (args) */
-    char copy[128];
+    char *copy = lem_alloc(strlen(op + 5) + 1u);
     char *p1, *p2, *p3;
     const char *tenum = "Target.X86_64";
     LemVal *ptys = NULL, *args = NULL, rty, ia[7];
     size_t npt = 0, na = 0;
-    snprintf(copy, sizeof(copy), "%s", op + 5);
+    strcpy(copy, op + 5);
     p1 = copy;
     p2 = strchr(p1, '.');
     if (!p2) cl_err(cl, "expected arch.<target>.<feature>.<op>");
@@ -2426,6 +2444,7 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
     else if (strcmp(p1, "aarch64") == 0) tenum = "Target.Aarch64";
     else if (strcmp(p1, "spirv") == 0) tenum = "Target.SpirV";
     else if (strcmp(p1, "wgsl") == 0) tenum = "Target.Wgsl";
+    else cl_err(cl, "unknown architecture target");
     cl_expect(cl, "(");
     while (!cl_is(cl, ")") && cl_cur(cl)->kind != CT_EOF) {
       CORE_APPEND(ptys, npt, parse_core_type(cl));
@@ -2532,7 +2551,6 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   return lem_mk_unit();
 }
 
-#ifndef LEM_CORE_TABLES
 static void parse_edge(CoreLex *cl, uint64_t w, const SigEntry *bsigs, size_t nbsigs,
                        LemVal *lbl_out, LemVal *args_out) {
   const char *lbl;
@@ -2714,7 +2732,6 @@ static LemVal parse_arch_expr(CoreLex *cl, uint64_t w, const char *const *pnames
    Only compiled Lemmy decides declaration boundaries and signature structure. */
 typedef struct {
   const char *symbol;
-  const char **param_names;
   LemVal *param_types, *params, *results;
   size_t nparams, nresults;
   LemVal export_info, inline_hint;
@@ -2736,9 +2753,7 @@ static void core_parameter(CoreLex *cl, CoreSignature *sig, size_t binder, size_
   const char *name = core_token(cl, binder)->text;
   fields[0] = lem_mk_sym(name);
   fields[1] = cl->type_values[type];
-  sig->param_names = core_grow(sig->param_names, sig->nparams, sizeof(*sig->param_names));
   sig->param_types = core_grow(sig->param_types, sig->nparams, sizeof(*sig->param_types));
-  sig->param_names[sig->nparams] = name;
   sig->param_types[sig->nparams] = fields[1];
   CORE_APPEND(sig->params, sig->nparams, mk_rec_pairs("Param", 2, names, fields));
 }
@@ -2855,6 +2870,404 @@ static void core_flow_edge(CoreFlow *flow, const SigEntry *sigs, size_t count,
   const SigEntry *sig = core_find_signature(sigs, count, name);
   *label = lem_mk_sym(name);
   *args = core_flow_arguments(flow, sig ? sig->param_tys : NULL, sig ? sig->nparams : 0);
+}
+
+static LemVal core_event_type(CoreFlow *flow) {
+  return flow->lex->type_values[core_event_take(flow, 1u)];
+}
+
+static LemVal core_vector_type(CoreFlow *flow) {
+  LemVal type = core_event_type(flow);
+  if (strcmp(lem_sym_str(type.v.en->var_sym), "CoreType.Vec") != 0)
+    cl_err(flow->lex, "expected vector type");
+  return type;
+}
+
+static const char *core_event_text(CoreFlow *flow, size_t role) {
+  return core_token(flow->lex, core_event_take(flow, role))->text;
+}
+
+static LemVal core_event_integer(CoreFlow *flow) {
+  return lem_mk_int_str(core_event_text(flow, 11u));
+}
+
+static LemVal core_optional_integer(CoreFlow *flow, uint64_t fallback) {
+  return core_event_role(flow) == 11u ? core_event_integer(flow) : lem_mk_u64(fallback);
+}
+
+static LemVal core_event_type_list(CoreFlow *flow) {
+  size_t open = core_event_take(flow, 12u);
+  size_t close = (size_t)lem_native_table_word(flow->lex->native.mates, open);
+  LemVal *types = NULL;
+  size_t count = 0;
+  while (core_event_role(flow) == 1u &&
+         lem_native_table_word(flow->lex->native.events, flow->at * 2u + 1u) < close)
+    CORE_APPEND(types, count, core_event_type(flow));
+  return lem_mk_list(count, types);
+}
+
+static LemVal core_list_arguments(CoreFlow *flow, LemVal types) {
+  return core_flow_arguments(flow, types.v.seq->items, types.v.seq->len);
+}
+
+static LemVal core_vector_like(LemVal vector, LemVal element) {
+  LemVal args[2] = { vector.v.en->args[0], element };
+  return lem_mk_enum(lem_intern_sym("CoreType.Vec"), 2, args);
+}
+
+/* These mappings convert recognized spellings to the existing AST ABI;
+   instruction shape, qualifiers, and child boundaries come from Lemmy. */
+static LemVal core_instruction_choice(CoreLex *cl, const char *group, const char *word) {
+  static const struct { const char *group, *word, *value; } choices[] = {
+    { "MemOrd", "relaxed", "MemOrd.Relaxed" },
+    { "MemOrd", "acquire", "MemOrd.Acquire" },
+    { "MemOrd", "release", "MemOrd.Release" },
+    { "MemOrd", "acq_rel", "MemOrd.AcqRel" },
+    { "MemOrd", "seq_cst", "MemOrd.SeqCst" },
+    { "ReduceOp", "add", "ReduceOp.Add" },
+    { "ReduceOp", "and", "ReduceOp.And" },
+    { "ReduceOp", "or", "ReduceOp.Or" },
+    { "ReduceOp", "xor", "ReduceOp.Xor" },
+    { "ReduceOp", "umin", "ReduceOp.UMin" },
+    { "ReduceOp", "umax", "ReduceOp.UMax" },
+    { "ReduceOp", "smin", "ReduceOp.SMin" },
+    { "ReduceOp", "smax", "ReduceOp.SMax" },
+    { "RmwOp", "xchg", "RmwOp.Xchg" },
+    { "RmwOp", "add", "RmwOp.Add" },
+    { "RmwOp", "sub", "RmwOp.Sub" },
+    { "RmwOp", "and", "RmwOp.And" },
+    { "RmwOp", "nand", "RmwOp.Nand" },
+    { "RmwOp", "or", "RmwOp.Or" },
+    { "RmwOp", "xor", "RmwOp.Xor" },
+    { "RmwOp", "umin", "RmwOp.UMin" },
+    { "RmwOp", "umax", "RmwOp.UMax" },
+    { "RmwOp", "smin", "RmwOp.SMin" },
+    { "RmwOp", "smax", "RmwOp.SMax" },
+    { "FhwBinOp", "add", "FhwBinOp.Add" },
+    { "FhwBinOp", "sub", "FhwBinOp.Sub" },
+    { "FhwBinOp", "mul", "FhwBinOp.Mul" },
+    { "FhwBinOp", "div", "FhwBinOp.Div" },
+    { "FhwBinOp", "rem", "FhwBinOp.Rem" },
+    { "FhwBinOp", "min", "FhwBinOp.Min" },
+    { "FhwBinOp", "max", "FhwBinOp.Max" },
+    { "FhwUnOp", "neg", "FhwUnOp.Neg" },
+    { "FhwUnOp", "abs", "FhwUnOp.Abs" },
+    { "FhwUnOp", "sqrt", "FhwUnOp.Sqrt" },
+    { "FhwFastBinOp", "add", "FhwFastBinOp.Add" },
+    { "FhwFastBinOp", "sub", "FhwFastBinOp.Sub" },
+    { "FhwFastBinOp", "mul", "FhwFastBinOp.Mul" },
+    { "FhwFastBinOp", "div", "FhwFastBinOp.Div" },
+    { "FhwFastBinOp", "rem", "FhwFastBinOp.Rem" },
+    { "FhwFastBinOp", "min", "FhwFastBinOp.Min" },
+    { "FhwFastBinOp", "max", "FhwFastBinOp.Max" },
+    { "FhwFastUnOp", "sqrt", "FhwFastUnOp.Sqrt" },
+    { "FhwFastUnOp", "rcp", "FhwFastUnOp.Rcp" },
+    { "FhwFastUnOp", "rsqrt", "FhwFastUnOp.Rsqrt" },
+    { "FhwFastUnOp", "sin", "FhwFastUnOp.Sin" },
+    { "FhwFastUnOp", "cos", "FhwFastUnOp.Cos" },
+    { "FhwFastUnOp", "exp2", "FhwFastUnOp.Exp2" },
+    { "FhwFastUnOp", "log2", "FhwFastUnOp.Log2" },
+    { "FhwCvtOp", "fptrunc", "FhwCvtOp.FpTrunc" },
+    { "FhwCvtOp", "fpext", "FhwCvtOp.FpExt" },
+    { "FhwCvtOp", "uitofp", "FhwCvtOp.UiToFp" },
+    { "FhwCvtOp", "sitofp", "FhwCvtOp.SiToFp" },
+    { "FhwCvtOp", "fptoui", "FhwCvtOp.FpToUi" },
+    { "FhwCvtOp", "fptosi", "FhwCvtOp.FpToSi" },
+    { "FhwCvtOp", "fptoui.sat", "FhwCvtOp.FpToUiSat" },
+    { "FhwCvtOp", "fptosi.sat", "FhwCvtOp.FpToSiSat" },
+    { "FCmpPred", "oeq", "FCmpPred.Oeq" },
+    { "FCmpPred", "one", "FCmpPred.One" },
+    { "FCmpPred", "olt", "FCmpPred.Olt" },
+    { "FCmpPred", "ole", "FCmpPred.Ole" },
+    { "FCmpPred", "ogt", "FCmpPred.Ogt" },
+    { "FCmpPred", "oge", "FCmpPred.Oge" },
+    { "FCmpPred", "ord", "FCmpPred.Ord" },
+    { "FCmpPred", "uno", "FCmpPred.Uno" },
+    { "FCmpPred", "ueq", "FCmpPred.Ueq" },
+    { "FCmpPred", "une", "FCmpPred.Une" },
+    { "FCmpPred", "ult", "FCmpPred.Ult" },
+    { "FCmpPred", "ule", "FCmpPred.Ule" },
+    { "FCmpPred", "ugt", "FCmpPred.Ugt" },
+    { "FCmpPred", "uge", "FCmpPred.Uge" },
+    { "PrefetchRw", "read", "PrefetchRw.Read" },
+    { "PrefetchRw", "write", "PrefetchRw.Write" },
+    { "PrefetchLvl", "L1", "PrefetchLvl.L1" },
+    { "PrefetchLvl", "L2", "PrefetchLvl.L2" },
+    { "PrefetchLvl", "L3", "PrefetchLvl.L3" },
+    { "PrefetchLvl", "stream", "PrefetchLvl.Stream" },
+    { "Target", "x86_64", "Target.X86_64" },
+    { "Target", "aarch64", "Target.Aarch64" },
+    { "Target", "spirv", "Target.SpirV" },
+    { "Target", "wgsl", "Target.Wgsl" },
+  };
+  size_t i;
+  for (i = 0; i < sizeof(choices) / sizeof(choices[0]); i++)
+    if (strcmp(group, choices[i].group) == 0 && strcmp(word, choices[i].word) == 0)
+      return lem_mk_enum(lem_intern_sym(choices[i].value), 0, NULL);
+  cl_err(cl, "unknown indexed instruction choice");
+  return lem_mk_unit();
+}
+
+static LemVal core_qualifier(CoreFlow *flow, const char *group) {
+  return core_instruction_choice(flow->lex, group, core_event_text(flow, 10u));
+}
+
+static LemVal core_instruction(CoreLex *cl, uint64_t width, size_t row,
+                               const SigEntry *functions, size_t nfunctions) {
+  CoreFlow flow;
+  LemVal *dsts = NULL, a[8], type, other;
+  LemVal ptr = lem_mk_enum(lem_intern_sym("CoreType.Ptr"), 0, NULL);
+  LemVal iptr = lem_mk_enum(lem_intern_sym("CoreType.IPtr"), 0, NULL);
+  LemVal i1 = lem_mk_enum(lem_intern_sym("CoreType.I1"), 0, NULL);
+  LemVal i8 = lem_mk_enum(lem_intern_sym("CoreType.I8"), 0, NULL);
+  LemVal i32 = lem_mk_enum(lem_intern_sym("CoreType.I32"), 0, NULL);
+  LemVal i64 = lem_mk_enum(lem_intern_sym("CoreType.I64"), 0, NULL);
+  size_t ndsts = 0, nargs = 0, shape = lem_native_body_field(&cl->native, row, 1u);
+  const char *op, *mapped, *tag = NULL;
+  flow.lex = cl; flow.width = width;
+  flow.at = lem_native_body_field(&cl->native, row, 5u);
+  flow.end = lem_native_body_field(&cl->native, row, 6u);
+  while (core_event_role(&flow) == 8u)
+    CORE_APPEND(dsts, ndsts, lem_mk_sym(core_event_text(&flow, 8u)));
+  op = core_event_text(&flow, 9u);
+  /* Non-call result arity has already been checked by the syntax assembler. */
+  if (ndsts) a[0] = dsts[0];
+  switch (shape) {
+    case 1: case 2: case 6:
+      mapped = shape == 1u ? map_int_bin_op(op) :
+               shape == 2u ? map_int_un_op(op) : map_conv_op(op);
+      if (mapped) {
+        a[1] = lem_mk_enum(lem_intern_sym(mapped), 0, NULL);
+        tag = shape == 1u ? "Instr.IntBin" : shape == 2u ? "Instr.IntUn" : "Instr.Conv";
+      } else if (strncmp(op, "fhw.fast.", 9u) == 0) {
+        a[1] = core_instruction_choice(cl, shape == 1u ? "FhwFastBinOp" : "FhwFastUnOp", op + 9);
+        tag = shape == 1u ? "Instr.FhwFastBin" : "Instr.FhwFastUn";
+      } else {
+        a[1] = core_instruction_choice(cl, shape == 1u ? "FhwBinOp" :
+          shape == 2u ? "FhwUnOp" : "FhwCvtOp", op + 4);
+        tag = shape == 1u ? "Instr.FhwBin" : shape == 2u ? "Instr.FhwUn" : "Instr.FhwCvt";
+      }
+      a[2] = core_event_type(&flow);
+      a[3] = core_flow_operand(&flow, a[2]);
+      nargs = 4;
+      if (shape == 1u) a[nargs++] = core_flow_operand(&flow, a[2]);
+      else if (shape == 6u) a[nargs++] = core_event_type(&flow);
+      break;
+    case 3:
+      tag = "Instr.IntOvf"; nargs = 6;
+      a[1] = dsts[1]; a[2] = lem_mk_enum(lem_intern_sym(map_ovf_op(op)), 0, NULL);
+      a[3] = core_event_type(&flow);
+      a[4] = core_flow_operand(&flow, a[3]); a[5] = core_flow_operand(&flow, a[3]);
+      break;
+    case 4: case 5:
+      tag = shape == 4u ? "Instr.ICmp" : "Instr.FhwCmp"; nargs = 5;
+      a[1] = shape == 4u ? lem_mk_enum(lem_intern_sym(map_cmp_pred(core_event_text(&flow, 10u))), 0, NULL) :
+        core_qualifier(&flow, "FCmpPred");
+      a[2] = core_event_type(&flow);
+      a[3] = core_flow_operand(&flow, a[2]); a[4] = core_flow_operand(&flow, a[2]);
+      break;
+    case 7:
+      tag = "Instr.Bitpack"; nargs = 3;
+      type = core_vector_type(&flow);
+      a[1] = bit_vector_lanes(cl, type); a[2] = core_flow_operand(&flow, type);
+      break;
+    case 8:
+      tag = "Instr.Bitunpack"; nargs = 3;
+      type = core_event_type(&flow); a[2] = core_flow_operand(&flow, type);
+      other = core_vector_type(&flow); a[1] = bitunpack_lanes(cl, width, type, other);
+      break;
+    case 9:
+      tag = "Instr.Select"; nargs = 6;
+      a[1] = core_event_type(&flow); a[2] = core_flow_operand(&flow, a[1]);
+      a[3] = core_event_type(&flow); a[4] = core_flow_operand(&flow, a[3]);
+      a[5] = core_flow_operand(&flow, a[3]);
+      break;
+    case 10:
+      tag = "Instr.FhwFma"; nargs = 5;
+      a[1] = core_event_type(&flow); a[2] = core_flow_operand(&flow, a[1]);
+      a[3] = core_flow_operand(&flow, a[1]); a[4] = core_flow_operand(&flow, a[1]);
+      break;
+    case 11:
+      tag = "Instr.Const"; nargs = 3;
+      a[1] = core_event_type(&flow); other = core_flow_operand(&flow, a[1]);
+      a[2] = other.v.en->args[1];
+      break;
+    case 12:
+      tag = "Instr.Addr"; nargs = 2; a[1] = lem_mk_sym(core_event_text(&flow, 7u));
+      break;
+    case 13:
+      tag = "Instr.PtrAdd"; nargs = 4;
+      a[1] = core_flow_operand(&flow, ptr); a[2] = core_flow_operand(&flow, iptr);
+      a[3] = core_optional_integer(&flow, 1u);
+      break;
+    case 14: case 15:
+      tag = shape == 14u ? "Instr.FieldPtr" : "Instr.ElemPtr"; nargs = 4;
+      a[1] = core_event_type(&flow); a[2] = core_flow_operand(&flow, ptr);
+      a[3] = shape == 14u ? core_event_integer(&flow) : core_flow_operand(&flow, iptr);
+      break;
+    case 16:
+      tag = "Instr.ExtractValue"; nargs = 4;
+      a[1] = core_event_type(&flow); a[2] = core_flow_operand(&flow, a[1]);
+      a[3] = core_event_integer(&flow);
+      break;
+    case 17: {
+      CoreFlow index;
+      tag = "Instr.InsertValue"; nargs = 5;
+      a[1] = core_event_type(&flow); a[2] = core_flow_operand(&flow, a[1]);
+      index = flow; (void)core_event_take(&index, 2u);
+      a[4] = core_event_integer(&index);
+      other = lem_fn_agg_elem_type(lem_mk_u64(width), a[1], a[4]);
+      type = strcmp(lem_sym_str(other.v.en->var_sym), "some") == 0 ? other.v.en->args[0] : i64;
+      a[3] = core_flow_operand(&flow, type); (void)core_event_integer(&flow);
+      break;
+    }
+    case 18:
+      tag = "Instr.Splat"; nargs = 4;
+      type = core_vector_type(&flow); a[1] = type.v.en->args[0]; a[2] = type.v.en->args[1];
+      a[3] = core_flow_operand(&flow, a[2]);
+      break;
+    case 19: case 20:
+      tag = shape == 19u ? "Instr.ExtractElement" : "Instr.InsertElement";
+      a[1] = core_vector_type(&flow); a[2] = core_flow_operand(&flow, a[1]); nargs = 3;
+      if (shape == 20u) a[nargs++] = core_flow_operand(&flow, a[1].v.en->args[1]);
+      a[nargs++] = core_flow_operand(&flow, i32);
+      break;
+    case 21: {
+      LemVal *masks = NULL;
+      size_t count = 0;
+      tag = "Instr.Shuffle"; nargs = 5;
+      a[1] = core_vector_type(&flow); a[2] = core_flow_operand(&flow, a[1]);
+      a[3] = core_flow_operand(&flow, a[1]); (void)core_event_take(&flow, 13u);
+      while (core_event_role(&flow) == 11u) CORE_APPEND(masks, count, core_event_integer(&flow));
+      a[4] = lem_mk_list(count, masks);
+      break;
+    }
+    case 22:
+      type = core_vector_type(&flow);
+      if (strncmp(op, "reduce.", 7u) == 0) {
+        tag = "Instr.Reduce"; nargs = 4;
+        a[1] = core_instruction_choice(cl, "ReduceOp", op + 7);
+        a[2] = type; a[3] = core_flow_operand(&flow, type);
+      } else {
+        tag = strcmp(op, "fhw.fast.reduce.add") == 0 ? "Instr.FhwFastReduceAdd" : "Instr.FhwReduceTree";
+        nargs = 3; a[1] = type; a[2] = core_flow_operand(&flow, type);
+      }
+      break;
+    case 23:
+      tag = "Instr.FhwReduceSeq"; nargs = 4;
+      a[1] = core_vector_type(&flow); a[2] = core_flow_operand(&flow, a[1].v.en->args[1]);
+      a[3] = core_flow_operand(&flow, a[1]);
+      break;
+    case 24:
+      tag = "Instr.Alloca"; nargs = 3;
+      a[1] = core_event_type(&flow); a[2] = core_optional_integer(&flow, 0u);
+      break;
+    case 25: case 28:
+      tag = shape == 25u ? "Instr.Load" : "Instr.LoadIo"; nargs = 3;
+      a[1] = core_event_type(&flow); a[2] = core_flow_operand(&flow, ptr);
+      if (shape == 25u) a[nargs++] = core_optional_integer(&flow, 0u);
+      break;
+    case 26: case 29:
+      tag = shape == 26u ? "Instr.Store" : "Instr.StoreIo"; nargs = 3;
+      a[0] = core_event_type(&flow); a[1] = core_flow_operand(&flow, a[0]);
+      a[2] = core_flow_operand(&flow, ptr);
+      if (shape == 26u) a[nargs++] = core_optional_integer(&flow, 0u);
+      break;
+    case 27:
+      tag = "Instr.Prefetch"; nargs = 3;
+      a[0] = core_qualifier(&flow, "PrefetchRw"); a[1] = core_qualifier(&flow, "PrefetchLvl");
+      a[2] = core_flow_operand(&flow, ptr);
+      break;
+    case 30:
+      tag = strcmp(op, "gather") == 0 ? "Instr.Gather" : "Instr.LoadMask"; nargs = 6;
+      a[1] = core_vector_type(&flow);
+      type = strcmp(op, "gather") == 0 ? core_vector_like(a[1], ptr) : ptr;
+      a[2] = core_flow_operand(&flow, type);
+      a[3] = core_flow_operand(&flow, core_vector_like(a[1], i1));
+      a[4] = core_flow_operand(&flow, a[1]); a[5] = core_optional_integer(&flow, 0u);
+      break;
+    case 31:
+      tag = strcmp(op, "scatter") == 0 ? "Instr.Scatter" : "Instr.StoreMask"; nargs = 5;
+      a[0] = core_vector_type(&flow); a[1] = core_flow_operand(&flow, a[0]);
+      type = strcmp(op, "scatter") == 0 ? core_vector_like(a[0], ptr) : ptr;
+      a[2] = core_flow_operand(&flow, type);
+      a[3] = core_flow_operand(&flow, core_vector_like(a[0], i1));
+      a[4] = core_optional_integer(&flow, 0u);
+      break;
+    case 32:
+      tag = strcmp(op, "memcpy") == 0 ? "Instr.Memcpy" : "Instr.Memset"; nargs = 3;
+      a[0] = core_flow_operand(&flow, ptr);
+      a[1] = core_flow_operand(&flow, strcmp(op, "memcpy") == 0 ? ptr : i8);
+      a[2] = core_flow_operand(&flow, iptr);
+      break;
+    case 33:
+      tag = "Instr.AtomicLoad"; nargs = 4;
+      a[1] = core_qualifier(&flow, "MemOrd"); a[2] = core_event_type(&flow);
+      a[3] = core_flow_operand(&flow, ptr);
+      break;
+    case 34:
+      tag = "Instr.AtomicStore"; nargs = 4;
+      a[0] = core_qualifier(&flow, "MemOrd"); a[1] = core_event_type(&flow);
+      a[2] = core_flow_operand(&flow, a[1]); a[3] = core_flow_operand(&flow, ptr);
+      break;
+    case 35:
+      tag = "Instr.AtomicRmw"; nargs = 6;
+      a[1] = core_qualifier(&flow, "MemOrd"); a[2] = core_qualifier(&flow, "RmwOp");
+      a[3] = core_event_type(&flow); a[4] = core_flow_operand(&flow, ptr);
+      a[5] = core_flow_operand(&flow, a[3]);
+      break;
+    case 36:
+      tag = "Instr.AtomicCmpxchg"; nargs = 8; a[1] = dsts[1];
+      a[2] = core_qualifier(&flow, "MemOrd"); a[3] = core_qualifier(&flow, "MemOrd");
+      a[4] = core_event_type(&flow); a[5] = core_flow_operand(&flow, ptr);
+      a[6] = core_flow_operand(&flow, a[4]); a[7] = core_flow_operand(&flow, a[4]);
+      break;
+    case 37:
+      tag = "Instr.AtomicFence"; nargs = 1; a[0] = core_qualifier(&flow, "MemOrd");
+      break;
+    case 38:
+      tag = "Instr.ThreadSpawn"; nargs = 3;
+      a[1] = core_flow_operand(&flow, ptr); a[2] = core_flow_operand(&flow, ptr);
+      break;
+    case 39:
+      tag = "Instr.ThreadJoin"; nargs = 2; a[1] = core_flow_operand(&flow, i64);
+      break;
+    case 40: {
+      size_t length = strlen(op + 5);
+      char *path = lem_alloc(length + 1u), *feature, *name;
+      memcpy(path, op + 5, length + 1u);
+      feature = strchr(path, '.');
+      if (!feature) cl_err(cl, "missing architecture feature");
+      *feature++ = '\0'; name = strchr(feature, '.');
+      if (!name) cl_err(cl, "missing architecture operation");
+      *name++ = '\0';
+      tag = "Instr.ArchOp"; nargs = 7;
+      a[1] = core_instruction_choice(cl, "Target", path);
+      a[2] = lem_mk_sym(feature); a[3] = lem_mk_sym(name);
+      a[4] = core_event_type_list(&flow); a[5] = core_event_type(&flow);
+      a[6] = core_list_arguments(&flow, a[4]);
+      break;
+    }
+    case 41: {
+      const char *callee = core_event_text(&flow, 7u);
+      const SigEntry *sig = core_find_signature(functions, nfunctions, callee);
+      tag = "Instr.Call"; nargs = 3;
+      a[0] = lem_mk_list(ndsts, dsts); a[1] = lem_mk_sym(callee);
+      a[2] = core_flow_arguments(&flow, sig ? sig->param_tys : NULL, sig ? sig->nparams : 0);
+      break;
+    }
+    case 42:
+      tag = "Instr.CallInd"; nargs = 6; a[0] = lem_mk_list(ndsts, dsts);
+      a[1] = lem_mk_bool(core_event_role(&flow) == 14u);
+      if (a[1].v.b) (void)core_event_take(&flow, 14u);
+      a[2] = core_event_type_list(&flow); a[3] = core_event_type_list(&flow);
+      a[4] = core_flow_operand(&flow, ptr); a[5] = core_list_arguments(&flow, a[2]);
+      break;
+    default: cl_err(cl, "unknown indexed instruction shape");
+  }
+  if (flow.at != flow.end) cl_err(cl, "unused indexed instruction events");
+  cl->pos = cl->dense_ends[lem_native_body_field(&cl->native, row, 3u)];
+  return lem_mk_enum(lem_intern_sym(tag), nargs, a);
 }
 
 static LemVal core_terminator(CoreLex *cl, uint64_t width, size_t row,
@@ -3095,19 +3508,22 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
 #endif
     if (cl_eat(&cl, "arch_def")) {
       static const char *const ad_fn[6] = { "arch_target", "feature", "op_name", "param_tys", "res_ty", "body" };
-      char copy[128], *p1, *p2, *p3;
+      char *copy, *p1, *p2, *p3;
       const char *tenum = "Target.X86_64";
       const char **pnames = NULL;
       LemVal *ptys = NULL, adfv[6];
       size_t np = 0;
-      snprintf(copy, sizeof(copy), "%s", cl_cur(&cl)->text);
+      copy = lem_alloc(strlen(cl_cur(&cl)->text) + 1u);
+      strcpy(copy, cl_cur(&cl)->text);
       cl.pos++;
       p1 = copy; p2 = strchr(p1, '.'); if (!p2) cl_err(&cl, "expected target.feature.op");
       *p2++ = '\0'; p3 = strchr(p2, '.'); if (!p3) cl_err(&cl, "expected target.feature.op");
       *p3++ = '\0';
-      if (strcmp(p1, "aarch64") == 0) tenum = "Target.Aarch64";
+      if (strcmp(p1, "x86_64") == 0) tenum = "Target.X86_64";
+      else if (strcmp(p1, "aarch64") == 0) tenum = "Target.Aarch64";
       else if (strcmp(p1, "spirv") == 0) tenum = "Target.SpirV";
       else if (strcmp(p1, "wgsl") == 0) tenum = "Target.Wgsl";
+      else cl_err(&cl, "unknown architecture target");
       cl_expect(&cl, "(");
       while (!cl_is(&cl, ")") && cl_cur(&cl)->kind != CT_EOF) {
         pnames = core_grow(pnames, np, sizeof(*pnames));
@@ -3144,9 +3560,12 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       LemVal exp_opt = lem_mk_none();
       LemVal inl = lem_mk_enum(lem_intern_sym("InlineHint.Default"), 0, NULL);
       LemVal *ps = NULL, *rs = NULL, *blks = NULL, ffv[6];
+      size_t np = 0, nr = 0, nb = 0;
+#ifndef LEM_CORE_TABLES
       const char *lnames[1024];
       LemVal ltys[1024];
-      size_t np = 0, nr = 0, nb = 0, nlocals = 0;
+      size_t nlocals = 0;
+#endif
       SigEntry *bsigs = NULL;
       size_t nbsigs = 0;
 #ifdef LEM_CORE_TABLES
@@ -3158,18 +3577,11 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
       {
         CoreSignature *sig = &signatures[item];
         size_t body = lem_native_item_field(&cl.native, item, 3u);
-        size_t i;
         ffv[0] = lem_mk_sym(sig->symbol);
         exp_opt = sig->export_info;
         inl = sig->inline_hint;
         ps = sig->params; np = sig->nparams;
         rs = sig->results; nr = sig->nresults;
-        if (np > 1024u) cl_err(&cl, "too many local types");
-        for (i = 0; i < np; i++) {
-          lnames[i] = sig->param_names[i];
-          ltys[i] = sig->param_types[i];
-        }
-        nlocals = np;
         cl.pos = cl.dense_tokens[lem_native_body_field(&cl.native, body + 1u, 2u)];
       }
 #else
@@ -3295,19 +3707,10 @@ static LemVal parse_core_from_lex(CoreLex *pc_cl, uint64_t w) {
 #ifdef LEM_CORE_TABLES
         CoreSignature *header = &block_headers[bi].header;
         size_t row_end = bi + 1u < nbsigs ? block_headers[bi + 1u].row : body_end;
-        size_t i;
         bfv[0] = lem_mk_sym(header->symbol);
         bps = header->params; nbp = header->nparams; cold = header->cold;
-        if (nbp > 1024u - nlocals) cl_err(&cl, "too many local types");
-        for (i = 0; i < nbp; i++) {
-          lnames[nlocals] = header->param_names[i];
-          ltys[nlocals++] = header->param_types[i];
-        }
         for (row = block_headers[bi].row + 1u; row + 1u < row_end; row++) {
-          cl.pos = cl.dense_tokens[lem_native_body_field(&cl.native, row, 2u)];
-          CORE_APPEND(ins_arr, nins, parse_instr(&cl, w, fsigs, nfsigs, lnames, ltys, &nlocals));
-          if (cl.pos != cl.dense_ends[lem_native_body_field(&cl.native, row, 3u)])
-            cl_err(&cl, "instruction reader did not consume indexed row");
+          CORE_APPEND(ins_arr, nins, core_instruction(&cl, w, row, fsigs, nfsigs));
         }
         term_v = core_terminator(&cl, w, row, bsigs, nbsigs, fsigs, nfsigs, rs, nr);
 #else
