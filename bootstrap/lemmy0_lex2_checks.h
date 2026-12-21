@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 11 ?
+  if (system(mode == 12 ?
+      "(./build/lemmy2-terminals-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 11 ?
       "(./build/lemmy2-patterns-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 10 ?
@@ -236,6 +239,61 @@ invalid:
   result[1] = lem_mk_i64(-1);
 finish:
   if (fp) fclose(fp);
+  free(rows);
+  return lem_mk_tuple(2u, result);
+}
+/* A quoted query, view flag, and comma precede the source on its first line.
+   The comma resets expression-ending lexer state to the standalone-source state.
+   Hex escapes keep arbitrary query bytes from changing the source token view. */
+LemVal lem_demand_fn_match_terminals_lemmy2(LemVal source, LemVal word, LemVal drop) {
+  static const char hex[] = "0123456789abcdef";
+  LemVal result[2], *rows = NULL;
+  char *input = NULL;
+  FILE *fp = NULL;
+  uint64_t count, i;
+  size_t n, j;
+  int code;
+  result[0] = lem_mk_none();
+  result[1] = lem_mk_i64(-1);
+  if (source.v.str.len > SIZE_MAX - 6u ||
+      word.v.str.len > (SIZE_MAX - 6u - source.v.str.len) / 4u) goto finish;
+  n = 4u * word.v.str.len + 6u + source.v.str.len;
+  input = (char *)malloc(n);
+  if (!input) goto finish;
+  input[0] = '"';
+  for (j = 0; j < word.v.str.len; j++) {
+    unsigned char b = (unsigned char)word.v.str.data[j];
+    input[1u + 4u*j] = '\\'; input[2u + 4u*j] = 'x';
+    input[3u + 4u*j] = hex[b >> 4]; input[4u + 4u*j] = hex[b & 15u];
+  }
+  j = 1u + 4u * word.v.str.len;
+  input[j++] = '"'; input[j++] = ' '; input[j++] = drop.v.b ? '1' : '0'; input[j++] = ','; input[j++] = ' ';
+  memcpy(input + j, source.v.str.data, source.v.str.len);
+  fp = lex2_observe(lem_mk_str_n(input, n), 12, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      count >= SIZE_MAX / sizeof(*rows)) goto invalid;
+  rows = (LemVal *)malloc(((size_t)count + 1u) * sizeof(*rows));
+  if (!rows) goto invalid;
+  for (i = 0; i <= count; i++) {
+    LemVal row[47];
+    unsigned field;
+    for (field = 0; field < 47; field++) {
+      uint64_t value;
+      if (!lex2_word(fp, &value) || value > (count > 2u ? count : 2u)) goto invalid;
+      row[field] = lem_mk_u64(value);
+    }
+    rows[i] = lem_mk_list(47u, row);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)count + 1u, rows));
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(input);
   free(rows);
   return lem_mk_tuple(2u, result);
 }

@@ -1,7 +1,7 @@
 # Stage 2 implementation
 
 The scanner, delimiter reader, type/initializer/declaration/architecture-expression
-and pattern indexes, instruction/terminator/header parsers, and Core body/program
+and pattern indexes, shared grammar terminals, instruction/terminator/header parsers, and Core body/program
 assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
 yet: continuation filtering, higher-stratum parsing, elaboration, evidence checking,
@@ -583,3 +583,68 @@ limits and status codes match the initializer adapter. The separate
 [`bootstrap_lemmy2_patterns.demand`](../../lemmyi/check/bootstrap_lemmy2_patterns.demand)
 compares grammar acceptance and maximal prefixes, exact references, empty and
 invalid inputs, and deep/wide syntax. Its observation declares `Sys/Alloc/Oom`.
+
+
+`terminals.lemmy1` supplies the terminal operations from the shared grammar
+for higher-stratum parsing. `@syntax.index(count, kinds, spans, text, nodes)`
+borrows a scanner token view and writes two aligned `iptr` fields per token:
+maximal dotted-path end (zero if absent) and next non-newline ID (including
+this token). `count` is the end sentinel. Storage is caller-owned, disjoint
+from the inputs, reusable, and must fit the target address space. Empty input
+accesses no buffers. Views may retain or omit anchors/newlines, but must keep
+token order and physical lines; this pass does not perform continuation
+filtering or require balanced delimiters.
+
+The reverse pass reuses suffix results, taking linear time and fixed local
+scratch. Only identifier components on the first component's physical line
+extend a path; the dot's own line is not checked, following the grammar.
+Tokens and their span/text arrays remain unchanged.
+
+`@syntax.category(count, kinds, spans, text, nodes, id, category)` returns
+`(first, last, stride)`, an inclusive arithmetic sequence of accepted end IDs.
+Failure is `(0, 0, 0)`. Paths have stride two and retain every dotted prefix;
+other successes have one endpoint and stride one. Thus all path endpoints
+across a long dotted name require linear index storage rather than quadratic
+lists. Category numbers follow this order:
+
+| IDs | Categories |
+| --- | --- |
+| 0–2 | ident, path, arch_op |
+| 3–7 | ssa_name, sym_name, meta_name, symbol_lit, hash_pin |
+| 8–10 | int_lit, float_lit, str_lit |
+| 11–13 | op_tok, newline, line_break |
+
+`arch_op` consumes exactly four components beginning with `arch`, even when
+more components follow. `line_break` consumes a run of NL tokens or succeeds
+without consuming at a physical-line gap; no category matches at EOF. Invalid
+category IDs or token IDs fail before accessing input buffers. Binary operators
+use exact packed UTF-8 keys and binary lookup; all other category queries are
+constant time after indexing.
+
+`@syntax.keyword(count, kinds, spans, text, nodes, id, word, size)` returns
+the accepted end ID, or zero. Words are borrowed byte ranges, without a fixed
+length limit or NUL-termination requirement. Dotted keywords may end before
+the maximal path. An opening brace absorbs immediately following NL tokens;
+a closing brace skips preceding NL tokens. Other keywords do not skip NLs.
+Empty words fail. `@syntax.string(count, kinds, spans, text, id, word, size)`
+implements `StrEq` over decoded string bytes. `@syntax.excluded` takes the
+same arguments as `keyword` and implements one `NotKw` exclusion: matching
+any decoded token text or any dotted identifier prefix. It does not apply
+brace whitespace skipping. Lists of exclusions are a caller operation.
+
+These helpers allocate no nodes and have no external interaction. They retain
+syntax only; they do not choose expression grouping, resolve names, or parse
+higher-level productions. The [terminal demands](../../lemmyi/check/bootstrap_lemmy2_terminals.demand)
+compare all endpoint ranges and keyword/string/exclusion results against the
+normative matcher at every token position, including EOF. The test stream
+adapter takes a quoted query, a `0`/`1` flag for retaining/removing physical NL
+in the test view, a comma, then source on the same line. The comma resets the
+lexer's previous-expression state so initial symbol literals tokenize exactly
+as standalone source. It emits a little-endian token
+count and 47 words per position including EOF. The adapter retains the shared
+input limit, effects and CPU/wall guards; malformed lexical input exits 1.
+
+```sh
+make build/lemmy2-terminals-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_terminals.demand
+```

@@ -1,0 +1,134 @@
+; Shared parser terminals retain all possible endpoints. The observation runs
+; compiled Lemmy over raw tokens, or a test view with physical NLs removed.
+; This view is not effective-newline filtering. Token IDs refer to that view.
+; Each row has path_end, skip_NLs, 14 (first,last,stride) category triples,
+; keyword_end, string_match, excluded_by_NotKw. Stride zero means no match;
+; stride two enumerates every dotted path prefix. A final row observes EOF.
+demand fn @match_terminals_lemmy2(source : String, word : String, drop_nls : Bool) →
+  (res : (Option[List[List[Nat]]] × Int)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+def stage2_terminal_row(toks : List[Tok], pos : Nat, word : String) → List[Nat] {
+  let paths = match_tok_cat(toks, pos, .path)
+  let path_end = paths.foldl(fun (a : Nat, b : Nat) ⇒ if a > b then a else b, 0)
+  let cats = [.ident, .path, .arch_op, .ssa_name, .sym_name, .meta_name,
+    .symbol_lit, .hash_pin, .int_lit, .float_lit, .str_lit, .op_tok, .newline, .line_break]
+  let ranges = cats.foldl(fun (out : List[Nat], cat : Symbol) ⇒
+    let ends = match_tok_cat(toks, pos, cat)
+    out ++ (if ends.length == 0 then [0,0,0]
+      else [ends[0], ends[ends.length - 1], if cat == .path then 2 else 1]), [])
+  let kw = match_kw_at(toks, pos, word)
+  let str = eval_rule(1, Map.empty[Symbol, RuleExpr], RuleExpr.StrEq(word), toks, pos)
+  let allowed = eval_rule(2, Map.empty[Symbol, RuleExpr], RuleExpr.NotKw([word], RuleExpr.Eps), toks, pos)
+  [path_end, skip_nls(toks, pos)] ++ ranges ++
+    [if kw.length == 0 then 0 else kw[0], if str.length == 0 then 0 else 1,
+      if allowed.length == 0 then 1 else 0]
+}
+
+def stage2_terminal_matches(source : String, word : String, drop : Bool) → Bool / { Sys, Alloc, Oom } {
+  let observed = @match_terminals_lemmy2(source, word, drop)
+  match lex_lemmy(String.toBytes(source)) {
+    none ⇒ observed.2 == 1 ∧ observed.1 == none
+    some(raw) ⇒
+      let toks = if drop then raw.filter(fun (t : Tok) ⇒ t.kind ≠ TokKind.Newline) else raw
+      observed.2 == 0 ∧ observed.1 == some(List.range(toks.length + 1).map(fun (i : Nat) ⇒
+        stage2_terminal_row(toks, i, word)))
+  }
+}
+
+; Positive fixtures must reach terminal matching instead of succeeding only
+; because an accidental lexical error was rejected consistently.
+def stage2_terminal_accepts(source : String, word : String, drop : Bool) → Bool / { Sys, Alloc, Oom } {
+  match lex_lemmy(String.toBytes(source)) {
+    none ⇒ false
+    some(_) ⇒ stage2_terminal_matches(source, word, drop)
+  }
+}
+
+; All token categories, including sigils, strings that resemble syntax,
+; embedded decoded NULs, anchors, and EOF. Matching does not require balance.
+demand ["name %ssa @module.f ?meta .tag #01234567 42 1.5 \"text\"",
+  "_ true false zero null Type i32", "( [ { ⟨ ⌜ ⟦ ) ] } ⟩ ⌝ ⟧",
+  "⚓docs/spec.md#x x", "\"a\\x00b\" \"+\" \"{\" \"mod\""].all(fun (s : String) ⇒
+    stage2_terminal_accepts(s, "mod", false)) needs 🎲
+
+; Dotted keywords can consume any prefix. A path's physical-line boundary
+; belongs to its identifier components; whitespace around dots is permitted.
+demand ["arch.x.y.z.more", "arch . x . y . z", "arch.x.y", "other.x.y.z",
+  "a.b.c a . b . c a.b. a..b"].all(fun (s : String) ⇒
+    stage2_terminal_accepts(s, "arch.x.y", false)) needs 🎲
+
+demand ["a.b.c", "a.b.", "a b", "a.b.c.d", "a . b . c"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, "a.b", false) ∧ stage2_terminal_accepts(s, "a.", false)) needs 🎲
+
+demand ["a.\nb", "a\n.b", "a\n. b", "arch.x.\ny.z", "arch\n.x.y.z"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, "a.b", true) ∧ stage2_terminal_accepts(s, "arch.x.y.z", true)) needs 🎲
+
+; Braces absorb NL only inside the brace. Other delimiters never do.
+demand ["{\n\nx\n\n}", "\n{\n}", "}\n{", "\n\n}", "\"}\"\n}"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, "{", false) ∧ stage2_terminal_accepts(s, "}", false)) needs 🎲
+
+demand ["(\n\nx\n\n)", "[\n]\n", "⌜\nx\n⌝"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, "(", false) ∧ stage2_terminal_accepts(s, ")", false)) needs 🎲
+
+; line_break consumes a run of retained NL, but consumes zero tokens at a
+; physical-line gap in a view where those NLs were removed. EOF never matches.
+demand ["x\ny", "x\n\n\ny", "\n\nx\n", "x; note\n y", "\n\n"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, "x", false) ∧ stage2_terminal_accepts(s, "x", true)) needs 🎲
+
+; Exact strings and NotKw use decoded text; keyword matches require syntax
+; token kinds. NotKw tests any dotted prefix, and does not skip brace NLs.
+demand ["foo \"foo\" foo.bar \"foo.bar\" @foo %foo .foo ?foo", "\n}\n\"}\"",
+  "\"\" \"a\\x00b\" a"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, "foo", false) ∧ stage2_terminal_accepts(s, "foo.bar", false)) needs 🎲
+
+demand stage2_terminal_accepts("\"a\\x00b\"", String.fromBytes([97,0,98]), false) ∧
+  stage2_terminal_accepts("\"\" x", "", false) ∧
+  stage2_terminal_accepts("\n}\n\"}\"", "}", false) needs 🎲
+
+; Every binary-operator spelling, including identifier operators. Nearby
+; punctuation, prefixes, sigils, and quoted spellings must not be operators.
+demand stage2_terminal_accepts(
+  "+ - * / /u /s mod rem urem srem & | ^ << >>u >>s <<m >>um >>sm " ++
+  "+f -f *f /f ++ :: .. == ≠ < ≤ > ≥ <u ≤u >u ≥u <s ≤s >s ≥s " ++
+  "==f ≠f <f ≤f >f ≥f ∈ ∉ ∪ ∩ ⊆ ⊑ ⊒ ⊔ × · ∧ ∨ → ↔ ∗ ==∗ ⊢ " ++
+  "= := ! ~ ¬ ? , : ∀ ∃ ↦ ↦ₐ ↦□ ⇒ %mod @rem .srem ?urem \"+\" \"mod\"",
+  "+", false) needs 🎲
+
+demand stage2_terminal_accepts("", "", false) ∧
+  stage2_terminal_accepts("", "}", true) ∧
+  stage2_terminal_matches("\"unterminated", "x", false) ∧
+  stage2_terminal_matches("\"bad\\q\"", "x", false) needs 🎲
+
+; Wide paths use constant-size endpoint ranges instead of materializing a
+; quadratic set of suffix/prefix pairs. Each row retains its own path end.
+demand (let source = List.range(999).foldl(fun (s : String, i : Nat) ⇒ s ++ "x.", "") ++ "x"
+  let observed = @match_terminals_lemmy2(source, "x.x", false)
+  observed.2 == 0 ∧ (match observed.1 {
+    some(rows) ⇒ rows.length == 2000 ∧ List.range(1000).all(fun (i : Nat) ⇒
+      rows[i * 2][0] == 1999 ∧ rows[i * 2][5] == i * 2 + 1 ∧
+      rows[i * 2][6] == 1999 ∧ rows[i * 2][7] == 2 ∧
+      rows[i * 2][44] == (if i == 999 then 0 else i * 2 + 3))
+    none ⇒ false
+  })) needs 🎲
+
+; Long names do not require a fixed-size keyword buffer.
+demand (let name = List.range(1000).foldl(fun (s : String, i : Nat) ⇒ s ++ "a", "")
+  stage2_terminal_accepts(name ++ "." ++ name ++ ".tail", name ++ "." ++ name, false)) needs 🎲
+
+; Regression: the observation header must not change the source lexer state.
+; A numeric prefix without a separator turns initial .tag into punctuation
+; plus an identifier. Check standalone sigils, including after whitespace.
+demand [".tag", ".tag.field", ".α", "  .tag", ".tag .other", "; note\n.tag"].all(fun (s : String) ⇒
+  stage2_terminal_accepts(s, ".tag", false) ∧ stage2_terminal_accepts(s, ".tag", true)) needs 🎲
+
+; Regression: each category must positively match, including hash pins,
+; integers, and floats. Lexically invalid inputs cannot witness coverage.
+demand [("name",0), ("a.b",1), ("arch.x.y.z",2), ("%v",3), ("@f",4),
+  ("?v",5), (".tag",6), ("#01234567",7), ("17",8), ("1.25",9),
+  ("\"text\"",10), ("+",11), ("\n",12), ("\n",13)].all(fun (example : (String × Nat)) ⇒
+    stage2_terminal_accepts(example.1, "", false) ∧
+    (match @match_terminals_lemmy2(example.1, "", false).1 {
+      some(rows) ⇒ rows.length > 1 ∧ rows[0][4 + example.2 * 3] > 0
+      none ⇒ false
+    })) needs 🎲
