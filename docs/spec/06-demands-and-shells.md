@@ -178,7 +178,7 @@ fn_ghost_lin  = ["ghost" "(" param_list ")"] ["lin" ["borrow"] "(" ssa_name ":" 
 fn_clauses    = ["mask" term] ["requires" term] ["ensures" term] ["decreases" term]
                 ["commits" "(" term ")"] ["give" term] ["take" term]
 row           = "_" | "{" [type ("," type)*] ["|" ident] "}"
-handler_expr  = sym_name ["(" [arg_expr ("," arg_expr)*] ")"]
+handler_expr  = sym_name specialization_args ["(" [arg_expr ("," arg_expr)*] ")"]
 arg_expr      = ["mut"] expr
 fuzz_gate     = "🎲" ["(" fuzz_opt ("," fuzz_opt)* ")"]
 fuzz_opt      = ("samples" | "seed" | "gen") ":=" term
@@ -199,12 +199,23 @@ inside `<prop>` denoting the demanded implementation's observed result) in
 so demands and implementations round-trip identically whether co-located or split
 across files:
 
+- **Generic demand instances:** A generic `demand fn @f static (…)` describes
+  a family of contracts. `fn @f[args]` supplies one concrete instance under
+  [03-generics-and-effects.md](03-generics-and-effects.md) §3.1. Calls, evidence,
+  and `meets` gates resolve per instance; generic specification correctness
+  does not establish implementation availability. A selected explicit instance
+  takes precedence over the sketch fallback. Multiple concrete candidates must
+  be resolved to one selected definition hash per instance in a build.
 - **Executable `def` fallback:** When `demand fn @f` has unpinned or concrete
-  bundles, names `refines S`, and no `shell @f` or `fn @f` exists yet, `@f` runs
+  bundles, names `refines S`, and no selected `shell @f` or `fn @f` implements
+  the requested instance, `@f` runs
   via `S` (lowered as a shell using `Alloc` from `@f`'s row, §6.3; if `S`
   allocates heap values and `@f`'s row lacks `Alloc`, executable fallback is
-  unavailable until a non-allocating `fn @f` is supplied).
-- **Liskov contract refinement:** An implementing `fn @f` or `shell @f` matches
+  unavailable until a non-allocating `fn @f` is supplied). This fallback does
+  not satisfy `meets low_level`; its resulting concrete lowering must still
+  meet every other demanded gate.
+- **Liskov contract refinement:** After substituting the selected static
+  arguments, an implementing `fn @f` or `shell @f` matches
   the demanded machine/bundle signature, may declare `ρ_impl ⊆ ρ_demand`, may
   weaken preconditions (`P_demand → P_impl`, `proved`), and may strengthen
   postconditions (`Q_impl → Q_demand`, `proved`).

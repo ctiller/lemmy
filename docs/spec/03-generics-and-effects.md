@@ -1,22 +1,23 @@
-# 3. Generics, Lexical Effects, and Auditable TCB Handlers
+# 3. Sketch Generics, Low-Level Specializations, and Effects
 
-Lemmy layers parametric static polymorphism and lexical effect handlers over
-the typed low-level and shell strata. Both compile away completely before Erased
-Core IR ([01-core.md](01-core.md)): generics and `block` parameters monomorphize
-to concrete definitions, and lexical capabilities specialize or lower to direct
-frame-pointer calls and per-`with` depth-tagged cleanup branches.
+Generics belong to specifications, sketches, and proof construction. Executable
+low-level machinery consists of concrete specializations, connected to those
+specifications by checked refinement proofs. Lexical capabilities describe the
+abstract machines used by sketches; concrete handlers and their callers lower
+to Erased Core IR ([01-core.md](01-core.md)).
 
 ---
 
-## 3.1 Checked-Once Parametric Generics
+## 3.1 Generic Contracts and Concrete Implementations
 
-Any declaration (`fn`, `shell`, `demand fn`, `handler`, `capability`, `place`,
-`resource`, `bundle`, `type`, `enum`, `def`, `theorem`, `form`, `global`) may
-declare **static parameters** and **type-class constraints**:
+Pure `def`s, `theorem`s, `shell`s, demands, capability declarations and their
+members, MVS handlers, types, classes, resources, place protocols, bundles, and
+forms may declare **static parameters** and **type-class constraints**:
 
 ```text
 static_params = ("static" static_binder+ | "[" [ident ":"] term "]")*
 static_binder = "(" ["ghost"] ident ":" term ("," ["ghost"] ident ":" term)* ")"
+specialization_args = ["[" term ("," term)* "]"]
 class_decl    = "class" ident static_params "{" field_decl* "}"
 instance_decl = "instance" [ident ":"] type static_params "{" (ident ":=" term)* "}"
 ```
@@ -27,62 +28,144 @@ overlapping instances reject compilation).
 
 ### Type Universe Kinds (`MType`, `VType`, and `ghost Type u`)
 
-- **`MType`** — low-level machine types ([01-core.md](01-core.md) §1.2),
-  exposing computable `T.size`, `T.align`, and `T.stride`.
+- **`MType`** — machine types ([01-core.md](01-core.md) §1.2), exposing
+  computable `T.size`, `T.align`, and `T.stride` once instantiated.
 - **`VType`** — runtime-reified value types (`MType ⊂ VType`, plus high-level
   shell value types `Nat`, `Int`, `Bytes`, `String`, `List[T]`, `Map[K, V]`,
   `Set[T]`, `Option[T]`, `Result[T, E]`, records `type`, and `enum` ADTs). Every
-  `T : VType` reduces to a concrete layout and RC destructor descriptor.
+  concrete `T : VType` has a layout and RC destructor descriptor.
 - **`ghost (A : Type u)`** — erased logical type parameters used strictly inside
-  `ghost` specifications, `Res` predicates, and theorems.
+  specifications, `Res` predicates, and theorems.
 
-Example:
+Generic declarations are checked symbolically at their definition sites.
+This establishes the generic contract, sketch, or theorem; it does not promise
+an available low-level implementation for every instantiation.
+
+### Abstract Machines as Capabilities
+
+A sketch expresses its required operations as capability methods with
+`requires` / `ensures` contracts. Shared mathematical models and laws describe
+the relationships between operations; a handler invariant connects those models
+to concrete state. For example:
 
 ```text
-class Ord static (T : VType) {
-  lt     : ⟦T⟧ → ⟦T⟧ → Prop
-  strict : StrictWeakOrder[⟦T⟧](lt)
-  le_dec : (a : T, b : T) → Bool
-  law    : ∀ (a : T, b : T), le_dec(a, b) == true ↔ ¬lt(⟦b⟧, ⟦a⟧)
+class Ordering static (T : VType) {
+  lt     : T → T → Prop
+  strict : StrictWeakOrder[T](lt)
 }
 
-class MachineOrd static (T : MType) {
-  lt     : ⟦T⟧ → ⟦T⟧ → Prop
-  strict : StrictWeakOrder[⟦T⟧](lt)
-  cmp    : Fn[(%a : T, %b : T) → ret(%r : i1) ghost (%h : %r == 1 ↔ lt(%a, %b)) / {}]
+capability Compare static (T : VType) (order : Ordering[T]) {
+  fn less(a : T, b : T) → Bool
+    ensures result == true ↔ order.lt(a, b)
 }
-
-fn @fill static (T : MType) (%p : ptr, %n : iptr, %v : T)
-  ghost (%xs : List[⟦T⟧], %hn : %xs.length == u(%n))
-  lin   (%o : %p ↦ [T] %xs)
-  → ret() lin (%o' : %p ↦ [T] List.replicate(u(%n), %v)) / {}
-{ … }
 ```
 
-### Definition-Site Checking and Canonical Static Values
+A generic sorting sketch can reason under `Compare[T, order]` without choosing
+signed, unsigned, or floating-point instructions. Alternatively, a collection
+capability may expose indexed reads, comparisons, and swaps against a shared
+sequence model, hiding element representation entirely. Each call must meet its
+method precondition; the caller may use its postcondition and declared laws.
+Handlers must establish those contracts and preserve their invariant on every
+permitted exit (§3.2). Method contracts alone imply no additional algebraic laws.
 
-A generic declaration is type-checked and proof-checked **once**, symbolically,
-over its static parameters and class constraints. Monomorphization evaluates
-concrete static arguments (within `2^24` reduction steps) to **canonical static
-values**:
+### Low-Level Specialization Boundary
 
-| Static parameter sort | Canonical static value (included in specialization key) |
-|---|---|
-| `MType`, `VType` | concrete structural layout and RC-drop descriptor |
-| `Row`, `Nat`, `Int`, `Bool`, `BitVec[N]`, `Symbol` | reduced literal / structural set |
-| `type` / `enum` value | constructor applied to canonical static values of its data fields |
-| `Fn[S]` or pure function `A → B` | content hash of the closed function definition |
-| `Prop`, proof term, or `ghost (A : Type u)` | `erased` (need not reduce; may use axioms; omitted from instance key) |
+Low-level `fn`s, SSA handlers and their executable methods, and `impl place`
+declarations have **no static binders or class constraints**. Functions,
+methods, and place implementations identify concrete generic instances with
+`specialization_args`; all machine types, layouts,
+instruction choices, and capability arguments must be concrete when their
+bodies are checked. Ghost parameters, universal contracts, and linear resource
+predicates remain available, but erased inputs cannot determine executable
+instructions, layouts, or effects.
 
-Constant branches (`%small = const i1 (decide (T.size ≤ 8))` followed by `br`)
-fold during monomorphization and prune dead blocks **before** target-subset
-validation ([07-targets-and-models.md](07-targets-and-models.md) §7.3;
-capability rows check once symbolically at the generic definition site).
-Instantiation fails in exactly four cases: (1) a non-`ghost` static or `const`
-operand fails to reduce to a canonical static value; (2) specialization depth
-exceeds `64`; (3) a monomorphized machine type violates Core IR's §1.2 size or
-alignment bounds (`size(T) ≥ 2^31`); or (4) live code after constant folding
-violates the target subset.
+```text
+demand fn @identity static (T : MType) (%x : T) → ret(%r : T) / {}
+  ensures %r == %x
+  meets safe
+
+fn @identity[i32](%x : i32) → ret(%r : i32) / {}
+  ensures %r == %x
+{
+entry:
+  ret(%x)
+}
+```
+
+`fn @f[args]` implements the instantiated `demand fn @f` at those arguments;
+`call @f[args](…)` selects that instance. Arguments follow the demand's
+non-ghost static binder order; class evidence is synthesized and ghost
+parameters remain in the proof context. A specialization must match the
+instantiated ABI and
+satisfy all its contracts and gates (§6.2). Bare `fn @f` remains valid for a
+non-generic function; a demand with only ghost static parameters also uses
+the bare name and keeps those parameters universally quantified in its ghost
+telescope. A bracketed `fn` without a corresponding generic demand,
+wrong arguments, or competing implementations of the same instance rejects
+checking. Separate optimization candidates have separate definition hashes;
+a build selects one implementation per instance rather than overlap priority.
+
+The same argument notation selects instances of generic place protocols and
+capability methods (`impl place P[i32]`, `fn add[f32](…)` inside an SSA handler).
+SSA handlers use ordinary concrete names (`handler @H_i32() for C[i32]`);
+there is no second specialization namespace for handlers. Their generic method
+instances use the same argument notation as functions. Every method instance
+reachable through a handled region must be supplied and checked; missing
+instances reject the build. Generic MVS handlers may generate concrete handlers.
+Replacing a transparent MVS handler also requires refinement of its modeled
+behavior, not just satisfaction of a weaker capability contract.
+
+Forms and lowering may generate specializations, inspect concrete types, and
+choose instructions. Every generated body and its evidence are checked; there
+is no unchecked template instantiation or low-level reflective `static if`.
+Ordinary constant branches fold only after both branches are well-typed and
+proved at the demanded evidence tier, and before target-subset validation.
+A `/ _` block row is inferred at its lexical use; it is not an open low-level
+row parameter. Block parameters retain §3.2's concrete call-site specialization.
+
+### Simplicity Criterion
+
+The required uses are a generic stateful sketch, multiple concrete layouts,
+and a fused implementation with reusable evidence (§5.6). Minimize additional
+trusted rules and semantic mechanisms needed for those uses: this design adds
+none to Core IR or CIC. Existing capability contracts express the abstract
+machine; ordinary pure functions generate code; ordinary theorems certify it;
+existing forms provide the proof interface. Instance notation only associates
+a concrete definition with its demanded contract.
+
+Removing that association requires an equivalent explicit refinement binding;
+removing method contracts loses generic reasoning; removing the reusable
+code-indexed theorem repeats algorithm proofs or leaves generated code
+uncertified. Separate handlers, loop tactics, and block tactics need no new
+language rules: a single theorem-application form handles their library lemmas.
+No low-level type reflection, unified numeric instruction semantics, overlap
+resolution, or handler-specialization syntax is required. This is a criterion
+for minimal additional machinery, not a claim about the shortest spelling of
+an equivalent interface.
+
+### Instance Identity, Availability, and Evidence
+
+Non-ghost static arguments reduce within `2^24` steps to canonical values:
+closed type identities with layouts/drop descriptors, literal or structural
+values, and content hashes for closed functions. Distinct types or operation
+contracts do not become the same instance merely because their layouts match.
+Proof terms and ghost types erase from the machine-code key; the instantiated
+proposition and all proof dependencies still determine the evidence key.
+A proof for one contract cannot discharge another through erasure.
+
+Specialization generation has depth limit `64`; non-reducing executable
+arguments, oversized layouts (`size(T) ≥ 2^31`), unavailable instances,
+unresolved proof obligations at the required evidence tier, and live code
+outside the target subset are build errors. An executable sketch fallback is
+available only under §6.2's rules, and cannot satisfy `meets low_level`.
+
+A specialization may fuse operations, vectorize, change private representation,
+or replace the sketch's algorithm, provided it proves the demanded relation
+and preserves all demanded observations, effects, safety, and security
+properties. There is no requirement to preserve abstract-machine call
+boundaries. Handler composition is a reusable proof route, not a mandatory
+implementation structure. Tactics bridge these proofs as specified in
+[04-forms.md](04-forms.md) §4.5 and [05-proofs-and-evidence.md](05-proofs-and-evidence.md) §5.6.
 
 ---
 
@@ -118,7 +201,7 @@ capability Emit static (T : MType) {
 
 A **second-class `block` parameter** (`block %body : (params) → ret(…) / _`)
 cannot be stored in memory, placed in aggregates, or returned, and is **always
-specialized per lexical call site** during monomorphization:
+specialized per lexical call site** before handler lowering:
 
 - `block ctl_free %body : …` restricts callers to blocks without `ctl`
   unwinding; the enclosing function never acquires a `status` tag or `cleanup`
@@ -142,10 +225,12 @@ machine binders and `inv (Res)`) or at the pure `def` / MVS `shell` stratum
 ssa_cap     = "capability" path static_params ("=" row | "{" ssa_cap_mem* "}")
 ssa_cap_mem = ("fn" | "ctl") ident static_params "(" [fn_params] ")" [fn_ghost_lin]
               "→" ("never" | "ret" "(" [fn_params] ")" [fn_ghost_lin]) ["/" row]
-ssa_handler = ["opaque" | "tcb"] "handler" sym_name static_params "(" [fn_params] ")" "for" type
+              ["requires" term] ["ensures" term]
+ssa_handler = ["opaque" | "tcb"] "handler" sym_name "(" [fn_params] ")" "for" type
               ["/" row] ["inv" "(" term ")"] "{" ssa_method* "}"
-ssa_method  = ("fn" | "ctl") ident static_params "(" [fn_params] ")" [fn_ghost_lin]
-              "→" ("never" | "ret" "(" [fn_params] ")" [fn_ghost_lin]) ["/" row] "{" fn_block+ "}"
+ssa_method  = ("fn" | "ctl") ident specialization_args "(" [fn_params] ")" [fn_ghost_lin]
+              "→" ("never" | "ret" "(" [fn_params] ")" [fn_ghost_lin]) ["/" row]
+              ["requires" term] ["ensures" term] "{" fn_block+ "}"
 with_stmt   = [ssa_list "="] "with" handler_expr ["lin" "(" ssa_list ")" "as" "lin" "(" ssa_list ")"]
               ["unwind" ident ["(" [ssa_list] ")"] ["lin" "(" ssa_list ")"]]
               ["cleanup" ident ["(" ssa_name ["," ssa_list] ")"] ["lin" "(" ssa_list ")"]] "{" fn_stmt* "}"
@@ -155,8 +240,19 @@ mvs_member  = ("fn" | "ctl") ident static_params "(" [shell_params] ")" "→" ty
               ["requires" term] ["ensures" term]
 mvs_handler = ["total"] ["opaque" | "tcb"] "handler" sym_name static_params
               "(" [shell_params] ")" "for" type ["/" row] ["inv" term] "{" mvs_method* "}"
-mvs_method  = ("fn" | "ctl") ident static_params "(" [shell_params] ")" "→" type ["/" row] block
+mvs_method  = ("fn" | "ctl") ident static_params "(" [shell_params] ")" "→" type ["/" row]
+              ["requires" term] ["ensures" term] block
 ```
+
+Every handler method is checked against its capability declaration: it may
+weaken preconditions and strengthen postconditions, but cannot assume stronger
+inputs or grant itself additional ambient authority. Omitted implementation
+contracts inherit the declared contracts. SSA input/output ghost and linear
+telescopes and `ctl` exit rules are part of the contract. MVS `mut` models use
+`old` for entry state. For a stateful machine, entry establishes the shared
+invariant and each normal or unwinding exit preserves it or transfers the
+resources required by its exit contract. Abstract laws used by the sketch must
+be supplied as checked evidence when instantiating its machine.
 
 A handler's optional `/ row` (defaulting to `/ {}`, narrowed per method if a
 method writes its own `/ row`) declares the outer ambient capabilities its
@@ -227,7 +323,8 @@ outer_lp(%status : i32) lin (%own_passthrough : ∃ (n : BitVec[64]), %total ↦
 ### Lowering Capabilities to `.core`
 
 Known lexical handlers specialize directly to `@fn` calls closing over the
-handler's stack frame; open/recursive rows pass `(frame_ptr : ptr, vtable_ptr : ptr)`.
+handler's stack frame; recursive or unresolved handler environments pass
+`(frame_ptr : ptr, vtable_ptr : ptr)` with concrete method signatures.
 Functions whose specialized row includes any `ctl`-bearing capability receive an
 extra lowered parameter `unwind_depth : i32` (`0` at `main` and `thread.spawn`
 roots); each `ctl`-catching `with` frame sets `my_id = unwind_depth + 1 > 0`,
@@ -243,12 +340,17 @@ from a `ctl`-bearing function uses `call` followed by `ret`.
 
 ## 3.3 Substituting Proofs of Functionality via Handlers
 
-To specify, prove, or fuzz a demand over an effectful subsystem (`Fs`, `Stdio`,
+To execute or fuzz a demand, or prove it under a chosen model of an effectful
+subsystem (`Fs`, `Stdio`,
 `Net`, `Clock`, `Rng`, `Float`), demands and theorems install deterministic
 **transparent** handlers ([08-codebase-and-bootstrap.md](08-codebase-and-bootstrap.md) §8.1)
 that **inject inputs** and **record outputs** (`with @Fs.InMemory(files0), @Float.Soft { … }`).
 Production entry points substitute runtime `tcb handler`s, isolating external
-interactions to an auditable boundary.
+interactions to an auditable boundary. Generic sketch theorems may instead
+quantify over any abstract machine satisfying explicit method contracts,
+invariants, and laws. Such conditional theorems are pure propositions; using
+them for a concrete implementation requires discharging those assumptions.
+This does not permit unresolved effects in an executable `needs proved` demand.
 
 ---
 
@@ -262,6 +364,8 @@ declarations:
    (with `FloatMask[T] = i1` on scalars and `⟨K × i1⟩` on vectors, and
    `FloatLane[T] ∈ {f32, f64}`), and `FloatCvt[Src, Dst]` covers Core IR's
    §1.4.5 float↔float and float↔int conversions:
+   These are generic **interface** methods; SSA handlers supply concrete
+   method specializations (§3.1), not generic instruction bodies.
    ```text
    capability Float {
      fn neg         static (T : MType) [FloatShape[T]] (%a : T) → ret(%r : T)
