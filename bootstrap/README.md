@@ -51,7 +51,8 @@ is recorded separately.
 
 The [Stage-2 frontend](lemmy2/README.md) has a scanner, delimiter reader, and
 type, initializer, global/extern, and architecture-expression indexes plus
-instruction/terminator/header parsers and Core body/program assembly authored in `.lemmy1`,
+instruction/terminator/header parsers, Core body/program assembly, and a pure-language
+pattern index authored in `.lemmy1`,
 built through this rung. Separate demands check lexical agreement, balanced trees, source spans,
 syntax prefixes and child links over stable token IDs.
 The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.

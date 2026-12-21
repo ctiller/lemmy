@@ -1,0 +1,175 @@
+; Pattern prefixes over a balanced token view without anchors or newlines.
+; Tags: path=1 integer=2 negative integer=3 string=4 symbol=5 SSA=6
+; tuple=7 list=8. Paths include _, true, false; meaning is checked later.
+; Six iptr fields: pattern_end, atom_end, first_child, next_cons,
+; path_end, literal_token. End zero means invalid; absent links are count.
+; Each row owns its links. No parent rewrites a child's independent prefix.
+
+fn @pat.get(%nodes : ptr, %id : iptr, %field : iptr) → (iptr) {
+e:
+  let %index : iptr = ((%id * 6) + %field)
+  %p = elemptr [1 × iptr], %nodes, %index
+  %value = load iptr, %p
+  return(%value)
+}
+
+fn @pat.set(%nodes : ptr, %id : iptr, %field : iptr, %value : iptr) → () {
+e:
+  let %index : iptr = ((%id * 6) + %field)
+  %p = elemptr [1 × iptr], %nodes, %index
+  store iptr %value, %p
+  return()
+}
+
+global @pat.minus : [1 × i8] const = [45]
+global @pat.dot : [1 × i8] const = [46]
+global @pat.comma : [1 × i8] const = [44]
+global @pat.cons : [2 × i8] const = [58,58]
+
+; Only Ident components on the first component's physical line extend a path.
+; Reuse the already indexed suffix instead of rescanning long dotted names.
+fn @pat.path(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %nodes : ptr, %id : iptr) → (iptr) {
+e:
+  let %next : iptr = (%id + 1)
+  let %component : iptr = (%id + 2)
+  if (%component ≥u %count) { return(%next) }
+  %dot = addr @pat.dot
+  %is_dot = call @token.word(%count, %kinds, %spans, %text, %next, %dot, 1)
+  %kind = call @token.kind(%kinds, %component)
+  if ((!%is_dot) | (%kind ≠ 0)) { return(%next) }
+  %first = elemptr [1 × {iptr, iptr, iptr, iptr, iptr}], %spans, %id
+  %last = elemptr [1 × {iptr, iptr, iptr, iptr, iptr}], %spans, %component
+  %fp = fieldptr {iptr, iptr, iptr, iptr, iptr}, %first, 2
+  %lp = fieldptr {iptr, iptr, iptr, iptr, iptr}, %last, 2
+  %first_line = load iptr, %fp
+  %last_line = load iptr, %lp
+  if (%first_line ≠ %last_line) { return(%next) }
+  %end = call @pat.get(%nodes, %component, 4)
+  return(%end)
+}
+
+; Child patterns are complete maximal prefixes separated by single commas.
+; Empty groups are legal, but neither a trailing comma nor an empty item is.
+fn @pat.group(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %nodes : ptr, %id : iptr) → (iptr) {
+e:
+  %close = call @token.mate(%mates, %id)
+  let %begin : iptr = (%id + 1)
+  %comma = addr @pat.comma
+  slot %cursor : iptr = %begin
+  if (%begin ≠ %close) {
+    while true {
+      %child = load iptr, %cursor
+      if (%child ≥u %close) { return(0) }
+      %end = call @pat.get(%nodes, %child, 0)
+      if ((%end ≤u %child) | (%end >u %close)) { return(0) }
+      if (%end == %close) { break }
+      %separator = call @token.word(%count, %kinds, %spans, %text, %end, %comma, 1)
+      if (!%separator) { return(0) }
+      *%cursor = (%end + 1)
+    }
+    call @pat.set(%nodes, %id, 2, %begin)
+  }
+  return((%close + 1))
+}
+
+fn @pat.atom(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %nodes : ptr, %id : iptr) → (iptr) {
+e:
+  %kind = call @token.kind(%kinds, %id)
+  let %next : iptr = (%id + 1)
+  slot %tag : iptr = 0
+  slot %end : iptr = %next
+  slot %literal : iptr = %id
+  if (%kind == 0) {
+    %path_end = call @pat.path(%count, %kinds, %spans, %text, %nodes, %id)
+    call @pat.set(%nodes, %id, 4, %path_end)
+    *%end = %path_end
+    if (%path_end <u %count) {
+      %open = call @read.delimiter(%kinds, %spans, %text, %path_end)
+      if (%open == 1) {
+        %args_end = call @pat.get(%nodes, %path_end, 1)
+        if (%args_end ≠ 0) {
+          %first_arg = call @pat.get(%nodes, %path_end, 2)
+          call @pat.set(%nodes, %id, 2, %first_arg)
+          *%end = %args_end
+        }
+      }
+    }
+    *%literal = %count
+    *%tag = 1
+  }
+  if (%kind == 6) { *%tag = 2 }
+  if (%kind == 8) { *%tag = 4 }
+  if (%kind == 4) { *%tag = 5 }
+  if (%kind == 1) { *%tag = 6 }
+  %minus = addr @pat.minus
+  %negative = call @token.word(%count, %kinds, %spans, %text, %id, %minus, 1)
+  if (%negative & (%next <u %count)) {
+    %next_kind = call @token.kind(%kinds, %next)
+    if (%next_kind == 6) {
+      *%tag = 3
+      *%end = (%next + 1)
+      *%literal = %next
+    }
+  }
+  %delim = call @read.delimiter(%kinds, %spans, %text, %id)
+  if ((%delim == 1) | (%delim == 3)) {
+    %group_end = call @pat.group(%count, %kinds, %spans, %text, %mates, %nodes, %id)
+    if (%group_end ≠ 0) {
+      *%tag = 7
+      if (%delim == 3) { *%tag = 8 }
+      *%end = %group_end
+      *%literal = %count
+    }
+  }
+  %result = load iptr, %tag
+  if (%result ≠ 0) {
+    %after = load iptr, %end
+    %value = load iptr, %literal
+    call @pat.set(%nodes, %id, 0, %after)
+    call @pat.set(%nodes, %id, 1, %after)
+    call @pat.set(%nodes, %id, 5, %value)
+  }
+  return(%result)
+}
+
+; Reverse order makes nested groups, dotted suffixes, and cons tails available.
+; A failed suffix leaves the independently valid shorter prefix intact.
+fn @pat.index(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %tags : ptr, %nodes : ptr) → () {
+e:
+  slot %cursor : iptr = %count
+  %cons = addr @pat.cons
+  while true {
+    %remaining = load iptr, %cursor
+    if (%remaining == 0) { return() }
+    let %id : iptr = (%remaining - 1)
+    call @pat.set(%nodes, %id, 0, 0)
+    call @pat.set(%nodes, %id, 1, 0)
+    call @pat.set(%nodes, %id, 2, %count)
+    call @pat.set(%nodes, %id, 3, %count)
+    call @pat.set(%nodes, %id, 4, %count)
+    call @pat.set(%nodes, %id, 5, %count)
+    %tag = call @pat.atom(%count, %kinds, %spans, %text, %mates, %nodes, %id)
+    if (%tag ≠ 0) {
+      %end = call @pat.get(%nodes, %id, 1)
+      let %tail : iptr = (%end + 1)
+      if (%tail <u %count) {
+        %separator = call @token.word(%count, %kinds, %spans, %text, %end, %cons, 2)
+        if %separator {
+          %tail_end = call @pat.get(%nodes, %tail, 0)
+          if (%tail_end ≠ 0) {
+            call @pat.set(%nodes, %id, 0, %tail_end)
+            call @pat.set(%nodes, %id, 3, %tail)
+          }
+        }
+      }
+    }
+    %byte = trunc iptr %tag to i8
+    %tp = ptradd %tags, %id
+    store i8 %byte, %tp
+    *%cursor = %id
+  }
+}

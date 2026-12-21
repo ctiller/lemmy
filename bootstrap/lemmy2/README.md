@@ -1,7 +1,8 @@
 # Stage 2 implementation
 
-The scanner, delimiter reader, type/initializer/declaration/architecture-expression indexes, and
-instruction/terminator/header parsers and Core body/program assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+The scanner, delimiter reader, type/initializer/declaration/architecture-expression
+and pattern indexes, instruction/terminator/header parsers, and Core body/program
+assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
 yet: continuation filtering, higher-stratum parsing, elaboration, evidence checking,
 and lowering remain to implement.
@@ -538,3 +539,47 @@ adapter, supplied Newlines are already effective; this is not a compiler CLI.
 make build/lemmy2-programs-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_programs.demand
 ```
+
+## Patterns
+
+`patterns.lemmy1` indexes `.pat` and `.pat_atom` prefixes for later `let` and
+`match` elaboration. It accepts the same balanced, normalized token view as the
+Core indexes: no anchors or newline tokens, with original physical lines and
+decoded token text retained. Binding, constructor resolution, pattern typing,
+and continuation filtering remain separate.
+
+`@pat.index(count, kinds, spans, text, mates, tags, nodes)` borrows successful
+scanner/reader tables and fills caller-owned output: one tag byte and six aligned
+`iptr` words per token. Inputs and outputs must be disjoint, fit the target
+address space, and remain valid through the call. Inputs are preserved; output
+storage can be reused. Empty input accesses no buffers.
+
+Tags are path=1, integer=2, negative integer=3, string=4, symbol literal=5,
+SSA name=6, tuple=7, list=8. Path syntax includes `_`, `true`, and `false`;
+these tags do not resolve their meaning. Zero means no pattern begins here.
+
+| Field | Meaning |
+|---|---|
+| 0 | Exclusive end of the longest pattern prefix; zero when invalid |
+| 1 | Exclusive end of its first atom; zero when invalid |
+| 2 | First argument/element pattern, or `count` when absent |
+| 3 | Next atom after `::`, or `count` when absent |
+| 4 | Exclusive dotted-path end, or `count` for other tags |
+| 5 | Literal/SSA token, or `count` for paths and groups |
+
+For constructor arguments, field 4 identifies the opening parenthesis when
+field 1 extends beyond the path. To traverse arguments or group elements, advance
+from a child's field 0 past the comma; stop at the closing delimiter. Empty
+groups have no child. Cons links retain the source sequence without choosing a
+semantic tree grouping. Each row owns its references, so a constructor and its
+parenthesized argument list can both expose independent prefixes.
+
+The reverse pass reuses dotted suffixes, cons tails, and complete child spans;
+it uses fixed scratch slots, no recursion, per-node allocation, or external
+calls. Invalid extensions retain shorter valid prefixes. The guarded
+`build/lemmy2-patterns-quick` adapter emits a little-endian token count followed
+by one tag byte and six little-endian 64-bit fields per token. Its shared stream
+limits and status codes match the initializer adapter. The separate
+[`bootstrap_lemmy2_patterns.demand`](../../lemmyi/check/bootstrap_lemmy2_patterns.demand)
+compares grammar acceptance and maximal prefixes, exact references, empty and
+invalid inputs, and deep/wide syntax. Its observation declares `Sys/Alloc/Oom`.
