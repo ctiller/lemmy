@@ -9,6 +9,10 @@ extern "exit" fn @exit(%status : i32) → ()
 
 global @source : ptr mut = null
 global @output : ptr mut = null
+global @slots : ptr mut = null
+global @slots_used : iptr mut = 0
+global @slots_capacity : iptr mut = 4096
+global @brace_depth : iptr mut = 0
 global @length : iptr mut = 0
 global @position : iptr mut = 0
 global @begin : iptr mut = 0
@@ -462,6 +466,162 @@ bb_fail:
   trap
 }
 
+; Each slot record holds source spans for its name and stored integer type.
+; Records are local to a function and reuse their storage after its closing brace.
+fn @remember_slot(%name : iptr, %name_end : iptr, %ty : iptr, %ty_end : iptr) → () {
+bb_entry:
+  %used_slot = addr @slots_used
+  %used = load iptr, %used_slot
+  %needed = add iptr %used, 32
+  %overflow = icmp ult iptr %needed, %used
+  br %overflow, bb_fail, bb_grow
+bb_grow:
+  %buffer = addr @slots
+  %capacity = addr @slots_capacity
+  call @reserve(%buffer, %capacity, %used, %needed)
+  %base = load ptr, %buffer
+  %record = ptradd %base, %used
+  %name_end_slot = ptradd %record, 8
+  %ty_slot = ptradd %record, 16
+  %ty_end_slot = ptradd %record, 24
+  store iptr %name, %record
+  store iptr %name_end, %name_end_slot
+  store iptr %ty, %ty_slot
+  store iptr %ty_end, %ty_end_slot
+  store iptr %needed, %used_slot
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+; The current token must name an earlier slot. Raw pointer assignments await
+; general type lookup; no pointee type is guessed from the assigned value.
+fn @slot_type() → (iptr, iptr) {
+bb_entry:
+  %used_slot = addr @slots_used
+  %used = load iptr, %used_slot
+  %buffer = addr @slots
+  %base = load ptr, %buffer
+  %source_slot = addr @source
+  %source = load ptr, %source_slot
+  jmp bb_search(%used)
+bb_search(%end : iptr):
+  %empty = icmp eq iptr %end, 0
+  br %empty, bb_fail, bb_record
+bb_record:
+  %offset = sub iptr %end, 32
+  %record = ptradd %base, %offset
+  %name = load iptr, %record
+  %name_end_slot = ptradd %record, 8
+  %name_end = load iptr, %name_end_slot
+  %text = ptradd %source, %name
+  %length = sub iptr %name_end, %name
+  %match = call @equal(%text, %length)
+  br %match, bb_found, bb_search(%offset)
+bb_found:
+  %ty_slot = ptradd %record, 16
+  %ty_end_slot = ptradd %record, 24
+  %ty = load iptr, %ty_slot
+  %ty_end = load iptr, %ty_end_slot
+  ret(%ty, %ty_end)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Token spans exclude strings and notes, so their braces do not affect scope.
+fn @scope_token(%lo : iptr, %hi : iptr) → () {
+bb_entry:
+  %length = sub iptr %hi, %lo
+  %one = icmp eq iptr %length, 1
+  br %one, bb_byte, bb_done
+bb_byte:
+  %b = call @byte(%lo)
+  %depth_slot = addr @brace_depth
+  %depth = load iptr, %depth_slot
+  %open = icmp eq i8 %b, 123
+  br %open, bb_open, bb_close_check
+bb_open:
+  %deeper = add iptr %depth, 1
+  store iptr %deeper, %depth_slot
+  ret()
+bb_close_check:
+  %close = icmp eq i8 %b, 125
+  br %close, bb_close, bb_done
+bb_close:
+  %outer = icmp ule iptr %depth, 1
+  br %outer, bb_clear, bb_nested
+bb_clear:
+  %used_slot = addr @slots_used
+  store iptr 0, %used_slot
+  store iptr 0, %depth_slot
+  ret()
+bb_nested:
+  %shallower = sub iptr %depth, 1
+  store iptr %shallower, %depth_slot
+  ret()
+bb_done:
+  ret()
+}
+
+; Lower *%p = literal-or-SSA for a previously declared integer slot.
+; '*' and '=' continue lines; a newline between the pointer and '=' does not.
+fn @assignment() → () {
+bb_entry:
+  call @next()
+  %bp = addr @begin
+  %ep = addr @end
+  %name = load iptr, %bp
+  %name_end = load iptr, %ep
+  %valid = call @valid_ssa(%name, %name_end)
+  br %valid, bb_pointer, bb_fail
+bb_pointer:
+  %ty, %ty_end = call @slot_type()
+  call @next()
+  %equals = load iptr, %bp
+  %same_line = call @same_line(%name_end, %equals)
+  br %same_line, bb_equals, bb_fail
+bb_equals:
+  call @expect(61)
+  %value = load iptr, %bp
+  %first = call @byte(%value)
+  %ssa = icmp eq i8 %first, 37
+  br %ssa, bb_copy, bb_literal
+bb_copy:
+  %copy_end = load iptr, %ep
+  %copy_ok = call @valid_ssa(%value, %copy_end)
+  br %copy_ok, bb_emit, bb_fail
+bb_literal:
+  %minus = icmp eq i8 %first, 45
+  br %minus, bb_negative, bb_integer
+bb_negative:
+  call @next()
+  jmp bb_integer
+bb_integer:
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %integer = call @valid_integer(%lo, %hi)
+  br %integer, bb_emit, bb_fail
+bb_emit:
+  %value_end = load iptr, %ep
+  %store_text = addr @newline_store
+  %store = ptradd %store_text, 3
+  %space = addr @space
+  %comma = addr @comma
+  call @append(%store, 5)
+  call @append(%space, 1)
+  call @span(%ty, %ty_end)
+  call @append(%space, 1)
+  call @span(%value, %value_end)
+  call @append(%comma, 2)
+  call @span(%name, %name_end)
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
 ; Integer let bindings and slots accept a numeric literal or SSA RHS.
 ; Arithmetic and the remaining rung-one constructs are added in later rounds.
 ; Within this production, LF continues before ':' and after '=' or '-';
@@ -557,6 +717,7 @@ bb_stack:
   call @span(%vlo, %value_end)
   call @append(%stack_comma, 2)
   call @span(%dest, %dest_end)
+  call @remember_slot(%dest, %dest_end, %tylo, %tyhi)
   ret()
 bb_emit:
   %vhi = load iptr, %ep
@@ -587,11 +748,16 @@ bb_entry:
   %output_slot = addr @output
   %output = call @map(4096)
   store ptr %output, %output_slot
+  %slots_slot = addr @slots
+  %slots = call @map(4096)
+  store ptr %slots, %slots_slot
   %lp = addr @length
   %cap_slot = addr @source_capacity
   %source_nil = icmp eq ptr %source, null
   %output_nil = icmp eq ptr %output, null
-  %no_memory = or i1 %source_nil, %output_nil
+  %slots_nil = icmp eq ptr %slots, null
+  %stream_nil = or i1 %source_nil, %output_nil
+  %no_memory = or i1 %stream_nil, %slots_nil
   br %no_memory, bb_fail, bb_read(0)
 bb_read(%total : iptr):
   %needed = add iptr %total, 1
@@ -627,7 +793,7 @@ bb_keyword:
   %let_binding = call @equal(%let, 3)
   %slot_binding = call @equal(%slot_word, 4)
   %binding = or i1 %let_binding, %slot_binding
-  br %binding, bb_possible_binding, bb_ordinary
+  br %binding, bb_possible_binding, bb_possible_assignment
 bb_possible_binding:
   call @next()
   %following = load iptr, %bp
@@ -640,7 +806,19 @@ bb_bind:
   call @binding(%slot_binding)
   %after = load iptr, %ep
   jmp bb_scan(%after)
+bb_possible_assignment:
+  %token_length = sub iptr %hi, %lo
+  %one = icmp eq iptr %token_length, 1
+  %first = call @byte(%lo)
+  %star = icmp eq i8 %first, 42
+  %deref = and i1 %one, %star
+  br %deref, bb_assign, bb_ordinary
+bb_assign:
+  call @assignment()
+  %assignment_end = load iptr, %ep
+  jmp bb_scan(%assignment_end)
 bb_ordinary:
+  call @scope_token(%lo, %hi)
   call @span(%lo, %hi)
   jmp bb_scan(%hi)
 bb_flush:

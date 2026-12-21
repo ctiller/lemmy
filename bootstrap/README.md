@@ -5,10 +5,12 @@
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
 The current `lemmy1` accepts integer `let` and `slot` declarations initialized
-with numeric literals or SSA references. It preserves other source spans.
-It does not yet lower includes, named types, slot assignment syntax,
-structured control, or nested expressions. Always pass its output through
-`lemmy0` to parse and validate the resulting Core program.
+with numeric literals or SSA references, plus `*%p = value` assignments to
+previously declared integer slots in the same function. It preserves other
+source spans. It does not yet lower includes, named types, field assignments,
+assignments through other pointers, structured control, or nested expressions.
+Always pass its output through `lemmy0` to parse and validate the resulting
+Core program.
 
 For a source file using the supported subset:
 
