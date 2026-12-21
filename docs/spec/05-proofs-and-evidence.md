@@ -10,11 +10,8 @@ elaborate into a standalone, DAG-shared **Calculus of Inductive Constructions
 
 ## 5.1 The Pure Stratum and Surface Proof Syntax
 
-Pure declarations elaborate to total CIC terms. Capability-parameterized
-sketches elaborate with explicit abstract-machine models or pure handlers
-([03-generics-and-effects.md](03-generics-and-effects.md) §3.1); proof checking
-performs no ambient runtime effects. Executable uses of sketches lower through
-the shell or specialization machinery:
+Pure declarations carry no capability row, emit no runtime code unless called
+inside an executable `shell`, and must be total:
 
 ```text
 def wsum(xs : List[BitVec[64]]) → BitVec[64] {
@@ -124,8 +121,7 @@ Each proof obligation at a site (excluding `⚠️`, §5.4) closes universally o
 its free typed context to form `∀ ctx, hyps → Goal`, identified by the content
 hash of its elaborated CIC proposition (**statement hash**). Function bodies
 store statement hashes rather than proof terms, so inline proofs (`by term`,
-`by { … }`) and out-of-line proofs (`proof @fn_name[args] { … }` for a
-specialization, `proof @fn_name { … }`, `proof thm by { … }`,
+`by { … }`) and out-of-line proofs (`proof @fn_name { … }`, `proof thm by { … }`,
 `lemmy prove <stmt-hash> <file>`) never change code identity or interface hashes.
 
 ---
@@ -199,83 +195,3 @@ specification demand (`demand wp_adequacy(f, args) ∀ f, args`), requiring
 sites) never enters `Stuck` and satisfies its postcondition telescope on `ret`.
 All verified definitions and proofs serialize to a self-contained, DAG-shared
 Lean 4 CIC kernel format (`Level`, `Expr`, `ConstantInfo`) checked by `lemmyk`.
-
----
-
-## 5.6 Reusing Generic Proofs for Concrete Specializations
-
-A generic sketch theorem is proved once under explicit abstract-machine
-contracts and laws. Representation, instruction, and handler lemmas connect
-those contracts to concrete code. `apply_spec` (§4.5 of
-[04-forms.md](04-forms.md)) composes these ordinary library theorems.
-
-For a pure code generator `emit`, the reusable certificate has the shape:
-
-```text
-∀ config, Side(config) → Cert(emit(config), Demand(config))
-```
-
-Here code is ordinary immutable data. `Cert` abbreviates the existing `wp`,
-resource, effect, termination, and demanded observation/evidence obligations;
-it introduces no new kernel judgment or evidence gate. `Side` contains the
-remaining layout, instruction, model, and security premises. A generated body
-`B` can use this theorem only with a checked equality `B = emit(config)`
-(definitional equality suffices). A handwritten or optimized body that does
-not match requires its own refinement theorem. Matching a name, signature,
-layout, or sketch does not establish this equality.
-
-Thus a certified recipe requires **no newly authored algorithm invariant or
-induction per specialization**: supply its configuration and discharge its
-side conditions, commonly by computation or existing lemmas. This is the
-incremental proof-burden criterion. A new representation or primitive may need
-a reusable refinement lemma; a new algorithm or observation contract may need
-a new algorithm proof. Neither generated proof size nor kernel checking time
-is claimed constant. Evidence always identifies the actual code, demand,
-representation, and handlers by content identity; dependency changes follow
-[08-codebase-and-bootstrap.md](08-codebase-and-bootstrap.md) §8.1.
-
-### Worked Stateful Family: Fill
-
-Consider a sketch that fills `n` cells with `v`. Its abstract machine exposes
-`write_batch(i, d, v)`, requiring `0 < d ∧ i + d ≤ n` and ownership of the
-cells, and ensuring that exactly cells `[i, i+d)` change to `v`; all other
-owned state is preserved. The sketch starts at `i = 0`, chooses
-`d = lanes` if `lanes ≤ n-i`, otherwise `d = 1`, writes that batch, and
-advances `i` by `d`. Its invariant is `i ≤ n` and every cell below `i` equals
-`v`; its termination measure is `n-i`. Positive `lanes` gives
-`0 < d ≤ n-i`. The batch contract preserves the prefix invariant and frame,
-and the strict decrease proves termination. At exit `i = n`.
-
-The self-contained [checked derivation](examples/fill-refinement.lean) defines
-this code family's transition semantics and proves completion, filled cells,
-and preservation of every address outside the region. It includes three
-instances: dense scalar (`stride = 4, lanes = 1`), padded scalar
-(`stride = 16, lanes = 1`), and four-cell batches with scalar tail
-(`stride = 4, lanes = 4`). Each instantiates `generated_fill` with two numeric
-positivity proofs; none introduces a new loop proof. Run it with
-`lean docs/spec/examples/fill-refinement.lean` using Lean 4 and `Std`.
-
-The derivation uses mathematical addresses and atomic abstract batch writes;
-it is a proof-composition witness, not a proof of emitted machine instructions.
-For a machine realization, the representation is the separating conjunction
-of cells at `p + j*stride` for `j < n`, together with the caller's frame.
-The reusable storage lemma must prove disjointness, alignment, address bounds,
-encoding, and preservation of ownership. A scalar store realizes one cell;
-a packed store needs a lemma relating its encoding and effects to an abstract
-batch. A four-cell batch can use one packed store without four observable
-abstract calls. These are explicit premises of the machine certificate,
-never consequences of the mathematical witness alone.
-
-| Proof work | Reuse boundary |
-|---|---|
-| Prefix invariant, termination, frame induction | Once for the batch-fill family |
-| Scalar/padded storage and packed-store refinement | Once per representation and instruction recipe |
-| Concrete types, stride, lane count, bounds/alignment facts | Per instance, by substitution and side-condition proofs |
-| Additional security or observation contract | Prove once for a suitable family, or separately when it differs |
-
-Functional refinement alone does not establish additional security properties.
-Those properties must occur in `Cert` and be proved for the concrete code.
-Specialization imposes no runtime abstraction boundary: fusion, vectorization,
-and replacement algorithms remain eligible when they meet the complete demand.
-This preserves implementation freedom; it does not promise that a search has
-found a globally optimal implementation.

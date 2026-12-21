@@ -94,8 +94,8 @@ BuildKey = hash(pre_erasure_item_hash, static_arg_canonical_values,
 
 ## 7.3 The GPU Subset and Shader Bindings (`SpirV` and `Wgsl`)
 
-Every function reachable from a `SpirV` or `Wgsl` `lower` (after concrete
-specialization and constant-branch folding) must satisfy:
+Every function reachable from a `SpirV` or `Wgsl` `lower` (after monomorphization
+and constant-branch folding) must satisfy:
 
 1. **No trap and no runtime checks:** `trap`, `⚠️`, and `⚠️🎲` are rejected.
 2. **Transitively grounded:** Every reachable body obligation is **grounded**;
@@ -117,7 +117,7 @@ specialization and constant-branch folding) must satisfy:
 
 | Bound when | What | Mechanism |
 |---|---|---|
-| At `lower` | Static constants, workgroup size `(wx, wy, wz)`, descriptor `(set, binding)` / `@push_const` | Concrete specialization arguments and 0-arg `lower` handlers |
+| At `lower` | Static constants, workgroup size `(wx, wy, wz)`, descriptor `(set, binding)` / `@push_const` | `static` parameters and 0-arg `lower` handlers |
 | Per `dispatch` (CPU host) | Grid counts `(gx, gy, gz)`, uniform value `u : ⟦T⟧`, storage buffers, and split proof over `[0, gx·wx) × [0, gy·wy) × [0, gz·wz)` | Host `Gpu.dispatch` arguments minting per-dispatch ghost/resource tokens |
 | Per invocation | Invocation IDs (`⟨3 × i32⟩`), vertex inputs, inter-stage `@location` values, fragment outputs | Entry machine parameters and results |
 

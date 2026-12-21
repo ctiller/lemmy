@@ -23,17 +23,13 @@ one of three modes:
 | linear | `lin %o : R` (`R : Res`) | erased | consumed once on every exit path (`lin borrow (%o : R)` borrows and auto-returns `%o`) |
 
 ```text
-fn_decl   = ["export" [abi_tag] str_lit] fn_attr* ["total"] "fn" sym_name specialization_args
+fn_decl   = ["export" [abi_tag] str_lit] fn_attr* ["total"] "fn" sym_name static_params
             "(" [fn_params] ")" [fn_ghost_lin]
             "→" demand_ret ["/" row] [fn_clauses]
             ["fills" term "by" handler_expr] "{" fn_block+ "}"
 fn_params = fn_param ("," fn_param)*
 fn_param  = ssa_name ":" type | "block" ["ctl_free"] ssa_name ":" fn_sig
 ```
-
-Concrete specialization arguments and the prohibition on low-level static
-binders are specified in [03-generics-and-effects.md](03-generics-and-effects.md) §3.1.
-Machine signatures are concrete; ghost contracts may remain universally quantified.
 
 Each typed `fn` also carries an erased **invariant mask** `mask ℰ` (`ℰ : Set[Namespace]`,
 defaulting to `⊤` — all invariant namespaces closed and available — when
@@ -266,7 +262,7 @@ place_decl = "place" ident static_params ("(" param_or_ssa ")")+ ":" ("shared" |
                demand_decl*
              "}"
 guard_decl = "guard" ident ":" ("write" "while" term "using" term | "read" "from" term "using" term)+
-impl_place = "impl" "place" ident specialization_args ("(" param_or_ssa ")")+ "{"
+impl_place = "impl" "place" ident static_params ("(" param_or_ssa ")")+ "{"
                "layout" "{" field_decl* "}"
                ["ghost" "(" param_list ")"]
                "repr" ":=" term

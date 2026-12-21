@@ -36,26 +36,13 @@ Every ingested item produces two separated store records:
 | `demand` (`type`, `bundle`, `def`, `fn`, `place`, `resource`, `∀`, `meets`) | Full demanded contract | Full demanded contract |
 | `theorem` / raised statement | Closed CIC proposition | Closed CIC proposition (attached evidence excluded) |
 | `capability`, `choices` | Member signatures and laws | Member signatures and laws |
-| `fn`, `shell` | Signature, specialization arguments, and elaborated body | Full signature telescope (high-level `static` parameters or concrete specialization arguments, `machine`, `ghost`, `lin`, `mask`, `unwind`, row, `total`, `export`, `refines`) |
+| `fn`, `shell` | Signature and elaborated body | Full signature telescope (`static`, `machine`, `ghost`, `lin`, `mask`, `unwind`, row, `total`, `export`, `refines`) |
 | `resource`, `place` / `impl place` | Mutual sealed group (`resource`, `place` + `impl place` + all sealed/refining `fn`s) | Outward declaration (`states`, public `layout`, `guard`s, `ends by`, and `demand fn` `commits`/`give`/`take` signatures) |
 | `form` | Full pure-stratum elaborator definition | `none` (expanded at ingest/commit; surface metadata records `form` hash) |
 | `global` | Type, `const`/`mut`, `@align`, and initializer / `lower` expr | Type, `const`/`mut`, and `@align` |
 | `evidence` (CIC proof artifact or `🎲` record) | Artifact / record bytes | `none` (indexed by `stmt_hash` in append-only evidence log) |
 | `document` (Markdown prose) | Exact LF-normalized UTF-8 Markdown bytes | Set of heading section slugs `{ #slug_1, … }` |
 | `bug`, `recording` | Immutable datum fields | `none` (append-only store records) |
-
-Concrete specializations retain the generic demand's identity and canonical
-arguments in their elaborated objects. In manifest symbols and conflict keys,
-`@f[args]` is encoded as `Symbol.ofString("@f[" ++ instance_hash ++ "]")`, where
-`instance_hash` is the full lowercase hexadecimal content hash of the canonical
-non-ghost argument tuple ([03-generics-and-effects.md](03-generics-and-effects.md)
-§3.1); place specializations use the same encoding. Concrete handlers use
-ordinary names. Bare names remain unchanged. The exact argument syntax stays in the
-presentation tree. Out-of-line specialization proofs use that same encoded
-target. Dependencies record both the generic contract symbol and the selected
-implementation-instance symbol, so changing either is visible to conflict
-classification. Distinct instances therefore coexist without sharing a `Def`
-or `Proof` conflict key; duplicate definitions for one key remain conflicts.
 
 ### Check Keys and Zero-Recheck Propagation
 
@@ -280,9 +267,9 @@ syntactic constructs, lowered directly to `.core` by `lemmy1`:
 `lemmyc`, `lemmyi`, `lemmyk`, and `lemmyd` are authored:
 
 - **Included:** pure `def` / `type` / `enum` / `theorem`, all `demand`
-  declarations (`meets safe` included), checked-once high-level `static`
-  generics and `class`es, lexical `capability` / `handler` / `tcb handler` / `with` / `cleanup`,
-  MVS `shell` over `Alloc`, concrete low-level `fn` specializations with `ghost`/`lin`
+  declarations (`meets safe` included), checked-once `static` generics and
+  `class`es, lexical `capability` / `handler` / `tcb handler` / `with` / `cleanup`,
+  MVS `shell` over `Alloc`, typed low-level `fn` with `ghost`/`lin`
   binders and `place`/`resource`, inline and out-of-line proofs backed by stored
   `.lemmy/evidence/*` CIC artifacts, and the **six built-in forms** (`if`,
   `while`, `for`, `match`, `eval`, `defer`) implemented directly in `lemmy2`.
