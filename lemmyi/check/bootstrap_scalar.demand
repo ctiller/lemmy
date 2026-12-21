@@ -1,0 +1,124 @@
+; Scalar C99 frames preserve calls through the general emitter, multiple
+; results, and simultaneous block-argument assignment.
+demand (match @parse_core(64, """
+  fn @divide(%x:i64) → (i64) {
+  entry:
+    %q=sdiv i64 %x, 2
+    ret(%q)
+  }
+  fn @pair(%x:i8) → (i8, i64) {
+  entry:
+    %wide=zext i8 %x to i64
+    %q=call @divide(%wide)
+    ret(%x,%q)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %a,%b=call @pair(84)
+    jmp swap(7,9,0)
+  swap(%x:i8,%y:i8,%n:i8):
+    %done=icmp eq i8 %n, 2
+    br %done, finish, again
+  again:
+    %next=add i8 %n, 1
+    jmp swap(%y,%x,%next)
+  finish:
+    %ok=icmp eq i8 %x, 7
+    %ok2=icmp eq i8 %a, 84
+    %both=and i1 %ok, %ok2
+    %result=trunc i64 %b to i32
+    %answer=select i1 %both, i32 %result, 1
+    ret(%answer)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒
+    run_rc11_default(1000, default_x86_64_tcfg(), prog, [], false) == some(([], Status.Exited(42))) ∧
+    @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+}) needs 🎲
+
+; A zero-argument adapter must compile even when its only taken path traps.
+; An uninitialized dummy argument array previously made strict C99 fail.
+demand (match @parse_core(64, """
+  export "main" fn @main() → (i32) {
+  entry:
+    %x=const i32 0
+    %bad=icmp eq i32 %x, 0
+    br %bad, fault, ok
+  fault:
+    trap
+  ok:
+    ret(%x)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Trapped)
+}) needs 🎲
+
+; Native loads/stores, memcpy, wrapping arithmetic and sign extension preserve
+; byte order and high bits. The copied pointer keeps its allocation identity.
+demand (match @parse_core(64, """
+  export "main" fn @main() → (i32) {
+  entry:
+    %p=alloca i64
+    %q=alloca i64
+    %s=alloca ptr
+    %wrap=add i8 255, 2
+    %negative=sext i8 128 to i64
+    %upper=lshr i64 %negative, 63
+    %product=mul i16 32768, 2
+    %less=icmp slt i64 %negative, 0
+    %value=sub i64 0, 1
+    store i64 %value, %p
+    memcpy %q, %p, 8
+    store ptr %q, %s
+    %saved=load ptr, %s
+    %copied=load i64, %saved
+    %same=icmp eq i64 %value, %copied
+    %byte=load i8, %q
+    %bytes=icmp eq i8 %byte, 255
+    %wok=icmp eq i8 %wrap, 1
+    %pok=icmp eq i16 %product, 0
+    %uok=icmp eq i64 %upper, 1
+    %a=and i1 %same, %bytes
+    %b=and i1 %wok, %pok
+    %c=and i1 %less, %uok
+    %ab=and i1 %a, %b
+    %all=and i1 %ab, %c
+    %answer=select i1 %all, i32 42, 1
+    ret(%answer)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒
+    run_rc11_default(1000, default_x86_64_tcfg(), prog, [], false) == some(([], Status.Exited(42))) ∧
+    @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+}) needs 🎲
+
+; Parameter, result, block-edge, and indirect-call lists have source-sized
+; storage. Values at opposite ends must survive each boundary independently.
+demand (let names = List.range(64).map(fun (i : Nat) ⇒
+    String.fromBytes([97 + i mod 26, 97 + i / 26]))
+  let params = names.foldl(fun (acc : String, name : String) ⇒
+    acc ++ (if acc == "" then "" else ",") ++ "%a" ++ name ++ ":i16", "")
+  let blocks = names.foldl(fun (acc : String, name : String) ⇒
+    acc ++ (if acc == "" then "" else ",") ++ "%b" ++ name ++ ":i16", "")
+  let incoming = names.foldl(fun (acc : String, name : String) ⇒
+    acc ++ (if acc == "" then "" else ",") ++ "%a" ++ name, "")
+  let outgoing = names.foldl(fun (acc : String, name : String) ⇒
+    acc ++ (if acc == "" then "" else ",") ++ "%b" ++ name, "")
+  let results = names.foldl(fun (acc : String, name : String) ⇒
+    acc ++ (if acc == "" then "" else ",") ++ "%r" ++ name, "")
+  let types = names.foldl(fun (acc : String, name : String) ⇒
+    acc ++ (if acc == "" then "i16" else ",i16"), "")
+  let args = List.range(64).foldl(fun (acc : String, i : Nat) ⇒
+    acc ++ (if i == 0 then "17" else if i == 63 then ",25" else ",0"), "")
+  match @parse_core(64,
+    "fn @wide(" ++ params ++ ") → (" ++ types ++ ") {\nentry:\njmp finish(" ++ incoming ++
+    ")\nfinish(" ++ blocks ++ "):\nret(" ++ outgoing ++ ")\n}\n" ++
+    "export \"main\" fn @main() → (i32) {\nentry:\n%fp=addr @wide\n" ++ results ++
+    "=call.ind (" ++ types ++ ") → (" ++ types ++ ") %fp(" ++ args ++
+    ")\n%sum=add i16 %raa, %rlc\n%answer=zext i16 %sum to i32\nret(%answer)\n}\n") {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }) needs 🎲

@@ -8,7 +8,7 @@ mkdir "$tmp/build" "$tmp/bootstrap"
 cat > "$tmp/build/lemmy0d" <<'EOF'
 #!/bin/sh
 echo generation >> generations
-sleep 1
+sleep 0.02
 echo source > build/lemmyi_gen.c
 echo header > build/lemmyi_gen.h
 EOF

@@ -1,0 +1,157 @@
+; Lower through the real compiler with a 100 ms CPU budget and a two-second
+; wall timeout for blocked I/O. The working target is 20 ms; CPU accounting
+; avoids charging shared-host scheduling delays to compiler execution.
+demand fn @lower_lemmy1_quick(source : String) → (res : (String × Int)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+; Calls obtain argument types from declarations, including forward and dotted
+; names. Global writes make left-to-right nested evaluation observable.
+demand (let lowered = @lower_lemmy1("""
+  global @trace:i32 mut=0
+  export "main" fn @main() → (i32) {
+  entry:
+    %____t1=const i32 0
+    slot %slot:i32=@math.sum(@mark(1), @math.sum(@mark(2), @mark(3)))
+    *%slot=(@mark(4) + @mark(5))
+    %p=addr @trace
+    %trace=load i32, %p
+    %ok=icmp eq i32 %trace, 12345
+    %stored=load i32, %slot
+    %slot_ok=icmp eq i32 %stored, 9
+    %both=and i1 %ok, %slot_ok
+    br %both, yes, no
+  yes:
+    return(42)
+  no:
+    return(1)
+  }
+  fn @math.sum(%a:i32, %b:i32) → (i32) {
+  entry:
+    let %sum:i32=(%a + %b)
+    return(%sum)
+  }
+  fn @mark(%n:i32) → (i32) {
+  entry:
+    %p=addr @trace
+    %old=load i32, %p
+    let %next:i32=((%old * 10) + %n)
+    store i32 %next, %p
+    return(%n)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Parameter types, rather than the result binding's width, govern arithmetic.
+; The same signature can be used from multiple functions and nested calls.
+demand (let lowered = @lower_lemmy1("""
+  fn @α'.wide(%a:i8, %b:i16, %c:i128) → (i32) {
+  entry:
+    %x=icmp eq i8 %a, 42
+    %y=icmp eq i16 %b, 42
+    %z=icmp eq i128 %c, 1267650600228229401496703205418
+    %xy=and i1 %x, %y
+    %xyz=and i1 %xy, %z
+    br %xyz, yes, no
+  yes:
+    return(42)
+  no:
+    return(1)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    let %answer:i32=@α'.wide((250 + 48), (6 * 7),
+      (1267650600228229401496703205376 + 42))
+    return(%answer)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Zero-argument extern calls, recursive calls, notes, suppressed newlines,
+; and calls inside structured control retain their ordinary Core behavior.
+demand (let lowered = @lower_lemmy1("""
+  global @decoy:[15 × i8] const="fn @fake() { } "
+  extern "clock_ns" fn @clock() → (i64)
+  export "main" fn @main() → (i32) {
+  entry:
+    let %time:i64=@clock()
+    slot %value:i32=0
+    while true {
+      *%value=(@count ; call head is inside parentheses
+        (6))
+      break
+    }
+    %answer=load i32, %value
+    return(%answer)
+  }
+  fn @count(%n:i32) → (i32) {
+  entry:
+    %zero=icmp eq i32 %n, 0
+    if %zero { return(0) }
+    let %answer:i32=(@count((%n - 1)) + 7)
+    return(%answer)
+  }
+""")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Retain earlier operands across nested calls and argument-buffer growth.
+; This also guards against source rescanning and boxed scalar execution costs.
+demand (let expr = List.range(190).foldl(
+    fun (acc : String, i : Nat) ⇒ "@keep(42," ++ acc ++ ")", "0")
+  let lowered = @lower_lemmy1_quick(
+    "export \"main\" fn @main() → (i32) {\nentry:\nlet %v:i32=" ++ expr ++
+    "\nreturn(%v)\n}\nfn @keep(%a:i32, %b:i32) → (i32) {\nentry:\nreturn(%a)\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  }))
+  needs 🎲
+
+; Unknown callees, wrong arity, missing delimiters/separators, and a significant
+; newline between the call head and '(' must not produce a successful lowering.
+demand ["@missing(1,2)", "@f()", "@f(1)", "@f(1,2,3)", "@f(1,)",
+        "@f(1 2)", "@f(,2)", "@f(1,2", "@f(1,2))", "@f\n(1,2)",
+        "@f(1,2) return(42)"].all(fun (expr : String) ⇒
+    @lower_lemmy1("export \"main\" fn @main() → (i32) {\nentry:\nlet %v:i32=" ++ expr ++
+      "\nreturn(%v)\n}\nfn @f(%a:i32, %b:i32) → (i32) {\nentry:\nreturn(%a)\n}\n").2 == 1)
+  needs 🎲
+
+; Wide source signatures and call operands grow independently of the seed's
+; former fixed parameter storage. Literal arguments retain their declared type.
+demand (let params = List.range(64).foldl(fun (acc : String, i : Nat) ⇒
+    acc ++ (if i == 0 then "" else ",") ++ "%p" ++
+      String.fromBytes([97 + i mod 26, 97 + i / 26]) ++ ":i16", "")
+  let args = List.range(64).foldl(fun (acc : String, i : Nat) ⇒
+    acc ++ (if i == 0 then "21" else ",21"), "")
+  let lowered = @lower_lemmy1_quick(
+    "export \"main\" fn @main() → (i32) {\nentry:\nlet %r:i16=@wide(" ++ args ++
+    ")\n%answer=zext i16 %r to i32\nreturn(%answer)\n}\nfn @wide(" ++ params ++
+    ") → (i16) {\nentry:\nlet %r:i16=(%paa + %plc)\nreturn(%r)\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲
+
+; Signature indexing must retain old entries when its table grows. Uncalled
+; declarations with other result types do not restrict integer call lowering.
+demand (let declarations = List.range(180).foldl(fun (acc : String, i : Nat) ⇒
+    acc ++ "fn @f" ++ String.fromBytes([97 + i mod 26, 97 + i / 26]) ++
+      "(%x:i32) → (i32) {\nentry:\nreturn(%x)\n}\n", "")
+  let lowered = @lower_lemmy1_quick(
+    "export \"main\" fn @main() → (i32) {\nentry:\nlet %r:i32=(@faa(17) + @fxg(25))\nreturn(%r)\n}\n" ++
+    declarations ++ "fn @unused() → (ptr) {\nentry:\nret(null)\n}\n")
+  lowered.2 == 0 ∧ (match @parse_core(64, lowered.1) {
+    none ⇒ false
+    some(prog) ⇒ @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
+  })) needs 🎲

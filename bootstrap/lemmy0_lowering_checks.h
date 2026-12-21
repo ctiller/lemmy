@@ -2,7 +2,7 @@
 #ifndef LEMMY0_LOWERING_CHECKS_H
 #define LEMMY0_LOWERING_CHECKS_H
 
-LemVal lem_demand_fn_lower_lemmy1(LemVal source) {
+static LemVal lower_lemmy1_observe(LemVal source, int quick) {
   LemVal result[2];
   FILE *fp;
   char *bytes = NULL;
@@ -17,8 +17,11 @@ LemVal lem_demand_fn_lower_lemmy1(LemVal source) {
     goto finish;
   }
   if (fclose(fp) != 0) goto finish;
-  if (system("(./build/lemmy1 < build/_tmp_lemmy1_input > build/_tmp_lemmy1_output "
-             "2> build/_tmp_lemmy1_error; printf '%d\\n' $? > build/_tmp_lemmy1_status)") != 0)
+  if (system(quick
+      ? "(timeout 2s ./build/lemmy1-quick < build/_tmp_lemmy1_input > build/_tmp_lemmy1_output "
+        "2> build/_tmp_lemmy1_error; printf '%d\\n' $? > build/_tmp_lemmy1_status)"
+      : "(./build/lemmy1 < build/_tmp_lemmy1_input > build/_tmp_lemmy1_output "
+        "2> build/_tmp_lemmy1_error; printf '%d\\n' $? > build/_tmp_lemmy1_status)") != 0)
     goto finish;
   fp = fopen("build/_tmp_lemmy1_status", "rb");
   if (!fp) goto finish;
@@ -45,6 +48,14 @@ LemVal lem_demand_fn_lower_lemmy1(LemVal source) {
 finish:
   free(bytes);
   return lem_mk_tuple(2u, result);
+}
+
+LemVal lem_demand_fn_lower_lemmy1(LemVal source) {
+  return lower_lemmy1_observe(source, 0);
+}
+
+LemVal lem_demand_fn_lower_lemmy1_quick(LemVal source) {
+  return lower_lemmy1_observe(source, 1);
 }
 
 #endif

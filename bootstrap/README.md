@@ -6,7 +6,7 @@ specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
 The current `lemmy1` lowers integer `let` and `slot` declarations initialized
 with numeric literals, SSA references, or explicitly parenthesized integer
-arithmetic, plus `*%p = value` assignments to
+arithmetic or nested calls, plus `*%p = value` assignments to
 previously declared integer slots in the same function. Inside explicit Core
 blocks it also lowers nested `if`/`else`, `while`, `break`, `continue`, and
 `return`. Conditions currently accept boolean SSA references or `true`/`false`;
@@ -17,13 +17,16 @@ Grouped expressions in bindings and assignments support `+`, `-`, `*`, `/u`,
 `/s`, `urem`, `srem`, `&`, `|`, `^`, `<<`, `>>u`, `>>s`, unary `-` and `~`,
 and `!` for `i1`. Each operation needs its own parentheses, such as
 `((%x * 5) + (21 /u 3))`; redundant grouping is also accepted. The declaration
-or slot supplies the operand type. The unresolved
+or slot supplies the operand type. Calls obtain argument types from callee
+signatures and evaluate arguments left-to-right. Integer parameters and a single
+integer result are supported, including forward declarations, recursive calls,
+and contiguous dotted symbol names. The unresolved
 [operator grouping contract](../docs/findings/surface-operator-grouping-unspecified.md)
 is recorded separately.
 
 Includes, named types, field assignments, general pointer type lookup,
-`match`, comparison and call expressions, and expressions in conditions or
-return operands remain unimplemented. Always pass the output
+`match`, comparison expressions, calls beyond integer signatures with one
+result, and expressions in conditions or return operands remain unimplemented. Always pass the output
 through `lemmy0` to parse and validate the resulting Core program.
 
 For a source file using the supported subset:
@@ -45,9 +48,22 @@ the regression demands declare their effects explicitly.
 `make check` runs executable demands, including
 [the binding checks](../lemmyi/check/bootstrap_lemmy1.demand),
 [the control checks](../lemmyi/check/bootstrap_control.demand),
-[the expression checks](../lemmyi/check/bootstrap_expressions.demand), and
+[the expression checks](../lemmyi/check/bootstrap_expressions.demand),
+[the call checks](../lemmyi/check/bootstrap_calls.demand), and
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
+For focused iterations, run `make all build/lemmy1-quick`, then select a demand file:
+`./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_calls.demand`.
+An unmatched path fails. The call checks use a POSIX CPU timer to stop lowering
+after 100 ms and `timeout` from GNU coreutils to stop blocked I/O after two seconds. The working
+target is 20 ms; CPU accounting tolerates shared-host scheduling delays.
 `make check-streams` additionally exercises compiled stream failures.
+
+The C99 emitter uses native unsigned registers for supported scalar functions,
+including the lowerer, and adapters when calling the general boxed emitter.
+Unsigned arithmetic preserves Core wrapping; memory access still checks the
+allocation registry. Aggregates, i128, unsupported operators and pthread
+execution retain the general emitter. `-DLEM_BOXED_CORE` selects general frames
+for comparison.
 These sampled and executable checks are bootstrap evidence, not Stage 3 proofs.
 
 Known failing contract regressions live beside the executable checks but are

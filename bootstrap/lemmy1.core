@@ -9,6 +9,18 @@ extern "exit" fn @exit(%status : i32) → ()
 
 global @source : ptr mut = null
 global @output : ptr mut = null
+global @expression_nesting : iptr mut = 0
+global @signatures : ptr mut = null
+global @signatures_used : iptr mut = 0
+global @signatures_capacity : iptr mut = 4096
+global @signatures_ready : i1 mut = false
+global @arguments : ptr mut = null
+global @arguments_used : iptr mut = 0
+global @arguments_capacity : iptr mut = 4096
+global @kw_fn : [2 × i8] const = "fn"
+global @call_text : [5 × i8] const = "call "
+global @open_paren : [1 × i8] const = "("
+global @close_call : [2 × i8] const = ")\n"
 global @slots : ptr mut = null
 global @slots_used : iptr mut = 0
 global @slots_capacity : iptr mut = 4096
@@ -753,18 +765,385 @@ bb_fail:
   trap
 }
 
+; A symbol can have contiguous dotted components. Leave its last component
+; current, so callers can consume the following opening parenthesis normally.
+fn @symbol_span() → (iptr, iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %lo = load iptr, %bp
+  %first = call @byte(%lo)
+  %symbol = icmp eq i8 %first, 64
+  br %symbol, bb_component, bb_fail
+bb_component:
+  %part = load iptr, %bp
+  %hi = load iptr, %ep
+  call @next()
+  %dot = call @is(46)
+  br %dot, bb_dot, bb_done
+bb_dot:
+  %dot_lo = load iptr, %bp
+  %touches = icmp eq iptr %dot_lo, %hi
+  br %touches, bb_next_part, bb_fail
+bb_next_part:
+  call @adjacent()
+  %part_lo = load iptr, %bp
+  %step = call @word_size(%part_lo)
+  %word = icmp ugt iptr %step, 0
+  br %word, bb_component, bb_fail
+bb_done:
+  store iptr %hi, %pp
+  store iptr %part, %bp
+  store iptr %hi, %ep
+  ret(%lo, %hi)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Index declaration names and parameter-list positions once. Quoted text and
+; notes do not affect brace depth; lookup does not depend on declaration order.
+fn @index_signatures() → () {
+bb_entry:
+  %ready_slot = addr @signatures_ready
+  %ready = load i1, %ready_slot
+  br %ready, bb_done, bb_start
+bb_start:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %saved_lo = load iptr, %bp
+  %saved_hi = load iptr, %ep
+  %saved_pos = load iptr, %pp
+  %buffer_slot = addr @signatures
+  %used_slot = addr @signatures_used
+  %capacity_slot = addr @signatures_capacity
+  %fn_text = addr @kw_fn
+  store iptr 0, %pp
+  jmp bb_scan(0)
+bb_scan(%depth : iptr):
+  call @next()
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %eof = icmp eq iptr %lo, %hi
+  br %eof, bb_restore, bb_token
+bb_token:
+  %top = icmp eq iptr %depth, 0
+  %fn = call @equal(%fn_text, 2)
+  %declaration = and i1 %top, %fn
+  br %declaration, bb_name, bb_braces
+bb_braces:
+  %open = call @is(123)
+  %close = call @is(125)
+  %plus = add iptr %depth, 1
+  %minus = sub iptr %depth, 1
+  %d0 = select i1 %open, iptr %plus, %depth
+  %d1 = select i1 %close, iptr %minus, %d0
+  jmp bb_scan(%d1)
+bb_name:
+  call @next()
+  %name, %name_end = call @symbol_span()
+  call @next()
+  call @expect(40)
+  %params = load iptr, %bp
+  %used = load iptr, %used_slot
+  %needed = add iptr %used, 24
+  %overflow = icmp ult iptr %needed, %used
+  br %overflow, bb_fail, bb_record
+bb_record:
+  call @reserve(%buffer_slot, %capacity_slot, %used, %needed)
+  %buffer = load ptr, %buffer_slot
+  %record = ptradd %buffer, %used
+  %end_slot = ptradd %record, 8
+  %params_slot = ptradd %record, 16
+  store iptr %name, %record
+  store iptr %name_end, %end_slot
+  store iptr %params, %params_slot
+  store iptr %needed, %used_slot
+  jmp bb_scan(0)
+bb_restore:
+  store iptr %saved_lo, %bp
+  store iptr %saved_hi, %ep
+  store iptr %saved_pos, %pp
+  store i1 true, %ready_slot
+  ret()
+bb_done:
+  ret()
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Find the indexed signature and require one integer result. Restore the
+; caller's scanner after checking the signature; argument types are read later.
+fn @signature(%name : iptr, %name_end : iptr) → (iptr) {
+bb_entry:
+  call @index_signatures()
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %saved_lo = load iptr, %bp
+  %saved_hi = load iptr, %ep
+  %saved_pos = load iptr, %pp
+  %buffer_slot = addr @signatures
+  %buffer = load ptr, %buffer_slot
+  %used_slot = addr @signatures_used
+  %used = load iptr, %used_slot
+  %length = sub iptr %name_end, %name
+  jmp bb_scan(0)
+bb_scan(%record_at : iptr):
+  %done = icmp eq iptr %record_at, %used
+  br %done, bb_fail, bb_record
+bb_record:
+  %record = ptradd %buffer, %record_at
+  %candidate = load iptr, %record
+  %end_slot = ptradd %record, 8
+  %candidate_end = load iptr, %end_slot
+  %candidate_length = sub iptr %candidate_end, %candidate
+  %same_length = icmp eq iptr %length, %candidate_length
+  %next_record = add iptr %record_at, 24
+  br %same_length, bb_compare(0), bb_scan(%next_record)
+bb_compare(%i : iptr):
+  %done_bytes = icmp eq iptr %i, %length
+  br %done_bytes, bb_params, bb_byte
+bb_byte:
+  %a_at = add iptr %name, %i
+  %b_at = add iptr %candidate, %i
+  %a = call @byte(%a_at)
+  %b = call @byte(%b_at)
+  %same = icmp eq i8 %a, %b
+  %next = add iptr %i, 1
+  br %same, bb_compare(%next), bb_scan(%next_record)
+bb_params:
+  %params_slot = ptradd %record, 16
+  %params = load iptr, %params_slot
+  store iptr %params, %pp
+  call @next()
+  jmp bb_skip(1)
+bb_skip(%nest : iptr):
+  %at = load iptr, %bp
+  %end = load iptr, %ep
+  %empty = icmp eq iptr %at, %end
+  br %empty, bb_fail, bb_delimiter
+bb_delimiter:
+  %left = call @is(40)
+  %right = call @is(41)
+  %more = add iptr %nest, 1
+  %less = sub iptr %nest, 1
+  %n0 = select i1 %left, iptr %more, %nest
+  %n1 = select i1 %right, iptr %less, %n0
+  %finished = icmp eq iptr %n1, 0
+  call @next()
+  br %finished, bb_result, bb_skip(%n1)
+bb_result:
+  call @expect(226)
+  call @expect(134)
+  call @expect(146)
+  call @expect(40)
+  %result = load iptr, %bp
+  %first = call @byte(%result)
+  %integer = icmp eq i8 %first, 105
+  br %integer, bb_result_end, bb_fail
+bb_result_end:
+  call @next()
+  %one_result = call @is(41)
+  br %one_result, bb_restore, bb_fail
+bb_restore:
+  store iptr %saved_lo, %bp
+  store iptr %saved_hi, %ep
+  store iptr %saved_pos, %pp
+  ret(%params)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Read one integer parameter without disturbing the argument's scanner.
+; A zero type span means the signature has no more parameters.
+fn @parameter(%cursor : iptr) → (iptr, iptr, iptr) {
+bb_entry:
+  %bp = addr @begin
+  %ep = addr @end
+  %pp = addr @position
+  %saved_lo = load iptr, %bp
+  %saved_hi = load iptr, %ep
+  %saved_pos = load iptr, %pp
+  store iptr %cursor, %pp
+  call @next()
+  %close = call @is(41)
+  br %close, bb_restore(0, 0, %cursor), bb_name
+bb_name:
+  %lo = load iptr, %bp
+  %hi = load iptr, %ep
+  %ssa = call @valid_ssa(%lo, %hi)
+  br %ssa, bb_type, bb_fail
+bb_type:
+  call @next()
+  call @expect(58)
+  %ty = load iptr, %bp
+  %ty_end = load iptr, %ep
+  %first = call @byte(%ty)
+  %integer = icmp eq i8 %first, 105
+  br %integer, bb_separator, bb_fail
+bb_separator:
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_more, bb_last
+bb_more:
+  %after_comma = load iptr, %ep
+  call @next()
+  %trailing = call @is(41)
+  br %trailing, bb_fail, bb_restore(%ty, %ty_end, %after_comma)
+bb_last:
+  %done = call @is(41)
+  %end_params = load iptr, %bp
+  br %done, bb_restore(%ty, %ty_end, %end_params), bb_fail
+bb_restore(%type : iptr, %type_end : iptr, %next : iptr):
+  store iptr %saved_lo, %bp
+  store iptr %saved_hi, %ep
+  store iptr %saved_pos, %pp
+  ret(%type, %type_end, %next)
+bb_fail:
+  call @fail()
+  trap
+}
+
+; Nested calls share an argument stack. Each call restores its saved extent;
+; only completed operands are stored, after their instructions were emitted.
+fn @call_expression() → (iptr) {
+bb_entry:
+  %name, %name_end = call @symbol_span()
+  %params = call @signature(%name, %name_end)
+  %used_slot = addr @arguments_used
+  %buffer_slot = addr @arguments
+  %capacity_slot = addr @arguments_capacity
+  %start = load iptr, %used_slot
+  %nest_slot = addr @expression_nesting
+  %nest = load iptr, %nest_slot
+  call @next()
+  %bp = addr @begin
+  %open_at = load iptr, %bp
+  %same_line = call @same_line(%name_end, %open_at)
+  %inside = icmp ugt iptr %nest, 0
+  %continues = or i1 %same_line, %inside
+  br %continues, bb_open, bb_fail
+bb_open:
+  call @expect(40)
+  %deeper = add iptr %nest, 1
+  store iptr %deeper, %nest_slot
+  jmp bb_argument(%params)
+bb_argument(%cursor : iptr):
+  %ty, %ty_end, %next_param = call @parameter(%cursor)
+  %no_param = icmp eq iptr %ty, 0
+  %close = call @is(41)
+  br %no_param, bb_finish_check, bb_value_check
+bb_finish_check:
+  br %close, bb_emit, bb_fail
+bb_value_check:
+  br %close, bb_fail, bb_value
+bb_value:
+  %id, %lo, %hi, %ref = call @expression(%ty, %ty_end)
+  %used = load iptr, %used_slot
+  %needed = add iptr %used, 24
+  %overflow = icmp ult iptr %needed, %used
+  br %overflow, bb_fail, bb_store
+bb_store:
+  call @reserve(%buffer_slot, %capacity_slot, %used, %needed)
+  %buffer = load ptr, %buffer_slot
+  %record = ptradd %buffer, %used
+  %lo_slot = ptradd %record, 8
+  %hi_slot = ptradd %record, 16
+  store iptr %id, %record
+  store iptr %lo, %lo_slot
+  store iptr %hi, %hi_slot
+  store iptr %needed, %used_slot
+  call @next()
+  %comma = call @is(44)
+  br %comma, bb_more, bb_last_argument
+bb_last_argument:
+  %last = call @is(41)
+  br %last, bb_argument(%next_param), bb_fail
+bb_more:
+  call @next()
+  %trailing = call @is(41)
+  br %trailing, bb_fail, bb_argument(%next_param)
+bb_emit:
+  %result = call @fresh_label()
+  %assign = addr @assign
+  %call = addr @call_text
+  %open = addr @open_paren
+  %separator = addr @comma
+  %close_text = addr @close_call
+  call @operand(%result, 0, 0)
+  call @append(%assign, 3)
+  call @append(%call, 5)
+  call @span(%name, %name_end)
+  call @append(%open, 1)
+  %end = load iptr, %used_slot
+  %args = load ptr, %buffer_slot
+  jmp bb_write(%start)
+bb_write(%at : iptr):
+  %done = icmp eq iptr %at, %end
+  br %done, bb_done, bb_record
+bb_record:
+  %first = icmp eq iptr %at, %start
+  br %first, bb_operand, bb_comma
+bb_comma:
+  call @append(%separator, 2)
+  jmp bb_operand
+bb_operand:
+  %arg = ptradd %args, %at
+  %arg_lo = ptradd %arg, 8
+  %arg_hi = ptradd %arg, 16
+  %arg_id = load iptr, %arg
+  %arg_begin = load iptr, %arg_lo
+  %arg_end = load iptr, %arg_hi
+  call @operand(%arg_id, %arg_begin, %arg_end)
+  %next = add iptr %at, 24
+  jmp bb_write(%next)
+bb_done:
+  call @append(%close_text, 2)
+  store iptr %start, %used_slot
+  store iptr %nest, %nest_slot
+  ret(%result)
+bb_fail:
+  call @fail()
+  trap
+}
+
 ; Numeric atoms and SSA references retain the old binding behavior. Each
 ; unary or binary expression is explicitly parenthesized: grouping is never
 ; inferred from an unspecified precedence table. Recursion emits left first.
 ; The current token starts the expression; on return it is the final token.
 fn @expression(%ty : iptr, %ty_end : iptr) → (iptr, iptr, iptr, i1) {
 bb_entry:
+  %slot = addr @expression_nesting
+  %old = load iptr, %slot
+  %open = call @is(40)
+  %deeper = add iptr %old, 1
+  %nest = select i1 %open, iptr %deeper, %old
+  store iptr %nest, %slot
+  %id, %lo, %hi, %ref = call @expression_inner(%ty, %ty_end)
+  store iptr %old, %slot
+  ret(%id, %lo, %hi, %ref)
+}
+
+fn @expression_inner(%ty : iptr, %ty_end : iptr) → (iptr, iptr, iptr, i1) {
+bb_entry:
   %bp = addr @begin
   %ep = addr @end
   %lo = load iptr, %bp
   %hi = load iptr, %ep
   %ssa = call @valid_ssa(%lo, %hi)
-  br %ssa, bb_reference, bb_open_check
+  br %ssa, bb_reference, bb_call_check
+bb_call_check:
+  %first = call @byte(%lo)
+  %symbol = icmp eq i8 %first, 64
+  br %symbol, bb_call, bb_open_check
+bb_call:
+  %call_result = call @call_expression()
+  ret(%call_result, 0, 0, true)
 bb_reference:
   ret(0, %lo, %hi, true)
 bb_open_check:
@@ -1624,6 +2003,12 @@ bb_entry:
   %output_slot = addr @output
   %output = call @map(4096)
   store ptr %output, %output_slot
+  %signatures_slot = addr @signatures
+  %signatures = call @map(4096)
+  store ptr %signatures, %signatures_slot
+  %arguments_slot = addr @arguments
+  %arguments = call @map(4096)
+  store ptr %arguments, %arguments_slot
   %slots_slot = addr @slots
   %slots = call @map(4096)
   store ptr %slots, %slots_slot
@@ -1633,7 +2018,11 @@ bb_entry:
   %output_nil = icmp eq ptr %output, null
   %slots_nil = icmp eq ptr %slots, null
   %stream_nil = or i1 %source_nil, %output_nil
-  %no_memory = or i1 %stream_nil, %slots_nil
+  %arguments_nil = icmp eq ptr %arguments, null
+  %signatures_nil = icmp eq ptr %signatures, null
+  %tables0_nil = or i1 %slots_nil, %arguments_nil
+  %tables_nil = or i1 %tables0_nil, %signatures_nil
+  %no_memory = or i1 %stream_nil, %tables_nil
   br %no_memory, bb_fail, bb_read(0)
 bb_read(%total : iptr):
   %needed = add iptr %total, 1
