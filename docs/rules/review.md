@@ -59,6 +59,9 @@ readers could implement differently is as refuted as one they contradict.
 Concision is part of the standard: a paragraph that could have been a
 sentence is a regression.
 
+Gate time is part of the standard: a review that runs gates runs them on
+`main` too, on the same host, and records both times.
+
 ## The verdict
 
 A specification review may establish SURVIVED through logical attacks
@@ -66,7 +69,8 @@ without running anything, where nothing yet exists to run.
 
 A change lands when it is a **monotonic improvement**: compared with
 `main`, something is better and nothing is worse. Worse means a claim
-that held now fails, or a claim silently loses its evidence.
+that held now fails, a claim silently loses its evidence, or the gates
+take significantly longer.
 
 A contract defect that can be named precisely (at least one backticked
 contract path, what is wrong, the evidence, and the fix when clear or the
@@ -95,7 +99,7 @@ Review:
   attack: <what was tried, and what failure would have looked like>
   verdict: SURVIVED | REFUTED | UNTESTABLE
   findings: <each file added to docs/findings/, or none>
-  gates: <what ran and the result>
+  gates: <what ran, the result, and the time on main and on the change>
   monotonic: yes, <why> | no, <what regressed>
 ```
 
