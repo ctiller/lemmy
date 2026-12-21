@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 26 ?
+  if (system(mode == 27 ?
+      "(./build/lemmy2-data-ranges-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 26 ?
       "(./build/lemmy2-declaration-graph-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 25 ?
@@ -665,19 +668,31 @@ static LemVal lex2_range(uint64_t begin, uint64_t end) {
   return lem_mk_tuple(2u, values);
 }
 
-LemVal lem_demand_fn_read_data_lemmy2(LemVal source) {
+static LemVal lex2_data_observe(LemVal source, int ranged, uint64_t begin, uint64_t end) {
   static const char *const fields[] = {"begin", "end", "syntax"};
   LemVal result[3], *nodes = NULL;
   uint64_t count, written, i, previous = 0;
-  FILE *fp;
-  int code;
+  FILE *fp = NULL;
+  char *input = NULL;
+  int code, header;
   result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
-  fp = lex2_observe(source, 17, &code);
+  result[1] = lem_mk_i64(-1);
+  if (ranged) {
+    if (source.v.str.len > 1048576u) goto finish;
+    input = (char *)malloc(source.v.str.len + 96u);
+    if (!input) goto finish;
+    header = snprintf(input, 96u, "\"lemmy_file\" %llu %llu,", (unsigned long long)begin, (unsigned long long)end);
+    if (header < 0 || header >= 96) goto finish;
+    memcpy(input + header, source.v.str.data, source.v.str.len);
+    fp = lex2_observe(lem_mk_str_n(input, (size_t)header + source.v.str.len), 27, &code);
+  } else fp = lex2_observe(source, 17, &code);
   result[1] = lem_mk_i64(code);
   if (!fp) goto finish;
   if (!lex2_word(fp, &count) || count > source.v.str.len ||
       !lex2_word(fp, &written) || !written || written > count ||
       written > SIZE_MAX / sizeof(*nodes)) goto invalid;
+  if (!ranged) end = count;
+  if (begin >= end || end > count) goto invalid;
   nodes = (LemVal *)malloc((size_t)written * sizeof(*nodes));
   if (!nodes) goto invalid;
   for (i = 0; i < written; i++) {
@@ -686,22 +701,22 @@ LemVal lem_demand_fn_read_data_lemmy2(LemVal source) {
     const char *tag;
     size_t arity;
     for (j = 0; j < 8; j++) if (!lex2_word(fp, &f[j])) goto invalid;
-    if (f[0] < 1 || f[0] > 5 || f[1] >= f[2] || f[2] > count ||
+    if (f[0] < 1 || f[0] > 5 || f[1] < begin || f[1] >= f[2] || f[2] > end ||
         f[3] > count || f[4] > f[5] || f[5] > count || f[6] > count || f[7] > 1 ||
-        (i ? f[0] < 3 || f[1] < previous : f[0] > 2 || f[1] || f[2] != count)) goto invalid;
+        (i ? f[0] < 3 || f[1] < previous : f[0] > 2 || f[1] != begin || f[2] != end)) goto invalid;
     previous = i ? f[2] : 0;
     values[0] = lem_mk_u64(f[1]); values[1] = lem_mk_u64(f[2]);
     if (f[0] <= 2) {
-      if (f[3] >= f[4] || f[5] != f[6] || f[6] >= count - 1u) goto invalid;
+      if (f[3] >= f[4] || f[5] != f[6] || f[6] >= end - 1u) goto invalid;
       if (f[0] == 1) {
         tag = "DataSyntax.Record"; arity = 4;
         args[0] = lem_mk_bool((int)f[7]); args[1] = lem_mk_u64(f[3]);
-        args[2] = lex2_range(f[4], f[5]); args[3] = lex2_range(f[6] + 1u, count - 1u);
+        args[2] = lex2_range(f[4], f[5]); args[3] = lex2_range(f[6] + 1u, end - 1u);
       } else {
         if (f[7]) goto invalid;
         tag = "DataSyntax.Enumeration"; arity = 3;
         args[0] = lem_mk_u64(f[3]); args[1] = lex2_range(f[4], f[5]);
-        args[2] = lex2_range(f[6] + 1u, count - 1u);
+        args[2] = lex2_range(f[6] + 1u, end - 1u);
       }
     } else if (f[0] == 3) {
       if (f[3] != f[1] || f[4] <= f[1] || f[5] != f[2] || f[7]) goto invalid;
@@ -732,7 +747,20 @@ invalid:
 finish:
   if (fp) fclose(fp);
   free(nodes);
+  free(input);
   return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_data_lemmy2(LemVal source) {
+  return lex2_data_observe(source, 0, 0, 0);
+}
+LemVal lem_demand_fn_read_data_range_lemmy2(LemVal source, LemVal begin, LemVal end) {
+  LemBig *limit = lem_big_from_u64(source.v.str.len);
+  if (lem_big_cmp(begin.v.big, end.v.big) >= 0 || lem_big_cmp(end.v.big, limit) > 0) {
+    LemVal result[3] = {lem_mk_none(), lem_mk_i64(5), lem_mk_u64(0)};
+    return lem_mk_tuple(3u, result);
+  }
+  return lex2_data_observe(source, 1, lem_big_to_u64(begin.v.big), lem_big_to_u64(end.v.big));
 }
 
 LemVal lem_demand_fn_read_definition_lemmy2(LemVal source) {

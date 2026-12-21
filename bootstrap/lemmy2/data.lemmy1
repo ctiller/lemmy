@@ -27,18 +27,19 @@ e:
   return()
 }
 
-; Scratch columns: member call ID+1, suffix ways capped at 2, chosen end,
-; and whether a term at this token ends at the body's last non-newline token.
+; Scratch columns 0..4: field, variant, term, type and enum call IDs+1.
+; Columns 5/6: suffix ways capped at two and selected member endpoint.
+; Prepare once; only columns 5/6 change during a range query.
 fn @data.get(%scratch : ptr, %id : iptr, %field : iptr) → (iptr) {
 e:
-  let %offset : iptr = ((%id * 4) + %field)
+  let %offset : iptr = ((%id * 7) + %field)
   %p = elemptr [1 × iptr], %scratch, %offset
   %v = load iptr, %p
   return(%v)
 }
 fn @data.set(%scratch : ptr, %id : iptr, %field : iptr, %v : iptr) → () {
 e:
-  let %offset : iptr = ((%id * 4) + %field)
+  let %offset : iptr = ((%id * 7) + %field)
   %p = elemptr [1 × iptr], %scratch, %offset
   store iptr %v, %p
   return()
@@ -67,14 +68,93 @@ e:
   return(%is_comma)
 }
 
-; Accepted grammar calls provide all possible member endpoints. Suffix dynamic
-; programming keeps only complete member lists; two decompositions are reported
-; as ambiguous instead of silently choosing one. The term contents stay opaque.
-fn @data.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
-  %mates : ptr, %rows : ptr, %used : iptr, %tag : iptr, %name : iptr,
-  %packed : iptr, %member_entry : iptr, %scratch : ptr, %nodes : ptr) → (iptr, iptr) {
+; Index a completed parser arena without selecting a declaration. All seven
+; scratch columns include the count sentinel and are initialized here.
+fn @data.prepare(%count : iptr, %rows : ptr, %used : iptr, %scratch : ptr) → () {
 e:
-  let %close : iptr = (%count - 1)
+  %field_word = addr @data.field_rule
+  %field_entry = call @grammar.find(%field_word, 10)
+  %variant_word = addr @data.variant_rule
+  %variant_entry = call @grammar.find(%variant_word, 12)
+  %term_word = addr @data.term_rule
+  %term_entry = call @grammar.find(%term_word, 4)
+  %type_word = addr @data.type_rule
+  %type_entry = call @grammar.find(%type_word, 9)
+  %enum_word = addr @data.enum_rule
+  %enum_entry = call @grammar.find(%enum_word, 9)
+  slot %cursor : iptr = 0
+  while true {
+    %clear = load iptr, %cursor
+    if (%clear == ((%count + 1) * 7)) { break }
+    %p = elemptr [1 × iptr], %scratch, %clear
+    store iptr 0, %p
+    *%cursor = (%clear + 1)
+  }
+  *%cursor = 0
+  while true {
+    %id = load iptr, %cursor
+    if (%id == %used) { return() }
+    *%cursor = (%id + 1)
+    %tag = call @parse.get(%rows, %id, 0)
+    if (%tag ≠ 1) { continue }
+    %entry = call @parse.get(%rows, %id, 1)
+    %begin = call @parse.get(%rows, %id, 2)
+    let %encoded : iptr = (%id + 1)
+    if (%entry == %field_entry) { call @data.set(%scratch, %begin, 0, %encoded) }
+    if (%entry == %variant_entry) { call @data.set(%scratch, %begin, 1, %encoded) }
+    if (%entry == %term_entry) { call @data.set(%scratch, %begin, 2, %encoded) }
+    if (%entry == %type_entry) { call @data.set(%scratch, %begin, 3, %encoded) }
+    if (%entry == %enum_entry) { call @data.set(%scratch, %begin, 4, %encoded) }
+  }
+}
+
+fn @data.has_end(%rows : ptr, %encoded_call : iptr, %end : iptr) → (i1) {
+e:
+  if (%encoded_call == 0) { return(false) }
+  let %call_id : iptr = (%encoded_call - 1)
+  %results = call @parse.get(%rows, %call_id, 5)
+  slot %link : iptr = %results
+  while true {
+    %encoded = load iptr, %link
+    if (%encoded == 0) { return(false) }
+    let %id : iptr = (%encoded - 1)
+    %at = call @parse.get(%rows, %id, 2)
+    if (%at == %end) { return(true) }
+    %rest = call @parse.get(%rows, %id, 4)
+    *%link = %rest
+  }
+}
+
+; Query a complete type/enum range in a prepared arena. Both bounds use the
+; enclosing effective view's token IDs; count remains the absent-value sentinel.
+; Suffix dynamic programming selects complete member lists. Multiple lists
+; return status 6 rather than choosing one. The term contents remain opaque.
+fn @data.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %rows : ptr, %scratch : ptr, %begin : iptr, %end : iptr,
+  %nodes : ptr) → (iptr, iptr) {
+e:
+  if ((%begin ≥u %end) | (%end >u %count)) { return(5, 0) }
+  if ((%end - %begin) <u 4) { return(5, 0) }
+  %type_call = call @data.get(%scratch, %begin, 3)
+  %enum_call = call @data.get(%scratch, %begin, 4)
+  %is_type = call @data.has_end(%rows, %type_call, %end)
+  %is_enum = call @data.has_end(%rows, %enum_call, %end)
+  if ((!%is_type) & (!%is_enum)) { return(5, 0) }
+  slot %kind : iptr = 1
+  slot %member_column : iptr = 0
+  if %is_enum {
+    *%kind = 2
+    *%member_column = 1
+  }
+  %tag = load iptr, %kind
+  %member_field = load iptr, %member_column
+  %packed_word = addr @data.packed
+  %is_packed = call @token.word(%count, %kinds, %spans, %text, %begin, %packed_word, 6)
+  slot %pack : iptr = 0
+  if %is_packed { *%pack = 1 }
+  %packed = load iptr, %pack
+  let %name : iptr = ((%begin + 1) + %packed)
+  let %close : iptr = (%end - 1)
   %open = call @token.mate(%mates, %close)
   slot %last : iptr = %close
   while true {
@@ -86,48 +166,16 @@ e:
     *%last = %trim_before
   }
   %body_end = load iptr, %last
-  %term_word = addr @data.term_rule
-  %term_entry = call @grammar.find(%term_word, 4)
-  slot %cursor : iptr = 0
+  slot %cursor : iptr = %open
   while true {
     %clear_id = load iptr, %cursor
-    call @data.set(%scratch, %clear_id, 0, 0)
-    call @data.set(%scratch, %clear_id, 1, 0)
-    call @data.set(%scratch, %clear_id, 2, 0)
-    call @data.set(%scratch, %clear_id, 3, 0)
-    if (%clear_id == %count) { break }
+    call @data.set(%scratch, %clear_id, 5, 0)
+    call @data.set(%scratch, %clear_id, 6, 0)
+    if (%clear_id == %close) { break }
     *%cursor = (%clear_id + 1)
   }
-  *%cursor = 0
   slot %link : iptr = 0
-  while true {
-    %row_id = load iptr, %cursor
-    if (%row_id == %used) { break }
-    *%cursor = (%row_id + 1)
-    %row_tag = call @parse.get(%rows, %row_id, 0)
-    if (%row_tag ≠ 1) { continue }
-    %row_entry = call @parse.get(%rows, %row_id, 1)
-    %call_begin = call @parse.get(%rows, %row_id, 2)
-    if (%row_entry == %member_entry) {
-      let %encoded_call : iptr = (%row_id + 1)
-      call @data.set(%scratch, %call_begin, 0, %encoded_call)
-    }
-    if (%row_entry ≠ %term_entry) { continue }
-    %term_results = call @parse.get(%rows, %row_id, 5)
-    *%link = %term_results
-    while true {
-      %term_encoded = load iptr, %link
-      if (%term_encoded == 0) { break }
-      let %term_result : iptr = (%term_encoded - 1)
-      %term_end = call @parse.get(%rows, %term_result, 2)
-      if (%term_end == %body_end) {
-        call @data.set(%scratch, %call_begin, 3, 1)
-      }
-      %term_rest = call @parse.get(%rows, %term_result, 4)
-      *%link = %term_rest
-    }
-  }
-  call @data.set(%scratch, %close, 1, 1)
+  call @data.set(%scratch, %close, 5, 1)
   *%cursor = %close
   %where = addr @data.where
   slot %ways : iptr = 0
@@ -138,19 +186,22 @@ e:
     *%cursor = %member_begin
     %separator = call @data.separator(%count, %kinds, %spans, %text, %member_begin)
     if %separator {
-      %following = call @data.get(%scratch, %after, 1)
-      call @data.set(%scratch, %member_begin, 1, %following)
+      %following = call @data.get(%scratch, %after, 5)
+      call @data.set(%scratch, %member_begin, 5, %following)
       continue
     }
     if (%tag == 1) {
       %is_where = call @token.word(%count, %kinds, %spans, %text, %member_begin, %where, 5)
-      %predicate = call @data.get(%scratch, %after, 3)
-      if (%is_where & (%predicate ≠ 0)) {
-        call @data.set(%scratch, %member_begin, 1, 1)
-        continue
+      if %is_where {
+        %predicate_call = call @data.get(%scratch, %after, 2)
+        %predicate = call @data.has_end(%rows, %predicate_call, %body_end)
+        if %predicate {
+          call @data.set(%scratch, %member_begin, 5, 1)
+          continue
+        }
       }
     }
-    %member_call = call @data.get(%scratch, %member_begin, 0)
+    %member_call = call @data.get(%scratch, %member_begin, %member_field)
     if (%member_call == 0) { continue }
     let %call_id : iptr = (%member_call - 1)
     %member_results = call @parse.get(%rows, %call_id, 5)
@@ -169,23 +220,23 @@ e:
         %where_end = call @token.word(%count, %kinds, %spans, %text, %member_end, %where, 5)
         if (!(%separator_end | ((%tag == 1) & %where_end))) { continue }
       }
-      %suffix = call @data.get(%scratch, %member_end, 1)
+      %suffix = call @data.get(%scratch, %member_end, 5)
       if (%suffix == 0) { continue }
       %prior_ways = load iptr, %ways
       let %total : iptr = (%prior_ways + %suffix)
       if (%total >u 1) { *%ways = 2 }
       else { *%ways = 1 }
-      call @data.set(%scratch, %member_begin, 2, %member_end)
+      call @data.set(%scratch, %member_begin, 6, %member_end)
     }
     %complete_ways = load iptr, %ways
-    call @data.set(%scratch, %member_begin, 1, %complete_ways)
+    call @data.set(%scratch, %member_begin, 5, %complete_ways)
   }
   let %first : iptr = (%open + 1)
-  %decompositions = call @data.get(%scratch, %first, 1)
+  %decompositions = call @data.get(%scratch, %first, 5)
   if (%decompositions == 0) { return(5, 0) }
   if (%decompositions >u 1) { return(6, 0) }
   let %statics_begin : iptr = (%name + 1)
-  call @data.node(%nodes, 0, %tag, 0, %count, %name, %statics_begin, %open, %open, %packed)
+  call @data.node(%nodes, 0, %tag, %begin, %end, %name, %statics_begin, %open, %open, %packed)
   *%cursor = %first
   slot %written : iptr = 1
   slot %value_begin : iptr = 0
@@ -203,13 +254,14 @@ e:
     }
     %invariant_here = call @token.word(%count, %kinds, %spans, %text, %member_id, %where, 5)
     let %predicate_begin : iptr = (%member_id + 1)
-    %predicate_complete = call @data.get(%scratch, %predicate_begin, 3)
-    if (((%tag == 1) & %invariant_here) & (%predicate_complete ≠ 0)) {
+    %invariant_call = call @data.get(%scratch, %predicate_begin, 2)
+    %predicate_complete = call @data.has_end(%rows, %invariant_call, %body_end)
+    if (((%tag == 1) & %invariant_here) & %predicate_complete) {
       call @data.node(%nodes, %n, 5, %member_id, %body_end, %count, %predicate_begin, %body_end,
         %count, 0)
       return(0, (%n + 1))
     }
-    %chosen_end = call @data.get(%scratch, %member_id, 2)
+    %chosen_end = call @data.get(%scratch, %member_id, 6)
     if (%tag == 1) {
       let %field_type_begin : iptr = (%member_id + 2)
       call @data.node(%nodes, %n, 3, %member_id, %chosen_end, %member_id, %field_type_begin,
@@ -246,7 +298,7 @@ e:
 
 ; Input is a balanced effective token view; mates and terminal index describe
 ; that same view. Parser rows/buckets/ends follow parse.run's storage contract.
-; scratch has (count+1)*4 words, nodes has count+1 DataNode rows; all writable
+; scratch has (count+1)*7 words, nodes has count+1 DataNode rows; all writable
 ; regions are disjoint and caller owned. No allocation or external interaction.
 ; Status 0 succeeds, 1/2 preserve parse.run failures, 5 rejects syntax, and 6
 ; reports ambiguous member boundaries. Discard nodes on any nonzero status.
@@ -266,26 +318,15 @@ e:
   %is_type = call @token.word(%count, %kinds, %spans, %text, %kw, %type_word, 4)
   %is_enum = call @token.word(%count, %kinds, %spans, %text, %kw, %enum_word, 4)
   if ((!%is_type) & ((!%is_enum) | %is_packed)) { return(5, 0) }
-  slot %tag : iptr = 1
-  slot %packed : iptr = 0
   slot %entry : iptr = 0
-  slot %member : iptr = 0
-  if %is_packed { *%packed = 1 }
   if %is_type {
     %rule = addr @data.type_rule
     %entry_value = call @grammar.find(%rule, 9)
     *%entry = %entry_value
-    %member_rule = addr @data.field_rule
-    %member_value = call @grammar.find(%member_rule, 10)
-    *%member = %member_value
   } else {
-    *%tag = 2
     %enum_rule = addr @data.enum_rule
     %enum_entry_value = call @grammar.find(%enum_rule, 9)
     *%entry = %enum_entry_value
-    %enum_member_rule = addr @data.variant_rule
-    %enum_member_value = call @grammar.find(%enum_member_rule, 12)
-    *%member = %enum_member_value
   }
   %code, %code_count, %words, %word_size = call @grammar.image()
   %production = load iptr, %entry
@@ -295,11 +336,8 @@ e:
   %endp = ptradd %ends, %count
   %matched = load i8, %endp
   if (%matched == 0) { return(5, 0) }
-  %kind = load iptr, %tag
-  %pack = load iptr, %packed
-  %member_entry = load iptr, %member
-  let %name_id : iptr = (%kw + 1)
-  %build_status, %written = call @data.build(%count, %kinds, %spans, %text, %mates, %rows, %used,
-    %kind, %name_id, %pack, %member_entry, %scratch, %nodes)
+  call @data.prepare(%count, %rows, %used, %scratch)
+  %build_status, %written = call @data.build(%count, %kinds, %spans, %text,
+    %mates, %rows, %scratch, 0, %count, %nodes)
   return(%build_status, %written)
 }

@@ -859,7 +859,7 @@ empty `()` remain distinct; alignment syntax stays in the field type range.
 The effective token tables retain the lexer's original source spans.
 
 `@data.parse` borrows a balanced effective view, its delimiter mates and terminal
-index, and the parser storage described above. It additionally requires four
+index, and the parser storage described above. It additionally requires seven
 scratch words and one eight-word `DataNode` per token, including the count
 sentinel. These writable regions are disjoint and caller owned. It returns
 `(status, node_count)`: 0 succeeds, 1/2 preserve parser exhaustion/configuration
@@ -867,6 +867,22 @@ failures, 5 rejects syntax, and 6 reports multiple complete member-boundary
 choices. Discard nodes on failure. The builder allocates nothing and performs
 no external interaction. It does not select expression grouping, resolve names,
 or elaborate types.
+
+`@data.prepare(count, rows, used, scratch)` indexes completed field, variant,
+term, type, and enum grammar calls once. `@data.build(count, kinds, spans, text,
+mates, rows, scratch, begin, end, nodes)` then constructs a selected declaration
+without reparsing. It accepts only a complete `type_decl` or `enum_decl` call at
+those bounds. Bounds and output spans use the enclosing file's token IDs;
+absent-value sentinels remain `count`. The last two scratch columns are reset
+for each selected body; the five call-index columns and borrowed inputs remain
+unchanged. Output has the same `count+1` row requirement and failure rules as
+`@data.parse`, which prepares and queries the whole standalone view.
+
+The [data range demands](../../lemmyi/check/bootstrap_lemmy2_data_ranges.demand)
+check selected declarations in mixed files, exact offsets and absent payloads,
+body-local invariants, invalid bounds, whole-file rejection, and growth. Their
+stream adapter declares `Sys`, `Alloc`, and `Oom`; construction has no external
+interaction. Field and variant contents still await graph construction.
 
 The [data syntax demands](../../lemmyi/check/bootstrap_lemmy2_data.demand) observe
 the compiled implementation through an effect-declared stream adapter. They
