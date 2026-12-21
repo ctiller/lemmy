@@ -1,0 +1,254 @@
+; Index completed .block candidates and their ordered .shell_stmt spans.
+; IDs address the balanced effective token view supplied to the recognizer.
+; Candidates can come from speculative grammar paths; consumers select the
+; block belonging to their chosen enclosing construct, not every candidate.
+struct SurfaceBlock {
+  end : iptr, first : iptr, statements : iptr, status : iptr
+}
+struct SurfaceStatement { end : iptr, next : iptr }
+
+; Scratch columns: statement call ID+1, complete suffix ways capped at two,
+; chosen statement endpoint. No per-block clearing or recursive traversal.
+fn @block.get(%scratch : ptr, %id : iptr, %field : iptr) → (iptr) {
+e:
+  let %offset : iptr = ((%id * 3) + %field)
+  %p = elemptr [1 × iptr], %scratch, %offset
+  %v = load iptr, %p
+  return(%v)
+}
+fn @block.set(%scratch : ptr, %id : iptr, %field : iptr, %v : iptr) → () {
+e:
+  let %offset : iptr = ((%id * 3) + %field)
+  %p = elemptr [1 × iptr], %scratch, %offset
+  store iptr %v, %p
+  return()
+}
+fn @block.field(%blocks : ptr, %id : iptr, %field : iptr) → (iptr) {
+e:
+  let %offset : iptr = ((%id * 4) + %field)
+  %p = elemptr [1 × iptr], %blocks, %offset
+  %v = load iptr, %p
+  return(%v)
+}
+fn @block.statement(%statements : ptr, %id : iptr, %end : iptr, %next : iptr) → () {
+e:
+  %row = elemptr [1 × SurfaceStatement], %statements, %id
+  %row.end = %end
+  %row.next = %next
+  return()
+}
+fn @block.row(%blocks : ptr, %id : iptr, %end : iptr, %first : iptr,
+  %statements : iptr, %status : iptr) → () {
+e:
+  %row = elemptr [1 × SurfaceBlock], %blocks, %id
+  %row.end = %end
+  %row.first = %first
+  %row.statements = %statements
+  %row.status = %status
+  return()
+}
+
+global @block.rule : [5 × i8] const = "block"
+global @block.statement_rule : [10 × i8] const = "shell_stmt"
+
+; Consume one completed recognizer arena without changing it or its inputs.
+; blocks/statements each have count+1 rows, scratch has (count+1)*3 words.
+; All writable regions are aligned, disjoint and caller owned. The parser's
+; arena may describe a whole declaration/file; this does not re-run grammar.
+; End=0 denotes no block/statement row. Block status 0 has one complete list;
+; status 6 has multiple lists, with first=count and statements=0. Other block
+; fields are initialized. Statement rows are meaningful only on selected lists.
+fn @block.index(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %index : ptr, %rows : ptr, %used : iptr,
+  %scratch : ptr, %blocks : ptr, %statements : ptr) → (iptr) {
+e:
+  %block_word = addr @block.rule
+  %block_entry = call @grammar.find(%block_word, 5)
+  %statement_word = addr @block.statement_rule
+  %statement_entry = call @grammar.find(%statement_word, 10)
+  slot %cursor : iptr = 0
+  while true {
+    %clear = load iptr, %cursor
+    call @block.set(%scratch, %clear, 0, 0)
+    call @block.set(%scratch, %clear, 1, 0)
+    call @block.set(%scratch, %clear, 2, 0)
+    call @block.row(%blocks, %clear, 0, %count, 0, 0)
+    call @block.statement(%statements, %clear, 0, %count)
+    if (%clear == %count) { break }
+    *%cursor = (%clear + 1)
+  }
+  *%cursor = 0
+  slot %link : iptr = 0
+  while true {
+    %call_id = load iptr, %cursor
+    if (%call_id == %used) { break }
+    *%cursor = (%call_id + 1)
+    %tag = call @parse.get(%rows, %call_id, 0)
+    if (%tag ≠ 1) { continue }
+    %entry = call @parse.get(%rows, %call_id, 1)
+    %begin = call @parse.get(%rows, %call_id, 2)
+    if (%entry == %statement_entry) {
+      let %encoded_call : iptr = (%call_id + 1)
+      call @block.set(%scratch, %begin, 0, %encoded_call)
+    }
+    if (%entry ≠ %block_entry) { continue }
+    %open = call @syntax.get(%index, %begin, 1)
+    if (%open == %count) { continue }
+    %delimiter = call @read.delimiter(%kinds, %spans, %text, %open)
+    if (%delimiter ≠ 5) { continue }
+    %close = call @token.mate(%mates, %open)
+    let %expected_end : iptr = (%close + 1)
+    %results = call @parse.get(%rows, %call_id, 5)
+    *%link = %results
+    while true {
+      %encoded = load iptr, %link
+      if (%encoded == 0) { break }
+      let %result : iptr = (%encoded - 1)
+      %end = call @parse.get(%rows, %result, 2)
+      %rest = call @parse.get(%rows, %result, 4)
+      *%link = %rest
+      if (%end == %expected_end) {
+        call @block.row(%blocks, %open, %end, %count, 0, 0)
+        call @block.set(%scratch, %close, 1, 1)
+        break
+      }
+    }
+  }
+  ; Each token belongs to one delimiter parent. Suffix links only cross a
+  ; newline at that same depth, or finish at that parent's closing brace.
+  ; Therefore all blocks share one reverse pass, even for deeply nested input.
+  *%cursor = %count
+  slot %ways : iptr = 0
+  while true {
+    %after = load iptr, %cursor
+    if (%after == 0) { break }
+    let %at : iptr = (%after - 1)
+    *%cursor = %at
+    %parentp = elemptr [1 × iptr], %parents, %at
+    %parent = load iptr, %parentp
+    %parent_end = call @block.field(%blocks, %parent, 0)
+    if (%parent_end == 0) { continue }
+    let %parent_close : iptr = (%parent_end - 1)
+    %kind = call @token.kind(%kinds, %at)
+    ; A closing delimiter carries its own block's terminal suffix, although
+    ; read.pair gives it the enclosing block's parent. Failed speculative
+    ; statement calls at that token must not overwrite the terminal suffix.
+    if (%kind == 9) {
+      %mate = call @token.mate(%mates, %at)
+      if (%mate <u %at) { continue }
+    }
+    if (%kind == 12) {
+      %following = call @block.get(%scratch, %after, 1)
+      call @block.set(%scratch, %at, 1, %following)
+      continue
+    }
+    %callee = call @block.get(%scratch, %at, 0)
+    if (%callee == 0) { continue }
+    let %callee_id : iptr = (%callee - 1)
+    %ends = call @parse.get(%rows, %callee_id, 5)
+    *%link = %ends
+    *%ways = 0
+    while true {
+      %span_encoded = load iptr, %link
+      if (%span_encoded == 0) { break }
+      let %span_id : iptr = (%span_encoded - 1)
+      %span_end = call @parse.get(%rows, %span_id, 2)
+      %span_rest = call @parse.get(%rows, %span_id, 4)
+      *%link = %span_rest
+      if ((%span_end ≤u %at) | (%span_end >u %parent_close)) { continue }
+      if (%span_end ≠ %parent_close) {
+        %end_kind = call @token.kind(%kinds, %span_end)
+        if (%end_kind ≠ 12) { continue }
+        %end_parentp = elemptr [1 × iptr], %parents, %span_end
+        %end_parent = load iptr, %end_parentp
+        if (%end_parent ≠ %parent) { continue }
+      }
+      %suffix = call @block.get(%scratch, %span_end, 1)
+      if (%suffix == 0) { continue }
+      %prior = load iptr, %ways
+      if ((%prior + %suffix) >u 1) { *%ways = 2 } else { *%ways = 1 }
+      call @block.set(%scratch, %at, 2, %span_end)
+    }
+    %total = load iptr, %ways
+    call @block.set(%scratch, %at, 1, %total)
+  }
+  *%cursor = 0
+  slot %block_count : iptr = 0
+  slot %position : iptr = 0
+  slot %written : iptr = 0
+  slot %next : iptr = %count
+  while true {
+    %body = load iptr, %cursor
+    if (%body == %count) {
+      %total_blocks = load iptr, %block_count
+      return(%total_blocks)
+    }
+    *%cursor = (%body + 1)
+    %body_end = call @block.field(%blocks, %body, 0)
+    if (%body_end == 0) { continue }
+    let %body_close : iptr = (%body_end - 1)
+    let %inside : iptr = (%body + 1)
+    %first = call @syntax.get(%index, %inside, 1)
+    %decompositions = call @block.get(%scratch, %first, 1)
+    %prior_blocks = load iptr, %block_count
+    *%block_count = (%prior_blocks + 1)
+    if (%decompositions ≠ 1) {
+      ; A completed .block must have at least one decomposition. Keep failure
+      ; explicit if inputs do not satisfy the completed-arena precondition.
+      if (%decompositions == 0) {
+        call @block.row(%blocks, %body, %body_end, %count, 0, 5)
+      } else {
+        call @block.row(%blocks, %body, %body_end, %count, 0, 6)
+      }
+      continue
+    }
+    *%position = %first
+    *%written = 0
+    while true {
+      %statement = load iptr, %position
+      %n = load iptr, %written
+      if (%statement == %body_close) {
+        if (%n == 0) {
+          call @block.row(%blocks, %body, %body_end, %count, 0, 0)
+        } else {
+          call @block.row(%blocks, %body, %body_end, %first, %n, 0)
+        }
+        break
+      }
+      %statement_end = call @block.get(%scratch, %statement, 2)
+      %following_statement = call @syntax.get(%index, %statement_end, 1)
+      *%next = %following_statement
+      if (%following_statement == %body_close) { *%next = %count }
+      %next_id = load iptr, %next
+      call @block.statement(%statements, %statement, %statement_end, %next_id)
+      *%position = %following_statement
+      *%written = (%n + 1)
+    }
+  }
+}
+
+; Standalone .block adapter around the same reusable index. Parser storage
+; follows parse.run; outputs follow block.index. No external interaction.
+; Return (status, candidate_count); nonzero status discards all output.
+fn @block.parse(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %index : ptr, %rows : ptr, %capacity : iptr,
+  %buckets : ptr, %bucket_count : iptr, %ends : ptr, %scratch : ptr,
+  %blocks : ptr, %statements : ptr) → (iptr, iptr) {
+e:
+  if (%count <u 2) { return(5, 0) }
+  %word = addr @block.rule
+  %entry = call @grammar.find(%word, 5)
+  %code, %code_count, %words, %word_size = call @grammar.image()
+  %status, %used = call @parse.run(%count, %kinds, %spans, %text, %index, %code, %code_count,
+    %words, %word_size, %entry, 0, %rows, %capacity, %buckets, %bucket_count, %ends)
+  if (%status ≠ 0) { return(%status, 0) }
+  %endp = ptradd %ends, %count
+  %matched = load i8, %endp
+  if (%matched == 0) { return(5, 0) }
+  %candidates = call @block.index(%count, %kinds, %spans, %text, %mates, %parents, %index,
+    %rows, %used, %scratch, %blocks, %statements)
+  %open = call @syntax.get(%index, 0, 1)
+  %root_status = call @block.field(%blocks, %open, 3)
+  if (%root_status ≠ 0) { return(%root_status, 0) }
+  return(0, %candidates)
+}

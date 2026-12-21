@@ -902,3 +902,39 @@ The observer has the existing 100 ms CPU guard; 20 ms remains the target.
 Explicit effect rows currently expose the recorded
 [result-term/row ambiguity](../../docs/findings/definition-effect-row-boundary.md)
 and return status 6. The builder does not choose a contract resolution.
+
+`blocks.lemmy1` indexes completed surface `.block` candidates and their
+ordered `.shell_stmt` spans. `@block.index` borrows a completed shared-grammar
+arena plus the same effective tokens, mates, parents, and terminal index.
+It can consume an arena for an enclosing declaration or file without another
+grammar run. Candidates may come from speculative grammar paths; a later
+constructor selects the blocks belonging to its enclosing syntax. This is
+statement sequencing, not an elaborated control-flow tree.
+
+The caller supplies `count+1` aligned `SurfaceBlock` rows (four words),
+`SurfaceStatement` rows (two words), and three scratch words per token,
+including the sentinel. These writable regions are disjoint from one another
+and the borrowed inputs. Block rows are indexed by opening-brace token IDs;
+`end=0` denotes absence. Successful rows contain exclusive end, first statement
+(or `count`), statement count, and status 0. Statement rows are indexed by
+begin token ID and store exclusive end and next statement (or `count`). Only
+links reached from a successful block row are meaningful. A status-6 block
+has multiple complete lists and no selected statements; status 5 indicates
+that a completed candidate could not be decomposed.
+
+The index scans arena rows, completed statement endpoints, and tokens without
+recursive calls or allocation. Delimiter parents let every block share one
+reverse suffix pass; nested blocks are not rescanned separately. Statements
+may contain physical newlines, so only grammar endpoints at the containing
+block's depth supply boundaries. Expressions and statement components remain
+ranges for later construction and elaboration.
+
+`@block.parse` recognizes a standalone block and builds the same index. It
+preserves recognizer statuses 1/2, rejects syntax with 5, and returns 6 for an
+ambiguous root. Successful output can include an ambiguous nested candidate.
+The [block demands](../../lemmyi/check/bootstrap_lemmy2_blocks.demand) check exact
+lists, nested empty/trailing-newline blocks, multiline terms, all statement
+families, and flat/deep storage through an effect-declared stream observer.
+It retains the 100 ms frontend CPU guard; 20 ms remains the target. The
+[statement/body boundary](../../docs/findings/statement-body-newline-boundary.md)
+is recorded for the specification owner rather than resolved by this pass.

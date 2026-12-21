@@ -1,0 +1,103 @@
+; A candidate block has half-open effective-token bounds and, when unique,
+; ordered statement spans. Candidates come from completed grammar calls; a
+; later constructor selects the candidates belonging to its chosen syntax.
+; This is not an elaborated control-flow tree or an expression grouping rule.
+type BlockSyntax {
+  begin : Nat
+  end : Nat
+  status : Nat
+  statements : Option[List[(Nat × Nat)]]
+}
+demand fn @read_blocks_lemmy2(source : String) →
+  (res : (Option[List[BlockSyntax]] × Int × Nat)) / { Sys, Alloc, Oom }
+  meets 🎲
+
+def stage2_block_accepts(source : String) → Bool / { Sys, Alloc, Oom } {
+  let observed = @read_blocks_lemmy2(source)
+  observed.2 == 0 ∧ (match observed.1 {
+    none ⇒ false
+    some(blocks) ⇒ blocks.length ≥ 1 ∧ blocks.all(fun (b : BlockSyntax) ⇒
+      b.status == 0 ∧ (match b.statements { none ⇒ false, some(_) ⇒ true }))
+  }) ∧ accepts_grammar(lemmy_grammar(),.block,source)
+}
+
+demand @read_blocks_lemmy2("{}") == (some([
+  BlockSyntax { begin := 0, end := 2, status := 0, statements := some([]) }
+]),0,2) needs 🎲
+
+demand @read_blocks_lemmy2("{let x=1\nreturn x}") == (some([
+  BlockSyntax { begin := 0, end := 9, status := 0, statements := some([(1,5),(6,8)]) }
+]),0,9) needs 🎲
+
+; A speculative statement call at a nested closing brace must not erase that
+; block's terminal suffix. The former index rejected the empty then block.
+demand @read_blocks_lemmy2("{if true {} else {return 1}\nreturn 2}") == (some([
+  BlockSyntax { begin := 0, end := 14, status := 0, statements := some([(1,10),(11,13)]) },
+  BlockSyntax { begin := 3, end := 5, status := 0, statements := some([]) },
+  BlockSyntax { begin := 6, end := 10, status := 0, statements := some([(7,9)]) }
+]),0,14) needs 🎲
+
+; The same failure occurred after trailing newlines in a nested block.
+demand @read_blocks_lemmy2("{while true {\nbreak\n}\nreturn 0}") == (some([
+  BlockSyntax { begin := 0, end := 12, status := 0, statements := some([(1,8),(9,11)]) },
+  BlockSyntax { begin := 3, end := 8, status := 0, statements := some([(5,6)]) }
+]),0,12) needs 🎲
+
+; A line break inside a let term belongs to the initializer, not the outer
+; statement list. Only complete grammar results can supply the boundary.
+demand @read_blocks_lemmy2("{let x=let y=1\ny\nreturn x}") == (some([
+  BlockSyntax { begin := 0, end := 14, status := 0, statements := some([(1,10),(11,13)]) }
+]),0,14) needs 🎲
+
+demand ["{}", "{\n\n}", "{let (x,y):Nat×Nat=(1,2)\nvar z:Nat=0\nslot %p:i32=0}",
+  "{x=1\nx.a[0]+=2\n*p-=3\n%p.x*=4}",
+  "{if true {return 0} else if false {return 1} else {return 2}}",
+  "{if true then 1 else 2}",
+  "{while true inv true decreases 0 {break\ncontinue}}",
+  "{for x in [1,2] inv true {assert x > 0}}",
+  "{with @H(), @K[1](mut x) {return 0} catch(e) ⇒ {return e}}",
+  "{defer {dispose()}\nreturn}",
+  "{assert true by {trivial}\nassert true ⚠️\nassert true 🎲(samples:=1)}",
+  "{solve {trivial}\nmatch x {A ⇒ {return 1}, B ⇒ 2}}",
+  "{let f=fun (x:Nat) ⇒ let y=x\ny\nf(1)}",
+  "{let s=\"} \\\" {\"\nreturn s}",
+  "⚓@f {\nlet x=1 +\n2\n⚓@x return x\n}\n"].all(fun (s : String) ⇒
+    stage2_block_accepts(s)) needs 🎲
+
+demand ["", "{", "{]", "{let}", "{return 1 return 2}", "{let x=1,return x}",
+  "{if true {} else}", "{while true}", "{for x in []}", "{with @H}",
+  "{defer}", "{assert}", "{return; }", "{} {}"].all(fun (s : String) ⇒
+    let observed = @read_blocks_lemmy2(s)
+    observed.1 == none ∧ (observed.2 == 3 ∨ observed.2 == 5) ∧
+      ¬accepts_grammar(lemmy_grammar(),.block,s)) needs 🎲
+
+; Flat statement storage and links grow past small fixed buffers. The adapter
+; retains the 100 ms frontend guard; 20 ms remains the target.
+demand (let n = 128
+  let source = "{" ++ List.range(n).foldl(fun (s : String, i : Nat) ⇒
+    s ++ (if i == 0 then "" else "\n") ++ "return 0", "") ++ "}"
+  @read_blocks_lemmy2(source) == (some([
+    BlockSyntax { begin := 0, end := 3*n+1, status := 0,
+      statements := some(List.range(n).map(fun (i : Nat) ⇒ (1+3*i,3+3*i))) }
+  ]),0,3*n+1)) needs 🎲
+
+; Each nested body keeps its own list, with no recursive construction stack.
+demand (let n = 64
+  let source = List.range(n).foldl(fun (s : String, i : Nat) ⇒ "{defer " ++ s ++ "}", "{}")
+  @read_blocks_lemmy2(source) == (some(List.range(n+1).map(fun (i : Nat) ⇒
+    BlockSyntax { begin := 2*i, end := 3*n+2-i, status := 0,
+      statements := some(if i == n then [] else [(2*i+1,3*n+1-i)]) }
+  )),0,3*n+2)) needs 🎲
+
+; The statement-body-newline-boundary finding leaves both complete lists
+; available. Root ambiguity discards output; nested ambiguity is local to its
+; candidate and does not erase the enclosing block's unique statement list.
+demand @read_blocks_lemmy2("{f\n{}}") == (none,6,0) ∧
+  accepts_grammar(lemmy_grammar(),.block,"{f\n{}}") ∧
+  ["f", "{}", "f\n{}"].all(fun (s : String) ⇒
+    accepts_grammar(lemmy_grammar(),.shell_stmt,s)) needs 🎲
+
+demand @read_blocks_lemmy2("{defer {f\n{}}}") == (some([
+  BlockSyntax { begin := 0, end := 9, status := 0, statements := some([(1,8)]) },
+  BlockSyntax { begin := 2, end := 8, status := 6, statements := none }
+]),0,9) needs 🎲

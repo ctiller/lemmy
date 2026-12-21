@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 18 ?
+  if (system(mode == 19 ?
+      "(./build/lemmy2-blocks-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 18 ?
       "(./build/lemmy2-definitions-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 17 ?
@@ -772,6 +775,60 @@ invalid:
 finish:
   if (fp) fclose(fp);
   free(nodes);
+  return lem_mk_tuple(3u, result);
+}
+
+LemVal lem_demand_fn_read_blocks_lemmy2(LemVal source) {
+  static const char *const fields[] = {"begin", "end", "status", "statements"};
+  LemVal result[3], *blocks = NULL, *statements = NULL;
+  uint64_t count, written, i, previous = 0;
+  FILE *fp;
+  int code;
+  result[0] = lem_mk_none(); result[2] = lem_mk_u64(0);
+  fp = lex2_observe(source, 19, &code);
+  result[1] = lem_mk_i64(code);
+  if (!fp) goto finish;
+  if (!lex2_word(fp, &count) || count > source.v.str.len ||
+      !lex2_word(fp, &written) || !written || written > count ||
+      written > SIZE_MAX / sizeof(*blocks)) goto invalid;
+  blocks = (LemVal *)malloc((size_t)written * sizeof(*blocks));
+  if (!blocks) goto invalid;
+  for (i = 0; i < written; i++) {
+    uint64_t begin, end, status, n, j, last;
+    LemVal values[4];
+    if (!lex2_word(fp, &begin) || !lex2_word(fp, &end) ||
+        !lex2_word(fp, &status) || !lex2_word(fp, &n) ||
+        begin >= end || end > count || end - begin < 2u ||
+        (i ? begin <= previous : begin || end != count) ||
+        (status != 0 && status != 5 && status != 6) ||
+        (status && n) || n > end - begin - 2u || n > SIZE_MAX / sizeof(*statements)) goto invalid;
+    previous = begin;
+    values[0] = lem_mk_u64(begin); values[1] = lem_mk_u64(end);
+    values[2] = lem_mk_u64(status);
+    if (n) {
+      statements = (LemVal *)malloc((size_t)n * sizeof(*statements));
+      if (!statements) goto invalid;
+    }
+    last = begin;
+    for (j = 0; j < n; j++) {
+      uint64_t a, b;
+      if (!lex2_word(fp, &a) || !lex2_word(fp, &b) ||
+          a <= last || a >= b || b >= end) goto invalid;
+      statements[j] = lex2_range(a, b); last = b;
+    }
+    values[3] = status ? lem_mk_none() : lem_mk_some(lem_mk_list((size_t)n, statements));
+    free(statements); statements = NULL;
+    blocks[i] = mk_rec_pairs("BlockSyntax", 4u, fields, values);
+  }
+  if (fgetc(fp) != EOF || ferror(fp)) goto invalid;
+  result[0] = lem_mk_some(lem_mk_list((size_t)written, blocks));
+  result[2] = lem_mk_u64(count);
+  goto finish;
+invalid:
+  result[1] = lem_mk_i64(-1);
+finish:
+  if (fp) fclose(fp);
+  free(statements); free(blocks);
   return lem_mk_tuple(3u, result);
 }
 
