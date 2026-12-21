@@ -1,7 +1,7 @@
 # Bootstrap implementation
 
 `make` builds the seed demand compiler, `lemmy0`, and the current partial
-`lemmy1`. The bootstrap stages and their required language features are
+`lemmy1`, plus `lemmy0-native` with the compiled Lemmy lexer. The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
 The current `lemmy1` lowers integer `let` and `slot` declarations initialized
@@ -52,8 +52,9 @@ is recorded separately.
 The [Stage-2 frontend](lemmy2/README.md) has a scanner, delimiter reader, and
 type, initializer, global/extern, and architecture-expression indexes plus
 instruction/terminator/header parsers, Core body/program assembly, and a pure-language
-pattern index authored in `.lemmy1`,
-built through this rung. Separate demands check lexical agreement, balanced trees, source spans,
+pattern index and generalized grammar recognizer authored in `.lemmy1`,
+built through this rung. The recognizer retains every accepted prefix for all
+shared grammar productions; it does not yet construct elaborated surface trees. Separate demands check lexical agreement, balanced trees, source spans,
 syntax prefixes and child links over stable token IDs.
 The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
 

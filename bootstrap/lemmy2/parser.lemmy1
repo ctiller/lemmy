@@ -1,0 +1,254 @@
+; Generalized grammar recognition. Immutable instruction/token tables are borrowed.
+; One caller-owned arena interns work, calls, continuations and completed spans.
+; Arena IDs stay stable; appending new work makes the arena itself a work queue.
+; No recursive parser calls, external interaction, or per-node allocation.
+;
+; Instructions pack (op:3,a:12,b:5,next:12) into four little-endian bytes.
+; Opcodes: return=0, keyword=1, string=2, category=3,
+; exclude=4, skip_NLs=5, fork=6, call=7. Text uses (offset,length).
+; Fork visits a and next; call enters a and resumes at next. Exclude fails if
+; the current token/dotted prefix matches; otherwise it advances to next.
+;
+; Six-word arena rows: (tag,a,b,c,link,other). Tag 0 is work (pc,call,pos),
+; 1 is a call (entry,start,0) with continuation/result heads in link/other,
+; 2 is a continuation (call,return_pc,owner), 3 a result (call,end,0).
+; Heads/links encode ID+1, reserving zero for an empty list.
+
+fn @parse.get(%rows : ptr, %id : iptr, %field : iptr) → (iptr) {
+e:
+  let %index : iptr = ((%id * 6) + %field)
+  %p = elemptr [1 × iptr], %rows, %index
+  %v = load iptr, %p
+  return(%v)
+}
+
+fn @parse.set(%rows : ptr, %id : iptr, %field : iptr, %v : iptr) → () {
+e:
+  let %index : iptr = ((%id * 6) + %field)
+  %p = elemptr [1 × iptr], %rows, %index
+  store iptr %v, %p
+  return()
+}
+
+; A failed insertion returns capacity. Existing rows can still be found when
+; the arena is full. The table has at least twice capacity power-of-two slots.
+fn @parse.intern(%rows : ptr, %capacity : iptr, %buckets : ptr, %mask : iptr,
+  %used : ptr, %tag : iptr, %a : iptr, %b : iptr, %c : iptr) → (iptr, i1) {
+e:
+  let %h0 : iptr = (((%a * 2654435761) ^ (%b * 2246822519)) ^ ((%c * 3266489917) ^ %tag))
+  let %h1 : iptr = ((%h0 ^ (%h0 >>u 16)) * 668265263)
+  slot %probe : iptr = ((%h1 ^ (%h1 >>u 13)) & %mask)
+  while true {
+    %at = load iptr, %probe
+    %p = elemptr [1 × iptr], %buckets, %at
+    %value = load iptr, %p
+    if (%value == 0) {
+      %n = load iptr, %used
+      if (%n == %capacity) { return(%capacity, false) }
+      call @parse.set(%rows, %n, 0, %tag)
+      call @parse.set(%rows, %n, 1, %a)
+      call @parse.set(%rows, %n, 2, %b)
+      call @parse.set(%rows, %n, 3, %c)
+      call @parse.set(%rows, %n, 4, 0)
+      call @parse.set(%rows, %n, 5, 0)
+      let %next : iptr = (%n + 1)
+      store iptr %next, %p
+      store iptr %next, %used
+      return(%n, true)
+    }
+    let %id : iptr = (%value - 1)
+    %t = call @parse.get(%rows, %id, 0)
+    %x = call @parse.get(%rows, %id, 1)
+    %y = call @parse.get(%rows, %id, 2)
+    %z = call @parse.get(%rows, %id, 3)
+    if (((%t == %tag) & (%x == %a)) & ((%y == %b) & (%z == %c))) { return(%id, false) }
+    *%probe = ((%at + 1) & %mask)
+  }
+}
+
+; Returns status 0 on completed recognition, 1 on arena exhaustion, 2 on
+; invalid scalar configuration or a reachable malformed instruction. Partial
+; output is discarded on nonzero status. A completed parse may have no ends.
+; ends is count+1 bytes, one per accepted endpoint (including empty/EOF).
+; The second result is the number of initialized arena records.
+fn @parse.run(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %index : ptr,
+  %code : ptr, %code_count : iptr, %words : ptr, %word_size : iptr,
+  %entry : iptr, %begin : iptr, %rows : ptr, %capacity : iptr,
+  %buckets : ptr, %bucket_count : iptr, %ends : ptr) → (iptr, iptr) {
+e:
+  if (((%entry ≥u %code_count) | (%code_count >u 4096)) | (%begin >u %count)) { return(2, 0) }
+  if ((%bucket_count == 0) | ((%bucket_count & (%bucket_count - 1)) ≠ 0)) { return(2, 0) }
+  if (%capacity >u (%bucket_count /u 2)) { return(2, 0) }
+  let %mask : iptr = (%bucket_count - 1)
+  slot %cursor : iptr = 0
+  slot %used : iptr = 0
+  slot %links : iptr = 0
+  slot %last : iptr = 0
+  slot %stride : iptr = 0
+  slot %first : iptr = 0
+  while true {
+    %clear_i = load iptr, %cursor
+    if (%clear_i == %bucket_count) { break }
+    %clear_p = elemptr [1 × iptr], %buckets, %clear_i
+    store iptr 0, %clear_p
+    *%cursor = (%clear_i + 1)
+  }
+  *%cursor = 0
+  while true {
+    %end_i = load iptr, %cursor
+    %clear_end_p = ptradd %ends, %end_i
+    store i8 0, %clear_end_p
+    if (%end_i == %count) { break }
+    *%cursor = (%end_i + 1)
+  }
+  %root, %root_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 1, %entry, %begin, 0)
+  if (%root == %capacity) { return(1, 0) }
+  %initial, %initial_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 0, %entry, %root, %begin)
+  if (%initial == %capacity) { return(1, 1) }
+  *%cursor = 0
+  while true {
+    %id = load iptr, %cursor
+    %total = load iptr, %used
+    if (%id == %total) { return(0, %total) }
+    *%cursor = (%id + 1)
+    %tag = call @parse.get(%rows, %id, 0)
+    if (%tag ≠ 0) { continue }
+    %pc = call @parse.get(%rows, %id, 1)
+    %owner = call @parse.get(%rows, %id, 2)
+    %pos = call @parse.get(%rows, %id, 3)
+    if (%pc ≥u %code_count) { return(2, %total) }
+    let %code_offset : iptr = (%pc * 4)
+    %instruction = ptradd %code, %code_offset
+    %p1 = ptradd %instruction, 1
+    %p2 = ptradd %instruction, 2
+    %p3 = ptradd %instruction, 3
+    %c0 = load i8, %instruction
+    %c1 = load i8, %p1
+    %c2 = load i8, %p2
+    %c3 = load i8, %p3
+    %w0 = zext i8 %c0 to iptr
+    %w1 = zext i8 %c1 to iptr
+    %w2 = zext i8 %c2 to iptr
+    %w3 = zext i8 %c3 to iptr
+    let %instruction_word : iptr = ((%w0 | (%w1 << 8)) | ((%w2 << 16) | (%w3 << 24)))
+    let %op : iptr = (%instruction_word & 7)
+    let %a : iptr = ((%instruction_word >>u 3) & 4095)
+    let %b : iptr = ((%instruction_word >>u 15) & 31)
+    let %next : iptr = (%instruction_word >>u 20)
+    ; Validate used control-flow fields even if a terminal will not match or
+    ; a callee will never return. Unused fields of return remain irrelevant.
+    if ((%op ≠ 0) & (%next ≥u %code_count)) { return(2, %total) }
+    if (((%op == 6) | (%op == 7)) & (%a ≥u %code_count)) { return(2, %total) }
+    if (%op == 0) {
+      %completed, %completed_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 3, %owner, %pos, 0)
+      if (%completed == %capacity) { return(1, %capacity) }
+      if (!%completed_new) { continue }
+      %result_head = call @parse.get(%rows, %owner, 5)
+      call @parse.set(%rows, %completed, 4, %result_head)
+      let %encoded_result : iptr = (%completed + 1)
+      call @parse.set(%rows, %owner, 5, %encoded_result)
+      if (%owner == %root) {
+        %end_p = ptradd %ends, %pos
+        store i8 1, %end_p
+      }
+      %subscribers = call @parse.get(%rows, %owner, 4)
+      *%links = %subscribers
+      while true {
+        %subscriber_link = load iptr, %links
+        if (%subscriber_link == 0) { break }
+        let %subscriber : iptr = (%subscriber_link - 1)
+        %resume = call @parse.get(%rows, %subscriber, 2)
+        %parent = call @parse.get(%rows, %subscriber, 3)
+        %subscriber_rest = call @parse.get(%rows, %subscriber, 4)
+        *%links = %subscriber_rest
+        %return_work, %return_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 0, %resume, %parent, %pos)
+        if (%return_work == %capacity) { return(1, %capacity) }
+      }
+      continue
+    }
+    if (%op == 7) {
+      %callee, %callee_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 1, %a, %pos, 0)
+      if (%callee == %capacity) { return(1, %capacity) }
+      if %callee_new {
+        %call_work, %call_work_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 0, %a, %callee, %pos)
+        if (%call_work == %capacity) { return(1, %capacity) }
+      }
+      %edge, %edge_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 2, %callee, %next, %owner)
+      if (%edge == %capacity) { return(1, %capacity) }
+      if (!%edge_new) { continue }
+      %edge_head = call @parse.get(%rows, %callee, 4)
+      call @parse.set(%rows, %edge, 4, %edge_head)
+      let %encoded_edge : iptr = (%edge + 1)
+      call @parse.set(%rows, %callee, 4, %encoded_edge)
+      %results = call @parse.get(%rows, %callee, 5)
+      *%links = %results
+      while true {
+        %result_link = load iptr, %links
+        if (%result_link == 0) { break }
+        let %replayed_result : iptr = (%result_link - 1)
+        %replayed_end = call @parse.get(%rows, %replayed_result, 2)
+        %result_rest = call @parse.get(%rows, %replayed_result, 4)
+        *%links = %result_rest
+        %replay_work, %replay_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 0, %next, %owner, %replayed_end)
+        if (%replay_work == %capacity) { return(1, %capacity) }
+      }
+      continue
+    }
+    if (%op == 6) {
+      %branch, %branch_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 0, %a, %owner, %pos)
+      if (%branch == %capacity) { return(1, %capacity) }
+    }
+    *%first = %pos
+    *%last = %pos
+    *%stride = 1
+    if ((%op == 1) | ((%op == 2) | (%op == 4))) {
+      if (%a >u %word_size) { return(2, %total) }
+      if (%b >u (%word_size - %a)) { return(2, %total) }
+      %word = ptradd %words, %a
+      if (%op == 1) {
+        %keyword_end = call @syntax.keyword(%count, %kinds, %spans, %text, %index, %pos, %word, %b)
+        if (%keyword_end == 0) { continue }
+        *%first = %keyword_end
+        *%last = %keyword_end
+      }
+      if (%op == 2) {
+        %matches = call @syntax.string(%count, %kinds, %spans, %text, %pos, %word, %b)
+        if (!%matches) { continue }
+        *%first = (%pos + 1)
+        *%last = (%pos + 1)
+      }
+      if (%op == 4) {
+        %blocked = call @syntax.excluded(%count, %kinds, %spans, %text, %index, %pos, %word, %b)
+        if %blocked { continue }
+      }
+    } else {
+      if (%op == 3) {
+        if (%a ≥u 14) { return(2, %total) }
+        %f, %l, %s = call @syntax.category(%count, %kinds, %spans, %text, %index, %pos, %a)
+        if (%s == 0) { continue }
+        *%first = %f
+        *%last = %l
+        *%stride = %s
+      } else {
+        if (%op == 5) {
+          if (%pos <u %count) {
+            %skip_end = call @syntax.get(%index, %pos, 1)
+            *%first = %skip_end
+            *%last = %skip_end
+          }
+        } else {
+          if (%op ≠ 6) { return(2, %total) }
+        }
+      }
+    }
+    while true {
+      %at = load iptr, %first
+      %end = load iptr, %last
+      %step = load iptr, %stride
+      %work, %work_new = call @parse.intern(%rows, %capacity, %buckets, %mask, %used, 0, %next, %owner, %at)
+      if (%work == %capacity) { return(1, %capacity) }
+      if (%at == %end) { break }
+      *%first = (%at + %step)
+    }
+  }
+}

@@ -1,11 +1,12 @@
 # Stage 2 implementation
 
 The scanner, delimiter reader, type/initializer/declaration/architecture-expression
-and pattern indexes, shared grammar terminals, instruction/terminator/header parsers, and Core body/program
-assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
-existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: continuation filtering, higher-stratum parsing, elaboration, evidence checking,
-and lowering remain to implement.
+and pattern indexes, shared grammar terminals and generalized recognizer,
+instruction/terminator/header parsers, and Core body/program assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+`lemmy1 → lemmy0-native → C99` path. `lemmy0-native` uses the compiled
+Stage-2 lexer; the lexer itself is built through the original seed `lemmy0`.
+There is no `lemmy2` compiler executable yet: continuation filtering, surface
+tree construction, elaboration, evidence checking, and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
 [executable demands](../../lemmyi/check/bootstrap_lemmy2_lexer.demand) compare
@@ -647,4 +648,74 @@ input limit, effects and CPU/wall guards; malformed lexical input exits 1.
 ```sh
 make build/lemmy2-terminals-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_terminals.demand
+```
+
+`parser.lemmy1` recognizes an immutable grammar instruction graph over token
+views indexed by `syntax.index`. `grammar.lemmy1` supplies the shared grammar's
+110 productions as a packed graph, with a readable production inventory.
+The [parser demands](../../lemmyi/check/bootstrap_lemmy2_parser.demand) compare
+complete endpoint sets with `eval_rule`, require a positive fixture for each
+production, and exercise ambiguity, nullable cycles, exhaustion, and reused
+storage. This is recognition: it neither builds a derivation tree nor chooses
+operator grouping; the [grouping finding](../../docs/findings/surface-operator-grouping-unspecified.md)
+remains unresolved.
+
+`@parse.run(count, kinds, spans, text, index, code, code_count, words,
+word_size, entry, begin, rows, capacity, buckets, bucket_count, ends)` returns
+`(status, used)`. Status 0 means recognition completed, possibly with no
+matches; 1 means the arena exhausted; 2 means invalid scalar configuration or
+a reachable malformed instruction. Discard partial output on nonzero status.
+`used` counts initialized arena rows. On success, the `count + 1` bytes in
+`ends` mark all accepted exclusive endpoints, including an empty prefix.
+
+The caller supplies disjoint writable storage: `capacity` aligned rows of six
+`iptr` words, `bucket_count` aligned `iptr` buckets, and `count + 1` endpoint
+bytes. Inputs are borrowed and disjoint from these buffers. All sizes and
+address calculations must fit the target address space; token tables and the
+terminal index must describe a valid view. Buckets must be a nonzero power of
+two and at least twice capacity. `begin` may equal count; entry must be below
+code_count, which cannot exceed 4096. Buffers can be reused for the next call.
+
+Arena IDs identify work, calls, continuations, and completed spans. Interning
+identical records closes nullable cycles; appending records also schedules
+work. Calls share results with existing and later continuations. All local
+scratch slots are outside loops. The pass has no allocation, recursive parser
+calls, mutable globals, or external interaction. Path endpoints are enumerated
+from terminal ranges. Ambiguous inputs can still require substantial arena
+storage; exhaustion is reported rather than returning an incomplete success.
+
+Each instruction is four little-endian bytes with fields
+`(op:3, a:12, b:5, next:12)` from least to most significant. Opcodes are return=0,
+keyword=1, exact string=2, category=3, exclusion=4, skip NLs=5, fork=6, call=7.
+Text instructions address `words[a:a+b]`; category uses the terminal category
+ID in `a`; fork visits `a` and `next`; call enters `a` and resumes at `next`.
+Return completes the current call. Exclusion advances without consuming when
+the token/dotted prefix does not match. Unused fields are ignored.
+
+The production adapter uses the terminal adapter's quoted-query protocol,
+where the query names a grammar production. It emits little-endian 64-bit
+words: token count, used records, endpoint count, then sorted endpoints.
+Unknown productions exit 2; engine failures exit 6; lexical errors exit 1.
+The synthetic-graph adapter instead takes code/word byte strings, entry,
+begin, capacity, bucket count, comma, and source; it emits engine status,
+used records, token count, endpoint count, and sorted endpoints. It runs the
+same call twice with reused buffers and requires matching status/count.
+Both adapters use the existing input and CPU/wall limits; their observations
+declare `Sys`, `Alloc`, and `Oom`. Neither applies continuation filtering.
+
+```sh
+make build/lemmy2-parser-quick build/lemmy2-parse-graph-quick
+./build/lemmy0-native --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_parser.demand
+```
+
+The grammar image has a maintenance-only regeneration path. The exporter
+reads `lemmy_grammar()` compiled from the normative demand; the Python script
+packs its graph and prints Lemmy source. Neither tool is needed by normal
+builds or parsing. To compare the checked-in image with a fresh regeneration:
+
+```sh
+make build/grammar-source
+./build/grammar-source > build/grammar-source.json
+python3 bootstrap/grammar-image.py < build/grammar-source.json > build/grammar-image.lemmy1
+cmp bootstrap/lemmy2/grammar.lemmy1 build/grammar-image.lemmy1
 ```
