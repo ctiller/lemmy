@@ -1184,3 +1184,49 @@ selects the whole term, and limits of `99999999` use its full allocation.
 The test adapter allocates eight nodes and sixteen edges per token including
 the sentinel, clamping explicit limits to those allocations. The library
 checks supplied capacities directly and does not depend on that allowance.
+
+### Selected surface-body graph
+
+`@body.prepare` and `@body.build` in `expressions.lemmy1` connect selected
+blocks, statements, and expressions through the same iterative queue. They
+borrow one completed grammar arena, including one for an enclosing definition;
+no child reparses its source. Only statement lists reached from the requested
+body become graph edges. Speculative block candidates inside proofs and form
+syntax are not traversed.
+
+Prepare with `(count, kinds, spans, text, mates, parents, index, rows, used,
+term_scratch, postfix_scratch, atom_scratch, scratch, blocks, statement_spans,
+statement_nodes, statement_parts)`. The first three scratch regions have the
+expression sizes above. The additional scratch has `12*(count+1)` words and
+is reused sequentially by the block and statement indexes. Supply `count+1`
+block, statement-span, and statement-node rows, and `8*(count+1)` statement-part
+rows, with their existing four-, two-, five-, and three-word layouts.
+
+Build with `(count, kinds, spans, text, mates, rows, index, term_scratch,
+postfix_scratch, atom_scratch, components, steps, arguments, blocks,
+statement_spans, statement_nodes, statement_parts, begin, end, nodes,
+node_capacity, parts, part_capacity)`. Bounds include the block's braces.
+Temporary and output storage has the expression sizes and disjointness rules;
+prepared block/statement indexes remain immutable across queries. Construction
+uses no heap allocation, external interaction, or recursive calls.
+
+Families 1–7 retain the expression representation. Family 8 is a block, kind 1
+(`list`), with role-1 (`statement`) edges. Family 9 is a statement and retains
+its component kind/role tags. Type, value, condition, invariant, decreases,
+iterable, predicate, and expression parts point to term nodes. Body and catch
+parts point to blocks; `otherwise` points to a block or an else-if statement.
+A store's pointer points to a postfix node. Assignment places, binders,
+handlers, proofs, gates, and forms remain opaque. A `with` expression's body
+points to a block in body queries; standalone expression queries retain their
+previous opaque body edge. Match arms still await their own constructor.
+
+Return statuses and output invalidation follow `@expression.build`. An
+ambiguous root returns 6 with zero counts; an ambiguous descendant remains a
+status-6 node without selected children. This is still syntax construction,
+not binding, effect checking, or elaboration.
+
+The [body graph demands](../../lemmyi/check/bootstrap_lemmy2_surface_bodies.demand)
+cover exact links, nested control flow and with expressions, opaque proof
+interiors, local ambiguity, enclosing-definition queries, capacity exhaustion,
+and flat/deep growth through effect-declared observers. The existing 100 ms
+frontend CPU guard remains unchanged; 20 ms remains the target.

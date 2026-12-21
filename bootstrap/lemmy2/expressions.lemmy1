@@ -1,4 +1,4 @@
-; Expression syntax graph over one completed grammar arena. Nodes are a forward
+; Expression and selected surface-body graphs over one completed grammar arena. Nodes are a forward
 ; work queue; edges retain component roles and half-open effective-token spans.
 ; This does not select operator grouping or elaborate opaque binders/signatures.
 struct ExpressionNode {
@@ -58,8 +58,9 @@ e:
 ; Roles belong to their node family. Term and atom roles are unchanged from
 ; their component constructors; only roles known to contain expressions queue
 ; children. Parameters, patterns, arms, handlers, and lowering remain opaque.
+; Body queries additionally connect with-expression blocks.
 fn @expression.components(%output : ptr, %components : ptr, %n : iptr,
-  %family : iptr, %kind : iptr) → (i1) {
+  %family : iptr, %kind : iptr, %bodies : i1) → (i1) {
 e:
   slot %cursor : iptr = 0
   while true {
@@ -82,6 +83,7 @@ e:
       if (%role == 6) { *%child_family = 2 }
       if (%role == 10) { *%child_family = 3 }
       if ((%kind == 24) & ((%role == 14) | (%role == 15))) { *%child_family = 1 }
+      if (%bodies & ((%kind == 26) & (%role == 17))) { *%child_family = 8 }
     }
     %child = load iptr, %child_family
     %stored = call @expression.edge(%output, %role, %begin, %end, %child, 0)
@@ -208,6 +210,77 @@ e:
   return(0, 1)
 }
 
+; Only selected lists become graph edges. Speculative block/statement rows in
+; the shared arena must not become children merely because they were indexed.
+fn @body.block(%output : ptr, %blocks : ptr, %statements : ptr,
+  %begin : iptr, %end : iptr) → (iptr) {
+e:
+  %last = call @block.field(%blocks, %begin, 0)
+  if (%last ≠ %end) { return(5) }
+  %status = call @block.field(%blocks, %begin, 3)
+  if (%status ≠ 0) { return(%status) }
+  %first = call @block.field(%blocks, %begin, 1)
+  %size = call @block.field(%blocks, %begin, 2)
+  slot %cursor : iptr = %first
+  slot %remaining : iptr = %size
+  while true {
+    %n = load iptr, %remaining
+    if (%n == 0) { return(0) }
+    %at = load iptr, %cursor
+    %row = elemptr [1 × SurfaceStatement], %statements, %at
+    %ep = fieldptr SurfaceStatement, %row, 0
+    %np = fieldptr SurfaceStatement, %row, 1
+    %after = load iptr, %ep
+    %next = load iptr, %np
+    %stored = call @expression.edge(%output, 1, %at, %after, 9, 0)
+    if (!%stored) { return(1) }
+    *%cursor = %next
+    *%remaining = (%n - 1)
+  }
+}
+
+; Statement parts retain their original roles. Lvalues, binders, handlers,
+; proof/gate and form syntax remain opaque; a store's pointer is a postfix.
+fn @body.statement(%output : ptr, %blocks : ptr, %nodes : ptr, %parts : ptr,
+  %begin : iptr, %end : iptr) → (iptr, iptr) {
+e:
+  %last = call @stmt.field(%nodes, %begin, 1)
+  if (%last ≠ %end) { return(5, 0) }
+  %status = call @stmt.field(%nodes, %begin, 2)
+  if (%status ≠ 0) { return(%status, 0) }
+  %kind = call @stmt.field(%nodes, %begin, 0)
+  %first = call @stmt.field(%nodes, %begin, 3)
+  %size = call @stmt.field(%nodes, %begin, 4)
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %size) { return(0, %kind) }
+    let %id : iptr = (%first + %i)
+    %row = elemptr [1 × StatementPart], %parts, %id
+    %rp = fieldptr StatementPart, %row, 0
+    %bp = fieldptr StatementPart, %row, 1
+    %ep = fieldptr StatementPart, %row, 2
+    %role = load iptr, %rp
+    %at = load iptr, %bp
+    %after = load iptr, %ep
+    slot %family : iptr = 0
+    if ((%role == 2) | (%role == 3)) { *%family = 1 }
+    if ((%role == 6) | ((%role ≥u 9) & (%role ≤u 11))) { *%family = 1 }
+    if ((%role == 15) | (%role == 18)) { *%family = 1 }
+    if ((%role == 4) & (%kind == 14)) { *%family = 2 }
+    if ((%role == 7) | (%role == 14)) { *%family = 8 }
+    if (%role == 8) {
+      %block_end = call @block.field(%blocks, %at, 0)
+      *%family = 9
+      if (%block_end == %after) { *%family = 8 }
+    }
+    %child = load iptr, %family
+    %stored = call @expression.edge(%output, %role, %at, %after, %child, 0)
+    if (!%stored) { return(1, 0) }
+    *%cursor = (%i + 1)
+  }
+}
+
 fn @expression.prepare(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
   %mates : ptr, %parents : ptr, %rows : ptr, %used : iptr,
   %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr) → () {
@@ -231,19 +304,27 @@ e:
 ; recursive construction calls, or heap allocations.
 ;
 ; Return (status, node_count, part_count): 0 constructed, 1 output exhausted,
-; 5 absent, 6 ambiguous root term. Failures return zero counts; discard output.
+; 5 absent, 6 ambiguous root. Internal root_family is 1 (term) or 8 (block). Failures return zero counts; discard output.
 ; A constructed graph may contain unresolved status-6 descendant nodes, whose
 ; kind/first/parts are zero. No alternatives are silently selected.
-fn @expression.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+fn @expression.graph(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
   %mates : ptr, %rows : ptr, %index : ptr,
   %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr,
   %components : ptr, %steps : ptr, %arguments : ptr,
   %begin : iptr, %end : iptr, %nodes : ptr, %node_capacity : iptr,
-  %parts : ptr, %part_capacity : iptr) → (iptr, iptr, iptr) {
+  %parts : ptr, %part_capacity : iptr, %root_family : iptr,
+  %blocks : ptr, %statement_spans : ptr, %statement_nodes : ptr,
+  %statement_parts : ptr) → (iptr, iptr, iptr) {
 e:
   if ((%begin ≥u %end) | (%end >u %count)) { return(5, 0, 0) }
-  %complete = call @term.has(%rows, %term_scratch, %begin, %end, 0)
-  if (!%complete) { return(5, 0, 0) }
+  if (%root_family == 1) {
+    %complete = call @term.has(%rows, %term_scratch, %begin, %end, 0)
+    if (!%complete) { return(5, 0, 0) }
+  } else {
+    %block_end = call @block.field(%blocks, %begin, 0)
+    if (%block_end ≠ %end) { return(5, 0, 0) }
+  }
+  let %bodies : i1 = (%root_family == 8)
   if (%node_capacity == 0) { return(1, 0, 0) }
   %output = alloca ExpressionOutput
   %output_nodesp = fieldptr ExpressionOutput, %output, 0
@@ -257,7 +338,7 @@ e:
   %node_countp = fieldptr ExpressionOutput, %output, 2
   %part_countp = fieldptr ExpressionOutput, %output, 5
   %root = elemptr [1 × ExpressionNode], %nodes, 0
-  %root.family = 1
+  %root.family = %root_family
   %root.kind = 0
   %root.begin = %begin
   %root.end = %end
@@ -288,7 +369,7 @@ e:
       *%status = %term_status
       *%kind = %term_kind
       if (%term_status == 0) {
-        %term_stored = call @expression.components(%output, %components, %term_n, 1, %term_kind)
+        %term_stored = call @expression.components(%output, %components, %term_n, 1, %term_kind, %bodies)
         *%stored = %term_stored
       }
     }
@@ -308,7 +389,7 @@ e:
       *%status = %atom_status
       *%kind = %atom_kind
       if (%atom_status == 0) {
-        %atom_stored = call @expression.components(%output, %components, %atom_n, 3, %atom_kind)
+        %atom_stored = call @expression.components(%output, %components, %atom_n, 3, %atom_kind, %bodies)
         *%stored = %atom_stored
       }
     }
@@ -343,6 +424,17 @@ e:
       *%status = %element_status
       *%kind = %element_kind
     }
+    if (%family == 8) {
+      %block_status = call @body.block(%output, %blocks, %statement_spans, %at, %last)
+      *%status = %block_status
+      *%kind = 1
+    }
+    if (%family == 9) {
+      %statement_status, %statement_kind = call @body.statement(%output,
+        %blocks, %statement_nodes, %statement_parts, %at, %last)
+      *%status = %statement_status
+      *%kind = %statement_kind
+    }
     %okay = load i1, %stored
     if (!%okay) { return(1, 0, 0) }
     %result = load iptr, %status
@@ -362,4 +454,56 @@ e:
     }
     *%cursor = (%id + 1)
   }
+}
+
+; Standalone expression queries preserve opaque block components.
+fn @expression.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %rows : ptr, %index : ptr,
+  %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr,
+  %components : ptr, %steps : ptr, %arguments : ptr,
+  %begin : iptr, %end : iptr, %nodes : ptr, %node_capacity : iptr,
+  %parts : ptr, %part_capacity : iptr) → (iptr, iptr, iptr) {
+e:
+  %status, %n, %p = call @expression.graph(%count, %kinds, %spans, %text,
+    %mates, %rows, %index, %term_scratch, %postfix_scratch, %atom_scratch,
+    %components, %steps, %arguments, %begin, %end, %nodes, %node_capacity,
+    %parts, %part_capacity, 1, null, null, null, null)
+  return(%status, %n, %p)
+}
+
+; Prepare once for many body queries in one completed arena. The block and
+; statement indexes borrow scratch sequentially (12 words per token+sentinel).
+fn @body.prepare(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %parents : ptr, %index : ptr, %rows : ptr, %used : iptr,
+  %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr,
+  %scratch : ptr, %blocks : ptr, %statement_spans : ptr,
+  %statement_nodes : ptr, %statement_parts : ptr) → () {
+e:
+  call @expression.prepare(%count, %kinds, %spans, %text, %mates, %parents,
+    %rows, %used, %term_scratch, %postfix_scratch, %atom_scratch)
+  %block_n = call @block.index(%count, %kinds, %spans, %text, %mates,
+    %parents, %index, %rows, %used, %scratch, %blocks, %statement_spans)
+  %statement_n, %part_n = call @stmt.index(%count, %kinds, %spans, %text,
+    %mates, %index, %rows, %used, %statement_spans, %scratch,
+    %statement_nodes, %statement_parts)
+  return()
+}
+
+; Same output and temporary storage as expression.build, with block=8 and
+; statement=9 families. Block kind/role 1 denotes list/statement respectively.
+; Body bounds include braces; a leading physical newline is outside the query.
+fn @body.build(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %rows : ptr, %index : ptr,
+  %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr,
+  %components : ptr, %steps : ptr, %arguments : ptr,
+  %blocks : ptr, %statement_spans : ptr, %statement_nodes : ptr,
+  %statement_parts : ptr, %begin : iptr, %end : iptr,
+  %nodes : ptr, %node_capacity : iptr, %parts : ptr, %part_capacity : iptr) → (iptr, iptr, iptr) {
+e:
+  %status, %n, %p = call @expression.graph(%count, %kinds, %spans, %text,
+    %mates, %rows, %index, %term_scratch, %postfix_scratch, %atom_scratch,
+    %components, %steps, %arguments, %begin, %end, %nodes, %node_capacity,
+    %parts, %part_capacity, 8, %blocks, %statement_spans, %statement_nodes,
+    %statement_parts)
+  return(%status, %n, %p)
 }
