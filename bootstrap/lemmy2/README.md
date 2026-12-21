@@ -1,9 +1,9 @@
 # Stage 2 implementation
 
 The scanner, delimiter reader, type/initializer/declaration indexes, and
-terminator parser start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
+instruction/terminator parsers start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
 existing `lemmy1 → lemmy0 → C99` path. There is no `lemmy2` compiler executable
-yet: function/body and higher-stratum parsing, elaboration, evidence checking,
+yet: block/function and higher-stratum parsing, elaboration, evidence checking,
 and lowering remain to implement.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
@@ -273,4 +273,56 @@ words: token count, tag, event count, then `(role, token ID)` pairs.
 ```sh
 make build/lemmy2-control-quick
 ./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_control.demand
+```
+
+`instructions.lemmy1` parses `.core_instr` with the same interval and storage
+contract as the terminator parser. `@ins.parse(count, kinds, spans, text,
+mates, types, inits, begin, limit, events)` returns `(shape, used)` or `(0, 0)`
+on failure; discard partial event bytes on failure. Capacity `limit - begin`
+records suffices. Inputs are preserved, output may be reused, and empty or
+out-of-bounds intervals fail before any buffer access.
+
+`instruction-tables.lemmy1` holds sorted opcode spellings, required result
+counts, and short syntax patterns. Shapes 1–40 follow the alternatives in
+`ssa_instr_body`; shapes 41 and 42 are direct and indirect calls. The opcode
+start event retains the particular operation within a shape. Known dotted
+names use a fixed 24-byte local buffer and binary lookup; `arch.a.b.c` is
+recognized separately so its identifier lengths are unrestricted. Dotted
+extensions obey the grammar's physical-line check and allow whitespace
+around the dot. The tables are implementation data, not a new grammar.
+
+Events are ordered, distinct token references. The instruction pass uses
+roles 1 (type), 2 (operand or constant), 4 (argument-list opener), and 7
+(symbol), plus:
+
+| Role | Token reference |
+| --- | --- |
+| 8 | Result SSA binder |
+| 9 | First opcode token |
+| 10 | Comparison, atomic, or prefetch qualifier |
+| 11 | Integer index, alignment, or scale literal |
+| 12 | Type-list opening parenthesis |
+| 13 | Shuffle-index opening bracket |
+| 14 | C ABI string |
+
+Type and argument lists retain their opening tokens even when empty. Existing
+mate links delimit them. Operand, type, and constant events point to indexed
+roots; shuffle indices must instead be unsigned integer tokens in a nonempty
+square or angle list. Only call instructions permit arbitrary result counts;
+overflow and compare-exchange require two, other result-producing operations
+one, and side-effect-only operations none. These are syntactic counts, not
+callee-signature checks. Type conformance, layout, ranges, name resolution,
+atomic ordering legality, and architecture availability remain semantic work.
+
+The pass has no external calls, recursive parsing, or per-node allocation.
+It uses fixed local scratch and skips the indexed spans of types and operands.
+The [instruction demands](../../lemmyi/check/bootstrap_lemmy2_instructions.demand)
+cover every opcode family and qualifier, retained events, rejection cases,
+long architecture identifiers, and deep/wide inputs. Its adapter has the same
+protocol, effects, limits, and rejection codes as the terminator adapter;
+the tag word carries the instruction shape.
+
+```sh
+make build/lemmy2-instructions-quick
+./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_instructions.demand
 ```

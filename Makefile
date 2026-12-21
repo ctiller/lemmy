@@ -46,7 +46,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_types.demand \
 	lemmyi/check/bootstrap_lemmy2_initializers.demand \
 	lemmyi/check/bootstrap_lemmy2_declarations.demand \
-	lemmyi/check/bootstrap_lemmy2_control.demand
+	lemmyi/check/bootstrap_lemmy2_control.demand \
+	lemmyi/check/bootstrap_lemmy2_instructions.demand
 
 .PHONY: all check check-streams clean
 
@@ -144,11 +145,21 @@ build/lemmy2-control.c: build/lemmy2-control.core build/lemmy0
 build/lemmy2-control-quick: bootstrap/check/lemmy2-control-budget.c bootstrap/check/cpu-budget.h build/lemmy2-control.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-control-budget.c build/lemmyi_gen.o -o $@
 
+build/lemmy2-instructions.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/types.lemmy1 bootstrap/lemmy2/initializers.lemmy1 bootstrap/lemmy2/control.lemmy1 bootstrap/lemmy2/instruction-tables.lemmy1 bootstrap/lemmy2/instructions.lemmy1 bootstrap/check/lemmy2-instructions.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/types.lemmy1 bootstrap/lemmy2/initializers.lemmy1 bootstrap/lemmy2/control.lemmy1 bootstrap/lemmy2/instruction-tables.lemmy1 bootstrap/lemmy2/instructions.lemmy1 bootstrap/check/lemmy2-instructions.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2-instructions.c: build/lemmy2-instructions.core build/lemmy0
+	./build/lemmy0 $< -o $@
+
+build/lemmy2-instructions-quick: bootstrap/check/lemmy2-instructions-budget.c bootstrap/check/cpu-budget.h build/lemmy2-instructions.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
+	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-instructions-budget.c build/lemmyi_gen.o -o $@
+
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
 
-check: all build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick
+check: all build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
 	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
 	./build/lemmy0 --check-demands

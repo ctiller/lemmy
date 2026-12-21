@@ -1,0 +1,395 @@
+; Parse one complete Core instruction interval using the grammar tables.
+; Events extend flow roles: result binder=8, opcode start=9, qualifier=10,
+; integer literal=11, type-list opener=12, shuffle-list opener=13, C ABI=14.
+; Shape zero means failure; partial event storage must then be discarded.
+
+fn @ins.span(%spans : ptr, %id : iptr, %field : iptr) → (iptr) {
+e:
+  let %offset : iptr = ((%id * 5) + %field)
+  %p = elemptr [1 × iptr], %spans, %offset
+  %value = load iptr, %p
+  return(%value)
+}
+
+fn @ins.compare(%left : ptr, %left_size : iptr, %right : ptr, %right_size : iptr) → (iptr) {
+e:
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if ((%i == %left_size) | (%i == %right_size)) { break }
+    %lp = ptradd %left, %i
+    %rp = ptradd %right, %i
+    %l = load i8, %lp
+    %r = load i8, %rp
+    if (%l <u %r) { return(-1) }
+    if (%l >u %r) { return(1) }
+    *%cursor = (%i + 1)
+  }
+  if (%left_size <u %right_size) { return(-1) }
+  if (%left_size >u %right_size) { return(1) }
+  return(0)
+}
+
+; A dotted extension requires a dot and an identifier on the first token's
+; physical line, exactly as scan_dotted_prefixes in the shared grammar.
+fn @ins.extension(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %id : iptr, %line : iptr) → (i1) {
+e:
+  let %next : iptr = (%id + 1)
+  if (%next ≥u %limit) { return(false) }
+  %dot_kind = call @token.kind(%kinds, %id)
+  %name_kind = call @token.kind(%kinds, %next)
+  if ((%dot_kind ≠ 10) | (%name_kind ≠ 0)) { return(false) }
+  %dot_word = addr @ins.dot
+  %dot = call @token.text(%spans, %text, %id, %dot_word, 1)
+  %next_line = call @ins.span(%spans, %next, 2)
+  return((%dot & (%next_line == %line)))
+}
+
+fn @ins.lookup(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %begin : iptr) → (iptr, iptr, iptr) {
+e:
+  if (%begin ≥u %limit) { return(0, 0, 0) }
+  %kind = call @token.kind(%kinds, %begin)
+  if (%kind ≠ 0) { return(0, 0, 0) }
+  %line = call @ins.span(%spans, %begin, 2)
+  %arch_word = addr @ins.arch
+  %arch = call @token.text(%spans, %text, %begin, %arch_word, 4)
+  slot %cursor : iptr = %begin
+  if %arch {
+    slot %segments : iptr = 0
+    while true {
+      %segment = load iptr, %segments
+      %at = load iptr, %cursor
+      if (%segment == 3) { return(40, 1, (%at + 1)) }
+      let %dot_id : iptr = (%at + 1)
+      %extends = call @ins.extension(%limit, %kinds, %spans, %text, %dot_id, %line)
+      if (!%extends) { return(0, 0, 0) }
+      *%cursor = (%at + 2)
+      *%segments = (%segment + 1)
+    }
+  }
+  ; Known opcodes fit this fixed scratch buffer. Architecture identifiers do
+  ; not pass through it and have no corresponding spelling-length limit.
+  %buffer = alloca [24 × i8]
+  slot %written : iptr = 0
+  slot %byte_cursor : iptr = 0
+  while true {
+    %id = load iptr, %cursor
+    %n = load iptr, %written
+    %length = call @ins.span(%spans, %id, 4)
+    let %total : iptr = (%n + %length)
+    if (%total >u 24) { return(0, 0, 0) }
+    %offset = call @ins.span(%spans, %id, 3)
+    *%byte_cursor = 0
+    while true {
+      %j = load iptr, %byte_cursor
+      if (%j == %length) { break }
+      let %from : iptr = (%offset + %j)
+      let %to : iptr = (%n + %j)
+      %src = ptradd %text, %from
+      %dst = ptradd %buffer, %to
+      %b = load i8, %src
+      store i8 %b, %dst
+      *%byte_cursor = (%j + 1)
+    }
+    *%written = %total
+    let %next : iptr = (%id + 1)
+    *%cursor = %next
+    %more = call @ins.extension(%limit, %kinds, %spans, %text, %next, %line)
+    if (!%more) { break }
+    if (%total == 24) { return(0, 0, 0) }
+    %dp = ptradd %buffer, %total
+    store i8 46, %dp
+    *%written = (%total + 1)
+    *%cursor = (%next + 1)
+  }
+  %size = load iptr, %written
+  %end = load iptr, %cursor
+  %table = addr @ins.opcodes
+  slot %low : iptr = 0
+  slot %high : iptr = 133
+  while true {
+    %lo = load iptr, %low
+    %hi = load iptr, %high
+    if (%lo == %hi) { return(0, 0, 0) }
+    let %mid : iptr = ((%lo + %hi) /u 2)
+    %row = elemptr [133 × {[24 × i8], iptr, iptr, iptr}], %table, %mid
+    %word = fieldptr {[24 × i8], iptr, iptr, iptr}, %row, 0
+    %lp = fieldptr {[24 × i8], iptr, iptr, iptr}, %row, 1
+    %word_size = load iptr, %lp
+    %order = call @ins.compare(%buffer, %size, %word, %word_size)
+    if (%order == 0) {
+      %sp = fieldptr {[24 × i8], iptr, iptr, iptr}, %row, 2
+      %ap = fieldptr {[24 × i8], iptr, iptr, iptr}, %row, 3
+      %shape = load iptr, %sp
+      %arity = load iptr, %ap
+      return(%shape, %arity, %end)
+    }
+    if (%order <s 0) { *%high = %mid } else { *%low = (%mid + 1) }
+  }
+}
+
+fn @ins.choice(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %id : iptr, %mask : iptr) → (i1) {
+e:
+  if (%id ≥u %limit) { return(false) }
+  %kind = call @token.kind(%kinds, %id)
+  if (%kind ≠ 0) { return(false) }
+  %table = addr @ins.choices
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == 42) { return(false) }
+    %row = elemptr [42 × {[8 × i8], iptr, iptr}], %table, %i
+    %mp = fieldptr {[8 × i8], iptr, iptr}, %row, 2
+    %flags = load iptr, %mp
+    if ((%flags & %mask) ≠ 0) {
+      %word = fieldptr {[8 × i8], iptr, iptr}, %row, 0
+      %lp = fieldptr {[8 × i8], iptr, iptr}, %row, 1
+      %size = load iptr, %lp
+      %same = call @token.text(%spans, %text, %id, %word, %size)
+      if %same { return(true) }
+    }
+    *%cursor = (%i + 1)
+  }
+}
+
+; mode 1 is a possibly empty parenthesized type list; mode 2 is a nonempty
+; square/angle shuffle-index list. Arguments use the shared flow helper.
+fn @ins.list(%limit : iptr, %kinds : ptr, %spans : ptr, %text : ptr, %mates : ptr,
+  %types : ptr, %mode : iptr, %open : iptr, %events : ptr, %used : iptr) → (iptr, iptr) {
+e:
+  if (%open ≥u %limit) { return(0, %used) }
+  %delim = call @read.delimiter(%kinds, %spans, %text, %open)
+  if (%mode == 1) {
+    if (%delim ≠ 1) { return(0, %used) }
+  } else {
+    if ((%delim ≠ 3) & (%delim ≠ 7)) { return(0, %used) }
+  }
+  %close = call @token.mate(%mates, %open)
+  if (%close ≥u %limit) { return(0, %used) }
+  let %start : iptr = (%open + 1)
+  if ((%mode == 2) & (%start == %close)) { return(0, %used) }
+  let %list_role : iptr = (11 + %mode)
+  %more = call @flow.event(%events, %used, %list_role, %open)
+  slot %written : iptr = %more
+  slot %cursor : iptr = %start
+  slot %after : iptr = 0
+  slot %role : iptr = 0
+  %comma_word = addr @flow.comma
+  while true {
+    %id = load iptr, %cursor
+    %n = load iptr, %written
+    if (%id == %close) { return((%close + 1), %n) }
+    if (%mode == 1) {
+      %end = call @type.get(%types, %id, 0)
+      if ((%end ≤u %id) | (%end >u %close)) { return(0, %n) }
+      *%after = %end
+      *%role = 1
+    } else {
+      %kind = call @token.kind(%kinds, %id)
+      if (%kind ≠ 6) { return(0, %n) }
+      *%after = (%id + 1)
+      *%role = 11
+    }
+    %r = load iptr, %role
+    %total = call @flow.event(%events, %n, %r, %id)
+    *%written = %total
+    %next = load iptr, %after
+    if (%next == %close) { return((%close + 1), %total) }
+    %comma = call @token.word(%close, %kinds, %spans, %text, %next, %comma_word, 1)
+    if ((!%comma) | ((%next + 1) == %close)) { return(0, %total) }
+    *%cursor = (%next + 1)
+  }
+}
+
+fn @ins.parse(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %mates : ptr, %types : ptr, %inits : ptr, %begin : iptr, %limit : iptr,
+  %events : ptr) → (iptr, iptr) {
+e:
+  if ((%limit >u %count) | (%begin ≥u %limit)) { return(0, 0) }
+  %comma_word = addr @flow.comma
+  %equal_word = addr @ins.equal
+  slot %cursor : iptr = %begin
+  slot %written : iptr = 0
+  slot %binders : iptr = 0
+  %first_kind = call @token.kind(%kinds, %begin)
+  if (%first_kind == 1) {
+    while true {
+      %binder = load iptr, %cursor
+      if (%binder ≥u %limit) { return(0, 0) }
+      %binder_kind = call @token.kind(%kinds, %binder)
+      if (%binder_kind ≠ 1) { return(0, 0) }
+      %binder_used = load iptr, %written
+      %with_binder = call @flow.event(%events, %binder_used, 8, %binder)
+      *%written = %with_binder
+      %nb = load iptr, %binders
+      *%binders = (%nb + 1)
+      let %separator : iptr = (%binder + 1)
+      %equal = call @token.word(%limit, %kinds, %spans, %text, %separator, %equal_word, 1)
+      *%cursor = (%separator + 1)
+      if %equal { break }
+      %binder_comma = call @token.word(%limit, %kinds, %spans, %text, %separator, %comma_word, 1)
+      if (!%binder_comma) { return(0, 0) }
+    }
+  }
+  %opcode = load iptr, %cursor
+  %shape, %arity, %body = call @ins.lookup(%limit, %kinds, %spans, %text, %opcode)
+  if (%shape == 0) { return(0, 0) }
+  %results = load iptr, %binders
+  if ((%arity ≠ 255) & (%arity ≠ %results)) { return(0, 0) }
+  %initial_used = load iptr, %written
+  %with_opcode = call @flow.event(%events, %initial_used, 9, %opcode)
+  *%written = %with_opcode
+  *%cursor = %body
+  %patterns = addr @ins.patterns
+  let %shape_index : iptr = (%shape - 1)
+  %pattern_row = elemptr [42 × {[12 × i8], iptr}], %patterns, %shape_index
+  %pattern = fieldptr {[12 × i8], iptr}, %pattern_row, 0
+  %sizep = fieldptr {[12 × i8], iptr}, %pattern_row, 1
+  %size = load iptr, %sizep
+  slot %step : iptr = 0
+  slot %after : iptr = 0
+  slot %role : iptr = 0
+  slot %mask : iptr = 0
+  slot %optional_ok : i1 = false
+  slot %list_mode : iptr = 0
+  while true {
+    %index = load iptr, %step
+    %id = load iptr, %cursor
+    %used = load iptr, %written
+    if (%index == %size) {
+      if (%id == %limit) { return(%shape, %used) }
+      return(0, 0)
+    }
+    %atom_p = ptradd %pattern, %index
+    %atom = load i8, %atom_p
+    *%step = (%index + 1)
+    ; Required and optional commas.
+    if ((%atom == 44) | (%atom == 59)) {
+      %comma = call @token.word(%limit, %kinds, %spans, %text, %id, %comma_word, 1)
+      if %comma { *%cursor = (%id + 1) } else {
+        if (%atom == 44) { return(0, 0) }
+      }
+      continue
+    }
+    ; Optional alignment/scale suffix, including its leading comma.
+    if ((%atom == 97) | (%atom == 122)) {
+      %has_suffix = call @token.word(%limit, %kinds, %spans, %text, %id, %comma_word, 1)
+      if (!%has_suffix) { continue }
+      let %keyword_id : iptr = (%id + 1)
+      let %literal_id : iptr = (%id + 2)
+      if (%literal_id ≥u %limit) { return(0, 0) }
+      if (%atom == 97) {
+        %align_word = addr @ins.align
+        %align_ok = call @token.word(%limit, %kinds, %spans, %text, %keyword_id, %align_word, 5)
+        *%optional_ok = %align_ok
+      } else {
+        %scale_word = addr @ins.scale
+        %scale_ok = call @token.word(%limit, %kinds, %spans, %text, %keyword_id, %scale_word, 5)
+        *%optional_ok = %scale_ok
+      }
+      %suffix_ok = load i1, %optional_ok
+      %literal_kind = call @token.kind(%kinds, %literal_id)
+      if ((!%suffix_ok) | (%literal_kind ≠ 6)) { return(0, 0) }
+      %with_literal = call @flow.event(%events, %used, 11, %literal_id)
+      *%written = %with_literal
+      *%cursor = (%literal_id + 1)
+      continue
+    }
+    ; Optional ABI uses decoded string content, not keyword matching.
+    if (%atom == 67) {
+      if (%id == %limit) { continue }
+      %abi_kind = call @token.kind(%kinds, %id)
+      if (%abi_kind ≠ 8) { continue }
+      %abi_word = addr @ins.abi
+      %abi_ok = call @token.text(%spans, %text, %id, %abi_word, 1)
+      if (!%abi_ok) { return(0, 0) }
+      %with_abi = call @flow.event(%events, %used, 14, %id)
+      *%written = %with_abi
+      *%cursor = (%id + 1)
+      continue
+    }
+    if (%atom == 65) {
+      %args_end, %args_used = call @flow.arguments(%limit, %kinds, %spans, %text, %mates, %inits, %id, %events, %used)
+      if (%args_end == 0) { return(0, 0) }
+      *%cursor = %args_end
+      *%written = %args_used
+      continue
+    }
+    if ((%atom == 84) | (%atom == 72)) {
+      *%list_mode = 1
+      if (%atom == 72) { *%list_mode = 2 }
+      %mode = load iptr, %list_mode
+      %list_end, %list_used = call @ins.list(%limit, %kinds, %spans, %text, %mates, %types, %mode, %id, %events, %used)
+      if (%list_end == 0) { return(0, 0) }
+      *%cursor = %list_end
+      *%written = %list_used
+      continue
+    }
+    if (%id ≥u %limit) { return(0, 0) }
+    if (%atom == 62) {
+      %to_word = addr @ins.to
+      %to_ok = call @token.word(%limit, %kinds, %spans, %text, %id, %to_word, 2)
+      if (!%to_ok) { return(0, 0) }
+      *%cursor = (%id + 1)
+      continue
+    }
+    if (%atom == 94) {
+      %arrow_word = addr @ins.arrow
+      %arrow_ok = call @token.word(%limit, %kinds, %spans, %text, %id, %arrow_word, 3)
+      if (!%arrow_ok) { return(0, 0) }
+      *%cursor = (%id + 1)
+      continue
+    }
+    if (%atom == 116) {
+      %type_end = call @type.get(%types, %id, 0)
+      if ((%type_end ≤u %id) | (%type_end >u %limit)) { return(0, 0) }
+      *%after = %type_end
+      *%role = 1
+    } else {
+      if (%atom == 111) {
+        %operand_end = call @flow.operand(%limit, %kinds, %inits, %id)
+        if (%operand_end == 0) { return(0, 0) }
+        *%after = %operand_end
+        *%role = 2
+      } else {
+        if (%atom == 99) {
+          %constant_end = call @init.get(%inits, %id, 0)
+          %constant = call @init.get(%inits, %id, 4)
+          if (((%constant_end ≤u %id) | (%constant_end >u %limit)) | (%constant ≠ 1)) { return(0, 0) }
+          *%after = %constant_end
+          *%role = 2
+        } else {
+          *%after = (%id + 1)
+          if (%atom == 115) {
+            %symbol_kind = call @token.kind(%kinds, %id)
+            if (%symbol_kind ≠ 2) { return(0, 0) }
+            *%role = 7
+          } else {
+            if (%atom == 105) {
+              %int_kind = call @token.kind(%kinds, %id)
+              if (%int_kind ≠ 6) { return(0, 0) }
+              *%role = 11
+            } else {
+              *%mask = 0
+              if (%atom == 73) { *%mask = 1 }
+              if (%atom == 70) { *%mask = 2 }
+              if (%atom == 77) { *%mask = 4 }
+              if (%atom == 82) { *%mask = 8 }
+              if (%atom == 80) { *%mask = 16 }
+              if (%atom == 76) { *%mask = 32 }
+              %flags = load iptr, %mask
+              %choice_ok = call @ins.choice(%limit, %kinds, %spans, %text, %id, %flags)
+              if (!%choice_ok) { return(0, 0) }
+              *%role = 10
+            }
+          }
+        }
+      }
+    }
+    %r = load iptr, %role
+    %end = load iptr, %after
+    %total = call @flow.event(%events, %used, %r, %id)
+    *%written = %total
+    *%cursor = %end
+  }
+}

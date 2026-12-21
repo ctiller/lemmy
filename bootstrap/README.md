@@ -50,7 +50,7 @@ and contiguous dotted symbol names. The unresolved
 is recorded separately.
 
 The [Stage-2 frontend](lemmy2/README.md) has a scanner, delimiter reader, and
-type, initializer, and global/extern syntax indexes authored in `.lemmy1`,
+type, initializer, and global/extern indexes plus instruction/terminator parsers authored in `.lemmy1`,
 built through this rung. Separate demands check lexical agreement, balanced trees, source spans,
 syntax prefixes and child links over stable token IDs.
 The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
