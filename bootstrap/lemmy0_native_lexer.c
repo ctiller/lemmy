@@ -1,13 +1,94 @@
-/* Internal bridge from the compiled Lemmy lexer to the seed's token values.
-   No source spelling or lexical decisions are implemented here. */
+/* Internal bridge from the compiled Lemmy frontend to seed token values.
+   Source-language decisions remain in the compiled Lemmy passes. */
 #define LEM_CORE_EMBEDDED
+#ifdef LEM_NATIVE_FRONTEND
+#include "build/lemmy2-frontend-library.c"
+#else
 #include "build/lemmy2-lexer-library.c"
+#endif
 
 void lem_native_lexer_init(void) {
   c99_init_program();
 }
 
-LemVal lem_native_lexer(const char *source, size_t length) {
+#ifdef LEM_NATIVE_FRONTEND
+/* Scratch buffers live for one source. Registration makes the generated
+   Core memory checks use exactly those lifetimes and bounds. */
+typedef struct { void *bytes; size_t registration; } NativeScratch;
+static NativeScratch native_scratch(size_t bytes) {
+  NativeScratch s;
+  s.bytes = malloc(bytes ? bytes : 1u);
+  if (!s.bytes || !c99_try_reg_alloc_at((uint64_t)(uintptr_t)s.bytes,
+      (uint8_t *)s.bytes, bytes, NULL, 1, 0, &s.registration)) {
+    fprintf(stderr, "lemmy0: cannot allocate native frontend storage\n");
+    exit(2);
+  }
+  return s;
+}
+static void native_scratch_free(NativeScratch s) {
+  c99_allocs[s.registration].live = 0;
+  free(s.bytes);
+}
+static uint64_t native_address(NativeScratch s) { return (uint64_t)(uintptr_t)s.bytes; }
+static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint64_t text, int *accepted) {
+  NativeScratch stack = native_scratch(count), selected = native_scratch(count * 8u);
+  NativeScratch index, ends, rows, buckets;
+  uint64_t args[16], result[4], grammar[4];
+  size_t n, capacity = 4096u, bucket_count = 8192u;
+  args[0] = count; args[1] = tags; args[2] = spans; args[3] = text;
+  args[4] = native_address(stack); args[5] = native_address(selected);
+  nfn_continue_2eselect(args, result);
+  if (result[0] > count) { fprintf(stderr, "lemmy0: invalid native token selection\n"); exit(2); }
+  n = (size_t)result[0];
+  args[0] = n; args[1] = native_address(selected); args[2] = tags;
+  args[3] = spans; args[4] = tags; args[5] = spans;
+  nfn_continue_2ecopy(args, result);
+  native_scratch_free(stack); native_scratch_free(selected);
+  index = native_scratch(n * 16u); ends = native_scratch(n + 1u);
+  args[0] = n; args[1] = tags; args[2] = spans; args[3] = text;
+  args[4] = native_address(index);
+  nfn_syntax_2eindex(args, result);
+  nfn_grammar_2eimage(args, grammar);
+  /* Resolve the entry through the image's production table. */
+  {
+    static const char name[] = "core_program";
+    size_t registration;
+    if (!c99_try_reg_alloc_at((uint64_t)(uintptr_t)name, (uint8_t *)name,
+        sizeof(name) - 1u, NULL, 0, 0, &registration)) exit(2);
+    args[0] = (uint64_t)(uintptr_t)name; args[1] = sizeof(name) - 1u;
+    nfn_grammar_2efind(args, result);
+    c99_allocs[registration].live = 0;
+  }
+  args[0] = n; args[1] = tags; args[2] = spans; args[3] = text;
+  args[4] = native_address(index); args[5] = grammar[0]; args[6] = grammar[1];
+  args[7] = grammar[2]; args[8] = grammar[3]; args[9] = result[0]; args[10] = 0;
+  /* Start near the token workload, then retry on explicit arena exhaustion. */
+  while (capacity < n * 32u && capacity <= SIZE_MAX / 128u) {
+    capacity *= 2u; bucket_count *= 2u;
+  }
+  for (;;) {
+    if (capacity > SIZE_MAX / 48u || bucket_count > SIZE_MAX / 8u) {
+      fprintf(stderr, "lemmy0: native parser storage exceeds address space\n"); exit(2);
+    }
+    rows = native_scratch(capacity * 48u); buckets = native_scratch(bucket_count * 8u);
+    args[11] = native_address(rows); args[12] = capacity;
+    args[13] = native_address(buckets); args[14] = bucket_count; args[15] = native_address(ends);
+    nfn_parse_2erun(args, result);
+    native_scratch_free(rows); native_scratch_free(buckets);
+    if (result[0] != 1u) break;
+    if (capacity > SIZE_MAX / 96u || bucket_count > SIZE_MAX / 16u) {
+      fprintf(stderr, "lemmy0: native parser storage exceeds address space\n"); exit(2);
+    }
+    capacity *= 2u; bucket_count *= 2u;
+  }
+  if (result[0] != 0u) { fprintf(stderr, "lemmy0: invalid native grammar image\n"); exit(2); }
+  *accepted = ((const uint8_t *)ends.bytes)[n] != 0;
+  native_scratch_free(index); native_scratch_free(ends);
+  return n;
+}
+#endif
+
+static LemVal native_source_tokens(const char *source, size_t length, int *accepted) {
   static const char *const kinds[] = {
     "TokKind.Ident", "TokKind.SsaName", "TokKind.SymName",
     "TokKind.MetaName", "TokKind.SymbolLit", "TokKind.HashPin",
@@ -37,6 +118,11 @@ LemVal lem_native_lexer(const char *source, size_t length) {
   nfn_lex_2escan(args, result);
   if (result[0] != UINT64_MAX) {
     if (result[0] > length) goto invalid;
+#ifdef LEM_NATIVE_FRONTEND
+    if (accepted) result[0] = native_effective((size_t)result[0], args[2], args[3], args[4], accepted);
+#else
+    (void)accepted;
+#endif
     tokens = lem_mk_list((size_t)result[0], NULL);
     fields[0] = lem_intern_sym("kind");
     fields[1] = lem_intern_sym("text");
@@ -67,3 +153,13 @@ oom:
   fprintf(stderr, "lemmy0: cannot allocate native lexer storage\n");
   exit(2);
 }
+
+LemVal lem_native_lexer(const char *source, size_t length) {
+  return native_source_tokens(source, length, NULL);
+}
+#ifdef LEM_NATIVE_FRONTEND
+LemVal lem_native_frontend(const char *source, size_t length, int *accepted) {
+  *accepted = 0;
+  return native_source_tokens(source, length, accepted);
+}
+#endif

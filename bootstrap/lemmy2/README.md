@@ -3,8 +3,11 @@
 The scanner, continuation filter, delimiter reader, type/initializer/declaration/architecture-expression
 and pattern indexes, shared grammar terminals and generalized recognizer,
 instruction/terminator/header parsers, and Core body/program assembly start the frontend specified in [§8.4](../../docs/spec/08-codebase-and-bootstrap.md). It is compiled by the
-`lemmy1 → lemmy0-native → C99` path. `lemmy0-native` uses the compiled
-Stage-2 lexer; the lexer itself is built through the original seed `lemmy0`.
+`lemmy1 → lemmy0-front → C99` path. The original seed `lemmy0` builds the
+lexer for `lemmy0-native`, which builds the frontend library for `lemmy0-front`.
+The latter uses compiled Lemmy lexing, continuation filtering, terminal
+indexing, and grammar recognition during Core compilation. The C AST reader
+and normative semantic validator remain in place.
 There is no `lemmy2` compiler executable yet: surface tree construction,
 elaboration, evidence checking, and lowering remain to implement.
 
@@ -686,8 +689,13 @@ storage; exhaustion is reported rather than returning an incomplete success.
 Each instruction is four little-endian bytes with fields
 `(op:3, a:12, b:5, next:12)` from least to most significant. Opcodes are return=0,
 keyword=1, exact string=2, category=3, exclusion=4, skip NLs=5, fork=6, call=7.
-Text instructions address `words[a:a+b]`; category uses the terminal category
-ID in `a`; fork visits `a` and `next`; call enters `a` and resumes at `next`.
+Text instructions address `words[a:a+b]`. Category values `a < 14` use
+the terminal category ID; 14–15 remain invalid. A category instruction with
+`a ≥ 16` matches a set of `b` keywords at byte offset `a - 16`: each member
+has a one-byte nonzero length followed by that many bytes. The set must have
+1–31 members, all in bounds. Every matching keyword endpoint is scheduled,
+including different dotted prefixes; a malformed member invalidates output.
+Fork visits `a` and `next`; call enters `a` and resumes at `next`.
 Return completes the current call. Exclusion advances without consuming when
 the token/dotted prefix does not match. Unused fields are ignored.
 
@@ -767,3 +775,26 @@ a compiler CLI.
 make build/lemmy2-continuations-quick build/lemmy2-parser-quick
 ./build/lemmy0-native --check-demands --demand-file lemmyi/check/bootstrap_lemmy2_continuations.demand
 ```
+
+
+`lemmy0-front` calls the same frontend passes as the guarded adapters. Its
+C bridge supplies storage, converts effective tokens to the seed's values,
+and checks the complete `.core_program` endpoint. Source buffers and parser
+scratch are registered for Core bounds checks and released after each call;
+parser arena exhaustion grows storage and retries rather than rejecting
+valid syntax at a fixed test-adapter limit. Image metadata is initialized
+before the seed takes arena marks, so repeated compilation retains it.
+The raw-lexer observation still bypasses filtering and recognition.
+
+[`bootstrap_native_frontend.demand`](../../lemmyi/check/bootstrap_native_frontend.demand)
+observes the actual compiler frontend, compares token views and grammar
+acceptance, retains results across repeated calls, and checks that semantic
+validation still rejects incorrect result types. A 4,096-line comment-run
+translation must finish inside the 100 ms CPU guard; the previous compiler
+path exhausted its 250 ms guard. Small workloads target 20 ms. Large
+frontend translations remain substantially above that target.
+
+The grammar image generator factors identical alternative prefixes and
+packs keyword choices into sets. This shares recognition work without choosing a derivation or
+changing the normative production inventory. Normal compilation uses the
+checked-in image; regeneration remains a maintenance step.

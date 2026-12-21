@@ -21,7 +21,10 @@ static LemVal core_translation_observe(LemVal source, int mode) {
   ok = fwrite(source.v.str.data, 1u, source.v.str.len, fp) == source.v.str.len;
   if (fclose(fp) != 0) ok = 0;
   if (!ok) return lem_mk_bool(0);
-  return lem_mk_bool(system(mode == 3
+  return lem_mk_bool(system(mode == 4
+      ? "./build/lemmy0-front-quick build/_tmp_speed.core "
+        "-o build/_tmp_speed.c > build/_tmp_speed.log 2>&1"
+      : mode == 3
       ? "./build/lemmy0-native-quick build/_tmp_speed.core "
         "-o build/_tmp_speed.c > build/_tmp_speed.log 2>&1"
       : mode == 2
@@ -82,6 +85,10 @@ LemVal lem_demand_fn_core_translation_sanitized(LemVal source) {
 
 LemVal lem_demand_fn_core_translation_native(LemVal source) {
   return core_translation_observe(source, 3);
+}
+
+LemVal lem_demand_fn_core_translation_frontend(LemVal source) {
+  return core_translation_observe(source, 4);
 }
 
 #endif

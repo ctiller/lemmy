@@ -12,6 +12,10 @@ void lem_native_lexer_init(void);
 LemVal lem_native_lexer(const char *source, size_t length);
 #endif
 
+#ifdef LEM_NATIVE_FRONTEND
+LemVal lem_native_frontend(const char *source, size_t length, int *accepted);
+#endif
+
 #include <ctype.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -815,6 +819,7 @@ static void cl_push(CoreLex *cl, CTokKind k, const char *s, size_t n, int line) 
 /* Token-input counterpart of accepts_grammar in lemmyi/grammar.demand.
    Keep grammar closure, fuel, start position, and complete-input acceptance;
    all recognition still runs through the compiled normative evaluator. */
+#ifndef LEM_NATIVE_FRONTEND
 static int core_tokens_accepted(LemVal toks) {
   LemVal prods = lem_fn_lemmy_grammar(), pmap = lem_map_empty();
   LemVal start = lem_mk_sym("core_program"), rule, fuel, ends;
@@ -833,6 +838,8 @@ static int core_tokens_accepted(LemVal toks) {
   return 0;
 }
 
+#endif
+
 /* The demand lexer owns token spelling and string decoding. This adapter only
    packs dotted opcodes and signed literals for the existing Core AST reader. */
 static LemVal bootstrap_source_tokens(const char *src, size_t n) {
@@ -850,9 +857,33 @@ LemVal lem_demand_fn_bootstrap_source_tokens(LemVal source) {
   return bootstrap_source_tokens(source.v.str.data, source.v.str.len);
 }
 
+static LemVal bootstrap_core_frontend(const char *src, size_t n, int *accepted) {
+#ifdef LEM_NATIVE_FRONTEND
+  return lem_native_frontend(src, n, accepted);
+#else
+  LemVal parsed = bootstrap_source_tokens(src, n);
+  *accepted = 0;
+  if (strcmp(lem_sym_str(parsed.v.en->var_sym), "some") == 0) {
+    LemVal toks = lem_fn_filter_effective_newlines(parsed.v.en->args[0]);
+    *accepted = core_tokens_accepted(toks);
+    return lem_mk_some(toks);
+  }
+  return parsed;
+#endif
+}
+
+LemVal lem_demand_fn_bootstrap_core_frontend(LemVal source) {
+  int accepted;
+  LemVal result[2];
+  result[0] = bootstrap_core_frontend(source.v.str.data, source.v.str.len, &accepted);
+  result[1] = lem_mk_bool(accepted);
+  return lem_mk_tuple(2u, result);
+}
+
 static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *cl) {
   LemArenaMark mark = lem_arena_mark();
-  LemVal parsed = bootstrap_source_tokens(src, n), toks;
+  int accepted;
+  LemVal parsed = bootstrap_core_frontend(src, n, &accepted), toks;
   size_t i, out;
   cl->file = label;
   if (strcmp(lem_sym_str(parsed.v.en->var_sym), "some") != 0) {
@@ -861,8 +892,8 @@ static void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *
     fprintf(stderr, "%s: invalid token spelling\n", label);
     exit(1);
   }
-  toks = lem_fn_filter_effective_newlines(parsed.v.en->args[0]);
-  if (!core_tokens_accepted(toks)) {
+  toks = parsed.v.en->args[0];
+  if (!accepted) {
     lem_arena_reset(mark);
     if (cl->trap_errors) longjmp(cl->err_jmp, 1);
     fprintf(stderr, "lemmy0: syntax rejected by lemmyi grammar in %s\n", label);
@@ -3652,6 +3683,8 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_core_translation_sanitized(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_native(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_source_tokens(LemVal s) { (void)s; return lem_mk_none(); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_bootstrap_core_frontend(LemVal s) { (void)s; return lem_mk_unit(); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_core_translation_frontend(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1_quick(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_scan_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_read_lemmy2(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");

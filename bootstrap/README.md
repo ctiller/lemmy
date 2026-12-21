@@ -1,7 +1,9 @@
 # Bootstrap implementation
 
 `make` builds the seed demand compiler, `lemmy0`, and the current partial
-`lemmy1`, plus `lemmy0-native` with the compiled Lemmy lexer. The bootstrap stages and their required language features are
+`lemmy1`, plus `lemmy0-native` with the compiled Lemmy lexer and
+`lemmy0-front` with compiled Lemmy lexing, continuation filtering, and grammar
+recognition. The bootstrap stages and their required language features are
 specified in [the bootstrap chapter](../docs/spec/08-codebase-and-bootstrap.md).
 
 The current `lemmy1` lowers integer `let` and `slot` declarations initialized

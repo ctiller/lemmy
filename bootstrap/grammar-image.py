@@ -13,6 +13,7 @@ entries = {name: i + 1 for i, name in enumerate(G)}
 rows = [(0, 0, 0, 0)] + [None] * len(G)
 words = bytearray()
 spellings = {}
+word_sets = {}
 cache = {}
 
 def word(s):
@@ -47,7 +48,22 @@ def emit(r, end):
     if tag == 'Ref':
         return add((7, entries[r[1]], 0, end))
     if tag == 'KwIn':
-        return emit(['RuleExpr.Alt', [['RuleExpr.Kw', w] for w in r[1]]], end)
+        branches = []
+        for i in range(0, len(r[1]), 31):
+            group = tuple(r[1][i:i + 31])
+            if group not in word_sets:
+                word_sets[group] = len(words)
+                for spelling in group:
+                    encoded = spelling.encode()
+                    if not 1 <= len(encoded) <= 255:
+                        raise ValueError('keyword set member length')
+                    words.append(len(encoded))
+                    words.extend(encoded)
+            branches.append(add((3, 16 + word_sets[group], len(group), end)))
+        out = branches[-1]
+        for branch in reversed(branches[:-1]):
+            out = add((6, branch, 0, out))
+        return out
     if tag == 'NotKw':
         out = emit(r[2], end)
         for w in reversed(r[1]):
@@ -63,7 +79,29 @@ def emit(r, end):
             out = emit(x, out)
         return out
     if tag == 'Alt':
-        alts = [emit(x, end) for x in r[1]]
+        # Factor identical sequence prefixes without selecting a derivation.
+        # A (B | C) retains the same endpoints as (A B | A C), including
+        # nullable and recursive A. Sharing avoids repeated work records.
+        groups = {}
+        for branch in r[1]:
+            seq = branch[1] if branch[0] == 'RuleExpr.Seq' else [branch]
+            head, tail = seq[0], seq[1:]
+            key = json.dumps(head, ensure_ascii=False)
+            groups.setdefault(key, (head, []))[1].append(tail)
+        branches = []
+        for head, tails in groups.values():
+            if len(tails) == 1:
+                seq = [head] + tails[0]
+                branches.append(seq[0] if len(seq) == 1 else ['RuleExpr.Seq', seq])
+            else:
+                choices = [(['RuleExpr.Seq', tail] if len(tail) > 1 else
+                            tail[0] if tail else ['RuleExpr.Eps']) for tail in tails]
+                # Identical non-sequences share the one head directly.
+                if all(not tail for tail in tails):
+                    branches.append(head)
+                else:
+                    branches.append(['RuleExpr.Seq', [head, ['RuleExpr.Alt', choices]]])
+        alts = [emit(x, end) for x in branches]
         out = alts[-1]
         for x in reversed(alts[:-1]):
             if x != out:
