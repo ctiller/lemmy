@@ -154,3 +154,121 @@ demand (match @parse_core(64, """
     run_rc11_default(1000, default_x86_64_tcfg(), prog, [], false) == some(([], Status.Exited(42))) ∧
     @run_c99(default_x86_64_tcfg(), prog, []) == ([], Status.Exited(42))
 }) needs 🎲
+
+
+; Native memset preserves exact byte ranges, zero-length no-ops, and target
+; word sizes. Scalar loads/stores retain little-endian bytes at unaligned
+; addresses with explicit alignment 1, including partial overwrites.
+⚓docs/spec/01-core.md#143-plain-vector-prefetch-and-device-memory
+demand [32,64].all(fun (w : Nat) ⇒
+  let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+  match @parse_core(w, """
+    global @readonly : i8 const = 17
+    fn @fill(%p:ptr,%b:i8,%n:iptr) → () {
+    e:
+      memset %p,%b,%n
+      ret()
+    }
+    export "main" fn @main() → (i32) {
+    e:
+      %buf = alloca [13 × i8]
+      %start = ptradd %buf,1
+      %last = ptradd %buf,12
+      store i8 17,%buf
+      store i8 31,%last
+      call @fill(%start,165,11)
+      %byte = load i8,%start
+      %half = load i16,%start,align 1
+      %word = load i32,%start,align 1
+      %wide = load i64,%start,align 1
+      %a = icmp eq i8 %byte,165
+      %b = icmp eq i16 %half,42405
+      %c = icmp eq i32 %word,2779096485
+      %d = icmp eq i64 %wide,11936128518282651045
+      %ab = and i1 %a,%b
+      %cd = and i1 %c,%d
+      %filled = and i1 %ab,%cd
+      br %filled,scan(0),bad
+    scan(%i:iptr):
+      %at = ptradd %start,%i
+      %got = load i8,%at
+      %ok = icmp eq i8 %got,165
+      br %ok,next(%i),bad
+    next(%prior:iptr):
+      %after = add iptr %prior,1
+      %done = icmp eq iptr %after,11
+      br %done,overwrite,scan(%after)
+    overwrite:
+      store i64 0xfedcba9876543210,%start,align 1
+      %saved = load i64,%start,align 1
+      %same = icmp eq i64 %saved,0xfedcba9876543210
+      store i32 0x01234567,%start,align 1
+      store i16 0x89ab,%start,align 1
+      store i8 0xff,%start
+      store i1 1,%start
+      %mixed = load i64,%start,align 1
+      %mixed_ok = icmp eq i64 %mixed,0xfedcba9801238901
+      %first_byte = load i8,%buf
+      %last_byte = load i8,%last
+      %first_ok = icmp eq i8 %first_byte,17
+      %last_ok = icmp eq i8 %last_byte,31
+      %ends_ok = and i1 %first_ok,%last_ok
+      %values_ok = and i1 %same,%mixed_ok
+      %all = and i1 %ends_ok,%values_ok
+      br %all,word_size,bad
+    word_size:
+      %words = alloca [3 × iptr]
+      %middle = elemptr [3 × iptr],%words,1
+      %tail = elemptr [3 × iptr],%words,2
+      store iptr 42,%tail
+      %word_end = elemptr [1 × iptr],null,1
+      %bytes = ptrtoint ptr %word_end to iptr
+      call @fill(%middle,255,%bytes)
+      %ones = load iptr,%middle
+      %kept = load iptr,%tail
+      %ones_ok = icmp eq iptr %ones,-1
+      %kept_ok = icmp eq iptr %kept,42
+      %words_ok = and i1 %ones_ok,%kept_ok
+      br %words_ok,noops,bad
+    noops:
+      %ro = addr @readonly
+      %invalid = inttoptr iptr -1 to ptr
+      %past = ptradd %buf,13
+      call @fill(null,99,0)
+      call @fill(%ro,99,0)
+      call @fill(%invalid,99,0)
+      call @fill(%past,99,0)
+      %unchanged = load i8,%ro
+      %ro_ok = icmp eq i8 %unchanged,17
+      %answer = select i1 %ro_ok,i32 42,1
+      ret(%answer)
+    bad:
+      ret(1)
+    }
+  """) {
+    none ⇒ false
+    some(prog) ⇒
+      run_rc11_default(1000,tcfg,prog,[],false) == some(([],Status.Exited(42))) ∧
+      @run_c99(tcfg,prog,[]) == ([],Status.Exited(42))
+  }) needs 🎲
+
+; Nonempty fills retain allocation bounds, writability, and frame lifetime.
+; Checking the whole range must reject one-byte overruns and address wrapping.
+demand [32,64].all(fun (w : Nat) ⇒
+  let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+  [
+    ("%p = alloca [4 × i8]\nmemset %p,255,5", "oob_write"),
+    ("%p = alloca [4 × i8]\n%q = ptradd %p,1\nmemset %q,255,4", "oob_write"),
+    ("%p = addr @readonly\nmemset %p,0,1", "readonly_write"),
+    ("%p = call @expired()\nmemset %p,0,1", "oob_write"),
+    ("memset null,0,1", "oob_write"),
+    ("%p = inttoptr iptr -1 to ptr\nmemset %p,0,2", "oob_write")
+  ].all(fun (test : (String × String)) ⇒
+    match @parse_core(w,"global @readonly : i8 const = 17\n" ++
+      "fn @expired() → (ptr) {\ne:\n%p = alloca i8\nret(%p)\n}\n" ++
+      "export \"main\" fn @main() → (i32) {\ne:\n" ++ test.1 ++ "\nret(1)\n}") {
+      none ⇒ false
+      some(prog) ⇒
+        run_rc11_default(1000,tcfg,prog,[],false) == some(([],Status.Stuck(test.2))) ∧
+        @run_c99(tcfg,prog,[]) == ([],Status.Stuck(test.2))
+    })) needs 🎲

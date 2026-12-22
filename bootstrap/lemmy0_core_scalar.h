@@ -70,7 +70,23 @@ static inline uint64_t c99_native_load(uint64_t addr, uint64_t width, uint64_t a
   allocation = c99_find_alloc(addr, size);
   if (!allocation) { fprintf(stderr, "STATUS: Stuck(oob_read)\n"); exit(126); }
   bytes = allocation->ptr + (size_t)(addr - allocation->base);
-  for (i = 0; i < size; i++) value |= (uint64_t)bytes[i] << (8u * i);
+  /* Fixed scalar widths avoid a byte-loop branch for every compiler word. */
+  switch (size) {
+  case 1: value = bytes[0]; break;
+  case 2: value = (uint64_t)bytes[0] | ((uint64_t)bytes[1] << 8u); break;
+  case 4:
+    value = (uint64_t)bytes[0] | ((uint64_t)bytes[1] << 8u) |
+      ((uint64_t)bytes[2] << 16u) | ((uint64_t)bytes[3] << 24u);
+    break;
+  case 8:
+    value = (uint64_t)bytes[0] | ((uint64_t)bytes[1] << 8u) |
+      ((uint64_t)bytes[2] << 16u) | ((uint64_t)bytes[3] << 24u) |
+      ((uint64_t)bytes[4] << 32u) | ((uint64_t)bytes[5] << 40u) |
+      ((uint64_t)bytes[6] << 48u) | ((uint64_t)bytes[7] << 56u);
+    break;
+  default:
+    for (i = 0; i < size; i++) value |= (uint64_t)bytes[i] << (8u * i);
+  }
   return value & c99_scalar_mask(width);
 }
 
@@ -90,7 +106,23 @@ static inline void c99_native_store(uint64_t addr, uint64_t width, uint64_t alig
   if (!allocation) { fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126); }
   if (!allocation->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
   bytes = allocation->ptr + (size_t)(addr - allocation->base);
-  for (i = 0; i < size; i++) bytes[i] = (uint8_t)(bits >> (8u * i));
+  switch (size) {
+  case 8:
+    bytes[7] = (uint8_t)(bits >> 56u); bytes[6] = (uint8_t)(bits >> 48u);
+    bytes[5] = (uint8_t)(bits >> 40u); bytes[4] = (uint8_t)(bits >> 32u);
+    /* fall through */
+  case 4:
+    bytes[3] = (uint8_t)(bits >> 24u); bytes[2] = (uint8_t)(bits >> 16u);
+    /* fall through */
+  case 2:
+    bytes[1] = (uint8_t)(bits >> 8u);
+    /* fall through */
+  case 1:
+    bytes[0] = (uint8_t)bits;
+    break;
+  default:
+    for (i = 0; i < size; i++) bytes[i] = (uint8_t)(bits >> (8u * i));
+  }
 }
 
 static inline void c99_scalar_store(uint64_t addr, uint64_t width, uint64_t align, LemVal value) {
@@ -111,6 +143,17 @@ static inline void c99_native_copy(uint64_t dst, uint64_t src, uint64_t count) {
   if (!to) { fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126); }
   if (!to->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
   memcpy(to->ptr + (size_t)(dst - to->base), from->ptr + (size_t)(src - from->base), n);
+}
+
+static inline void c99_native_fill(uint64_t dst, uint64_t byte, uint64_t count) {
+  size_t n = (size_t)count;
+  C99Alloc *to;
+  if (!count) return;
+  if (count != n || dst + count < dst || !(to = c99_find_alloc(dst, n))) {
+    fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126);
+  }
+  if (!to->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
+  memset(to->ptr + (size_t)(dst - to->base), (int)(byte & 255u), n);
 }
 
 #endif

@@ -673,6 +673,12 @@ a reachable malformed instruction. Discard partial output on nonzero status.
 `used` counts initialized arena rows. On success, the `count + 1` bytes in
 `ends` mark all accepted exclusive endpoints, including an empty prefix.
 
+Interning carries its probe position on a block edge, without per-probe stack
+storage. Bucket and endpoint initialization uses checked `memset`; word-byte
+counts come from Core layout rather than a fixed host pointer size. Atom,
+postfix, and term preparation map grammar instruction addresses directly to
+scratch columns, preserving the first matching column.
+
 The caller supplies disjoint writable storage: `capacity` aligned rows of six
 `iptr` words, `bucket_count` aligned `iptr` buckets, and `count + 1` endpoint
 bytes. Inputs are borrowed and disjoint from these buffers. All sizes and

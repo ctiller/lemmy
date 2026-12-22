@@ -65,7 +65,7 @@ static int native_function(LemVal fn, LemVal prog, uint64_t pw) {
       } else if (!strcmp(op, "Instr.Call")) {
         if (!native_signature(native_decl(prog, a[1].v.sym), pw)) return 0;
       } else if (strcmp(op, "Instr.Addr") && strcmp(op, "Instr.PtrAdd") &&
-                 strcmp(op, "Instr.Alloca") && strcmp(op, "Instr.Memcpy") &&
+                 strcmp(op, "Instr.Alloca") && strcmp(op, "Instr.Memcpy") && strcmp(op, "Instr.Memset") &&
                  strcmp(op, "Instr.FieldPtr") && strcmp(op, "Instr.ElemPtr")) return 0;
     }
   }
@@ -203,8 +203,9 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
         native_reg(fp, a[0]);
         fprintf(fp, " = c99_stack_alloc(%luULL, %luULL);\n",
           (unsigned long)size, (unsigned long)align);
-      } else if (!strcmp(op, "Instr.Memcpy")) {
-        fputs("c99_native_copy(", fp); native_operand(fp, a[0]); fputs(", ", fp);
+      } else if (!strcmp(op, "Instr.Memcpy") || !strcmp(op, "Instr.Memset")) {
+        fputs(!strcmp(op, "Instr.Memcpy") ? "c99_native_copy(" : "c99_native_fill(", fp);
+        native_operand(fp, a[0]); fputs(", ", fp);
         native_operand(fp, a[1]); fputs(", ", fp); native_operand(fp, a[2]); fputs(");\n", fp);
       } else if (!strcmp(op, "Instr.Call")) {
         LemVal decl = native_decl(prog, a[1].v.sym), cps = lem_rec_get(decl, lem_intern_sym("params"));
