@@ -9,7 +9,7 @@ extern "unmap" fn @kernel.unmap(%p : ptr, %n : i64) → (i32)
 
 struct KernelBuf { data : ptr, len : iptr, cap : iptr }
 struct KernelStr { off : iptr, len : iptr, hash : iptr }
-struct KernelLevel { tag : iptr, a : iptr, b : iptr }
+struct KernelLevel { tag : iptr, a : iptr, b : iptr, nz : iptr, has_imax : iptr, has_param : iptr, norm_id : iptr }
 struct KernelExpr { tag : iptr, a : iptr, b : iptr, c : iptr, d : iptr, lbr : iptr, hf : iptr }
 struct KernelRule { ctor_str : iptr, num_fields : iptr, rhs_id : iptr }
 struct KernelDecl {
@@ -30,12 +30,14 @@ struct KernelDecl {
 }
 struct KernelLocal { id : iptr, ty : iptr, has_val : iptr, val : iptr }
 struct KernelAtom { param_str : iptr, offset : iptr }
+struct KernelMemoEntry { gen : iptr, eid : iptr, depth : iptr, val : iptr }
 
 struct KernelState {
   str_bytes : KernelBuf,
   str_meta : KernelBuf,
   str_count : iptr,
   levels : KernelBuf,
+  lvl_ht : KernelBuf,
   lvl_count : iptr,
   orig_lvl_count : iptr,
   exprs : KernelBuf,
@@ -58,6 +60,10 @@ struct KernelState {
   atom_len : iptr,
   type_cache : KernelBuf,
   cache_len : iptr,
+  op_memo : KernelBuf,
+  op_memo_gen : iptr,
+  lift_memo : KernelBuf,
+  lift_memo_gen : iptr,
   cur_lp_off : iptr,
   cur_lp_len : iptr,
   target_str : iptr,
@@ -626,6 +632,9 @@ e:
   let %b9 : ptr = %ks.arg_pool
   let %b10 : ptr = %ks.atom_pool
   let %b11 : ptr = %ks.type_cache
+  let %b12 : ptr = %ks.op_memo
+  let %b13 : ptr = %ks.lift_memo
+  let %b14 : ptr = %ks.lvl_ht
   %ok0 = call @kernel.buf_init(%b0, 4096)
   %ok1 = call @kernel.buf_init(%b1, 4096)
   %ok2 = call @kernel.buf_init(%b2, 4096)
@@ -638,6 +647,9 @@ e:
   %ok9 = call @kernel.buf_init(%b9, 4096)
   %ok10 = call @kernel.buf_init(%b10, 4096)
   %ok11 = call @kernel.buf_init(%b11, 4096)
+  %ok12 = call @kernel.buf_init(%b12, 131072)
+  %ok13 = call @kernel.buf_init(%b13, 131072)
+  %ok14 = call @kernel.buf_init(%b14, 1048576)
   %ks.str_count = 0
   %ks.lvl_count = 0
   %ks.orig_lvl_count = 0
@@ -652,6 +664,8 @@ e:
   %ks.arg_len = 0
   %ks.atom_len = 0
   %ks.cache_len = 0
+  %ks.op_memo_gen = 0
+  %ks.lift_memo_gen = 0
   %ks.cur_lp_off = 0
   %ks.cur_lp_len = 0
   %ks.target_str = 0
@@ -671,7 +685,7 @@ e:
   %ks.pending_ctor_len = 0
   %ks.pending_cidx = 0
   let %g1 : i1 = (((%ok0 & %ok1) & (%ok2 & %ok3)) & ((%ok4 & %ok5) & (%ok6 & %ok7)))
-  let %g2 : i1 = ((%ok8 & %ok9) & (%ok10 & %ok11))
+  let %g2 : i1 = (((%ok8 & %ok9) & (%ok10 & %ok11)) & ((%ok12 & %ok13) & %ok14))
   let %all : i1 = (%g1 & %g2)
   return(%all)
 }
@@ -691,6 +705,9 @@ e:
   let %b9 : ptr = %ks.arg_pool
   let %b10 : ptr = %ks.atom_pool
   let %b11 : ptr = %ks.type_cache
+  let %b12 : ptr = %ks.op_memo
+  let %b13 : ptr = %ks.lift_memo
+  let %b14 : ptr = %ks.lvl_ht
   call @kernel.buf_free(%b0)
   call @kernel.buf_free(%b1)
   call @kernel.buf_free(%b2)
@@ -703,6 +720,9 @@ e:
   call @kernel.buf_free(%b9)
   call @kernel.buf_free(%b10)
   call @kernel.buf_free(%b11)
+  call @kernel.buf_free(%b12)
+  call @kernel.buf_free(%b13)
+  call @kernel.buf_free(%b14)
   return()
 }
 
@@ -960,11 +980,134 @@ e:
   return()
 }
 
-fn @kernel.push_lvl_raw(%k : ptr, %tag : iptr, %a : iptr, %b : iptr) → (iptr) {
+fn @kernel.lvl_meta(%k : ptr, %lid : iptr) → (iptr, iptr, iptr, iptr) {
 e:
   %ks = elemptr [1 × KernelState], %k, 0
   let %lb : ptr = %ks.levels
-  %ok = call @kernel.buf_reserve(%lb, 24)
+  %lbb = elemptr [1 × KernelBuf], %lb, 0
+  let %dp : ptr = %lbb.data
+  %data = load ptr, %dp
+  %row = elemptr [1 × KernelLevel], %data, %lid
+  let %np : ptr = %row.nz
+  let %ip : ptr = %row.has_imax
+  let %pp : ptr = %row.has_param
+  let %mp : ptr = %row.norm_id
+  %nz = load iptr, %np
+  %hi = load iptr, %ip
+  %hp = load iptr, %pp
+  %nid = load iptr, %mp
+  return(%nz, %hi, %hp, %nid)
+}
+
+fn @kernel.lvl_set_norm(%k : ptr, %lid : iptr, %nid : iptr) → () {
+e:
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %lb : ptr = %ks.levels
+  %lbb = elemptr [1 × KernelBuf], %lb, 0
+  let %dp : ptr = %lbb.data
+  %data = load ptr, %dp
+  %row = elemptr [1 × KernelLevel], %data, %lid
+  %row.norm_id = %nid
+  return()
+}
+
+fn @kernel.lvl_hash(%k : ptr, %tag : iptr, %a : iptr, %b : iptr) → (iptr) {
+e:
+  if (%tag == 4) {
+    %ks = elemptr [1 × KernelState], %k, 0
+    let %sm : ptr = %ks.str_meta
+    %smb = elemptr [1 × KernelBuf], %sm, 0
+    let %smdp : ptr = %smb.data
+    %mdata = load ptr, %smdp
+    %row = elemptr [1 × KernelStr], %mdata, %a
+    let %hp : ptr = %row.hash
+    %sh = load iptr, %hp
+    let %hp4 : iptr = (((%sh ^ 4) * 2654435761) & 131071)
+    return(%hp4)
+  }
+  let %h : iptr = ((((%tag * 1000003) ^ (%a * 2654435761)) ^ (%b * 40503)) & 131071)
+  return(%h)
+}
+
+fn @kernel.lvl_ht_insert(%k : ptr, %id : iptr, %tag : iptr, %a : iptr, %b : iptr) → () {
+e:
+  slot %sl : iptr = 0
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %hb : ptr = %ks.lvl_ht
+  %hbb = elemptr [1 × KernelBuf], %hb, 0
+  let %hdp : ptr = %hbb.data
+  %hdata = load ptr, %hdp
+  let %lb : ptr = %ks.levels
+  %lbb = elemptr [1 × KernelBuf], %lb, 0
+  let %ldp : ptr = %lbb.data
+  %ldata = load ptr, %ldp
+  %h0 = call @kernel.lvl_hash(%k, %tag, %a, %b)
+  *%sl = %h0
+  while true {
+    %s = load iptr, %sl
+    %ep = elemptr [1 × iptr], %hdata, %s
+    %ent = load iptr, %ep
+    if (%ent == 0) {
+      let %enc : iptr = (%id + 1)
+      store iptr %enc, %ep
+      return()
+    }
+    let %idx : iptr = (%ent - 1)
+    %row = elemptr [1 × KernelLevel], %ldata, %idx
+    let %tp : ptr = %row.tag
+    let %ap : ptr = %row.a
+    let %bp : ptr = %row.b
+    %rt = load iptr, %tp
+    %ra = load iptr, %ap
+    %rb = load iptr, %bp
+    if (%rt == %tag) {
+      if (%tag == 4) {
+        %peq = call @kernel.str_eq(%k, %ra, %a)
+        if (%peq) { return() }
+      } else {
+        if ((%ra == %a) & (%rb == %b)) { return() }
+      }
+    }
+    *%sl = ((%s + 1) & 131071)
+  }
+  return()
+}
+
+fn @kernel.push_lvl_raw(%k : ptr, %tag : iptr, %a : iptr, %b : iptr) → (iptr) {
+e:
+  slot %nz : iptr = 0
+  slot %hi : iptr = 0
+  slot %hp : iptr = 0
+  %ks0 = elemptr [1 × KernelState], %k, 0
+  let %cp0 : ptr = %ks0.lvl_count
+  %id0 = load iptr, %cp0
+  if (%id0 ≥u 16384) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
+  if (%tag == 1) {
+    %nza, %hia, %hpa, %nida = call @kernel.lvl_meta(%k, %a)
+    *%nz = 1
+    *%hi = %hia
+    *%hp = %hpa
+  } else if (%tag == 2) {
+    %nza2, %hia2, %hpa2, %nida2 = call @kernel.lvl_meta(%k, %a)
+    %nzb2, %hib2, %hpb2, %nidb2 = call @kernel.lvl_meta(%k, %b)
+    *%nz = (%nza2 | %nzb2)
+    *%hi = (%hia2 | %hib2)
+    *%hp = (%hpa2 | %hpb2)
+  } else if (%tag == 3) {
+    %nza3, %hia3, %hpa3, %nida3 = call @kernel.lvl_meta(%k, %a)
+    %nzb3, %hib3, %hpb3, %nidb3 = call @kernel.lvl_meta(%k, %b)
+    *%nz = %nzb3
+    *%hi = 1
+    *%hp = (%hpa3 | %hpb3)
+  } else if (%tag == 4) {
+    *%hp = 1
+  }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %lb : ptr = %ks.levels
+  %ok = call @kernel.buf_reserve(%lb, 56)
   if (!%ok) {
     call @kernel.fail(%k, -2)
     return(-1)
@@ -979,25 +1122,40 @@ e:
   %row.tag = %tag
   %row.a = %a
   %row.b = %b
+  %vnz = load iptr, %nz
+  %vhi = load iptr, %hi
+  %vhp = load iptr, %hp
+  %row.nz = %vnz
+  %row.has_imax = %vhi
+  %row.has_param = %vhp
+  %row.norm_id = -1
   %blen = load iptr, %lp
-  %lbb.len = (%blen + 24)
+  %lbb.len = (%blen + 56)
   %ks.lvl_count = (%id + 1)
+  call @kernel.lvl_ht_insert(%k, %id, %tag, %a, %b)
   return(%id)
 }
 
 fn @kernel.mk_lvl(%k : ptr, %tag : iptr, %a : iptr, %b : iptr) → (iptr) {
 e:
-  slot %i : iptr = 0
+  slot %sl : iptr = 0
   %ks = elemptr [1 × KernelState], %k, 0
-  let %cp : ptr = %ks.lvl_count
+  let %hb : ptr = %ks.lvl_ht
+  %hbb = elemptr [1 × KernelBuf], %hb, 0
+  let %hdp : ptr = %hbb.data
+  %hdata = load ptr, %hdp
   let %lb : ptr = %ks.levels
   %lbb = elemptr [1 × KernelBuf], %lb, 0
   let %dp : ptr = %lbb.data
-  %n = load iptr, %cp
   %data = load ptr, %dp
+  %h0 = call @kernel.lvl_hash(%k, %tag, %a, %b)
+  *%sl = %h0
   while true {
-    %idx = load iptr, %i
-    if (%idx == %n) { break }
+    %s = load iptr, %sl
+    %ep = elemptr [1 × iptr], %hdata, %s
+    %ent = load iptr, %ep
+    if (%ent == 0) { break }
+    let %idx : iptr = (%ent - 1)
     %row = elemptr [1 × KernelLevel], %data, %idx
     let %tp : ptr = %row.tag
     let %ap : ptr = %row.a
@@ -1005,8 +1163,15 @@ e:
     %rt = load iptr, %tp
     %ra = load iptr, %ap
     %rb = load iptr, %bp
-    if (((%rt == %tag) & (%ra == %a)) & (%rb == %b)) { return(%idx) }
-    *%i = (%idx + 1)
+    if (%rt == %tag) {
+      if (%tag == 4) {
+        %peq = call @kernel.str_eq(%k, %ra, %a)
+        if (%peq) { return(%idx) }
+      } else {
+        if ((%ra == %a) & (%rb == %b)) { return(%idx) }
+      }
+    }
+    *%sl = ((%s + 1) & 131071)
   }
   %nid = call @kernel.push_lvl_raw(%k, %tag, %a, %b)
   return(%nid)
@@ -1440,172 +1605,330 @@ e:
 }
 
 ; ============================================================================
-; 5. Complete Lean-4 Universe Level Algebra
+; 5. Complete DAG-Native Lean-4 Universe Level Algebra (Memoized, Fail-Closed)
 ; ============================================================================
 
-fn @kernel.lvl_struct_eq(%k : ptr, %a : iptr, %b : iptr, %fuel : iptr) → (i1) {
+fn @kernel.lvl_is_nonzero(%k : ptr, %lid : iptr) → (i1) {
 e:
-  if (%a == %b) { return(true) }
-  if (%fuel == 0) { return(false) }
-  %ta, %aa, %ab = call @kernel.lvl_get(%k, %a)
-  %tb, %ba, %bb = call @kernel.lvl_get(%k, %b)
-  if (%ta ≠ %tb) { return(false) }
-  if (%ta == 0) { return(true) }
-  if (%ta == 4) {
-    %seq = call @kernel.str_eq(%k, %aa, %ba)
-    return(%seq)
-  }
-  let %f1 : iptr = (%fuel - 1)
-  if (%ta == 1) {
-    %e1 = call @kernel.lvl_struct_eq(%k, %aa, %ba, %f1)
-    return(%e1)
-  }
-  %el = call @kernel.lvl_struct_eq(%k, %aa, %ba, %f1)
-  if (!%el) { return(false) }
-  %er = call @kernel.lvl_struct_eq(%k, %ab, %bb, %f1)
-  return(%er)
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  let %res : i1 = (%nz ≠ 0)
+  return(%res)
 }
 
-fn @kernel.lvl_is_nonzero(%k : ptr, %lid : iptr, %fuel : iptr) → (i1) {
+fn @kernel.lvl_norm_max(%k : ptr, %a0 : iptr, %b0 : iptr) → (iptr) {
 e:
-  if (%fuel == 0) { return(false) }
-  %t, %a, %b = call @kernel.lvl_get(%k, %lid)
-  if (%t == 1) { return(true) }
-  let %f1 : iptr = (%fuel - 1)
-  if (%t == 2) {
-    %na = call @kernel.lvl_is_nonzero(%k, %a, %f1)
-    if (%na) { return(true) }
-    %nb = call @kernel.lvl_is_nonzero(%k, %b, %f1)
-    return(%nb)
+  slot %a : iptr = %a0
+  slot %b : iptr = %b0
+  slot %kcnt : iptr = 0
+  slot %base : iptr = 0
+  slot %i : iptr = 0
+  %ok_t0 = call @kernel.tick(%k)
+  if (!%ok_t0) { return(-1) }
+  while true {
+    %va = load iptr, %a
+    %vb = load iptr, %b
+    if (%va == %vb) { break }
+    %ta, %aa, %ab = call @kernel.lvl_get(%k, %va)
+    %tb, %ba, %bb = call @kernel.lvl_get(%k, %vb)
+    if ((%ta == 1) & (%tb == 1)) {
+      %ok_t1 = call @kernel.tick(%k)
+      if (!%ok_t1) { return(-1) }
+      %kc = load iptr, %kcnt
+      if (%kc ≥u 1024) {
+        call @kernel.fail(%k, -2)
+        return(-1)
+      }
+      *%a = %aa
+      *%b = %ba
+      *%kcnt = (%kc + 1)
+    } else {
+      break
+    }
   }
-  if (%t == 3) {
-    %nb2 = call @kernel.lvl_is_nonzero(%k, %b, %f1)
-    return(%nb2)
+  %fa = load iptr, %a
+  %fb = load iptr, %b
+  if (%fa == %fb) {
+    *%base = %fa
+  } else {
+    %fta, %faa, %fab = call @kernel.lvl_get(%k, %fa)
+    %ftb, %fba, %fbb = call @kernel.lvl_get(%k, %fb)
+    if (%fta == 0) {
+      *%base = %fb
+    } else if (%ftb == 0) {
+      *%base = %fa
+    } else {
+      %m = call @kernel.mk_lvl(%k, 2, %fa, %fb)
+      if (%m <s 0) { return(-1) }
+      *%base = %m
+    }
   }
-  return(false)
-}
-
-fn @kernel.lvl_norm_max(%k : ptr, %a : iptr, %b : iptr, %fuel : iptr) → (iptr) {
-e:
-  if (%fuel == 0) {
-    %r0 = call @kernel.mk_lvl(%k, 2, %a, %b)
-    return(%r0)
+  %tot_k = load iptr, %kcnt
+  *%i = 0
+  while true {
+    %idx = load iptr, %i
+    if (%idx == %tot_k) { break }
+    %cur = load iptr, %base
+    %s = call @kernel.mk_lvl(%k, 1, %cur, 0)
+    if (%s <s 0) { return(-1) }
+    *%base = %s
+    *%i = (%idx + 1)
   }
-  %ta, %aa, %ab = call @kernel.lvl_get(%k, %a)
-  if (%ta == 0) { return(%b) }
-  %tb, %ba, %bb = call @kernel.lvl_get(%k, %b)
-  if (%tb == 0) { return(%a) }
-  %eq = call @kernel.lvl_struct_eq(%k, %a, %b, 128)
-  if (%eq) { return(%a) }
-  if ((%ta == 1) & (%tb == 1)) {
-    let %f1 : iptr = (%fuel - 1)
-    %inner = call @kernel.lvl_norm_max(%k, %aa, %ba, %f1)
-    if (%inner <s 0) { return(-1) }
-    %s = call @kernel.mk_lvl(%k, 1, %inner, 0)
-    return(%s)
-  }
-  %m = call @kernel.mk_lvl(%k, 2, %a, %b)
-  return(%m)
+  %res = load iptr, %base
+  return(%res)
 }
 
 fn @kernel.lvl_norm_imax(%k : ptr, %a : iptr, %b : iptr, %fuel : iptr) → (iptr) {
 e:
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %tb, %ba, %bb = call @kernel.lvl_get(%k, %b)
   if (%tb == 0) {
     %z = call @kernel.mk_lvl(%k, 0, 0, 0)
     return(%z)
   }
-  %nz = call @kernel.lvl_is_nonzero(%k, %b, 128)
+  %nz = call @kernel.lvl_is_nonzero(%k, %b)
   if (%nz) {
-    %m = call @kernel.lvl_norm_max(%k, %a, %b, %fuel)
+    %m = call @kernel.lvl_norm_max(%k, %a, %b)
     return(%m)
+  }
+  let %f1 : iptr = (%fuel - 1)
+  if (%tb == 2) {
+    %r1 = call @kernel.lvl_norm_imax(%k, %a, %ba, %f1)
+    if (%r1 <s 0) { return(-1) }
+    %r2 = call @kernel.lvl_norm_imax(%k, %a, %bb, %f1)
+    if (%r2 <s 0) { return(-1) }
+    %md = call @kernel.lvl_norm_max(%k, %r1, %r2)
+    return(%md)
+  }
+  if (%tb == 3) {
+    %r3 = call @kernel.lvl_norm_imax(%k, %a, %bb, %f1)
+    if (%r3 <s 0) { return(-1) }
+    %r4 = call @kernel.lvl_norm_imax(%k, %ba, %bb, %f1)
+    if (%r4 <s 0) { return(-1) }
+    %md2 = call @kernel.lvl_norm_max(%k, %r3, %r4)
+    return(%md2)
   }
   %ta, %aa, %ab = call @kernel.lvl_get(%k, %a)
   if (%ta == 0) { return(%b) }
-  %eq = call @kernel.lvl_struct_eq(%k, %a, %b, 128)
-  if (%eq) { return(%a) }
+  if (%a == %b) { return(%a) }
   %im = call @kernel.mk_lvl(%k, 3, %a, %b)
   return(%im)
 }
 
 fn @kernel.lvl_norm(%k : ptr, %lid : iptr, %fuel : iptr) → (iptr) {
 e:
-  if (%fuel == 0) { return(%lid) }
+  slot %res : iptr = -1
+  %nz, %hi, %hp, %cached = call @kernel.lvl_meta(%k, %lid)
+  if (%cached ≥s 0) { return(%cached) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %t, %a, %b = call @kernel.lvl_get(%k, %lid)
-  if ((%t == 0) | (%t == 4)) { return(%lid) }
-  let %f1 : iptr = (%fuel - 1)
-  if (%t == 1) {
-    %na = call @kernel.lvl_norm(%k, %a, %f1)
-    if (%na <s 0) { return(-1) }
-    if (%na == %a) { return(%lid) }
-    %s = call @kernel.mk_lvl(%k, 1, %na, 0)
-    return(%s)
+  if (%t == 0) {
+    %z = call @kernel.mk_lvl(%k, 0, 0, 0)
+    if (%z <s 0) { return(-1) }
+    *%res = %z
+  } else if (%t == 4) {
+    %p = call @kernel.mk_lvl(%k, 4, %a, 0)
+    if (%p <s 0) { return(-1) }
+    *%res = %p
+  } else {
+    let %f1 : iptr = (%fuel - 1)
+    if (%t == 1) {
+      %na = call @kernel.lvl_norm(%k, %a, %f1)
+      if (%na <s 0) { return(-1) }
+      %s = call @kernel.mk_lvl(%k, 1, %na, 0)
+      if (%s <s 0) { return(-1) }
+      *%res = %s
+    } else {
+      %na2 = call @kernel.lvl_norm(%k, %a, %f1)
+      if (%na2 <s 0) { return(-1) }
+      %nb2 = call @kernel.lvl_norm(%k, %b, %f1)
+      if (%nb2 <s 0) { return(-1) }
+      if (%t == 2) {
+        %m = call @kernel.lvl_norm_max(%k, %na2, %nb2)
+        if (%m <s 0) { return(-1) }
+        *%res = %m
+      } else {
+        %im = call @kernel.lvl_norm_imax(%k, %na2, %nb2, %f1)
+        if (%im <s 0) { return(-1) }
+        *%res = %im
+      }
+    }
   }
-  %na2 = call @kernel.lvl_norm(%k, %a, %f1)
-  if (%na2 <s 0) { return(-1) }
-  %nb2 = call @kernel.lvl_norm(%k, %b, %f1)
-  if (%nb2 <s 0) { return(-1) }
-  if (%t == 2) {
-    %m = call @kernel.lvl_norm_max(%k, %na2, %nb2, %f1)
-    return(%m)
-  }
-  %im = call @kernel.lvl_norm_imax(%k, %na2, %nb2, %f1)
-  return(%im)
+  %out = load iptr, %res
+  call @kernel.lvl_set_norm(%k, %lid, %out)
+  call @kernel.lvl_set_norm(%k, %out, %out)
+  return(%out)
 }
 
-fn @kernel.lvl_subst_one(%k : ptr, %lid : iptr, %pstr : iptr, %repl : iptr, %fuel : iptr) → (iptr) {
+fn @kernel.memo_get(%mbuf : ptr, %mlen : iptr, %idx : iptr) → (iptr) {
 e:
-  if (%fuel == 0) { return(%lid) }
+  if (%idx ≥u %mlen) { return(-1) }
+  %mb = elemptr [1 × KernelBuf], %mbuf, 0
+  let %dp : ptr = %mb.data
+  %data = load ptr, %dp
+  %ep = elemptr [1 × iptr], %data, %idx
+  %v = load iptr, %ep
+  let %res : iptr = (%v - 1)
+  return(%res)
+}
+
+fn @kernel.memo_set(%mbuf : ptr, %mlen : iptr, %idx : iptr, %val : iptr) → () {
+e:
+  if (%idx ≥u %mlen) { return() }
+  %mb = elemptr [1 × KernelBuf], %mbuf, 0
+  let %dp : ptr = %mb.data
+  %data = load ptr, %dp
+  %ep = elemptr [1 × iptr], %data, %idx
+  let %enc : iptr = (%val + 1)
+  store iptr %enc, %ep
+  return()
+}
+
+fn @kernel.lvl_subst_one_rec(%k : ptr, %lid : iptr, %pstr : iptr, %repl : iptr, %fuel : iptr, %mbuf : ptr, %mlen : iptr) → (iptr) {
+e:
+  slot %res : iptr = -1
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hp == 0) { return(%lid) }
+  %mc = call @kernel.memo_get(%mbuf, %mlen, %lid)
+  if (%mc ≥s 0) { return(%mc) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %t, %a, %b = call @kernel.lvl_get(%k, %lid)
-  if (%t == 0) { return(%lid) }
   if (%t == 4) {
     %eq = call @kernel.str_eq(%k, %a, %pstr)
-    if (%eq) { return(%repl) }
-    return(%lid)
+    if (%eq) { *%res = %repl } else { *%res = %lid }
+  } else {
+    let %f1 : iptr = (%fuel - 1)
+    if (%t == 1) {
+      %na = call @kernel.lvl_subst_one_rec(%k, %a, %pstr, %repl, %f1, %mbuf, %mlen)
+      if (%na <s 0) { return(-1) }
+      %s = call @kernel.mk_lvl(%k, 1, %na, 0)
+      if (%s <s 0) { return(-1) }
+      *%res = %s
+    } else {
+      %na2 = call @kernel.lvl_subst_one_rec(%k, %a, %pstr, %repl, %f1, %mbuf, %mlen)
+      if (%na2 <s 0) { return(-1) }
+      %nb2 = call @kernel.lvl_subst_one_rec(%k, %b, %pstr, %repl, %f1, %mbuf, %mlen)
+      if (%nb2 <s 0) { return(-1) }
+      if (%t == 2) {
+        %m = call @kernel.lvl_norm_max(%k, %na2, %nb2)
+        if (%m <s 0) { return(-1) }
+        *%res = %m
+      } else {
+        %im = call @kernel.lvl_norm_imax(%k, %na2, %nb2, %f1)
+        if (%im <s 0) { return(-1) }
+        *%res = %im
+      }
+    }
   }
-  let %f1 : iptr = (%fuel - 1)
-  if (%t == 1) {
-    %na = call @kernel.lvl_subst_one(%k, %a, %pstr, %repl, %f1)
-    if (%na <s 0) { return(-1) }
-    %s = call @kernel.mk_lvl(%k, 1, %na, 0)
-    return(%s)
-  }
-  %na2 = call @kernel.lvl_subst_one(%k, %a, %pstr, %repl, %f1)
-  if (%na2 <s 0) { return(-1) }
-  %nb2 = call @kernel.lvl_subst_one(%k, %b, %pstr, %repl, %f1)
-  if (%nb2 <s 0) { return(-1) }
-  if (%t == 2) {
-    %m = call @kernel.lvl_norm_max(%k, %na2, %nb2, %f1)
-    return(%m)
-  }
-  %im = call @kernel.lvl_norm_imax(%k, %na2, %nb2, %f1)
-  return(%im)
+  %out = load iptr, %res
+  call @kernel.memo_set(%mbuf, %mlen, %lid, %out)
+  return(%out)
 }
 
-fn @kernel.lvl_find_imax_param(%k : ptr, %lid : iptr, %fuel : iptr) → (iptr) {
+fn @kernel.lvl_subst_one(%k : ptr, %lid : iptr, %pstr : iptr, %repl : iptr) → (iptr) {
 e:
-  if (%fuel == 0) { return(-1) }
+  %mbuf = alloca KernelBuf
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hp == 0) { return(%lid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %cp : ptr = %ks.lvl_count
+  %n = load iptr, %cp
+  let %bytes : iptr = (%n * 8)
+  %ok = call @kernel.buf_init(%mbuf, %bytes)
+  if (!%ok) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
+  %mb = elemptr [1 × KernelBuf], %mbuf, 0
+  let %dp : ptr = %mb.data
+  %data = load ptr, %dp
+  if (%bytes >u 0) { memset %data, 0, %bytes }
+  %res = call @kernel.lvl_subst_one_rec(%k, %lid, %pstr, %repl, 512, %mbuf, %n)
+  call @kernel.buf_free(%mbuf)
+  return(%res)
+}
+
+fn @kernel.lvl_find_imax_param_rec(%k : ptr, %lid : iptr, %fuel : iptr, %sbuf : ptr, %slen : iptr) → (iptr) {
+e:
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hi == 0) { return(-1) }
+  %seen = call @kernel.memo_get(%sbuf, %slen, %lid)
+  if (%seen ≥s 0) { return(-1) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %t, %a, %b = call @kernel.lvl_get(%k, %lid)
   let %f1 : iptr = (%fuel - 1)
   if (%t == 1) {
-    %r1 = call @kernel.lvl_find_imax_param(%k, %a, %f1)
-    return(%r1)
+    %r1 = call @kernel.lvl_find_imax_param_rec(%k, %a, %f1, %sbuf, %slen)
+    if (%r1 ≥s 0) { return(%r1) }
+    call @kernel.memo_set(%sbuf, %slen, %lid, 1)
+    return(-1)
   }
   if (%t == 2) {
-    %ra = call @kernel.lvl_find_imax_param(%k, %a, %f1)
+    %ra = call @kernel.lvl_find_imax_param_rec(%k, %a, %f1, %sbuf, %slen)
     if (%ra ≥s 0) { return(%ra) }
-    %rb = call @kernel.lvl_find_imax_param(%k, %b, %f1)
-    return(%rb)
+    %he = call @kernel.has_err(%k)
+    if (%he) { return(-1) }
+    %rb = call @kernel.lvl_find_imax_param_rec(%k, %b, %f1, %sbuf, %slen)
+    if (%rb ≥s 0) { return(%rb) }
+    call @kernel.memo_set(%sbuf, %slen, %lid, 1)
+    return(-1)
   }
   if (%t == 3) {
     %tb, %ba, %bb = call @kernel.lvl_get(%k, %b)
     if (%tb == 4) { return(%ba) }
-    %rb2 = call @kernel.lvl_find_imax_param(%k, %b, %f1)
+    %rb2 = call @kernel.lvl_find_imax_param_rec(%k, %b, %f1, %sbuf, %slen)
     if (%rb2 ≥s 0) { return(%rb2) }
-    %ra2 = call @kernel.lvl_find_imax_param(%k, %a, %f1)
-    return(%ra2)
+    %he2 = call @kernel.has_err(%k)
+    if (%he2) { return(-1) }
+    %ra2 = call @kernel.lvl_find_imax_param_rec(%k, %a, %f1, %sbuf, %slen)
+    if (%ra2 ≥s 0) { return(%ra2) }
+    call @kernel.memo_set(%sbuf, %slen, %lid, 1)
+    return(-1)
   }
+  call @kernel.memo_set(%sbuf, %slen, %lid, 1)
   return(-1)
+}
+
+fn @kernel.lvl_find_imax_param(%k : ptr, %lid : iptr) → (iptr) {
+e:
+  %sbuf = alloca KernelBuf
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hi == 0) { return(-1) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %cp : ptr = %ks.lvl_count
+  %n = load iptr, %cp
+  let %bytes : iptr = (%n * 8)
+  %ok = call @kernel.buf_init(%sbuf, %bytes)
+  if (!%ok) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
+  %sb = elemptr [1 × KernelBuf], %sbuf, 0
+  let %dp : ptr = %sb.data
+  %data = load ptr, %dp
+  if (%bytes >u 0) { memset %data, 0, %bytes }
+  %res = call @kernel.lvl_find_imax_param_rec(%k, %lid, 512, %sbuf, %n)
+  call @kernel.buf_free(%sbuf)
+  return(%res)
 }
 
 fn @kernel.push_atom(%k : ptr, %pstr : iptr, %off : iptr) → (i1) {
@@ -1635,105 +1958,263 @@ e:
   return(true)
 }
 
-fn @kernel.lvl_collect_atoms(%k : ptr, %lid : iptr, %off : iptr, %fuel : iptr) → (i1) {
+fn @kernel.atom_get(%k : ptr, %idx : iptr) → (iptr, iptr) {
 e:
-  if (%fuel == 0) { return(false) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %ab : ptr = %ks.atom_pool
+  %abb = elemptr [1 × KernelBuf], %ab, 0
+  let %dp : ptr = %abb.data
+  %data = load ptr, %dp
+  %row = elemptr [1 × KernelAtom], %data, %idx
+  let %pp : ptr = %row.param_str
+  let %op : ptr = %row.offset
+  %ps = load iptr, %pp
+  %of = load iptr, %op
+  return(%ps, %of)
+}
+
+fn @kernel.atom_merge_into(%k : ptr, %base : iptr, %pstr : iptr, %off : iptr) → (i1) {
+e:
+  slot %i : iptr = %base
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %alp : ptr = %ks.atom_len
+  %end = load iptr, %alp
+  while true {
+    %idx = load iptr, %i
+    if (%idx == %end) { break }
+    %ep, %eo = call @kernel.atom_get(%k, %idx)
+    if ((%ep <s 0) & (%pstr <s 0)) {
+      if (%off >u %eo) {
+        let %ab : ptr = %ks.atom_pool
+        %abb = elemptr [1 × KernelBuf], %ab, 0
+        let %dp : ptr = %abb.data
+        %data = load ptr, %dp
+        %row = elemptr [1 × KernelAtom], %data, %idx
+        %row.offset = %off
+      }
+      return(true)
+    }
+    if ((%ep ≥s 0) & (%pstr ≥s 0)) {
+      %peq = call @kernel.str_eq(%k, %ep, %pstr)
+      if (%peq) {
+        if (%off >u %eo) {
+          let %ab2 : ptr = %ks.atom_pool
+          %abb2 = elemptr [1 × KernelBuf], %ab2, 0
+          let %dp2 : ptr = %abb2.data
+          %data2 = load ptr, %dp2
+          %row2 = elemptr [1 × KernelAtom], %data2, %idx
+          %row2.offset = %off
+        }
+        return(true)
+      }
+    }
+    *%i = (%idx + 1)
+  }
+  %ok = call @kernel.push_atom(%k, %pstr, %off)
+  return(%ok)
+}
+
+; Memoized O(N * P^2) deduplicated atom collection over DAG level nodes.
+; Returns (slice_off, slice_len) inside ks.atom_pool, or (-1, 0) on error.
+fn @kernel.lvl_atoms_rec(%k : ptr, %lid : iptr, %obuf : ptr, %lbuf : ptr, %mlen : iptr, %fuel : iptr) → (iptr, iptr) {
+e:
+  slot %i : iptr = 0
+  %clen = call @kernel.memo_get(%lbuf, %mlen, %lid)
+  if (%clen >s 0) {
+    %coff = call @kernel.memo_get(%obuf, %mlen, %lid)
+    return(%coff, %clen)
+  }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1, 0) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1, 0)
+  }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %alp : ptr = %ks.atom_len
   %t, %a, %b = call @kernel.lvl_get(%k, %lid)
   if (%t == 0) {
-    %ok0 = call @kernel.push_atom(%k, -1, %off)
-    return(%ok0)
+    %base0 = load iptr, %alp
+    %ok0 = call @kernel.push_atom(%k, -1, 0)
+    if (!%ok0) { return(-1, 0) }
+    call @kernel.memo_set(%obuf, %mlen, %lid, %base0)
+    call @kernel.memo_set(%lbuf, %mlen, %lid, 1)
+    return(%base0, 1)
   }
   if (%t == 4) {
-    %ok4 = call @kernel.push_atom(%k, %a, %off)
-    return(%ok4)
+    %base4 = load iptr, %alp
+    %ok4 = call @kernel.push_atom(%k, %a, 0)
+    if (!%ok4) { return(-1, 0) }
+    call @kernel.memo_set(%obuf, %mlen, %lid, %base4)
+    call @kernel.memo_set(%lbuf, %mlen, %lid, 1)
+    return(%base4, 1)
   }
   let %f1 : iptr = (%fuel - 1)
   if (%t == 1) {
-    let %o1 : iptr = (%off + 1)
-    %ok1 = call @kernel.lvl_collect_atoms(%k, %a, %o1, %f1)
-    return(%ok1)
+    %ao, %al = call @kernel.lvl_atoms_rec(%k, %a, %obuf, %lbuf, %mlen, %f1)
+    if (%ao <s 0) { return(-1, 0) }
+    %base1 = load iptr, %alp
+    *%i = 0
+    while true {
+      %idx = load iptr, %i
+      if (%idx == %al) { break }
+      let %pos1 : iptr = (%ao + %idx)
+      %ap, %aof = call @kernel.atom_get(%k, %pos1)
+      let %aof1 : iptr = (%aof + 1)
+      %ok1 = call @kernel.push_atom(%k, %ap, %aof1)
+      if (!%ok1) { return(-1, 0) }
+      *%i = (%idx + 1)
+    }
+    call @kernel.memo_set(%obuf, %mlen, %lid, %base1)
+    call @kernel.memo_set(%lbuf, %mlen, %lid, %al)
+    return(%base1, %al)
   }
-  %oka = call @kernel.lvl_collect_atoms(%k, %a, %off, %f1)
-  if (!%oka) { return(false) }
-  %okb = call @kernel.lvl_collect_atoms(%k, %b, %off, %f1)
-  return(%okb)
+  if (%t == 2) {
+    %ao2, %al2 = call @kernel.lvl_atoms_rec(%k, %a, %obuf, %lbuf, %mlen, %f1)
+    if (%ao2 <s 0) { return(-1, 0) }
+    %bo2, %bl2 = call @kernel.lvl_atoms_rec(%k, %b, %obuf, %lbuf, %mlen, %f1)
+    if (%bo2 <s 0) { return(-1, 0) }
+    %base2 = load iptr, %alp
+    *%i = 0
+    while true {
+      %ia = load iptr, %i
+      if (%ia == %al2) { break }
+      let %pa2 : iptr = (%ao2 + %ia)
+      %app2, %aoo2 = call @kernel.atom_get(%k, %pa2)
+      %oka2 = call @kernel.push_atom(%k, %app2, %aoo2)
+      if (!%oka2) { return(-1, 0) }
+      *%i = (%ia + 1)
+    }
+    *%i = 0
+    while true {
+      %ib = load iptr, %i
+      if (%ib == %bl2) { break }
+      let %pb2 : iptr = (%bo2 + %ib)
+      %bpp2, %boo2 = call @kernel.atom_get(%k, %pb2)
+      %okb2 = call @kernel.atom_merge_into(%k, %base2, %bpp2, %boo2)
+      if (!%okb2) { return(-1, 0) }
+      *%i = (%ib + 1)
+    }
+    %end2 = load iptr, %alp
+    let %len2 : iptr = (%end2 - %base2)
+    call @kernel.memo_set(%obuf, %mlen, %lid, %base2)
+    call @kernel.memo_set(%lbuf, %mlen, %lid, %len2)
+    return(%base2, %len2)
+  }
+  ; Residual IMax impossible after full distributivity + splitting: fail closed!
+  call @kernel.fail(%k, -2)
+  return(-1, 0)
 }
 
 fn @kernel.lvl_leq_rec(%k : ptr, %a : iptr, %b : iptr, %fuel : iptr) → (i1) {
 e:
+  %obuf = alloca KernelBuf
+  %lbuf = alloca KernelBuf
   slot %i : iptr = 0
   slot %j : iptr = 0
   slot %found : iptr = 0
-  slot %sp : iptr = 0
-  %na = call @kernel.lvl_norm(%k, %a, 128)
+  slot %sp : iptr = -1
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(false) }
+  if (%a == %b) { return(true) }
+  %na = call @kernel.lvl_norm(%k, %a, 512)
   if (%na <s 0) { return(false) }
-  %nb = call @kernel.lvl_norm(%k, %b, 128)
+  %nb = call @kernel.lvl_norm(%k, %b, 512)
   if (%nb <s 0) { return(false) }
-  %eq = call @kernel.lvl_struct_eq(%k, %na, %nb, 128)
-  if (%eq) { return(true) }
+  if (%na == %nb) { return(true) }
   %ta, %aa, %ab = call @kernel.lvl_get(%k, %na)
   if (%ta == 0) { return(true) }
-  if (%fuel == 0) { return(false) }
-  %pa = call @kernel.lvl_find_imax_param(%k, %na, 128)
-  %pb = call @kernel.lvl_find_imax_param(%k, %nb, 128)
+  %pa = call @kernel.lvl_find_imax_param(%k, %na)
+  %he1 = call @kernel.has_err(%k)
+  if (%he1) { return(false) }
   *%sp = %pa
-  if (%pa <s 0) { *%sp = %pb }
+  if (%pa <s 0) {
+    %pb = call @kernel.lvl_find_imax_param(%k, %nb)
+    %he2 = call @kernel.has_err(%k)
+    if (%he2) { return(false) }
+    *%sp = %pb
+  }
   %pstr = load iptr, %sp
   if (%pstr ≥s 0) {
+    if (%fuel == 0) {
+      call @kernel.fail(%k, -2)
+      return(false)
+    }
     let %f1 : iptr = (%fuel - 1)
     %z = call @kernel.mk_lvl(%k, 0, 0, 0)
     if (%z <s 0) { return(false) }
-    %az = call @kernel.lvl_subst_one(%k, %na, %pstr, %z, 128)
-    %bz = call @kernel.lvl_subst_one(%k, %nb, %pstr, %z, 128)
-    if ((%az <s 0) | (%bz <s 0)) { return(false) }
+    %az = call @kernel.lvl_subst_one(%k, %na, %pstr, %z)
+    if (%az <s 0) { return(false) }
+    %bz = call @kernel.lvl_subst_one(%k, %nb, %pstr, %z)
+    if (%bz <s 0) { return(false) }
     %ok0 = call @kernel.lvl_leq_rec(%k, %az, %bz, %f1)
     if (!%ok0) { return(false) }
     %pl = call @kernel.mk_lvl(%k, 4, %pstr, 0)
     if (%pl <s 0) { return(false) }
     %spl = call @kernel.mk_lvl(%k, 1, %pl, 0)
     if (%spl <s 0) { return(false) }
-    %as = call @kernel.lvl_subst_one(%k, %na, %pstr, %spl, 128)
-    %bs = call @kernel.lvl_subst_one(%k, %nb, %pstr, %spl, 128)
-    if ((%as <s 0) | (%bs <s 0)) { return(false) }
+    %as = call @kernel.lvl_subst_one(%k, %na, %pstr, %spl)
+    if (%as <s 0) { return(false) }
+    %bs = call @kernel.lvl_subst_one(%k, %nb, %pstr, %spl)
+    if (%bs <s 0) { return(false) }
     %ok1 = call @kernel.lvl_leq_rec(%k, %as, %bs, %f1)
     return(%ok1)
   }
-  ; No IMax remains: compare flattened atoms
+  ; No IMax remains: compare memoized deduplicated atom maps
   %ks = elemptr [1 × KernelState], %k, 0
+  let %cp : ptr = %ks.lvl_count
   let %alp : ptr = %ks.atom_len
+  %nl = load iptr, %cp
   %mark = load iptr, %alp
-  %ca = call @kernel.lvl_collect_atoms(%k, %na, 0, 128)
-  %mid = load iptr, %alp
-  %cb = call @kernel.lvl_collect_atoms(%k, %nb, 0, 128)
-  %end = load iptr, %alp
-  if ((!%ca) | (!%cb)) {
-    %ks.atom_len = %mark
+  let %mbytes : iptr = (%nl * 8)
+  %oko = call @kernel.buf_init(%obuf, %mbytes)
+  %okl = call @kernel.buf_init(%lbuf, %mbytes)
+  if ((!%oko) | (!%okl)) {
+    call @kernel.buf_free(%obuf)
+    call @kernel.buf_free(%lbuf)
+    call @kernel.fail(%k, -2)
     return(false)
   }
-  let %abuf : ptr = %ks.atom_pool
-  %abb = elemptr [1 × KernelBuf], %abuf, 0
-  let %dp : ptr = %abb.data
-  %adata = load ptr, %dp
-  *%i = %mark
+  %ob = elemptr [1 × KernelBuf], %obuf, 0
+  %lb = elemptr [1 × KernelBuf], %lbuf, 0
+  let %odp : ptr = %ob.data
+  let %ldp : ptr = %lb.data
+  %odata = load ptr, %odp
+  %ldata = load ptr, %ldp
+  if (%mbytes >u 0) {
+    memset %odata, 0, %mbytes
+    memset %ldata, 0, %mbytes
+  }
+  %ao, %al = call @kernel.lvl_atoms_rec(%k, %na, %obuf, %lbuf, %nl, 512)
+  if (%ao <s 0) {
+    %ks.atom_len = %mark
+    call @kernel.buf_free(%obuf)
+    call @kernel.buf_free(%lbuf)
+    return(false)
+  }
+  %bo, %bl = call @kernel.lvl_atoms_rec(%k, %nb, %obuf, %lbuf, %nl, 512)
+  if (%bo <s 0) {
+    %ks.atom_len = %mark
+    call @kernel.buf_free(%obuf)
+    call @kernel.buf_free(%lbuf)
+    return(false)
+  }
+  call @kernel.buf_free(%obuf)
+  call @kernel.buf_free(%lbuf)
+  *%i = 0
   while true {
     %ai = load iptr, %i
-    if (%ai == %mid) { break }
-    %arow = elemptr [1 × KernelAtom], %adata, %ai
-    let %app : ptr = %arow.param_str
-    let %aop : ptr = %arow.offset
-    %ap = load iptr, %app
-    %ao = load iptr, %aop
+    if (%ai == %al) { break }
+    let %apos : iptr = (%ao + %ai)
+    %ap, %aoff = call @kernel.atom_get(%k, %apos)
     *%found = 0
-    *%j = %mid
+    *%j = 0
     while true {
       %bi = load iptr, %j
-      if (%bi == %end) { break }
-      %brow = elemptr [1 × KernelAtom], %adata, %bi
-      let %bpp : ptr = %brow.param_str
-      let %bop : ptr = %brow.offset
-      %bp = load iptr, %bpp
-      %bo = load iptr, %bop
-      if (%ao ≤u %bo) {
+      if (%bi == %bl) { break }
+      let %bpos : iptr = (%bo + %bi)
+      %bp, %boff = call @kernel.atom_get(%k, %bpos)
+      if (%aoff ≤u %boff) {
         if (%ap <s 0) {
           *%found = 1
           break
@@ -1771,12 +2252,18 @@ e:
   if (%a == %b) { return(true) }
   %r1 = call @kernel.lvl_leq(%k, %a, %b)
   if (!%r1) { return(false) }
+  %he = call @kernel.has_err(%k)
+  if (%he) { return(false) }
   %r2 = call @kernel.lvl_leq(%k, %b, %a)
   return(%r2)
 }
 
 fn @kernel.lvl_is_zero(%k : ptr, %a : iptr) → (i1) {
 e:
+  %nz = call @kernel.lvl_is_nonzero(%k, %a)
+  if (%nz) { return(false) }
+  %t, %aa, %ab = call @kernel.lvl_get(%k, %a)
+  if (%t == 0) { return(true) }
   %z = call @kernel.mk_lvl(%k, 0, 0, 0)
   if (%z <s 0) { return(false) }
   %r = call @kernel.lvl_leq(%k, %a, %z)
@@ -1802,25 +2289,62 @@ e:
   }
 }
 
-fn @kernel.lvl_params_ok(%k : ptr, %lid : iptr, %fuel : iptr) → (i1) {
+fn @kernel.lvl_params_ok_rec(%k : ptr, %lid : iptr, %fuel : iptr, %sbuf : ptr, %slen : iptr) → (i1) {
 e:
-  if (%fuel == 0) { return(false) }
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hp == 0) { return(true) }
+  %seen = call @kernel.memo_get(%sbuf, %slen, %lid)
+  if (%seen ≥s 0) { return(true) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(false) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(false)
+  }
   %t, %a, %b = call @kernel.lvl_get(%k, %lid)
   if (%t == 0) { return(true) }
   if (%t == 4) {
     %pos = call @kernel.find_cur_lparam(%k, %a)
-    let %ok : i1 = (%pos ≥s 0)
-    return(%ok)
+    if (%pos ≥s 0) {
+      call @kernel.memo_set(%sbuf, %slen, %lid, 1)
+      return(true)
+    }
+    return(false)
   }
   let %f1 : iptr = (%fuel - 1)
   if (%t == 1) {
-    %r1 = call @kernel.lvl_params_ok(%k, %a, %f1)
+    %r1 = call @kernel.lvl_params_ok_rec(%k, %a, %f1, %sbuf, %slen)
+    if (%r1) { call @kernel.memo_set(%sbuf, %slen, %lid, 1) }
     return(%r1)
   }
-  %ra = call @kernel.lvl_params_ok(%k, %a, %f1)
+  %ra = call @kernel.lvl_params_ok_rec(%k, %a, %f1, %sbuf, %slen)
   if (!%ra) { return(false) }
-  %rb = call @kernel.lvl_params_ok(%k, %b, %f1)
+  %rb = call @kernel.lvl_params_ok_rec(%k, %b, %f1, %sbuf, %slen)
+  if (%rb) { call @kernel.memo_set(%sbuf, %slen, %lid, 1) }
   return(%rb)
+}
+
+fn @kernel.lvl_params_ok(%k : ptr, %lid : iptr, %fuel : iptr) → (i1) {
+e:
+  %sbuf = alloca KernelBuf
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hp == 0) { return(true) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %cp : ptr = %ks.lvl_count
+  %n = load iptr, %cp
+  let %bytes : iptr = (%n * 8)
+  %ok = call @kernel.buf_init(%sbuf, %bytes)
+  if (!%ok) {
+    call @kernel.fail(%k, -2)
+    return(false)
+  }
+  %sb = elemptr [1 × KernelBuf], %sbuf, 0
+  let %dp : ptr = %sb.data
+  %data = load ptr, %dp
+  if (%bytes >u 0) { memset %data, 0, %bytes }
+  %res = call @kernel.lvl_params_ok_rec(%k, %lid, %fuel, %sbuf, %n)
+  call @kernel.buf_free(%sbuf)
+  return(%res)
 }
 
 fn @kernel.lvl_list_eq(%k : ptr, %off1 : iptr, %len1 : iptr, %off2 : iptr, %len2 : iptr) → (i1) {
@@ -1840,41 +2364,85 @@ e:
   }
 }
 
-fn @kernel.subst_lvl(%k : ptr, %lid : iptr, %poff : iptr, %plen : iptr, %voff : iptr, %fuel : iptr) → (iptr) {
+fn @kernel.subst_lvl_rec(%k : ptr, %lid : iptr, %poff : iptr, %plen : iptr, %voff : iptr, %fuel : iptr, %mbuf : ptr, %mlen : iptr) → (iptr) {
 e:
   slot %i : iptr = 0
-  if ((%plen == 0) | (%fuel == 0)) { return(%lid) }
+  slot %res : iptr = %lid
+  if (%plen == 0) { return(%lid) }
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hp == 0) { return(%lid) }
+  %mc = call @kernel.memo_get(%mbuf, %mlen, %lid)
+  if (%mc ≥s 0) { return(%mc) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %t, %a, %b = call @kernel.lvl_get(%k, %lid)
-  if (%t == 0) { return(%lid) }
   if (%t == 4) {
     while true {
       %idx = load iptr, %i
-      if (%idx == %plen) { return(%lid) }
+      if (%idx == %plen) { break }
       let %pp : iptr = (%poff + %idx)
       %ps = call @kernel.get_id(%k, %pp)
       %eq = call @kernel.str_eq(%k, %ps, %a)
       if (%eq) {
         let %vp : iptr = (%voff + %idx)
         %vl = call @kernel.get_id(%k, %vp)
-        return(%vl)
+        *%res = %vl
+        break
       }
       *%i = (%idx + 1)
     }
+  } else {
+    let %f1 : iptr = (%fuel - 1)
+    if (%t == 1) {
+      %na = call @kernel.subst_lvl_rec(%k, %a, %poff, %plen, %voff, %f1, %mbuf, %mlen)
+      if (%na <s 0) { return(-1) }
+      if (%na ≠ %a) {
+        %s = call @kernel.mk_lvl(%k, 1, %na, 0)
+        if (%s <s 0) { return(-1) }
+        *%res = %s
+      }
+    } else {
+      %na2 = call @kernel.subst_lvl_rec(%k, %a, %poff, %plen, %voff, %f1, %mbuf, %mlen)
+      if (%na2 <s 0) { return(-1) }
+      %nb2 = call @kernel.subst_lvl_rec(%k, %b, %poff, %plen, %voff, %f1, %mbuf, %mlen)
+      if (%nb2 <s 0) { return(-1) }
+      if ((%na2 ≠ %a) | (%nb2 ≠ %b)) {
+        %r2 = call @kernel.mk_lvl(%k, %t, %na2, %nb2)
+        if (%r2 <s 0) { return(-1) }
+        *%res = %r2
+      }
+    }
   }
-  let %f1 : iptr = (%fuel - 1)
-  if (%t == 1) {
-    %na = call @kernel.subst_lvl(%k, %a, %poff, %plen, %voff, %f1)
-    if (%na <s 0) { return(-1) }
-    if (%na == %a) { return(%lid) }
-    %s = call @kernel.mk_lvl(%k, 1, %na, 0)
-    return(%s)
+  %out = load iptr, %res
+  call @kernel.memo_set(%mbuf, %mlen, %lid, %out)
+  return(%out)
+}
+
+fn @kernel.subst_lvl(%k : ptr, %lid : iptr, %poff : iptr, %plen : iptr, %voff : iptr, %fuel : iptr) → (iptr) {
+e:
+  %mbuf = alloca KernelBuf
+  if (%plen == 0) { return(%lid) }
+  %nz, %hi, %hp, %nid = call @kernel.lvl_meta(%k, %lid)
+  if (%hp == 0) { return(%lid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %cp : ptr = %ks.lvl_count
+  %n = load iptr, %cp
+  let %bytes : iptr = (%n * 8)
+  %ok = call @kernel.buf_init(%mbuf, %bytes)
+  if (!%ok) {
+    call @kernel.fail(%k, -2)
+    return(-1)
   }
-  %na2 = call @kernel.subst_lvl(%k, %a, %poff, %plen, %voff, %f1)
-  if (%na2 <s 0) { return(-1) }
-  %nb2 = call @kernel.subst_lvl(%k, %b, %poff, %plen, %voff, %f1)
-  if (%nb2 <s 0) { return(-1) }
-  if ((%na2 == %a) & (%nb2 == %b)) { return(%lid) }
-  %res = call @kernel.mk_lvl(%k, %t, %na2, %nb2)
+  %mb = elemptr [1 × KernelBuf], %mbuf, 0
+  let %dp : ptr = %mb.data
+  %data = load ptr, %dp
+  if (%bytes >u 0) { memset %data, 0, %bytes }
+  %res = call @kernel.subst_lvl_rec(%k, %lid, %poff, %plen, %voff, %fuel, %mbuf, %n)
+  call @kernel.buf_free(%mbuf)
   return(%res)
 }
 
@@ -1882,209 +2450,309 @@ e:
 ; 6. De Bruijn Lifting, Instantiation, Abstraction, Subst, and Helpers
 ; ============================================================================
 
-fn @kernel.lift(%k : ptr, %eid : iptr, %cutoff : iptr, %delta : iptr, %fuel : iptr) → (iptr) {
+; Generation-stamped 4096-slot direct-mapped memo table for DAG-safe lift/inst/abs.
+fn @kernel.op_memo_get(%mbuf : ptr, %gen : iptr, %eid : iptr, %depth : iptr) → (iptr) {
 e:
-  if ((%delta == 0) | (%fuel == 0)) { return(%eid) }
+  %mb = elemptr [1 × KernelBuf], %mbuf, 0
+  let %dp : ptr = %mb.data
+  %base = load ptr, %dp
+  let %h : iptr = (((%eid * 2654435761) ^ (%depth * 40503)) & 4095)
+  let %off : iptr = (%h * 32)
+  %ep = ptradd %base, %off
+  %ent = elemptr [1 × KernelMemoEntry], %ep, 0
+  let %gp : ptr = %ent.gen
+  %eg = load iptr, %gp
+  if (%eg ≠ %gen) { return(-1) }
+  let %idp : ptr = %ent.eid
+  let %dep : ptr = %ent.depth
+  %ee = load iptr, %idp
+  %ed = load iptr, %dep
+  if ((%ee == %eid) & (%ed == %depth)) {
+    let %vp : ptr = %ent.val
+    %v = load iptr, %vp
+    return(%v)
+  }
+  return(-1)
+}
+
+fn @kernel.op_memo_set(%mbuf : ptr, %gen : iptr, %eid : iptr, %depth : iptr, %val : iptr) → () {
+e:
+  %mb = elemptr [1 × KernelBuf], %mbuf, 0
+  let %dp : ptr = %mb.data
+  %base = load ptr, %dp
+  let %h : iptr = (((%eid * 2654435761) ^ (%depth * 40503)) & 4095)
+  let %off : iptr = (%h * 32)
+  %ep = ptradd %base, %off
+  %ent = elemptr [1 × KernelMemoEntry], %ep, 0
+  %ent.gen = %gen
+  %ent.eid = %eid
+  %ent.depth = %depth
+  %ent.val = %val
+  return()
+}
+
+fn @kernel.lift_rec(%k : ptr, %eid : iptr, %cutoff : iptr, %delta : iptr, %fuel : iptr, %gen : iptr) → (iptr) {
+e:
+  slot %res : iptr = 0
+  if (%delta == 0) { return(%eid) }
   %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
   if (%elbr ≤u %cutoff) { return(%eid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %lmb : ptr = %ks.lift_memo
+  %hit = call @kernel.op_memo_get(%lmb, %gen, %eid, %cutoff)
+  if (%hit ≥s 0) { return(%hit) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %tag, %ea, %eb, %ec, %ed = call @kernel.expr_get(%k, %eid)
+  *%res = %eid
   if (%tag == 0) {
     if (%ea ≥u %cutoff) {
       let %ni : iptr = (%ea + %delta)
       %r0 = call @kernel.mk_bvar(%k, %ni)
-      return(%r0)
+      *%res = %r0
     }
-    return(%eid)
-  }
-  if (((%tag == 1) | (%tag == 2)) | ((%tag == 3) | ((%tag == 8) | (%tag == 9)))) {
-    return(%eid)
-  }
-  let %f1 : iptr = (%fuel - 1)
-  if (%tag == 4) {
-    %nf = call @kernel.lift(%k, %ea, %cutoff, %delta, %f1)
+  } else if (%tag == 4) {
+    let %f1 : iptr = (%fuel - 1)
+    %nf = call @kernel.lift_rec(%k, %ea, %cutoff, %delta, %f1, %gen)
     if (%nf <s 0) { return(-1) }
-    %na = call @kernel.lift(%k, %eb, %cutoff, %delta, %f1)
+    %na = call @kernel.lift_rec(%k, %eb, %cutoff, %delta, %f1, %gen)
     if (%na <s 0) { return(-1) }
-    if ((%nf == %ea) & (%na == %eb)) { return(%eid) }
-    %r4 = call @kernel.mk_app(%k, %nf, %na)
-    return(%r4)
-  }
-  if ((%tag == 5) | (%tag == 6)) {
-    %nt = call @kernel.lift(%k, %ec, %cutoff, %delta, %f1)
+    if ((%nf ≠ %ea) | (%na ≠ %eb)) {
+      %r4 = call @kernel.mk_app(%k, %nf, %na)
+      *%res = %r4
+    }
+  } else if ((%tag == 5) | (%tag == 6)) {
+    let %f1b : iptr = (%fuel - 1)
+    %nt = call @kernel.lift_rec(%k, %ec, %cutoff, %delta, %f1b, %gen)
     if (%nt <s 0) { return(-1) }
     let %c1 : iptr = (%cutoff + 1)
-    %nb = call @kernel.lift(%k, %ed, %c1, %delta, %f1)
+    %nb = call @kernel.lift_rec(%k, %ed, %c1, %delta, %f1b, %gen)
     if (%nb <s 0) { return(-1) }
-    if ((%nt == %ec) & (%nb == %ed)) { return(%eid) }
-    %r5 = call @kernel.push_expr_raw(%k, %tag, %ea, %eb, %nt, %nb)
-    return(%r5)
-  }
-  if (%tag == 7) {
-    %nt7 = call @kernel.lift(%k, %eb, %cutoff, %delta, %f1)
+    if ((%nt ≠ %ec) | (%nb ≠ %ed)) {
+      %r5 = call @kernel.push_expr_raw(%k, %tag, %ea, %eb, %nt, %nb)
+      *%res = %r5
+    }
+  } else if (%tag == 7) {
+    let %f1c : iptr = (%fuel - 1)
+    %nt7 = call @kernel.lift_rec(%k, %eb, %cutoff, %delta, %f1c, %gen)
     if (%nt7 <s 0) { return(-1) }
-    %nv7 = call @kernel.lift(%k, %ec, %cutoff, %delta, %f1)
+    %nv7 = call @kernel.lift_rec(%k, %ec, %cutoff, %delta, %f1c, %gen)
     if (%nv7 <s 0) { return(-1) }
     let %c7 : iptr = (%cutoff + 1)
-    %nb7 = call @kernel.lift(%k, %ed, %c7, %delta, %f1)
+    %nb7 = call @kernel.lift_rec(%k, %ed, %c7, %delta, %f1c, %gen)
     if (%nb7 <s 0) { return(-1) }
-    if (((%nt7 == %eb) & (%nv7 == %ec)) & (%nb7 == %ed)) { return(%eid) }
-    %r7 = call @kernel.mk_let(%k, %ea, %nt7, %nv7, %nb7)
-    return(%r7)
-  }
-  if (%tag == 10) {
-    %ns10 = call @kernel.lift(%k, %ec, %cutoff, %delta, %f1)
+    if (((%nt7 ≠ %eb) | (%nv7 ≠ %ec)) | (%nb7 ≠ %ed)) {
+      %r7 = call @kernel.mk_let(%k, %ea, %nt7, %nv7, %nb7)
+      *%res = %r7
+    }
+  } else if (%tag == 10) {
+    let %f1d : iptr = (%fuel - 1)
+    %ns10 = call @kernel.lift_rec(%k, %ec, %cutoff, %delta, %f1d, %gen)
     if (%ns10 <s 0) { return(-1) }
-    if (%ns10 == %ec) { return(%eid) }
-    %r10 = call @kernel.mk_proj(%k, %ea, %eb, %ns10)
-    return(%r10)
+    if (%ns10 ≠ %ec) {
+      %r10 = call @kernel.mk_proj(%k, %ea, %eb, %ns10)
+      *%res = %r10
+    }
   }
-  return(%eid)
+  %rv = load iptr, %res
+  if (%rv ≥s 0) {
+    call @kernel.op_memo_set(%lmb, %gen, %eid, %cutoff, %rv)
+  }
+  return(%rv)
 }
 
-fn @kernel.inst_rec(%k : ptr, %eid : iptr, %depth : iptr, %repl : iptr, %fuel : iptr) → (iptr) {
+fn @kernel.lift(%k : ptr, %eid : iptr, %cutoff : iptr, %delta : iptr, %fuel : iptr) → (iptr) {
 e:
+  if (%delta == 0) { return(%eid) }
+  %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
+  if (%elbr ≤u %cutoff) { return(%eid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %gp : ptr = %ks.lift_memo_gen
+  %g0 = load iptr, %gp
+  let %g1 : iptr = (%g0 + 1)
+  %ks.lift_memo_gen = %g1
+  %r = call @kernel.lift_rec(%k, %eid, %cutoff, %delta, %fuel, %g1)
+  return(%r)
+}
+
+fn @kernel.inst_rec(%k : ptr, %eid : iptr, %depth : iptr, %repl : iptr, %fuel : iptr, %gen : iptr) → (iptr) {
+e:
+  slot %res : iptr = 0
   %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
   if (%elbr ≤u %depth) { return(%eid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %omb : ptr = %ks.op_memo
+  %hit = call @kernel.op_memo_get(%omb, %gen, %eid, %depth)
+  if (%hit ≥s 0) { return(%hit) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
   if (%fuel == 0) {
     call @kernel.fail(%k, -2)
     return(-1)
   }
   %tag, %ea, %eb, %ec, %ed = call @kernel.expr_get(%k, %eid)
   let %f1 : iptr = (%fuel - 1)
+  *%res = %eid
   if (%tag == 0) {
     if (%ea == %depth) {
       %lifted = call @kernel.lift(%k, %repl, 0, %depth, %f1)
-      return(%lifted)
-    }
-    if (%ea >u %depth) {
+      *%res = %lifted
+    } else if (%ea >u %depth) {
       let %dec : iptr = (%ea - 1)
       %r0 = call @kernel.mk_bvar(%k, %dec)
-      return(%r0)
+      *%res = %r0
     }
-    return(%eid)
-  }
-  if (((%tag == 1) | (%tag == 2)) | ((%tag == 3) | ((%tag == 8) | (%tag == 9)))) {
-    return(%eid)
-  }
-  if (%tag == 4) {
-    %nf = call @kernel.inst_rec(%k, %ea, %depth, %repl, %f1)
+  } else if (%tag == 4) {
+    %nf = call @kernel.inst_rec(%k, %ea, %depth, %repl, %f1, %gen)
     if (%nf <s 0) { return(-1) }
-    %na = call @kernel.inst_rec(%k, %eb, %depth, %repl, %f1)
+    %na = call @kernel.inst_rec(%k, %eb, %depth, %repl, %f1, %gen)
     if (%na <s 0) { return(-1) }
-    if ((%nf == %ea) & (%na == %eb)) { return(%eid) }
-    %r4 = call @kernel.mk_app(%k, %nf, %na)
-    return(%r4)
-  }
-  if ((%tag == 5) | (%tag == 6)) {
-    %nt = call @kernel.inst_rec(%k, %ec, %depth, %repl, %f1)
+    if ((%nf ≠ %ea) | (%na ≠ %eb)) {
+      %r4 = call @kernel.mk_app(%k, %nf, %na)
+      *%res = %r4
+    }
+  } else if ((%tag == 5) | (%tag == 6)) {
+    %nt = call @kernel.inst_rec(%k, %ec, %depth, %repl, %f1, %gen)
     if (%nt <s 0) { return(-1) }
     let %d1 : iptr = (%depth + 1)
-    %nb = call @kernel.inst_rec(%k, %ed, %d1, %repl, %f1)
+    %nb = call @kernel.inst_rec(%k, %ed, %d1, %repl, %f1, %gen)
     if (%nb <s 0) { return(-1) }
-    if ((%nt == %ec) & (%nb == %ed)) { return(%eid) }
-    %r5 = call @kernel.push_expr_raw(%k, %tag, %ea, %eb, %nt, %nb)
-    return(%r5)
-  }
-  if (%tag == 7) {
-    %nt7 = call @kernel.inst_rec(%k, %eb, %depth, %repl, %f1)
+    if ((%nt ≠ %ec) | (%nb ≠ %ed)) {
+      %r5 = call @kernel.push_expr_raw(%k, %tag, %ea, %eb, %nt, %nb)
+      *%res = %r5
+    }
+  } else if (%tag == 7) {
+    %nt7 = call @kernel.inst_rec(%k, %eb, %depth, %repl, %f1, %gen)
     if (%nt7 <s 0) { return(-1) }
-    %nv7 = call @kernel.inst_rec(%k, %ec, %depth, %repl, %f1)
+    %nv7 = call @kernel.inst_rec(%k, %ec, %depth, %repl, %f1, %gen)
     if (%nv7 <s 0) { return(-1) }
     let %d7 : iptr = (%depth + 1)
-    %nb7 = call @kernel.inst_rec(%k, %ed, %d7, %repl, %f1)
+    %nb7 = call @kernel.inst_rec(%k, %ed, %d7, %repl, %f1, %gen)
     if (%nb7 <s 0) { return(-1) }
-    if (((%nt7 == %eb) & (%nv7 == %ec)) & (%nb7 == %ed)) { return(%eid) }
-    %r7 = call @kernel.mk_let(%k, %ea, %nt7, %nv7, %nb7)
-    return(%r7)
-  }
-  if (%tag == 10) {
-    %ns10 = call @kernel.inst_rec(%k, %ec, %depth, %repl, %f1)
+    if (((%nt7 ≠ %eb) | (%nv7 ≠ %ec)) | (%nb7 ≠ %ed)) {
+      %r7 = call @kernel.mk_let(%k, %ea, %nt7, %nv7, %nb7)
+      *%res = %r7
+    }
+  } else if (%tag == 10) {
+    %ns10 = call @kernel.inst_rec(%k, %ec, %depth, %repl, %f1, %gen)
     if (%ns10 <s 0) { return(-1) }
-    if (%ns10 == %ec) { return(%eid) }
-    %r10 = call @kernel.mk_proj(%k, %ea, %eb, %ns10)
-    return(%r10)
+    if (%ns10 ≠ %ec) {
+      %r10 = call @kernel.mk_proj(%k, %ea, %eb, %ns10)
+      *%res = %r10
+    }
   }
-  return(%eid)
+  %rv = load iptr, %res
+  if (%rv ≥s 0) {
+    call @kernel.op_memo_set(%omb, %gen, %eid, %depth, %rv)
+  }
+  return(%rv)
 }
 
 fn @kernel.inst1(%k : ptr, %eid : iptr, %repl : iptr) → (iptr) {
 e:
-  %r = call @kernel.inst_rec(%k, %eid, 0, %repl, 1024)
+  %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
+  if (%elbr == 0) { return(%eid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %gp : ptr = %ks.op_memo_gen
+  %g0 = load iptr, %gp
+  let %g1 : iptr = (%g0 + 1)
+  %ks.op_memo_gen = %g1
+  %r = call @kernel.inst_rec(%k, %eid, 0, %repl, 1024, %g1)
   return(%r)
 }
 
-fn @kernel.abs_rec(%k : ptr, %eid : iptr, %fvid : iptr, %depth : iptr, %fuel : iptr) → (iptr) {
+fn @kernel.abs_rec(%k : ptr, %eid : iptr, %fvid : iptr, %depth : iptr, %fuel : iptr, %gen : iptr) → (iptr) {
 e:
+  slot %res : iptr = 0
   %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
   if ((%ehf == 0) & (%elbr ≤u %depth)) { return(%eid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %omb : ptr = %ks.op_memo
+  %hit = call @kernel.op_memo_get(%omb, %gen, %eid, %depth)
+  if (%hit ≥s 0) { return(%hit) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
   if (%fuel == 0) {
     call @kernel.fail(%k, -2)
     return(-1)
   }
   %tag, %ea, %eb, %ec, %ed = call @kernel.expr_get(%k, %eid)
+  *%res = %eid
   if (%tag == 0) {
     if (%ea ≥u %depth) {
       let %inc : iptr = (%ea + 1)
       %r0 = call @kernel.mk_bvar(%k, %inc)
-      return(%r0)
+      *%res = %r0
     }
-    return(%eid)
-  }
-  if (%tag == 1) {
+  } else if (%tag == 1) {
     if (%ea == %fvid) {
       %r1 = call @kernel.mk_bvar(%k, %depth)
-      return(%r1)
+      *%res = %r1
     }
-    return(%eid)
-  }
-  if (((%tag == 2) | (%tag == 3)) | ((%tag == 8) | (%tag == 9))) {
-    return(%eid)
-  }
-  let %f1 : iptr = (%fuel - 1)
-  if (%tag == 4) {
-    %nf = call @kernel.abs_rec(%k, %ea, %fvid, %depth, %f1)
+  } else if (%tag == 4) {
+    let %f1 : iptr = (%fuel - 1)
+    %nf = call @kernel.abs_rec(%k, %ea, %fvid, %depth, %f1, %gen)
     if (%nf <s 0) { return(-1) }
-    %na = call @kernel.abs_rec(%k, %eb, %fvid, %depth, %f1)
+    %na = call @kernel.abs_rec(%k, %eb, %fvid, %depth, %f1, %gen)
     if (%na <s 0) { return(-1) }
-    if ((%nf == %ea) & (%na == %eb)) { return(%eid) }
-    %r4 = call @kernel.mk_app(%k, %nf, %na)
-    return(%r4)
-  }
-  if ((%tag == 5) | (%tag == 6)) {
-    %nt = call @kernel.abs_rec(%k, %ec, %fvid, %depth, %f1)
+    if ((%nf ≠ %ea) | (%na ≠ %eb)) {
+      %r4 = call @kernel.mk_app(%k, %nf, %na)
+      *%res = %r4
+    }
+  } else if ((%tag == 5) | (%tag == 6)) {
+    let %f1b : iptr = (%fuel - 1)
+    %nt = call @kernel.abs_rec(%k, %ec, %fvid, %depth, %f1b, %gen)
     if (%nt <s 0) { return(-1) }
     let %d1 : iptr = (%depth + 1)
-    %nb = call @kernel.abs_rec(%k, %ed, %fvid, %d1, %f1)
+    %nb = call @kernel.abs_rec(%k, %ed, %fvid, %d1, %f1b, %gen)
     if (%nb <s 0) { return(-1) }
-    if ((%nt == %ec) & (%nb == %ed)) { return(%eid) }
-    %r5 = call @kernel.push_expr_raw(%k, %tag, %ea, %eb, %nt, %nb)
-    return(%r5)
-  }
-  if (%tag == 7) {
-    %nt7 = call @kernel.abs_rec(%k, %eb, %fvid, %depth, %f1)
+    if ((%nt ≠ %ec) | (%nb ≠ %ed)) {
+      %r5 = call @kernel.push_expr_raw(%k, %tag, %ea, %eb, %nt, %nb)
+      *%res = %r5
+    }
+  } else if (%tag == 7) {
+    let %f1c : iptr = (%fuel - 1)
+    %nt7 = call @kernel.abs_rec(%k, %eb, %fvid, %depth, %f1c, %gen)
     if (%nt7 <s 0) { return(-1) }
-    %nv7 = call @kernel.abs_rec(%k, %ec, %fvid, %depth, %f1)
+    %nv7 = call @kernel.abs_rec(%k, %ec, %fvid, %depth, %f1c, %gen)
     if (%nv7 <s 0) { return(-1) }
     let %d7 : iptr = (%depth + 1)
-    %nb7 = call @kernel.abs_rec(%k, %ed, %fvid, %d7, %f1)
+    %nb7 = call @kernel.abs_rec(%k, %ed, %fvid, %d7, %f1c, %gen)
     if (%nb7 <s 0) { return(-1) }
-    if (((%nt7 == %eb) & (%nv7 == %ec)) & (%nb7 == %ed)) { return(%eid) }
-    %r7 = call @kernel.mk_let(%k, %ea, %nt7, %nv7, %nb7)
-    return(%r7)
-  }
-  if (%tag == 10) {
-    %ns10 = call @kernel.abs_rec(%k, %ec, %fvid, %depth, %f1)
+    if (((%nt7 ≠ %eb) | (%nv7 ≠ %ec)) | (%nb7 ≠ %ed)) {
+      %r7 = call @kernel.mk_let(%k, %ea, %nt7, %nv7, %nb7)
+      *%res = %r7
+    }
+  } else if (%tag == 10) {
+    let %f1d : iptr = (%fuel - 1)
+    %ns10 = call @kernel.abs_rec(%k, %ec, %fvid, %depth, %f1d, %gen)
     if (%ns10 <s 0) { return(-1) }
-    if (%ns10 == %ec) { return(%eid) }
-    %r10 = call @kernel.mk_proj(%k, %ea, %eb, %ns10)
-    return(%r10)
+    if (%ns10 ≠ %ec) {
+      %r10 = call @kernel.mk_proj(%k, %ea, %eb, %ns10)
+      *%res = %r10
+    }
   }
-  return(%eid)
+  %rv = load iptr, %res
+  if (%rv ≥s 0) {
+    call @kernel.op_memo_set(%omb, %gen, %eid, %depth, %rv)
+  }
+  return(%rv)
 }
 
 fn @kernel.abs1(%k : ptr, %eid : iptr, %fvid : iptr) → (iptr) {
 e:
-  %r = call @kernel.abs_rec(%k, %eid, %fvid, 0, 1024)
+  %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
+  if ((%ehf == 0) & (%elbr == 0)) { return(%eid) }
+  %ks = elemptr [1 × KernelState], %k, 0
+  let %gp : ptr = %ks.op_memo_gen
+  %g0 = load iptr, %gp
+  let %g1 : iptr = (%g0 + 1)
+  %ks.op_memo_gen = %g1
+  %r = call @kernel.abs_rec(%k, %eid, %fvid, 0, 1024, %g1)
   return(%r)
 }
 
@@ -2092,11 +2760,17 @@ fn @kernel.subst_lvls_expr(%k : ptr, %eid : iptr, %poff : iptr, %plen : iptr, %v
 e:
   slot %i : iptr = 0
   slot %changed : iptr = 0
-  if ((%plen == 0) | (%fuel == 0)) { return(%eid) }
+  if (%plen == 0) { return(%eid) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(-1) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(-1)
+  }
   %tag, %ea, %eb, %ec, %ed = call @kernel.expr_get(%k, %eid)
   if (((%tag == 0) | (%tag == 1)) | ((%tag == 8) | (%tag == 9))) { return(%eid) }
   if (%tag == 2) {
-    %nl = call @kernel.subst_lvl(%k, %ea, %poff, %plen, %voff, 128)
+    %nl = call @kernel.subst_lvl(%k, %ea, %poff, %plen, %voff, 512)
     if (%nl <s 0) { return(-1) }
     if (%nl == %ea) { return(%eid) }
     %r2 = call @kernel.mk_sort(%k, %nl)
@@ -2114,7 +2788,7 @@ e:
       if (%idx == %ec) { break }
       let %lp : iptr = (%eb + %idx)
       %ol = call @kernel.get_id(%k, %lp)
-      %sl = call @kernel.subst_lvl(%k, %ol, %poff, %plen, %voff, 128)
+      %sl = call @kernel.subst_lvl(%k, %ol, %poff, %plen, %voff, 512)
       if (%sl <s 0) { return(-1) }
       if (%sl ≠ %ol) { *%changed = 1 }
       %pi = call @kernel.push_id(%k, %sl)
@@ -2174,7 +2848,12 @@ e:
 
 fn @kernel.const_occurs(%k : ptr, %eid : iptr, %target_str : iptr, %fuel : iptr) → (i1) {
 e:
-  if (%fuel == 0) { return(true) }
+  %ok_t = call @kernel.tick(%k)
+  if (!%ok_t) { return(true) }
+  if (%fuel == 0) {
+    call @kernel.fail(%k, -2)
+    return(true)
+  }
   %tag, %ea, %eb, %ec, %ed = call @kernel.expr_get(%k, %eid)
   if (%tag == 3) {
     %eq = call @kernel.str_eq(%k, %ea, %target_str)
@@ -2317,115 +2996,8 @@ e:
 }
 
 ; ============================================================================
-; 7. Canonical Merkle SHA-256 Statement Hash (O(N) Bottom-Up Over DAG)
+; 7. Canonical Merkle SHA-256 Statement Hash (O(N) Bottom-Up Over DAG, Zero Recursion)
 ; ============================================================================
-
-fn @kernel.hash_lvl_normed(%k : ptr, %lid : iptr, %lp_off : iptr, %lp_len : iptr, %out32 : ptr, %fuel : iptr) → () {
-e:
-  %buf = alloca [68 × i8]
-  %h1 = alloca [32 × i8]
-  %h2 = alloca [32 × i8]
-  slot %i : iptr = 0
-  slot %found : iptr = -1
-  %sbuf = alloca KernelBuf
-  if (%fuel == 0) {
-    memset %out32, 0, 32
-    return()
-  }
-  %t, %a, %b = call @kernel.lvl_get(%k, %lid)
-  if (%t == 0) {
-    %t0 = addr @kernel.s_lml0
-    call @kernel.sha256(%t0, 4, %out32)
-    return()
-  }
-  let %f1 : iptr = (%fuel - 1)
-  if (%t == 1) {
-    call @kernel.hash_lvl_normed(%k, %a, %lp_off, %lp_len, %h1, %f1)
-    %t1 = addr @kernel.s_lml1
-    memcpy %buf, %t1, 4
-    %b4 = ptradd %buf, 4
-    memcpy %b4, %h1, 32
-    call @kernel.sha256(%buf, 36, %out32)
-    return()
-  }
-  if ((%t == 2) | (%t == 3)) {
-    call @kernel.hash_lvl_normed(%k, %a, %lp_off, %lp_len, %h1, %f1)
-    call @kernel.hash_lvl_normed(%k, %b, %lp_off, %lp_len, %h2, %f1)
-    if (%t == 2) {
-      %t2 = addr @kernel.s_lml2
-      memcpy %buf, %t2, 4
-    } else {
-      %t3 = addr @kernel.s_lml3
-      memcpy %buf, %t3, 4
-    }
-    %b4_2 = ptradd %buf, 4
-    %b36 = ptradd %buf, 36
-    memcpy %b4_2, %h1, 32
-    memcpy %b36, %h2, 32
-    call @kernel.sha256(%buf, 68, %out32)
-    return()
-  }
-  ; Param(a): check if in target lparams
-  *%i = 0
-  *%found = -1
-  while true {
-    %idx = load iptr, %i
-    if (%idx == %lp_len) { break }
-    let %pp : iptr = (%lp_off + %idx)
-    %ps = call @kernel.get_id(%k, %pp)
-    %eq = call @kernel.str_eq(%k, %ps, %a)
-    if (%eq) {
-      *%found = %idx
-      break
-    }
-    *%i = (%idx + 1)
-  }
-  %fidx = load iptr, %found
-  if (%fidx ≥s 0) {
-    %t4 = addr @kernel.s_lml4
-    memcpy %buf, %t4, 4
-    %fb0 = trunc iptr %fidx to i8
-    let %fs1 : iptr = (%fidx >>u 8)
-    %fb1 = trunc iptr %fs1 to i8
-    let %fs2 : iptr = (%fidx >>u 16)
-    %fb2 = trunc iptr %fs2 to i8
-    let %fs3 : iptr = (%fidx >>u 24)
-    %fb3 = trunc iptr %fs3 to i8
-    %p4 = ptradd %buf, 4
-    %p5 = ptradd %buf, 5
-    %p6 = ptradd %buf, 6
-    %p7 = ptradd %buf, 7
-    store i8 %fb0, %p4
-    store i8 %fb1, %p5
-    store i8 %fb2, %p6
-    store i8 %fb3, %p7
-    call @kernel.sha256(%buf, 8, %out32)
-    return()
-  }
-  ; Unbound param: SHA256("LML5" || u32(len) || utf8)
-  %ok_i = call @kernel.buf_init(%sbuf, 64)
-  if (!%ok_i) {
-    call @kernel.fail(%k, -2)
-    return()
-  }
-  %t5 = addr @kernel.s_lml5
-  %sp, %sl = call @kernel.str_ptr_len(%k, %a)
-  %ok_a = call @kernel.buf_append(%sbuf, %t5, 4)
-  %ok_b = call @kernel.buf_push_u32_le(%sbuf, %sl)
-  %ok_c = call @kernel.buf_append(%sbuf, %sp, %sl)
-  %sb = elemptr [1 × KernelBuf], %sbuf, 0
-  let %sbdp : ptr = %sb.data
-  let %sblp : ptr = %sb.len
-  %sdata = load ptr, %sbdp
-  %slen = load iptr, %sblp
-  if ((%ok_a & %ok_b) & %ok_c) {
-    call @kernel.sha256(%sdata, %slen, %out32)
-  } else {
-    call @kernel.fail(%k, -2)
-  }
-  call @kernel.buf_free(%sbuf)
-  return()
-}
 
 fn @kernel.compute_stmt_hash(%k : ptr, %lp_off : iptr, %lp_len : iptr, %stmt_id : iptr, %out32 : ptr) → (i1) {
 e:
@@ -2435,10 +3007,25 @@ e:
   %fin = alloca [44 × i8]
   slot %i : iptr = 0
   slot %j : iptr = 0
+  slot %found : iptr = -1
   %ks = elemptr [1 × KernelState], %k, 0
   let %olp : ptr = %ks.orig_lvl_count
+  let %lcp : ptr = %ks.lvl_count
   %nlvls = load iptr, %olp
-  let %lbytes : iptr = (%nlvls * 32)
+
+  ; 1. Normalize every original DAG level bottom-up (memoized in KernelLevel.norm_id)
+  *%i = 0
+  while true {
+    %li = load iptr, %i
+    if (%li == %nlvls) { break }
+    %nl = call @kernel.lvl_norm(%k, %li, 512)
+    if (%nl <s 0) { return(false) }
+    *%i = (%li + 1)
+  }
+
+  ; 2. Allocate hash tables for ALL level pool nodes [0 .. tot_lvls) and exprs [0 .. stmt_id]
+  %tot_lvls = load iptr, %lcp
+  let %lbytes : iptr = (%tot_lvls * 32)
   let %ecnt : iptr = (%stmt_id + 1)
   let %ebytes : iptr = (%ecnt * 32)
   %ok_l = call @kernel.buf_init(%lhashes, %lbytes)
@@ -2459,25 +3046,75 @@ e:
   %lhdata = load ptr, %lhdp
   %ehdata = load ptr, %ehdp
 
-  ; 1. Compute normalized Merkle hash for each original level
+  ; 3. Hash EVERY level pool node bottom-up once (strictly O(N), zero recursion)
   *%i = 0
   while true {
-    %li = load iptr, %i
-    if (%li == %nlvls) { break }
-    %nl = call @kernel.lvl_norm(%k, %li, 128)
-    if (%nl <s 0) {
-      call @kernel.buf_free(%lhashes)
-      call @kernel.buf_free(%ehashes)
-      call @kernel.buf_free(%tmp)
-      return(false)
+    %li2 = load iptr, %i
+    if (%li2 == %tot_lvls) { break }
+    %tb.len = 0
+    %lt, %la, %lb = call @kernel.lvl_get(%k, %li2)
+    if (%lt == 0) {
+      %tl0 = addr @kernel.s_lml0
+      %ul0 = call @kernel.buf_append(%tmp, %tl0, 4)
+    } else if (%lt == 1) {
+      %tl1 = addr @kernel.s_lml1
+      let %lao1 : iptr = (%la * 32)
+      %lap1 = ptradd %lhdata, %lao1
+      %ul1a = call @kernel.buf_append(%tmp, %tl1, 4)
+      %ul1b = call @kernel.buf_append(%tmp, %lap1, 32)
+    } else if ((%lt == 2) | (%lt == 3)) {
+      if (%lt == 2) {
+        %tl2 = addr @kernel.s_lml2
+        %ul2 = call @kernel.buf_append(%tmp, %tl2, 4)
+      } else {
+        %tl3 = addr @kernel.s_lml3
+        %ul3 = call @kernel.buf_append(%tmp, %tl3, 4)
+      }
+      let %lao2 : iptr = (%la * 32)
+      let %lbo2 : iptr = (%lb * 32)
+      %lap2 = ptradd %lhdata, %lao2
+      %lbp2 = ptradd %lhdata, %lbo2
+      %ul2b = call @kernel.buf_append(%tmp, %lap2, 32)
+      %ul2c = call @kernel.buf_append(%tmp, %lbp2, 32)
+    } else {
+      *%found = -1
+      *%j = 0
+      while true {
+        %pj = load iptr, %j
+        if (%pj == %lp_len) { break }
+        let %pp : iptr = (%lp_off + %pj)
+        %ps = call @kernel.get_id(%k, %pp)
+        %peq = call @kernel.str_eq(%k, %ps, %la)
+        if (%peq) {
+          *%found = %pj
+          break
+        }
+        *%j = (%pj + 1)
+      }
+      %fidx = load iptr, %found
+      if (%fidx ≥s 0) {
+        %tl4 = addr @kernel.s_lml4
+        %ul4a = call @kernel.buf_append(%tmp, %tl4, 4)
+        %ul4b = call @kernel.buf_push_u32_le(%tmp, %fidx)
+      } else {
+        %tl5 = addr @kernel.s_lml5
+        %sp5, %sl5 = call @kernel.str_ptr_len(%k, %la)
+        %ul5a = call @kernel.buf_append(%tmp, %tl5, 4)
+        %ul5b = call @kernel.buf_push_u32_le(%tmp, %sl5)
+        %ul5c = call @kernel.buf_append(%tmp, %sp5, %sl5)
+      }
     }
-    let %loff : iptr = (%li * 32)
-    %ldst = ptradd %lhdata, %loff
-    call @kernel.hash_lvl_normed(%k, %nl, %lp_off, %lp_len, %ldst, 128)
-    *%i = (%li + 1)
+    let %tbdp_l : ptr = %tb.data
+    let %tblp_l : ptr = %tb.len
+    %tdata_l = load ptr, %tbdp_l
+    %tlen_l = load iptr, %tblp_l
+    let %loff2 : iptr = (%li2 * 32)
+    %ldst2 = ptradd %lhdata, %loff2
+    call @kernel.sha256(%tdata_l, %tlen_l, %ldst2)
+    *%i = (%li2 + 1)
   }
 
-  ; 2. Compute Merkle hash for each expr [0 .. stmt_id] bottom-up
+  ; 4. Compute Merkle hash for each expr [0 .. stmt_id] bottom-up using norm_id for levels
   *%i = 0
   while true {
     %ei = load iptr, %i
@@ -2494,7 +3131,8 @@ e:
       %u1b = call @kernel.buf_push_u32_le(%tmp, %ea)
     } else if (%tag == 2) {
       %tg2 = addr @kernel.s_lme2
-      let %l2off : iptr = (%ea * 32)
+      %nz2, %hi2, %hp2, %n2id = call @kernel.lvl_meta(%k, %ea)
+      let %l2off : iptr = (%n2id * 32)
       %l2p = ptradd %lhdata, %l2off
       %u2a = call @kernel.buf_append(%tmp, %tg2, 4)
       %u2b = call @kernel.buf_append(%tmp, %l2p, 32)
@@ -2511,7 +3149,8 @@ e:
         if (%ji == %ec) { break }
         let %idpos : iptr = (%eb + %ji)
         %lid3 = call @kernel.get_id(%k, %idpos)
-        let %l3off : iptr = (%lid3 * 32)
+        %nz3, %hi3, %hp3, %n3id = call @kernel.lvl_meta(%k, %lid3)
+        let %l3off : iptr = (%n3id * 32)
         %l3p = ptradd %lhdata, %l3off
         %u3e = call @kernel.buf_append(%tmp, %l3p, 32)
         *%j = (%ji + 1)
@@ -3514,19 +4153,27 @@ e:
           %qmk_lit = addr @kernel.s_quot_mk
           %is_qmk = call @kernel.str_eq_lit(%k, %qha, %qmk_lit, 7)
           if (%is_qmk) {
-            let %fpos_q : iptr = (%aoff + 3)
-            let %x_pos : iptr = (%qaoff + 2)
-            %ffn = call @kernel.get_arg(%k, %fpos_q)
-            %xval = call @kernel.get_arg(%k, %x_pos)
-            %ks.arg_len = %qaoff
-            %fx = call @kernel.mk_app(%k, %ffn, %xval)
-            let %qsuf_off : iptr = (%aoff + 6)
-            let %qsuf_len : iptr = (%alen - 6)
-            %qapp = call @kernel.mk_apps_slice(%k, %fx, %qsuf_off, %qsuf_len)
-            %ks.arg_len = %aoff
-            if (%qapp <s 0) { return(-1) }
-            %rq = call @kernel.whnf_rec(%k, %qapp, %delta_flag, %f1)
-            return(%rq)
+            ; CRITICAL: verify "Quot.mk" is genuinely EQuot(..., quot_kind == 1)!
+            %qmk_di = call @kernel.env_find(%k, %qha)
+            if (%qmk_di ≥s 0) {
+              %qmt, %qmn, %qmlpo, %qmlpl, %qmty, %qmv = call @kernel.decl_head(%k, %qmk_di)
+              %qma, %qmb, %qmc, %qmd, %qme, %qmf, %qmg, %qmh = call @kernel.decl_extra(%k, %qmk_di)
+              if ((%qmt == 6) & (%qma == 1)) {
+                let %fpos_q : iptr = (%aoff + 3)
+                let %x_pos : iptr = (%qaoff + 2)
+                %ffn = call @kernel.get_arg(%k, %fpos_q)
+                %xval = call @kernel.get_arg(%k, %x_pos)
+                %ks.arg_len = %qaoff
+                %fx = call @kernel.mk_app(%k, %ffn, %xval)
+                let %qsuf_off : iptr = (%aoff + 6)
+                let %qsuf_len : iptr = (%alen - 6)
+                %qapp = call @kernel.mk_apps_slice(%k, %fx, %qsuf_off, %qsuf_len)
+                %ks.arg_len = %aoff
+                if (%qapp <s 0) { return(-1) }
+                %rq = call @kernel.whnf_rec(%k, %qapp, %delta_flag, %f1)
+                return(%rq)
+              }
+            }
           }
         }
         %ks.arg_len = %qaoff
@@ -3553,10 +4200,8 @@ e:
     return(-1)
   }
   %ks = elemptr [1 × KernelState], %k, 0
-  let %llp : ptr = %ks.lctx_len
-  %lctx_n = load iptr, %llp
   %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
-  let %cacheable : i1 = ((%lctx_n == 0) | ((%elbr == 0) & (%ehf == 0)))
+  let %cacheable : i1 = (%elbr == 0)
   if (%cacheable) {
     %cached = call @kernel.cache_get(%k, %eid)
     if (%cached ≥s 0) { return(%cached) }
@@ -3577,7 +4222,7 @@ e:
     return(%lty)
   }
   if (%tag == 2) {
-    %lpok = call @kernel.lvl_params_ok(%k, %ea, 128)
+    %lpok = call @kernel.lvl_params_ok(%k, %ea, 512)
     if (!%lpok) {
       call @kernel.fail(%k, -4)
       return(-1)
@@ -3605,7 +4250,7 @@ e:
       if (%idx == %ec) { break }
       let %lp : iptr = (%eb + %idx)
       %lid = call @kernel.get_id(%k, %lp)
-      %ok_p = call @kernel.lvl_params_ok(%k, %lid, 128)
+      %ok_p = call @kernel.lvl_params_ok(%k, %lid, 512)
       if (!%ok_p) {
         call @kernel.fail(%k, -4)
         return(-1)
@@ -3688,9 +4333,11 @@ e:
       call @kernel.fail(%k, -4)
       return(-1)
     }
-    %nu1 = call @kernel.lvl_norm(%k, %u1, 128)
-    %nu2 = call @kernel.lvl_norm(%k, %u2, 128)
-    %im = call @kernel.lvl_norm_imax(%k, %nu1, %nu2, 128)
+    %nu1 = call @kernel.lvl_norm(%k, %u1, 512)
+    if (%nu1 <s 0) { return(-1) }
+    %nu2 = call @kernel.lvl_norm(%k, %u2, 512)
+    if (%nu2 <s 0) { return(-1) }
+    %im = call @kernel.lvl_norm_imax(%k, %nu1, %nu2, 512)
     if (%im <s 0) { return(-1) }
     %r6 = call @kernel.mk_sort(%k, %im)
     if (%cacheable & (%r6 ≥s 0)) { call @kernel.cache_set(%k, %eid, %r6) }
@@ -3858,15 +4505,15 @@ e:
       call @kernel.fail(%k, -4)
       return(-1)
     }
-    ; Prop-projection soundness guard
+    ; Prop / potentially-Prop structure projection soundness guard
     %ssort_raw = call @kernel.infer_rec(%k, %styw10, %f1)
     if (%ssort_raw <s 0) { return(-1) }
     %ssort = call @kernel.whnf_rec(%k, %ssort_raw, 1, %f1)
     if (%ssort <s 0) { return(-1) }
     %sst, %ssl, %ssb, %ssc, %ssd = call @kernel.expr_get(%k, %ssort)
     if (%sst == 2) {
-      %s_is_p = call @kernel.lvl_is_zero(%k, %ssl)
-      if (%s_is_p) {
+      %s_is_nz = call @kernel.lvl_is_nonzero(%k, %ssl)
+      if (!%s_is_nz) {
         %fsort_raw = call @kernel.infer_rec(%k, %fty10, %f1)
         if (%fsort_raw <s 0) { return(-1) }
         %fsort = call @kernel.whnf_rec(%k, %fsort_raw, 1, %f1)
@@ -3876,8 +4523,9 @@ e:
           call @kernel.fail(%k, -4)
           return(-1)
         }
-        %f_is_p = call @kernel.lvl_is_zero(%k, %fsl)
-        if (!%f_is_p) {
+        %f_leq = call @kernel.lvl_leq(%k, %fsl, %ssl)
+        %he_pr = call @kernel.has_err(%k)
+        if ((!%f_leq) | %he_pr) {
           call @kernel.fail(%k, -4)
           return(-1)
         }
@@ -4300,6 +4948,11 @@ e:
     if (%cl2 == %cr2) { return(true) }
     *%iter = (%it + 1)
   }
+  %it_fin = load iptr, %iter
+  if (%it_fin == 1024) {
+    call @kernel.fail(%k, -2)
+    return(false)
+  }
   %fl = load iptr, %lhs
   %fr = load iptr, %rhs
   %res = call @kernel.def_eq_whnf(%k, %fl, %fr, %f1)
@@ -4508,7 +5161,12 @@ e:
   *%cur = %f0
   while true {
     %it = load iptr, %iter
-    if (%it == 128) { break }
+    if (%it == 128) {
+      %ps_lim = load iptr, %pushed
+      call @kernel.pop_locals(%k, %ps_lim)
+      call @kernel.fail(%k, -2)
+      return(false, false, 0)
+    }
     %c = load iptr, %cur
     %w = call @kernel.whnf(%k, %c)
     if (%w <s 0) {
@@ -4599,8 +5257,8 @@ e:
   slot %ok_res : iptr = 1
   slot %in_idx : iptr = 0
   %inp, %ini, %icoff, %iclen, %irec, %isl, %ig, %ih = call @kernel.decl_extra(%k, %ind_di)
-  %is_p = call @kernel.lvl_is_zero(%k, %isl)
-  if (!%is_p) { return(true) }
+  %is_nz = call @kernel.lvl_is_nonzero(%k, %isl)
+  if (%is_nz) { return(true) }
   if (%iclen == 0) { return(true) }
   if (%iclen >u 1) { return(false) }
   %c0_str = call @kernel.get_id(%k, %icoff)
@@ -4662,7 +5320,12 @@ e:
         *%ok_res = 0
         break
       }
-      %fisp = call @kernel.lvl_is_zero(%k, %fl)
+      %fisp = call @kernel.lvl_leq(%k, %fl, %isl)
+      %he_ce = call @kernel.has_err(%k)
+      if (%he_ce) {
+        *%ok_res = 0
+        break
+      }
       %fid2 = call @kernel.push_local(%k, %cwfc, 0, 0)
       %ps1 = load iptr, %pushed
       *%pushed = (%ps1 + 1)
@@ -5318,9 +5981,11 @@ e:
   %saved_l = load iptr, %sllp
   %ks.cur_lp_off = 0
   %ks.cur_lp_len = 0
+  call @kernel.cache_clear(%k)
   %ok0 = call @kernel.def_eq_rec(%k, %nty, %type0, %f1)
   %ks.cur_lp_off = %saved_o
   %ks.cur_lp_len = %saved_l
+  call @kernel.cache_clear(%k)
   %he0 = call @kernel.has_err(%k)
   if ((!%ok0) | %he0) { return(false) }
   %zdi = call @kernel.env_find(%k, %c0s)
@@ -5340,16 +6005,19 @@ e:
   %succ_ty = call @kernel.mk_forall(%k, %xs, 0, %nat_c, %nat_c)
   %ks.cur_lp_off = 0
   %ks.cur_lp_len = 0
+  call @kernel.cache_clear(%k)
   %ok1 = call @kernel.def_eq_rec(%k, %zty, %nat_c, %f1)
   %he1 = call @kernel.has_err(%k)
   if ((!%ok1) | %he1) {
     %ks.cur_lp_off = %saved_o
     %ks.cur_lp_len = %saved_l
+    call @kernel.cache_clear(%k)
     return(false)
   }
   %ok2 = call @kernel.def_eq_rec(%k, %sty, %succ_ty, %f1)
   %ks.cur_lp_off = %saved_o
   %ks.cur_lp_len = %saved_l
+  call @kernel.cache_clear(%k)
   %he2 = call @kernel.has_err(%k)
   let %res : i1 = (%ok2 & (!%he2))
   return(%res)
@@ -5378,9 +6046,11 @@ e:
   %saved_l = load iptr, %sllp
   %ks.cur_lp_off = 0
   %ks.cur_lp_len = 0
+  call @kernel.cache_clear(%k)
   %ok0 = call @kernel.def_eq_rec(%k, %sty, %type0, %f1)
   %ks.cur_lp_off = %saved_o
   %ks.cur_lp_len = %saved_l
+  call @kernel.cache_clear(%k)
   %he0 = call @kernel.has_err(%k)
   if ((!%ok0) | %he0) { return(false) }
   *%ci = 0
@@ -5426,9 +6096,11 @@ e:
                             (((%chtg == 3) & (%chlpl == 0)) & ((%chnp == 0) & (%chni == 0)))) {
                           %ks.cur_lp_off = 0
                           %ks.cur_lp_len = 0
+                          call @kernel.cache_clear(%k)
                           %ch_ok = call @kernel.def_eq_rec(%k, %chty, %type0, %f1)
                           %ks.cur_lp_off = %saved_o
                           %ks.cur_lp_len = %saved_l
+                          call @kernel.cache_clear(%k)
                           %he3 = call @kernel.has_err(%k)
                           if (%ch_ok & (!%he3)) {
                             *%lci = 0
@@ -5551,9 +6223,11 @@ e:
   %saved_l = load iptr, %sllp
   %ks.cur_lp_off = 0
   %ks.cur_lp_len = 0
+  call @kernel.cache_clear(%k)
   %ok1 = call @kernel.is_def_eq(%k, %ity, %exp_ty)
   %ks.cur_lp_off = %saved_o
   %ks.cur_lp_len = %saved_l
+  call @kernel.cache_clear(%k)
   if (!%ok1) { return(false) }
   %c0s = call @kernel.get_id(%k, %icoff)
   %cdi = call @kernel.env_find(%k, %c0s)
@@ -5575,9 +6249,11 @@ e:
   %exp_ctor = call @kernel.mk_forall(%k, %xs, 0, %prop, %c2)
   %ks.cur_lp_off = 0
   %ks.cur_lp_len = 0
+  call @kernel.cache_clear(%k)
   %ok2 = call @kernel.is_def_eq(%k, %cty, %exp_ctor)
   %ks.cur_lp_off = %saved_o
   %ks.cur_lp_len = %saved_l
+  call @kernel.cache_clear(%k)
   return(%ok2)
 }
 
@@ -5902,6 +6578,16 @@ e:
 }
 
 ; Check declaration at index `di` and extend active env (`env_count = di + 1`)
+fn @kernel.check_closed_expr(%k : ptr, %eid : iptr) → (i1) {
+e:
+  %elbr, %ehf = call @kernel.expr_meta(%k, %eid)
+  if ((%ehf ≠ 0) | (%elbr ≠ 0)) {
+    call @kernel.fail(%k, -4)
+    return(false)
+  }
+  return(true)
+}
+
 fn @kernel.check_decl(%k : ptr, %di : iptr) → (i1) {
 e:
   %pfv_buf = alloca KernelBuf
@@ -5953,6 +6639,8 @@ e:
       call @kernel.fail(%k, -3)
       return(false)
     }
+    %cl0 = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl0) { return(false) }
     %sl0 = call @kernel.ensure_sort(%k, %ty)
     if (%sl0 <s 0) { return(false) }
     %ax_ok = call @kernel.check_allowlisted_axiom(%k, %name_str, %lpo, %lpl, %ty)
@@ -5966,6 +6654,10 @@ e:
 
   ; 1: Definition
   if (%tag == 1) {
+    %cl1a = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl1a) { return(false) }
+    %cl1b = call @kernel.check_closed_expr(%k, %val)
+    if (!%cl1b) { return(false) }
     %sl1 = call @kernel.ensure_sort(%k, %ty)
     if (%sl1 <s 0) { return(false) }
     %vty1 = call @kernel.infer_type(%k, %val)
@@ -5981,6 +6673,10 @@ e:
 
   ; 2: Theorem (must live in Prop = Sort Zero!)
   if (%tag == 2) {
+    %cl2a = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl2a) { return(false) }
+    %cl2b = call @kernel.check_closed_expr(%k, %val)
+    if (!%cl2b) { return(false) }
     %sl2 = call @kernel.ensure_sort(%k, %ty)
     if (%sl2 <s 0) { return(false) }
     %isp2 = call @kernel.lvl_is_zero(%k, %sl2)
@@ -6005,6 +6701,8 @@ e:
       call @kernel.fail(%k, -3)
       return(false)
     }
+    %cl3 = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl3) { return(false) }
     %sl3 = call @kernel.ensure_sort(%k, %ty)
     if (%sl3 <s 0) { return(false) }
     %cdist = call @kernel.distinct_id_strs(%k, %dc, %dd)
@@ -6084,6 +6782,8 @@ e:
       call @kernel.fail(%k, -6)
       return(false)
     }
+    %cl4 = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl4) { return(false) }
     %sl4 = call @kernel.ensure_sort(%k, %ty)
     if (%sl4 <s 0) { return(false) }
     %idi4 = call @kernel.env_find(%k, %da)
@@ -6281,6 +6981,8 @@ e:
       call @kernel.fail(%k, -3)
       return(false)
     }
+    %cl5 = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl5) { return(false) }
     %sl5 = call @kernel.ensure_sort(%k, %ty)
     if (%sl5 <s 0) { return(false) }
     %idi5 = call @kernel.env_find(%k, %da)
@@ -6397,6 +7099,7 @@ e:
     %d5 = elemptr [1 × KernelDecl], %dp5, 0
     %d5.e = 0
     %ks.env_count = (%di + 1)
+    call @kernel.cache_clear(%k)
     let %crhop : ptr = %ks.canon_rhs_off
     %canon_roff = load iptr, %crhop
     *%i = 0
@@ -6405,6 +7108,11 @@ e:
       if (%ri5 == %de) { break }
       let %rp5b : iptr = (%dd + %ri5)
       %rcs5b, %rnf5b, %decl_rhs = call @kernel.rule_get(%k, %rp5b)
+      %cl5r = call @kernel.check_closed_expr(%k, %decl_rhs)
+      if (!%cl5r) {
+        %d5.e = %de
+        return(false)
+      }
       %rty5 = call @kernel.infer_type(%k, %decl_rhs)
       if (%rty5 <s 0) {
         %d5.e = %de
@@ -6426,6 +7134,8 @@ e:
 
   ; 6: QuotInfo (da = quot_kind)
   if (%tag == 6) {
+    %cl6 = call @kernel.check_closed_expr(%k, %ty)
+    if (!%cl6) { return(false) }
     %sl6 = call @kernel.ensure_sort(%k, %ty)
     if (%sl6 <s 0) { return(false) }
     %qok = call @kernel.check_quot_decl(%k, %name_str, %lpo, %lpl, %ty, %da)
@@ -6549,6 +7259,11 @@ e:
   %ks.cur_lp_off = %tlpo
   %ks.cur_lp_len = %tlpl
   call @kernel.cache_clear(%kst)
+  %cl_sid = call @kernel.check_closed_expr(%kst, %sid)
+  if (!%cl_sid) {
+    call @kernel.free(%kst)
+    return(-4)
+  }
   %ssl = call @kernel.ensure_sort(%kst, %sid)
   if (%ssl <s 0) {
     let %ecp2 : ptr = %ks.err_code

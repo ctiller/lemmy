@@ -135,6 +135,10 @@ def lvl_norm_max(a, b):
 def lvl_norm_imax(a, b):
     if b == ("Zero",): return ("Zero",)
     if lvl_nonzero(b): return lvl_norm_max(a, b)
+    if b[0] == "Max":
+        return lvl_norm_max(lvl_norm_imax(a, b[1]), lvl_norm_imax(a, b[2]))
+    if b[0] == "IMax":
+        return lvl_norm_max(lvl_norm_imax(a, b[2]), lvl_norm_imax(b[1], b[2]))
     if a == ("Zero",): return b
     if a == b: return a
     return ("IMax", a, b)
@@ -897,6 +901,419 @@ def build_diamond_dag():
 d_dag25, sh_dag25 = build_diamond_dag()
 assert len(d_dag25) < 4096
 run_case("p12_diamond_dag_25", d_dag25, True, ["--proved-only", "--stmt-hash", sh_dag25.hex()], f"proved {sh_dag25.hex()}")
+
+# === REGRESSION TESTS FOR ADVERSARIAL FALSIFICATION SUITE ===
+
+# R1 (EXPLOIT 1): Universe-polymorphic PBool.{u} : Sort u | t | f MUST NOT allow large elim PBool.rec.{v, u}!
+TRUE_FALSE_DECLS = [
+    ("Induct", "True", [], PROP, 0, 0, ["True.intro"], 0, 0),
+    ("Ctor", "True.intro", [], Const("True"), "True", 0, 0, 0),
+    ("Induct", "False", [], PROP, 0, 0, [], 0, 0),
+]
+pbool_exploit = TRUE_FALSE_DECLS + [
+    ("Induct", "PBool", ["u"], SORT_U, 0, 0, ["PBool.t", "PBool.f"], 0, 0),
+    ("Ctor", "PBool.t", ["u"], Const("PBool", [LU]), "PBool", 0, 0, 0),
+    ("Ctor", "PBool.f", ["u"], Const("PBool", [LU]), "PBool", 1, 0, 0),
+    ("Rec", "PBool.rec", ["v", "u"],
+     ForallE("m", ForallE("_", Const("PBool", [LU]), SORT_V),
+       ForallE("ht", App(BVar(0), Const("PBool.t", [LU])),
+         ForallE("hf", App(BVar(1), Const("PBool.f", [LU])),
+           ForallE("x", Const("PBool", [LU]), App(BVar(3), BVar(0)))))),
+     "PBool", 0, 0, 1, 2, 0,
+     [("PBool.t", 0, Lam("m", ForallE("_", Const("PBool", [LU]), SORT_V), Lam("ht", App(BVar(0), Const("PBool.t", [LU])), Lam("hf", App(BVar(1), Const("PBool.f", [LU])), BVar(1))))),
+      ("PBool.f", 0, Lam("m", ForallE("_", Const("PBool", [LU]), SORT_V), Lam("ht", App(BVar(0), Const("PBool.t", [LU])), Lam("hf", App(BVar(1), Const("PBool.f", [LU])), BVar(0)))))],
+     0),
+    ("Def", "disc", [], ForallE("_", Const("PBool", [LZero()]), PROP),
+     Lam("x", Const("PBool", [LZero()]),
+       Apps(Const("PBool.rec", [L1, LZero()]), Lam("_", Const("PBool", [LZero()]), PROP), Const("True"), Const("False"), BVar(0))),
+     1, 1),
+    ("Thm", "boom", [], Const("False"),
+     Apps(Lam("h", App(Const("disc"), Const("PBool.t", [LZero()])), BVar(0)), Const("True.intro"))),
+]
+d_r1, _ = encode_cic(pbool_exploit, "boom", Const("False"))
+run_case("r1_exploit1_pbool_false", d_r1, False)
+
+# R2 (EXPLOIT 2): IMax(u, Max(v, w)) MUST NOT equate to Max(u, Max(v, w))!
+LW = LParam("w")
+d_r2, _ = encode_cic(TRUE_FALSE_DECLS + [
+    ("Def", "as_prop", ["u", "v", "w"],
+     ForallE("A", Sort(LMax(LU, LMax(LV, LW))), Sort(LIMax(LU, LMax(LV, LW)))),
+     Lam("A", Sort(LMax(LU, LMax(LV, LW))), BVar(0)),
+     1, 1),
+], "as_prop", ForallE("A", Sort(LMax(LU, LMax(LV, LW))), Sort(LIMax(LU, LMax(LV, LW)))))
+run_case("r2_exploit2_imax_max_false", d_r2, False)
+
+# R2b (Positive): IMax(u, Max(v, w)) == Max(IMax(u, v), IMax(u, w)) and IMax(u, IMax(v, w)) == Max(IMax(u, w), IMax(v, w))!
+ty_im_dist = ForallE("A", Sort(LIMax(LU, LMax(LV, LW))), Sort(LMax(LIMax(LU, LV), LIMax(LU, LW))))
+d_r2b, _ = encode_cic([
+    ("Def", "imax_dist_max", ["u", "v", "w"], ty_im_dist, Lam("A", Sort(LIMax(LU, LMax(LV, LW))), BVar(0)), 1, 1),
+], "imax_dist_max", ty_im_dist)
+run_case("r2b_imax_dist_max_ok", d_r2b, True)
+
+ty_im_im = ForallE("A", Sort(LIMax(LU, LIMax(LV, LW))), Sort(LMax(LIMax(LU, LW), LIMax(LV, LW))))
+d_r2c, _ = encode_cic([
+    ("Def", "imax_dist_imax", ["u", "v", "w"], ty_im_im, Lam("A", Sort(LIMax(LU, LIMax(LV, LW))), BVar(0)), 1, 1),
+], "imax_dist_imax", ty_im_im)
+run_case("r2c_imax_dist_imax_ok", d_r2c, True)
+
+# R3 (EXPLOIT 5): Fake opaque def `Quot.mk` MUST NOT trigger `Quot.lift` reduction!
+BOOL_DECLS = [
+    ("Induct", "Bool", [], TYPE0, 0, 0, ["Bool.true", "Bool.false"], 0, 0),
+    ("Ctor", "Bool.true", [], Const("Bool"), "Bool", 0, 0, 0),
+    ("Ctor", "Bool.false", [], Const("Bool"), "Bool", 1, 0, 0),
+]
+fake_qmk_decls = EQ_DECLS + BOOL_DECLS + [
+    QUOT_DECLS[0],  # Quot
+    QUOT_DECLS[2],  # Quot.lift (no genuine Quot.mk!)
+    ("Def", "R", [], ForallE("_", Const("Bool"), ForallE("_", Const("Bool"), PROP)),
+     Lam("_", Const("Bool"), Lam("_", Const("Bool"), Apps(Const("Eq", [L1]), Const("Bool"), BVar(1), BVar(0)))), 1, 1),
+    ("Def", "Q1", [], TYPE0, Apps(Const("Quot", [L1]), Const("Bool"), Const("R")), 1, 2),
+    ("Def", "Quot.mk", [],
+     ForallE("q", Const("Q1"), ForallE("_", Const("Bool"), ForallE("_", Const("Bool"), Const("Q1")))),
+     Lam("q", Const("Q1"), Lam("_", Const("Bool"), Lam("_", Const("Bool"), BVar(2)))), 0, 3),
+    ("Thm", "fake_quot_red", [],
+     ForallE("q", Const("Q1"),
+       Apps(Const("Eq", [L1]), Const("Bool"),
+            Apps(Const("Quot.lift", [L1, L1]), Const("Bool"), Const("R"), Const("Bool"),
+                 Lam("x", Const("Bool"), BVar(0)),
+                 Lam("a", Const("Bool"), Lam("b", Const("Bool"), Lam("h", Apps(Const("R"), BVar(1), BVar(0)), BVar(0)))),
+                 Apps(Const("Quot.mk"), BVar(0), Const("Bool.true"), Const("Bool.true"))),
+            Const("Bool.true"))),
+     Lam("q", Const("Q1"), Apps(Const("Eq.refl", [L1]), Const("Bool"), Const("Bool.true")))),
+]
+d_r3, _ = encode_cic(fake_qmk_decls, "fake_quot_red", fake_qmk_decls[-1][3])
+run_case("r3_exploit5_fake_opaque_quot_mk", d_r3, False)
+
+# R4 (EXPLOIT 6): 24-level exponential level diamond DAG (Zero base & Param base, no DoS hang!)
+def build_lvl_diamond(use_param, depth, eq_with_succ=False):
+    b = Builder()
+    if use_param:
+        p_s = b.s("u")
+        cur_l = len(b.levels); b.levels.append((4, p_s))
+        lparams = ["u"]
+    else:
+        cur_l = len(b.levels); b.levels.append((0,))
+        lparams = []
+    for _ in range(depth):
+        s_l = len(b.levels); b.levels.append((1, cur_l))
+        m_l = len(b.levels); b.levels.append((2, cur_l, s_l))
+        cur_l = m_l
+    if eq_with_succ:
+        rhs_l = len(b.levels); b.levels.append((1, cur_l))
+    else:
+        rhs_l = cur_l
+    s_lhs = len(b.exprs); b.exprs.append((2, cur_l))
+    s_rhs = len(b.exprs); b.exprs.append((2, rhs_l))
+    bv0 = len(b.exprs); b.exprs.append((0, 0))
+    xn = b.s("x")
+    ty_id = len(b.exprs); b.exprs.append((6, xn, 0, s_lhs, s_rhs))
+    val_id = len(b.exprs); b.exprs.append((5, xn, 0, s_lhs, bv0))
+    # Compute normalized level DAG hashes bottom-up in Python
+    nlvls = []
+    nmap = {}
+    def intern_nl(node):
+        if node not in nmap:
+            nmap[node] = len(nlvls)
+            nlvls.append(node)
+        return nmap[node]
+    def norm_max_dag(a, b_id):
+        k = 0
+        while a != b_id and nlvls[a][0] == 1 and nlvls[b_id][0] == 1:
+            a, b_id, k = nlvls[a][1], nlvls[b_id][1], k + 1
+        if a == b_id: base = a
+        elif nlvls[a][0] == 0: base = b_id
+        elif nlvls[b_id][0] == 0: base = a
+        else: base = intern_nl((2, a, b_id))
+        for _ in range(k): base = intern_nl((1, base))
+        return base
+    o2n = []
+    for lv in b.levels:
+        if lv[0] == 0: o2n.append(intern_nl((0,)))
+        elif lv[0] == 1: o2n.append(intern_nl((1, o2n[lv[1]])))
+        elif lv[0] == 2: o2n.append(norm_max_dag(o2n[lv[1]], o2n[lv[2]]))
+        elif lv[0] == 4: o2n.append(intern_nl((4, lv[1])))
+    nhashes = []
+    for lv in nlvls:
+        if lv[0] == 0: nhashes.append(sha256(b"LML0"))
+        elif lv[0] == 1: nhashes.append(sha256(b"LML1" + nhashes[lv[1]]))
+        elif lv[0] == 2: nhashes.append(sha256(b"LML2" + nhashes[lv[1]] + nhashes[lv[2]]))
+        elif lv[0] == 4:
+            ps = b.strings[lv[1]]
+            nhashes.append(sha256(b"LML4" + u32(lparams.index(ps))))
+    eh_lhs = sha256(b"LME2" + nhashes[o2n[cur_l]])
+    eh_rhs = sha256(b"LME2" + nhashes[o2n[rhs_l]])
+    eh_ty = sha256(b"LME6" + eh_lhs + eh_rhs)
+    sh = sha256(b"LMSTMTv1" + u32(len(lparams)) + eh_ty)
+    dname = b.s("ldiam")
+    lp_ids = [b.s(p) for p in lparams]
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        out += u8(ex[0])
+        if ex[0] in (0, 2): out += u32(ex[1])
+        else: out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(1)
+    out += u8(1) + u32(dname) + u32(len(lp_ids)) + b"".join(u32(p) for p in lp_ids) + u32(ty_id) + u32(val_id) + u8(1) + u32(1)
+    out += u32(dname) + u32(ty_id) + sh
+    return bytes(out), sh
+
+d_r4a, sh_r4a = build_lvl_diamond(False, 24, False)
+run_case("r4a_lvl_diamond_24_zero_ok", d_r4a, True, ["--stmt-hash", sh_r4a.hex()])
+d_r4b, sh_r4b = build_lvl_diamond(True, 24, False)
+run_case("r4b_lvl_diamond_24_param_ok", d_r4b, True, ["--stmt-hash", sh_r4b.hex()])
+d_r4c, _ = build_lvl_diamond(True, 24, True)
+run_case("r4c_lvl_diamond_24_param_neq", d_r4c, False)
+
+# R5 (EXPLOIT 7): 135-deep linear Succ chain (passes fast) + 600-deep Succ chain (fails closed, never truncates!)
+def build_succ_chain(depth, off_rhs=0):
+    b = Builder()
+    p_s = b.s("u")
+    cur_l = len(b.levels); b.levels.append((4, p_s))
+    for _ in range(depth):
+        nl = len(b.levels); b.levels.append((1, cur_l))
+        cur_l = nl
+    rhs_l = cur_l
+    for _ in range(off_rhs):
+        nl = len(b.levels); b.levels.append((1, rhs_l))
+        rhs_l = nl
+    s_lhs = len(b.exprs); b.exprs.append((2, cur_l))
+    s_rhs = len(b.exprs); b.exprs.append((2, rhs_l))
+    bv0 = len(b.exprs); b.exprs.append((0, 0))
+    xn = b.s("x")
+    ty_id = len(b.exprs); b.exprs.append((6, xn, 0, s_lhs, s_rhs))
+    val_id = len(b.exprs); b.exprs.append((5, xn, 0, s_lhs, bv0))
+    h = sha256(b"LML4" + u32(0))
+    for _ in range(depth): h = sha256(b"LML1" + h)
+    hl = h
+    hr = h
+    for _ in range(off_rhs): hr = sha256(b"LML1" + hr)
+    sh = sha256(b"LMSTMTv1" + u32(1) + sha256(b"LME6" + sha256(b"LME2" + hl) + sha256(b"LME2" + hr)))
+    dname = b.s("schain")
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        out += u8(ex[0])
+        if ex[0] in (0, 2): out += u32(ex[1])
+        else: out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(1)
+    out += u8(1) + u32(dname) + u32(1) + u32(p_s) + u32(ty_id) + u32(val_id) + u8(1) + u32(1)
+    out += u32(dname) + u32(ty_id) + sh
+    return bytes(out), sh
+
+d_r5a, sh_r5a = build_succ_chain(135, 0)
+run_case("r5a_succ_135_ok", d_r5a, True, ["--stmt-hash", sh_r5a.hex()])
+d_r5b, _ = build_succ_chain(599, 1)
+run_case("r5b_succ_600_fail_closed", d_r5b, False)
+
+# R6 (EXPLOIT 8): Deep nested App chain (depth 512 valid -> OK no SIGSEGV; depth 1200 -> clean reject no SIGSEGV!)
+def build_deep_app(depth):
+    b = Builder()
+    z_l = b.l(LZero())
+    prop_e = b.e(PROP)
+    t_c = b.e(Const("True"))
+    ti_c = b.e(Const("True.intro"))
+    id_ty = b.e(ForallE("x", Const("True"), Const("True")))
+    id_val = b.e(Lam("x", Const("True"), BVar(0)))
+    id_c = b.e(Const("id_t"))
+    cur = ti_c
+    for _ in range(depth):
+        eid = len(b.exprs)
+        b.exprs.append((4, id_c, cur))
+        cur = eid
+    sh = compute_stmt_hash([], Const("True"))
+    s_true = b.s("True")
+    s_ti = b.s("True.intro")
+    s_id = b.s("id_t")
+    s_deep = b.s("deep_ok")
+    enc_decls = [
+        (3, s_true, [], prop_e, 0, 0, [s_ti], 0, 0),
+        (4, s_ti, [], t_c, s_true, 0, 0, 0),
+        (1, s_id, [], id_ty, id_val, 1, 1),
+        (2, s_deep, [], t_c, cur),
+    ]
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        out += u8(ex[0])
+        if ex[0] in (0, 1, 2, 9): out += u32(ex[1])
+        elif ex[0] == 3:
+            out += u32(ex[1]) + u32(len(ex[2]))
+            for lv in ex[2]: out += u32(lv)
+        elif ex[0] == 4: out += u32(ex[1]) + u32(ex[2])
+        elif ex[0] in (5, 6): out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(len(enc_decls))
+    for ed in enc_decls:
+        tag, ns, lps, tid = ed[0], ed[1], ed[2], ed[3]
+        out += u8(tag) + u32(ns) + u32(len(lps)) + b"".join(u32(p) for p in lps) + u32(tid)
+        if tag == 1: out += u32(ed[4]) + u8(ed[5]) + u32(ed[6])
+        elif tag == 2: out += u32(ed[4])
+        elif tag == 3: out += u32(ed[4]) + u32(ed[5]) + u32(len(ed[6])) + b"".join(u32(c) for c in ed[6]) + u8(ed[7]) + u8(ed[8])
+        elif tag == 4: out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7])
+    out += u32(s_deep) + u32(t_c) + sh
+    return bytes(out)
+
+run_case("r6a_deep_app_512_ok", build_deep_app(512), True)
+run_case("r6b_deep_app_1200_fail_closed_no_sigsegv", build_deep_app(1200), False)
+
+# R7: Raw DagFVar(1) inside Lam body (attempt to capture kernel-allocated FVar 1!) -> must reject!
+raw_fvar_decls = [
+    ("Def", "leak_fvar", [], ForallE("x", PROP, PROP), Lam("x", PROP, FVar(1)), 1, 1),
+    ("Thm", "use_leak", [], ForallE("P", PROP, ForallE("p", BVar(0), BVar(1))),
+     Lam("P", PROP, Lam("p", BVar(0), BVar(0)))),
+]
+d_r7, _ = encode_cic(raw_fvar_decls, "use_leak", raw_fvar_decls[-1][3])
+run_case("r7_raw_fvar_capture_in_lam", d_r7, False)
+
+# R8: Duplicate string entries in string table for DagParam("u") -> Max(Param(0), Param(1)) == Param(0)!
+def build_dup_str_param():
+    b = Builder()
+    s_u0 = len(b.strings); b.strings.append("u")
+    s_u1 = len(b.strings); b.strings.append("u")  # intentional duplicate string entry!
+    s_x = len(b.strings); b.strings.append("x")
+    s_d = len(b.strings); b.strings.append("dup_ok")
+    l_u0 = len(b.levels); b.levels.append((4, s_u0))
+    l_u1 = len(b.levels); b.levels.append((4, s_u1))
+    l_mx = len(b.levels); b.levels.append((2, l_u0, l_u1))
+    e_s0 = len(b.exprs); b.exprs.append((2, l_mx))
+    e_s1 = len(b.exprs); b.exprs.append((2, l_u0))
+    e_bv0 = len(b.exprs); b.exprs.append((0, 0))
+    e_ty = len(b.exprs); b.exprs.append((6, s_x, 0, e_s0, e_s1))
+    e_val = len(b.exprs); b.exprs.append((5, s_x, 0, e_s0, e_bv0))
+    # Canonical hash: Max(u, u) normalizes to Param(0)
+    hl = sha256(b"LML4" + u32(0))
+    hs = sha256(b"LME2" + hl)
+    sh = sha256(b"LMSTMTv1" + u32(1) + sha256(b"LME6" + hs + hs))
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        out += u8(ex[0])
+        if ex[0] in (0, 2): out += u32(ex[1])
+        else: out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(1)
+    out += u8(1) + u32(s_d) + u32(1) + u32(s_u0) + u32(e_ty) + u32(e_val) + u8(1) + u32(1)
+    out += u32(s_d) + u32(e_ty) + sh
+    return bytes(out)
+
+run_case("r8_dup_string_param_hash", build_dup_str_param(), True)
+
+# R9: 24-level BVar(0) expression diamond inside Lam body -> O(N) memoized inst/abs, no hang!
+def build_bvar_diamond(depth):
+    b = Builder()
+    prop_e = b.e(PROP)
+    t_c = b.e(Const("True"))
+    ti_c = b.e(Const("True.intro"))
+    pair_ty = b.e(ForallE("a", Const("True"), ForallE("b", Const("True"), Const("True"))))
+    pair_val = b.e(Lam("a", Const("True"), Lam("b", Const("True"), BVar(1))))
+    pair_c = b.e(Const("pair_t"))
+    cur = b.e(BVar(0))
+    for _ in range(depth):
+        p1 = len(b.exprs); b.exprs.append((4, pair_c, cur))
+        p2 = len(b.exprs); b.exprs.append((4, p1, cur))
+        cur = p2
+    lam_ty = b.e(ForallE("x", Const("True"), Const("True")))
+    s_x = b.s("x")
+    lam_val = len(b.exprs); b.exprs.append((5, s_x, 0, t_c, cur))
+    sh = compute_stmt_hash([], ForallE("x", Const("True"), Const("True")))
+    s_true = b.s("True")
+    s_ti = b.s("True.intro")
+    s_pair = b.s("pair_t")
+    s_bd = b.s("bvar_diam")
+    enc_decls = [
+        (3, s_true, [], prop_e, 0, 0, [s_ti], 0, 0),
+        (4, s_ti, [], t_c, s_true, 0, 0, 0),
+        (1, s_pair, [], pair_ty, pair_val, 1, 1),
+        (2, s_bd, [], lam_ty, lam_val),
+    ]
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        out += u8(ex[0])
+        if ex[0] in (0, 1, 2, 9): out += u32(ex[1])
+        elif ex[0] == 3:
+            out += u32(ex[1]) + u32(len(ex[2]))
+            for lv in ex[2]: out += u32(lv)
+        elif ex[0] == 4: out += u32(ex[1]) + u32(ex[2])
+        elif ex[0] in (5, 6): out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(len(enc_decls))
+    for ed in enc_decls:
+        tag, ns, lps, tid = ed[0], ed[1], ed[2], ed[3]
+        out += u8(tag) + u32(ns) + u32(len(lps)) + b"".join(u32(p) for p in lps) + u32(tid)
+        if tag == 1: out += u32(ed[4]) + u8(ed[5]) + u32(ed[6])
+        elif tag == 2: out += u32(ed[4])
+        elif tag == 3: out += u32(ed[4]) + u32(ed[5]) + u32(len(ed[6])) + b"".join(u32(c) for c in ed[6]) + u8(ed[7]) + u8(ed[8])
+        elif tag == 4: out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7])
+    out += u32(s_bd) + u32(lam_ty) + sh
+    return bytes(out)
+
+run_case("r9_bvar_diamond_24_ok", build_bvar_diamond(24), True)
+
+# R10: Adversarial IMax distributivity bomb (22 nested IMax-over-Max layers) -> fails closed cleanly!
+def build_imax_bomb(layers):
+    b = Builder()
+    lps = [f"u{i}" for i in range(layers + 2)]
+    lp_s = [b.s(p) for p in lps]
+    lp_l = []
+    for s in lp_s:
+        lid = len(b.levels); b.levels.append((4, s))
+        lp_l.append(lid)
+    cur = len(b.levels); b.levels.append((2, lp_l[0], lp_l[1]))
+    for i in range(layers):
+        nxt = len(b.levels); b.levels.append((3, lp_l[i + 2], cur))
+        cur = nxt
+    s_lhs = len(b.exprs); b.exprs.append((2, cur))
+    bv0 = len(b.exprs); b.exprs.append((0, 0))
+    xn = b.s("x")
+    ty_id = len(b.exprs); b.exprs.append((6, xn, 0, s_lhs, s_lhs))
+    val_id = len(b.exprs); b.exprs.append((5, xn, 0, s_lhs, bv0))
+    dname = b.s("ibomb")
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        out += u8(ex[0])
+        if ex[0] in (0, 2): out += u32(ex[1])
+        else: out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(1)
+    out += u8(1) + u32(dname) + u32(len(lp_s)) + b"".join(u32(p) for p in lp_s) + u32(ty_id) + u32(val_id) + u8(1) + u32(1)
+    out += u32(dname) + u32(ty_id) + (b"\x00" * 32)
+    return bytes(out)
+
+run_case("r10_imax_dist_bomb_fail_closed", build_imax_bomb(22), False)
 
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF

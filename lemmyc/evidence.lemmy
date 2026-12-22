@@ -524,9 +524,22 @@ def cic_level_norm_max(a : CicLevel, b : CicLevel) → CicLevel {
   }
 }
 
-def cic_level_norm_imax(a : CicLevel, b : CicLevel) → CicLevel {
+def cic_level_norm_imax_rec(a : CicLevel, b : CicLevel, fuel : Nat) → CicLevel
+  decreases fuel
+{
+  if fuel == 0 { return CicLevel.IMax(a, b) }
   match b {
     CicLevel.Zero ⇒ CicLevel.Zero
+    CicLevel.Max(b1, b2) ⇒
+      if cic_level_is_nonzero(b) then cic_level_norm_max(a, b)
+      else cic_level_norm_max(
+        cic_level_norm_imax_rec(a, b1, fuel - 1),
+        cic_level_norm_imax_rec(a, b2, fuel - 1))
+    CicLevel.IMax(b1, b2) ⇒
+      if cic_level_is_nonzero(b) then cic_level_norm_max(a, b)
+      else cic_level_norm_max(
+        cic_level_norm_imax_rec(a, b2, fuel - 1),
+        cic_level_norm_imax_rec(b1, b2, fuel - 1))
     _ ⇒
       if cic_level_is_nonzero(b) then cic_level_norm_max(a, b)
       else
@@ -535,6 +548,10 @@ def cic_level_norm_imax(a : CicLevel, b : CicLevel) → CicLevel {
           _ ⇒ if a == b then a else CicLevel.IMax(a, b)
         }
   }
+}
+
+def cic_level_norm_imax(a : CicLevel, b : CicLevel) → CicLevel {
+  cic_level_norm_imax_rec(a, b, 512)
 }
 
 def cic_level_norm(l : CicLevel) → CicLevel {
@@ -623,40 +640,183 @@ def ev_stmt_hash(lparams : List[String], stmt : CicExpr) → List[Nat] {
   ev_sha256(String.toBytes("LMSTMTv1") ++ ev_u32_le(lparams.length) ++ ev_hash_expr(lparams, stmt))
 }
 
-; Linear-time O(N) bottom-up Merkle SHA-256 directly over DAG tables.
-; Safe against exponentially shared diamond expression DAGs!
-def ev_dag_level_to_tree(strings : List[String], levels : List[EvDagLevel], idx : Nat) → CicLevel {
-  ; Levels are typically shallow; build normalized tree per level node in bottom-up pass.
-  var trees : List[CicLevel] = []
-  for i in 0 .. (idx + 1) {
-    let t = match levels[i] {
-      EvDagLevel.DagZero      ⇒ CicLevel.Zero
-      EvDagLevel.DagSucc(a)   ⇒ CicLevel.Succ(trees[a])
-      EvDagLevel.DagMax(a, b) ⇒ cic_level_norm_max(trees[a], trees[b])
-      EvDagLevel.DagIMax(a, b) ⇒ cic_level_norm_imax(trees[a], trees[b])
-      EvDagLevel.DagParam(ns) ⇒ CicLevel.Param(strings[ns])
-    }
-    trees = trees ++ [t]
-  }
-  trees[idx]
+; Linear-time O(N) bottom-up DAG level normalization and Merkle SHA-256.
+; Safe against exponentially shared diamond level & expression DAGs and deep Succ chains!
+type EvLvlPool {
+  lvls  : List[EvDagLevel]
+  nz    : List[Bool]
+  lmap  : Map[EvDagLevel, Nat]
+  steps : Nat
+  limit : Nat
+  err   : Bool
 }
 
-def ev_dag_stmt_hash(dag : EvDagCicArtifact, lparams : List[String], stmt_id : Nat) → List[Nat] {
-  ; Compute normalized level hashes bottom-up once for all levels.
-  var lvl_trees : List[CicLevel] = []
-  var lvl_hashes : List[List[Nat]] = []
-  for i in 0 .. dag.levels.length {
-    let t = match dag.levels[i] {
-      EvDagLevel.DagZero       ⇒ CicLevel.Zero
-      EvDagLevel.DagSucc(a)    ⇒ CicLevel.Succ(lvl_trees[a])
-      EvDagLevel.DagMax(a, b)  ⇒ cic_level_norm_max(lvl_trees[a], lvl_trees[b])
-      EvDagLevel.DagIMax(a, b) ⇒ cic_level_norm_imax(lvl_trees[a], lvl_trees[b])
-      EvDagLevel.DagParam(ns)  ⇒ CicLevel.Param(dag.strings[ns])
-    }
-    lvl_trees = lvl_trees ++ [t]
-    lvl_hashes = lvl_hashes ++ [ev_hash_level_normed(lparams, t)]
+def ev_lp_tick(mut lp : EvLvlPool) → Bool {
+  if lp.err { return false }
+  if lp.steps ≥ lp.limit {
+    lp.err = true
+    return false
   }
-  ; Compute expression Merkle hashes bottom-up up through stmt_id.
+  lp.steps = lp.steps + 1
+  true
+}
+
+def ev_lp_intern(mut lp : EvLvlPool, dl : EvDagLevel) → Nat {
+  match Map.lookup(lp.lmap, dl) {
+    some(id) ⇒ id
+    none ⇒ {
+      if lp.lvls.length ≥ 16384 {
+        lp.err = true
+        return 0
+      }
+      let id = lp.lvls.length
+      let is_nz = match dl {
+        EvDagLevel.DagZero       ⇒ false
+        EvDagLevel.DagParam(_)   ⇒ false
+        EvDagLevel.DagSucc(_)    ⇒ true
+        EvDagLevel.DagMax(a, b)  ⇒ lp.nz[a] ∨ lp.nz[b]
+        EvDagLevel.DagIMax(_, b) ⇒ lp.nz[b]
+      }
+      lp.lvls = lp.lvls ++ [dl]
+      lp.nz = lp.nz ++ [is_nz]
+      lp.lmap = Map.insert(lp.lmap, dl, id)
+      id
+    }
+  }
+}
+
+def ev_lp_norm_max(mut lp : EvLvlPool, a0 : Nat, b0 : Nat) → Nat {
+  if ¬ev_lp_tick(mut lp) { return 0 }
+  var a : Nat = a0
+  var b : Nat = b0
+  var k : Nat = 0
+  var done : Bool = false
+  for _ in 0 .. 1024 {
+    if ¬done {
+      if a == b {
+        done = true
+      } else {
+        match (lp.lvls[a], lp.lvls[b]) {
+          (EvDagLevel.DagSucc(a1), EvDagLevel.DagSucc(b1)) ⇒ {
+            if ¬ev_lp_tick(mut lp) { return 0 }
+            a = a1
+            b = b1
+            k = k + 1
+          }
+          _ ⇒ done = true
+        }
+      }
+    }
+  }
+  if ¬done {
+    lp.err = true
+    return 0
+  }
+  var base : Nat = if a == b then a
+    else match lp.lvls[a] {
+      EvDagLevel.DagZero ⇒ b
+      _ ⇒ match lp.lvls[b] {
+        EvDagLevel.DagZero ⇒ a
+        _ ⇒ ev_lp_intern(mut lp, EvDagLevel.DagMax(a, b))
+      }
+    }
+  for _ in 0 .. k {
+    base = ev_lp_intern(mut lp, EvDagLevel.DagSucc(base))
+  }
+  base
+}
+
+def ev_lp_norm_imax(mut lp : EvLvlPool, a : Nat, b : Nat, fuel : Nat) → Nat
+  decreases fuel
+{
+  if ¬ev_lp_tick(mut lp) { return 0 }
+  if fuel == 0 {
+    lp.err = true
+    return 0
+  }
+  match lp.lvls[b] {
+    EvDagLevel.DagZero ⇒ ev_lp_intern(mut lp, EvDagLevel.DagZero)
+    EvDagLevel.DagMax(b1, b2) ⇒
+      if lp.nz[b] then ev_lp_norm_max(mut lp, a, b)
+      else {
+        let r1 = ev_lp_norm_imax(mut lp, a, b1, fuel - 1)
+        if lp.err { return 0 }
+        let r2 = ev_lp_norm_imax(mut lp, a, b2, fuel - 1)
+        if lp.err { return 0 }
+        ev_lp_norm_max(mut lp, r1, r2)
+      }
+    EvDagLevel.DagIMax(b1, b2) ⇒
+      if lp.nz[b] then ev_lp_norm_max(mut lp, a, b)
+      else {
+        let r1 = ev_lp_norm_imax(mut lp, a, b2, fuel - 1)
+        if lp.err { return 0 }
+        let r2 = ev_lp_norm_imax(mut lp, b1, b2, fuel - 1)
+        if lp.err { return 0 }
+        ev_lp_norm_max(mut lp, r1, r2)
+      }
+    _ ⇒
+      if lp.nz[b] then ev_lp_norm_max(mut lp, a, b)
+      else match lp.lvls[a] {
+        EvDagLevel.DagZero ⇒ b
+        _ ⇒ if a == b then a else ev_lp_intern(mut lp, EvDagLevel.DagIMax(a, b))
+      }
+  }
+}
+
+def ev_dag_stmt_hash_checked(dag : EvDagCicArtifact, lparams : List[String], stmt_id : Nat) → Option[List[Nat]] {
+  var lp : EvLvlPool = EvLvlPool {
+    lvls  := [],
+    nz    := [],
+    lmap  := Map.empty[EvDagLevel, Nat],
+    steps := 0,
+    limit := 262144,
+    err   := false
+  }
+  ; 1. Normalize all DAG levels bottom-up in O(N) DAG form (no tree expansion!).
+  ; Canonicalize duplicate string indices for DagParam by string content so
+  ; Max(Param("u"), Param("u")) collapses even with un-deduplicated string tables.
+  var str_canon : Map[String, Nat] = Map.empty[String, Nat]
+  var orig_to_norm : List[Nat] = []
+  for i in 0 .. dag.levels.length {
+    let nid = match dag.levels[i] {
+      EvDagLevel.DagZero       ⇒ ev_lp_intern(mut lp, EvDagLevel.DagZero)
+      EvDagLevel.DagSucc(a)    ⇒ ev_lp_intern(mut lp, EvDagLevel.DagSucc(orig_to_norm[a]))
+      EvDagLevel.DagMax(a, b)  ⇒ ev_lp_norm_max(mut lp, orig_to_norm[a], orig_to_norm[b])
+      EvDagLevel.DagIMax(a, b) ⇒ ev_lp_norm_imax(mut lp, orig_to_norm[a], orig_to_norm[b], 512)
+      EvDagLevel.DagParam(ns)  ⇒ {
+        let s = dag.strings[ns]
+        let cns = match Map.lookup(str_canon, s) {
+          some(id) ⇒ id
+          none ⇒ {
+            str_canon = Map.insert(str_canon, s, ns)
+            ns
+          }
+        }
+        ev_lp_intern(mut lp, EvDagLevel.DagParam(cns))
+      }
+    }
+    if lp.err { return none }
+    orig_to_norm = orig_to_norm ++ [nid]
+  }
+  ; 2. Hash every normalized DAG level node bottom-up once (strictly O(N), zero recursion!).
+  var pool_hashes : List[List[Nat]] = []
+  for i in 0 .. lp.lvls.length {
+    let h = match lp.lvls[i] {
+      EvDagLevel.DagZero       ⇒ ev_sha256(String.toBytes("LML0"))
+      EvDagLevel.DagSucc(a)    ⇒ ev_sha256(String.toBytes("LML1") ++ pool_hashes[a])
+      EvDagLevel.DagMax(a, b)  ⇒ ev_sha256(String.toBytes("LML2") ++ pool_hashes[a] ++ pool_hashes[b])
+      EvDagLevel.DagIMax(a, b) ⇒ ev_sha256(String.toBytes("LML3") ++ pool_hashes[a] ++ pool_hashes[b])
+      EvDagLevel.DagParam(ns)  ⇒ {
+        let p = dag.strings[ns]
+        match ev_find_str_idx(lparams, p) {
+          some(k) ⇒ ev_sha256(String.toBytes("LML4") ++ ev_u32_le(k))
+          none    ⇒ ev_sha256(String.toBytes("LML5") ++ ev_str_bytes(p))
+        }
+      }
+    }
+    pool_hashes = pool_hashes ++ [h]
+  }
+  ; 3. Compute expression Merkle hashes bottom-up up through stmt_id.
   var expr_hashes : List[List[Nat]] = []
   for i in 0 .. (stmt_id + 1) {
     let h = match dag.exprs[i] {
@@ -665,11 +825,11 @@ def ev_dag_stmt_hash(dag : EvDagCicArtifact, lparams : List[String], stmt_id : N
       EvDagExpr.DagFVar(id) ⇒
         ev_sha256(String.toBytes("LME1") ++ ev_u32_le(id))
       EvDagExpr.DagSort(lid) ⇒
-        ev_sha256(String.toBytes("LME2") ++ lvl_hashes[lid])
+        ev_sha256(String.toBytes("LME2") ++ pool_hashes[orig_to_norm[lid]])
       EvDagExpr.DagConst(nstr, lids) ⇒ {
         var buf : List[Nat] = String.toBytes("LME3") ++ ev_str_bytes(dag.strings[nstr]) ++ ev_u32_le(lids.length)
         for lid in lids {
-          buf = buf ++ lvl_hashes[lid]
+          buf = buf ++ pool_hashes[orig_to_norm[lid]]
         }
         ev_sha256(buf)
       }
@@ -690,7 +850,14 @@ def ev_dag_stmt_hash(dag : EvDagCicArtifact, lparams : List[String], stmt_id : N
     }
     expr_hashes = expr_hashes ++ [h]
   }
-  ev_sha256(String.toBytes("LMSTMTv1") ++ ev_u32_le(lparams.length) ++ expr_hashes[stmt_id])
+  some(ev_sha256(String.toBytes("LMSTMTv1") ++ ev_u32_le(lparams.length) ++ expr_hashes[stmt_id]))
+}
+
+def ev_dag_stmt_hash(dag : EvDagCicArtifact, lparams : List[String], stmt_id : Nat) → List[Nat] {
+  match ev_dag_stmt_hash_checked(dag, lparams, stmt_id) {
+    some(h) ⇒ h
+    none    ⇒ []
+  }
 }
 
 ; ============================================================================
