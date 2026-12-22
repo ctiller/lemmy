@@ -877,6 +877,12 @@ def low_parse_target_name(name : String) → Option[Target] {
 
 def low_lower_operand(w : Nat, expected_ty : CoreType, t : AstTerm) → Operand {
   match t {
+    AstTerm.Tuple(es, _) ⇒
+      if es.length == 1 then low_lower_operand(w, expected_ty, es[0])
+      else {
+        let (v, _) = low_lower_init(w, expected_ty, t, 0, 32)
+        Operand.Lit(expected_ty, v)
+      }
     AstTerm.Ssa(n, _) ⇒ Operand.Local(n)
     AstTerm.Sym(n, _) ⇒ Operand.Sym(n)
     AstTerm.Ident(n, _) ⇒ Operand.Local(low_ensure_ssa(n))
@@ -1665,375 +1671,2589 @@ def low_lower_fn_decl(
   }
 }
 
-; 8. Shell / Pure def RC+COW lowering to Erased Core IR (64-bit tagged handles)
-; Small signed 63-bit ints: (n << 1) | 1; Unit = 0; Bool false = 2, true = 4; Heap ptr = LSB 0
+; 8. Complete Bootstrap-Lemmy Pure/Shell/Handler RC+COW Lowering to Erased Core IR
+; 64-bit tagged handles matching `lemmyc/runtime_core.lemmy` (`@rt.*`):
+; - Unit = 0; Bool false = 2, true = 4; Symbol(id) = (id << 4) | 8;
+; - Small signed 63-bit Int = (n << 1) | 1 (range [-2^62, 2^62 - 1]);
+; - Heap cell ptr = LSB 0 (BigInt=1, String=2, List=3, Tuple=4, Record=5, Enum=6, Set=7, Map=8, Closure=9).
+
 def low_tag_small_int(z : Int) → Nat {
   ir_wrap_bits(64, z * 2 + 1)
 }
 
-type LowShellCtx {
-  blocks    : List[Block]
-  cur_lbl   : String
-  cur_ins   : List[Instr]
-  vars      : Map[String, String]
-  defers    : List[List[AstStmt]]
-  tmp_id    : Nat
-  loop_head : Option[String]
-  loop_exit : Option[String]
+def low_sym_handle(id : Nat) → Nat {
+  id * 16 + 8
 }
 
-def low_sh_tmp(ctx : LowShellCtx, pfx : String) → (String × LowShellCtx) {
+type LowHlFnSig {
+  sym          : String
+  param_is_mut : List[Bool]
+  arity        : Nat
+}
+
+; kind: 0=lambda, 1=def_ref, 2=rt_fn_ref, 3=fd_write_ref, 4=ctor_ref
+; target: def sym, @rt.* fn name, or enum canon name; fd_num: 1=stdout, 2=stderr (for kind 3)
+type LowHlClosureDef {
+  cid      : Nat
+  kind     : Nat
+  target   : String
+  arity    : Nat
+  fd_num   : Nat
+  captures : List[String]
+  params   : List[String]
+  body     : Option[AstTerm]
+}
+
+type LowHlHandlerInfo {
+  disp_id : Nat
+  cap_id  : Nat
+  sym     : String
+  params  : List[AstParam]
+  methods : List[(Nat × String × AstHandlerMethod)]
+}
+
+enum LowStrSnoc {
+  SNil
+  SCons(v : String, prev : LowStrSnoc)
+}
+
+enum LowGlobSnoc {
+  GNil
+  GCons(v : GlobalDecl, prev : LowGlobSnoc)
+}
+
+enum LowFnSnoc {
+  FNil
+  FCons(v : FnDecl, prev : LowFnSnoc)
+}
+
+enum LowInsSnoc {
+  INil
+  ICons(v : Instr, prev : LowInsSnoc)
+}
+
+enum LowBlkSnoc {
+  BNil
+  BCons(v : Block, prev : LowBlkSnoc)
+}
+
+def low_snoc_strs(sn : LowStrSnoc, cnt : Nat) → List[String] {
+  var rev : List[String] = []
+  var cur = sn
+  for _ in 0 .. cnt {
+    match cur {
+      LowStrSnoc.SNil         ⇒ { }
+      LowStrSnoc.SCons(v, pv) ⇒ { rev = rev ++ [v]
+        cur = pv }
+    }
+  }
+  var out : List[String] = []
+  for i in 0 .. rev.length {
+    out = out ++ [rev[rev.length - 1 - i]]
+  }
+  out
+}
+
+def low_snoc_globs(sn : LowGlobSnoc, cnt : Nat) → List[GlobalDecl] {
+  var rev : List[GlobalDecl] = []
+  var cur = sn
+  for _ in 0 .. cnt {
+    match cur {
+      LowGlobSnoc.GNil         ⇒ { }
+      LowGlobSnoc.GCons(v, pv) ⇒ { rev = rev ++ [v]
+        cur = pv }
+    }
+  }
+  var out : List[GlobalDecl] = []
+  for i in 0 .. rev.length {
+    out = out ++ [rev[rev.length - 1 - i]]
+  }
+  out
+}
+
+def low_snoc_fns(sn : LowFnSnoc, cnt : Nat) → List[FnDecl] {
+  var rev : List[FnDecl] = []
+  var cur = sn
+  for _ in 0 .. cnt {
+    match cur {
+      LowFnSnoc.FNil         ⇒ { }
+      LowFnSnoc.FCons(v, pv) ⇒ { rev = rev ++ [v]
+        cur = pv }
+    }
+  }
+  var out : List[FnDecl] = []
+  for i in 0 .. rev.length {
+    out = out ++ [rev[rev.length - 1 - i]]
+  }
+  out
+}
+
+def low_snoc_ins(sn : LowInsSnoc, cnt : Nat) → List[Instr] {
+  var rev : List[Instr] = []
+  var cur = sn
+  for _ in 0 .. cnt {
+    match cur {
+      LowInsSnoc.INil         ⇒ { }
+      LowInsSnoc.ICons(v, pv) ⇒ { rev = rev ++ [v]
+        cur = pv }
+    }
+  }
+  var out : List[Instr] = []
+  for i in 0 .. rev.length {
+    out = out ++ [rev[rev.length - 1 - i]]
+  }
+  out
+}
+
+def low_snoc_blks(sn : LowBlkSnoc, cnt : Nat) → List[Block] {
+  var rev : List[Block] = []
+  var cur = sn
+  for _ in 0 .. cnt {
+    match cur {
+      LowBlkSnoc.BNil         ⇒ { }
+      LowBlkSnoc.BCons(v, pv) ⇒ { rev = rev ++ [v]
+        cur = pv }
+    }
+  }
+  var out : List[Block] = []
+  for i in 0 .. rev.length {
+    out = out ++ [rev[rev.length - 1 - i]]
+  }
+  out
+}
+
+type LowHlMod {
+  w             : Nat
+  has_hl_code   : Bool
+  syms_snoc     : LowStrSnoc
+  sym_cnt       : Nat
+  sym_ids       : Map[String, Nat]
+  str_globs_sn  : LowGlobSnoc
+  str_glob_cnt  : Nat
+  str_map       : Map[String, (String × Nat)]
+  fn_infos      : Map[String, LowHlFnSig]
+  enum_variants : Map[String, (String × Nat)]
+  zero_arg_ctor : Set[String]
+  cap_ids       : Map[String, Nat]
+  cap_meth_ids  : Map[String, (Nat × Nat)]
+  handlers      : Map[String, LowHlHandlerInfo]
+  handler_list  : List[LowHlHandlerInfo]
+  closures      : List[LowHlClosureDef]
+  def_clos_ids  : Map[String, Nat]
+  rt_clos_ids   : Map[String, Nat]
+  ctor_clos_ids : Map[String, Nat]
+  extra_fns_sn  : LowFnSnoc
+  extra_fn_cnt  : Nat
+}
+
+def low_hl_is_upper_ascii(s : String) → Bool {
+  let bs = String.toBytes(s)
+  bs.length > 0 ∧ bs[0] ≥ 65 ∧ bs[0] ≤ 90
+}
+
+def low_hl_is_all_digits(s : String) → Bool {
+  let bs = String.toBytes(s)
+  if bs.length == 0 { return false }
+  for b in bs {
+    if b < 48 ∨ b > 57 { return false }
+  }
+  true
+}
+
+def low_hl_intern_sym(mut m : LowHlMod, s : String) → Nat {
+  match Map.lookup(m.sym_ids, s) {
+    some(id) ⇒ low_sym_handle(id)
+    none ⇒ {
+      let id = m.sym_cnt
+      m.syms_snoc = LowStrSnoc.SCons(s, m.syms_snoc)
+      m.sym_cnt = id + 1
+      m.sym_ids = Map.insert(m.sym_ids, s, id)
+      low_sym_handle(id)
+    }
+  }
+}
+
+def low_hl_intern_str_global(mut m : LowHlMod, s : String) → (String × Nat) {
+  match Map.lookup(m.str_map, s) {
+    some(pair) ⇒ pair
+    none ⇒ {
+      let bs = String.toBytes(s)
+      let gid = m.str_glob_cnt
+      let gsym = "@__lemmy_s_" ++ ast_nat_to_string(gid)
+      let arr_len : Nat = if bs.length == 0 then 1 else bs.length
+      let vals = if bs.length == 0 then [Val.Bits(8, 0)]
+                 else bs.map(fun (b : Nat) ⇒ Val.Bits(8, b mod 256))
+      let gd = GlobalDecl {
+        name      := gsym,
+        ty        := CoreType.Array(arr_len, CoreType.I8),
+        writable  := false,
+        align_opt := 1,
+        init_val  := Val.Agg(vals),
+        sym_refs  := []
+      }
+      m.str_globs_sn = LowGlobSnoc.GCons(gd, m.str_globs_sn)
+      m.str_glob_cnt = gid + 1
+      let res = (gsym, bs.length)
+      m.str_map = Map.insert(m.str_map, s, res)
+      res
+    }
+  }
+}
+
+def low_hl_init_mod(chk : CheckedProgram, w : Nat) → LowHlMod {
+  var sym_ids = Map.empty[String, Nat]
+  sym_ids = Map.insert(sym_ids, "none", 0)
+  sym_ids = Map.insert(sym_ids, "some", 1)
+  sym_ids = Map.insert(sym_ids, "Result.Ok", 2)
+  sym_ids = Map.insert(sym_ids, "Result.Err", 3)
+
+  let seed_syms =
+    LowStrSnoc.SCons("Result.Err",
+      LowStrSnoc.SCons("Result.Ok",
+        LowStrSnoc.SCons("some",
+          LowStrSnoc.SCons("none", LowStrSnoc.SNil))))
+
+  var m = LowHlMod {
+    w             := w,
+    has_hl_code   := false,
+    syms_snoc     := seed_syms,
+    sym_cnt       := 4,
+    sym_ids       := sym_ids,
+    str_globs_sn  := LowGlobSnoc.GNil,
+    str_glob_cnt  := 0,
+    str_map       := Map.empty[String, (String × Nat)],
+    fn_infos      := Map.empty[String, LowHlFnSig],
+    enum_variants := Map.empty[String, (String × Nat)],
+    zero_arg_ctor := Set.empty[String],
+    cap_ids       := Map.empty[String, Nat],
+    cap_meth_ids  := Map.empty[String, (Nat × Nat)],
+    handlers      := Map.empty[String, LowHlHandlerInfo],
+    handler_list  := [],
+    closures      := [],
+    def_clos_ids  := Map.empty[String, Nat],
+    rt_clos_ids   := Map.empty[String, Nat],
+    ctor_clos_ids := Map.empty[String, Nat],
+    extra_fns_sn  := LowFnSnoc.FNil,
+    extra_fn_cnt  := 0
+  }
+
+  ; Seed built-in Option & Result constructors
+  m.enum_variants = Map.insert(m.enum_variants, "none", ("none", 0))
+  m.enum_variants = Map.insert(m.enum_variants, "Option.none", ("none", 0))
+  m.enum_variants = Map.insert(m.enum_variants, "some", ("some", 1))
+  m.enum_variants = Map.insert(m.enum_variants, "Option.some", ("some", 1))
+  m.enum_variants = Map.insert(m.enum_variants, "Ok", ("Result.Ok", 1))
+  m.enum_variants = Map.insert(m.enum_variants, "Result.Ok", ("Result.Ok", 1))
+  m.enum_variants = Map.insert(m.enum_variants, "Err", ("Result.Err", 1))
+  m.enum_variants = Map.insert(m.enum_variants, "Result.Err", ("Result.Err", 1))
+  m.zero_arg_ctor = Set.insert(Set.insert(m.zero_arg_ctor, "none"), "Option.none")
+
+  ; Pass 1: count bare enum variant occurrences for unambiguous bare-name resolution
+  var bare_counts = Map.empty[String, Nat]
+  for d in chk.decls {
+    match d {
+      AstDecl.EnumDecl(_, _, vs, _) ⇒ {
+        for v in vs {
+          let prev = match Map.lookup(bare_counts, v.name) { some(k) ⇒ k, none ⇒ 0 }
+          bare_counts = Map.insert(bare_counts, v.name, prev + 1)
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+
+  ; Pass 2: index enums, defs, shells, capabilities, and handlers
+  var next_cap_id : Nat = 1
+  var next_disp_id : Nat = 1
+  for d in chk.decls {
+    match d {
+      AstDecl.EnumDecl(ename, _, vs, _) ⇒ {
+        for v in vs {
+          let qname = ename ++ "." ++ v.name
+          let ar = v.params.length
+          let _ = low_hl_intern_sym(mut m, qname)
+          m.enum_variants = Map.insert(m.enum_variants, qname, (qname, ar))
+          if ar == 0 {
+            m.zero_arg_ctor = Set.insert(m.zero_arg_ctor, qname)
+          }
+          let cnt = match Map.lookup(bare_counts, v.name) { some(k) ⇒ k, none ⇒ 0 }
+          if cnt == 1 ∧ low_hl_is_upper_ascii(v.name) ∧ ¬Map.contains(m.enum_variants, v.name) {
+            m.enum_variants = Map.insert(m.enum_variants, v.name, (qname, ar))
+            if ar == 0 {
+              m.zero_arg_ctor = Set.insert(m.zero_arg_ctor, v.name)
+            }
+          }
+        }
+      }
+      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, _, _) ⇒ {
+        m.has_hl_code = true
+        let csym = "@u_" ++ low_strip_sigil(path, 64)
+        let muts = params.map(fun (p : AstParam) ⇒ p.mode == AstParamMode.Mut)
+        let sig = LowHlFnSig { sym := csym, param_is_mut := muts, arity := params.length }
+        m.fn_infos = Map.insert(m.fn_infos, path, sig)
+        m.fn_infos = Map.insert(m.fn_infos, low_ensure_sym(path), sig)
+      }
+      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, _, _) ⇒ {
+        m.has_hl_code = true
+        let bare = low_strip_sigil(sym, 64)
+        let csym = "@u__" ++ bare
+        let muts = params.map(fun (p : AstParam) ⇒ p.mode == AstParamMode.Mut)
+        let sig = LowHlFnSig { sym := csym, param_is_mut := muts, arity := params.length }
+        m.fn_infos = Map.insert(m.fn_infos, sym, sig)
+        m.fn_infos = Map.insert(m.fn_infos, bare, sig)
+      }
+      AstDecl.CapDecl(is_ssa, path, _, _, members, _) ⇒ {
+        if ¬is_ssa {
+          let cid = next_cap_id
+          next_cap_id = cid + 1
+          m.cap_ids = Map.insert(m.cap_ids, path, cid)
+          for mi in 0 .. members.length {
+            let mm = members[mi]
+            m.cap_meth_ids = Map.insert(m.cap_meth_ids, path ++ "." ++ mm.name, (cid, mi + 1))
+          }
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  ; Pass 3: index non-SSA HandlerDecl after all CapDecl ids are assigned
+  for d in chk.decls {
+    match d {
+      AstDecl.HandlerDecl(is_ssa, _, _, sym, _, params, for_ty, _, _, methods, _) ⇒ {
+        if ¬is_ssa {
+          m.has_hl_code = true
+          let cname = match low_term_to_name(for_ty) { some(s) ⇒ s, none ⇒ "" }
+          let cap_id = match Map.lookup(m.cap_ids, cname) {
+            some(id) ⇒ id
+            none ⇒ {
+              let nid = next_cap_id
+              next_cap_id = nid + 1
+              m.cap_ids = Map.insert(m.cap_ids, cname, nid)
+              nid
+            }
+          }
+          let disp_id = next_disp_id
+          next_disp_id = disp_id + 1
+          var hmeths : List[(Nat × String × AstHandlerMethod)] = []
+          for mi in 0 .. methods.length {
+            let hm = methods[mi]
+            let mid = match Map.lookup(m.cap_meth_ids, cname ++ "." ++ hm.name) {
+              some(pair) ⇒ pair.2
+              none ⇒ {
+                let nm = mi + 1
+                m.cap_meth_ids = Map.insert(m.cap_meth_ids, cname ++ "." ++ hm.name, (cap_id, nm))
+                nm
+              }
+            }
+            hmeths = hmeths ++ [(mid, hm.name, hm)]
+          }
+          let hinfo = LowHlHandlerInfo {
+            disp_id := disp_id, cap_id := cap_id, sym := sym, params := params, methods := hmeths
+          }
+          m.handlers = Map.insert(m.handlers, sym, hinfo)
+          m.handlers = Map.insert(m.handlers, low_strip_sigil(sym, 64), hinfo)
+          m.handler_list = m.handler_list ++ [hinfo]
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  m
+}
+
+type LowHlCtx {
+  blocks_sn     : LowBlkSnoc
+  block_cnt     : Nat
+  allocas_sn    : LowInsSnoc
+  alloca_cnt    : Nat
+  cur_lbl       : String
+  cur_ps        : List[Param]
+  cur_ins_sn    : LowInsSnoc
+  cur_ins_cnt   : Nat
+  vars          : Map[String, String]
+  defers        : List[List[AstStmt]]
+  active_hndls  : List[String]
+  tmp_id        : Nat
+  loop_head     : Option[String]
+  loop_exit     : Option[String]
+  sealed        : Bool
+}
+
+def low_hl_ctx_new() → LowHlCtx {
+  LowHlCtx {
+    blocks_sn     := LowBlkSnoc.BNil,
+    block_cnt     := 0,
+    allocas_sn    := LowInsSnoc.INil,
+    alloca_cnt    := 0,
+    cur_lbl       := "entry",
+    cur_ps        := [],
+    cur_ins_sn    := LowInsSnoc.INil,
+    cur_ins_cnt   := 0,
+    vars          := Map.empty[String, String],
+    defers        := [],
+    active_hndls  := [],
+    tmp_id        := 0,
+    loop_head     := none,
+    loop_exit     := none,
+    sealed        := false
+  }
+}
+
+def low_hl_tmp(ctx : LowHlCtx, pfx : String) → (String × LowHlCtx) {
   let nm = "%" ++ pfx ++ "_" ++ ast_nat_to_string(ctx.tmp_id)
   (nm, { ctx with tmp_id := ctx.tmp_id + 1 })
 }
 
-def low_sh_lbl(ctx : LowShellCtx, pfx : String) → (String × LowShellCtx) {
+def low_hl_lbl(ctx : LowHlCtx, pfx : String) → (String × LowHlCtx) {
   let nm = pfx ++ "_" ++ ast_nat_to_string(ctx.tmp_id)
   (nm, { ctx with tmp_id := ctx.tmp_id + 1 })
 }
 
-def low_sh_emit(ctx : LowShellCtx, ins : Instr) → LowShellCtx {
-  { ctx with cur_ins := ctx.cur_ins ++ [ins] }
+def low_hl_emit(ctx : LowHlCtx, ins : Instr) → LowHlCtx {
+  if ctx.sealed { return ctx }
+  { ctx with cur_ins_sn := LowInsSnoc.ICons(ins, ctx.cur_ins_sn), cur_ins_cnt := ctx.cur_ins_cnt + 1 }
 }
 
-def low_sh_seal(ctx : LowShellCtx, term : Term, next_lbl : String) → LowShellCtx {
+def low_hl_alloca(ctx : LowHlCtx, pfx : String, ty : CoreType) → (String × LowHlCtx) {
+  let (sl, c1) = low_hl_tmp(ctx, pfx)
+  (sl, { c1 with allocas_sn := LowInsSnoc.ICons(Instr.Alloca(sl, ty, 0), c1.allocas_sn), alloca_cnt := c1.alloca_cnt + 1 })
+}
+
+def low_hl_seal(ctx : LowHlCtx, term : Term, next_lbl : String) → LowHlCtx {
+  if ctx.sealed {
+    return { ctx with cur_lbl := next_lbl, cur_ps := [], cur_ins_sn := LowInsSnoc.INil, cur_ins_cnt := 0, sealed := false }
+  }
   let blk = Block {
     label  := ctx.cur_lbl,
-    params := [],
+    params := ctx.cur_ps,
     cold   := false,
-    instrs := ctx.cur_ins,
+    instrs := low_snoc_ins(ctx.cur_ins_sn, ctx.cur_ins_cnt),
     term   := term
   }
   { ctx with
-    blocks  := ctx.blocks ++ [blk],
-    cur_lbl := next_lbl,
-    cur_ins := []
+    blocks_sn   := LowBlkSnoc.BCons(blk, ctx.blocks_sn),
+    block_cnt   := ctx.block_cnt + 1,
+    cur_lbl     := next_lbl,
+    cur_ps      := [],
+    cur_ins_sn  := LowInsSnoc.INil,
+    cur_ins_cnt := 0,
+    sealed      := false
   }
 }
 
-def low_sh_binop_rt(op : String) → String {
+def low_hl_seal_only(ctx : LowHlCtx, term : Term) → LowHlCtx {
+  if ctx.sealed { return ctx }
+  let blk = Block {
+    label  := ctx.cur_lbl,
+    params := ctx.cur_ps,
+    cold   := false,
+    instrs := low_snoc_ins(ctx.cur_ins_sn, ctx.cur_ins_cnt),
+    term   := term
+  }
+  { ctx with
+    blocks_sn   := LowBlkSnoc.BCons(blk, ctx.blocks_sn),
+    block_cnt   := ctx.block_cnt + 1,
+    cur_ins_sn  := LowInsSnoc.INil,
+    cur_ins_cnt := 0,
+    cur_ps      := [],
+    sealed      := true
+  }
+}
+
+def low_hl_start_block(ctx : LowHlCtx, lbl : String, ps : List[Param]) → LowHlCtx {
+  { ctx with cur_lbl := lbl, cur_ps := ps, cur_ins_sn := LowInsSnoc.INil, cur_ins_cnt := 0, sealed := false }
+}
+
+def low_hl_finalize_blocks(ctx : LowHlCtx, ret_val : Operand) → List[Block] {
+  let c1 = if ctx.sealed then ctx else low_hl_seal_only(ctx, Term.Ret([ret_val]))
+  let blks = low_snoc_blks(c1.blocks_sn, c1.block_cnt)
+  let all_allocas = low_snoc_ins(c1.allocas_sn, c1.alloca_cnt)
+  if blks.length == 0 {
+    return [Block { label := "entry", params := [], cold := false, instrs := all_allocas, term := Term.Ret([ret_val]) }]
+  }
+  let b0 = blks[0]
+  let b0_fixed = { b0 with instrs := all_allocas ++ b0.instrs }
+  [b0_fixed] ++ blks.slice(1, blks.length)
+}
+
+; Free-variable collector for lambda capture (captures outer local vars by value)
+def low_hl_pat_bound_names(pat : AstPat, acc : Set[String], fuel : Nat) → Set[String]
+  decreases fuel
+{
+  if fuel == 0 { return acc }
+  let f1 = fuel - 1
+  match pat {
+    AstPat.Ctor(path, args, has_p, _) ⇒ {
+      if (¬has_p) ∧ args.length == 0 ∧ path ≠ "none" ∧ path ≠ "true" ∧ path ≠ "false" {
+        return Set.insert(acc, path)
+      }
+      var cur = acc
+      for a in args { cur = low_hl_pat_bound_names(a, cur, f1) }
+      cur
+    }
+    AstPat.SsaName(n, _) ⇒ Set.insert(acc, n)
+    AstPat.Tuple(ps, _) ⇒ {
+      var cur = acc
+      for p in ps { cur = low_hl_pat_bound_names(p, cur, f1) }
+      cur
+    }
+    AstPat.ListLit(ps, _) ⇒ {
+      var cur = acc
+      for p in ps { cur = low_hl_pat_bound_names(p, cur, f1) }
+      cur
+    }
+    AstPat.Cons(h, t, _) ⇒ low_hl_pat_bound_names(t, low_hl_pat_bound_names(h, acc, f1), f1)
+    _ ⇒ acc
+  }
+}
+
+def low_hl_collect_fvs(
+  e     : AstTerm,
+  bound : Set[String],
+  scope : Map[String, String],
+  acc   : List[String],
+  fuel  : Nat
+) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return acc }
+  let f1 = fuel - 1
+  match e {
+    AstTerm.Ident(nm, _) ⇒
+      if (¬(nm ∈ bound)) ∧ Map.contains(scope, nm) ∧ (¬(nm ∈ acc)) then acc ++ [nm] else acc
+    AstTerm.Unary(_, x, _) ⇒ low_hl_collect_fvs(x, bound, scope, acc, f1)
+    AstTerm.Binary(_, a, b, _) ⇒
+      low_hl_collect_fvs(b, bound, scope, low_hl_collect_fvs(a, bound, scope, acc, f1), f1)
+    AstTerm.Ternary(c, a, b, _) ⇒
+      low_hl_collect_fvs(b, bound, scope, low_hl_collect_fvs(a, bound, scope, low_hl_collect_fvs(c, bound, scope, acc, f1), f1), f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒
+      low_hl_collect_fvs(b, bound, scope, low_hl_collect_fvs(a, bound, scope, low_hl_collect_fvs(c, bound, scope, acc, f1), f1), f1)
+    AstTerm.LetExpr(pat, _, v, body, _) ⇒ {
+      let a1 = low_hl_collect_fvs(v, bound, scope, acc, f1)
+      let b1 = low_hl_pat_bound_names(pat, bound, 12)
+      low_hl_collect_fvs(body, b1, scope, a1, f1)
+    }
+    AstTerm.MatchExpr(sc, arms, _) ⇒ {
+      var cur = low_hl_collect_fvs(sc, bound, scope, acc, f1)
+      for arm in arms {
+        var b_arm = bound
+        for pat in arm.pats { b_arm = low_hl_pat_bound_names(pat, b_arm, 12) }
+        match arm.body_term {
+          some(bt) ⇒ { cur = low_hl_collect_fvs(bt, b_arm, scope, cur, f1) }
+          none     ⇒ { }
+        }
+        match arm.body_stmts {
+          some(bs) ⇒ { cur = low_hl_collect_fvs_stmts(bs, b_arm, scope, cur, f1) }
+          none     ⇒ { }
+        }
+      }
+      cur
+    }
+    AstTerm.FunExpr(ps, body, _) ⇒ {
+      var b1 = bound
+      for p in ps { b1 = Set.insert(b1, p.1) }
+      low_hl_collect_fvs(body, b1, scope, acc, f1)
+    }
+    AstTerm.WithExpr(hs, body, _) ⇒ {
+      var cur = acc
+      for h in hs {
+        for ag in h.args { cur = low_hl_collect_fvs(ag.expr, bound, scope, cur, f1) }
+      }
+      low_hl_collect_fvs_stmts(body, bound, scope, cur, f1)
+    }
+    AstTerm.FieldProj(base, _, _) ⇒ low_hl_collect_fvs(base, bound, scope, acc, f1)
+    AstTerm.Index(base, args, _) ⇒ {
+      var cur = low_hl_collect_fvs(base, bound, scope, acc, f1)
+      for a in args { cur = low_hl_collect_fvs(a, bound, scope, cur, f1) }
+      cur
+    }
+    AstTerm.Call(callee, args, _) ⇒ {
+      var cur = low_hl_collect_fvs(callee, bound, scope, acc, f1)
+      for a in args { cur = low_hl_collect_fvs(a.expr, bound, scope, cur, f1) }
+      cur
+    }
+    AstTerm.Jux(a, b, _) ⇒
+      low_hl_collect_fvs(b, bound, scope, low_hl_collect_fvs(a, bound, scope, acc, f1), f1)
+    AstTerm.Record(_, fs, _) ⇒ {
+      var cur = acc
+      for f in fs { cur = low_hl_collect_fvs(f.2, bound, scope, cur, f1) }
+      cur
+    }
+    AstTerm.RecordUpdate(base, fs, _) ⇒ {
+      var cur = low_hl_collect_fvs(base, bound, scope, acc, f1)
+      for f in fs { cur = low_hl_collect_fvs(f.2, bound, scope, cur, f1) }
+      cur
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = low_hl_collect_fvs(x, bound, scope, cur, f1) }
+      cur
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = low_hl_collect_fvs(x, bound, scope, cur, f1) }
+      cur
+    }
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_collect_fvs(inner, bound, scope, acc, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_collect_fvs(inner, bound, scope, acc, f1)
+    _ ⇒ acc
+  }
+}
+
+def low_hl_collect_fvs_stmts(
+  stmts : List[AstStmt],
+  bound : Set[String],
+  scope : Map[String, String],
+  acc   : List[String],
+  fuel  : Nat
+) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return acc }
+  let f1 = fuel - 1
+  var b_cur = bound
+  var a_cur = acc
+  for s in stmts {
+    match s {
+      AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
+        a_cur = low_hl_collect_fvs(rhs, b_cur, scope, a_cur, f1)
+        b_cur = low_hl_pat_bound_names(pat, b_cur, 12)
+      }
+      AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
+        a_cur = low_hl_collect_fvs(rhs, b_cur, scope, a_cur, f1)
+        b_cur = Set.insert(b_cur, nm)
+      }
+      AstStmt.Assign(lv, _, rhs, _) ⇒ {
+        a_cur = low_hl_collect_fvs(lv, b_cur, scope, a_cur, f1)
+        a_cur = low_hl_collect_fvs(rhs, b_cur, scope, a_cur, f1)
+      }
+      AstStmt.IfStmt(c, tb, eb_opt, _) ⇒ {
+        a_cur = low_hl_collect_fvs(c, b_cur, scope, a_cur, f1)
+        a_cur = low_hl_collect_fvs_stmts(tb, b_cur, scope, a_cur, f1)
+        match eb_opt {
+          some(eb) ⇒ { a_cur = low_hl_collect_fvs_stmts(eb, b_cur, scope, a_cur, f1) }
+          none     ⇒ { }
+        }
+      }
+      AstStmt.WhileStmt(c, _, _, body, _) ⇒ {
+        a_cur = low_hl_collect_fvs(c, b_cur, scope, a_cur, f1)
+        a_cur = low_hl_collect_fvs_stmts(body, b_cur, scope, a_cur, f1)
+      }
+      AstStmt.ForStmt(bn, iter, _, body, _) ⇒ {
+        a_cur = low_hl_collect_fvs(iter, b_cur, scope, a_cur, f1)
+        a_cur = low_hl_collect_fvs_stmts(body, Set.insert(b_cur, bn), scope, a_cur, f1)
+      }
+      AstStmt.MatchStmt(sc, arms, _) ⇒ {
+        a_cur = low_hl_collect_fvs(sc, b_cur, scope, a_cur, f1)
+        for arm in arms {
+          var b_arm = b_cur
+          for pat in arm.pats { b_arm = low_hl_pat_bound_names(pat, b_arm, 12) }
+          match arm.body_term { some(bt) ⇒ { a_cur = low_hl_collect_fvs(bt, b_arm, scope, a_cur, f1) }, none ⇒ { } }
+          match arm.body_stmts { some(bs) ⇒ { a_cur = low_hl_collect_fvs_stmts(bs, b_arm, scope, a_cur, f1) }, none ⇒ { } }
+        }
+      }
+      AstStmt.ShellWith(hs, body, _, _) ⇒ {
+        for h in hs {
+          for ag in h.args { a_cur = low_hl_collect_fvs(ag.expr, b_cur, scope, a_cur, f1) }
+        }
+        a_cur = low_hl_collect_fvs_stmts(body, b_cur, scope, a_cur, f1)
+      }
+      AstStmt.DeferStmt(body, _) ⇒ {
+        a_cur = low_hl_collect_fvs_stmts(body, b_cur, scope, a_cur, f1)
+      }
+      AstStmt.AssertStmt(prop, _, _) ⇒ {
+        a_cur = low_hl_collect_fvs(prop, b_cur, scope, a_cur, f1)
+      }
+      AstStmt.ReturnStmt(some(v), _) ⇒ {
+        a_cur = low_hl_collect_fvs(v, b_cur, scope, a_cur, f1)
+      }
+      AstStmt.ExprStmt(ex, _) ⇒ {
+        a_cur = low_hl_collect_fvs(ex, b_cur, scope, a_cur, f1)
+      }
+      _ ⇒ { }
+    }
+  }
+  a_cur
+}
+
+; Extract dotted module/constructor path `A.B.C` when root is NOT a shadowed local variable
+def low_hl_dotted_name(t : AstTerm, vars : Map[String, String], fuel : Nat) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  match t {
+    AstTerm.Ident(n, _) ⇒ if Map.contains(vars, n) then none else some(n)
+    AstTerm.Sym(n, _)   ⇒ some(n)
+    AstTerm.Path(ps, _) ⇒
+      if ps.length > 0 ∧ Map.contains(vars, ps[0]) then none else some(ast_str_join(ps, "."))
+    AstTerm.FieldProj(base, fld, _) ⇒
+      match low_hl_dotted_name(base, vars, fuel - 1) {
+        some(p) ⇒ some(p ++ "." ++ fld)
+        none    ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+; Map built-in stdlib module function name -> (kind: 2=rt_fn | 3=fd_write, rt_fn_name, arity, fd_num)
+def low_hl_builtin_rt_fn(nm : String) → Option[(Nat × String × Nat × Nat)] {
+  if nm == "Int.ofNat" then some((2, "@rt.of_nat", 1, 0))
+  else if nm == "Int.natAbs" then some((2, "@rt.nat_abs", 1, 0))
+  else if nm == "Int.toString" ∨ nm == "Nat.toString" then some((2, "@rt.int_to_str", 1, 0))
+  else if nm == "Int.band" then some((2, "@rt.band", 2, 0))
+  else if nm == "Int.bor" then some((2, "@rt.bor", 2, 0))
+  else if nm == "Int.bxor" then some((2, "@rt.bxor", 2, 0))
+  else if nm == "Int.bnot" then some((2, "@rt.bnot", 1, 0))
+  else if nm == "Int.shl" then some((2, "@rt.shl", 2, 0))
+  else if nm == "Int.ashr" then some((2, "@rt.ashr", 2, 0))
+  else if nm == "Int.lshr" then some((2, "@rt.lshr", 2, 0))
+  else if nm == "String.toBytes" then some((2, "@rt.str_to_bytes", 1, 0))
+  else if nm == "String.fromBytes" then some((2, "@rt.str_from_bytes", 1, 0))
+  else if nm == "String.length" then some((2, "@rt.str_len", 1, 0))
+  else if nm == "String.slice" then some((2, "@rt.str_slice", 3, 0))
+  else if nm == "Symbol.ofString" then some((2, "@rt.sym_of_str", 1, 0))
+  else if nm == "Symbol.toString" then some((2, "@rt.sym_to_str", 1, 0))
+  else if nm == "List.empty" then some((2, "@rt.list_empty", 0, 0))
+  else if nm == "List.range" then some((2, "@rt.list_range", 1, 0))
+  else if nm == "List.reverse" then some((2, "@rt.list_reverse", 1, 0))
+  else if nm == "List.map" then some((2, "@rt.list_map", 2, 0))
+  else if nm == "List.filter" then some((2, "@rt.list_filter", 2, 0))
+  else if nm == "List.foldl" then some((2, "@rt.list_foldl", 3, 0))
+  else if nm == "List.all" then some((2, "@rt.list_all", 2, 0))
+  else if nm == "List.any" then some((2, "@rt.list_any", 2, 0))
+  else if nm == "List.slice" then some((2, "@rt.list_slice", 3, 0))
+  else if nm == "List.length" then some((2, "@rt.list_len", 1, 0))
+  else if nm == "List.push" then some((2, "@rt.list_push", 2, 0))
+  else if nm == "List.concat" then some((2, "@rt.concat", 2, 0))
+  else if nm == "Set.empty" then some((2, "@rt.set_empty", 0, 0))
+  else if nm == "Set.singleton" then some((2, "@rt.set_singleton", 1, 0))
+  else if nm == "Set.contains" then some((2, "@rt.set_contains", 2, 0))
+  else if nm == "Set.insert" then some((2, "@rt.set_insert", 2, 0))
+  else if nm == "Set.remove" then some((2, "@rt.set_remove", 2, 0))
+  else if nm == "Set.ofList" then some((2, "@rt.set_of_list", 1, 0))
+  else if nm == "Set.toList" then some((2, "@rt.set_to_list", 1, 0))
+  else if nm == "Set.union" then some((2, "@rt.set_union", 2, 0))
+  else if nm == "Set.intersect" then some((2, "@rt.set_intersect", 2, 0))
+  else if nm == "Set.subset" then some((2, "@rt.set_subset", 2, 0))
+  else if nm == "Map.empty" then some((2, "@rt.map_empty", 0, 0))
+  else if nm == "Map.contains" then some((2, "@rt.map_contains", 2, 0))
+  else if nm == "Map.lookup" then some((2, "@rt.map_lookup", 2, 0))
+  else if nm == "Map.insert" then some((2, "@rt.map_insert", 3, 0))
+  else if nm == "Map.remove" then some((2, "@rt.map_remove", 2, 0))
+  else if nm == "Map.keys" then some((2, "@rt.map_keys", 1, 0))
+  else if nm == "Map.entries" then some((2, "@rt.map_entries", 1, 0))
+  else if nm == "Fs.open" then some((2, "@rt.fs_open", 3, 0))
+  else if nm == "Fs.read" then some((2, "@rt.fs_read", 2, 0))
+  else if nm == "Fs.write" then some((2, "@rt.fs_write", 2, 0))
+  else if nm == "Fs.close" then some((2, "@rt.fs_close", 1, 0))
+  else if nm == "Fs.readFile" then some((2, "@rt.fs_read_file", 1, 0))
+  else if nm == "Fs.readFileText" then some((2, "@rt.fs_read_file_text", 1, 0))
+  else if nm == "Fs.writeFile" ∨ nm == "Fs.writeFileText" then some((2, "@rt.fs_write_file", 2, 0))
+  else if nm == "Fs.readStdin" then some((2, "@rt.fs_read_stdin", 0, 0))
+  else if nm == "Fs.writeStdout" ∨ nm == "Fs.print" then some((3, "@rt.fs_write_fd", 1, 1))
+  else if nm == "Fs.writeStderr" ∨ nm == "Fs.eprint" then some((3, "@rt.fs_write_fd", 1, 2))
+  else if nm == "Host.args" then some((2, "@rt.host_args", 0, 0))
+  else if nm == "Host.exit" then some((2, "@rt.host_exit", 1, 0))
+  else if nm == "Host.clockNs" then some((2, "@rt.host_clock_ns", 0, 0))
+  else none
+}
+
+def low_hl_ensure_def_closure(mut m : LowHlMod, sig : LowHlFnSig) → Nat {
+  match Map.lookup(m.def_clos_ids, sig.sym) {
+    some(cid) ⇒ cid
+    none ⇒ {
+      let cid = m.closures.length
+      m.closures = m.closures ++ [LowHlClosureDef {
+        cid := cid, kind := 1, target := sig.sym, arity := sig.arity, fd_num := 0,
+        captures := [], params := [], body := none
+      }]
+      m.def_clos_ids = Map.insert(m.def_clos_ids, sig.sym, cid)
+      cid
+    }
+  }
+}
+
+def low_hl_ensure_rt_closure(mut m : LowHlMod, key : String, kind : Nat, rt_fn : String, arity : Nat, fd_num : Nat) → Nat {
+  match Map.lookup(m.rt_clos_ids, key) {
+    some(cid) ⇒ cid
+    none ⇒ {
+      let cid = m.closures.length
+      m.closures = m.closures ++ [LowHlClosureDef {
+        cid := cid, kind := kind, target := rt_fn, arity := arity, fd_num := fd_num,
+        captures := [], params := [], body := none
+      }]
+      m.rt_clos_ids = Map.insert(m.rt_clos_ids, key, cid)
+      cid
+    }
+  }
+}
+
+def low_hl_ensure_ctor_closure(mut m : LowHlMod, canon : String, arity : Nat) → Nat {
+  match Map.lookup(m.ctor_clos_ids, canon) {
+    some(cid) ⇒ cid
+    none ⇒ {
+      let cid = m.closures.length
+      m.closures = m.closures ++ [LowHlClosureDef {
+        cid := cid, kind := 4, target := canon, arity := arity, fd_num := 0,
+        captures := [], params := [], body := none
+      }]
+      m.ctor_clos_ids = Map.insert(m.ctor_clos_ids, canon, cid)
+      cid
+    }
+  }
+}
+
+def low_hl_emit_apply_closure(ctx : LowHlCtx, clos_op : Operand, arg_ops : List[Operand]) → (Operand × LowHlCtx) {
+  let n = arg_ops.length
+  let (res, c1) = low_hl_tmp(ctx, "ap")
+  if n == 0 {
+    return (Operand.Local(res), low_hl_emit(c1, Instr.Call([res], "@rt.apply0", [clos_op])))
+  }
+  if n == 1 {
+    return (Operand.Local(res), low_hl_emit(c1, Instr.Call([res], "@rt.apply1", [clos_op, arg_ops[0]])))
+  }
+  if n == 2 {
+    return (Operand.Local(res), low_hl_emit(c1, Instr.Call([res], "@rt.apply2", [clos_op, arg_ops[0], arg_ops[1]])))
+  }
+  if n == 3 {
+    return (Operand.Local(res), low_hl_emit(c1, Instr.Call([res], "@rt.apply3", [clos_op, arg_ops[0], arg_ops[1], arg_ops[2]])))
+  }
+  if n == 4 {
+    return (Operand.Local(res), low_hl_emit(c1, Instr.Call([res], "@rt.apply4", [clos_op, arg_ops[0], arg_ops[1], arg_ops[2], arg_ops[3]])))
+  }
+  let (av, c2) = low_hl_alloca(c1, "apv", CoreType.Array(n, CoreType.I64))
+  var cur = c2
+  for i in 0 .. n {
+    cur = low_hl_emit(cur, Instr.Call([], "@rt.st64", [Operand.Local(av), Operand.Lit(CoreType.I64, Val.Bits(64, i * 8)), arg_ops[i]]))
+  }
+  let cur2 = low_hl_emit(cur, Instr.Call([res], "@rt.apply_n", [clos_op, Operand.Lit(CoreType.I64, Val.Bits(64, n)), Operand.Local(av)]))
+  (Operand.Local(res), cur2)
+}
+
+def low_hl_emit_str_lit(mut m : LowHlMod, ctx : LowHlCtx, s : String) → (Operand × LowHlCtx) {
+  if String.toBytes(s).length == 0 {
+    let (r, c1) = low_hl_tmp(ctx, "str")
+    return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.mk_str", [
+      Operand.Lit(CoreType.Ptr, Val.Bits(m.w, 0)),
+      Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+    ])))
+  }
+  let (gsym, slen) = low_hl_intern_str_global(mut m, s)
+  let (sp, c1) = low_hl_tmp(ctx, "sp")
+  let (r, c2) = low_hl_tmp(c1, "str")
+  let c3 = low_hl_emit(c2, Instr.Addr(sp, gsym))
+  let c4 = low_hl_emit(c3, Instr.Call([r], "@rt.mk_str", [
+    Operand.Local(sp),
+    Operand.Lit(CoreType.I64, Val.Bits(64, slen))
+  ]))
+  (Operand.Local(r), c4)
+}
+
+def low_hl_emit_int_val(mut m : LowHlMod, ctx : LowHlCtx, neg : Bool, raw : String) → (Operand × LowHlCtx) {
+  let n = match ast_parse_nat_raw(raw) { some(k) ⇒ k, none ⇒ 0 }
+  if neg {
+    if n ≤ 4611686018427387904 {
+      return (Operand.Lit(CoreType.I64, Val.Bits(64, low_tag_small_int(0 - Int.ofNat(n)))), ctx)
+    }
+    let s = "-" ++ ast_nat_to_string(n)
+    let (gsym, slen) = low_hl_intern_str_global(mut m, s)
+    let (sp, c1) = low_hl_tmp(ctx, "bsp")
+    let (r, c2) = low_hl_tmp(c1, "big")
+    let c3 = low_hl_emit(c2, Instr.Addr(sp, gsym))
+    let c4 = low_hl_emit(c3, Instr.Call([r], "@rt.mk_bigint_str", [Operand.Local(sp), Operand.Lit(CoreType.I64, Val.Bits(64, slen))]))
+    return (Operand.Local(r), c4)
+  }
+  if n ≤ 4611686018427387903 {
+    return (Operand.Lit(CoreType.I64, Val.Bits(64, low_tag_small_int(Int.ofNat(n)))), ctx)
+  }
+  let s = ast_nat_to_string(n)
+  let (gsym, slen) = low_hl_intern_str_global(mut m, s)
+  let (sp, c1) = low_hl_tmp(ctx, "bsp")
+  let (r, c2) = low_hl_tmp(c1, "big")
+  let c3 = low_hl_emit(c2, Instr.Addr(sp, gsym))
+  let c4 = low_hl_emit(c3, Instr.Call([r], "@rt.mk_bigint_str", [Operand.Local(sp), Operand.Lit(CoreType.I64, Val.Bits(64, slen))]))
+  (Operand.Local(r), c4)
+}
+
+def low_hl_binop_rt(op : String) → String {
   if op == "+" then "@rt.add"
   else if op == "-" then "@rt.sub"
   else if op == "*" then "@rt.mul"
   else if op == "/" then "@rt.div"
   else if op == "mod" ∨ op == "rem" then "@rt.mod"
   else if op == "==" ∨ op == "↔" then "@rt.eq"
-  else if op == "≠" then "@rt.ne"
-  else if op == "<" then "@rt.lt"
-  else if op == "≤" then "@rt.le"
-  else if op == ">" then "@rt.gt"
-  else if op == "≥" then "@rt.ge"
+  else if op == "≠" ∨ op == "!=" then "@rt.ne"
+  else if op == "<" ∨ op == "<u" ∨ op == "<s" then "@rt.lt"
+  else if op == "≤" ∨ op == "<=" ∨ op == "≤u" ∨ op == "≤s" then "@rt.le"
+  else if op == ">" ∨ op == ">u" ∨ op == ">s" then "@rt.gt"
+  else if op == "≥" ∨ op == ">=" ∨ op == "≥u" ∨ op == "≥s" then "@rt.ge"
   else if op == "++" then "@rt.concat"
   else if op == "::" then "@rt.list_cons"
   else if op == "∈" then "@rt.in"
+  else if op == "∪" then "@rt.set_union"
+  else if op == "∩" then "@rt.set_intersect"
+  else if op == "⊆" then "@rt.set_subset"
+  else if op == "&" then "@rt.band"
+  else if op == "|" then "@rt.bor"
+  else if op == "^" then "@rt.bxor"
+  else if op == "<<" then "@rt.shl"
+  else if op == ">>" ∨ op == ">>a" then "@rt.ashr"
+  else if op == ">>u" then "@rt.lshr"
   else if op == ".." then "@rt.list_range2"
   else "@rt.add"
 }
 
-def low_sh_expr(env : LowEnv, ctx : LowShellCtx, e : AstTerm, fuel : Nat) → (Operand × LowShellCtx)
+; Bind an irrefutable `let` pattern (variables, wildcards, nested tuples, single-ctor destructuring)
+def low_hl_bind_pat(ctx : LowHlCtx, val_op : Operand, pat : AstPat, fuel : Nat) → LowHlCtx
   decreases fuel
 {
-  if fuel == 0 {
+  if fuel == 0 ∨ ctx.sealed { return ctx }
+  let f1 = fuel - 1
+  match pat {
+    AstPat.Wild(_) ⇒ ctx
+    AstPat.SsaName(nm, _) ⇒ {
+      if nm == "_" { return ctx }
+      let (sl, c1) = low_hl_alloca(ctx, "v", CoreType.I64)
+      let c2 = low_hl_emit(c1, Instr.Store(CoreType.I64, val_op, Operand.Local(sl), 0))
+      { c2 with vars := Map.insert(c2.vars, nm, sl) }
+    }
+    AstPat.Ctor(nm, args, has_p, _) ⇒ {
+      if (¬has_p) ∧ args.length == 0 {
+        if nm == "_" { return ctx }
+        let (sl, c1) = low_hl_alloca(ctx, "v", CoreType.I64)
+        let c2 = low_hl_emit(c1, Instr.Store(CoreType.I64, val_op, Operand.Local(sl), 0))
+        return { c2 with vars := Map.insert(c2.vars, nm, sl) }
+      }
+      var cur = ctx
+      for i in 0 .. args.length {
+        let (ai, c1) = low_hl_tmp(cur, "ea")
+        let c2 = low_hl_emit(c1, Instr.Call([ai], "@rt.enum_arg", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
+        cur = low_hl_bind_pat(c2, Operand.Local(ai), args[i], f1)
+      }
+      cur
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      var cur = ctx
+      for i in 0 .. ps.length {
+        let (ei, c1) = low_hl_tmp(cur, "tp")
+        let c2 = low_hl_emit(c1, Instr.Call([ei], "@rt.tuple_proj", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i + 1))]))
+        cur = low_hl_bind_pat(c2, Operand.Local(ei), ps[i], f1)
+      }
+      cur
+    }
+    _ ⇒ ctx
+  }
+}
+
+; Match a refutable pattern `pat` against `val_op`; jump to `fail_lbl` on mismatch, else continue with bound vars
+def low_hl_match_pat(
+  mut m    : LowHlMod,
+  ctx      : LowHlCtx,
+  val_op   : Operand,
+  pat      : AstPat,
+  fail_lbl : String,
+  fuel     : Nat
+) → LowHlCtx
+  decreases fuel
+{
+  if fuel == 0 ∨ ctx.sealed { return ctx }
+  let f1 = fuel - 1
+  match pat {
+    AstPat.Wild(_) ⇒ ctx
+    AstPat.BoolLit(bv, _) ⇒ {
+      let (ok, c1) = low_hl_tmp(ctx, "pb")
+      let (nxt, c2) = low_hl_lbl(c1, "pm_ok")
+      let lit = Operand.Lit(CoreType.I64, Val.Bits(64, if bv then 4 else 2))
+      let c3 = low_hl_emit(c2, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, val_op, lit))
+      low_hl_seal(c3, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+    }
+    AstPat.IntLit(neg, raw, _) ⇒ {
+      let (lv, c1) = low_hl_emit_int_val(mut m, ctx, neg, raw)
+      let (eqv, c2) = low_hl_tmp(c1, "peq")
+      let (ok, c3) = low_hl_tmp(c2, "pok")
+      let (nxt, c4) = low_hl_lbl(c3, "pm_ok")
+      let c5 = low_hl_emit(c4, Instr.Call([eqv], "@rt.eq", [val_op, lv]))
+      let c6 = low_hl_emit(c5, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, Operand.Local(eqv), Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+      low_hl_seal(c6, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+    }
+    AstPat.StrLit(sv, _) ⇒ {
+      let (lv, c1) = low_hl_emit_str_lit(mut m, ctx, sv)
+      let (eqv, c2) = low_hl_tmp(c1, "peq")
+      let (ok, c3) = low_hl_tmp(c2, "pok")
+      let (nxt, c4) = low_hl_lbl(c3, "pm_ok")
+      let c5 = low_hl_emit(c4, Instr.Call([eqv], "@rt.eq", [val_op, lv]))
+      let c6 = low_hl_emit(c5, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, Operand.Local(eqv), Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+      low_hl_seal(c6, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+    }
+    AstPat.SymLit(raw, _) ⇒ {
+      let sh = low_hl_intern_sym(mut m, low_strip_sigil(raw, 46))
+      let (ok, c1) = low_hl_tmp(ctx, "ps")
+      let (nxt, c2) = low_hl_lbl(c1, "pm_ok")
+      let c3 = low_hl_emit(c2, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, val_op, Operand.Lit(CoreType.I64, Val.Bits(64, sh))))
+      low_hl_seal(c3, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+    }
+    AstPat.SsaName(nm, _) ⇒ low_hl_bind_pat(ctx, val_op, pat, 8)
+    AstPat.Ctor(path, args, has_p, _) ⇒ {
+      if path == "true" ∨ path == "Bool.true" {
+        return low_hl_match_pat(mut m, ctx, val_op, AstPat.BoolLit(true, ast_pat_span(pat)), fail_lbl, f1)
+      }
+      if path == "false" ∨ path == "Bool.false" {
+        return low_hl_match_pat(mut m, ctx, val_op, AstPat.BoolLit(false, ast_pat_span(pat)), fail_lbl, f1)
+      }
+      if (¬has_p) ∧ args.length == 0 ∧ ¬(path ∈ m.zero_arg_ctor) {
+        if path == "_" { return ctx }
+        let (sl, c1) = low_hl_alloca(ctx, "pv", CoreType.I64)
+        let c2 = low_hl_emit(c1, Instr.Store(CoreType.I64, val_op, Operand.Local(sl), 0))
+        return { c2 with vars := Map.insert(c2.vars, path, sl) }
+      }
+      let canon = match Map.lookup(m.enum_variants, path) {
+        some(pair) ⇒ pair.1
+        none       ⇒ path
+      }
+      let vsym = low_hl_intern_sym(mut m, canon)
+      let (tg, c1) = low_hl_tmp(ctx, "tag")
+      let (ok, c2) = low_hl_tmp(c1, "tok")
+      let (nxt, c3) = low_hl_lbl(c2, "pm_ctor")
+      let c4 = low_hl_emit(c3, Instr.Call([tg], "@rt.enum_tag", [val_op]))
+      let c5 = low_hl_emit(c4, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, Operand.Local(tg), Operand.Lit(CoreType.I64, Val.Bits(64, vsym))))
+      var cur = low_hl_seal(c5, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+      for i in 0 .. args.length {
+        let (ai, ca1) = low_hl_tmp(cur, "ea")
+        let ca2 = low_hl_emit(ca1, Instr.Call([ai], "@rt.enum_arg", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
+        cur = low_hl_match_pat(mut m, ca2, Operand.Local(ai), args[i], fail_lbl, f1)
+      }
+      cur
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      var cur = ctx
+      for i in 0 .. ps.length {
+        let (ei, c1) = low_hl_tmp(cur, "tp")
+        let c2 = low_hl_emit(c1, Instr.Call([ei], "@rt.tuple_proj", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i + 1))]))
+        cur = low_hl_match_pat(mut m, c2, Operand.Local(ei), ps[i], fail_lbl, f1)
+      }
+      cur
+    }
+    AstPat.ListLit(ps, _) ⇒ {
+      let (lv, c1) = low_hl_tmp(ctx, "ll")
+      let (ok, c2) = low_hl_tmp(c1, "lok")
+      let (nxt, c3) = low_hl_lbl(c2, "pm_ls")
+      let c4 = low_hl_emit(c3, Instr.Call([lv], "@rt.list_len", [val_op]))
+      let c5 = low_hl_emit(c4, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, Operand.Local(lv),
+        Operand.Lit(CoreType.I64, Val.Bits(64, low_tag_small_int(Int.ofNat(ps.length))))))
+      var cur = low_hl_seal(c5, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+      for i in 0 .. ps.length {
+        let (ei, ce1) = low_hl_tmp(cur, "le")
+        let ce2 = low_hl_emit(ce1, Instr.Call([ei], "@rt.list_idx", [
+          val_op, Operand.Lit(CoreType.I64, Val.Bits(64, low_tag_small_int(Int.ofNat(i))))
+        ]))
+        cur = low_hl_match_pat(mut m, ce2, Operand.Local(ei), ps[i], fail_lbl, f1)
+      }
+      cur
+    }
+    AstPat.Cons(hd, tl, _) ⇒ {
+      let (lv, c1) = low_hl_tmp(ctx, "cl")
+      let (ge, c2) = low_hl_tmp(c1, "cge")
+      let (ok, c3) = low_hl_tmp(c2, "cok")
+      let (nxt, c4) = low_hl_lbl(c3, "pm_cons")
+      let c5 = low_hl_emit(c4, Instr.Call([lv], "@rt.list_len", [val_op]))
+      let c6 = low_hl_emit(c5, Instr.Call([ge], "@rt.ge", [Operand.Local(lv), Operand.Lit(CoreType.I64, Val.Bits(64, 3))]))
+      let c7 = low_hl_emit(c6, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, Operand.Local(ge), Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+      let c8 = low_hl_seal(c7, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+      let (hv, c9) = low_hl_tmp(c8, "chd")
+      let (tv, c10) = low_hl_tmp(c9, "ctl")
+      let c11 = low_hl_emit(c10, Instr.Call([hv], "@rt.list_idx", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, 1))]))
+      let c12 = low_hl_emit(c11, Instr.Call([tv], "@rt.list_slice", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, 3)), Operand.Local(lv)]))
+      let c13 = low_hl_match_pat(mut m, c12, Operand.Local(hv), hd, fail_lbl, f1)
+      low_hl_match_pat(mut m, c13, Operand.Local(tv), tl, fail_lbl, f1)
+    }
+  }
+}
+
+; Recursive COW lvalue assignment (`x = v`, `x.f = v`, `x.f.g = v`, `x[i] = v`, `+=`/`-=`/`*=`)
+def low_hl_assign_lval(
+  mut m : LowHlMod,
+  ctx   : LowHlCtx,
+  lval  : AstTerm,
+  rhs   : Operand,
+  fuel  : Nat
+) → LowHlCtx
+  decreases fuel
+{
+  if fuel == 0 ∨ ctx.sealed { return ctx }
+  let f1 = fuel - 1
+  match lval {
+    AstTerm.Ident(nm, _) ⇒
+      match Map.lookup(ctx.vars, nm) {
+        some(sl) ⇒ low_hl_emit(ctx, Instr.Store(CoreType.I64, rhs, Operand.Local(sl), 0))
+        none     ⇒ ctx
+      }
+    AstTerm.FieldProj(base, fld, _) ⇒ {
+      let (bval, c1) = low_hl_expr(mut m, ctx, base, f1)
+      let fsym = low_hl_intern_sym(mut m, fld)
+      let (upd, c2) = low_hl_tmp(c1, "rset")
+      let c3 = low_hl_emit(c2, Instr.Call([upd], "@rt.rec_set", [
+        bval, Operand.Lit(CoreType.I64, Val.Bits(64, fsym)), rhs
+      ]))
+      low_hl_assign_lval(mut m, c3, base, Operand.Local(upd), f1)
+    }
+    AstTerm.Index(base, idxs, _) ⇒ {
+      if idxs.length == 0 { return ctx }
+      let (bval, c1) = low_hl_expr(mut m, ctx, base, f1)
+      let (ival, c2) = low_hl_expr(mut m, c1, idxs[0], f1)
+      let (upd, c3) = low_hl_tmp(c2, "lset")
+      let c4 = low_hl_emit(c3, Instr.Call([upd], "@rt.list_set", [bval, ival, rhs]))
+      low_hl_assign_lval(mut m, c4, base, Operand.Local(upd), f1)
+    }
+    _ ⇒ ctx
+  }
+}
+
+; Emit `match` (shared by `AstTerm.MatchExpr` and `AstStmt.MatchStmt`)
+def low_hl_match(
+  mut m : LowHlMod,
+  ctx   : LowHlCtx,
+  scrut : AstTerm,
+  arms  : List[AstMatchArm],
+  fuel  : Nat
+) → (Operand × LowHlCtx)
+  decreases fuel
+{
+  if fuel == 0 ∨ ctx.sealed {
+    return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+  }
+  let f1 = fuel - 1
+  let (sv, c1) = low_hl_expr(mut m, ctx, scrut, f1)
+  if arms.length == 0 {
+    return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), c1)
+  }
+  let (res_sl, c2) = low_hl_alloca(c1, "mres", CoreType.I64)
+  let (join_lbl, c3) = low_hl_lbl(c2, "mj")
+  let saved_vars = c3.vars
+  var cur = c3
+  var any_reaches_join = false
+
+  for ai in 0 .. arms.length {
+    let arm = arms[ai]
+    for pi in 0 .. arm.pats.length {
+      let pat = arm.pats[pi]
+      let (fail_lbl, cn1) = low_hl_lbl(cur, "mf")
+      let cm = low_hl_match_pat(mut m, { cn1 with vars := saved_vars }, sv, pat, fail_lbl, 24)
+      let (aval, cbody) = match arm.body_stmts {
+        some(bs) ⇒ low_hl_stmts(mut m, cm, bs, f1)
+        none ⇒
+          match arm.body_term {
+            some(bt) ⇒ low_hl_expr(mut m, cm, bt, f1)
+            none     ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), cm)
+          }
+      }
+      if ¬cbody.sealed {
+        any_reaches_join = true
+        let cs1 = low_hl_emit(cbody, Instr.Store(CoreType.I64, aval, Operand.Local(res_sl), 0))
+        cur = low_hl_seal(cs1, Term.Jmp(join_lbl, []), fail_lbl)
+      } else {
+        cur = low_hl_start_block(cbody, fail_lbl, [])
+      }
+    }
+  }
+  ; Final unmatched fallthrough -> exit(2) + trap
+  let c_trap1 = low_hl_emit(cur, Instr.Call([], "@rt.sys_exit", [Operand.Lit(CoreType.I32, Val.Bits(32, 2))]))
+  let c_trap2 = low_hl_seal_only(c_trap1, Term.Trap)
+  if ¬any_reaches_join {
+    return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), { c_trap2 with vars := saved_vars })
+  }
+  let c_j = low_hl_start_block({ c_trap2 with vars := saved_vars }, join_lbl, [])
+  let (rv, c_l) = low_hl_tmp(c_j, "mv")
+  (Operand.Local(rv), low_hl_emit(c_l, Instr.Load(rv, CoreType.I64, Operand.Local(res_sl), 0)))
+}
+
+; Evaluate a handler expression list for `with @H(...) { body }`, run body, and pop handlers
+def low_hl_with_handlers(
+  mut m    : LowHlMod,
+  ctx      : LowHlCtx,
+  handlers : List[AstHandlerExpr],
+  body     : List[AstStmt],
+  fuel     : Nat
+) → (Operand × LowHlCtx)
+  decreases fuel
+{
+  if fuel == 0 ∨ ctx.sealed {
+    return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+  }
+  let f1 = fuel - 1
+  if handlers.length == 0 {
+    let saved_vars = ctx.vars
+    let (v, c1) = low_hl_stmts(mut m, ctx, body, f1)
+    return (v, { c1 with vars := saved_vars })
+  }
+  var cur = ctx
+  var pushed_saved : List[String] = []
+  for h in handlers {
+    match Map.lookup(m.handlers, h.sym) {
+      some(hinfo) ⇒ {
+        var st_op = Operand.Lit(CoreType.Ptr, Val.Bits(m.w, 0))
+        if h.args.length == 1 ∧ h.args[0].is_mut {
+          match h.args[0].expr {
+            AstTerm.Ident(vnm, _) ⇒
+              match Map.lookup(cur.vars, vnm) {
+                some(sl) ⇒ { st_op = Operand.Local(sl) }
+                none ⇒ { }
+              }
+            _ ⇒ { }
+          }
+        }
+        let is_null_st = match st_op {
+          Operand.Lit(_, _) ⇒ true
+          _ ⇒ false
+        }
+        if is_null_st ∧ h.args.length > 0 {
+          let (st_arr, ca1) = low_hl_alloca(cur, "hst", CoreType.Array(h.args.length, CoreType.I64))
+          cur = ca1
+          for ai in 0 .. h.args.length {
+            let (av, ca2) = low_hl_expr(mut m, cur, h.args[ai].expr, f1)
+            cur = low_hl_emit(ca2, Instr.Call([], "@rt.st64", [
+              Operand.Local(st_arr), Operand.Lit(CoreType.I64, Val.Bits(64, ai * 8)), av
+            ]))
+          }
+          st_op = Operand.Local(st_arr)
+        }
+        let (prev_nm, cp1) = low_hl_tmp(cur, "hprev")
+        cur = low_hl_emit(cp1, Instr.Call([prev_nm], "@rt.handler_push", [
+          Operand.Lit(CoreType.I64, Val.Bits(64, hinfo.cap_id)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, hinfo.disp_id)),
+          st_op
+        ]))
+        pushed_saved = [prev_nm] ++ pushed_saved
+      }
+      none ⇒ { }
+    }
+  }
+  let saved_vars = cur.vars
+  let saved_act = cur.active_hndls
+  let (bv, c1) = low_hl_stmts(mut m, { cur with active_hndls := pushed_saved ++ saved_act }, body, f1)
+  var c2 = { c1 with vars := saved_vars, active_hndls := saved_act }
+  if ¬c2.sealed {
+    for ps in pushed_saved {
+      c2 = low_hl_emit(c2, Instr.Call([], "@rt.handler_pop", [Operand.Local(ps)]))
+    }
+  }
+  (bv, c2)
+}
+
+; Lower a high-level Bootstrap-Lemmy expression to an `i64` tagged-value `Operand`
+def low_hl_expr(mut m : LowHlMod, ctx : LowHlCtx, e : AstTerm, fuel : Nat) → (Operand × LowHlCtx)
+  decreases fuel
+{
+  if fuel == 0 ∨ ctx.sealed {
     return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
   }
   let f1 = fuel - 1
   match e {
-    AstTerm.IntLit(raw, _) ⇒ {
-      let n = match ast_parse_nat_raw(raw) { some(k) ⇒ k, none ⇒ 0 }
-      (Operand.Lit(CoreType.I64, Val.Bits(64, low_tag_small_int(Int.ofNat(n)))), ctx)
+    AstTerm.IntLit(raw, _) ⇒ low_hl_emit_int_val(mut m, ctx, false, raw)
+    AstTerm.BoolLit(b, _) ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, if b then 4 else 2)), ctx)
+    AstTerm.StrLit(s, _) ⇒ low_hl_emit_str_lit(mut m, ctx, s)
+    AstTerm.SymLit(raw, _) ⇒ {
+      let sh = low_hl_intern_sym(mut m, low_strip_sigil(raw, 46))
+      (Operand.Lit(CoreType.I64, Val.Bits(64, sh)), ctx)
     }
-    AstTerm.BoolLit(b, _) ⇒
-      (Operand.Lit(CoreType.I64, Val.Bits(64, if b then 4 else 2)), ctx)
-    AstTerm.Null(_) ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
-    AstTerm.Zero(_) ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 1)), ctx)
-    AstTerm.Ident(nm, _) ⇒ {
-      match Map.lookup(ctx.vars, nm) {
-        some(slot_p) ⇒ {
-          let (r, c1) = low_sh_tmp(ctx, "ld")
-          (Operand.Local(r), low_sh_emit(c1, Instr.Load(r, CoreType.I64, Operand.Local(slot_p), 0)))
+    AstTerm.Sym(nm, _) ⇒ {
+      match Map.lookup(m.fn_infos, nm) {
+        some(sig) ⇒ {
+          let cid = low_hl_ensure_def_closure(mut m, sig)
+          let (r, c1) = low_hl_tmp(ctx, "cl")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+            Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+          ])))
         }
         none ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
       }
     }
+    AstTerm.Null(_) ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+    AstTerm.Zero(_) ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 1)), ctx)
+    AstTerm.RowType([], none, _) ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+    AstTerm.EmptySet(_) ⇒ {
+      let (r, c1) = low_hl_tmp(ctx, "emp")
+      (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.set_empty", [])))
+    }
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_expr(mut m, ctx, inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_expr(mut m, ctx, inner, f1)
+    AstTerm.Ident(nm, _) ⇒ {
+      match Map.lookup(ctx.vars, nm) {
+        some(sl) ⇒ {
+          let (r, c1) = low_hl_tmp(ctx, "ld")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Load(r, CoreType.I64, Operand.Local(sl), 0)))
+        }
+        none ⇒ { }
+      }
+      if nm == "true" ∨ nm == "Bool.true" { return (Operand.Lit(CoreType.I64, Val.Bits(64, 4)), ctx) }
+      if nm == "false" ∨ nm == "Bool.false" { return (Operand.Lit(CoreType.I64, Val.Bits(64, 2)), ctx) }
+      if nm == "none" ∨ nm == "Option.none" {
+        let (r, c1) = low_hl_tmp(ctx, "no")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.mk_none", [])))
+      }
+      if nm ∈ m.zero_arg_ctor {
+        let canon = match Map.lookup(m.enum_variants, nm) { some(p) ⇒ p.1, none ⇒ nm }
+        let vsym = low_hl_intern_sym(mut m, canon)
+        let (r, c1) = low_hl_tmp(ctx, "ev")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.enum_new", [
+          Operand.Lit(CoreType.I64, Val.Bits(64, vsym)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        ])))
+      }
+      match Map.lookup(m.fn_infos, nm) {
+        some(sig) ⇒ {
+          let cid = low_hl_ensure_def_closure(mut m, sig)
+          let (r, c1) = low_hl_tmp(ctx, "cl")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+            Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+          ])))
+        }
+        none ⇒ { }
+      }
+      match Map.lookup(m.enum_variants, nm) {
+        some((canon, ar)) ⇒ {
+          let cid = low_hl_ensure_ctor_closure(mut m, canon, ar)
+          let (r, c1) = low_hl_tmp(ctx, "cl")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+            Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+          ])))
+        }
+        none ⇒ { }
+      }
+      (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+    }
+    AstTerm.Path(ps, sp) ⇒ {
+      let full = ast_str_join(ps, ".")
+      if ps.length == 1 {
+        return low_hl_expr(mut m, ctx, AstTerm.Ident(ps[0], sp), f1)
+      }
+      if Map.contains(ctx.vars, ps[0]) {
+        var cur_e : AstTerm = AstTerm.Ident(ps[0], sp)
+        for i in 1 .. ps.length {
+          cur_e = AstTerm.FieldProj(cur_e, ps[i], sp)
+        }
+        return low_hl_expr(mut m, ctx, cur_e, f1)
+      }
+      if full == "Bool.true" { return (Operand.Lit(CoreType.I64, Val.Bits(64, 4)), ctx) }
+      if full == "Bool.false" { return (Operand.Lit(CoreType.I64, Val.Bits(64, 2)), ctx) }
+      if full == "Option.none" {
+        let (r, c1) = low_hl_tmp(ctx, "no")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.mk_none", [])))
+      }
+      if full == "List.empty" {
+        let (r, c1) = low_hl_tmp(ctx, "le")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.list_empty", [])))
+      }
+      if full == "Set.empty" {
+        let (r, c1) = low_hl_tmp(ctx, "se")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.set_empty", [])))
+      }
+      if full == "Map.empty" {
+        let (r, c1) = low_hl_tmp(ctx, "me")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.map_empty", [])))
+      }
+      if full ∈ m.zero_arg_ctor {
+        let canon = match Map.lookup(m.enum_variants, full) { some(p) ⇒ p.1, none ⇒ full }
+        let vsym = low_hl_intern_sym(mut m, canon)
+        let (r, c1) = low_hl_tmp(ctx, "ev")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.enum_new", [
+          Operand.Lit(CoreType.I64, Val.Bits(64, vsym)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        ])))
+      }
+      match low_hl_builtin_rt_fn(full) {
+        some((kind, rfn, ar, fdn)) ⇒ {
+          let cid = low_hl_ensure_rt_closure(mut m, full, kind, rfn, ar, fdn)
+          let (r, c1) = low_hl_tmp(ctx, "cl")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+            Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+          ])))
+        }
+        none ⇒ { }
+      }
+      match Map.lookup(m.fn_infos, full) {
+        some(sig) ⇒ {
+          let cid = low_hl_ensure_def_closure(mut m, sig)
+          let (r, c1) = low_hl_tmp(ctx, "cl")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+            Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+          ])))
+        }
+        none ⇒ { }
+      }
+      match Map.lookup(m.enum_variants, full) {
+        some((canon, ar)) ⇒ {
+          let cid = low_hl_ensure_ctor_closure(mut m, canon, ar)
+          let (r, c1) = low_hl_tmp(ctx, "cl")
+          return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+            Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+          ])))
+        }
+        none ⇒ { }
+      }
+      (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+    }
     AstTerm.Unary(op, inner, _) ⇒ {
-      let (ov, c1) = low_sh_expr(env, ctx, inner, f1)
-      let (r, c2) = low_sh_tmp(c1, "un")
-      let fnm = if op == "-" then "@rt.neg" else "@rt.not"
-      (Operand.Local(r), low_sh_emit(c2, Instr.Call([r], fnm, [ov])))
+      if op == "-" {
+        match inner {
+          AstTerm.IntLit(raw, _) ⇒ return low_hl_emit_int_val(mut m, ctx, true, raw)
+          _ ⇒ {
+            let (ov, c1) = low_hl_expr(mut m, ctx, inner, f1)
+            let (r, c2) = low_hl_tmp(c1, "neg")
+            return (Operand.Local(r), low_hl_emit(c2, Instr.Call([r], "@rt.neg", [ov])))
+          }
+        }
+      }
+      if op == "+" {
+        return low_hl_expr(mut m, ctx, inner, f1)
+      }
+      let (ov, c1) = low_hl_expr(mut m, ctx, inner, f1)
+      if op == "¬" ∨ op == "!" {
+        let (is_f, c2) = low_hl_tmp(c1, "nf")
+        let (r, c3) = low_hl_tmp(c2, "not")
+        let c4 = low_hl_emit(c3, Instr.ICmp(is_f, CmpPred.Eq, CoreType.I64, ov, Operand.Lit(CoreType.I64, Val.Bits(64, 2))))
+        return (Operand.Local(r), low_hl_emit(c4, Instr.Select(r, CoreType.I1, Operand.Local(is_f),
+          CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I64, Val.Bits(64, 2)))))
+      }
+      let (r, c2) = low_hl_tmp(c1, "un")
+      (Operand.Local(r), low_hl_emit(c2, Instr.Call([r], "@rt.bnot", [ov])))
     }
     AstTerm.Binary(op, a, b, _) ⇒ {
-      let (oa, c1) = low_sh_expr(env, ctx, a, f1)
-      let (ob, c2) = low_sh_expr(env, c1, b, f1)
-      let (r, c3) = low_sh_tmp(c2, "bo")
-      if op == "∧" {
-        return (Operand.Local(r), low_sh_emit(c3, Instr.Call([r], "@rt.and", [oa, ob])))
+      ; Short-circuit ∧ / &&
+      if op == "∧" ∨ op == "&&" {
+        let (oa, c1) = low_hl_expr(mut m, ctx, a, f1)
+        let (sl, c2) = low_hl_alloca(c1, "and_r", CoreType.I64)
+        let (cb, c3) = low_hl_tmp(c2, "and_c")
+        let (rhs_l, c4) = low_hl_lbl(c3, "and_rhs")
+        let (fal_l, c5) = low_hl_lbl(c4, "and_f")
+        let (jn_l, c6) = low_hl_lbl(c5, "and_j")
+        let c7 = low_hl_emit(c6, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oa, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+        let c8 = low_hl_seal(c7, Term.Br(Operand.Local(cb), rhs_l, [], fal_l, []), rhs_l)
+        let (ob, c9) = low_hl_expr(mut m, c8, b, f1)
+        let c10 = low_hl_emit(c9, Instr.Store(CoreType.I64, ob, Operand.Local(sl), 0))
+        let c11 = low_hl_seal(c10, Term.Jmp(jn_l, []), fal_l)
+        let c12 = low_hl_emit(c11, Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 2)), Operand.Local(sl), 0))
+        let c13 = low_hl_seal(c12, Term.Jmp(jn_l, []), jn_l)
+        let (rv, c14) = low_hl_tmp(c13, "and_v")
+        return (Operand.Local(rv), low_hl_emit(c14, Instr.Load(rv, CoreType.I64, Operand.Local(sl), 0)))
       }
-      if op == "∨" {
-        return (Operand.Local(r), low_sh_emit(c3, Instr.Call([r], "@rt.or", [oa, ob])))
+      ; Short-circuit ∨ / ||
+      if op == "∨" ∨ op == "||" {
+        let (oa, c1) = low_hl_expr(mut m, ctx, a, f1)
+        let (sl, c2) = low_hl_alloca(c1, "or_r", CoreType.I64)
+        let (cb, c3) = low_hl_tmp(c2, "or_c")
+        let (tru_l, c4) = low_hl_lbl(c3, "or_t")
+        let (rhs_l, c5) = low_hl_lbl(c4, "or_rhs")
+        let (jn_l, c6) = low_hl_lbl(c5, "or_j")
+        let c7 = low_hl_emit(c6, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oa, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+        let c8 = low_hl_seal(c7, Term.Br(Operand.Local(cb), tru_l, [], rhs_l, []), tru_l)
+        let c9 = low_hl_emit(c8, Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Local(sl), 0))
+        let c10 = low_hl_seal(c9, Term.Jmp(jn_l, []), rhs_l)
+        let (ob, c11) = low_hl_expr(mut m, c10, b, f1)
+        let c12 = low_hl_emit(c11, Instr.Store(CoreType.I64, ob, Operand.Local(sl), 0))
+        let c13 = low_hl_seal(c12, Term.Jmp(jn_l, []), jn_l)
+        let (rv, c14) = low_hl_tmp(c13, "or_v")
+        return (Operand.Local(rv), low_hl_emit(c14, Instr.Load(rv, CoreType.I64, Operand.Local(sl), 0)))
       }
-      let fnm = low_sh_binop_rt(op)
-      (Operand.Local(r), low_sh_emit(c3, Instr.Call([r], fnm, [oa, ob])))
-    }
-    AstTerm.Call(callee, args, _) ⇒ {
-      var c_cur = ctx
-      var ops : List[Operand] = []
-      for a in args {
-        let (ov, cn) = low_sh_expr(env, c_cur, a.expr, f1)
-        ops = ops ++ [ov]
-        c_cur = cn
+      ; Short-circuit implication `a → b` ≡ `(¬a) ∨ b`
+      if op == "→" {
+        let (oa, c1) = low_hl_expr(mut m, ctx, a, f1)
+        let (sl, c2) = low_hl_alloca(c1, "imp_r", CoreType.I64)
+        let (cb, c3) = low_hl_tmp(c2, "imp_c")
+        let (rhs_l, c4) = low_hl_lbl(c3, "imp_rhs")
+        let (tru_l, c5) = low_hl_lbl(c4, "imp_t")
+        let (jn_l, c6) = low_hl_lbl(c5, "imp_j")
+        let c7 = low_hl_emit(c6, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oa, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+        let c8 = low_hl_seal(c7, Term.Br(Operand.Local(cb), rhs_l, [], tru_l, []), rhs_l)
+        let (ob, c9) = low_hl_expr(mut m, c8, b, f1)
+        let c10 = low_hl_emit(c9, Instr.Store(CoreType.I64, ob, Operand.Local(sl), 0))
+        let c11 = low_hl_seal(c10, Term.Jmp(jn_l, []), tru_l)
+        let c12 = low_hl_emit(c11, Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Local(sl), 0))
+        let c13 = low_hl_seal(c12, Term.Jmp(jn_l, []), jn_l)
+        let (rv, c14) = low_hl_tmp(c13, "imp_v")
+        return (Operand.Local(rv), low_hl_emit(c14, Instr.Load(rv, CoreType.I64, Operand.Local(sl), 0)))
       }
-      let target = match low_term_to_name(callee) {
-        some(nm) ⇒ low_ensure_sym(nm)
-        none     ⇒ "@rt.apply_n"
-      }
-      let (r, c2) = low_sh_tmp(c_cur, "call")
-      (Operand.Local(r), low_sh_emit(c2, Instr.Call([r], target, ops)))
-    }
-    AstTerm.IfExpr(cond, tb, fb, _) ⇒ {
-      let (oc, c1) = low_sh_expr(env, ctx, cond, f1)
-      let (cb, c2) = low_sh_tmp(c1, "cond")
-      let (res_slot, c3) = low_sh_tmp(c2, "if_res")
-      let c4 = low_sh_emit(c3, Instr.Alloca(res_slot, CoreType.I64, 0))
-      let c5 = low_sh_emit(c4, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oc, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
-      let (t_lbl, c6) = low_sh_lbl(c5, "if_t")
-      let (f_lbl, c7) = low_sh_lbl(c6, "if_f")
-      let (j_lbl, c8) = low_sh_lbl(c7, "if_j")
-      let c9 = low_sh_seal(c8, Term.Br(Operand.Local(cb), t_lbl, [], f_lbl, []), t_lbl)
-      let (vt, c10) = low_sh_expr(env, c9, tb, f1)
-      let c11 = low_sh_emit(c10, Instr.Store(CoreType.I64, vt, Operand.Local(res_slot), 0))
-      let c12 = low_sh_seal(c11, Term.Jmp(j_lbl, []), f_lbl)
-      let (vf, c13) = low_sh_expr(env, c12, fb, f1)
-      let c14 = low_sh_emit(c13, Instr.Store(CoreType.I64, vf, Operand.Local(res_slot), 0))
-      let c15 = low_sh_seal(c14, Term.Jmp(j_lbl, []), j_lbl)
-      let (rv, c16) = low_sh_tmp(c15, "if_v")
-      (Operand.Local(rv), low_sh_emit(c16, Instr.Load(rv, CoreType.I64, Operand.Local(res_slot), 0)))
-    }
-    AstTerm.ListLit(es, _) ⇒ {
-      let (ls, c1) = low_sh_tmp(ctx, "lst")
-      var c_cur = low_sh_emit(c1, Instr.Call([ls], "@rt.list_new", [Operand.Lit(CoreType.I64, Val.Bits(64, es.length))]))
-      for i in 0 .. es.length {
-        let (ve, cn) = low_sh_expr(env, c_cur, es[i], f1)
-        c_cur = low_sh_emit(cn, Instr.Call([], "@rt.list_init_set", [Operand.Local(ls), Operand.Lit(CoreType.I64, Val.Bits(64, i)), ve]))
-      }
-      (Operand.Local(ls), c_cur)
-    }
-    AstTerm.Tuple(es, _) ⇒ {
-      if es.length == 0 {
-        return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
-      }
-      let (tp, c1) = low_sh_tmp(ctx, "tup")
-      var c_cur = low_sh_emit(c1, Instr.Call([tp], "@rt.tuple_new", [Operand.Lit(CoreType.I64, Val.Bits(64, es.length))]))
-      for i in 0 .. es.length {
-        let (ve, cn) = low_sh_expr(env, c_cur, es[i], f1)
-        c_cur = low_sh_emit(cn, Instr.Call([], "@rt.tuple_init_set", [Operand.Local(tp), Operand.Lit(CoreType.I64, Val.Bits(64, i)), ve]))
-      }
-      (Operand.Local(tp), c_cur)
-    }
-    AstTerm.FieldProj(base, fld, _) ⇒ {
-      let (ob, c1) = low_sh_expr(env, ctx, base, f1)
-      let (r, c2) = low_sh_tmp(c1, "fld")
-      if fld == "length" {
-        return (Operand.Local(r), low_sh_emit(c2, Instr.Call([r], "@rt.list_len", [ob])))
-      }
-      let fh = ir_fnv1a_bytes(0, String.toBytes(fld))
-      (Operand.Local(r), low_sh_emit(c2, Instr.Call([r], "@rt.rec_get", [ob, Operand.Lit(CoreType.I64, Val.Bits(64, fh))])))
-    }
-    AstTerm.Index(base, idxs, _) ⇒ {
-      let (ob, c1) = low_sh_expr(env, ctx, base, f1)
-      if idxs.length == 0 {
-        return (ob, c1)
-      }
-      let (oi, c2) = low_sh_expr(env, c1, idxs[0], f1)
-      let (r, c3) = low_sh_tmp(c2, "idx")
-      (Operand.Local(r), low_sh_emit(c3, Instr.Call([r], "@rt.list_idx", [ob, oi])))
-    }
-    _ ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
-  }
-}
-
-def low_sh_stmts(env : LowEnv, ctx : LowShellCtx, stmts : List[AstStmt], fuel : Nat) → (Operand × LowShellCtx × Bool)
-  decreases fuel
-{
-  if fuel == 0 {
-    return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx, false)
-  }
-  let f1 = fuel - 1
-  var cur = ctx
-  var last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
-  for s in stmts {
-    match s {
-      AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
-        let (rv, c1) = low_sh_expr(env, cur, rhs, f1)
-        cur = c1
-        match pat {
-          AstPat.Ctor(nm, _, false, _) ⇒ {
-            let (sl, c2) = low_sh_tmp(cur, "let_" ++ nm)
-            let c3 = low_sh_emit(c2, Instr.Alloca(sl, CoreType.I64, 0))
-            let c4 = low_sh_emit(c3, Instr.Store(CoreType.I64, rv, Operand.Local(sl), 0))
-            cur = { c4 with vars := Map.insert(c4.vars, nm, sl) }
-          }
-          _ ⇒ { }
-        }
-        last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
-      }
-      AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
-        let (rv, c1) = low_sh_expr(env, cur, rhs, f1)
-        let (sl, c2) = low_sh_tmp(c1, "var_" ++ nm)
-        let c3 = low_sh_emit(c2, Instr.Alloca(sl, CoreType.I64, 0))
-        let c4 = low_sh_emit(c3, Instr.Store(CoreType.I64, rv, Operand.Local(sl), 0))
-        cur = { c4 with vars := Map.insert(c4.vars, nm, sl) }
-        last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
-      }
-      AstStmt.Assign(lval, op, rhs, _) ⇒ {
-        let (rv, c1) = low_sh_expr(env, cur, rhs, f1)
-        cur = c1
-        match lval {
-          AstTerm.Ident(nm, _) ⇒ {
-            match Map.lookup(cur.vars, nm) {
-              some(sl) ⇒ {
-                if op == "=" {
-                  cur = low_sh_emit(cur, Instr.Store(CoreType.I64, rv, Operand.Local(sl), 0))
-                } else {
-                  let (oldv, c2) = low_sh_tmp(cur, "old")
-                  let (newv, c3) = low_sh_tmp(c2, "upd")
-                  let c4 = low_sh_emit(c3, Instr.Load(oldv, CoreType.I64, Operand.Local(sl), 0))
-                  let rfn = if op == "+=" then "@rt.add" else if op == "-=" then "@rt.sub" else "@rt.mul"
-                  let c5 = low_sh_emit(c4, Instr.Call([newv], rfn, [Operand.Local(oldv), rv]))
-                  cur = low_sh_emit(c5, Instr.Store(CoreType.I64, Operand.Local(newv), Operand.Local(sl), 0))
-                }
-              }
-              none ⇒ { }
+      ; Fast path for `xs ++ [elem]` -> `@rt.list_push(xs, elem)` (avoids temporary 1-element list allocation!)
+      if op == "++" {
+        match b {
+          AstTerm.ListLit(es, _) ⇒ {
+            if es.length == 1 {
+              let (oa, c1) = low_hl_expr(mut m, ctx, a, f1)
+              let (oe, c2) = low_hl_expr(mut m, c1, es[0], f1)
+              let (r, c3) = low_hl_tmp(c2, "push")
+              return (Operand.Local(r), low_hl_emit(c3, Instr.Call([r], "@rt.list_push", [oa, oe])))
             }
           }
           _ ⇒ { }
         }
       }
-      AstStmt.DeferStmt(body, _) ⇒ {
-        cur = { cur with defers := body :: cur.defers }
+      if op == "∉" {
+        let (oa, c1) = low_hl_expr(mut m, ctx, a, f1)
+        let (ob, c2) = low_hl_expr(mut m, c1, b, f1)
+        let (iv, c3) = low_hl_tmp(c2, "nin")
+        let (is_f, c4) = low_hl_tmp(c3, "ninf")
+        let (r, c5) = low_hl_tmp(c4, "ninr")
+        let c6 = low_hl_emit(c5, Instr.Call([iv], "@rt.in", [oa, ob]))
+        let c7 = low_hl_emit(c6, Instr.ICmp(is_f, CmpPred.Eq, CoreType.I64, Operand.Local(iv), Operand.Lit(CoreType.I64, Val.Bits(64, 2))))
+        return (Operand.Local(r), low_hl_emit(c7, Instr.Select(r, CoreType.I1, Operand.Local(is_f),
+          CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I64, Val.Bits(64, 2)))))
       }
-      AstStmt.AssertStmt(prop, ev, _) ⇒ {
-        if low_is_warn_evidence(ev) {
-          let (ov, c1) = low_sh_expr(env, cur, prop, f1)
-          let (cb, c2) = low_sh_tmp(c1, "asrt")
-          let c3 = low_sh_emit(c2, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, ov, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
-          let (ok_l, c4) = low_sh_lbl(c3, "asrt_ok")
-          let (tr_l, c5) = low_sh_lbl(c4, "asrt_trap")
-          let c6 = low_sh_seal(c5, Term.Br(Operand.Local(cb), ok_l, [], tr_l, []), tr_l)
-          cur = low_sh_seal(c6, Term.Trap, ok_l)
-        }
-      }
-      AstStmt.ReturnStmt(vopt, _) ⇒ {
-        let (rv, c1) = match vopt {
-          some(ve) ⇒ low_sh_expr(env, cur, ve, f1)
-          none     ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), cur)
-        }
-        var c_def = c1
-        for dbody in c1.defers {
-          let (_, cd, _) = low_sh_stmts(env, { c_def with defers := [] }, dbody, f1)
-          c_def = { cd with defers := c1.defers }
-        }
-        let (dead_l, c_end) = low_sh_lbl(c_def, "after_ret")
-        let c_sealed = low_sh_seal(c_end, Term.Ret([rv]), dead_l)
-        return (rv, c_sealed, true)
-      }
-      AstStmt.IfStmt(cond, tb, eb_opt, _) ⇒ {
-        let (oc, c1) = low_sh_expr(env, cur, cond, f1)
-        let (cb, c2) = low_sh_tmp(c1, "ifc")
-        let c3 = low_sh_emit(c2, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oc, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
-        let (t_l, c4) = low_sh_lbl(c3, "then")
-        let (e_l, c5) = low_sh_lbl(c4, "else")
-        let (j_l, c6) = low_sh_lbl(c5, "join")
-        let c7 = low_sh_seal(c6, Term.Br(Operand.Local(cb), t_l, [], e_l, []), t_l)
-        let (_, c8, t_ret) = low_sh_stmts(env, c7, tb, f1)
-        let c9 = if t_ret then { c8 with cur_lbl := e_l, cur_ins := [] }
-                 else low_sh_seal(c8, Term.Jmp(j_l, []), e_l)
-        let (_, c10, e_ret) = match eb_opt {
-          some(eb) ⇒ low_sh_stmts(env, c9, eb, f1)
-          none     ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), c9, false)
-        }
-        cur = if e_ret then { c10 with cur_lbl := j_l, cur_ins := [] }
-              else low_sh_seal(c10, Term.Jmp(j_l, []), j_l)
-      }
-      AstStmt.WhileStmt(cond, _, _, body, _) ⇒ {
-        let (h_l, c1) = low_sh_lbl(cur, "whl_h")
-        let (b_l, c2) = low_sh_lbl(c1, "whl_b")
-        let (x_l, c3) = low_sh_lbl(c2, "whl_x")
-        let c4 = low_sh_seal(c3, Term.Jmp(h_l, []), h_l)
-        let (oc, c5) = low_sh_expr(env, c4, cond, f1)
-        let (cb, c6) = low_sh_tmp(c5, "whlc")
-        let c7 = low_sh_emit(c6, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oc, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
-        let c8 = low_sh_seal(c7, Term.Br(Operand.Local(cb), b_l, [], x_l, []), b_l)
-        let (_, c9, b_ret) = low_sh_stmts(env, { c8 with loop_head := some(h_l), loop_exit := some(x_l) }, body, f1)
-        let c10 = if b_ret then { c9 with cur_lbl := x_l, cur_ins := [] }
-                  else low_sh_seal(c9, Term.Jmp(h_l, []), x_l)
-        cur = { c10 with loop_head := cur.loop_head, loop_exit := cur.loop_exit }
-      }
-      AstStmt.BreakStmt(_) ⇒ {
-        match cur.loop_exit {
-          some(xl) ⇒ {
-            let (dl, c1) = low_sh_lbl(cur, "after_brk")
-            return (last_val, low_sh_seal(c1, Term.Jmp(xl, []), dl), true)
-          }
-          none ⇒ { }
-        }
-      }
-      AstStmt.ContinueStmt(_) ⇒ {
-        match cur.loop_head {
-          some(hl) ⇒ {
-            let (dl, c1) = low_sh_lbl(cur, "after_cont")
-            return (last_val, low_sh_seal(c1, Term.Jmp(hl, []), dl), true)
-          }
-          none ⇒ { }
-        }
-      }
-      AstStmt.ExprStmt(expr, _) ⇒ {
-        let (v, c1) = low_sh_expr(env, cur, expr, f1)
-        last_val = v
-        cur = c1
-      }
-      _ ⇒ { cur = cur }
+      let (oa, c1) = low_hl_expr(mut m, ctx, a, f1)
+      let (ob, c2) = low_hl_expr(mut m, c1, b, f1)
+      let (r, c3) = low_hl_tmp(c2, "bo")
+      let fnm = low_hl_binop_rt(op)
+      (Operand.Local(r), low_hl_emit(c3, Instr.Call([r], fnm, [oa, ob])))
     }
+    AstTerm.Ternary(cond, tb, fb, sp) ⇒ low_hl_expr(mut m, ctx, AstTerm.IfExpr(cond, tb, fb, sp), f1)
+    AstTerm.IfExpr(cond, tb, fb, _) ⇒ {
+      let (oc, c1) = low_hl_expr(mut m, ctx, cond, f1)
+      let (cb, c2) = low_hl_tmp(c1, "ifc")
+      let (res_sl, c3) = low_hl_alloca(c2, "ifr", CoreType.I64)
+      let c4 = low_hl_emit(c3, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oc, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+      let (t_lbl, c5) = low_hl_lbl(c4, "ift")
+      let (f_lbl, c6) = low_hl_lbl(c5, "iff")
+      let (j_lbl, c7) = low_hl_lbl(c6, "ifj")
+      let saved_vars = c7.vars
+      let c8 = low_hl_seal(c7, Term.Br(Operand.Local(cb), t_lbl, [], f_lbl, []), t_lbl)
+      let (vt, c9) = low_hl_expr(mut m, c8, tb, f1)
+      let t_sealed = c9.sealed
+      let c10 = if t_sealed then low_hl_start_block({ c9 with vars := saved_vars }, f_lbl, [])
+                else {
+                  let cs = low_hl_emit(c9, Instr.Store(CoreType.I64, vt, Operand.Local(res_sl), 0))
+                  low_hl_seal({ cs with vars := saved_vars }, Term.Jmp(j_lbl, []), f_lbl)
+                }
+      let (vf, c11) = low_hl_expr(mut m, c10, fb, f1)
+      let f_sealed = c11.sealed
+      if t_sealed ∧ f_sealed {
+        return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), { c11 with vars := saved_vars })
+      }
+      let c12 = if f_sealed then low_hl_start_block({ c11 with vars := saved_vars }, j_lbl, [])
+                else {
+                  let cs = low_hl_emit(c11, Instr.Store(CoreType.I64, vf, Operand.Local(res_sl), 0))
+                  low_hl_seal({ cs with vars := saved_vars }, Term.Jmp(j_lbl, []), j_lbl)
+                }
+      let (rv, c13) = low_hl_tmp(c12, "ifv")
+      (Operand.Local(rv), low_hl_emit(c13, Instr.Load(rv, CoreType.I64, Operand.Local(res_sl), 0)))
+    }
+    AstTerm.LetExpr(pat, _, val_t, body, _) ⇒ {
+      let saved_vars = ctx.vars
+      let (vv, c1) = low_hl_expr(mut m, ctx, val_t, f1)
+      let c2 = low_hl_bind_pat(c1, vv, pat, 16)
+      let (bv, c3) = low_hl_expr(mut m, c2, body, f1)
+      (bv, { c3 with vars := saved_vars })
+    }
+    AstTerm.MatchExpr(scrut, arms, _) ⇒ low_hl_match(mut m, ctx, scrut, arms, f1)
+    AstTerm.WithExpr(hs, body, _) ⇒ low_hl_with_handlers(mut m, ctx, hs, body, f1)
+    AstTerm.FunExpr(params, body, _) ⇒ {
+      let pnames = params.map(fun (p : (String × Option[AstTerm])) ⇒ p.1)
+      var pset = Set.empty[String]
+      for pn in pnames { pset = Set.insert(pset, pn) }
+      let caps = low_hl_collect_fvs(body, pset, ctx.vars, [], 64)
+      let cid = m.closures.length
+      m.closures = m.closures ++ [LowHlClosureDef {
+        cid := cid, kind := 0, target := "", arity := pnames.length, fd_num := 0,
+        captures := caps, params := pnames, body := some(body)
+      }]
+      let (cl, c1) = low_hl_tmp(ctx, "lam")
+      var cur = low_hl_emit(c1, Instr.Call([cl], "@rt.clos_new", [
+        Operand.Lit(CoreType.I64, Val.Bits(64, cid)),
+        Operand.Lit(CoreType.I64, Val.Bits(64, caps.length))
+      ]))
+      for i in 0 .. caps.length {
+        match Map.lookup(cur.vars, caps[i]) {
+          some(sl) ⇒ {
+            let (cv, c2) = low_hl_tmp(cur, "cap")
+            let c3 = low_hl_emit(c2, Instr.Load(cv, CoreType.I64, Operand.Local(sl), 0))
+            cur = low_hl_emit(c3, Instr.Call([], "@rt.clos_init_env", [
+              Operand.Local(cl), Operand.Lit(CoreType.I64, Val.Bits(64, i)), Operand.Local(cv)
+            ]))
+          }
+          none ⇒ { }
+        }
+      }
+      (Operand.Local(cl), cur)
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      if es.length == 0 {
+        let (r, c1) = low_hl_tmp(ctx, "le")
+        return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.list_empty", [])))
+      }
+      let (ls, c1) = low_hl_tmp(ctx, "lst")
+      var cur = low_hl_emit(c1, Instr.Call([ls], "@rt.list_new", [Operand.Lit(CoreType.I64, Val.Bits(64, es.length))]))
+      for i in 0 .. es.length {
+        let (ve, cn) = low_hl_expr(mut m, cur, es[i], f1)
+        cur = low_hl_emit(cn, Instr.Call([], "@rt.list_init_set", [
+          Operand.Local(ls), Operand.Lit(CoreType.I64, Val.Bits(64, i)), ve
+        ]))
+      }
+      (Operand.Local(ls), cur)
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      if es.length == 0 {
+        return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+      }
+      if es.length == 1 {
+        return low_hl_expr(mut m, ctx, es[0], f1)
+      }
+      let (tp, c1) = low_hl_tmp(ctx, "tup")
+      var cur = low_hl_emit(c1, Instr.Call([tp], "@rt.tuple_new", [Operand.Lit(CoreType.I64, Val.Bits(64, es.length))]))
+      for i in 0 .. es.length {
+        let (ve, cn) = low_hl_expr(mut m, cur, es[i], f1)
+        cur = low_hl_emit(cn, Instr.Call([], "@rt.tuple_init_set", [
+          Operand.Local(tp), Operand.Lit(CoreType.I64, Val.Bits(64, i)), ve
+        ]))
+      }
+      (Operand.Local(tp), cur)
+    }
+    AstTerm.Record(path, fields, _) ⇒ {
+      let tsym = low_hl_intern_sym(mut m, path)
+      var cur = ctx
+      var fvals : List[(Nat × Operand)] = []
+      for f in fields {
+        let (fv, cn) = low_hl_expr(mut m, cur, f.2, f1)
+        let fsym = low_hl_intern_sym(mut m, f.1)
+        fvals = fvals ++ [(fsym, fv)]
+        cur = cn
+      }
+      let (rc, c1) = low_hl_tmp(cur, "rec")
+      cur = low_hl_emit(c1, Instr.Call([rc], "@rt.rec_new", [
+        Operand.Lit(CoreType.I64, Val.Bits(64, tsym)),
+        Operand.Lit(CoreType.I64, Val.Bits(64, fvals.length))
+      ]))
+      for i in 0 .. fvals.length {
+        cur = low_hl_emit(cur, Instr.Call([], "@rt.rec_init_field", [
+          Operand.Local(rc),
+          Operand.Lit(CoreType.I64, Val.Bits(64, i)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, fvals[i].1)),
+          fvals[i].2
+        ]))
+      }
+      (Operand.Local(rc), cur)
+    }
+    AstTerm.RecordUpdate(base, fields, _) ⇒ {
+      let (bv, c1) = low_hl_expr(mut m, ctx, base, f1)
+      var cur_v = bv
+      var cur = c1
+      for f in fields {
+        let (fv, c2) = low_hl_expr(mut m, cur, f.2, f1)
+        let fsym = low_hl_intern_sym(mut m, f.1)
+        let (nxt, c3) = low_hl_tmp(c2, "ru")
+        cur = low_hl_emit(c3, Instr.Call([nxt], "@rt.rec_set", [
+          cur_v, Operand.Lit(CoreType.I64, Val.Bits(64, fsym)), fv
+        ]))
+        cur_v = Operand.Local(nxt)
+      }
+      (cur_v, cur)
+    }
+    AstTerm.FieldProj(base, fld, sp) ⇒ {
+      ; Check qualified enum ctor / built-in module ref (when base is not a local variable!)
+      match low_hl_dotted_name(e, ctx.vars, 8) {
+        some(full) ⇒ {
+          if full == "Bool.true" { return (Operand.Lit(CoreType.I64, Val.Bits(64, 4)), ctx) }
+          if full == "Bool.false" { return (Operand.Lit(CoreType.I64, Val.Bits(64, 2)), ctx) }
+          if full == "Option.none" {
+            let (r, c1) = low_hl_tmp(ctx, "no")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.mk_none", [])))
+          }
+          if full == "List.empty" {
+            let (r, c1) = low_hl_tmp(ctx, "le")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.list_empty", [])))
+          }
+          if full == "Set.empty" {
+            let (r, c1) = low_hl_tmp(ctx, "se")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.set_empty", [])))
+          }
+          if full == "Map.empty" {
+            let (r, c1) = low_hl_tmp(ctx, "me")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.map_empty", [])))
+          }
+          if full ∈ m.zero_arg_ctor {
+            let canon = match Map.lookup(m.enum_variants, full) { some(p) ⇒ p.1, none ⇒ full }
+            let vsym = low_hl_intern_sym(mut m, canon)
+            let (r, c1) = low_hl_tmp(ctx, "ev")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.enum_new", [
+              Operand.Lit(CoreType.I64, Val.Bits(64, vsym)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+            ])))
+          }
+          match low_hl_builtin_rt_fn(full) {
+            some((kind, rfn, ar, fdn)) ⇒ {
+              let cid = low_hl_ensure_rt_closure(mut m, full, kind, rfn, ar, fdn)
+              let (r, c1) = low_hl_tmp(ctx, "cl")
+              return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+                Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+              ])))
+            }
+            none ⇒ { }
+          }
+          match Map.lookup(m.enum_variants, full) {
+            some((canon, ar)) ⇒ {
+              let cid = low_hl_ensure_ctor_closure(mut m, canon, ar)
+              let (r, c1) = low_hl_tmp(ctx, "cl")
+              return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+                Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+              ])))
+            }
+            none ⇒ { }
+          }
+        }
+        none ⇒ { }
+      }
+      let (ob, c1) = low_hl_expr(mut m, ctx, base, f1)
+      let (r, c2) = low_hl_tmp(c1, "fld")
+      if fld == "length" {
+        return (Operand.Local(r), low_hl_emit(c2, Instr.Call([r], "@rt.list_len", [ob])))
+      }
+      if low_hl_is_all_digits(fld) {
+        let idx = match ast_parse_nat_raw(fld) { some(k) ⇒ k, none ⇒ 1 }
+        return (Operand.Local(r), low_hl_emit(c2, Instr.Call([r], "@rt.tuple_proj", [
+          ob, Operand.Lit(CoreType.I64, Val.Bits(64, idx))
+        ])))
+      }
+      let fsym = low_hl_intern_sym(mut m, fld)
+      let _ = sp
+      (Operand.Local(r), low_hl_emit(c2, Instr.Call([r], "@rt.rec_get", [
+        ob, Operand.Lit(CoreType.I64, Val.Bits(64, fsym))
+      ])))
+    }
+    AstTerm.Index(base, idxs, _) ⇒ {
+      ; Generic instantiation on built-ins / functions (e.g. `Map.empty[String, Nat]`, `Set.empty[String]`)
+      match low_hl_dotted_name(base, ctx.vars, 8) {
+        some(bn) ⇒ {
+          if bn == "Map.empty" {
+            let (r, c1) = low_hl_tmp(ctx, "me")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.map_empty", [])))
+          }
+          if bn == "Set.empty" {
+            let (r, c1) = low_hl_tmp(ctx, "se")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.set_empty", [])))
+          }
+          if bn == "List.empty" {
+            let (r, c1) = low_hl_tmp(ctx, "le")
+            return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.list_empty", [])))
+          }
+          match low_hl_builtin_rt_fn(bn) {
+            some((kind, rfn, ar, fdn)) ⇒ {
+              let cid = low_hl_ensure_rt_closure(mut m, bn, kind, rfn, ar, fdn)
+              let (r, c1) = low_hl_tmp(ctx, "cl")
+              return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+                Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+              ])))
+            }
+            none ⇒ { }
+          }
+          match Map.lookup(m.fn_infos, bn) {
+            some(sig) ⇒ {
+              let cid = low_hl_ensure_def_closure(mut m, sig)
+              let (r, c1) = low_hl_tmp(ctx, "cl")
+              return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.clos_new", [
+                Operand.Lit(CoreType.I64, Val.Bits(64, cid)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+              ])))
+            }
+            none ⇒ { }
+          }
+        }
+        none ⇒ { }
+      }
+      let (ob, c1) = low_hl_expr(mut m, ctx, base, f1)
+      if idxs.length == 0 { return (ob, c1) }
+      let (oi, c2) = low_hl_expr(mut m, c1, idxs[0], f1)
+      let (r, c3) = low_hl_tmp(c2, "idx")
+      (Operand.Local(r), low_hl_emit(c3, Instr.Call([r], "@rt.list_idx", [ob, oi])))
+    }
+    AstTerm.Jux(fn_t, arg_t, sp) ⇒ {
+      low_hl_expr(mut m, ctx, AstTerm.Call(fn_t, [AstArg { is_mut := false, expr := arg_t, span := sp }], sp), f1)
+    }
+    AstTerm.Call(raw_callee, args, _) ⇒ {
+      ; Unwrap generic instantiation `callee[T1, T2](args)` if base is a static name
+      let callee = match raw_callee {
+        AstTerm.Index(inner_c, _, _) ⇒
+          match low_hl_dotted_name(inner_c, ctx.vars, 8) {
+            some(_) ⇒ inner_c
+            none    ⇒ raw_callee
+          }
+        _ ⇒ raw_callee
+      }
+
+      ; 1. Local variable closure call `f(args)`
+      match callee {
+        AstTerm.Ident(nm, _) ⇒ {
+          match Map.lookup(ctx.vars, nm) {
+            some(sl) ⇒ {
+              let (cl, c1) = low_hl_tmp(ctx, "cl")
+              var cur = low_hl_emit(c1, Instr.Load(cl, CoreType.I64, Operand.Local(sl), 0))
+              var aops : List[Operand] = []
+              for a in args {
+                let (ov, cn) = low_hl_expr(mut m, cur, a.expr, f1)
+                aops = aops ++ [ov]
+                cur = cn
+              }
+              return low_hl_emit_apply_closure(cur, Operand.Local(cl), aops)
+            }
+            none ⇒ { }
+          }
+        }
+        _ ⇒ { }
+      }
+
+      ; 2. Built-in stdlib / Enum ctor / User def or shell / Capability method call
+      match low_hl_dotted_name(callee, ctx.vars, 8) {
+        some(cname) ⇒ {
+          ; 2a. Built-in stdlib module call (`Int.*`, `String.*`, `List.*`, `Set.*`, `Map.*`, `Fs.*`, `Host.*`, `Symbol.*`)
+          match low_hl_builtin_rt_fn(cname) {
+            some((kind, rfn, _, fdn)) ⇒ {
+              var cur = ctx
+              var aops : List[Operand] = []
+              for a in args {
+                let (ov, cn) = low_hl_expr(mut m, cur, a.expr, f1)
+                aops = aops ++ [ov]
+                cur = cn
+              }
+              let (r, c1) = low_hl_tmp(cur, "rt")
+              if kind == 3 {
+                let data_op = if aops.length > 0 then aops[0] else Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+                return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.fs_write_fd", [
+                  Operand.Lit(CoreType.I32, Val.Bits(32, fdn)), data_op
+                ])))
+              }
+              return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], rfn, aops)))
+            }
+            none ⇒ { }
+          }
+          ; 2b. Enum constructor call (`some(x)`, `Result.Ok(x)`, `Enum.Var(a, b)`)
+          match Map.lookup(m.enum_variants, cname) {
+            some((canon, _)) ⇒ {
+              var cur = ctx
+              var aops : List[Operand] = []
+              for a in args {
+                let (ov, cn) = low_hl_expr(mut m, cur, a.expr, f1)
+                aops = aops ++ [ov]
+                cur = cn
+              }
+              if canon == "some" ∧ aops.length == 1 {
+                let (r, c1) = low_hl_tmp(cur, "sm")
+                return (Operand.Local(r), low_hl_emit(c1, Instr.Call([r], "@rt.mk_some", [aops[0]])))
+              }
+              let vsym = low_hl_intern_sym(mut m, canon)
+              let (ev, c1) = low_hl_tmp(cur, "en")
+              var c_cur = low_hl_emit(c1, Instr.Call([ev], "@rt.enum_new", [
+                Operand.Lit(CoreType.I64, Val.Bits(64, vsym)),
+                Operand.Lit(CoreType.I64, Val.Bits(64, aops.length))
+              ]))
+              for i in 0 .. aops.length {
+                c_cur = low_hl_emit(c_cur, Instr.Call([], "@rt.enum_init_arg", [
+                  Operand.Local(ev), Operand.Lit(CoreType.I64, Val.Bits(64, i)), aops[i]
+                ]))
+              }
+              return (Operand.Local(ev), c_cur)
+            }
+            none ⇒ { }
+          }
+          ; 2c. User `def` or `shell` direct call (supporting `mut` pointer params!)
+          match Map.lookup(m.fn_infos, cname) {
+            some(sig) ⇒ {
+              var cur = ctx
+              var aops : List[Operand] = []
+              var writebacks : List[(AstTerm × String)] = []
+              for i in 0 .. args.length {
+                let is_m = if i < sig.param_is_mut.length then sig.param_is_mut[i] else args[i].is_mut
+                if is_m {
+                  var direct_ptr : Option[String] = none
+                  match args[i].expr {
+                    AstTerm.Ident(vnm, _) ⇒ { direct_ptr = Map.lookup(cur.vars, vnm) }
+                    _ ⇒ { }
+                  }
+                  match direct_ptr {
+                    some(sl) ⇒ { aops = aops ++ [Operand.Local(sl)] }
+                    none ⇒ {
+                      let (ov, cn) = low_hl_expr(mut m, cur, args[i].expr, f1)
+                      let (tsl, cn2) = low_hl_alloca(cn, "mut_t", CoreType.I64)
+                      cur = low_hl_emit(cn2, Instr.Store(CoreType.I64, ov, Operand.Local(tsl), 0))
+                      aops = aops ++ [Operand.Local(tsl)]
+                      writebacks = writebacks ++ [(args[i].expr, tsl)]
+                    }
+                  }
+                } else {
+                  let (ov, cn) = low_hl_expr(mut m, cur, args[i].expr, f1)
+                  aops = aops ++ [ov]
+                  cur = cn
+                }
+              }
+              let (res, c1) = low_hl_tmp(cur, "call")
+              var c2 = low_hl_emit(c1, Instr.Call([res], sig.sym, aops))
+              for wb in writebacks {
+                let (nv, cw1) = low_hl_tmp(c2, "wb")
+                let cw2 = low_hl_emit(cw1, Instr.Load(nv, CoreType.I64, Operand.Local(wb.2), 0))
+                c2 = low_hl_assign_lval(mut m, cw2, wb.1, Operand.Local(nv), f1)
+              }
+              return (Operand.Local(res), c2)
+            }
+            none ⇒ { }
+          }
+          ; 2d. Capability method call (`CapName.meth(args)`)
+          match Map.lookup(m.cap_meth_ids, cname) {
+            some((cap_id, meth_id)) ⇒ {
+              var cur = ctx
+              var aops : List[Operand] = []
+              for a in args {
+                let (ov, cn) = low_hl_expr(mut m, cur, a.expr, f1)
+                aops = aops ++ [ov]
+                cur = cn
+              }
+              var av_op = Operand.Lit(CoreType.Ptr, Val.Bits(m.w, 0))
+              if aops.length > 0 {
+                let (av, ca1) = low_hl_alloca(cur, "capv", CoreType.Array(aops.length, CoreType.I64))
+                cur = ca1
+                for i in 0 .. aops.length {
+                  cur = low_hl_emit(cur, Instr.Call([], "@rt.st64", [
+                    Operand.Local(av), Operand.Lit(CoreType.I64, Val.Bits(64, i * 8)), aops[i]
+                  ]))
+                }
+                av_op = Operand.Local(av)
+              }
+              let (res, c1) = low_hl_tmp(cur, "cap")
+              return (Operand.Local(res), low_hl_emit(c1, Instr.Call([res], "@rt.cap_call", [
+                Operand.Lit(CoreType.I64, Val.Bits(64, cap_id)),
+                Operand.Lit(CoreType.I64, Val.Bits(64, meth_id)),
+                Operand.Lit(CoreType.I64, Val.Bits(64, aops.length)),
+                av_op
+              ])))
+            }
+            none ⇒ { }
+          }
+        }
+        none ⇒ { }
+      }
+
+      ; 3. Method-call syntax on value receiver (`xs.map(f)`, `xs.slice(lo, hi)`, `xs.foldl(f, init)`, etc.)
+      match callee {
+        AstTerm.FieldProj(recv, meth, _) ⇒ {
+          let is_list_meth =
+            meth == "map" ∨ meth == "filter" ∨ meth == "foldl" ∨ meth == "all" ∨ meth == "any" ∨
+            meth == "slice" ∨ meth == "reverse" ∨ meth == "push" ∨ meth == "concat" ∨
+            meth == "contains" ∨ meth == "toBytes"
+          if is_list_meth {
+            let (rv, c1) = low_hl_expr(mut m, ctx, recv, f1)
+            var cur = c1
+            var aops : List[Operand] = []
+            for a in args {
+              let (ov, cn) = low_hl_expr(mut m, cur, a.expr, f1)
+              aops = aops ++ [ov]
+              cur = cn
+            }
+            let (res, c2) = low_hl_tmp(cur, "mth")
+            if meth == "map" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_map", [rv, aops[0]])))
+            }
+            if meth == "filter" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_filter", [rv, aops[0]])))
+            }
+            if meth == "foldl" ∧ aops.length == 2 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_foldl", [rv, aops[0], aops[1]])))
+            }
+            if meth == "all" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_all", [rv, aops[0]])))
+            }
+            if meth == "any" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_any", [rv, aops[0]])))
+            }
+            if meth == "slice" ∧ aops.length == 2 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_slice", [rv, aops[0], aops[1]])))
+            }
+            if meth == "reverse" ∧ aops.length == 0 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_reverse", [rv])))
+            }
+            if meth == "push" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.list_push", [rv, aops[0]])))
+            }
+            if meth == "concat" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.concat", [rv, aops[0]])))
+            }
+            if meth == "contains" ∧ aops.length == 1 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.in", [aops[0], rv])))
+            }
+            if meth == "toBytes" ∧ aops.length == 0 {
+              return (Operand.Local(res), low_hl_emit(c2, Instr.Call([res], "@rt.str_to_bytes", [rv])))
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+
+      ; 4. Fallback: evaluate `callee` as dynamic closure value and apply
+      let (fn_v, c1) = low_hl_expr(mut m, ctx, callee, f1)
+      var cur = c1
+      var aops : List[Operand] = []
+      for a in args {
+        let (ov, cn) = low_hl_expr(mut m, cur, a.expr, f1)
+        aops = aops ++ [ov]
+        cur = cn
+      }
+      low_hl_emit_apply_closure(cur, fn_v, aops)
+    }
+    _ ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
   }
-  (last_val, cur, false)
 }
 
-def low_lower_shell_or_def(
-  env    : LowEnv,
-  sym    : String,
+; Lower a sequence of high-level Bootstrap-Lemmy statements
+def low_hl_stmts(mut m : LowHlMod, ctx : LowHlCtx, stmts : List[AstStmt], fuel : Nat) → (Operand × LowHlCtx)
+  decreases fuel
+{
+  if fuel == 0 ∨ ctx.sealed {
+    return (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+  }
+  let f1 = fuel - 1
+  var cur = ctx
+  var last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+
+  for s in stmts {
+    if ¬cur.sealed {
+      match s {
+        AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
+          let (rv, c1) = low_hl_expr(mut m, cur, rhs, f1)
+          cur = low_hl_bind_pat(c1, rv, pat, 16)
+          last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        }
+        AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
+          let (rv, c1) = low_hl_expr(mut m, cur, rhs, f1)
+          let (sl, c2) = low_hl_alloca(c1, "v", CoreType.I64)
+          let c3 = low_hl_emit(c2, Instr.Store(CoreType.I64, rv, Operand.Local(sl), 0))
+          cur = { c3 with vars := Map.insert(c3.vars, nm, sl) }
+          last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        }
+        AstStmt.Assign(lval, op, rhs, _) ⇒ {
+          let (rv, c1) = low_hl_expr(mut m, cur, rhs, f1)
+          if op == "=" {
+            cur = low_hl_assign_lval(mut m, c1, lval, rv, f1)
+          } else {
+            let (oldv, c2) = low_hl_expr(mut m, c1, lval, f1)
+            let (newv, c3) = low_hl_tmp(c2, "upd")
+            let rfn = if op == "+=" then "@rt.add" else if op == "-=" then "@rt.sub" else "@rt.mul"
+            let c4 = low_hl_emit(c3, Instr.Call([newv], rfn, [oldv, rv]))
+            cur = low_hl_assign_lval(mut m, c4, lval, Operand.Local(newv), f1)
+          }
+          last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        }
+        AstStmt.DeferStmt(body, _) ⇒ {
+          cur = { cur with defers := body :: cur.defers }
+        }
+        AstStmt.AssertStmt(prop, ev, _) ⇒ {
+          if low_is_warn_evidence(ev) {
+            let (ov, c1) = low_hl_expr(mut m, cur, prop, f1)
+            let (cb, c2) = low_hl_tmp(c1, "asrt")
+            let c3 = low_hl_emit(c2, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, ov, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+            let (ok_l, c4) = low_hl_lbl(c3, "asrt_ok")
+            let (tr_l, c5) = low_hl_lbl(c4, "asrt_tr")
+            let c6 = low_hl_seal(c5, Term.Br(Operand.Local(cb), ok_l, [], tr_l, []), tr_l)
+            cur = low_hl_seal(c6, Term.Trap, ok_l)
+          }
+          last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        }
+        AstStmt.ReturnStmt(vopt, _) ⇒ {
+          let (rv, c1) = match vopt {
+            some(ve) ⇒ low_hl_expr(mut m, cur, ve, f1)
+            none     ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), cur)
+          }
+          var c_def = c1
+          for dbody in c1.defers {
+            let (_, cd) = low_hl_stmts(mut m, { c_def with defers := [] }, dbody, f1)
+            c_def = { cd with defers := c1.defers }
+          }
+          for ah in c_def.active_hndls {
+            c_def = low_hl_emit(c_def, Instr.Call([], "@rt.handler_pop", [Operand.Local(ah)]))
+          }
+          cur = low_hl_seal_only(c_def, Term.Ret([rv]))
+          last_val = rv
+        }
+        AstStmt.IfStmt(cond, tb, eb_opt, _) ⇒ {
+          let (oc, c1) = low_hl_expr(mut m, cur, cond, f1)
+          let (cb, c2) = low_hl_tmp(c1, "ifc")
+          let c3 = low_hl_emit(c2, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oc, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+          let (t_l, c4) = low_hl_lbl(c3, "thn")
+          let (e_l, c5) = low_hl_lbl(c4, "els")
+          let (j_l, c6) = low_hl_lbl(c5, "ifj")
+          let saved_vars = c6.vars
+          match eb_opt {
+            some(eb) ⇒ {
+              let (res_sl, c6b) = low_hl_alloca(c6, "ifs", CoreType.I64)
+              let c7 = low_hl_seal(c6b, Term.Br(Operand.Local(cb), t_l, [], e_l, []), t_l)
+              let (tv, c8) = low_hl_stmts(mut m, c7, tb, f1)
+              let t_s = c8.sealed
+              let c9 = if t_s then low_hl_start_block({ c8 with vars := saved_vars }, e_l, [])
+                       else {
+                         let cs = low_hl_emit(c8, Instr.Store(CoreType.I64, tv, Operand.Local(res_sl), 0))
+                         low_hl_seal({ cs with vars := saved_vars }, Term.Jmp(j_l, []), e_l)
+                       }
+              let (ev, c10) = low_hl_stmts(mut m, c9, eb, f1)
+              let e_s = c10.sealed
+              if t_s ∧ e_s {
+                cur = { c10 with vars := saved_vars }
+                last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+              } else {
+                let c11 = if e_s then low_hl_start_block({ c10 with vars := saved_vars }, j_l, [])
+                          else {
+                            let cs = low_hl_emit(c10, Instr.Store(CoreType.I64, ev, Operand.Local(res_sl), 0))
+                            low_hl_seal({ cs with vars := saved_vars }, Term.Jmp(j_l, []), j_l)
+                          }
+                let (rv, c12) = low_hl_tmp(c11, "ifv")
+                cur = low_hl_emit(c12, Instr.Load(rv, CoreType.I64, Operand.Local(res_sl), 0))
+                last_val = Operand.Local(rv)
+              }
+            }
+            none ⇒ {
+              let c7 = low_hl_seal(c6, Term.Br(Operand.Local(cb), t_l, [], j_l, []), t_l)
+              let (_, c8) = low_hl_stmts(mut m, c7, tb, f1)
+              cur = if c8.sealed then low_hl_start_block({ c8 with vars := saved_vars }, j_l, [])
+                    else low_hl_seal({ c8 with vars := saved_vars }, Term.Jmp(j_l, []), j_l)
+              last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+            }
+          }
+        }
+        AstStmt.WhileStmt(cond, _, _, body, _) ⇒ {
+          let (h_l, c1) = low_hl_lbl(cur, "wh_h")
+          let (b_l, c2) = low_hl_lbl(c1, "wh_b")
+          let (x_l, c3) = low_hl_lbl(c2, "wh_x")
+          let saved_vars = c3.vars
+          let saved_lh = c3.loop_head
+          let saved_lx = c3.loop_exit
+          let c4 = low_hl_seal(c3, Term.Jmp(h_l, []), h_l)
+          let (oc, c5) = low_hl_expr(mut m, c4, cond, f1)
+          let (cb, c6) = low_hl_tmp(c5, "whc")
+          let c7 = low_hl_emit(c6, Instr.ICmp(cb, CmpPred.Eq, CoreType.I64, oc, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+          let c8 = low_hl_seal(c7, Term.Br(Operand.Local(cb), b_l, [], x_l, []), b_l)
+          let (_, c9) = low_hl_stmts(mut m, { c8 with loop_head := some(h_l), loop_exit := some(x_l) }, body, f1)
+          let c10 = if c9.sealed then low_hl_start_block(c9, x_l, [])
+                    else low_hl_seal(c9, Term.Jmp(h_l, []), x_l)
+          cur = { c10 with vars := saved_vars, loop_head := saved_lh, loop_exit := saved_lx }
+          last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        }
+        AstStmt.ForStmt(binder, iter, _, body, _) ⇒ {
+          let saved_vars = cur.vars
+          let saved_lh = cur.loop_head
+          let saved_lx = cur.loop_exit
+          match iter {
+            AstTerm.Binary("..", lo_e, hi_e, _) ⇒ {
+              ; Zero-allocation fast integer range loop `for binder in lo .. hi`
+              let (lo_v, c1) = low_hl_expr(mut m, cur, lo_e, f1)
+              let (hi_v, c2) = low_hl_expr(mut m, c1, hi_e, f1)
+              let (lo_u, c3) = low_hl_tmp(c2, "rlo")
+              let (hi_u, c4) = low_hl_tmp(c3, "rhi")
+              let (idx_sl, c5) = low_hl_alloca(c4, "ridx", CoreType.I64)
+              let c6 = low_hl_emit(c5, Instr.Call([lo_u], "@rt.to_i64", [lo_v]))
+              let c7 = low_hl_emit(c6, Instr.Call([hi_u], "@rt.to_i64", [hi_v]))
+              let c8 = low_hl_emit(c7, Instr.Store(CoreType.I64, Operand.Local(lo_u), Operand.Local(idx_sl), 0))
+              let (h_l, c9) = low_hl_lbl(c8, "fr_h")
+              let (b_l, c10) = low_hl_lbl(c9, "fr_b")
+              let (inc_l, c11) = low_hl_lbl(c10, "fr_inc")
+              let (x_l, c12) = low_hl_lbl(c11, "fr_x")
+              let c13 = low_hl_seal(c12, Term.Jmp(h_l, []), h_l)
+              let (iv, c14) = low_hl_tmp(c13, "ri")
+              let (cmp, c15) = low_hl_tmp(c14, "rcmp")
+              let c16 = low_hl_emit(c15, Instr.Load(iv, CoreType.I64, Operand.Local(idx_sl), 0))
+              let c17 = low_hl_emit(c16, Instr.ICmp(cmp, CmpPred.Slt, CoreType.I64, Operand.Local(iv), Operand.Local(hi_u)))
+              var c_body = low_hl_seal(c17, Term.Br(Operand.Local(cmp), b_l, [], x_l, []), b_l)
+              if binder ≠ "_" {
+                let (bt, cb1) = low_hl_tmp(c_body, "rbv")
+                let (bsl, cb2) = low_hl_alloca(cb1, "rb", CoreType.I64)
+                let cb3 = low_hl_emit(cb2, Instr.Call([bt], "@rt.mk_int", [Operand.Local(iv)]))
+                let cb4 = low_hl_emit(cb3, Instr.Store(CoreType.I64, Operand.Local(bt), Operand.Local(bsl), 0))
+                c_body = { cb4 with vars := Map.insert(saved_vars, binder, bsl) }
+              }
+              let (_, c18) = low_hl_stmts(mut m, { c_body with loop_head := some(inc_l), loop_exit := some(x_l) }, body, f1)
+              let c19 = if c18.sealed then low_hl_start_block(c18, inc_l, [])
+                        else low_hl_seal(c18, Term.Jmp(inc_l, []), inc_l)
+              let (iv2, c20) = low_hl_tmp(c19, "ri2")
+              let (iv3, c21) = low_hl_tmp(c20, "ri3")
+              let c22 = low_hl_emit(c21, Instr.Load(iv2, CoreType.I64, Operand.Local(idx_sl), 0))
+              let c23 = low_hl_emit(c22, Instr.IntBin(iv3, IntBinOp.Add, CoreType.I64, Operand.Local(iv2), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
+              let c24 = low_hl_emit(c23, Instr.Store(CoreType.I64, Operand.Local(iv3), Operand.Local(idx_sl), 0))
+              let c25 = low_hl_seal(c24, Term.Jmp(h_l, []), x_l)
+              cur = { c25 with vars := saved_vars, loop_head := saved_lh, loop_exit := saved_lx }
+            }
+            _ ⇒ {
+              ; General list iteration `for binder in xs`
+              let (lv, c1) = low_hl_expr(mut m, cur, iter, f1)
+              let (len_t, c2) = low_hl_tmp(c1, "flen")
+              let (len_u, c3) = low_hl_tmp(c2, "flu")
+              let (idx_sl, c4) = low_hl_alloca(c3, "fidx", CoreType.I64)
+              let c5 = low_hl_emit(c4, Instr.Call([len_t], "@rt.list_len", [lv]))
+              let c6 = low_hl_emit(c5, Instr.Call([len_u], "@rt.to_i64", [Operand.Local(len_t)]))
+              let c7 = low_hl_emit(c6, Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 0)), Operand.Local(idx_sl), 0))
+              let (h_l, c8) = low_hl_lbl(c7, "fl_h")
+              let (b_l, c9) = low_hl_lbl(c8, "fl_b")
+              let (inc_l, c10) = low_hl_lbl(c9, "fl_inc")
+              let (x_l, c11) = low_hl_lbl(c10, "fl_x")
+              let c12 = low_hl_seal(c11, Term.Jmp(h_l, []), h_l)
+              let (iv, c13) = low_hl_tmp(c12, "fi")
+              let (cmp, c14) = low_hl_tmp(c13, "fcmp")
+              let c15 = low_hl_emit(c14, Instr.Load(iv, CoreType.I64, Operand.Local(idx_sl), 0))
+              let c16 = low_hl_emit(c15, Instr.ICmp(cmp, CmpPred.Slt, CoreType.I64, Operand.Local(iv), Operand.Local(len_u)))
+              var c_body = low_hl_seal(c16, Term.Br(Operand.Local(cmp), b_l, [], x_l, []), b_l)
+              if binder ≠ "_" {
+                let (it, cb1) = low_hl_tmp(c_body, "fit")
+                let (el, cb2) = low_hl_tmp(cb1, "fel")
+                let (bsl, cb3) = low_hl_alloca(cb2, "fb", CoreType.I64)
+                let cb4 = low_hl_emit(cb3, Instr.Call([it], "@rt.mk_int", [Operand.Local(iv)]))
+                let cb5 = low_hl_emit(cb4, Instr.Call([el], "@rt.list_idx", [lv, Operand.Local(it)]))
+                let cb6 = low_hl_emit(cb5, Instr.Store(CoreType.I64, Operand.Local(el), Operand.Local(bsl), 0))
+                c_body = { cb6 with vars := Map.insert(saved_vars, binder, bsl) }
+              }
+              let (_, c17) = low_hl_stmts(mut m, { c_body with loop_head := some(inc_l), loop_exit := some(x_l) }, body, f1)
+              let c18 = if c17.sealed then low_hl_start_block(c17, inc_l, [])
+                        else low_hl_seal(c17, Term.Jmp(inc_l, []), inc_l)
+              let (iv2, c19) = low_hl_tmp(c18, "fi2")
+              let (iv3, c20) = low_hl_tmp(c19, "fi3")
+              let c21 = low_hl_emit(c20, Instr.Load(iv2, CoreType.I64, Operand.Local(idx_sl), 0))
+              let c22 = low_hl_emit(c21, Instr.IntBin(iv3, IntBinOp.Add, CoreType.I64, Operand.Local(iv2), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
+              let c23 = low_hl_emit(c22, Instr.Store(CoreType.I64, Operand.Local(iv3), Operand.Local(idx_sl), 0))
+              let c24 = low_hl_seal(c23, Term.Jmp(h_l, []), x_l)
+              cur = { c24 with vars := saved_vars, loop_head := saved_lh, loop_exit := saved_lx }
+            }
+          }
+          last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        }
+        AstStmt.MatchStmt(scrut, arms, _) ⇒ {
+          let (mv, c1) = low_hl_match(mut m, cur, scrut, arms, f1)
+          last_val = mv
+          cur = c1
+        }
+        AstStmt.ShellWith(hs, body, _, _) ⇒ {
+          let (wv, c1) = low_hl_with_handlers(mut m, cur, hs, body, f1)
+          last_val = wv
+          cur = c1
+        }
+        AstStmt.BreakStmt(_) ⇒ {
+          match cur.loop_exit {
+            some(xl) ⇒ { cur = low_hl_seal_only(cur, Term.Jmp(xl, [])) }
+            none     ⇒ { }
+          }
+        }
+        AstStmt.ContinueStmt(_) ⇒ {
+          match cur.loop_head {
+            some(hl) ⇒ { cur = low_hl_seal_only(cur, Term.Jmp(hl, [])) }
+            none     ⇒ { }
+          }
+        }
+        AstStmt.ExprStmt(expr, _) ⇒ {
+          let (v, c1) = low_hl_expr(mut m, cur, expr, f1)
+          last_val = v
+          cur = c1
+        }
+        _ ⇒ { }
+      }
+    }
+  }
+  (last_val, cur)
+}
+
+def low_hl_lower_fn(
+  mut m  : LowHlMod,
+  csym   : String,
   params : List[AstParam],
   body   : List[AstStmt]
 ) → FnDecl {
-  let c_ps = params.map(fun (p : AstParam) ⇒ Param { name := low_ensure_ssa(p.name), ty := CoreType.I64 })
-  var ctx = LowShellCtx {
-    blocks    := [],
-    cur_lbl   := "entry",
-    cur_ins   := [],
-    vars      := Map.empty[String, String],
-    defers    := [],
-    tmp_id    := 0,
-    loop_head := none,
-    loop_exit := none
+  var c_ps : List[Param] = []
+  var ctx = low_hl_ctx_new()
+  for i in 0 .. params.length {
+    let p = params[i]
+    let p_ssa = "%p_" ++ ast_nat_to_string(i)
+    if p.mode == AstParamMode.Mut {
+      c_ps = c_ps ++ [Param { name := p_ssa, ty := CoreType.Ptr }]
+      ctx = { ctx with vars := Map.insert(ctx.vars, p.name, p_ssa) }
+    } else {
+      c_ps = c_ps ++ [Param { name := p_ssa, ty := CoreType.I64 }]
+      let (sl, c1) = low_hl_alloca(ctx, "pa", CoreType.I64)
+      let c2 = low_hl_emit(c1, Instr.Store(CoreType.I64, Operand.Local(p_ssa), Operand.Local(sl), 0))
+      ctx = { c2 with vars := Map.insert(c2.vars, p.name, sl) }
+    }
   }
-  for p in params {
-    let (sl, c1) = low_sh_tmp(ctx, "p_" ++ p.name)
-    let c2 = low_sh_emit(c1, Instr.Alloca(sl, CoreType.I64, 0))
-    let c3 = low_sh_emit(c2, Instr.Store(CoreType.I64, Operand.Local(low_ensure_ssa(p.name)), Operand.Local(sl), 0))
-    ctx = { c3 with vars := Map.insert(c3.vars, p.name, sl) }
-  }
-  let (last_v, ctx1, did_ret) = low_sh_stmts(env, ctx, body, 64)
-  let blocks_final =
-    if did_ret then ctx1.blocks
-    else
-      let c_end = low_sh_seal(ctx1, Term.Ret([last_v]), "done")
-      c_end.blocks
+  let (last_v, ctx1) = low_hl_stmts(mut m, ctx, body, 128)
   FnDecl {
-    name        := sym,
+    name        := csym,
     export_info := none,
     inline_hint := InlineHint.Default,
     params      := c_ps,
     results     := [CoreType.I64],
-    blocks      := blocks_final
+    blocks      := low_hl_finalize_blocks(ctx1, last_v)
   }
+}
+
+; Lower all registered closures (fixpoint loop because lambdas can contain nested lambdas!)
+def low_hl_lower_all_closures(mut m : LowHlMod) → Unit {
+  var idx : Nat = 0
+  for _ in 0 .. 16384 {
+    if idx ≥ m.closures.length { return () }
+    let cd = m.closures[idx]
+    idx = idx + 1
+    let cname = "@__lemmy_clos_" ++ ast_nat_to_string(cd.cid)
+    var ctx = low_hl_ctx_new()
+    let c_ps = [
+      Param { name := "%env", ty := CoreType.Ptr },
+      Param { name := "%argc", ty := CoreType.I64 },
+      Param { name := "%argv", ty := CoreType.Ptr }
+    ]
+    if cd.kind == 0 {
+      ; Lambda closure
+      for i in 0 .. cd.captures.length {
+        let (cv, c1) = low_hl_tmp(ctx, "cv")
+        let (sl, c2) = low_hl_alloca(c1, "csl", CoreType.I64)
+        let c3 = low_hl_emit(c2, Instr.Call([cv], "@rt.clos_env", [Operand.Local("%env"), Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
+        let c4 = low_hl_emit(c3, Instr.Store(CoreType.I64, Operand.Local(cv), Operand.Local(sl), 0))
+        ctx = { c4 with vars := Map.insert(c4.vars, cd.captures[i], sl) }
+      }
+      for j in 0 .. cd.params.length {
+        let (pv, c1) = low_hl_tmp(ctx, "pv")
+        let (sl, c2) = low_hl_alloca(c1, "psl", CoreType.I64)
+        let c3 = low_hl_emit(c2, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
+        let c4 = low_hl_emit(c3, Instr.Store(CoreType.I64, Operand.Local(pv), Operand.Local(sl), 0))
+        ctx = { c4 with vars := Map.insert(c4.vars, cd.params[j], sl) }
+      }
+      let (rv, c_end) = match cd.body {
+        some(be) ⇒ low_hl_expr(mut m, ctx, be, 128)
+        none     ⇒ (Operand.Lit(CoreType.I64, Val.Bits(64, 0)), ctx)
+      }
+      m.extra_fns_sn = LowFnSnoc.FCons(FnDecl {
+        name := cname, export_info := none, inline_hint := InlineHint.Default,
+        params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(c_end, rv)
+      }, m.extra_fns_sn)
+      m.extra_fn_cnt = m.extra_fn_cnt + 1
+    } else if cd.kind == 1 ∨ cd.kind == 2 {
+      ; Eta-wrapper for top-level def/shell or @rt.* stdlib fn
+      var aops : List[Operand] = []
+      for j in 0 .. cd.arity {
+        let (pv, c1) = low_hl_tmp(ctx, "pv")
+        ctx = low_hl_emit(c1, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
+        aops = aops ++ [Operand.Local(pv)]
+      }
+      let (rv, c2) = low_hl_tmp(ctx, "rv")
+      let c3 = low_hl_emit(c2, Instr.Call([rv], cd.target, aops))
+      m.extra_fns_sn = LowFnSnoc.FCons(FnDecl {
+        name := cname, export_info := none, inline_hint := InlineHint.Default,
+        params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(c3, Operand.Local(rv))
+      }, m.extra_fns_sn)
+      m.extra_fn_cnt = m.extra_fn_cnt + 1
+    } else if cd.kind == 3 {
+      ; Eta-wrapper for Fs.print / Fs.eprint / Fs.writeStdout / Fs.writeStderr
+      let (pv, c1) = low_hl_tmp(ctx, "pv")
+      let (rv, c2) = low_hl_tmp(c1, "rv")
+      let c3 = low_hl_emit(c2, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))]))
+      let c4 = low_hl_emit(c3, Instr.Call([rv], "@rt.fs_write_fd", [
+        Operand.Lit(CoreType.I32, Val.Bits(32, cd.fd_num)), Operand.Local(pv)
+      ]))
+      m.extra_fns_sn = LowFnSnoc.FCons(FnDecl {
+        name := cname, export_info := none, inline_hint := InlineHint.Default,
+        params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(c4, Operand.Local(rv))
+      }, m.extra_fns_sn)
+      m.extra_fn_cnt = m.extra_fn_cnt + 1
+    } else {
+      ; Eta-wrapper for first-class enum constructor
+      let vsym = low_hl_intern_sym(mut m, cd.target)
+      let (ev, c1) = low_hl_tmp(ctx, "ev")
+      var cur = low_hl_emit(c1, Instr.Call([ev], "@rt.enum_new", [
+        Operand.Lit(CoreType.I64, Val.Bits(64, vsym)),
+        Operand.Lit(CoreType.I64, Val.Bits(64, cd.arity))
+      ]))
+      for j in 0 .. cd.arity {
+        let (pv, ca1) = low_hl_tmp(cur, "pv")
+        let ca2 = low_hl_emit(ca1, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
+        cur = low_hl_emit(ca2, Instr.Call([], "@rt.enum_init_arg", [
+          Operand.Local(ev), Operand.Lit(CoreType.I64, Val.Bits(64, j)), Operand.Local(pv)
+        ]))
+      }
+      m.extra_fns_sn = LowFnSnoc.FCons(FnDecl {
+        name := cname, export_info := none, inline_hint := InlineHint.Default,
+        params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(cur, Operand.Local(ev))
+      }, m.extra_fns_sn)
+      m.extra_fn_cnt = m.extra_fn_cnt + 1
+    }
+  }
+}
+
+; Lower all non-SSA handler methods
+def low_hl_lower_all_handlers(mut m : LowHlMod) → Unit {
+  for hinfo in m.handler_list {
+    for hm_pair in hinfo.methods {
+      let mid = hm_pair.1
+      let hm = hm_pair.3
+      let mfn = "@__lemmy_hm_" ++ ast_nat_to_string(hinfo.disp_id) ++ "_" ++ ast_nat_to_string(mid)
+      var ctx = low_hl_ctx_new()
+      let c_ps = [
+        Param { name := "%st", ty := CoreType.Ptr },
+        Param { name := "%argc", ty := CoreType.I64 },
+        Param { name := "%argv", ty := CoreType.Ptr }
+      ]
+      if hinfo.params.length == 1 {
+        ctx = { ctx with vars := Map.insert(ctx.vars, hinfo.params[0].name, "%st") }
+      } else {
+        for pi in 0 .. hinfo.params.length {
+          let (hpv, c1) = low_hl_tmp(ctx, "hp")
+          let (sl, c2) = low_hl_alloca(c1, "hsl", CoreType.I64)
+          let c3 = low_hl_emit(c2, Instr.Call([hpv], "@rt.ld64", [Operand.Local("%st"), Operand.Lit(CoreType.I64, Val.Bits(64, pi * 8))]))
+          let c4 = low_hl_emit(c3, Instr.Store(CoreType.I64, Operand.Local(hpv), Operand.Local(sl), 0))
+          ctx = { c4 with vars := Map.insert(c4.vars, hinfo.params[pi].name, sl) }
+        }
+      }
+      for j in 0 .. hm.params.length {
+        let (pv, c1) = low_hl_tmp(ctx, "mp")
+        let (sl, c2) = low_hl_alloca(c1, "msl", CoreType.I64)
+        let c3 = low_hl_emit(c2, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
+        let c4 = low_hl_emit(c3, Instr.Store(CoreType.I64, Operand.Local(pv), Operand.Local(sl), 0))
+        ctx = { c4 with vars := Map.insert(c4.vars, hm.params[j].name, sl) }
+      }
+      let (rv, c_end) = low_hl_stmts(mut m, ctx, hm.stmts, 128)
+      m.extra_fns_sn = LowFnSnoc.FCons(FnDecl {
+        name := mfn, export_info := none, inline_hint := InlineHint.Default,
+        params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(c_end, rv)
+      }, m.extra_fns_sn)
+      m.extra_fn_cnt = m.extra_fn_cnt + 1
+    }
+  }
+}
+
+; Emit `@rt.init_user_syms`, `@rt.dispatch_closure`, `@rt.dispatch_handler`, and optional `export "main"`
+def low_hl_emit_runtime_hooks(mut m : LowHlMod, has_low_main : Bool) → List[FnDecl] {
+  var hooks : List[FnDecl] = []
+
+  ; 1. fn @rt.init_user_syms() → ()  (interns symbols 4 .. all_syms.length - 1 in exact ID order!)
+  let all_syms = low_snoc_strs(m.syms_snoc, m.sym_cnt)
+  var sym_ins : List[Instr] = []
+  for i in 4 .. all_syms.length {
+    let s = all_syms[i]
+    let sp_nm = "%sp_" ++ ast_nat_to_string(i)
+    let sh_nm = "%sh_" ++ ast_nat_to_string(i)
+    if String.toBytes(s).length == 0 {
+      sym_ins = sym_ins ++ [Instr.Call([sh_nm], "@rt.intern_sym", [
+        Operand.Lit(CoreType.Ptr, Val.Bits(m.w, 0)),
+        Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+      ])]
+    } else {
+      let (gsym, slen) = low_hl_intern_str_global(mut m, s)
+      sym_ins = sym_ins ++ [
+        Instr.Addr(sp_nm, gsym),
+        Instr.Call([sh_nm], "@rt.intern_sym", [Operand.Local(sp_nm), Operand.Lit(CoreType.I64, Val.Bits(64, slen))])
+      ]
+    }
+  }
+  hooks = hooks ++ [FnDecl {
+    name := "@rt.init_user_syms", export_info := none, inline_hint := InlineHint.Default,
+    params := [], results := [],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := sym_ins, term := Term.Ret([]) }]
+  }]
+
+  ; 2. fn @rt.dispatch_closure(%fn_id : i64, %env : ptr, %argc : i64, %argv : ptr) → (i64)
+  var c_cases : List[SwitchCase] = []
+  var c_blks : List[Block] = []
+  for cd in m.closures {
+    let lbl = "c_" ++ ast_nat_to_string(cd.cid)
+    c_cases = c_cases ++ [SwitchCase { lit_val := cd.cid, target := lbl, args := [] }]
+    c_blks = c_blks ++ [Block {
+      label := lbl, params := [], cold := false,
+      instrs := [Instr.Call(["%r"], "@__lemmy_clos_" ++ ast_nat_to_string(cd.cid), [
+        Operand.Local("%env"), Operand.Local("%argc"), Operand.Local("%argv")
+      ])],
+      term := Term.Ret([Operand.Local("%r")])
+    }]
+  }
+  let c_entry = Block {
+    label := "entry", params := [], cold := false, instrs := [],
+    term := Term.Switch(CoreType.I64, Operand.Local("%fn_id"), "bad", [], c_cases)
+  }
+  let c_bad = Block {
+    label := "bad", params := [], cold := true,
+    instrs := [Instr.Call([], "@rt.sys_exit", [Operand.Lit(CoreType.I32, Val.Bits(32, 2))])],
+    term := Term.Trap
+  }
+  hooks = hooks ++ [FnDecl {
+    name := "@rt.dispatch_closure", export_info := none, inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%fn_id", ty := CoreType.I64 },
+      Param { name := "%env", ty := CoreType.Ptr },
+      Param { name := "%argc", ty := CoreType.I64 },
+      Param { name := "%argv", ty := CoreType.Ptr }
+    ],
+    results := [CoreType.I64],
+    blocks := [c_entry, c_bad] ++ c_blks
+  }]
+
+  ; 3. fn @rt.dispatch_handler(%disp_id : i64, %st : ptr, %meth_id : i64, %argc : i64, %argv : ptr) → (i64)
+  var h_cases : List[SwitchCase] = []
+  var h_blks : List[Block] = []
+  for hinfo in m.handler_list {
+    let hlbl = "h_" ++ ast_nat_to_string(hinfo.disp_id)
+    h_cases = h_cases ++ [SwitchCase { lit_val := hinfo.disp_id, target := hlbl, args := [] }]
+    var m_cases : List[SwitchCase] = []
+    var m_blks : List[Block] = []
+    for hm_pair in hinfo.methods {
+      let mid = hm_pair.1
+      let mlbl = "hm_" ++ ast_nat_to_string(hinfo.disp_id) ++ "_" ++ ast_nat_to_string(mid)
+      m_cases = m_cases ++ [SwitchCase { lit_val := mid, target := mlbl, args := [] }]
+      m_blks = m_blks ++ [Block {
+        label := mlbl, params := [], cold := false,
+        instrs := [Instr.Call(["%r"], "@__lemmy_hm_" ++ ast_nat_to_string(hinfo.disp_id) ++ "_" ++ ast_nat_to_string(mid), [
+          Operand.Local("%st"), Operand.Local("%argc"), Operand.Local("%argv")
+        ])],
+        term := Term.Ret([Operand.Local("%r")])
+      }]
+    }
+    h_blks = h_blks ++ [Block {
+      label := hlbl, params := [], cold := false, instrs := [],
+      term := Term.Switch(CoreType.I64, Operand.Local("%meth_id"), "bad", [], m_cases)
+    }] ++ m_blks
+  }
+  let h_entry = Block {
+    label := "entry", params := [], cold := false, instrs := [],
+    term := Term.Switch(CoreType.I64, Operand.Local("%disp_id"), "bad", [], h_cases)
+  }
+  let h_bad = Block {
+    label := "bad", params := [], cold := true,
+    instrs := [Instr.Call([], "@rt.sys_exit", [Operand.Lit(CoreType.I32, Val.Bits(32, 2))])],
+    term := Term.Trap
+  }
+  hooks = hooks ++ [FnDecl {
+    name := "@rt.dispatch_handler", export_info := none, inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%disp_id", ty := CoreType.I64 },
+      Param { name := "%st", ty := CoreType.Ptr },
+      Param { name := "%meth_id", ty := CoreType.I64 },
+      Param { name := "%argc", ty := CoreType.I64 },
+      Param { name := "%argv", ty := CoreType.Ptr }
+    ],
+    results := [CoreType.I64],
+    blocks := [h_entry, h_bad] ++ h_blks
+  }]
+
+  ; 4. Emit `export "main" fn @__lemmy_entry_main(%argc : iptr, %argv : ptr) → (i32)` when shell @main / def main exists
+  if ¬has_low_main {
+    let main_sig_opt = match Map.lookup(m.fn_infos, "@main") {
+      some(s) ⇒ some(s)
+      none    ⇒ Map.lookup(m.fn_infos, "main")
+    }
+    match main_sig_opt {
+      some(msig) ⇒ {
+        var mins : List[Instr] = [
+          Instr.Call([], "@rt.init_runtime", [Operand.Local("%argc"), Operand.Local("%argv")])
+        ]
+        if msig.arity == 1 {
+          mins = mins ++ [
+            Instr.Call(["%args"], "@rt.host_args", []),
+            Instr.Call(["%rv"], msig.sym, [Operand.Local("%args")])
+          ]
+        } else {
+          mins = mins ++ [Instr.Call(["%rv"], msig.sym, [])]
+        }
+        mins = mins ++ [
+          Instr.Call(["%rc64"], "@rt.to_i64", [Operand.Local("%rv")]),
+          Instr.Conv("%rc32", ConvOp.Trunc, CoreType.I64, Operand.Local("%rc64"), CoreType.I32)
+        ]
+        hooks = hooks ++ [FnDecl {
+          name        := "@__lemmy_entry_main",
+          export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+          inline_hint := InlineHint.Default,
+          params      := [Param { name := "%argc", ty := CoreType.IPtr }, Param { name := "%argv", ty := CoreType.Ptr }],
+          results     := [CoreType.I32],
+          blocks      := [Block { label := "entry", params := [], cold := false, instrs := mins, term := Term.Ret([Operand.Local("%rc32")]) }]
+        }]
+      }
+      none ⇒ { }
+    }
+  }
+  hooks
 }
 
 ; 9. ArchExpr lowering
@@ -2701,15 +4921,17 @@ def low_sub_program_for_entry(
   }
 }
 
-def low_program_to_core(
-  chk        : CheckedProgram,
-  obl_states : Map[Nat, FactState],
-  opts       : BuildOpts,
-  compile_fn : IrModule → BuildOpts → CompileResult
+def low_program_to_core_opts(
+  chk            : CheckedProgram,
+  obl_states     : Map[Nat, FactState],
+  opts           : BuildOpts,
+  compile_fn     : IrModule → BuildOpts → CompileResult,
+  want_core_text : Bool
 ) → Result[LowerResult, List[Diag]] {
   let w = opts.ptr_width
   let env = low_build_env(chk, w)
   let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
+  var hl_mod = low_hl_init_mod(chk, w)
 
   var globals : List[GlobalDecl] = []
   var fns : List[FnDecl] = []
@@ -2717,8 +4939,9 @@ def low_program_to_core(
   var arch_defs : List[ArchOpDef] = []
   var pending_lowers : List[(String × AstLowerExpr × Span)] = []
   var lower_edges = Map.empty[String, List[String]]
+  var has_low_main = false
 
-  ; Pass 1: lower functions, shells, externs, arch_defs, plain globals, and collect `lower` globals
+  ; Pass 1: lower functions, defs, shells, externs, arch_defs, plain globals, and collect `lower` globals
   for d in chk.decls {
     match d {
       AstDecl.ExternDecl(is_c, esym, sym, params, results, _) ⇒ {
@@ -2747,10 +4970,19 @@ def low_program_to_core(
         }]
       }
       AstDecl.FnDecl(_, exp, ih, _, sym, _, params, _, ret, _, _, _, blocks, stmts, _) ⇒ {
+        match exp {
+          some(es) ⇒ if es.export_sym == "main" { has_low_main = true }
+          none     ⇒ { }
+        }
         fns = fns ++ [low_lower_fn_decl(env, exp, ih, sym, params, ret, blocks, stmts)]
       }
+      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, body, _) ⇒ {
+        let csym = "@u_" ++ low_strip_sigil(path, 64)
+        fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, body)]
+      }
       AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, body, _) ⇒ {
-        fns = fns ++ [low_lower_shell_or_def(env, sym, params, body)]
+        let csym = "@u__" ++ low_strip_sigil(sym, 64)
+        fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, body)]
       }
       AstDecl.GlobalDecl(_, sym, ty_a, writable, align_opt, init_expr, sp) ⇒ {
         match init_expr {
@@ -2772,16 +5004,31 @@ def low_program_to_core(
     }
   }
 
-  ; Add function -> referenced global edges for `lower` cycle detection
-  for f in fns {
-    let refs = low_collect_called_syms(f)
-    lower_edges = Map.insert(lower_edges, f.name, refs)
+  ; Attach self-contained RC+COW runtime, handlers, closures, string globals, and entry shim ONLY when high-level code exists
+  if hl_mod.has_hl_code {
+    low_hl_lower_all_handlers(mut hl_mod)
+    low_hl_lower_all_closures(mut hl_mod)
+    let hooks = low_hl_emit_runtime_hooks(mut hl_mod, has_low_main)
+    let (rt_globals, rt_externs, rt_fns) = rt_core_emit_runtime(w)
+    let str_globs = low_snoc_globs(hl_mod.str_globs_sn, hl_mod.str_glob_cnt)
+    let extra_fns = low_snoc_fns(hl_mod.extra_fns_sn, hl_mod.extra_fn_cnt)
+    globals = rt_globals ++ str_globs ++ globals
+    externs = rt_externs ++ externs
+    fns = rt_fns ++ fns ++ extra_fns ++ hooks
   }
-  var vis_cycles = Set.empty[String]
-  for pl in pending_lowers {
-    match low_detect_lower_cycles(lower_edges, pl.1, Set.empty[String], vis_cycles, 256) {
-      Result.Err(msg) ⇒ return Result.Err([diag_err(pl.3, "E_LOWER_CYCLE", msg)])
-      Result.Ok(v1)   ⇒ { vis_cycles = v1 }
+
+  ; Add function -> referenced global edges for `lower` cycle detection
+  if pending_lowers.length > 0 {
+    for f in fns {
+      let refs = low_collect_called_syms(f)
+      lower_edges = Map.insert(lower_edges, f.name, refs)
+    }
+    var vis_cycles = Set.empty[String]
+    for pl in pending_lowers {
+      match low_detect_lower_cycles(lower_edges, pl.1, Set.empty[String], vis_cycles, 256) {
+        Result.Err(msg) ⇒ return Result.Err([diag_err(pl.3, "E_LOWER_CYCLE", msg)])
+        Result.Ok(v1)   ⇒ { vis_cycles = v1 }
+      }
     }
   }
 
@@ -2873,8 +5120,13 @@ def low_program_to_core(
     }
     _ ⇒ none
   }
-  let core_text = low_emit_core_text(prog)
-  let mod_hash = ir_fnv1a_bytes(0, String.toBytes(core_text))
+  let core_text = if want_core_text then low_emit_core_text(prog) else ""
+  let mod_hash = if want_core_text then ir_fnv1a_bytes(0, String.toBytes(core_text))
+                 else {
+                   var h = ir_fnv1a_bytes(0, String.toBytes(ast_nat_to_string(fns.length) ++ ":" ++ ast_nat_to_string(globals.length)))
+                   for f in fns { h = ir_fnv1a_bytes(h, String.toBytes(f.name)) }
+                   h
+                 }
   let ir_mod = IrModule {
     prog        := prog,
     proofs      := proofs,
@@ -2886,4 +5138,13 @@ def low_program_to_core(
     build_keys := build_keys,
     core_text  := core_text
   })
+}
+
+def low_program_to_core(
+  chk        : CheckedProgram,
+  obl_states : Map[Nat, FactState],
+  opts       : BuildOpts,
+  compile_fn : IrModule → BuildOpts → CompileResult
+) → Result[LowerResult, List[Diag]] {
+  low_program_to_core_opts(chk, obl_states, opts, compile_fn, true)
 }

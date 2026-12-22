@@ -3109,7 +3109,12 @@ def chk_paths_overlap(a : ChkPlacePath, b : ChkPlacePath) → Bool {
   true
 }
 
-def chk_check_call_mut_disjointness(mut ctx : ChkCtx, args : List[AstArg], sp : Span) → Unit {
+def chk_check_call_mut_disjointness_opts(
+  mut ctx     : ChkCtx,
+  args        : List[AstArg],
+  check_reads : Bool,
+  sp          : Span
+) → Unit {
   for i in 0 .. args.length {
     if args[i].is_mut {
       match chk_extract_place_path(args[i].expr) {
@@ -3132,7 +3137,7 @@ def chk_check_call_mut_disjointness(mut ctx : ChkCtx, args : List[AstArg], sp : 
                     none ⇒ ()
                   }
                 }
-              } else {
+              } else if check_reads {
                 let rps = chk_collect_read_paths(args[j].expr)
                 var aliased = false
                 for rp in rps {
@@ -3150,6 +3155,10 @@ def chk_check_call_mut_disjointness(mut ctx : ChkCtx, args : List[AstArg], sp : 
     }
   }
   ()
+}
+
+def chk_check_call_mut_disjointness(mut ctx : ChkCtx, args : List[AstArg], sp : Span) → Unit {
+  chk_check_call_mut_disjointness_opts(mut ctx, args, true, sp)
 }
 
 ; --- 7.2 SSA Defs/Uses Collection and Dominance Checker (§1.3) ---
@@ -5539,6 +5548,7 @@ def chk_run_ssa_body_check(
 type ChkMvsState {
   owner_sym      : String
   is_def         : Bool
+  is_shell       : Bool
   is_total       : Bool
   in_tcb_handler : Bool
   caps           : List[String]
@@ -5591,7 +5601,7 @@ def chk_check_shell_alloc_req(
   sp      : Span,
   reason  : String
 ) → Unit {
-  if ¬mst.is_def ∧ ¬mst.row_open ∧ ¬("Alloc" ∈ mst.caps) {
+  if mst.is_shell ∧ ¬mst.row_open ∧ ¬("Alloc" ∈ mst.caps) {
     chk_err(mut ctx, sp, "E_SHELL_MISSING_ALLOC",
       "shell " ++ mst.owner_sym ++ " requires Alloc capability in row for " ++ reason)
   }
@@ -5702,7 +5712,11 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
       }
     }
     AstTerm.Call(callee, args, sp) ⇒ {
-      chk_check_call_mut_disjointness(mut ctx, args, sp)
+      let is_sym_call = match chk_term_head_name(callee) {
+        some(cnm) ⇒ chk_str_starts_with(cnm, "@")
+        none      ⇒ false
+      }
+      chk_check_call_mut_disjointness_opts(mut ctx, args, (¬mst.is_def) ∨ is_sym_call, sp)
       chk_mvs_check_term(mut ctx, mut mst, callee)
       for a in args {
         chk_mvs_check_term(mut ctx, mut mst, a.expr)
@@ -5919,8 +5933,9 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
           }
         }
         some(dm) ⇒ {
+          let wf_goal = AstTerm.Binary("≥", dm, AstTerm.IntLit("0", sp), sp)
           let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.DecreasesObl,
-            mst.ctx_binders, mst.hyps, dm, AstEvidence.Auto, sp, mst.is_def ∨ mst.is_total, "", 0)
+            mst.ctx_binders, mst.hyps, wf_goal, AstEvidence.Auto, sp, mst.is_def ∨ mst.is_total, "", 0)
         }
       }
       for st in body {
@@ -6088,6 +6103,1625 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
   ()
 }
 
+; --- 8.1b Well-Founded Termination & Structural Decreases Verifier ---
+
+type ChkRecCallSite {
+  args      : List[AstArg]
+  guards    : List[AstTerm]
+  subvars   : Map[String, String]
+  arm_ctors : Map[String, String]
+  let_env   : Map[String, AstTerm]
+  mut_adv   : List[String]
+  mut_mod   : List[String]
+  span      : Span
+}
+
+def chk_dec_field_key(t : AstTerm) → Option[String] {
+  match t {
+    AstTerm.FieldProj(AstTerm.Ident(root, _), fld, _) ⇒ some(root ++ "." ++ fld)
+    _ ⇒ none
+  }
+}
+
+def chk_dec_hi_field_key(t : AstTerm) → Option[String] {
+  match t {
+    AstTerm.FieldProj(AstTerm.Ident(root, _), fld, _) ⇒ some(root ++ "." ++ fld)
+    AstTerm.FieldProj(AstTerm.FieldProj(AstTerm.Ident(root, _), fld, _), "length", _) ⇒ some(root ++ "." ++ fld)
+    _ ⇒ none
+  }
+}
+
+def chk_dec_is_nat_param(params : List[AstParam], nm : String) → Bool {
+  for p in params {
+    if p.name == nm {
+      return match p.ty {
+        AstTerm.Ident("Nat", _) ⇒ true
+        _ ⇒ false
+      }
+    }
+  }
+  false
+}
+
+def chk_dec_is_nat_measure(
+  defs   : Map[String, ChkDefInfo],
+  params : List[AstParam],
+  dm     : AstTerm
+) → Bool {
+  match dm {
+    AstTerm.Ident(nm, _) ⇒ chk_dec_is_nat_param(params, nm)
+    AstTerm.FieldProj(_, "length", _) ⇒ true
+    AstTerm.IfExpr(_, AstTerm.Binary("-", _, _, _), AstTerm.IntLit("0", _), _) ⇒ true
+    AstTerm.Call(cal, _, _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ {
+          match Map.lookup(defs, cnm) {
+            some(di) ⇒ match di.ret {
+              AstTerm.Ident("Nat", _) ⇒ true
+              _ ⇒ false
+            }
+            none ⇒ false
+          }
+        }
+        none ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_dec_is_pos_const(t : AstTerm) → Bool {
+  match t {
+    AstTerm.IntLit(raw, _) ⇒ match ast_parse_nat_raw(raw) {
+      some(k) ⇒ k ≥ 1
+      none ⇒ false
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_dec_is_strict_increase_add(x : AstTerm, arg : AstTerm) → Bool {
+  match arg {
+    AstTerm.Binary("+", l, r, _) ⇒ {
+      if chk_dec_term_eq(l, x) {
+        match chk_dec_nat_const(r) {
+          some(k) ⇒ return k ≥ 1
+          none ⇒ ()
+        }
+      }
+      if chk_dec_term_eq(r, x) {
+        match chk_dec_nat_const(l) {
+          some(k) ⇒ return k ≥ 1
+          none ⇒ ()
+        }
+      }
+      false
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_dec_stmts_return_bool(ss : List[AstStmt], want : Bool) → Bool {
+  if ss.length == 0 { return false }
+  match ss[ss.length - 1] {
+    AstStmt.ReturnStmt(some(AstTerm.BoolLit(b, _)), _) ⇒ b == want
+    AstStmt.ExprStmt(AstTerm.BoolLit(b, _), _) ⇒ b == want
+    _ ⇒ false
+  }
+}
+
+def chk_dec_stmts_return_ok(ss : List[AstStmt]) → Bool {
+  if ss.length == 0 { return false }
+  match ss[ss.length - 1] {
+    AstStmt.ReturnStmt(some(AstTerm.Call(cal, _, _)), _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ cnm == "Result.Ok" ∨ cnm == "Ok"
+        none ⇒ false
+      }
+    }
+    AstStmt.ExprStmt(AstTerm.Call(cal, _, _), _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ cnm == "Result.Ok" ∨ cnm == "Ok"
+        none ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_dec_stmts_return_err(ss : List[AstStmt]) → Bool {
+  if ss.length == 0 { return false }
+  match ss[ss.length - 1] {
+    AstStmt.ReturnStmt(some(AstTerm.Call(cal, _, _)), _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ cnm == "Result.Err" ∨ cnm == "Err"
+        none ⇒ false
+      }
+    }
+    AstStmt.ExprStmt(AstTerm.Call(cal, _, _), _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ cnm == "Result.Err" ∨ cnm == "Err"
+        none ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_dec_term_eq(a : AstTerm, b : AstTerm) → Bool {
+  chk_term_str(a) == chk_term_str(b)
+}
+
+def chk_dec_nat_const(t : AstTerm) → Option[Nat] {
+  match t {
+    AstTerm.IntLit(raw, _) ⇒ ast_parse_nat_raw(raw)
+    _ ⇒ none
+  }
+}
+
+def chk_dec_resolve_let(let_env : Map[String, AstTerm], t : AstTerm, fuel : Nat) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 {
+    return t
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, _) ⇒ {
+      match Map.lookup(let_env, nm) {
+        some(v) ⇒ chk_dec_resolve_let(let_env, v, f1)
+        none    ⇒ t
+      }
+    }
+    AstTerm.Unary(op, x, sp) ⇒
+      AstTerm.Unary(op, chk_dec_resolve_let(let_env, x, f1), sp)
+    AstTerm.Binary(op, l, r, sp) ⇒
+      AstTerm.Binary(op, chk_dec_resolve_let(let_env, l, f1), chk_dec_resolve_let(let_env, r, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒
+      AstTerm.FieldProj(chk_dec_resolve_let(let_env, b, f1), fld, sp)
+    AstTerm.Call(cal, args, sp) ⇒ {
+      let args1 = args.map(fun (a : AstArg) ⇒ AstArg {
+        is_mut := a.is_mut,
+        expr   := chk_dec_resolve_let(let_env, a.expr, f1),
+        span   := a.span
+      })
+      AstTerm.Call(chk_dec_resolve_let(let_env, cal, f1), args1, sp)
+    }
+    AstTerm.IfExpr(c, tb, fb, sp) ⇒
+      AstTerm.IfExpr(
+        chk_dec_resolve_let(let_env, c, f1),
+        chk_dec_resolve_let(let_env, tb, f1),
+        chk_dec_resolve_let(let_env, fb, f1),
+        sp
+      )
+    _ ⇒ t
+  }
+}
+
+def chk_dec_subst_params(params : List[AstParam], args : List[AstArg], t : AstTerm, fuel : Nat) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 {
+    return t
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, _) ⇒ {
+      for i in 0 .. params.length {
+        if i < args.length ∧ params[i].name == nm {
+          return args[i].expr
+        }
+      }
+      t
+    }
+    AstTerm.Unary(op, x, sp) ⇒
+      AstTerm.Unary(op, chk_dec_subst_params(params, args, x, f1), sp)
+    AstTerm.Binary(op, l, r, sp) ⇒
+      AstTerm.Binary(op, chk_dec_subst_params(params, args, l, f1), chk_dec_subst_params(params, args, r, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒
+      AstTerm.FieldProj(chk_dec_subst_params(params, args, b, f1), fld, sp)
+    AstTerm.Call(cal, cargs, sp) ⇒ {
+      let cargs1 = cargs.map(fun (a : AstArg) ⇒ AstArg {
+        is_mut := a.is_mut,
+        expr   := chk_dec_subst_params(params, args, a.expr, f1),
+        span   := a.span
+      })
+      AstTerm.Call(chk_dec_subst_params(params, args, cal, f1), cargs1, sp)
+    }
+    AstTerm.IfExpr(c, tb, fb, sp) ⇒
+      AstTerm.IfExpr(
+        chk_dec_subst_params(params, args, c, f1),
+        chk_dec_subst_params(params, args, tb, f1),
+        chk_dec_subst_params(params, args, fb, f1),
+        sp
+      )
+    _ ⇒ t
+  }
+}
+
+def chk_dec_scrut_root(
+  scrut   : AstTerm,
+  pnames  : List[String],
+  subvars : Map[String, String],
+  let_env : Map[String, AstTerm],
+  fuel    : Nat
+) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  match scrut {
+    AstTerm.Ident(nm, _) ⇒ {
+      if nm ∈ pnames {
+        return some(nm)
+      }
+      match Map.lookup(subvars, nm) {
+        some(rp) ⇒ return some(rp)
+        none ⇒ ()
+      }
+      match Map.lookup(let_env, nm) {
+        some(rhs) ⇒ chk_dec_scrut_root(rhs, pnames, subvars, let_env, f1)
+        none ⇒ none
+      }
+    }
+    AstTerm.FieldProj(b, _, _) ⇒ chk_dec_scrut_root(b, pnames, subvars, let_env, f1)
+    AstTerm.Call(cal, args, _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ {
+          if (cnm == "resolve_type" ∨ cnm == "ir_resolve_type") ∧ args.length == 2 {
+            return chk_dec_scrut_root(args[1].expr, pnames, subvars, let_env, f1)
+          }
+          none
+        }
+        none ⇒ none
+      }
+    }
+    _ ⇒ none
+  }
+}
+
+def chk_dec_bind_pat_subvars(
+  scrut   : AstTerm,
+  pat     : AstPat,
+  pnames  : List[String],
+  subvars : Map[String, String],
+  let_env : Map[String, AstTerm]
+) → Map[String, String] {
+  var out = subvars
+  match (scrut, pat) {
+    (AstTerm.Tuple(es, _), AstPat.Tuple(ps, _)) ⇒ {
+      let n = if es.length < ps.length then es.length else ps.length
+      for i in 0 .. n {
+        out = chk_dec_bind_pat_subvars(es[i], ps[i], pnames, out, let_env)
+      }
+      return out
+    }
+    _ ⇒ ()
+  }
+  match chk_dec_scrut_root(scrut, pnames, subvars, let_env, 6) {
+    some(rp) ⇒ {
+      for sv in chk_pat_structural_subvars(pat) {
+        out = Map.insert(out, sv, rp)
+      }
+      out
+    }
+    none ⇒ out
+  }
+}
+
+def chk_dec_bind_pat_arm_ctors(
+  scrut     : AstTerm,
+  pat       : AstPat,
+  pnames    : List[String],
+  subvars   : Map[String, String],
+  arm_ctors : Map[String, String],
+  let_env   : Map[String, AstTerm]
+) → Map[String, String] {
+  var out = arm_ctors
+  match (scrut, pat) {
+    (AstTerm.Tuple(es, _), AstPat.Tuple(ps, _)) ⇒ {
+      let n = if es.length < ps.length then es.length else ps.length
+      for i in 0 .. n {
+        out = chk_dec_bind_pat_arm_ctors(es[i], ps[i], pnames, subvars, out, let_env)
+      }
+      return out
+    }
+    _ ⇒ ()
+  }
+  match pat {
+    AstPat.Ctor(path, [], false, _) ⇒ {
+      if chk_str_split_char(path, 46).length ≥ 2 {
+        match chk_dec_scrut_root(scrut, pnames, subvars, let_env, 6) {
+          some(rp) ⇒ { out = Map.insert(out, rp, path) }
+          none ⇒ ()
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+  out
+}
+
+def chk_dec_is_subterm_of(
+  t       : AstTerm,
+  param   : String,
+  subvars : Map[String, String],
+  let_env : Map[String, AstTerm],
+  fuel    : Nat
+) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, _) ⇒ {
+      match Map.lookup(subvars, nm) {
+        some(rp) ⇒ {
+          if rp == param {
+            return true
+          }
+        }
+        none ⇒ ()
+      }
+      match Map.lookup(let_env, nm) {
+        some(rhs) ⇒ chk_dec_is_subterm_of(rhs, param, subvars, let_env, f1)
+        none ⇒ false
+      }
+    }
+    AstTerm.FieldProj(b, _, _) ⇒ chk_dec_is_subterm_of(b, param, subvars, let_env, f1)
+    AstTerm.Index(b, _, _) ⇒ chk_dec_is_subterm_of(b, param, subvars, let_env, f1)
+    AstTerm.Call(cal, args, _) ⇒ {
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ {
+          if (cnm == "resolve_type" ∨ cnm == "ir_resolve_type") ∧ args.length == 2 {
+            return chk_dec_is_subterm_of(args[1].expr, param, subvars, let_env, f1)
+          }
+          false
+        }
+        none ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_dec_stmt_always_returns(st : AstStmt) → Bool {
+  match st {
+    AstStmt.ReturnStmt(_, _) ⇒ true
+    AstStmt.IfStmt(_, t_ss, some(e_ss), _) ⇒
+      chk_dec_stmts_always_return(t_ss) ∧ chk_dec_stmts_always_return(e_ss)
+    _ ⇒ false
+  }
+}
+
+def chk_dec_stmts_always_return(ss : List[AstStmt]) → Bool {
+  ss.any(chk_dec_stmt_always_returns)
+}
+
+; Sound analysis of which `param.field` a helper `def` strictly advances on `true` / `Result.Ok` / return,
+; and which `param.field` it modifies.
+def chk_dec_body_adv_info(
+  defs     : Map[String, ChkDefInfo],
+  pnm      : String,
+  stmts    : List[AstStmt],
+  want_tag : Nat,
+  fuel     : Nat
+) → (List[String] × List[String])
+  decreases fuel
+{
+  if fuel == 0 {
+    return ([], [])
+  }
+  let f1 = fuel - 1
+  var adv : List[String] = []
+  var mod : List[String] = []
+  for st in stmts {
+    match st {
+      AstStmt.Assign(lv, op, rhs, _) ⇒ {
+        match chk_dec_field_key(lv) {
+          some(kf) ⇒ {
+            if chk_str_starts_with(kf, pnm ++ ".") {
+              let fld = chk_str_strip_prefix(kf, pnm ++ ".")
+              mod = chk_list_add_uniq(mod, fld)
+              let is_inc = (op == "=" ∧ chk_dec_is_strict_increase_add(lv, rhs)) ∨
+                           (op == "+=" ∧ chk_dec_is_pos_const(rhs))
+              if is_inc {
+                adv = chk_list_add_uniq(adv, fld)
+              } else {
+                adv = chk_list_remove(adv, fld)
+              }
+            }
+          }
+          none ⇒ ()
+        }
+      }
+      AstStmt.IfStmt(_, t_ss, e_opt, _) ⇒ {
+        let (ta, tm) = chk_dec_body_adv_info(defs, pnm, t_ss, want_tag, f1)
+        mod = chk_list_union(mod, tm)
+        if want_tag == 1 {
+          if chk_dec_stmts_return_bool(t_ss, true) ∧ ¬chk_dec_stmts_return_bool(t_ss, false) {
+            adv = chk_list_union(adv, ta)
+          }
+        } else if want_tag == 2 {
+          if chk_dec_stmts_return_ok(t_ss) ∧ ¬chk_dec_stmts_return_err(t_ss) {
+            adv = chk_list_union(adv, ta)
+          }
+        }
+        match e_opt {
+          some(e_ss) ⇒ {
+            let (ea, em) = chk_dec_body_adv_info(defs, pnm, e_ss, want_tag, f1)
+            mod = chk_list_union(mod, em)
+            if want_tag == 1 {
+              if chk_dec_stmts_return_bool(e_ss, true) ∧ ¬chk_dec_stmts_return_bool(e_ss, false) {
+                adv = chk_list_union(adv, ea)
+              }
+            } else if want_tag == 2 {
+              if chk_dec_stmts_return_ok(e_ss) ∧ ¬chk_dec_stmts_return_err(e_ss) {
+                adv = chk_list_union(adv, ea)
+              }
+            } else {
+              var both : List[String] = []
+              for f in ta {
+                if f ∈ ea { both = chk_list_add_uniq(both, f) }
+              }
+              adv = chk_list_union(adv, both)
+            }
+          }
+          none ⇒ ()
+        }
+      }
+      AstStmt.LetStmt(_, _, rhs, _) ⇒ {
+        let ca = chk_dec_expr_ok_adv_fields(defs, rhs, f1)
+        for kf in ca {
+          if chk_str_starts_with(kf, pnm ++ ".") {
+            adv = chk_list_add_uniq(adv, chk_str_strip_prefix(kf, pnm ++ "."))
+          }
+        }
+        let cm = chk_dec_expr_mod_fields(defs, rhs, f1)
+        for kf in cm {
+          if chk_str_starts_with(kf, pnm ++ ".") {
+            mod = chk_list_add_uniq(mod, chk_str_strip_prefix(kf, pnm ++ "."))
+          }
+        }
+      }
+      AstStmt.VarStmt(_, _, rhs, _) ⇒ {
+        let ca = chk_dec_expr_ok_adv_fields(defs, rhs, f1)
+        for kf in ca {
+          if chk_str_starts_with(kf, pnm ++ ".") {
+            adv = chk_list_add_uniq(adv, chk_str_strip_prefix(kf, pnm ++ "."))
+          }
+        }
+        let cm = chk_dec_expr_mod_fields(defs, rhs, f1)
+        for kf in cm {
+          if chk_str_starts_with(kf, pnm ++ ".") {
+            mod = chk_list_add_uniq(mod, chk_str_strip_prefix(kf, pnm ++ "."))
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  (adv, mod)
+}
+
+def chk_dec_call_adv_fields(
+  defs     : Map[String, ChkDefInfo],
+  cal      : AstTerm,
+  args     : List[AstArg],
+  want_tag : Nat,
+  fuel     : Nat
+) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return [] }
+  let f1 = fuel - 1
+  let cnm = match chk_term_head_name(cal) { some(n) ⇒ n, none ⇒ return [] }
+  let di = match Map.lookup(defs, cnm) { some(d) ⇒ d, none ⇒ return [] }
+  var out : List[String] = []
+  let n = if args.length < di.params.length then args.length else di.params.length
+  for i in 0 .. n {
+    if args[i].is_mut ∧ di.params[i].mode == AstParamMode.Mut {
+      match chk_extract_place_path(args[i].expr) {
+        some(pp) ⇒ {
+          let (adv_flds, _) = chk_dec_body_adv_info(defs, di.params[i].name, di.body, want_tag, f1)
+          for fld in adv_flds {
+            out = chk_list_add_uniq(out, pp.root ++ "." ++ fld)
+          }
+        }
+        none ⇒ ()
+      }
+    }
+  }
+  out
+}
+
+def chk_dec_cond_pos_adv_fields(
+  defs : Map[String, ChkDefInfo],
+  t    : AstTerm,
+  fuel : Nat
+) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return [] }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Binary("∧", l, r, _) ⇒
+      chk_list_union(chk_dec_cond_pos_adv_fields(defs, l, f1), chk_dec_cond_pos_adv_fields(defs, r, f1))
+    AstTerm.Call(cal, args, _) ⇒ chk_dec_call_adv_fields(defs, cal, args, 1, f1)
+    _ ⇒ []
+  }
+}
+
+def chk_dec_expr_ok_adv_fields(
+  defs : Map[String, ChkDefInfo],
+  t    : AstTerm,
+  fuel : Nat
+) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return [] }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Call(cal, args, _) ⇒ {
+      let ok_a = chk_dec_call_adv_fields(defs, cal, args, 2, f1)
+      let un_a = chk_dec_call_adv_fields(defs, cal, args, 0, f1)
+      chk_list_union(ok_a, un_a)
+    }
+    AstTerm.MatchExpr(scrut, arms, _) ⇒ {
+      var err_exits = false
+      for arm in arms {
+        for pat in arm.pats {
+          match pat {
+            AstPat.Ctor(pnm, _, _, _) ⇒ {
+              if pnm == "Result.Err" ∨ pnm == "Err" ∨ pnm == "none" ∨ pnm == "Option.none" {
+                match arm.body_stmts {
+                  some(ss) ⇒ { if chk_dec_stmts_always_return(ss) { err_exits = true } }
+                  none ⇒ ()
+                }
+                match arm.body_term {
+                  some(AstTerm.WithExpr([], ss, _)) ⇒ { if chk_dec_stmts_always_return(ss) { err_exits = true } }
+                  _ ⇒ ()
+                }
+              }
+            }
+            _ ⇒ ()
+          }
+        }
+      }
+      if err_exits then chk_dec_expr_ok_adv_fields(defs, scrut, f1) else []
+    }
+    _ ⇒ []
+  }
+}
+
+def chk_dec_expr_mod_fields(
+  defs : Map[String, ChkDefInfo],
+  t    : AstTerm,
+  fuel : Nat
+) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return [] }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Call(cal, args, _) ⇒ {
+      var out : List[String] = []
+      match chk_term_head_name(cal) {
+        some(cnm) ⇒ {
+          match Map.lookup(defs, cnm) {
+            some(di) ⇒ {
+              let n = if args.length < di.params.length then args.length else di.params.length
+              for i in 0 .. n {
+                if args[i].is_mut ∧ di.params[i].mode == AstParamMode.Mut {
+                  match chk_extract_place_path(args[i].expr) {
+                    some(pp) ⇒ {
+                      let (_, mod_flds) = chk_dec_body_adv_info(defs, di.params[i].name, di.body, 0, f1)
+                      for fld in mod_flds {
+                        out = chk_list_add_uniq(out, pp.root ++ "." ++ fld)
+                      }
+                    }
+                    none ⇒ ()
+                  }
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+        none ⇒ ()
+      }
+      out
+    }
+    AstTerm.MatchExpr(scrut, _, _) ⇒ chk_dec_expr_mod_fields(defs, scrut, f1)
+    _ ⇒ []
+  }
+}
+
+def chk_dec_collect_term(
+  defs      : Map[String, ChkDefInfo],
+  owner     : String,
+  pnames    : List[String],
+  guards    : List[AstTerm],
+  subvars   : Map[String, String],
+  arm_ctors : Map[String, String],
+  let_env   : Map[String, AstTerm],
+  mut_adv   : List[String],
+  mut_mod   : List[String],
+  t         : AstTerm
+) → List[ChkRecCallSite] {
+  match t {
+    AstTerm.Unary(_, x, _) ⇒
+      chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, x)
+    AstTerm.Binary(op, l, r, _) ⇒ {
+      let c1 = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, l)
+      let g2 = if op == "∧" then guards ++ [l]
+               else if op == "∨" then guards ++ [AstTerm.Unary("¬", l, ast_term_span(l))]
+               else guards
+      let ma2 = if op == "∧" then chk_list_union(mut_adv, chk_dec_cond_pos_adv_fields(defs, l, 4))
+                else mut_adv
+      let c2 = chk_dec_collect_term(defs, owner, pnames, g2, subvars, arm_ctors, let_env, ma2, mut_mod, r)
+      c1 ++ c2
+    }
+    AstTerm.Ternary(c, a, b, sp) ⇒ {
+      let cc = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, c)
+      let ma_t = chk_list_union(mut_adv, chk_dec_cond_pos_adv_fields(defs, c, 4))
+      let ca = chk_dec_collect_term(defs, owner, pnames, guards ++ [c], subvars, arm_ctors, let_env, ma_t, mut_mod, a)
+      let cb = chk_dec_collect_term(defs, owner, pnames, guards ++ [AstTerm.Unary("¬", c, sp)], subvars, arm_ctors, let_env, mut_adv, mut_mod, b)
+      cc ++ ca ++ cb
+    }
+    AstTerm.IfExpr(c, a, b, sp) ⇒ {
+      let cc = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, c)
+      let ma_t = chk_list_union(mut_adv, chk_dec_cond_pos_adv_fields(defs, c, 4))
+      let ca = chk_dec_collect_term(defs, owner, pnames, guards ++ [c], subvars, arm_ctors, let_env, ma_t, mut_mod, a)
+      let cb = chk_dec_collect_term(defs, owner, pnames, guards ++ [AstTerm.Unary("¬", c, sp)], subvars, arm_ctors, let_env, mut_adv, mut_mod, b)
+      cc ++ ca ++ cb
+    }
+    AstTerm.LetExpr(pat, _, val_t, body, _) ⇒ {
+      let cv = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, val_t)
+      var le2 = let_env
+      match pat {
+        AstPat.Ctor(nm, [], false, _) ⇒ { le2 = Map.insert(le2, nm, val_t) }
+        _ ⇒ ()
+      }
+      let ma2 = chk_list_union(mut_adv, chk_dec_expr_ok_adv_fields(defs, val_t, 4))
+      let mm2 = chk_list_union(mut_mod, chk_dec_expr_mod_fields(defs, val_t, 4))
+      let cb = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, le2, ma2, mm2, body)
+      cv ++ cb
+    }
+    AstTerm.MatchExpr(scrut, arms, _) ⇒ {
+      var out = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, scrut)
+      let scr_ok_adv = chk_dec_expr_ok_adv_fields(defs, scrut, 4)
+      let mm2 = chk_list_union(mut_mod, chk_dec_expr_mod_fields(defs, scrut, 4))
+      for arm in arms {
+        var sv2 = subvars
+        var ac2 = arm_ctors
+        var is_ok_arm = false
+        for pat in arm.pats {
+          sv2 = chk_dec_bind_pat_subvars(scrut, pat, pnames, sv2, let_env)
+          ac2 = chk_dec_bind_pat_arm_ctors(scrut, pat, pnames, subvars, ac2, let_env)
+          match pat {
+            AstPat.Ctor(pnm, _, _, _) ⇒ {
+              if pnm == "Result.Ok" ∨ pnm == "Ok" ∨ pnm == "some" ∨ pnm == "Option.some" {
+                is_ok_arm = true
+              }
+            }
+            _ ⇒ ()
+          }
+        }
+        let ma_arm = if is_ok_arm then chk_list_union(mut_adv, scr_ok_adv) else mut_adv
+        match arm.body_term {
+          some(bt) ⇒ { out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, sv2, ac2, let_env, ma_arm, mm2, bt) }
+          none ⇒ ()
+        }
+        match arm.body_stmts {
+          some(ss) ⇒ { out = out ++ chk_dec_collect_stmts(defs, owner, pnames, guards, sv2, ac2, let_env, ma_arm, mm2, ss) }
+          none ⇒ ()
+        }
+      }
+      out
+    }
+    AstTerm.FunExpr(_, body, _) ⇒
+      chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, body)
+    AstTerm.WithExpr(hs, bs, _) ⇒ {
+      var out : List[ChkRecCallSite] = []
+      for h in hs {
+        for a in h.args {
+          out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, a.expr)
+        }
+      }
+      out ++ chk_dec_collect_stmts(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, bs)
+    }
+    AstTerm.FieldProj(b, _, _) ⇒
+      chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, b)
+    AstTerm.Index(b, xs, _) ⇒ {
+      var out = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, b)
+      for x in xs {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, x)
+      }
+      out
+    }
+    AstTerm.Call(callee, args, sp) ⇒ {
+      var out = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, callee)
+      var elem_root_opt : Option[String] = none
+      match callee {
+        AstTerm.FieldProj(base_e, meth, _) ⇒ {
+          if meth ∈ ["all", "any", "map", "filter", "foldl"] {
+            elem_root_opt = chk_dec_scrut_root(base_e, pnames, subvars, let_env, 6)
+          }
+        }
+        _ ⇒ ()
+      }
+      match elem_root_opt {
+        none ⇒ {
+          for a0 in args {
+            match a0.expr {
+              AstTerm.FunExpr(_, _, _) ⇒ ()
+              _ ⇒ {
+                match elem_root_opt {
+                  none ⇒ {
+                    elem_root_opt = chk_dec_scrut_root(a0.expr, pnames, subvars, let_env, 6)
+                  }
+                  some(_) ⇒ ()
+                }
+              }
+            }
+          }
+        }
+        some(_) ⇒ ()
+      }
+      for a in args {
+        match (elem_root_opt, a.expr) {
+          (some(rp), AstTerm.FunExpr(fps, fbody, _)) ⇒ {
+            var sv2 = subvars
+            for fp in fps {
+              sv2 = Map.insert(sv2, fp.1, rp)
+            }
+            out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, sv2, arm_ctors, let_env, mut_adv, mut_mod, fbody)
+          }
+          _ ⇒ {
+            out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, a.expr)
+          }
+        }
+      }
+      match chk_term_head_name(callee) {
+        some(cnm) ⇒ {
+          if cnm == owner {
+            out = out ++ [ChkRecCallSite {
+              args      := args,
+              guards    := guards,
+              subvars   := subvars,
+              arm_ctors := arm_ctors,
+              let_env   := let_env,
+              mut_adv   := mut_adv,
+              mut_mod   := mut_mod,
+              span      := sp
+            }]
+          }
+        }
+        none ⇒ ()
+      }
+      out
+    }
+    AstTerm.Record(_, fs, _) ⇒ {
+      var out : List[ChkRecCallSite] = []
+      for pr in fs {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, pr.2)
+      }
+      out
+    }
+    AstTerm.RecordUpdate(b, fs, _) ⇒ {
+      var out = chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, b)
+      for pr in fs {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, pr.2)
+      }
+      out
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      var out : List[ChkRecCallSite] = []
+      for e in es {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, e)
+      }
+      out
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var out : List[ChkRecCallSite] = []
+      for e in es {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, e)
+      }
+      out
+    }
+    AstTerm.VecLit(es, _) ⇒ {
+      var out : List[ChkRecCallSite] = []
+      for e in es {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, e)
+      }
+      out
+    }
+    AstTerm.Jux(f, a, _) ⇒
+      chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, f) ++
+      chk_dec_collect_term(defs, owner, pnames, guards, subvars, arm_ctors, let_env, mut_adv, mut_mod, a)
+    _ ⇒ []
+  }
+}
+
+def chk_dec_collect_stmts(
+  defs      : Map[String, ChkDefInfo],
+  owner     : String,
+  pnames    : List[String],
+  guards0   : List[AstTerm],
+  subvars   : Map[String, String],
+  arm_ctors : Map[String, String],
+  let0      : Map[String, AstTerm],
+  mut0      : List[String],
+  mod0      : List[String],
+  stmts     : List[AstStmt]
+) → List[ChkRecCallSite] {
+  var out : List[ChkRecCallSite] = []
+  var gs = guards0
+  var le = let0
+  var ma = mut0
+  var mm = mod0
+  for st in stmts {
+    match st {
+      AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, rhs)
+        ma = chk_list_union(ma, chk_dec_expr_ok_adv_fields(defs, rhs, 4))
+        mm = chk_list_union(mm, chk_dec_expr_mod_fields(defs, rhs, 4))
+        match pat {
+          AstPat.Ctor(nm, [], false, _) ⇒ { le = Map.insert(le, nm, rhs) }
+          _ ⇒ ()
+        }
+      }
+      AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, rhs)
+        ma = chk_list_union(ma, chk_dec_expr_ok_adv_fields(defs, rhs, 4))
+        mm = chk_list_union(mm, chk_dec_expr_mod_fields(defs, rhs, 4))
+        le = Map.remove(le, nm)
+      }
+      AstStmt.Assign(lv, op, rhs, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, lv)
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, rhs)
+        match chk_dec_field_key(lv) {
+          some(kf) ⇒ {
+            mm = chk_list_add_uniq(mm, kf)
+            let is_inc = (op == "=" ∧ chk_dec_is_strict_increase_add(lv, rhs)) ∨
+                         (op == "+=" ∧ chk_dec_is_pos_const(rhs))
+            if is_inc {
+              ma = chk_list_add_uniq(ma, kf)
+            } else {
+              ma = chk_list_remove(ma, kf)
+            }
+          }
+          none ⇒ ()
+        }
+        match chk_extract_place_path(lv) {
+          some(pp) ⇒ {
+            le = Map.remove(le, pp.root)
+          }
+          none ⇒ ()
+        }
+      }
+      AstStmt.IfStmt(cond, t_ss, e_opt, sp) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, cond)
+        let ma_then = chk_list_union(ma, chk_dec_cond_pos_adv_fields(defs, cond, 4))
+        let mm_then = chk_list_union(mm, chk_dec_expr_mod_fields(defs, cond, 4))
+        out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs ++ [cond], subvars, arm_ctors, le, ma_then, mm_then, t_ss)
+        match e_opt {
+          some(e_ss) ⇒ {
+            out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs ++ [AstTerm.Unary("¬", cond, sp)], subvars, arm_ctors, le, ma, mm, e_ss)
+          }
+          none ⇒ {
+            if chk_dec_stmts_always_return(t_ss) {
+              gs = gs ++ [AstTerm.Unary("¬", cond, sp)]
+            }
+          }
+        }
+      }
+      AstStmt.WhileStmt(cond, _, _, body, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, cond)
+        out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs ++ [cond], subvars, arm_ctors, le, ma, mm, body)
+      }
+      AstStmt.ForStmt(bn, iter, _, body, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, iter)
+        var sv2 = subvars
+        match chk_dec_scrut_root(iter, pnames, subvars, le, 6) {
+          some(rp) ⇒ { sv2 = Map.insert(sv2, bn, rp) }
+          none ⇒ ()
+        }
+        out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs, sv2, arm_ctors, le, ma, mm, body)
+      }
+      AstStmt.MatchStmt(scrut, arms, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, scrut)
+        let scr_ok_adv = chk_dec_expr_ok_adv_fields(defs, scrut, 4)
+        let mm_arm = chk_list_union(mm, chk_dec_expr_mod_fields(defs, scrut, 4))
+        for arm in arms {
+          var sv2 = subvars
+          var ac2 = arm_ctors
+          var is_ok_arm = false
+          for pat in arm.pats {
+            sv2 = chk_dec_bind_pat_subvars(scrut, pat, pnames, sv2, le)
+            ac2 = chk_dec_bind_pat_arm_ctors(scrut, pat, pnames, subvars, ac2, le)
+            match pat {
+              AstPat.Ctor(pnm, _, _, _) ⇒ {
+                if pnm == "Result.Ok" ∨ pnm == "Ok" ∨ pnm == "some" ∨ pnm == "Option.some" {
+                  is_ok_arm = true
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+          let ma_arm = if is_ok_arm then chk_list_union(ma, scr_ok_adv) else ma
+          match arm.body_term {
+            some(bt) ⇒ { out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, sv2, ac2, le, ma_arm, mm_arm, bt) }
+            none ⇒ ()
+          }
+          match arm.body_stmts {
+            some(ss) ⇒ { out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs, sv2, ac2, le, ma_arm, mm_arm, ss) }
+            none ⇒ ()
+          }
+        }
+      }
+      AstStmt.ShellWith(hs, body, catch_opt, _) ⇒ {
+        for h in hs {
+          for a in h.args {
+            out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, a.expr)
+          }
+        }
+        out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, body)
+        match catch_opt {
+          some(ct) ⇒ { out = out ++ chk_dec_collect_stmts(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, ct.body) }
+          none ⇒ ()
+        }
+      }
+      AstStmt.ReturnStmt(some(v), _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, v)
+      }
+      AstStmt.ExprStmt(e, _) ⇒ {
+        out = out ++ chk_dec_collect_term(defs, owner, pnames, gs, subvars, arm_ctors, le, ma, mm, e)
+        ma = chk_list_union(ma, chk_dec_expr_ok_adv_fields(defs, e, 4))
+        mm = chk_list_union(mm, chk_dec_expr_mod_fields(defs, e, 4))
+      }
+      _ ⇒ ()
+    }
+  }
+  out
+}
+
+def chk_dec_flatten_guard(g : AstTerm, fuel : Nat) → List[AstTerm]
+  decreases fuel
+{
+  if fuel == 0 {
+    return [g]
+  }
+  let f1 = fuel - 1
+  match g {
+    AstTerm.Binary("∧", a, b, _) ⇒
+      chk_dec_flatten_guard(a, f1) ++ chk_dec_flatten_guard(b, f1)
+    AstTerm.Unary(uop, inner, sp) ⇒ {
+      if uop == "¬" ∨ uop == "!" {
+        match inner {
+          AstTerm.Binary("∨", a, b, _) ⇒
+            chk_dec_flatten_guard(AstTerm.Unary("¬", a, sp), f1) ++
+            chk_dec_flatten_guard(AstTerm.Unary("¬", b, sp), f1)
+          AstTerm.Binary("==", a, b, bsp) ⇒ [AstTerm.Binary("≠", a, b, bsp)]
+          AstTerm.Binary("≠", a, b, bsp)  ⇒ [AstTerm.Binary("==", a, b, bsp)]
+          AstTerm.Binary("≥", a, b, bsp)  ⇒ [AstTerm.Binary("<", a, b, bsp)]
+          AstTerm.Binary(">", a, b, bsp)  ⇒ [AstTerm.Binary("≤", a, b, bsp)]
+          AstTerm.Binary("≤", a, b, bsp)  ⇒ [AstTerm.Binary(">", a, b, bsp)]
+          AstTerm.Binary("<", a, b, bsp)  ⇒ [AstTerm.Binary("≥", a, b, bsp)]
+          AstTerm.Unary(u2, inn2, _) ⇒ {
+            if u2 == "¬" ∨ u2 == "!" then chk_dec_flatten_guard(inn2, f1) else [g]
+          }
+          _ ⇒ [g]
+        }
+      } else {
+        [g]
+      }
+    }
+    _ ⇒ [g]
+  }
+}
+
+def chk_dec_guards_imply_pos(gs : List[AstTerm], x : AstTerm) → Bool {
+  for g in gs {
+    match g {
+      AstTerm.Binary("≠", a, b, _) ⇒ {
+        if (chk_dec_term_eq(a, x) ∧ chk_dec_nat_const(b) == some(0)) ∨
+           (chk_dec_term_eq(b, x) ∧ chk_dec_nat_const(a) == some(0)) {
+          return true
+        }
+      }
+      AstTerm.Binary(">", a, b, _) ⇒ {
+        if chk_dec_term_eq(a, x) ∧ chk_dec_nat_const(b) == some(0) {
+          return true
+        }
+      }
+      AstTerm.Binary("<", a, b, _) ⇒ {
+        if chk_dec_term_eq(b, x) ∧ chk_dec_nat_const(a) == some(0) {
+          return true
+        }
+      }
+      AstTerm.Binary("≥", a, b, _) ⇒ {
+        if chk_dec_term_eq(a, x) {
+          match chk_dec_nat_const(b) {
+            some(k) ⇒ if k ≥ 1 { return true }
+            none ⇒ ()
+          }
+        }
+      }
+      AstTerm.Binary("≤", a, b, _) ⇒ {
+        if chk_dec_term_eq(b, x) {
+          match chk_dec_nat_const(a) {
+            some(k) ⇒ if k ≥ 1 { return true }
+            none ⇒ ()
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
+def chk_dec_guards_imply_lt(gs : List[AstTerm], lo : AstTerm, hi : AstTerm) → Bool {
+  for g in gs {
+    match g {
+      AstTerm.Binary("<", a, b, _) ⇒ {
+        if chk_dec_term_eq(a, lo) ∧ chk_dec_term_eq(b, hi) {
+          return true
+        }
+        match a {
+          AstTerm.Binary("+", al, _, _) ⇒ {
+            if chk_dec_term_eq(al, lo) ∧ chk_dec_term_eq(b, hi) {
+              return true
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+      AstTerm.Binary(">", a, b, _) ⇒ {
+        if chk_dec_term_eq(a, hi) ∧ chk_dec_term_eq(b, lo) {
+          return true
+        }
+        match b {
+          AstTerm.Binary("+", bl, _, _) ⇒ {
+            if chk_dec_term_eq(bl, lo) ∧ chk_dec_term_eq(a, hi) {
+              return true
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
+def chk_dec_is_nat_decrease(x : AstTerm, arg : AstTerm, gs : List[AstTerm]) → Bool {
+  match arg {
+    AstTerm.Binary("-", l, r, _) ⇒ {
+      if chk_dec_term_eq(l, x) {
+        match chk_dec_nat_const(r) {
+          some(k) ⇒ {
+            if k ≥ 1 ∧ chk_dec_guards_imply_pos(gs, x) {
+              return true
+            }
+          }
+          none ⇒ ()
+        }
+      }
+      false
+    }
+    AstTerm.Binary("/", l, r, _) ⇒ {
+      if chk_dec_term_eq(l, x) {
+        match chk_dec_nat_const(r) {
+          some(d) ⇒ {
+            if d ≥ 2 ∧ chk_dec_guards_imply_pos(gs, x) {
+              return true
+            }
+          }
+          none ⇒ ()
+        }
+      }
+      false
+    }
+    AstTerm.Binary("mod", _, r, _) ⇒ chk_dec_term_eq(r, x) ∧ chk_dec_guards_imply_pos(gs, x)
+    _ ⇒ false
+  }
+}
+
+def chk_dec_is_strict_increase(x : AstTerm, arg : AstTerm, gs : List[AstTerm], is_nat_x : Bool) → Bool {
+  if chk_dec_is_strict_increase_add(x, arg) {
+    return true
+  }
+  if is_nat_x ∧ chk_dec_guards_imply_pos(gs, x) {
+    match arg {
+      AstTerm.Binary("*", l, r, _) ⇒ {
+        if chk_dec_term_eq(l, x) {
+          match chk_dec_nat_const(r) {
+            some(d) ⇒ return d ≥ 2
+            none ⇒ ()
+          }
+        }
+        if chk_dec_term_eq(r, x) {
+          match chk_dec_nat_const(l) {
+            some(d) ⇒ return d ≥ 2
+            none ⇒ ()
+          }
+        }
+        false
+      }
+      _ ⇒ false
+    }
+  } else {
+    false
+  }
+}
+
+def chk_dec_extract_diff_pair(dm : AstTerm) → Option[(AstTerm × AstTerm)] {
+  match dm {
+    AstTerm.IfExpr(_, AstTerm.Binary("-", hi, lo, _), AstTerm.IntLit("0", _), _) ⇒ some((hi, lo))
+    AstTerm.Binary("-", hi, lo, _) ⇒ some((hi, lo))
+    _ ⇒ none
+  }
+}
+
+def chk_dec_find_param_idx(params : List[AstParam], nm : String) → Option[Nat] {
+  for i in 0 .. params.length {
+    if params[i].name == nm {
+      return some(i)
+    }
+  }
+  none
+}
+
+def chk_dec_qualified_ctor_term(t : AstTerm) → Option[String] {
+  match t {
+    AstTerm.FieldProj(AstTerm.Ident(ty_nm, _), ctor_nm, _) ⇒ some(ty_nm ++ "." ++ ctor_nm)
+    AstTerm.Path(ps, _) ⇒ if ps.length ≥ 2 then some(ast_str_join(ps, ".")) else none
+    _ ⇒ none
+  }
+}
+
+def chk_dec_ctor_path_acyclic(
+  edges   : Map[String, List[String]],
+  cur     : String,
+  visited : List[String],
+  fuel    : Nat
+) → Bool
+  decreases fuel
+{
+  if cur ∈ visited {
+    return false
+  }
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match Map.lookup(edges, cur) {
+    none ⇒ true
+    some(nexts) ⇒ {
+      let vis2 = cur :: visited
+      for nxt in nexts {
+        if ¬chk_dec_ctor_path_acyclic(edges, nxt, vis2, f1) {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+def chk_dec_build_ctor_edges(
+  params : List[AstParam],
+  dm     : AstTerm,
+  sites  : List[ChkRecCallSite]
+) → Map[String, List[String]] {
+  var edges : Map[String, List[String]] = Map.empty[String, List[String]]
+  let pnm_opt : Option[String] = match dm {
+    AstTerm.Ident(pnm, _) ⇒ some(pnm)
+    AstTerm.Call(_, rargs, _) ⇒ {
+      if rargs.length == 1 {
+        match rargs[0].expr {
+          AstTerm.Ident(pnm, _) ⇒ some(pnm)
+          _ ⇒ none
+        }
+      } else {
+        none
+      }
+    }
+    _ ⇒ none
+  }
+  let pnm = match pnm_opt { some(nm) ⇒ nm, none ⇒ return edges }
+  let idx = match chk_dec_find_param_idx(params, pnm) { some(i) ⇒ i, none ⇒ return edges }
+  for rc in sites {
+    match Map.lookup(rc.arm_ctors, pnm) {
+      some(c_src) ⇒ {
+        if idx < rc.args.length {
+          let a_i = chk_dec_resolve_let(rc.let_env, rc.args[idx].expr, 6)
+          let prev = match Map.lookup(edges, c_src) { some(xs) ⇒ xs, none ⇒ [] }
+          match chk_dec_qualified_ctor_term(a_i) {
+            some(c_dst) ⇒ {
+              edges = Map.insert(edges, c_src, chk_list_add_uniq(prev, c_dst))
+            }
+            none ⇒ {
+              edges = Map.insert(edges, c_src, chk_list_add_uniq(prev, c_src))
+            }
+          }
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  edges
+}
+
+def chk_dec_def_checks_lt_bound(
+  defs   : Map[String, ChkDefInfo],
+  cnm    : String,
+  parg   : AstTerm,
+  lo_fld : String,
+  hi     : AstTerm,
+  neg    : Bool,
+  fuel   : Nat
+) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  let di = match Map.lookup(defs, cnm) { some(d) ⇒ d, none ⇒ return false }
+  if di.params.length == 0 { return false }
+  let p0 = di.params[0].name
+  ; Extract the inner expression of a single-expression or if-else Bool/Result helper
+  let hi_in = match chk_dec_field_key(parg) {
+    some(_) ⇒ hi
+    none ⇒ match parg {
+      AstTerm.Ident(anm, _) ⇒ chk_dec_subst_params([AstParam { mode := AstParamMode.Plain, name := anm, ty := AstTerm.Ident("Unit", span_zero("")), bundle_opt := none, span := span_zero("") }], [AstArg { is_mut := false, expr := AstTerm.Ident(p0, span_zero("")), span := span_zero("") }], hi, 4)
+      _ ⇒ hi
+    }
+  }
+  let lo_in = AstTerm.FieldProj(AstTerm.Ident(p0, span_zero("")), lo_fld, span_zero(""))
+  var body_le : Map[String, AstTerm] = Map.empty[String, AstTerm]
+  for st in di.body {
+    match st {
+      AstStmt.LetStmt(AstPat.Ctor(lnm, [], false, _), _, rhs, _) ⇒ {
+        body_le = Map.insert(body_le, lnm, rhs)
+      }
+      AstStmt.IfStmt(cond, t_ss, _, _) ⇒ {
+        if ¬neg ∧ (chk_dec_stmts_return_bool(t_ss, true) ∨ chk_dec_stmts_return_ok(t_ss)) {
+          let fg = chk_dec_flatten_guard(chk_dec_resolve_let(body_le, cond, 4), 4)
+          if chk_dec_guards_imply_lt(fg, lo_in, hi_in) { return true }
+          for g in fg {
+            match g {
+              AstTerm.Call(cc, cargs, _) ⇒ {
+                if cargs.length ≥ 1 {
+                  match chk_term_head_name(cc) {
+                    some(sub_nm) ⇒ if chk_dec_def_checks_lt_bound(defs, sub_nm, cargs[0].expr, lo_fld, hi_in, false, f1) { return true }
+                    none ⇒ ()
+                  }
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+        }
+      }
+      AstStmt.ExprStmt(e, _) ⇒ {
+        let re = chk_dec_resolve_let(body_le, e, 4)
+        let fg = if neg then chk_dec_flatten_guard(AstTerm.Unary("¬", re, span_zero("")), 4)
+                 else chk_dec_flatten_guard(re, 4)
+        if chk_dec_guards_imply_lt(fg, lo_in, hi_in) { return true }
+        for g in fg {
+          match g {
+            AstTerm.Call(cc, cargs, _) ⇒ {
+              if ¬neg ∧ cargs.length ≥ 1 {
+                match chk_term_head_name(cc) {
+                  some(sub_nm) ⇒ if chk_dec_def_checks_lt_bound(defs, sub_nm, cargs[0].expr, lo_fld, hi_in, false, f1) { return true }
+                  none ⇒ ()
+                }
+              }
+            }
+            _ ⇒ ()
+          }
+        }
+      }
+      AstStmt.ReturnStmt(some(e), _) ⇒ {
+        let re = chk_dec_resolve_let(body_le, e, 4)
+        let fg = if neg then chk_dec_flatten_guard(AstTerm.Unary("¬", re, span_zero("")), 4)
+                 else chk_dec_flatten_guard(re, 4)
+        if chk_dec_guards_imply_lt(fg, lo_in, hi_in) { return true }
+      }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
+def chk_dec_guards_imply_bound(
+  defs : Map[String, ChkDefInfo],
+  gs   : List[AstTerm],
+  lo   : AstTerm,
+  hi   : AstTerm
+) → Bool {
+  if chk_dec_guards_imply_lt(gs, lo, hi) {
+    return true
+  }
+  let (lo_root, lo_fld) = match lo {
+    AstTerm.FieldProj(AstTerm.Ident(r, _), f, _) ⇒ (r, f)
+    _ ⇒ return false
+  }
+  for g in gs {
+    match g {
+      AstTerm.Call(cal, args, _) ⇒ {
+        if args.length ≥ 1 {
+          match chk_extract_place_path(args[0].expr) {
+            some(pp) ⇒ {
+              if pp.root == lo_root {
+                match chk_term_head_name(cal) {
+                  some(cnm) ⇒ if chk_dec_def_checks_lt_bound(defs, cnm, args[0].expr, lo_fld, hi, false, 4) { return true }
+                  none ⇒ ()
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      AstTerm.Unary(uop, AstTerm.Call(cal, args, _), _) ⇒ {
+        if (uop == "¬" ∨ uop == "!") ∧ args.length ≥ 1 {
+          match chk_extract_place_path(args[0].expr) {
+            some(pp) ⇒ {
+              if pp.root == lo_root {
+                match chk_term_head_name(cal) {
+                  some(cnm) ⇒ if chk_dec_def_checks_lt_bound(defs, cnm, args[0].expr, lo_fld, hi, true, 4) { return true }
+                  none ⇒ ()
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
+def chk_dec_verify_site(
+  defs       : Map[String, ChkDefInfo],
+  params     : List[AstParam],
+  dm         : AstTerm,
+  rc         : ChkRecCallSite,
+  init_hyps  : List[AstTerm],
+  ctor_edges : Map[String, List[String]]
+) → Option[(List[AstTerm] × AstTerm)] {
+  var flat_gs : List[AstTerm] = []
+  for h in init_hyps ++ rc.guards {
+    flat_gs = flat_gs ++ chk_dec_flatten_guard(h, 8)
+  }
+  let res_args = rc.args.map(fun (a : AstArg) ⇒ AstArg {
+    is_mut := a.is_mut,
+    expr   := chk_dec_resolve_let(rc.let_env, a.expr, 6),
+    span   := a.span
+  })
+  let dm_call = chk_dec_subst_params(params, res_args, dm, 8)
+  let dm_is_nat = chk_dec_is_nat_measure(defs, params, dm)
+
+  ; 0. Direct explicit guard `dm_call < dm` (ONLY sound when `dm` is well-founded Nat-valued!)
+  if dm_is_nat ∧ chk_dec_guards_imply_lt(flat_gs, dm_call, dm) {
+    return none
+  }
+
+  ; 1. Upper-minus-lower difference `if hi > lo then hi - lo else 0` or `hi - lo`
+  match chk_dec_extract_diff_pair(dm) {
+    some((hi, lo)) ⇒ {
+      let hi_c = chk_dec_subst_params(params, res_args, hi, 8)
+      let lo_c = chk_dec_subst_params(params, res_args, lo, 8)
+      let lo_is_nat = chk_dec_is_nat_measure(defs, params, lo)
+      if chk_dec_term_eq(hi_c, hi) ∧ chk_dec_is_strict_increase(lo, lo_c, flat_gs, lo_is_nat) ∧
+         chk_dec_guards_imply_lt(flat_gs, lo, hi) {
+        return none
+      }
+      ; Mutable state position strictly advancing on exact `lo` field (`p.pos`), with `hi` unmodified AND `lo < hi` guarded!
+      match chk_dec_field_key(lo) {
+        some(lo_kf) ⇒ {
+          let hi_untouched = match chk_dec_hi_field_key(hi) {
+            some(hi_kf) ⇒ ¬(hi_kf ∈ rc.mut_mod) ∧ ¬(hi_kf ∈ rc.mut_adv)
+            none ⇒ true
+          }
+          if (lo_kf ∈ rc.mut_adv) ∧ hi_untouched ∧ chk_dec_guards_imply_bound(defs, flat_gs, lo, hi) {
+            return none
+          }
+        }
+        none ⇒ ()
+      }
+    }
+    none ⇒ ()
+  }
+
+  ; 2. Direct parameter measure `decreases p` (Nat decrease OR structural ADT/List subterm)
+  match dm {
+    AstTerm.Ident(pnm, _) ⇒ {
+      match chk_dec_find_param_idx(params, pnm) {
+        some(idx) ⇒ {
+          if idx < res_args.length {
+            let a_i = res_args[idx].expr
+            let is_nat_p = chk_dec_is_nat_param(params, pnm)
+            if is_nat_p ∧ chk_dec_is_nat_decrease(dm, a_i, flat_gs) {
+              return none
+            }
+            if chk_dec_is_subterm_of(a_i, pnm, rc.subvars, rc.let_env, 6) {
+              return none
+            }
+            match (Map.lookup(rc.arm_ctors, pnm), chk_dec_qualified_ctor_term(a_i)) {
+              (some(c_src), some(c_dst)) ⇒ {
+                if chk_dec_ctor_path_acyclic(ctor_edges, c_dst, [c_src], 16) {
+                  return none
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+        }
+        none ⇒ ()
+      }
+    }
+    ; 3. Length measure `decreases xs.length`
+    AstTerm.FieldProj(AstTerm.Ident(pnm, _), "length", _) ⇒ {
+      match chk_dec_find_param_idx(params, pnm) {
+        some(idx) ⇒ {
+          if idx < res_args.length {
+            let a_i = res_args[idx].expr
+            if chk_dec_is_subterm_of(a_i, pnm, rc.subvars, rc.let_env, 6) {
+              return none
+            }
+            match a_i {
+              AstTerm.Call(AstTerm.FieldProj(AstTerm.Ident(bnm, _), "slice", _), sargs, _) ⇒ {
+                if bnm == pnm ∧ sargs.length == 2 {
+                  match chk_dec_nat_const(sargs[0].expr) {
+                    some(k) ⇒ {
+                      if k ≥ 1 ∧ chk_dec_guards_imply_pos(flat_gs, dm) {
+                        return none
+                      }
+                    }
+                    none ⇒ ()
+                  }
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+        }
+        none ⇒ ()
+      }
+    }
+    ; 4. Rank-function measure `decreases type_rank(ty)` / `arch_expr_rank(e)` / `rule_rank(r)` / etc.
+    AstTerm.Call(_, rargs, _) ⇒ {
+      if rargs.length == 1 {
+        match rargs[0].expr {
+          AstTerm.Ident(pnm, _) ⇒ {
+            match chk_dec_find_param_idx(params, pnm) {
+              some(idx) ⇒ {
+                if idx < res_args.length {
+                  let a_i = res_args[idx].expr
+                  if chk_dec_is_subterm_of(a_i, pnm, rc.subvars, rc.let_env, 6) {
+                    return none
+                  }
+                  match (Map.lookup(rc.arm_ctors, pnm), chk_dec_qualified_ctor_term(a_i)) {
+                    (some(c_src), some(c_dst)) ⇒ {
+                      if chk_dec_ctor_path_acyclic(ctor_edges, c_dst, [c_src], 16) {
+                        return none
+                      }
+                    }
+                    _ ⇒ ()
+                  }
+                }
+              }
+              none ⇒ ()
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+
+  let lt_goal = AstTerm.Binary("<", dm_call, dm, rc.span)
+  let obl_goal = if dm_is_nat then lt_goal
+                 else AstTerm.Binary("∧", AstTerm.Binary("≤", AstTerm.IntLit("0", rc.span), dm_call, rc.span), lt_goal, rc.span)
+  some((flat_gs, obl_goal))
+}
+
+def chk_term_has_match(t : AstTerm) → Bool {
+  match t {
+    AstTerm.MatchExpr(_, _, _) ⇒ true
+    AstTerm.Unary(_, x, _) ⇒ chk_term_has_match(x)
+    AstTerm.Binary(_, l, r, _) ⇒ chk_term_has_match(l) ∨ chk_term_has_match(r)
+    AstTerm.Ternary(c, a, b, _) ⇒ chk_term_has_match(c) ∨ chk_term_has_match(a) ∨ chk_term_has_match(b)
+    AstTerm.IfExpr(c, a, b, _) ⇒ chk_term_has_match(c) ∨ chk_term_has_match(a) ∨ chk_term_has_match(b)
+    AstTerm.LetExpr(_, _, v, b, _) ⇒ chk_term_has_match(v) ∨ chk_term_has_match(b)
+    AstTerm.FunExpr(_, b, _) ⇒ chk_term_has_match(b)
+    AstTerm.WithExpr(_, bs, _) ⇒ chk_stmts_have_match(bs)
+    _ ⇒ false
+  }
+}
+
+def chk_stmts_have_match(ss : List[AstStmt]) → Bool {
+  for st in ss {
+    match st {
+      AstStmt.MatchStmt(_, _, _) ⇒ return true
+      AstStmt.LetStmt(_, _, rhs, _) ⇒ {
+        if chk_term_has_match(rhs) { return true }
+      }
+      AstStmt.VarStmt(_, _, rhs, _) ⇒ {
+        if chk_term_has_match(rhs) { return true }
+      }
+      AstStmt.Assign(_, _, rhs, _) ⇒ {
+        if chk_term_has_match(rhs) { return true }
+      }
+      AstStmt.IfStmt(c, t_ss, e_opt, _) ⇒ {
+        if chk_term_has_match(c) ∨ chk_stmts_have_match(t_ss) { return true }
+        match e_opt {
+          some(es) ⇒ {
+            if chk_stmts_have_match(es) { return true }
+          }
+          none ⇒ ()
+        }
+      }
+      AstStmt.ForStmt(_, _, _, b, _) ⇒ {
+        if chk_stmts_have_match(b) { return true }
+      }
+      AstStmt.WhileStmt(_, _, _, b, _) ⇒ {
+        if chk_stmts_have_match(b) { return true }
+      }
+      AstStmt.ShellWith(_, b, _, _) ⇒ {
+        if chk_stmts_have_match(b) { return true }
+      }
+      AstStmt.ReturnStmt(some(v), _) ⇒ {
+        if chk_term_has_match(v) { return true }
+      }
+      AstStmt.ExprStmt(e, _) ⇒ {
+        if chk_term_has_match(e) { return true }
+      }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
+def chk_check_decreases_sites(
+  mut ctx   : ChkCtx,
+  owner     : String,
+  params    : List[AstParam],
+  cbs       : List[(String × AstTerm)],
+  init_hyps : List[AstTerm],
+  dm        : AstTerm,
+  body      : List[AstStmt],
+  sp        : Span
+) → Unit {
+  let pnames = params.map(fun (p : AstParam) ⇒ p.name)
+  let sites = chk_dec_collect_stmts(ctx.defs, owner, pnames, [], Map.empty[String, String], Map.empty[String, String], Map.empty[String, AstTerm], [], [], body)
+  let ctor_edges = chk_dec_build_ctor_edges(params, dm, sites)
+  for rc in sites {
+    match chk_dec_verify_site(ctx.defs, params, dm, rc, init_hyps, ctor_edges) {
+      none ⇒ ()
+      some((flat_gs, goal_lt)) ⇒ {
+        let _ = chk_add_obl(mut ctx, owner, CheckObligationKind.DecreasesObl,
+          cbs, flat_gs, goal_lt, AstEvidence.Auto, rc.span, true, "", 0)
+      }
+    }
+  }
+  let _ = sp
+  ()
+}
+
 def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
   let (row_open, caps) = chk_expand_row(ctx, di.row_opt)
   var ltys : Map[String, AstTerm] = Map.empty[String, AstTerm]
@@ -6106,6 +7740,7 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
   var mst = ChkMvsState {
     owner_sym      := di.path,
     is_def         := true,
+    is_shell       := false,
     is_total       := true,
     in_tcb_handler := false,
     caps           := caps,
@@ -6132,18 +7767,11 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
   if mst.self_calls.length > 0 {
     match di.dec_opt {
       some(dm) ⇒ {
-        let _ = chk_add_obl(mut ctx, di.path, CheckObligationKind.DecreasesObl,
-          cbs, init_hyps, dm, AstEvidence.Auto, di.span, true, "", 0)
+        chk_check_decreases_sites(mut ctx, di.path, di.params, cbs, init_hyps, dm, di.body, di.span)
       }
       none ⇒ {
         ; Accept only if body uses structural pattern matching on a parameter (sub-binder)
-        let has_struct_rec = di.body.any(fun (st : AstStmt) ⇒
-          match st {
-            AstStmt.MatchStmt(_, _, _) ⇒ true
-            AstStmt.ExprStmt(AstTerm.MatchExpr(_, _, _), _) ⇒ true
-            AstStmt.ReturnStmt(some(AstTerm.MatchExpr(_, _, _)), _) ⇒ true
-            _ ⇒ false
-          })
+        let has_struct_rec = chk_stmts_have_match(di.body)
         if ¬has_struct_rec {
           chk_err(mut ctx, di.span, "E_DEF_REC_NO_DECREASES",
             "recursive pure def " ++ di.path ++ " must either be structurally recursive or declare a decreases clause")
@@ -6173,7 +7801,11 @@ def chk_check_shell_decl(
   body     : List[AstStmt],
   sp       : Span
 ) → CheckedFnInfo {
-  let (row_open, caps) = chk_expand_row(ctx, row_opt)
+  let (row_open, caps0) = chk_expand_row(ctx, row_opt)
+  let caps = match row_opt {
+    none ⇒ if sym == "@main" then chk_list_add_uniq(caps0, "Alloc") else caps0
+    some(_) ⇒ caps0
+  }
   var ltys : Map[String, AstTerm] = Map.empty[String, AstTerm]
   var cbs : List[(String × AstTerm)] = []
   var pnames : List[String] = []
@@ -6190,6 +7822,7 @@ def chk_check_shell_decl(
   var mst = ChkMvsState {
     owner_sym      := sym,
     is_def         := false,
+    is_shell       := true,
     is_total       := is_total,
     in_tcb_handler := false,
     caps           := caps,
@@ -6215,8 +7848,7 @@ def chk_check_shell_decl(
   if is_total ∧ mst.self_calls.length > 0 {
     match dec_opt {
       some(dm) ⇒ {
-        let _ = chk_add_obl(mut ctx, sym, CheckObligationKind.DecreasesObl,
-          cbs, init_hyps, dm, AstEvidence.Auto, sp, true, "", 0)
+        chk_check_decreases_sites(mut ctx, sym, params, cbs, init_hyps, dm, body, sp)
       }
       none ⇒ {
         chk_err(mut ctx, sp, "E_TOTAL_REC_NO_DECREASES",
@@ -6414,6 +8046,7 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
       var mst = ChkMvsState {
         owner_sym      := hi.sym,
         is_def         := false,
+        is_shell       := false,
         is_total       := hi.is_total,
         in_tcb_handler := is_tcb,
         caps           := m_caps,

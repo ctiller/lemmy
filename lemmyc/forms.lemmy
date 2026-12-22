@@ -5296,9 +5296,17 @@ def frm_lower_eval_instr(
   world   : FrmWorld
 ) → Result[(List[AstStmt] × FrmElabCtx × FrmWorld), List[Diag]] {
   let w1 = frm_world_record_link(world, span, "eval", frm_builtin_form_hash("eval"))
-  match frm_lower_eval_rec(some(dst), expr, ev_tail, ctx, w1, none) {
+  let ctx_clean = { ctx with emitted_instrs := [] }
+  match frm_expand_term(expr, ctx_clean, w1, frm_step_limit()) {
     Result.Err(ds) ⇒ Result.Err(ds)
-    Result.Ok((_, _, stmts, _, ctx1, w2)) ⇒ Result.Ok((stmts, ctx1, w2))
+    Result.Ok((expr1, ctx_e, w_e, _)) ⇒ {
+      let pre_ss = ctx_e.emitted_instrs
+      let ctx_next = { ctx_e with emitted_instrs := ctx.emitted_instrs }
+      match frm_lower_eval_rec(some(dst), expr1, ev_tail, ctx_next, w_e, none) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((_, _, stmts, _, ctx1, w2)) ⇒ Result.Ok((pre_ss ++ stmts, ctx1, w2))
+      }
+    }
   }
 }
 
@@ -5832,8 +5840,17 @@ def frm_lower_ssa_stmts(
         }
       }
 
-      ; Regular SSA instruction (also check unwinding calls if defer active!)
-      AstStmt.SsaInstrStmt(ins) ⇒ {
+      ; Regular SSA instruction (expand user forms in operands/tail + check unwinding calls if defer active!)
+      AstStmt.SsaInstrStmt(ins0) ⇒ {
+        let (ins, pre_ss, c_exp, w_exp) = match frm_expand_ssa_instr(ins0, ctx, world, frm_step_limit()) {
+          Result.Err(ds) ⇒ return Result.Err(ds)
+          Result.Ok((i1, ps1, ce1, we1, _)) ⇒ (i1, ps1, ce1, we1)
+        }
+        ctx = c_exp
+        world = w_exp
+        if pre_ss.length > 0 {
+          b = frm_builder_emit_stmts(b, pre_ss)
+        }
         ctx = frm_record_instr_local_type(ins, ctx, world)
         match ins {
           AstSsaInstr.Call(_, callee, _, _, _, _, _, _, sp) ⇒ {
@@ -5853,8 +5870,17 @@ def frm_lower_ssa_stmts(
         b = frm_builder_emit_stmt(b, AstStmt.SsaInstrStmt(ins))
       }
 
-      ; SSA terminators (emit active defers before ret / become!)
-      AstStmt.SsaTermStmt(tm) ⇒ {
+      ; SSA terminators (expand user forms in operands + emit active defers before ret / become!)
+      AstStmt.SsaTermStmt(tm0) ⇒ {
+        let (tm, pre_ss, c_exp, w_exp) = match frm_expand_ssa_term(tm0, ctx, world, frm_step_limit()) {
+          Result.Err(ds) ⇒ return Result.Err(ds)
+          Result.Ok((t1, ps1, ce1, we1, _)) ⇒ (t1, ps1, ce1, we1)
+        }
+        ctx = c_exp
+        world = w_exp
+        if pre_ss.length > 0 {
+          b = frm_builder_emit_stmts(b, pre_ss)
+        }
         match tm {
           AstSsaTerm.Ret(_, _, _, _, _) ⇒ {
             if b.defer_stack.length > 0 {
@@ -7476,6 +7502,524 @@ def frm_expand_proof(
   }
 }
 
+def frm_mk_syn_leaf(k : LexTokKind, s : String, sp : Span) → SynTree {
+  SynTree.Leaf(LexTok { kind := k, text := String.toBytes(s), span := sp })
+}
+
+def frm_terms_to_comma_syn_trees(ts : List[AstTerm], sp : Span) → List[SynTree] {
+  var out : List[SynTree] = []
+  for i in 0 .. ts.length {
+    if i > 0 {
+      out = out ++ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, ",", sp)]
+    }
+    out = out ++ frm_term_to_syn_trees(ts[i])
+  }
+  out
+}
+
+def frm_term_to_syn_trees(t : AstTerm) → List[SynTree] {
+  match t {
+    AstTerm.Ident(nm, sp)    ⇒ [frm_mk_syn_leaf(LexTokKind.Ident, nm, sp)]
+    AstTerm.Path(ps, sp)     ⇒ {
+      var out : List[SynTree] = []
+      for i in 0 .. ps.length {
+        if i > 0 {
+          out = out ++ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, ".", sp)]
+        }
+        out = out ++ [frm_mk_syn_leaf(LexTokKind.Ident, ps[i], sp)]
+      }
+      out
+    }
+    AstTerm.Ssa(nm, sp)      ⇒ [frm_mk_syn_leaf(LexTokKind.SsaName, nm, sp)]
+    AstTerm.Sym(nm, sp)      ⇒ [frm_mk_syn_leaf(LexTokKind.SymName, nm, sp)]
+    AstTerm.Meta(nm, sp)     ⇒ [frm_mk_syn_leaf(LexTokKind.MetaName, nm, sp)]
+    AstTerm.SymLit(nm, sp)   ⇒ [frm_mk_syn_leaf(LexTokKind.SymbolLit, nm, sp)]
+    AstTerm.IntLit(raw, sp)  ⇒ [frm_mk_syn_leaf(LexTokKind.IntLit, raw, sp)]
+    AstTerm.FloatLit(raw, sp) ⇒ [frm_mk_syn_leaf(LexTokKind.FloatLit, raw, sp)]
+    AstTerm.StrLit(v, sp)    ⇒ [frm_mk_syn_leaf(LexTokKind.StrLit, v, sp)]
+    AstTerm.BoolLit(b, sp)   ⇒ [frm_mk_syn_leaf(LexTokKind.Ident, if b then "true" else "false", sp)]
+    AstTerm.Null(sp)         ⇒ [frm_mk_syn_leaf(LexTokKind.Ident, "null", sp)]
+    AstTerm.Zero(sp)         ⇒ [frm_mk_syn_leaf(LexTokKind.Ident, "zero", sp)]
+    AstTerm.Emp(sp)          ⇒ [frm_mk_syn_leaf(LexTokKind.Ident, "emp", sp)]
+    AstTerm.Top(sp)          ⇒ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, "⊤", sp)]
+    AstTerm.EmptySet(sp)     ⇒ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, "∅", sp)]
+    AstTerm.Wild(sp)         ⇒ [frm_mk_syn_leaf(LexTokKind.Ident, "_", sp)]
+    AstTerm.Hole(sp)         ⇒ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, "?", sp)]
+    AstTerm.Unary(op, inn, sp) ⇒
+      [SynTree.Group(DelimKind.Paren, sp, sp, [frm_mk_syn_leaf(LexTokKind.OpOrPunct, op, sp)] ++ frm_term_to_syn_trees(inn))]
+    AstTerm.Binary(op, l, r, sp) ⇒
+      [SynTree.Group(DelimKind.Paren, sp, sp, frm_term_to_syn_trees(l) ++ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, op, sp)] ++ frm_term_to_syn_trees(r))]
+    AstTerm.FieldProj(b, fld, sp) ⇒
+      frm_term_to_syn_trees(b) ++ [frm_mk_syn_leaf(LexTokKind.OpOrPunct, ".", sp), frm_mk_syn_leaf(LexTokKind.Ident, fld, sp)]
+    AstTerm.Index(b, args, sp) ⇒
+      frm_term_to_syn_trees(b) ++ [SynTree.Group(DelimKind.Bracket, sp, sp, frm_terms_to_comma_syn_trees(args, sp))]
+    AstTerm.Call(cal, args, sp) ⇒
+      frm_term_to_syn_trees(cal) ++ [SynTree.Group(DelimKind.Paren, sp, sp, frm_terms_to_comma_syn_trees(args.map(fun (a : AstArg) ⇒ a.expr), sp))]
+    AstTerm.Jux(f, a, sp) ⇒
+      [SynTree.Group(DelimKind.Paren, sp, sp, frm_term_to_syn_trees(f) ++ frm_term_to_syn_trees(a))]
+    AstTerm.Tuple(es, sp) ⇒
+      [SynTree.Group(DelimKind.Paren, sp, sp, frm_terms_to_comma_syn_trees(es, sp))]
+    AstTerm.ListLit(es, sp) ⇒
+      [SynTree.Group(DelimKind.Bracket, sp, sp, frm_terms_to_comma_syn_trees(es, sp))]
+    AstTerm.VecLit(es, sp) ⇒
+      [SynTree.Group(DelimKind.Angle, sp, sp, frm_terms_to_comma_syn_trees(es, sp))]
+    AstTerm.HashPin(inn, h, sp) ⇒
+      frm_term_to_syn_trees(inn) ++ [frm_mk_syn_leaf(LexTokKind.HashPin, h, sp)]
+    _ ⇒ []
+  }
+}
+
+def frm_extract_form_head_term(t : AstTerm) → Option[(String × Option[String])] {
+  match t {
+    AstTerm.Ident(nm, _) ⇒ some((nm, none))
+    AstTerm.Path(ps, _)  ⇒ some((ast_str_join(ps, "."), none))
+    AstTerm.HashPin(inn, h, _) ⇒ {
+      match frm_extract_form_head_term(inn) {
+        some((nm, _)) ⇒ some((nm, some(h)))
+        none          ⇒ none
+      }
+    }
+    _ ⇒ none
+  }
+}
+
+def frm_split_jux_head(t : AstTerm) → Option[(String × Option[String] × List[AstTerm])] {
+  match t {
+    AstTerm.Jux(f, a, _) ⇒ {
+      match frm_split_jux_head(f) {
+        some((hd, hopt, args)) ⇒ some((hd, hopt, args ++ [a]))
+        none ⇒ {
+          match frm_extract_form_head_term(f) {
+            some((hd, hopt)) ⇒ some((hd, hopt, [a]))
+            none             ⇒ none
+          }
+        }
+      }
+    }
+    _ ⇒ none
+  }
+}
+
+def frm_expand_term_list(
+  ts     : List[AstTerm],
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(List[AstTerm] × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  var c = ctx
+  var w = world
+  var r = budget
+  var out : List[AstTerm] = []
+  for i in 0 .. ts.length {
+    match frm_expand_term(ts[i], c, w, r) {
+      Result.Err(ds) ⇒ return Result.Err(ds)
+      Result.Ok((ti, cn, wn, rn)) ⇒ {
+        c = cn
+        w = wn
+        r = rn
+        out = out ++ [ti]
+      }
+    }
+  }
+  Result.Ok((out, c, w, r))
+}
+
+def frm_expand_arg_list(
+  args   : List[AstArg],
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(List[AstArg] × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  var c = ctx
+  var w = world
+  var r = budget
+  var out : List[AstArg] = []
+  for i in 0 .. args.length {
+    match frm_expand_term(args[i].expr, c, w, r) {
+      Result.Err(ds) ⇒ return Result.Err(ds)
+      Result.Ok((ae, cn, wn, rn)) ⇒ {
+        c = cn
+        w = wn
+        r = rn
+        out = out ++ [AstArg { is_mut := args[i].is_mut, expr := ae, span := args[i].span }]
+      }
+    }
+  }
+  Result.Ok((out, c, w, r))
+}
+
+def frm_expand_opt_term(
+  t_opt  : Option[AstTerm],
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(Option[AstTerm] × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  match t_opt {
+    none ⇒ Result.Ok((none, ctx, world, budget))
+    some(t) ⇒ {
+      match frm_expand_term(t, ctx, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((t1, c1, w1, r1)) ⇒ Result.Ok((some(t1), c1, w1, r1))
+      }
+    }
+  }
+}
+
+def frm_expand_ssa_tail(
+  tl     : AstSsaTail,
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(AstSsaTail × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  match frm_expand_term_list(tl.using_res, ctx, world, budget) {
+    Result.Err(ds) ⇒ Result.Err(ds)
+    Result.Ok((ur1, c1, w1, r1)) ⇒ {
+      match tl.evidence {
+        AstEvidence.By(pf) ⇒ {
+          match frm_expand_proof(pf, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((pf1, w2, r2)) ⇒
+              Result.Ok((AstSsaTail { using_res := ur1, as_names := tl.as_names, evidence := AstEvidence.By(pf1), commit_shift := tl.commit_shift }, c1, w2, r2))
+          }
+        }
+        _ ⇒ Result.Ok((AstSsaTail { using_res := ur1, as_names := tl.as_names, evidence := tl.evidence, commit_shift := tl.commit_shift }, c1, w1, r1))
+      }
+    }
+  }
+}
+
+def frm_expand_ssa_edge(
+  edge   : AstSsaEdge,
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(AstSsaEdge × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  match frm_expand_arg_list(edge.args, ctx, world, budget) {
+    Result.Err(ds) ⇒ Result.Err(ds)
+    Result.Ok((args1, c1, w1, r1)) ⇒ {
+      match frm_expand_term_list(edge.ghost_args, c1, w1, r1) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((ga1, c2, w2, r2)) ⇒
+          Result.Ok((AstSsaEdge {
+            label      := edge.label,
+            args       := args1,
+            ghost_args := ga1,
+            lin_borrow := edge.lin_borrow,
+            lin_args   := edge.lin_args,
+            span       := edge.span
+          }, c2, w2, r2))
+      }
+    }
+  }
+}
+
+def frm_expand_ssa_instr(
+  ins    : AstSsaInstr,
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(AstSsaInstr × List[AstStmt] × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  let saved_em = ctx.emitted_instrs
+  let c0 = { ctx with emitted_instrs := [] }
+  match ins {
+    AstSsaInstr.Op(dsts, mn, qs, tys, ops, ao, so, sm, tl, sp) ⇒ {
+      match frm_expand_term_list(tys, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((tys1, c1, w1, r1)) ⇒ {
+          match frm_expand_term_list(ops, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((ops1, c2, w2, r2)) ⇒ {
+              match frm_expand_opt_term(ao, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((ao1, c3, w3, r3)) ⇒ {
+                  match frm_expand_opt_term(so, c3, w3, r3) {
+                    Result.Err(ds) ⇒ Result.Err(ds)
+                    Result.Ok((so1, c4, w4, r4)) ⇒ {
+                      match frm_expand_term_list(sm, c4, w4, r4) {
+                        Result.Err(ds) ⇒ Result.Err(ds)
+                        Result.Ok((sm1, c5, w5, r5)) ⇒ {
+                          match frm_expand_ssa_tail(tl, c5, w5, r5) {
+                            Result.Err(ds) ⇒ Result.Err(ds)
+                            Result.Ok((tl1, c6, w6, r6)) ⇒ {
+                              let pre = c6.emitted_instrs
+                              Result.Ok((AstSsaInstr.Op(dsts, mn, qs, tys1, ops1, ao1, so1, sm1, tl1, sp), pre, { c6 with emitted_instrs := saved_em }, w6, r6))
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaInstr.Call(dsts, cal, sa, args, ga, lb, la, tl, sp) ⇒ {
+      match frm_expand_term_list(sa, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((sa1, c1, w1, r1)) ⇒ {
+          match frm_expand_arg_list(args, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((args1, c2, w2, r2)) ⇒ {
+              match frm_expand_term_list(ga, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((ga1, c3, w3, r3)) ⇒ {
+                  match frm_expand_ssa_tail(tl, c3, w3, r3) {
+                    Result.Err(ds) ⇒ Result.Err(ds)
+                    Result.Ok((tl1, c4, w4, r4)) ⇒ {
+                      let pre = c4.emitted_instrs
+                      Result.Ok((AstSsaInstr.Call(dsts, cal, sa1, args1, ga1, lb, la, tl1, sp), pre, { c4 with emitted_instrs := saved_em }, w4, r4))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaInstr.CallInd(dsts, is_c, ptys, rtys, fn_op, args, ga, lb, la, tl, sp) ⇒ {
+      match frm_expand_term_list(ptys, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((pt1, c1, w1, r1)) ⇒ {
+          match frm_expand_term_list(rtys, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((rt1, c2, w2, r2)) ⇒ {
+              match frm_expand_term(fn_op, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((fo1, c3, w3, r3)) ⇒ {
+                  match frm_expand_arg_list(args, c3, w3, r3) {
+                    Result.Err(ds) ⇒ Result.Err(ds)
+                    Result.Ok((args1, c4, w4, r4)) ⇒ {
+                      match frm_expand_term_list(ga, c4, w4, r4) {
+                        Result.Err(ds) ⇒ Result.Err(ds)
+                        Result.Ok((ga1, c5, w5, r5)) ⇒ {
+                          match frm_expand_ssa_tail(tl, c5, w5, r5) {
+                            Result.Err(ds) ⇒ Result.Err(ds)
+                            Result.Ok((tl1, c6, w6, r6)) ⇒ {
+                              let pre = c6.emitted_instrs
+                              Result.Ok((AstSsaInstr.CallInd(dsts, is_c, pt1, rt1, fo1, args1, ga1, lb, la, tl1, sp), pre, { c6 with emitted_instrs := saved_em }, w6, r6))
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaInstr.ArchOp(dst, ap, ptys, rty, args, tl, sp) ⇒ {
+      match frm_expand_term_list(ptys, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((pt1, c1, w1, r1)) ⇒ {
+          match frm_expand_term(rty, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((rt1, c2, w2, r2)) ⇒ {
+              match frm_expand_term_list(args, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((args1, c3, w3, r3)) ⇒ {
+                  match frm_expand_ssa_tail(tl, c3, w3, r3) {
+                    Result.Err(ds) ⇒ Result.Err(ds)
+                    Result.Ok((tl1, c4, w4, r4)) ⇒ {
+                      let pre = c4.emitted_instrs
+                      Result.Ok((AstSsaInstr.ArchOp(dst, ap, pt1, rt1, args1, tl1, sp), pre, { c4 with emitted_instrs := saved_em }, w4, r4))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaInstr.Pack(vs, dst, ty_opt, sp) ⇒ {
+      match frm_expand_term_list(vs, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((vs1, c1, w1, r1)) ⇒ {
+          match frm_expand_opt_term(ty_opt, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((to1, c2, w2, r2)) ⇒ {
+              let pre = c2.emitted_instrs
+              Result.Ok((AstSsaInstr.Pack(vs1, dst, to1, sp), pre, { c2 with emitted_instrs := saved_em }, w2, r2))
+            }
+          }
+        }
+      }
+    }
+    AstSsaInstr.Have(nm, ty, pf, sp) ⇒ {
+      match frm_expand_term(ty, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((ty1, c1, w1, r1)) ⇒ {
+          match frm_expand_term(pf, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((pf1, c2, w2, r2)) ⇒ {
+              let pre = c2.emitted_instrs
+              Result.Ok((AstSsaInstr.Have(nm, ty1, pf1, sp), pre, { c2 with emitted_instrs := saved_em }, w2, r2))
+            }
+          }
+        }
+      }
+    }
+    AstSsaInstr.GhostAlloc(vt, gn, dst, sp) ⇒ {
+      match frm_expand_term(vt, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((vt1, c1, w1, r1)) ⇒ {
+          let pre = c1.emitted_instrs
+          Result.Ok((AstSsaInstr.GhostAlloc(vt1, gn, dst, sp), pre, { c1 with emitted_instrs := saved_em }, w1, r1))
+        }
+      }
+    }
+    AstSsaInstr.Shift(ins_, outs, pf_opt, sp) ⇒ {
+      match pf_opt {
+        none ⇒ Result.Ok((ins, [], ctx, world, budget))
+        some(pf) ⇒ {
+          match frm_expand_proof(pf, c0, world, budget) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((pf1, w1, r1)) ⇒ Result.Ok((AstSsaInstr.Shift(ins_, outs, some(pf1), sp), [], ctx, w1, r1))
+          }
+        }
+      }
+    }
+    _ ⇒ Result.Ok((ins, [], ctx, world, budget))
+  }
+}
+
+def frm_expand_ssa_term(
+  tm     : AstSsaTerm,
+  ctx    : FrmElabCtx,
+  world  : FrmWorld,
+  budget : Nat
+) → Result[(AstSsaTerm × List[AstStmt] × FrmElabCtx × FrmWorld × Nat), List[Diag]] {
+  let saved_em = ctx.emitted_instrs
+  let c0 = { ctx with emitted_instrs := [] }
+  match tm {
+    AstSsaTerm.Jmp(edge, sp) ⇒ {
+      match frm_expand_ssa_edge(edge, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((e1, c1, w1, r1)) ⇒
+          Result.Ok((AstSsaTerm.Jmp(e1, sp), c1.emitted_instrs, { c1 with emitted_instrs := saved_em }, w1, r1))
+      }
+    }
+    AstSsaTerm.Br(cond, te, fe, sp) ⇒ {
+      match frm_expand_term(cond, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((cnd1, c1, w1, r1)) ⇒ {
+          match frm_expand_ssa_edge(te, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((te1, c2, w2, r2)) ⇒ {
+              match frm_expand_ssa_edge(fe, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((fe1, c3, w3, r3)) ⇒
+                  Result.Ok((AstSsaTerm.Br(cnd1, te1, fe1, sp), c3.emitted_instrs, { c3 with emitted_instrs := saved_em }, w3, r3))
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaTerm.Switch(ty_opt, scr, de, cases, sp) ⇒ {
+      match frm_expand_opt_term(ty_opt, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((to1, c1, w1, r1)) ⇒ {
+          match frm_expand_term(scr, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((scr1, c2, w2, r2)) ⇒ {
+              match frm_expand_ssa_edge(de, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((de1, c3, w3, r3)) ⇒ {
+                  var c = c3
+                  var w = w3
+                  var r = r3
+                  var cs1 : List[AstSwitchCase] = []
+                  for i in 0 .. cases.length {
+                    match frm_expand_ssa_edge(cases[i].edge, c, w, r) {
+                      Result.Err(ds) ⇒ return Result.Err(ds)
+                      Result.Ok((ce1, cn, wn, rn)) ⇒ {
+                        c = cn
+                        w = wn
+                        r = rn
+                        cs1 = cs1 ++ [AstSwitchCase { neg := cases[i].neg, raw := cases[i].raw, edge := ce1, span := cases[i].span }]
+                      }
+                    }
+                  }
+                  Result.Ok((AstSsaTerm.Switch(to1, scr1, de1, cs1, sp), c.emitted_instrs, { c with emitted_instrs := saved_em }, w, r))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaTerm.Ret(vals, ga, lb, la, sp) ⇒ {
+      match frm_expand_arg_list(vals, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((vs1, c1, w1, r1)) ⇒ {
+          match frm_expand_term_list(ga, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((ga1, c2, w2, r2)) ⇒
+              Result.Ok((AstSsaTerm.Ret(vs1, ga1, lb, la, sp), c2.emitted_instrs, { c2 with emitted_instrs := saved_em }, w2, r2))
+          }
+        }
+      }
+    }
+    AstSsaTerm.Become(cal, sa, args, ga, lb, la, sp) ⇒ {
+      match frm_expand_term_list(sa, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((sa1, c1, w1, r1)) ⇒ {
+          match frm_expand_arg_list(args, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((args1, c2, w2, r2)) ⇒ {
+              match frm_expand_term_list(ga, c2, w2, r2) {
+                Result.Err(ds) ⇒ Result.Err(ds)
+                Result.Ok((ga1, c3, w3, r3)) ⇒
+                  Result.Ok((AstSsaTerm.Become(cal, sa1, args1, ga1, lb, la, sp), c3.emitted_instrs, { c3 with emitted_instrs := saved_em }, w3, r3))
+              }
+            }
+          }
+        }
+      }
+    }
+    AstSsaTerm.Resume(vs, ga, lb, la, sp) ⇒ {
+      match frm_expand_term_list(vs, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((vs1, c1, w1, r1)) ⇒ {
+          match frm_expand_term_list(ga, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((ga1, c2, w2, r2)) ⇒
+              Result.Ok((AstSsaTerm.Resume(vs1, ga1, lb, la, sp), c2.emitted_instrs, { c2 with emitted_instrs := saved_em }, w2, r2))
+          }
+        }
+      }
+    }
+    AstSsaTerm.Unwind(vs, ga, lb, la, sp) ⇒ {
+      match frm_expand_term_list(vs, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((vs1, c1, w1, r1)) ⇒ {
+          match frm_expand_term_list(ga, c1, w1, r1) {
+            Result.Err(ds) ⇒ Result.Err(ds)
+            Result.Ok((ga1, c2, w2, r2)) ⇒
+              Result.Ok((AstSsaTerm.Unwind(vs1, ga1, lb, la, sp), c2.emitted_instrs, { c2 with emitted_instrs := saved_em }, w2, r2))
+          }
+        }
+      }
+    }
+    AstSsaTerm.UnwindResume(st, sp) ⇒ {
+      match frm_expand_term(st, c0, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((st1, c1, w1, r1)) ⇒
+          Result.Ok((AstSsaTerm.UnwindResume(st1, sp), c1.emitted_instrs, { c1 with emitted_instrs := saved_em }, w1, r1))
+      }
+    }
+    _ ⇒ Result.Ok((tm, [], ctx, world, budget))
+  }
+}
+
 def frm_expand_term(
   t      : AstTerm,
   ctx    : FrmElabCtx,
@@ -7500,6 +8044,34 @@ def frm_expand_term(
             }
           }
         }
+      }
+    }
+    AstTerm.Ident(nm, sp) ⇒ {
+      match Map.lookup(world.forms, nm) {
+        some(fi) ⇒ {
+          if fi.pat_items.length == 0 {
+            match frm_invoke_user_form(nm, none, [], sp, ctx, world, budget) {
+              Result.Err(ds) ⇒ Result.Err(ds)
+              Result.Ok((rv, ctx_u, w1, r1)) ⇒ {
+                match frm_val_to_term(rv, sp) {
+                  Result.Err(e) ⇒ Result.Err([diag_err(sp, "E_FORM_RESULT", e)])
+                  Result.Ok(et) ⇒ {
+                    let ctx1 = {
+                      ctx with
+                      fresh_counter  := ctx_u.fresh_counter,
+                      emitted_instrs := ctx.emitted_instrs ++ ctx_u.emitted_instrs,
+                      emitted_blocks := ctx.emitted_blocks ++ ctx_u.emitted_blocks
+                    }
+                    frm_expand_term(et, ctx1, w1, r1)
+                  }
+                }
+              }
+            }
+          } else {
+            Result.Ok((t, ctx, world, budget))
+          }
+        }
+        none ⇒ Result.Ok((t, ctx, world, budget))
       }
     }
     AstTerm.Unary(op, x, sp) ⇒ {
@@ -7563,6 +8135,36 @@ def frm_expand_term(
       }
     }
     AstTerm.Call(callee, args, sp) ⇒ {
+      match frm_extract_form_head_term(callee) {
+        some((hd, hopt)) ⇒ {
+          match Map.lookup(world.forms, hd) {
+            some(fi) ⇒ {
+              let syn_args =
+                if fi.pat_items.length == 1 ∧ args.length == 1 then frm_term_to_syn_trees(args[0].expr)
+                else frm_terms_to_comma_syn_trees(args.map(fun (a : AstArg) ⇒ a.expr), sp)
+              match frm_invoke_user_form(hd, hopt, syn_args, sp, ctx, world, budget) {
+                Result.Err(ds) ⇒ return Result.Err(ds)
+                Result.Ok((rv, ctx_u, w1, r1)) ⇒ {
+                  match frm_val_to_term(rv, sp) {
+                    Result.Err(e) ⇒ return Result.Err([diag_err(sp, "E_FORM_RESULT", e)])
+                    Result.Ok(et) ⇒ {
+                      let ctx1 = {
+                        ctx with
+                        fresh_counter  := ctx_u.fresh_counter,
+                        emitted_instrs := ctx.emitted_instrs ++ ctx_u.emitted_instrs,
+                        emitted_blocks := ctx.emitted_blocks ++ ctx_u.emitted_blocks
+                      }
+                      return frm_expand_term(et, ctx1, w1, r1)
+                    }
+                  }
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+        none ⇒ ()
+      }
       match frm_expand_term(callee, ctx, world, budget) {
         Result.Err(ds) ⇒ Result.Err(ds)
         Result.Ok((cal1, c0, w0, r0)) ⇒ {
@@ -7586,6 +8188,37 @@ def frm_expand_term(
       }
     }
     AstTerm.Jux(f, a, sp) ⇒ {
+      match frm_split_jux_head(t) {
+        some((hd, hopt, jargs)) ⇒ {
+          match Map.lookup(world.forms, hd) {
+            some(_) ⇒ {
+              var syn_args : List[SynTree] = []
+              for i in 0 .. jargs.length {
+                syn_args = syn_args ++ frm_term_to_syn_trees(jargs[i])
+              }
+              match frm_invoke_user_form(hd, hopt, syn_args, sp, ctx, world, budget) {
+                Result.Err(ds) ⇒ return Result.Err(ds)
+                Result.Ok((rv, ctx_u, w1, r1)) ⇒ {
+                  match frm_val_to_term(rv, sp) {
+                    Result.Err(e) ⇒ return Result.Err([diag_err(sp, "E_FORM_RESULT", e)])
+                    Result.Ok(et) ⇒ {
+                      let ctx1 = {
+                        ctx with
+                        fresh_counter  := ctx_u.fresh_counter,
+                        emitted_instrs := ctx.emitted_instrs ++ ctx_u.emitted_instrs,
+                        emitted_blocks := ctx.emitted_blocks ++ ctx_u.emitted_blocks
+                      }
+                      return frm_expand_term(et, ctx1, w1, r1)
+                    }
+                  }
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+        none ⇒ ()
+      }
       match frm_expand_term(f, ctx, world, budget) {
         Result.Err(ds) ⇒ Result.Err(ds)
         Result.Ok((f1, c1, w1, r1)) ⇒ {
@@ -7666,6 +8299,123 @@ def frm_expand_term(
         Result.Err(ds) ⇒ Result.Err(ds)
         Result.Ok((bs1, c1, w1, r1)) ⇒ Result.Ok((AstTerm.WithExpr(hs, bs1, sp), c1, w1, r1))
       }
+    }
+    AstTerm.MatchExpr(scrut, arms, sp) ⇒ {
+      match frm_expand_term(scrut, ctx, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((sc1, c0, w0, r0)) ⇒ {
+          var c = c0
+          var w = w0
+          var r = r0
+          var arms1 : List[AstMatchArm] = []
+          for i in 0 .. arms.length {
+            let arm = arms[i]
+            var bs1 = arm.body_stmts
+            var bt1 = arm.body_term
+            match arm.body_stmts {
+              some(ss) ⇒ {
+                match frm_expand_stmt_list_basic(ss, c, w, r) {
+                  Result.Err(ds) ⇒ return Result.Err(ds)
+                  Result.Ok((ss_e, cn, wn, rn)) ⇒ {
+                    c = cn
+                    w = wn
+                    r = rn
+                    bs1 = some(ss_e)
+                  }
+                }
+              }
+              none ⇒ ()
+            }
+            match arm.body_term {
+              some(bt) ⇒ {
+                match frm_expand_term(bt, c, w, r) {
+                  Result.Err(ds) ⇒ return Result.Err(ds)
+                  Result.Ok((bt_e, cn, wn, rn)) ⇒ {
+                    c = cn
+                    w = wn
+                    r = rn
+                    bt1 = some(bt_e)
+                  }
+                }
+              }
+              none ⇒ ()
+            }
+            arms1 = arms1 ++ [AstMatchArm { pats := arm.pats, body_stmts := bs1, body_term := bt1, span := arm.span }]
+          }
+          Result.Ok((AstTerm.MatchExpr(sc1, arms1, sp), c, w, r))
+        }
+      }
+    }
+    AstTerm.FunExpr(fps, body, sp) ⇒ {
+      match frm_expand_term(body, ctx, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((b1, c1, w1, r1)) ⇒ Result.Ok((AstTerm.FunExpr(fps, b1, sp), c1, w1, r1))
+      }
+    }
+    AstTerm.Record(path, fs, sp) ⇒ {
+      var c = ctx
+      var w = world
+      var r = budget
+      var fs1 : List[(String × AstTerm)] = []
+      for i in 0 .. fs.length {
+        match frm_expand_term(fs[i].2, c, w, r) {
+          Result.Err(ds) ⇒ return Result.Err(ds)
+          Result.Ok((v1, cn, wn, rn)) ⇒ {
+            c = cn
+            w = wn
+            r = rn
+            fs1 = fs1 ++ [(fs[i].1, v1)]
+          }
+        }
+      }
+      Result.Ok((AstTerm.Record(path, fs1, sp), c, w, r))
+    }
+    AstTerm.RecordUpdate(base, fs, sp) ⇒ {
+      match frm_expand_term(base, ctx, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((b1, c0, w0, r0)) ⇒ {
+          var c = c0
+          var w = w0
+          var r = r0
+          var fs1 : List[(String × AstTerm)] = []
+          for i in 0 .. fs.length {
+            match frm_expand_term(fs[i].2, c, w, r) {
+              Result.Err(ds) ⇒ return Result.Err(ds)
+              Result.Ok((v1, cn, wn, rn)) ⇒ {
+                c = cn
+                w = wn
+                r = rn
+                fs1 = fs1 ++ [(fs[i].1, v1)]
+              }
+            }
+          }
+          Result.Ok((AstTerm.RecordUpdate(b1, fs1, sp), c, w, r))
+        }
+      }
+    }
+    AstTerm.VecLit(es, sp) ⇒ {
+      match frm_expand_term_list(es, ctx, world, budget) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok((es1, c1, w1, r1)) ⇒ Result.Ok((AstTerm.VecLit(es1, sp), c1, w1, r1))
+      }
+    }
+    AstTerm.StructType(pk, fs, sp) ⇒ {
+      var c = ctx
+      var w = world
+      var r = budget
+      var fs1 : List[(AstTerm × Nat)] = []
+      for i in 0 .. fs.length {
+        match frm_expand_term(fs[i].1, c, w, r) {
+          Result.Err(ds) ⇒ return Result.Err(ds)
+          Result.Ok((ft1, cn, wn, rn)) ⇒ {
+            c = cn
+            w = wn
+            r = rn
+            fs1 = fs1 ++ [(ft1, fs[i].2)]
+          }
+        }
+      }
+      Result.Ok((AstTerm.StructType(pk, fs1, sp), c, w, r))
     }
     _ ⇒ Result.Ok((t, ctx, world, budget))
   }
@@ -7977,8 +8727,17 @@ def frm_expand_ssa_body(
         var c2 = c1
         var w2 = w1
         match blk.term_opt {
-          some(tm) ⇒ {
+          some(tm0) ⇒ {
             if b2.is_open {
+              let (tm, pre_ss, c_t, w_t) = match frm_expand_ssa_term(tm0, c2, w2, frm_step_limit()) {
+                Result.Err(ds) ⇒ return Result.Err(ds)
+                Result.Ok((t1, ps1, ct1, wt1, _)) ⇒ (t1, ps1, ct1, wt1)
+              }
+              c2 = c_t
+              w2 = w_t
+              if pre_ss.length > 0 {
+                b2 = frm_builder_emit_stmts(b2, pre_ss)
+              }
               ; Emit active defers before block-level ret/become terminator!
               let needs_defer = match tm {
                 AstSsaTerm.Ret(_, _, _, _, _)          ⇒ true

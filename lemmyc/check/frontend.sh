@@ -641,7 +641,111 @@ def fe_run_suite(
     "type OpaqueTok { v : Nat }\n" ++
     "theorem oq_eq(a : OpaqueTok) : a == a by { exact rfl }\n") { some(e) ⇒ return e, none ⇒ { } }
 
+  ; --- 7. Stage-4 self-hosting regressions (forms in SSA, decreases, runtime_core, HL lowering) ---
+  ; 7a. User-defined form inside SSA operands, eval, call, and ret
+  let ssa_uform_src =
+    "form id_e (x : Expr) : Elab Expr := x\n" ++
+    "fn @helper(%x : i32) → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  ret((id_e %x))\n" ++
+    "}\n" ++
+    "export \"main\" fn @main() → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  %a = add i32 (id_e 40), 2\n" ++
+    "  %b = call @helper((id_e 7))\n" ++
+    "  %c = eval (id_e 40) + 2\n" ++
+    "  ret(%a)\n" ++
+    "}\n"
+  let rd_uf = fun (p : String) ⇒ if p == "uf_ssa.lemmy" then some(ssa_uform_src) else none
+  let r_uf = cli_run_pipeline(
+    ["--emit-core", "-o", "uf_ssa.core", "uf_ssa.lemmy"],
+    rd_uf, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_uf.exit_code ≠ 0 { return "FAIL user-form SSA emit-core: " ++ r_uf.stderr_text }
+  match r_uf.out_file {
+    none ⇒ return "FAIL user-form SSA missing out_file"
+    some((_, ubs)) ⇒ {
+      let utxt = String.fromBytes(ubs)
+      let want = String.toBytes("%a = add i32 40, 2")
+      var found_add = false
+      if ubs.length ≥ want.length {
+        for i in 0 .. (ubs.length - want.length + 1) {
+          var ok = true
+          for j in 0 .. want.length {
+            if ubs[i + j] ≠ want[j] { ok = false }
+          }
+          if ok { found_add = true }
+        }
+      }
+      if ¬found_add { return "FAIL user-form SSA did not expand to 'add i32 40, 2': " ++ utxt }
+    }
+  }
+
+  ; 7b. Sound decreases & shell Alloc negative regressions (incl. #142 signed Int & mut-record holes)
+  match fe_expect_prover_reject("bad_dec_loop",
+    "def bad_loop(n : Nat) → Nat\n  decreases n\n{\n  bad_loop(n)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_unguarded_sub",
+    "def bad_sub(n : Nat) → Nat\n  decreases n\n{\n  bad_sub(n - 1)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_inc",
+    "def bad_inc(n : Nat) → Nat\n  decreases n\n{\n  bad_inc(n + 1)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_signed_int",
+    "def bad_int(x : Int) → Int\n  decreases x\n{\n  if x ≠ 0 then bad_int(x - 1) else 0\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_mut_dummy",
+    "type St { pos : Nat, dummy : Nat, len : Nat }\n" ++
+    "def bad_mut(mut s : St) → Nat\n  decreases (if s.len > s.pos then s.len - s.pos else 0)\n{\n  s.dummy = 1\n  bad_mut(mut s)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_mut_sub",
+    "type St { pos : Nat, dummy : Nat, len : Nat }\n" ++
+    "def bad_mut_sub(mut s : St) → Nat\n  decreases (if s.len > s.pos then s.len - s.pos else 0)\n{\n  s.pos = s.pos - 1\n  bad_mut_sub(mut s)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_mut_noop",
+    "type St { pos : Nat, dummy : Nat, len : Nat }\n" ++
+    "def noop(mut s : St) → Unit {\n  s.dummy = 1\n}\n" ++
+    "def bad_mut_noop(mut s : St) → Nat\n  decreases (if s.len > s.pos then s.len - s.pos else 0)\n{\n  noop(mut s)\n  bad_mut_noop(mut s)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_mut_hi_inc",
+    "type St { pos : Nat, len : Nat }\n" ++
+    "def bad_mut_hi(mut s : St) → Nat\n  decreases (if s.len > s.pos then s.len - s.pos else 0)\n{\n  s.pos = s.pos + 1\n  s.len = s.len + 1\n  bad_mut_hi(mut s)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bad_dec_mut_past_end",
+    "type St { pos : Nat, len : Nat }\n" ++
+    "def bad_past_end(mut s : St) → Nat\n  decreases (if s.len > s.pos then s.len - s.pos else 0)\n{\n  s.pos = s.pos + 1\n  bad_past_end(mut s)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_check_err("shell_no_alloc", "E_SHELL_MISSING_ALLOC",
+    "shell @mk() → List[Nat] / {} {\n  return [1, 2, 3]\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_check_err("main_explicit_empty_row", "E_SHELL_MISSING_ALLOC",
+    "shell @main(args : List[String]) → Int / {} {\n  let xs = [1, 2]\n  return xs.length\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+
+  ; 7c. Self-contained runtime_core.lemmy checks (64-bit & 32-bit, 0 parse errors; persistent AVL Map/Set + ListBuf)
+  let (g64, e64, f64, errs64) = rt_core_emit_runtime_checked(64)
+  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 179 {
+    return "FAIL runtime_core 64-bit mismatch: errs=" ++ ast_nat_to_string(errs64.length) ++
+           " g=" ++ ast_nat_to_string(g64.length) ++ " e=" ++ ast_nat_to_string(e64.length) ++ " f=" ++ ast_nat_to_string(f64.length)
+  }
+  let (g32, e32, f32, errs32) = rt_core_emit_runtime_checked(32)
+  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 179 {
+    return "FAIL runtime_core 32-bit mismatch"
+  }
+
   "ALL_FRONTEND_TESTS_PASS"
+}
+
+def fe_check_inputs_fs(paths : List[String], read_text : String → Option[String]) → String {
+  let r = cli_run_pipeline(
+    ["--check-demands"] ++ paths,
+    read_text, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r.exit_code ≠ 0 {
+    return "FAIL inputs " ++ ast_str_join(paths, ",") ++ ": " ++ r.stderr_text
+  }
+  "OK"
+}
+
+def fe_compile_hl_x86(src : String, compile_fn : IrModule → BuildOpts → CompileResult) → Result[List[Nat], String] {
+  let rd = fun (p : String) ⇒ if p == "hl_e2e.lemmy" then some(src) else none
+  let r = cli_run_pipeline(
+    ["--target=x86_64", "--standalone", "--opt=O1", "-o", "hl_e2e.o", "hl_e2e.lemmy"],
+    rd, fe_test_stub_read_bytes, compile_fn, fe_test_stub_verify_ev)
+  if r.exit_code ≠ 0 {
+    return Result.Err("exit=" ++ ast_int_to_string(r.exit_code) ++ " " ++ r.stderr_text)
+  }
+  match r.out_file {
+    some((_, bs)) ⇒ Result.Ok(bs)
+    none          ⇒ Result.Err("missing out_file")
+  }
 }
 LEMMY_EOF
 
@@ -678,11 +782,19 @@ def fe_test_stub_verify_ev(bs : List[Nat], exp : Option[List[Nat]]) → Result[S
 VER_EOF
 fi
 
+EXTRA_BE=""
+HAS_X86=0
+if [ -f "lemmyc/opt.lemmy" ] && [ -f "lemmyc/elf64.lemmy" ] && [ -f "lemmyc/backend_x86_64.lemmy" ] && \
+   [ -f "lemmyc/backend_aarch64.lemmy" ] && [ -f "lemmyc/backend_spirv.lemmy" ] && [ -f "lemmyc/backend_wgsl.lemmy" ]; then
+  EXTRA_BE="lemmyc/opt.lemmy lemmyc/elf64.lemmy lemmyc/backend_x86_64.lemmy lemmyc/backend_aarch64.lemmy lemmyc/backend_spirv.lemmy lemmyc/backend_wgsl.lemmy"
+  HAS_X86=1
+fi
+
 "$TMPDIR/lemmy0d" -o "$TMPDIR/fe_gen.c" -h "$TMPDIR/fe_gen.h" \
-  "$IR_FILE" "$EV_FILE" $EXTRA_KERN \
+  "$IR_FILE" $EXTRA_BE "$EV_FILE" $EXTRA_KERN \
   lemmyc/ast.lemmy lemmyc/lex.lemmy lemmyc/io.lemmy \
   lemmyc/parse.lemmy lemmyc/forms.lemmy lemmyc/check.lemmy \
-  lemmyc/prover.lemmy lemmyc/lower_core.lemmy lemmyc/cli.lemmy \
+  lemmyc/prover.lemmy lemmyc/runtime_core.lemmy lemmyc/lower_core.lemmy lemmyc/cli.lemmy \
   "$TMPDIR/fe_verify_ev.lemmy" "$TMPDIR/fe_suite.lemmy"
 
 cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror -I. -I"$TMPDIR" -c "$TMPDIR/fe_gen.c" -o "$TMPDIR/fe_gen.o"
@@ -721,19 +833,221 @@ static LemVal load_file_str(const char *path) {
   return r;
 }
 
-int main(void) {
+static LemVal cb_read_text(LemVal *env, size_t nargs, const LemVal *args) {
+  FILE *f;
+  size_t cap = 4096, len = 0, got;
+  char *buf;
+  LemVal s;
+  (void)env;
+  if (nargs < 1) return lem_mk_none();
+  f = fopen(args[0].v.str.data, "rb");
+  if (!f) return lem_mk_none();
+  buf = (char *)malloc(cap);
+  if (!buf) { fclose(f); return lem_mk_none(); }
+  while ((got = fread(buf + len, 1, cap - len, f)) > 0) {
+    len += got;
+    if (len == cap) {
+      cap *= 2;
+      buf = (char *)realloc(buf, cap);
+      if (!buf) { fclose(f); return lem_mk_none(); }
+    }
+  }
+  fclose(f);
+  s = lem_mk_str_n(buf, len);
+  free(buf);
+  return lem_mk_some(s);
+}
+
+#ifdef FE_HAS_X86
+static LemVal cb_compile(LemVal *env, size_t nargs, const LemVal *args) {
+  (void)env; (void)nargs;
+  return lem_fn_compile_module(args[0], args[1]);
+}
+#endif
+
+int main(int argc, char **argv) {
   LemVal s_ast = load_file_str("lemmyi/ast.demand");
   LemVal s_fm  = load_file_str("docs/spec/examples/fill-machine.lemmy");
   LemVal s_fr  = load_file_str("docs/spec/examples/fill-refinement.lemmy");
   LemVal s_ef  = load_file_str("docs/spec/examples/emit-fill.lemmy");
   LemVal res   = lem_fn_fe_run_suite(s_ast, s_fm, s_fr, s_ef);
+  LemVal rd    = lem_mk_clos(cb_read_text, 0, NULL);
+  const char *lemmyi_all[8] = {
+    "lemmyi/ast.demand", "lemmyi/layout.demand", "lemmyi/ops.demand", "lemmyi/mem.demand",
+    "lemmyi/step.demand", "lemmyi/grammar.demand", "lemmyi/store.demand", "lemmyi/lemmyi.demand"
+  };
+  const char *dags[2] = { "lemmyc/lemmyk_main.lemmy", "lemmyc/main.lemmy" };
+  int di;
   printf("%s\n", res.v.str.data);
-  return strcmp(res.v.str.data, "ALL_FRONTEND_TESTS_PASS") == 0 ? 0 : 1;
+  if (strcmp(res.v.str.data, "ALL_FRONTEND_TESTS_PASS") != 0) return 1;
+
+  /* Self-hosting check: all 8 lemmyi demand files combined + lemmyk_main + main DAGs */
+  {
+    LemVal li_items[8];
+    LemVal dr;
+    for (di = 0; di < 8; di++) li_items[di] = lem_mk_str_n(lemmyi_all[di], strlen(lemmyi_all[di]));
+    dr = lem_fn_fe_check_inputs_fs(lem_mk_list(8, li_items), rd);
+    printf("COMBINED lemmyi/*.demand (8 files): %s\n", dr.v.str.data);
+    if (strcmp(dr.v.str.data, "OK") != 0) return 1;
+  }
+  for (di = 0; di < 2; di++) {
+    LemVal one[1];
+    LemVal dr;
+    one[0] = lem_mk_str_n(dags[di], strlen(dags[di]));
+    dr = lem_fn_fe_check_inputs_fs(lem_mk_list(1, one), rd);
+    printf("DAG %s: %s\n", dags[di], dr.v.str.data);
+    if (strcmp(dr.v.str.data, "OK") != 0) return 1;
+  }
+
+#ifdef FE_HAS_X86
+  if (argc >= 3) {
+    LemVal hl_src = load_file_str(argv[1]);
+    LemVal cr = lem_fn_fe_compile_hl_x86(hl_src, lem_mk_clos(cb_compile, 0, NULL));
+    const char *tag = lem_sym_str(cr.v.en->var_sym);
+    if (strcmp(tag, "Result.Ok") != 0) {
+      fprintf(stderr, "HL_X86_ERR: %s\n", cr.v.en->args[0].v.str.data);
+      return 1;
+    }
+    {
+      LemVal bs = cr.v.en->args[0];
+      FILE *out = fopen(argv[2], "wb");
+      size_t i;
+      if (!out) { perror(argv[2]); return 1; }
+      for (i = 0; i < bs.v.seq->len; i++) {
+        LemVal bv = bs.v.seq->items[i];
+        unsigned char b = (unsigned char)(bv.v.big->len ? bv.v.big->limbs[0] : 0u);
+        fwrite(&b, 1, 1, out);
+      }
+      fclose(out);
+      printf("HL_X86_OBJ_OK: %zu bytes\n", bs.v.seq->len);
+    }
+  }
+#else
+  (void)argc; (void)argv;
+#endif
+  return 0;
 }
 C_EOF
 
-cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror -I. -I"$TMPDIR" "$TMPDIR/fe_gen.o" "$TMPDIR/fe_driver.c" -o "$TMPDIR/fe_driver"
-"$TMPDIR/fe_driver"
+X86_FLAG=""
+if [ "$HAS_X86" -eq 1 ]; then
+  X86_FLAG="-DFE_HAS_X86"
+fi
+cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror $X86_FLAG -I. -I"$TMPDIR" "$TMPDIR/fe_gen.o" "$TMPDIR/fe_driver.c" -o "$TMPDIR/fe_driver"
+
+if [ "$HAS_X86" -eq 1 ]; then
+  cat > "$TMPDIR/hl_e2e.lemmy" << 'HL_EOF'
+type Point {
+  x : Int
+  y : Int
+}
+
+enum Expr {
+  Num(n : Int)
+  Add(a : Expr, b : Expr)
+  Mul(a : Expr, b : Expr)
+}
+
+def eval_expr(e : Expr) → Int {
+  match e {
+    Expr.Num(n)    ⇒ n
+    Expr.Add(a, b) ⇒ eval_expr(a) + eval_expr(b)
+    Expr.Mul(a, b) ⇒ eval_expr(a) * eval_expr(b)
+  }
+}
+
+def bump_point(mut p : Point, dx : Int, dy : Int) → Unit {
+  p.x = p.x + dx
+  p.y = p.y + dy
+}
+
+capability Counter {
+  fn inc(n : Int) → Int
+  fn get() → Int
+}
+
+total handler @Counter.Mem(mut st : Int) for Counter {
+  fn inc(n : Int) → Int {
+    st = st + n
+    return st
+  }
+  fn get() → Int {
+    return st
+  }
+}
+
+def run_counter() → Int {
+  var c : Int = 10
+  with @Counter.Mem(mut c) {
+    let _ = Counter.inc(5)
+    let _ = Counter.inc(7)
+  }
+  c
+}
+
+def make_adder(k : Int) → Int → Int {
+  fun (x : Int) ⇒ x + k
+}
+
+shell @main(args : List[String]) → Int / { Alloc } {
+  let ex = Expr.Add(Expr.Mul(Expr.Num(6), Expr.Num(7)), Expr.Num(1))
+  let v1 = eval_expr(ex)
+  if v1 ≠ 43 { return 1 }
+  var pt = Point { x := 3, y := 4 }
+  bump_point(mut pt, 10, 20)
+  let pt2 = { pt with x := pt.x + 1 }
+  if pt.x ≠ 13 ∨ pt.y ≠ 24 ∨ pt2.x ≠ 14 ∨ pt2.y ≠ 24 { return 2 }
+  let cv = run_counter()
+  if cv ≠ 22 { return 3 }
+  let add10 = make_adder(10)
+  var xs : List[Int] = []
+  for i in 1 .. 6 {
+    xs = xs ++ [i]
+  }
+  let ys = xs.map(add10).filter(fun (z : Int) ⇒ z > 12)
+  let sum = ys.foldl(fun (a : Int, b : Int) ⇒ a + b, 0)
+  if sum ≠ 42 { return 4 }
+  var mp = Map.empty[String, Int]
+  mp = Map.insert(mp, "k1", 100)
+  mp = Map.insert(mp, "k2", 200)
+  let mv = match Map.lookup(mp, "k2") { some(v) ⇒ v, none ⇒ 0 }
+  if mv ≠ 200 ∨ ¬Map.contains(mp, "k1") { return 5 }
+  ; AVL Map/Set + ListBuf stress (1000 scrambled inserts, persistence, delete, slice)
+  var am = Map.empty[Int, Int]
+  var aset = Set.empty[Int]
+  for k in 0 .. 1000 {
+    let key = (k * 37) mod 1000
+    am = Map.insert(am, key, k + 1)
+    aset = Set.insert(aset, key)
+  }
+  let am_snap = am
+  for k in 0 .. 500 {
+    am = Map.remove(am, k * 2)
+  }
+  if Map.contains(am, 100) ∨ ¬Map.contains(am, 101) ∨ ¬Map.contains(am_snap, 100) { return 9 }
+  if ¬(999 ∈ aset) ∨ (1001 ∈ aset) { return 10 }
+  let s1 = Set.insert(Set.singleton("a"), "b")
+  if ¬("a" ∈ s1) ∨ ("c" ∈ s1) { return 6 }
+  let sym = Symbol.ofString("hello_sym")
+  if Symbol.toString(sym) ≠ "hello_sym" { return 7 }
+  let big = 100000000000000000000 * 100000000000000000000
+  if Int.toString(big) ≠ "10000000000000000000000000000000000000000" { return 8 }
+  let arg1 = if args.length ≥ 2 then args[1] else "none"
+  Fs.print("HL_NATIVE_OK:" ++ arg1 ++ ":" ++ Int.toString(v1 + cv + sum) ++ "\n")
+  return 0
+}
+HL_EOF
+  "$TMPDIR/fe_driver" "$TMPDIR/hl_e2e.lemmy" "$TMPDIR/hl_e2e.o"
+  ld -static -o "$TMPDIR/hl_e2e_bin" "$TMPDIR/hl_e2e.o"
+  HL_OUT="$("$TMPDIR/hl_e2e_bin" stage4_arg)"
+  echo "HL_NATIVE_EXEC: $HL_OUT"
+  if [ "$HL_OUT" != "HL_NATIVE_OK:stage4_arg:107" ]; then
+    echo "FAIL: unexpected native HL output: $HL_OUT" >&2
+    exit 1
+  fi
+else
+  "$TMPDIR/fe_driver"
+fi
 
 echo "[5/5] Checking lemmyc/main.lemmy include list and neutrality..."
 for inc in $(sed -n 's/^include "\([^"]*\)"/\1/p' lemmyc/main.lemmy); do
