@@ -129,13 +129,28 @@ the regression demands declare their effects explicitly.
 [the seed literal checks](../lemmyi/check/bootstrap_literals.demand).
 For focused iterations, run `make all build/lemmy1-quick build/lemmy0-quick`, then select a demand file:
 `./build/lemmy0 --check-demands --demand-file lemmyi/check/bootstrap_calls.demand`.
-An unmatched path fails. The guarded test executables install POSIX timers:
-100 ms CPU for lowering and two seconds wall time for blocked I/O. They exit
-124 on either limit and retain ordinary exit codes on completion. The watchdog
-unblocks both signals and leaves the timers armed through exit-time stream
+An unmatched path fails. Each guarded test executable runs its program in a
+child process under one POSIX timer, two seconds of wall time for blocked I/O.
+It exits 124 when the timer expires, 128 plus the signal number when another
+signal kills the child, and with the child's exit code otherwise. The watchdog
+unblocks its signal and leaves the timer armed through exit-time stream
 flushing. Compiler observations invoke these executables directly, with no
-external timeout process or polling interval. The working target is 20 ms;
-CPU accounting tolerates shared-host scheduling delays. The
+external timeout process or polling interval.
+
+CPU time stops nothing and fails nothing. Each guarded executable has a CPU
+budget, set where `bootstrap/check/` wraps it: 100 ms for lowering, most
+Stage-2 adapters, frontend and table translation, the allocation-lookup check,
+and the stack check; 500 ms (with a 900 ms wall timeout) for the
+expression-graph adapter; 250 ms for seed and native-lexer translation; 10 ms
+for the watchdog probe. The
+waiting parent reads the CPU time of the child and of the processes the child
+waited for. When that exceeds the budget, however the child ended, it appends
+the time, the budget and the command to `build/over-budget`. `make check`
+empties that file first, and ends by listing its runs, each with the demand
+that ran it, whether or not a check failed. After focused iterations,
+`awk -f bootstrap/check/over-budget.awk build/over-budget` lists the runs
+recorded since. The probe's two CPU loops spend 200 ms by design and are
+always listed. The working target is 20 ms. The
 [watchdog demands](../lemmyi/check/bootstrap_budgets.demand) exercise normal
 returns, CPU loops, blocked I/O, final flushing, and inherited signal masks
 with short test limits. A separate test supervisor uses a monotonic deadline
@@ -156,8 +171,8 @@ without scanning persistent globals, even when their address-cache slots collide
 All hits recheck the live registry record; zero-byte lookups still use registry
 order. The [allocation lookup demand](../lemmyi/check/bootstrap_allocation_lookup.demand)
 checks bounds, permissions, registry relocation, dead and reused entries, frame
-exit, and colliding buffer accesses at both pointer widths under the unchanged
-100 ms CPU guard (20 ms target).
+exit, and colliding buffer accesses at both pointer widths with a 100 ms CPU
+budget (20 ms target).
 
 Scalar-frame stack allocations use reusable byte chunks and a separate ownership
 stack. Each call checkpoints that storage and releases its allocation-registry
@@ -167,7 +182,7 @@ Chunks grow as needed and retain capacity for reuse. Mappings and boxed-frame
 allocations keep their separate ownership. The
 [`bootstrap_native_stack.demand`](../lemmyi/check/bootstrap_native_stack.demand)
 checks nested and loop allocations at both pointer widths, with a host-allocation
-bound and the existing 100 ms CPU guard.
+bound and a 100 ms CPU budget.
 These sampled and executable checks are bootstrap evidence, not Stage 3 proofs.
 
 Known failing contract regressions live beside the executable checks but are
@@ -176,9 +191,9 @@ excluded from `DEMAND_SRCS` while their findings remain unresolved. Currently
 records a defect in the normative continuation predicates; it is not passing
 evidence for the bootstrap.
 
-`bootstrap_speed.demand` guards full Core parsing, validation, and C99 emission
-with 250 ms of CPU time. Lowering retains its 100 ms CPU guard. Both target
-20 ms and use a separate wall timeout for blocked I/O.
+`bootstrap_speed.demand` observes full Core parsing, validation, and C99
+emission with a 250 ms CPU budget. Lowering has a 100 ms budget. Both target
+20 ms and use a wall timeout for blocked I/O.
 
 Grammar recognition uses a scoped scratch checkpoint: after its Boolean result
 is known, its temporary storage is reused for token adaptation and AST work.
@@ -187,26 +202,26 @@ Caller-owned source and AST values remain outside that checkpoint.
 the same 250 ms CPU budget, and checks retained results across later parses.
 
 `bootstrap_lists.demand` checks empty-list concatenation and shared-prefix
-appends under the same arena and CPU limits before the full demand suite.
+appends under the same arena cap and CPU budget before the full demand suite.
 
 [The block checks](../lemmyi/check/bootstrap_blocks.demand) exercise parser
 storage growth beyond 128 and 256 blocks. They inspect the 281-block crash
 reproducer's AST and compile a 262-block function with a small reachable
-component under the existing 250 ms translation budget. Long conditional
+component against the existing 250 ms translation budget. Long conditional
 chains still exceed that budget; [their regression demand](../lemmyi/check/known_bootstrap_block_validation.demand)
 is excluded from `DEMAND_SRCS` while [the performance finding](../docs/findings/bootstrap-block-validation-cost.md)
 remains open. Shipping validation calls the compiled normative `check_program`.
 
 `bootstrap_equality.demand` checks equality of shared immutable trees under
-the same arena and CPU limits. Comparison skips identical storage while
+the same arena cap and the wall timeout. Comparison skips identical storage while
 retaining structural comparison for separately constructed values and keys.
 Comparing two independently built trees with internally shared descendants
-still exceeds the guard. [Its demand](../lemmyi/check/known_bootstrap_equality_sharing.demand)
+still exceeds the budget. [Its demand](../lemmyi/check/known_bootstrap_equality_sharing.demand)
 is excluded while [the finding](../docs/findings/bootstrap-equality-independent-sharing-cost.md)
 remains open.
 
 Indexed initializer conversion handles deep records without recursive syntax
 parsing, but normative validation of nested record layouts still exceeds the
-translation guard. [Its demand](../lemmyi/check/known_bootstrap_nested_layout.demand)
+translation budget. [Its demand](../lemmyi/check/known_bootstrap_nested_layout.demand)
 remains excluded while [the finding](../docs/findings/bootstrap-nested-layout-validation-cost.md)
 is open; the passing AST checks do not establish fast complete translation.

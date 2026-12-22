@@ -42,6 +42,7 @@ static int budget_main(int argc, char **argv) {
   return 17;
 }
 
+/* The CPU loop spends twenty times this budget and must not be stopped. */
 #define LEM_CHECK_CPU_US 10000
 #define LEM_CHECK_WALL_US probe_wall_us
 #define main guarded_main
@@ -65,12 +66,15 @@ int main(int argc, char **argv) {
   if (mode >= 5 && (sigemptyset(&blocked) != 0 ||
       sigaddset(&blocked, SIGALRM) != 0 || sigaddset(&blocked, SIGPROF) != 0 ||
       sigprocmask(SIG_BLOCK, &blocked, NULL) != 0)) return 2;
-  /* CPU exhaustion must finish before the independent 200 ms wall limit.
+  /* The CPU loop must run until its 200 ms wall limit: CPU time stops nothing.
      Blocking probes use 10 ms so testing that wall limit stays inexpensive. */
   probe_wall_us = probe_mode < 2 ? 200000 : 10000;
   if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return 2;
   child = fork();
   if (child < 0) return 2;
+  /* The watchdog runs its program in a child of its own. One process group,
+     set from both sides of the fork, lets the supervisor kill them together. */
+  (void)setpgid(child, child);
   if (child == 0) {
     if (mode == 10) for (;;) pause();
     exit(guarded_main(argc, argv));
@@ -81,7 +85,7 @@ int main(int argc, char **argv) {
     waited = waitpid(child, &status, WNOHANG);
     if (waited < 0 && errno != EINTR) return 2;
     if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
-      (void)kill(child, SIGKILL);
+      (void)kill(-child, SIGKILL);
       while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
       return 2;
     }
@@ -89,14 +93,14 @@ int main(int argc, char **argv) {
               (end.tv_nsec - start.tv_nsec) / 1000L;
     if (waited == child) break;
     if (elapsed >= 300000) {
-      if (kill(child, SIGKILL) != 0) return 2;
+      if (kill(-child, SIGKILL) != 0) return 2;
       do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
       if (waited != child) return 2;
       stalled = 1;
       break;
     }
     if (nanosleep(&tick, NULL) < 0 && errno != EINTR) {
-      (void)kill(child, SIGKILL);
+      (void)kill(-child, SIGKILL);
       while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
       return 2;
     }

@@ -295,3 +295,15 @@ syntactic constructs, lowered directly to `.core` by `lemmy1`:
   `lean-kernel` checker; Stage 4's `lemmyc₁` then re-runs `form` expansion and
   `auto` proof search from source text to verify that every stored artifact is
   reproduced from source.
+
+### 4. Time Is Reported, Not Gated
+
+No check fails on CPU time. The programs wrapped by the harness in
+`bootstrap/check/` each have a CPU budget and a wall-clock timeout;
+nothing else the gates run is budgeted or timed. `make check` ends by
+listing every run that went over its budget, with its CPU time. The
+timeout stops a hung run and is the only time limit that fails a check.
+A note in `lemmyi/check/` that describes cost says why a workload
+exists; it demands nothing. Implementers keep the gates fast (the
+working target is 20 ms per budgeted run), and review weighs gate time
+against `main` ([review.md](../rules/review.md)).

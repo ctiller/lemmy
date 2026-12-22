@@ -537,14 +537,7 @@ build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
 
 check: all build/lemmy2-shells-quick build/lemmy2-file-graphs-quick build/lemmy2-files-quick build/lemmy2-data-ranges-quick build/lemmy2-declaration-graph-quick build/lemmy2-surface-bodies-quick build/lemmy2-expressions-quick build/lemmy2-terms-quick build/lemmy2-atoms-quick build/lemmy2-postfix-quick build/lemmy2-statements-quick build/lemmy2-blocks-quick build/lemmy2-definitions-quick build/lemmy2-data-quick build/lemmy0-front-quick build/lemmy0-tables-quick build/lemmy0-native-quick build/lemmy0-sanitized build/budget-probe build/lemmy1-quick build/lemmy0-quick build/lemmy0-scoped build/lemmy2-lex-quick build/lemmy2-read-quick build/lemmy2-types-quick build/lemmy2-initializers-quick build/lemmy2-declarations-quick build/lemmy2-control-quick build/lemmy2-instructions-quick build/lemmy2-arch-expressions-quick build/lemmy2-headers-quick build/lemmy2-bodies-quick build/lemmy2-programs-quick build/lemmy2-patterns-quick build/lemmy2-terminals-quick build/lemmy2-parser-quick build/lemmy2-parse-graph-quick build/lemmy2-continuations-quick build/lemmy2-core-source-quick
-	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_lists.demand
-	./build/lemmy0-scoped --check-demands --demand-file lemmyi/check/bootstrap_equality.demand
-	./build/lemmy0-front --check-demands --demand-file lemmyi/check/bootstrap_native_frontend.demand
-	./build/lemmy0-quick --check-demands --demand-file lemmyi/check/bootstrap_core_parameters.demand
-	ASAN_OPTIONS=detect_leaks=0 ./build/lemmy0-sanitized --check-demands --demand-file lemmyi/check/bootstrap_core_flow_growth.demand
-	ASAN_OPTIONS=detect_leaks=0 ./build/lemmy0-sanitized --check-demands --demand-file lemmyi/check/bootstrap_core_instruction_storage.demand
-	ASAN_OPTIONS=detect_leaks=0 ./build/lemmy0-sanitized --check-demands --demand-file lemmyi/check/bootstrap_core_arch_storage.demand
-	./build/lemmy0-tables --check-demands
+	sh bootstrap/check/demands.sh
 
 check-streams: all
 	CC="$(CC)" sh bootstrap/check/streams.sh

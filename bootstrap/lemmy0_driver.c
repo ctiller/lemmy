@@ -693,65 +693,107 @@ static void gen_prop_sample(const LemDemandProp *dp, LemVal *vars) {
   }
 }
 
+/* A budgeted program that runs over its CPU budget appends a line to this
+   file (bootstrap/check/cpu-budget.h). "@ n file:line" then names the demand
+   that ran the n lines before it, for the list that ends `make check`. */
+#define LEM_OVER_BUDGET "build/over-budget"
+
+static long over_budget_size(void) {
+  FILE *fp = fopen(LEM_OVER_BUDGET, "rb");
+  long size = 0;
+  if (!fp) return 0;
+  if (fseek(fp, 0L, SEEK_END) == 0) size = ftell(fp);
+  fclose(fp);
+  return size > 0 ? size : 0;
+}
+
+static void over_budget_name(long before, const LemDemandProp *dp) {
+  FILE *fp = fopen(LEM_OVER_BUDGET, "rb");
+  unsigned long runs = 0;
+  int byte, line_start = 1;
+  if (!fp) return;
+  if (fseek(fp, before, SEEK_SET) == 0) {
+    while ((byte = fgetc(fp)) != EOF) {
+      if (line_start && byte != '@') runs++;
+      line_start = byte == '\n';
+    }
+  }
+  fclose(fp);
+  if (!runs) return;
+  fp = fopen(LEM_OVER_BUDGET, "ab");
+  if (!fp) return;
+  fprintf(fp, "@ %lu %s:%d\n", runs, dp->file, dp->line);
+  fclose(fp);
+}
+
+static int check_demand(const LemDemandProp *dp, size_t target_samples) {
+  LemArenaMark mark = lem_arena_mark();
+  if (dp->nvars == 0) {
+    int ok = (!dp->eval_guard || dp->eval_guard(NULL)) ? dp->eval_body(NULL) : 1;
+    lem_arena_reset(mark);
+    if (!ok) {
+      fprintf(stderr, "[FAIL] %s:%d: closed demand refuted\n", dp->file, dp->line);
+      return 1;
+    }
+    printf("  [PASS] %s:%d (closed)\n", dp->file, dp->line);
+  } else if (dp->is_exists) {
+    size_t tries, found = 0;
+    for (tries = 0; tries < target_samples * 16u; tries++) {
+      LemVal vars[16];
+      gen_prop_sample(dp, vars);
+      if (dp->eval_guard(vars) && dp->eval_body(vars)) {
+        found = 1;
+        lem_arena_reset(mark);
+        break;
+      }
+      lem_arena_reset(mark);
+    }
+    if (!found) {
+      fprintf(stderr, "[FAIL] %s:%d: existential demand witness not found\n", dp->file, dp->line);
+      return 1;
+    }
+    printf("  [PASS] %s:%d (witness verified)\n", dp->file, dp->line);
+  } else {
+    size_t valid = 0, tries = 0, max_tries = target_samples * 64u;
+    while (valid < target_samples && tries < max_tries) {
+      LemVal vars[16];
+      tries++;
+      gen_prop_sample(dp, vars);
+      if (dp->eval_guard(vars)) {
+        valid++;
+        if (!dp->eval_body(vars)) {
+          fprintf(stderr, "[FAIL] %s:%d: universal demand refuted on sample %lu\n",
+                  dp->file, dp->line, (unsigned long)valid);
+          lem_arena_reset(mark);
+          return 1;
+        }
+      }
+      lem_arena_reset(mark);
+    }
+    if (valid == 0) {
+      fprintf(stderr, "[FAIL] %s:%d: vacuous universal guard (0/%lu samples matched)\n",
+              dp->file, dp->line, (unsigned long)tries);
+      return 1;
+    }
+    printf("  [PASS] %s:%d (%lu/%lu samples)\n",
+           dp->file, dp->line, (unsigned long)valid, (unsigned long)target_samples);
+  }
+  return 0;
+}
+
 static int run_check_demands(size_t target_samples, const char *file) {
   size_t i, checked = 0;
   printf("Checking %lu demanded properties across lemmyi...\n", (unsigned long)lem_ndemand_props);
   for (i = 0; i < lem_ndemand_props; i++) {
     const LemDemandProp *dp = &lem_demand_props[i];
-    LemArenaMark mark;
+    long reported;
+    int failed;
     if (file && strcmp(dp->file, file)) continue;
     checked++;
-    mark = lem_arena_mark();
-    if (dp->nvars == 0) {
-      int ok = (!dp->eval_guard || dp->eval_guard(NULL)) ? dp->eval_body(NULL) : 1;
-      lem_arena_reset(mark);
-      if (!ok) {
-        fprintf(stderr, "[FAIL] %s:%d: closed demand refuted\n", dp->file, dp->line);
-        return 1;
-      }
-      printf("  [PASS] %s:%d (closed)\n", dp->file, dp->line);
-    } else if (dp->is_exists) {
-      size_t tries, found = 0;
-      for (tries = 0; tries < target_samples * 16u; tries++) {
-        LemVal vars[16];
-        gen_prop_sample(dp, vars);
-        if (dp->eval_guard(vars) && dp->eval_body(vars)) {
-          found = 1;
-          lem_arena_reset(mark);
-          break;
-        }
-        lem_arena_reset(mark);
-      }
-      if (!found) {
-        fprintf(stderr, "[FAIL] %s:%d: existential demand witness not found\n", dp->file, dp->line);
-        return 1;
-      }
-      printf("  [PASS] %s:%d (witness verified)\n", dp->file, dp->line);
-    } else {
-      size_t valid = 0, tries = 0, max_tries = target_samples * 64u;
-      while (valid < target_samples && tries < max_tries) {
-        LemVal vars[16];
-        tries++;
-        gen_prop_sample(dp, vars);
-        if (dp->eval_guard(vars)) {
-          valid++;
-          if (!dp->eval_body(vars)) {
-            fprintf(stderr, "[FAIL] %s:%d: universal demand refuted on sample %lu\n",
-                    dp->file, dp->line, (unsigned long)valid);
-            lem_arena_reset(mark);
-            return 1;
-          }
-        }
-        lem_arena_reset(mark);
-      }
-      if (valid == 0) {
-        fprintf(stderr, "[FAIL] %s:%d: vacuous universal guard (0/%lu samples matched)\n",
-                dp->file, dp->line, (unsigned long)tries);
-        return 1;
-      }
-      printf("  [PASS] %s:%d (%lu/%lu samples)\n",
-             dp->file, dp->line, (unsigned long)valid, (unsigned long)target_samples);
-    }
+    reported = over_budget_size();
+    failed = check_demand(dp, target_samples);
+    over_budget_name(reported, dp);
+    if (failed) return 1;
   }
 
   if (!checked) { fprintf(stderr, "No demands matched the requested file.\n"); return 1; }

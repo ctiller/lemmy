@@ -72,8 +72,8 @@ and deep and wide trees.
 `make build/lemmy2-lex-quick` builds the test stream adapter. It is limited to
 inputs smaller than 1 MiB and emits binary token records; it is not a compiler
 CLI. Its host observations declare `Sys`, `Alloc`, and `Oom` effects in the
-demands. The adapter retains the 100 ms CPU guard and a separate wall timeout;
-the working target remains 20 ms.
+demands. The adapter has a 100 ms CPU budget, which `make check` reports and
+never enforces, and a wall timeout; the working target remains 20 ms.
 
 Run its focused demands with:
 
@@ -137,7 +137,7 @@ partitions, literal references, and rejected-candidate isolation. The test
 adapter exits 4 for unfiltered anchors/newlines, 3 for delimiter errors, and 1
 for lexical errors. Otherwise it emits a little-endian 64-bit token count,
 then a tag byte and seven 64-bit fields per token. It shares the stream I/O,
-effect declarations, input-size limit, and CPU guard of the other adapters.
+effect declarations, input-size limit, and CPU budget of the other adapters.
 
 ```sh
 make build/lemmy2-types-quick
@@ -172,7 +172,7 @@ calls, with linear work in token count and storage reusable for the next file.
 The [initializer demands](../../lemmyi/check/bootstrap_lemmy2_initializers.demand)
 compare both classifications with the shared grammar, inspect literal and
 child links, and exercise deep and wide aggregates. The adapter shares the
-other syntax adapter's input limit, effects, CPU/wall guards, and exit codes.
+other syntax adapter's input limit, effects, budget, timeout, and exit codes.
 Successful output is a little-endian 64-bit token count followed by a tag byte
 and five 64-bit fields per token.
 
@@ -227,7 +227,7 @@ The [declaration demands](../../lemmyi/check/bootstrap_lemmy2_declarations.deman
 compare both productions with the grammar and inspect retained references,
 ordered signature lists, rejected-candidate isolation, and deep/wide inputs.
 The adapter composes lexer, reader, type, initializer, and declaration passes,
-with the existing input limit, effects, CPU/wall guards, and rejection codes.
+with the existing input limit, effects, budget, timeout, and rejection codes.
 It emits a little-endian 64-bit count, then a tag byte and eleven 64-bit fields
 per token.
 
@@ -273,7 +273,7 @@ operand typing, and call/edge arity remain semantic checks.
 The [terminator demands](../../lemmyi/check/bootstrap_lemmy2_control.demand)
 compare syntax with the grammar, inspect events, and exercise deep operands
 and wide argument/case lists. The adapter uses the existing stream limits,
-effects, and guards. It exits 5 for syntax failure, with no output; other
+effects, budget, and timeout. It exits 5 for syntax failure, with no output; other
 rejection codes match the syntax adapters. Success emits little-endian 64-bit
 words: token count, tag, event count, then `(role, token ID)` pairs.
 
@@ -376,7 +376,7 @@ at token zero whose end equals `count`.
 The [architecture-expression demands](../../lemmyi/check/bootstrap_lemmy2_arch_expressions.demand)
 compare recognition with the grammar, check root-owned references and failed
 candidate isolation, and exercise deep and wide inputs. Its adapter shares
-the existing stream limits, effects, CPU/wall guards, and lexical/delimiter/
+the existing stream limits, effects, budget, timeout, and lexical/delimiter/
 normalization rejection codes. Success emits a little-endian 64-bit count,
 then one tag byte and eight 64-bit fields per token.
 
@@ -428,8 +428,8 @@ and attribute policy remain separate semantic work.
 The [header demands](../../lemmyi/check/bootstrap_lemmy2_headers.demand) append
 fixed bodies to compare headers against the existing grammar productions,
 check exact event references, and exercise deep/wide inputs. Its stream
-adapter shares the instruction adapter's protocol, effects, guards, size
-limit, and rejection codes; the tag word identifies the header kind.
+adapter shares the instruction adapter's protocol, effects, budget, timeout,
+size limit, and rejection codes; the tag word identifies the header kind.
 
 ```sh
 make build/lemmy2-headers-quick
@@ -488,8 +488,8 @@ cases. The stream adapter treats every input Newline as effective; it is not a
 source compiler. It emits three little-endian 64-bit counts (tokens, rows,
 events), then seven-word rows and two-word events. Lexical, delimiter, anchor,
 and syntax failures exit 1, 3, 4, and 5 respectively. It retains the shared
-I/O effects, input limit, 100 ms CPU guard, and wall guard; 20 ms remains the
-working target.
+I/O effects, input limit, 100 ms CPU budget, and wall timeout; 20 ms remains
+the working target.
 
 ```sh
 make build/lemmy2-bodies-quick
@@ -535,7 +535,7 @@ The [program demands](../../lemmyi/check/bootstrap_lemmy2_programs.demand)
 compare effective-token fixtures directly with the existing grammar evaluator
 and check exact tables, separators, failed-prefix discard, 1,000 globals,
 500 functions/architecture definitions, and 1,000 nested result types. The
-adapter retains the shared input limit, effects, CPU/wall guards, and failure
+adapter retains the shared input limit, effects, budget, timeout, and failure
 codes. Its successful stream has four little-endian 64-bit counts (tokens,
 items, bodies, events), followed by eight-word items, seven-word bodies, and
 two-word events. An empty program emits four zero counts. As with the body
@@ -648,7 +648,7 @@ in the test view, a comma, then source on the same line. The comma resets the
 lexer's previous-expression state so initial symbol literals tokenize exactly
 as standalone source. It emits a little-endian token
 count and 47 words per position including EOF. The adapter retains the shared
-input limit, effects and CPU/wall guards; malformed lexical input exits 1.
+input limit, effects, budget and timeout; malformed lexical input exits 1.
 
 ```sh
 make build/lemmy2-terminals-quick
@@ -716,7 +716,7 @@ The synthetic-graph adapter instead takes code/word byte strings, entry,
 begin, capacity, bucket count, comma, and source; it emits engine status,
 used records, token count, endpoint count, and sorted endpoints. It runs the
 same call twice with reused buffers and requires matching status/count.
-Both adapters use the existing input and CPU/wall limits; their observations
+Both adapters use the existing input limit, budget and timeout; their observations
 declare `Sys`, `Alloc`, and `Oom`. The production adapter also accepts flag
 `2` to apply `continue.select` and `continue.copy` before indexing; flags
 `0` and `1` retain their physical-token test views.
@@ -777,7 +777,7 @@ all accepted endpoints. These endpoints address the effective view.
 The filter adapter emits little-endian 64-bit raw/retained counts followed
 by original token IDs. It repeats selection using the same storage; lexical
 failure exits 1. Both observations declare `Sys`, `Alloc`, and `Oom` and use
-the existing input limit and 100 ms CPU guard. They are test interfaces, not
+the existing input limit and 100 ms CPU budget. They are test interfaces, not
 a compiler CLI.
 
 ```sh
@@ -799,8 +799,8 @@ The raw-lexer observation still bypasses filtering and recognition.
 observes the actual compiler frontend, compares token views and grammar
 acceptance, retains results across repeated calls, and checks that semantic
 validation still rejects incorrect result types. A 4,096-line comment-run
-translation must finish inside the 100 ms CPU guard; the previous compiler
-path exhausted its 250 ms guard. Small workloads target 20 ms. Large
+translation is reported against the 100 ms CPU budget; the previous compiler
+path exhausted 250 ms. Small workloads target 20 ms. Large
 frontend translations remain substantially above that target.
 
 The grammar image generator factors identical alternative prefixes and
@@ -824,7 +824,7 @@ original source/text spans and physical lines retained; the gaps table
 records effective newlines. This pass performs no semantic validation or
 external calls. Its test stream adapter declares effects through
 [`bootstrap_lemmy2_core_source.demand`](../../lemmyi/check/bootstrap_lemmy2_core_source.demand)
-and emits the existing program table protocol under a 100 ms CPU guard.
+and emits the existing program table protocol with a 100 ms CPU budget.
 
 `@source.assemble(kept, capacity, kinds, spans, text, storage)` accepts an
 already effective token view. It shares assembly with `@source.core`, using
@@ -896,7 +896,7 @@ The [data syntax demands](../../lemmyi/check/bootstrap_lemmy2_data.demand) obser
 the compiled implementation through an effect-declared stream adapter. They
 check exact nodes, generic and quantified types, invariants, keyword-shaped
 names, malformed declarations, and 256-field storage growth. The adapter uses
-the same 100 ms CPU guard as other grammar-based frontend checks; 20 ms remains
+the same 100 ms CPU budget as other grammar-based frontend checks; 20 ms remains
 the target. Surface definitions, statements, elaboration, evidence checking,
 and lowering remain before this becomes a `lemmy2` compiler executable.
 
@@ -923,7 +923,7 @@ order without selecting expression grouping.
 The [signature demands](../../lemmyi/check/bootstrap_lemmy2_definitions.demand)
 check exact nodes, contracts, names, physical line boundaries, malformed input,
 and storage beyond small fixed buffers through an effect-declared observer.
-The observer has the existing 100 ms CPU guard; 20 ms remains the target.
+The observer has the existing 100 ms CPU budget; 20 ms remains the target.
 Explicit effect rows currently expose the recorded
 [result-term/row ambiguity](../../docs/findings/definition-effect-row-boundary.md)
 and return status 6. The builder does not choose a contract resolution.
@@ -960,7 +960,7 @@ ambiguous root. Successful output can include an ambiguous nested candidate.
 The [block demands](../../lemmyi/check/bootstrap_lemmy2_blocks.demand) check exact
 lists, nested empty/trailing-newline blocks, multiline terms, all statement
 families, and flat/deep storage through an effect-declared stream observer.
-It retains the 100 ms frontend CPU guard; 20 ms remains the target. The
+It retains the 100 ms frontend CPU budget; 20 ms remains the target. The
 [statement/body boundary](../../docs/findings/statement-body-newline-boundary.md)
 is recorded for the specification owner rather than resolved by this pass.
 
@@ -997,7 +997,7 @@ remains a recorded contract ambiguity.
 The [statement demands](../../lemmyi/check/bootstrap_lemmy2_statements.demand)
 observe exact components and child bounds through an effect-declared adapter,
 including keyword-shaped lvalues, multiline initializers, storage growth, and
-unresolved alternatives. The frontend CPU guard remains 100 ms; 20 ms is the
+unresolved alternatives. The frontend CPU budget remains 100 ms; 20 ms is the
 target. [Seed data demands](../../lemmyi/check/bootstrap_seed_data.demand)
 cover the comma-separated field/variant syntax needed by the observer's types.
 
@@ -1037,7 +1037,7 @@ recognizer wrapper and preserves parser statuses 1/2 before construction.
 
 The [postfix demands](../../lemmyi/check/bootstrap_lemmy2_postfix.demand) check
 exact chains and argument bounds, mixed nested syntax, effective newlines,
-rejection, and growth under the unchanged 100 ms CPU guard (20 ms target).
+rejection, and growth with the unchanged 100 ms CPU budget (20 ms target).
 The [quantifier argument partition](../../docs/findings/quantifier-argument-partition.md)
 is preserved as ambiguity rather than assigned a boundary policy.
 
@@ -1087,7 +1087,7 @@ construction changes only scratch suffix columns and output rows.
 `@atom.parse` is the standalone recognizer wrapper and preserves parser statuses
 1/2 before construction. The [atom demands](../../lemmyi/check/bootstrap_lemmy2_atoms.demand)
 observe exact parts, ambiguous and rejected input, and 64-element or 64-level
-cases through an effect-declared adapter under the unchanged 100 ms CPU guard
+cases through an effect-declared adapter with the unchanged 100 ms CPU budget
 (20 ms target).
 
 The range observation demand selects token bounds from an enclosing `.def_decl`
@@ -1139,7 +1139,7 @@ without changing its grammar-call columns or the borrowed arena.
 `@term.parse` recognizes a standalone term, preserving parser statuses 1/2,
 then prepares and constructs its components. The [term demands](../../lemmyi/check/bootstrap_lemmy2_terms.demand)
 check exact clauses, rejection, ambiguity, enclosing-definition queries, and
-64-element or 64-level growth under the existing 100 ms CPU guard (20 ms target).
+64-element or 64-level growth with the existing 100 ms CPU budget (20 ms target).
 The effect-declared observation adapter accepts `"production" begin end,` before
 source; `"term" 0 0,` selects a whole standalone term. Range observations use
 an enclosing `.def_decl` arena and return the enclosing effective token count.
@@ -1217,7 +1217,7 @@ scratch clearing. Construction adds no heap allocation, external interaction,
 or recursive calls. The [match-arm demands](../../lemmyi/check/bootstrap_lemmy2_match_arms.demand)
 cover pattern punctuation, nested matches, term/block bodies, ambiguity,
 selected roots, capacity limits, file rebasing, and growth, including the
-96–256-level regression under the subsecond CPU guard.
+96–256-level regression with the 500 ms CPU budget.
 
 `pattern-graph.lemmy1` connects patterns in match arms and both expression
 and statement `let` bindings. Constructor arguments, tuple/list elements, and
@@ -1234,10 +1234,9 @@ cover nested shapes, literal punctuation, both `let` forms, and growth.
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_expressions.demand)
 observe exact graphs, links, opaque/unresolved components, selected roots,
 exact/exhausted output capacities, and 64-item/level growth. Adapters declare
-`Sys/Alloc/Oom`. The expression-graph adapter has a 500 ms CPU ceiling and
-900 ms wall ceiling, following the owner's subsecond iteration guidance; 20 ms
-remains the target. Its depth-256 nested-match fixture currently takes about
-100 ms, so the former 100 ms acceptance limit is no longer claimed. The native
+`Sys/Alloc/Oom`. The expression-graph adapter has a 500 ms CPU budget and
+900 ms wall timeout; 20 ms remains the target. Its depth-256 nested-match
+fixture currently takes about 100 ms. The native
 observer header is `"production" begin end node_limit part_limit,`; `0 0`
 selects the whole term, and limits of `99999999` use its full allocation.
 The test adapter allocates eight nodes and sixteen edges per token including
@@ -1290,7 +1289,7 @@ The [body graph demands](../../lemmyi/check/bootstrap_lemmy2_surface_bodies.dema
 cover exact links, nested control flow and with expressions, opaque proof
 interiors, local ambiguity, enclosing-definition queries, capacity exhaustion,
 and flat/deep growth through effect-declared observers. The existing 100 ms
-frontend CPU guard remains unchanged; 20 ms remains the target.
+frontend CPU budget remains unchanged; 20 ms remains the target.
 
 ### Declaration graphs
 
@@ -1331,7 +1330,7 @@ The [declaration graph demands](../../lemmyi/check/bootstrap_lemmy2_declaration_
 check exact connections, flags, opaque headers, contextual binders, newline
 boundaries, ambiguity, selected declarations from mixed files, rejected ranges,
 capacity exhaustion, and parameter/body growth. External observations declare
-`Sys`, `Alloc`, and `Oom`; the 100 ms CPU guard is unchanged, with 20 ms the target.
+`Sys`, `Alloc`, and `Oom`; the 100 ms CPU budget is unchanged, with 20 ms the target.
 
 The same API now constructs selected `type_decl` and `enum_decl` ranges.
 Declaration kinds record=5, packed_record=6, enumeration=7 add ordered roles
@@ -1392,7 +1391,7 @@ The [file demands](../../lemmyi/check/bootstrap_lemmy2_files.demand) observe
 item spans and named production lists through an adapter declaring
 `Sys`, `Alloc`, and `Oom`. Its header is `"production" item_limit,` before
 source; `99999999` uses its full allocation. The production must be
-`lemmy_file`. The existing 100 ms CPU guard remains unchanged; 20 ms is the target.
+`lemmy_file`. The 100 ms CPU budget remains unchanged; 20 ms is the target.
 
 ## File syntax forests
 
@@ -1433,7 +1432,7 @@ The [forest demands](../../lemmyi/check/bootstrap_lemmy2_file_graphs.demand)
 observe actual compiled output through an adapter declaring `Sys`, `Alloc`,
 and `Oom`. Its header is `"lemmy_file" item_limit node_limit part_limit,`;
 `99999999` selects the adapter's full allocation. The adapter parses once and
-prepares once. Its existing 100 ms CPU guard is unchanged; 20 ms remains the
+prepares once. Its 100 ms CPU budget is unchanged; 20 ms remains the
 iteration target.
 
 ## Executable value shells
@@ -1689,5 +1688,5 @@ before source. `function_limit` now bounds module rows, including records.
 The existing demand observers use a 64-bit target;
 `@lower_shells_target_lemmy2` selects the target width explicitly. `99999999`
 requests full allocation for capacity fields; the stream's
-1 MiB input bound and unchanged 100 ms CPU guard apply. The target remains
+1 MiB input bound and 100 ms CPU budget apply. The target remains
 20 ms. This byte-stream executable is a test adapter, not `lemmyc`.
