@@ -118,21 +118,27 @@ static inline void lem_arena_reset(LemArenaMark m) {
 
 #ifdef LEMMY0D_RT_IMPL
 char **lem_sym_tab = NULL;
+size_t *lem_sym_len = NULL;
 size_t lem_sym_cnt = 0;
 size_t lem_sym_cap = 0;
 uint32_t *lem_sym_index = NULL;
 size_t lem_sym_index_cap = 0;
 #else
 extern char **lem_sym_tab;
+extern size_t *lem_sym_len;
 extern size_t lem_sym_cnt;
 extern size_t lem_sym_cap;
 extern uint32_t *lem_sym_index;
 extern size_t lem_sym_index_cap;
 #endif
 
-static inline uint64_t lem_symbol_hash(const char *name) {
+static inline uint64_t lem_symbol_hash_n(const char *name, size_t len) {
   uint64_t hash = UINT64_C(14695981039346656037);
-  while (*name) { hash ^= (unsigned char)*name++; hash *= UINT64_C(1099511628211); }
+  size_t i;
+  for (i = 0; i < len; i++) {
+    hash ^= (unsigned char)name[i];
+    hash *= UINT64_C(1099511628211);
+  }
   return hash;
 }
 
@@ -146,7 +152,7 @@ static inline void lem_symbol_index_grow(void) {
   index = (uint32_t *)calloc(capacity, sizeof(*index));
   if (!index) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
   for (i = 0; i < lem_sym_cnt; i++) {
-    size_t slot = (size_t)lem_symbol_hash(lem_sym_tab[i]) & (capacity - 1u);
+    size_t slot = (size_t)lem_symbol_hash_n(lem_sym_tab[i], lem_sym_len[i]) & (capacity - 1u);
     while (index[slot]) slot = (slot + 1u) & (capacity - 1u);
     index[slot] = (uint32_t)i + 1u;
   }
@@ -155,15 +161,19 @@ static inline void lem_symbol_index_grow(void) {
   lem_sym_index_cap = capacity;
 }
 
-static inline uint32_t lem_intern_sym(const char *name) {
-  uint64_t hash = lem_symbol_hash(name);
-  size_t slot, nlen;
+static inline uint32_t lem_intern_sym_n(const char *name, size_t nlen) {
+  uint64_t hash;
+  size_t slot;
   char *copy;
+  if (!name) { name = ""; nlen = 0u; }
+  hash = lem_symbol_hash_n(name, nlen);
   if (!lem_sym_index_cap) lem_symbol_index_grow();
   slot = (size_t)hash & (lem_sym_index_cap - 1u);
   while (lem_sym_index[slot]) {
     uint32_t id = lem_sym_index[slot] - 1u;
-    if (!strcmp(lem_sym_tab[id], name)) return id;
+    if (lem_sym_len[id] == nlen && (nlen == 0u || memcmp(lem_sym_tab[id], name, nlen) == 0)) {
+      return id;
+    }
     slot = (slot + 1u) & (lem_sym_index_cap - 1u);
   }
   if (lem_sym_cnt == UINT32_MAX) {
@@ -177,21 +187,47 @@ static inline uint32_t lem_intern_sym(const char *name) {
   if (lem_sym_cnt == lem_sym_cap) {
     size_t ncap = lem_sym_cap ? lem_sym_cap * 2u : 256u;
     char **ntab;
-    if (ncap < lem_sym_cap || ncap > SIZE_MAX / sizeof(*ntab)) {
+    size_t *nlen_tab;
+    if (ncap < lem_sym_cap || ncap > SIZE_MAX / sizeof(*ntab) || ncap > SIZE_MAX / sizeof(*nlen_tab)) {
       fprintf(stderr, "lemmy0: symbol table too large\n"); exit(2);
     }
     ntab = (char **)realloc(lem_sym_tab, ncap * sizeof(*ntab));
     if (!ntab) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
     lem_sym_tab = ntab;
+    nlen_tab = (size_t *)realloc(lem_sym_len, ncap * sizeof(*nlen_tab));
+    if (!nlen_tab) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
+    lem_sym_len = nlen_tab;
     lem_sym_cap = ncap;
   }
-  nlen = strlen(name);
+  if (nlen == SIZE_MAX) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
   copy = (char *)malloc(nlen + 1u);
   if (!copy) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
-  memcpy(copy, name, nlen + 1u);
+  if (nlen > 0u) memcpy(copy, name, nlen);
+  copy[nlen] = '\0';
   lem_sym_tab[lem_sym_cnt] = copy;
+  lem_sym_len[lem_sym_cnt] = nlen;
   lem_sym_index[slot] = (uint32_t)lem_sym_cnt + 1u;
   return (uint32_t)(lem_sym_cnt++);
+}
+
+static inline uint32_t lem_intern_sym(const char *name) {
+  return lem_intern_sym_n(name, strlen(name));
+}
+
+static inline int lem_sym_cmp_id(uint32_t a, uint32_t b) {
+  const char *sa, *sb;
+  size_t la, lb, mn;
+  int c;
+  if (a == b) return 0;
+  sa = (a < lem_sym_cnt) ? lem_sym_tab[a] : "?";
+  la = (a < lem_sym_cnt) ? lem_sym_len[a] : 1u;
+  sb = (b < lem_sym_cnt) ? lem_sym_tab[b] : "?";
+  lb = (b < lem_sym_cnt) ? lem_sym_len[b] : 1u;
+  mn = (la < lb) ? la : lb;
+  c = (mn > 0u) ? memcmp(sa, sb, mn) : 0;
+  if (c != 0) return (c < 0) ? -1 : 1;
+  if (la != lb) return (la < lb) ? -1 : 1;
+  return 0;
 }
 
 static inline const char *lem_sym_str(uint32_t id) {
@@ -785,12 +821,20 @@ static inline LemVal lem_mk_int_str(const char *s) {
   return lem_mk_big(lem_big_from_str(s));
 }
 
-static inline LemVal lem_mk_sym(const char *s) {
+static inline LemVal lem_mk_sym_n(const char *s, size_t len) {
   LemVal r;
   memset(&r, 0, sizeof(r));
   r.tag = LEM_SYM;
-  r.v.sym = lem_intern_sym(s);
+  r.v.sym = lem_intern_sym_n(s, len);
   return r;
+}
+
+static inline LemVal lem_mk_sym(const char *s) {
+  return lem_mk_sym_n(s, strlen(s));
+}
+
+static inline LemVal lem_sym_of_str(LemVal s) {
+  return lem_mk_sym_n(s.v.str.data ? s.v.str.data : "", s.v.str.len);
 }
 
 static inline LemVal lem_mk_sym_id(uint32_t id) {
@@ -999,8 +1043,7 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
       if (a.v.big == b.v.big) return 0;
       return lem_big_cmp(a.v.big, b.v.big);
     case LEM_SYM:
-      if (a.v.sym == b.v.sym) return 0;
-      return strcmp(lem_sym_str(a.v.sym), lem_sym_str(b.v.sym));
+      return lem_sym_cmp_id(a.v.sym, b.v.sym);
     case LEM_STR:
       mn = (a.v.str.len < b.v.str.len) ? a.v.str.len : b.v.str.len;
       c = (mn > 0) ? memcmp(a.v.str.data, b.v.str.data, mn) : 0;

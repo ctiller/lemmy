@@ -2833,6 +2833,16 @@ static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
           buf_puts(&res, "lem_set_empty()");
           return res.data;
         }
+        if (strcmp(q, "Symbol.ofString") == 0 && !cg_in_scope(cg, e->a->op)) {
+          size_t cid = ++cg->clos_id;
+          buf_printf(&cg->hoisted,
+                     "static LemVal lem_clos_fn_%lu(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
+                     "(void)lem_env; (void)lem_nargs;\nreturn lem_sym_of_str(lem_args[0]);\n}\n\n",
+                     (unsigned long)cid);
+          free(q);
+          buf_printf(&res, "lem_mk_clos(lem_clos_fn_%lu, 0u, NULL)", (unsigned long)cid);
+          return res.data;
+        }
         if (find_enum_var(q) && !cg_in_scope(cg, e->a->op)) {
           buf_puts(&res, "lem_mk_enum(lem_intern_sym(");
           emit_c_str(&res, q);
@@ -2976,6 +2986,19 @@ static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
         if (strcmp(qname, "String.fromBytes") == 0) {
           char *a0 = emit_expr(cg, stmts, e->args[0]);
           buf_printf(stmts, "LemVal _mc_%lu = lem_str_from_bytes(%s);\n", (unsigned long)tid, a0);
+          free(a0);
+          free(qname);
+          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+          return res.data;
+        }
+        if (strcmp(qname, "Symbol.ofString") == 0) {
+          char *a0;
+          if (e->nargs != 1) {
+            fprintf(stderr, "%s:%d: Symbol.ofString expects 1 argument\n", e->file, e->line);
+            exit(1);
+          }
+          a0 = emit_expr(cg, stmts, e->args[0]);
+          buf_printf(stmts, "LemVal _mc_%lu = lem_sym_of_str(%s);\n", (unsigned long)tid, a0);
           free(a0);
           free(qname);
           buf_printf(&res, "_mc_%lu", (unsigned long)tid);
