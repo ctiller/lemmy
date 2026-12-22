@@ -1425,9 +1425,19 @@ a specification decision.
 returns, and mutable control-flow parameters preserve value semantics. Record
 declarations may follow their uses in signatures. Scalar operators, conversions,
 and `select` remain scalar-only. Empty, nested, recursive, generic, heap-backed,
-field-aligned, or invariant-bearing records, functional record
-updates, and longer ungrouped postfix chains remain unsupported. A constructor
+field-aligned, or invariant-bearing records and longer ungrouped postfix chains
+remain unsupported. A constructor
 name shadowed by a local is also unsupported.
+
+Functional updates (`{r with value := e}`) derive a new record of the base's
+exact nominal type. Unmentioned fields and earlier copies retain their values.
+The base and replacement expressions are each evaluated once; field names do
+not bind variables inside replacement expressions. Updates can be nested,
+projected, passed to calls, returned, or assigned across control flow. The base
+resolves before replacement-field type constraints are collected, using the
+existing expression continuation rows. Repeated names remain unsupported pending
+[initializer uniqueness](../../docs/findings/record-initializer-uniqueness.md);
+effectful update ordering shares the existing evaluation-order finding.
 
 Assignments accept a mutable local or one named scalar field (`r.value = e`).
 Field writes emit `insertvalue`, replacing the root binding's SSA identity;
@@ -1554,8 +1564,9 @@ invoke the emitted symbols from explicit Core test wrappers.
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand),
 [branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand),
 [loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand),
-[record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand), and
-[assignment demands](../../lemmyi/check/bootstrap_lemmy2_assignments.demand) declare
+[record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand),
+[assignment demands](../../lemmyi/check/bootstrap_lemmy2_assignments.demand), and
+[update demands](../../lemmyi/check/bootstrap_lemmy2_updates.demand) declare
 `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
 `byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`

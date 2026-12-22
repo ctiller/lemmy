@@ -96,7 +96,8 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_branches.demand \
 	lemmyi/check/bootstrap_lemmy2_loops.demand \
 	lemmyi/check/bootstrap_lemmy2_records.demand \
-	lemmyi/check/bootstrap_lemmy2_assignments.demand
+	lemmyi/check/bootstrap_lemmy2_assignments.demand \
+	lemmyi/check/bootstrap_lemmy2_updates.demand
 
 .PHONY: all check check-streams clean
 
