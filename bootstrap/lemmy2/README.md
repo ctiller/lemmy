@@ -1403,7 +1403,8 @@ iteration target.
 ## Executable scalar shells
 
 `shells.lemmy1`, `shell-values.lemmy1`, `shell-operators.lemmy1`,
-`shell-types.lemmy1`, and `shell-literals.lemmy1` lower a file syntax forest to
+`shell-types.lemmy1`, `shell-literals.lemmy1`, and `shell-select.lemmy1` lower
+a file syntax forest to
 Core functions for straight-line integer shells. Supported types are `i1`, `i8`,
 `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
@@ -1421,6 +1422,15 @@ Unary `-` and `~` preserve the operand type; `!` requires and returns `i1`.
 One prefix or explicitly grouped prefixes work; ungrouped repeated prefixes
 and prefix/binary combinations remain unsupported. The operator table stores
 readable spellings and their Core expansions.
+
+Scalar `c ? a : b` emits Core `select`: the condition is `i1`, and both
+alternatives have the same exact scalar type as the result. All three operands
+are evaluated before selection. Operator alternatives require parentheses;
+ungrouped ternary precedence remains undecided. Parenthesized ternaries that
+also admit a [typed-term parse](../../docs/findings/parenthesized-ternary-typed-term.md)
+return status 6. Unambiguous groups and call arguments can contain selections.
+Type constraints flow between both alternatives and the result, independently
+of the condition. Calls in either alternative remain part of the totality walk.
 
 Integer literals get their width from the declared return type, a local type
 annotation, an assignment destination, a call parameter, or a typed operand in

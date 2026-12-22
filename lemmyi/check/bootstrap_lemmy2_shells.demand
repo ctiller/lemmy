@@ -765,3 +765,151 @@ demand (let source = List.range(49).foldl(fun (s : String, i : Nat) ⇒
     some(prog) ⇒ prog.fns.length == 50 ∧
       @run_c99(default_x86_64_tcfg(),prog,[]) == ([],Status.Exited(42))
   })) needs 🎲
+
+; Selection preserves either alternative at every supported width, including
+; the high bit. Its boolean condition must not narrow the selected values.
+⚓docs/spec/04-forms.md#eval-complete-low-level-expression-form
+demand [("i1","1"),("i8","255"),("i16","65535"),("i32","4294967295"),
+        ("i64","18446744073709551615"),
+        ("i128","340282366920938463463374607431768211455"),
+        ("iptr","18446744073709551615")].all(fun (v : (String × String)) ⇒
+  scalar_shell_exits("shell @choose(c:i1,a:" ++ v.1 ++ ",b:" ++ v.1 ++ ") → " ++ v.1 ++
+    " {return c ? a : b}",
+    "export \"main\" fn @main() → (i32) {\ne:\n%a=call @choose(1," ++ v.2 ++
+    ",0)\n%b=call @choose(0," ++ v.2 ++ ",0)\n%c=call @choose(0,0," ++ v.2 ++
+    ")\n%d=call @choose(1,0," ++ v.2 ++ ")\n%ao=icmp eq " ++ v.1 ++ " %a," ++ v.2 ++
+    "\n%bo=icmp eq " ++ v.1 ++ " %b,0\n%co=icmp eq " ++ v.1 ++ " %c," ++ v.2 ++
+    "\n%do=icmp eq " ++ v.1 ++ " %d,0\n%ab=and i1 %ao,%bo\n%cd=and i1 %co,%do\n%ok=and i1 %ab,%cd\nbr %ok,good,bad\ngood:\nret(42)\nbad:\nret(1)\n}",42)) needs 🎲
+
+; Context reaches both alternatives before emission. A later typed alternative
+; determines an earlier literal even when the local itself has no annotation.
+demand scalar_shell_exits("""
+  shell @f(c:i1,x:i32) → i32 {
+    var value = c ? 41 : x
+    let saved = value
+    value = false ? 99 : 1
+    return saved + value
+  }
+  shell @g(c:i1,x:i32) → i32 {return c ? (@id(x + 1)) : @id(true ? 42 : 0)}
+  shell @id(x:i32) → i32 {return x}
+  shell @boolean(c:i1) → i1 {return c ? false : true}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %a=call @f(1,7)
+    %b=call @f(0,41)
+    %c=call @g(1,41)
+    %d=call @g(0,7)
+    %e=call @boolean(0)
+    %f=call @boolean(1)
+    %ao=icmp eq i32 %a,42
+    %bo=icmp eq i32 %b,42
+    %co=icmp eq i32 %c,42
+    %do=icmp eq i32 %d,42
+    %fo=icmp eq i1 %f,0
+    %ab=and i1 %ao,%bo
+    %cd=and i1 %co,%do
+    %ef=and i1 %e,%fo
+    %abcd=and i1 %ab,%cd
+    %ok=and i1 %abcd,%ef
+    br %ok,good,bad
+  good:
+    ret(42)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; Every operand is typed and checked, even when the condition is a constant.
+; No implicit conversions, default literal widths, or precedence are invented.
+demand [
+  "shell @f(c:i32,x:i32) → i32 {return c ? x : x}",
+  "shell @f(c:i1,x:i8,y:i32) → i32 {return c ? x : y}",
+  "shell @f(c:i1,x:i8) → i32 {return c ? x : 42}",
+  "shell @f() → i8 {return true ? 42 : 256}",
+  "shell @f() → i8 {return false ? 256 : 42}",
+  "shell @f() → i32 {return true ? 42 : missing}",
+  "shell @f() → i32 {return false ? missing : 42}",
+  "shell @f() → i1 {return 2 ? true : false}",
+  "shell @f() → i32 {let x=true ? 41 : 42\nreturn x}",
+  "shell @f(c:i1,x:i32) → i32 {return c ? x + 1 : x}",
+  "shell @f(c:i1,x:i32) → i32 {return c ? x : x + 1}"
+].all(fun (s : String) ⇒ @lower_shells_lemmy2(s,99999999,99999999) == ("",7)) needs 🎲
+
+; Both alternatives contribute calls to the total-root cycle check.
+demand [
+  "total shell @f() → i32 {return true ? 42 : @f()}",
+  "total shell @f() → i32 {return false ? @f() : 42}",
+  "total shell @f() → i32 {return (@condition()) ? 42 : 0}\nshell @condition() → i1 {return (@f()) == 42}"
+].all(fun (s : String) ⇒ @lower_shells_lemmy2(s,99999999,99999999) == ("",7)) needs 🎲
+
+; Select instructions obey the same exact byte/workspace limits as other
+; expressions; failing to fit cannot expose a partially emitted prefix.
+demand (let source = "shell @f(c:i1) → i32 {return c ? 42 : 1}"
+  let full = @lower_shells_lemmy2(source,99999999,99999999)
+  full.2 == 0 ∧ @lower_shells_lemmy2(source,full.1.length,1) == full ∧
+  @lower_shells_lemmy2(source,full.1.length-1,1) == ("",1) ∧
+  (match (@read_file_graph_lemmy2(source)).1 {
+    none ⇒ false
+    some(g) ⇒ @lower_shells_workspace_lemmy2(source,g.nodes.length,1) == full ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length-1,1) == ("",1)
+  })) needs 🎲
+
+; Core select consumes already evaluated operands. Both alternative calls
+; remain before the select, in source order, regardless of the boolean result.
+demand (let lowered = @lower_shells_lemmy2("""
+  shell @f(c:i1,x:i32,y:i32) → i32 {return (@condition(c)) ? @left(x) : @right(y)}
+  shell @condition(c:i1) → i1 {return c}
+  shell @left(x:i32) → i32 {return x}
+  shell @right(y:i32) → i32 {return y}
+  """,99999999,99999999)
+  lowered.2 == 0 ∧ (match @parse_core(64,lowered.1) {
+    none ⇒ false
+    some(p) ⇒ p.fns[0].blocks.length == 1 ∧
+      p.fns[0].blocks[0].instrs.map(fun (i : Instr) ⇒ match i {
+        Instr.Call(dsts,callee,args) ⇒ some(callee)
+        _ ⇒ none
+      }) == [some(p.fns[1].name),some(p.fns[2].name),some(p.fns[3].name),none] ∧
+      (match p.fns[0].blocks[0].instrs[3] {
+        Instr.Select(dst,cond_ty,cond,value_ty,yes,no) ⇒ cond_ty == CoreType.I1 ∧ value_ty == CoreType.I32
+        _ ⇒ false
+      })
+  })) needs 🎲
+
+; Selected pointer integers use the configured target width, including a
+; literal alternative whose type is supplied only by the return signature.
+demand [(32,"4294967295"),(64,"18446744073709551615")].all(fun (v : (Nat × String)) ⇒
+  let lowered = @lower_shells_target_lemmy2("shell @f(c:i1) → iptr {return c ? " ++ v.2 ++
+    " : 0}\nshell @g(c:i1) → iptr {return c ? 0 : " ++ v.2 ++ "}",v.1)
+  lowered.2 == 0 ∧ (match @parse_core(v.1,lowered.1 ++
+    "export \"main\" fn @main() → (i32) {\ne:\n%a=call @f(1)\n%b=call @f(0)\n%c=call @g(0)\n%d=call @g(1)\n%ao=icmp eq iptr %a," ++ v.2 ++
+    "\n%bo=icmp eq iptr %b,0\n%co=icmp eq iptr %c," ++ v.2 ++
+    "\n%do=icmp eq iptr %d,0\n%ab=and i1 %ao,%bo\n%cd=and i1 %co,%do\n%ok=and i1 %ab,%cd\nbr %ok,good,bad\ngood:\nret(42)\nbad:\nret(1)\n}") {
+    none ⇒ false
+    some(p) ⇒ @run_c99({ default_x86_64_tcfg() with ptr_width := v.1 },p,[]) == ([],Status.Exited(42))
+  })) needs 🎲
+
+; Parentheses overlap typed-term syntax when ? is also a juxtaposition item.
+; Preserve the recorded ambiguity instead of choosing a grammar interpretation.
+demand accepts_grammar(lemmy_grammar(),.term_postfix,"c ? a") ∧
+  accepts_grammar(lemmy_grammar(),.term_atom,"(c ? a : b)") ∧
+  @lower_shells_lemmy2("shell @f(c:i1,a:i32,b:i32) → i32 {return (c ? a : b)}",99999999,99999999) == ("",6) ∧
+  @lower_shells_lemmy2("shell @f(c:i1,a:i32,b:i32) → i32 {return c ? a : b}",99999999,99999999).2 == 0 needs 🎲
+
+; Executable names cannot be juxtaposition items, so this parenthesized
+; selection has no competing typed-term parse. Both outcomes must execute.
+demand scalar_shell_exits("""
+  shell @f(c:i1) → i32 {return (c ? @value() : 12)}
+  shell @value() → i32 {return 31}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %a=call @f(1)
+    %b=call @f(0)
+    %ao=icmp eq i32 %a,31
+    %bo=icmp eq i32 %b,12
+    %ok=and i1 %ao,%bo
+    %answer=select i1 %ok,i32 42,1
+    ret(%answer)
+  }
+""",42) needs 🎲
