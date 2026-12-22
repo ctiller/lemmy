@@ -99,9 +99,14 @@ def fe_test_stub_read(p : String) → Option[String] {
   else if p == "sorry_prog.lemmy" then some(
     "theorem t_sorry(x : Nat) : x == x + 1 by { sorry(\"pending\") }\n")
   else if p == "warn_prog.lemmy" then some(
-    "export \"main\" fn @main(%a : i32, %b : i32) → (i32) {\n" ++
+    "fn @div_warn(%a : i32, %b : i32) → ret(%q : i32) / {} {\n" ++
     "entry:\n" ++
     "  %q = udiv i32 %a, %b ⚠️\n" ++
+    "  ret(%q)\n" ++
+    "}\n" ++
+    "export \"main\" fn @main() → (i32) {\n" ++
+    "entry:\n" ++
+    "  %q = call @div_warn(10, 2)\n" ++
     "  ret(%q)\n" ++
     "}\n")
   else if p == "lower_prog.lemmy" then some(
@@ -144,7 +149,7 @@ def fe_test_stub_verify_ev(bs : List[Nat], exp : Option[List[Nat]]) → Result[S
   }
 }
 
-def fe_expect_check_err(label : String, src : String) → Option[String] {
+def fe_expect_check_err(label : String, expected_code : String, src : String) → Option[String] {
   let af = match parse_file(label ++ ".lemmy", src) {
     Result.Ok(f)   ⇒ f
     Result.Err(ds) ⇒ return some("PARSE FAIL in neg test " ++ label ++ ": " ++ ast_diag_format(ds[0]))
@@ -155,7 +160,11 @@ def fe_expect_check_err(label : String, src : String) → Option[String] {
   }
   match chk_program(exp, 64) {
     Result.Ok(_)  ⇒ some("FAIL: checker accepted invalid case: " ++ label)
-    Result.Err(_) ⇒ none
+    Result.Err(ds) ⇒ {
+      let has_code = ds.any(fun (d : Diag) ⇒ d.code == expected_code)
+      if has_code then none
+      else some("FAIL: checker rejected " ++ label ++ " with wrong code " ++ ds[0].code ++ " (expected " ++ expected_code ++ ")")
+    }
   }
 }
 
@@ -259,9 +268,9 @@ def fe_run_suite(
     }
   }
 
-  ; --- 4. Checker adversarial negative tests ---
+  ; --- 4. Checker adversarial negative tests (asserting exact diagnostic codes!) ---
   ; 4a. Duplicate class instance (global coherence)
-  match fe_expect_check_err("dup_instance",
+  match fe_expect_check_err("dup_instance", "E_COHERENCE_DUP",
     "class Eq static (T : VType) { eq : T → T → Bool }\n" ++
     "instance Eq[Nat] { eq := fun (a, b) ⇒ a == b }\n" ++
     "instance Eq[Nat] { eq := fun (a, b) ⇒ a == b }\n") {
@@ -269,7 +278,7 @@ def fe_run_suite(
     none    ⇒ { }
   }
   ; 4b. TCB primitive outside tcb handler
-  match fe_expect_check_err("tcb_outside",
+  match fe_expect_check_err("tcb_outside", "E_TCB_OUTSIDE_HANDLER",
     "fn @bad_fp(%a : f32, %b : f32) → ret(%r : f32) / {} {\n" ++
     "entry:\n" ++
     "  %r = fhw.add f32 %a, %b\n" ++
@@ -279,7 +288,7 @@ def fe_run_suite(
     none    ⇒ { }
   }
   ; 4c. Re-entrant open on same namespace
-  match fe_expect_check_err("reentrant_open",
+  match fe_expect_check_err("reentrant_open", "E_OPEN_REENTRANT",
     "fn @bad_open(%p : ptr) lin (%i : inv N emp) → ret() / {} mask ⊤ {\n" ++
     "entry:\n" ++
     "  dup %i as (%i1, %i2)\n" ++
@@ -294,7 +303,7 @@ def fe_run_suite(
     none    ⇒ { }
   }
   ; 4d. Invalid atomic.cmpxchg ordering (release, acquire)
-  match fe_expect_check_err("bad_cmpxchg",
+  match fe_expect_check_err("bad_cmpxchg", "E_CMPXCHG_ORD",
     "fn @bad_cas(%p : ptr) → ret(%old : i32, %ok : i1) / {} {\n" ++
     "entry:\n" ++
     "  %old, %ok = atomic.cmpxchg release acquire i32, %p, 0, 1\n" ++
@@ -304,7 +313,7 @@ def fe_run_suite(
     none    ⇒ { }
   }
   ; 4e. Aliased mut arguments in shell (@f(mut a, mut a))
-  match fe_expect_check_err("mut_alias",
+  match fe_expect_check_err("mut_alias", "E_MUT_ALIAS",
     "shell @swap(mut x : Nat, mut y : Nat) → Unit / {} { return }\n" ++
     "shell @caller() → Unit / {} {\n" ++
     "  var a : Nat = 1\n" ++
@@ -313,15 +322,15 @@ def fe_run_suite(
     some(e) ⇒ return e
     none    ⇒ { }
   }
-  ; 4f. Generic resource R[i16] ended by mismatched @drop[i32] or bare @drop
-  match fe_expect_check_err("bad_res_bare",
+  ; 4f. Generic resource R[i16] ended by bare @drop
+  match fe_expect_check_err("bad_res_bare", "E_RES_TARGET_BARE_GENERIC",
     "demand fn @drop static (T : MType) (%p : ptr) → ret() / {}\n" ++
     "resource R static (T : MType) (%p : ptr) := emp ends by @drop\n") {
     some(e) ⇒ return e
     none    ⇒ { }
   }
   ; 4g. Pure def using trap / ⚠️
-  match fe_expect_check_err("def_warn",
+  match fe_expect_check_err("def_warn", "E_DEF_WARN_FORBIDDEN",
     "def bad_pure(x : Nat) → Nat {\n" ++
     "  assert x > 0 ⚠️\n" ++
     "  x\n" ++
@@ -341,21 +350,21 @@ def fe_run_suite(
     some((op, bs)) ⇒ if op ≠ "out.core" ∨ bs.length == 0 { return "FAIL cli dag empty out_file" }
   }
 
-  ; 5b. Cyclic include -> nonzero exit AND ZERO partial output!
+  ; 5b. Cyclic include -> exit 1 AND ZERO partial output!
   let r_cyc = cli_run_pipeline(
     ["-o", "should_not_exist.o", "cyc_a.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
-  if r_cyc.exit_code == 0 { return "FAIL cli cycle succeeded" }
+  if r_cyc.exit_code ≠ 1 { return "FAIL cli cycle wrong exit: " ++ ast_int_to_string(r_cyc.exit_code) }
   match r_cyc.out_file {
     some(_) ⇒ return "FAIL cli cycle produced partial output!"
     none    ⇒ { }
   }
 
-  ; 5c. Syntax error -> nonzero exit AND ZERO partial output!
+  ; 5c. Syntax error -> exit 5 AND ZERO partial output!
   let r_syn = cli_run_pipeline(
     ["-o", "should_not_exist.o", "bad_syntax.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
-  if r_syn.exit_code == 0 { return "FAIL cli bad syntax succeeded" }
+  if r_syn.exit_code ≠ 5 { return "FAIL cli bad syntax wrong exit: " ++ ast_int_to_string(r_syn.exit_code) }
   match r_syn.out_file {
     some(_) ⇒ return "FAIL cli bad syntax produced partial output!"
     none    ⇒ { }
@@ -368,7 +377,7 @@ def fe_run_suite(
   if r_tcb.exit_code ≠ 0 { return "FAIL cli audit-tcb: " ++ r_tcb.stderr_text }
   if String.toBytes(r_tcb.stdout_text).length == 0 { return "FAIL cli audit-tcb empty stdout" }
 
-  ; 5e. meets safe rejects --trust=mebro and --facts=any
+  ; 5e. meets safe rejects --trust=mebro (exit 8) and --facts=any
   let r_safe_ok = cli_run_pipeline(
     ["--trust=verified", "--facts=proved", "--check-demands", "--verify-evidence", "safe_prog.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
@@ -376,23 +385,27 @@ def fe_run_suite(
   let r_safe_bad = cli_run_pipeline(
     ["--trust=mebro", "-o", "no.o", "safe_prog.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
-  if r_safe_bad.exit_code == 0 { return "FAIL meets safe accepted --trust=mebro" }
+  if r_safe_bad.exit_code ≠ 8 { return "FAIL meets safe bad trust wrong exit: " ++ ast_int_to_string(r_safe_bad.exit_code) }
   match r_safe_bad.out_file {
     some(_) ⇒ return "FAIL meets safe bad trust produced partial output!"
     none    ⇒ { }
   }
 
-  ; 5f. --deny=sorry and --deny=checked block sorry and ⚠️
+  ; 5f. --deny=sorry and --deny=checked block sorry and ⚠️ at prover stage (exit 8!)
   let r_deny_s = cli_run_pipeline(
     ["--deny=sorry", "--check-demands", "sorry_prog.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
-  if r_deny_s.exit_code == 0 { return "FAIL --deny=sorry did not reject sorry_prog" }
+  if r_deny_s.exit_code ≠ 8 { return "FAIL --deny=sorry wrong exit: " ++ ast_int_to_string(r_deny_s.exit_code) ++ " " ++ r_deny_s.stderr_text }
   let r_deny_w = cli_run_pipeline(
     ["--deny=checked", "-o", "no.o", "warn_prog.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
-  if r_deny_w.exit_code == 0 { return "FAIL --deny=checked did not reject warn_prog" }
+  if r_deny_w.exit_code ≠ 8 { return "FAIL --deny=checked wrong exit: " ++ ast_int_to_string(r_deny_w.exit_code) ++ " " ++ r_deny_w.stderr_text }
+  match r_deny_w.out_file {
+    some(_) ⇒ return "FAIL --deny=checked produced partial output!"
+    none    ⇒ { }
+  }
 
-  ; 5g. In-language `lower` -> ByteSlice + cyclic `lower` rejected
+  ; 5g. In-language `lower` -> ByteSlice + cyclic `lower` rejected (exit 9!)
   let r_low = cli_run_pipeline(
     ["--emit-core", "-o", "lowered.core", "lower_prog.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
@@ -400,7 +413,7 @@ def fe_run_suite(
   let r_lcyc = cli_run_pipeline(
     ["--emit-core", "-o", "no.core", "lower_cycle.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
-  if r_lcyc.exit_code == 0 { return "FAIL cli cyclic lower did not fail" }
+  if r_lcyc.exit_code ≠ 9 { return "FAIL cli cyclic lower wrong exit: " ++ ast_int_to_string(r_lcyc.exit_code) ++ " " ++ r_lcyc.stderr_text }
   match r_lcyc.out_file {
     some(_) ⇒ return "FAIL cli cyclic lower produced partial output!"
     none    ⇒ { }
