@@ -211,10 +211,10 @@ appends under the same arena cap and CPU budget before the full demand suite.
 [The block checks](../lemmyi/check/bootstrap_blocks.demand) exercise parser
 storage growth beyond 128 and 256 blocks. They inspect the 281-block crash
 reproducer's AST and compile a 262-block function with a small reachable
-component against the existing 250 ms translation budget. Long conditional
-chains still exceed that budget; [their regression demand](../lemmyi/check/known_bootstrap_block_validation.demand)
-is excluded from `DEMAND_SRCS` while [the performance finding](../docs/findings/bootstrap-block-validation-cost.md)
-remains open. Shipping validation calls the compiled normative `check_program`.
+component against the existing 250 ms translation budget, and
+[the 281-block conditional-chain demand](../lemmyi/check/known_bootstrap_block_validation.demand)
+runs in `DEMAND_SRCS` against the same budget. Shipping validation calls the
+compiled normative `check_program`.
 
 `bootstrap_equality.demand` checks equality of shared immutable trees under
 the same arena cap and the wall timeout. Comparison skips identical storage while

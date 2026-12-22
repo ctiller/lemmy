@@ -49,6 +49,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_raw_calls.demand \
 	lemmyi/check/bootstrap_raw_extracts.demand \
 	lemmyi/check/bootstrap_blocks.demand \
+	lemmyi/check/known_bootstrap_block_validation.demand \
 	lemmyi/check/bootstrap_equality.demand \
 	lemmyi/check/bootstrap_lemmy2_lexer.demand \
 	lemmyi/check/bootstrap_lemmy2_reader.demand \
@@ -131,7 +132,7 @@ build/lemmyi_gen.h: build/lemmyi_gen.c
 build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
 
-build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0_fast_check.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(CFLAGS) -I. bootstrap/lemmy0_driver.c build/lemmyi_gen.o -o build/lemmy0
 
 build/lemmy2-lexer-library.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/lexer-library.lemmy1 build/lemmy1

@@ -431,13 +431,15 @@ def check_type(w : Nat, ty : CoreType) → Bool
   ok_shape ∧ 1 ≤ type_size(w, rty) ∧ type_size(w, rty) < 2147483648
 }
 
-def all_distinct static (T : VType) [Eq[T]] (xs : List[T]) → Bool
-  decreases xs.length
-{
-  match xs {
-    []        ⇒ true
-    x :: rest ⇒ ¬(x ∈ rest) ∧ all_distinct[T](rest)
+def all_distinct static (T : VType) [Eq[T]] (xs : List[T]) → Bool {
+  var seen = Set.empty[T]
+  for x in xs {
+    if x ∈ seen {
+      return false
+    }
+    seen = Set.insert(seen, x)
   }
+  return true
 }
 
 def is_atomic_type(w : Nat, ty : CoreType) → Bool {
@@ -821,100 +823,266 @@ def term_uses(t : Term) → List[Operand] {
   }
 }
 
-; Iterative CFG reachability and dominance computation over block indices 0 .. B-1
-def reach_step(blocks : List[Block], reach : Set[Nat]) → Set[Nat] {
-  List.range(blocks.length).foldl(fun (acc : Set[Nat], p : Nat) ⇒
-    if p ∈ reach then
-      let succ_lbls = term_succs(blocks[p].term)
-      List.range(blocks.length).foldl(fun (acc2 : Set[Nat], q : Nat) ⇒
-        if blocks[q].label ∈ succ_lbls then Set.insert(acc2, q) else acc2, acc)
-    else acc, reach)
-}
-
-def compute_reach_iter(blocks : List[Block], reach : Set[Nat], fuel : Nat) → Set[Nat]
-  decreases fuel
-{
-  if fuel == 0 then reach
-  else
-    let nxt = reach_step(blocks, reach)
-    if nxt == reach then reach else compute_reach_iter(blocks, nxt, fuel - 1)
+; CFG reachability and Cooper-Harvey-Kennedy RPO dominance over block indices 0 .. B-1
+def build_label_map(blocks : List[Block]) → Map[Symbol, Nat] {
+  var m = Map.empty[Symbol, Nat]
+  for i in 0 .. blocks.length {
+    m = Map.insert(m, blocks[i].label, i)
+  }
+  return m
 }
 
 def compute_reachable(blocks : List[Block]) → Set[Nat] {
-  if blocks.length == 0 then Set.empty[Nat]
-  else compute_reach_iter(blocks, Set.singleton(0), blocks.length + 1)
-}
-
-def dom_step(blocks : List[Block], reach : Set[Nat], doms : List[Set[Nat]]) → List[Set[Nat]] {
-  List.range(blocks.length).map(fun (i : Nat) ⇒
-    if i == 0 then Set.singleton(0)
-    else if ¬(i ∈ reach) then Set.singleton(i)
-    else
-      let lbl = blocks[i].label
-      let preds = List.range(blocks.length).filter(fun (p : Nat) ⇒
-        (p ∈ reach) ∧ (lbl ∈ term_succs(blocks[p].term)))
-      let inter = match preds {
-        []        ⇒ Set.empty[Nat]
-        p0 :: prs ⇒ prs.foldl(fun (acc : Set[Nat], p : Nat) ⇒ Set.intersect(acc, doms[p]), doms[p0])
+  if blocks.length == 0 {
+    return Set.empty[Nat]
+  }
+  let lbl_map = build_label_map(blocks)
+  var reach = Set.singleton(0)
+  var frontier : List[Nat] = [0]
+  for _ in 0 .. blocks.length {
+    if frontier.length == 0 {
+      return reach
+    }
+    var nxt : List[Nat] = []
+    for p in frontier {
+      for sl in term_succs(blocks[p].term) {
+        match Map.lookup(lbl_map, sl) {
+          some(q) ⇒ {
+            if ¬(q ∈ reach) {
+              reach = Set.insert(reach, q)
+              nxt = nxt ++ [q]
+            }
+          }
+          none ⇒ {}
+        }
       }
-      Set.insert(inter, i))
+    }
+    frontier = nxt
+  }
+  return reach
 }
 
-def compute_doms_iter(blocks : List[Block], reach : Set[Nat], doms : List[Set[Nat]], fuel : Nat) → List[Set[Nat]]
-  decreases fuel
-{
-  if fuel == 0 then doms
-  else
-    let nxt = dom_step(blocks, reach, doms)
-    if nxt == doms then doms else compute_doms_iter(blocks, reach, nxt, fuel - 1)
+def build_block_succs(blocks : List[Block], lbl_map : Map[Symbol, Nat]) → List[List[Nat]] {
+  List.range(blocks.length).map(fun (i : Nat) ⇒
+    term_succs(blocks[i].term).foldl(fun (acc : List[Nat], sl : Symbol) ⇒
+      match Map.lookup(lbl_map, sl) {
+        some(q) ⇒ if q ∈ acc then acc else acc ++ [q]
+        none    ⇒ acc
+      }, []))
+}
+
+def compute_rpo(blocks : List[Block], succs : List[List[Nat]]) → List[Nat] {
+  if blocks.length == 0 {
+    return []
+  }
+  let total_edges = succs.foldl(fun (acc : Nat, s : List[Nat]) ⇒ acc + s.length, 0)
+  let max_steps = blocks.length + total_edges + 2
+  var visited = Set.singleton(0)
+  var stk : List[(Nat × Nat)] = [(0, 0)]
+  var rpo : List[Nat] = []
+  for _ in 0 .. max_steps {
+    if stk.length == 0 {
+      return rpo
+    }
+    let top = stk[0]
+    let rest = stk.slice(1, stk.length)
+    let u = top.1
+    let ei = top.2
+    let su = succs[u]
+    if ei < su.length {
+      let v = su[ei]
+      let stk1 = (u, ei + 1) :: rest
+      if ¬(v ∈ visited) {
+        visited = Set.insert(visited, v)
+        stk = (v, 0) :: stk1
+      } else {
+        stk = stk1
+      }
+    } else {
+      stk = rest
+      rpo = u :: rpo
+    }
+  }
+  return rpo
+}
+
+def intersect_idom(
+  idom    : Map[Nat, Nat],
+  rpo_pos : Map[Nat, Nat],
+  a0      : Nat,
+  b0      : Nat,
+  limit   : Nat
+) → Nat {
+  var f1 = a0
+  var f2 = b0
+  for _ in 0 .. limit {
+    if f1 == f2 {
+      return f1
+    }
+    let p1 = match Map.lookup(rpo_pos, f1) { some(x) ⇒ x, none ⇒ 0 }
+    let p2 = match Map.lookup(rpo_pos, f2) { some(x) ⇒ x, none ⇒ 0 }
+    if p1 > p2 {
+      f1 = match Map.lookup(idom, f1) { some(x) ⇒ x, none ⇒ 0 }
+    } else {
+      f2 = match Map.lookup(idom, f2) { some(x) ⇒ x, none ⇒ 0 }
+    }
+  }
+  return f1
+}
+
+def compute_doms_with_map(blocks : List[Block], lbl_map : Map[Symbol, Nat]) → (Set[Nat] × List[Set[Nat]]) {
+  if blocks.length == 0 {
+    return (Set.empty[Nat], [])
+  }
+  let succs = build_block_succs(blocks, lbl_map)
+  let rpo = compute_rpo(blocks, succs)
+  let reach = Set.ofList(rpo)
+  var rpo_pos = Map.empty[Nat, Nat]
+  for i in 0 .. rpo.length {
+    rpo_pos = Map.insert(rpo_pos, rpo[i], i)
+  }
+  var preds = Map.empty[Nat, List[Nat]]
+  for u in rpo {
+    for v in succs[u] {
+      let cur = match Map.lookup(preds, v) { some(ps) ⇒ ps, none ⇒ [] }
+      preds = Map.insert(preds, v, cur ++ [u])
+    }
+  }
+  var idom = Map.insert(Map.empty[Nat, Nat], 0, 0)
+  let lim = rpo.length * 2 + 2
+  var converged = false
+  for _ in 0 .. (rpo.length + 1) {
+    if ¬converged {
+      var changed = false
+      for b in rpo {
+        if b ≠ 0 {
+          let ps = match Map.lookup(preds, b) { some(xs) ⇒ xs, none ⇒ [] }
+          var acc_opt : Option[Nat] = none
+          for p in ps {
+            if Map.contains(idom, p) {
+              acc_opt = match acc_opt {
+                none    ⇒ some(p)
+                some(a) ⇒ some(intersect_idom(idom, rpo_pos, a, p, lim))
+              }
+            }
+          }
+          match acc_opt {
+            some(ni) ⇒ {
+              if Map.lookup(idom, b) ≠ some(ni) {
+                idom = Map.insert(idom, b, ni)
+                changed = true
+              }
+            }
+            none ⇒ {}
+          }
+        }
+      }
+      if ¬changed {
+        converged = true
+      }
+    }
+  }
+  var dom_map = Map.insert(Map.empty[Nat, Set[Nat]], 0, Set.singleton(0))
+  for b in rpo {
+    if b ≠ 0 {
+      let p = match Map.lookup(idom, b) { some(x) ⇒ x, none ⇒ 0 }
+      let p_doms = match Map.lookup(dom_map, p) { some(s) ⇒ s, none ⇒ Set.singleton(0) }
+      dom_map = Map.insert(dom_map, b, Set.insert(p_doms, b))
+    }
+  }
+  let doms = List.range(blocks.length).map(fun (i : Nat) ⇒
+    match Map.lookup(dom_map, i) {
+      some(s) ⇒ s
+      none    ⇒ Set.singleton(i)
+    })
+  return (reach, doms)
 }
 
 def compute_doms(blocks : List[Block], reach : Set[Nat]) → List[Set[Nat]] {
-  let init_d = List.range(blocks.length).map(fun (i : Nat) ⇒
-    if i == 0 then Set.singleton(0)
-    else if i ∈ reach then reach
-    else Set.singleton(i))
-  compute_doms_iter(blocks, reach, init_d, blocks.length + 1)
+  let _ = reach
+  (compute_doms_with_map(blocks, build_label_map(blocks))).2
 }
 
 def check_fn_dominance_and_ssa(f : FnDecl) → Bool {
-  if f.blocks.length == 0 then false
-  else if f.blocks[0].params.length ≠ 0 then false
-  else
-    let param_names = f.params.map(fun (p : Param) ⇒ p.name)
-    let blk_param_names = f.blocks.foldl(fun (acc : List[Symbol], b : Block) ⇒
-      acc ++ b.params.map(fun (p : Param) ⇒ p.name), [])
-    let ins_def_names = f.blocks.foldl(fun (acc : List[Symbol], b : Block) ⇒
-      acc ++ b.instrs.foldl(fun (a2 : List[Symbol], ins : Instr) ⇒
-        a2 ++ instr_def_names(ins), []), [])
-    let all_locals = param_names ++ blk_param_names ++ ins_def_names
-    let lbls = f.blocks.map(fun (b : Block) ⇒ b.label)
-    if ¬all_distinct[Symbol](lbls) ∨ ¬all_distinct[Symbol](all_locals) then false
-    else
-      let reach = compute_reachable(f.blocks)
-      let doms = compute_doms(f.blocks, reach)
-      let entry_scope = Set.ofList(param_names)
-      let blk_exit_defs = List.range(f.blocks.length).map(fun (bi : Nat) ⇒
-        let b = f.blocks[bi]
-        let b_in = b.params.foldl(fun (s : Set[Symbol], p : Param) ⇒ Set.insert(s, p.name), entry_scope)
-        b.instrs.foldl(fun (s : Set[Symbol], ins : Instr) ⇒
-          instr_def_names(ins).foldl(fun (s2 : Set[Symbol], nm : Symbol) ⇒ Set.insert(s2, nm), s), b_in))
-      List.range(f.blocks.length).all(fun (bi : Nat) ⇒
-        let b = f.blocks[bi]
-        let strict_dom_defs = if bi ∈ reach then
-          List.range(f.blocks.length).foldl(fun (s : Set[Symbol], d : Nat) ⇒
-            if (d ∈ reach) ∧ d ≠ bi ∧ (d ∈ doms[bi]) then Set.union(s, blk_exit_defs[d]) else s, entry_scope)
-        else entry_scope
-        let start_avail = b.params.foldl(fun (s : Set[Symbol], p : Param) ⇒ Set.insert(s, p.name), strict_dom_defs)
-        let (ok_ins, end_avail) = b.instrs.foldl(fun (st : (Bool × Set[Symbol]), ins : Instr) ⇒
-          let uses_ok = instr_uses(ins).all(fun (op : Operand) ⇒
-            match op { Operand.Local(nm) ⇒ nm ∈ st.2, _ ⇒ true })
-          let nxt_s = instr_def_names(ins).foldl(fun (s2 : Set[Symbol], nm : Symbol) ⇒ Set.insert(s2, nm), st.2)
-          (st.1 ∧ uses_ok, nxt_s), (true, start_avail))
-        let term_ok = term_uses(b.term).all(fun (op : Operand) ⇒
-          match op { Operand.Local(nm) ⇒ nm ∈ end_avail, _ ⇒ true })
-        let succs_ok = term_succs(b.term).all(fun (sl : Symbol) ⇒ sl ∈ lbls)
-        ok_ins ∧ term_ok ∧ succs_ok)
+  if f.blocks.length == 0 {
+    return false
+  }
+  if f.blocks[0].params.length ≠ 0 {
+    return false
+  }
+  let param_names = f.params.map(fun (p : Param) ⇒ p.name)
+  let blk_param_names = f.blocks.foldl(fun (acc : List[Symbol], b : Block) ⇒
+    acc ++ b.params.map(fun (p : Param) ⇒ p.name), [])
+  let ins_def_names = f.blocks.foldl(fun (acc : List[Symbol], b : Block) ⇒
+    acc ++ b.instrs.foldl(fun (a2 : List[Symbol], ins : Instr) ⇒
+      a2 ++ instr_def_names(ins), []), [])
+  let all_locals = param_names ++ blk_param_names ++ ins_def_names
+  let lbls = f.blocks.map(fun (b : Block) ⇒ b.label)
+  if ¬all_distinct[Symbol](lbls) ∨ ¬all_distinct[Symbol](all_locals) {
+    return false
+  }
+  let lbl_map = build_label_map(f.blocks)
+  let (reach, doms) = compute_doms_with_map(f.blocks, lbl_map)
+  let entry_scope = Set.ofList(param_names)
+  var def_blk = Map.empty[Symbol, Nat]
+  for bi in 0 .. f.blocks.length {
+    let b = f.blocks[bi]
+    for p in b.params {
+      def_blk = Map.insert(def_blk, p.name, bi)
+    }
+    for ins in b.instrs {
+      for nm in instr_def_names(ins) {
+        def_blk = Map.insert(def_blk, nm, bi)
+      }
+    }
+  }
+  for bi in 0 .. f.blocks.length {
+    let b = f.blocks[bi]
+    let in_reach = bi ∈ reach
+    let bi_doms = doms[bi]
+    var local_avail = Set.ofList(b.params.map(fun (p : Param) ⇒ p.name))
+    for ins in b.instrs {
+      for op in instr_uses(ins) {
+        match op {
+          Operand.Local(nm) ⇒ {
+            let ok = (nm ∈ entry_scope) ∨ (nm ∈ local_avail) ∨
+              (in_reach ∧ match Map.lookup(def_blk, nm) {
+                some(d) ⇒ d ≠ bi ∧ (d ∈ bi_doms)
+                none    ⇒ false
+              })
+            if ¬ok {
+              return false
+            }
+          }
+          _ ⇒ {}
+        }
+      }
+      for nm in instr_def_names(ins) {
+        local_avail = Set.insert(local_avail, nm)
+      }
+    }
+    for op in term_uses(b.term) {
+      match op {
+        Operand.Local(nm) ⇒ {
+          let ok = (nm ∈ entry_scope) ∨ (nm ∈ local_avail) ∨
+            (in_reach ∧ match Map.lookup(def_blk, nm) {
+              some(d) ⇒ d ≠ bi ∧ (d ∈ bi_doms)
+              none    ⇒ false
+            })
+          if ¬ok {
+            return false
+          }
+        }
+        _ ⇒ {}
+      }
+    }
+    for sl in term_succs(b.term) {
+      if ¬Map.contains(lbl_map, sl) {
+        return false
+      }
+    }
+  }
+  return true
 }
 
 def unreachable_blocks_self_contained(f : FnDecl) → Bool {

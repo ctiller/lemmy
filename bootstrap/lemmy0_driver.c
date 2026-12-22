@@ -6565,7 +6565,6 @@ static LemVal gen_core_program(uint64_t pw) {
 #include "bootstrap/lemmy0_lowering_checks.h"
 #include "bootstrap/lemmy0_lex2_checks.h"
 #include "bootstrap/lemmy0_seed_checks.h"
-#include "bootstrap/lemmy0_fast_check.h"
 
 static LemVal run_c99_alloc_failure(LemVal tcfg, LemVal prog, int metadata) {
   const char *cc = getenv("CC");
@@ -6715,7 +6714,7 @@ int main(int argc, char **argv) {
   {
     LemVal tcfg = make_default_tcfg();
     LemVal prog = parse_core_program(in_core, 64u);
-    LemVal ok = lem_fast_check_program(tcfg, prog);
+    LemVal ok = lem_demand_fn_check_program(tcfg, prog);
     if (!ok.v.b) {
       fprintf(stderr, "lemmy0: check_program rejected %s\n", in_core);
       return 1;
