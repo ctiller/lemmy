@@ -1191,7 +1191,8 @@ each resolved node are ordered, nonempty, disjoint, and bounded by its span.
 | 5 argument | Kinds 1 plain, 2 mut; role 1 value |
 | 6 juxtaposition | Kinds 1 leaf, 2 pure quote, 3 semantic quote; roles 1 leaf, 2 body |
 | 7 aggregate element | Kinds 1 plain, 2 aligned; roles 1 value, 2 alignment attribute |
-| 16 match arm | Kind 1 arm; roles 1 pattern (opaque), 2 body (term or block) |
+| 16 match arm | Kind 1 arm; roles 1 pattern, 2 body (term or block) |
+| 17 pattern | Kinds 1 path, 2 integer, 3 negative integer, 4 string, 5 symbol, 6 SSA, 7 tuple, 8 list, 9 constructor, 10 cons; roles 1 name, 2 literal, 3 element |
 
 Call arguments check both optional-`mut` derivations; aggregate elements check
 both term-level and field-level alignment boundaries. The
@@ -1217,6 +1218,18 @@ or recursive calls. The [match-arm demands](../../lemmyi/check/bootstrap_lemmy2_
 cover pattern punctuation, nested matches, term/block bodies, ambiguity,
 selected roots, capacity limits, file rebasing, and growth, including the
 96–256-level regression under the unchanged 100 ms CPU guard.
+
+`pattern-graph.lemmy1` connects patterns in match arms and both expression
+and statement `let` bindings. Constructor arguments, tuple/list elements, and
+cons atoms use the same breadth-first queue. Only the current nesting level
+is scanned; balanced interiors are skipped. Names and literals keep their
+source spans, including constructor paths and negative signs. Empty groups
+and unary tuple syntax remain explicit. Cons is an ordered list of atoms;
+association, name binding (including `_`, `true`, and `false`), and match
+exhaustiveness remain elaboration work. This uses no additional caller
+workspace, heap allocation, recursion, or external interaction. The
+[pattern graph demands](../../lemmyi/check/bootstrap_lemmy2_pattern_graphs.demand)
+cover nested shapes, literal punctuation, both `let` forms, and growth.
 
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_expressions.demand)
 observe exact graphs, links, opaque/unresolved components, selected roots,
@@ -1258,8 +1271,9 @@ Families 1–7 retain the expression representation. Family 8 is a block, kind 1
 its component kind/role tags. Type, value, condition, invariant, decreases,
 iterable, predicate, and expression parts point to term nodes. Body and catch
 parts point to blocks; `otherwise` points to a block or an else-if statement.
-A store's pointer points to a postfix node. Assignment places, binders,
-handlers, proofs, gates, and forms remain opaque. A `with` expression's body
+A store's pointer points to a postfix node. A `let` binder points to a pattern
+node. Assignment places, other binders, handlers, proofs, gates, and forms
+remain opaque. A `with` expression's body
 points to a block in body queries; standalone expression queries retain their
 previous opaque body edge. Match arms likewise connect uniquely selected block
 bodies; standalone expression graphs keep those block edges opaque.
