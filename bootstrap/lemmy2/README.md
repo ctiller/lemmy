@@ -1400,18 +1400,33 @@ and `Oom`. Its header is `"lemmy_file" item_limit node_limit part_limit,`;
 prepares once. Its existing 100 ms CPU guard is unchanged; 20 ms remains the
 iteration target.
 
-## Executable scalar shells
+## Executable value shells
 
 `shells.lemmy1`, `shell-values.lemmy1`, `shell-operators.lemmy1`,
 `shell-types.lemmy1`, `shell-literals.lemmy1`, `shell-select.lemmy1`,
-`shell-casts.lemmy1`, and `shell-control.lemmy1` lower
-a file syntax forest to
-Core functions for scalar integer shells. Supported types are `i1`, `i8`,
-`i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
+`shell-casts.lemmy1`, `shell-control.lemmy1`, and `shell-records.lemmy1` lower
+a file syntax forest to Core functions for integer and fixed-record shells.
+Supported scalar types are `i1`, `i8`, `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
 local's value. Function fallthrough is rejected; returning paths use an explicit
 `return` of the declared result type. Parenthesized names, types, call expressions
 and callees work.
+
+Nonempty `type R { x:i32, tag:i8 }` and `packed type` declarations support
+scalar fields. Records retain nominal identity even when layouts match.
+`R{tag:=255,x:=42}` checks each field exactly once and emits `insertvalue`
+operations using declaration-order field indices. The accepted effect-free
+field expressions are evaluated before construction. Evaluation order for
+[effectful fields](../../docs/findings/record-field-evaluation-order.md) remains
+a specification decision.
+`r.x`, constructor projections, and explicitly grouped call projections such as
+`(@make()).x` emit `extractvalue`. Copies, whole-record assignments, parameters,
+returns, and mutable control-flow parameters preserve value semantics. Record
+declarations may follow their uses in signatures. Scalar operators, conversions,
+and `select` remain scalar-only. Empty, nested, recursive, generic, heap-backed,
+field-aligned, or invariant-bearing records, field assignment, functional record
+updates, and longer ungrouped postfix chains remain unsupported. A constructor
+name shadowed by a local is also unsupported.
 
 Typed scalar operands support wrapping `+`, `-`, `*`, bitwise `&`, `|`, `^`,
 masked shifts `<<m`, `>>um`, `>>sm`, and comparisons `==`, `≠`, `<u`, `≤u`,
@@ -1487,12 +1502,12 @@ components do not prevent a total shell from lowering.
 
 `@shell.file(kinds, spans, text, roots, item_count, nodes, node_count, parts,
  bindings, binding_capacity, bytes, byte_capacity, values, value_capacity,
- functions, function_capacity, pointer_bits)` consumes a successful `@file.graph` result and
+ module, module_capacity, pointer_bits)` consumes a successful `@file.graph` result and
 its effective tokens. `pointer_bits` must be 32 or 64 and determines `iptr`
 literal bounds; it describes the output target, independently of the compiler
 host. Supply disjoint, addressable arrays of `ShellBinding`,
-output bytes, `ShellValue`, and `ShellFunction` with the stated capacities,
-also disjoint from the inputs. Value capacity must cover `node_count`; function
+output bytes, `ShellValue`, and `ShellItem` with the stated capacities,
+also disjoint from the inputs. Value capacity must cover `node_count`; module
 capacity must cover `item_count`. Both are checked before accessing scratch.
 The binding prefix is reused between functions; each local records its name,
 type, current SSA identity, and mutability. Copies retain their old identity
@@ -1504,8 +1519,8 @@ a type-equivalence parent, and a separate `ShellControl` continuation for
 block/if/while nodes. Type representatives use path compression.
 Nested expressions and statement blocks use these rows as explicit stacks
 during constraint collection and emission. Block frames retain the incoming
-binding count; leaving a scope drops its binding suffix. Function rows hold the
-module index and the totality walk's parent/cursor state. The result is
+binding count; leaving a scope drops its binding suffix. Module rows hold declaration kinds, names, result types, and the totality
+walk's parent/cursor state. Record field nodes cache their checked scalar types. The result is
 `(status, length)`: 0 exposes exactly `length` bytes; 1 means capacity exhaustion,
 6 an unresolved syntax graph, and 7 unsupported or ill-typed input. Every
 failure returns length zero; scratch and output may have been overwritten.
@@ -1514,10 +1529,10 @@ recursive traversal, mutable globals, or reparsing occur in the lowering pass.
 Duplicate executable names are rejected; locals cannot leak between functions.
 
 This is a partial lowering pass, not a compiler entry point. Files must consist
-entirely of supported shells, with unique simultaneously live parameter/local
-variable names,
+entirely of supported shells and record declarations, with unique simultaneously
+live parameter/local variable names,
 omitted effect rows (the specified `/ {}` default), and no static parameters or
-contracts. Literal and wildcard binding patterns, non-scalar literals,
+contracts. Literal and wildcard binding patterns, other non-scalar literals,
 division/remainder, unmasked shifts, floating operations, implicit conversions,
 `for` loops, heap values, mutable parameters/arguments, indirect calls, shadowing,
 and evidence elaboration remain unsupported. Explicit effect rows currently
@@ -1527,12 +1542,14 @@ is silently erased. Export/entry-point policy is not invented here: the demands
 invoke the emitted symbols from explicit Core test wrappers.
 
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand),
-[branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand) and
-[loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand) declare
+[branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand),
+[loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand), and
+[record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand) declare
 `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
 `byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`
-before source. The existing demand observers use a 64-bit target;
+before source. `function_limit` now bounds module rows, including records.
+The existing demand observers use a 64-bit target;
 `@lower_shells_target_lemmy2` selects the target width explicitly. `99999999`
 requests full allocation for capacity fields; the stream's
 1 MiB input bound and unchanged 100 ms CPU guard apply. The target remains

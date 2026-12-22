@@ -1,5 +1,5 @@
 ; Initial executable shell lowering over the file syntax forest.
-; Integer parameters, calls, scalar operators, copies, assignment and branches use
+; Integer and fixed-record parameters, calls, copies, assignments and branches use
 ; register values. A binding stores a snapshot of an SSA identity;
 ; later assignment changes that binding, not earlier copies. No heap allocation or
 ; external interaction occurs in this pass. Unsupported syntax returns 7.
@@ -10,12 +10,15 @@ struct ShellValue {
   type : iptr, value : iptr, parent : iptr, next : iptr,
   callee : iptr, arguments : iptr, count : iptr, operation : iptr, type_parent : iptr, control : ShellControl
 }
-; Function rows hold module lookup and the totality walk's stack/cursor.
-struct ShellFunction {
-  root : iptr, name : iptr, result : iptr, end : iptr,
+; Module rows retain declaration kind, nominal identity, and function traversal state.
+struct ShellItem {
+  kind : iptr, root : iptr, name : iptr, result : iptr, end : iptr,
   total : iptr, color : iptr, parent : iptr, cursor : iptr
 }
-struct ShellOutput { bytes : ptr, capacity : iptr, length : iptr, failed : iptr }
+struct ShellOutput {
+  bytes : ptr, capacity : iptr, length : iptr, failed : iptr,
+  module : ptr, nodes : ptr, parts : ptr, values : ptr
+}
 struct ShellBody {
   kinds : ptr,
   spans : ptr,
@@ -25,8 +28,8 @@ struct ShellBody {
   bindings : ptr,
   binding_capacity : iptr,
   output : ptr,
-  functions : ptr,
-  function_count : iptr,
+  module : ptr,
+  module_count : iptr,
   values : ptr,
   pointer_bits : iptr,
   result_type : iptr,
@@ -204,7 +207,7 @@ e:
   %name = call @shell.atom_leaf(%nodes, %parts, %kinds, %encoded, 1, 0)
   return(%name)
 }
-fn @shell.type(%nodes : ptr, %parts : ptr, %kinds : ptr, %spans : ptr,
+fn @shell.scalar_type(%nodes : ptr, %parts : ptr, %kinds : ptr, %spans : ptr,
   %text : ptr, %edge : iptr) → (iptr) {
 e:
   %child = call @shell.child(%parts, %edge)
@@ -224,7 +227,7 @@ e:
     *%cursor = (%i + 1)
   }
 }
-fn @shell.write_type(%output : ptr, %type : iptr) → () {
+fn @shell.write_scalar_type(%output : ptr, %type : iptr) → () {
 e:
   %types = addr @shell.types
   let %id : iptr = (%type - 1)
@@ -252,10 +255,10 @@ e:
   }
 }
 
-; One scalar shell, with a fresh binding prefix for every function.
+; One value shell, with a fresh binding prefix for every function.
 fn @shell.function(%kinds : ptr, %spans : ptr, %text : ptr, %nodes : ptr,
   %parts : ptr, %root : iptr, %bindings : ptr, %binding_capacity : iptr,
-  %output : ptr, %functions : ptr, %function_count : iptr, %values : ptr, %pointer_bits : iptr) → (iptr) {
+  %output : ptr, %module : ptr, %module_count : iptr, %values : ptr, %pointer_bits : iptr) → (iptr) {
 e:
   %decl = elemptr [1 × ExpressionNode], %nodes, %root
   let %family_p : ptr = %decl.family
@@ -270,7 +273,7 @@ e:
   %name_edge = call @shell.component(%nodes, %parts, %root, 1)
   %name = call @shell.name(%parts, %kinds, %name_edge, 2)
   %result_edge = call @shell.component(%nodes, %parts, %root, 4)
-  %result_type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %result_edge)
+  %result_type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %result_edge, %module, %module_count)
   %body_edge = call @shell.component(%nodes, %parts, %root, 9)
   %body_child = call @shell.child(%parts, %body_edge)
   if (((%name == -1) | (%result_type == 0)) | (%body_child == 0)) { return(7) }
@@ -303,7 +306,7 @@ e:
     %parameter_name_edge = call @shell.component(%nodes, %parts, %parameter_id, 1)
     %parameter_type_edge = call @shell.component(%nodes, %parts, %parameter_id, 2)
     %parameter_name = call @shell.variable(%parts, %kinds, %spans, %text, %parameter_name_edge)
-    %parameter_type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %parameter_type_edge)
+    %parameter_type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %parameter_type_edge, %module, %module_count)
     if ((%parameter_name == -1) | (%parameter_type == 0)) { return(7) }
     %n = load iptr, %used
     %duplicate = call @shell.lookup(%bindings, %n, %spans, %text, %parameter_name)
@@ -347,9 +350,9 @@ e:
   %context.binding_capacity = %binding_capacity
   let %context_output_p : ptr = %context.output
   store ptr %output, %context_output_p
-  let %context_functions_p : ptr = %context.functions
-  store ptr %functions, %context_functions_p
-  %context.function_count = %function_count
+  let %context_module_p : ptr = %context.module
+  store ptr %module, %context_module_p
+  %context.module_count = %module_count
   let %context_values_p : ptr = %context.values
   store ptr %values, %context_values_p
   %context.pointer_bits = %pointer_bits
@@ -367,24 +370,32 @@ e:
 
 ; Input is a successful file.graph result and its effective token tables.
 ; Caller owns binding_capacity ShellBinding rows, node_count ShellValue rows,
-; item_count ShellFunction rows and byte_capacity output bytes, all disjoint
+; item_count ShellItem rows and byte_capacity output bytes, all disjoint
 ; from each other and the inputs. Bindings are reused between functions. Only a zero
 ; status exposes output bytes. 1 = capacity, 6 = unresolved graph, 7 = unsupported
-; or ill-typed input. This subset accepts only files consisting of scalar shells.
+; or ill-typed input. Files contain supported shells and fixed record declarations.
 fn @shell.file(%kinds : ptr, %spans : ptr, %text : ptr, %roots : ptr,
   %item_count : iptr, %nodes : ptr, %node_count : iptr, %parts : ptr,
   %bindings : ptr, %binding_capacity : iptr, %bytes : ptr, %byte_capacity : iptr,
-  %values : ptr, %value_capacity : iptr, %functions : ptr, %function_capacity : iptr, %pointer_bits : iptr)
+  %values : ptr, %value_capacity : iptr, %module : ptr, %module_capacity : iptr, %pointer_bits : iptr)
   → (iptr, iptr) {
 e:
   if ((%pointer_bits ≠ 32) & (%pointer_bits ≠ 64)) { return(7, 0) }
-  if ((%node_count >u %value_capacity) | (%item_count >u %function_capacity)) { return(1, 0) }
+  if ((%node_count >u %value_capacity) | (%item_count >u %module_capacity)) { return(1, 0) }
   %output = alloca ShellOutput
   let %bytes_p : ptr = %output.bytes
   store ptr %bytes, %bytes_p
   %output.capacity = %byte_capacity
   %output.length = 0
   %output.failed = 0
+  let %module_p : ptr = %output.module
+  let %nodes_p : ptr = %output.nodes
+  let %parts_p : ptr = %output.parts
+  let %values_p : ptr = %output.values
+  store ptr %module, %module_p
+  store ptr %nodes, %nodes_p
+  store ptr %parts, %parts_p
+  store ptr %values, %values_p
   slot %cursor : iptr = 0
   while true {
     %i = load iptr, %cursor
@@ -402,20 +413,23 @@ e:
   }
   *%cursor = 0
   %indexed = call @shell.index(%kinds, %spans, %text, %roots, %item_count,
-    %nodes, %node_count, %parts, %functions)
+    %nodes, %node_count, %parts, %module, %values)
   if (%indexed ≠ 0) { return(%indexed, 0) }
   while true {
     %item = load iptr, %cursor
     if (%item == %item_count) { break }
-    %function = elemptr [1 × ShellFunction], %functions, %item
+    *%cursor = (%item + 1)
+    %function = elemptr [1 × ShellItem], %module, %item
+    let %item_kind_p : ptr = %function.kind
+    %item_kind = load iptr, %item_kind_p
+    if (%item_kind ≥u 5) { continue }
     let %root_p : ptr = %function.root
     %root = load iptr, %root_p
     %result = call @shell.function(%kinds, %spans, %text, %nodes, %parts,
-      %root, %bindings, %binding_capacity, %output, %functions, %item_count, %values, %pointer_bits)
+      %root, %bindings, %binding_capacity, %output, %module, %item_count, %values, %pointer_bits)
     if (%result ≠ 0) { return(%result, 0) }
-    *%cursor = (%item + 1)
   }
-  %terminates = call @shell.totality(%functions, %item_count, %values, %nodes)
+  %terminates = call @shell.totality(%module, %item_count, %values, %nodes)
   if (!%terminates) { return(7, 0) }
   let %failed_p : ptr = %output.failed
   let %length_p : ptr = %output.length
