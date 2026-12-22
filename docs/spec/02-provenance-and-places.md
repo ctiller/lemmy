@@ -284,6 +284,11 @@ obeys three strict rules:
      `@V_rel' S` on `release`/`acq_rel`/`seq_cst`, else `V_rel' = H[i].rel`),
      and update cumulative history to `V_old ⊔ V_new`; **failing**
      `atomic.cmpxchg` acts as `atomic.load` with `ord_f`.
+   - `atomic.fence ord` type-checks wherever another `atomic.*` instruction may
+     appear, including as the single physical instruction of an `open` body
+     (rules 2–3), and itself requires, consumes and produces no resource or
+     receipt, so a protocol that depends on its view updates (`atomic_fence_mem`
+     in `lemmyi/mem.demand`) cannot be proved until rules for them are added.
    - `thaw : (@V S ∗ AcqReceipt V_acq ∗ ⌜V_acq ⊒ V⌝) ==∗ (S ∗ AcqReceipt V_acq)`.
 
 ---
