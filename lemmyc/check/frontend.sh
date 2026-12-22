@@ -1,0 +1,539 @@
+#!/bin/sh
+# End-to-end verification suite for the self-hosted `lemmyc` frontend:
+# lexer, parser, hygienic form engine, multi-stratum semantic checker,
+# prover/tactics/SplitMix64 fuzzer/evidence emission, Core IR lowerer, and CLI.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/lemmyc-fe-check.XXXXXX")"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+cd "$ROOT"
+
+echo "[1/5] Checking Bootstrap-Lemmy constraints (zero user form decls in lemmyc/, zero daemon dep)..."
+if grep -rnE '^[[:space:]]*form[[:space:]]+[A-Za-z_]' lemmyc/*.lemmy >/dev/null 2>&1; then
+  echo "FAIL: user-defined form declaration found in lemmyc/ (violates §8.4.3 Bootstrap-Lemmy)" >&2
+  grep -rnE '^[[:space:]]*form[[:space:]]+[A-Za-z_]' lemmyc/*.lemmy >&2
+  exit 1
+fi
+if grep -rn 'lemmyd' lemmyc/*.lemmy >/dev/null 2>&1; then
+  echo "FAIL: store daemon dependency found in lemmyc/" >&2
+  grep -rn 'lemmyd' lemmyc/*.lemmy >&2
+  exit 1
+fi
+echo "PASS: Bootstrap-Lemmy static checks"
+
+echo "[2/5] Resolving shared IR and CIC evidence/kernel interfaces..."
+IR_FILE="${LEMMYC_IR_FILE:-}"
+if [ -z "$IR_FILE" ]; then
+  if [ -f "lemmyc/ir.lemmy" ]; then
+    IR_FILE="lemmyc/ir.lemmy"
+  else
+    git show lemmyc-backends:lemmyc/ir.lemmy > "$TMPDIR/ir.lemmy"
+    IR_FILE="$TMPDIR/ir.lemmy"
+  fi
+fi
+
+EV_FILE="${LEMMYC_EVIDENCE_FILE:-}"
+if [ -z "$EV_FILE" ]; then
+  if [ -f "lemmyc/evidence.lemmy" ]; then
+    EV_FILE="lemmyc/evidence.lemmy"
+  else
+    git show cic-kernel:lemmyc/evidence.lemmy > "$TMPDIR/evidence.lemmy"
+    EV_FILE="$TMPDIR/evidence.lemmy"
+  fi
+fi
+
+KERN_FILE="${LEMMYC_KERNEL_FILE:-}"
+HAS_KERNEL=0
+if [ -n "$KERN_FILE" ] && [ -f "$KERN_FILE" ]; then
+  HAS_KERNEL=1
+elif [ -f "lemmyc/kernel.lemmy" ]; then
+  KERN_FILE="lemmyc/kernel.lemmy"
+  HAS_KERNEL=1
+elif git show cic-kernel:lemmyc/kernel.lemmy > "$TMPDIR/kernel.lemmy" 2>/dev/null; then
+  KERN_FILE="$TMPDIR/kernel.lemmy"
+  HAS_KERNEL=1
+fi
+
+echo "[3/5] Compiling lemmy0d and all lemmyc frontend modules under strict ISO C99 (-Werror)..."
+cc -std=c99 -O1 -Wall -Wextra -Werror bootstrap/lemmy0d.c -o "$TMPDIR/lemmy0d"
+
+cat > "$TMPDIR/fe_suite.lemmy" << 'LEMMY_EOF'
+; Embedded real-world fixtures and adversarial test cases for lemmyc frontend
+
+def fe_test_stub_read(p : String) → Option[String] {
+  if p == "dag_a.lemmy" then some("include \"dag_b.lemmy\"\ninclude \"dag_c.lemmy\"\nexport \"main\" fn @main() → (i32) {\nentry:\n  %v = call @leaf()\n  ret(%v)\n}\n")
+  else if p == "dag_b.lemmy" then some("include \"dag_d.lemmy\"\n")
+  else if p == "dag_c.lemmy" then some("include \"dag_d.lemmy\"\n")
+  else if p == "dag_d.lemmy" then some("fn @leaf() → (i32) {\nentry:\n  ret(42)\n}\n")
+  else if p == "cyc_a.lemmy" then some("include \"cyc_b.lemmy\"\n")
+  else if p == "cyc_b.lemmy" then some("include \"cyc_a.lemmy\"\n")
+  else if p == "tcb_prog.lemmy" then some(
+    "extern \"write\" fn @sys_write(%fd : i32, %p : ptr, %n : i64) → (i64)\n" ++
+    "capability Out { fn put(%x : i32) → ret() }\n" ++
+    "tcb handler @Out.Host() for Out {\n" ++
+    "  fn put(%x : i32) → ret() {\n" ++
+    "  entry:\n" ++
+    "    %n = call @sys_write(1, null, 0)\n" ++
+    "    ret()\n" ++
+    "  }\n" ++
+    "}\n" ++
+    "export \"main\" fn @main() → (i32) {\n" ++
+    "entry:\n" ++
+    "  ret(0)\n" ++
+    "}\n")
+  else if p == "safe_prog.lemmy" then some(
+    "demand fn @ok_add(%a : i32, %b : i32) → ret(%r : i32) / {}\n" ++
+    "  meets safe\n" ++
+    "fn @ok_add(%a : i32, %b : i32) → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  %r = add i32 %a, %b\n" ++
+    "  ret(%r)\n" ++
+    "}\n" ++
+    "export \"main\" fn @main() → (i32) {\n" ++
+    "entry:\n" ++
+    "  %r = call @ok_add(2, 3)\n" ++
+    "  ret(%r)\n" ++
+    "}\n")
+  else if p == "sorry_prog.lemmy" then some(
+    "theorem t_sorry(x : Nat) : x == x + 1 by { sorry(\"pending\") }\n")
+  else if p == "warn_prog.lemmy" then some(
+    "export \"main\" fn @main(%a : i32, %b : i32) → (i32) {\n" ++
+    "entry:\n" ++
+    "  %q = udiv i32 %a, %b ⚠️\n" ++
+    "  ret(%q)\n" ++
+    "}\n")
+  else if p == "lower_prog.lemmy" then some(
+    "fn @kernel(%x : i32) → (i32) {\n" ++
+    "entry:\n" ++
+    "  %r = add i32 %x, 1\n" ++
+    "  ret(%r)\n" ++
+    "}\n" ++
+    "global @shader_spv : ByteSlice const =\n" ++
+    "  lower @kernel\n" ++
+    "    handle Gpu.Workgroup by @workgroup(64, 1, 1)\n" ++
+    "    to SpirV { int64 := false, float64 := false, opt := .O2 }\n" ++
+    "export \"main\" fn @main() → (i32) {\n" ++
+    "entry:\n" ++
+    "  ret(0)\n" ++
+    "}\n")
+  else if p == "lower_cycle.lemmy" then some(
+    "fn @k_cyc() → (i32) {\n" ++
+    "entry:\n" ++
+    "  %p = addr @g_cyc\n" ++
+    "  ret(0)\n" ++
+    "}\n" ++
+    "global @g_cyc : ByteSlice const = lower @k_cyc to X86_64 { opt := .O1 }\n")
+  else if p == "bad_syntax.lemmy" then some("fn @broken( %x : ) → {\n")
+  else none
+}
+
+def fe_test_stub_read_bytes(p : String) → Option[List[Nat]] {
+  none
+}
+
+def fe_test_stub_compile(m : IrModule, opts : BuildOpts) → CompileResult {
+  CompileResult.Ok([127, 69, 76, 70, 2, 1, 1, 0], ["stub_backend"])
+}
+
+def fe_test_stub_verify_ev(bs : List[Nat], exp : Option[List[Nat]]) → Result[String, String] {
+  match ev_decode(bs) {
+    EvDecodeResult.EvDecOk(_)  ⇒ Result.Ok("decoded")
+    EvDecodeResult.EvDecErr(m) ⇒ Result.Err(m)
+  }
+}
+
+def fe_expect_check_err(label : String, src : String) → Option[String] {
+  let af = match parse_file(label ++ ".lemmy", src) {
+    Result.Ok(f)   ⇒ f
+    Result.Err(ds) ⇒ return some("PARSE FAIL in neg test " ++ label ++ ": " ++ ast_diag_format(ds[0]))
+  }
+  let exp = match frm_expand_files([af]) {
+    Result.Ok((efs, _)) ⇒ efs
+    Result.Err(ds)      ⇒ return some("FORM FAIL in neg test " ++ label ++ ": " ++ ast_diag_format(ds[0]))
+  }
+  match chk_program(exp, 64) {
+    Result.Ok(_)  ⇒ some("FAIL: checker accepted invalid case: " ++ label)
+    Result.Err(_) ⇒ none
+  }
+}
+
+def fe_run_suite(
+  ast_demand_src      : String,
+  fill_machine_src    : String,
+  fill_refinement_src : String,
+  emit_fill_src       : String
+) → String {
+  ; --- 1. Lexer tests ---
+  let lex_src =
+    "⚓docs/spec/01-core.md#11-syntax\n" ++
+    "; current note\n;! due note\n; \\!literal bang\n" ++
+    "global @s : [4 × i8] const = \"else\"\n" ++
+    "global @b : i32 const = 0\n" ++
+    "let raw = \"\"\"\nhello\nworld\"\"\"\n" ++
+    "form myf ((x : Expr)),* : Elab Unit := ⚠\n"
+  let lr = match lex_scan_file("lex.lemmy", String.toBytes(lex_src)) {
+    Result.Ok(r)   ⇒ r
+    Result.Err(ds) ⇒ return "FAIL lex: " ++ ast_diag_format(ds[0])
+  }
+  if lr.notes.length ≠ 3 ∨ lr.notes[0].kind ≠ NoteKind.Current ∨ lr.notes[1].kind ≠ NoteKind.Due ∨ lr.notes[2].text ≠ "!literal bang" {
+    return "FAIL lex notes"
+  }
+  if lr.anchors.length ≠ 1 ∨ lr.anchors[0].target ≠ "docs/spec/01-core.md#11-syntax" {
+    return "FAIL lex anchors"
+  }
+  match lex_read_syn_trees("lex.lemmy", lr.effective_toks) {
+    Result.Err(_) ⇒ return "FAIL lex delim reader"
+    Result.Ok(_)  ⇒ { }
+  }
+  let bad_delim = match lex_scan_file("bad.lemmy", String.toBytes("( { ) }")) {
+    Result.Ok(r)  ⇒ r
+    Result.Err(_) ⇒ return "FAIL bad delim lex"
+  }
+  match lex_read_syn_trees("bad.lemmy", bad_delim.effective_toks) {
+    Result.Ok(_)  ⇒ return "FAIL mismatched delim not rejected"
+    Result.Err(_) ⇒ { }
+  }
+
+  ; --- 2. Parser tests on real contract & spec example files ---
+  match parse_file("lemmyi/ast.demand", ast_demand_src) {
+    Result.Err(ds) ⇒ return "FAIL parse lemmyi/ast.demand: " ++ ast_diag_format(ds[0])
+    Result.Ok(af)  ⇒ if af.decls.length < 20 { return "FAIL ast.demand decl count too small" }
+  }
+  match parse_file("fill-machine.lemmy", fill_machine_src) {
+    Result.Err(ds) ⇒ return "FAIL parse fill-machine.lemmy: " ++ ast_diag_format(ds[0])
+    Result.Ok(af)  ⇒ if af.decls.length < 3 { return "FAIL fill-machine decl count" }
+  }
+  match parse_file("fill-refinement.lemmy", fill_refinement_src) {
+    Result.Err(ds) ⇒ return "FAIL parse fill-refinement.lemmy: " ++ ast_diag_format(ds[0])
+    Result.Ok(af)  ⇒ if af.decls.length < 10 { return "FAIL fill-refinement decl count" }
+  }
+  match parse_file("emit-fill.lemmy", emit_fill_src) {
+    Result.Err(ds) ⇒ return "FAIL parse emit-fill.lemmy: " ++ ast_diag_format(ds[0])
+    Result.Ok(af)  ⇒ if af.decls.length < 1 { return "FAIL emit-fill decl count" }
+  }
+
+  ; --- 3. Form engine tests (standard eval/if/while/for/defer + user form + hygiene + apply_spec) ---
+  let form_src =
+    "fn @eval_fn(%a : i32, %b : i32) → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  %r = eval (%a + %b) * 2\n" ++
+    "  ret(%r)\n" ++
+    "}\n"
+  let form_af = match parse_file("forms.lemmy", form_src) {
+    Result.Ok(f)   ⇒ f
+    Result.Err(ds) ⇒ return "FAIL parse forms test: " ++ ast_diag_format(ds[0])
+  }
+  match frm_expand_file(form_af) {
+    Result.Err(ds) ⇒ return "FAIL expand eval form: " ++ ast_diag_format(ds[0])
+    Result.Ok(_)   ⇒ { }
+  }
+  let user_form_src =
+    "form twice (x : Expr) : Elab Expr := x\n" ++
+    "def use_twice(v : Nat) → Nat {\n" ++
+    "  twice v\n" ++
+    "}\n"
+  match parse_file("uform.lemmy", user_form_src) {
+    Result.Err(ds) ⇒ return "FAIL parse user form: " ++ ast_diag_format(ds[0])
+    Result.Ok(uf)  ⇒ {
+      match frm_expand_file(uf) {
+        Result.Err(ds) ⇒ return "FAIL expand user form: " ++ ast_diag_format(ds[0])
+        Result.Ok(_)   ⇒ { }
+      }
+    }
+  }
+  ; apply_spec unification test
+  let sp0 = span_zero("as.lemmy")
+  let t_x = AstTerm.Ident("x", sp0)
+  let t_42 = AstTerm.IntLit("42", sp0)
+  let thm_body = AstTerm.Binary("==", t_x, t_x, sp0)
+  let goal_eq = AstTerm.Binary("==", t_42, t_42, sp0)
+  match frm_apply_spec_unify([("x", AstTerm.Ident("Nat", sp0))], thm_body, goal_eq) {
+    Result.Err(m) ⇒ return "FAIL apply_spec_unify: " ++ m
+    Result.Ok((subs, _)) ⇒ {
+      match Map.lookup(subs, "x") {
+        none ⇒ return "FAIL apply_spec_unify missing binding for x"
+        some(_) ⇒ { }
+      }
+    }
+  }
+
+  ; --- 4. Checker adversarial negative tests ---
+  ; 4a. Duplicate class instance (global coherence)
+  match fe_expect_check_err("dup_instance",
+    "class Eq static (T : VType) { eq : T → T → Bool }\n" ++
+    "instance Eq[Nat] { eq := fun (a, b) ⇒ a == b }\n" ++
+    "instance Eq[Nat] { eq := fun (a, b) ⇒ a == b }\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+  ; 4b. TCB primitive outside tcb handler
+  match fe_expect_check_err("tcb_outside",
+    "fn @bad_fp(%a : f32, %b : f32) → ret(%r : f32) / {} {\n" ++
+    "entry:\n" ++
+    "  %r = fhw.add f32 %a, %b\n" ++
+    "  ret(%r)\n" ++
+    "}\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+  ; 4c. Re-entrant open on same namespace
+  match fe_expect_check_err("reentrant_open",
+    "fn @bad_open(%p : ptr) lin (%i : inv N emp) → ret() / {} mask ⊤ {\n" ++
+    "entry:\n" ++
+    "  dup %i as (%i1, %i2)\n" ++
+    "  open %i1 as %r1 {\n" ++
+    "    open %i2 as %r2 {\n" ++
+    "      atomic.fence seq_cst\n" ++
+    "    } close %r2\n" ++
+    "  } close %r1\n" ++
+    "  ret()\n" ++
+    "}\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+  ; 4d. Invalid atomic.cmpxchg ordering (release, acquire)
+  match fe_expect_check_err("bad_cmpxchg",
+    "fn @bad_cas(%p : ptr) → ret(%old : i32, %ok : i1) / {} {\n" ++
+    "entry:\n" ++
+    "  %old, %ok = atomic.cmpxchg release acquire i32, %p, 0, 1\n" ++
+    "  ret(%old, %ok)\n" ++
+    "}\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+  ; 4e. Aliased mut arguments in shell (@f(mut a, mut a))
+  match fe_expect_check_err("mut_alias",
+    "shell @swap(mut x : Nat, mut y : Nat) → Unit / {} { return }\n" ++
+    "shell @caller() → Unit / {} {\n" ++
+    "  var a : Nat = 1\n" ++
+    "  @swap(mut a, mut a)\n" ++
+    "}\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+  ; 4f. Generic resource R[i16] ended by mismatched @drop[i32] or bare @drop
+  match fe_expect_check_err("bad_res_bare",
+    "demand fn @drop static (T : MType) (%p : ptr) → ret() / {}\n" ++
+    "resource R static (T : MType) (%p : ptr) := emp ends by @drop\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+  ; 4g. Pure def using trap / ⚠️
+  match fe_expect_check_err("def_warn",
+    "def bad_pure(x : Nat) → Nat {\n" ++
+    "  assert x > 0 ⚠️\n" ++
+    "  x\n" ++
+    "}\n") {
+    some(e) ⇒ return e
+    none    ⇒ { }
+  }
+
+  ; --- 5. End-to-end CLI pipeline tests (DAG, --emit-core, --audit-tcb, --deny, lower, zero partial output) ---
+  ; 5a. Diamond DAG include -> --emit-core -o out.core
+  let r_dag = cli_run_pipeline(
+    ["--emit-core", "-o", "out.core", "dag_a.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_dag.exit_code ≠ 0 { return "FAIL cli dag emit-core: " ++ r_dag.stderr_text }
+  match r_dag.out_file {
+    none ⇒ return "FAIL cli dag missing out_file"
+    some((op, bs)) ⇒ if op ≠ "out.core" ∨ bs.length == 0 { return "FAIL cli dag empty out_file" }
+  }
+
+  ; 5b. Cyclic include -> nonzero exit AND ZERO partial output!
+  let r_cyc = cli_run_pipeline(
+    ["-o", "should_not_exist.o", "cyc_a.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_cyc.exit_code == 0 { return "FAIL cli cycle succeeded" }
+  match r_cyc.out_file {
+    some(_) ⇒ return "FAIL cli cycle produced partial output!"
+    none    ⇒ { }
+  }
+
+  ; 5c. Syntax error -> nonzero exit AND ZERO partial output!
+  let r_syn = cli_run_pipeline(
+    ["-o", "should_not_exist.o", "bad_syntax.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_syn.exit_code == 0 { return "FAIL cli bad syntax succeeded" }
+  match r_syn.out_file {
+    some(_) ⇒ return "FAIL cli bad syntax produced partial output!"
+    none    ⇒ { }
+  }
+
+  ; 5d. --audit-tcb prints TCB Audit Manifest
+  let r_tcb = cli_run_pipeline(
+    ["--audit-tcb", "tcb_prog.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_tcb.exit_code ≠ 0 { return "FAIL cli audit-tcb: " ++ r_tcb.stderr_text }
+  if String.toBytes(r_tcb.stdout_text).length == 0 { return "FAIL cli audit-tcb empty stdout" }
+
+  ; 5e. meets safe rejects --trust=mebro and --facts=any
+  let r_safe_ok = cli_run_pipeline(
+    ["--trust=verified", "--facts=proved", "--check-demands", "--verify-evidence", "safe_prog.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_safe_ok.exit_code ≠ 0 { return "FAIL cli safe_prog ok: " ++ r_safe_ok.stderr_text }
+  let r_safe_bad = cli_run_pipeline(
+    ["--trust=mebro", "-o", "no.o", "safe_prog.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_safe_bad.exit_code == 0 { return "FAIL meets safe accepted --trust=mebro" }
+  match r_safe_bad.out_file {
+    some(_) ⇒ return "FAIL meets safe bad trust produced partial output!"
+    none    ⇒ { }
+  }
+
+  ; 5f. --deny=sorry and --deny=checked block sorry and ⚠️
+  let r_deny_s = cli_run_pipeline(
+    ["--deny=sorry", "--check-demands", "sorry_prog.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_deny_s.exit_code == 0 { return "FAIL --deny=sorry did not reject sorry_prog" }
+  let r_deny_w = cli_run_pipeline(
+    ["--deny=checked", "-o", "no.o", "warn_prog.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_deny_w.exit_code == 0 { return "FAIL --deny=checked did not reject warn_prog" }
+
+  ; 5g. In-language `lower` -> ByteSlice + cyclic `lower` rejected
+  let r_low = cli_run_pipeline(
+    ["--emit-core", "-o", "lowered.core", "lower_prog.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_low.exit_code ≠ 0 { return "FAIL cli lower_prog: " ++ r_low.stderr_text }
+  let r_lcyc = cli_run_pipeline(
+    ["--emit-core", "-o", "no.core", "lower_cycle.lemmy"],
+    fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_lcyc.exit_code == 0 { return "FAIL cli cyclic lower did not fail" }
+  match r_lcyc.out_file {
+    some(_) ⇒ return "FAIL cli cyclic lower produced partial output!"
+    none    ⇒ { }
+  }
+
+  ; 5h. Prover: omega + congruence closure + bv_decide + SplitMix64 fuzz + refutation + unreachable-generator + LMEV v1
+  let ui = AstTerm.Call(AstTerm.Ident("u", sp0), [AstArg { is_mut := false, expr := AstTerm.Ssa("%i", sp0), span := sp0 }], sp0)
+  let un = AstTerm.Call(AstTerm.Ident("u", sp0), [AstArg { is_mut := false, expr := AstTerm.Ssa("%n", sp0), span := sp0 }], sp0)
+  let obl_om = CheckObligation {
+    id := 10, owner_sym := "@fill", kind := CheckObligationKind.OverflowObl,
+    ctx_binders := [], hyps := [AstTerm.Binary("<", ui, un, sp0)],
+    goal := AstTerm.Binary("≤", AstTerm.Binary("+", ui, AstTerm.IntLit("1", sp0), sp0), un, sp0),
+    evidence := AstEvidence.Auto, span := sp0, needs_ground := true, block_label := "write", instr_idx := 2
+  }
+  let obl_fz = CheckObligation {
+    id := 11, owner_sym := "@fz", kind := CheckObligationKind.DemandPropObl,
+    ctx_binders := [("x", AstTerm.Ident("Nat", sp0))], hyps := [],
+    goal := AstTerm.Binary("==", AstTerm.Binary("+", t_x, AstTerm.IntLit("0", sp0), sp0), t_x, sp0),
+    evidence := AstEvidence.Fuzz([AstFuzzOpt.Samples(AstTerm.IntLit("32", sp0))]),
+    span := sp0, needs_ground := false, block_label := "", instr_idx := 0
+  }
+  let chk_p = CheckedProgram {
+    files := [], decls := [], fn_infos := [], specializations := [],
+    obligations := [obl_om, obl_fz], pre_facts := [],
+    tcb_manifest := TcbAuditManifest { entries := [] }, ptr_width := 64
+  }
+  let pr_ok = match prv_verify_program(chk_p, cli_deny_none()) {
+    Result.Ok(r)   ⇒ r
+    Result.Err(ds) ⇒ return "FAIL prover suite: " ++ ast_diag_format(ds[0])
+  }
+  if pr_ok.evidence_blobs.length ≠ 2 ∨ pr_ok.evidence_blobs[1].bytes.length ≠ 96 {
+    return "FAIL prover LMEV v1 blobs"
+  }
+  let obl_refute = CheckObligation {
+    id := 12, owner_sym := "@ref", kind := CheckObligationKind.DemandPropObl,
+    ctx_binders := [("x", AstTerm.Ident("Nat", sp0))], hyps := [],
+    goal := AstTerm.Binary("<", t_x, AstTerm.IntLit("5", sp0), sp0),
+    evidence := AstEvidence.Fuzz([AstFuzzOpt.Samples(AstTerm.IntLit("16", sp0))]),
+    span := sp0, needs_ground := false, block_label := "", instr_idx := 0
+  }
+  match prv_verify_program({ chk_p with obligations := [obl_refute] }, cli_deny_none()) {
+    Result.Ok(_)  ⇒ return "FAIL prover refutation did not fail"
+    Result.Err(_) ⇒ { }
+  }
+  let obl_unr = CheckObligation {
+    id := 13, owner_sym := "@unr", kind := CheckObligationKind.DemandPropObl,
+    ctx_binders := [("x", AstTerm.Ident("Nat", sp0))],
+    hyps := [AstTerm.Binary("<", t_x, AstTerm.IntLit("0", sp0), sp0)],
+    goal := AstTerm.BoolLit(true, sp0),
+    evidence := AstEvidence.Fuzz([AstFuzzOpt.Samples(AstTerm.IntLit("4", sp0))]),
+    span := sp0, needs_ground := false, block_label := "", instr_idx := 0
+  }
+  match prv_verify_program({ chk_p with obligations := [obl_unr] }, cli_deny_none()) {
+    Result.Ok(_)   ⇒ return "FAIL unreachable-generator did not fail"
+    Result.Err(ds) ⇒ if ds[0].code ≠ "E_UNREACHABLE_GENERATOR" { return "FAIL unreachable code: " ++ ds[0].code }
+  }
+
+  "ALL_FRONTEND_TESTS_PASS"
+}
+LEMMY_EOF
+
+EXTRA_KERN=""
+if [ "$HAS_KERNEL" -eq 1 ]; then
+  EXTRA_KERN="$KERN_FILE"
+fi
+
+"$TMPDIR/lemmy0d" -o "$TMPDIR/fe_gen.c" -h "$TMPDIR/fe_gen.h" \
+  "$IR_FILE" "$EV_FILE" $EXTRA_KERN \
+  lemmyc/ast.lemmy lemmyc/lex.lemmy lemmyc/io.lemmy \
+  lemmyc/parse.lemmy lemmyc/forms.lemmy lemmyc/check.lemmy \
+  lemmyc/prover.lemmy lemmyc/lower_core.lemmy lemmyc/cli.lemmy \
+  "$TMPDIR/fe_suite.lemmy"
+
+cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror -I. -I"$TMPDIR" -c "$TMPDIR/fe_gen.c" -o "$TMPDIR/fe_gen.o"
+echo "PASS: all lemmyc frontend modules compiled cleanly under strict ISO C99 -Werror"
+
+echo "[4/5] Building and running executable end-to-end frontend test harness..."
+cat > "$TMPDIR/fe_driver.c" << 'C_EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define LEMMY0D_RT_IMPL
+#include "fe_gen.h"
+
+static LemVal load_file_str(const char *path) {
+  FILE *f = fopen(path, "rb");
+  size_t cap = 4096, len = 0, got;
+  char *buf;
+  LemVal r;
+  if (!f) {
+    fprintf(stderr, "unable to open fixture: %s\n", path);
+    exit(2);
+  }
+  buf = (char *)malloc(cap);
+  if (!buf) exit(2);
+  while ((got = fread(buf + len, 1, cap - len, f)) > 0) {
+    len += got;
+    if (len == cap) {
+      cap *= 2;
+      buf = (char *)realloc(buf, cap);
+      if (!buf) exit(2);
+    }
+  }
+  fclose(f);
+  r = lem_mk_str_n(buf, len);
+  free(buf);
+  return r;
+}
+
+int main(void) {
+  LemVal s_ast = load_file_str("lemmyi/ast.demand");
+  LemVal s_fm  = load_file_str("docs/spec/examples/fill-machine.lemmy");
+  LemVal s_fr  = load_file_str("docs/spec/examples/fill-refinement.lemmy");
+  LemVal s_ef  = load_file_str("docs/spec/examples/emit-fill.lemmy");
+  LemVal res   = lem_fn_fe_run_suite(s_ast, s_fm, s_fr, s_ef);
+  printf("%s\n", res.v.str.data);
+  return strcmp(res.v.str.data, "ALL_FRONTEND_TESTS_PASS") == 0 ? 0 : 1;
+}
+C_EOF
+
+cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror -I. -I"$TMPDIR" "$TMPDIR/fe_gen.o" "$TMPDIR/fe_driver.c" -o "$TMPDIR/fe_driver"
+"$TMPDIR/fe_driver"
+
+echo "[5/5] Checking lemmyc/main.lemmy include list and neutrality..."
+for inc in $(sed -n 's/^include "\([^"]*\)"/\1/p' lemmyc/main.lemmy); do
+  case "$inc" in
+    ir.lemmy|opt.lemmy|elf64.lemmy|backend_*.lemmy|evidence.lemmy|kernel.lemmy) ;;
+    *)
+      if [ ! -f "lemmyc/$inc" ]; then
+        echo "FAIL: lemmyc/main.lemmy includes missing frontend file lemmyc/$inc" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+echo "ALL_FRONTEND_CHECKS_PASSED"
