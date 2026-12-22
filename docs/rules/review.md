@@ -59,8 +59,11 @@ readers could implement differently is as refuted as one they contradict.
 Concision is part of the standard: a paragraph that could have been a
 sentence is a regression.
 
-Gate time is part of the standard: a review that runs gates runs them on
-`main` too, on the same host, and records both times.
+Gate time is part of the standard. The gates are `make check` then
+`make check-streams`, run after `make clean` and without `-j`. A review of
+a change that alters anything they read runs them on the change and on
+`main`, on the same host, and records each side's result and time; any
+other review says why it skipped timing.
 
 ## The verdict
 
@@ -70,7 +73,8 @@ without running anything, where nothing yet exists to run.
 A change lands when it is a **monotonic improvement**: compared with
 `main`, something is better and nothing is worse. Worse means a claim
 that held now fails, a claim silently loses its evidence, or the gates
-take significantly longer.
+together take more than 10% longer than on `main`, comparing only runs
+that end with the same result.
 
 A contract defect that can be named precisely (at least one backticked
 contract path, what is wrong, the evidence, and the fix when clear or the
@@ -99,7 +103,7 @@ Review:
   attack: <what was tried, and what failure would have looked like>
   verdict: SURVIVED | REFUTED | UNTESTABLE
   findings: <each file added to docs/findings/, or none>
-  gates: <what ran, the result, and the time on main and on the change>
+  gates: <what ran; result and time on main and on the change, or why timing was skipped>
   monotonic: yes, <why> | no, <what regressed>
 ```
 
