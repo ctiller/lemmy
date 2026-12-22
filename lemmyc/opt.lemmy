@@ -175,14 +175,22 @@ def opt_eval_conv(w : Nat, op : ConvOp, src_ty : CoreType, ua : Nat, dst_ty : Co
 ; ============================================================================
 
 def opt_subst_op(env : Map[String, Operand], op : Operand) → Operand {
-  match op {
-    Operand.Local(nm) ⇒
-      match Map.lookup(env, nm) {
-        some(repl) ⇒ repl
-        none       ⇒ op
+  var cur = op
+  for _ in 0..16 {
+    match cur {
+      Operand.Local(nm) ⇒ {
+        match Map.lookup(env, nm) {
+          some(repl) ⇒ {
+            if repl == cur { return cur }
+            cur = repl
+          }
+          none ⇒ { return cur }
+        }
       }
-    _ ⇒ op
+      _ ⇒ { return cur }
+    }
   }
+  return cur
 }
 
 def opt_subst_ops(env : Map[String, Operand], ops : List[Operand]) → List[Operand] {
@@ -344,91 +352,101 @@ def opt_is_lit_uval(op : Operand, target : Nat) → Bool {
 }
 
 def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
+  ; Two-phase function-wide copy/identity propagation so uses in blocks ordered
+  ; textually before their dominating definitions are always rewritten safely.
   var env = Map.empty[String, Operand]
+  var removed = Set.empty[String]
+
+  ; Phase 1: discover copy, constant, and algebraic identity rewrites (fixed-point 2 rounds)
+  for _ in 0..2 {
+    for b in f.blocks {
+      for raw_ins in b.instrs {
+        let ins = opt_fold_instr(w, opt_subst_instr(env, raw_ins))
+        match ins {
+          Instr.Const(d, ty, v) ⇒ {
+            match v {
+              Val.Bits(_, _) ⇒ {
+                env = Map.insert(env, d, Operand.Lit(ty, v))
+              }
+              Val.Agg(_) ⇒ {}
+            }
+          }
+          Instr.IntBin(d, IntBinOp.Add, _, a, b_op) ⇒ {
+            if opt_is_lit_uval(b_op, 0) {
+              env = Map.insert(env, d, a)
+              removed = Set.insert(removed, d)
+            } else if opt_is_lit_uval(a, 0) {
+              env = Map.insert(env, d, b_op)
+              removed = Set.insert(removed, d)
+            }
+          }
+          Instr.IntBin(d, IntBinOp.Sub, _, a, b_op) ⇒ {
+            if opt_is_lit_uval(b_op, 0) {
+              env = Map.insert(env, d, a)
+              removed = Set.insert(removed, d)
+            }
+          }
+          Instr.IntBin(d, IntBinOp.Mul, ty, a, b_op) ⇒ {
+            if opt_is_lit_uval(b_op, 1) {
+              env = Map.insert(env, d, a)
+              removed = Set.insert(removed, d)
+            } else if opt_is_lit_uval(a, 1) {
+              env = Map.insert(env, d, b_op)
+              removed = Set.insert(removed, d)
+            } else if opt_is_lit_uval(b_op, 0) ∨ opt_is_lit_uval(a, 0) {
+              match ir_scalar_bit_width(w, ty) {
+                some(bw) ⇒ {
+                  env = Map.insert(env, d, Operand.Lit(ty, Val.Bits(bw, 0)))
+                }
+                none ⇒ {}
+              }
+            }
+          }
+          Instr.IntBin(d, IntBinOp.Or, _, a, b_op) ⇒ {
+            if opt_is_lit_uval(b_op, 0) {
+              env = Map.insert(env, d, a)
+              removed = Set.insert(removed, d)
+            } else if opt_is_lit_uval(a, 0) {
+              env = Map.insert(env, d, b_op)
+              removed = Set.insert(removed, d)
+            }
+          }
+          Instr.IntBin(d, IntBinOp.Xor, _, a, b_op) ⇒ {
+            if opt_is_lit_uval(b_op, 0) {
+              env = Map.insert(env, d, a)
+              removed = Set.insert(removed, d)
+            } else if opt_is_lit_uval(a, 0) {
+              env = Map.insert(env, d, b_op)
+              removed = Set.insert(removed, d)
+            }
+          }
+          Instr.Select(d, CoreType.I1, Operand.Lit(_, Val.Bits(_, c)), _, a, b_op) ⇒ {
+            let chosen = if (c mod 2) == 1 then a else b_op
+            env = Map.insert(env, d, chosen)
+            removed = Set.insert(removed, d)
+          }
+          Instr.Conv(d, op, sty, a, dty) ⇒ {
+            if (op == ConvOp.Trunc ∨ op == ConvOp.ZExt ∨ op == ConvOp.SExt) ∧ (ir_resolve_type(w, sty) == ir_resolve_type(w, dty)) {
+              env = Map.insert(env, d, a)
+              removed = Set.insert(removed, d)
+            }
+          }
+          _ ⇒ {}
+        }
+      }
+    }
+  }
+
+  ; Phase 2: rewrite all blocks uniformly using the complete function-wide env
   var new_blocks : List[Block] = []
   for b in f.blocks {
     var new_ins : List[Instr] = []
     for raw_ins in b.instrs {
-      let ins = opt_fold_instr(w, opt_subst_instr(env, raw_ins))
-      match ins {
-        Instr.Const(d, ty, v) ⇒ {
-          ; Only propagate scalar constants inline (aggregates stay materialized)
-          match v {
-            Val.Bits(_, _) ⇒ {
-              env = Map.insert(env, d, Operand.Lit(ty, v))
-              new_ins = new_ins ++ [ins]
-            }
-            Val.Agg(_) ⇒ {
-              new_ins = new_ins ++ [ins]
-            }
-          }
-        }
-        Instr.IntBin(d, IntBinOp.Add, _, a, b_op) ⇒ {
-          if opt_is_lit_uval(b_op, 0) {
-            env = Map.insert(env, d, a)
-          } else if opt_is_lit_uval(a, 0) {
-            env = Map.insert(env, d, b_op)
-          } else {
-            new_ins = new_ins ++ [ins]
-          }
-        }
-        Instr.IntBin(d, IntBinOp.Sub, _, a, b_op) ⇒ {
-          if opt_is_lit_uval(b_op, 0) {
-            env = Map.insert(env, d, a)
-          } else {
-            new_ins = new_ins ++ [ins]
-          }
-        }
-        Instr.IntBin(d, IntBinOp.Mul, ty, a, b_op) ⇒ {
-          if opt_is_lit_uval(b_op, 1) {
-            env = Map.insert(env, d, a)
-          } else if opt_is_lit_uval(a, 1) {
-            env = Map.insert(env, d, b_op)
-          } else if opt_is_lit_uval(b_op, 0) ∨ opt_is_lit_uval(a, 0) {
-            match ir_scalar_bit_width(w, ty) {
-              some(bw) ⇒ {
-                let z = Operand.Lit(ty, Val.Bits(bw, 0))
-                env = Map.insert(env, d, z)
-                new_ins = new_ins ++ [Instr.Const(d, ty, Val.Bits(bw, 0))]
-              }
-              none ⇒ { new_ins = new_ins ++ [ins] }
-            }
-          } else {
-            new_ins = new_ins ++ [ins]
-          }
-        }
-        Instr.IntBin(d, IntBinOp.Or, _, a, b_op) ⇒ {
-          if opt_is_lit_uval(b_op, 0) {
-            env = Map.insert(env, d, a)
-          } else if opt_is_lit_uval(a, 0) {
-            env = Map.insert(env, d, b_op)
-          } else {
-            new_ins = new_ins ++ [ins]
-          }
-        }
-        Instr.IntBin(d, IntBinOp.Xor, _, a, b_op) ⇒ {
-          if opt_is_lit_uval(b_op, 0) {
-            env = Map.insert(env, d, a)
-          } else if opt_is_lit_uval(a, 0) {
-            env = Map.insert(env, d, b_op)
-          } else {
-            new_ins = new_ins ++ [ins]
-          }
-        }
-        Instr.Select(d, CoreType.I1, Operand.Lit(_, Val.Bits(_, c)), _, a, b_op) ⇒ {
-          let chosen = if (c mod 2) == 1 then a else b_op
-          env = Map.insert(env, d, chosen)
-        }
-        Instr.Conv(d, op, sty, a, dty) ⇒ {
-          if (op == ConvOp.Trunc ∨ op == ConvOp.ZExt ∨ op == ConvOp.SExt) ∧ (ir_resolve_type(w, sty) == ir_resolve_type(w, dty)) {
-            env = Map.insert(env, d, a)
-          } else {
-            new_ins = new_ins ++ [ins]
-          }
-        }
-        _ ⇒ {
-          new_ins = new_ins ++ [ins]
-        }
+      let dsts = ir_instr_dsts(raw_ins)
+      let is_removed = dsts.length == 1 ∧ (dsts[0] ∈ removed)
+      if ¬is_removed {
+        let ins = opt_fold_instr(w, opt_subst_instr(env, raw_ins))
+        new_ins = new_ins ++ [ins]
       }
     }
     let nterm = opt_fold_term(opt_subst_term(env, b.term))
@@ -672,12 +690,21 @@ def opt_proof_range_align_exact_fn(
 ; 7. Pass 4: Proof-Directed Alias & Readonly Load Forwarding ("proof_alias_readonly")
 ; ============================================================================
 
-def opt_ptrs_noalias(facts : FactsMode, proofs : ProofMeta, fn_name : String, p1 : String, p2 : String) → Option[FactState] {
+def opt_ptrs_noalias(
+  facts   : FactsMode,
+  proofs  : ProofMeta,
+  fn_name : String,
+  p1      : String,
+  sz1     : Nat,
+  p2      : String,
+  sz2     : Nat
+) → Option[FactState] {
   if p1 == p2 { return none }
   var found : Option[FactState] = none
   for nf in proofs.noalias {
     if nf.fn_name == fn_name ∧ fact_usable(facts, nf.state) {
-      if (nf.ptr_a == p1 ∧ nf.ptr_b == p2) ∨ (nf.ptr_a == p2 ∧ nf.ptr_b == p1) {
+      if (nf.ptr_a == p1 ∧ nf.ptr_b == p2 ∧ sz1 ≤ nf.size_a ∧ sz2 ≤ nf.size_b) ∨
+         (nf.ptr_a == p2 ∧ nf.ptr_b == p1 ∧ sz1 ≤ nf.size_b ∧ sz2 ≤ nf.size_a) {
         found = some(nf.state)
       }
     }
@@ -685,10 +712,18 @@ def opt_ptrs_noalias(facts : FactsMode, proofs : ProofMeta, fn_name : String, p1
   return found
 }
 
-def opt_ptr_readonly_across_call(facts : FactsMode, proofs : ProofMeta, fn_name : String, p : String, blk : String, idx : Nat) → Option[FactState] {
+def opt_ptr_readonly_across_call(
+  facts   : FactsMode,
+  proofs  : ProofMeta,
+  fn_name : String,
+  p       : String,
+  sz      : Nat,
+  blk     : String,
+  idx     : Nat
+) → Option[FactState] {
   var found : Option[FactState] = none
   for ro in proofs.readonly {
-    if ro.fn_name == fn_name ∧ ro.ptr_name == p ∧ fact_usable(facts, ro.state) {
+    if ro.fn_name == fn_name ∧ ro.ptr_name == p ∧ sz ≤ ro.size_bytes ∧ fact_usable(facts, ro.state) {
       if ro.call_block == "" ∨ (ro.call_block == blk ∧ ro.call_idx == idx) {
         found = some(ro.state)
       }
@@ -700,6 +735,7 @@ def opt_ptr_readonly_across_call(facts : FactsMode, proofs : ProofMeta, fn_name 
 type CachedMemVal {
   ptr_name : String
   ty       : CoreType
+  size     : Nat
   val_op   : Operand
 }
 
@@ -713,49 +749,53 @@ def opt_cache_lookup(cache : List[CachedMemVal], pnm : String, ty : CoreType) �
   return found
 }
 
-def opt_cache_set(cache : List[CachedMemVal], pnm : String, ty : CoreType, v : Operand) → List[CachedMemVal] {
+def opt_cache_set(cache : List[CachedMemVal], pnm : String, ty : CoreType, sz : Nat, v : Operand) → List[CachedMemVal] {
   var out : List[CachedMemVal] = []
   for c in cache {
     if c.ptr_name ≠ pnm {
       out = out ++ [c]
     }
   }
-  return out ++ [CachedMemVal { ptr_name := pnm, ty := ty, val_op := v }]
+  return out ++ [CachedMemVal { ptr_name := pnm, ty := ty, size := sz, val_op := v }]
 }
 
 def opt_proof_alias_readonly_fn(
+  w      : Nat,
   facts  : FactsMode,
   proofs : ProofMeta,
   f      : FnDecl,
   mut used_states : List[FactState]
 ) → FnDecl {
-  var new_blocks : List[Block] = []
+  ; Track forwarded Load substitutions function-wide so cross-block uses are rewritten too.
+  var global_subst = Map.empty[String, Operand]
+  var pass1_blocks : List[Block] = []
   for b in f.blocks {
     var cache : List[CachedMemVal] = []
-    var subst = Map.empty[String, Operand]
     var new_ins : List[Instr] = []
     var idx : Nat = 0
 
     for raw_ins in b.instrs {
-      let ins = opt_subst_instr(subst, raw_ins)
+      let ins = opt_subst_instr(global_subst, raw_ins)
       match ins {
         Instr.Load(d, ty, Operand.Local(pnm), _) ⇒ {
+          let lsz = ir_type_size(w, ty)
           match opt_cache_lookup(cache, pnm, ty) {
             some(cached_v) ⇒ {
-              subst = Map.insert(subst, d, cached_v)
+              global_subst = Map.insert(global_subst, d, cached_v)
             }
             none ⇒ {
-              cache = opt_cache_set(cache, pnm, ty, Operand.Local(d))
+              cache = opt_cache_set(cache, pnm, ty, lsz, Operand.Local(d))
               new_ins = new_ins ++ [ins]
             }
           }
         }
         Instr.Store(ty, v, Operand.Local(pnm), _) ⇒ {
-          ; Retain cached entries proved disjoint via NoAliasFact; invalidate all others
+          let ssz = ir_type_size(w, ty)
+          ; Retain cached entries proved disjoint (with full byte-extent coverage!) via NoAliasFact
           var next_cache : List[CachedMemVal] = []
           for c in cache {
             if c.ptr_name ≠ pnm {
-              match opt_ptrs_noalias(facts, proofs, f.name, c.ptr_name, pnm) {
+              match opt_ptrs_noalias(facts, proofs, f.name, c.ptr_name, c.size, pnm, ssz) {
                 some(st) ⇒ {
                   used_states = used_states ++ [st]
                   next_cache = next_cache ++ [c]
@@ -764,14 +804,14 @@ def opt_proof_alias_readonly_fn(
               }
             }
           }
-          cache = next_cache ++ [CachedMemVal { ptr_name := pnm, ty := ty, val_op := v }]
+          cache = next_cache ++ [CachedMemVal { ptr_name := pnm, ty := ty, size := ssz, val_op := v }]
           new_ins = new_ins ++ [ins]
         }
         Instr.Call(_, _, _) | Instr.CallInd(_, _, _, _, _, _) ⇒ {
-          ; Retain cached entries proved readonly across this call via ReadOnlyFact
+          ; Retain cached entries proved readonly (covering full cached byte size) across this call
           var next_cache : List[CachedMemVal] = []
           for c in cache {
-            match opt_ptr_readonly_across_call(facts, proofs, f.name, c.ptr_name, b.label, idx) {
+            match opt_ptr_readonly_across_call(facts, proofs, f.name, c.ptr_name, c.size, b.label, idx) {
               some(st) ⇒ {
                 used_states = used_states ++ [st]
                 next_cache = next_cache ++ [c]
@@ -797,15 +837,29 @@ def opt_proof_alias_readonly_fn(
       idx += 1
     }
 
-    new_blocks = new_blocks ++ [Block {
+    pass1_blocks = pass1_blocks ++ [Block {
       label  := b.label,
       params := b.params,
       cold   := b.cold,
       instrs := new_ins,
-      term   := opt_subst_term(subst, b.term)
+      term   := opt_subst_term(global_subst, b.term)
     }]
   }
-  return { f with blocks := new_blocks }
+
+  ; Second pass: apply function-wide global_subst across ALL blocks (handles any block order!)
+  var final_blocks : List[Block] = []
+  for b in pass1_blocks {
+    let rewritten_ins = b.instrs.map(fun (ins : Instr) ⇒ opt_subst_instr(global_subst, ins))
+    let rewritten_term = opt_subst_term(global_subst, b.term)
+    final_blocks = final_blocks ++ [Block {
+      label  := b.label,
+      params := b.params,
+      cold   := b.cold,
+      instrs := rewritten_ins,
+      term   := rewritten_term
+    }]
+  }
+  return { f with blocks := final_blocks }
 }
 
 ; ============================================================================
@@ -910,7 +964,7 @@ def opt_run_pass_on_fns(
       if pass_name == "const_fold" then opt_const_fold_fn(w, f)
       else if pass_name == "copy_prop" then opt_copy_prop_fn(w, f)
       else if pass_name == "proof_range_align_exact" then opt_proof_range_align_exact_fn(w, opts.facts, m.proofs, f, mut used_states)
-      else if pass_name == "proof_alias_readonly" then opt_proof_alias_readonly_fn(opts.facts, m.proofs, f, mut used_states)
+      else if pass_name == "proof_alias_readonly" then opt_proof_alias_readonly_fn(w, opts.facts, m.proofs, f, mut used_states)
       else if pass_name == "dce" then opt_dce_fn(f)
       else f
     nfns = nfns ++ [nf]
@@ -923,7 +977,9 @@ def optimize_module(m : IrModule, opts : BuildOpts) → OptOutcome {
   var schedule : List[String] = match opts.opt {
     OptLevel.O0 ⇒ []
     OptLevel.O1 ⇒ ["const_fold", "copy_prop", "dce"]
-    OptLevel.O2 ⇒ ["const_fold", "copy_prop", "proof_range_align_exact", "proof_alias_readonly", "const_fold", "copy_prop", "dce"]
+    ; Run index-preserving const_fold + proof_range_align_exact + proof_alias_readonly
+    ; BEFORE instruction-deleting copy_prop/dce so ExactFact.instr_idx & ReadOnlyFact.call_idx stay exact.
+    OptLevel.O2 ⇒ ["const_fold", "proof_range_align_exact", "proof_alias_readonly", "copy_prop", "const_fold", "dce"]
   }
   ; Under TrustMode.Mebro + O2, also allow non-grounded pass in manifest
   match (opts.trust, opts.opt) {

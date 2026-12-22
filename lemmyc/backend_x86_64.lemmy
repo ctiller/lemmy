@@ -384,6 +384,12 @@ def x86_shrd_cl(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
   x86_emit_bs(mut buf, [15, 173, x86_modrm(3, src, dst)])
 }
 
+; rcr r64, 1 (REX.W D1 /3)
+def x86_rcr1(mut buf : X86Buf, r : Nat) → Unit {
+  x86_emit1(mut buf, x86_rex(true, 0, 0, r))
+  x86_emit_bs(mut buf, [209, x86_modrm(3, 3, r)])
+}
+
 ; bsf / bsr (64-bit)
 def x86_bsf_rr(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
   x86_emit1(mut buf, x86_rex(true, dst, 0, src))
@@ -1911,6 +1917,503 @@ def x86_emit_fp_cmp_scalar(mut buf : X86Buf, pred : FCmpPred, is_f64 : Bool) →
   }
 }
 
+; Emit scalar floating-point unary op (input bits in RAX -> output bits in RAX)
+def x86_emit_fp_un_scalar(mut buf : X86Buf, op : FhwUnOp, is64 : Bool) → Unit {
+  match op {
+    FhwUnOp.Neg ⇒ {
+      x86_mov_r64_imm(mut buf, x86_rcx(), if is64 then 9223372036854775808 else 2147483648)
+      x86_xor_rr(mut buf, x86_rax(), x86_rcx())
+    }
+    FhwUnOp.Abs ⇒ {
+      x86_mov_r64_imm(mut buf, x86_rcx(), if is64 then 9223372036854775807 else 2147483647)
+      x86_and_rr(mut buf, x86_rax(), x86_rcx())
+    }
+    FhwUnOp.Sqrt ⇒ {
+      if is64 {
+        x86_movq_xmm_r64(mut buf, 0, x86_rax())
+        x86_sse_rr(mut buf, 242, 81, 0, 0)
+        x86_movq_r64_xmm(mut buf, x86_rax(), 0)
+      } else {
+        x86_movd_xmm_r32(mut buf, 0, x86_rax())
+        x86_sse_rr(mut buf, 243, 81, 0, 0)
+        x86_movd_r32_xmm(mut buf, x86_rax(), 0)
+      }
+    }
+  }
+}
+
+; Emit scalar floating-point FMA: a in RDI, b in RSI, c in RDX -> result bits in RAX
+def x86_emit_fp_fma_scalar(mut buf : X86Buf, ctx : X86FnCtx, is64 : Bool) → Unit {
+  if "Fma" ∈ ctx.opts.features {
+    if is64 {
+      x86_movq_xmm_r64(mut buf, 0, x86_rdi())
+      x86_movq_xmm_r64(mut buf, 1, x86_rsi())
+      x86_movq_xmm_r64(mut buf, 2, x86_rdx())
+    } else {
+      x86_movd_xmm_r32(mut buf, 0, x86_rdi())
+      x86_movd_xmm_r32(mut buf, 1, x86_rsi())
+      x86_movd_xmm_r32(mut buf, 2, x86_rdx())
+    }
+    ; VFMADD213SS/SD xmm0, xmm1, xmm2 (VEX3: C4 E2 (W|71) A9 C2)
+    let vbyte : Nat = if is64 then 241 else 113
+    x86_emit_bs(mut buf, [196, 226, vbyte, 169, 194])
+    if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
+    else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
+  } else {
+    x86_call_sym(mut buf, if is64 then "__lemmy_rt_fma64" else "__lemmy_rt_fma32")
+  }
+}
+
+; Emit scalar fast-math unary op (input bits in RAX -> output bits in RAX)
+def x86_emit_fp_fast_un_scalar(mut buf : X86Buf, ctx : X86FnCtx, op : FhwFastUnOp, is64 : Bool) → Unit {
+  let pref : Nat = if is64 then 242 else 243
+  match op {
+    FhwFastUnOp.Sqrt ⇒ {
+      x86_emit_fp_un_scalar(mut buf, FhwUnOp.Sqrt, is64)
+    }
+    FhwFastUnOp.Rcp | FhwFastUnOp.Rsqrt ⇒ {
+      let one_bits = if is64 then 4607182418800017408 else 1065353216
+      x86_mov_r64_imm(mut buf, x86_rcx(), one_bits)
+      if is64 {
+        x86_movq_xmm_r64(mut buf, 0, x86_rcx())
+        x86_movq_xmm_r64(mut buf, 1, x86_rax())
+      } else {
+        x86_movd_xmm_r32(mut buf, 0, x86_rcx())
+        x86_movd_xmm_r32(mut buf, 1, x86_rax())
+      }
+      if op == FhwFastUnOp.Rsqrt { x86_sse_rr(mut buf, pref, 81, 1, 1) }
+      x86_sse_rr(mut buf, pref, 94, 0, 1)
+      if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
+      else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
+    }
+    FhwFastUnOp.Sin | FhwFastUnOp.Cos | FhwFastUnOp.Log2 | FhwFastUnOp.Exp2 ⇒ {
+      let s = 0 - Int.ofNat(ctx.scratch_off)
+      if is64 {
+        x86_mov_mr64(mut buf, x86_rbp(), s, x86_rax())
+        x86_emit1(mut buf, 221)
+        x86_emit_mem(mut buf, 0, x86_rbp(), s)
+      } else {
+        x86_mov_mr32(mut buf, x86_rbp(), s, x86_rax())
+        x86_emit1(mut buf, 217)
+        x86_emit_mem(mut buf, 0, x86_rbp(), s)
+      }
+      match op {
+        FhwFastUnOp.Sin  ⇒ { x86_emit_bs(mut buf, [217, 254]) }
+        FhwFastUnOp.Cos  ⇒ { x86_emit_bs(mut buf, [217, 255]) }
+        FhwFastUnOp.Log2 ⇒ { x86_emit_bs(mut buf, [217, 232, 217, 201, 217, 241]) }
+        _                ⇒ {
+          x86_emit_bs(mut buf, [217, 192, 217, 252, 220, 233, 217, 201, 217, 240, 217, 232, 222, 193, 217, 253, 221, 217])
+        }
+      }
+      if is64 {
+        x86_emit1(mut buf, 221)
+        x86_emit_mem(mut buf, 3, x86_rbp(), s)
+        x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), s)
+      } else {
+        x86_emit1(mut buf, 217)
+        x86_emit_mem(mut buf, 3, x86_rbp(), s)
+        x86_mov_rm32(mut buf, x86_rax(), x86_rbp(), s)
+      }
+    }
+  }
+}
+
+; Emit scalar FpToSi / FpToSiSat (<=64-bit dst): float bits in RAX -> masked dbw-bit signed int in RAX
+def x86_emit_fp_to_si_scalar64(mut buf : X86Buf, is64 : Bool, dbw : Nat, is_sat : Bool) → Unit {
+  if is64 { x86_movq_xmm_r64(mut buf, 0, x86_rax()) }
+  else { x86_movd_xmm_r32(mut buf, 0, x86_rax()) }
+  if ¬is_sat {
+    x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+    x86_mask_scalar(mut buf, x86_rax(), dbw)
+    return ()
+  }
+  let smin_u : Nat = ir_pow2(dbw - 1)
+  let smax_u : Nat = smin_u - 1
+  let two63 : Nat = if is64 then 4890909195324358656 else 1593835520
+  let neg_two63 : Nat = if is64 then 14114281232179134464 else 3741319168
+  let l_nan = x86_fresh_lbl(mut buf, "f2si_nan")
+  let l_max = x86_fresh_lbl(mut buf, "f2si_max")
+  let l_min = x86_fresh_lbl(mut buf, "f2si_min")
+  let l_dn  = x86_fresh_lbl(mut buf, "f2si_dn")
+  ; NaN -> 0
+  x86_ucomis(mut buf, is64, 0, 0)
+  x86_jcc_lbl(mut buf, x86_cc_p(), l_nan)
+  ; >= +2^63 -> smax
+  x86_mov_r64_imm(mut buf, x86_rcx(), two63)
+  if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) } else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+  x86_ucomis(mut buf, is64, 0, 1)
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_max)
+  ; <= -2^63 -> smin
+  x86_mov_r64_imm(mut buf, x86_rcx(), neg_two63)
+  if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) } else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+  x86_ucomis(mut buf, is64, 0, 1)
+  x86_jcc_lbl(mut buf, x86_cc_be(), l_min)
+  ; Strictly in (-2^63, +2^63): cvtts*2si is exact
+  x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+  if dbw < 64 {
+    x86_mov_r64_imm(mut buf, x86_rcx(), smax_u)
+    x86_cmp_rr(mut buf, x86_rax(), x86_rcx())
+    x86_cmovcc_rr(mut buf, x86_cc_g(), x86_rax(), x86_rcx())
+    x86_mov_r64_imm(mut buf, x86_rcx(), ir_wrap_bits(64, 0 - Int.ofNat(smin_u)))
+    x86_cmp_rr(mut buf, x86_rax(), x86_rcx())
+    x86_cmovcc_rr(mut buf, x86_cc_l(), x86_rax(), x86_rcx())
+    x86_mask_scalar(mut buf, x86_rax(), dbw)
+  }
+  x86_jmp_lbl(mut buf, l_dn)
+  x86_bind_lbl(mut buf, l_nan)
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_jmp_lbl(mut buf, l_dn)
+  x86_bind_lbl(mut buf, l_max)
+  x86_mov_r64_imm(mut buf, x86_rax(), smax_u)
+  x86_jmp_lbl(mut buf, l_dn)
+  x86_bind_lbl(mut buf, l_min)
+  x86_mov_r64_imm(mut buf, x86_rax(), smin_u)
+  x86_bind_lbl(mut buf, l_dn)
+}
+
+; Emit scalar FpToUi / FpToUiSat (<=64-bit dst): float bits in RAX -> masked dbw-bit unsigned int in RAX
+def x86_emit_fp_to_ui_scalar64(mut buf : X86Buf, is64 : Bool, dbw : Nat, is_sat : Bool) → Unit {
+  if is64 { x86_movq_xmm_r64(mut buf, 0, x86_rax()) }
+  else { x86_movd_xmm_r32(mut buf, 0, x86_rax()) }
+  let umax_u : Nat = ir_pow2(dbw) - 1
+  let two63 : Nat = if is64 then 4890909195324358656 else 1593835520
+  let two64 : Nat = if is64 then 4895412794951729152 else 1602224128
+  if is_sat {
+    let l_zero = x86_fresh_lbl(mut buf, "f2ui_z")
+    let l_max  = x86_fresh_lbl(mut buf, "f2ui_m")
+    let l_big  = x86_fresh_lbl(mut buf, "f2ui_b")
+    let l_dn   = x86_fresh_lbl(mut buf, "f2ui_d")
+    ; NaN or <= 0.0 -> 0
+    x86_ucomis(mut buf, is64, 0, 0)
+    x86_jcc_lbl(mut buf, x86_cc_p(), l_zero)
+    x86_mov_r64_imm(mut buf, x86_rcx(), 0)
+    if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) } else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+    x86_ucomis(mut buf, is64, 0, 1)
+    x86_jcc_lbl(mut buf, x86_cc_be(), l_zero)
+    if dbw < 64 {
+      x86_mov_r64_imm(mut buf, x86_rcx(), two63)
+      if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) } else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+      x86_ucomis(mut buf, is64, 0, 1)
+      x86_jcc_lbl(mut buf, x86_cc_ae(), l_max)
+      x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+      x86_mov_r64_imm(mut buf, x86_rcx(), umax_u)
+      x86_cmp_rr(mut buf, x86_rax(), x86_rcx())
+      x86_cmovcc_rr(mut buf, x86_cc_a(), x86_rax(), x86_rcx())
+      x86_jmp_lbl(mut buf, l_dn)
+    } else {
+      x86_mov_r64_imm(mut buf, x86_rcx(), two64)
+      if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) } else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+      x86_ucomis(mut buf, is64, 0, 1)
+      x86_jcc_lbl(mut buf, x86_cc_ae(), l_max)
+      x86_mov_r64_imm(mut buf, x86_rcx(), two63)
+      if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) } else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+      x86_ucomis(mut buf, is64, 0, 1)
+      x86_jcc_lbl(mut buf, x86_cc_ae(), l_big)
+      x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+      x86_jmp_lbl(mut buf, l_dn)
+      x86_bind_lbl(mut buf, l_big)
+      x86_sse_rr(mut buf, if is64 then 242 else 243, 92, 0, 1)
+      x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+      x86_mov_r64_imm(mut buf, x86_rcx(), 9223372036854775808)
+      x86_or_rr(mut buf, x86_rax(), x86_rcx())
+      x86_jmp_lbl(mut buf, l_dn)
+    }
+    x86_bind_lbl(mut buf, l_zero)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_jmp_lbl(mut buf, l_dn)
+    x86_bind_lbl(mut buf, l_max)
+    x86_mov_r64_imm(mut buf, x86_rax(), umax_u)
+    x86_bind_lbl(mut buf, l_dn)
+    return ()
+  }
+  if dbw < 64 {
+    x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+    x86_mask_scalar(mut buf, x86_rax(), dbw)
+  } else {
+    let l_big = x86_fresh_lbl(mut buf, "fptoui_big")
+    let l_dn  = x86_fresh_lbl(mut buf, "fptoui_dn")
+    x86_mov_r64_imm(mut buf, x86_rcx(), two63)
+    if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) }
+    else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
+    x86_ucomis(mut buf, is64, 0, 1)
+    x86_jcc_lbl(mut buf, x86_cc_ae(), l_big)
+    x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+    x86_jmp_lbl(mut buf, l_dn)
+    x86_bind_lbl(mut buf, l_big)
+    x86_sse_rr(mut buf, if is64 then 242 else 243, 92, 0, 1)
+    x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
+    x86_mov_r64_imm(mut buf, x86_rcx(), 9223372036854775808)
+    x86_or_rr(mut buf, x86_rax(), x86_rcx())
+    x86_bind_lbl(mut buf, l_dn)
+  }
+}
+
+; Convert i128 (RAX:RDX) -> f32/f64 bits in RAX (exact round-to-nearest-even)
+def x86_emit_i128_to_fp(mut buf : X86Buf, is_signed : Bool, is64 : Bool) → Unit {
+  let p_bits : Nat = if is64 then 52 else 23
+  let bias : Nat = if is64 then 1023 else 127
+  let sign_shift : Nat = if is64 then 63 else 31
+  let frac_mask : Nat = ir_pow2(p_bits) - 1
+  let l_nz  = x86_fresh_lbl(mut buf, "i128f_nz")
+  let l_pos = x86_fresh_lbl(mut buf, "i128f_pos")
+  let l_hi  = x86_fresh_lbl(mut buf, "i128f_hi")
+  let l_shl = x86_fresh_lbl(mut buf, "i128f_shl")
+  let l_pack = x86_fresh_lbl(mut buf, "i128f_pk")
+  let l_dn  = x86_fresh_lbl(mut buf, "i128f_dn")
+  ; r8 = sign (0 or 1)
+  x86_mov_r64_imm(mut buf, x86_r8(), 0)
+  if is_signed {
+    x86_test_rr(mut buf, x86_rdx(), x86_rdx())
+    x86_jcc_lbl(mut buf, x86_cc_ns(), l_pos)
+    x86_mov_r64_imm(mut buf, x86_r8(), 1)
+    x86_not_r(mut buf, x86_rax())
+    x86_not_r(mut buf, x86_rdx())
+    x86_add_ri(mut buf, x86_rax(), 1)
+    x86_mov_r64_imm(mut buf, x86_rcx(), 0)
+    x86_adc_rr(mut buf, x86_rdx(), x86_rcx())
+    x86_bind_lbl(mut buf, l_pos)
+  }
+  ; Check zero
+  x86_mov_rr(mut buf, x86_rcx(), x86_rax())
+  x86_or_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_nz)
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_jmp_lbl(mut buf, l_dn)
+  x86_bind_lbl(mut buf, l_nz)
+  ; Find msb in r9 (0..127), and normalize (rdx:rax) so msb sits at bit 127 (rdx bit 63)
+  x86_test_rr(mut buf, x86_rdx(), x86_rdx())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_hi)
+  ; hi == 0 -> msb = bsr(rax)
+  x86_bsr_rr(mut buf, x86_r9(), x86_rax())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 63)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_mov_rr(mut buf, x86_rdx(), x86_rax())
+  x86_shl_cl(mut buf, x86_rdx())
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_jmp_lbl(mut buf, l_shl)
+  x86_bind_lbl(mut buf, l_hi)
+  x86_bsr_rr(mut buf, x86_r9(), x86_rdx())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 63)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_shld_cl(mut buf, x86_rdx(), x86_rax())
+  x86_shl_cl(mut buf, x86_rax())
+  x86_add_ri(mut buf, x86_r9(), 64)
+  x86_bind_lbl(mut buf, l_shl)
+  ; Now rdx:rax has leading 1 at bit 127, r9 = msb, r8 = sign
+  ; sig = rdx >> (63 - p_bits), round = (rdx >> (62 - p_bits)) & 1, sticky = ((rdx & ((1<<(62-p_bits))-1)) | rax) != 0
+  let sig_sh : Nat = 63 - p_bits
+  let rnd_sh : Nat = 62 - p_bits
+  let stk_mask : Nat = ir_pow2(rnd_sh) - 1
+  x86_mov_rr(mut buf, x86_r10(), x86_rdx())
+  x86_shr_imm(mut buf, x86_r10(), sig_sh) ; r10 = sig
+  x86_mov_rr(mut buf, x86_r11(), x86_rdx())
+  x86_shr_imm(mut buf, x86_r11(), rnd_sh)
+  x86_and_ri(mut buf, x86_r11(), 1)       ; r11 = round bit
+  x86_mov_r64_imm(mut buf, x86_rcx(), stk_mask)
+  x86_and_rr(mut buf, x86_rdx(), x86_rcx())
+  x86_or_rr(mut buf, x86_rdx(), x86_rax()) ; rdx != 0 iff sticky
+  x86_test_rr(mut buf, x86_r11(), x86_r11())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_pack)
+  ; round == 1: round up if sticky != 0 OR (sig & 1) == 1
+  let l_rup = x86_fresh_lbl(mut buf, "i128f_rup")
+  x86_test_rr(mut buf, x86_rdx(), x86_rdx())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_rup)
+  x86_mov_rr(mut buf, x86_rcx(), x86_r10())
+  x86_and_ri(mut buf, x86_rcx(), 1)
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_pack)
+  x86_bind_lbl(mut buf, l_rup)
+  x86_add_ri(mut buf, x86_r10(), 1)
+  x86_mov_r64_imm(mut buf, x86_rcx(), ir_pow2(p_bits + 1))
+  x86_cmp_rr(mut buf, x86_r10(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_b(), l_pack)
+  x86_shr_imm(mut buf, x86_r10(), 1)
+  x86_add_ri(mut buf, x86_r9(), 1)
+  x86_bind_lbl(mut buf, l_pack)
+  ; Pack (sign << sign_shift) | ((r9 + bias) << p_bits) | (r10 & frac_mask)
+  x86_add_ri(mut buf, x86_r9(), Int.ofNat(bias))
+  x86_shl_imm(mut buf, x86_r9(), p_bits)
+  x86_mov_r64_imm(mut buf, x86_rcx(), frac_mask)
+  x86_and_rr(mut buf, x86_r10(), x86_rcx())
+  x86_shl_imm(mut buf, x86_r8(), sign_shift)
+  x86_mov_rr(mut buf, x86_rax(), x86_r8())
+  x86_or_rr(mut buf, x86_rax(), x86_r9())
+  x86_or_rr(mut buf, x86_rax(), x86_r10())
+  x86_bind_lbl(mut buf, l_dn)
+}
+
+; Convert f32/f64 bits in RAX -> i128 (RAX:RDX), saturating if is_sat
+def x86_emit_fp_to_i128(mut buf : X86Buf, is_signed : Bool, is64 : Bool, is_sat : Bool) → Unit {
+  let _ = is_sat
+  let p_bits : Nat = if is64 then 52 else 23
+  let exp_mask : Nat = if is64 then 2047 else 255
+  let bias : Nat = if is64 then 1023 else 127
+  let sign_shift : Nat = if is64 then 63 else 31
+  let frac_mask : Nat = ir_pow2(p_bits) - 1
+  let impl_bit : Nat = ir_pow2(p_bits)
+  let l_zero = x86_fresh_lbl(mut buf, "f2i128_z")
+  let l_ovf  = x86_fresh_lbl(mut buf, "f2i128_ov")
+  let l_shl  = x86_fresh_lbl(mut buf, "f2i128_sl")
+  let l_big  = x86_fresh_lbl(mut buf, "f2i128_bg")
+  let l_sgn  = x86_fresh_lbl(mut buf, "f2i128_sg")
+  let l_dn   = x86_fresh_lbl(mut buf, "f2i128_dn")
+  ; r8 = sign, r9 = biased_exp, r10 = frac
+  x86_mov_rr(mut buf, x86_r8(), x86_rax())
+  x86_shr_imm(mut buf, x86_r8(), sign_shift)
+  x86_and_ri(mut buf, x86_r8(), 1)
+  x86_mov_rr(mut buf, x86_r9(), x86_rax())
+  x86_shr_imm(mut buf, x86_r9(), p_bits)
+  x86_and_ri(mut buf, x86_r9(), Int.ofNat(exp_mask))
+  x86_mov_r64_imm(mut buf, x86_rcx(), frac_mask)
+  x86_mov_rr(mut buf, x86_r10(), x86_rax())
+  x86_and_rr(mut buf, x86_r10(), x86_rcx())
+  ; Check NaN: biased_exp == exp_mask && frac != 0 -> 0
+  x86_cmp_ri(mut buf, x86_r9(), Int.ofNat(exp_mask))
+  let l_not_special = x86_fresh_lbl(mut buf, "f2i128_ns")
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_not_special)
+  x86_test_rr(mut buf, x86_r10(), x86_r10())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_zero)
+  x86_jmp_lbl(mut buf, l_ovf)
+  x86_bind_lbl(mut buf, l_not_special)
+  ; Unsigned negative -> 0
+  if ¬is_signed {
+    x86_test_rr(mut buf, x86_r8(), x86_r8())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_zero)
+  }
+  ; exp = r9 - bias; if exp < 0 -> 0
+  x86_sub_ri(mut buf, x86_r9(), Int.ofNat(bias))
+  x86_cmp_ri(mut buf, x86_r9(), 0)
+  x86_jcc_lbl(mut buf, x86_cc_l(), l_zero)
+  ; Overflow check: signed exp >= 127, unsigned exp >= 128
+  x86_cmp_ri(mut buf, x86_r9(), if is_signed then 127 else 128)
+  x86_jcc_lbl(mut buf, x86_cc_ge(), l_ovf)
+  ; mant = impl_bit | frac in rax, rdx = 0
+  x86_mov_r64_imm(mut buf, x86_rax(), impl_bit)
+  x86_or_rr(mut buf, x86_rax(), x86_r10())
+  x86_mov_r64_imm(mut buf, x86_rdx(), 0)
+  x86_cmp_ri(mut buf, x86_r9(), Int.ofNat(p_bits))
+  x86_jcc_lbl(mut buf, x86_cc_ge(), l_shl)
+  ; Shift right by (p_bits - exp)
+  x86_mov_r64_imm(mut buf, x86_rcx(), p_bits)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_shr_cl(mut buf, x86_rax())
+  x86_jmp_lbl(mut buf, l_sgn)
+  x86_bind_lbl(mut buf, l_shl)
+  x86_mov_rr(mut buf, x86_rcx(), x86_r9())
+  x86_sub_ri(mut buf, x86_rcx(), Int.ofNat(p_bits))
+  x86_cmp_ri(mut buf, x86_rcx(), 64)
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_big)
+  x86_shld_cl(mut buf, x86_rdx(), x86_rax())
+  x86_shl_cl(mut buf, x86_rax())
+  x86_jmp_lbl(mut buf, l_sgn)
+  x86_bind_lbl(mut buf, l_big)
+  x86_mov_rr(mut buf, x86_rdx(), x86_rax())
+  x86_shl_cl(mut buf, x86_rdx())
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_bind_lbl(mut buf, l_sgn)
+  if is_signed {
+    x86_test_rr(mut buf, x86_r8(), x86_r8())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_dn)
+    x86_not_r(mut buf, x86_rax())
+    x86_not_r(mut buf, x86_rdx())
+    x86_add_ri(mut buf, x86_rax(), 1)
+    x86_mov_r64_imm(mut buf, x86_rcx(), 0)
+    x86_adc_rr(mut buf, x86_rdx(), x86_rcx())
+  }
+  x86_jmp_lbl(mut buf, l_dn)
+  x86_bind_lbl(mut buf, l_ovf)
+  if is_signed {
+    let l_neg = x86_fresh_lbl(mut buf, "f2i128_n")
+    x86_test_rr(mut buf, x86_r8(), x86_r8())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_neg)
+    x86_mov_r64_imm(mut buf, x86_rax(), 18446744073709551615)
+    x86_mov_r64_imm(mut buf, x86_rdx(), 9223372036854775807)
+    x86_jmp_lbl(mut buf, l_dn)
+    x86_bind_lbl(mut buf, l_neg)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_r64_imm(mut buf, x86_rdx(), 9223372036854775808)
+    x86_jmp_lbl(mut buf, l_dn)
+  } else {
+    x86_test_rr(mut buf, x86_r8(), x86_r8())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_zero)
+    x86_mov_r64_imm(mut buf, x86_rax(), 18446744073709551615)
+    x86_mov_r64_imm(mut buf, x86_rdx(), 18446744073709551615)
+    x86_jmp_lbl(mut buf, l_dn)
+  }
+  x86_bind_lbl(mut buf, l_zero)
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_mov_r64_imm(mut buf, x86_rdx(), 0)
+  x86_bind_lbl(mut buf, l_dn)
+}
+
+; Emit scalar FhwCvt for <=64-bit src & dst (input in RAX -> output in RAX)
+def x86_emit_fp_cvt_scalar64(mut buf : X86Buf, op : FhwCvtOp, rs : CoreType, rd : CoreType) → Unit {
+  match op {
+    FhwCvtOp.FpTrunc ⇒ {
+      x86_movq_xmm_r64(mut buf, 0, x86_rax())
+      x86_sse_rr(mut buf, 242, 90, 0, 0)
+      x86_movd_r32_xmm(mut buf, x86_rax(), 0)
+    }
+    FhwCvtOp.FpExt ⇒ {
+      x86_movd_xmm_r32(mut buf, 0, x86_rax())
+      x86_sse_rr(mut buf, 243, 90, 0, 0)
+      x86_movq_r64_xmm(mut buf, x86_rax(), 0)
+    }
+    FhwCvtOp.SiToFp ⇒ {
+      let sbw = match ir_scalar_bit_width(64, rs) { some(n) ⇒ n, none ⇒ 64 }
+      let is64 = rd == CoreType.F64
+      x86_sext_scalar(mut buf, x86_rax(), sbw)
+      x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
+      if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
+      else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
+    }
+    FhwCvtOp.UiToFp ⇒ {
+      let sbw = match ir_scalar_bit_width(64, rs) { some(n) ⇒ n, none ⇒ 64 }
+      let is64 = rd == CoreType.F64
+      x86_mask_scalar(mut buf, x86_rax(), sbw)
+      if sbw < 64 {
+        x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
+      } else {
+        let l_big = x86_fresh_lbl(mut buf, "uitofp_big")
+        let l_dn  = x86_fresh_lbl(mut buf, "uitofp_dn")
+        x86_test_rr(mut buf, x86_rax(), x86_rax())
+        x86_jcc_lbl(mut buf, x86_cc_s(), l_big)
+        x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
+        x86_jmp_lbl(mut buf, l_dn)
+        x86_bind_lbl(mut buf, l_big)
+        x86_mov_rr(mut buf, x86_rcx(), x86_rax())
+        x86_shr_imm(mut buf, x86_rax(), 1)
+        x86_and_ri(mut buf, x86_rcx(), 1)
+        x86_or_rr(mut buf, x86_rax(), x86_rcx())
+        x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
+        x86_sse_rr(mut buf, if is64 then 242 else 243, 88, 0, 0)
+        x86_bind_lbl(mut buf, l_dn)
+      }
+      if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
+      else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
+    }
+    FhwCvtOp.FpToSi ⇒ {
+      let is64 = rs == CoreType.F64
+      let dbw = match ir_scalar_bit_width(64, rd) { some(n) ⇒ n, none ⇒ 64 }
+      x86_emit_fp_to_si_scalar64(mut buf, is64, dbw, false)
+    }
+    FhwCvtOp.FpToSiSat ⇒ {
+      let is64 = rs == CoreType.F64
+      let dbw = match ir_scalar_bit_width(64, rd) { some(n) ⇒ n, none ⇒ 64 }
+      x86_emit_fp_to_si_scalar64(mut buf, is64, dbw, true)
+    }
+    FhwCvtOp.FpToUi ⇒ {
+      let is64 = rs == CoreType.F64
+      let dbw = match ir_scalar_bit_width(64, rd) { some(n) ⇒ n, none ⇒ 64 }
+      x86_emit_fp_to_ui_scalar64(mut buf, is64, dbw, false)
+    }
+    FhwCvtOp.FpToUiSat ⇒ {
+      let is64 = rs == CoreType.F64
+      let dbw = match ir_scalar_bit_width(64, rd) { some(n) ⇒ n, none ⇒ 64 }
+      x86_emit_fp_to_ui_scalar64(mut buf, is64, dbw, true)
+    }
+  }
+}
+
 ; ============================================================================
 ; 5. Full Core IR Instruction Lowering
 ; ============================================================================
@@ -2998,150 +3501,129 @@ def x86_emit_instr(mut buf : X86Buf, ctx : X86FnCtx, ins : Instr, blk_idx : Nat)
       }
     }
     Instr.FhwUn(d, op, ty, a) ⇒ {
-      let is64 = ir_resolve_type(64, ty) == CoreType.F64
-      x86_load_op64(mut buf, ctx, a, x86_rax())
-      match op {
-        FhwUnOp.Neg ⇒ {
-          x86_mov_r64_imm(mut buf, x86_rcx(), if is64 then 9223372036854775808 else 2147483648)
-          x86_xor_rr(mut buf, x86_rax(), x86_rcx())
-        }
-        FhwUnOp.Abs ⇒ {
-          x86_mov_r64_imm(mut buf, x86_rcx(), if is64 then 9223372036854775807 else 2147483647)
-          x86_and_rr(mut buf, x86_rax(), x86_rcx())
-        }
-        FhwUnOp.Sqrt ⇒ {
-          if is64 {
-            x86_movq_xmm_r64(mut buf, 0, x86_rax())
-            x86_sse_rr(mut buf, 242, 81, 0, 0)
-            x86_movq_r64_xmm(mut buf, x86_rax(), 0)
-          } else {
-            x86_movd_xmm_r32(mut buf, 0, x86_rax())
-            x86_sse_rr(mut buf, 243, 81, 0, 0)
-            x86_movd_r32_xmm(mut buf, x86_rax(), 0)
+      match ir_resolve_type(64, ty) {
+        CoreType.Vec(k, ety) ⇒ {
+          let is64 = ety == CoreType.F64
+          let esz = if is64 then 8 else 4
+          let da = match a { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let dd = x86_slot_disp(ctx, d)
+          for lane in 0..k {
+            let loff = Int.ofNat(lane * esz)
+            x86_load_mem_n(mut buf, esz, x86_rax(), x86_rbp(), da + loff)
+            x86_emit_fp_un_scalar(mut buf, op, is64)
+            x86_store_mem_n(mut buf, esz, x86_rbp(), dd + loff, x86_rax())
           }
         }
+        rty ⇒ {
+          let is64 = rty == CoreType.F64
+          x86_load_op64(mut buf, ctx, a, x86_rax())
+          x86_emit_fp_un_scalar(mut buf, op, is64)
+          x86_store_slot64(mut buf, ctx, d, x86_rax())
+        }
       }
-      x86_store_slot64(mut buf, ctx, d, x86_rax())
     }
     Instr.FhwFma(d, ty, a, b, c) ⇒ {
-      let is64 = ir_resolve_type(64, ty) == CoreType.F64
-      let pref : Nat = if is64 then 242 else 243
-      x86_load_op64(mut buf, ctx, a, x86_rax())
-      x86_load_op64(mut buf, ctx, b, x86_rcx())
-      x86_load_op64(mut buf, ctx, c, x86_rdx())
-      if is64 {
-        x86_movq_xmm_r64(mut buf, 0, x86_rax())
-        x86_movq_xmm_r64(mut buf, 1, x86_rcx())
-        x86_movq_xmm_r64(mut buf, 2, x86_rdx())
-      } else {
-        x86_movd_xmm_r32(mut buf, 0, x86_rax())
-        x86_movd_xmm_r32(mut buf, 1, x86_rcx())
-        x86_movd_xmm_r32(mut buf, 2, x86_rdx())
+      match ir_resolve_type(64, ty) {
+        CoreType.Vec(k, ety) ⇒ {
+          let is64 = ety == CoreType.F64
+          let esz = if is64 then 8 else 4
+          let da = match a { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let db = match b { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let dc = match c { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let dd = x86_slot_disp(ctx, d)
+          for lane in 0..k {
+            let loff = Int.ofNat(lane * esz)
+            x86_load_mem_n(mut buf, esz, x86_rdi(), x86_rbp(), da + loff)
+            x86_load_mem_n(mut buf, esz, x86_rsi(), x86_rbp(), db + loff)
+            x86_load_mem_n(mut buf, esz, x86_rdx(), x86_rbp(), dc + loff)
+            x86_emit_fp_fma_scalar(mut buf, ctx, is64)
+            x86_store_mem_n(mut buf, esz, x86_rbp(), dd + loff, x86_rax())
+          }
+        }
+        rty ⇒ {
+          let is64 = rty == CoreType.F64
+          x86_load_op64(mut buf, ctx, a, x86_rdi())
+          x86_load_op64(mut buf, ctx, b, x86_rsi())
+          x86_load_op64(mut buf, ctx, c, x86_rdx())
+          x86_emit_fp_fma_scalar(mut buf, ctx, is64)
+          x86_store_slot64(mut buf, ctx, d, x86_rax())
+        }
       }
-      if "Fma" ∈ ctx.opts.features {
-        ; VFMADD213SS/SD xmm0, xmm1, xmm2 (VEX3: C4 E2 (W|71) A9 C2)
-        let vbyte : Nat = if is64 then 241 else 113
-        x86_emit_bs(mut buf, [196, 226, vbyte, 169, 194])
-      } else {
-        x86_sse_rr(mut buf, pref, 89, 0, 1)
-        x86_sse_rr(mut buf, pref, 88, 0, 2)
-      }
-      if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
-      else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
-      x86_store_slot64(mut buf, ctx, d, x86_rax())
     }
     Instr.FhwCmp(d, pred, ty, a, b) ⇒ {
-      let is64 = ir_resolve_type(64, ty) == CoreType.F64
-      x86_load_op64(mut buf, ctx, a, x86_rax())
-      x86_load_op64(mut buf, ctx, b, x86_rcx())
-      x86_emit_fp_cmp_scalar(mut buf, pred, is64)
-      x86_store_slot64(mut buf, ctx, d, x86_rax())
+      match ir_resolve_type(64, ty) {
+        CoreType.Vec(k, ety) ⇒ {
+          let is64 = ety == CoreType.F64
+          let esz = if is64 then 8 else 4
+          let da = match a { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let db = match b { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let dd = x86_slot_disp(ctx, d)
+          for lane in 0..k {
+            let loff = Int.ofNat(lane * esz)
+            x86_load_mem_n(mut buf, esz, x86_rax(), x86_rbp(), da + loff)
+            x86_load_mem_n(mut buf, esz, x86_rcx(), x86_rbp(), db + loff)
+            x86_emit_fp_cmp_scalar(mut buf, pred, is64)
+            x86_mov_mr8(mut buf, x86_rbp(), dd + Int.ofNat(lane), x86_rax())
+          }
+        }
+        rty ⇒ {
+          let is64 = rty == CoreType.F64
+          x86_load_op64(mut buf, ctx, a, x86_rax())
+          x86_load_op64(mut buf, ctx, b, x86_rcx())
+          x86_emit_fp_cmp_scalar(mut buf, pred, is64)
+          x86_store_slot64(mut buf, ctx, d, x86_rax())
+        }
+      }
     }
     Instr.FhwCvt(d, op, src_ty, a, dst_ty) ⇒ {
       let rs = ir_resolve_type(64, src_ty)
       let rd = ir_resolve_type(64, dst_ty)
-      x86_load_op64(mut buf, ctx, a, x86_rax())
-      match op {
-        FhwCvtOp.FpTrunc ⇒ {
-          x86_movq_xmm_r64(mut buf, 0, x86_rax())
-          x86_sse_rr(mut buf, 242, 90, 0, 0) ; cvtsd2ss
-          x86_movd_r32_xmm(mut buf, x86_rax(), 0)
-        }
-        FhwCvtOp.FpExt ⇒ {
-          x86_movd_xmm_r32(mut buf, 0, x86_rax())
-          x86_sse_rr(mut buf, 243, 90, 0, 0) ; cvtss2sd
-          x86_movq_r64_xmm(mut buf, x86_rax(), 0)
-        }
-        FhwCvtOp.SiToFp ⇒ {
-          let sbw = match ir_scalar_bit_width(64, rs) { some(n) ⇒ n, none ⇒ 64 }
-          let is64 = rd == CoreType.F64
-          x86_sext_scalar(mut buf, x86_rax(), sbw)
-          x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
-          if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
-          else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
-        }
-        FhwCvtOp.UiToFp ⇒ {
-          let sbw = match ir_scalar_bit_width(64, rs) { some(n) ⇒ n, none ⇒ 64 }
-          let is64 = rd == CoreType.F64
-          x86_mask_scalar(mut buf, x86_rax(), sbw)
-          if sbw < 64 {
-            x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
-          } else {
-            let l_big = x86_fresh_lbl(mut buf, "uitofp_big")
-            let l_dn  = x86_fresh_lbl(mut buf, "uitofp_dn")
-            x86_test_rr(mut buf, x86_rax(), x86_rax())
-            x86_jcc_lbl(mut buf, x86_cc_s(), l_big)
-            x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
-            x86_jmp_lbl(mut buf, l_dn)
-            x86_bind_lbl(mut buf, l_big)
-            x86_mov_rr(mut buf, x86_rcx(), x86_rax())
-            x86_shr_imm(mut buf, x86_rax(), 1)
-            x86_and_ri(mut buf, x86_rcx(), 1)
-            x86_or_rr(mut buf, x86_rax(), x86_rcx())
-            x86_cvtsi2s_64(mut buf, is64, 0, x86_rax())
-            x86_sse_rr(mut buf, if is64 then 242 else 243, 88, 0, 0)
-            x86_bind_lbl(mut buf, l_dn)
+      match (rs, rd) {
+        (CoreType.Vec(k, se), CoreType.Vec(_, de)) ⇒ {
+          let ssz = ir_type_size(64, se)
+          let dsz = ir_type_size(64, de)
+          let da = match a { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let dd = x86_slot_disp(ctx, d)
+          for lane in 0..k {
+            let soff = Int.ofNat(lane * ssz)
+            let doff = Int.ofNat(lane * dsz)
+            if se == CoreType.I128 {
+              x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), da + soff)
+              x86_mov_rm64(mut buf, x86_rdx(), x86_rbp(), da + soff + 8)
+              x86_emit_i128_to_fp(mut buf, op == FhwCvtOp.SiToFp, de == CoreType.F64)
+              x86_store_mem_n(mut buf, dsz, x86_rbp(), dd + doff, x86_rax())
+            } else if de == CoreType.I128 {
+              x86_load_mem_n(mut buf, ssz, x86_rax(), x86_rbp(), da + soff)
+              let is_s = op == FhwCvtOp.FpToSi ∨ op == FhwCvtOp.FpToSiSat
+              let is_sat = op == FhwCvtOp.FpToSiSat ∨ op == FhwCvtOp.FpToUiSat
+              x86_emit_fp_to_i128(mut buf, is_s, se == CoreType.F64, is_sat)
+              x86_mov_mr64(mut buf, x86_rbp(), dd + doff, x86_rax())
+              x86_mov_mr64(mut buf, x86_rbp(), dd + doff + 8, x86_rdx())
+            } else {
+              x86_load_mem_n(mut buf, ssz, x86_rax(), x86_rbp(), da + soff)
+              x86_emit_fp_cvt_scalar64(mut buf, op, se, de)
+              x86_store_mem_n(mut buf, dsz, x86_rbp(), dd + doff, x86_rax())
+            }
           }
-          if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
-          else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
         }
-        FhwCvtOp.FpToSi | FhwCvtOp.FpToSiSat ⇒ {
-          let is64 = rs == CoreType.F64
-          let dbw = match ir_scalar_bit_width(64, rd) { some(n) ⇒ n, none ⇒ 64 }
-          if is64 { x86_movq_xmm_r64(mut buf, 0, x86_rax()) }
-          else { x86_movd_xmm_r32(mut buf, 0, x86_rax()) }
-          x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
-          x86_mask_scalar(mut buf, x86_rax(), dbw)
+        (CoreType.I128, _) ⇒ {
+          x86_load_op128(mut buf, ctx, a, x86_rax(), x86_rdx())
+          x86_emit_i128_to_fp(mut buf, op == FhwCvtOp.SiToFp, rd == CoreType.F64)
+          x86_store_slot64(mut buf, ctx, d, x86_rax())
         }
-        FhwCvtOp.FpToUi | FhwCvtOp.FpToUiSat ⇒ {
-          let is64 = rs == CoreType.F64
-          let dbw = match ir_scalar_bit_width(64, rd) { some(n) ⇒ n, none ⇒ 64 }
-          if is64 { x86_movq_xmm_r64(mut buf, 0, x86_rax()) }
-          else { x86_movd_xmm_r32(mut buf, 0, x86_rax()) }
-          if dbw < 64 {
-            x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
-            x86_mask_scalar(mut buf, x86_rax(), dbw)
-          } else {
-            let l_big = x86_fresh_lbl(mut buf, "fptoui_big")
-            let l_dn  = x86_fresh_lbl(mut buf, "fptoui_dn")
-            let two63 = if is64 then 4890909195324358656 else 1593835520 ; 2^63 in f64 / f32
-            x86_mov_r64_imm(mut buf, x86_rcx(), two63)
-            if is64 { x86_movq_xmm_r64(mut buf, 1, x86_rcx()) }
-            else { x86_movd_xmm_r32(mut buf, 1, x86_rcx()) }
-            x86_ucomis(mut buf, is64, 0, 1)
-            x86_jcc_lbl(mut buf, x86_cc_ae(), l_big)
-            x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
-            x86_jmp_lbl(mut buf, l_dn)
-            x86_bind_lbl(mut buf, l_big)
-            x86_sse_rr(mut buf, if is64 then 242 else 243, 92, 0, 1)
-            x86_cvtts2si_64(mut buf, is64, x86_rax(), 0)
-            x86_mov_r64_imm(mut buf, x86_rcx(), 9223372036854775808)
-            x86_or_rr(mut buf, x86_rax(), x86_rcx())
-            x86_bind_lbl(mut buf, l_dn)
-          }
+        (_, CoreType.I128) ⇒ {
+          x86_load_op64(mut buf, ctx, a, x86_rax())
+          let is_s = op == FhwCvtOp.FpToSi ∨ op == FhwCvtOp.FpToSiSat
+          let is_sat = op == FhwCvtOp.FpToSiSat ∨ op == FhwCvtOp.FpToUiSat
+          x86_emit_fp_to_i128(mut buf, is_s, rs == CoreType.F64, is_sat)
+          x86_store_slot128(mut buf, ctx, d, x86_rax(), x86_rdx())
+        }
+        _ ⇒ {
+          x86_load_op64(mut buf, ctx, a, x86_rax())
+          x86_emit_fp_cvt_scalar64(mut buf, op, rs, rd)
+          x86_store_slot64(mut buf, ctx, d, x86_rax())
         }
       }
-      x86_store_slot64(mut buf, ctx, d, x86_rax())
     }
     Instr.FhwReduceSeq(d, vty, init_op, vec_op) ⇒ {
       match ir_resolve_type(64, vty) {
@@ -3191,60 +3673,26 @@ def x86_emit_instr(mut buf : X86Buf, ctx : X86FnCtx, ins : Instr, blk_idx : Nat)
       return x86_emit_instr(mut buf, ctx, Instr.FhwBin(d, fop, ty, a, b), blk_idx)
     }
     Instr.FhwFastUn(d, op, ty, a) ⇒ {
-      let is64 = ir_resolve_type(64, ty) == CoreType.F64
-      let pref : Nat = if is64 then 242 else 243
-      x86_load_op64(mut buf, ctx, a, x86_rax())
-      match op {
-        FhwFastUnOp.Sqrt ⇒ {
-          return x86_emit_instr(mut buf, ctx, Instr.FhwUn(d, FhwUnOp.Sqrt, ty, a), blk_idx)
+      match ir_resolve_type(64, ty) {
+        CoreType.Vec(k, ety) ⇒ {
+          let is64 = ety == CoreType.F64
+          let esz = if is64 then 8 else 4
+          let da = match a { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
+          let dd = x86_slot_disp(ctx, d)
+          for lane in 0..k {
+            let loff = Int.ofNat(lane * esz)
+            x86_load_mem_n(mut buf, esz, x86_rax(), x86_rbp(), da + loff)
+            x86_emit_fp_fast_un_scalar(mut buf, ctx, op, is64)
+            x86_store_mem_n(mut buf, esz, x86_rbp(), dd + loff, x86_rax())
+          }
         }
-        FhwFastUnOp.Rcp | FhwFastUnOp.Rsqrt ⇒ {
-          let one_bits = if is64 then 4607182418800017408 else 1065353216 ; 1.0
-          x86_mov_r64_imm(mut buf, x86_rcx(), one_bits)
-          if is64 {
-            x86_movq_xmm_r64(mut buf, 0, x86_rcx())
-            x86_movq_xmm_r64(mut buf, 1, x86_rax())
-          } else {
-            x86_movd_xmm_r32(mut buf, 0, x86_rcx())
-            x86_movd_xmm_r32(mut buf, 1, x86_rax())
-          }
-          if op == FhwFastUnOp.Rsqrt { x86_sse_rr(mut buf, pref, 81, 1, 1) }
-          x86_sse_rr(mut buf, pref, 94, 0, 1) ; 1.0 / x (or 1.0 / sqrt(x))
-          if is64 { x86_movq_r64_xmm(mut buf, x86_rax(), 0) }
-          else { x86_movd_r32_xmm(mut buf, x86_rax(), 0) }
-        }
-        FhwFastUnOp.Sin | FhwFastUnOp.Cos | FhwFastUnOp.Log2 | FhwFastUnOp.Exp2 ⇒ {
-          let s = 0 - Int.ofNat(ctx.scratch_off)
-          if is64 {
-            x86_mov_mr64(mut buf, x86_rbp(), s, x86_rax())
-            x86_emit1(mut buf, 221)
-            x86_emit_mem(mut buf, 0, x86_rbp(), s)
-          } else {
-            x86_mov_mr32(mut buf, x86_rbp(), s, x86_rax())
-            x86_emit1(mut buf, 217)
-            x86_emit_mem(mut buf, 0, x86_rbp(), s)
-          }
-          match op {
-            FhwFastUnOp.Sin  ⇒ { x86_emit_bs(mut buf, [217, 254]) } ; fsin
-            FhwFastUnOp.Cos  ⇒ { x86_emit_bs(mut buf, [217, 255]) } ; fcos
-            FhwFastUnOp.Log2 ⇒ { x86_emit_bs(mut buf, [217, 232, 217, 201, 217, 241]) } ; fld1; fxch; fyl2x
-            _                ⇒ {
-              ; exp2(x): fld st(0); frndint; fsub st(1), st(0); fxch; f2xm1; fld1; faddp; fscale; fstp st(1)
-              x86_emit_bs(mut buf, [217, 192, 217, 252, 220, 233, 217, 201, 217, 240, 217, 232, 222, 193, 217, 253, 221, 217])
-            }
-          }
-          if is64 {
-            x86_emit1(mut buf, 221)
-            x86_emit_mem(mut buf, 3, x86_rbp(), s)
-            x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), s)
-          } else {
-            x86_emit1(mut buf, 217)
-            x86_emit_mem(mut buf, 3, x86_rbp(), s)
-            x86_mov_rm32(mut buf, x86_rax(), x86_rbp(), s)
-          }
+        rty ⇒ {
+          let is64 = rty == CoreType.F64
+          x86_load_op64(mut buf, ctx, a, x86_rax())
+          x86_emit_fp_fast_un_scalar(mut buf, ctx, op, is64)
+          x86_store_slot64(mut buf, ctx, d, x86_rax())
         }
       }
-      x86_store_slot64(mut buf, ctx, d, x86_rax())
     }
     Instr.ArchOp(d, arch_target, feature, op_name, _, _, args) ⇒ {
       if arch_target ≠ Target.X86_64 {
@@ -3347,16 +3795,34 @@ def x86_emit_term(mut buf : X86Buf, ctx : X86FnCtx, term : Term) → Option[Stri
       x86_emit_branch_edge(mut buf, ctx, tl, ta)
     }
     Term.Switch(sty, scrut, def_lbl, def_args, cases) ⇒ {
-      let bw = match ir_scalar_bit_width(64, sty) { some(n) ⇒ n, none ⇒ 64 }
-      x86_load_op64(mut buf, ctx, scrut, x86_r8())
-      x86_mask_scalar(mut buf, x86_r8(), bw)
+      let rsty = ir_resolve_type(64, sty)
       var case_lbls : List[String] = []
-      for i in 0..cases.length {
-        let cl = x86_fresh_lbl(mut buf, "sw_c")
-        case_lbls = case_lbls ++ [cl]
-        x86_mov_r64_imm(mut buf, x86_rax(), cases[i].lit_val mod ir_pow2(bw))
-        x86_cmp_rr(mut buf, x86_r8(), x86_rax())
-        x86_jcc_lbl(mut buf, x86_cc_e(), cl)
+      if rsty == CoreType.I128 {
+        x86_load_op128(mut buf, ctx, scrut, x86_r8(), x86_r9())
+        for i in 0..cases.length {
+          let cl = x86_fresh_lbl(mut buf, "sw_c")
+          case_lbls = case_lbls ++ [cl]
+          let lv = cases[i].lit_val
+          let lo = lv mod 18446744073709551616
+          let hi = (lv / 18446744073709551616) mod 18446744073709551616
+          x86_mov_r64_imm(mut buf, x86_rax(), lo)
+          x86_xor_rr(mut buf, x86_rax(), x86_r8())
+          x86_mov_r64_imm(mut buf, x86_rdx(), hi)
+          x86_xor_rr(mut buf, x86_rdx(), x86_r9())
+          x86_or_rr(mut buf, x86_rax(), x86_rdx())
+          x86_jcc_lbl(mut buf, x86_cc_e(), cl)
+        }
+      } else {
+        let bw = match ir_scalar_bit_width(64, rsty) { some(n) ⇒ n, none ⇒ 64 }
+        x86_load_op64(mut buf, ctx, scrut, x86_r8())
+        x86_mask_scalar(mut buf, x86_r8(), bw)
+        for i in 0..cases.length {
+          let cl = x86_fresh_lbl(mut buf, "sw_c")
+          case_lbls = case_lbls ++ [cl]
+          x86_mov_r64_imm(mut buf, x86_rax(), cases[i].lit_val mod ir_pow2(bw))
+          x86_cmp_rr(mut buf, x86_r8(), x86_rax())
+          x86_jcc_lbl(mut buf, x86_cc_e(), cl)
+        }
       }
       x86_emit_branch_edge(mut buf, ctx, def_lbl, def_args)
       for i in 0..cases.length {
@@ -3835,6 +4301,595 @@ def x86_emit_main_shim(main_sym : String, has_args : Bool, has_ret : Bool, stand
   return buf
 }
 
+; Exact single-rounded IEEE-754 software FMA stub (baseline x86-64 without FMA ISA):
+; Input: a_bits in RDI, b_bits in RSI, c_bits in RDX -> Output: result_bits in RAX
+; Preserves callee-saved RBX, R12, R13, R14, R15.
+def x86_emit_fma_stub(is64 : Bool, base_off : Nat) → X86Buf {
+  var buf = x86_buf_new(base_off)
+  let p_bits : Nat = if is64 then 52 else 23
+  let exp_mask : Nat = if is64 then 2047 else 255
+  let bias : Nat = if is64 then 1023 else 127
+  let max_exp : Nat = exp_mask - 1
+  let sign_shift : Nat = if is64 then 63 else 31
+  let sign_bit : Nat = ir_pow2(sign_shift)
+  let frac_mask : Nat = ir_pow2(p_bits) - 1
+  let impl_bit : Nat = ir_pow2(p_bits)
+  let inf_abs : Nat = exp_mask * impl_bit
+  let qnan_bits : Nat = inf_abs + ir_pow2(p_bits - 1)
+
+  ; Prologue + 112-byte stack locals:
+  ; [rbp-8]=sa, [rbp-16]=ea, [rbp-24]=ma, [rbp-32]=sb, [rbp-40]=eb, [rbp-48]=mb
+  ; [rbp-56]=sc, [rbp-64]=ec, [rbp-72]=mc, [rbp-80]=c_orig
+  ; [rbp-88]=A_lo, [rbp-96]=A_hi, [rbp-104]=eA, [rbp-112]=sA
+  ; [rbp-120]=B_lo, [rbp-128]=B_hi, [rbp-136]=eB, [rbp-144]=sB, [rbp-152]=sticky
+  x86_push(mut buf, x86_rbp())
+  x86_mov_rr(mut buf, x86_rbp(), x86_rsp())
+  x86_push(mut buf, x86_rbx())
+  x86_push(mut buf, x86_r12())
+  x86_push(mut buf, x86_r13())
+  x86_push(mut buf, x86_r14())
+  x86_push(mut buf, x86_r15())
+  x86_sub_ri(mut buf, x86_rsp(), 168)
+
+  let l_ret   = x86_fresh_lbl(mut buf, "fma_ret")
+  let l_qnan  = x86_fresh_lbl(mut buf, "fma_nan")
+  let l_a_inf = x86_fresh_lbl(mut buf, "fma_ai")
+  let l_b_inf = x86_fresh_lbl(mut buf, "fma_bi")
+  let l_pinf  = x86_fresh_lbl(mut buf, "fma_pi")
+  let l_c_inf = x86_fresh_lbl(mut buf, "fma_ci")
+  let l_pzero = x86_fresh_lbl(mut buf, "fma_pz")
+  let l_czero = x86_fresh_lbl(mut buf, "fma_cz")
+  let l_norm_done = x86_fresh_lbl(mut buf, "fma_nd")
+
+  if ¬is64 {
+    x86_mov_r32_r32(mut buf, x86_rdi(), x86_rdi())
+    x86_mov_r32_r32(mut buf, x86_rsi(), x86_rsi())
+    x86_mov_r32_r32(mut buf, x86_rdx(), x86_rdx())
+  }
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 120, x86_rdx()) ; save c_orig
+
+  ; Unpack helper inline for a (rdi -> -48/-56/-64), b (rsi -> -72/-80/-88), c (rdx -> -96/-104/-112)
+  ; Note: callee-saved pushed 5 regs = 40 bytes below rbp, so locals start at [rbp - 48]!
+  ; Slots: a: s=-48 e=-56 m=-64, b: s=-72 e=-80 m=-88, c: s=-96 e=-104 m=-112, c_orig=-120
+  ;        A_lo=-128 A_hi=-136 eA=-144 sA=-152 B_lo=-160 B_hi=-168 eB=-176 sB=-184 sticky=-192
+  x86_sub_ri(mut buf, x86_rsp(), 48) ; total 40 + 216 = 256 (16B aligned)
+
+  ; Unpack a (rdi)
+  x86_mov_rr(mut buf, x86_rax(), x86_rdi())
+  x86_shr_imm(mut buf, x86_rax(), sign_shift)
+  x86_and_ri(mut buf, x86_rax(), 1)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 48, x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_rdi())
+  x86_shr_imm(mut buf, x86_rax(), p_bits)
+  x86_and_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 56, x86_rax())
+  x86_mov_r64_imm(mut buf, x86_rcx(), frac_mask)
+  x86_mov_rr(mut buf, x86_rax(), x86_rdi())
+  x86_and_rr(mut buf, x86_rax(), x86_rcx())
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 64, x86_rax())
+
+  ; Unpack b (rsi)
+  x86_mov_rr(mut buf, x86_rax(), x86_rsi())
+  x86_shr_imm(mut buf, x86_rax(), sign_shift)
+  x86_and_ri(mut buf, x86_rax(), 1)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 72, x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_rsi())
+  x86_shr_imm(mut buf, x86_rax(), p_bits)
+  x86_and_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 80, x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_rsi())
+  x86_and_rr(mut buf, x86_rax(), x86_rcx())
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 88, x86_rax())
+
+  ; Unpack c (rdx)
+  x86_mov_rr(mut buf, x86_rax(), x86_rdx())
+  x86_shr_imm(mut buf, x86_rax(), sign_shift)
+  x86_and_ri(mut buf, x86_rax(), 1)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 96, x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_rdx())
+  x86_shr_imm(mut buf, x86_rax(), p_bits)
+  x86_and_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 104, x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_rdx())
+  x86_and_rr(mut buf, x86_rax(), x86_rcx())
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 112, x86_rax())
+
+  ; Step 1: NaN checks for a, b, c
+  for e_off in [56, 80, 104] {
+    let l_ok = x86_fresh_lbl(mut buf, "fnok")
+    x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - Int.ofNat(e_off))
+    x86_cmp_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_ok)
+    x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - Int.ofNat(e_off + 8))
+    x86_test_rr(mut buf, x86_rax(), x86_rax())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_qnan)
+    x86_bind_lbl(mut buf, l_ok)
+  }
+
+  ; Inf checks: a or b is Inf -> check other != 0, then check c Inf sign
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 56)
+  x86_cmp_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_a_inf)
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 80)
+  x86_cmp_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_b_inf)
+  ; c is Inf (and a, b finite) -> return c_orig
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 104)
+  x86_cmp_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_c_inf)
+
+  ; Zero check for a or b: (ea == 0 && ma == 0) || (eb == 0 && mb == 0) -> l_pzero
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 56)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 64)
+  x86_or_rr(mut buf, x86_rax(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_pzero)
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 80)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 88)
+  x86_or_rr(mut buf, x86_rax(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_pzero)
+
+  ; Step 2: Normalize a and b (both finite non-zero) -> (unbiased exp, mant with bit p_bits set)
+  for e_off in [56, 80] {
+    let l_sub = x86_fresh_lbl(mut buf, "fsub")
+    let l_nrm = x86_fresh_lbl(mut buf, "fnrm")
+    x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - Int.ofNat(e_off))
+    x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - Int.ofNat(e_off + 8))
+    x86_test_rr(mut buf, x86_rax(), x86_rax())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_sub)
+    ; Normal: e -= bias, m |= impl_bit
+    x86_sub_ri(mut buf, x86_rax(), Int.ofNat(bias))
+    x86_mov_r64_imm(mut buf, x86_rdx(), impl_bit)
+    x86_or_rr(mut buf, x86_rcx(), x86_rdx())
+    x86_jmp_lbl(mut buf, l_nrm)
+    x86_bind_lbl(mut buf, l_sub)
+    ; Subnormal: e = 1 - bias - (p_bits - bsr(m)), m <<= (p_bits - bsr(m))
+    x86_bsr_rr(mut buf, x86_r8(), x86_rcx())
+    x86_mov_r64_imm(mut buf, x86_rax(), p_bits)
+    x86_sub_rr(mut buf, x86_rax(), x86_r8()) ; sh = p_bits - bsr
+    x86_mov_rr(mut buf, x86_r9(), x86_rax())
+    x86_mov_rr(mut buf, x86_rdx(), x86_rcx())
+    x86_mov_rr(mut buf, x86_rcx(), x86_r9())
+    x86_shl_cl(mut buf, x86_rdx())
+    x86_mov_rr(mut buf, x86_rcx(), x86_rdx())
+    x86_mov_r64_imm(mut buf, x86_rax(), ir_wrap_bits(64, 1 - Int.ofNat(bias)))
+    x86_sub_rr(mut buf, x86_rax(), x86_r9())
+    x86_bind_lbl(mut buf, l_nrm)
+    x86_mov_mr64(mut buf, x86_rbp(), 0 - Int.ofNat(e_off), x86_rax())
+    x86_mov_mr64(mut buf, x86_rbp(), 0 - Int.ofNat(e_off + 8), x86_rcx())
+  }
+
+  ; Exact product P = ma * mb in RDX:RAX; normalize P to bit 127 -> A_lo=-128, A_hi=-136, eA=-144, sA=-152
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 48)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 72)
+  x86_xor_rr(mut buf, x86_rax(), x86_rcx())
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 152, x86_rax()) ; sA = sp
+
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 64) ; ma
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 88) ; mb
+  x86_mul_r(mut buf, x86_rcx()) ; RDX:RAX = ma * mb
+  ; Find top_p in r9 and shift (RDX:RAX) left so leading 1 is at bit 127
+  let l_phi = x86_fresh_lbl(mut buf, "fphi")
+  let l_pdn = x86_fresh_lbl(mut buf, "fpdn")
+  x86_test_rr(mut buf, x86_rdx(), x86_rdx())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_phi)
+  x86_bsr_rr(mut buf, x86_r9(), x86_rax())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 63)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_mov_rr(mut buf, x86_rdx(), x86_rax())
+  x86_shl_cl(mut buf, x86_rdx())
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_jmp_lbl(mut buf, l_pdn)
+  x86_bind_lbl(mut buf, l_phi)
+  x86_bsr_rr(mut buf, x86_r9(), x86_rdx())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 63)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_shld_cl(mut buf, x86_rdx(), x86_rax())
+  x86_shl_cl(mut buf, x86_rax())
+  x86_add_ri(mut buf, x86_r9(), 64)
+  x86_bind_lbl(mut buf, l_pdn)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 128, x86_rax()) ; A_lo
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 136, x86_rdx()) ; A_hi
+  ; eA = ea + eb + top_p - 2*p_bits
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 56)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 80)
+  x86_add_rr(mut buf, x86_rax(), x86_rcx())
+  x86_add_rr(mut buf, x86_rax(), x86_r9())
+  x86_sub_ri(mut buf, x86_rax(), Int.ofNat(2 * p_bits))
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 144, x86_rax()) ; eA
+
+  ; Check if c == 0 (ec == 0 && mc == 0) -> skip addition and round A directly!
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 192, x86_rax()) ; sticky = 0
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 104)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 112)
+  x86_or_rr(mut buf, x86_rax(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_czero)
+
+  ; Normalize c -> B_lo=0 (-160), B_hi=mc<<(63-p_bits) (-168), eB (-176), sB (-184)
+  let l_csub = x86_fresh_lbl(mut buf, "fcsub")
+  let l_cnrm = x86_fresh_lbl(mut buf, "fcnrm")
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 104)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 112)
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_csub)
+  x86_sub_ri(mut buf, x86_rax(), Int.ofNat(bias))
+  x86_mov_r64_imm(mut buf, x86_rdx(), impl_bit)
+  x86_or_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_jmp_lbl(mut buf, l_cnrm)
+  x86_bind_lbl(mut buf, l_csub)
+  x86_bsr_rr(mut buf, x86_r8(), x86_rcx())
+  x86_mov_r64_imm(mut buf, x86_rax(), p_bits)
+  x86_sub_rr(mut buf, x86_rax(), x86_r8())
+  x86_mov_rr(mut buf, x86_r9(), x86_rax())
+  x86_mov_rr(mut buf, x86_rdx(), x86_rcx())
+  x86_mov_rr(mut buf, x86_rcx(), x86_r9())
+  x86_shl_cl(mut buf, x86_rdx())
+  x86_mov_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_mov_r64_imm(mut buf, x86_rax(), ir_wrap_bits(64, 1 - Int.ofNat(bias)))
+  x86_sub_rr(mut buf, x86_rax(), x86_r9())
+  x86_bind_lbl(mut buf, l_cnrm)
+  x86_shl_imm(mut buf, x86_rcx(), 63 - p_bits)
+  x86_mov_r64_imm(mut buf, x86_rdx(), 0)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 160, x86_rdx()) ; B_lo = 0
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 168, x86_rcx()) ; B_hi
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 176, x86_rax()) ; eB
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 96)
+  x86_mov_mr64(mut buf, x86_rbp(), 0 - 184, x86_rax()) ; sB
+
+  ; Step 3: Load A=(r12:r13, eA=r14, sA=r15), B=(rbx:r8, eB=r9, sB=r10)
+  x86_mov_rm64(mut buf, x86_r12(), x86_rbp(), 0 - 128) ; A_lo
+  x86_mov_rm64(mut buf, x86_r13(), x86_rbp(), 0 - 136) ; A_hi
+  x86_mov_rm64(mut buf, x86_r14(), x86_rbp(), 0 - 144) ; eA
+  x86_mov_rm64(mut buf, x86_r15(), x86_rbp(), 0 - 152) ; sA
+  x86_mov_rm64(mut buf, x86_rbx(), x86_rbp(), 0 - 160) ; B_lo
+  x86_mov_rm64(mut buf, x86_r8(),  x86_rbp(), 0 - 168) ; B_hi
+  x86_mov_rm64(mut buf, x86_r9(),  x86_rbp(), 0 - 176) ; eB
+  x86_mov_rm64(mut buf, x86_r10(), x86_rbp(), 0 - 184) ; sB
+
+  ; Ensure (eA, A_hi, A_lo) >= (eB, B_hi, B_lo); swap if needed
+  let l_noswap = x86_fresh_lbl(mut buf, "fnosw")
+  let l_doswap = x86_fresh_lbl(mut buf, "fdosw")
+  x86_cmp_rr(mut buf, x86_r14(), x86_r9())
+  x86_jcc_lbl(mut buf, x86_cc_g(), l_noswap)
+  x86_jcc_lbl(mut buf, x86_cc_l(), l_doswap)
+  x86_cmp_rr(mut buf, x86_r13(), x86_r8())
+  x86_jcc_lbl(mut buf, x86_cc_a(), l_noswap)
+  x86_jcc_lbl(mut buf, x86_cc_b(), l_doswap)
+  x86_cmp_rr(mut buf, x86_r12(), x86_rbx())
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_noswap)
+  x86_bind_lbl(mut buf, l_doswap)
+  x86_mov_rr(mut buf, x86_rax(), x86_r12())
+  x86_mov_rr(mut buf, x86_r12(), x86_rbx())
+  x86_mov_rr(mut buf, x86_rbx(), x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_r13())
+  x86_mov_rr(mut buf, x86_r13(), x86_r8())
+  x86_mov_rr(mut buf, x86_r8(), x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_r14())
+  x86_mov_rr(mut buf, x86_r14(), x86_r9())
+  x86_mov_rr(mut buf, x86_r9(), x86_rax())
+  x86_mov_rr(mut buf, x86_rax(), x86_r15())
+  x86_mov_rr(mut buf, x86_r15(), x86_r10())
+  x86_mov_rr(mut buf, x86_r10(), x86_rax())
+  x86_bind_lbl(mut buf, l_noswap)
+
+  ; Align B right by d = eA - eB (>= 0), tracking sticky in r11 (0 or 1)
+  x86_mov_r64_imm(mut buf, x86_r11(), 0)
+  x86_mov_rr(mut buf, x86_rcx(), x86_r14())
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9()) ; rcx = d
+  let l_al_dn = x86_fresh_lbl(mut buf, "faldn")
+  let l_al_64 = x86_fresh_lbl(mut buf, "fal64")
+  let l_al_128 = x86_fresh_lbl(mut buf, "fal128")
+  x86_test_rr(mut buf, x86_rcx(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_al_dn)
+  x86_cmp_ri(mut buf, x86_rcx(), 128)
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_al_128)
+  x86_cmp_ri(mut buf, x86_rcx(), 64)
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_al_64)
+  ; 1 <= d < 64: sticky = (B_lo << (64 - d)) != 0
+  x86_mov_rr(mut buf, x86_rax(), x86_rbx())
+  x86_mov_rr(mut buf, x86_rdx(), x86_rcx()) ; save d
+  x86_mov_r64_imm(mut buf, x86_rcx(), 64)
+  x86_sub_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_shl_cl(mut buf, x86_rax())
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_setcc_r64(mut buf, x86_cc_ne(), x86_r11())
+  x86_mov_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_shrd_cl(mut buf, x86_rbx(), x86_r8())
+  x86_shr_cl(mut buf, x86_r8())
+  x86_jmp_lbl(mut buf, l_al_dn)
+  ; 64 <= d < 128
+  x86_bind_lbl(mut buf, l_al_64)
+  x86_sub_ri(mut buf, x86_rcx(), 64) ; d2 = d - 64 in [0, 63]
+  x86_mov_rr(mut buf, x86_rax(), x86_rbx()) ; B_lo bits all shifted out
+  let l_d2z = x86_fresh_lbl(mut buf, "fd2z")
+  x86_test_rr(mut buf, x86_rcx(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_d2z)
+  x86_mov_rr(mut buf, x86_rdx(), x86_rcx())
+  x86_mov_rr(mut buf, x86_rsi(), x86_r8())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 64)
+  x86_sub_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_shl_cl(mut buf, x86_rsi())
+  x86_or_rr(mut buf, x86_rax(), x86_rsi())
+  x86_mov_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_bind_lbl(mut buf, l_d2z)
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_setcc_r64(mut buf, x86_cc_ne(), x86_r11())
+  x86_mov_rr(mut buf, x86_rbx(), x86_r8())
+  x86_shr_cl(mut buf, x86_rbx())
+  x86_mov_r64_imm(mut buf, x86_r8(), 0)
+  x86_jmp_lbl(mut buf, l_al_dn)
+  ; d >= 128
+  x86_bind_lbl(mut buf, l_al_128)
+  x86_mov_rr(mut buf, x86_rax(), x86_rbx())
+  x86_or_rr(mut buf, x86_rax(), x86_r8())
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_setcc_r64(mut buf, x86_cc_ne(), x86_r11())
+  x86_mov_r64_imm(mut buf, x86_rbx(), 0)
+  x86_mov_r64_imm(mut buf, x86_r8(), 0)
+  x86_bind_lbl(mut buf, l_al_dn)
+
+  ; Add or Subtract based on sA == sB
+  let l_sub_op = x86_fresh_lbl(mut buf, "fsubop")
+  x86_cmp_rr(mut buf, x86_r15(), x86_r10())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_sub_op)
+  ; Same sign: A += B
+  x86_add_rr(mut buf, x86_r12(), x86_rbx())
+  x86_adc_rr(mut buf, x86_r13(), x86_r8())
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_norm_done) ; CF=0 -> no carry out
+  ; CF=1: shift right by 1 via rcr, preserving bit 0 into sticky, eA += 1
+  x86_mov_rr(mut buf, x86_rax(), x86_r12())
+  x86_and_ri(mut buf, x86_rax(), 1)
+  x86_or_rr(mut buf, x86_r11(), x86_rax())
+  ; Re-set CF=1 via stc (0xF9) before rcr1 r13; rcr1 r12!
+  x86_emit1(mut buf, 249) ; stc
+  x86_rcr1(mut buf, x86_r13())
+  x86_rcr1(mut buf, x86_r12())
+  x86_add_ri(mut buf, x86_r14(), 1)
+  x86_jmp_lbl(mut buf, l_norm_done)
+
+  ; Opposite signs: A = A - B - sticky
+  x86_bind_lbl(mut buf, l_sub_op)
+  x86_sub_rr(mut buf, x86_r12(), x86_rbx())
+  x86_sbb_rr(mut buf, x86_r13(), x86_r8())
+  let l_nobor = x86_fresh_lbl(mut buf, "fnbor")
+  x86_test_rr(mut buf, x86_r11(), x86_r11())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_nobor)
+  x86_sub_ri(mut buf, x86_r12(), 1)
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_sbb_rr(mut buf, x86_r13(), x86_rax())
+  x86_bind_lbl(mut buf, l_nobor)
+  ; Check exact zero (A_lo == 0 && A_hi == 0 && sticky == 0) -> +0.0
+  x86_mov_rr(mut buf, x86_rax(), x86_r12())
+  x86_or_rr(mut buf, x86_rax(), x86_r13())
+  x86_or_rr(mut buf, x86_rax(), x86_r11())
+  let l_sub_nz = x86_fresh_lbl(mut buf, "fsnz")
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_sub_nz)
+  x86_mov_r64_imm(mut buf, x86_rax(), 0)
+  x86_jmp_lbl(mut buf, l_ret)
+  ; Normalize (r13:r12) left so leading 1 sits at bit 127
+  x86_bind_lbl(mut buf, l_sub_nz)
+  let l_nhi = x86_fresh_lbl(mut buf, "fnhi")
+  x86_test_rr(mut buf, x86_r13(), x86_r13())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_nhi)
+  x86_bsr_rr(mut buf, x86_r9(), x86_r12())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 63)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_mov_rr(mut buf, x86_r13(), x86_r12())
+  x86_shl_cl(mut buf, x86_r13())
+  x86_mov_r64_imm(mut buf, x86_r12(), 0)
+  x86_sub_ri(mut buf, x86_r14(), 64)
+  x86_sub_rr(mut buf, x86_r14(), x86_rcx())
+  x86_jmp_lbl(mut buf, l_norm_done)
+  x86_bind_lbl(mut buf, l_nhi)
+  x86_bsr_rr(mut buf, x86_r9(), x86_r13())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 63)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r9())
+  x86_shld_cl(mut buf, x86_r13(), x86_r12())
+  x86_shl_cl(mut buf, x86_r12())
+  x86_sub_rr(mut buf, x86_r14(), x86_rcx())
+  x86_jmp_lbl(mut buf, l_norm_done)
+
+  ; Fast path when c == 0: load A directly into r12..r15, r11=0
+  x86_bind_lbl(mut buf, l_czero)
+  x86_mov_rm64(mut buf, x86_r12(), x86_rbp(), 0 - 128)
+  x86_mov_rm64(mut buf, x86_r13(), x86_rbp(), 0 - 136)
+  x86_mov_rm64(mut buf, x86_r14(), x86_rbp(), 0 - 144)
+  x86_mov_rm64(mut buf, x86_r15(), x86_rbp(), 0 - 152)
+  x86_mov_r64_imm(mut buf, x86_r11(), 0)
+
+  ; Step 4: Round & pack (r13:r12 normalized at bit 127, eA=r14, sA=r15, sticky=r11)
+  x86_bind_lbl(mut buf, l_norm_done)
+  ; be = r14 + bias
+  x86_add_ri(mut buf, x86_r14(), Int.ofNat(bias))
+  let l_rnd = x86_fresh_lbl(mut buf, "frnd")
+  let l_dn64 = x86_fresh_lbl(mut buf, "fdn64")
+  let l_dn128 = x86_fresh_lbl(mut buf, "fdn128")
+  x86_cmp_ri(mut buf, x86_r14(), 0)
+  x86_jcc_lbl(mut buf, x86_cc_g(), l_rnd)
+  ; Subnormal/underflow: sh = 1 - be (>= 1)
+  x86_mov_r64_imm(mut buf, x86_rcx(), 1)
+  x86_sub_rr(mut buf, x86_rcx(), x86_r14())
+  x86_mov_r64_imm(mut buf, x86_r14(), 0) ; be = 0
+  x86_cmp_ri(mut buf, x86_rcx(), 128)
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_dn128)
+  x86_cmp_ri(mut buf, x86_rcx(), 64)
+  x86_jcc_lbl(mut buf, x86_cc_ae(), l_dn64)
+  x86_mov_rr(mut buf, x86_rax(), x86_r12())
+  x86_mov_rr(mut buf, x86_rdx(), x86_rcx())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 64)
+  x86_sub_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_shl_cl(mut buf, x86_rax())
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_setcc_r64(mut buf, x86_cc_ne(), x86_rax())
+  x86_or_rr(mut buf, x86_r11(), x86_rax())
+  x86_mov_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_shrd_cl(mut buf, x86_r12(), x86_r13())
+  x86_shr_cl(mut buf, x86_r13())
+  x86_jmp_lbl(mut buf, l_rnd)
+  x86_bind_lbl(mut buf, l_dn64)
+  x86_sub_ri(mut buf, x86_rcx(), 64)
+  x86_mov_rr(mut buf, x86_rax(), x86_r12())
+  let l_dn2z = x86_fresh_lbl(mut buf, "fdn2z")
+  x86_test_rr(mut buf, x86_rcx(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_dn2z)
+  x86_mov_rr(mut buf, x86_rdx(), x86_rcx())
+  x86_mov_rr(mut buf, x86_rsi(), x86_r13())
+  x86_mov_r64_imm(mut buf, x86_rcx(), 64)
+  x86_sub_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_shl_cl(mut buf, x86_rsi())
+  x86_or_rr(mut buf, x86_rax(), x86_rsi())
+  x86_mov_rr(mut buf, x86_rcx(), x86_rdx())
+  x86_bind_lbl(mut buf, l_dn2z)
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_setcc_r64(mut buf, x86_cc_ne(), x86_rax())
+  x86_or_rr(mut buf, x86_r11(), x86_rax())
+  x86_mov_rr(mut buf, x86_r12(), x86_r13())
+  x86_shr_cl(mut buf, x86_r12())
+  x86_mov_r64_imm(mut buf, x86_r13(), 0)
+  x86_jmp_lbl(mut buf, l_rnd)
+  x86_bind_lbl(mut buf, l_dn128)
+  x86_mov_rr(mut buf, x86_rax(), x86_r12())
+  x86_or_rr(mut buf, x86_rax(), x86_r13())
+  x86_test_rr(mut buf, x86_rax(), x86_rax())
+  x86_setcc_r64(mut buf, x86_cc_ne(), x86_rax())
+  x86_or_rr(mut buf, x86_r11(), x86_rax())
+  x86_mov_r64_imm(mut buf, x86_r12(), 0)
+  x86_mov_r64_imm(mut buf, x86_r13(), 0)
+
+  ; Extract sig, round, sticky; apply RN-even
+  x86_bind_lbl(mut buf, l_rnd)
+  let sig_sh : Nat = 63 - p_bits
+  let rnd_sh : Nat = 62 - p_bits
+  let stk_mask : Nat = ir_pow2(rnd_sh) - 1
+  x86_mov_rr(mut buf, x86_r8(), x86_r13())
+  x86_shr_imm(mut buf, x86_r8(), sig_sh) ; r8 = sig
+  x86_mov_rr(mut buf, x86_r9(), x86_r13())
+  x86_shr_imm(mut buf, x86_r9(), rnd_sh)
+  x86_and_ri(mut buf, x86_r9(), 1)       ; r9 = round
+  x86_mov_r64_imm(mut buf, x86_rcx(), stk_mask)
+  x86_and_rr(mut buf, x86_r13(), x86_rcx())
+  x86_or_rr(mut buf, x86_r13(), x86_r12())
+  x86_or_rr(mut buf, x86_r13(), x86_r11()) ; r13 != 0 iff sticky
+  let l_pk  = x86_fresh_lbl(mut buf, "fpk")
+  let l_inc = x86_fresh_lbl(mut buf, "finc")
+  let l_ovf = x86_fresh_lbl(mut buf, "fovf")
+  x86_test_rr(mut buf, x86_r9(), x86_r9())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_pk)
+  x86_test_rr(mut buf, x86_r13(), x86_r13())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_inc)
+  x86_mov_rr(mut buf, x86_rax(), x86_r8())
+  x86_and_ri(mut buf, x86_rax(), 1)
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_pk)
+  x86_bind_lbl(mut buf, l_inc)
+  x86_add_ri(mut buf, x86_r8(), 1)
+  ; Handle subnormal carry into normal (be == 0 && sig == impl_bit) or normal carry (sig == 2*impl_bit)
+  let l_chk2 = x86_fresh_lbl(mut buf, "fchk2")
+  x86_test_rr(mut buf, x86_r14(), x86_r14())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_chk2)
+  x86_mov_r64_imm(mut buf, x86_rcx(), impl_bit)
+  x86_cmp_rr(mut buf, x86_r8(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_b(), l_pk)
+  x86_mov_r64_imm(mut buf, x86_r14(), 1)
+  x86_jmp_lbl(mut buf, l_pk)
+  x86_bind_lbl(mut buf, l_chk2)
+  x86_mov_r64_imm(mut buf, x86_rcx(), 2 * impl_bit)
+  x86_cmp_rr(mut buf, x86_r8(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_b(), l_pk)
+  x86_shr_imm(mut buf, x86_r8(), 1)
+  x86_add_ri(mut buf, x86_r14(), 1)
+
+  x86_bind_lbl(mut buf, l_pk)
+  x86_cmp_ri(mut buf, x86_r14(), Int.ofNat(max_exp))
+  x86_jcc_lbl(mut buf, x86_cc_g(), l_ovf)
+  x86_shl_imm(mut buf, x86_r14(), p_bits)
+  x86_mov_r64_imm(mut buf, x86_rcx(), frac_mask)
+  x86_and_rr(mut buf, x86_r8(), x86_rcx())
+  x86_shl_imm(mut buf, x86_r15(), sign_shift)
+  x86_mov_rr(mut buf, x86_rax(), x86_r15())
+  x86_or_rr(mut buf, x86_rax(), x86_r14())
+  x86_or_rr(mut buf, x86_rax(), x86_r8())
+  x86_jmp_lbl(mut buf, l_ret)
+
+  x86_bind_lbl(mut buf, l_ovf)
+  x86_shl_imm(mut buf, x86_r15(), sign_shift)
+  x86_mov_r64_imm(mut buf, x86_rax(), inf_abs)
+  x86_or_rr(mut buf, x86_rax(), x86_r15())
+  x86_jmp_lbl(mut buf, l_ret)
+
+  ; Special-case handlers
+  x86_bind_lbl(mut buf, l_a_inf)
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 80)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 88)
+  x86_or_rr(mut buf, x86_rax(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_qnan) ; Inf * 0 = NaN
+  x86_jmp_lbl(mut buf, l_pinf)
+  x86_bind_lbl(mut buf, l_b_inf)
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 56)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 64)
+  x86_or_rr(mut buf, x86_rax(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_e(), l_qnan) ; 0 * Inf = NaN
+  x86_bind_lbl(mut buf, l_pinf)
+  ; sp = sa ^ sb; if c is Inf and sc != sp -> NaN else (sp << sign_shift) | inf_abs
+  x86_mov_rm64(mut buf, x86_r15(), x86_rbp(), 0 - 48)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 72)
+  x86_xor_rr(mut buf, x86_r15(), x86_rcx())
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 104)
+  x86_cmp_ri(mut buf, x86_rax(), Int.ofNat(exp_mask))
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_ovf)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 96)
+  x86_cmp_rr(mut buf, x86_r15(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_qnan)
+  x86_jmp_lbl(mut buf, l_ovf)
+
+  x86_bind_lbl(mut buf, l_c_inf)
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 120)
+  x86_jmp_lbl(mut buf, l_ret)
+
+  x86_bind_lbl(mut buf, l_pzero)
+  ; a*b == ±0: if c != 0 return c_orig; else sign = (sa^sb) & sc
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 104)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 112)
+  x86_or_rr(mut buf, x86_rax(), x86_rcx())
+  x86_jcc_lbl(mut buf, x86_cc_ne(), l_c_inf)
+  x86_mov_rm64(mut buf, x86_rax(), x86_rbp(), 0 - 48)
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 72)
+  x86_xor_rr(mut buf, x86_rax(), x86_rcx())
+  x86_mov_rm64(mut buf, x86_rcx(), x86_rbp(), 0 - 96)
+  x86_and_rr(mut buf, x86_rax(), x86_rcx())
+  x86_shl_imm(mut buf, x86_rax(), sign_shift)
+  x86_jmp_lbl(mut buf, l_ret)
+
+  x86_bind_lbl(mut buf, l_qnan)
+  x86_mov_r64_imm(mut buf, x86_rax(), qnan_bits)
+  x86_bind_lbl(mut buf, l_ret)
+  let _ = sign_bit
+  x86_add_ri(mut buf, x86_rsp(), 216)
+  x86_pop(mut buf, x86_r15())
+  x86_pop(mut buf, x86_r14())
+  x86_pop(mut buf, x86_r13())
+  x86_pop(mut buf, x86_r12())
+  x86_pop(mut buf, x86_rbx())
+  x86_leave(mut buf)
+  x86_ret(mut buf)
+  let _ = x86_patch_fixups(mut buf)
+  return buf
+}
+
+def x86_fn_uses_fma(f : FnDecl, want_f64 : Bool) → Bool {
+  f.blocks.any(fun (b : Block) ⇒
+    b.instrs.any(fun (ins : Instr) ⇒
+      match ins {
+        Instr.FhwFma(_, ty, _, _, _) ⇒
+          match ir_resolve_type(64, ty) {
+            CoreType.F64           ⇒ want_f64
+            CoreType.F32           ⇒ ¬want_f64
+            CoreType.Vec(_, ety)   ⇒ if want_f64 then ety == CoreType.F64 else ety == CoreType.F32
+            _                      ⇒ false
+          }
+        _ ⇒ false
+      }))
+}
+
 ; ============================================================================
 ; 9. Top-Level X86_64 ELF64 Module Emitter (`emit_x86_64`)
 ; ============================================================================
@@ -4035,9 +5090,15 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
   ; 4. Emit all functions into .text
   var text : List[Nat] = []
   var uses_threads : Bool = false
+  var uses_fma32 : Bool = false
+  var uses_fma64 : Bool = false
 
   for f in prog.fns {
     if x86_fn_uses_threads(f) { uses_threads = true }
+    if ¬("Fma" ∈ opts.features) {
+      if x86_fn_uses_fma(f, false) { uses_fma32 = true }
+      if x86_fn_uses_fma(f, true) { uses_fma64 = true }
+    }
     let pad = ir_round_up(text.length, 16) - text.length
     if pad > 0 {
       for _ in 0..pad { text = text ++ [144] } ; NOP padding
@@ -4106,6 +5167,40 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
         size     := sbuf.bytes.length
       }]
     }
+  }
+
+  if uses_fma32 {
+    let pad = ir_round_up(text.length, 16) - text.length
+    if pad > 0 { for _ in 0..pad { text = text ++ [144] } }
+    let soff = text.length
+    let sbuf = x86_emit_fma_stub(false, soff)
+    text = text ++ sbuf.bytes
+    elf_relocs = elf_relocs ++ sbuf.relocs
+    elf_syms = elf_syms ++ [ElfSymbol {
+      name     := "__lemmy_rt_fma32",
+      bind     := ElfBind.Local,
+      sym_type := ElfSymType.Func,
+      section  := ElfSection.Text,
+      value    := soff,
+      size     := sbuf.bytes.length
+    }]
+  }
+
+  if uses_fma64 {
+    let pad = ir_round_up(text.length, 16) - text.length
+    if pad > 0 { for _ in 0..pad { text = text ++ [144] } }
+    let soff = text.length
+    let sbuf = x86_emit_fma_stub(true, soff)
+    text = text ++ sbuf.bytes
+    elf_relocs = elf_relocs ++ sbuf.relocs
+    elf_syms = elf_syms ++ [ElfSymbol {
+      name     := "__lemmy_rt_fma64",
+      bind     := ElfBind.Local,
+      sym_type := ElfSymType.Func,
+      section  := ElfSection.Text,
+      value    := soff,
+      size     := sbuf.bytes.length
+    }]
   }
 
   ; 6. Emit entry shim (`main` for cc linking, or `_start` for standalone ld linking)

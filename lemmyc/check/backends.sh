@@ -165,6 +165,37 @@ def chk_run_opt_tests() → Nat {
     OptOutcome.Ok(r) ⇒ { if ¬r.executed_passes.all(opt_pass_is_grounded) { mask += 2048 } }
     _ ⇒ {}
   }
+
+  ; Regression check (Finding 3a): deleting idx 0 identity (add %x, 0) must NOT shift non-exact UDiv at idx 2 into ExactFact(idx=1)
+  let fn_shift = FnDecl {
+    name := "@shift_chk", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%x", ty := CoreType.I64 }, Param { name := "%y", ty := CoreType.I64 }],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.IntBin("%id0", IntBinOp.Add, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+        Instr.IntBin("%sum1", IntBinOp.Add, CoreType.I64, Operand.Local("%id0"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+        Instr.IntBin("%q2", IntBinOp.UDiv, CoreType.I64, Operand.Local("%sum1"), Operand.Local("%y"))
+      ],
+      term := Term.Ret([Operand.Local("%q2")])
+    }]
+  }
+  let m_shift = IrModule {
+    prog := CoreProgram { globals := [], fns := [fn_shift], externs := [], arch_defs := [] },
+    proofs := ProofMeta {
+      noalias := [], readonly := [], ranges := [], aligns := [], non_nans := [], obligations := [],
+      exacts := [ExactFact { fn_name := "@shift_chk", block_label := "entry", instr_idx := 1, state := FactState.Proved }]
+    },
+    gpu_meta := none, source_hash := 3
+  }
+  match optimize_module(m_shift, o2_p) {
+    OptOutcome.Ok(r) ⇒ {
+      if ¬chk_has_udiv_exact(r.module.prog.fns[0]) { mask += 4096 }
+    }
+    _ ⇒ {}
+  }
+
   return mask
 }
 
@@ -282,13 +313,16 @@ def chk_cpu_prog(banner : String) → IrModule {
           Instr.Call(["%p1", "%p2"], "@pair_op", [Operand.Lit(CoreType.I64, Val.Bits(64, 20)), Operand.Lit(CoreType.I64, Val.Bits(64, 12))]),
           Instr.IntBin("%ps", IntBinOp.Add, CoreType.I64, Operand.Local("%p1"), Operand.Local("%p2")),
           Instr.ICmp("%ok6", CmpPred.Eq, CoreType.I64, Operand.Local("%ps"), Operand.Lit(CoreType.I64, Val.Bits(64, 40))),
-          ; open rejects flags=3 and mode=420 with -1
+          ; open rejects flags=3, mode=420, and NULL path with -1 (no SIGSEGV!)
           Instr.Addr("%bp", "@bad_path"),
           Instr.Call(["%bf1"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 3)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
           Instr.Call(["%bf2"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 420))]),
+          Instr.Call(["%bf3"], "@sys_open", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0)), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
           Instr.ICmp("%ok7a", CmpPred.Slt, CoreType.I32, Operand.Local("%bf1"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
           Instr.ICmp("%ok7b", CmpPred.Slt, CoreType.I32, Operand.Local("%bf2"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
-          Instr.IntBin("%ok7", IntBinOp.And, CoreType.I1, Operand.Local("%ok7a"), Operand.Local("%ok7b")),
+          Instr.ICmp("%ok7c", CmpPred.Slt, CoreType.I32, Operand.Local("%bf3"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+          Instr.IntBin("%ok7ab", IntBinOp.And, CoreType.I1, Operand.Local("%ok7a"), Operand.Local("%ok7b")),
+          Instr.IntBin("%ok7", IntBinOp.And, CoreType.I1, Operand.Local("%ok7ab"), Operand.Local("%ok7c")),
           ; Combine all 7 checks
           Instr.IntBin("%c12", IntBinOp.And, CoreType.I1, Operand.Local("%ok1"), Operand.Local("%ok2")),
           Instr.IntBin("%c34", IntBinOp.And, CoreType.I1, Operand.Local("%ok3"), Operand.Local("%ok4")),
@@ -773,12 +807,221 @@ def chk_models_suite() → Nat {
   return mask
 }
 
+; ---- Adversarial regression suite covering all 7 verifier findings ----
+def chk_adv_regression_prog() → IrModule {
+  ; 1. Cross-block forwarded Load elimination (Finding 1)
+  let fn_xblk = FnDecl {
+    name := "@adv_xblk", export_info := none, inline_hint := InlineHint.Default,
+    params := [], results := [CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          Instr.Alloca("%a", CoreType.I64, 8),
+          Instr.Alloca("%b", CoreType.I64, 8),
+          Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 42)), Operand.Local("%a"), 8),
+          Instr.Load("%v1", CoreType.I64, Operand.Local("%a"), 8),
+          Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 99)), Operand.Local("%b"), 8),
+          Instr.Load("%v2", CoreType.I64, Operand.Local("%a"), 8)
+        ],
+        term := Term.Jmp("tail", [])
+      },
+      Block {
+        label := "tail", params := [], cold := false,
+        instrs := [],
+        term := Term.Ret([Operand.Local("%v2")])
+      }
+    ]
+  }
+  ; 2. Overlapping 8-byte Load/Store with 4-byte NoAliasFact(4, 4) (Finding 2)
+  let fn_ovlp = FnDecl {
+    name := "@adv_ovlp", export_info := none, inline_hint := InlineHint.Default,
+    params := [], results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Alloca("%buf", CoreType.Array(16, CoreType.I8), 8),
+        Instr.PtrAdd("%p1", Operand.Local("%buf"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)), 1),
+        Instr.PtrAdd("%p2", Operand.Local("%buf"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), 1),
+        Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 1)), Operand.Local("%p1"), 8),
+        Instr.Load("%old8", CoreType.I64, Operand.Local("%p1"), 8),
+        Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 42)), Operand.Local("%p2"), 4),
+        Instr.Load("%new8", CoreType.I64, Operand.Local("%p1"), 8),
+        Instr.IntBin("%hi", IntBinOp.LShr, CoreType.I64, Operand.Local("%new8"), Operand.Lit(CoreType.I64, Val.Bits(64, 32)))
+      ],
+      term := Term.Ret([Operand.Local("%hi")])
+    }]
+  }
+  ; 3. Non-dominator textual block order in copy_prop (Finding 3b: use_blk before def_blk!)
+  let fn_order = FnDecl {
+    name := "@adv_order", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%x", ty := CoreType.I64 }], results := [CoreType.I64],
+    blocks := [
+      Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("def_blk", []) },
+      Block { label := "use_blk", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Local("%z")]) },
+      Block {
+        label := "def_blk", params := [], cold := false,
+        instrs := [Instr.IntBin("%z", IntBinOp.Add, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))],
+        term := Term.Jmp("use_blk", [])
+      }
+    ]
+  }
+  ; 4. i128 Term.Switch checking upper 64 bits (Finding 5)
+  let fn_sw128 = FnDecl {
+    name := "@adv_sw128", export_info := none, inline_hint := InlineHint.Default,
+    params := [], results := [CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [Instr.Const("%v", CoreType.I128, Val.Bits(128, 18446744073709551616))],
+        term := Term.Switch(CoreType.I128, Operand.Local("%v"), "def_b", [], [
+          SwitchCase { lit_val := 0, target := "bad_b", args := [] }
+        ])
+      },
+      Block { label := "bad_b", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 99))]) },
+      Block { label := "def_b", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 42))]) }
+    ]
+  }
+  ; 5. Main combining all 7 regressions + FpToSiSat/FpToUiSat + i128 FP cvt + exact single-rounded FMA + Vec FP!
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Call(["%r1"], "@adv_xblk", []),
+        Instr.ICmp("%ok1", CmpPred.Eq, CoreType.I64, Operand.Local("%r1"), Operand.Lit(CoreType.I64, Val.Bits(64, 42))),
+
+        Instr.Call(["%r2"], "@adv_ovlp", []),
+        Instr.ICmp("%ok2", CmpPred.Eq, CoreType.I64, Operand.Local("%r2"), Operand.Lit(CoreType.I64, Val.Bits(64, 42))),
+
+        Instr.Call(["%r3"], "@adv_order", [Operand.Lit(CoreType.I64, Val.Bits(64, 42))]),
+        Instr.ICmp("%ok3", CmpPred.Eq, CoreType.I64, Operand.Local("%r3"), Operand.Lit(CoreType.I64, Val.Bits(64, 42))),
+
+        Instr.Call(["%r4"], "@adv_sw128", []),
+        Instr.ICmp("%ok4", CmpPred.Eq, CoreType.I64, Operand.Local("%r4"), Operand.Lit(CoreType.I64, Val.Bits(64, 42))),
+
+        ; Finding 4: FpToSiSat / FpToUiSat (5 verifier cases: +1e30->i32/i64, NaN->i64, -5.0->i32, NaN->i64) + i128
+        ; +1e30 in f64 = 0x46293e5939a08cea = 5055640446995631338
+        ; qNaN  in f64 = 0x7ff8000000000000 = 9221120237041090560
+        ; -5.0  in f64 = 0xc014000000000000 = 13840687574351085568
+        Instr.FhwCvt("%s1", FhwCvtOp.FpToSiSat, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 5055640446995631338)), CoreType.I32),
+        Instr.FhwCvt("%s2", FhwCvtOp.FpToSiSat, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 5055640446995631338)), CoreType.I64),
+        Instr.FhwCvt("%s3", FhwCvtOp.FpToSiSat, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 9221120237041090560)), CoreType.I64),
+        Instr.FhwCvt("%s4", FhwCvtOp.FpToUiSat, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 13840687574351085568)), CoreType.I32),
+        Instr.FhwCvt("%s5", FhwCvtOp.FpToUiSat, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 9221120237041090560)), CoreType.I64),
+        Instr.FhwCvt("%s6", FhwCvtOp.SiToFp, CoreType.I128, Operand.Lit(CoreType.I128, Val.Bits(128, 18446744073709551616)), CoreType.F64),
+        Instr.FhwCvt("%s7", FhwCvtOp.FpToUiSat, CoreType.F64, Operand.Local("%s6"), CoreType.I128),
+        Instr.ICmp("%ok5a", CmpPred.Eq, CoreType.I32, Operand.Local("%s1"), Operand.Lit(CoreType.I32, Val.Bits(32, 2147483647))),
+        Instr.ICmp("%ok5b", CmpPred.Eq, CoreType.I64, Operand.Local("%s2"), Operand.Lit(CoreType.I64, Val.Bits(64, 9223372036854775807))),
+        Instr.ICmp("%ok5c", CmpPred.Eq, CoreType.I64, Operand.Local("%s3"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+        Instr.ICmp("%ok5d", CmpPred.Eq, CoreType.I32, Operand.Local("%s4"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+        Instr.ICmp("%ok5e", CmpPred.Eq, CoreType.I64, Operand.Local("%s5"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+        Instr.ICmp("%ok5f", CmpPred.Eq, CoreType.I128, Operand.Local("%s7"), Operand.Lit(CoreType.I128, Val.Bits(128, 18446744073709551616))),
+
+        ; Finding 6: open(NULL, 4, 0, 0) returns -1 without SIGSEGV on BOTH X86_64 and Aarch64
+        Instr.Call(["%fd_null"], "@open", [
+          Operand.Lit(CoreType.Ptr, Val.Bits(64, 0)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, 4)),
+          Operand.Lit(CoreType.I32, Val.Bits(32, 0)),
+          Operand.Lit(CoreType.I32, Val.Bits(32, 0))
+        ]),
+        Instr.ICmp("%ok_open_null", CmpPred.Eq, CoreType.I32, Operand.Local("%fd_null"), Operand.Lit(CoreType.I32, Val.Bits(32, 4294967295))),
+
+        ; Finding 7a: exact single-rounded IEEE FMA without FMA ISA (both f64 and f32):
+        ; fma(1 + 2^-52 = 0x3ff0000000000001, 1 - 2^-52 = 0x3feffffffffffffe, -1.0 = 0xbff0000000000000) == -2^-104 = 0xb970000000000000
+        Instr.FhwFma("%fma64", CoreType.F64,
+          Operand.Lit(CoreType.F64, Val.Bits(64, 4607182418800017409)),
+          Operand.Lit(CoreType.F64, Val.Bits(64, 4607182418800017406)),
+          Operand.Lit(CoreType.F64, Val.Bits(64, 13830554455654793216))),
+        Instr.Conv("%fma64_b", ConvOp.Bitcast, CoreType.F64, Operand.Local("%fma64"), CoreType.I64),
+        Instr.ICmp("%ok6a", CmpPred.Eq, CoreType.I64, Operand.Local("%fma64_b"), Operand.Lit(CoreType.I64, Val.Bits(64, 13362180094408261632))),
+        ; fmaf(1 + 2^-23 = 0x3f800001, 1 - 2^-23 = 0x3f7ffffe, -1.0f = 0xbf800000) == -2^-46 = 0xa8800000
+        Instr.FhwFma("%fma32", CoreType.F32,
+          Operand.Lit(CoreType.F32, Val.Bits(32, 1065353217)),
+          Operand.Lit(CoreType.F32, Val.Bits(32, 1065353214)),
+          Operand.Lit(CoreType.F32, Val.Bits(32, 3212836864))),
+        Instr.Conv("%fma32_b", ConvOp.Bitcast, CoreType.F32, Operand.Local("%fma32"), CoreType.I32),
+        Instr.ICmp("%ok6b", CmpPred.Eq, CoreType.I32, Operand.Local("%fma32_b"), Operand.Lit(CoreType.I32, Val.Bits(32, 2826960896))),
+        Instr.IntBin("%ok6", IntBinOp.And, CoreType.I1, Operand.Local("%ok6a"), Operand.Local("%ok6b")),
+
+        ; Finding 7b: Vector FhwUn (Sqrt/Neg), FhwFma, FhwCmp, and FhwCvt (FpToSiSat) on Vec(2, F64)
+        ; 9.0 = 0x4022000000000000 = 4621256167635550208, 3.0 = 0x4008000000000000 = 4613937818241073152, -3.0 = 0xc008000000000000 = 13837309855095848960
+        Instr.Splat("%v9", 2, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 4621256167635550208))),
+        Instr.FhwUn("%v3", FhwUnOp.Sqrt, CoreType.Vec(2, CoreType.F64), Operand.Local("%v9")),
+        Instr.FhwUn("%vn3", FhwUnOp.Neg, CoreType.Vec(2, CoreType.F64), Operand.Local("%v3")),
+        Instr.Splat("%vexp", 2, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 13837309855095848960))),
+        Instr.FhwCmp("%vcmp", FCmpPred.Oeq, CoreType.Vec(2, CoreType.F64), Operand.Local("%vn3"), Operand.Local("%vexp")),
+        Instr.ExtractElement("%vc0", CoreType.Vec(2, CoreType.I1), Operand.Local("%vcmp"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+        Instr.ExtractElement("%vc1", CoreType.Vec(2, CoreType.I1), Operand.Local("%vcmp"), Operand.Lit(CoreType.I32, Val.Bits(32, 1))),
+        Instr.IntBin("%ok7a", IntBinOp.And, CoreType.I1, Operand.Local("%vc0"), Operand.Local("%vc1")),
+        ; Vec(2, F64) FhwFma: (-3.0)*(-3.0) + (-3.0) = 6.0 -> FpToSiSat -> 6
+        Instr.FhwFma("%vfma", CoreType.Vec(2, CoreType.F64), Operand.Local("%vn3"), Operand.Local("%vn3"), Operand.Local("%vn3")),
+        Instr.FhwCvt("%vcvt", FhwCvtOp.FpToSiSat, CoreType.Vec(2, CoreType.F64), Operand.Local("%vfma"), CoreType.Vec(2, CoreType.I32)),
+        Instr.ExtractElement("%vi0", CoreType.Vec(2, CoreType.I32), Operand.Local("%vcvt"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+        Instr.ExtractElement("%vi1", CoreType.Vec(2, CoreType.I32), Operand.Local("%vcvt"), Operand.Lit(CoreType.I32, Val.Bits(32, 1))),
+        Instr.ICmp("%ok7b", CmpPred.Eq, CoreType.I32, Operand.Local("%vi0"), Operand.Lit(CoreType.I32, Val.Bits(32, 6))),
+        Instr.ICmp("%ok7c", CmpPred.Eq, CoreType.I32, Operand.Local("%vi1"), Operand.Lit(CoreType.I32, Val.Bits(32, 6))),
+        Instr.IntBin("%ok7bc", IntBinOp.And, CoreType.I1, Operand.Local("%ok7b"), Operand.Local("%ok7c")),
+        Instr.IntBin("%ok7ab", IntBinOp.And, CoreType.I1, Operand.Local("%ok7a"), Operand.Local("%ok7bc")),
+        Instr.IntBin("%ok7", IntBinOp.And, CoreType.I1, Operand.Local("%ok7ab"), Operand.Local("%ok_open_null")),
+
+        ; Combine all checks -> return 42 if all pass
+        Instr.IntBin("%t1", IntBinOp.And, CoreType.I1, Operand.Local("%ok1"), Operand.Local("%ok2")),
+        Instr.IntBin("%t2", IntBinOp.And, CoreType.I1, Operand.Local("%ok3"), Operand.Local("%ok4")),
+        Instr.IntBin("%t3", IntBinOp.And, CoreType.I1, Operand.Local("%ok5a"), Operand.Local("%ok5b")),
+        Instr.IntBin("%t4", IntBinOp.And, CoreType.I1, Operand.Local("%ok5c"), Operand.Local("%ok5d")),
+        Instr.IntBin("%t5", IntBinOp.And, CoreType.I1, Operand.Local("%ok5e"), Operand.Local("%ok5f")),
+        Instr.IntBin("%t6", IntBinOp.And, CoreType.I1, Operand.Local("%ok6"), Operand.Local("%ok7")),
+        Instr.IntBin("%u1", IntBinOp.And, CoreType.I1, Operand.Local("%t1"), Operand.Local("%t2")),
+        Instr.IntBin("%u2", IntBinOp.And, CoreType.I1, Operand.Local("%t3"), Operand.Local("%t4")),
+        Instr.IntBin("%u3", IntBinOp.And, CoreType.I1, Operand.Local("%t5"), Operand.Local("%t6")),
+        Instr.IntBin("%u12", IntBinOp.And, CoreType.I1, Operand.Local("%u1"), Operand.Local("%u2")),
+        Instr.IntBin("%all", IntBinOp.And, CoreType.I1, Operand.Local("%u12"), Operand.Local("%u3")),
+        Instr.Select("%ec", CoreType.I1, Operand.Local("%all"), CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 42)), Operand.Lit(CoreType.I32, Val.Bits(32, 99)))
+      ],
+      term := Term.Ret([Operand.Local("%ec")])
+    }]
+  }
+  IrModule {
+    prog := CoreProgram {
+      globals := [],
+      fns := [fn_xblk, fn_ovlp, fn_order, fn_sw128, fn_main],
+      externs := [ExternDecl {
+        name := "@open", is_c := false, extern_sym := "open",
+        params := [
+          Param { name := "%p", ty := CoreType.Ptr },
+          Param { name := "%n", ty := CoreType.I64 },
+          Param { name := "%fl", ty := CoreType.I32 },
+          Param { name := "%md", ty := CoreType.I32 }
+        ],
+        results := [CoreType.I32]
+      }],
+      arch_defs := []
+    },
+    proofs := ProofMeta {
+      noalias := [
+        NoAliasFact { fn_name := "@adv_xblk", ptr_a := "%a", size_a := 8, ptr_b := "%b", size_b := 8, state := FactState.Proved },
+        NoAliasFact { fn_name := "@adv_ovlp", ptr_a := "%p1", size_a := 4, ptr_b := "%p2", size_b := 4, state := FactState.Proved }
+      ],
+      readonly := [], ranges := [], aligns := [], exacts := [], non_nans := [], obligations := []
+    },
+    gpu_meta := none, source_hash := 77
+  }
+}
+
 ; ---- Artifact emitters for external tool checks ----
 def chk_emit_x86_cc() → CompileResult {
   compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
 }
 def chk_emit_x86_ld() → CompileResult {
   compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
+}
+def chk_emit_x86_adv() → CompileResult {
+  compile_module(chk_adv_regression_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
+}
+def chk_emit_a64_adv() → CompileResult {
+  compile_module(chk_adv_regression_prog(), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
 }
 def chk_emit_x86_interop(tmp_path : String) → CompileResult {
   compile_module(chk_x86_interop_prog(tmp_path), { default_build_opts(Target.X86_64) with opt := OptLevel.O1 })
@@ -828,8 +1071,8 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
 
   m_opt = lem_big_to_u64(lem_fn_chk_run_opt_tests().v.big);
-  printf("  opt suite mask    = 0x%lx (expected 0xfff)\n", (unsigned long)m_opt);
-  if (m_opt != 0xfffu) return 10;
+  printf("  opt suite mask    = 0x%lx (expected 0x1fff)\n", (unsigned long)m_opt);
+  if (m_opt != 0x1fffu) return 10;
 
   m_gpu = lem_big_to_u64(lem_fn_chk_gpu_reject_suite().v.big);
   printf("  gpu/cabi mask     = 0x%lx (expected 0x7ff)\n", (unsigned long)m_gpu);
@@ -841,9 +1084,11 @@ int main(int argc, char **argv) {
 
   snprintf(p, sizeof(p), "%s/x86_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_cc());
   snprintf(p, sizeof(p), "%s/x86_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_ld());
+  snprintf(p, sizeof(p), "%s/x86_adv.o", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_x86_adv());
   snprintf(p, sizeof(p), "%s/x86_interop.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_interop(lem_mk_str(argv[2])));
   snprintf(p, sizeof(p), "%s/a64_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_cc());
   snprintf(p, sizeof(p), "%s/a64_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_ld());
+  snprintf(p, sizeof(p), "%s/a64_adv.o", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_a64_adv());
   snprintf(p, sizeof(p), "%s/saxpy.spv", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_spv());
   snprintf(p, sizeof(p), "%s/saxpy.wgsl", argv[1]);    write_compile_ok(p, lem_fn_chk_emit_wgsl());
   return 0;
@@ -898,6 +1143,17 @@ EOF
 $CC "$TMPDIR/c_interop.c" "$TMPDIR/x86_interop.o" -o "$TMPDIR/run_interop"
 "$TMPDIR/run_interop"
 
+$CC "$TMPDIR/x86_adv.o" -o "$TMPDIR/prog_x86_adv"
+set +e
+"$TMPDIR/prog_x86_adv"
+RC_XADV=$?
+set -e
+if [ "$RC_XADV" -ne 42 ]; then
+  echo "FAIL: prog_x86_adv rc=$RC_XADV (expected 42)" >&2
+  exit 1
+fi
+echo "  x86_64 adversarial regression suite (O2 cross-block/overlap/order/i128-switch/sat-cvt/exact-FMA/vec-FP): exit=42"
+
 echo "[5/7] Verifying Aarch64 ELF64 structure, disassembly, and optional qemu-aarch64 execution..."
 readelf -h "$TMPDIR/a64_cc.o" | grep -q "AArch64"
 readelf -S "$TMPDIR/a64_cc.o" | grep -q "\.rela\.text"
@@ -937,6 +1193,16 @@ if [ -n "$LLD_BIN" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
     exit 1
   fi
   echo "  AArch64 static binary executed under qemu-aarch64: out=$OUT_A64 exit=$RC_A64"
+  "$LLD_BIN" -static "$TMPDIR/a64_adv.o" -o "$TMPDIR/prog_a64_adv"
+  set +e
+  qemu-aarch64 "$TMPDIR/prog_a64_adv"
+  RC_AADV=$?
+  set -e
+  if [ "$RC_AADV" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64_adv rc=$RC_AADV (expected 42)" >&2
+    exit 1
+  fi
+  echo "  AArch64 adversarial regression suite under qemu-aarch64: exit=42"
 fi
 
 echo "[6/7] Verifying SPIR-V 1.3 binary structure (and spirv-val if installed)..."
