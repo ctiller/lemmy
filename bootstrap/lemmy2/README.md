@@ -1523,6 +1523,21 @@ remain visible to totality checking, including constant conditions. The
 [conditional-value demands](../../lemmyi/check/bootstrap_lemmy2_conditional_values.demand)
 cover laziness, widths, nested results, control flow, errors, capacity, and growth.
 
+Value-producing `match` evaluates its scrutinee once and lowers each arm to
+its own Core block, joining exact scalar or nominal record result types.
+Supported tests are boolean and integer literals (including negative spellings
+and unary groups); negative patterns must fit Core's signed literal range
+(`i1` permits only negative zero). `|` alternatives share one body. Coverage requires both
+boolean values or a final single wildcard/capture pattern. Captures are
+immutable scrutinee snapshots scoped to their arm; nested captures shadow and
+restore outer names. The match expression's unused control component holds
+its lexical scope. Captures need no binding slots, and the existing node-count
+value-row contract is unchanged. All arm bodies remain type-checked and visible to totality checking.
+Constructor/aggregate patterns and block arm execution remain unsupported;
+[ambiguous arm bodies](../../docs/findings/match-arm-body-ambiguity.md) retain
+status 6. [Match-value demands](../../lemmyi/check/bootstrap_lemmy2_match_values.demand)
+exercise dispatch, captures, lazy calls, records, loop interaction, and capacity.
+
 Explicit `zext(e, T)`, `sext(e, T)`, `trunc(e, T)`, and integer `bitcast(e, T)`
 keep the source type independent of the destination. Extension requires a
 strictly wider destination; truncation requires a strictly narrower one.
