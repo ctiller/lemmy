@@ -1,0 +1,459 @@
+; Relocatable ELF64 object writer for X86_64 (EM_X86_64 = 62) and Aarch64 (EM_AARCH64 = 183).
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+⚓docs/spec/07-targets-and-models.md#71-target-matrix-c-abi-boundary-and-proof-directed-codegen
+
+; ============================================================================
+; 1. ELF64 Constants (Machine IDs and Relocation Types)
+; ============================================================================
+
+def elf_em_x86_64() → Nat { 62 }
+def elf_em_aarch64() → Nat { 183 }
+
+; x86_64 relocations
+def elf_r_x86_64_none() → Nat { 0 }
+def elf_r_x86_64_64() → Nat { 1 }
+def elf_r_x86_64_pc32() → Nat { 2 }
+def elf_r_x86_64_got32() → Nat { 3 }
+def elf_r_x86_64_plt32() → Nat { 4 }
+def elf_r_x86_64_gotpcrel() → Nat { 9 }
+def elf_r_x86_64_32() → Nat { 10 }
+def elf_r_x86_64_32s() → Nat { 11 }
+def elf_r_x86_64_rex_gotpcrelx() → Nat { 42 }
+
+; AArch64 relocations
+def elf_r_aarch64_none() → Nat { 0 }
+def elf_r_aarch64_abs64() → Nat { 257 }
+def elf_r_aarch64_prel32() → Nat { 261 }
+def elf_r_aarch64_adr_prel_pg_hi21() → Nat { 275 }
+def elf_r_aarch64_add_abs_lo12_nc() → Nat { 277 }
+def elf_r_aarch64_jump26() → Nat { 282 }
+def elf_r_aarch64_call26() → Nat { 283 }
+def elf_r_aarch64_ldst64_abs_lo12_nc() → Nat { 286 }
+def elf_r_aarch64_adr_got_page() → Nat { 311 }
+def elf_r_aarch64_ld64_got_lo12_nc() → Nat { 312 }
+
+; ============================================================================
+; 2. ELF64 Builder Types
+; ============================================================================
+
+enum ElfSection {
+  Undef
+  Text
+  Rodata
+  Data
+  Bss
+}
+
+enum ElfBind {
+  Local
+  Global
+  Weak
+}
+
+enum ElfSymType {
+  NoType
+  Object
+  Func
+  Section
+}
+
+type ElfSymbol {
+  name     : String
+  bind     : ElfBind
+  sym_type : ElfSymType
+  section  : ElfSection
+  value    : Nat
+  size     : Nat
+}
+
+type ElfReloc {
+  section    : ElfSection
+  offset     : Nat
+  sym_name   : String
+  reloc_type : Nat
+  addend     : Int
+}
+
+type ElfObject {
+  machine      : Nat
+  text         : List[Nat]
+  rodata       : List[Nat]
+  rodata_align : Nat
+  data         : List[Nat]
+  data_align   : Nat
+  bss_size     : Nat
+  bss_align    : Nat
+  symbols      : List[ElfSymbol]
+  relocs       : List[ElfReloc]
+}
+
+def elf_empty_object(machine : Nat) → ElfObject {
+  ElfObject {
+    machine      := machine,
+    text         := [],
+    rodata       := [],
+    rodata_align := 16,
+    data         := [],
+    data_align   := 16,
+    bss_size     := 0,
+    bss_align    := 16,
+    symbols      := [],
+    relocs       := []
+  }
+}
+
+; ============================================================================
+; 3. Internal Encoding Helpers
+; ============================================================================
+
+def elf_shndx_of(sec : ElfSection) → Nat {
+  match sec {
+    ElfSection.Undef  ⇒ 0
+    ElfSection.Text   ⇒ 1
+    ElfSection.Rodata ⇒ 2
+    ElfSection.Data   ⇒ 3
+    ElfSection.Bss    ⇒ 4
+  }
+}
+
+def elf_bind_val(b : ElfBind) → Nat {
+  match b {
+    ElfBind.Local  ⇒ 0
+    ElfBind.Global ⇒ 1
+    ElfBind.Weak   ⇒ 2
+  }
+}
+
+def elf_sym_type_val(t : ElfSymType) → Nat {
+  match t {
+    ElfSymType.NoType  ⇒ 0
+    ElfSymType.Object  ⇒ 1
+    ElfSymType.Func    ⇒ 2
+    ElfSymType.Section ⇒ 3
+  }
+}
+
+def elf_is_local(b : ElfBind) → Bool {
+  match b {
+    ElfBind.Local ⇒ true
+    _             ⇒ false
+  }
+}
+
+type ElfStrTab {
+  bytes   : List[Nat]
+  offsets : Map[String, Nat]
+}
+
+def elf_strtab_new() → ElfStrTab {
+  ElfStrTab {
+    bytes   := [0],
+    offsets := Map.insert(Map.empty[String, Nat], "", 0)
+  }
+}
+
+def elf_strtab_add(mut tab : ElfStrTab, s : String) → Nat {
+  match Map.lookup(tab.offsets, s) {
+    some(off) ⇒ return off
+    none ⇒ {
+      let off = tab.bytes.length
+      let bs = String.toBytes(s)
+      tab.bytes = tab.bytes ++ bs ++ [0]
+      tab.offsets = Map.insert(tab.offsets, s, off)
+      return off
+    }
+  }
+}
+
+def elf_encode_sym(name_off : Nat, bind : ElfBind, stype : ElfSymType, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
+  let info = (elf_bind_val(bind) * 16) + elf_sym_type_val(stype)
+  ir_u32_le(name_off) ++
+  [info mod 256, 0] ++
+  ir_u16_le(shndx) ++
+  ir_u64_le(val) ++
+  ir_u64_le(sz)
+}
+
+def elf_encode_rela(offset : Nat, sym_idx : Nat, rtype : Nat, addend : Int) → List[Nat] {
+  let r_info = (sym_idx * 4294967296) + (rtype mod 4294967296)
+  ir_u64_le(offset) ++
+  ir_u64_le(r_info) ++
+  ir_i64_le(addend)
+}
+
+def elf_encode_shdr(
+  sh_name      : Nat,
+  sh_type      : Nat,
+  sh_flags     : Nat,
+  sh_addr      : Nat,
+  sh_offset    : Nat,
+  sh_size      : Nat,
+  sh_link      : Nat,
+  sh_info      : Nat,
+  sh_addralign : Nat,
+  sh_entsize   : Nat
+) → List[Nat] {
+  ir_u32_le(sh_name) ++
+  ir_u32_le(sh_type) ++
+  ir_u64_le(sh_flags) ++
+  ir_u64_le(sh_addr) ++
+  ir_u64_le(sh_offset) ++
+  ir_u64_le(sh_size) ++
+  ir_u32_le(sh_link) ++
+  ir_u32_le(sh_info) ++
+  ir_u64_le(sh_addralign) ++
+  ir_u64_le(sh_entsize)
+}
+
+def elf_pad_to(buf : List[Nat], align : Nat) → List[Nat] {
+  let target = ir_round_up(buf.length, align)
+  if target ≤ buf.length then buf
+  else buf ++ ir_zero_bytes(target - buf.length)
+}
+
+; ============================================================================
+; 4. Main Relocatable ELF64 Emitter
+; ============================================================================
+
+; Fixed section indices:
+;   0: "" (SHT_NULL)
+;   1: ".text"
+;   2: ".rodata"
+;   3: ".data"
+;   4: ".bss"
+;   5: ".rela.text"
+;   6: ".rela.rodata"
+;   7: ".rela.data"
+;   8: ".symtab"
+;   9: ".strtab"
+;  10: ".shstrtab"
+;  11: ".note.GNU-stack"
+
+def elf64_emit(obj : ElfObject) → List[Nat] {
+  ; 1. Build .shstrtab
+  var shstr = elf_strtab_new()
+  let sh_text_nm   = elf_strtab_add(mut shstr, ".text")
+  let sh_rodata_nm = elf_strtab_add(mut shstr, ".rodata")
+  let sh_data_nm   = elf_strtab_add(mut shstr, ".data")
+  let sh_bss_nm    = elf_strtab_add(mut shstr, ".bss")
+  let sh_rtext_nm  = elf_strtab_add(mut shstr, ".rela.text")
+  let sh_rro_nm    = elf_strtab_add(mut shstr, ".rela.rodata")
+  let sh_rdata_nm  = elf_strtab_add(mut shstr, ".rela.data")
+  let sh_sym_nm    = elf_strtab_add(mut shstr, ".symtab")
+  let sh_str_nm    = elf_strtab_add(mut shstr, ".strtab")
+  let sh_shstr_nm  = elf_strtab_add(mut shstr, ".shstrtab")
+  let sh_note_nm   = elf_strtab_add(mut shstr, ".note.GNU-stack")
+
+  ; 2. Deduplicate and partition symbols: local symbols MUST precede global/weak symbols
+  var local_syms : List[ElfSymbol] = []
+  var global_syms : List[ElfSymbol] = []
+  var seen_names = Set.empty[String]
+
+  for s in obj.symbols {
+    if ¬(s.name ∈ seen_names) {
+      seen_names = Set.insert(seen_names, s.name)
+      if elf_is_local(s.bind) {
+        local_syms = local_syms ++ [s]
+      } else {
+        global_syms = global_syms ++ [s]
+      }
+    }
+  }
+
+  ; Any relocation target not yet in symbols becomes an undefined global symbol
+  for r in obj.relocs {
+    if ¬(r.sym_name ∈ seen_names) ∧ r.sym_name ≠ ".text" ∧ r.sym_name ≠ ".rodata" ∧ r.sym_name ≠ ".data" ∧ r.sym_name ≠ ".bss" {
+      seen_names = Set.insert(seen_names, r.sym_name)
+      global_syms = global_syms ++ [ElfSymbol {
+        name     := r.sym_name,
+        bind     := ElfBind.Global,
+        sym_type := ElfSymType.NoType,
+        section  := ElfSection.Undef,
+        value    := 0,
+        size     := 0
+      }]
+    }
+  }
+
+  ; 3. Encode .symtab and .strtab
+  ; Symbol 0: STN_UNDEF
+  ; Symbols 1..4: STT_SECTION for .text, .rodata, .data, .bss
+  var strtab = elf_strtab_new()
+  var sym_idx_map = Map.empty[String, Nat]
+  var symtab_bytes : List[Nat] = []
+
+  ; Index 0: null symbol
+  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.NoType, 0, 0, 0)
+  ; Index 1..4: section symbols
+  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 1, 0, 0)
+  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 2, 0, 0)
+  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 3, 0, 0)
+  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 4, 0, 0)
+  sym_idx_map = Map.insert(sym_idx_map, ".text", 1)
+  sym_idx_map = Map.insert(sym_idx_map, ".rodata", 2)
+  sym_idx_map = Map.insert(sym_idx_map, ".data", 3)
+  sym_idx_map = Map.insert(sym_idx_map, ".bss", 4)
+
+  var cur_sym_idx : Nat = 5
+  for s in local_syms {
+    let noff = elf_strtab_add(mut strtab, s.name)
+    symtab_bytes = symtab_bytes ++ elf_encode_sym(noff, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size)
+    sym_idx_map = Map.insert(sym_idx_map, s.name, cur_sym_idx)
+    cur_sym_idx += 1
+  }
+
+  let first_global_idx : Nat = cur_sym_idx
+
+  for s in global_syms {
+    let noff = elf_strtab_add(mut strtab, s.name)
+    symtab_bytes = symtab_bytes ++ elf_encode_sym(noff, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size)
+    sym_idx_map = Map.insert(sym_idx_map, s.name, cur_sym_idx)
+    cur_sym_idx += 1
+  }
+
+  ; 4. Encode relocation sections (.rela.text, .rela.rodata, .rela.data)
+  var rela_text : List[Nat] = []
+  var rela_rodata : List[Nat] = []
+  var rela_data : List[Nat] = []
+
+  for r in obj.relocs {
+    let sidx = match Map.lookup(sym_idx_map, r.sym_name) {
+      some(i) ⇒ i
+      none    ⇒ 0
+    }
+    let ent = elf_encode_rela(r.offset, sidx, r.reloc_type, r.addend)
+    match r.section {
+      ElfSection.Text   ⇒ { rela_text = rela_text ++ ent }
+      ElfSection.Rodata ⇒ { rela_rodata = rela_rodata ++ ent }
+      ElfSection.Data   ⇒ { rela_data = rela_data ++ ent }
+      _                 ⇒ { rela_text = rela_text ++ ent }
+    }
+  }
+
+  ; 5. Layout file payload after 64-byte ELF header
+  let text_align : Nat = 16
+  let ro_align : Nat = ir_max_nat(1, obj.rodata_align)
+  let da_align : Nat = ir_max_nat(1, obj.data_align)
+  let bs_align : Nat = ir_max_nat(1, obj.bss_align)
+
+  var body : List[Nat] = []
+  ; Start after 64-byte header
+  let hdr_len : Nat = 64
+
+  ; .text
+  let text_off : Nat = ir_round_up(hdr_len + body.length, text_align)
+  if text_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(text_off - (hdr_len + body.length))
+  }
+  body = body ++ obj.text
+
+  ; .rodata
+  let rodata_off : Nat = ir_round_up(hdr_len + body.length, ro_align)
+  if rodata_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(rodata_off - (hdr_len + body.length))
+  }
+  body = body ++ obj.rodata
+
+  ; .data
+  let data_off : Nat = ir_round_up(hdr_len + body.length, da_align)
+  if data_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(data_off - (hdr_len + body.length))
+  }
+  body = body ++ obj.data
+
+  ; .bss (SHT_NOBITS: occupies 0 file bytes)
+  let bss_off : Nat = ir_round_up(hdr_len + body.length, bs_align)
+
+  ; .rela.text
+  let rtext_off : Nat = ir_round_up(hdr_len + body.length, 8)
+  if rtext_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(rtext_off - (hdr_len + body.length))
+  }
+  body = body ++ rela_text
+
+  ; .rela.rodata
+  let rro_off : Nat = ir_round_up(hdr_len + body.length, 8)
+  if rro_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(rro_off - (hdr_len + body.length))
+  }
+  body = body ++ rela_rodata
+
+  ; .rela.data
+  let rdata_off : Nat = ir_round_up(hdr_len + body.length, 8)
+  if rdata_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(rdata_off - (hdr_len + body.length))
+  }
+  body = body ++ rela_data
+
+  ; .symtab
+  let symtab_off : Nat = ir_round_up(hdr_len + body.length, 8)
+  if symtab_off > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(symtab_off - (hdr_len + body.length))
+  }
+  body = body ++ symtab_bytes
+
+  ; .strtab
+  let strtab_off : Nat = hdr_len + body.length
+  body = body ++ strtab.bytes
+
+  ; .shstrtab
+  let shstr_off : Nat = hdr_len + body.length
+  body = body ++ shstr.bytes
+
+  ; .note.GNU-stack (empty, 0 bytes)
+  let note_off : Nat = hdr_len + body.length
+
+  ; Section Header Table (8-byte aligned)
+  let shoff : Nat = ir_round_up(hdr_len + body.length, 8)
+  if shoff > hdr_len + body.length {
+    body = body ++ ir_zero_bytes(shoff - (hdr_len + body.length))
+  }
+
+  ; 6. Encode 64-byte Elf64_Ehdr
+  let shnum : Nat = 12
+  let shstrndx : Nat = 10
+  let ehdr : List[Nat] =
+    [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++
+    ir_u16_le(1) ++               ; e_type = ET_REL
+    ir_u16_le(obj.machine) ++     ; e_machine
+    ir_u32_le(1) ++               ; e_version = EV_CURRENT
+    ir_u64_le(0) ++               ; e_entry
+    ir_u64_le(0) ++               ; e_phoff
+    ir_u64_le(shoff) ++           ; e_shoff
+    ir_u32_le(0) ++               ; e_flags
+    ir_u16_le(64) ++              ; e_ehsize
+    ir_u16_le(0) ++               ; e_phentsize
+    ir_u16_le(0) ++               ; e_phnum
+    ir_u16_le(64) ++              ; e_shentsize
+    ir_u16_le(shnum) ++           ; e_shnum
+    ir_u16_le(shstrndx)           ; e_shstrndx
+
+  ; 7. Encode 12 Section Headers (64 bytes each)
+  let shdrs : List[Nat] =
+    ; 0: NULL
+    elf_encode_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ++
+    ; 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    elf_encode_shdr(sh_text_nm, 1, 6, 0, text_off, obj.text.length, 0, 0, text_align, 0) ++
+    ; 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+    elf_encode_shdr(sh_rodata_nm, 1, 2, 0, rodata_off, obj.rodata.length, 0, 0, ro_align, 0) ++
+    ; 3: .data (SHT_PROGBITS=1, SHF_WRITE|SHF_ALLOC=3)
+    elf_encode_shdr(sh_data_nm, 1, 3, 0, data_off, obj.data.length, 0, 0, da_align, 0) ++
+    ; 4: .bss (SHT_NOBITS=8, SHF_WRITE|SHF_ALLOC=3)
+    elf_encode_shdr(sh_bss_nm, 8, 3, 0, bss_off, obj.bss_size, 0, 0, bs_align, 0) ++
+    ; 5: .rela.text (SHT_RELA=4, SHF_INFO_LINK=0x40, link=.symtab(8), info=.text(1))
+    elf_encode_shdr(sh_rtext_nm, 4, 64, 0, rtext_off, rela_text.length, 8, 1, 8, 24) ++
+    ; 6: .rela.rodata (link=.symtab(8), info=.rodata(2))
+    elf_encode_shdr(sh_rro_nm, 4, 64, 0, rro_off, rela_rodata.length, 8, 2, 8, 24) ++
+    ; 7: .rela.data (link=.symtab(8), info=.data(3))
+    elf_encode_shdr(sh_rdata_nm, 4, 64, 0, rdata_off, rela_data.length, 8, 3, 8, 24) ++
+    ; 8: .symtab (SHT_SYMTAB=2, link=.strtab(9), info=first_global_idx)
+    elf_encode_shdr(sh_sym_nm, 2, 0, 0, symtab_off, symtab_bytes.length, 9, first_global_idx, 8, 24) ++
+    ; 9: .strtab (SHT_STRTAB=3)
+    elf_encode_shdr(sh_str_nm, 3, 0, 0, strtab_off, strtab.bytes.length, 0, 0, 1, 0) ++
+    ; 10: .shstrtab (SHT_STRTAB=3)
+    elf_encode_shdr(sh_shstr_nm, 3, 0, 0, shstr_off, shstr.bytes.length, 0, 0, 1, 0) ++
+    ; 11: .note.GNU-stack (SHT_PROGBITS=1, flags=0 => non-executable stack)
+    elf_encode_shdr(sh_note_nm, 1, 0, 0, note_off, 0, 0, 0, 1, 0)
+
+  return ehdr ++ body ++ shdrs
+}
