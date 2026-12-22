@@ -1404,7 +1404,8 @@ iteration target.
 
 `shells.lemmy1`, `shell-values.lemmy1`, `shell-operators.lemmy1`,
 `shell-types.lemmy1`, `shell-literals.lemmy1`, `shell-select.lemmy1`,
-`shell-casts.lemmy1`, `shell-control.lemmy1`, and `shell-records.lemmy1` lower
+`shell-casts.lemmy1`, `shell-control.lemmy1`, `shell-records.lemmy1`, and
+`shell-assignment.lemmy1` lower
 a file syntax forest to Core functions for integer and fixed-record shells.
 Supported scalar types are `i1`, `i8`, `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
@@ -1424,9 +1425,18 @@ a specification decision.
 returns, and mutable control-flow parameters preserve value semantics. Record
 declarations may follow their uses in signatures. Scalar operators, conversions,
 and `select` remain scalar-only. Empty, nested, recursive, generic, heap-backed,
-field-aligned, or invariant-bearing records, field assignment, functional record
+field-aligned, or invariant-bearing records, functional record
 updates, and longer ungrouped postfix chains remain unsupported. A constructor
 name shadowed by a local is also unsupported.
+
+Assignments accept a mutable local or one named scalar field (`r.value = e`).
+Field writes emit `insertvalue`, replacing the root binding's SSA identity;
+other fields and earlier copies remain unchanged. Scalar `+=`, `-=`, and `*=`
+use wrapping arithmetic on both locals and fields. The destination supplies
+literal widths, and the RHS is evaluated once before replacement. Its calls
+remain part of the totality walk. Parameters and `let` bindings are immutable;
+unknown fields, indexed/nested paths, aggregate compound operations, and
+incompatible types reject without exposing output. No heap storage is needed.
 
 Typed scalar operands support wrapping `+`, `-`, `*`, bitwise `&`, `|`, `^`,
 masked shifts `<<m`, `>>um`, `>>sm`, and comparisons `==`, `≠`, `<u`, `≤u`,
@@ -1543,8 +1553,9 @@ invoke the emitted symbols from explicit Core test wrappers.
 
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand),
 [branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand),
-[loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand), and
-[record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand) declare
+[loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand),
+[record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand), and
+[assignment demands](../../lemmyi/check/bootstrap_lemmy2_assignments.demand) declare
 `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
 `byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`
