@@ -1414,18 +1414,20 @@ local's value. Function fallthrough is rejected; returning paths use an explicit
 and callees work.
 
 Nonempty `type R { x:i32, tag:i8 }` and `packed type` declarations support
-scalar fields. Records retain nominal identity even when layouts match.
+scalar fields and other finite records. Records retain nominal identity even
+when layouts match.
 `R{tag:=255,x:=42}` checks each field exactly once and emits `insertvalue`
 operations using declaration-order field indices. The accepted effect-free
 field expressions are evaluated before construction. Evaluation order for
 [effectful fields](../../docs/findings/record-field-evaluation-order.md) remains
 a specification decision.
-`r.x`, constructor projections, and explicitly grouped call projections such as
+`r.x`, nested paths such as `r.child.value`, constructor projections, and
+explicitly grouped call projections such as
 `(@make()).x` emit `extractvalue`. Copies, whole-record assignments, parameters,
 returns, and mutable control-flow parameters preserve value semantics. Record
 declarations may follow their uses in signatures. Scalar operators, conversions,
-and `select` remain scalar-only. Empty, nested, recursive, generic, heap-backed,
-field-aligned, or invariant-bearing records and longer ungrouped postfix chains
+and `select` remain scalar-only. Empty, recursive, generic, heap-backed,
+field-aligned, or invariant-bearing records and mixed ungrouped call/index paths
 remain unsupported. A constructor
 name shadowed by a local is also unsupported.
 
@@ -1439,7 +1441,8 @@ existing expression continuation rows. Repeated names remain unsupported pending
 [initializer uniqueness](../../docs/findings/record-initializer-uniqueness.md);
 effectful update ordering shares the existing evaluation-order finding.
 
-Assignments accept a mutable local or one named scalar field (`r.value = e`).
+Assignments accept a mutable local or one named field (`r.value = e`),
+including a whole nested record.
 Field writes emit `insertvalue`, replacing the root binding's SSA identity;
 other fields and earlier copies remain unchanged. Scalar `+=`, `-=`, and `*=`
 use wrapping arithmetic on both locals and fields. The destination supplies
@@ -1540,7 +1543,12 @@ block/if/while nodes. Type representatives use path compression.
 Nested expressions and statement blocks use these rows as explicit stacks
 during constraint collection and emission. Block frames retain the incoming
 binding count; leaving a scope drops its binding suffix. Module rows hold declaration kinds, names, result types, and the totality
-walk's parent/cursor state. Record field nodes cache their checked scalar types. The result is
+walk's parent/cursor state. Record field nodes cache their checked nominal types.
+An iterative three-color
+walk rejects recursive layouts, including unused declarations. Layout printing
+uses record module rows as a stack and stops when output capacity is exhausted;
+repeated child types expand independently. Function traversal uses separate rows.
+No additional scratch capacity is required for nested records. The result is
 `(status, length)`: 0 exposes exactly `length` bytes; 1 means capacity exhaustion,
 6 an unresolved syntax graph, and 7 unsupported or ill-typed input. Every
 failure returns length zero; scratch and output may have been overwritten.
@@ -1565,8 +1573,9 @@ The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand),
 [branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand),
 [loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand),
 [record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand),
-[assignment demands](../../lemmyi/check/bootstrap_lemmy2_assignments.demand), and
-[update demands](../../lemmyi/check/bootstrap_lemmy2_updates.demand) declare
+[assignment demands](../../lemmyi/check/bootstrap_lemmy2_assignments.demand),
+[update demands](../../lemmyi/check/bootstrap_lemmy2_updates.demand), and
+[nested-record demands](../../lemmyi/check/bootstrap_lemmy2_nested_records.demand) declare
 `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
 `byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`
