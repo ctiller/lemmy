@@ -1,6 +1,11 @@
 ; Operational state, oracle inputs, and CoreMem-parameterized small-step sketches
 ⚓docs/spec/01-core.md#15-lemmyi-operational-state-weak-memory-and-the-oracle
 
+type ForeignWrite {
+  addr  : Nat
+  bytes : List[Nat]
+}
+
 enum Event {
   Silent
   IoLoad(addr : Nat, ty : CoreType, val : Val)
@@ -11,7 +16,7 @@ enum Event {
   SysClose(fd : Int, ret_code : Int)
   SysClock(ns : Nat)
   SysExit(code : Nat)
-  ForeignCall(sym : String, args : List[Val], rets : List[Val])
+  ForeignCall(sym : String, args : List[Val], rets : List[Val], writes : List[ForeignWrite])
 }
 
 enum Status {
@@ -70,6 +75,7 @@ type OracleChoice {
   sys_bytes         : List[Nat]
   clock_ns          : Nat
   foreign_rets      : List[Val]
+  foreign_writes    : List[ForeignWrite]
 }
 
 def default_sc_oracle() → OracleChoice {
@@ -89,7 +95,8 @@ def default_sc_oracle() → OracleChoice {
     sys_ret           := 0,
     sys_bytes         := [],
     clock_ns          := 0,
-    foreign_rets      := []
+    foreign_rets      := [],
+    foreign_writes    := []
   }
 }
 
@@ -371,10 +378,28 @@ def exec_extern_call(
     let rets = List.range(ext.results.length).map(fun (i : Nat) ⇒
       if i < ch.foreign_rets.length then coerce_or_zero_val(w, ext.results[i], ch.foreign_rets[i])
       else zero_val_of_type(w, ext.results[i]))
+    let writes = ch.foreign_writes.map(fun (fw : ForeignWrite) ⇒
+      ForeignWrite { addr := fw.addr, bytes := fw.bytes.map(fun (b : Nat) ⇒ b mod 256) })
+    for fw in writes {
+      if fw.bytes.length > 0 {
+        if fw.addr + fw.bytes.length > pow2(w) {
+          exec.status = Status.Stuck("oob_write")
+          return Event.Silent
+        }
+        match CoreMem.check_write_plain(fw.addr, fw.bytes.length) {
+          some(err) ⇒ {
+            exec.status = Status.Stuck(err)
+            return Event.Silent
+          }
+          none ⇒ {}
+        }
+        CoreMem.commit_write_plain(fw.addr, fw.bytes)
+      }
+    }
     let loc2 = bind_symbols(top_fr.locals, dsts, rets)
     let thr2 = advance_top_pc({ thr with step_no := thr.step_no + 1 }, loc2, [])
     exec.threads = Map.insert(exec.threads, tid, thr2)
-    return Event.ForeignCall(ext.extern_sym, vargs, rets)
+    return Event.ForeignCall(ext.extern_sym, vargs, rets, writes)
   }
 
   if ext.extern_sym == "read" {
@@ -489,6 +514,14 @@ def exec_extern_call(
         let sn = s_val(64, un)
         if sn < 0 {
           exec.status = Status.Stuck("bad_open_len")
+          return Event.Silent
+        }
+        if ufl > 2 {
+          exec.status = Status.Stuck("bad_open_flags")
+          return Event.Silent
+        }
+        if umd ≠ 0 {
+          exec.status = Status.Stuck("bad_open_mode")
           return Event.Silent
         }
         let n_nat = Int.natAbs(sn)

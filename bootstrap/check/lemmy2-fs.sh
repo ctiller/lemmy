@@ -32,25 +32,46 @@ done:
 
 export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
 entry:
+  %is_trap = icmp eq iptr %argc, 3
+  br %is_trap, do_trap, chk_argc2
+chk_argc2:
   %ok_argc = icmp eq iptr %argc, 2
   br %ok_argc, have_arg, fail1
+do_trap:
+  %arg1_tp = elemptr [1 × ptr], %argv, 1
+  %tpath = load ptr, %arg1_tp
+  %tplen = call @cstr_len(%tpath)
+  %arg2_tp = elemptr [1 × ptr], %argv, 2
+  %mode_p = load ptr, %arg2_tp
+  %mch = load i8, %mode_p
+  %is_l = icmp eq i8 %mch, 108
+  br %is_l, trap_len, chk_f
+trap_len:
+  %tl = call @fs_open(null, -1, 3, 1)
+  ret(%tl)
+chk_f:
+  %is_f = icmp eq i8 %mch, 102
+  br %is_f, trap_flag, chk_n
+trap_flag:
+  %tf = call @fs_open(null, 1, 3, 1)
+  ret(%tf)
+chk_n:
+  %is_n = icmp eq i8 %mch, 110
+  br %is_n, trap_neg, chk_m
+trap_neg:
+  %tn = call @fs_open(%tpath, %tplen, -1, 0)
+  ret(%tn)
+chk_m:
+  %is_m = icmp eq i8 %mch, 109
+  br %is_m, trap_mode, fail1
+trap_mode:
+  %tm = call @fs_open(null, 1, 1, 420)
+  ret(%tm)
 have_arg:
   %arg1_p = elemptr [1 × ptr], %argv, 1
   %path = load ptr, %arg1_p
   %plen = call @cstr_len(%path)
-  ; Reject flags > 2, negative flags, nonzero mode, empty path, embedded NUL, and bad fd close.
-  %bad_flag = call @fs_open(%path, %plen, 3, 0)
-  %bf_ok = icmp eq i32 %bad_flag, -1
-  br %bf_ok, chk_neg_flag, fail2
-chk_neg_flag:
-  %neg_flag = call @fs_open(%path, %plen, -1, 0)
-  %nf_ok = icmp eq i32 %neg_flag, -1
-  br %nf_ok, chk_bad_mode, fail16
-chk_bad_mode:
-  %bad_mode = call @fs_open(%path, %plen, 1, 420)
-  %bm_ok = icmp eq i32 %bad_mode, -1
-  br %bm_ok, chk_empty, fail17
-chk_empty:
+  ; Reject empty path, embedded NUL, and bad fd close with -1.
   %empty_fd = call @fs_open(%path, 0, 0, 0)
   %em_ok = icmp eq i32 %empty_fd, -1
   br %em_ok, chk_nul, fail3
@@ -137,8 +158,6 @@ ok:
   ret(42)
 fail1:
   ret(1)
-fail2:
-  ret(2)
 fail3:
   ret(3)
 fail4:
@@ -165,10 +184,6 @@ fail14:
   ret(14)
 fail15:
   ret(15)
-fail16:
-  ret(16)
-fail17:
-  ret(17)
 fail18:
   ret(18)
 fail19:
@@ -187,6 +202,18 @@ set +e
 rc=$?
 set -e
 test "$rc" -eq 42
+
+# Verify LEM_FS traps with the normative §1.6 Stuck reasons on bad len/flags/mode.
+for tc in "l:STATUS: Stuck(bad_open_len)" "f:STATUS: Stuck(bad_open_flags)" "n:STATUS: Stuck(bad_open_flags)" "m:STATUS: Stuck(bad_open_mode)"; do
+  sel=${tc%%:*}
+  want=${tc#*:}
+  set +e
+  got_err=$("$tmp/fs_probe" "$tmp/data.bin" "$sel" 2>&1 >/dev/null)
+  rc=$?
+  set -e
+  test "$rc" -eq 126
+  test "$got_err" = "$want"
+done
 
 # Helper to compile lowered Core + wrapper main and check exit status.
 run_core_with_main() {

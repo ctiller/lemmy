@@ -349,7 +349,8 @@ executable specification of Erased Core IR:
   5. Optional subnormal flush, quiet-NaN payload, and `fhw.fast.*` `Val(F)` result;
   6. Environment answers for `load.io`, `"read"` (validating the full buffer
      `[u(p), u(p)+u(n))` while writing only `0 ≤ k ≤ s(n)` bytes when `k > 0`),
-     `"write"`, `"open"`, `"close"`, `"clock_ns"`, and `ForeignCall`.
+     `"write"`, `"open"`, `"close"`, `"clock_ns"`, and `ForeignCall` (result
+     values and the callee's memory writes, §1.6).
 
 On every schedule whose sequential interleaving has no data races, the
 sequentially consistent oracle (`read_back = 0`, `store_back = 0`, `0x00`
@@ -378,12 +379,19 @@ contract:
 |---|---|---|
 | `"read"` | `(fd : i32, p : ptr, n : i64) → (i64)` | *Requires* `s(n) ≥ 0` and (when `n > 0`) `[u(p), u(p)+u(n))` writable, whole-cell & race-free; writes `0 ≤ k ≤ s(n)` bytes to `[u(p), u(p)+k)` and returns `k`, or `< 0` |
 | `"write"` | `(fd : i32, p : ptr, n : i64) → (i64)` | *Requires* `s(n) ≥ 0` and (when `n > 0`) `[u(p), u(p)+u(n))` readable & race-free; emits `0 ≤ k ≤ s(n)` bytes and returns `k`, or `< 0` |
-| `"open"` | `(path : ptr, n : i64, flags : i32, mode : i32) → (i32)` | *Requires* `s(n) ≥ 0` and (when `n > 0`) `[u(path), u(path)+u(n))` readable & race-free; returns `fd ≥ 0` or `< 0` |
+| `"open"` | `(path : ptr, n : i64, flags : i32, mode : i32) → (i32)` | *Requires* `s(n) ≥ 0`, `flags ∈ {0, 1, 2}`, `mode = 0`, and (when `n > 0`) `[u(path), u(path)+u(n))` readable & race-free; opens the file named by the `n` path bytes as ISO C `fopen` mode `"rb"` (`flags = 0`, read), `"wb"` (`1`, create or truncate for writing), or `"ab"` (`2`, append) does; returns `fd ≥ 0` or `< 0` |
 | `"close"` | `(fd : i32) → (i32)` | emits close event on `fd`; returns `0` or `< 0` |
 | `"map"` | `(n : i64) → (ptr)` | *Requires* `s(n) > 0`; allocates `round_up(u(n), 4096)` zero-filled writable `Mapped` bytes aligned to `4096`, or returns `null` |
 | `"unmap"` | `(p : ptr, n : i64) → (i32)` | *Requires* `p` and `round_up(u(n), 4096)` match a live `Mapped` allocation and `thread.view` covers all accesses to it; unmaps and returns `0` |
 | `"clock_ns"` | `() → (i64)` | returns environment monotonic timestamp |
 | `"exit"` | `(code : i32) → ()` | terminates all threads immediately with `Exited(u(code) mod 256)` |
+
+An `extern "C"` call takes its result values and the callee's memory writes, a
+list of `(addr, bytes)`, from the oracle. In list order each write is checked
+as `"read"`'s buffer is (`[addr, addr+k)` for its `k > 0` bytes writable,
+whole-cell & race-free; failing is `Stuck` with the same reason) and applied
+before the next is checked; the `ForeignCall` event records the symbol,
+arguments, results, and writes.
 
 A **behaviour** under an oracle is a finite event trace ending in
 `Exited(code)`, `Trapped`, `Deadlocked`, `Diverged`, or `Stuck(reason)`, or an

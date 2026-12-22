@@ -5046,10 +5046,19 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     LemVal e = externs.v.seq->items[i];
     const char *nm = lem_sym_str(lem_rec_get(e, lem_intern_sym("name")).v.sym);
     const char *es = lem_rec_get(e, lem_intern_sym("extern_sym")).v.str.data;
+    int is_c = lem_rec_get(e, lem_intern_sym("is_c")).v.b;
+    LemVal ers = lem_rec_get(e, lem_intern_sym("results"));
     fprintf(fp, "static void cfn_");
     emit_c_ident(fp, nm);
     fprintf(fp, "(const LemVal *_args, LemVal *_rets) {\n  (void)_args; (void)_rets;\n");
-    if (strcmp(es, "write") == 0) {
+    if (is_c) {
+      size_t ri;
+      for (ri = 0; ri < ers.v.seq->len; ri++) {
+        fprintf(fp, "  _rets[%luu] = lem_fn_zero_val_of_type(lem_mk_u64(C99_PW), ", (unsigned long)ri);
+        emit_type_c(fp, ers.v.seq->items[ri]);
+        fprintf(fp, ");\n");
+      }
+    } else if (strcmp(es, "write") == 0) {
       fprintf(fp,
         "  int64_t fd = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[0].v.en->args[1]).v.big);\n"
         "  uint64_t p = lem_big_to_u64(_args[1].v.en->args[1].v.big);\n"
@@ -5094,13 +5103,15 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
       fprintf(fp,
         "  uint64_t p = lem_big_to_u64(_args[0].v.en->args[1].v.big);\n"
         "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[1].v.en->args[1]).v.big);\n"
+        "  uint64_t ufl = lem_big_to_u64(_args[2].v.en->args[1].v.big);\n"
+        "  uint64_t umd = lem_big_to_u64(_args[3].v.en->args[1].v.big);\n"
         "  C99Alloc *_al = NULL;\n"
         "  if (n < 0) { fprintf(stderr, \"STATUS: Stuck(bad_open_len)\\n\"); exit(126); }\n"
+        "  if (ufl > 2ULL) { fprintf(stderr, \"STATUS: Stuck(bad_open_flags)\\n\"); exit(126); }\n"
+        "  if (umd != 0ULL) { fprintf(stderr, \"STATUS: Stuck(bad_open_mode)\\n\"); exit(126); }\n"
         "  if (n > 0) { _al = c99_find_alloc(p, (size_t)n); if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); } }\n"
         "#ifdef LEM_FS\n"
-        "  { int32_t fl = (int32_t)lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[2].v.en->args[1]).v.big);\n"
-        "    int32_t md = (int32_t)lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[3].v.en->args[1]).v.big);\n"
-        "    _rets[0] = c99_bits(32u, (uint32_t)lem_fs_open(n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n, fl, md)); }\n"
+        "  _rets[0] = c99_bits(32u, (uint32_t)lem_fs_open(n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n, (int32_t)ufl, (int32_t)umd));\n"
         "#elif defined(LEM_STDIO)\n"
         "  (void)_al;\n"
         "  _rets[0] = c99_bits(32u, 0xffffffffULL);\n"
@@ -5151,7 +5162,12 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     } else if (strcmp(es, "clock_ns") == 0) {
       fprintf(fp, "  _rets[0] = c99_bits(64u, 0ULL);\n");
     } else {
-      fprintf(fp, "  _rets[0] = c99_bits(64u, 0ULL);\n");
+      size_t ri;
+      for (ri = 0; ri < ers.v.seq->len; ri++) {
+        fprintf(fp, "  _rets[%luu] = lem_fn_zero_val_of_type(lem_mk_u64(C99_PW), ", (unsigned long)ri);
+        emit_type_c(fp, ers.v.seq->items[ri]);
+        fprintf(fp, ");\n");
+      }
     }
     fprintf(fp, "}\n");
     fprintf(fp, "static const C99FnPtr sym_");

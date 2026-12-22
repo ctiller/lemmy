@@ -287,3 +287,39 @@ demand (match @parse_core(64, src) {
       }
     """, true, Status.Stuck("data_race"))
   ]
+
+; extern "C" call: oracle-supplied writes are checked and applied one at a time, recorded in ForeignCall, and seen by later loads; a failing write is Stuck
+demand (match @parse_core(64, """
+  extern "C" "fill" fn @c_fill(%p : ptr) → (i32)
+  export "main" fn @main() → (i32) {
+  entry:
+    %cell = alloca i16
+    atomic.store seq_cst i16 0, %cell
+    %_ = call @c_fill(%cell)
+    %b0 = load i8, %cell
+    %p1 = ptradd %cell, 1
+    %b1 = load i8, %p1
+    %s = add i8 %b0, %b1
+    %r = zext i8 %s to i32
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(prog) ⇒
+    let tcfg = default_x86_64_tcfg()
+    let ch0 = default_sc_oracle()
+    let whole = ForeignWrite { addr := 0x100000, bytes := [1, 1] }
+    let part = ForeignWrite { addr := 0x100000, bytes := [41] }
+    let ch_ok = { ch0 with alloc_addr_hint := 0x100000, foreign_writes := [whole, part] }
+    let ch_bad = { ch0 with alloc_addr_hint := 0x100000, foreign_writes := [part] }
+    match init_config(tcfg, prog, [], ch0) {
+      some(cfg0) ⇒
+        let (evs_ok, cfg_ok) = run_fuel(16, cfg0, [ch_ok, ch_ok, ch_ok])
+        let (evs_bad, cfg_bad) = run_fuel(16, cfg0, [ch_bad, ch_bad, ch_bad])
+        evs_ok == [Event.ForeignCall("fill", [Val.Bits(64, 0x100000)], [Val.Bits(32, 0)], [whole, part])] ∧
+        cfg_ok.status == Status.Exited(42) ∧
+        evs_bad == [] ∧
+        cfg_bad.status == Status.Stuck("partial_atomic_overwrite")
+      none ⇒ false
+    }
+})

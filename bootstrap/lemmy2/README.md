@@ -1709,6 +1709,6 @@ exercises `LEM_FS`, multi-file compilation, DAG includes, cycles, errors,
 pointer widths, empty inputs, >1 MiB inputs, and >512-function indirect calls
 while leaving the serial `make check` and `make check-streams` gates unchanged.
 Full Bootstrap-Lemmy lowering, evidence checking, and self-hosted `lemmyc`
-remain ahead; the unresolved
-[open-flags finding](../../docs/findings/bootstrap-filesystem-open-flags.md)
-remains open.
+remain ahead; the portable `extern "open"` flag and mode contract
+(`flags ∈ {0, 1, 2}`, `mode = 0`) is specified in
+[01-core.md §1.6](../../docs/spec/01-core.md#16-core-environment-and-startup).
