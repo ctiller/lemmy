@@ -4046,33 +4046,45 @@ def x86_emit_sys_stub(kind : String, base_off : Nat) → X86Buf {
     x86_ret(mut buf)
   } else if kind == "open" {
     ; (path: ptr in rdi, n: i64 in rsi, flags: i32 in rdx, mode: i32 in rcx) -> i32
-    ; Per contract: accept ONLY flags in {0 (rb), 1 (wb), 2 (ab)} and mode == 0; reject embedded NUL.
+    ; Per docs/spec/01-core.md §1.6: require s(n) >= 0 (bad_open_len),
+    ; u32(flags) <= 2 (bad_open_flags), u32(mode) == 0 (bad_open_mode) in order
+    ; before dereferencing path; trap (ud2) on violation. Valid flags {0,1,2}
+    ; map to ISO C fopen "rb"/"wb"/"ab"; n == 0 or embedded NUL returns -1.
     x86_push(mut buf, x86_rbp())
     x86_mov_rr(mut buf, x86_rbp(), x86_rsp())
+    let l_trap = x86_fresh_lbl(mut buf, "open_trap")
+    let l_bad  = x86_fresh_lbl(mut buf, "open_bad")
+    let l_cp   = x86_fresh_lbl(mut buf, "open_cp")
+    let l_cpd  = x86_fresh_lbl(mut buf, "open_cpd")
+    let l_f0   = x86_fresh_lbl(mut buf, "open_f0")
+    let l_f1   = x86_fresh_lbl(mut buf, "open_f1")
+    let l_f2   = x86_fresh_lbl(mut buf, "open_f2")
+    let l_fok  = x86_fresh_lbl(mut buf, "open_fok")
+    ; 1. Normative precondition traps BEFORE stack probe or reading path
+    ;    (a) s(n) < 0 -> trap (bad_open_len)
+    x86_cmp_ri(mut buf, x86_rsi(), 0)
+    x86_jcc_lbl(mut buf, x86_cc_l(), l_trap)
+    ;    (b) u32(flags) > 2 -> trap (bad_open_flags)
+    x86_mov_r32_r32(mut buf, x86_r8(), x86_rdx())
+    x86_cmp_ri(mut buf, x86_r8(), 2)
+    x86_jcc_lbl(mut buf, x86_cc_a(), l_trap)
+    ;    (c) u32(mode) != 0 -> trap (bad_open_mode)
+    x86_mov_r32_r32(mut buf, x86_r9(), x86_rcx())
+    x86_test_rr(mut buf, x86_r9(), x86_r9())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_trap)
+    ; 2. Empty path (n == 0) returns -1 without touching path
+    x86_test_rr(mut buf, x86_rsi(), x86_rsi())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
+    ; 3. Non-empty path checks (NULL or > 4095 returns -1)
+    x86_test_rr(mut buf, x86_rdi(), x86_rdi())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
+    x86_cmp_ri(mut buf, x86_rsi(), 4095)
+    x86_jcc_lbl(mut buf, x86_cc_g(), l_bad)
     ; Stack probe / reserve 4112 bytes for NUL-terminated path copy
     x86_sub_ri(mut buf, x86_rsp(), 4096)
     x86_mov_r64_imm(mut buf, x86_rax(), 0)
     x86_mov_mr64(mut buf, x86_rsp(), 0, x86_rax())
     x86_sub_ri(mut buf, x86_rsp(), 16)
-    let l_bad = x86_fresh_lbl(mut buf, "open_bad")
-    let l_cp  = x86_fresh_lbl(mut buf, "open_cp")
-    let l_cpd = x86_fresh_lbl(mut buf, "open_cpd")
-    let l_f0  = x86_fresh_lbl(mut buf, "open_f0")
-    let l_f1  = x86_fresh_lbl(mut buf, "open_f1")
-    let l_f2  = x86_fresh_lbl(mut buf, "open_f2")
-    let l_fok = x86_fresh_lbl(mut buf, "open_fok")
-    ; Validate path != 0, 0 < n < 4096, mode == 0
-    x86_test_rr(mut buf, x86_rdi(), x86_rdi())
-    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
-    x86_cmp_ri(mut buf, x86_rsi(), 0)
-    x86_jcc_lbl(mut buf, x86_cc_le(), l_bad)
-    x86_cmp_ri(mut buf, x86_rsi(), 4095)
-    x86_jcc_lbl(mut buf, x86_cc_g(), l_bad)
-    x86_movsx_r64_r32(mut buf, x86_r9(), x86_rcx())
-    x86_test_rr(mut buf, x86_r9(), x86_r9())
-    x86_jcc_lbl(mut buf, x86_cc_ne(), l_bad)
-    ; Save flags in r8
-    x86_movsx_r64_r32(mut buf, x86_r8(), x86_rdx())
     ; Byte copy loop checking for embedded NUL (rdi=src, r10=dst, rcx=remaining)
     x86_mov_rr(mut buf, x86_rcx(), x86_rsi())
     x86_mov_rr(mut buf, x86_r10(), x86_rsp())
@@ -4090,14 +4102,14 @@ def x86_emit_sys_stub(kind : String, base_off : Nat) → X86Buf {
     x86_bind_lbl(mut buf, l_cpd)
     x86_mov_r64_imm(mut buf, x86_rax(), 0)
     x86_mov_mr8(mut buf, x86_r10(), 0, x86_rax())
-    ; Translate portable flags {0, 1, 2} to Linux O_* flags; reject anything else
+    ; Translate portable flags {0, 1, 2} to Linux O_* flags
     x86_cmp_ri(mut buf, x86_r8(), 0)
     x86_jcc_lbl(mut buf, x86_cc_e(), l_f0)
     x86_cmp_ri(mut buf, x86_r8(), 1)
     x86_jcc_lbl(mut buf, x86_cc_e(), l_f1)
     x86_cmp_ri(mut buf, x86_r8(), 2)
     x86_jcc_lbl(mut buf, x86_cc_e(), l_f2)
-    x86_jmp_lbl(mut buf, l_bad)
+    x86_jmp_lbl(mut buf, l_trap)
     x86_bind_lbl(mut buf, l_f0)
     x86_mov_r64_imm(mut buf, x86_rdx(), 0)    ; O_RDONLY
     x86_jmp_lbl(mut buf, l_fok)
@@ -4119,6 +4131,8 @@ def x86_emit_sys_stub(kind : String, base_off : Nat) → X86Buf {
     x86_mov_r64_imm(mut buf, x86_rax(), ir_wrap_bits(64, 0 - 1))
     x86_leave(mut buf)
     x86_ret(mut buf)
+    x86_bind_lbl(mut buf, l_trap)
+    x86_ud2(mut buf)
   } else if kind == "map" {
     ; (n: i64 in rdi) -> ptr (or 0 on failure)
     let l_fail = x86_fresh_lbl(mut buf, "map_fail")

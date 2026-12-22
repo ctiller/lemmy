@@ -255,7 +255,7 @@ def chk_cpu_prog(banner : String) → IrModule {
   }
   let g_path = GlobalDecl {
     name := "@bad_path", ty := CoreType.Array(4, CoreType.I8), writable := false, align_opt := 1,
-    init_val := Val.Agg([Val.Bits(8, 116), Val.Bits(8, 101), Val.Bits(8, 115), Val.Bits(8, 116)]),
+    init_val := Val.Agg([Val.Bits(8, 116), Val.Bits(8, 0), Val.Bits(8, 115), Val.Bits(8, 116)]),
     sym_refs := []
   }
   let ext_write = ExternDecl {
@@ -355,10 +355,10 @@ def chk_cpu_prog(banner : String) → IrModule {
           Instr.Call(["%p1", "%p2"], "@pair_op", [Operand.Lit(CoreType.I64, Val.Bits(64, 20)), Operand.Lit(CoreType.I64, Val.Bits(64, 12))]),
           Instr.IntBin("%ps", IntBinOp.Add, CoreType.I64, Operand.Local("%p1"), Operand.Local("%p2")),
           Instr.ICmp("%ok6", CmpPred.Eq, CoreType.I64, Operand.Local("%ps"), Operand.Lit(CoreType.I64, Val.Bits(64, 40))),
-          ; open rejects flags=3, mode=420, and NULL path with -1 (no SIGSEGV!)
+          ; open with valid flags/mode returns -1 (no trap, no SIGSEGV) on embedded NUL, n==0 with NULL path, and NULL path
           Instr.Addr("%bp", "@bad_path"),
-          Instr.Call(["%bf1"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 3)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
-          Instr.Call(["%bf2"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 420))]),
+          Instr.Call(["%bf1"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.Call(["%bf2"], "@sys_open", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0)), Operand.Lit(CoreType.I64, Val.Bits(64, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
           Instr.Call(["%bf3"], "@sys_open", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0)), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
           Instr.ICmp("%ok7a", CmpPred.Slt, CoreType.I32, Operand.Local("%bf1"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
           Instr.ICmp("%ok7b", CmpPred.Slt, CoreType.I32, Operand.Local("%bf2"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
@@ -1125,7 +1125,59 @@ def chk_adv_regression_prog() → IrModule {
   }
 }
 
+; ---- §1.6 extern "open" precondition trap probes (bad_open_len / bad_open_flags / bad_open_mode) ----
+def chk_open_trap_prog(n_bits : Nat, fl_bits : Nat, md_bits : Nat) → IrModule {
+  let ext_open = ExternDecl {
+    name := "@sys_open", is_c := false, extern_sym := "open",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 },
+               Param { name := "%fl", ty := CoreType.I32 }, Param { name := "%md", ty := CoreType.I32 }],
+    results := [CoreType.I32]
+  }
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        ; Pass NULL path to prove trap triggers BEFORE dereferencing path!
+        Instr.Call(["%fd"], "@sys_open", [
+          Operand.Lit(CoreType.Ptr, Val.Bits(64, 0)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, n_bits)),
+          Operand.Lit(CoreType.I32, Val.Bits(32, fl_bits)),
+          Operand.Lit(CoreType.I32, Val.Bits(32, md_bits))
+        ])
+      ],
+      term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 0))])
+    }]
+  }
+  make_ir_module(CoreProgram { globals := [], fns := [fn_main], externs := [ext_open], arch_defs := [] })
+}
+
 ; ---- Artifact emitters for external tool checks ----
+def chk_emit_x86_open_trap_len() → CompileResult {
+  compile_module(chk_open_trap_prog(18446744073709551615, 0, 0), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_x86_open_trap_fl3() → CompileResult {
+  compile_module(chk_open_trap_prog(4, 3, 0), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_x86_open_trap_flneg() → CompileResult {
+  compile_module(chk_open_trap_prog(4, 4294967295, 0), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_x86_open_trap_mode() → CompileResult {
+  compile_module(chk_open_trap_prog(4, 0, 420), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_a64_open_trap_len() → CompileResult {
+  compile_module(chk_open_trap_prog(18446744073709551615, 0, 0), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_a64_open_trap_fl3() → CompileResult {
+  compile_module(chk_open_trap_prog(4, 3, 0), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_a64_open_trap_flneg() → CompileResult {
+  compile_module(chk_open_trap_prog(4, 4294967295, 0), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_a64_open_trap_mode() → CompileResult {
+  compile_module(chk_open_trap_prog(4, 0, 420), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+}
 def chk_emit_x86_cc() → CompileResult {
   compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
 }
@@ -1204,6 +1256,14 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/a64_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_cc());
   snprintf(p, sizeof(p), "%s/a64_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_ld());
   snprintf(p, sizeof(p), "%s/a64_adv.o", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_a64_adv());
+  snprintf(p, sizeof(p), "%s/x86_open_len.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_len());
+  snprintf(p, sizeof(p), "%s/x86_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_fl3());
+  snprintf(p, sizeof(p), "%s/x86_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_flneg());
+  snprintf(p, sizeof(p), "%s/x86_open_mode.o", argv[1]);  write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_mode());
+  snprintf(p, sizeof(p), "%s/a64_open_len.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_len());
+  snprintf(p, sizeof(p), "%s/a64_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_fl3());
+  snprintf(p, sizeof(p), "%s/a64_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_flneg());
+  snprintf(p, sizeof(p), "%s/a64_open_mode.o", argv[1]);  write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_mode());
   snprintf(p, sizeof(p), "%s/saxpy.spv", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_spv());
   snprintf(p, sizeof(p), "%s/saxpy.wgsl", argv[1]);    write_compile_ok(p, lem_fn_chk_emit_wgsl());
   return 0;
@@ -1269,6 +1329,19 @@ if [ "$RC_XADV" -ne 42 ]; then
 fi
 echo "  x86_64 adversarial regression suite (O2 cross-block/overlap/order/i128-switch/sat-cvt/exact-FMA/vec-FP): exit=42"
 
+for tcase in len fl3 flneg mode; do
+  ld "$TMPDIR/x86_open_${tcase}.o" -o "$TMPDIR/prog_x86_open_${tcase}"
+  set +e
+  (ulimit -c 0; "$TMPDIR/prog_x86_open_${tcase}") >/dev/null 2>&1
+  RC_TRAP=$?
+  set -e
+  if [ "$RC_TRAP" -ne 132 ]; then
+    echo "FAIL: x86_64 open trap ($tcase) rc=$RC_TRAP (expected 132 = SIGILL/ud2)" >&2
+    exit 1
+  fi
+done
+echo "  x86_64 §1.6 extern \"open\" traps (bad_open_len/bad_open_flags[3,-1]/bad_open_mode): all SIGILL(132) before NULL path read"
+
 echo "[5/7] Verifying Aarch64 ELF64 structure, disassembly, and optional qemu-aarch64 execution..."
 readelf -h "$TMPDIR/a64_cc.o" | grep -q "AArch64"
 readelf -S "$TMPDIR/a64_cc.o" | grep -q "\.rela\.text"
@@ -1318,6 +1391,18 @@ if [ -n "$LLD_BIN" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
     exit 1
   fi
   echo "  AArch64 adversarial regression suite under qemu-aarch64: exit=42"
+  for tcase in len fl3 flneg mode; do
+    "$LLD_BIN" -static "$TMPDIR/a64_open_${tcase}.o" -o "$TMPDIR/prog_a64_open_${tcase}"
+    set +e
+    (ulimit -c 0; qemu-aarch64 "$TMPDIR/prog_a64_open_${tcase}") >/dev/null 2>&1
+    RC_TRAP=$?
+    set -e
+    if [ "$RC_TRAP" -ne 133 ]; then
+      echo "FAIL: qemu-aarch64 open trap ($tcase) rc=$RC_TRAP (expected 133 = SIGTRAP/brk)" >&2
+      exit 1
+    fi
+  done
+  echo "  AArch64 §1.6 extern \"open\" traps under qemu-aarch64 (bad_open_len/bad_open_flags[3,-1]/bad_open_mode): all SIGTRAP(133) before NULL path read"
 fi
 
 echo "[6/7] Verifying SPIR-V 1.3 binary structure (and spirv-val if installed)..."
