@@ -1406,11 +1406,12 @@ iteration target.
 `shell-types.lemmy1`, `shell-literals.lemmy1`, `shell-select.lemmy1`,
 `shell-casts.lemmy1`, and `shell-control.lemmy1` lower
 a file syntax forest to
-Core functions for loop-free integer shells. Supported types are `i1`, `i8`,
+Core functions for scalar integer shells. Supported types are `i1`, `i8`,
 `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
-local's value. Every path ends in an explicit `return` of the declared result
-type. Parenthesized names, types, call expressions and callees work.
+local's value. Function fallthrough is rejected; returning paths use an explicit
+`return` of the declared result type. Parenthesized names, types, call expressions
+and callees work.
 
 Typed scalar operands support wrapping `+`, `-`, `*`, bitwise `&`, `|`, `^`,
 masked shifts `<<m`, `>>um`, `>>sm`, and comparisons `==`, `≠`, `<u`, `≤u`,
@@ -1452,6 +1453,14 @@ Statements after an unconditional return or an if whose arms both return remain
 unsupported. Both arms are checked even for constant conditions, and their
 calls participate in the totality walk.
 
+Ordinary `while` loops lower to a header, body, and exit with mutable block
+parameters. The `i1` condition is evaluated at the header on every iteration.
+`break` and `continue` target the nearest enclosing loop, discarding inner
+locals on the transfer edge. Bodies can return early, and their locals leave
+scope at the end of each iteration. Statements following an unconditional
+transfer remain unsupported. Invariants and decreases clauses require proof
+elaboration and are rejected; even constant-false bodies are checked.
+
 Integer literals get their width from the declared return type, a local type
 annotation, an assignment destination, a call parameter, or a typed operand in
 the same expression. Type equalities are collected before emission, so the
@@ -1471,9 +1480,10 @@ references. Arguments evaluate left to right, including nested calls, and must
 match the callee's parameter types and arity. Generated register names do not
 depend on source names. Call results remain independent snapshots when copied
 or assigned. Calls whose results are unused still execute. Ordinary recursion
-is accepted; a `total` shell requires an acyclic transitive call graph in this
-loop-free subset. This includes unannotated callees and unused call results.
-Unrelated recursive components do not prevent a total shell from lowering.
+and loops are accepted; a `total` shell requires a loop-free, acyclic
+transitive call graph until termination proofs are supported. This includes
+unannotated callees and unused call results. Unrelated recursive or looping
+components do not prevent a total shell from lowering.
 
 `@shell.file(kinds, spans, text, roots, item_count, nodes, node_count, parts,
  bindings, binding_capacity, bytes, byte_capacity, values, value_capacity,
@@ -1491,7 +1501,7 @@ name bytes and are linear in their respective table sizes.
 
 Each expression row holds a typed SSA result, a parent/cursor continuation,
 a type-equivalence parent, and a separate `ShellControl` continuation for
-block/if nodes. Type representatives use path compression.
+block/if/while nodes. Type representatives use path compression.
 Nested expressions and statement blocks use these rows as explicit stacks
 during constraint collection and emission. Block frames retain the incoming
 binding count; leaving a scope drops its binding suffix. Function rows hold the
@@ -1509,15 +1519,16 @@ variable names,
 omitted effect rows (the specified `/ {}` default), and no static parameters or
 contracts. Literal and wildcard binding patterns, non-scalar literals,
 division/remainder, unmasked shifts, floating operations, implicit conversions,
-loops, heap values, mutable parameters/arguments, indirect calls, shadowing,
+`for` loops, heap values, mutable parameters/arguments, indirect calls, shadowing,
 and evidence elaboration remain unsupported. Explicit effect rows currently
 encounter the existing signature-partition ambiguity; contextual `mut` arguments
 retain their recorded parse ambiguity as well. None of these constructs
 is silently erased. Export/entry-point policy is not invented here: the demands
 invoke the emitted symbols from explicit Core test wrappers.
 
-The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand) and
-[branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand) declare
+The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand),
+[branch demands](../../lemmyi/check/bootstrap_lemmy2_branches.demand) and
+[loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand) declare
 `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
 `byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`

@@ -211,7 +211,8 @@ e:
   return()
 }
 
-fn @shell.start_branch(%context : ptr, %id : iptr) → (iptr) {
+fn @shell.start_condition(%context : ptr, %id : iptr,
+  %yes : iptr, %no : iptr) → (iptr) {
 e:
   %ctx = elemptr [1 × ShellBody], %context, 0
   let %kinds_p : ptr = %ctx.kinds
@@ -254,8 +255,6 @@ e:
   call @shell.write(%output, %branch, 3)
   call @shell.write_value(%output, %value)
   call @shell.write(%output, %comma, 2)
-  let %yes : iptr = (%id * 3)
-  let %no : iptr = (%yes + 1)
   call @shell.block_target(%context, %yes, false)
   call @shell.write(%output, %comma, 2)
   call @shell.block_target(%context, %no, false)
@@ -278,7 +277,48 @@ e:
   return(true)
 }
 
-; Blocks consume statement lists; if frames resume after each child. A single
+; A loop transfer targets the nearest enclosing while. Its edge carries only
+; the bindings alive at loop entry; inner locals are discarded on that edge.
+fn @shell.loop_transfer(%context : ptr, %parent : iptr, %is_break : i1) → (iptr) {
+e:
+  %ctx = elemptr [1 × ShellBody], %context, 0
+  let %nodes_p : ptr = %ctx.nodes
+  let %values_p : ptr = %ctx.values
+  let %used_p : ptr = %ctx.used
+  %nodes = load ptr, %nodes_p
+  %values = load ptr, %values_p
+  %used = load ptr, %used_p
+  slot %cursor : iptr = %parent
+  while true {
+    %current = load iptr, %cursor
+    if (%current == 0) { return(7) }
+    let %id : iptr = (%current - 1)
+    %node = elemptr [1 × ExpressionNode], %nodes, %id
+    let %family_p : ptr = %node.family
+    let %kind_p : ptr = %node.kind
+    %family = load iptr, %family_p
+    %kind = load iptr, %kind_p
+    %storage = call @shell.control(%values, %id)
+    %frame = elemptr [1 × ShellControl], %storage, 0
+    if ((%family == 9) & (%kind == 5)) {
+      let %scope_p : ptr = %frame.bindings
+      %scope = load iptr, %scope_p
+      %saved = load iptr, %used
+      store iptr %scope, %used
+      let %header : iptr = (%id * 3)
+      let %exit : iptr = (%header + 2)
+      %label = select i1 %is_break, iptr %exit, %header
+      call @shell.jump_to(%context, %label)
+      store iptr %saved, %used
+      return(0)
+    }
+    let %parent_p : ptr = %frame.parent
+    %next = load iptr, %parent_p
+    *%cursor = %next
+  }
+}
+
+; Blocks consume statement lists; if/while frames resume after children. A single
 ; falls-through flag reports a child's result without recursive native calls.
 ; Every reachable leaf must return, and statements after a terminating child
 ; remain unsupported rather than being silently omitted.
@@ -343,11 +383,18 @@ e:
       %statement_family = load iptr, %statement_family_p
       if (%statement_family ≠ 9) { return(7) }
       %frame.next = (%next + 1)
-      if (%statement_kind == 4) {
+      if ((%statement_kind == 4) | (%statement_kind == 5)) {
         %branch_bindings = load iptr, %used
         %branch_started = call @shell.push_control(%values, %statement, %current, %branch_bindings)
         if (!%branch_started) { return(7) }
         *%cursor = %statement
+        continue
+      }
+      if ((%statement_kind == 11) | (%statement_kind == 12)) {
+        let %is_break : i1 = (%statement_kind == 11)
+        %transfer_status = call @shell.loop_transfer(%context, %current, %is_break)
+        if (%transfer_status ≠ 0) { return(%transfer_status) }
+        *%falls = 0
         continue
       }
       if (((%statement_kind ≠ 1) & (%statement_kind ≠ 2)) &
@@ -357,12 +404,42 @@ e:
       if (%returned) { *%falls = 0 }
       continue
     }
-    if ((%family ≠ 9) | (%kind ≠ 4)) { return(7) }
+    if (%family ≠ 9) { return(7) }
+    if (%kind == 5) {
+      let %header_label : iptr = (%id * 3)
+      let %body_label : iptr = (%header_label + 1)
+      let %exit_label : iptr = (%header_label + 2)
+      if (%next == -1) {
+        ; Proof clauses require elaboration; never silently erase them.
+        %invariant = call @shell.component(%nodes, %parts, %id, 9)
+        %decreases = call @shell.component(%nodes, %parts, %id, 10)
+        if ((%invariant ≠ 0) | (%decreases ≠ 0)) { return(7) }
+        call @shell.jump_to(%context, %header_label)
+        call @shell.block_target(%context, %header_label, true)
+        %condition_status = call @shell.start_condition(%context, %id, %body_label, %exit_label)
+        if (%condition_status ≠ 0) { return(%condition_status) }
+        %body_edge = call @shell.component(%nodes, %parts, %id, 7)
+        %body_child = call @shell.child(%parts, %body_edge)
+        %body_started = call @shell.push_control(%values, %body_child, %current, %scope)
+        if (!%body_started) { return(7) }
+        %frame.next = 0
+        *%cursor = %body_child
+        *%falls = 1
+        continue
+      }
+      if (%fallthrough ≠ 0) { call @shell.jump_to(%context, %header_label) }
+      call @shell.block_target(%context, %exit_label, true)
+      *%falls = 1
+      store iptr %scope, %used
+      *%cursor = %parent
+      continue
+    }
+    if (%kind ≠ 4) { return(7) }
     let %yes_label : iptr = (%id * 3)
     let %no_label : iptr = (%yes_label + 1)
     let %join_label : iptr = (%yes_label + 2)
     if (%next == -1) {
-      %branch_status = call @shell.start_branch(%context, %id)
+      %branch_status = call @shell.start_condition(%context, %id, %yes_label, %no_label)
       if (%branch_status ≠ 0) { return(%branch_status) }
       %then_edge = call @shell.component(%nodes, %parts, %id, 7)
       %then_child = call @shell.child(%parts, %then_edge)
