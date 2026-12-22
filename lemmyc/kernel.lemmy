@@ -1,0 +1,3068 @@
+; Self-hosted Lean-4 CIC kernel verifier (lemmyk) for LMEV v1 proof artifacts.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+; Expects lemmyc/evidence.lemmy definitions in scope.
+
+; ============================================================================
+; 1. Public Result Types and Kernel State Structures
+; ============================================================================
+
+enum KernelVerifyOk {
+  Proved(stmt_hash : List[Nat], axioms_used : List[String])
+  Fuzzed(rec : EvFuzzRecord)
+}
+
+enum KernelVerifyResult {
+  KOk(ok : KernelVerifyOk)
+  KErr(code : Int, msg : String)
+}
+
+type KernelLocalDecl {
+  id  : Nat
+  ty  : Nat
+  val : Option[Nat]
+}
+
+type KernelRecRule {
+  ctor_name  : String
+  num_fields : Nat
+  rhs_id     : Nat
+}
+
+enum KernelEnvEntry {
+  EAxiom(name : String, lparams : List[String], ty : Nat)
+  EDef(name : String, lparams : List[String], ty : Nat, val : Nat, red : Nat, height : Nat)
+  EThm(name : String, lparams : List[String], ty : Nat, val : Nat)
+  EInduct(name : String, lparams : List[String], ty : Nat, num_params : Nat, num_indices : Nat, ctor_names : List[String], is_rec : Bool, sort_lvl : Nat)
+  ECtor(name : String, lparams : List[String], ty : Nat, induct_name : String, ctor_idx : Nat, num_params : Nat, num_fields : Nat)
+  ERec(name : String, lparams : List[String], ty : Nat, induct_name : String, num_params : Nat, num_indices : Nat, num_motives : Nat, num_minors : Nat, k_flag : Bool, rules : List[KernelRecRule])
+  EQuot(name : String, lparams : List[String], ty : Nat, quot_kind : Nat)
+}
+
+type KernelState {
+  strings       : List[String]
+  str_map       : Map[String, Nat]
+  levels        : List[EvDagLevel]
+  lvl_map       : Map[EvDagLevel, Nat]
+  exprs         : List[EvDagExpr]
+  expr_map      : Map[EvDagExpr, Nat]
+  expr_lbr      : List[Nat]
+  expr_hf       : List[Bool]
+  env           : Map[String, KernelEnvEntry]
+  lctx          : List[KernelLocalDecl]
+  next_fvar     : Nat
+  cur_lparams   : List[String]
+  pending_ind   : String
+  pending_ctors : List[String]
+  pending_cidx  : Nat
+  steps         : Nat
+  step_limit    : Nat
+  type_cache    : Map[Nat, Nat]
+  axioms_used   : List[String]
+  err_code      : Int
+  err_msg       : String
+}
+
+def k_has_err(st : KernelState) → Bool {
+  st.err_code ≠ 0
+}
+
+def k_fail(mut st : KernelState, code : Int, msg : String) → Unit {
+  if st.err_code == 0 {
+    st.err_code = code
+    st.err_msg = msg
+  }
+}
+
+def k_tick(mut st : KernelState) → Bool {
+  if st.err_code ≠ 0 { return false }
+  if st.steps ≥ st.step_limit {
+    k_fail(mut st, -2, "kernel step budget exceeded")
+    return false
+  }
+  st.steps = st.steps + 1
+  true
+}
+
+; ============================================================================
+; 2. Hash-Consed DAG Interning Helpers on KernelState
+; ============================================================================
+
+def k_intern_str(mut st : KernelState, s : String) → Nat {
+  match Map.lookup(st.str_map, s) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = st.strings.length
+      st.strings = st.strings ++ [s]
+      st.str_map = Map.insert(st.str_map, s, id)
+      id
+    }
+  }
+}
+
+def k_intern_lvl(mut st : KernelState, dl : EvDagLevel) → Nat {
+  match Map.lookup(st.lvl_map, dl) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = st.levels.length
+      st.levels = st.levels ++ [dl]
+      st.lvl_map = Map.insert(st.lvl_map, dl, id)
+      id
+    }
+  }
+}
+
+def k_max_nat(a : Nat, b : Nat) → Nat {
+  if a ≥ b then a else b
+}
+
+def k_sub1(n : Nat) → Nat {
+  if n > 0 then n - 1 else 0
+}
+
+def k_calc_expr_meta(lbrs : List[Nat], hfs : List[Bool], de : EvDagExpr) → (Nat × Bool) {
+  match de {
+    EvDagExpr.DagBVar(idx)              ⇒ (idx + 1, false)
+    EvDagExpr.DagFVar(_)                ⇒ (0, true)
+    EvDagExpr.DagSort(_)                ⇒ (0, false)
+    EvDagExpr.DagConst(_, _)            ⇒ (0, false)
+    EvDagExpr.DagApp(f, a)              ⇒ (k_max_nat(lbrs[f], lbrs[a]), hfs[f] ∨ hfs[a])
+    EvDagExpr.DagLam(_, _, ty, body)    ⇒ (k_max_nat(lbrs[ty], k_sub1(lbrs[body])), hfs[ty] ∨ hfs[body])
+    EvDagExpr.DagForallE(_, _, ty, body)⇒ (k_max_nat(lbrs[ty], k_sub1(lbrs[body])), hfs[ty] ∨ hfs[body])
+    EvDagExpr.DagLetE(_, ty, val, body) ⇒ (k_max_nat(lbrs[ty], k_max_nat(lbrs[val], k_sub1(lbrs[body]))), hfs[ty] ∨ hfs[val] ∨ hfs[body])
+    EvDagExpr.DagLitNat(_)              ⇒ (0, false)
+    EvDagExpr.DagLitStr(_)              ⇒ (0, false)
+    EvDagExpr.DagProj(_, _, s)          ⇒ (lbrs[s], hfs[s])
+  }
+}
+
+def k_intern_expr(mut st : KernelState, de : EvDagExpr) → Nat {
+  match Map.lookup(st.expr_map, de) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = st.exprs.length
+      let meta = k_calc_expr_meta(st.expr_lbr, st.expr_hf, de)
+      st.exprs = st.exprs ++ [de]
+      st.expr_lbr = st.expr_lbr ++ [meta.1]
+      st.expr_hf = st.expr_hf ++ [meta.2]
+      st.expr_map = Map.insert(st.expr_map, de, id)
+      id
+    }
+  }
+}
+
+def k_mk_bvar(mut st : KernelState, idx : Nat) → Nat {
+  k_intern_expr(mut st, EvDagExpr.DagBVar(idx))
+}
+
+def k_mk_fvar(mut st : KernelState, id : Nat) → Nat {
+  k_intern_expr(mut st, EvDagExpr.DagFVar(id))
+}
+
+def k_mk_sort(mut st : KernelState, lid : Nat) → Nat {
+  k_intern_expr(mut st, EvDagExpr.DagSort(lid))
+}
+
+def k_mk_const(mut st : KernelState, name : String, lids : List[Nat]) → Nat {
+  let sid = k_intern_str(mut st, name)
+  k_intern_expr(mut st, EvDagExpr.DagConst(sid, lids))
+}
+
+def k_mk_app(mut st : KernelState, f : Nat, a : Nat) → Nat {
+  k_intern_expr(mut st, EvDagExpr.DagApp(f, a))
+}
+
+def k_mk_apps(mut st : KernelState, f : Nat, args : List[Nat]) → Nat {
+  var cur : Nat = f
+  for a in args {
+    cur = k_mk_app(mut st, cur, a)
+  }
+  cur
+}
+
+def k_mk_lam(mut st : KernelState, name : String, bi : Nat, ty : Nat, body : Nat) → Nat {
+  let sid = k_intern_str(mut st, name)
+  k_intern_expr(mut st, EvDagExpr.DagLam(sid, bi, ty, body))
+}
+
+def k_mk_forall(mut st : KernelState, name : String, bi : Nat, ty : Nat, body : Nat) → Nat {
+  let sid = k_intern_str(mut st, name)
+  k_intern_expr(mut st, EvDagExpr.DagForallE(sid, bi, ty, body))
+}
+
+def k_mk_let(mut st : KernelState, name : String, ty : Nat, val : Nat, body : Nat) → Nat {
+  let sid = k_intern_str(mut st, name)
+  k_intern_expr(mut st, EvDagExpr.DagLetE(sid, ty, val, body))
+}
+
+def k_mk_proj(mut st : KernelState, tn : String, idx : Nat, s : Nat) → Nat {
+  let sid = k_intern_str(mut st, tn)
+  k_intern_expr(mut st, EvDagExpr.DagProj(sid, idx, s))
+}
+
+def k_push_local(mut st : KernelState, ty : Nat, val : Option[Nat]) → Nat {
+  let id = st.next_fvar
+  st.next_fvar = id + 1
+  st.lctx = st.lctx ++ [KernelLocalDecl { id := id, ty := ty, val := val }]
+  id
+}
+
+def k_pop_local(mut st : KernelState) → Unit {
+  if st.lctx.length > 0 {
+    st.lctx = st.lctx.slice(0, st.lctx.length - 1)
+  }
+}
+
+def k_lookup_local(st : KernelState, fv_id : Nat) → Option[KernelLocalDecl] {
+  let n = st.lctx.length
+  for k in 0 .. n {
+    let idx = (n - 1) - k
+    let d = st.lctx[idx]
+    if d.id == fv_id { return some(d) }
+  }
+  none
+}
+
+def k_state_from_dag(dag : EvDagCicArtifact) → KernelState {
+  var smap : Map[String, Nat] = Map.empty[String, Nat]
+  for i in 0 .. dag.strings.length {
+    if ¬Map.contains(smap, dag.strings[i]) {
+      smap = Map.insert(smap, dag.strings[i], i)
+    }
+  }
+  var lmap : Map[EvDagLevel, Nat] = Map.empty[EvDagLevel, Nat]
+  for i in 0 .. dag.levels.length {
+    if ¬Map.contains(lmap, dag.levels[i]) {
+      lmap = Map.insert(lmap, dag.levels[i], i)
+    }
+  }
+  var emap : Map[EvDagExpr, Nat] = Map.empty[EvDagExpr, Nat]
+  var elbr : List[Nat] = []
+  var ehf : List[Bool] = []
+  for i in 0 .. dag.exprs.length {
+    let de = dag.exprs[i]
+    let meta = k_calc_expr_meta(elbr, ehf, de)
+    elbr = elbr ++ [meta.1]
+    ehf = ehf ++ [meta.2]
+    if ¬Map.contains(emap, de) {
+      emap = Map.insert(emap, de, i)
+    }
+  }
+  KernelState {
+    strings       := dag.strings,
+    str_map       := smap,
+    levels        := dag.levels,
+    lvl_map       := lmap,
+    exprs         := dag.exprs,
+    expr_map      := emap,
+    expr_lbr      := elbr,
+    expr_hf       := ehf,
+    env           := Map.empty[String, KernelEnvEntry],
+    lctx          := [],
+    next_fvar     := 1,
+    cur_lparams   := [],
+    pending_ind   := "",
+    pending_ctors := [],
+    pending_cidx  := 0,
+    steps         := 0,
+    step_limit    := 4194304,
+    type_cache    := Map.empty[Nat, Nat],
+    axioms_used   := [],
+    err_code      := 0,
+    err_msg       := ""
+  }
+}
+
+; ============================================================================
+; 3. Complete Lean-4 Universe Level Algebra (Normalization, Leq, Eq, Subst)
+; ============================================================================
+
+def k_lvl_to_tree(st : KernelState, lid : Nat, fuel : Nat) → CicLevel
+  decreases fuel
+{
+  if fuel == 0 { return CicLevel.Zero }
+  match st.levels[lid] {
+    EvDagLevel.DagZero       ⇒ CicLevel.Zero
+    EvDagLevel.DagSucc(a)    ⇒ CicLevel.Succ(k_lvl_to_tree(st, a, fuel - 1))
+    EvDagLevel.DagMax(a, b)  ⇒ cic_level_norm_max(k_lvl_to_tree(st, a, fuel - 1), k_lvl_to_tree(st, b, fuel - 1))
+    EvDagLevel.DagIMax(a, b) ⇒ cic_level_norm_imax(k_lvl_to_tree(st, a, fuel - 1), k_lvl_to_tree(st, b, fuel - 1))
+    EvDagLevel.DagParam(ns)  ⇒ CicLevel.Param(st.strings[ns])
+  }
+}
+
+def k_tree_to_lvl(mut st : KernelState, l : CicLevel) → Nat {
+  match l {
+    CicLevel.Zero       ⇒ k_intern_lvl(mut st, EvDagLevel.DagZero)
+    CicLevel.Succ(a)    ⇒ {
+      let aid = k_tree_to_lvl(mut st, a)
+      k_intern_lvl(mut st, EvDagLevel.DagSucc(aid))
+    }
+    CicLevel.Max(a, b)  ⇒ {
+      let aid = k_tree_to_lvl(mut st, a)
+      let bid = k_tree_to_lvl(mut st, b)
+      k_intern_lvl(mut st, EvDagLevel.DagMax(aid, bid))
+    }
+    CicLevel.IMax(a, b) ⇒ {
+      let aid = k_tree_to_lvl(mut st, a)
+      let bid = k_tree_to_lvl(mut st, b)
+      k_intern_lvl(mut st, EvDagLevel.DagIMax(aid, bid))
+    }
+    CicLevel.Param(p)   ⇒ {
+      let sid = k_intern_str(mut st, p)
+      k_intern_lvl(mut st, EvDagLevel.DagParam(sid))
+    }
+  }
+}
+
+def kl_subst_one(l : CicLevel, pname : String, repl : CicLevel) → CicLevel {
+  match l {
+    CicLevel.Zero       ⇒ CicLevel.Zero
+    CicLevel.Succ(a)    ⇒ CicLevel.Succ(kl_subst_one(a, pname, repl))
+    CicLevel.Max(a, b)  ⇒ cic_level_norm_max(kl_subst_one(a, pname, repl), kl_subst_one(b, pname, repl))
+    CicLevel.IMax(a, b) ⇒ cic_level_norm_imax(kl_subst_one(a, pname, repl), kl_subst_one(b, pname, repl))
+    CicLevel.Param(p)   ⇒ if p == pname then repl else CicLevel.Param(p)
+  }
+}
+
+def kl_find_imax_param(l : CicLevel) → Option[String] {
+  match l {
+    CicLevel.Zero       ⇒ none
+    CicLevel.Succ(a)    ⇒ kl_find_imax_param(a)
+    CicLevel.Max(a, b)  ⇒
+      match kl_find_imax_param(a) {
+        some(p) ⇒ some(p)
+        none    ⇒ kl_find_imax_param(b)
+      }
+    CicLevel.IMax(a, b) ⇒
+      match b {
+        CicLevel.Param(p) ⇒ some(p)
+        _ ⇒
+          match kl_find_imax_param(b) {
+            some(p) ⇒ some(p)
+            none    ⇒ kl_find_imax_param(a)
+          }
+      }
+    CicLevel.Param(_)   ⇒ none
+  }
+}
+
+; Atom: base = none means Zero, base = some(p) means Param(p), offset = k.
+type KlAtom {
+  param  : Option[String]
+  offset : Nat
+}
+
+def kl_collect_atoms(l : CicLevel, add_off : Nat) → List[KlAtom] {
+  match l {
+    CicLevel.Zero       ⇒ [KlAtom { param := none, offset := add_off }]
+    CicLevel.Succ(a)    ⇒ kl_collect_atoms(a, add_off + 1)
+    CicLevel.Max(a, b)  ⇒ kl_collect_atoms(a, add_off) ++ kl_collect_atoms(b, add_off)
+    CicLevel.IMax(a, b) ⇒ kl_collect_atoms(a, add_off) ++ kl_collect_atoms(b, add_off)
+    CicLevel.Param(p)   ⇒ [KlAtom { param := some(p), offset := add_off }]
+  }
+}
+
+def kl_atom_leq_list(a : KlAtom, bs : List[KlAtom]) → Bool {
+  match a.param {
+    none ⇒ bs.any(fun (b : KlAtom) ⇒ a.offset ≤ b.offset)
+    some(p) ⇒ bs.any(fun (b : KlAtom) ⇒
+      match b.param {
+        some(q) ⇒ p == q ∧ a.offset ≤ b.offset
+        none    ⇒ false
+      })
+  }
+}
+
+def kl_leq_rec(a : CicLevel, b : CicLevel, fuel : Nat) → Bool
+  decreases fuel
+{
+  let na = cic_level_norm(a)
+  let nb = cic_level_norm(b)
+  if na == nb { return true }
+  match na {
+    CicLevel.Zero ⇒ return true
+    _ ⇒ ()
+  }
+  if fuel == 0 { return false }
+  let split_p = match kl_find_imax_param(na) {
+    some(p) ⇒ some(p)
+    none    ⇒ kl_find_imax_param(nb)
+  }
+  match split_p {
+    some(p) ⇒ {
+      let zero_ok = kl_leq_rec(kl_subst_one(na, p, CicLevel.Zero), kl_subst_one(nb, p, CicLevel.Zero), fuel - 1)
+      if ¬zero_ok { return false }
+      let succ_p = CicLevel.Succ(CicLevel.Param(p))
+      kl_leq_rec(kl_subst_one(na, p, succ_p), kl_subst_one(nb, p, succ_p), fuel - 1)
+    }
+    none ⇒ {
+      let as_atoms = kl_collect_atoms(na, 0)
+      let bs_atoms = kl_collect_atoms(nb, 0)
+      as_atoms.all(fun (at : KlAtom) ⇒ kl_atom_leq_list(at, bs_atoms))
+    }
+  }
+}
+
+def kl_leq(a : CicLevel, b : CicLevel) → Bool {
+  kl_leq_rec(a, b, 32)
+}
+
+def kl_eq(a : CicLevel, b : CicLevel) → Bool {
+  kl_leq(a, b) ∧ kl_leq(b, a)
+}
+
+def kl_is_zero(a : CicLevel) → Bool {
+  kl_leq(a, CicLevel.Zero)
+}
+
+def k_lvl_leq(st : KernelState, a : Nat, b : Nat) → Bool {
+  if a == b { return true }
+  kl_leq(k_lvl_to_tree(st, a, 256), k_lvl_to_tree(st, b, 256))
+}
+
+def k_lvl_eq(st : KernelState, a : Nat, b : Nat) → Bool {
+  if a == b { return true }
+  kl_eq(k_lvl_to_tree(st, a, 256), k_lvl_to_tree(st, b, 256))
+}
+
+def k_lvl_is_zero(st : KernelState, a : Nat) → Bool {
+  kl_is_zero(k_lvl_to_tree(st, a, 256))
+}
+
+def k_lvl_params_ok(st : KernelState, lid : Nat, allowed : List[String], fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return false }
+  match st.levels[lid] {
+    EvDagLevel.DagZero       ⇒ true
+    EvDagLevel.DagSucc(a)    ⇒ k_lvl_params_ok(st, a, allowed, fuel - 1)
+    EvDagLevel.DagMax(a, b)  ⇒ k_lvl_params_ok(st, a, allowed, fuel - 1) ∧ k_lvl_params_ok(st, b, allowed, fuel - 1)
+    EvDagLevel.DagIMax(a, b) ⇒ k_lvl_params_ok(st, a, allowed, fuel - 1) ∧ k_lvl_params_ok(st, b, allowed, fuel - 1)
+    EvDagLevel.DagParam(ns)  ⇒ st.strings[ns] ∈ allowed
+  }
+}
+
+def k_subst_lvl_rec(mut st : KernelState, lid : Nat, params : List[String], vals : List[Nat], fuel : Nat) → Nat
+  decreases fuel
+{
+  if params.length == 0 ∨ fuel == 0 { return lid }
+  match st.levels[lid] {
+    EvDagLevel.DagZero ⇒ lid
+    EvDagLevel.DagSucc(a) ⇒ {
+      let na = k_subst_lvl_rec(mut st, a, params, vals, fuel - 1)
+      if na == a then lid else k_intern_lvl(mut st, EvDagLevel.DagSucc(na))
+    }
+    EvDagLevel.DagMax(a, b) ⇒ {
+      let na = k_subst_lvl_rec(mut st, a, params, vals, fuel - 1)
+      let nb = k_subst_lvl_rec(mut st, b, params, vals, fuel - 1)
+      if na == a ∧ nb == b then lid else k_intern_lvl(mut st, EvDagLevel.DagMax(na, nb))
+    }
+    EvDagLevel.DagIMax(a, b) ⇒ {
+      let na = k_subst_lvl_rec(mut st, a, params, vals, fuel - 1)
+      let nb = k_subst_lvl_rec(mut st, b, params, vals, fuel - 1)
+      if na == a ∧ nb == b then lid else k_intern_lvl(mut st, EvDagLevel.DagIMax(na, nb))
+    }
+    EvDagLevel.DagParam(ns) ⇒ {
+      let p = st.strings[ns]
+      match ev_find_str_idx(params, p) {
+        some(i) ⇒ vals[i]
+        none    ⇒ lid
+      }
+    }
+  }
+}
+
+; ============================================================================
+; 4. De Bruijn Lifting, Instantiation, Abstraction, and Universe Substitution
+; ============================================================================
+
+def k_lift(mut st : KernelState, eid : Nat, cutoff : Nat, delta : Nat, fuel : Nat) → Nat
+  decreases fuel
+{
+  if delta == 0 ∨ fuel == 0 ∨ st.expr_lbr[eid] ≤ cutoff { return eid }
+  match st.exprs[eid] {
+    EvDagExpr.DagBVar(idx) ⇒
+      if idx ≥ cutoff then k_mk_bvar(mut st, idx + delta) else eid
+    EvDagExpr.DagFVar(_) ⇒ eid
+    EvDagExpr.DagSort(_) ⇒ eid
+    EvDagExpr.DagConst(_, _) ⇒ eid
+    EvDagExpr.DagApp(f, a) ⇒ {
+      let nf = k_lift(mut st, f, cutoff, delta, fuel - 1)
+      let na = k_lift(mut st, a, cutoff, delta, fuel - 1)
+      if nf == f ∧ na == a then eid else k_mk_app(mut st, nf, na)
+    }
+    EvDagExpr.DagLam(ns, bi, ty, body) ⇒ {
+      let nt = k_lift(mut st, ty, cutoff, delta, fuel - 1)
+      let nb = k_lift(mut st, body, cutoff + 1, delta, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLam(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagForallE(ns, bi, ty, body) ⇒ {
+      let nt = k_lift(mut st, ty, cutoff, delta, fuel - 1)
+      let nb = k_lift(mut st, body, cutoff + 1, delta, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagForallE(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagLetE(ns, ty, val, body) ⇒ {
+      let nt = k_lift(mut st, ty, cutoff, delta, fuel - 1)
+      let nv = k_lift(mut st, val, cutoff, delta, fuel - 1)
+      let nb = k_lift(mut st, body, cutoff + 1, delta, fuel - 1)
+      if nt == ty ∧ nv == val ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLetE(ns, nt, nv, nb))
+    }
+    EvDagExpr.DagLitNat(_) ⇒ eid
+    EvDagExpr.DagLitStr(_) ⇒ eid
+    EvDagExpr.DagProj(tn, idx, s) ⇒ {
+      let ns = k_lift(mut st, s, cutoff, delta, fuel - 1)
+      if ns == s then eid else k_intern_expr(mut st, EvDagExpr.DagProj(tn, idx, ns))
+    }
+  }
+}
+
+def k_inst_rec(mut st : KernelState, eid : Nat, depth : Nat, repl : Nat, fuel : Nat) → Nat
+  decreases fuel
+{
+  if st.expr_lbr[eid] ≤ depth { return eid }
+  if fuel == 0 {
+    k_fail(mut st, -2, "instantiation depth limit")
+    return eid
+  }
+  match st.exprs[eid] {
+    EvDagExpr.DagBVar(idx) ⇒
+      if idx == depth then k_lift(mut st, repl, 0, depth, fuel - 1)
+      else if idx > depth then k_mk_bvar(mut st, idx - 1)
+      else eid
+    EvDagExpr.DagFVar(_) ⇒ eid
+    EvDagExpr.DagSort(_) ⇒ eid
+    EvDagExpr.DagConst(_, _) ⇒ eid
+    EvDagExpr.DagApp(f, a) ⇒ {
+      let nf = k_inst_rec(mut st, f, depth, repl, fuel - 1)
+      let na = k_inst_rec(mut st, a, depth, repl, fuel - 1)
+      if nf == f ∧ na == a then eid else k_mk_app(mut st, nf, na)
+    }
+    EvDagExpr.DagLam(ns, bi, ty, body) ⇒ {
+      let nt = k_inst_rec(mut st, ty, depth, repl, fuel - 1)
+      let nb = k_inst_rec(mut st, body, depth + 1, repl, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLam(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagForallE(ns, bi, ty, body) ⇒ {
+      let nt = k_inst_rec(mut st, ty, depth, repl, fuel - 1)
+      let nb = k_inst_rec(mut st, body, depth + 1, repl, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagForallE(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagLetE(ns, ty, val, body) ⇒ {
+      let nt = k_inst_rec(mut st, ty, depth, repl, fuel - 1)
+      let nv = k_inst_rec(mut st, val, depth, repl, fuel - 1)
+      let nb = k_inst_rec(mut st, body, depth + 1, repl, fuel - 1)
+      if nt == ty ∧ nv == val ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLetE(ns, nt, nv, nb))
+    }
+    EvDagExpr.DagLitNat(_) ⇒ eid
+    EvDagExpr.DagLitStr(_) ⇒ eid
+    EvDagExpr.DagProj(tn, idx, s) ⇒ {
+      let ns = k_inst_rec(mut st, s, depth, repl, fuel - 1)
+      if ns == s then eid else k_intern_expr(mut st, EvDagExpr.DagProj(tn, idx, ns))
+    }
+  }
+}
+
+def k_inst1(mut st : KernelState, eid : Nat, repl : Nat) → Nat {
+  k_inst_rec(mut st, eid, 0, repl, 1024)
+}
+
+def k_abs_rec(mut st : KernelState, eid : Nat, fv_id : Nat, depth : Nat, fuel : Nat) → Nat
+  decreases fuel
+{
+  if ¬st.expr_hf[eid] ∧ st.expr_lbr[eid] ≤ depth { return eid }
+  if fuel == 0 {
+    k_fail(mut st, -2, "abstraction depth limit")
+    return eid
+  }
+  match st.exprs[eid] {
+    EvDagExpr.DagBVar(idx) ⇒
+      if idx ≥ depth then k_mk_bvar(mut st, idx + 1) else eid
+    EvDagExpr.DagFVar(id) ⇒
+      if id == fv_id then k_mk_bvar(mut st, depth) else eid
+    EvDagExpr.DagSort(_) ⇒ eid
+    EvDagExpr.DagConst(_, _) ⇒ eid
+    EvDagExpr.DagApp(f, a) ⇒ {
+      let nf = k_abs_rec(mut st, f, fv_id, depth, fuel - 1)
+      let na = k_abs_rec(mut st, a, fv_id, depth, fuel - 1)
+      if nf == f ∧ na == a then eid else k_mk_app(mut st, nf, na)
+    }
+    EvDagExpr.DagLam(ns, bi, ty, body) ⇒ {
+      let nt = k_abs_rec(mut st, ty, fv_id, depth, fuel - 1)
+      let nb = k_abs_rec(mut st, body, fv_id, depth + 1, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLam(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagForallE(ns, bi, ty, body) ⇒ {
+      let nt = k_abs_rec(mut st, ty, fv_id, depth, fuel - 1)
+      let nb = k_abs_rec(mut st, body, fv_id, depth + 1, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagForallE(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagLetE(ns, ty, val, body) ⇒ {
+      let nt = k_abs_rec(mut st, ty, fv_id, depth, fuel - 1)
+      let nv = k_abs_rec(mut st, val, fv_id, depth, fuel - 1)
+      let nb = k_abs_rec(mut st, body, fv_id, depth + 1, fuel - 1)
+      if nt == ty ∧ nv == val ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLetE(ns, nt, nv, nb))
+    }
+    EvDagExpr.DagLitNat(_) ⇒ eid
+    EvDagExpr.DagLitStr(_) ⇒ eid
+    EvDagExpr.DagProj(tn, idx, s) ⇒ {
+      let ns = k_abs_rec(mut st, s, fv_id, depth, fuel - 1)
+      if ns == s then eid else k_intern_expr(mut st, EvDagExpr.DagProj(tn, idx, ns))
+    }
+  }
+}
+
+def k_abs1(mut st : KernelState, eid : Nat, fv_id : Nat) → Nat {
+  k_abs_rec(mut st, eid, fv_id, 0, 1024)
+}
+
+def k_subst_levels_expr_rec(mut st : KernelState, eid : Nat, params : List[String], vals : List[Nat], fuel : Nat) → Nat
+  decreases fuel
+{
+  if params.length == 0 ∨ fuel == 0 { return eid }
+  match st.exprs[eid] {
+    EvDagExpr.DagBVar(_) ⇒ eid
+    EvDagExpr.DagFVar(_) ⇒ eid
+    EvDagExpr.DagSort(lid) ⇒ {
+      let nl = k_subst_lvl_rec(mut st, lid, params, vals, 256)
+      if nl == lid then eid else k_mk_sort(mut st, nl)
+    }
+    EvDagExpr.DagConst(ns, lids) ⇒ {
+      var changed : Bool = false
+      var nlids : List[Nat] = []
+      for lid in lids {
+        let nl = k_subst_lvl_rec(mut st, lid, params, vals, 256)
+        if nl ≠ lid { changed = true }
+        nlids = nlids ++ [nl]
+      }
+      if ¬changed then eid else k_intern_expr(mut st, EvDagExpr.DagConst(ns, nlids))
+    }
+    EvDagExpr.DagApp(f, a) ⇒ {
+      let nf = k_subst_levels_expr_rec(mut st, f, params, vals, fuel - 1)
+      let na = k_subst_levels_expr_rec(mut st, a, params, vals, fuel - 1)
+      if nf == f ∧ na == a then eid else k_mk_app(mut st, nf, na)
+    }
+    EvDagExpr.DagLam(ns, bi, ty, body) ⇒ {
+      let nt = k_subst_levels_expr_rec(mut st, ty, params, vals, fuel - 1)
+      let nb = k_subst_levels_expr_rec(mut st, body, params, vals, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLam(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagForallE(ns, bi, ty, body) ⇒ {
+      let nt = k_subst_levels_expr_rec(mut st, ty, params, vals, fuel - 1)
+      let nb = k_subst_levels_expr_rec(mut st, body, params, vals, fuel - 1)
+      if nt == ty ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagForallE(ns, bi, nt, nb))
+    }
+    EvDagExpr.DagLetE(ns, ty, val, body) ⇒ {
+      let nt = k_subst_levels_expr_rec(mut st, ty, params, vals, fuel - 1)
+      let nv = k_subst_levels_expr_rec(mut st, val, params, vals, fuel - 1)
+      let nb = k_subst_levels_expr_rec(mut st, body, params, vals, fuel - 1)
+      if nt == ty ∧ nv == val ∧ nb == body then eid else k_intern_expr(mut st, EvDagExpr.DagLetE(ns, nt, nv, nb))
+    }
+    EvDagExpr.DagLitNat(_) ⇒ eid
+    EvDagExpr.DagLitStr(_) ⇒ eid
+    EvDagExpr.DagProj(tn, idx, s) ⇒ {
+      let ns = k_subst_levels_expr_rec(mut st, s, params, vals, fuel - 1)
+      if ns == s then eid else k_intern_expr(mut st, EvDagExpr.DagProj(tn, idx, ns))
+    }
+  }
+}
+
+def k_subst_levels_expr(mut st : KernelState, eid : Nat, params : List[String], vals : List[Nat]) → Nat {
+  k_subst_levels_expr_rec(mut st, eid, params, vals, 1024)
+}
+
+def k_reverse_nats(xs : List[Nat]) → List[Nat] {
+  var out : List[Nat] = []
+  let n = xs.length
+  for i in 0 .. n {
+    out = out ++ [xs[(n - 1) - i]]
+  }
+  out
+}
+
+def k_unpack_app_rec(st : KernelState, eid : Nat, acc : List[Nat], fuel : Nat) → (Nat × List[Nat])
+  decreases fuel
+{
+  if fuel == 0 { return (eid, k_reverse_nats(acc)) }
+  match st.exprs[eid] {
+    EvDagExpr.DagApp(f, a) ⇒ k_unpack_app_rec(st, f, acc ++ [a], fuel - 1)
+    _ ⇒ (eid, k_reverse_nats(acc))
+  }
+}
+
+def k_unpack_app(st : KernelState, eid : Nat) → (Nat × List[Nat]) {
+  k_unpack_app_rec(st, eid, [], 1024)
+}
+
+def k_const_occurs_rec(st : KernelState, eid : Nat, target : String, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return true }
+  match st.exprs[eid] {
+    EvDagExpr.DagBVar(_) ⇒ false
+    EvDagExpr.DagFVar(_) ⇒ false
+    EvDagExpr.DagSort(_) ⇒ false
+    EvDagExpr.DagConst(ns, _) ⇒ st.strings[ns] == target
+    EvDagExpr.DagApp(f, a) ⇒
+      k_const_occurs_rec(st, f, target, fuel - 1) ∨ k_const_occurs_rec(st, a, target, fuel - 1)
+    EvDagExpr.DagLam(_, _, ty, body) ⇒
+      k_const_occurs_rec(st, ty, target, fuel - 1) ∨ k_const_occurs_rec(st, body, target, fuel - 1)
+    EvDagExpr.DagForallE(_, _, ty, body) ⇒
+      k_const_occurs_rec(st, ty, target, fuel - 1) ∨ k_const_occurs_rec(st, body, target, fuel - 1)
+    EvDagExpr.DagLetE(_, ty, val, body) ⇒
+      k_const_occurs_rec(st, ty, target, fuel - 1) ∨
+      k_const_occurs_rec(st, val, target, fuel - 1) ∨
+      k_const_occurs_rec(st, body, target, fuel - 1)
+    EvDagExpr.DagLitNat(_) ⇒ false
+    EvDagExpr.DagLitStr(_) ⇒ false
+    EvDagExpr.DagProj(tn, _, s) ⇒
+      st.strings[tn] == target ∨ k_const_occurs_rec(st, s, target, fuel - 1)
+  }
+}
+
+def k_const_occurs(st : KernelState, eid : Nat, target : String) → Bool {
+  k_const_occurs_rec(st, eid, target, 1024)
+}
+
+def k_nat_lit_unfold(mut st : KernelState, nbs : List[Nat]) → Nat {
+  if nbs.length == 0 {
+    k_mk_const(mut st, "Nat.zero", [])
+  } else {
+    let v = ev_le_bytes_to_nat(nbs)
+    let pred_e = k_intern_expr(mut st, EvDagExpr.DagLitNat(ev_nat_to_le_bytes(v - 1)))
+    let succ_c = k_mk_const(mut st, "Nat.succ", [])
+    k_mk_app(mut st, succ_c, pred_e)
+  }
+}
+
+; ============================================================================
+; 5. Mutually Recursive WHNF, InferType, and IsDefEq Engine
+; ============================================================================
+; Fuel-bounded mutual recursion guarantees termination on all adversarial terms.
+
+def k_entry_ty(e : KernelEnvEntry) → Nat {
+  match e {
+    KernelEnvEntry.EAxiom(_, _, ty)                ⇒ ty
+    KernelEnvEntry.EDef(_, _, ty, _, _, _)         ⇒ ty
+    KernelEnvEntry.EThm(_, _, ty, _)               ⇒ ty
+    KernelEnvEntry.EInduct(_, _, ty, _, _, _, _, _) ⇒ ty
+    KernelEnvEntry.ECtor(_, _, ty, _, _, _, _)     ⇒ ty
+    KernelEnvEntry.ERec(_, _, ty, _, _, _, _, _, _, _) ⇒ ty
+    KernelEnvEntry.EQuot(_, _, ty, _)              ⇒ ty
+  }
+}
+
+def k_entry_lparams(e : KernelEnvEntry) → List[String] {
+  match e {
+    KernelEnvEntry.EAxiom(_, lp, _)                ⇒ lp
+    KernelEnvEntry.EDef(_, lp, _, _, _, _)         ⇒ lp
+    KernelEnvEntry.EThm(_, lp, _, _)               ⇒ lp
+    KernelEnvEntry.EInduct(_, lp, _, _, _, _, _, _) ⇒ lp
+    KernelEnvEntry.ECtor(_, lp, _, _, _, _, _)     ⇒ lp
+    KernelEnvEntry.ERec(_, lp, _, _, _, _, _, _, _, _) ⇒ lp
+    KernelEnvEntry.EQuot(_, lp, _, _)              ⇒ lp
+  }
+}
+
+def k_lvl_list_eq(st : KernelState, a : List[Nat], b : List[Nat]) → Bool {
+  if a.length ≠ b.length { return false }
+  for i in 0 .. a.length {
+    if ¬k_lvl_eq(st, a[i], b[i]) { return false }
+  }
+  true
+}
+
+; Forward declarations via mutually recursive dispatch on mode tag:
+;   mode 0 = whnf_core (beta, zeta, iota, proj, quot; NO delta)
+;   mode 1 = whnf_full (whnf_core + delta of non-opaque defs)
+;   mode 2 = infer_type
+;   mode 3 = is_def_eq (returns 1 for true, 0 for false)
+; Using a single unified fuel-indexed dispatcher avoids forward-decl issues in lemmy0d.
+
+def k_eval(mut st : KernelState, mode : Nat, e1 : Nat, e2 : Nat, fuel : Nat) → Nat
+  decreases fuel
+{
+  if ¬k_tick(mut st) { return 0 }
+  if fuel == 0 {
+    k_fail(mut st, -2, "kernel recursion depth limit")
+    return 0
+  }
+
+  ; ---- MODE 0 / MODE 1: WHNF (0 = core, 1 = full with delta) ----
+  if mode == 0 ∨ mode == 1 {
+    let unpacked = k_unpack_app(st, e1)
+    let head = unpacked.1
+    let args = unpacked.2
+    match st.exprs[head] {
+      EvDagExpr.DagFVar(id) ⇒ {
+        match k_lookup_local(st, id) {
+          some(ld) ⇒
+            match ld.val {
+              some(v) ⇒ {
+                let next_e = k_mk_apps(mut st, v, args)
+                return k_eval(mut st, mode, next_e, 0, fuel - 1)
+              }
+              none ⇒ return e1
+            }
+          none ⇒ return e1
+        }
+      }
+      EvDagExpr.DagLetE(_, _, val, body) ⇒ {
+        let reduced = k_inst1(mut st, body, val)
+        let next_e = k_mk_apps(mut st, reduced, args)
+        return k_eval(mut st, mode, next_e, 0, fuel - 1)
+      }
+      EvDagExpr.DagLam(_, _, _, body) ⇒ {
+        if args.length > 0 {
+          let reduced = k_inst1(mut st, body, args[0])
+          let rest = args.slice(1, args.length)
+          let next_e = k_mk_apps(mut st, reduced, rest)
+          return k_eval(mut st, mode, next_e, 0, fuel - 1)
+        }
+        return e1
+      }
+      EvDagExpr.DagProj(tn_id, idx, s_expr) ⇒ {
+        let tn = st.strings[tn_id]
+        match Map.lookup(st.env, tn) {
+          some(KernelEnvEntry.EInduct(_, _, _, np, ni, cnames, _, _)) ⇒ {
+            if ni == 0 ∧ cnames.length == 1 {
+              let s_whnf = k_eval(mut st, 1, s_expr, 0, fuel - 1)
+              if k_has_err(st) { return e1 }
+              let su = k_unpack_app(st, s_whnf)
+              match st.exprs[su.1] {
+                EvDagExpr.DagConst(cns, _) ⇒ {
+                  if st.strings[cns] == cnames[0] {
+                    match Map.lookup(st.env, cnames[0]) {
+                      some(KernelEnvEntry.ECtor(_, _, _, _, _, cnp, cnf)) ⇒ {
+                        if su.2.length == cnp + cnf ∧ idx < cnf {
+                          let field_val = su.2[cnp + idx]
+                          let next_e = k_mk_apps(mut st, field_val, args)
+                          return k_eval(mut st, mode, next_e, 0, fuel - 1)
+                        }
+                      }
+                      _ ⇒ ()
+                    }
+                  }
+                }
+                _ ⇒ ()
+              }
+            }
+            return e1
+          }
+          _ ⇒ return e1
+        }
+      }
+      EvDagExpr.DagConst(ns, ls) ⇒ {
+        let cname = st.strings[ns]
+        match Map.lookup(st.env, cname) {
+          some(KernelEnvEntry.EDef(_, lp, _, val, red, _)) ⇒ {
+            if mode == 1 ∧ red ≠ 0 ∧ ls.length == lp.length {
+              let body = k_subst_levels_expr(mut st, val, lp, ls)
+              let next_e = k_mk_apps(mut st, body, args)
+              return k_eval(mut st, mode, next_e, 0, fuel - 1)
+            }
+            return e1
+          }
+          some(KernelEnvEntry.ERec(_, lp, _, ind_name, np, ni, nm, nmin, kflag, rules)) ⇒ {
+            let major_idx = np + nm + nmin + ni
+            if args.length > major_idx ∧ ls.length == lp.length {
+              let major_raw = k_eval(mut st, 1, args[major_idx], 0, fuel - 1)
+              if k_has_err(st) { return e1 }
+              let major = match st.exprs[major_raw] {
+                EvDagExpr.DagLitNat(nbs) ⇒
+                  if ind_name == "Nat" then k_nat_lit_unfold(mut st, nbs) else major_raw
+                _ ⇒ major_raw
+              }
+              ; Try K-like reduction first when k_flag is set (e.g., Eq.rec / True.rec)
+              if kflag ∧ rules.length == 1 ∧ rules[0].num_fields == 0 {
+                let mty = k_eval(mut st, 2, major, 0, fuel - 1)
+                if ¬k_has_err(st) {
+                  let mty_w = k_eval(mut st, 1, mty, 0, fuel - 1)
+                  let mu = k_unpack_app(st, mty_w)
+                  match st.exprs[mu.1] {
+                    EvDagExpr.DagConst(mns, mls) ⇒ {
+                      if st.strings[mns] == ind_name ∧ mu.2.length == np + ni {
+                        match Map.lookup(st.env, rules[0].ctor_name) {
+                          some(KernelEnvEntry.ECtor(_, clp, cty, _, _, _, _)) ⇒ {
+                            let cty_inst = k_subst_levels_expr(mut st, cty, clp, mls)
+                            var cur_cty : Nat = cty_inst
+                            var params_ok : Bool = true
+                            for pi in 0 .. np {
+                              let cw = k_eval(mut st, 1, cur_cty, 0, fuel - 1)
+                              match st.exprs[cw] {
+                                EvDagExpr.DagForallE(_, _, _, cbody) ⇒
+                                  cur_cty = k_inst1(mut st, cbody, args[pi])
+                                _ ⇒ params_ok = false
+                              }
+                            }
+                            if params_ok {
+                              let eq_ok = k_eval(mut st, 3, cur_cty, mty_w, fuel - 1)
+                              if eq_ok == 1 ∧ ¬k_has_err(st) {
+                                let rhs_inst = k_subst_levels_expr(mut st, rules[0].rhs_id, lp, ls)
+                                let prefix = args.slice(0, np + nm + nmin)
+                                let suffix = args.slice(major_idx + 1, args.length)
+                                let next_e = k_mk_apps(mut st, rhs_inst, prefix ++ suffix)
+                                return k_eval(mut st, mode, next_e, 0, fuel - 1)
+                              }
+                            }
+                          }
+                          _ ⇒ ()
+                        }
+                      }
+                    }
+                    _ ⇒ ()
+                  }
+                }
+              }
+              ; Standard constructor iota reduction
+              let mu2 = k_unpack_app(st, major)
+              match st.exprs[mu2.1] {
+                EvDagExpr.DagConst(cns, _) ⇒ {
+                  let ctor_nm = st.strings[cns]
+                  for r in rules {
+                    if r.ctor_name == ctor_nm ∧ mu2.2.length == np + r.num_fields {
+                      let rhs_inst = k_subst_levels_expr(mut st, r.rhs_id, lp, ls)
+                      let prefix = args.slice(0, np + nm + nmin)
+                      let fields = mu2.2.slice(np, np + r.num_fields)
+                      let suffix = args.slice(major_idx + 1, args.length)
+                      let next_e = k_mk_apps(mut st, rhs_inst, prefix ++ fields ++ suffix)
+                      return k_eval(mut st, mode, next_e, 0, fuel - 1)
+                    }
+                  }
+                }
+                _ ⇒ ()
+              }
+            }
+            return e1
+          }
+          some(KernelEnvEntry.EQuot(_, _, _, qk)) ⇒ {
+            ; Quot.lift alpha r beta f h (Quot.mk alpha' r' a) ~> f a
+            if qk == 2 ∧ args.length ≥ 6 {
+              let q = k_eval(mut st, 1, args[5], 0, fuel - 1)
+              if k_has_err(st) { return e1 }
+              let qu = k_unpack_app(st, q)
+              match st.exprs[qu.1] {
+                EvDagExpr.DagConst(qns, _) ⇒ {
+                  if st.strings[qns] == "Quot.mk" ∧ qu.2.length == 3 {
+                    let f_fn = args[3]
+                    let a_val = qu.2[2]
+                    let suffix = args.slice(6, args.length)
+                    let next_e = k_mk_apps(mut st, k_mk_app(mut st, f_fn, a_val), suffix)
+                    return k_eval(mut st, mode, next_e, 0, fuel - 1)
+                  }
+                }
+                _ ⇒ ()
+              }
+            }
+            return e1
+          }
+          _ ⇒ return e1
+        }
+      }
+      _ ⇒ return e1
+    }
+  }
+
+  ; ---- MODE 2: INFER TYPE ----
+  if mode == 2 {
+    let cacheable = st.lctx.length == 0 ∨ (st.expr_lbr[e1] == 0 ∧ ¬st.expr_hf[e1])
+    if cacheable {
+      match Map.lookup(st.type_cache, e1) {
+        some(cached) ⇒ return cached
+        none ⇒ ()
+      }
+    }
+    let res_ty = match st.exprs[e1] {
+      EvDagExpr.DagBVar(_) ⇒ {
+        k_fail(mut st, -4, "unbound de Bruijn variable")
+        return 0
+      }
+      EvDagExpr.DagFVar(id) ⇒
+        match k_lookup_local(st, id) {
+          some(ld) ⇒ ld.ty
+          none ⇒ {
+            k_fail(mut st, -4, "unbound free variable")
+            return 0
+          }
+        }
+      EvDagExpr.DagSort(lid) ⇒ {
+        if ¬k_lvl_params_ok(st, lid, st.cur_lparams, 256) {
+          k_fail(mut st, -4, "undeclared universe param in Sort")
+          return 0
+        }
+        let next_l = k_intern_lvl(mut st, EvDagLevel.DagSucc(lid))
+        k_mk_sort(mut st, next_l)
+      }
+      EvDagExpr.DagConst(ns, ls) ⇒ {
+        let cname = st.strings[ns]
+        match Map.lookup(st.env, cname) {
+          none ⇒ {
+            k_fail(mut st, -4, "unknown constant: " ++ cname)
+            return 0
+          }
+          some(entry) ⇒ {
+            let lp = k_entry_lparams(entry)
+            if ls.length ≠ lp.length {
+              k_fail(mut st, -4, "universe argument arity mismatch for " ++ cname)
+              return 0
+            }
+            for l in ls {
+              if ¬k_lvl_params_ok(st, l, st.cur_lparams, 256) {
+                k_fail(mut st, -4, "undeclared universe param in Const " ++ cname)
+                return 0
+              }
+            }
+            k_subst_levels_expr(mut st, k_entry_ty(entry), lp, ls)
+          }
+        }
+      }
+      EvDagExpr.DagApp(f, a) ⇒ {
+        let f_ty = k_eval(mut st, 2, f, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        let f_ty_w = k_eval(mut st, 1, f_ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        match st.exprs[f_ty_w] {
+          EvDagExpr.DagForallE(_, _, dom, cod) ⇒ {
+            let a_ty = k_eval(mut st, 2, a, 0, fuel - 1)
+            if k_has_err(st) { return 0 }
+            let eq = k_eval(mut st, 3, a_ty, dom, fuel - 1)
+            if k_has_err(st) { return 0 }
+            if eq == 0 {
+              k_fail(mut st, -4, "application argument type mismatch")
+              return 0
+            }
+            k_inst1(mut st, cod, a)
+          }
+          _ ⇒ {
+            k_fail(mut st, -4, "application head does not have function type")
+            return 0
+          }
+        }
+      }
+      EvDagExpr.DagLam(ns, bi, ty, body) ⇒ {
+        let ty_ty = k_eval(mut st, 2, ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        let ty_sort = k_eval(mut st, 1, ty_ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        match st.exprs[ty_sort] {
+          EvDagExpr.DagSort(_) ⇒ ()
+          _ ⇒ {
+            k_fail(mut st, -4, "lambda binder domain is not a Sort")
+            return 0
+          }
+        }
+        let fv_id = k_push_local(mut st, ty, none)
+        let fv_e = k_mk_fvar(mut st, fv_id)
+        let body_open = k_inst1(mut st, body, fv_e)
+        let body_ty = k_eval(mut st, 2, body_open, 0, fuel - 1)
+        k_pop_local(mut st)
+        if k_has_err(st) { return 0 }
+        let body_ty_abs = k_abs1(mut st, body_ty, fv_id)
+        k_intern_expr(mut st, EvDagExpr.DagForallE(ns, bi, ty, body_ty_abs))
+      }
+      EvDagExpr.DagForallE(_, _, ty, body) ⇒ {
+        let ty_ty = k_eval(mut st, 2, ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        let ty_sort = k_eval(mut st, 1, ty_ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        let u1 = match st.exprs[ty_sort] {
+          EvDagExpr.DagSort(l) ⇒ l
+          _ ⇒ {
+            k_fail(mut st, -4, "forall domain is not a Sort")
+            return 0
+          }
+        }
+        let fv_id = k_push_local(mut st, ty, none)
+        let fv_e = k_mk_fvar(mut st, fv_id)
+        let body_open = k_inst1(mut st, body, fv_e)
+        let body_ty = k_eval(mut st, 2, body_open, 0, fuel - 1)
+        let body_sort = if k_has_err(st) then 0 else k_eval(mut st, 1, body_ty, 0, fuel - 1)
+        k_pop_local(mut st)
+        if k_has_err(st) { return 0 }
+        let u2 = match st.exprs[body_sort] {
+          EvDagExpr.DagSort(l) ⇒ l
+          _ ⇒ {
+            k_fail(mut st, -4, "forall codomain is not a Sort")
+            return 0
+          }
+        }
+        let im_tree = cic_level_norm_imax(k_lvl_to_tree(st, u1, 256), k_lvl_to_tree(st, u2, 256))
+        let im_lid = k_tree_to_lvl(mut st, im_tree)
+        k_mk_sort(mut st, im_lid)
+      }
+      EvDagExpr.DagLetE(ns, ty, val, body) ⇒ {
+        let ty_ty = k_eval(mut st, 2, ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        let ty_sort = k_eval(mut st, 1, ty_ty, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        match st.exprs[ty_sort] {
+          EvDagExpr.DagSort(_) ⇒ ()
+          _ ⇒ {
+            k_fail(mut st, -4, "let type is not a Sort")
+            return 0
+          }
+        }
+        let val_ty = k_eval(mut st, 2, val, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        let eq = k_eval(mut st, 3, val_ty, ty, fuel - 1)
+        if k_has_err(st) { return 0 }
+        if eq == 0 {
+          k_fail(mut st, -4, "let value does not match declared type")
+          return 0
+        }
+        let fv_id = k_push_local(mut st, ty, some(val))
+        let fv_e = k_mk_fvar(mut st, fv_id)
+        let body_open = k_inst1(mut st, body, fv_e)
+        let body_ty = k_eval(mut st, 2, body_open, 0, fuel - 1)
+        k_pop_local(mut st)
+        if k_has_err(st) { return 0 }
+        let body_ty_abs = k_abs1(mut st, body_ty, fv_id)
+        k_intern_expr(mut st, EvDagExpr.DagLetE(ns, ty, val, body_ty_abs))
+      }
+      EvDagExpr.DagLitNat(_) ⇒ {
+        if ¬k_check_canonical_nat(mut st, fuel - 1) {
+          k_fail(mut st, -4, "Nat literal requires canonical Nat inductive in env")
+          return 0
+        }
+        k_mk_const(mut st, "Nat", [])
+      }
+      EvDagExpr.DagLitStr(_) ⇒ {
+        if ¬k_check_canonical_string(mut st, fuel - 1) {
+          k_fail(mut st, -4, "String literal requires inhabited String inductive in env")
+          return 0
+        }
+        k_mk_const(mut st, "String", [])
+      }
+      EvDagExpr.DagProj(tn_id, idx, s_expr) ⇒ {
+        let tn = st.strings[tn_id]
+        match Map.lookup(st.env, tn) {
+          some(KernelEnvEntry.EInduct(_, _, _, np, ni, cnames, _, _)) ⇒ {
+            if ni ≠ 0 ∨ cnames.length ≠ 1 {
+              k_fail(mut st, -4, "Proj requires 0-index single-constructor structure")
+              return 0
+            }
+            let s_ty = k_eval(mut st, 2, s_expr, 0, fuel - 1)
+            if k_has_err(st) { return 0 }
+            let s_ty_w = k_eval(mut st, 1, s_ty, 0, fuel - 1)
+            if k_has_err(st) { return 0 }
+            let su = k_unpack_app(st, s_ty_w)
+            let ls = match st.exprs[su.1] {
+              EvDagExpr.DagConst(sns, sls) ⇒ {
+                if st.strings[sns] ≠ tn ∨ su.2.length ≠ np {
+                  k_fail(mut st, -4, "Proj struct type mismatch")
+                  return 0
+                }
+                sls
+              }
+              _ ⇒ {
+                k_fail(mut st, -4, "Proj struct is not an application of inductive")
+                return 0
+              }
+            }
+            let ctor_entry = match Map.lookup(st.env, cnames[0]) {
+              some(KernelEnvEntry.ECtor(_, clp, cty, _, _, cnp, cnf)) ⇒ (clp, cty, cnp, cnf)
+              _ ⇒ {
+                k_fail(mut st, -4, "Proj constructor missing")
+                return 0
+              }
+            }
+            if idx ≥ ctor_entry.4 {
+              k_fail(mut st, -4, "Proj field index out of bounds")
+              return 0
+            }
+            var cur_ty : Nat = k_subst_levels_expr(mut st, ctor_entry.2, ctor_entry.1, ls)
+            for pi in 0 .. np {
+              let cw = k_eval(mut st, 1, cur_ty, 0, fuel - 1)
+              match st.exprs[cw] {
+                EvDagExpr.DagForallE(_, _, _, cbody) ⇒
+                  cur_ty = k_inst1(mut st, cbody, su.2[pi])
+                _ ⇒ {
+                  k_fail(mut st, -4, "malformed constructor params in Proj")
+                  return 0
+                }
+              }
+            }
+            for fi in 0 .. idx {
+              let cw = k_eval(mut st, 1, cur_ty, 0, fuel - 1)
+              match st.exprs[cw] {
+                EvDagExpr.DagForallE(_, _, _, cbody) ⇒ {
+                  let prev_proj = k_mk_proj(mut st, tn, fi, s_expr)
+                  cur_ty = k_inst1(mut st, cbody, prev_proj)
+                }
+                _ ⇒ {
+                  k_fail(mut st, -4, "malformed constructor fields in Proj")
+                  return 0
+                }
+              }
+            }
+            let final_w = k_eval(mut st, 1, cur_ty, 0, fuel - 1)
+            let field_ty = match st.exprs[final_w] {
+              EvDagExpr.DagForallE(_, _, fty, _) ⇒ fty
+              _ ⇒ {
+                k_fail(mut st, -4, "missing field type in Proj")
+                return 0
+              }
+            }
+            ; CRITICAL SOUNDNESS GUARD: Prop structure cannot project non-Prop field!
+            let s_ty_sort_raw = k_eval(mut st, 2, s_ty_w, 0, fuel - 1)
+            if k_has_err(st) { return 0 }
+            let s_ty_sort = k_eval(mut st, 1, s_ty_sort_raw, 0, fuel - 1)
+            let s_is_prop = match st.exprs[s_ty_sort] {
+              EvDagExpr.DagSort(sl) ⇒ k_lvl_is_zero(st, sl)
+              _ ⇒ false
+            }
+            if s_is_prop {
+              let f_ty_sort_raw = k_eval(mut st, 2, field_ty, 0, fuel - 1)
+              if k_has_err(st) { return 0 }
+              let f_ty_sort = k_eval(mut st, 1, f_ty_sort_raw, 0, fuel - 1)
+              let f_is_prop = match st.exprs[f_ty_sort] {
+                EvDagExpr.DagSort(fl) ⇒ k_lvl_is_zero(st, fl)
+                _ ⇒ false
+              }
+              if ¬f_is_prop {
+                k_fail(mut st, -4, "illegal projection of non-Prop field from Prop structure")
+                return 0
+              }
+            }
+            field_ty
+          }
+          _ ⇒ {
+            k_fail(mut st, -4, "Proj type is not a declared inductive")
+            return 0
+          }
+        }
+      }
+    }
+    if cacheable ∧ ¬k_has_err(st) {
+      st.type_cache = Map.insert(st.type_cache, e1, res_ty)
+    }
+    return res_ty
+  }
+
+  ; ---- MODE 3: IS_DEF_EQ (returns 1 if def-eq, 0 if not) ----
+  if e1 == e2 { return 1 }
+
+  ; 1. Proof irrelevance in Sort(Zero) (Prop)
+  let t1_ty = k_eval(mut st, 2, e1, 0, fuel - 1)
+  if ¬k_has_err(st) {
+    let t1_ty_ty = k_eval(mut st, 2, t1_ty, 0, fuel - 1)
+    if ¬k_has_err(st) {
+      let t1_sort = k_eval(mut st, 1, t1_ty_ty, 0, fuel - 1)
+      let t1_is_proof = match st.exprs[t1_sort] {
+        EvDagExpr.DagSort(sl) ⇒ k_lvl_is_zero(st, sl)
+        _ ⇒ false
+      }
+      if t1_is_proof {
+        let t2_ty = k_eval(mut st, 2, e2, 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        return k_eval(mut st, 3, t1_ty, t2_ty, fuel - 1)
+      }
+    }
+  }
+  if k_has_err(st) { return 0 }
+
+  ; 2. Core WHNF + lazy delta unfolding loop
+  var lhs : Nat = k_eval(mut st, 0, e1, 0, fuel - 1)
+  var rhs : Nat = k_eval(mut st, 0, e2, 0, fuel - 1)
+  if k_has_err(st) { return 0 }
+  if lhs == rhs { return 1 }
+
+  for _ in 0 .. 1024 {
+    let lu = k_unpack_app(st, lhs)
+    let ru = k_unpack_app(st, rhs)
+    let l_def = match st.exprs[lu.1] {
+      EvDagExpr.DagConst(ns, ls) ⇒
+        match Map.lookup(st.env, st.strings[ns]) {
+          some(KernelEnvEntry.EDef(nm, lp, _, val, red, h)) ⇒
+            if red ≠ 0 ∧ ls.length == lp.length then some((nm, lp, ls, val, h)) else none
+          _ ⇒ none
+        }
+      _ ⇒ none
+    }
+    let r_def = match st.exprs[ru.1] {
+      EvDagExpr.DagConst(ns, ls) ⇒
+        match Map.lookup(st.env, st.strings[ns]) {
+          some(KernelEnvEntry.EDef(nm, lp, _, val, red, h)) ⇒
+            if red ≠ 0 ∧ ls.length == lp.length then some((nm, lp, ls, val, h)) else none
+          _ ⇒ none
+        }
+      _ ⇒ none
+    }
+    match (l_def, r_def) {
+      (none, none) ⇒ {
+        ; Done lazy delta loop; compare WHNF heads below
+        return k_is_def_eq_whnf(mut st, lhs, rhs, fuel - 1)
+      }
+      (some((lnm, llp, lls, lval, lh)), some((rnm, rlp, rls, rval, rh))) ⇒ {
+        if lnm == rnm ∧ lu.2.length == ru.2.length ∧ k_lvl_list_eq(st, lls, rls) {
+          var all_eq : Bool = true
+          for i in 0 .. lu.2.length {
+            if all_eq {
+              if k_eval(mut st, 3, lu.2[i], ru.2[i], fuel - 1) == 0 {
+                all_eq = false
+              }
+            }
+          }
+          if all_eq ∧ ¬k_has_err(st) { return 1 }
+          if k_has_err(st) { return 0 }
+        }
+        if lh ≥ rh {
+          let body = k_subst_levels_expr(mut st, lval, llp, lls)
+          lhs = k_eval(mut st, 0, k_mk_apps(mut st, body, lu.2), 0, fuel - 1)
+        } else {
+          let body = k_subst_levels_expr(mut st, rval, rlp, rls)
+          rhs = k_eval(mut st, 0, k_mk_apps(mut st, body, ru.2), 0, fuel - 1)
+        }
+        if k_has_err(st) { return 0 }
+        if lhs == rhs { return 1 }
+      }
+      (some((_, llp, lls, lval, _)), none) ⇒ {
+        let body = k_subst_levels_expr(mut st, lval, llp, lls)
+        lhs = k_eval(mut st, 0, k_mk_apps(mut st, body, lu.2), 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        if lhs == rhs { return 1 }
+      }
+      (none, some((_, rlp, rls, rval, _))) ⇒ {
+        let body = k_subst_levels_expr(mut st, rval, rlp, rls)
+        rhs = k_eval(mut st, 0, k_mk_apps(mut st, body, ru.2), 0, fuel - 1)
+        if k_has_err(st) { return 0 }
+        if lhs == rhs { return 1 }
+      }
+    }
+  }
+  k_is_def_eq_whnf(mut st, lhs, rhs, fuel - 1)
+}
+
+def k_try_struct_eta(mut st : KernelState, ctor_side : Nat, other_side : Nat, fuel : Nat) → Option[Nat]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let cu = k_unpack_app(st, ctor_side)
+  match st.exprs[cu.1] {
+    EvDagExpr.DagConst(cns, _) ⇒ {
+      let cname = st.strings[cns]
+      match Map.lookup(st.env, cname) {
+        some(KernelEnvEntry.ECtor(_, _, _, ind_name, _, np, nf)) ⇒ {
+          if cu.2.length ≠ np + nf { return none }
+          match Map.lookup(st.env, ind_name) {
+            some(KernelEnvEntry.EInduct(_, _, _, _, ni, cnames, irec, sort_lvl)) ⇒ {
+              if irec ∨ ni ≠ 0 ∨ cnames.length ≠ 1 ∨ k_lvl_is_zero(st, sort_lvl) { return none }
+              ; Verify both sides have def-eq types before comparing projections
+              let t1 = k_eval(mut st, 2, ctor_side, 0, fuel - 1)
+              let t2 = k_eval(mut st, 2, other_side, 0, fuel - 1)
+              if k_has_err(st) { return some(0) }
+              if k_eval(mut st, 3, t1, t2, fuel - 1) == 0 { return some(0) }
+              for fi in 0 .. nf {
+                let p_expr = k_mk_proj(mut st, ind_name, fi, other_side)
+                let eq = k_eval(mut st, 3, cu.2[np + fi], p_expr, fuel - 1)
+                if k_has_err(st) ∨ eq == 0 { return some(0) }
+              }
+              some(1)
+            }
+            _ ⇒ none
+          }
+        }
+        _ ⇒ none
+      }
+    }
+    _ ⇒ none
+  }
+}
+
+def k_is_def_eq_whnf(mut st : KernelState, lhs : Nat, rhs : Nat, fuel : Nat) → Nat
+  decreases fuel
+{
+  if lhs == rhs { return 1 }
+  if fuel == 0 {
+    k_fail(mut st, -2, "def-eq depth limit")
+    return 0
+  }
+  let el = st.exprs[lhs]
+  let er = st.exprs[rhs]
+
+  ; Structural head matches
+  match (el, er) {
+    (EvDagExpr.DagSort(l1), EvDagExpr.DagSort(l2)) ⇒
+      return if k_lvl_eq(st, l1, l2) then 1 else 0
+    (EvDagExpr.DagFVar(id1), EvDagExpr.DagFVar(id2)) ⇒
+      return if id1 == id2 then 1 else 0
+    (EvDagExpr.DagConst(n1, ls1), EvDagExpr.DagConst(n2, ls2)) ⇒
+      return if st.strings[n1] == st.strings[n2] ∧ k_lvl_list_eq(st, ls1, ls2) then 1 else 0
+    (EvDagExpr.DagLitNat(bs1), EvDagExpr.DagLitNat(bs2)) ⇒
+      return if bs1 == bs2 then 1 else 0
+    (EvDagExpr.DagLitStr(s1), EvDagExpr.DagLitStr(s2)) ⇒
+      return if st.strings[s1] == st.strings[s2] then 1 else 0
+    (EvDagExpr.DagForallE(_, _, d1, b1), EvDagExpr.DagForallE(_, _, d2, b2)) ⇒ {
+      if k_eval(mut st, 3, d1, d2, fuel - 1) == 0 { return 0 }
+      let fv_id = k_push_local(mut st, d1, none)
+      let fv_e = k_mk_fvar(mut st, fv_id)
+      let b1o = k_inst1(mut st, b1, fv_e)
+      let b2o = k_inst1(mut st, b2, fv_e)
+      let ok = k_eval(mut st, 3, b1o, b2o, fuel - 1)
+      k_pop_local(mut st)
+      return ok
+    }
+    (EvDagExpr.DagLam(_, _, d1, b1), EvDagExpr.DagLam(_, _, d2, b2)) ⇒ {
+      if k_eval(mut st, 3, d1, d2, fuel - 1) == 0 { return 0 }
+      let fv_id = k_push_local(mut st, d1, none)
+      let fv_e = k_mk_fvar(mut st, fv_id)
+      let b1o = k_inst1(mut st, b1, fv_e)
+      let b2o = k_inst1(mut st, b2, fv_e)
+      let ok = k_eval(mut st, 3, b1o, b2o, fuel - 1)
+      k_pop_local(mut st)
+      return ok
+    }
+    (EvDagExpr.DagProj(tn1, i1, s1), EvDagExpr.DagProj(tn2, i2, s2)) ⇒ {
+      if st.strings[tn1] == st.strings[tn2] ∧ i1 == i2 {
+        return k_eval(mut st, 3, s1, s2, fuel - 1)
+      }
+      return 0
+    }
+    _ ⇒ ()
+  }
+
+  ; Nat literal <-> Nat.zero / Nat.succ unfolding on demand
+  match el {
+    EvDagExpr.DagLitNat(nbs) ⇒ {
+      let unf = k_nat_lit_unfold(mut st, nbs)
+      return k_eval(mut st, 3, unf, rhs, fuel - 1)
+    }
+    _ ⇒ ()
+  }
+  match er {
+    EvDagExpr.DagLitNat(nbs) ⇒ {
+      let unf = k_nat_lit_unfold(mut st, nbs)
+      return k_eval(mut st, 3, lhs, unf, fuel - 1)
+    }
+    _ ⇒ ()
+  }
+
+  ; Eta for lambdas
+  match el {
+    EvDagExpr.DagLam(_, _, d1, b1) ⇒ {
+      let rty = k_eval(mut st, 2, rhs, 0, fuel - 1)
+      if k_has_err(st) { return 0 }
+      let rty_w = k_eval(mut st, 1, rty, 0, fuel - 1)
+      match st.exprs[rty_w] {
+        EvDagExpr.DagForallE(_, _, d2, _) ⇒ {
+          if k_eval(mut st, 3, d1, d2, fuel - 1) == 0 { return 0 }
+          let fv_id = k_push_local(mut st, d1, none)
+          let fv_e = k_mk_fvar(mut st, fv_id)
+          let b1o = k_inst1(mut st, b1, fv_e)
+          let rapp = k_mk_app(mut st, rhs, fv_e)
+          let ok = k_eval(mut st, 3, b1o, rapp, fuel - 1)
+          k_pop_local(mut st)
+          return ok
+        }
+        _ ⇒ return 0
+      }
+    }
+    _ ⇒ ()
+  }
+  match er {
+    EvDagExpr.DagLam(_, _, d2, b2) ⇒ {
+      let lty = k_eval(mut st, 2, lhs, 0, fuel - 1)
+      if k_has_err(st) { return 0 }
+      let lty_w = k_eval(mut st, 1, lty, 0, fuel - 1)
+      match st.exprs[lty_w] {
+        EvDagExpr.DagForallE(_, _, d1, _) ⇒ {
+          if k_eval(mut st, 3, d1, d2, fuel - 1) == 0 { return 0 }
+          let fv_id = k_push_local(mut st, d2, none)
+          let fv_e = k_mk_fvar(mut st, fv_id)
+          let lapp = k_mk_app(mut st, lhs, fv_e)
+          let b2o = k_inst1(mut st, b2, fv_e)
+          let ok = k_eval(mut st, 3, lapp, b2o, fuel - 1)
+          k_pop_local(mut st)
+          return ok
+        }
+        _ ⇒ return 0
+      }
+    }
+    _ ⇒ ()
+  }
+
+  ; Application spine comparison
+  match (el, er) {
+    (EvDagExpr.DagApp(_, _), EvDagExpr.DagApp(_, _)) ⇒ {
+      let lu = k_unpack_app(st, lhs)
+      let ru = k_unpack_app(st, rhs)
+      if lu.2.length == ru.2.length {
+        if k_eval(mut st, 3, lu.1, ru.1, fuel - 1) == 1 {
+          var all_eq : Bool = true
+          for i in 0 .. lu.2.length {
+            if all_eq {
+              if k_eval(mut st, 3, lu.2[i], ru.2[i], fuel - 1) == 0 {
+                all_eq = false
+              }
+            }
+          }
+          if all_eq { return 1 }
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+
+  ; Eta for non-recursive single-constructor 0-index structures
+  match k_try_struct_eta(mut st, lhs, rhs, fuel - 1) {
+    some(res) ⇒ return res
+    none ⇒ ()
+  }
+  match k_try_struct_eta(mut st, rhs, lhs, fuel - 1) {
+    some(res) ⇒ return res
+    none ⇒ ()
+  }
+  0
+}
+
+def k_whnf(mut st : KernelState, e : Nat) → Nat {
+  k_eval(mut st, 1, e, 0, 1024)
+}
+
+def k_infer_type(mut st : KernelState, e : Nat) → Nat {
+  k_eval(mut st, 2, e, 0, 1024)
+}
+
+def k_is_def_eq(mut st : KernelState, a : Nat, b : Nat) → Bool {
+  k_eval(mut st, 3, a, b, 1024) == 1 ∧ ¬k_has_err(st)
+}
+
+def k_ensure_sort(mut st : KernelState, e : Nat) → Option[Nat] {
+  let ty = k_infer_type(mut st, e)
+  if k_has_err(st) { return none }
+  let w = k_whnf(mut st, ty)
+  if k_has_err(st) { return none }
+  match st.exprs[w] {
+    EvDagExpr.DagSort(lid) ⇒ some(lid)
+    _ ⇒ {
+      k_fail(mut st, -4, "expected Sort")
+      none
+    }
+  }
+}
+
+; ============================================================================
+; 6. Inductive, Constructor, Recursor, Quot, and Strict Axiom Verification
+; ============================================================================
+
+def k_distinct_strs(xs : List[String]) → Bool {
+  for i in 0 .. xs.length {
+    if String.toBytes(xs[i]).length == 0 { return false }
+    for j in (i + 1) .. xs.length {
+      if xs[i] == xs[j] { return false }
+    }
+  }
+  true
+}
+
+; Check strict positivity of a constructor field type for inductive `ind_name`
+; with open parameter FVars `param_fvs` and universe levels `ind_lvls`.
+; Returns (ok, is_recursive_field, arg_types_if_rec, rec_indices_if_rec).
+type KFieldPosInfo {
+  ok      : Bool
+  is_rec  : Bool
+  arg_tys : List[Nat]
+  indices : List[Nat]
+}
+
+def k_check_strict_pos(
+  mut st    : KernelState,
+  field_ty  : Nat,
+  ind_name  : String,
+  param_fvs : List[Nat],
+  ind_lvls  : List[Nat],
+  num_idx   : Nat
+) → KFieldPosInfo {
+  let f0 = k_whnf(mut st, field_ty)
+  if k_has_err(st) {
+    return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+  }
+  if ¬k_const_occurs(st, f0, ind_name) {
+    return KFieldPosInfo { ok := true, is_rec := false, arg_tys := [], indices := [] }
+  }
+  ; Recursive field must have shape: ∀ (y1 : B1) ... (yk : Bk), I p1..pm idx1..idxn
+  ; where ind_name does NOT occur in any Bj, pj, or idxj, and pj == param_fvs[j].
+  var cur : Nat = f0
+  var pushed : Nat = 0
+  var arg_tys : List[Nat] = []
+  var done_binders : Bool = false
+  for _ in 0 .. 128 {
+    if ¬done_binders {
+      let w = k_whnf(mut st, cur)
+      if k_has_err(st) {
+        for _ in 0 .. pushed { k_pop_local(mut st) }
+        return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+      }
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+          if k_const_occurs(st, dom, ind_name) {
+            for _ in 0 .. pushed { k_pop_local(mut st) }
+            return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+          }
+          arg_tys = arg_tys ++ [dom]
+          let fv_id = k_push_local(mut st, dom, none)
+          pushed = pushed + 1
+          let fv_e = k_mk_fvar(mut st, fv_id)
+          cur = k_inst1(mut st, body, fv_e)
+        }
+        _ ⇒ {
+          cur = w
+          done_binders = true
+        }
+      }
+    }
+  }
+  let u = k_unpack_app(st, cur)
+  var valid : Bool = false
+  var idxs : List[Nat] = []
+  match st.exprs[u.1] {
+    EvDagExpr.DagConst(cns, cls) ⇒ {
+      if st.strings[cns] == ind_name ∧
+         k_lvl_list_eq(st, cls, ind_lvls) ∧
+         u.2.length == param_fvs.length + num_idx {
+        valid = true
+        for pi in 0 .. param_fvs.length {
+          if ¬k_is_def_eq(mut st, u.2[pi], param_fvs[pi]) { valid = false }
+        }
+        for ii in 0 .. num_idx {
+          let idx_e = u.2[param_fvs.length + ii]
+          if k_const_occurs(st, idx_e, ind_name) { valid = false }
+          idxs = idxs ++ [idx_e]
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+  for _ in 0 .. pushed { k_pop_local(mut st) }
+  KFieldPosInfo { ok := valid, is_rec := valid, arg_tys := arg_tys, indices := idxs }
+}
+
+; Check whether Prop inductive allows large elimination (subsingleton elimination).
+def k_can_elim_to_type(mut st : KernelState, ind : KernelEnvEntry) → Bool {
+  match ind {
+    KernelEnvEntry.EInduct(iname, lp, _, np, ni, cnames, _, sort_lvl) ⇒ {
+      if ¬k_lvl_is_zero(st, sort_lvl) { return true }
+      if cnames.length == 0 { return true }
+      if cnames.length > 1 { return false }
+      ; Single constructor in Prop: every field must be in Prop OR appear as a return index!
+      match Map.lookup(st.env, cnames[0]) {
+        some(KernelEnvEntry.ECtor(_, _, cty, _, _, cnp, cnf)) ⇒ {
+          if cnf == 0 { return true }
+          var cur : Nat = cty
+          var pushed : Nat = 0
+          var field_fvs : List[Nat] = []
+          var field_is_prop : List[Bool] = []
+          for _ in 0 .. cnp {
+            let w = k_whnf(mut st, cur)
+            match st.exprs[w] {
+              EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+                let fv_id = k_push_local(mut st, dom, none)
+                pushed = pushed + 1
+                cur = k_inst1(mut st, body, k_mk_fvar(mut st, fv_id))
+              }
+              _ ⇒ {
+                for _ in 0 .. pushed { k_pop_local(mut st) }
+                return false
+              }
+            }
+          }
+          for _ in 0 .. cnf {
+            let w = k_whnf(mut st, cur)
+            match st.exprs[w] {
+              EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+                let is_p = match k_ensure_sort(mut st, dom) {
+                  some(fl) ⇒ k_lvl_is_zero(st, fl)
+                  none     ⇒ false
+                }
+                let fv_id = k_push_local(mut st, dom, none)
+                pushed = pushed + 1
+                let fv_e = k_mk_fvar(mut st, fv_id)
+                field_fvs = field_fvs ++ [fv_e]
+                field_is_prop = field_is_prop ++ [is_p]
+                cur = k_inst1(mut st, body, fv_e)
+              }
+              _ ⇒ {
+                for _ in 0 .. pushed { k_pop_local(mut st) }
+                return false
+              }
+            }
+          }
+          let ret_w = k_whnf(mut st, cur)
+          let ru = k_unpack_app(st, ret_w)
+          let ret_idxs = if ru.2.length == cnp + ni then ru.2.slice(cnp, cnp + ni) else []
+          var ok : Bool = true
+          for fi in 0 .. cnf {
+            if ¬field_is_prop[fi] {
+              let fv_e = field_fvs[fi]
+              if ¬(fv_e ∈ ret_idxs) {
+                ok = false
+              }
+            }
+          }
+          for _ in 0 .. pushed { k_pop_local(mut st) }
+          let _ = iname
+          let _ = lp
+          let _ = np
+          ok
+        }
+        _ ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+; Close an open expression over a list of (fvar_id, ty, name) binders (from outermost to innermost)
+def k_close_foralls(mut st : KernelState, fv_ids : List[Nat], tys : List[Nat], body : Nat) → Nat {
+  var cur : Nat = body
+  let n = fv_ids.length
+  for k in 0 .. n {
+    let i = (n - 1) - k
+    let abs_b = k_abs1(mut st, cur, fv_ids[i])
+    cur = k_mk_forall(mut st, "x", 0, tys[i], abs_b)
+  }
+  cur
+}
+
+def k_close_lams(mut st : KernelState, fv_ids : List[Nat], tys : List[Nat], body : Nat) → Nat {
+  var cur : Nat = body
+  let n = fv_ids.length
+  for k in 0 .. n {
+    let i = (n - 1) - k
+    let abs_b = k_abs1(mut st, cur, fv_ids[i])
+    cur = k_mk_lam(mut st, "x", 0, tys[i], abs_b)
+  }
+  cur
+}
+
+; Build canonical recursor type and canonical iota RHSes directly from verified Inductive + Ctors.
+type KCanonRec {
+  ok     : Bool
+  rec_ty : Nat
+  rhses  : List[Nat]
+}
+
+def k_build_canonical_recursor(
+  mut st      : KernelState,
+  rec_name    : String,
+  rec_lparams : List[String],
+  ind_name    : String,
+  ind_lparams : List[String],
+  ind_ty      : Nat,
+  np          : Nat,
+  ni          : Nat,
+  cnames      : List[String],
+  motive_lvl  : Nat,
+  dep_elim    : Bool
+) → KCanonRec {
+  var ind_lvls : List[Nat] = []
+  for p in ind_lparams {
+    let sid = k_intern_str(mut st, p)
+    ind_lvls = ind_lvls ++ [k_intern_lvl(mut st, EvDagLevel.DagParam(sid))]
+  }
+  var rec_lvls : List[Nat] = []
+  for p in rec_lparams {
+    let sid = k_intern_str(mut st, p)
+    rec_lvls = rec_lvls ++ [k_intern_lvl(mut st, EvDagLevel.DagParam(sid))]
+  }
+  let ind_const = k_mk_const(mut st, ind_name, ind_lvls)
+  let rec_const = k_mk_const(mut st, rec_name, rec_lvls)
+
+  ; 1. Open parameters of ind_ty
+  var cur_ind : Nat = ind_ty
+  var param_ids : List[Nat] = []
+  var param_tys : List[Nat] = []
+  var param_fvs : List[Nat] = []
+  for _ in 0 .. np {
+    let w = k_whnf(mut st, cur_ind)
+    match st.exprs[w] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        param_ids = param_ids ++ [fid]
+        param_tys = param_tys ++ [dom]
+        param_fvs = param_fvs ++ [fe]
+        cur_ind = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ {
+        for _ in 0 .. param_ids.length { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+    }
+  }
+
+  ; 2. Open indices of ind_ty (for motive and major premise)
+  var cur_idx : Nat = cur_ind
+  var idx_ids : List[Nat] = []
+  var idx_tys : List[Nat] = []
+  var idx_fvs : List[Nat] = []
+  for _ in 0 .. ni {
+    let w = k_whnf(mut st, cur_idx)
+    match st.exprs[w] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        idx_ids = idx_ids ++ [fid]
+        idx_tys = idx_tys ++ [dom]
+        idx_fvs = idx_fvs ++ [fe]
+        cur_idx = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ {
+        for _ in 0 .. (idx_ids.length + param_ids.length) { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+    }
+  }
+  let ind_applied = k_mk_apps(mut st, ind_const, param_fvs ++ idx_fvs)
+  let motive_sort_e = k_mk_sort(mut st, motive_lvl)
+  let motive_inner = if dep_elim then {
+    let major_fid = k_push_local(mut st, ind_applied, none)
+    let res = k_close_foralls(mut st, [major_fid], [ind_applied], motive_sort_e)
+    k_pop_local(mut st)
+    res
+  } else motive_sort_e
+  let motive_ty = k_close_foralls(mut st, idx_ids, idx_tys, motive_inner)
+  ; Pop indices for now; push motive
+  for _ in 0 .. idx_ids.length { k_pop_local(mut st) }
+
+  let motive_fid = k_push_local(mut st, motive_ty, none)
+  let motive_fv = k_mk_fvar(mut st, motive_fid)
+
+  ; 3. Build each minor premise type (and record per-ctor field info for RHS synthesis)
+  var minor_ids : List[Nat] = []
+  var minor_tys : List[Nat] = []
+  var minor_fvs : List[Nat] = []
+  for ci in 0 .. cnames.length {
+    let cname = cnames[ci]
+    let ctor_e = match Map.lookup(st.env, cname) {
+      some(KernelEnvEntry.ECtor(_, _, cty, _, _, _, cnf)) ⇒ (cty, cnf)
+      _ ⇒ {
+        for _ in 0 .. (minor_ids.length + 1 + param_ids.length) { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+    }
+    var cur_c : Nat = ctor_e.1
+    for pi in 0 .. np {
+      let w = k_whnf(mut st, cur_c)
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, _, body) ⇒ cur_c = k_inst1(mut st, body, param_fvs[pi])
+        _ ⇒ {
+          for _ in 0 .. (minor_ids.length + 1 + param_ids.length) { k_pop_local(mut st) }
+          return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+        }
+      }
+    }
+    var fld_ids : List[Nat] = []
+    var fld_tys : List[Nat] = []
+    var fld_fvs : List[Nat] = []
+    var ih_ids : List[Nat] = []
+    var ih_tys : List[Nat] = []
+    for _ in 0 .. ctor_e.2 {
+      let w = k_whnf(mut st, cur_c)
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+          let fid = k_push_local(mut st, dom, none)
+          let fe = k_mk_fvar(mut st, fid)
+          fld_ids = fld_ids ++ [fid]
+          fld_tys = fld_tys ++ [dom]
+          fld_fvs = fld_fvs ++ [fe]
+          cur_c = k_inst1(mut st, body, fe)
+        }
+        _ ⇒ {
+          for _ in 0 .. (fld_ids.length + minor_ids.length + 1 + param_ids.length) { k_pop_local(mut st) }
+          return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+        }
+      }
+    }
+    ; For each recursive field, build its IH type
+    for fi in 0 .. fld_tys.length {
+      let fpos = k_check_strict_pos(mut st, fld_tys[fi], ind_name, param_fvs, ind_lvls, ni)
+      if fpos.is_rec {
+        ; Open recursive field binders
+        var cur_rf : Nat = fld_tys[fi]
+        var rf_ids : List[Nat] = []
+        var rf_tys : List[Nat] = []
+        var rf_fvs : List[Nat] = []
+        for _ in 0 .. fpos.arg_tys.length {
+          let rw = k_whnf(mut st, cur_rf)
+          match st.exprs[rw] {
+            EvDagExpr.DagForallE(_, _, rdom, rbody) ⇒ {
+              let rfid = k_push_local(mut st, rdom, none)
+              let rfe = k_mk_fvar(mut st, rfid)
+              rf_ids = rf_ids ++ [rfid]
+              rf_tys = rf_tys ++ [rdom]
+              rf_fvs = rf_fvs ++ [rfe]
+              cur_rf = k_inst1(mut st, rbody, rfe)
+            }
+            _ ⇒ ()
+          }
+        }
+        let rfu = k_unpack_app(st, k_whnf(mut st, cur_rf))
+        let rf_idxs = rfu.2.slice(np, np + ni)
+        let f_applied = k_mk_apps(mut st, fld_fvs[fi], rf_fvs)
+        let ih_ret = if dep_elim then k_mk_apps(mut st, motive_fv, rf_idxs ++ [f_applied])
+                     else k_mk_apps(mut st, motive_fv, rf_idxs)
+        let ih_ty = k_close_foralls(mut st, rf_ids, rf_tys, ih_ret)
+        for _ in 0 .. rf_ids.length { k_pop_local(mut st) }
+        let ih_fid = k_push_local(mut st, ih_ty, none)
+        ih_ids = ih_ids ++ [ih_fid]
+        ih_tys = ih_tys ++ [ih_ty]
+      }
+    }
+    let ret_u = k_unpack_app(st, k_whnf(mut st, cur_c))
+    let ctor_idxs = ret_u.2.slice(np, np + ni)
+    let ctor_const = k_mk_const(mut st, cname, ind_lvls)
+    let ctor_applied = k_mk_apps(mut st, ctor_const, param_fvs ++ fld_fvs)
+    let minor_ret = if dep_elim then k_mk_apps(mut st, motive_fv, ctor_idxs ++ [ctor_applied])
+                    else k_mk_apps(mut st, motive_fv, ctor_idxs)
+    let minor_ty = k_close_foralls(mut st, fld_ids ++ ih_ids, fld_tys ++ ih_tys, minor_ret)
+    for _ in 0 .. (ih_ids.length + fld_ids.length) { k_pop_local(mut st) }
+
+    let mfid = k_push_local(mut st, minor_ty, none)
+    minor_ids = minor_ids ++ [mfid]
+    minor_tys = minor_tys ++ [minor_ty]
+    minor_fvs = minor_fvs ++ [k_mk_fvar(mut st, mfid)]
+  }
+
+  ; 4. Build trailing indices + major premise -> motive idxs [major]
+  var cur_idx2 : Nat = cur_ind
+  var idx2_ids : List[Nat] = []
+  var idx2_tys : List[Nat] = []
+  var idx2_fvs : List[Nat] = []
+  for _ in 0 .. ni {
+    let w = k_whnf(mut st, cur_idx2)
+    match st.exprs[w] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        idx2_ids = idx2_ids ++ [fid]
+        idx2_tys = idx2_tys ++ [dom]
+        idx2_fvs = idx2_fvs ++ [fe]
+        cur_idx2 = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ ()
+    }
+  }
+  let major_ty = k_mk_apps(mut st, ind_const, param_fvs ++ idx2_fvs)
+  let major_fid = k_push_local(mut st, major_ty, none)
+  let major_fv = k_mk_fvar(mut st, major_fid)
+  let final_ret = if dep_elim then k_mk_apps(mut st, motive_fv, idx2_fvs ++ [major_fv])
+                  else k_mk_apps(mut st, motive_fv, idx2_fvs)
+  let tail_ty = k_close_foralls(mut st, idx2_ids ++ [major_fid], idx2_tys ++ [major_ty], final_ret)
+  for _ in 0 .. (idx2_ids.length + 1) { k_pop_local(mut st) }
+
+  let full_rec_ty = k_close_foralls(
+    mut st,
+    param_ids ++ [motive_fid] ++ minor_ids,
+    param_tys ++ [motive_ty] ++ minor_tys,
+    tail_ty)
+
+  ; 5. Build canonical RHS lambda for each constructor rule
+  var rhses : List[Nat] = []
+  for ci in 0 .. cnames.length {
+    let cname = cnames[ci]
+    let ctor_e = match Map.lookup(st.env, cname) {
+      some(KernelEnvEntry.ECtor(_, _, cty, _, _, _, cnf)) ⇒ (cty, cnf)
+      _ ⇒ (0, 0)
+    }
+    var cur_c : Nat = ctor_e.1
+    for pi in 0 .. np {
+      let w = k_whnf(mut st, cur_c)
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, _, body) ⇒ cur_c = k_inst1(mut st, body, param_fvs[pi])
+        _ ⇒ ()
+      }
+    }
+    var fld_ids : List[Nat] = []
+    var fld_tys : List[Nat] = []
+    var fld_fvs : List[Nat] = []
+    for _ in 0 .. ctor_e.2 {
+      let w = k_whnf(mut st, cur_c)
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+          let fid = k_push_local(mut st, dom, none)
+          let fe = k_mk_fvar(mut st, fid)
+          fld_ids = fld_ids ++ [fid]
+          fld_tys = fld_tys ++ [dom]
+          fld_fvs = fld_fvs ++ [fe]
+          cur_c = k_inst1(mut st, body, fe)
+        }
+        _ ⇒ ()
+      }
+    }
+    var ih_args : List[Nat] = []
+    for fi in 0 .. fld_tys.length {
+      let fpos = k_check_strict_pos(mut st, fld_tys[fi], ind_name, param_fvs, ind_lvls, ni)
+      if fpos.is_rec {
+        var cur_rf : Nat = fld_tys[fi]
+        var rf_ids : List[Nat] = []
+        var rf_tys : List[Nat] = []
+        var rf_fvs : List[Nat] = []
+        for _ in 0 .. fpos.arg_tys.length {
+          let rw = k_whnf(mut st, cur_rf)
+          match st.exprs[rw] {
+            EvDagExpr.DagForallE(_, _, rdom, rbody) ⇒ {
+              let rfid = k_push_local(mut st, rdom, none)
+              let rfe = k_mk_fvar(mut st, rfid)
+              rf_ids = rf_ids ++ [rfid]
+              rf_tys = rf_tys ++ [rdom]
+              rf_fvs = rf_fvs ++ [rfe]
+              cur_rf = k_inst1(mut st, rbody, rfe)
+            }
+            _ ⇒ ()
+          }
+        }
+        let rfu = k_unpack_app(st, k_whnf(mut st, cur_rf))
+        let rf_idxs = rfu.2.slice(np, np + ni)
+        let f_applied = k_mk_apps(mut st, fld_fvs[fi], rf_fvs)
+        let rec_call = k_mk_apps(mut st, rec_const, param_fvs ++ [motive_fv] ++ minor_fvs ++ rf_idxs ++ [f_applied])
+        let ih_lam = k_close_lams(mut st, rf_ids, rf_tys, rec_call)
+        for _ in 0 .. rf_ids.length { k_pop_local(mut st) }
+        ih_args = ih_args ++ [ih_lam]
+      }
+    }
+    let rhs_body = k_mk_apps(mut st, minor_fvs[ci], fld_fvs ++ ih_args)
+    let rhs_lam = k_close_lams(
+      mut st,
+      param_ids ++ [motive_fid] ++ minor_ids ++ fld_ids,
+      param_tys ++ [motive_ty] ++ minor_tys ++ fld_tys,
+      rhs_body)
+    for _ in 0 .. fld_ids.length { k_pop_local(mut st) }
+    rhses = rhses ++ [rhs_lam]
+  }
+
+  for _ in 0 .. (minor_ids.length + 1 + param_ids.length) { k_pop_local(mut st) }
+  KCanonRec { ok := ¬k_has_err(st), rec_ty := full_rec_ty, rhses := rhses }
+}
+
+def k_check_canonical_nat(mut st : KernelState, fuel : Nat) → Bool {
+  if fuel == 0 { return false }
+  match Map.lookup(st.env, "Nat") {
+    some(KernelEnvEntry.EInduct(_, lp, ty, np, ni, cnames, _, _)) ⇒ {
+      if lp.length ≠ 0 ∨ np ≠ 0 ∨ ni ≠ 0 ∨ cnames ≠ ["Nat.zero", "Nat.succ"] { return false }
+      let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+      let one_lid = k_intern_lvl(mut st, EvDagLevel.DagSucc(z_lid))
+      let type0 = k_mk_sort(mut st, one_lid)
+      let nat_c = k_mk_const(mut st, "Nat", [])
+      let saved = st.cur_lparams
+      st.cur_lparams = []
+      let ok0 = k_eval(mut st, 3, ty, type0, fuel - 1) == 1 ∧ ¬k_has_err(st)
+      st.cur_lparams = saved
+      if ¬ok0 { return false }
+      match (Map.lookup(st.env, "Nat.zero"), Map.lookup(st.env, "Nat.succ")) {
+        (some(KernelEnvEntry.ECtor(_, lp0, ty0, ind0, ci0, np0, nf0)),
+         some(KernelEnvEntry.ECtor(_, lp1, ty1, ind1, ci1, np1, nf1))) ⇒ {
+          if lp0.length ≠ 0 ∨ ind0 ≠ "Nat" ∨ ci0 ≠ 0 ∨ np0 ≠ 0 ∨ nf0 ≠ 0 { return false }
+          if lp1.length ≠ 0 ∨ ind1 ≠ "Nat" ∨ ci1 ≠ 1 ∨ np1 ≠ 0 ∨ nf1 ≠ 1 { return false }
+          let succ_ty = k_mk_forall(mut st, "_", 0, nat_c, nat_c)
+          let saved2 = st.cur_lparams
+          st.cur_lparams = []
+          let ok1 = k_eval(mut st, 3, ty0, nat_c, fuel - 1) == 1 ∧ ¬k_has_err(st)
+          let ok2 = if ok1 then k_eval(mut st, 3, ty1, succ_ty, fuel - 1) == 1 ∧ ¬k_has_err(st) else false
+          st.cur_lparams = saved2
+          ok2
+        }
+        _ ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def k_check_canonical_string(mut st : KernelState, fuel : Nat) → Bool {
+  if fuel == 0 { return false }
+  match Map.lookup(st.env, "String") {
+    some(KernelEnvEntry.EInduct(_, lp, ty, np, ni, cnames, _, _)) ⇒ {
+      if lp.length ≠ 0 ∨ np ≠ 0 ∨ ni ≠ 0 ∨ cnames.length == 0 { return false }
+      let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+      let one_lid = k_intern_lvl(mut st, EvDagLevel.DagSucc(z_lid))
+      let type0 = k_mk_sort(mut st, one_lid)
+      let saved = st.cur_lparams
+      st.cur_lparams = []
+      let ok0 = k_eval(mut st, 3, ty, type0, fuel - 1) == 1 ∧ ¬k_has_err(st)
+      st.cur_lparams = saved
+      if ¬ok0 { return false }
+      ; Must have at least one inhabited constructor: nf == 0, or Lean 4 String.mk : List Char -> String
+      for cn in cnames {
+        match Map.lookup(st.env, cn) {
+          some(KernelEnvEntry.ECtor(_, clp, cty, ind, _, cnp, cnf)) ⇒ {
+            if clp.length == 0 ∧ ind == "String" ∧ cnp == 0 {
+              if cnf == 0 { return true }
+              if cnf == 1 {
+                let cw = k_eval(mut st, 1, cty, 0, fuel - 1)
+                if ¬k_has_err(st) {
+                  match st.exprs[cw] {
+                    EvDagExpr.DagForallE(_, _, fdom, _) ⇒ {
+                      let fw = k_eval(mut st, 1, fdom, 0, fuel - 1)
+                      if ¬k_has_err(st) {
+                        match st.exprs[fw] {
+                          EvDagExpr.DagApp(lf, la) ⇒ {
+                            match (st.exprs[lf], st.exprs[la]) {
+                              (EvDagExpr.DagConst(lns, lls), EvDagExpr.DagConst(cns, cls)) ⇒ {
+                                if st.strings[lns] == "List" ∧ lls.length == 1 ∧
+                                   st.strings[cns] == "Char" ∧ cls.length == 0 {
+                                  match (Map.lookup(st.env, "List"), Map.lookup(st.env, "Char")) {
+                                    (some(KernelEnvEntry.EInduct(_, llp, _, lnp, lni, lcnames, _, _)),
+                                     some(KernelEnvEntry.EInduct(_, chlp, chty, chnp, chni, _, _, _))) ⇒ {
+                                      if llp.length == 1 ∧ lnp == 1 ∧ lni == 0 ∧
+                                         chlp.length == 0 ∧ chnp == 0 ∧ chni == 0 {
+                                        let savedc = st.cur_lparams
+                                        st.cur_lparams = []
+                                        let ch_ok = k_eval(mut st, 3, chty, type0, fuel - 1) == 1 ∧ ¬k_has_err(st)
+                                        st.cur_lparams = savedc
+                                        if ch_ok {
+                                          for lcn in lcnames {
+                                            match Map.lookup(st.env, lcn) {
+                                              some(KernelEnvEntry.ECtor(_, _, _, "List", _, 1, 0)) ⇒ return true
+                                              _ ⇒ ()
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                    _ ⇒ ()
+                                  }
+                                }
+                              }
+                              _ ⇒ ()
+                            }
+                          }
+                          _ ⇒ ()
+                        }
+                      }
+                    }
+                    _ ⇒ ()
+                  }
+                }
+              }
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+      false
+    }
+    _ ⇒ false
+  }
+}
+
+; Verify that Eq / Iff / Nonempty have their exact genuine Lean-4 inductive shapes
+; before accepting propext / Classical.choice / Quot.sound!
+def k_check_canonical_eq(mut st : KernelState) → Bool {
+  match Map.lookup(st.env, "Eq") {
+    some(KernelEnvEntry.EInduct(_, lp, ty, np, ni, cnames, _, sl)) ⇒ {
+      if lp.length ≠ 1 ∨ np ≠ 2 ∨ ni ≠ 1 ∨ cnames.length ≠ 1 ∨ ¬k_lvl_is_zero(st, sl) {
+        return false
+      }
+      let u_sid = k_intern_str(mut st, lp[0])
+      let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(u_sid))
+      let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+      let sort_u = k_mk_sort(mut st, u_lid)
+      let prop = k_mk_sort(mut st, z_lid)
+      let b0 = k_mk_bvar(mut st, 0)
+      let b1 = k_mk_bvar(mut st, 1)
+      let b2 = k_mk_bvar(mut st, 2)
+      let expected_eq_ty =
+        k_mk_forall(mut st, "a", 0, sort_u,
+          k_mk_forall(mut st, "x", 0, b0,
+            k_mk_forall(mut st, "y", 0, b1, prop)))
+      let saved_lp = st.cur_lparams
+      st.cur_lparams = lp
+      st.type_cache = Map.empty[Nat, Nat]
+      let eq_ty_ok = k_is_def_eq(mut st, ty, expected_eq_ty)
+      st.cur_lparams = saved_lp
+      st.type_cache = Map.empty[Nat, Nat]
+      if ¬eq_ty_ok { return false }
+      match Map.lookup(st.env, cnames[0]) {
+        some(KernelEnvEntry.ECtor(_, clp, cty, _, _, cnp, cnf)) ⇒ {
+          if clp.length ≠ 1 ∨ cnp ≠ 2 ∨ cnf ≠ 0 { return false }
+          let eq_c = k_mk_const(mut st, "Eq", [u_lid])
+          let expected_refl =
+            k_mk_forall(mut st, "a", 0, sort_u,
+              k_mk_forall(mut st, "x", 0, b0,
+                k_mk_apps(mut st, eq_c, [b1, b0, b0])))
+          let saved_lp2 = st.cur_lparams
+          st.cur_lparams = clp
+          st.type_cache = Map.empty[Nat, Nat]
+          let refl_ok = k_is_def_eq(mut st, cty, expected_refl)
+          st.cur_lparams = saved_lp2
+          st.type_cache = Map.empty[Nat, Nat]
+          let _ = b2
+          refl_ok
+        }
+        _ ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def k_check_canonical_iff(mut st : KernelState) → Bool {
+  match Map.lookup(st.env, "Iff") {
+    some(KernelEnvEntry.EInduct(_, lp, ty, np, ni, cnames, _, sl)) ⇒ {
+      if lp.length ≠ 0 ∨ np ≠ 2 ∨ ni ≠ 0 ∨ cnames.length ≠ 1 ∨ ¬k_lvl_is_zero(st, sl) {
+        return false
+      }
+      let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+      let prop = k_mk_sort(mut st, z_lid)
+      let expected_ty = k_mk_forall(mut st, "a", 0, prop, k_mk_forall(mut st, "b", 0, prop, prop))
+      let saved = st.cur_lparams
+      st.cur_lparams = []
+      let ok1 = k_is_def_eq(mut st, ty, expected_ty)
+      st.cur_lparams = saved
+      if ¬ok1 { return false }
+      match Map.lookup(st.env, cnames[0]) {
+        some(KernelEnvEntry.ECtor(_, clp, cty, _, _, cnp, cnf)) ⇒ {
+          if clp.length ≠ 0 ∨ cnp ≠ 2 ∨ cnf ≠ 2 { return false }
+          let iff_c = k_mk_const(mut st, "Iff", [])
+          let b0 = k_mk_bvar(mut st, 0)
+          let b1 = k_mk_bvar(mut st, 1)
+          let b2 = k_mk_bvar(mut st, 2)
+          let b3 = k_mk_bvar(mut st, 3)
+          let mp_ty = k_mk_forall(mut st, "_", 0, b1, b1)
+          let mpr_ty = k_mk_forall(mut st, "_", 0, b1, b3)
+          let ret_ty = k_mk_apps(mut st, iff_c, [b3, b2])
+          let expected_ctor =
+            k_mk_forall(mut st, "a", 0, prop,
+              k_mk_forall(mut st, "b", 0, prop,
+                k_mk_forall(mut st, "mp", 0, mp_ty,
+                  k_mk_forall(mut st, "mpr", 0, mpr_ty, ret_ty))))
+          let saved2 = st.cur_lparams
+          st.cur_lparams = []
+          let ok2 = k_is_def_eq(mut st, cty, expected_ctor)
+          st.cur_lparams = saved2
+          let _ = b0
+          ok2
+        }
+        _ ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def k_check_canonical_nonempty(mut st : KernelState) → Bool {
+  match Map.lookup(st.env, "Nonempty") {
+    some(KernelEnvEntry.EInduct(_, lp, ty, np, ni, cnames, _, sl)) ⇒ {
+      if lp.length ≠ 1 ∨ np ≠ 1 ∨ ni ≠ 0 ∨ cnames.length ≠ 1 ∨ ¬k_lvl_is_zero(st, sl) {
+        return false
+      }
+      let u_sid = k_intern_str(mut st, lp[0])
+      let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(u_sid))
+      let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+      let sort_u = k_mk_sort(mut st, u_lid)
+      let prop = k_mk_sort(mut st, z_lid)
+      let expected_ty = k_mk_forall(mut st, "a", 0, sort_u, prop)
+      let saved = st.cur_lparams
+      st.cur_lparams = lp
+      st.type_cache = Map.empty[Nat, Nat]
+      let ok1 = k_is_def_eq(mut st, ty, expected_ty)
+      st.cur_lparams = saved
+      st.type_cache = Map.empty[Nat, Nat]
+      if ¬ok1 { return false }
+      match Map.lookup(st.env, cnames[0]) {
+        some(KernelEnvEntry.ECtor(_, clp, cty, _, _, cnp, cnf)) ⇒ {
+          if clp.length ≠ 1 ∨ cnp ≠ 1 ∨ cnf ≠ 1 { return false }
+          let ne_c = k_mk_const(mut st, "Nonempty", [u_lid])
+          let b0 = k_mk_bvar(mut st, 0)
+          let b1 = k_mk_bvar(mut st, 1)
+          let expected_ctor =
+            k_mk_forall(mut st, "a", 0, sort_u,
+              k_mk_forall(mut st, "val", 0, b0,
+                k_mk_app(mut st, ne_c, b1)))
+          let saved2 = st.cur_lparams
+          st.cur_lparams = clp
+          st.type_cache = Map.empty[Nat, Nat]
+          let ok2 = k_is_def_eq(mut st, cty, expected_ctor)
+          st.cur_lparams = saved2
+          st.type_cache = Map.empty[Nat, Nat]
+          ok2
+        }
+        _ ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def k_check_allowlisted_axiom(mut st : KernelState, name : String, lparams : List[String], ty : Nat) → Bool {
+  if name == "propext" {
+    if lparams.length ≠ 0 { return false }
+    if ¬k_check_canonical_eq(mut st) { return false }
+    let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+    let one_lid = k_intern_lvl(mut st, EvDagLevel.DagSucc(z_lid))
+    let prop = k_mk_sort(mut st, z_lid)
+    let eq_1 = k_mk_const(mut st, "Eq", [one_lid])
+    let b0 = k_mk_bvar(mut st, 0)
+    let b1 = k_mk_bvar(mut st, 1)
+    let b2 = k_mk_bvar(mut st, 2)
+    let b3 = k_mk_bvar(mut st, 3)
+    ; Form 1: ∀ (a b : Prop), Iff a b → Eq.{1} Prop a b
+    if k_check_canonical_iff(mut st) {
+      let iff_c = k_mk_const(mut st, "Iff", [])
+      let form1 =
+        k_mk_forall(mut st, "a", 0, prop,
+          k_mk_forall(mut st, "b", 0, prop,
+            k_mk_forall(mut st, "h", 0, k_mk_apps(mut st, iff_c, [b1, b0]),
+              k_mk_apps(mut st, eq_1, [prop, b2, b1]))))
+      if k_is_def_eq(mut st, ty, form1) { return true }
+    }
+    ; Form 2: ∀ (a b : Prop), (a → b) → (b → a) → Eq.{1} Prop a b
+    let mp_ty = k_mk_forall(mut st, "_", 0, b1, b1)
+    let mpr_ty = k_mk_forall(mut st, "_", 0, b1, b3)
+    let form2 =
+      k_mk_forall(mut st, "a", 0, prop,
+        k_mk_forall(mut st, "b", 0, prop,
+          k_mk_forall(mut st, "mp", 0, mp_ty,
+            k_mk_forall(mut st, "mpr", 0, mpr_ty,
+              k_mk_apps(mut st, eq_1, [prop, b3, b2])))))
+    return k_is_def_eq(mut st, ty, form2)
+  }
+  if name == "Classical.choice" {
+    if lparams.length ≠ 1 { return false }
+    if ¬k_check_canonical_nonempty(mut st) { return false }
+    let u_sid = k_intern_str(mut st, lparams[0])
+    let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(u_sid))
+    let sort_u = k_mk_sort(mut st, u_lid)
+    let ne_u = k_mk_const(mut st, "Nonempty", [u_lid])
+    let b0 = k_mk_bvar(mut st, 0)
+    let b1 = k_mk_bvar(mut st, 1)
+    let expected =
+      k_mk_forall(mut st, "a", 0, sort_u,
+        k_mk_forall(mut st, "h", 0, k_mk_app(mut st, ne_u, b0), b1))
+    return k_is_def_eq(mut st, ty, expected)
+  }
+  if name == "Quot.sound" {
+    if lparams.length ≠ 1 { return false }
+    if ¬k_check_canonical_eq(mut st) { return false }
+    match (Map.lookup(st.env, "Quot"), Map.lookup(st.env, "Quot.mk")) {
+      (some(KernelEnvEntry.EQuot(_, _, _, 0)), some(KernelEnvEntry.EQuot(_, _, _, 1))) ⇒ ()
+      _ ⇒ return false
+    }
+    let u_sid = k_intern_str(mut st, lparams[0])
+    let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(u_sid))
+    let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+    let sort_u = k_mk_sort(mut st, u_lid)
+    let prop = k_mk_sort(mut st, z_lid)
+    let quot_u = k_mk_const(mut st, "Quot", [u_lid])
+    let qmk_u = k_mk_const(mut st, "Quot.mk", [u_lid])
+    let eq_u = k_mk_const(mut st, "Eq", [u_lid])
+    let b0 = k_mk_bvar(mut st, 0)
+    let b1 = k_mk_bvar(mut st, 1)
+    let b2 = k_mk_bvar(mut st, 2)
+    let b3 = k_mk_bvar(mut st, 3)
+    let b4 = k_mk_bvar(mut st, 4)
+    ; ∀ (α : Sort u) (r : α → α → Prop) (a : α) (b : α), r a b → Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b)
+    let r_ty = k_mk_forall(mut st, "_", 0, b0, k_mk_forall(mut st, "_", 0, b1, prop))
+    let q_ar = k_mk_apps(mut st, quot_u, [b4, b3])
+    let qmk_a = k_mk_apps(mut st, qmk_u, [b4, b3, b2])
+    let qmk_b = k_mk_apps(mut st, qmk_u, [b4, b3, b1])
+    let ret = k_mk_apps(mut st, eq_u, [q_ar, qmk_a, qmk_b])
+    let expected =
+      k_mk_forall(mut st, "a", 0, sort_u,
+        k_mk_forall(mut st, "r", 0, r_ty,
+          k_mk_forall(mut st, "x", 0, b1,
+            k_mk_forall(mut st, "y", 0, b2,
+              k_mk_forall(mut st, "h", 0, k_mk_apps(mut st, b2, [b1, b0]), ret)))))
+    return k_is_def_eq(mut st, ty, expected)
+  }
+  false
+}
+
+def k_check_quot_decl(mut st : KernelState, name : String, lparams : List[String], ty : Nat, qk : Nat) → Bool {
+  let z_lid = k_intern_lvl(mut st, EvDagLevel.DagZero)
+  let prop = k_mk_sort(mut st, z_lid)
+  let b0 = k_mk_bvar(mut st, 0)
+  let b1 = k_mk_bvar(mut st, 1)
+  let b2 = k_mk_bvar(mut st, 2)
+  let b3 = k_mk_bvar(mut st, 3)
+  let b4 = k_mk_bvar(mut st, 4)
+  let b5 = k_mk_bvar(mut st, 5)
+  if qk == 0 {
+    if name ≠ "Quot" ∨ lparams.length ≠ 1 { return false }
+    let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(k_intern_str(mut st, lparams[0])))
+    let sort_u = k_mk_sort(mut st, u_lid)
+    let r_ty = k_mk_forall(mut st, "_", 0, b0, k_mk_forall(mut st, "_", 0, b1, prop))
+    let expected = k_mk_forall(mut st, "a", 0, sort_u, k_mk_forall(mut st, "r", 0, r_ty, sort_u))
+    return k_is_def_eq(mut st, ty, expected)
+  }
+  if qk == 1 {
+    if name ≠ "Quot.mk" ∨ lparams.length ≠ 1 { return false }
+    match Map.lookup(st.env, "Quot") {
+      some(KernelEnvEntry.EQuot(_, _, _, 0)) ⇒ ()
+      _ ⇒ return false
+    }
+    let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(k_intern_str(mut st, lparams[0])))
+    let sort_u = k_mk_sort(mut st, u_lid)
+    let quot_u = k_mk_const(mut st, "Quot", [u_lid])
+    let r_ty = k_mk_forall(mut st, "_", 0, b0, k_mk_forall(mut st, "_", 0, b1, prop))
+    let expected =
+      k_mk_forall(mut st, "a", 0, sort_u,
+        k_mk_forall(mut st, "r", 0, r_ty,
+          k_mk_forall(mut st, "x", 0, b1, k_mk_apps(mut st, quot_u, [b2, b1]))))
+    return k_is_def_eq(mut st, ty, expected)
+  }
+  if qk == 2 {
+    if name ≠ "Quot.lift" ∨ lparams.length ≠ 2 { return false }
+    if ¬k_check_canonical_eq(mut st) { return false }
+    match Map.lookup(st.env, "Quot") {
+      some(KernelEnvEntry.EQuot(_, _, _, 0)) ⇒ ()
+      _ ⇒ return false
+    }
+    let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(k_intern_str(mut st, lparams[0])))
+    let v_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(k_intern_str(mut st, lparams[1])))
+    let sort_u = k_mk_sort(mut st, u_lid)
+    let sort_v = k_mk_sort(mut st, v_lid)
+    let quot_u = k_mk_const(mut st, "Quot", [u_lid])
+    let eq_v = k_mk_const(mut st, "Eq", [v_lid])
+    ; ∀ (α : Sort u) (r : α → α → Prop) (β : Sort v) (f : α → β),
+    ;   (∀ (a b : α), r a b → Eq.{v} β (f a) (f b)) → Quot.{u} α r → β
+    let r_ty = k_mk_forall(mut st, "_", 0, b0, k_mk_forall(mut st, "_", 0, b1, prop))
+    let f_ty = k_mk_forall(mut st, "_", 0, b2, b1)
+    let eq_fa_fb = k_mk_apps(mut st, eq_v, [b4, k_mk_app(mut st, b3, b2), k_mk_app(mut st, b3, b1)])
+    let h_ty =
+      k_mk_forall(mut st, "a", 0, b3,
+        k_mk_forall(mut st, "b", 0, b4,
+          k_mk_forall(mut st, "_", 0, k_mk_apps(mut st, b4, [b1, b0]), eq_fa_fb)))
+    let expected =
+      k_mk_forall(mut st, "a", 0, sort_u,
+        k_mk_forall(mut st, "r", 0, r_ty,
+          k_mk_forall(mut st, "b", 0, sort_v,
+            k_mk_forall(mut st, "f", 0, f_ty,
+              k_mk_forall(mut st, "h", 0, h_ty,
+                k_mk_forall(mut st, "q", 0, k_mk_apps(mut st, quot_u, [b4, b3]), b3))))))
+    let _ = b5
+    return k_is_def_eq(mut st, ty, expected)
+  }
+  if qk == 3 {
+    if name ≠ "Quot.ind" ∨ lparams.length ≠ 1 { return false }
+    match (Map.lookup(st.env, "Quot"), Map.lookup(st.env, "Quot.mk")) {
+      (some(KernelEnvEntry.EQuot(_, _, _, 0)), some(KernelEnvEntry.EQuot(_, _, _, 1))) ⇒ ()
+      _ ⇒ return false
+    }
+    let u_lid = k_intern_lvl(mut st, EvDagLevel.DagParam(k_intern_str(mut st, lparams[0])))
+    let sort_u = k_mk_sort(mut st, u_lid)
+    let quot_u = k_mk_const(mut st, "Quot", [u_lid])
+    let qmk_u = k_mk_const(mut st, "Quot.mk", [u_lid])
+    let r_ty = k_mk_forall(mut st, "_", 0, b0, k_mk_forall(mut st, "_", 0, b1, prop))
+    let beta_ty = k_mk_forall(mut st, "_", 0, k_mk_apps(mut st, quot_u, [b1, b0]), prop)
+    let h_ty = k_mk_forall(mut st, "a", 0, b2, k_mk_app(mut st, b1, k_mk_apps(mut st, qmk_u, [b3, b2, b0])))
+    let expected =
+      k_mk_forall(mut st, "a", 0, sort_u,
+        k_mk_forall(mut st, "r", 0, r_ty,
+          k_mk_forall(mut st, "b", 0, beta_ty,
+            k_mk_forall(mut st, "h", 0, h_ty,
+              k_mk_forall(mut st, "q", 0, k_mk_apps(mut st, quot_u, [b3, b2]),
+                k_mk_app(mut st, b2, b0))))))
+    return k_is_def_eq(mut st, ty, expected)
+  }
+  false
+}
+
+; ============================================================================
+; 7. Declaration-by-Declaration Environment Checker
+; ============================================================================
+
+def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool) → Unit {
+  if k_has_err(st) { return () }
+  let name_idx = match d {
+    EvDagDecl.DagAxiom(ns, _, _, _)                  ⇒ ns
+    EvDagDecl.DagDef(ns, _, _, _, _, _)              ⇒ ns
+    EvDagDecl.DagThm(ns, _, _, _)                    ⇒ ns
+    EvDagDecl.DagInduct(ns, _, _, _, _, _, _, _)     ⇒ ns
+    EvDagDecl.DagCtor(ns, _, _, _, _, _, _)          ⇒ ns
+    EvDagDecl.DagRec(ns, _, _, _, _, _, _, _, _, _, _) ⇒ ns
+    EvDagDecl.DagQuot(ns, _, _, _)                   ⇒ ns
+  }
+  let name = st.strings[name_idx]
+  if String.toBytes(name).length == 0 {
+    k_fail(mut st, -1, "empty declaration name")
+    return ()
+  }
+  if Map.contains(st.env, name) {
+    k_fail(mut st, -1, "duplicate declaration: " ++ name)
+    return ()
+  }
+  let lp_idxs = match d {
+    EvDagDecl.DagAxiom(_, lp, _, _)                  ⇒ lp
+    EvDagDecl.DagDef(_, lp, _, _, _, _)              ⇒ lp
+    EvDagDecl.DagThm(_, lp, _, _)                    ⇒ lp
+    EvDagDecl.DagInduct(_, lp, _, _, _, _, _, _)     ⇒ lp
+    EvDagDecl.DagCtor(_, lp, _, _, _, _, _)          ⇒ lp
+    EvDagDecl.DagRec(_, lp, _, _, _, _, _, _, _, _, _) ⇒ lp
+    EvDagDecl.DagQuot(_, lp, _, _)                   ⇒ lp
+  }
+  var lparams : List[String] = []
+  for idx in lp_idxs {
+    lparams = lparams ++ [st.strings[idx]]
+  }
+  if ¬k_distinct_strs(lparams) {
+    k_fail(mut st, -1, "duplicate or empty universe param in " ++ name)
+    return ()
+  }
+  st.cur_lparams = lparams
+  st.type_cache = Map.empty[Nat, Nat]
+
+  ; Enforce atomic Inductive + Constructor finalization ordering:
+  ; no Def/Thm/Axiom/Rec/Quot/Induct may appear between an Inductive and its Constructors.
+  let has_pending = String.toBytes(st.pending_ind).length ≠ 0
+  let is_ctor_decl = match d {
+    EvDagDecl.DagCtor(_, _, _, _, _, _, _) ⇒ true
+    _ ⇒ false
+  }
+  if has_pending ∧ ¬is_ctor_decl {
+    k_fail(mut st, -6, "declaration interleaved before inductive constructors completed: " ++ st.pending_ind)
+    return ()
+  }
+  if ¬has_pending ∧ is_ctor_decl {
+    k_fail(mut st, -6, "constructor declared outside its inductive block: " ++ name)
+    return ()
+  }
+
+  match d {
+    EvDagDecl.DagAxiom(_, _, ty, is_unsafe) ⇒ {
+      if is_unsafe {
+        k_fail(mut st, -3, "unsafe axiom rejected: " ++ name)
+        return ()
+      }
+      match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(_) ⇒ ()
+      }
+      if ¬allow_extra_axioms {
+        if ¬k_check_allowlisted_axiom(mut st, name, lparams, ty) {
+          k_fail(mut st, -3, "disallowed or invalid axiom: " ++ name)
+          return ()
+        }
+      }
+      st.axioms_used = st.axioms_used ++ [name]
+      st.env = Map.insert(st.env, name, KernelEnvEntry.EAxiom(name, lparams, ty))
+    }
+
+    EvDagDecl.DagDef(_, _, ty, val, red, height) ⇒ {
+      match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(_) ⇒ ()
+      }
+      let val_ty = k_infer_type(mut st, val)
+      if k_has_err(st) { return () }
+      if ¬k_is_def_eq(mut st, val_ty, ty) {
+        k_fail(mut st, -5, "definition value type mismatch in " ++ name)
+        return ()
+      }
+      st.env = Map.insert(st.env, name, KernelEnvEntry.EDef(name, lparams, ty, val, red, height))
+    }
+
+    EvDagDecl.DagThm(_, _, ty, val) ⇒ {
+      let ty_lvl = match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(l) ⇒ l
+      }
+      if ¬k_lvl_is_zero(st, ty_lvl) {
+        k_fail(mut st, -4, "theorem type must live in Prop (Sort 0): " ++ name)
+        return ()
+      }
+      let val_ty = k_infer_type(mut st, val)
+      if k_has_err(st) { return () }
+      if ¬k_is_def_eq(mut st, val_ty, ty) {
+        k_fail(mut st, -5, "theorem proof type mismatch in " ++ name)
+        return ()
+      }
+      st.env = Map.insert(st.env, name, KernelEnvEntry.EThm(name, lparams, ty, val))
+    }
+
+    EvDagDecl.DagInduct(_, _, ty, np, ni, ctor_idxs, is_rec, is_unsafe) ⇒ {
+      if is_unsafe {
+        k_fail(mut st, -3, "unsafe inductive rejected: " ++ name)
+        return ()
+      }
+      match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(_) ⇒ ()
+      }
+      var cnames : List[String] = []
+      for ci in ctor_idxs {
+        cnames = cnames ++ [st.strings[ci]]
+      }
+      if ¬k_distinct_strs(cnames) {
+        k_fail(mut st, -6, "invalid constructor names in inductive " ++ name)
+        return ()
+      }
+      ; Peel np + ni ForallE binders and verify trailing Sort(u_I)
+      var cur : Nat = ty
+      var pushed : Nat = 0
+      for _ in 0 .. (np + ni) {
+        let w = k_whnf(mut st, cur)
+        match st.exprs[w] {
+          EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+            let fid = k_push_local(mut st, dom, none)
+            pushed = pushed + 1
+            cur = k_inst1(mut st, body, k_mk_fvar(mut st, fid))
+          }
+          _ ⇒ {
+            for _ in 0 .. pushed { k_pop_local(mut st) }
+            k_fail(mut st, -6, "inductive arity does not match params+indices: " ++ name)
+            return ()
+          }
+        }
+      }
+      let end_w = k_whnf(mut st, cur)
+      for _ in 0 .. pushed { k_pop_local(mut st) }
+      let sort_lvl = match st.exprs[end_w] {
+        EvDagExpr.DagSort(sl) ⇒ sl
+        _ ⇒ {
+          k_fail(mut st, -6, "inductive type must end in Sort: " ++ name)
+          return ()
+        }
+      }
+      st.env = Map.insert(st.env, name, KernelEnvEntry.EInduct(name, lparams, ty, np, ni, cnames, is_rec, sort_lvl))
+      if cnames.length > 0 {
+        st.pending_ind = name
+        st.pending_ctors = cnames
+        st.pending_cidx = 0
+      }
+    }
+
+    EvDagDecl.DagCtor(_, _, ty, ind_idx, cidx, np, nf) ⇒ {
+      let ind_name = st.strings[ind_idx]
+      if ind_name ≠ st.pending_ind ∨ cidx ≠ st.pending_cidx ∨ cidx ≥ st.pending_ctors.length ∨ st.pending_ctors[cidx] ≠ name {
+        k_fail(mut st, -6, "constructor out of order for inductive: " ++ ind_name)
+        return ()
+      }
+      match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(_) ⇒ ()
+      }
+      match Map.lookup(st.env, ind_name) {
+        some(KernelEnvEntry.EInduct(_, ilp, ity, inp, ini, cnames, irec, sort_lvl)) ⇒ {
+          if ilp ≠ lparams ∨ inp ≠ np ∨ cidx ≥ cnames.length ∨ cnames[cidx] ≠ name {
+            k_fail(mut st, -6, "constructor metadata mismatch for " ++ name)
+            return ()
+          }
+          var ind_lvls : List[Nat] = []
+          for p in ilp {
+            let sid = k_intern_str(mut st, p)
+            ind_lvls = ind_lvls ++ [k_intern_lvl(mut st, EvDagLevel.DagParam(sid))]
+          }
+          ; Check parameter telescope matches inductive's parameters
+          var cur_c : Nat = ty
+          var cur_i : Nat = ity
+          var pushed : Nat = 0
+          var param_fvs : List[Nat] = []
+          for _ in 0 .. np {
+            let cw = k_whnf(mut st, cur_c)
+            let iw = k_whnf(mut st, cur_i)
+            match (st.exprs[cw], st.exprs[iw]) {
+              (EvDagExpr.DagForallE(_, _, cdom, cbody), EvDagExpr.DagForallE(_, _, idom, ibody)) ⇒ {
+                if ¬k_is_def_eq(mut st, cdom, idom) {
+                  for _ in 0 .. pushed { k_pop_local(mut st) }
+                  k_fail(mut st, -6, "constructor parameter type mismatch in " ++ name)
+                  return ()
+                }
+                let fid = k_push_local(mut st, cdom, none)
+                pushed = pushed + 1
+                let fe = k_mk_fvar(mut st, fid)
+                param_fvs = param_fvs ++ [fe]
+                cur_c = k_inst1(mut st, cbody, fe)
+                cur_i = k_inst1(mut st, ibody, fe)
+              }
+              _ ⇒ {
+                for _ in 0 .. pushed { k_pop_local(mut st) }
+                k_fail(mut st, -6, "constructor parameter count mismatch in " ++ name)
+                return ()
+              }
+            }
+          }
+          ; Check fields: strict positivity + universe consistency
+          let ind_is_prop = k_lvl_is_zero(st, sort_lvl)
+          for _ in 0 .. nf {
+            let cw = k_whnf(mut st, cur_c)
+            match st.exprs[cw] {
+              EvDagExpr.DagForallE(_, _, fdom, fbody) ⇒ {
+                let fsort = match k_ensure_sort(mut st, fdom) {
+                  some(l) ⇒ l
+                  none ⇒ {
+                    for _ in 0 .. pushed { k_pop_local(mut st) }
+                    return ()
+                  }
+                }
+                if ¬ind_is_prop ∧ ¬k_lvl_leq(st, fsort, sort_lvl) {
+                  for _ in 0 .. pushed { k_pop_local(mut st) }
+                  k_fail(mut st, -6, "constructor field universe exceeds inductive universe in " ++ name)
+                  return ()
+                }
+                let pos_info = k_check_strict_pos(mut st, fdom, ind_name, param_fvs, ind_lvls, ini)
+                if ¬pos_info.ok {
+                  for _ in 0 .. pushed { k_pop_local(mut st) }
+                  k_fail(mut st, -6, "non-strictly-positive occurrence in constructor " ++ name)
+                  return ()
+                }
+                if pos_info.is_rec ∧ ¬irec {
+                  for _ in 0 .. pushed { k_pop_local(mut st) }
+                  k_fail(mut st, -6, "recursive constructor on non-recursive inductive: " ++ name)
+                  return ()
+                }
+                let fid = k_push_local(mut st, fdom, none)
+                pushed = pushed + 1
+                cur_c = k_inst1(mut st, fbody, k_mk_fvar(mut st, fid))
+              }
+              _ ⇒ {
+                for _ in 0 .. pushed { k_pop_local(mut st) }
+                k_fail(mut st, -6, "constructor field count mismatch in " ++ name)
+                return ()
+              }
+            }
+          }
+          ; Verify return type is `I p1..pm idx1..idxn`
+          let ret_w = k_whnf(mut st, cur_c)
+          let ru = k_unpack_app(st, ret_w)
+          var ret_ok : Bool = false
+          match st.exprs[ru.1] {
+            EvDagExpr.DagConst(rns, rls) ⇒ {
+              if st.strings[rns] == ind_name ∧
+                 k_lvl_list_eq(st, rls, ind_lvls) ∧
+                 ru.2.length == np + ini {
+                ret_ok = true
+                for pi in 0 .. np {
+                  if ¬k_is_def_eq(mut st, ru.2[pi], param_fvs[pi]) { ret_ok = false }
+                }
+                for ii in 0 .. ini {
+                  if k_const_occurs(st, ru.2[np + ii], ind_name) { ret_ok = false }
+                }
+              }
+            }
+            _ ⇒ ()
+          }
+          for _ in 0 .. pushed { k_pop_local(mut st) }
+          if ¬ret_ok {
+            k_fail(mut st, -6, "constructor return type invalid in " ++ name)
+            return ()
+          }
+          st.env = Map.insert(st.env, name, KernelEnvEntry.ECtor(name, lparams, ty, ind_name, cidx, np, nf))
+          st.pending_cidx = st.pending_cidx + 1
+          if st.pending_cidx ≥ st.pending_ctors.length {
+            st.pending_ind = ""
+            st.pending_ctors = []
+            st.pending_cidx = 0
+          }
+        }
+        _ ⇒ {
+          k_fail(mut st, -6, "constructor references unknown inductive: " ++ ind_name)
+          return ()
+        }
+      }
+    }
+
+    EvDagDecl.DagRec(_, _, ty, ind_idx, np, ni, nm, nmin, kflag, is_unsafe, drules) ⇒ {
+      if is_unsafe {
+        k_fail(mut st, -3, "unsafe recursor rejected: " ++ name)
+        return ()
+      }
+      match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(_) ⇒ ()
+      }
+      let ind_name = st.strings[ind_idx]
+      let ind_entry = match Map.lookup(st.env, ind_name) {
+        some(e) ⇒ e
+        none ⇒ {
+          k_fail(mut st, -6, "recursor references unknown inductive: " ++ ind_name)
+          return ()
+        }
+      }
+      match ind_entry {
+        KernelEnvEntry.EInduct(_, ilp, ity, inp, ini, cnames, _, sort_lvl) ⇒ {
+          if inp ≠ np ∨ ini ≠ ni ∨ nm ≠ 1 ∨ nmin ≠ cnames.length ∨ drules.length ≠ cnames.length {
+            k_fail(mut st, -6, "recursor arity mismatch for " ++ name)
+            return ()
+          }
+          ; All constructors must already be declared
+          for ci in 0 .. cnames.length {
+            match Map.lookup(st.env, cnames[ci]) {
+              some(KernelEnvEntry.ECtor(_, _, _, _, _, _, cnf)) ⇒ {
+                if st.strings[drules[ci].ctor_str] ≠ cnames[ci] ∨ drules[ci].num_fields ≠ cnf {
+                  k_fail(mut st, -6, "recursor rule metadata mismatch for " ++ name)
+                  return ()
+                }
+              }
+              _ ⇒ {
+                k_fail(mut st, -6, "recursor declared before all constructors of " ++ ind_name)
+                return ()
+              }
+            }
+          }
+          ; Validate k_flag: only allowed for Prop, 1 constructor, 0 fields
+          if kflag {
+            let k_ok = k_lvl_is_zero(st, sort_lvl) ∧ cnames.length == 1 ∧ drules[0].num_fields == 0
+            if ¬k_ok {
+              k_fail(mut st, -6, "illegal K-like recursor flag on " ++ name)
+              return ()
+            }
+          }
+          ; Validate motive universe & Prop large-elimination guard
+          let can_large = k_can_elim_to_type(mut st, ind_entry)
+          let motive_lvl = if lparams.length == ilp.length + 1 {
+            if ¬can_large {
+              k_fail(mut st, -6, "illegal large elimination out of Prop in " ++ name)
+              return ()
+            }
+            if lparams.slice(1, lparams.length) ≠ ilp {
+              k_fail(mut st, -6, "recursor universe params mismatch for " ++ name)
+              return ()
+            }
+            k_intern_lvl(mut st, EvDagLevel.DagParam(k_intern_str(mut st, lparams[0])))
+          } else if lparams.length == ilp.length {
+            if lparams ≠ ilp {
+              k_fail(mut st, -6, "recursor universe params mismatch for " ++ name)
+              return ()
+            }
+            k_intern_lvl(mut st, EvDagLevel.DagZero)
+          } else {
+            k_fail(mut st, -6, "invalid recursor universe param count for " ++ name)
+            return ()
+          }
+          ; Synthesize canonical recursor (try dependent motive first; if mismatch, try non-dep)
+          let canon_dep = k_build_canonical_recursor(
+            mut st, name, lparams, ind_name, ilp, ity, np, ni, cnames, motive_lvl, true)
+          if st.err_code == -2 { return () }
+          let chosen = if canon_dep.ok ∧ k_is_def_eq(mut st, ty, canon_dep.rec_ty) then {
+            some(canon_dep)
+          } else {
+            if st.err_code == -2 { return () }
+            st.err_code = 0
+            st.err_msg = ""
+            let canon_nd = k_build_canonical_recursor(
+              mut st, name, lparams, ind_name, ilp, ity, np, ni, cnames, motive_lvl, false)
+            if st.err_code == -2 { return () }
+            if canon_nd.ok ∧ k_is_def_eq(mut st, ty, canon_nd.rec_ty) then some(canon_nd)
+            else none
+          }
+          let canon = match chosen {
+            some(c) ⇒ c
+            none ⇒ {
+              k_fail(mut st, -6, "recursor type does not match canonical eliminator for " ++ name)
+              return ()
+            }
+          }
+          ; Install recursor with verified type (empty rules) so rule RHSes can reference rec_name
+          st.env = Map.insert(st.env, name, KernelEnvEntry.ERec(name, lparams, ty, ind_name, np, ni, nm, nmin, kflag, []))
+          var krules : List[KernelRecRule] = []
+          for ci in 0 .. drules.length {
+            let decl_rhs = drules[ci].rhs_id
+            let _ = k_infer_type(mut st, decl_rhs)
+            if k_has_err(st) { return () }
+            if ¬k_is_def_eq(mut st, decl_rhs, canon.rhses[ci]) {
+              k_fail(mut st, -6, "recursor iota rule RHS mismatch in " ++ name)
+              return ()
+            }
+            krules = krules ++ [KernelRecRule {
+              ctor_name  := cnames[ci],
+              num_fields := drules[ci].num_fields,
+              rhs_id     := decl_rhs
+            }]
+          }
+          st.env = Map.insert(st.env, name, KernelEnvEntry.ERec(name, lparams, ty, ind_name, np, ni, nm, nmin, kflag, krules))
+        }
+        _ ⇒ {
+          k_fail(mut st, -6, "recursor target is not an inductive: " ++ ind_name)
+          return ()
+        }
+      }
+    }
+
+    EvDagDecl.DagQuot(_, _, ty, qk) ⇒ {
+      match k_ensure_sort(mut st, ty) {
+        none ⇒ return ()
+        some(_) ⇒ ()
+      }
+      if ¬k_check_quot_decl(mut st, name, lparams, ty, qk) {
+        k_fail(mut st, -3, "invalid QuotInfo declaration: " ++ name)
+        return ()
+      }
+      st.env = Map.insert(st.env, name, KernelEnvEntry.EQuot(name, lparams, ty, qk))
+    }
+  }
+}
+
+; ============================================================================
+; 8. Top-Level Verification Entrypoints
+; ============================================================================
+
+def kernel_verify_dag(dag : EvDagCicArtifact, allow_extra_axioms : Bool, expected_stmt_hash : Option[List[Nat]]) → KernelVerifyResult {
+  var st : KernelState = k_state_from_dag(dag)
+  for d in dag.decls {
+    k_check_decl(mut st, d, allow_extra_axioms)
+    if k_has_err(st) {
+      return KernelVerifyResult.KErr(st.err_code, st.err_msg)
+    }
+  }
+  if String.toBytes(st.pending_ind).length ≠ 0 {
+    return KernelVerifyResult.KErr(-6, "inductive missing declared constructors: " ++ st.pending_ind)
+  }
+  ; Verify target declaration exists and is Theorem or Definition (never an Axiom!)
+  let target_name = dag.strings[dag.target_str]
+  let target_info = match Map.lookup(st.env, target_name) {
+    some(KernelEnvEntry.EThm(_, lp, ty, _))       ⇒ some((lp, ty))
+    some(KernelEnvEntry.EDef(_, lp, ty, _, _, _)) ⇒ some((lp, ty))
+    _ ⇒ none
+  }
+  let (tlp, tty) = match target_info {
+    some(pair) ⇒ pair
+    none ⇒ return KernelVerifyResult.KErr(-9, "target declaration missing or not a theorem/definition")
+  }
+  st.cur_lparams = tlp
+  st.type_cache = Map.empty[Nat, Nat]
+  match k_ensure_sort(mut st, dag.stmt_id) {
+    none ⇒ return KernelVerifyResult.KErr(st.err_code, st.err_msg)
+    some(_) ⇒ ()
+  }
+  if ¬k_is_def_eq(mut st, tty, dag.stmt_id) {
+    return KernelVerifyResult.KErr(-5, "target declaration type does not match stmt_expr")
+  }
+  ; Recompute canonical Merkle SHA-256 stmt_hash and compare
+  let computed_sh = ev_dag_stmt_hash(dag, tlp, dag.stmt_id)
+  if computed_sh ≠ dag.stmt_hash {
+    return KernelVerifyResult.KErr(-7, "embedded stmt_hash does not match canonical statement hash")
+  }
+  match expected_stmt_hash {
+    some(eh) ⇒
+      if computed_sh ≠ eh {
+        return KernelVerifyResult.KErr(-7, "stmt_hash does not match caller expected_stmt_hash")
+      }
+    none ⇒ ()
+  }
+  KernelVerifyResult.KOk(KernelVerifyOk.Proved(computed_sh, st.axioms_used))
+}
+
+def kernel_verify_fuzz(rec : EvFuzzRecord, expected_stmt_hash : Option[List[Nat]]) → KernelVerifyResult {
+  if rec.stmt_hash.length ≠ 32 ∨ rec.gen_hash.length ≠ 32 {
+    return KernelVerifyResult.KErr(-8, "invalid fuzz record hash length")
+  }
+  if rec.samples == 0 ∨ rec.samples > 1152921504606846975 {
+    return KernelVerifyResult.KErr(-8, "invalid fuzz sample count")
+  }
+  if rec.draws_used < rec.samples ∨ rec.draws_used > rec.samples * 16 {
+    return KernelVerifyResult.KErr(-8, "fuzz draws_used outside [N, 16*N]")
+  }
+  match expected_stmt_hash {
+    some(eh) ⇒
+      if rec.stmt_hash ≠ eh {
+        return KernelVerifyResult.KErr(-7, "fuzz stmt_hash does not match expected_stmt_hash")
+      }
+    none ⇒ ()
+  }
+  KernelVerifyResult.KOk(KernelVerifyOk.Fuzzed(rec))
+}
+
+def kernel_verify_cic(proof : CicProof, allow_extra_axioms : Bool) → KernelVerifyResult {
+  let dag = ev_proof_to_dag(proof)
+  kernel_verify_dag(dag, allow_extra_axioms, none)
+}
+
+def kernel_verify_bytes(bs : List[Nat], expected_stmt_hash : Option[List[Nat]]) → KernelVerifyResult {
+  match ev_decode_dag(bs) {
+    EvDagDecodeResult.EvDagDecErr(msg) ⇒ KernelVerifyResult.KErr(-1, msg)
+    EvDagDecodeResult.EvDagDecOk(art) ⇒
+      match art {
+        EvDagArtifact.EvDagCic(dag)  ⇒ kernel_verify_dag(dag, false, expected_stmt_hash)
+        EvDagArtifact.EvDagFuzz(rec) ⇒ kernel_verify_fuzz(rec, expected_stmt_hash)
+      }
+  }
+}
+
+def kernel_verify_proved(bs : List[Nat], expected_stmt_hash : Option[List[Nat]]) → KernelVerifyResult {
+  match ev_decode_dag(bs) {
+    EvDagDecodeResult.EvDagDecErr(msg) ⇒ KernelVerifyResult.KErr(-1, msg)
+    EvDagDecodeResult.EvDagDecOk(art) ⇒
+      match art {
+        EvDagArtifact.EvDagCic(dag) ⇒ kernel_verify_dag(dag, false, expected_stmt_hash)
+        EvDagArtifact.EvDagFuzz(_)  ⇒ KernelVerifyResult.KErr(-8, "fuzz evidence rejected in proved-only mode")
+      }
+  }
+}
+
+; ============================================================================
+; 9. Standalone lemmyk CLI Dispatch (Pure, Filesystem-Callback Parameterized)
+; ============================================================================
+
+type LemmykCliOut {
+  exit_code   : Int
+  stdout_text : String
+  stderr_text : String
+}
+
+def lemmyk_dispatch(args : List[String], read_file : String → Option[List[Nat]]) → LemmykCliOut {
+  var proved_only : Bool = false
+  var exp_stmt : Option[List[Nat]] = none
+  var exp_content : Option[List[Nat]] = none
+  var path_opt : Option[String] = none
+  var skip_next : Bool = false
+
+  for i in 0 .. args.length {
+    if skip_next {
+      skip_next = false
+    } else {
+      let a = args[i]
+      if a == "--proved-only" {
+        proved_only = true
+      } else if a == "--stmt-hash" {
+        if i + 1 ≥ args.length {
+          return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: missing value for --stmt-hash\n" }
+        }
+        match ev_hex_to_bytes(args[i + 1]) {
+          some(bs) ⇒ {
+            if bs.length ≠ 32 {
+              return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: --stmt-hash must be 64 hex chars\n" }
+            }
+            exp_stmt = some(bs)
+          }
+          none ⇒ return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: invalid hex for --stmt-hash\n" }
+        }
+        skip_next = true
+      } else if a == "--content-hash" {
+        if i + 1 ≥ args.length {
+          return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: missing value for --content-hash\n" }
+        }
+        match ev_hex_to_bytes(args[i + 1]) {
+          some(bs) ⇒ {
+            if bs.length ≠ 32 {
+              return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: --content-hash must be 64 hex chars\n" }
+            }
+            exp_content = some(bs)
+          }
+          none ⇒ return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: invalid hex for --content-hash\n" }
+        }
+        skip_next = true
+      } else {
+        match path_opt {
+          some(_) ⇒ return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: multiple input files\n" }
+          none ⇒ path_opt = some(a)
+        }
+      }
+    }
+  }
+
+  let file_path = match path_opt {
+    some(p) ⇒ p
+    none ⇒ return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "usage: lemmyk [--proved-only] [--stmt-hash <hex64>] [--content-hash <hex64>] <artifact>\n" }
+  }
+  let bytes = match read_file(file_path) {
+    some(bs) ⇒ bs
+    none ⇒ return LemmykCliOut { exit_code := 2, stdout_text := "", stderr_text := "lemmyk: failed to read file: " ++ file_path ++ "\n" }
+  }
+  match exp_content {
+    some(ch) ⇒
+      if ev_content_hash(bytes) ≠ ch {
+        return LemmykCliOut { exit_code := 1, stdout_text := "", stderr_text := "lemmyk: content SHA-256 mismatch\n" }
+      }
+    none ⇒ ()
+  }
+  let vres = if proved_only then kernel_verify_proved(bytes, exp_stmt)
+             else kernel_verify_bytes(bytes, exp_stmt)
+  match vres {
+    KernelVerifyResult.KOk(KernelVerifyOk.Proved(sh, _)) ⇒
+      LemmykCliOut { exit_code := 0, stdout_text := "proved " ++ ev_bytes_to_hex(sh) ++ "\n", stderr_text := "" }
+    KernelVerifyResult.KOk(KernelVerifyOk.Fuzzed(rec)) ⇒
+      LemmykCliOut { exit_code := 0, stdout_text := "fuzzed " ++ ev_bytes_to_hex(rec.stmt_hash) ++ "\n", stderr_text := "" }
+    KernelVerifyResult.KErr(_, msg) ⇒
+      LemmykCliOut { exit_code := 1, stdout_text := "", stderr_text := "lemmyk: rejected: " ++ msg ++ "\n" }
+  }
+}

@@ -1,0 +1,902 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$root"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+# 1. Verify zero user-defined `form` declarations in lemmyc/evidence.lemmy and lemmyc/kernel.lemmy
+if grep -En '^[[:space:]]*form[[:space:]]' lemmyc/evidence.lemmy lemmyc/kernel.lemmy lemmyc/lemmyk_main.lemmy; then
+  echo "FAIL: user-defined form declaration found in lemmyc kernel/evidence files" >&2
+  exit 1
+fi
+
+# 2. Build standalone lemmyk test executable via lemmy0d + ISO C99
+cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror bootstrap/lemmy0d.c -o "$tmp/lemmy0d"
+"$tmp/lemmy0d" -o "$tmp/lemmyk_gen.c" -h "$tmp/lemmyk_gen.h" \
+  lemmyc/evidence.lemmy lemmyc/kernel.lemmy
+
+cat > "$tmp/lemmyk_cli.c" <<'EOF'
+#define LEMMY0D_RT_IMPL
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lemmyk_gen.h"
+
+static LemVal host_read_file_fn(LemVal *env, size_t argc, const LemVal *argv) {
+  FILE *fp;
+  unsigned char *buf;
+  size_t cap = 4096u, len = 0u, got;
+  LemVal *items;
+  size_t i;
+  LemVal res;
+  (void)env;
+  if (argc != 1u || argv[0].tag != LEM_STR) return lem_mk_none();
+  fp = fopen(argv[0].v.str.data, "rb");
+  if (!fp) return lem_mk_none();
+  buf = (unsigned char *)malloc(cap);
+  if (!buf) { fclose(fp); return lem_mk_none(); }
+  for (;;) {
+    if (len == cap) {
+      unsigned char *nb;
+      cap *= 2u;
+      nb = (unsigned char *)realloc(buf, cap);
+      if (!nb) { free(buf); fclose(fp); return lem_mk_none(); }
+      buf = nb;
+    }
+    got = fread(buf + len, 1u, cap - len, fp);
+    len += got;
+    if (got == 0u) break;
+  }
+  if (ferror(fp)) { free(buf); fclose(fp); return lem_mk_none(); }
+  fclose(fp);
+  items = len ? (LemVal *)malloc(len * sizeof(LemVal)) : NULL;
+  for (i = 0u; i < len; i++) items[i] = lem_mk_u64((uint64_t)buf[i]);
+  res = lem_mk_some(lem_mk_list(len, items));
+  free(items);
+  free(buf);
+  return res;
+}
+
+int main(int argc, char **argv) {
+  LemVal *arg_vals = NULL;
+  LemVal args_list, reader_clos, out, code_v, out_s, err_s;
+  int i;
+  if (argc > 1) {
+    arg_vals = (LemVal *)malloc((size_t)(argc - 1) * sizeof(LemVal));
+    for (i = 1; i < argc; i++) arg_vals[i - 1] = lem_mk_str(argv[i]);
+  }
+  args_list = lem_mk_list((size_t)(argc > 1 ? argc - 1 : 0), arg_vals);
+  free(arg_vals);
+  reader_clos = lem_mk_clos(host_read_file_fn, 0u, NULL);
+  out = lem_fn_lemmyk_dispatch(args_list, reader_clos);
+  code_v = lem_rec_get(out, lem_intern_sym("exit_code"));
+  out_s = lem_rec_get(out, lem_intern_sym("stdout_text"));
+  err_s = lem_rec_get(out, lem_intern_sym("stderr_text"));
+  if (out_s.v.str.len > 0) fwrite(out_s.v.str.data, 1u, out_s.v.str.len, stdout);
+  if (err_s.v.str.len > 0) fwrite(err_s.v.str.data, 1u, err_s.v.str.len, stderr);
+  return (int)lem_big_to_i64(code_v.v.big);
+}
+EOF
+
+cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror -I. -I"$tmp" \
+  "$tmp/lemmyk_gen.c" "$tmp/lemmyk_cli.c" -o "$tmp/lemmyk"
+
+LEMMYK="${LEMMYK_BIN:-$tmp/lemmyk}"
+
+# 3. Generate comprehensive positive + adversarial negative LMEV v1 artifacts and verify!
+python3 - "$LEMMYK" "$tmp" <<'PYEOF'
+import hashlib, os, struct, subprocess, sys
+
+LEMMYK = sys.argv[1]
+TMP = sys.argv[2]
+
+def sha256(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+def u8(x): return struct.pack("<B", x)
+def u32(x): return struct.pack("<I", x)
+def u64(x): return struct.pack("<Q", x)
+def bstr(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return u32(len(b)) + b
+
+def nat_le(n: int) -> bytes:
+    if n == 0:
+        return b""
+    out = bytearray()
+    while n > 0:
+        out.append(n & 0xff)
+        n >>= 8
+    return bytes(out)
+
+# Level AST
+def LZero(): return ("Zero",)
+def LSucc(a): return ("Succ", a)
+def LMax(a, b): return ("Max", a, b)
+def LIMax(a, b): return ("IMax", a, b)
+def LParam(p): return ("Param", p)
+
+def lvl_nonzero(l):
+    t = l[0]
+    if t == "Succ": return True
+    if t == "Max": return lvl_nonzero(l[1]) or lvl_nonzero(l[2])
+    if t == "IMax": return lvl_nonzero(l[2])
+    return False
+
+def lvl_norm_max(a, b):
+    if a == ("Zero",): return b
+    if b == ("Zero",): return a
+    if a == b: return a
+    if a[0] == "Succ" and b[0] == "Succ":
+        return ("Succ", lvl_norm_max(a[1], b[1]))
+    return ("Max", a, b)
+
+def lvl_norm_imax(a, b):
+    if b == ("Zero",): return ("Zero",)
+    if lvl_nonzero(b): return lvl_norm_max(a, b)
+    if a == ("Zero",): return b
+    if a == b: return a
+    return ("IMax", a, b)
+
+def lvl_norm(l):
+    t = l[0]
+    if t == "Zero": return l
+    if t == "Succ": return ("Succ", lvl_norm(l[1]))
+    if t == "Max": return lvl_norm_max(lvl_norm(l[1]), lvl_norm(l[2]))
+    if t == "IMax": return lvl_norm_imax(lvl_norm(l[1]), lvl_norm(l[2]))
+    return l
+
+def hash_lvl_normed(lparams, l):
+    t = l[0]
+    if t == "Zero": return sha256(b"LML0")
+    if t == "Succ": return sha256(b"LML1" + hash_lvl_normed(lparams, l[1]))
+    if t == "Max": return sha256(b"LML2" + hash_lvl_normed(lparams, l[1]) + hash_lvl_normed(lparams, l[2]))
+    if t == "IMax": return sha256(b"LML3" + hash_lvl_normed(lparams, l[1]) + hash_lvl_normed(lparams, l[2]))
+    if t == "Param":
+        p = l[1]
+        if p in lparams:
+            return sha256(b"LML4" + u32(lparams.index(p)))
+        return sha256(b"LML5" + bstr(p))
+    raise ValueError(l)
+
+def hash_lvl(lparams, l):
+    return hash_lvl_normed(lparams, lvl_norm(l))
+
+# Expr AST
+def BVar(i): return ("BVar", i)
+def FVar(i): return ("FVar", i)
+def Sort(l): return ("Sort", l)
+def Const(n, ls=()): return ("Const", n, tuple(ls))
+def App(f, a): return ("App", f, a)
+def Apps(f, *args):
+    r = f
+    for a in args: r = App(r, a)
+    return r
+def Lam(n, ty, body, bi=0): return ("Lam", n, bi, ty, body)
+def ForallE(n, ty, body, bi=0): return ("ForallE", n, bi, ty, body)
+def Arrow(a, b): return ForallE("_", a, b, 0)
+def LetE(n, ty, val, body): return ("LetE", n, ty, val, body)
+def LitNat(n): return ("LitNat", n)
+def LitStr(s): return ("LitStr", s)
+def Proj(tn, idx, s): return ("Proj", tn, idx, s)
+
+def hash_expr(lparams, e):
+    t = e[0]
+    if t == "BVar": return sha256(b"LME0" + u32(e[1]))
+    if t == "FVar": return sha256(b"LME1" + u32(e[1]))
+    if t == "Sort": return sha256(b"LME2" + hash_lvl(lparams, e[1]))
+    if t == "Const":
+        return sha256(b"LME3" + bstr(e[1]) + u32(len(e[2])) + b"".join(hash_lvl(lparams, l) for l in e[2]))
+    if t == "App": return sha256(b"LME4" + hash_expr(lparams, e[1]) + hash_expr(lparams, e[2]))
+    if t == "Lam": return sha256(b"LME5" + hash_expr(lparams, e[3]) + hash_expr(lparams, e[4]))
+    if t == "ForallE": return sha256(b"LME6" + hash_expr(lparams, e[3]) + hash_expr(lparams, e[4]))
+    if t == "LetE": return sha256(b"LME7" + hash_expr(lparams, e[2]) + hash_expr(lparams, e[3]) + hash_expr(lparams, e[4]))
+    if t == "LitNat":
+        nb = nat_le(e[1])
+        return sha256(b"LME8" + u32(len(nb)) + nb)
+    if t == "LitStr": return sha256(b"LME9" + bstr(e[1]))
+    if t == "Proj": return sha256(b"LMEA" + bstr(e[1]) + u32(e[2]) + hash_expr(lparams, e[3]))
+    raise ValueError(e)
+
+def compute_stmt_hash(lparams, stmt):
+    return sha256(b"LMSTMTv1" + u32(len(lparams)) + hash_expr(lparams, stmt))
+
+class Builder:
+    def __init__(self):
+        self.strings, self.smap = [], {}
+        self.levels, self.lmap = [], {}
+        self.exprs, self.emap = [], {}
+
+    def s(self, x):
+        if x not in self.smap:
+            self.smap[x] = len(self.strings)
+            self.strings.append(x)
+        return self.smap[x]
+
+    def l(self, x):
+        t = x[0]
+        if t == "Zero": key = (0,)
+        elif t == "Succ": key = (1, self.l(x[1]))
+        elif t == "Max": key = (2, self.l(x[1]), self.l(x[2]))
+        elif t == "IMax": key = (3, self.l(x[1]), self.l(x[2]))
+        elif t == "Param": key = (4, self.s(x[1]))
+        else: raise ValueError(x)
+        if key not in self.lmap:
+            self.lmap[key] = len(self.levels)
+            self.levels.append(key)
+        return self.lmap[key]
+
+    def e(self, x):
+        t = x[0]
+        if t == "BVar": key = (0, x[1])
+        elif t == "FVar": key = (1, x[1])
+        elif t == "Sort": key = (2, self.l(x[1]))
+        elif t == "Const": key = (3, self.s(x[1]), tuple(self.l(li) for li in x[2]))
+        elif t == "App": key = (4, self.e(x[1]), self.e(x[2]))
+        elif t == "Lam": key = (5, self.s(x[1]), x[2], self.e(x[3]), self.e(x[4]))
+        elif t == "ForallE": key = (6, self.s(x[1]), x[2], self.e(x[3]), self.e(x[4]))
+        elif t == "LetE": key = (7, self.s(x[1]), self.e(x[2]), self.e(x[3]), self.e(x[4]))
+        elif t == "LitNat": key = (8, nat_le(x[1]))
+        elif t == "LitStr": key = (9, self.s(x[1]))
+        elif t == "Proj": key = (10, self.s(x[1]), x[2], self.e(x[3]))
+        else: raise ValueError(x)
+        if key not in self.emap:
+            self.emap[key] = len(self.exprs)
+            self.exprs.append(key)
+        return self.emap[key]
+
+def encode_cic(decls, target_name, stmt_expr, override_stmt_hash=None):
+    b = Builder()
+    enc_decls = []
+    target_lp = []
+    for d in decls:
+        kind = d[0]
+        name, lparams, ty = d[1], d[2], d[3]
+        if name == target_name:
+            target_lp = list(lparams)
+        ns = b.s(name)
+        lps = [b.s(p) for p in lparams]
+        tid = b.e(ty)
+        if kind == "Axiom":
+            enc_decls.append((0, ns, lps, tid, d[4]))
+        elif kind == "Def":
+            enc_decls.append((1, ns, lps, tid, b.e(d[4]), d[5], d[6]))
+        elif kind == "Thm":
+            enc_decls.append((2, ns, lps, tid, b.e(d[4])))
+        elif kind == "Induct":
+            enc_decls.append((3, ns, lps, tid, d[4], d[5], [b.s(c) for c in d[6]], d[7], d[8]))
+        elif kind == "Ctor":
+            enc_decls.append((4, ns, lps, tid, b.s(d[4]), d[5], d[6], d[7]))
+        elif kind == "Rec":
+            rules = [(b.s(rn), rnf, b.e(rrhs)) for (rn, rnf, rrhs) in d[10]]
+            enc_decls.append((5, ns, lps, tid, b.s(d[4]), d[5], d[6], d[7], d[8], d[9], d[11], rules))
+        elif kind == "Quot":
+            enc_decls.append((6, ns, lps, tid, d[4]))
+        else:
+            raise ValueError(d)
+    tstr = b.s(target_name)
+    sid = b.e(stmt_expr)
+    sh = override_stmt_hash if override_stmt_hash is not None else compute_stmt_hash(target_lp, stmt_expr)
+
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        tag = ex[0]
+        out += u8(tag)
+        if tag in (0, 1, 2, 9): out += u32(ex[1])
+        elif tag == 3:
+            out += u32(ex[1]) + u32(len(ex[2]))
+            for lv in ex[2]: out += u32(lv)
+        elif tag == 4: out += u32(ex[1]) + u32(ex[2])
+        elif tag in (5, 6): out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+        elif tag == 7: out += u32(ex[1]) + u32(ex[2]) + u32(ex[3]) + u32(ex[4])
+        elif tag == 8: out += u32(len(ex[1])) + ex[1]
+        elif tag == 10: out += u32(ex[1]) + u32(ex[2]) + u32(ex[3])
+    out += u32(len(enc_decls))
+    for ed in enc_decls:
+        tag, ns, lps, tid = ed[0], ed[1], ed[2], ed[3]
+        out += u8(tag) + u32(ns) + u32(len(lps)) + b"".join(u32(p) for p in lps) + u32(tid)
+        if tag == 0: out += u8(ed[4])
+        elif tag == 1: out += u32(ed[4]) + u8(ed[5]) + u32(ed[6])
+        elif tag == 2: out += u32(ed[4])
+        elif tag == 3:
+            out += u32(ed[4]) + u32(ed[5]) + u32(len(ed[6])) + b"".join(u32(c) for c in ed[6]) + u8(ed[7]) + u8(ed[8])
+        elif tag == 4: out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7])
+        elif tag == 5:
+            out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7]) + u32(ed[8]) + u8(ed[9]) + u8(ed[10]) + u32(len(ed[11]))
+            for (rc, rnf, rrhs) in ed[11]:
+                out += u32(rc) + u32(rnf) + u32(rrhs)
+        elif tag == 6: out += u8(ed[4])
+    out += u32(tstr) + u32(sid) + sh
+    return bytes(out), sh
+
+def encode_fuzz(sh, gh, seed, samples, draws):
+    return b"LMEV\x01\x02\x00\x00" + sh + gh + u64(seed) + u64(samples) + u64(draws)
+
+# Standard Lean-4 inductive declarations
+PROP = Sort(LZero())
+TYPE0 = Sort(LSucc(LZero()))
+LU = LParam("u")
+LV = LParam("v")
+SORT_U = Sort(LU)
+SORT_V = Sort(LV)
+
+EQ_DECLS = [
+    ("Induct", "Eq", ["u"],
+     ForallE("a", SORT_U, ForallE("x", BVar(0), ForallE("y", BVar(1), PROP))),
+     2, 1, ["Eq.refl"], 0, 0),
+    ("Ctor", "Eq.refl", ["u"],
+     ForallE("a", SORT_U, ForallE("x", BVar(0), Apps(Const("Eq", [LU]), BVar(1), BVar(0), BVar(0)))),
+     "Eq", 0, 2, 0),
+    ("Rec", "Eq.rec", ["v", "u"],
+     ForallE("a", SORT_U,
+       ForallE("x", BVar(0),
+         ForallE("motive", ForallE("y", BVar(1), ForallE("h", Apps(Const("Eq", [LU]), BVar(2), BVar(1), BVar(0)), SORT_V)),
+           ForallE("base", Apps(BVar(0), BVar(1), Apps(Const("Eq.refl", [LU]), BVar(2), BVar(1))),
+             ForallE("y", BVar(3),
+               ForallE("t", Apps(Const("Eq", [LU]), BVar(4), BVar(3), BVar(0)),
+                 Apps(BVar(3), BVar(1), BVar(0)))))))),
+     "Eq", 2, 1, 1, 1, 1,
+     [("Eq.refl", 0,
+       Lam("a", SORT_U,
+         Lam("x", BVar(0),
+           Lam("motive", ForallE("y", BVar(1), ForallE("h", Apps(Const("Eq", [LU]), BVar(2), BVar(1), BVar(0)), SORT_V)),
+             Lam("base", Apps(BVar(0), BVar(1), Apps(Const("Eq.refl", [LU]), BVar(2), BVar(1))),
+               BVar(0))))))],
+     0),
+]
+
+NAT_DECLS = [
+    ("Induct", "Nat", [], TYPE0, 0, 0, ["Nat.zero", "Nat.succ"], 1, 0),
+    ("Ctor", "Nat.zero", [], Const("Nat"), "Nat", 0, 0, 0),
+    ("Ctor", "Nat.succ", [], ForallE("n", Const("Nat"), Const("Nat")), "Nat", 1, 0, 1),
+    ("Rec", "Nat.rec", ["u"],
+     ForallE("motive", ForallE("n", Const("Nat"), SORT_U),
+       ForallE("z", App(BVar(0), Const("Nat.zero")),
+         ForallE("s", ForallE("n", Const("Nat"), ForallE("ih", App(BVar(2), BVar(0)), App(BVar(3), App(Const("Nat.succ"), BVar(1))))),
+           ForallE("t", Const("Nat"), App(BVar(3), BVar(0)))))),
+     "Nat", 0, 0, 1, 2, 0,
+     [("Nat.zero", 0,
+       Lam("motive", ForallE("n", Const("Nat"), SORT_U),
+         Lam("z", App(BVar(0), Const("Nat.zero")),
+           Lam("s", ForallE("n", Const("Nat"), ForallE("ih", App(BVar(2), BVar(0)), App(BVar(3), App(Const("Nat.succ"), BVar(1))))),
+             BVar(1))))),
+      ("Nat.succ", 1,
+       Lam("motive", ForallE("n", Const("Nat"), SORT_U),
+         Lam("z", App(BVar(0), Const("Nat.zero")),
+           Lam("s", ForallE("n", Const("Nat"), ForallE("ih", App(BVar(2), BVar(0)), App(BVar(3), App(Const("Nat.succ"), BVar(1))))),
+             Lam("n", Const("Nat"),
+               Apps(BVar(1), BVar(0), Apps(Const("Nat.rec", [LU]), BVar(3), BVar(2), BVar(1), BVar(0))))))))],
+     0),
+]
+
+PROD_DECLS = [
+    ("Induct", "Prod", ["u", "v"],
+     ForallE("a", SORT_U, ForallE("b", SORT_V, Sort(LMax(LSucc(LZero()), LMax(LU, LV))))),
+     2, 0, ["Prod.mk"], 0, 0),
+    ("Ctor", "Prod.mk", ["u", "v"],
+     ForallE("a", SORT_U, ForallE("b", SORT_V,
+       ForallE("fst", BVar(1), ForallE("snd", BVar(1),
+         Apps(Const("Prod", [LU, LV]), BVar(3), BVar(2)))))),
+     "Prod", 0, 2, 2),
+]
+
+IFF_DECLS = [
+    ("Induct", "Iff", [], ForallE("a", PROP, ForallE("b", PROP, PROP)), 2, 0, ["Iff.intro"], 0, 0),
+    ("Ctor", "Iff.intro", [],
+     ForallE("a", PROP, ForallE("b", PROP,
+       ForallE("mp", ForallE("_", BVar(1), BVar(1)),
+         ForallE("mpr", ForallE("_", BVar(1), BVar(3)),
+           Apps(Const("Iff"), BVar(3), BVar(2)))))),
+     "Iff", 0, 2, 2),
+]
+
+NONEMPTY_DECLS = [
+    ("Induct", "Nonempty", ["u"], ForallE("a", SORT_U, PROP), 1, 0, ["Nonempty.intro"], 0, 0),
+    ("Ctor", "Nonempty.intro", ["u"],
+     ForallE("a", SORT_U, ForallE("val", BVar(0), App(Const("Nonempty", [LU]), BVar(1)))),
+     "Nonempty", 0, 1, 1),
+]
+
+QUOT_DECLS = [
+    ("Quot", "Quot", ["u"],
+     ForallE("a", SORT_U, ForallE("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)), SORT_U)), 0),
+    ("Quot", "Quot.mk", ["u"],
+     ForallE("a", SORT_U, ForallE("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)),
+       ForallE("x", BVar(1), Apps(Const("Quot", [LU]), BVar(2), BVar(1))))), 1),
+    ("Quot", "Quot.lift", ["u", "v"],
+     ForallE("a", SORT_U, ForallE("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)),
+       ForallE("b", SORT_V, ForallE("f", ForallE("_", BVar(2), BVar(1)),
+         ForallE("h", ForallE("x", BVar(3), ForallE("y", BVar(4), ForallE("_", Apps(BVar(4), BVar(1), BVar(0)),
+           Apps(Const("Eq", [LV]), BVar(4), App(BVar(3), BVar(2)), App(BVar(3), BVar(1)))))),
+           ForallE("q", Apps(Const("Quot", [LU]), BVar(4), BVar(3)), BVar(3))))))), 2),
+    ("Quot", "Quot.ind", ["u"],
+     ForallE("a", SORT_U, ForallE("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)),
+       ForallE("b", ForallE("_", Apps(Const("Quot", [LU]), BVar(1), BVar(0)), PROP),
+         ForallE("h", ForallE("x", BVar(2), App(BVar(1), Apps(Const("Quot.mk", [LU]), BVar(3), BVar(2), BVar(0)))),
+           ForallE("q", Apps(Const("Quot", [LU]), BVar(3), BVar(2)), App(BVar(2), BVar(0))))))), 3),
+]
+
+passed = 0
+def run_case(name, data, expect_ok, extra_args=(), expect_prefix=None):
+    global passed
+    p = os.path.join(TMP, f"{name}.ev")
+    with open(p, "wb") as f:
+        f.write(data)
+    cmd = [LEMMYK] + list(extra_args) + [p]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if expect_ok:
+        if r.returncode != 0:
+            raise AssertionError(f"CASE {name} EXPECTED OK, GOT rc={r.returncode} stderr={r.stderr!r}")
+        if expect_prefix and not r.stdout.startswith(expect_prefix):
+            raise AssertionError(f"CASE {name} stdout={r.stdout!r} expected prefix {expect_prefix!r}")
+    else:
+        if r.returncode == 0:
+            raise AssertionError(f"CASE {name} EXPECTED REJECT, GOT OK stdout={r.stdout!r}")
+    passed += 1
+
+# === POSITIVE CASES ===
+
+# P1: Propositional identity + --stmt-hash + --content-hash + --proved-only
+stmt_id = ForallE("P", PROP, ForallE("p", BVar(0), BVar(1)))
+proof_id = Lam("P", PROP, Lam("p", BVar(0), BVar(0)))
+d1, sh1 = encode_cic([("Thm", "id_prop", [], stmt_id, proof_id)], "id_prop", stmt_id)
+run_case("p1_id", d1, True,
+         ["--proved-only", "--stmt-hash", sh1.hex(), "--content-hash", sha256(d1).hex()],
+         f"proved {sh1.hex()}")
+
+# P2: Alpha-invariance & binder-info irrelevance of stmt_hash
+stmt_id_alpha = ForallE("Q", PROP, ForallE("q", BVar(0), BVar(1), bi=1), bi=2)
+d2, sh2 = encode_cic([("Thm", "id_prop2", [], stmt_id, proof_id)], "id_prop2", stmt_id_alpha)
+assert sh1 == sh2, "alpha stmt_hash must match!"
+run_case("p2_alpha", d2, True, ["--stmt-hash", sh1.hex()])
+
+# P3: Universe polymorphism & level algebra (Max u v == Max v u, IMax u 0 == 0, Succ(Max u v) == Max (Succ u) (Succ v))
+ty_uv = ForallE("x", Sort(LMax(LU, LV)), Sort(LMax(LV, LU)))
+val_uv = Lam("x", Sort(LMax(LV, LU)), BVar(0))
+d3, _ = encode_cic([("Def", "lvl_comm", ["u", "v"], ty_uv, val_uv, 1, 1)], "lvl_comm", ty_uv)
+run_case("p3_levels", d3, True)
+
+# P4: Beta + Zeta + Delta reduction
+nat_add_def = ("Def", "Nat.add", [],
+  ForallE("a", Const("Nat"), ForallE("b", Const("Nat"), Const("Nat"))),
+  Lam("a", Const("Nat"), Lam("b", Const("Nat"),
+    Apps(Const("Nat.rec", [LSucc(LZero())]),
+         Lam("_", Const("Nat"), Const("Nat")),
+         BVar(1),
+         Lam("k", Const("Nat"), Lam("ih", Const("Nat"), App(Const("Nat.succ"), BVar(0)))),
+         BVar(0)))),
+  1, 1)
+stmt_2p3 = Apps(Const("Eq", [LSucc(LZero())]), Const("Nat"),
+                LetE("two", Const("Nat"), LitNat(2), Apps(Const("Nat.add"), BVar(0), LitNat(3))),
+                LitNat(5))
+proof_2p3 = Apps(Const("Eq.refl", [LSucc(LZero())]), Const("Nat"), LitNat(5))
+d4, _ = encode_cic(EQ_DECLS + NAT_DECLS + [nat_add_def, ("Thm", "two_plus_three", [], stmt_2p3, proof_2p3)],
+                   "two_plus_three", stmt_2p3)
+run_case("p4_beta_zeta_delta_iota_litnat", d4, True)
+
+# P5: Proof irrelevance in Sort(Zero) (Prop)
+stmt_pirrel = ForallE("P", PROP, ForallE("h1", BVar(0), ForallE("h2", BVar(1),
+                Apps(Const("Eq", [LZero()]), BVar(2), BVar(1), BVar(0)))))
+proof_pirrel = Lam("P", PROP, Lam("h1", BVar(0), Lam("h2", BVar(1),
+                Apps(Const("Eq.refl", [LZero()]), BVar(2), BVar(1)))))
+d5, _ = encode_cic(EQ_DECLS + [("Thm", "pirrel", [], stmt_pirrel, proof_pirrel)], "pirrel", stmt_pirrel)
+run_case("p5_proof_irrelevance", d5, True)
+
+# P6: Eta for lambdas
+stmt_eta = ForallE("A", TYPE0, ForallE("B", TYPE0,
+             ForallE("f", ForallE("_", BVar(1), BVar(1)),
+               Apps(Const("Eq", [LSucc(LZero())]),
+                    ForallE("_", BVar(2), BVar(2)),
+                    BVar(0),
+                    Lam("x", BVar(2), App(BVar(1), BVar(0)))))))
+proof_eta = Lam("A", TYPE0, Lam("B", TYPE0,
+              Lam("f", ForallE("_", BVar(1), BVar(1)),
+                Apps(Const("Eq.refl", [LSucc(LZero())]), ForallE("_", BVar(2), BVar(2)), BVar(0)))))
+d6, _ = encode_cic(EQ_DECLS + [("Thm", "lam_eta", [], stmt_eta, proof_eta)], "lam_eta", stmt_eta)
+run_case("p6_lambda_eta", d6, True)
+
+# P7: Structure Proj reduction + Structure Eta on Prod
+L1 = LSucc(LZero())
+stmt_proj = ForallE("A", TYPE0, ForallE("B", TYPE0, ForallE("a", BVar(1), ForallE("b", BVar(1),
+              Apps(Const("Eq", [L1]), BVar(3),
+                   Proj("Prod", 0, Apps(Const("Prod.mk", [L1, L1]), BVar(3), BVar(2), BVar(1), BVar(0))),
+                   BVar(1))))))
+proof_proj = Lam("A", TYPE0, Lam("B", TYPE0, Lam("a", BVar(1), Lam("b", BVar(1),
+               Apps(Const("Eq.refl", [L1]), BVar(3), BVar(1))))))
+d7a, _ = encode_cic(EQ_DECLS + PROD_DECLS + [("Thm", "proj_fst", [], stmt_proj, proof_proj)], "proj_fst", stmt_proj)
+run_case("p7a_proj_reduction", d7a, True)
+
+stmt_seta = ForallE("A", TYPE0, ForallE("B", TYPE0,
+              ForallE("p", Apps(Const("Prod", [L1, L1]), BVar(1), BVar(0)),
+                Apps(Const("Eq", [L1]),
+                     Apps(Const("Prod", [L1, L1]), BVar(2), BVar(1)),
+                     Apps(Const("Prod.mk", [L1, L1]), BVar(2), BVar(1),
+                          Proj("Prod", 0, BVar(0)), Proj("Prod", 1, BVar(0))),
+                     BVar(0)))))
+proof_seta = Lam("A", TYPE0, Lam("B", TYPE0,
+               Lam("p", Apps(Const("Prod", [L1, L1]), BVar(1), BVar(0)),
+                 Apps(Const("Eq.refl", [L1]), Apps(Const("Prod", [L1, L1]), BVar(2), BVar(1)), BVar(0)))))
+d7b, _ = encode_cic(EQ_DECLS + PROD_DECLS + [("Thm", "struct_eta", [], stmt_seta, proof_seta)], "struct_eta", stmt_seta)
+run_case("p7b_struct_eta", d7b, True)
+
+# P8: K-like reduction on Eq.rec with abstract proof h : Eq a a
+stmt_k = ForallE("A", TYPE0, ForallE("a", BVar(0),
+           ForallE("P", ForallE("_", BVar(1), TYPE0),
+             ForallE("x", App(BVar(0), BVar(1)),
+               ForallE("h", Apps(Const("Eq", [L1]), BVar(3), BVar(2), BVar(2)),
+                 Apps(Const("Eq", [L1]), App(BVar(2), BVar(3)),
+                      Apps(Const("Eq.rec", [L1, L1]), BVar(4), BVar(3),
+                           Lam("y", BVar(4), Lam("_", Apps(Const("Eq", [L1]), BVar(5), BVar(4), BVar(0)), App(BVar(4), BVar(1)))),
+                           BVar(1), BVar(3), BVar(0)),
+                      BVar(1)))))))
+proof_k = Lam("A", TYPE0, Lam("a", BVar(0),
+            Lam("P", ForallE("_", BVar(1), TYPE0),
+              Lam("x", App(BVar(0), BVar(1)),
+                Lam("h", Apps(Const("Eq", [L1]), BVar(3), BVar(2), BVar(2)),
+                  Apps(Const("Eq.refl", [L1]), App(BVar(2), BVar(3)), BVar(1)))))))
+d8, _ = encode_cic(EQ_DECLS + [("Thm", "eq_k", [], stmt_k, proof_k)], "eq_k", stmt_k)
+run_case("p8_k_reduction", d8, True)
+
+# P9: Allowlisted axioms: propext, Classical.choice, Quot.sound + Quot.lift reduction
+propext_decl = ("Axiom", "propext", [],
+  ForallE("a", PROP, ForallE("b", PROP,
+    ForallE("h", Apps(Const("Iff"), BVar(1), BVar(0)),
+      Apps(Const("Eq", [L1]), PROP, BVar(2), BVar(1))))), 0)
+choice_decl = ("Axiom", "Classical.choice", ["u"],
+  ForallE("a", SORT_U, ForallE("h", App(Const("Nonempty", [LU]), BVar(0)), BVar(1))), 0)
+qsound_decl = ("Axiom", "Quot.sound", ["u"],
+  ForallE("a", SORT_U, ForallE("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)),
+    ForallE("x", BVar(1), ForallE("y", BVar(2),
+      ForallE("h", Apps(BVar(2), BVar(1), BVar(0)),
+        Apps(Const("Eq", [LU]), Apps(Const("Quot", [LU]), BVar(4), BVar(3)),
+             Apps(Const("Quot.mk", [LU]), BVar(4), BVar(3), BVar(2)),
+             Apps(Const("Quot.mk", [LU]), BVar(4), BVar(3), BVar(1)))))))), 0)
+# Prove Quot.lift f h (Quot.mk r x) = f x by Eq.refl
+stmt_qlift = ForallE("A", TYPE0, ForallE("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)),
+               ForallE("B", TYPE0, ForallE("f", ForallE("_", BVar(2), BVar(1)),
+                 ForallE("h", ForallE("x", BVar(3), ForallE("y", BVar(4), ForallE("_", Apps(BVar(4), BVar(1), BVar(0)),
+                   Apps(Const("Eq", [L1]), BVar(4), App(BVar(3), BVar(2)), App(BVar(3), BVar(1)))))),
+                   ForallE("x", BVar(4),
+                     Apps(Const("Eq", [L1]), BVar(3),
+                          Apps(Const("Quot.lift", [L1, L1]), BVar(5), BVar(4), BVar(3), BVar(2), BVar(1),
+                               Apps(Const("Quot.mk", [L1]), BVar(5), BVar(4), BVar(0))),
+                          App(BVar(2), BVar(0)))))))))
+proof_qlift = Lam("A", TYPE0, Lam("r", ForallE("_", BVar(0), ForallE("_", BVar(1), PROP)),
+                Lam("B", TYPE0, Lam("f", ForallE("_", BVar(2), BVar(1)),
+                  Lam("h", ForallE("x", BVar(3), ForallE("y", BVar(4), ForallE("_", Apps(BVar(4), BVar(1), BVar(0)),
+                    Apps(Const("Eq", [L1]), BVar(4), App(BVar(3), BVar(2)), App(BVar(3), BVar(1)))))),
+                    Lam("x", BVar(4),
+                      Apps(Const("Eq.refl", [L1]), BVar(3), App(BVar(2), BVar(0)))))))))
+d9, _ = encode_cic(
+  EQ_DECLS + IFF_DECLS + NONEMPTY_DECLS + QUOT_DECLS +
+  [propext_decl, choice_decl, qsound_decl, ("Thm", "quot_beta", [], stmt_qlift, proof_qlift)],
+  "quot_beta", stmt_qlift)
+run_case("p9_allowlisted_axioms_and_quot", d9, True)
+
+# P10: Fuzz Evidence Record (valid) -> passes default, rejected by --proved-only
+f_gh = sha256(b"lemmy.gen.Arbitrary.v1")
+f_seed = 0x4C454D4D595F3031 ^ struct.unpack("<Q", sh1[:8])[0]
+fuzz_ok = encode_fuzz(sh1, f_gh, f_seed, 1024, 4096)
+run_case("p10_fuzz_ok", fuzz_ok, True, ["--stmt-hash", sh1.hex()], f"fuzzed {sh1.hex()}")
+run_case("n10_fuzz_proved_only", fuzz_ok, False, ["--proved-only"])
+
+# === ADVERSARIAL NEGATIVE CASES ===
+
+# N1: Forbidden axiom (sorryAx / custom axiom)
+d_sorry, _ = encode_cic([
+  ("Axiom", "sorryAx", ["u"], ForallE("a", SORT_U, BVar(0)), 0),
+  ("Thm", "bad", [], ForallE("P", PROP, BVar(0)),
+   Lam("P", PROP, App(Const("sorryAx", [LZero()]), BVar(0))))
+], "bad", ForallE("P", PROP, BVar(0)))
+run_case("n1_sorry_axiom", d_sorry, False)
+
+# N2: Forged allowlisted axiom name (`axiom propext : ∀ P : Prop, P`)
+d_forged_propext, _ = encode_cic([
+  ("Axiom", "propext", [], ForallE("P", PROP, BVar(0)), 0),
+  ("Thm", "bad", [], ForallE("P", PROP, BVar(0)), Const("propext"))
+], "bad", ForallE("P", PROP, BVar(0)))
+run_case("n2_forged_propext", d_forged_propext, False)
+
+# N3: Forged Nonempty + Classical.choice
+forged_ne = [
+  ("Induct", "Nonempty", ["u"], ForallE("a", SORT_U, PROP), 1, 0, ["Nonempty.fake"], 0, 0),
+  ("Ctor", "Nonempty.fake", ["u"], ForallE("a", SORT_U, App(Const("Nonempty", [LU]), BVar(0))), "Nonempty", 0, 1, 0),
+  choice_decl,
+  ("Thm", "bad", [], ForallE("P", PROP, BVar(0)),
+   Lam("P", PROP, Apps(Const("Classical.choice", [LZero()]), BVar(0), App(Const("Nonempty.fake", [LZero()]), BVar(0)))))
+]
+d_forged_ne, _ = encode_cic(forged_ne, "bad", ForallE("P", PROP, BVar(0)))
+run_case("n3_forged_nonempty", d_forged_ne, False)
+
+# N4: Unsafe flag on Inductive
+d_unsafe, _ = encode_cic([
+  ("Induct", "U", [], TYPE0, 0, 0, [], 0, 1),
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n4_unsafe_induct", d_unsafe, False)
+
+# N5: Theorem NOT in Prop (type is Type 0)
+d_thm_type, _ = encode_cic([
+  ("Thm", "not_prop", [], ForallE("a", TYPE0, BVar(0)), Lam("a", TYPE0, BVar(0)))
+], "not_prop", ForallE("a", TYPE0, BVar(0)))
+run_case("n5_thm_not_prop", d_thm_type, False)
+
+# N6: Ill-typed proof / Eq.refl proving 2 = 3
+stmt_2eq3 = Apps(Const("Eq", [L1]), Const("Nat"), LitNat(2), LitNat(3))
+d_2eq3, _ = encode_cic(EQ_DECLS + NAT_DECLS + [("Thm", "bad_eq", [], stmt_2eq3, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(2)))],
+                       "bad_eq", stmt_2eq3)
+run_case("n6_two_eq_three", d_2eq3, False)
+
+# N7: Proof irrelevance MUST NOT apply in Type 0 (Sort 1)!
+stmt_bad_irrel = ForallE("A", TYPE0, ForallE("x", BVar(0), ForallE("y", BVar(1),
+                   Apps(Const("Eq", [L1]), BVar(2), BVar(1), BVar(0)))))
+proof_bad_irrel = Lam("A", TYPE0, Lam("x", BVar(0), Lam("y", BVar(1),
+                    Apps(Const("Eq.refl", [L1]), BVar(2), BVar(1)))))
+d_bad_irrel, _ = encode_cic(EQ_DECLS + [("Thm", "bad_irrel", [], stmt_bad_irrel, proof_bad_irrel)], "bad_irrel", stmt_bad_irrel)
+run_case("n7_type_irrelevance_rejected", d_bad_irrel, False)
+
+# N8: Non-strictly-positive inductive (Russell paradox)
+d_neg_pos, _ = encode_cic([
+  ("Induct", "Bad", [], TYPE0, 0, 0, ["Bad.mk"], 1, 0),
+  ("Ctor", "Bad.mk", [], ForallE("f", ForallE("_", Const("Bad"), Const("Bad")), Const("Bad")), "Bad", 0, 0, 1),
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n8_negative_inductive", d_neg_pos, False)
+
+# N9: Universe inconsistency (Type 0 field inside Type 0 inductive -> Sort 2 > Sort 1)
+d_univ_bad, _ = encode_cic([
+  ("Induct", "Big", [], TYPE0, 0, 0, ["Big.mk"], 0, 0),
+  ("Ctor", "Big.mk", [], ForallE("T", TYPE0, Const("Big")), "Big", 0, 0, 1),
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n9_universe_violation", d_univ_bad, False)
+
+# N10: Large elimination out of multi-constructor Prop (`Or.rec.{u}`)
+or_bad_rec = [
+  ("Induct", "Or", [], ForallE("a", PROP, ForallE("b", PROP, PROP)), 2, 0, ["Or.inl", "Or.inr"], 0, 0),
+  ("Ctor", "Or.inl", [], ForallE("a", PROP, ForallE("b", PROP, ForallE("h", BVar(1), Apps(Const("Or"), BVar(2), BVar(1))))), "Or", 0, 2, 1),
+  ("Ctor", "Or.inr", [], ForallE("a", PROP, ForallE("b", PROP, ForallE("h", BVar(0), Apps(Const("Or"), BVar(2), BVar(1))))), "Or", 1, 2, 1),
+  ("Rec", "Or.rec", ["u"],
+   ForallE("a", PROP, ForallE("b", PROP,
+     ForallE("m", SORT_U,
+       ForallE("l", ForallE("_", BVar(2), BVar(1)),
+         ForallE("r", ForallE("_", BVar(2), BVar(2)),
+           ForallE("t", Apps(Const("Or"), BVar(4), BVar(3)), BVar(3))))))),
+   "Or", 2, 0, 1, 2, 0,
+   [("Or.inl", 1, Lam("a", PROP, Lam("b", PROP, Lam("m", SORT_U, Lam("l", ForallE("_", BVar(2), BVar(1)), Lam("r", ForallE("_", BVar(2), BVar(2)), Lam("h", BVar(4), App(BVar(2), BVar(0))))))))),
+    ("Or.inr", 1, Lam("a", PROP, Lam("b", PROP, Lam("m", SORT_U, Lam("l", ForallE("_", BVar(2), BVar(1)), Lam("r", ForallE("_", BVar(2), BVar(2)), Lam("h", BVar(3), App(BVar(1), BVar(0)))))))))],
+   0),
+  ("Thm", "ok", [], stmt_id, proof_id)
+]
+d_or_large, _ = encode_cic(or_bad_rec, "ok", stmt_id)
+run_case("n10_large_elim_prop", d_or_large, False)
+
+# N11: Illegal projection of Type field from Prop structure (`Ex.mk : A → Ex A`, `Proj("Ex", 0, h)`)
+ex_proj_bad = [
+  ("Induct", "Ex", [], ForallE("A", TYPE0, PROP), 1, 0, ["Ex.mk"], 0, 0),
+  ("Ctor", "Ex.mk", [], ForallE("A", TYPE0, ForallE("x", BVar(0), App(Const("Ex"), BVar(1)))), "Ex", 0, 1, 1),
+  ("Def", "extract", [], ForallE("A", TYPE0, ForallE("h", App(Const("Ex"), BVar(0)), BVar(1))),
+   Lam("A", TYPE0, Lam("h", App(Const("Ex"), BVar(0)), Proj("Ex", 0, BVar(0)))), 1, 1),
+]
+d_prop_proj, _ = encode_cic(ex_proj_bad, "extract",
+                            ForallE("A", TYPE0, ForallE("h", App(Const("Ex"), BVar(0)), BVar(1))))
+run_case("n11_prop_projection_escape", d_prop_proj, False)
+
+# N12: Forged recursor iota rule RHS (swapped Nat.zero rule)
+bad_nat_rec = list(NAT_DECLS)
+bad_nat_rec[3] = ("Rec", "Nat.rec", ["u"], NAT_DECLS[3][3], "Nat", 0, 0, 1, 2, 0,
+  [("Nat.zero", 0,
+    Lam("motive", ForallE("n", Const("Nat"), SORT_U),
+      Lam("z", App(BVar(0), Const("Nat.zero")),
+        Lam("s", ForallE("n", Const("Nat"), ForallE("ih", App(BVar(2), BVar(0)), App(BVar(3), App(Const("Nat.succ"), BVar(1))))),
+          Apps(BVar(0), Const("Nat.zero"), BVar(1)))))),
+   NAT_DECLS[3][10][1]], 0)
+d_bad_rec, _ = encode_cic(bad_nat_rec + [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("n12_forged_recursor_rhs", d_bad_rec, False)
+
+# N13: Illegal K-flag on Nat.rec
+bad_k_nat = list(NAT_DECLS)
+bad_k_nat[3] = tuple(list(NAT_DECLS[3][:9]) + [1, NAT_DECLS[3][10], 0])
+d_bad_k, _ = encode_cic(bad_k_nat + [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("n13_illegal_k_flag", d_bad_k, False)
+
+# N14: Target decl points to an Axiom
+d_target_ax, _ = encode_cic(EQ_DECLS + IFF_DECLS + [propext_decl], "propext", propext_decl[3])
+run_case("n14_target_is_axiom", d_target_ax, False)
+
+# N15: Tampered stmt_hash (1 bit flipped) & caller --stmt-hash mismatch
+bad_sh = bytes([sh1[0] ^ 1]) + sh1[1:]
+d_bad_sh, _ = encode_cic([("Thm", "id_prop", [], stmt_id, proof_id)], "id_prop", stmt_id, override_stmt_hash=bad_sh)
+run_case("n15a_tampered_stmt_hash", d_bad_sh, False)
+run_case("n15b_cli_stmt_hash_mismatch", d1, False, ["--stmt-hash", bad_sh.hex()])
+run_case("n15c_cli_content_hash_mismatch", d1, False, ["--content-hash", bad_sh.hex()])
+
+# N16: Binary framing / DAG / Fuzz negative tests
+run_case("n16a_bad_magic", b"XXXX" + d1[4:], False)
+run_case("n16b_bad_version", b"LMEV\x02" + d1[5:], False)
+run_case("n16c_nonzero_flags", b"LMEV\x01\x01\x01\x00" + d1[8:], False)
+run_case("n16d_trailing_byte", d1 + b"\x00", False)
+run_case("n16e_truncated", d1[:-5], False)
+# Non-DAG forward reference in level table: levels[0] = Succ(0)
+bad_dag = b"LMEV\x01\x01\x00\x00" + u32(0) + u32(1) + u8(1) + u32(0) + u32(0) + u32(0) + u32(0) + u32(0) + bytes(32)
+run_case("n16f_non_dag_level", bad_dag, False)
+# Invalid Fuzz records
+run_case("n16g_fuzz_zero_samples", encode_fuzz(sh1, f_gh, f_seed, 0, 0), False)
+run_case("n16h_fuzz_draws_lt_n", encode_fuzz(sh1, f_gh, f_seed, 100, 99), False)
+run_case("n16i_fuzz_draws_gt_16n", encode_fuzz(sh1, f_gh, f_seed, 100, 1601), False)
+run_case("n16j_fuzz_short", fuzz_ok[:-1], False)
+
+# N17: Unbound BVar / FVar / duplicate decl / non-canonical LitNat / bad binder_info
+d_bvar, _ = encode_cic([("Thm", "bad_bv", [], stmt_id, BVar(0))], "bad_bv", stmt_id)
+run_case("n17a_unbound_bvar", d_bvar, False)
+d_fvar, _ = encode_cic([("Thm", "bad_fv", [], stmt_id, FVar(77))], "bad_fv", stmt_id)
+run_case("n17b_unbound_fvar", d_fvar, False)
+d_dup, _ = encode_cic([("Thm", "id_prop", [], stmt_id, proof_id), ("Thm", "id_prop", [], stmt_id, proof_id)], "id_prop", stmt_id)
+run_case("n17c_dup_decl", d_dup, False)
+# Non-canonical LitNat with trailing zero byte [0x01, 0x00]
+bad_litnat = b"LMEV\x01\x01\x00\x00" + u32(0) + u32(0) + u32(1) + u8(8) + u32(2) + b"\x01\x00" + u32(0) + u32(0) + u32(0) + bytes(32)
+run_case("n17d_noncanon_litnat", bad_litnat, False)
+# Invalid binder_info = 4 on ForallE
+bad_bi = b"LMEV\x01\x01\x00\x00" + u32(1) + bstr("x") + u32(1) + u8(0) + u32(2) + u8(2) + u32(0) + u8(6) + u32(0) + u8(4) + u32(0) + u32(0) + u32(0) + u32(0) + u32(0) + bytes(32)
+run_case("n17e_invalid_bi", bad_bi, False)
+
+# N18: Hardened soundness attacks
+d_interleaved, _ = encode_cic([
+  ("Induct", "Bad", [], TYPE0, 0, 0, ["Bad.mk"], 1, 0),
+  ("Def", "NegBad", [], TYPE0, ForallE("_", Const("Bad"), PROP), 1, 1),
+  ("Ctor", "Bad.mk", [], ForallE("_", Const("NegBad"), Const("Bad")), "Bad", 0, 0, 1),
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n18a_interleaved_def_before_ctor", d_interleaved, False)
+
+d_missing_ctor, _ = encode_cic([
+  ("Induct", "Ghost", [], TYPE0, 0, 0, ["Ghost.mk"], 0, 0),
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n18b_missing_ctor", d_missing_ctor, False)
+
+d_fake_nonrec, _ = encode_cic([
+  ("Induct", "Stream", [], TYPE0, 0, 0, ["Stream.mk"], 0, 0),
+  ("Ctor", "Stream.mk", [], ForallE("_", Const("Stream"), Const("Stream")), "Stream", 0, 0, 1),
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n18c_fake_nonrec_inductive", d_fake_nonrec, False)
+
+d_forged_nat, _ = encode_cic([
+  ("Induct", "Nat", [], PROP, 0, 0, [], 0, 0),
+  ("Thm", "bad_nat", [], Const("Nat"), LitNat(0))
+], "bad_nat", Const("Nat"))
+run_case("n18d_forged_empty_nat_lit", d_forged_nat, False)
+
+d_forged_str1, _ = encode_cic([
+  ("Induct", "String", [], PROP, 0, 0, [], 0, 0),
+  ("Thm", "bad_str", [], Const("String"), LitStr("a"))
+], "bad_str", Const("String"))
+run_case("n18e_forged_empty_string_lit", d_forged_str1, False)
+
+d_forged_str2, _ = encode_cic([
+  ("Induct", "Empty", [], TYPE0, 0, 0, [], 0, 0),
+  ("Induct", "String", [], TYPE0, 0, 0, ["String.mk"], 0, 0),
+  ("Ctor", "String.mk", [], ForallE("_", Const("Empty"), Const("String")), "String", 0, 0, 1),
+  ("Def", "bad_s", [], Const("String"), LitStr("a"), 1, 1)
+], "bad_s", Const("String"))
+run_case("n18f_forged_uninhabited_string", d_forged_str2, False)
+
+d_forged_iff, _ = encode_cic(EQ_DECLS + [
+  ("Induct", "Iff", [], ForallE("a", PROP, ForallE("b", PROP, PROP)), 2, 0, ["Iff.fake"], 0, 0),
+  ("Ctor", "Iff.fake", [], ForallE("a", PROP, ForallE("b", PROP, Apps(Const("Iff"), BVar(1), BVar(0)))), "Iff", 0, 2, 0),
+  propext_decl,
+  ("Thm", "ok", [], stmt_id, proof_id)
+], "ok", stmt_id)
+run_case("n18g_forged_iff_propext", d_forged_iff, False)
+
+# P11: Valid LitStr with canonical Lean-4 String (String.mk : List Char -> String, List.nil)
+STR_DECLS = [
+  ("Induct", "Char", [], TYPE0, 0, 0, [], 0, 0),
+  ("Induct", "List", ["u"], ForallE("a", Sort(LSucc(LU)), Sort(LSucc(LU))), 1, 0, ["List.nil", "List.cons"], 1, 0),
+  ("Ctor", "List.nil", ["u"], ForallE("a", Sort(LSucc(LU)), App(Const("List", [LU]), BVar(0))), "List", 0, 1, 0),
+  ("Ctor", "List.cons", ["u"], ForallE("a", Sort(LSucc(LU)), ForallE("h", BVar(0), ForallE("t", App(Const("List", [LU]), BVar(1)), App(Const("List", [LU]), BVar(2))))), "List", 1, 1, 2),
+  ("Induct", "String", [], TYPE0, 0, 0, ["String.mk"], 0, 0),
+  ("Ctor", "String.mk", [], ForallE("data", App(Const("List", [LZero()]), Const("Char")), Const("String")), "String", 0, 0, 1),
+]
+stmt_str = Apps(Const("Eq", [L1]), Const("String"), LitStr("lemmy"), LitStr("lemmy"))
+d_str_ok, _ = encode_cic(EQ_DECLS + STR_DECLS + [("Thm", "str_refl", [], stmt_str, Apps(Const("Eq.refl", [L1]), Const("String"), LitStr("lemmy")))],
+                         "str_refl", stmt_str)
+run_case("p11_valid_string_lit", d_str_ok, True)
+
+# P12: Exponentially-shared 25-level diamond DAG (2^25 = 33.5M unshared leaves, ~60 DAG nodes)
+memo_eh = {}
+def hash_expr_memo(lparams, e):
+    key = (tuple(lparams), id(e))
+    if key in memo_eh:
+        return memo_eh[key]
+    t = e[0]
+    if t == "App":
+        h = sha256(b"LME4" + hash_expr_memo(lparams, e[1]) + hash_expr_memo(lparams, e[2]))
+    elif t == "ForallE":
+        h = sha256(b"LME6" + hash_expr_memo(lparams, e[3]) + hash_expr_memo(lparams, e[4]))
+    else:
+        h = hash_expr(lparams, e)
+    memo_eh[key] = h
+    return h
+
+def build_diamond_dag():
+    b = Builder()
+    memo_id = {}
+    def add_e(x):
+        if id(x) in memo_id:
+            return memo_id[id(x)]
+        t = x[0]
+        if t == "App":
+            key = (4, add_e(x[1]), add_e(x[2]))
+        elif t == "ForallE":
+            key = (6, b.s(x[1]), x[2], add_e(x[3]), add_e(x[4]))
+        elif t == "Lam":
+            key = (5, b.s(x[1]), x[2], add_e(x[3]), add_e(x[4]))
+        else:
+            eid = b.e(x)
+            memo_id[id(x)] = eid
+            return eid
+        if key not in b.emap:
+            b.emap[key] = len(b.exprs)
+            b.exprs.append(key)
+        memo_id[id(x)] = b.emap[key]
+        return b.emap[key]
+    t_const = Const("True")
+    p_const = Const("PairP")
+    cur = t_const
+    for _ in range(25):
+        cur = App(App(p_const, cur), cur)
+    stmt_dag = ForallE("h", cur, cur)
+    proof_dag = Lam("h", cur, BVar(0))
+    sh_dag = sha256(b"LMSTMTv1" + u32(0) + hash_expr_memo([], stmt_dag))
+    enc_decls = [
+        (3, b.s("True"), [], add_e(PROP), 0, 0, [b.s("True.intro")], 0, 0),
+        (4, b.s("True.intro"), [], add_e(t_const), b.s("True"), 0, 0, 0),
+        (3, b.s("PairP"), [], add_e(ForallE("a", PROP, ForallE("b", PROP, PROP))), 2, 0, [], 0, 0),
+        (2, b.s("diamond25"), [], add_e(stmt_dag), add_e(proof_dag)),
+    ]
+    tstr = b.s("diamond25")
+    sid = add_e(stmt_dag)
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        tag = ex[0]
+        out += u8(tag)
+        if tag in (0, 1, 2, 9): out += u32(ex[1])
+        elif tag == 3:
+            out += u32(ex[1]) + u32(len(ex[2]))
+            for lv in ex[2]: out += u32(lv)
+        elif tag == 4: out += u32(ex[1]) + u32(ex[2])
+        elif tag in (5, 6): out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+    out += u32(len(enc_decls))
+    for ed in enc_decls:
+        tag, ns, lps, tid = ed[0], ed[1], ed[2], ed[3]
+        out += u8(tag) + u32(ns) + u32(len(lps)) + b"".join(u32(p) for p in lps) + u32(tid)
+        if tag == 2: out += u32(ed[4])
+        elif tag == 3:
+            out += u32(ed[4]) + u32(ed[5]) + u32(len(ed[6])) + b"".join(u32(c) for c in ed[6]) + u8(ed[7]) + u8(ed[8])
+        elif tag == 4: out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7])
+    out += u32(tstr) + u32(sid) + sh_dag
+    return bytes(out), sh_dag
+
+d_dag25, sh_dag25 = build_diamond_dag()
+assert len(d_dag25) < 4096
+run_case("p12_diamond_dag_25", d_dag25, True, ["--proved-only", "--stmt-hash", sh_dag25.hex()], f"proved {sh_dag25.hex()}")
+
+print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
+PYEOF
