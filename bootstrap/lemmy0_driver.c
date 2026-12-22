@@ -4804,7 +4804,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "#include \"bootstrap/lemmy0d_rt.h\"\n");
   fprintf(fp, "#include \"build/lemmyi_gen.h\"\n\n");
   fprintf(fp, "#ifndef LEM_PTHREADS\n#include \"bootstrap/lemmy0_core_gc.h\"\n#endif\n");
-  fprintf(fp, "#ifdef LEM_STDIO\n#include \"bootstrap/lemmy0_stdio.h\"\n#endif\n");
+  fprintf(fp, "#ifdef LEM_FS\n#include \"bootstrap/lemmy0_fs.h\"\n#elif defined(LEM_STDIO)\n#include \"bootstrap/lemmy0_stdio.h\"\n#endif\n");
   fprintf(fp, "#ifndef LEM_CORE_EMBEDDED\n");
   fprintf(fp, "LemVal lem_demand_fn_parse_core(LemVal w, LemVal s) { (void)w; (void)s; return lem_mk_none(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_run_host(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n");
@@ -4958,15 +4958,16 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fputs(
     "typedef void (*C99FnPtr)(const LemVal *, LemVal *);\n"
     "typedef struct { uint64_t addr; const C99FnPtr *fp; int is_c; int is_def; LemVal ptys; LemVal rtys; } C99FnMeta;\n"
-    "static C99FnMeta c99_fns[512];\n"
-    "static size_t c99_nfns = 0;\n"
+    "static C99FnMeta *c99_fns = NULL;\n"
+    "static size_t c99_nfns = 0, c99_fns_cap = 0;\n"
     "static inline void c99_reg_fn(uint64_t addr, const C99FnPtr *fp, int is_c, int is_def, LemVal ptys, LemVal rtys) {\n"
-    "  if (c99_nfns < 512u) {\n"
-    "    c99_fns[c99_nfns].addr = addr; c99_fns[c99_nfns].fp = fp;\n"
-    "    c99_fns[c99_nfns].is_c = is_c; c99_fns[c99_nfns].is_def = is_def;\n"
-    "    c99_fns[c99_nfns].ptys = ptys; c99_fns[c99_nfns].rtys = rtys;\n"
-    "    c99_nfns++;\n"
+    "  if (c99_nfns == c99_fns_cap) {\n"
+    "    c99_fns = (C99FnMeta *)c99_grow(c99_fns, &c99_fns_cap, sizeof(*c99_fns));\n"
     "  }\n"
+    "  c99_fns[c99_nfns].addr = addr; c99_fns[c99_nfns].fp = fp;\n"
+    "  c99_fns[c99_nfns].is_c = is_c; c99_fns[c99_nfns].is_def = is_def;\n"
+    "  c99_fns[c99_nfns].ptys = ptys; c99_fns[c99_nfns].rtys = rtys;\n"
+    "  c99_nfns++;\n"
     "}\n"
     "static inline C99FnMeta *c99_find_fn(uint64_t addr) {\n"
     "  size_t i;\n"
@@ -5057,7 +5058,10 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
         "  size_t wn;\n"
         "  if (n < 0) { fprintf(stderr, \"STATUS: Stuck(bad_write_len)\\n\"); exit(126); }\n"
         "  if (n > 0) { _al = c99_find_alloc(p, (size_t)n); if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); } }\n"
-        "#ifdef LEM_STDIO\n"
+        "#ifdef LEM_FS\n"
+        "  (void)wn;\n"
+        "  _rets[0] = c99_bits(64u, (uint64_t)lem_fs_write(fd, n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n));\n"
+        "#elif defined(LEM_STDIO)\n"
         "  (void)wn;\n"
         "  _rets[0] = c99_bits(64u, (uint64_t)lem_stdio_write(fd, n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n));\n"
         "#else\n"
@@ -5077,7 +5081,10 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
         "    if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
         "    if (!_al->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
         "  }\n"
-        "#ifdef LEM_STDIO\n"
+        "#ifdef LEM_FS\n"
+        "  { int64_t fd = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[0].v.en->args[1]).v.big);\n"
+        "    _rets[0] = c99_bits(64u, (uint64_t)lem_fs_read(fd, n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n)); }\n"
+        "#elif defined(LEM_STDIO)\n"
         "  { int64_t fd = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[0].v.en->args[1]).v.big);\n"
         "    _rets[0] = c99_bits(64u, (uint64_t)lem_stdio_read(fd, n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n)); }\n"
         "#else\n"
@@ -5087,15 +5094,28 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
       fprintf(fp,
         "  uint64_t p = lem_big_to_u64(_args[0].v.en->args[1].v.big);\n"
         "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[1].v.en->args[1]).v.big);\n"
+        "  C99Alloc *_al = NULL;\n"
         "  if (n < 0) { fprintf(stderr, \"STATUS: Stuck(bad_open_len)\\n\"); exit(126); }\n"
-        "  if (n > 0 && !c99_find_alloc(p, (size_t)n)) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
-        "#ifdef LEM_STDIO\n"
+        "  if (n > 0) { _al = c99_find_alloc(p, (size_t)n); if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); } }\n"
+        "#ifdef LEM_FS\n"
+        "  { int32_t fl = (int32_t)lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[2].v.en->args[1]).v.big);\n"
+        "    int32_t md = (int32_t)lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[3].v.en->args[1]).v.big);\n"
+        "    _rets[0] = c99_bits(32u, (uint32_t)lem_fs_open(n > 0 ? _al->ptr + (size_t)(p - _al->base) : NULL, (size_t)n, fl, md)); }\n"
+        "#elif defined(LEM_STDIO)\n"
+        "  (void)_al;\n"
         "  _rets[0] = c99_bits(32u, 0xffffffffULL);\n"
         "#else\n"
+        "  (void)_al;\n"
         "  _rets[0] = c99_bits(32u, 4096ULL);\n"
         "#endif\n");
     } else if (strcmp(es, "close") == 0) {
-      fprintf(fp, "  _rets[0] = c99_bits(32u, 0ULL);\n");
+      fprintf(fp,
+        "#ifdef LEM_FS\n"
+        "  { int64_t fd = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(32u), _args[0].v.en->args[1]).v.big);\n"
+        "    _rets[0] = c99_bits(32u, (uint32_t)lem_fs_close(fd)); }\n"
+        "#else\n"
+        "  _rets[0] = c99_bits(32u, 0ULL);\n"
+        "#endif\n");
     } else if (strcmp(es, "map") == 0) {
       fprintf(fp,
         "  int64_t n = lem_big_to_i64(lem_fn_s_val(lem_mk_u64(64u), _args[0].v.en->args[1]).v.big);\n"
@@ -6023,7 +6043,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     fprintf(fp, "int main(int argc, char **argv) {\n");
     fprintf(fp, "  LemVal _margs[2], _mrets[2];\n");
     fprintf(fp, "  (void)argc; (void)argv; (void)_margs; (void)_mrets; (void)c99_tcfg; (void)c99_arch_defs;\n");
-    fprintf(fp, "#ifdef LEM_STDIO\n  if (!lem_stdio_init()) return 1;\n#endif\n");
+    fprintf(fp, "#ifdef LEM_FS\n  if (!lem_fs_init()) return 1;\n#elif defined(LEM_STDIO)\n  if (!lem_stdio_init()) return 1;\n#endif\n");
     fprintf(fp, "  c99_init_program();\n");
     if (main_np == 2u) {
       fprintf(fp,

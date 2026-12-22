@@ -107,9 +107,11 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all check check-streams clean
+.PHONY: all lemmy2 check check-streams check-lemmy2 clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
+
+lemmy2: build/lemmy2
 
 build/lemmy0d: bootstrap/lemmy0d.c
 	@mkdir -p build
@@ -522,8 +524,10 @@ build/lemmy2-file-graphs.c: build/lemmy2-file-graphs.core build/lemmy0-tables
 build/lemmy2-file-graphs-quick: bootstrap/check/lemmy2-file-graphs-budget.c bootstrap/check/cpu-budget.h build/lemmy2-file-graphs.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-file-graphs-budget.c build/lemmyi_gen.o -o $@
 
-build/lemmy2-shells.core: $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-enums.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
-	cat $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-enums.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+SHELL_SRCS := bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-enums.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1
+
+build/lemmy2-shells.core: $(FILE_GRAPH_SRCS) $(SHELL_SRCS) bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat $(FILE_GRAPH_SRCS) $(SHELL_SRCS) bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
 	mv $@.tmp $@
 
 build/lemmy2-shells.c: build/lemmy2-shells.core build/lemmy0-tables
@@ -531,6 +535,18 @@ build/lemmy2-shells.c: build/lemmy2-shells.core build/lemmy0-tables
 
 build/lemmy2-shells-quick: bootstrap/check/lemmy2-shells-budget.c bootstrap/check/cpu-budget.h build/lemmy2-shells.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-shells-budget.c build/lemmyi_gen.o -o $@
+
+LEMMY2_SRCS := $(FILE_GRAPH_SRCS) $(SHELL_SRCS) bootstrap/lemmy2/io.lemmy1 bootstrap/lemmy2/driver.lemmy1
+
+build/lemmy2.core: $(LEMMY2_SRCS) build/lemmy1
+	cat $(LEMMY2_SRCS) | ./build/lemmy1 > $@.tmp
+	mv $@.tmp $@
+
+build/lemmy2.c: build/lemmy2.core build/lemmy0-tables
+	./build/lemmy0-tables $< -o $@
+
+build/lemmy2: build/lemmy2.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
+	$(CC) $(CFLAGS) -DLEM_FS -I. build/lemmy2.c build/lemmyi_gen.o -o $@
 
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
@@ -541,6 +557,9 @@ check: all build/lemmy2-shells-quick build/lemmy2-file-graphs-quick build/lemmy2
 
 check-streams: all
 	CC="$(CC)" sh bootstrap/check/streams.sh
+
+check-lemmy2: build/lemmy2 build/lemmy0-tables build/lemmyi_gen.o
+	CC="$(CC)" sh bootstrap/check/lemmy2-fs.sh
 
 clean:
 	rm -rf build

@@ -67,7 +67,11 @@ shared grammar productions, including whole-source recognition after anchor
 and newline filtering; it does not yet construct elaborated surface trees.
 Separate demands check lexical agreement, effective newlines, balanced trees, source spans,
 syntax prefixes and child links over stable token IDs.
-The `lemmy2` compiler and filesystem-facing `lemmyc` are not yet available.
+`make lemmy2` (or `make build/lemmy2`) builds an initial filesystem-facing
+`build/lemmy2` CLI (using `LEM_FS`, a portable ISO C99 `stdio.h` file table)
+that loads multi-file inputs with DAG `include "rel/path"` expansion and lowers
+the current shell/record/enum subset to `.core`, checked via `make check-lemmy2`;
+full Bootstrap-Lemmy lowering, proof checking, and native `lemmyc` remain ahead.
 
 Non-generic named records, including `packed struct`, lower to anonymous
 Core layouts with packing and field alignment preserved. Type-position

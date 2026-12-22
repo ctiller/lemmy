@@ -1,0 +1,1125 @@
+; Filesystem I/O, growable page-backed buffers, path canonicalization, and
+; iterative DAG include loading for the Stage-2 filesystem compiler.
+; Every map allocation rounds up to 4096 bytes so unmap always matches exactly.
+
+extern "open" fn @io.open(%path : ptr, %n : i64, %flags : i32, %mode : i32) → (i32)
+extern "read" fn @io.read(%fd : i32, %p : ptr, %n : i64) → (i64)
+extern "write" fn @io.write(%fd : i32, %p : ptr, %n : i64) → (i64)
+extern "close" fn @io.close(%fd : i32) → (i32)
+extern "map" fn @io.map(%n : i64) → (ptr)
+extern "unmap" fn @io.unmap(%p : ptr, %n : i64) → (i32)
+
+struct IoBuf { data : ptr, len : iptr, cap : iptr }
+struct IoFileEntry { path_off : iptr, path_len : iptr, state : iptr }
+struct IoFrame {
+  entry_id : iptr,
+  src_data : ptr,
+  src_len : iptr,
+  src_cap : iptr,
+  pos : iptr,
+  emit_pos : iptr,
+  depth : iptr,
+  line_start : iptr
+}
+struct IoLoader {
+  paths : IoBuf,
+  entries : ptr,
+  entry_count : iptr,
+  entry_cap : iptr,
+  frames : ptr,
+  frame_count : iptr,
+  frame_cap : iptr,
+  combined : IoBuf,
+  scratch_path : IoBuf,
+  scratch_norm : IoBuf,
+  scratch_dec : IoBuf
+}
+
+global @io.kw_include : [7 × i8] const = "include"
+global @io.newline : [1 × i8] const = [10]
+
+fn @io.round_page(%n : iptr) → (iptr) {
+e:
+  if (%n == 0) { return(4096) }
+  let %r : iptr = ((%n + 4095) & -4096)
+  return(%r)
+}
+
+fn @io.cstr_len(%s : ptr) → (iptr) {
+e:
+  slot %i : iptr = 0
+  while true {
+    %n = load iptr, %i
+    %p = ptradd %s, %n
+    %b = load i8, %p
+    if (%b == 0) { return(%n) }
+    *%i = (%n + 1)
+  }
+}
+
+fn @io.bytes_eq(%a : ptr, %alen : iptr, %b : ptr, %blen : iptr) → (i1) {
+e:
+  if (%alen ≠ %blen) { return(false) }
+  slot %i : iptr = 0
+  while true {
+    %n = load iptr, %i
+    if (%n == %alen) { return(true) }
+    %pa = ptradd %a, %n
+    %pb = ptradd %b, %n
+    %ba = load i8, %pa
+    %bb = load i8, %pb
+    if (%ba ≠ %bb) { return(false) }
+    *%i = (%n + 1)
+  }
+}
+
+fn @io.write_all(%fd : i32, %data : ptr, %len : iptr) → (i1) {
+e:
+  slot %sent : iptr = 0
+  while true {
+    %n = load iptr, %sent
+    if (%n == %len) { return(true) }
+    %p = ptradd %data, %n
+    let %rem : i64 = (%len - %n)
+    %w = call @io.write(%fd, %p, %rem)
+    if (%w ≤s 0) { return(false) }
+    *%sent = (%n + %w)
+  }
+}
+
+fn @io.buf_init(%buf : ptr, %initial : iptr) → (i1) {
+e:
+  %b = elemptr [1 × IoBuf], %buf, 0
+  %cap = call @io.round_page(%initial)
+  %p = call @io.map(%cap)
+  %is_null = icmp eq ptr %p, null
+  if (%is_null) {
+    let %dp : ptr = %b.data
+    store ptr null, %dp
+    %b.len = 0
+    %b.cap = 0
+    return(false)
+  }
+  let %dp2 : ptr = %b.data
+  store ptr %p, %dp2
+  %b.len = 0
+  %b.cap = %cap
+  return(true)
+}
+
+fn @io.buf_free(%buf : ptr) → () {
+e:
+  %b = elemptr [1 × IoBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %cp : ptr = %b.cap
+  %p = load ptr, %dp
+  %cap = load iptr, %cp
+  %is_null = icmp eq ptr %p, null
+  if ((!%is_null) & (%cap ≠ 0)) {
+    %rc = call @io.unmap(%p, %cap)
+  }
+  store ptr null, %dp
+  %b.len = 0
+  %b.cap = 0
+  return()
+}
+
+fn @io.buf_reserve(%buf : ptr, %extra : iptr) → (i1) {
+e:
+  %b = elemptr [1 × IoBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %lp : ptr = %b.len
+  let %cp : ptr = %b.cap
+  %len = load iptr, %lp
+  %cap = load iptr, %cp
+  if (%extra ≤u (%cap - %len)) { return(true) }
+  let %need : iptr = (%len + %extra)
+  slot %ncap : iptr = %cap
+  if (%cap == 0) { *%ncap = 4096 }
+  while true {
+    %c = load iptr, %ncap
+    if (%c ≥u %need) { break }
+    *%ncap = (%c * 2)
+  }
+  %raw_cap = load iptr, %ncap
+  %new_cap = call @io.round_page(%raw_cap)
+  %new_p = call @io.map(%new_cap)
+  %is_null = icmp eq ptr %new_p, null
+  if (%is_null) { return(false) }
+  %old_p = load ptr, %dp
+  %old_null = icmp eq ptr %old_p, null
+  if ((!%old_null) & (%len ≠ 0)) {
+    memcpy %new_p, %old_p, %len
+  }
+  if ((!%old_null) & (%cap ≠ 0)) {
+    %rc = call @io.unmap(%old_p, %cap)
+  }
+  store ptr %new_p, %dp
+  %b.cap = %new_cap
+  return(true)
+}
+
+fn @io.buf_append(%buf : ptr, %src : ptr, %size : iptr) → (i1) {
+e:
+  if (%size == 0) { return(true) }
+  %ok = call @io.buf_reserve(%buf, %size)
+  if (!%ok) { return(false) }
+  %b = elemptr [1 × IoBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %lp : ptr = %b.len
+  %data = load ptr, %dp
+  %len = load iptr, %lp
+  %dst = ptradd %data, %len
+  memcpy %dst, %src, %size
+  %b.len = (%len + %size)
+  return(true)
+}
+
+fn @io.buf_push_byte(%buf : ptr, %byte : i8) → (i1) {
+e:
+  %ok = call @io.buf_reserve(%buf, 1)
+  if (!%ok) { return(false) }
+  %b = elemptr [1 × IoBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %lp : ptr = %b.len
+  %data = load ptr, %dp
+  %len = load iptr, %lp
+  %dst = ptradd %data, %len
+  store i8 %byte, %dst
+  %b.len = (%len + 1)
+  return(true)
+}
+
+fn @io.read_file(%path : ptr, %path_len : iptr, %out : ptr) → (i1) {
+e:
+  %fd = call @io.open(%path, %path_len, 0, 0)
+  if (%fd <s 0) { return(false) }
+  %init_ok = call @io.buf_init(%out, 8192)
+  if (!%init_ok) {
+    %c0 = call @io.close(%fd)
+    return(false)
+  }
+  while true {
+    %res_ok = call @io.buf_reserve(%out, 8192)
+    if (!%res_ok) {
+      %c1 = call @io.close(%fd)
+      call @io.buf_free(%out)
+      return(false)
+    }
+    %b = elemptr [1 × IoBuf], %out, 0
+    let %dp : ptr = %b.data
+    let %lp : ptr = %b.len
+    let %cp : ptr = %b.cap
+    %data = load ptr, %dp
+    %len = load iptr, %lp
+    %cap = load iptr, %cp
+    %dst = ptradd %data, %len
+    let %room : i64 = (%cap - %len)
+    %got = call @io.read(%fd, %dst, %room)
+    if (%got <s 0) {
+      %c2 = call @io.close(%fd)
+      call @io.buf_free(%out)
+      return(false)
+    }
+    if (%got == 0) { break }
+    %b.len = (%len + %got)
+  }
+  %closed = call @io.close(%fd)
+  if (%closed ≠ 0) {
+    call @io.buf_free(%out)
+    return(false)
+  }
+  return(true)
+}
+
+fn @io.write_file(%path : ptr, %path_len : iptr, %data : ptr, %len : iptr) → (i1) {
+e:
+  %fd = call @io.open(%path, %path_len, 1, 0)
+  if (%fd <s 0) { return(false) }
+  %wrote = call @io.write_all(%fd, %data, %len)
+  %closed = call @io.close(%fd)
+  return((%wrote & (%closed == 0)))
+}
+
+; Normalize a path string into out_buf (collapsing //, ., and .. segments).
+fn @io.normalize_path(%src : ptr, %len : iptr, %out : ptr) → (i1) {
+e:
+  %b = elemptr [1 × IoBuf], %out, 0
+  %b.len = 0
+  if (%len == 0) { return(false) }
+  %first_b = load i8, %src
+  let %is_abs : i1 = (%first_b == 47)
+  if (%is_abs) {
+    %p0 = call @io.buf_push_byte(%out, 47)
+    if (!%p0) { return(false) }
+  }
+  slot %i : iptr = 0
+  slot %depth : iptr = 0
+  slot %end_slot : iptr = 0
+  slot %is_dotdot : iptr = 0
+  slot %k : iptr = 0
+  while true {
+    %pos = load iptr, %i
+    if (%pos == %len) { break }
+    %cp = ptradd %src, %pos
+    %ch = load i8, %cp
+    if (%ch == 47) {
+      *%i = (%pos + 1)
+      continue
+    }
+    *%end_slot = %pos
+    while true {
+      %e = load iptr, %end_slot
+      if (%e == %len) { break }
+      %ep = ptradd %src, %e
+      %ec = load i8, %ep
+      if (%ec == 47) { break }
+      *%end_slot = (%e + 1)
+    }
+    %seg_end = load iptr, %end_slot
+    let %seg_len : iptr = (%seg_end - %pos)
+    *%i = %seg_end
+    ; Skip "."
+    if (%seg_len == 1) {
+      %s0 = load i8, %cp
+      if (%s0 == 46) { continue }
+    }
+    ; Handle ".."
+    *%is_dotdot = 0
+    if (%seg_len == 2) {
+      %d0 = load i8, %cp
+      %p1 = ptradd %cp, 1
+      %d1 = load i8, %p1
+      if ((%d0 == 46) & (%d1 == 46)) { *%is_dotdot = 1 }
+    }
+    %dd = load iptr, %is_dotdot
+    if (%dd == 1) {
+      %d = load iptr, %depth
+      if (%d >u 0) {
+        ; Pop last segment from out buffer
+        let %odp : ptr = %b.data
+        let %olp : ptr = %b.len
+        %odata = load ptr, %odp
+        %olen = load iptr, %olp
+        *%k = %olen
+        while true {
+          %kv = load iptr, %k
+          if (%kv == 0) { break }
+          let %prev : iptr = (%kv - 1)
+          %kp = ptradd %odata, %prev
+          %kb = load i8, %kp
+          if (%kb == 47) {
+            if (%is_abs & (%prev == 0)) {
+              *%k = 1
+            } else {
+              *%k = %prev
+            }
+            break
+          }
+          *%k = %prev
+        }
+        %new_len = load iptr, %k
+        %b.len = %new_len
+        *%depth = (%d - 1)
+        continue
+      }
+      if (%is_abs) { continue }
+      ; Relative leading ".."
+      let %olp2 : ptr = %b.len
+      %olen2 = load iptr, %olp2
+      if (%olen2 ≠ 0) {
+        %ps = call @io.buf_push_byte(%out, 47)
+        if (!%ps) { return(false) }
+      }
+      %pa = call @io.buf_append(%out, %cp, 2)
+      if (!%pa) { return(false) }
+      continue
+    }
+    ; Normal segment
+    let %olp3 : ptr = %b.len
+    %olen3 = load iptr, %olp3
+    if (%olen3 ≠ 0) {
+      if (!(%is_abs & (%olen3 == 1))) {
+        %ps2 = call @io.buf_push_byte(%out, 47)
+        if (!%ps2) { return(false) }
+      }
+    }
+    %pa2 = call @io.buf_append(%out, %cp, %seg_len)
+    if (!%pa2) { return(false) }
+    %d2 = load iptr, %depth
+    *%depth = (%d2 + 1)
+  }
+  let %final_lp : ptr = %b.len
+  %final_len = load iptr, %final_lp
+  if (%final_len == 0) {
+    %pd = call @io.buf_push_byte(%out, 46)
+    if (!%pd) { return(false) }
+  }
+  return(true)
+}
+
+; Join dirname(base) with rel (or use rel directly if absolute or base empty), then normalize.
+fn @io.resolve_path(%base : ptr, %base_len : iptr, %rel : ptr, %rel_len : iptr,
+  %tmp : ptr, %out : ptr) → (i1) {
+e:
+  if (%rel_len == 0) { return(false) }
+  %tb = elemptr [1 × IoBuf], %tmp, 0
+  %tb.len = 0
+  %r0 = load i8, %rel
+  if ((%r0 == 47) | (%base_len == 0)) {
+    %ok0 = call @io.normalize_path(%rel, %rel_len, %out)
+    return(%ok0)
+  }
+  ; Find last '/' in base
+  slot %slash : iptr = -1
+  slot %i : iptr = 0
+  while true {
+    %pos = load iptr, %i
+    if (%pos == %base_len) { break }
+    %bp = ptradd %base, %pos
+    %bc = load i8, %bp
+    if (%bc == 47) { *%slash = %pos }
+    *%i = (%pos + 1)
+  }
+  %last_slash = load iptr, %slash
+  if (%last_slash ≠ -1) {
+    let %dir_len : iptr = (%last_slash + 1)
+    %a0 = call @io.buf_append(%tmp, %base, %dir_len)
+    if (!%a0) { return(false) }
+  }
+  %a1 = call @io.buf_append(%tmp, %rel, %rel_len)
+  if (!%a1) { return(false) }
+  let %tdp : ptr = %tb.data
+  let %tlp : ptr = %tb.len
+  %tdata = load ptr, %tdp
+  %tlen = load iptr, %tlp
+  %ok1 = call @io.normalize_path(%tdata, %tlen, %out)
+  return(%ok1)
+}
+
+fn @io.find_entry(%loader : ptr, %path : ptr, %path_len : iptr) → (iptr) {
+e:
+  %ld = elemptr [1 × IoLoader], %loader, 0
+  let %ep : ptr = %ld.entries
+  let %ecp : ptr = %ld.entry_count
+  %entries = load ptr, %ep
+  %count = load iptr, %ecp
+  let %pbuf : ptr = %ld.paths
+  %pb = elemptr [1 × IoBuf], %pbuf, 0
+  let %pdp : ptr = %pb.data
+  %pdata = load ptr, %pdp
+  slot %i : iptr = 0
+  while true {
+    %idx = load iptr, %i
+    if (%idx == %count) { return(-1) }
+    %ent = elemptr [1 × IoFileEntry], %entries, %idx
+    let %off_p : ptr = %ent.path_off
+    let %len_p : ptr = %ent.path_len
+    %off = load iptr, %off_p
+    %elen = load iptr, %len_p
+    %epath = ptradd %pdata, %off
+    %same = call @io.bytes_eq(%epath, %elen, %path, %path_len)
+    if (%same) { return(%idx) }
+    *%i = (%idx + 1)
+  }
+}
+
+fn @io.add_entry(%loader : ptr, %path : ptr, %path_len : iptr) → (iptr) {
+e:
+  %ld = elemptr [1 × IoLoader], %loader, 0
+  let %ecp : ptr = %ld.entry_count
+  let %ecapp : ptr = %ld.entry_cap
+  %count = load iptr, %ecp
+  %cap = load iptr, %ecapp
+  if (%count == %cap) {
+    let %new_cap : iptr = (%cap * 2)
+    %ent_end = elemptr [1 × IoFileEntry], null, 1
+    %ent_sz = ptrtoint ptr %ent_end to iptr
+    let %old_raw : iptr = (%cap * %ent_sz)
+    let %new_raw : iptr = (%new_cap * %ent_sz)
+    %old_bytes = call @io.round_page(%old_raw)
+    %new_bytes = call @io.round_page(%new_raw)
+    %new_mem = call @io.map(%new_bytes)
+    %is_null = icmp eq ptr %new_mem, null
+    if (%is_null) { return(-1) }
+    let %ep : ptr = %ld.entries
+    %old_mem = load ptr, %ep
+    memcpy %new_mem, %old_mem, %old_raw
+    %u = call @io.unmap(%old_mem, %old_bytes)
+    store ptr %new_mem, %ep
+    %ld.entry_cap = %new_cap
+  }
+  let %pbuf : ptr = %ld.paths
+  %pb = elemptr [1 × IoBuf], %pbuf, 0
+  let %plp : ptr = %pb.len
+  %off = load iptr, %plp
+  %app_ok = call @io.buf_append(%pbuf, %path, %path_len)
+  if (!%app_ok) { return(-1) }
+  let %ep2 : ptr = %ld.entries
+  %entries = load ptr, %ep2
+  %ent = elemptr [1 × IoFileEntry], %entries, %count
+  %ent.path_off = %off
+  %ent.path_len = %path_len
+  %ent.state = 1
+  %ld.entry_count = (%count + 1)
+  return(%count)
+}
+
+fn @io.free_frame(%frame : ptr) → () {
+e:
+  %f = elemptr [1 × IoFrame], %frame, 0
+  let %sdp : ptr = %f.src_data
+  let %scp : ptr = %f.src_cap
+  %sd = load ptr, %sdp
+  %sc = load iptr, %scp
+  %sn = icmp eq ptr %sd, null
+  if ((!%sn) & (%sc ≠ 0)) { %u0 = call @io.unmap(%sd, %sc) }
+  return()
+}
+
+; Push a file onto the loader's include stack by reading its raw UTF-8 bytes.
+; Returns 0 on success, 2 on I/O or OOM error.
+fn @io.push_file(%loader : ptr, %entry_id : iptr) → (i32) {
+e:
+  %ld = elemptr [1 × IoLoader], %loader, 0
+  let %fcp : ptr = %ld.frame_count
+  let %fcapp : ptr = %ld.frame_cap
+  %fcount = load iptr, %fcp
+  %fcap = load iptr, %fcapp
+  if (%fcount == %fcap) {
+    let %new_fcap : iptr = (%fcap * 2)
+    %fr_end = elemptr [1 × IoFrame], null, 1
+    %fr_sz = ptrtoint ptr %fr_end to iptr
+    let %old_raw : iptr = (%fcap * %fr_sz)
+    let %new_raw : iptr = (%new_fcap * %fr_sz)
+    %old_bytes = call @io.round_page(%old_raw)
+    %new_bytes = call @io.round_page(%new_raw)
+    %new_mem = call @io.map(%new_bytes)
+    %is_null = icmp eq ptr %new_mem, null
+    if (%is_null) { return(2) }
+    let %fp : ptr = %ld.frames
+    %old_mem = load ptr, %fp
+    memcpy %new_mem, %old_mem, %old_raw
+    %u = call @io.unmap(%old_mem, %old_bytes)
+    store ptr %new_mem, %fp
+    %ld.frame_cap = %new_fcap
+  }
+  let %ep : ptr = %ld.entries
+  %entries = load ptr, %ep
+  %ent = elemptr [1 × IoFileEntry], %entries, %entry_id
+  let %off_p : ptr = %ent.path_off
+  let %len_p : ptr = %ent.path_len
+  %off = load iptr, %off_p
+  %plen = load iptr, %len_p
+  let %pbuf : ptr = %ld.paths
+  %pb = elemptr [1 × IoBuf], %pbuf, 0
+  let %pdp : ptr = %pb.data
+  %pdata = load ptr, %pdp
+  %path = ptradd %pdata, %off
+  %sbuf = alloca IoBuf
+  %read_ok = call @io.read_file(%path, %plen, %sbuf)
+  if (!%read_ok) { return(2) }
+  let %sdp : ptr = %sbuf.data
+  let %slp : ptr = %sbuf.len
+  let %scp : ptr = %sbuf.cap
+  %sdata = load ptr, %sdp
+  %slen = load iptr, %slp
+  %scap = load iptr, %scp
+  let %fp2 : ptr = %ld.frames
+  %frames = load ptr, %fp2
+  %fr = elemptr [1 × IoFrame], %frames, %fcount
+  %fr.entry_id = %entry_id
+  let %fsdp : ptr = %fr.src_data
+  store ptr %sdata, %fsdp
+  %fr.src_len = %slen
+  %fr.src_cap = %scap
+  %fr.pos = 0
+  %fr.emit_pos = 0
+  %fr.depth = 0
+  %fr.line_start = 1
+  %ld.frame_count = (%fcount + 1)
+  return(0)
+}
+
+fn @io.loader_cleanup(%loader : ptr) → () {
+e:
+  %ld = elemptr [1 × IoLoader], %loader, 0
+  let %fcp : ptr = %ld.frame_count
+  let %fp : ptr = %ld.frames
+  let %fcapp : ptr = %ld.frame_cap
+  %fcount = load iptr, %fcp
+  %frames = load ptr, %fp
+  %fcap = load iptr, %fcapp
+  slot %i : iptr = 0
+  while true {
+    %idx = load iptr, %i
+    if (%idx == %fcount) { break }
+    %fr = elemptr [1 × IoFrame], %frames, %idx
+    call @io.free_frame(%fr)
+    *%i = (%idx + 1)
+  }
+  %fn = icmp eq ptr %frames, null
+  if ((!%fn) & (%fcap ≠ 0)) {
+    %fr_end = elemptr [1 × IoFrame], null, 1
+    %fr_sz = ptrtoint ptr %fr_end to iptr
+    let %fr_raw : iptr = (%fcap * %fr_sz)
+    %fr_bytes = call @io.round_page(%fr_raw)
+    %u0 = call @io.unmap(%frames, %fr_bytes)
+  }
+  let %ep : ptr = %ld.entries
+  let %ecapp : ptr = %ld.entry_cap
+  %entries = load ptr, %ep
+  %ecap = load iptr, %ecapp
+  %en = icmp eq ptr %entries, null
+  if ((!%en) & (%ecap ≠ 0)) {
+    %ent_end = elemptr [1 × IoFileEntry], null, 1
+    %ent_sz = ptrtoint ptr %ent_end to iptr
+    let %ent_raw : iptr = (%ecap * %ent_sz)
+    %ent_bytes = call @io.round_page(%ent_raw)
+    %u1 = call @io.unmap(%entries, %ent_bytes)
+  }
+  let %pbuf : ptr = %ld.paths
+  let %sp : ptr = %ld.scratch_path
+  let %sn : ptr = %ld.scratch_norm
+  let %sd : ptr = %ld.scratch_dec
+  call @io.buf_free(%pbuf)
+  call @io.buf_free(%sp)
+  call @io.buf_free(%sn)
+  call @io.buf_free(%sd)
+  return()
+}
+
+; Advance past an anchor token starting at %pos (bytes E2 9A 93).
+fn @io.skip_anchor(%sdata : ptr, %slen : iptr, %pos : iptr) → (iptr) {
+e:
+  slot %i : iptr = (%pos + 3)
+  while true {
+    %p = load iptr, %i
+    if (%p ≥u %slen) { return(%p) }
+    %bp = ptradd %sdata, %p
+    %raw = load i8, %bp
+    %ch = zext i8 %raw to iptr
+    let %alpha : i1 = (((%ch ≥u 65) & (%ch ≤u 90)) | ((%ch ≥u 97) & (%ch ≤u 122)))
+    let %digit : i1 = ((%ch ≥u 48) & (%ch ≤u 57))
+    let %path : i1 = (((%ch == 95) | (%ch == 45)) | ((%ch == 46) | (%ch == 47)))
+    let %sym : i1 = ((%ch == 35) | (%ch == 64))
+    if (!((%alpha | %digit) | (%path | %sym))) { return(%p) }
+    *%i = (%p + 1)
+  }
+}
+
+; Skip horizontal whitespace (space, tab, CR) and ⚓ anchor tokens.
+fn @io.skip_ws_anchors(%sdata : ptr, %slen : iptr, %start : iptr) → (iptr) {
+e:
+  slot %i : iptr = %start
+  while true {
+    %p = load iptr, %i
+    if (%p ≥u %slen) { return(%p) }
+    %bp = ptradd %sdata, %p
+    %raw = load i8, %bp
+    %b = zext i8 %raw to iptr
+    if (((%b == 32) | (%b == 9)) | (%b == 13)) {
+      *%i = (%p + 1)
+      continue
+    }
+    if ((%b == 226) & ((%p + 2) <u %slen)) {
+      let %p1 : iptr = (%p + 1)
+      let %p2 : iptr = (%p + 2)
+      %q1 = ptradd %sdata, %p1
+      %q2 = ptradd %sdata, %p2
+      %r1 = load i8, %q1
+      %r2 = load i8, %q2
+      %b1 = zext i8 %r1 to iptr
+      %b2 = zext i8 %r2 to iptr
+      if ((%b1 == 154) & (%b2 == 147)) {
+        %ae = call @io.skip_anchor(%sdata, %slen, %p)
+        *%i = %ae
+        continue
+      }
+    }
+    return(%p)
+  }
+}
+
+; Advance past a single-line "..." or raw triple-quoted """...""" string at %start.
+fn @io.skip_string(%sdata : ptr, %slen : iptr, %start : iptr) → (iptr) {
+e:
+  slot %i : iptr = (%start + 1)
+  if ((%start + 2) <u %slen) {
+    let %o1 : iptr = (%start + 1)
+    let %o2 : iptr = (%start + 2)
+    %q1 = ptradd %sdata, %o1
+    %q2 = ptradd %sdata, %o2
+    %c1 = load i8, %q1
+    %c2 = load i8, %q2
+    if ((%c1 == 34) & (%c2 == 34)) {
+      *%i = (%start + 3)
+      while true {
+        %p = load iptr, %i
+        if ((%p + 2) ≥u %slen) { return(%slen) }
+        %r0 = ptradd %sdata, %p
+        %v0 = load i8, %r0
+        if (%v0 == 34) {
+          let %t1 : iptr = (%p + 1)
+          let %t2 : iptr = (%p + 2)
+          %r1 = ptradd %sdata, %t1
+          %r2 = ptradd %sdata, %t2
+          %v1 = load i8, %r1
+          %v2 = load i8, %r2
+          if ((%v1 == 34) & (%v2 == 34)) {
+            let %end3 : iptr = (%p + 3)
+            return(%end3)
+          }
+        }
+        *%i = (%p + 1)
+      }
+    }
+  }
+  while true {
+    %p2 = load iptr, %i
+    if (%p2 ≥u %slen) { return(%slen) }
+    %bp = ptradd %sdata, %p2
+    %ch = load i8, %bp
+    if (%ch == 34) {
+      let %end1 : iptr = (%p2 + 1)
+      return(%end1)
+    }
+    if (%ch == 10) { return(%p2) }
+    if (%ch == 92) {
+      let %esc_next : iptr = (%p2 + 2)
+      if (%esc_next ≤u %slen) {
+        *%i = %esc_next
+        continue
+      }
+      return(%slen)
+    }
+    *%i = (%p2 + 1)
+  }
+}
+
+; Check whether byte at %pos can continue an identifier (matching @lex.ident_cont).
+fn @io.is_ident_cont(%sdata : ptr, %slen : iptr, %pos : iptr) → (i1) {
+e:
+  if (%pos ≥u %slen) { return(false) }
+  %bp = ptradd %sdata, %pos
+  %raw = load i8, %bp
+  %b = zext i8 %raw to iptr
+  let %alpha : i1 = (((%b ≥u 65) & (%b ≤u 90)) | ((%b ≥u 97) & (%b ≤u 122)))
+  let %digit : i1 = ((%b ≥u 48) & (%b ≤u 57))
+  if ((%alpha | %digit) | ((%b == 95) | (%b == 39))) { return(true) }
+  if ((%pos + 1) <u %slen) {
+    let %p1 : iptr = (%pos + 1)
+    %q1 = ptradd %sdata, %p1
+    %r1 = load i8, %q1
+    %c = zext i8 %r1 to iptr
+    if (((%b == 206) & ((%c ≥u 145) & (%c ≤u 191))) | ((%b == 207) & ((%c ≥u 128) & (%c ≤u 137)))) {
+      return(true)
+    }
+  }
+  return(false)
+}
+
+; Scan forward from %pos until LF (10) or %slen using a register-carried SSA loop.
+fn @io.scan_to_lf(%sdata : ptr, %slen : iptr, %pos : iptr) → (iptr) {
+e:
+  jmp loop(%pos)
+loop(%i : iptr):
+  %done = icmp uge iptr %i, %slen
+  br %done, ret_end, check
+check:
+  %p = ptradd %sdata, %i
+  %b = load i8, %p
+  %is_lf = icmp eq i8 %b, 10
+  br %is_lf, ret_end, next
+next:
+  %i1 = add iptr %i, 1
+  jmp loop(%i1)
+ret_end:
+  ret(%i)
+}
+
+; Skip ordinary non-special source bytes until LF, ';', '"', delimiters, or 0xE2.
+fn @io.scan_ordinary(%sdata : ptr, %slen : iptr, %pos : iptr) → (iptr) {
+e:
+  jmp loop(%pos)
+loop(%i : iptr):
+  %done = icmp uge iptr %i, %slen
+  br %done, ret_end, check
+check:
+  %p = ptradd %sdata, %i
+  %b = load i8, %p
+  %c0 = icmp eq i8 %b, 10
+  %c1 = icmp eq i8 %b, 59
+  %c2 = icmp eq i8 %b, 34
+  %c3 = icmp eq i8 %b, 226
+  %c4 = icmp eq i8 %b, 40
+  %c5 = icmp eq i8 %b, 41
+  %c6 = icmp eq i8 %b, 91
+  %c7 = icmp eq i8 %b, 93
+  %c8 = icmp eq i8 %b, 123
+  %c9 = icmp eq i8 %b, 125
+  %a0 = or i1 %c0, %c1
+  %a1 = or i1 %c2, %c3
+  %a2 = or i1 %c4, %c5
+  %a3 = or i1 %c6, %c7
+  %a4 = or i1 %c8, %c9
+  %b0 = or i1 %a0, %a1
+  %b1 = or i1 %a2, %a3
+  %b2 = or i1 %b0, %b1
+  %stop = or i1 %b2, %a4
+  br %stop, ret_end, next
+next:
+  %i1 = add iptr %i, 1
+  jmp loop(%i1)
+ret_end:
+  ret(%i)
+}
+
+; Load root input file paths (given as array of NUL-terminated C string ptrs)
+; into out_combined (IoBuf), expanding top-level DAG include "rel/path" directives
+; in a single raw-byte pass (without whole-file lexing).
+; Returns 0 on success, 1 on lex error, 2 on I/O or include-cycle error.
+fn @io.load_sources(%files : ptr, %file_count : iptr, %out_combined : ptr) → (i32) {
+e:
+  %ld = alloca IoLoader
+  let %pbuf : ptr = %ld.paths
+  let %cbuf : ptr = %ld.combined
+  let %spbuf : ptr = %ld.scratch_path
+  let %snbuf : ptr = %ld.scratch_norm
+  let %sdbuf : ptr = %ld.scratch_dec
+  %ok0 = call @io.buf_init(%pbuf, 4096)
+  %ok1 = call @io.buf_init(%cbuf, 8192)
+  %ok2 = call @io.buf_init(%spbuf, 4096)
+  %ok3 = call @io.buf_init(%snbuf, 4096)
+  %ok4 = call @io.buf_init(%sdbuf, 4096)
+  %ent_end = elemptr [1 × IoFileEntry], null, 1
+  %ent_sz = ptrtoint ptr %ent_end to iptr
+  let %init_ent_raw : iptr = (64 * %ent_sz)
+  %init_ent_bytes = call @io.round_page(%init_ent_raw)
+  %entries = call @io.map(%init_ent_bytes)
+  %fr_end = elemptr [1 × IoFrame], null, 1
+  %fr_sz = ptrtoint ptr %fr_end to iptr
+  let %init_fr_raw : iptr = (64 * %fr_sz)
+  %init_fr_bytes = call @io.round_page(%init_fr_raw)
+  %frames = call @io.map(%init_fr_bytes)
+  let %ep : ptr = %ld.entries
+  let %fp : ptr = %ld.frames
+  store ptr %entries, %ep
+  store ptr %frames, %fp
+  %ld.entry_count = 0
+  %ld.entry_cap = 64
+  %ld.frame_count = 0
+  %ld.frame_cap = 64
+  %en = icmp eq ptr %entries, null
+  %fn = icmp eq ptr %frames, null
+  if (((((!%ok0) | (!%ok1)) | ((!%ok2) | (!%ok3))) | (!%ok4)) | (%en | %fn)) {
+    call @io.buf_free(%cbuf)
+    call @io.loader_cleanup(%ld)
+    return(2)
+  }
+  slot %root_i : iptr = 0
+  slot %after_p : iptr = 0
+  slot %matched_inc : iptr = 0
+  slot %tail_p : iptr = 0
+  while true {
+    %ri = load iptr, %root_i
+    if (%ri == %file_count) { break }
+    *%root_i = (%ri + 1)
+    %arg_p = elemptr [1 × ptr], %files, %ri
+    %arg = load ptr, %arg_p
+    %alen = call @io.cstr_len(%arg)
+    %norm_ok = call @io.normalize_path(%arg, %alen, %snbuf)
+    if (!%norm_ok) {
+      call @io.buf_free(%cbuf)
+      call @io.loader_cleanup(%ld)
+      return(2)
+    }
+    %snb = elemptr [1 × IoBuf], %snbuf, 0
+    let %sndp : ptr = %snb.data
+    let %snlp : ptr = %snb.len
+    %npath = load ptr, %sndp
+    %nlen = load iptr, %snlp
+    %existing = call @io.find_entry(%ld, %npath, %nlen)
+    if (%existing ≠ -1) { continue }
+    %eid = call @io.add_entry(%ld, %npath, %nlen)
+    if (%eid == -1) {
+      call @io.buf_free(%cbuf)
+      call @io.loader_cleanup(%ld)
+      return(2)
+    }
+    %push_rc = call @io.push_file(%ld, %eid)
+    if (%push_rc ≠ 0) {
+      call @io.buf_free(%cbuf)
+      call @io.loader_cleanup(%ld)
+      return(%push_rc)
+    }
+    ; Drain the include stack iteratively via direct raw-byte scanning
+    while true {
+      let %fcp : ptr = %ld.frame_count
+      %fc = load iptr, %fcp
+      if (%fc == 0) { break }
+      let %top_idx : iptr = (%fc - 1)
+      let %fbasep : ptr = %ld.frames
+      %fbase = load ptr, %fbasep
+      %fr = elemptr [1 × IoFrame], %fbase, %top_idx
+      let %pos_p : ptr = %fr.pos
+      let %epos_p : ptr = %fr.emit_pos
+      let %dep_p : ptr = %fr.depth
+      let %lsp : ptr = %fr.line_start
+      let %sdp : ptr = %fr.src_data
+      let %slp : ptr = %fr.src_len
+      %pos = load iptr, %pos_p
+      %emit_pos = load iptr, %epos_p
+      %depth = load iptr, %dep_p
+      %line_start = load iptr, %lsp
+      %sdata = load ptr, %sdp
+      %slen = load iptr, %slp
+      if (%pos ≥u %slen) {
+        ; Emit remaining tail of current file + newline separator
+        if (%emit_pos <u %slen) {
+          %tail_ptr = ptradd %sdata, %emit_pos
+          let %tail_len : iptr = (%slen - %emit_pos)
+          %a_tail = call @io.buf_append(%cbuf, %tail_ptr, %tail_len)
+          if (!%a_tail) {
+            call @io.buf_free(%cbuf)
+            call @io.loader_cleanup(%ld)
+            return(2)
+          }
+        }
+        %nl = addr @io.newline
+        %a_nl = call @io.buf_append(%cbuf, %nl, 1)
+        if (!%a_nl) {
+          call @io.buf_free(%cbuf)
+          call @io.loader_cleanup(%ld)
+          return(2)
+        }
+        let %feidp : ptr = %fr.entry_id
+        %feid = load iptr, %feidp
+        let %ebasep : ptr = %ld.entries
+        %ebase = load ptr, %ebasep
+        %fent = elemptr [1 × IoFileEntry], %ebase, %feid
+        %fent.state = 2
+        call @io.free_frame(%fr)
+        %ld.frame_count = %top_idx
+        continue
+      }
+      %cp = ptradd %sdata, %pos
+      %raw_b = load i8, %cp
+      %b = zext i8 %raw_b to iptr
+      ; Fast path: line comment ';' skips straight past LF
+      if (%b == 59) {
+        let %cstart : iptr = (%pos + 1)
+        %cend = call @io.scan_to_lf(%sdata, %slen, %cstart)
+        if (%cend <u %slen) {
+          %fr.pos = (%cend + 1)
+          %fr.line_start = 1
+        } else {
+          %fr.pos = %slen
+        }
+        continue
+      }
+      if (%b == 10) {
+        %fr.pos = (%pos + 1)
+        %fr.line_start = 1
+        continue
+      }
+      if (((%b == 32) | (%b == 9)) | (%b == 13)) {
+        %fr.pos = (%pos + 1)
+        continue
+      }
+      if (%b == 34) {
+        %se = call @io.skip_string(%sdata, %slen, %pos)
+        %fr.pos = %se
+        %fr.line_start = 0
+        continue
+      }
+      if (((%b == 40) | (%b == 91)) | (%b == 123)) {
+        %fr.depth = (%depth + 1)
+        %fr.line_start = 0
+        %fr.pos = (%pos + 1)
+        continue
+      }
+      if (((%b == 41) | (%b == 93)) | (%b == 125)) {
+        if (%depth >u 0) { %fr.depth = (%depth - 1) }
+        %fr.line_start = 0
+        %fr.pos = (%pos + 1)
+        continue
+      }
+      if ((%b == 226) & ((%pos + 2) <u %slen)) {
+        let %u1_off : iptr = (%pos + 1)
+        let %u2_off : iptr = (%pos + 2)
+        %u1_p = ptradd %sdata, %u1_off
+        %u2_p = ptradd %sdata, %u2_off
+        %u1_r = load i8, %u1_p
+        %u2_r = load i8, %u2_p
+        %u1 = zext i8 %u1_r to iptr
+        %u2 = zext i8 %u2_r to iptr
+        if ((%u1 == 154) & (%u2 == 147)) {
+          %ae = call @io.skip_anchor(%sdata, %slen, %pos)
+          %fr.pos = %ae
+          continue
+        }
+        if (((%u1 == 159) & ((%u2 ≥u 166) & (%u2 ≤u 169))) | ((%u1 == 140) & ((%u2 == 156) | (%u2 == 157)))) {
+          if ((%u2 & 1) == 0) {
+            %fr.depth = (%depth + 1)
+          } else if (%depth >u 0) {
+            %fr.depth = (%depth - 1)
+          }
+          %fr.line_start = 0
+          %fr.pos = (%pos + 3)
+          continue
+        }
+      }
+      ; Check for top-level: include "<rel/path>" [anchors] [; comment] (\n | EOF)
+      if (((%depth == 0) & (%line_start == 1)) & (%b == 105)) {
+        if ((%pos + 7) ≤u %slen) {
+          %inc_kw = addr @io.kw_include
+          %is_inc = call @io.bytes_eq(%cp, 7, %inc_kw, 7)
+          let %after_kw : iptr = (%pos + 7)
+          %kw_cont = call @io.is_ident_cont(%sdata, %slen, %after_kw)
+          if (%is_inc & (!%kw_cont)) {
+            %str_pos = call @io.skip_ws_anchors(%sdata, %slen, %after_kw)
+            if (%str_pos <u %slen) {
+              %sp_ptr = ptradd %sdata, %str_pos
+              %sp_b = load i8, %sp_ptr
+              if (%sp_b == 34) {
+                %raw_se = call @io.skip_string(%sdata, %slen, %str_pos)
+                %tp0 = call @io.skip_ws_anchors(%sdata, %slen, %raw_se)
+                *%tail_p = %tp0
+                if (%tp0 <u %slen) {
+                  %t0p = ptradd %sdata, %tp0
+                  %t0b = load i8, %t0p
+                  if (%t0b == 59) {
+                    let %tcstart : iptr = (%tp0 + 1)
+                    %tcend = call @io.scan_to_lf(%sdata, %slen, %tcstart)
+                    *%tail_p = %tcend
+                  }
+                }
+                %tp1 = load iptr, %tail_p
+                *%matched_inc = 0
+                if (%tp1 == %slen) {
+                  *%matched_inc = 1
+                  *%after_p = %slen
+                } else {
+                  %t1p = ptradd %sdata, %tp1
+                  %t1b = load i8, %t1p
+                  if (%t1b == 10) {
+                    *%matched_inc = 1
+                    *%after_p = (%tp1 + 1)
+                  }
+                }
+                %mi = load iptr, %matched_inc
+                if (%mi == 1) {
+                  let %raw_slen : iptr = ((%raw_se - %str_pos) + 1)
+                  %sdb = elemptr [1 × IoBuf], %sdbuf, 0
+                  %sdb.len = 0
+                  %dec_res = call @io.buf_reserve(%sdbuf, %raw_slen)
+                  if (!%dec_res) {
+                    call @io.buf_free(%cbuf)
+                    call @io.loader_cleanup(%ld)
+                    return(2)
+                  }
+                  let %sddp : ptr = %sdb.data
+                  %dec_data = load ptr, %sddp
+                  %lex_se, %lex_ln, %dec_len, %lex_ok = call @lex.string(%sdata, %slen, %str_pos, %dec_data, 0)
+                  if (!%lex_ok) {
+                    call @io.buf_free(%cbuf)
+                    call @io.loader_cleanup(%ld)
+                    return(1)
+                  }
+                  ; Emit source before the include directive
+                  if (%pos >u %emit_pos) {
+                    %pre_ptr = ptradd %sdata, %emit_pos
+                    let %pre_len : iptr = (%pos - %emit_pos)
+                    %a_pre = call @io.buf_append(%cbuf, %pre_ptr, %pre_len)
+                    if (!%a_pre) {
+                      call @io.buf_free(%cbuf)
+                      call @io.loader_cleanup(%ld)
+                      return(2)
+                    }
+                  }
+                  %aft = load iptr, %after_p
+                  %fr.emit_pos = %aft
+                  %fr.pos = %aft
+                  %fr.line_start = 1
+                  ; Resolve relative path against current file's canonical path
+                  let %ceidp : ptr = %fr.entry_id
+                  %ceid = load iptr, %ceidp
+                  let %ebasep2 : ptr = %ld.entries
+                  %ebase2 = load ptr, %ebasep2
+                  %cent = elemptr [1 × IoFileEntry], %ebase2, %ceid
+                  let %coff_p : ptr = %cent.path_off
+                  let %clen_p : ptr = %cent.path_len
+                  %coff = load iptr, %coff_p
+                  %clen = load iptr, %clen_p
+                  %pb2 = elemptr [1 × IoBuf], %pbuf, 0
+                  let %pdp2 : ptr = %pb2.data
+                  %pdata2 = load ptr, %pdp2
+                  %cpath = ptradd %pdata2, %coff
+                  %res_ok = call @io.resolve_path(%cpath, %clen, %dec_data, %dec_len, %spbuf, %snbuf)
+                  if (!%res_ok) {
+                    call @io.buf_free(%cbuf)
+                    call @io.loader_cleanup(%ld)
+                    return(2)
+                  }
+                  %snb2 = elemptr [1 × IoBuf], %snbuf, 0
+                  let %sndp2 : ptr = %snb2.data
+                  let %snlp2 : ptr = %snb2.len
+                  %child_path = load ptr, %sndp2
+                  %child_len = load iptr, %snlp2
+                  %child_ent = call @io.find_entry(%ld, %child_path, %child_len)
+                  if (%child_ent ≠ -1) {
+                    %ce = elemptr [1 × IoFileEntry], %ebase2, %child_ent
+                    let %cst_p : ptr = %ce.state
+                    %cst = load iptr, %cst_p
+                    if (%cst == 1) {
+                      ; Include cycle detected!
+                      call @io.buf_free(%cbuf)
+                      call @io.loader_cleanup(%ld)
+                      return(2)
+                    }
+                    ; Already included (state == 2): DAG deduplication
+                    continue
+                  }
+                  %new_eid = call @io.add_entry(%ld, %child_path, %child_len)
+                  if (%new_eid == -1) {
+                    call @io.buf_free(%cbuf)
+                    call @io.loader_cleanup(%ld)
+                    return(2)
+                  }
+                  %child_rc = call @io.push_file(%ld, %new_eid)
+                  if (%child_rc ≠ 0) {
+                    call @io.buf_free(%cbuf)
+                    call @io.loader_cleanup(%ld)
+                    return(%child_rc)
+                  }
+                  continue
+                }
+              }
+            }
+          }
+        }
+      }
+      ; Ordinary code run: skip non-special bytes tightly until newline, comment, string, delimiter, or 0xE2
+      %fr.line_start = 0
+      let %ostart : iptr = (%pos + 1)
+      %oend = call @io.scan_ordinary(%sdata, %slen, %ostart)
+      %fr.pos = %oend
+    }
+  }
+  ; Move combined buffer ownership to caller
+  %cb = elemptr [1 × IoBuf], %cbuf, 0
+  %ob = elemptr [1 × IoBuf], %out_combined, 0
+  let %cdp : ptr = %cb.data
+  let %clp : ptr = %cb.len
+  let %ccp : ptr = %cb.cap
+  let %odp : ptr = %ob.data
+  %cd = load ptr, %cdp
+  %cl = load iptr, %clp
+  %cc = load iptr, %ccp
+  store ptr %cd, %odp
+  %ob.len = %cl
+  %ob.cap = %cc
+  call @io.loader_cleanup(%ld)
+  return(0)
+}

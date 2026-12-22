@@ -1690,3 +1690,25 @@ The existing demand observers use a 64-bit target;
 requests full allocation for capacity fields; the stream's
 1 MiB input bound and 100 ms CPU budget apply. The target remains
 20 ms. This byte-stream executable is a test adapter, not `lemmyc`.
+
+## Filesystem Stage-2 Driver (`build/lemmy2`)
+
+`io.lemmy1` and `driver.lemmy1` add a filesystem-facing `build/lemmy2` CLI
+(`make lemmy2` / `make build/lemmy2`) built with `-DLEM_FS`
+(`bootstrap/lemmy0_fs.h`, a portable ISO C99 `stdio.h` descriptor table
+accepting `flags ∈ {0, 1, 2}` for `"rb"`/`"wb"`/`"ab"` with `mode == 0`;
+default oracle mode and `-DLEM_STDIO` are unchanged). `build/lemmy2` accepts input
+paths, `-o <file>`, `--ptr-width=32|64`, `--target=x86_64|aarch64|spirv|wgsl`,
+`--emit-core`, and `--`, expands top-level DAG `include "rel/path"` directives
+once per normalized path (rejecting cycles), keeps all stack slots outside
+loops, grows parser/forest/output buffers dynamically without a 1 MiB input cap,
+and writes output only after lowering succeeds. `lemmy0`'s emitted C99 function
+table (`c99_fns`) grows dynamically so compiled programs with more than 512
+functions work cleanly. `bootstrap/check/lemmy2-fs.sh` (`make check-lemmy2`)
+exercises `LEM_FS`, multi-file compilation, DAG includes, cycles, errors,
+pointer widths, empty inputs, >1 MiB inputs, and >512-function indirect calls
+while leaving the serial `make check` and `make check-streams` gates unchanged.
+Full Bootstrap-Lemmy lowering, evidence checking, and self-hosted `lemmyc`
+remain ahead; the unresolved
+[open-flags finding](../../docs/findings/bootstrap-filesystem-open-flags.md)
+remains open.
