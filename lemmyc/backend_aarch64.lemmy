@@ -3401,6 +3401,100 @@ def a64_emit_fhw_fast_un_regs(mut buf : A64Buf, op : FhwFastUnOp, is_f64 : Bool)
 }
 
 ; ---- 6.7 Floating-Point Conversions (scalar src at [r_src] -> dst at [r_dst]) ----
+; Exact single-rounded IEEE-754 i128 (x0=lo, x1=hi) -> f32 (s0) / f64 (d0).
+; Preserves x13, x14, x15 (caller vector loop pointers/counter).
+def a64_emit_i128_to_fp(mut buf : A64Buf, is_signed : Bool, dst_f64 : Bool) → Unit {
+  let p_bits : Nat = if dst_f64 then 52 else 23
+  let bias : Nat = if dst_f64 then 1023 else 127
+  let sign_shift : Nat = if dst_f64 then 63 else 31
+  let frac_mask : Nat = ir_pow2(p_bits) - 1
+  let sig_sh : Nat = 63 - p_bits
+  let rnd_sh : Nat = 62 - p_bits
+  let stk_mask : Nat = ir_pow2(rnd_sh) - 1
+  let l_pos  = a64_fresh_lbl(mut buf, "i128f_p")
+  let l_nz   = a64_fresh_lbl(mut buf, "i128f_nz")
+  let l_hi   = a64_fresh_lbl(mut buf, "i128f_hi")
+  let l_shl  = a64_fresh_lbl(mut buf, "i128f_sl")
+  let l_rup  = a64_fresh_lbl(mut buf, "i128f_ru")
+  let l_pack = a64_fresh_lbl(mut buf, "i128f_pk")
+  let l_dn   = a64_fresh_lbl(mut buf, "i128f_dn")
+
+  ; x2 = sign (0 or 1)
+  a64_movz_x(mut buf, 2, 0, 0)
+  if is_signed {
+    a64_cmp_imm_x(mut buf, 1, 0)
+    a64_b_cond_lbl(mut buf, a64_cond_ge(), l_pos)
+    a64_movz_x(mut buf, 2, 1, 0)
+    a64_subs_x(mut buf, 0, a64_xzr(), 0)
+    a64_sbc_x(mut buf, 1, a64_xzr(), 1)
+    a64_bind_lbl(mut buf, l_pos)
+  }
+  ; Zero check -> +0.0
+  a64_orr_x(mut buf, 3, 0, 1)
+  a64_cbnz_x(mut buf, 3, l_nz)
+  a64_movz_x(mut buf, 0, 0, 0)
+  a64_b_lbl(mut buf, l_dn)
+
+  a64_bind_lbl(mut buf, l_nz)
+  ; Normalize (x1:x0) so MSB is at bit 127 (x1 bit 63), x3 = msb in 0..127
+  a64_cbnz_x(mut buf, 1, l_hi)
+  a64_clz_x(mut buf, 4, 0)
+  a64_movz_x(mut buf, 3, 63, 0)
+  a64_sub_x(mut buf, 3, 3, 4)
+  a64_lslv_x(mut buf, 1, 0, 4)
+  a64_movz_x(mut buf, 0, 0, 0)
+  a64_b_lbl(mut buf, l_shl)
+
+  a64_bind_lbl(mut buf, l_hi)
+  a64_clz_x(mut buf, 4, 1)
+  a64_movz_x(mut buf, 3, 127, 0)
+  a64_sub_x(mut buf, 3, 3, 4)
+  a64_cbz_x(mut buf, 4, l_shl)
+  a64_lslv_x(mut buf, 1, 1, 4)
+  a64_movz_x(mut buf, 5, 64, 0)
+  a64_sub_x(mut buf, 5, 5, 4)
+  a64_lsrv_x(mut buf, 6, 0, 5)
+  a64_orr_x(mut buf, 1, 1, 6)
+  a64_lslv_x(mut buf, 0, 0, 4)
+
+  a64_bind_lbl(mut buf, l_shl)
+  ; x4 = sig = x1 >> sig_sh, x5 = round = (x1 >> rnd_sh) & 1, x6 = (x1 & stk_mask) | x0
+  a64_lsr_imm_x(mut buf, 4, 1, sig_sh)
+  a64_lsr_imm_x(mut buf, 5, 1, rnd_sh)
+  a64_and_x_imm1(mut buf, 5, 5)
+  a64_emit_mov_u64(mut buf, 6, stk_mask)
+  a64_and_x(mut buf, 6, 1, 6)
+  a64_orr_x(mut buf, 6, 6, 0)
+
+  ; Round-to-nearest-even
+  a64_cbz_x(mut buf, 5, l_pack)
+  a64_cbnz_x(mut buf, 6, l_rup)
+  a64_and_x_imm1(mut buf, 7, 4)
+  a64_cbz_x(mut buf, 7, l_pack)
+  a64_bind_lbl(mut buf, l_rup)
+  a64_add_imm_x(mut buf, 4, 4, 1, 0)
+  a64_emit_mov_u64(mut buf, 7, ir_pow2(p_bits + 1))
+  a64_cmp_x(mut buf, 4, 7)
+  a64_b_cond_lbl(mut buf, a64_cond_lo(), l_pack)
+  a64_lsr_imm_x(mut buf, 4, 4, 1)
+  a64_add_imm_x(mut buf, 3, 3, 1, 0)
+
+  a64_bind_lbl(mut buf, l_pack)
+  ; Pack (sign << sign_shift) | ((msb + bias) << p_bits) | (sig & frac_mask)
+  a64_add_imm_x(mut buf, 3, 3, bias, 0)
+  a64_lsl_imm_x(mut buf, 3, 3, p_bits)
+  a64_emit_mov_u64(mut buf, 7, frac_mask)
+  a64_and_x(mut buf, 4, 4, 7)
+  a64_lsl_imm_x(mut buf, 2, 2, sign_shift)
+  a64_orr_x(mut buf, 0, 2, 3)
+  a64_orr_x(mut buf, 0, 0, 4)
+
+  a64_bind_lbl(mut buf, l_dn)
+  if dst_f64 { a64_fmov_d_x(mut buf, 0, 0) }
+  else { a64_fmov_s_w(mut buf, 0, 0) }
+  return ()
+}
+
 def a64_emit_fhw_cvt_scalar_addrs(
   mut buf : A64Buf,
   op      : FhwCvtOp,
@@ -3427,13 +3521,8 @@ def a64_emit_fhw_cvt_scalar_addrs(
     FhwCvtOp.UiToFp ⇒ {
       let dst_f64 = dbw == 64
       if sbw == 128 {
-        ; u128 -> f32/f64: convert hi * 2^64 + lo via f64
         a64_ldp_off(mut buf, 0, 1, r_src, 0)
-        a64_ucvtf(mut buf, true, true, 0, 0)
-        a64_ucvtf(mut buf, true, true, 1, 1)
-        a64_load_f64_bits(mut buf, 2, 9, 0x43F0000000000000) ; 2^64
-        a64_fmadd(mut buf, true, 0, 1, 2, 0)
-        if ¬dst_f64 { a64_fcvt_s_d(mut buf, 0, 0) }
+        a64_emit_i128_to_fp(mut buf, false, dst_f64)
       } else {
         a64_load_mem_scalar(mut buf, r_src, rs, 0)
         a64_ucvtf(mut buf, dst_f64, sbw == 64, 0, 0)
@@ -3445,11 +3534,7 @@ def a64_emit_fhw_cvt_scalar_addrs(
       let dst_f64 = dbw == 64
       if sbw == 128 {
         a64_ldp_off(mut buf, 0, 1, r_src, 0)
-        a64_scvtf(mut buf, true, true, 1, 1)
-        a64_ucvtf(mut buf, true, true, 0, 0)
-        a64_load_f64_bits(mut buf, 2, 9, 0x43F0000000000000) ; 2^64
-        a64_fmadd(mut buf, true, 0, 1, 2, 0)
-        if ¬dst_f64 { a64_fcvt_s_d(mut buf, 0, 0) }
+        a64_emit_i128_to_fp(mut buf, true, dst_f64)
       } else {
         a64_load_mem_scalar(mut buf, r_src, rs, 0)
         if sbw < 32 { a64_sext_to_w(mut buf, 0, 0, sbw) }

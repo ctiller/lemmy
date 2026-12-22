@@ -196,6 +196,48 @@ def chk_run_opt_tests() → Nat {
     _ ⇒ {}
   }
 
+  ; 13: 280-block reversed copy chain under O1 collapses directly to Lit(42) (no dangling SSA)
+  var lc_blks : List[Block] = [
+    Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("b0", []) },
+    Block { label := "use_b", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Local("%c280")]) }
+  ]
+  for k in 0..280 {
+    let i = 280 - k
+    let dst_nm = "%c" ++ ir_nat_to_string(i)
+    let src_nm = "%c" ++ ir_nat_to_string(i - 1)
+    let next_lbl = if i == 280 then "use_b" else "b" ++ ir_nat_to_string(i + 1)
+    lc_blks = lc_blks ++ [Block {
+      label := "b" ++ ir_nat_to_string(i), params := [], cold := false,
+      instrs := [Instr.IntBin(dst_nm, IntBinOp.Add, CoreType.I64, Operand.Local(src_nm), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))],
+      term := Term.Jmp(next_lbl, [])
+    }]
+  }
+  lc_blks = lc_blks ++ [Block {
+    label := "b0", params := [], cold := false,
+    instrs := [Instr.Const("%c0", CoreType.I64, Val.Bits(64, 42))],
+    term := Term.Jmp("b1", [])
+  }]
+  let m_lc = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [FnDecl { name := "@lc280", export_info := none, inline_hint := InlineHint.Default, params := [], results := [CoreType.I64], blocks := lc_blks }],
+    externs := [], arch_defs := []
+  })
+  match optimize_module(m_lc, { default_build_opts(Target.X86_64) with opt := OptLevel.O1 }) {
+    OptOutcome.Ok(r) ⇒ {
+      var ret_ok : Bool = false
+      for b in r.module.prog.fns[0].blocks {
+        if b.label == "use_b" {
+          match b.term {
+            Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 42))]) ⇒ { ret_ok = true }
+            _ ⇒ {}
+          }
+        }
+      }
+      if ret_ok { mask += 8192 }
+    }
+    _ ⇒ {}
+  }
+
   return mask
 }
 
@@ -882,6 +924,32 @@ def chk_adv_regression_prog() → IrModule {
       Block { label := "def_b", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 42))]) }
     ]
   }
+  ; 5. 280-block reversed copy chain (%c0=42, %c_i = %c_{i-1} + 0 in blocks b280..b1, use_b: ret %c280)
+  var lc_blocks : List[Block] = [
+    Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("b0", []) },
+    Block { label := "use_b", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Local("%c280")]) }
+  ]
+  for k in 0..280 {
+    let i = 280 - k
+    let dst_nm = "%c" ++ ir_nat_to_string(i)
+    let src_nm = "%c" ++ ir_nat_to_string(i - 1)
+    let next_lbl = if i == 280 then "use_b" else "b" ++ ir_nat_to_string(i + 1)
+    lc_blocks = lc_blocks ++ [Block {
+      label := "b" ++ ir_nat_to_string(i), params := [], cold := false,
+      instrs := [Instr.IntBin(dst_nm, IntBinOp.Add, CoreType.I64, Operand.Local(src_nm), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))],
+      term := Term.Jmp(next_lbl, [])
+    }]
+  }
+  lc_blocks = lc_blocks ++ [Block {
+    label := "b0", params := [], cold := false,
+    instrs := [Instr.Const("%c0", CoreType.I64, Val.Bits(64, 42))],
+    term := Term.Jmp("b1", [])
+  }]
+  let fn_long_chain = FnDecl {
+    name := "@adv_long_chain", export_info := none, inline_hint := InlineHint.Default,
+    params := [], results := [CoreType.I64],
+    blocks := lc_blocks
+  }
   ; 5. Main combining all 7 regressions + FpToSiSat/FpToUiSat + i128 FP cvt + exact single-rounded FMA + Vec FP!
   let fn_main = FnDecl {
     name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
@@ -966,6 +1034,45 @@ def chk_adv_regression_prog() → IrModule {
         Instr.IntBin("%ok7ab", IntBinOp.And, CoreType.I1, Operand.Local("%ok7a"), Operand.Local("%ok7bc")),
         Instr.IntBin("%ok7", IntBinOp.And, CoreType.I1, Operand.Local("%ok7ab"), Operand.Local("%ok_open_null")),
 
+        ; Long 280-block reversed copy chain
+        Instr.Call(["%rlc"], "@adv_long_chain", []),
+        Instr.ICmp("%ok_lc", CmpPred.Eq, CoreType.I64, Operand.Local("%rlc"), Operand.Lit(CoreType.I64, Val.Bits(64, 42))),
+
+        ; CF-carry + exact i128->FP single-rounding regressions:
+        ; 1. SiToFp(i128 -> f64) on -2^80 == 0xc4f0000000000000 (14190842425844432896)
+        Instr.Const("%neg2_80", CoreType.I128, Val.Bits(128, 340282366920937254537554992802593505280)),
+        Instr.FhwCvt("%f_neg2_80", FhwCvtOp.SiToFp, CoreType.I128, Operand.Local("%neg2_80"), CoreType.F64),
+        Instr.Conv("%f_neg2_80_b", ConvOp.Bitcast, CoreType.F64, Operand.Local("%f_neg2_80"), CoreType.I64),
+        Instr.ICmp("%ok8a", CmpPred.Eq, CoreType.I64, Operand.Local("%f_neg2_80_b"), Operand.Lit(CoreType.I64, Val.Bits(64, 14190842425844432896))),
+        ; 2. FpToSiSat(f64 -> i128) on -2^80 == -2^80
+        Instr.FhwCvt("%rt_neg2_80", FhwCvtOp.FpToSiSat, CoreType.F64, Operand.Local("%f_neg2_80"), CoreType.I128),
+        Instr.ICmp("%ok8b", CmpPred.Eq, CoreType.I128, Operand.Local("%rt_neg2_80"), Operand.Local("%neg2_80")),
+        ; 3. SDiv(i128, -2^80, 2) == -2^79 (340282366920937859000464800117180858368)
+        Instr.IntBin("%q_neg2_79", IntBinOp.SDiv, CoreType.I128, Operand.Local("%neg2_80"), Operand.Lit(CoreType.I128, Val.Bits(128, 2))),
+        Instr.ICmp("%ok8c", CmpPred.Eq, CoreType.I128, Operand.Local("%q_neg2_79"), Operand.Lit(CoreType.I128, Val.Bits(128, 340282366920937859000464800117180858368))),
+        ; 4. fma(1.0, 1.0, -2^-200) == 1.0 AND fma(1.5, 1+2^-52, -2^-200) == 1.5+2^-52 (tests sticky borrow CF!)
+        Instr.FhwFma("%fma_tiny", CoreType.F64,
+          Operand.Lit(CoreType.F64, Val.Bits(64, 4607182418800017408)),
+          Operand.Lit(CoreType.F64, Val.Bits(64, 4607182418800017408)),
+          Operand.Lit(CoreType.F64, Val.Bits(64, 12929834530180694016))),
+        Instr.Conv("%fma_tiny_b", ConvOp.Bitcast, CoreType.F64, Operand.Local("%fma_tiny"), CoreType.I64),
+        Instr.ICmp("%ok8d", CmpPred.Eq, CoreType.I64, Operand.Local("%fma_tiny_b"), Operand.Lit(CoreType.I64, Val.Bits(64, 4607182418800017408))),
+        Instr.FhwFma("%fma_bor", CoreType.F64,
+          Operand.Lit(CoreType.F64, Val.Bits(64, 4609434218613702656)),
+          Operand.Lit(CoreType.F64, Val.Bits(64, 4607182418800017409)),
+          Operand.Lit(CoreType.F64, Val.Bits(64, 12929834530180694016))),
+        Instr.Conv("%fma_bor_b", ConvOp.Bitcast, CoreType.F64, Operand.Local("%fma_bor"), CoreType.I64),
+        Instr.ICmp("%ok8e", CmpPred.Eq, CoreType.I64, Operand.Local("%fma_bor_b"), Operand.Lit(CoreType.I64, Val.Bits(64, 4609434218613702657))),
+        ; 5. UiToFp(i128 -> f32) single-rounding: (1<<80)+(1<<56)+1 -> 0x67800001, (1<<80)+(1<<56) -> 0x67800000
+        Instr.Const("%u128_up", CoreType.I128, Val.Bits(128, 1208925891672223212634113)),
+        Instr.FhwCvt("%f32_up", FhwCvtOp.UiToFp, CoreType.I128, Operand.Local("%u128_up"), CoreType.F32),
+        Instr.Conv("%f32_up_b", ConvOp.Bitcast, CoreType.F32, Operand.Local("%f32_up"), CoreType.I32),
+        Instr.ICmp("%ok8f", CmpPred.Eq, CoreType.I32, Operand.Local("%f32_up_b"), Operand.Lit(CoreType.I32, Val.Bits(32, 1736441857))),
+        Instr.Const("%u128_ev", CoreType.I128, Val.Bits(128, 1208925891672223212634112)),
+        Instr.FhwCvt("%f32_ev", FhwCvtOp.UiToFp, CoreType.I128, Operand.Local("%u128_ev"), CoreType.F32),
+        Instr.Conv("%f32_ev_b", ConvOp.Bitcast, CoreType.F32, Operand.Local("%f32_ev"), CoreType.I32),
+        Instr.ICmp("%ok8g", CmpPred.Eq, CoreType.I32, Operand.Local("%f32_ev_b"), Operand.Lit(CoreType.I32, Val.Bits(32, 1736441856))),
+
         ; Combine all checks -> return 42 if all pass
         Instr.IntBin("%t1", IntBinOp.And, CoreType.I1, Operand.Local("%ok1"), Operand.Local("%ok2")),
         Instr.IntBin("%t2", IntBinOp.And, CoreType.I1, Operand.Local("%ok3"), Operand.Local("%ok4")),
@@ -973,11 +1080,19 @@ def chk_adv_regression_prog() → IrModule {
         Instr.IntBin("%t4", IntBinOp.And, CoreType.I1, Operand.Local("%ok5c"), Operand.Local("%ok5d")),
         Instr.IntBin("%t5", IntBinOp.And, CoreType.I1, Operand.Local("%ok5e"), Operand.Local("%ok5f")),
         Instr.IntBin("%t6", IntBinOp.And, CoreType.I1, Operand.Local("%ok6"), Operand.Local("%ok7")),
+        Instr.IntBin("%t7", IntBinOp.And, CoreType.I1, Operand.Local("%ok_lc"), Operand.Local("%ok8a")),
+        Instr.IntBin("%t8", IntBinOp.And, CoreType.I1, Operand.Local("%ok8b"), Operand.Local("%ok8c")),
+        Instr.IntBin("%t9", IntBinOp.And, CoreType.I1, Operand.Local("%ok8d"), Operand.Local("%ok8e")),
+        Instr.IntBin("%t10", IntBinOp.And, CoreType.I1, Operand.Local("%ok8f"), Operand.Local("%ok8g")),
         Instr.IntBin("%u1", IntBinOp.And, CoreType.I1, Operand.Local("%t1"), Operand.Local("%t2")),
         Instr.IntBin("%u2", IntBinOp.And, CoreType.I1, Operand.Local("%t3"), Operand.Local("%t4")),
         Instr.IntBin("%u3", IntBinOp.And, CoreType.I1, Operand.Local("%t5"), Operand.Local("%t6")),
+        Instr.IntBin("%u4", IntBinOp.And, CoreType.I1, Operand.Local("%t7"), Operand.Local("%t8")),
+        Instr.IntBin("%u5", IntBinOp.And, CoreType.I1, Operand.Local("%t9"), Operand.Local("%t10")),
         Instr.IntBin("%u12", IntBinOp.And, CoreType.I1, Operand.Local("%u1"), Operand.Local("%u2")),
-        Instr.IntBin("%all", IntBinOp.And, CoreType.I1, Operand.Local("%u12"), Operand.Local("%u3")),
+        Instr.IntBin("%u34", IntBinOp.And, CoreType.I1, Operand.Local("%u3"), Operand.Local("%u4")),
+        Instr.IntBin("%u1234", IntBinOp.And, CoreType.I1, Operand.Local("%u12"), Operand.Local("%u34")),
+        Instr.IntBin("%all", IntBinOp.And, CoreType.I1, Operand.Local("%u1234"), Operand.Local("%u5")),
         Instr.Select("%ec", CoreType.I1, Operand.Local("%all"), CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 42)), Operand.Lit(CoreType.I32, Val.Bits(32, 99)))
       ],
       term := Term.Ret([Operand.Local("%ec")])
@@ -986,7 +1101,7 @@ def chk_adv_regression_prog() → IrModule {
   IrModule {
     prog := CoreProgram {
       globals := [],
-      fns := [fn_xblk, fn_ovlp, fn_order, fn_sw128, fn_main],
+      fns := [fn_xblk, fn_ovlp, fn_order, fn_sw128, fn_long_chain, fn_main],
       externs := [ExternDecl {
         name := "@open", is_c := false, extern_sym := "open",
         params := [
@@ -1071,8 +1186,8 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
 
   m_opt = lem_big_to_u64(lem_fn_chk_run_opt_tests().v.big);
-  printf("  opt suite mask    = 0x%lx (expected 0x1fff)\n", (unsigned long)m_opt);
-  if (m_opt != 0x1fffu) return 10;
+  printf("  opt suite mask    = 0x%lx (expected 0x3fff)\n", (unsigned long)m_opt);
+  if (m_opt != 0x3fffu) return 10;
 
   m_gpu = lem_big_to_u64(lem_fn_chk_gpu_reject_suite().v.big);
   printf("  gpu/cabi mask     = 0x%lx (expected 0x7ff)\n", (unsigned long)m_gpu);

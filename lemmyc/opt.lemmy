@@ -174,14 +174,70 @@ def opt_eval_conv(w : Nat, op : ConvOp, src_ty : CoreType, ua : Nat, dst_ty : Co
 ; 3. Operand Substitution / Copy Propagation Helpers
 ; ============================================================================
 
+; Resolve a substitution map to full transitive normal form in O(|keys|) time
+; using path compression + cycle protection so arbitrarily long reversed chains
+; collapse to 1-hop lookups.
+def opt_normalize_env(env : Map[String, Operand], keys : List[String]) → Map[String, Operand] {
+  var norm = Map.empty[String, Operand]
+  let max_hops = keys.length + 1
+  for k in keys {
+    match Map.lookup(norm, k) {
+      some(_) ⇒ {}
+      none ⇒ {
+        var cur : Operand = Operand.Local(k)
+        var chain : List[String] = []
+        var visited = Set.empty[String]
+        var done : Bool = false
+        for _ in 0..max_hops {
+          if ¬done {
+            match cur {
+              Operand.Local(nm) ⇒ {
+                match Map.lookup(norm, nm) {
+                  some(cached) ⇒ {
+                    cur = cached
+                    done = true
+                  }
+                  none ⇒ {
+                    if nm ∈ visited {
+                      done = true
+                    } else {
+                      match Map.lookup(env, nm) {
+                        some(repl) ⇒ {
+                          visited = Set.insert(visited, nm)
+                          chain = chain ++ [nm]
+                          if repl == cur { done = true }
+                          else { cur = repl }
+                        }
+                        none ⇒ { done = true }
+                      }
+                    }
+                  }
+                }
+              }
+              _ ⇒ { done = true }
+            }
+          }
+        }
+        for m in chain {
+          norm = Map.insert(norm, m, cur)
+        }
+      }
+    }
+  }
+  return norm
+}
+
 def opt_subst_op(env : Map[String, Operand], op : Operand) → Operand {
   var cur = op
+  var visited = Set.empty[String]
   for _ in 0..16 {
     match cur {
       Operand.Local(nm) ⇒ {
+        if nm ∈ visited { return cur }
         match Map.lookup(env, nm) {
           some(repl) ⇒ {
             if repl == cur { return cur }
+            visited = Set.insert(visited, nm)
             cur = repl
           }
           none ⇒ { return cur }
@@ -352,104 +408,145 @@ def opt_is_lit_uval(op : Operand, target : Nat) → Bool {
 }
 
 def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
-  ; Two-phase function-wide copy/identity propagation so uses in blocks ordered
-  ; textually before their dominating definitions are always rewritten safely.
+  ; Two-phase function-wide copy/identity propagation with full path-compressed
+  ; transitive closure so arbitrarily long reversed chains across any block order
+  ; never leave dangling SSA references.
   var env = Map.empty[String, Operand]
+  var env_keys : List[String] = []
+  var env_key_set = Set.empty[String]
   var removed = Set.empty[String]
+  var removed_list : List[String] = []
 
-  ; Phase 1: discover copy, constant, and algebraic identity rewrites (fixed-point 2 rounds)
-  for _ in 0..2 {
-    for b in f.blocks {
-      for raw_ins in b.instrs {
-        let ins = opt_fold_instr(w, opt_subst_instr(env, raw_ins))
-        match ins {
-          Instr.Const(d, ty, v) ⇒ {
-            match v {
-              Val.Bits(_, _) ⇒ {
-                env = Map.insert(env, d, Operand.Lit(ty, v))
-              }
-              Val.Agg(_) ⇒ {}
-            }
-          }
-          Instr.IntBin(d, IntBinOp.Add, _, a, b_op) ⇒ {
-            if opt_is_lit_uval(b_op, 0) {
-              env = Map.insert(env, d, a)
-              removed = Set.insert(removed, d)
-            } else if opt_is_lit_uval(a, 0) {
-              env = Map.insert(env, d, b_op)
-              removed = Set.insert(removed, d)
-            }
-          }
-          Instr.IntBin(d, IntBinOp.Sub, _, a, b_op) ⇒ {
-            if opt_is_lit_uval(b_op, 0) {
-              env = Map.insert(env, d, a)
-              removed = Set.insert(removed, d)
-            }
-          }
-          Instr.IntBin(d, IntBinOp.Mul, ty, a, b_op) ⇒ {
-            if opt_is_lit_uval(b_op, 1) {
-              env = Map.insert(env, d, a)
-              removed = Set.insert(removed, d)
-            } else if opt_is_lit_uval(a, 1) {
-              env = Map.insert(env, d, b_op)
-              removed = Set.insert(removed, d)
-            } else if opt_is_lit_uval(b_op, 0) ∨ opt_is_lit_uval(a, 0) {
-              match ir_scalar_bit_width(w, ty) {
-                some(bw) ⇒ {
-                  env = Map.insert(env, d, Operand.Lit(ty, Val.Bits(bw, 0)))
+  ; Phase 1: discover copy, constant, and algebraic identity rewrites to fixpoint
+  let max_rounds = ir_min_nat(f.blocks.length + 2, 64)
+  var keep_going : Bool = true
+  for _ in 0..max_rounds {
+    if keep_going {
+      var changed : Bool = false
+      for b in f.blocks {
+        for raw_ins in b.instrs {
+          let ins = opt_fold_instr(w, opt_subst_instr(env, raw_ins))
+          var new_bind : Option[(String × Operand × Bool)] = none
+          match ins {
+            Instr.Const(d, ty, v) ⇒ {
+              match v {
+                Val.Bits(_, _) ⇒ {
+                  new_bind = some((d, Operand.Lit(ty, v), false))
                 }
-                none ⇒ {}
+                Val.Agg(_) ⇒ {}
               }
             }
-          }
-          Instr.IntBin(d, IntBinOp.Or, _, a, b_op) ⇒ {
-            if opt_is_lit_uval(b_op, 0) {
-              env = Map.insert(env, d, a)
-              removed = Set.insert(removed, d)
-            } else if opt_is_lit_uval(a, 0) {
-              env = Map.insert(env, d, b_op)
-              removed = Set.insert(removed, d)
+            Instr.IntBin(d, IntBinOp.Add, _, a, b_op) ⇒ {
+              if opt_is_lit_uval(b_op, 0) {
+                new_bind = some((d, a, true))
+              } else if opt_is_lit_uval(a, 0) {
+                new_bind = some((d, b_op, true))
+              }
             }
-          }
-          Instr.IntBin(d, IntBinOp.Xor, _, a, b_op) ⇒ {
-            if opt_is_lit_uval(b_op, 0) {
-              env = Map.insert(env, d, a)
-              removed = Set.insert(removed, d)
-            } else if opt_is_lit_uval(a, 0) {
-              env = Map.insert(env, d, b_op)
-              removed = Set.insert(removed, d)
+            Instr.IntBin(d, IntBinOp.Sub, _, a, b_op) ⇒ {
+              if opt_is_lit_uval(b_op, 0) {
+                new_bind = some((d, a, true))
+              }
             }
-          }
-          Instr.Select(d, CoreType.I1, Operand.Lit(_, Val.Bits(_, c)), _, a, b_op) ⇒ {
-            let chosen = if (c mod 2) == 1 then a else b_op
-            env = Map.insert(env, d, chosen)
-            removed = Set.insert(removed, d)
-          }
-          Instr.Conv(d, op, sty, a, dty) ⇒ {
-            if (op == ConvOp.Trunc ∨ op == ConvOp.ZExt ∨ op == ConvOp.SExt) ∧ (ir_resolve_type(w, sty) == ir_resolve_type(w, dty)) {
-              env = Map.insert(env, d, a)
-              removed = Set.insert(removed, d)
+            Instr.IntBin(d, IntBinOp.Mul, ty, a, b_op) ⇒ {
+              if opt_is_lit_uval(b_op, 1) {
+                new_bind = some((d, a, true))
+              } else if opt_is_lit_uval(a, 1) {
+                new_bind = some((d, b_op, true))
+              } else if opt_is_lit_uval(b_op, 0) ∨ opt_is_lit_uval(a, 0) {
+                match ir_scalar_bit_width(w, ty) {
+                  some(bw) ⇒ {
+                    new_bind = some((d, Operand.Lit(ty, Val.Bits(bw, 0)), false))
+                  }
+                  none ⇒ {}
+                }
+              }
             }
+            Instr.IntBin(d, IntBinOp.Or, _, a, b_op) ⇒ {
+              if opt_is_lit_uval(b_op, 0) {
+                new_bind = some((d, a, true))
+              } else if opt_is_lit_uval(a, 0) {
+                new_bind = some((d, b_op, true))
+              }
+            }
+            Instr.IntBin(d, IntBinOp.Xor, _, a, b_op) ⇒ {
+              if opt_is_lit_uval(b_op, 0) {
+                new_bind = some((d, a, true))
+              } else if opt_is_lit_uval(a, 0) {
+                new_bind = some((d, b_op, true))
+              }
+            }
+            Instr.Select(d, CoreType.I1, Operand.Lit(_, Val.Bits(_, c)), _, a, b_op) ⇒ {
+              let chosen = if (c mod 2) == 1 then a else b_op
+              new_bind = some((d, chosen, true))
+            }
+            Instr.Conv(d, op, sty, a, dty) ⇒ {
+              if (op == ConvOp.Trunc ∨ op == ConvOp.ZExt ∨ op == ConvOp.SExt) ∧ (ir_resolve_type(w, sty) == ir_resolve_type(w, dty)) {
+                new_bind = some((d, a, true))
+              }
+            }
+            _ ⇒ {}
           }
-          _ ⇒ {}
+          match new_bind {
+            some((d, rhs, do_rm)) ⇒ {
+              let prev_changed = match Map.lookup(env, d) {
+                some(old_rhs) ⇒ old_rhs ≠ rhs
+                none          ⇒ true
+              }
+              if prev_changed {
+                env = Map.insert(env, d, rhs)
+                if ¬(d ∈ env_key_set) {
+                  env_key_set = Set.insert(env_key_set, d)
+                  env_keys = env_keys ++ [d]
+                }
+                changed = true
+              }
+              if do_rm ∧ ¬(d ∈ removed) {
+                removed = Set.insert(removed, d)
+                removed_list = removed_list ++ [d]
+                changed = true
+              }
+            }
+            none ⇒ {}
+          }
         }
+      }
+      if changed {
+        env = opt_normalize_env(env, env_keys)
+      } else {
+        keep_going = false
       }
     }
   }
 
-  ; Phase 2: rewrite all blocks uniformly using the complete function-wide env
+  ; Final path-compressed normalization and safety filter: never delete a def
+  ; whose resolved target is itself deleted (guards against unreachable cycles).
+  let norm_env = opt_normalize_env(env, env_keys)
+  var safe_removed = Set.empty[String]
+  for d in removed_list {
+    let target = opt_subst_op(norm_env, Operand.Local(d))
+    let target_deleted = match target {
+      Operand.Local(tnm) ⇒ tnm ∈ removed
+      _                  ⇒ false
+    }
+    if ¬target_deleted {
+      safe_removed = Set.insert(safe_removed, d)
+    }
+  }
+
+  ; Phase 2: rewrite all blocks uniformly using the normalized function-wide env
   var new_blocks : List[Block] = []
   for b in f.blocks {
     var new_ins : List[Instr] = []
     for raw_ins in b.instrs {
       let dsts = ir_instr_dsts(raw_ins)
-      let is_removed = dsts.length == 1 ∧ (dsts[0] ∈ removed)
+      let is_removed = dsts.length == 1 ∧ (dsts[0] ∈ safe_removed)
       if ¬is_removed {
-        let ins = opt_fold_instr(w, opt_subst_instr(env, raw_ins))
+        let ins = opt_fold_instr(w, opt_subst_instr(norm_env, raw_ins))
         new_ins = new_ins ++ [ins]
       }
     }
-    let nterm = opt_fold_term(opt_subst_term(env, b.term))
+    let nterm = opt_fold_term(opt_subst_term(norm_env, b.term))
     new_blocks = new_blocks ++ [Block {
       label  := b.label,
       params := b.params,
@@ -768,6 +865,7 @@ def opt_proof_alias_readonly_fn(
 ) → FnDecl {
   ; Track forwarded Load substitutions function-wide so cross-block uses are rewritten too.
   var global_subst = Map.empty[String, Operand]
+  var global_keys : List[String] = []
   var pass1_blocks : List[Block] = []
   for b in f.blocks {
     var cache : List[CachedMemVal] = []
@@ -782,6 +880,7 @@ def opt_proof_alias_readonly_fn(
           match opt_cache_lookup(cache, pnm, ty) {
             some(cached_v) ⇒ {
               global_subst = Map.insert(global_subst, d, cached_v)
+              global_keys = global_keys ++ [d]
             }
             none ⇒ {
               cache = opt_cache_set(cache, pnm, ty, lsz, Operand.Local(d))
@@ -846,11 +945,12 @@ def opt_proof_alias_readonly_fn(
     }]
   }
 
-  ; Second pass: apply function-wide global_subst across ALL blocks (handles any block order!)
+  ; Second pass: apply path-compressed function-wide global_subst across ALL blocks
+  let norm_subst = opt_normalize_env(global_subst, global_keys)
   var final_blocks : List[Block] = []
   for b in pass1_blocks {
-    let rewritten_ins = b.instrs.map(fun (ins : Instr) ⇒ opt_subst_instr(global_subst, ins))
-    let rewritten_term = opt_subst_term(global_subst, b.term)
+    let rewritten_ins = b.instrs.map(fun (ins : Instr) ⇒ opt_subst_instr(norm_subst, ins))
+    let rewritten_term = opt_subst_term(norm_subst, b.term)
     final_blocks = final_blocks ++ [Block {
       label  := b.label,
       params := b.params,
