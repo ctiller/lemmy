@@ -1,0 +1,401 @@
+; Module signatures and iterative scalar-expression lowering.
+; All rows are supplied by shell.file's caller. A syntax node's row holds its
+; typed SSA result and traversal continuation; no C/native recursion is used.
+
+; Fresh decimal SSA names are independent of source variable spellings.
+fn @shell.write_value(%output : ptr, %value : iptr) → () {
+e:
+  %prefix = addr @shell.register
+  call @shell.write(%output, %prefix, 2)
+  %digits = alloca [32 × i8]
+  slot %remaining : iptr = %value
+  slot %start : iptr = 32
+  while true {
+    %n = load iptr, %remaining
+    %end = load iptr, %start
+    let %at : iptr = (%end - 1)
+    let %digit : iptr = ((%n urem 10) + 48)
+    %byte = trunc iptr %digit to i8
+    %p = ptradd %digits, %at
+    store i8 %byte, %p
+    *%start = %at
+    *%remaining = (%n /u 10)
+    if (%n <u 10) { break }
+  }
+  %begin = load iptr, %start
+  %text = ptradd %digits, %begin
+  let %size : iptr = (32 - %begin)
+  call @shell.write(%output, %text, %size)
+  return()
+}
+fn @shell.find_function(%functions : ptr, %count : iptr, %spans : ptr,
+  %text : ptr, %name : iptr) → (iptr) {
+e:
+  if (%name == -1) { return(-1) }
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %count) { return(-1) }
+    %function = elemptr [1 × ShellFunction], %functions, %i
+    let %name_p : ptr = %function.name
+    %candidate = load iptr, %name_p
+    %same = call @shell.same(%spans, %text, %name, %candidate)
+    if (%same) { return(%i) }
+    *%cursor = (%i + 1)
+  }
+}
+fn @shell.index(%kinds : ptr, %spans : ptr, %text : ptr, %roots : ptr,
+  %count : iptr, %nodes : ptr, %node_count : iptr, %parts : ptr,
+  %functions : ptr) → (iptr) {
+e:
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %count) { return(0) }
+    %root_p = elemptr [1 × iptr], %roots, %i
+    %encoded = load iptr, %root_p
+    if (%encoded == 0) { return(7) }
+    let %root : iptr = (%encoded - 1)
+    %node = elemptr [1 × ExpressionNode], %nodes, %root
+    let %family_p : ptr = %node.family
+    let %kind_p : ptr = %node.kind
+    %family = load iptr, %family_p
+    %kind = load iptr, %kind_p
+    if ((%family ≠ 10) | ((%kind ≠ 3) & (%kind ≠ 4))) { return(7) }
+    %name_edge = call @shell.component(%nodes, %parts, %root, 1)
+    %name = call @shell.name(%parts, %kinds, %name_edge, 2)
+    %result_edge = call @shell.component(%nodes, %parts, %root, 4)
+    %result = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %result_edge)
+    if ((%name == -1) | (%result == 0)) { return(7) }
+    %duplicate = call @shell.find_function(%functions, %i, %spans, %text, %name)
+    if (%duplicate ≠ -1) { return(7) }
+    %function = elemptr [1 × ShellFunction], %functions, %i
+    %function.root = %root
+    %function.name = %name
+    %function.result = %result
+    %function.end = %node_count
+    %function.total = (%kind - 3)
+    %function.color = 0
+    %function.parent = 0
+    %function.cursor = %root
+    if (%i ≠ 0) {
+      let %prior : iptr = (%i - 1)
+      %previous = elemptr [1 × ShellFunction], %functions, %prior
+      %previous.end = %root
+    }
+    *%cursor = (%i + 1)
+  }
+}
+
+; A plain argument contributes exactly one expression. mut arguments cannot be
+; erased into value arguments, even when the callee ultimately ignores them.
+fn @shell.argument(%nodes : ptr, %parts : ptr, %edge : iptr) → (iptr) {
+e:
+  %child = call @shell.child(%parts, %edge)
+  if (%child == 0) { return(0) }
+  let %id : iptr = (%child - 1)
+  %argument = elemptr [1 × ExpressionNode], %nodes, %id
+  let %family_p : ptr = %argument.family
+  let %kind_p : ptr = %argument.kind
+  let %count_p : ptr = %argument.parts
+  %family = load iptr, %family_p
+  %kind = load iptr, %kind_p
+  %count = load iptr, %count_p
+  if (((%family ≠ 5) | (%kind ≠ 1)) | (%count ≠ 1)) { return(0) }
+  %value_edge = call @shell.component(%nodes, %parts, %id, 1)
+  %value = call @shell.child(%parts, %value_edge)
+  return(%value)
+}
+
+; Return (form, payload). form 1 is a variable token, 2 a wrapped
+; expression ID+1, 3 a callee index+1. Calls also initialize their row's args.
+fn @shell.expression_form(%kinds : ptr, %spans : ptr, %text : ptr,
+  %nodes : ptr, %parts : ptr, %id : iptr, %functions : ptr,
+  %function_count : iptr, %values : ptr) → (iptr, iptr) {
+e:
+  %node = elemptr [1 × ExpressionNode], %nodes, %id
+  let %family_p : ptr = %node.family
+  let %kind_p : ptr = %node.kind
+  let %count_p : ptr = %node.parts
+  let %first_p : ptr = %node.first
+  %family = load iptr, %family_p
+  %kind = load iptr, %kind_p
+  %count = load iptr, %count_p
+  %first = load iptr, %first_p
+  if (%count == 1) {
+    if ((%family == 3) & (%kind == 1)) {
+      let %name_edge : iptr = (%first + 1)
+      %name = call @shell.name(%parts, %kinds, %name_edge, 0)
+      return(1, %name)
+    }
+    slot %role : iptr = 0
+    if ((%family == 1) & (%kind == 1)) { *%role = 2 }
+    if ((%family == 2) & (%kind == 1)) { *%role = 1 }
+    if ((%family == 3) & (%kind == 10)) { *%role = 3 }
+    %wanted = load iptr, %role
+    if (%wanted == 0) { return(0, 0) }
+    %edge = call @shell.component(%nodes, %parts, %id, %wanted)
+    %child = call @shell.child(%parts, %edge)
+    if (%child == 0) { return(0, 0) }
+    return(2, %child)
+  }
+  if (((%family ≠ 2) | (%kind ≠ 1)) | (%count ≠ 2)) { return(0, 0) }
+  %base_edge = call @shell.component(%nodes, %parts, %id, 1)
+  %base = call @shell.child(%parts, %base_edge)
+  %symbol = call @shell.atom_leaf(%nodes, %parts, %kinds, %base, 3, 2)
+  %callee = call @shell.find_function(%functions, %function_count, %spans, %text, %symbol)
+  if (%callee == -1) { return(0, 0) }
+  %call_edge = call @shell.component(%nodes, %parts, %id, 3)
+  %call_child = call @shell.child(%parts, %call_edge)
+  if (%call_child == 0) { return(0, 0) }
+  let %call_id : iptr = (%call_child - 1)
+  %step = elemptr [1 × ExpressionNode], %nodes, %call_id
+  let %step_family_p : ptr = %step.family
+  let %step_kind_p : ptr = %step.kind
+  let %args_p : ptr = %step.first
+  let %arg_count_p : ptr = %step.parts
+  %step_family = load iptr, %step_family_p
+  %step_kind = load iptr, %step_kind_p
+  if ((%step_family ≠ 4) | (%step_kind ≠ 3)) { return(0, 0) }
+  %args = load iptr, %args_p
+  %arg_count = load iptr, %arg_count_p
+  %row = elemptr [1 × ShellValue], %values, %id
+  %row.arguments = %args
+  %row.count = %arg_count
+  return(3, (%callee + 1))
+}
+
+; All argument results exist before emission. Compare in declaration order,
+; preserving full scalar types and arity, including unused parameters.
+fn @shell.emit_call(%kinds : ptr, %spans : ptr, %text : ptr, %nodes : ptr,
+  %parts : ptr, %functions : ptr, %values : ptr, %id : iptr,
+  %fresh : ptr, %output : ptr) → (iptr) {
+e:
+  %row = elemptr [1 × ShellValue], %values, %id
+  let %callee_p : ptr = %row.callee
+  let %args_p : ptr = %row.arguments
+  let %count_p : ptr = %row.count
+  %encoded = load iptr, %callee_p
+  %args = load iptr, %args_p
+  %count = load iptr, %count_p
+  let %callee : iptr = (%encoded - 1)
+  %function = elemptr [1 × ShellFunction], %functions, %callee
+  let %root_p : ptr = %function.root
+  let %name_p : ptr = %function.name
+  let %result_p : ptr = %function.result
+  %root = load iptr, %root_p
+  %name = load iptr, %name_p
+  %result = load iptr, %result_p
+  %decl = elemptr [1 × ExpressionNode], %nodes, %root
+  let %first_p : ptr = %decl.first
+  let %parts_p : ptr = %decl.parts
+  %first = load iptr, %first_p
+  %part_count = load iptr, %parts_p
+  %register = load iptr, %fresh
+  call @shell.write_value(%output, %register)
+  %call_prefix = addr @shell.call
+  call @shell.write(%output, %call_prefix, 8)
+  call @shell.token(%output, %spans, %text, %name)
+  %open = addr @shell.open
+  call @shell.write(%output, %open, 1)
+  slot %cursor : iptr = 0
+  slot %argument_cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %part_count) { break }
+    *%cursor = (%i + 1)
+    let %part_id : iptr = (%first + %i)
+    %part = elemptr [1 × ExpressionPart], %parts, %part_id
+    let %role_p : ptr = %part.role
+    %role = load iptr, %role_p
+    if (%role ≠ 3) { continue }
+    %a = load iptr, %argument_cursor
+    if (%a == %count) { return(7) }
+    let %parameter_edge : iptr = (%part_id + 1)
+    %parameter_child = call @shell.child(%parts, %parameter_edge)
+    if (%parameter_child == 0) { return(7) }
+    let %parameter_id : iptr = (%parameter_child - 1)
+    %parameter = elemptr [1 × ExpressionNode], %nodes, %parameter_id
+    let %kind_p : ptr = %parameter.kind
+    %kind = load iptr, %kind_p
+    if (%kind ≠ 1) { return(7) }
+    %type_edge = call @shell.component(%nodes, %parts, %parameter_id, 2)
+    %type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %type_edge)
+    let %argument_edge : iptr = ((%args + %a) + 1)
+    %child = call @shell.argument(%nodes, %parts, %argument_edge)
+    if (%child == 0) { return(7) }
+    let %argument_id : iptr = (%child - 1)
+    %argument = elemptr [1 × ShellValue], %values, %argument_id
+    let %type_p : ptr = %argument.type
+    let %value_p : ptr = %argument.value
+    %actual = load iptr, %type_p
+    %value = load iptr, %value_p
+    if ((%type == 0) | (%actual ≠ %type)) { return(7) }
+    if (%a ≠ 0) {
+      %comma = addr @shell.comma
+      call @shell.write(%output, %comma, 2)
+    }
+    call @shell.write_value(%output, %value)
+    *%argument_cursor = (%a + 1)
+  }
+  %used = load iptr, %argument_cursor
+  if (%used ≠ %count) { return(7) }
+  %close = addr @shell.call_end
+  call @shell.write(%output, %close, 2)
+  %row.type = %result
+  %row.value = %register
+  let %next : iptr = (%register + 1)
+  store iptr %next, %fresh
+  return(0)
+}
+
+fn @shell.expression(%kinds : ptr, %spans : ptr, %text : ptr,
+  %nodes : ptr, %parts : ptr, %encoded : iptr, %bindings : ptr,
+  %binding_count : iptr, %functions : ptr, %function_count : iptr,
+  %values : ptr, %fresh : ptr, %output : ptr) → (iptr, iptr, iptr) {
+e:
+  if (%encoded == 0) { return(7, 0, 0) }
+  let %root_id : iptr = (%encoded - 1)
+  %root = elemptr [1 × ShellValue], %values, %root_id
+  %root.parent = 0
+  %root.next = 0
+  slot %cursor : iptr = %encoded
+  slot %descend : iptr = 0
+  while true {
+    %current = load iptr, %cursor
+    if (%current == 0) { break }
+    let %id : iptr = (%current - 1)
+    %row = elemptr [1 × ShellValue], %values, %id
+    let %next_p : ptr = %row.next
+    let %args_p : ptr = %row.arguments
+    let %count_p : ptr = %row.count
+    let %parent_p : ptr = %row.parent
+    %initial = load iptr, %next_p
+    *%descend = 0
+    if (%initial == 0) {
+      %form, %payload = call @shell.expression_form(%kinds, %spans, %text,
+        %nodes, %parts, %id, %functions, %function_count, %values)
+      if (%form == 0) { return(7, 0, 0) }
+      if (%form == 1) {
+        %binding_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %payload)
+        if (%binding_id == -1) { return(7, 0, 0) }
+        %binding = elemptr [1 × ShellBinding], %bindings, %binding_id
+        let %type_p : ptr = %binding.type
+        let %value_p : ptr = %binding.value
+        %type = load iptr, %type_p
+        %value = load iptr, %value_p
+        %row.type = %type
+        %row.value = %value
+        %row.next = -2
+      }
+      if (%form == 2) {
+        %row.arguments = %payload
+        %row.next = -1
+        *%descend = %payload
+      }
+      if (%form == 3) {
+        %row.callee = %payload
+        %row.next = 1
+      }
+    }
+    %next = load iptr, %next_p
+    %pending = load iptr, %descend
+    if ((%next == -1) & (%pending == 0)) {
+      %wrapped = load iptr, %args_p
+      let %wrapped_id : iptr = (%wrapped - 1)
+      %child_row = elemptr [1 × ShellValue], %values, %wrapped_id
+      let %child_type_p : ptr = %child_row.type
+      let %child_value_p : ptr = %child_row.value
+      %child_type = load iptr, %child_type_p
+      %child_value = load iptr, %child_value_p
+      %row.type = %child_type
+      %row.value = %child_value
+    }
+    if ((%next ≠ -1) & (%next ≠ -2)) {
+      %count = load iptr, %count_p
+      let %index : iptr = (%next - 1)
+      if (%index <u %count) {
+        %args = load iptr, %args_p
+        let %edge : iptr = ((%args + %index) + 1)
+        %argument = call @shell.argument(%nodes, %parts, %edge)
+        if (%argument == 0) { return(7, 0, 0) }
+        *%descend = %argument
+        %row.next = (%next + 1)
+      } else {
+        %status = call @shell.emit_call(%kinds, %spans, %text, %nodes, %parts,
+          %functions, %values, %id, %fresh, %output)
+        if (%status ≠ 0) { return(%status, 0, 0) }
+      }
+    }
+    %child = load iptr, %descend
+    if (%child ≠ 0) {
+      let %child_id : iptr = (%child - 1)
+      %frame = elemptr [1 × ShellValue], %values, %child_id
+      %frame.parent = %current
+      %frame.next = 0
+      *%cursor = %child
+    } else {
+      %parent = load iptr, %parent_p
+      *%cursor = %parent
+    }
+  }
+  let %result_type_p : ptr = %root.type
+  let %result_value_p : ptr = %root.value
+  %result_type = load iptr, %result_type_p
+  %result_value = load iptr, %result_value_p
+  return(0, %result_type, %result_value)
+}
+
+; Every accepted body is straight-line. A total root therefore terminates when
+; its transitive call graph is acyclic, even through an unannotated shell.
+; Ordinary recursive components remain legal if no total root reaches them.
+fn @shell.totality(%functions : ptr, %count : iptr, %values : ptr) → (i1) {
+e:
+  slot %root_cursor : iptr = 0
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %root_cursor
+    if (%i == %count) { return(true) }
+    *%root_cursor = (%i + 1)
+    %root = elemptr [1 × ShellFunction], %functions, %i
+    let %total_p : ptr = %root.total
+    let %color_p : ptr = %root.color
+    %total = load iptr, %total_p
+    %color = load iptr, %color_p
+    if ((%total == 0) | (%color == 2)) { continue }
+    %root.color = 1
+    *%cursor = (%i + 1)
+    while true {
+      %current = load iptr, %cursor
+      if (%current == 0) { break }
+      let %id : iptr = (%current - 1)
+      %function = elemptr [1 × ShellFunction], %functions, %id
+      let %scan_p : ptr = %function.cursor
+      let %end_p : ptr = %function.end
+      let %parent_p : ptr = %function.parent
+      %scan = load iptr, %scan_p
+      %end = load iptr, %end_p
+      if (%scan == %end) {
+        %function.color = 2
+        %parent = load iptr, %parent_p
+        *%cursor = %parent
+        continue
+      }
+      %function.cursor = (%scan + 1)
+      %value = elemptr [1 × ShellValue], %values, %scan
+      let %callee_p : ptr = %value.callee
+      %callee = load iptr, %callee_p
+      if (%callee == 0) { continue }
+      let %callee_id : iptr = (%callee - 1)
+      %target = elemptr [1 × ShellFunction], %functions, %callee_id
+      let %target_color_p : ptr = %target.color
+      %target_color = load iptr, %target_color_p
+      if (%target_color == 1) { return(false) }
+      if (%target_color == 0) {
+        %target.color = 1
+        %target.parent = %current
+        *%cursor = %callee
+      }
+    }
+  }
+}

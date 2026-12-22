@@ -1396,44 +1396,59 @@ iteration target.
 
 ## Executable scalar shells
 
-`shells.lemmy1` lowers a file syntax forest to Core functions for straight-line
-integer shells. Supported types are `i1`, `i8`, `i16`, `i32`, `i64`, `i128`, and
-`iptr`. Parameters are immutable register values. `let` and `var` copy a value;
-plain assignment replaces a mutable local's value. An explicit final `return`
-selects a value of the declared result type. Parenthesized names and types work.
-Normal and `total` shells use the same terminating copy-only implementation.
+`shells.lemmy1` and `shell-values.lemmy1` lower a file syntax forest to Core
+functions for straight-line integer shells. Supported types are `i1`, `i8`,
+`i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
+values. `let` and `var` copy a value; plain assignment replaces a mutable
+local's value. An explicit final `return` selects a value of the declared
+result type. Parenthesized names, types, call expressions and callees work.
+
+Direct calls resolve executable names across the whole file, including forward
+references. Arguments evaluate left to right, including nested calls, and must
+match the callee's parameter types and arity. Generated register names do not
+depend on source names. Call results remain independent snapshots when copied
+or assigned. Calls whose results are unused still execute. Ordinary recursion
+is accepted; a `total` shell requires an acyclic transitive call graph in this
+straight-line subset. This includes unannotated callees and unused call results.
+Unrelated recursive components do not prevent a total shell from lowering.
 
 `@shell.file(kinds, spans, text, roots, item_count, nodes, node_count, parts,
- bindings, binding_capacity, bytes, byte_capacity)` consumes a successful
-`@file.graph` result and its effective tokens. Supply disjoint, addressable
-`binding_capacity` `ShellBinding` rows and `byte_capacity` output bytes.
+ bindings, binding_capacity, bytes, byte_capacity, values, value_capacity,
+ functions, function_capacity)` consumes a successful `@file.graph` result and
+its effective tokens. Supply disjoint, addressable arrays of `ShellBinding`,
+output bytes, `ShellValue`, and `ShellFunction` with the stated capacities,
+also disjoint from the inputs. Value capacity must cover `node_count`; function
+capacity must cover `item_count`. Both are checked before accessing scratch.
 The binding prefix is reused between functions; each local records its name,
-type, current parameter-register identity, and mutability. Copies retain their
-old identity when the source variable changes. Lookup compares exact decoded
-name bytes. This initial lookup is linear in the active binding count.
+type, current SSA identity, and mutability. Copies retain their old identity
+when the source variable changes. Local and module lookup compare exact decoded
+name bytes and are linear in their respective table sizes.
 
-The result is `(status, length)`. Status 0 exposes exactly `length` bytes;
-1 means capacity exhaustion, 6 an unresolved syntax graph, and 7 unsupported
-or ill-typed input. Every failure returns length zero; scratch and output may
-have been overwritten. Empty files need neither capacity. No heap allocation,
-external calls, recursive traversal, mutable globals, or reparsing occur in the
-lowering pass. Duplicate executable names are rejected before a successful
-file result; local names cannot leak between functions.
+Each expression row holds a typed SSA result and a parent/cursor continuation.
+Nested arguments use these rows as an explicit stack. Function rows hold the
+module index and the totality walk's parent/cursor state. The result is
+`(status, length)`: 0 exposes exactly `length` bytes; 1 means capacity exhaustion,
+6 an unresolved syntax graph, and 7 unsupported or ill-typed input. Every
+failure returns length zero; scratch and output may have been overwritten.
+Empty files need no capacity. No heap allocation, external interaction,
+recursive traversal, mutable globals, or reparsing occur in the lowering pass.
+Duplicate executable names are rejected; locals cannot leak between functions.
 
 This is a partial lowering pass, not a compiler entry point. Files must consist
-entirely of supported shells, with unique parameter/local variable names, omitted effect
-rows (the specified `/ {}` default), and no static parameters or contracts.
-Literal and wildcard binding patterns, literals, arithmetic, calls, branching,
-heap values, mutable parameters,
-shadowing, and evidence elaboration remain unsupported. Explicit effect rows
-currently encounter the existing signature-partition ambiguity. None of these
-constructs is silently erased. Export/entry-point policy is not invented here:
-the demands invoke the emitted symbols from explicit Core test wrappers.
+entirely of supported shells, with unique parameter/local variable names,
+omitted effect rows (the specified `/ {}` default), and no static parameters or
+contracts. Literal and wildcard binding patterns, literals, arithmetic,
+branching, heap values, mutable parameters/arguments, indirect calls, shadowing,
+and evidence elaboration remain unsupported. Explicit effect rows currently
+encounter the existing signature-partition ambiguity; contextual `mut` arguments
+retain their recorded parse ambiguity as well. None of these constructs
+is silently erased. Export/entry-point policy is not invented here: the demands
+invoke the emitted symbols from explicit Core test wrappers.
 
 The [executable demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand)
 declare `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
-`byte_limit binding_limit, "lemmy_file" item_limit node_limit part_limit,`
+`byte_limit binding_limit value_limit function_limit, "lemmy_file" item_limit node_limit part_limit,`
 before source. `99999999` requests the adapter's full allocation; the stream's
 1 MiB input bound and unchanged 100 ms CPU guard apply. The target remains
 20 ms. This byte-stream executable is a test adapter, not `lemmyc`.

@@ -509,8 +509,8 @@ build/lemmy2-file-graphs.c: build/lemmy2-file-graphs.core build/lemmy0-tables
 build/lemmy2-file-graphs-quick: bootstrap/check/lemmy2-file-graphs-budget.c bootstrap/check/cpu-budget.h build/lemmy2-file-graphs.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-file-graphs-budget.c build/lemmyi_gen.o -o $@
 
-build/lemmy2-shells.core: $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
-	cat $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+build/lemmy2-shells.core: $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
 	mv $@.tmp $@
 
 build/lemmy2-shells.c: build/lemmy2-shells.core build/lemmy0-tables

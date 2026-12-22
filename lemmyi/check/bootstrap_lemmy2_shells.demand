@@ -199,3 +199,183 @@ demand [
 demand fn @shell_observer_failure_probe() → (res : (String × Int)) / { Sys, Alloc, Oom }
   meets 🎲
 demand @shell_observer_failure_probe() == ("fn @leaked_prefix(",7) needs 🎲
+
+; Forward calls, nested calls, grouped callees and argument permutations must
+; execute using the callee's signature, with fresh names even for v0/v1 locals.
+demand scalar_shell_exits("""
+  shell @caller(v0:i32,v1:i32) → i32 {
+    let v2 = (@pick)(@id(v1),@pick(v0,v1))
+    return @pick(@id(v2),v0)
+  }
+  shell @pick(left:i32,right:i32) → i32 {return left}
+  shell @id(x:i32) → i32 {return x}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %a = call @caller(17,42)
+    %b = call @caller(42,17)
+    %a_ok = icmp eq i32 %a,42
+    %b_ok = icmp eq i32 %b,17
+    %ok = and i1 %a_ok,%b_ok
+    br %ok,good,bad
+  good:
+    ret(42)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; Calls return independent values: assignment cannot rewrite a prior snapshot.
+demand scalar_shell_exits("""
+  shell @snapshot(x:i32,y:i32) → i32 {
+    var current = @id(x)
+    let saved = current
+    current = @id(y)
+    return @choose(saved,current)
+  }
+  shell @id(value:i32) → i32 {return value}
+  shell @choose(old:i32,new:i32) → i32 {return old}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %a = call @snapshot(19,23)
+    %b = call @snapshot(23,19)
+    %ok1 = icmp eq i32 %a,19
+    %ok2 = icmp eq i32 %b,23
+    %ok = and i1 %ok1,%ok2
+    br %ok,good,bad
+  good:
+    %sum = add i32 %a,%b
+    ret(%sum)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; Call values preserve all seven register widths, including high bits.
+demand [("i1","1"),("i8","255"),("i16","65535"),("i32","4294967295"),
+        ("i64","18446744073709551615"),("i128","340282366920938463463374607431768211455"),
+        ("iptr","18446744073709551615")].all(fun (v : (String × String)) ⇒
+  scalar_shell_exits("shell @relay(x:" ++ v.1 ++ ") → " ++ v.1 ++ " {return @id(@id(x))}\n" ++
+    "shell @id(x:" ++ v.1 ++ ") → " ++ v.1 ++ " {return x}",
+    "export \"main\" fn @main() → (i32) {\ne:\n%v = call @relay(" ++ v.2 ++ ")\n" ++
+    "%ok = icmp eq " ++ v.1 ++ " %v," ++ v.2 ++ "\nbr %ok,good,bad\ngood:\nret(42)\nbad:\nret(1)\n}",42)) needs 🎲
+
+; Mixed argument types are checked in position, even when unused by the callee.
+demand scalar_shell_exits("""
+  shell @relay(x:i8,y:i128,z:i32) → i128 {return @pick(z,x,y)}
+  shell @pick(a:i32,b:i8,c:i128) → i128 {return c}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %v = call @relay(255,340282366920938463463374607431768211455,42)
+    %ok = icmp eq i128 %v,340282366920938463463374607431768211455
+    br %ok,good,bad
+  good:
+    ret(42)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; Unsupported calls and malformed signatures cannot be published as Core.
+demand [
+  "shell @f(x:i32) → i32 {return @missing(x)}",
+  "shell @f(x:i32) → i32 {return @id()}\nshell @id(x:i32) → i32 {return x}",
+  "shell @f(x:i32) → i32 {return @id(x,x)}\nshell @id(x:i32) → i32 {return x}",
+  "shell @f(x:i8) → i32 {return @id(x)}\nshell @id(x:i32) → i32 {return x}",
+  "shell @f(x:i8,y:i32) → i32 {return @id(y,x)}\nshell @id(a:i8,b:i32) → i32 {return b}",
+  "shell @f(x:i8) → i32 {return @id(x)}\nshell @id(x:i8) → i8 {return x}",
+  "shell @f(x:i32) → i32 {return @id(x)}\nshell @id(mut x:i32) → i32 {return x}",
+  "shell @f(x:i32) → i32 {return @id(missing)}\nshell @id(x:i32) → i32 {return x}",
+  "shell @f(x:i32) → i32 {return @id(x)(x)}\nshell @id(x:i32) → i32 {return x}",
+  "shell @f(x:i32) → i32 {return @id(x)}\nshell @id(x:i32) → i32 requires true {return x}",
+  "shell @f(x:i32) → i32 {return @id(x)}\nshell @id(x:i32) → i32 {return 42}",
+  "shell @f(x:i32) → i32 {let y:i8 = @id(x)\nreturn x}\nshell @id(x:i32) → i32 {return x}",
+  "shell @f(x:i32,y:i8) → i32 {var z = x\nz = @id(y)\nreturn z}\nshell @id(x:i8) → i8 {return x}"
+].all(fun (s : String) ⇒ @lower_shells_lemmy2(s,99999999,99999999) == ("",7)) needs 🎲
+
+; Total shells can call ordinary terminating shells; annotations alone cannot
+; justify recursion, including cycles reached only through a nested argument.
+demand scalar_shell_exits("""
+  total shell @top(x:i32) → i32 {return @middle(@id(x))}
+  shell @middle(x:i32) → i32 {return @id(x)}
+  total shell @id(x:i32) → i32 {return x}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %v = call @top(42)
+    ret(%v)
+  }
+""",42) needs 🎲
+
+demand [
+  "total shell @f(x:i32) → i32 {return @f(x)}",
+  "total shell @f(x:i32) → i32 {return @g(x)}\nshell @g(x:i32) → i32 {return @f(x)}",
+  "total shell @f(x:i32) → i32 {return @g(x)}\nshell @g(x:i32) → i32 {return @g(x)}",
+  "shell @g(x:i32) → i32 {return @g(x)}\ntotal shell @f(x:i32) → i32 {return @g(x)}",
+  "total shell @f(x:i32) → i32 {return @id(@g(x))}\nshell @id(x:i32) → i32 {return x}\nshell @g(x:i32) → i32 {return @g(x)}",
+  "total shell @f(x:i32) → i32 {let unused = @g(x)\nreturn x}\nshell @g(x:i32) → i32 {return @g(x)}"
+].all(fun (s : String) ⇒ @lower_shells_lemmy2(s,99999999,99999999) == ("",7)) needs 🎲
+
+; Ordinary recursion is legal. Unreachable recursive siblings do not make an
+; unrelated total shell partial. Execute only the terminating entry point.
+demand scalar_shell_exits("""
+  shell @zero() → i32 {return @zero()}
+  shell @loop(x:i32) → i32 {return @other(x)}
+  shell @other(x:i32) → i32 {return @loop(x)}
+  total shell @id(x:i32) → i32 {return x}
+  total shell @top(x:i32) → i32 {return @id(x)}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %v = call @top(42)
+    ret(%v)
+  }
+""",42) needs 🎲
+
+; The two caller-owned workspace tables have exact independent capacities.
+demand fn @lower_shells_workspace_lemmy2(source : String, values : Nat, functions : Nat) →
+  (res : (String × Int)) / { Sys, Alloc, Oom } meets 🎲
+demand (let source = "shell @f(x:i32) → i32 {return @id(@id(x))}\nshell @id(x:i32) → i32 {return x}"
+  let full = @lower_shells_lemmy2(source,99999999,99999999)
+  full.2 == 0 ∧ (match (@read_file_graph_lemmy2(source)).1 {
+    none ⇒ false
+    some(g) ⇒ @lower_shells_workspace_lemmy2(source,g.nodes.length,g.items.length) == full ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length-1,g.items.length) == ("",1) ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length,g.items.length-1) == ("",1) ∧
+      @lower_shells_workspace_lemmy2(source,0,g.items.length) == ("",1) ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length,0) == ("",1)
+  })) needs 🎲
+demand @lower_shells_workspace_lemmy2("",0,0) == ("",0) needs 🎲
+
+; Calls consume output space even when their result is unused. No partial call
+; instruction escapes a capacity failure, and exact binding capacity suffices.
+demand (let source = "shell @f(x:i32) → i32 {let y = @id(x)\nreturn x}\nshell @id(x:i32) → i32 {return x}"
+  let full = @lower_shells_lemmy2(source,99999999,99999999)
+  full.2 == 0 ∧ full.1.length > 0 ∧
+  @lower_shells_lemmy2(source,full.1.length,2) == full ∧
+  @lower_shells_lemmy2(source,full.1.length-1,2) == ("",1) ∧
+  @lower_shells_lemmy2(source,full.1.length,1) == ("",1)) needs 🎲
+
+; Preserve the recorded contextual-mut ambiguity instead of selecting a parse.
+demand @lower_shells_lemmy2("shell @f(x:i32) → i32 {return @id(mut x)}\nshell @id(x:i32) → i32 {return x}",99999999,99999999) == ("",6) needs 🎲
+
+; Both nested argument order and an unused call survive into the executable
+; instruction stream. Parse Core rather than depending on generated SSA names.
+demand (let lowered = @lower_shells_lemmy2("""
+  shell @f(α:i32) → i32 {
+    let unused = @math.first(α)
+    return @pick(@math.first(α),@math.second(α))
+  }
+  shell @math.first(β:i32) → i32 {return β}
+  shell @math.second(γ:i32) → i32 {return γ}
+  shell @pick(a:i32,b:i32) → i32 {return a}
+  """,99999999,99999999)
+  lowered.2 == 0 ∧ (match @parse_core(64,lowered.1) {
+    none ⇒ false
+    some(p) ⇒ p.fns[0].blocks[0].instrs.map(fun (i : Instr) ⇒ match i {
+      Instr.Call(dsts,callee,args) ⇒ some(callee)
+      _ ⇒ none
+    }) == [some(p.fns[1].name),some(p.fns[1].name),some(p.fns[2].name),some(p.fns[3].name)]
+  })) needs 🎲

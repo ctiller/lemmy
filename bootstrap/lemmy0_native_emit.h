@@ -218,7 +218,16 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
           if (!direct) fprintf(fp, "c99_bits(%uu, ", c99_scalar_width(lem_rec_get(cps.v.seq->items[k], lem_intern_sym("ty")), pw));
           native_operand(fp, a[2].v.seq->items[k]); fputs(direct ? ";\n" : ");\n", fp);
         }
-        fputs(direct ? "nfn_" : "cfn_", fp); emit_c_ident(fp, lem_sym_str(a[1].v.sym)); fputs("(ca, cr);\n", fp);
+        /* Core permits nontermination. Keep an explicit self-call from being
+           rejected by a host's infinite-recursion warning under -Werror. The
+           volatile local preserves the exact callee without a compiler pragma. */
+        if (a[1].v.sym == name.v.sym) {
+          fputs("void (*volatile recurse)(const uint64_t *, uint64_t *) = nfn_", fp);
+          emit_c_ident(fp, lem_sym_str(name.v.sym));
+          fputs(";\nrecurse(ca, cr);\n", fp);
+        } else {
+          fputs(direct ? "nfn_" : "cfn_", fp); emit_c_ident(fp, lem_sym_str(a[1].v.sym)); fputs("(ca, cr);\n", fp);
+        }
         for (k = 0; k < nr; k++) {
           native_reg(fp, a[0].v.seq->items[k]);
           fprintf(fp, direct ? " = cr[%luu];\n" : " = c99_scalar_value(cr[%luu]);\n", (unsigned long)k);

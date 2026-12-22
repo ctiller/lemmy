@@ -4776,6 +4776,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_run_c99_allocation_lookup(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_stack_reuse(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_shell_observer_failure_probe(void) { return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_lower_shells_workspace_lemmy2(LemVal s, LemVal v, LemVal f) { (void)s; (void)v; (void)f; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_shells_lemmy2(LemVal s, LemVal b, LemVal n) { (void)s; (void)b; (void)n; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_core_translation_quick(LemVal s) { (void)s; return lem_mk_bool(0); }\n");
@@ -5562,7 +5563,13 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
             emit_operand_c(fp, args.v.seq->items[ai]);
             fprintf(fp, ";\n");
           }
-          fprintf(fp, "          cfn_"); emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, "(_ca, _cr);\n");
+          if (!strcmp(nm, lem_sym_str(ia[1].v.sym))) {
+            fprintf(fp, "          C99FnPtr volatile _recurse = cfn_");
+            emit_c_ident(fp, nm);
+            fprintf(fp, ";\n          _recurse(_ca, _cr);\n");
+          } else {
+            fprintf(fp, "          cfn_"); emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, "(_ca, _cr);\n");
+          }
           for (ai = 0; ai < dsts.v.seq->len; ai++) {
             fprintf(fp, "          r_"); emit_c_ident(fp, lem_sym_str(dsts.v.seq->items[ai].v.sym));
             fprintf(fp, " = _cr[%luu];\n", (unsigned long)ai);
