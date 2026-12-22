@@ -3,18 +3,23 @@
 #ifndef LEMMY0_NATIVE_EMIT_H
 #define LEMMY0_NATIVE_EMIT_H
 
-static LemVal native_decl(LemVal prog, uint32_t name) {
-  const char *const groups[] = { "fns", "externs" };
-  size_t g, i;
-  for (g = 0; g < 2u; g++) {
-    LemVal ds = lem_rec_get(prog, lem_intern_sym(groups[g]));
-    for (i = 0; i < ds.v.seq->len; i++) {
-      LemVal d = ds.v.seq->items[i];
-      if (lem_rec_get(d, lem_intern_sym("name")).v.sym == name) return d;
-    }
-  }
-  return lem_mk_unit();
-}
+typedef struct {
+  uint32_t key_plus1;
+  LemVal decl;
+  uint8_t sig_ok;
+  uint8_t is_fn;
+  uint8_t native_ok;
+} NativeDeclSlot;
+
+typedef struct {
+  NativeDeclSlot *slots;
+  size_t cap;
+} NativeProgIndex;
+
+typedef struct {
+  uint32_t key_plus1;
+  int index;
+} NativeBlkSlot;
 
 static int native_signature(LemVal fn, uint64_t pw) {
   LemVal ps, rs;
@@ -28,24 +33,54 @@ static int native_signature(LemVal fn, uint64_t pw) {
   return 1;
 }
 
-static int native_function(LemVal fn, LemVal prog, uint64_t pw) {
+static const NativeDeclSlot *native_index_find(const NativeProgIndex *idx, uint32_t name) {
+  size_t mask, pos;
+  uint32_t kp1 = name + 1u;
+  if (!idx || !idx->slots || !idx->cap) return NULL;
+  mask = idx->cap - 1u;
+  pos = ((size_t)name * 2654435761u) & mask;
+  while (idx->slots[pos].key_plus1) {
+    if (idx->slots[pos].key_plus1 == kp1) return &idx->slots[pos];
+    pos = (pos + 1u) & mask;
+  }
+  return NULL;
+}
+
+static void native_index_insert(NativeProgIndex *idx, uint32_t name, LemVal decl,
+                                uint8_t sig_ok, uint8_t is_fn) {
+  size_t mask = idx->cap - 1u;
+  size_t pos = ((size_t)name * 2654435761u) & mask;
+  uint32_t kp1 = name + 1u;
+  while (idx->slots[pos].key_plus1 && idx->slots[pos].key_plus1 != kp1)
+    pos = (pos + 1u) & mask;
+  idx->slots[pos].key_plus1 = kp1;
+  idx->slots[pos].decl = decl;
+  idx->slots[pos].sig_ok = sig_ok;
+  idx->slots[pos].is_fn = is_fn;
+  idx->slots[pos].native_ok = 0;
+}
+
+static int native_function_body_ok(LemVal fn, const NativeProgIndex *idx, uint64_t pw) {
   LemVal blocks;
   size_t i, j;
-  if (!native_signature(fn, pw)) return 0;
-  /* Extern declarations have no blocks field. */
+  uint32_t sym_blocks = lem_intern_sym("blocks");
+  uint32_t sym_params = lem_intern_sym("params");
+  uint32_t sym_instrs = lem_intern_sym("instrs");
+  uint32_t sym_term = lem_intern_sym("term");
+  uint32_t sym_ty = lem_intern_sym("ty");
   for (i = 0; i < fn.v.rec->nfields; i++)
-    if (fn.v.rec->fnames[i] == lem_intern_sym("blocks")) break;
+    if (fn.v.rec->fnames[i] == sym_blocks) break;
   if (i == fn.v.rec->nfields) return 0;
   blocks = fn.v.rec->fvals[i];
   for (i = 0; i < blocks.v.seq->len; i++) {
     LemVal block = blocks.v.seq->items[i];
-    LemVal ps = lem_rec_get(block, lem_intern_sym("params"));
-    LemVal ins = lem_rec_get(block, lem_intern_sym("instrs"));
-    const char *term = lem_sym_str(lem_rec_get(block, lem_intern_sym("term")).v.en->var_sym);
+    LemVal ps = lem_rec_get(block, sym_params);
+    LemVal ins = lem_rec_get(block, sym_instrs);
+    const char *term = lem_sym_str(lem_rec_get(block, sym_term).v.en->var_sym);
     if (strcmp(term, "Term.Jmp") && strcmp(term, "Term.Br") && strcmp(term, "Term.Ret") &&
         strcmp(term, "Term.Trap") && strcmp(term, "Term.Unreachable")) return 0;
     for (j = 0; j < ps.v.seq->len; j++)
-      if (!c99_scalar_width(lem_rec_get(ps.v.seq->items[j], lem_intern_sym("ty")), pw)) return 0;
+      if (!c99_scalar_width(lem_rec_get(ps.v.seq->items[j], sym_ty), pw)) return 0;
     for (j = 0; j < ins.v.seq->len; j++) {
       LemVal instruction = ins.v.seq->items[j];
       const char *op = lem_sym_str(instruction.v.en->var_sym);
@@ -63,13 +98,64 @@ static int native_function(LemVal fn, LemVal prog, uint64_t pw) {
       } else if (!strcmp(op, "Instr.Store")) {
         if (!c99_scalar_width(a[0], pw)) return 0;
       } else if (!strcmp(op, "Instr.Call")) {
-        if (!native_signature(native_decl(prog, a[1].v.sym), pw)) return 0;
+        const NativeDeclSlot *callee = native_index_find(idx, a[1].v.sym);
+        if (!callee || !callee->sig_ok) return 0;
       } else if (strcmp(op, "Instr.Addr") && strcmp(op, "Instr.PtrAdd") &&
                  strcmp(op, "Instr.Alloca") && strcmp(op, "Instr.Memcpy") && strcmp(op, "Instr.Memset") &&
                  strcmp(op, "Instr.FieldPtr") && strcmp(op, "Instr.ElemPtr")) return 0;
     }
   }
   return 1;
+}
+
+static void native_index_init(NativeProgIndex *idx, LemVal prog, uint64_t pw) {
+  LemVal fns = lem_rec_get(prog, lem_intern_sym("fns"));
+  LemVal exts = lem_rec_get(prog, lem_intern_sym("externs"));
+  uint32_t sym_name = lem_intern_sym("name");
+  size_t total = fns.v.seq->len + exts.v.seq->len;
+  size_t cap = 32u, i;
+  while (cap < total * 2u + 8u) cap *= 2u;
+  idx->slots = (NativeDeclSlot *)calloc(cap, sizeof(NativeDeclSlot));
+  if (!idx->slots) { fprintf(stderr, "lemmy0: out of memory indexing native functions\n"); exit(2); }
+  idx->cap = cap;
+  for (i = 0; i < exts.v.seq->len; i++) {
+    LemVal e = exts.v.seq->items[i];
+    native_index_insert(idx, lem_rec_get(e, sym_name).v.sym, e, (uint8_t)native_signature(e, pw), 0);
+  }
+  for (i = 0; i < fns.v.seq->len; i++) {
+    LemVal f = fns.v.seq->items[i];
+    native_index_insert(idx, lem_rec_get(f, sym_name).v.sym, f, (uint8_t)native_signature(f, pw), 1);
+  }
+  for (i = 0; i < cap; i++) {
+    if (idx->slots[i].key_plus1 && idx->slots[i].is_fn && idx->slots[i].sig_ok) {
+      idx->slots[i].native_ok = (uint8_t)native_function_body_ok(idx->slots[i].decl, idx, pw);
+    }
+  }
+}
+
+static void native_index_free(NativeProgIndex *idx) {
+  free(idx->slots);
+  idx->slots = NULL;
+  idx->cap = 0;
+}
+
+static int native_index_is_native(const NativeProgIndex *idx, uint32_t name) {
+  const NativeDeclSlot *s = native_index_find(idx, name);
+  return s ? (int)s->native_ok : 0;
+}
+
+static int native_find_blk(LemVal blocks, const NativeBlkSlot *btab, size_t bcap, uint32_t lbl) {
+  if (btab && bcap) {
+    size_t mask = bcap - 1u;
+    size_t pos = ((size_t)lbl * 2654435761u) & mask;
+    uint32_t kp1 = lbl + 1u;
+    while (btab[pos].key_plus1) {
+      if (btab[pos].key_plus1 == kp1) return btab[pos].index;
+      pos = (pos + 1u) & mask;
+    }
+    return 0;
+  }
+  return find_blk_index(blocks, lbl);
 }
 
 static void native_reg(FILE *fp, LemVal name) {
@@ -84,8 +170,9 @@ static void native_operand(FILE *fp, LemVal op) {
   } else fprintf(fp, "%luULL", (unsigned long)lem_big_to_u64(op.v.en->args[1].v.en->args[1].v.big));
 }
 
-static void native_edge(FILE *fp, LemVal blocks, LemVal target, LemVal args) {
-  int index = find_blk_index(blocks, target.v.sym);
+static void native_edge(FILE *fp, LemVal blocks, const NativeBlkSlot *btab, size_t bcap,
+                        LemVal target, LemVal args) {
+  int index = native_find_blk(blocks, btab, bcap, target.v.sym);
   LemVal ps = lem_rec_get(blocks.v.seq->items[index], lem_intern_sym("params"));
   size_t i;
   if (args.v.seq->len) {
@@ -102,13 +189,29 @@ static void native_edge(FILE *fp, LemVal blocks, LemVal target, LemVal args) {
   fprintf(fp, "goto block_%d;\n", index);
 }
 
-static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) {
+static void emit_native_function(FILE *fp, LemVal fn, const NativeProgIndex *idx, uint64_t pw) {
   LemVal name = lem_rec_get(fn, lem_intern_sym("name"));
   LemVal ps = lem_rec_get(fn, lem_intern_sym("params"));
   LemVal rs = lem_rec_get(fn, lem_intern_sym("results"));
   LemVal blocks = lem_rec_get(fn, lem_intern_sym("blocks"));
+  NativeBlkSlot *btab = NULL;
+  size_t bcap = 0;
   size_t i, j, k;
   int has_alloca = 0;
+  if (blocks.v.seq->len > 16u) {
+    uint32_t sym_label = lem_intern_sym("label");
+    bcap = 32u;
+    while (bcap < blocks.v.seq->len * 2u + 8u) bcap *= 2u;
+    btab = (NativeBlkSlot *)calloc(bcap, sizeof(NativeBlkSlot));
+    if (!btab) { fprintf(stderr, "lemmy0: out of memory indexing blocks\n"); exit(2); }
+    for (i = 0; i < blocks.v.seq->len; i++) {
+      uint32_t lbl = lem_rec_get(blocks.v.seq->items[i], sym_label).v.sym;
+      size_t pos = ((size_t)lbl * 2654435761u) & (bcap - 1u);
+      while (btab[pos].key_plus1) pos = (pos + 1u) & (bcap - 1u);
+      btab[pos].key_plus1 = lbl + 1u;
+      btab[pos].index = (int)i;
+    }
+  }
   for (i = 0; i < blocks.v.seq->len; i++) {
     LemVal ins = lem_rec_get(blocks.v.seq->items[i], lem_intern_sym("instrs"));
     for (j = 0; j < ins.v.seq->len; j++)
@@ -208,8 +311,9 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
         native_operand(fp, a[0]); fputs(", ", fp);
         native_operand(fp, a[1]); fputs(", ", fp); native_operand(fp, a[2]); fputs(");\n", fp);
       } else if (!strcmp(op, "Instr.Call")) {
-        LemVal decl = native_decl(prog, a[1].v.sym), cps = lem_rec_get(decl, lem_intern_sym("params"));
-        int direct = native_function(decl, prog, pw);
+        const NativeDeclSlot *callee = native_index_find(idx, a[1].v.sym);
+        LemVal cps = lem_rec_get(callee->decl, lem_intern_sym("params"));
+        int direct = (int)callee->native_ok;
         size_t na = a[2].v.seq->len, nr = a[0].v.seq->len;
         fprintf(fp, "{ %s ca[%luu] = {0}, cr[%luu] = {0}; (void)ca; (void)cr;\n", direct ? "uint64_t" : "LemVal",
           (unsigned long)(na ? na : 1u), (unsigned long)(nr ? nr : 1u));
@@ -237,10 +341,10 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
         fputs("}\n", fp);
       }
     }
-    if (!strcmp(tk, "Term.Jmp")) native_edge(fp, blocks, t[0], t[1]);
+    if (!strcmp(tk, "Term.Jmp")) native_edge(fp, blocks, btab, bcap, t[0], t[1]);
     else if (!strcmp(tk, "Term.Br")) {
-      fputs("if (", fp); native_operand(fp, t[0]); fputs(") {\n", fp); native_edge(fp, blocks, t[1], t[2]);
-      fputs("} else {\n", fp); native_edge(fp, blocks, t[3], t[4]); fputs("}\n", fp);
+      fputs("if (", fp); native_operand(fp, t[0]); fputs(") {\n", fp); native_edge(fp, blocks, btab, bcap, t[1], t[2]);
+      fputs("} else {\n", fp); native_edge(fp, blocks, btab, bcap, t[3], t[4]); fputs("}\n", fp);
     } else if (!strcmp(tk, "Term.Ret")) {
       for (k = 0; k < t[0].v.seq->len; k++) {
         fprintf(fp, "rets[%luu] = ", (unsigned long)k); native_operand(fp, t[0].v.seq->items[k]); fputs(";\n", fp);
@@ -253,6 +357,7 @@ static void emit_native_function(FILE *fp, LemVal fn, LemVal prog, uint64_t pw) 
         !strcmp(tk, "Term.Trap") ? "Trapped" : "Stuck(unreachable)", !strcmp(tk, "Term.Trap") ? 134 : 126);
     }
   }
+  free(btab);
   fputs("}\nstatic void cfn_", fp); emit_c_ident(fp, lem_sym_str(name.v.sym));
   fprintf(fp, "(const LemVal *args, LemVal *rets) {\nuint64_t a[%luu] = {0}, r[%luu] = {0}; (void)args; (void)rets;\n",
     (unsigned long)(ps.v.seq->len ? ps.v.seq->len : 1u), (unsigned long)(rs.v.seq->len ? rs.v.seq->len : 1u));

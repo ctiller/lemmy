@@ -732,7 +732,8 @@ typedef enum LemTag {
 
 typedef struct LemVal LemVal;
 typedef struct LemSeq LemSeq;
-typedef struct LemMapData LemMapData;
+typedef struct LemSetNode LemSetNode;
+typedef struct LemMapNode LemMapData;
 typedef struct LemRecData LemRecData;
 typedef struct LemEnumData LemEnumData;
 typedef struct LemClosData LemClosData;
@@ -748,6 +749,7 @@ struct LemVal {
       const char *data;
     } str;
     LemSeq *seq;
+    LemSetNode *set;
     LemMapData *map;
     LemRecData *rec;
     LemEnumData *en;
@@ -761,10 +763,21 @@ struct LemSeq {
   LemVal *items;
 };
 
-struct LemMapData {
-  size_t len;
-  LemVal *keys;
-  LemVal *vals;
+struct LemSetNode {
+  LemVal key;
+  struct LemSetNode *left;
+  struct LemSetNode *right;
+  uint32_t height;
+  uint32_t size;
+};
+
+struct LemMapNode {
+  LemVal key;
+  LemVal val;
+  struct LemMapNode *left;
+  struct LemMapNode *right;
+  uint32_t height;
+  uint32_t size;
 };
 
 struct LemRecData {
@@ -1028,6 +1041,52 @@ static inline LemVal lem_call_clos(LemVal c, size_t nargs, const LemVal *args) {
 
 /* Shared immutable storage is equal without walking its descendants. Separate
    representations still compare structurally, including map and set keys. */
+static inline int lem_val_cmp(LemVal a, LemVal b);
+
+static inline int lem_set_cmp_nodes(const LemSetNode *a, const LemSetNode *b) {
+  const LemSetNode *sa[64], *sb[64];
+  size_t ta = 0, tb = 0;
+  const LemSetNode *ca = a, *cb = b;
+  for (;;) {
+    while (ca) { sa[ta++] = ca; ca = ca->left; }
+    while (cb) { sb[tb++] = cb; cb = cb->left; }
+    if (ta == 0 && tb == 0) return 0;
+    if (ta == 0) return -1;
+    if (tb == 0) return 1;
+    {
+      const LemSetNode *na = sa[--ta];
+      const LemSetNode *nb = sb[--tb];
+      int c = lem_val_cmp(na->key, nb->key);
+      if (c != 0) return c;
+      ca = na->right;
+      cb = nb->right;
+    }
+  }
+}
+
+static inline int lem_map_cmp_nodes(const LemMapData *a, const LemMapData *b) {
+  const LemMapData *sa[64], *sb[64];
+  size_t ta = 0, tb = 0;
+  const LemMapData *ca = a, *cb = b;
+  for (;;) {
+    while (ca) { sa[ta++] = ca; ca = ca->left; }
+    while (cb) { sb[tb++] = cb; cb = cb->left; }
+    if (ta == 0 && tb == 0) return 0;
+    if (ta == 0) return -1;
+    if (tb == 0) return 1;
+    {
+      const LemMapData *na = sa[--ta];
+      const LemMapData *nb = sb[--tb];
+      int c = lem_val_cmp(na->key, nb->key);
+      if (c != 0) return c;
+      c = lem_val_cmp(na->val, nb->val);
+      if (c != 0) return c;
+      ca = na->right;
+      cb = nb->right;
+    }
+  }
+}
+
 static inline int lem_val_cmp(LemVal a, LemVal b) {
   size_t i, mn;
   int c;
@@ -1052,7 +1111,6 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
       return 0;
     case LEM_TUPLE:
     case LEM_LIST:
-    case LEM_SET:
       if (a.v.seq == b.v.seq) return 0;
       mn = (a.v.seq->len < b.v.seq->len) ? a.v.seq->len : b.v.seq->len;
       for (i = 0; i < mn; i++) {
@@ -1061,21 +1119,16 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
       }
       if (a.v.seq->len != b.v.seq->len) return (a.v.seq->len < b.v.seq->len) ? -1 : 1;
       return 0;
+    case LEM_SET:
+      if (a.v.set == b.v.set) return 0;
+      return lem_set_cmp_nodes(a.v.set, b.v.set);
     case LEM_MAP:
       if (a.v.map == b.v.map) return 0;
-      mn = (a.v.map->len < b.v.map->len) ? a.v.map->len : b.v.map->len;
-      for (i = 0; i < mn; i++) {
-        c = lem_val_cmp(a.v.map->keys[i], b.v.map->keys[i]);
-        if (c != 0) return c;
-        c = lem_val_cmp(a.v.map->vals[i], b.v.map->vals[i]);
-        if (c != 0) return c;
-      }
-      if (a.v.map->len != b.v.map->len) return (a.v.map->len < b.v.map->len) ? -1 : 1;
-      return 0;
+      return lem_map_cmp_nodes(a.v.map, b.v.map);
     case LEM_REC:
       if (a.v.rec == b.v.rec) return 0;
       if (a.v.rec->type_sym != b.v.rec->type_sym) {
-        return strcmp(lem_sym_str(a.v.rec->type_sym), lem_sym_str(b.v.rec->type_sym));
+        return lem_sym_cmp_id(a.v.rec->type_sym, b.v.rec->type_sym);
       }
       for (i = 0; i < a.v.rec->nfields; i++) {
         LemVal bv = lem_rec_get(b, a.v.rec->fnames[i]);
@@ -1086,7 +1139,7 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
     case LEM_ENUM:
       if (a.v.en == b.v.en) return 0;
       if (a.v.en->var_sym != b.v.en->var_sym) {
-        return strcmp(lem_sym_str(a.v.en->var_sym), lem_sym_str(b.v.en->var_sym));
+        return lem_sym_cmp_id(a.v.en->var_sym, b.v.en->var_sym);
       }
       mn = (a.v.en->nargs < b.v.en->nargs) ? a.v.en->nargs : b.v.en->nargs;
       for (i = 0; i < mn; i++) {
@@ -1104,8 +1157,21 @@ static inline int lem_val_cmp(LemVal a, LemVal b) {
 static inline int lem_val_eq(LemVal a, LemVal b) {
   if (a.tag != b.tag) return 0;
   if (a.tag == LEM_SYM) return a.v.sym == b.v.sym;
-  if (a.tag == LEM_LIST || a.tag == LEM_SET || a.tag == LEM_TUPLE) {
+  if (a.tag == LEM_LIST || a.tag == LEM_TUPLE) {
+    if (a.v.seq == b.v.seq) return 1;
     if (a.v.seq->len != b.v.seq->len) return 0;
+  } else if (a.tag == LEM_SET) {
+    uint32_t sa, sb;
+    if (a.v.set == b.v.set) return 1;
+    sa = a.v.set ? a.v.set->size : 0u;
+    sb = b.v.set ? b.v.set->size : 0u;
+    if (sa != sb) return 0;
+  } else if (a.tag == LEM_MAP) {
+    uint32_t sa, sb;
+    if (a.v.map == b.v.map) return 1;
+    sa = a.v.map ? a.v.map->size : 0u;
+    sb = b.v.map ? b.v.map->size : 0u;
+    if (sa != sb) return 0;
   }
   return lem_val_cmp(a, b) == 0;
 }
@@ -1217,7 +1283,18 @@ static inline LemVal lem_list_slice(LemVal xs, LemVal lo_v, LemVal hi_v) {
   if (lo > n) lo = n;
   if (hi > n) hi = n;
   if (hi <= lo) return lem_mk_list(0u, NULL);
-  return lem_mk_list(hi - lo, xs.v.seq->items + lo);
+  xs.v.seq->append_capacity = 0u;
+  {
+    LemVal r;
+    LemSeq *sq = (LemSeq *)lem_alloc(sizeof(LemSeq));
+    sq->len = hi - lo;
+    sq->append_capacity = 0u;
+    sq->items = xs.v.seq->items + lo;
+    memset(&r, 0, sizeof(r));
+    r.tag = LEM_LIST;
+    r.v.seq = sq;
+    return r;
+  }
 }
 
 static inline LemVal lem_list_range(LemVal n_v) {
@@ -1296,16 +1373,13 @@ static inline LemVal lem_list_any(LemVal xs, LemVal fn) {
 }
 
 static inline int lem_in_bool(LemVal elem, LemVal coll) {
-  size_t i, lo, hi;
+  size_t i;
   if (coll.tag == LEM_SET) {
-    lo = 0;
-    hi = coll.v.seq->len;
-    while (lo < hi) {
-      size_t mid = lo + (hi - lo) / 2u;
-      int c = lem_val_cmp(elem, coll.v.seq->items[mid]);
+    const LemSetNode *cur = coll.v.set;
+    while (cur) {
+      int c = lem_val_cmp(elem, cur->key);
       if (c == 0) return 1;
-      if (c < 0) hi = mid;
-      else lo = mid + 1u;
+      cur = (c < 0) ? cur->left : cur->right;
     }
     return 0;
   }
@@ -1317,70 +1391,272 @@ static inline int lem_in_bool(LemVal elem, LemVal coll) {
   return 0;
 }
 
-static inline LemVal lem_set_empty(void) {
-  return lem_mk_seq(LEM_SET, 0u, NULL);
+static inline uint32_t lem_set_h(const LemSetNode *n) {
+  return n ? n->height : 0u;
 }
 
-static inline LemVal lem_set_insert(LemVal s, LemVal x) {
-  size_t n = s.v.seq->len, lo = 0, hi = n;
-  LemVal r;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2u;
-    int c = lem_val_cmp(x, s.v.seq->items[mid]);
-    if (c == 0) return s;
-    if (c < 0) hi = mid;
-    else lo = mid + 1u;
+static inline uint32_t lem_set_sz(const LemSetNode *n) {
+  return n ? n->size : 0u;
+}
+
+static inline LemSetNode *lem_set_mk(LemVal k, LemSetNode *l, LemSetNode *r) {
+  LemSetNode *n = (LemSetNode *)lem_alloc(sizeof(LemSetNode));
+  uint32_t hl = lem_set_h(l), hr = lem_set_h(r);
+  n->key = k;
+  n->left = l;
+  n->right = r;
+  n->height = 1u + (hl > hr ? hl : hr);
+  n->size = 1u + lem_set_sz(l) + lem_set_sz(r);
+  return n;
+}
+
+static inline LemSetNode *lem_set_balance(LemVal k, LemSetNode *l, LemSetNode *r) {
+  uint32_t hl = lem_set_h(l), hr = lem_set_h(r);
+  if (hl > hr + 1u) {
+    if (lem_set_h(l->left) >= lem_set_h(l->right)) {
+      return lem_set_mk(l->key, l->left, lem_set_mk(k, l->right, r));
+    } else {
+      LemSetNode *lr = l->right;
+      return lem_set_mk(lr->key, lem_set_mk(l->key, l->left, lr->left),
+                        lem_set_mk(k, lr->right, r));
+    }
   }
-  r = lem_mk_seq(LEM_SET, n + 1u, NULL);
-  if (lo > 0) memcpy(r.v.seq->items, s.v.seq->items, lo * sizeof(LemVal));
-  r.v.seq->items[lo] = x;
-  if (lo < n) memcpy(r.v.seq->items + lo + 1u, s.v.seq->items + lo, (n - lo) * sizeof(LemVal));
+  if (hr > hl + 1u) {
+    if (lem_set_h(r->right) >= lem_set_h(r->left)) {
+      return lem_set_mk(r->key, lem_set_mk(k, l, r->left), r->right);
+    } else {
+      LemSetNode *rl = r->left;
+      return lem_set_mk(rl->key, lem_set_mk(k, l, rl->left),
+                        lem_set_mk(r->key, rl->right, r->right));
+    }
+  }
+  return lem_set_mk(k, l, r);
+}
+
+static inline LemSetNode *lem_set_node_insert(LemSetNode *n, LemVal k, int *inserted) {
+  int c;
+  if (!n) {
+    *inserted = 1;
+    return lem_set_mk(k, NULL, NULL);
+  }
+  c = lem_val_cmp(k, n->key);
+  if (c == 0) {
+    *inserted = 0;
+    return n;
+  }
+  if (c < 0) {
+    LemSetNode *nl = lem_set_node_insert(n->left, k, inserted);
+    if (!*inserted) return n;
+    return lem_set_balance(n->key, nl, n->right);
+  } else {
+    LemSetNode *nr = lem_set_node_insert(n->right, k, inserted);
+    if (!*inserted) return n;
+    return lem_set_balance(n->key, n->left, nr);
+  }
+}
+
+static inline LemSetNode *lem_set_from_sorted(const LemVal *items, size_t lo, size_t hi) {
+  size_t mid;
+  if (lo >= hi) return NULL;
+  mid = lo + (hi - lo) / 2u;
+  return lem_set_mk(items[mid],
+                    lem_set_from_sorted(items, lo, mid),
+                    lem_set_from_sorted(items, mid + 1u, hi));
+}
+
+static inline LemVal lem_mk_set_node(LemSetNode *root) {
+  LemVal r;
+  memset(&r, 0, sizeof(r));
+  r.tag = LEM_SET;
+  r.v.set = root;
   return r;
 }
 
+static inline LemVal lem_set_empty(void) {
+  return lem_mk_set_node(NULL);
+}
+
+static inline LemVal lem_set_insert(LemVal s, LemVal x) {
+  int inserted = 0;
+  LemSetNode *nr = lem_set_node_insert(s.v.set, x, &inserted);
+  if (!inserted) return s;
+  return lem_mk_set_node(nr);
+}
+
 static inline LemVal lem_set_singleton(LemVal x) {
-  return lem_mk_seq(LEM_SET, 1u, &x);
+  return lem_mk_set_node(lem_set_mk(x, NULL, NULL));
 }
 
 static inline LemVal lem_set_of_list(LemVal xs) {
   size_t i;
-  LemVal s = lem_set_empty();
+  LemSetNode *root = NULL;
   for (i = 0; i < xs.v.seq->len; i++) {
-    s = lem_set_insert(s, xs.v.seq->items[i]);
+    int inserted = 0;
+    root = lem_set_node_insert(root, xs.v.seq->items[i], &inserted);
   }
-  return s;
+  return lem_mk_set_node(root);
 }
 
 static inline LemVal lem_set_union(LemVal a, LemVal b) {
-  size_t i;
-  LemVal s = a;
-  for (i = 0; i < b.v.seq->len; i++) {
-    s = lem_set_insert(s, b.v.seq->items[i]);
+  LemSetNode *dst, *src;
+  const LemSetNode *stk[64];
+  size_t top = 0;
+  if (a.v.set == b.v.set) return a;
+  if (!a.v.set) return b;
+  if (!b.v.set) return a;
+  if (a.v.set->size >= b.v.set->size) {
+    dst = a.v.set;
+    src = b.v.set;
+  } else {
+    dst = b.v.set;
+    src = a.v.set;
   }
-  return s;
+  stk[top++] = src;
+  while (top > 0) {
+    const LemSetNode *cur = stk[--top];
+    int inserted = 0;
+    dst = lem_set_node_insert(dst, cur->key, &inserted);
+    if (cur->right) stk[top++] = cur->right;
+    if (cur->left) stk[top++] = cur->left;
+  }
+  return lem_mk_set_node(dst);
 }
 
 static inline LemVal lem_set_intersect(LemVal a, LemVal b) {
-  size_t i, cnt = 0;
-  LemVal *tmp = (a.v.seq->len > 0) ? (LemVal *)lem_alloc(a.v.seq->len * sizeof(LemVal)) : NULL;
-  for (i = 0; i < a.v.seq->len; i++) {
-    if (lem_in_bool(a.v.seq->items[i], b)) {
-      tmp[cnt++] = a.v.seq->items[i];
+  const LemSetNode *sa[64], *sb[64];
+  const LemSetNode *ca, *cb;
+  size_t ta = 0, tb = 0, cnt = 0, cap;
+  LemVal *tmp;
+  if (a.v.set == b.v.set) return a;
+  if (!a.v.set || !b.v.set) return lem_set_empty();
+  cap = (a.v.set->size < b.v.set->size) ? a.v.set->size : b.v.set->size;
+  tmp = (LemVal *)lem_alloc(cap * sizeof(LemVal));
+  ca = a.v.set;
+  cb = b.v.set;
+  for (;;) {
+    while (ca) { sa[ta++] = ca; ca = ca->left; }
+    while (cb) { sb[tb++] = cb; cb = cb->left; }
+    if (ta == 0 || tb == 0) break;
+    {
+      const LemSetNode *na = sa[ta - 1u];
+      const LemSetNode *nb = sb[tb - 1u];
+      int c = lem_val_cmp(na->key, nb->key);
+      if (c == 0) {
+        tmp[cnt++] = na->key;
+        ta--;
+        tb--;
+        ca = na->right;
+        cb = nb->right;
+      } else if (c < 0) {
+        ta--;
+        ca = na->right;
+      } else {
+        tb--;
+        cb = nb->right;
+      }
     }
   }
-  return lem_mk_seq(LEM_SET, cnt, tmp);
+  return lem_mk_set_node(lem_set_from_sorted(tmp, 0u, cnt));
+}
+
+static inline uint32_t lem_map_h(const LemMapData *n) {
+  return n ? n->height : 0u;
+}
+
+static inline uint32_t lem_map_sz(const LemMapData *n) {
+  return n ? n->size : 0u;
+}
+
+static inline LemMapData *lem_map_mk(LemVal k, LemVal v, LemMapData *l, LemMapData *r) {
+  LemMapData *n = (LemMapData *)lem_alloc(sizeof(LemMapData));
+  uint32_t hl = lem_map_h(l), hr = lem_map_h(r);
+  n->key = k;
+  n->val = v;
+  n->left = l;
+  n->right = r;
+  n->height = 1u + (hl > hr ? hl : hr);
+  n->size = 1u + lem_map_sz(l) + lem_map_sz(r);
+  return n;
+}
+
+static inline LemMapData *lem_map_balance(LemVal k, LemVal v, LemMapData *l, LemMapData *r) {
+  uint32_t hl = lem_map_h(l), hr = lem_map_h(r);
+  if (hl > hr + 1u) {
+    if (lem_map_h(l->left) >= lem_map_h(l->right)) {
+      return lem_map_mk(l->key, l->val, l->left, lem_map_mk(k, v, l->right, r));
+    } else {
+      LemMapData *lr = l->right;
+      return lem_map_mk(lr->key, lr->val, lem_map_mk(l->key, l->val, l->left, lr->left),
+                        lem_map_mk(k, v, lr->right, r));
+    }
+  }
+  if (hr > hl + 1u) {
+    if (lem_map_h(r->right) >= lem_map_h(r->left)) {
+      return lem_map_mk(r->key, r->val, lem_map_mk(k, v, l, r->left), r->right);
+    } else {
+      LemMapData *rl = r->left;
+      return lem_map_mk(rl->key, rl->val, lem_map_mk(k, v, l, rl->left),
+                        lem_map_mk(r->key, r->val, rl->right, r->right));
+    }
+  }
+  return lem_map_mk(k, v, l, r);
+}
+
+static inline LemMapData *lem_map_node_insert(LemMapData *n, LemVal k, LemVal v) {
+  int c;
+  if (!n) return lem_map_mk(k, v, NULL, NULL);
+  c = lem_val_cmp(k, n->key);
+  if (c == 0) return lem_map_mk(k, v, n->left, n->right);
+  if (c < 0) return lem_map_balance(n->key, n->val, lem_map_node_insert(n->left, k, v), n->right);
+  return lem_map_balance(n->key, n->val, n->left, lem_map_node_insert(n->right, k, v));
+}
+
+static inline LemMapData *lem_map_node_remove_min(LemMapData *n, LemVal *out_k, LemVal *out_v) {
+  if (!n->left) {
+    *out_k = n->key;
+    *out_v = n->val;
+    return n->right;
+  }
+  return lem_map_balance(n->key, n->val, lem_map_node_remove_min(n->left, out_k, out_v), n->right);
+}
+
+static inline LemMapData *lem_map_node_remove(LemMapData *n, LemVal k, int *removed) {
+  int c;
+  if (!n) {
+    *removed = 0;
+    return NULL;
+  }
+  c = lem_val_cmp(k, n->key);
+  if (c < 0) {
+    LemMapData *nl = lem_map_node_remove(n->left, k, removed);
+    if (!*removed) return n;
+    return lem_map_balance(n->key, n->val, nl, n->right);
+  }
+  if (c > 0) {
+    LemMapData *nr = lem_map_node_remove(n->right, k, removed);
+    if (!*removed) return n;
+    return lem_map_balance(n->key, n->val, n->left, nr);
+  }
+  *removed = 1;
+  if (!n->left) return n->right;
+  if (!n->right) return n->left;
+  {
+    LemVal mk, mv;
+    LemMapData *nr = lem_map_node_remove_min(n->right, &mk, &mv);
+    return lem_map_balance(mk, mv, n->left, nr);
+  }
+}
+
+static inline LemVal lem_mk_map_node(LemMapData *root) {
+  LemVal r;
+  memset(&r, 0, sizeof(r));
+  r.tag = LEM_MAP;
+  r.v.map = root;
+  return r;
 }
 
 static inline LemVal lem_map_empty(void) {
-  LemVal r;
-  LemMapData *m = (LemMapData *)lem_alloc(sizeof(LemMapData));
-  m->len = 0;
-  m->keys = NULL;
-  m->vals = NULL;
-  memset(&r, 0, sizeof(r));
-  r.tag = LEM_MAP;
-  r.v.map = m;
-  return r;
+  return lem_mk_map_node(NULL);
 }
 
 static inline LemVal lem_mk_none(void) {
@@ -1392,100 +1668,34 @@ static inline LemVal lem_mk_some(LemVal v) {
 }
 
 static inline LemVal lem_map_lookup(LemVal m, LemVal k) {
-  size_t lo = 0, hi = m.v.map->len;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2u;
-    int c = lem_val_cmp(k, m.v.map->keys[mid]);
-    if (c == 0) return lem_mk_some(m.v.map->vals[mid]);
-    if (c < 0) hi = mid;
-    else lo = mid + 1u;
+  const LemMapData *cur = m.v.map;
+  while (cur) {
+    int c = lem_val_cmp(k, cur->key);
+    if (c == 0) return lem_mk_some(cur->val);
+    cur = (c < 0) ? cur->left : cur->right;
   }
   return lem_mk_none();
 }
 
 static inline LemVal lem_map_contains(LemVal m, LemVal k) {
-  size_t lo = 0, hi = m.v.map->len;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2u;
-    int c = lem_val_cmp(k, m.v.map->keys[mid]);
+  const LemMapData *cur = m.v.map;
+  while (cur) {
+    int c = lem_val_cmp(k, cur->key);
     if (c == 0) return lem_mk_bool(1);
-    if (c < 0) hi = mid;
-    else lo = mid + 1u;
+    cur = (c < 0) ? cur->left : cur->right;
   }
   return lem_mk_bool(0);
 }
 
 static inline LemVal lem_map_insert(LemVal m, LemVal k, LemVal v) {
-  size_t n = m.v.map->len, lo = 0, hi = n;
-  LemVal r;
-  LemMapData *nm = (LemMapData *)lem_alloc(sizeof(LemMapData));
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2u;
-    int c = lem_val_cmp(k, m.v.map->keys[mid]);
-    if (c == 0) {
-      nm->len = n;
-      nm->keys = (LemVal *)lem_alloc(n * sizeof(LemVal));
-      nm->vals = (LemVal *)lem_alloc(n * sizeof(LemVal));
-      memcpy(nm->keys, m.v.map->keys, n * sizeof(LemVal));
-      memcpy(nm->vals, m.v.map->vals, n * sizeof(LemVal));
-      nm->vals[mid] = v;
-      memset(&r, 0, sizeof(r));
-      r.tag = LEM_MAP;
-      r.v.map = nm;
-      return r;
-    }
-    if (c < 0) hi = mid;
-    else lo = mid + 1u;
-  }
-  nm->len = n + 1u;
-  nm->keys = (LemVal *)lem_alloc((n + 1u) * sizeof(LemVal));
-  nm->vals = (LemVal *)lem_alloc((n + 1u) * sizeof(LemVal));
-  if (lo > 0) {
-    memcpy(nm->keys, m.v.map->keys, lo * sizeof(LemVal));
-    memcpy(nm->vals, m.v.map->vals, lo * sizeof(LemVal));
-  }
-  nm->keys[lo] = k;
-  nm->vals[lo] = v;
-  if (lo < n) {
-    memcpy(nm->keys + lo + 1u, m.v.map->keys + lo, (n - lo) * sizeof(LemVal));
-    memcpy(nm->vals + lo + 1u, m.v.map->vals + lo, (n - lo) * sizeof(LemVal));
-  }
-  memset(&r, 0, sizeof(r));
-  r.tag = LEM_MAP;
-  r.v.map = nm;
-  return r;
+  return lem_mk_map_node(lem_map_node_insert(m.v.map, k, v));
 }
 
 static inline LemVal lem_map_remove(LemVal m, LemVal k) {
-  size_t n = m.v.map->len, lo = 0, hi = n;
-  LemVal r;
-  LemMapData *nm;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2u;
-    int c = lem_val_cmp(k, m.v.map->keys[mid]);
-    if (c == 0) {
-      if (n == 1u) return lem_map_empty();
-      nm = (LemMapData *)lem_alloc(sizeof(LemMapData));
-      nm->len = n - 1u;
-      nm->keys = (LemVal *)lem_alloc((n - 1u) * sizeof(LemVal));
-      nm->vals = (LemVal *)lem_alloc((n - 1u) * sizeof(LemVal));
-      if (mid > 0) {
-        memcpy(nm->keys, m.v.map->keys, mid * sizeof(LemVal));
-        memcpy(nm->vals, m.v.map->vals, mid * sizeof(LemVal));
-      }
-      if (mid + 1u < n) {
-        memcpy(nm->keys + mid, m.v.map->keys + mid + 1u, (n - mid - 1u) * sizeof(LemVal));
-        memcpy(nm->vals + mid, m.v.map->vals + mid + 1u, (n - mid - 1u) * sizeof(LemVal));
-      }
-      memset(&r, 0, sizeof(r));
-      r.tag = LEM_MAP;
-      r.v.map = nm;
-      return r;
-    }
-    if (c < 0) hi = mid;
-    else lo = mid + 1u;
-  }
-  return m;
+  int removed = 0;
+  LemMapData *nr = lem_map_node_remove(m.v.map, k, &removed);
+  if (!removed) return m;
+  return lem_mk_map_node(nr);
 }
 
 /* ---- Lexical capability handler frame stack ---- */

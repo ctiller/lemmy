@@ -215,20 +215,12 @@ for tc in "l:STATUS: Stuck(bad_open_len)" "f:STATUS: Stuck(bad_open_flags)" "n:S
   test "$got_err" = "$want"
 done
 
-# Helper to compile lowered Core + wrapper main and check exit status.
-run_core_with_main() {
+# Helper to compile lowered Core (with auto-emitted export "main") and check exit status.
+run_core() {
   core_file=$1
   expected=$2
-  cat "$core_file" > "$tmp/run.core"
-  cat >> "$tmp/run.core" <<'EOF'
-export "main" fn @main() → (i32) {
-e:
-  %r = call @entry()
-  ret(%r)
-}
-EOF
-  ./build/lemmy0-tables "$tmp/run.core" -o "$tmp/run.c"
-  ${CC:-cc} -std=c99 -pedantic -Wall -Wextra -Werror -O0 -I. \
+  ./build/lemmy0-tables "$core_file" -o "$tmp/run.c"
+  ${CC:-cc} -std=c99 -pedantic -Wall -Wextra -Werror -O0 -DLEM_FS -I. \
     "$tmp/run.c" build/lemmyi_gen.o -o "$tmp/run"
   set +e
   "$tmp/run"
@@ -241,7 +233,7 @@ EOF
 cat > "$tmp/single.lemmy" <<'EOF'
 enum Choice { Left, Right() }
 type Pair { a : i32, c : Choice }
-shell @entry() → i32 {
+shell @main() → Int {
   var p = Pair { a := 19, c := Choice.Left }
   p.a += 23
   return match p.c { Choice.Left ⇒ p.a, Choice.Right() ⇒ 0 }
@@ -250,12 +242,12 @@ EOF
 ./build/lemmy2 "$tmp/single.lemmy" -o "$tmp/single.core"
 ./build/lemmy2 "$tmp/single.lemmy" > "$tmp/single_stdout.core"
 cmp "$tmp/single.core" "$tmp/single_stdout.core"
-run_core_with_main "$tmp/single.core" 42
+run_core "$tmp/single.core" 42
 
 # 3. Multi-file CLI compilation with cross-file references.
 cat > "$tmp/m1.lemmy" <<'EOF'
 type Box { v : i32 }
-shell @entry() → i32 {
+shell @main() → Int {
   let b = @make_box(19)
   return b.v + 23
 }
@@ -266,7 +258,7 @@ shell @make_box(x : i32) → Box {
 }
 EOF
 ./build/lemmy2 "$tmp/m1.lemmy" "$tmp/m2.lemmy" -o "$tmp/multi.core"
-run_core_with_main "$tmp/multi.core" 42
+run_core "$tmp/multi.core" 42
 
 # 4. Diamond DAG include with relative subdirectory and .. normalization.
 mkdir -p "$tmp/dag/shared" "$tmp/dag/sub"
@@ -291,7 +283,7 @@ EOF
 cat > "$tmp/dag/root.lemmy" <<'EOF'
 include "sub/a.lemmy"
 include "sub/b.lemmy"
-shell @entry() → i32 {
+shell @main() → Int {
   let c0 = Counter { n := 0 }
   let c1 = @step_a(c0)
   let c2 = @step_b(c1)
@@ -299,16 +291,16 @@ shell @entry() → i32 {
 }
 EOF
 ./build/lemmy2 "$tmp/dag/root.lemmy" -o "$tmp/dag.core"
-run_core_with_main "$tmp/dag.core" 42
+run_core "$tmp/dag.core" 42
 
 # 5. Include cycle rejection leaves no output file.
 cat > "$tmp/cyc_a.lemmy" <<'EOF'
 include "cyc_b.lemmy"
-shell @fa() → i32 { return 1 }
+shell @fa() → Int { return 1 }
 EOF
 cat > "$tmp/cyc_b.lemmy" <<'EOF'
 include "cyc_a.lemmy"
-shell @fb() → i32 { return 2 }
+shell @fb() → Int { return 2 }
 EOF
 if ./build/lemmy2 "$tmp/cyc_a.lemmy" -o "$tmp/cyc.core" 2>/dev/null; then
   echo 'include cycle unexpectedly succeeded' >&2
@@ -316,37 +308,35 @@ if ./build/lemmy2 "$tmp/cyc_a.lemmy" -o "$tmp/cyc.core" 2>/dev/null; then
 fi
 test ! -e "$tmp/cyc.core"
 
-# 6. Missing file and semantic error leave no output file.
+# 6. Missing file and Bootstrap-Lemmy semantic error (user form) leave no output file.
 if ./build/lemmy2 "$tmp/does_not_exist.lemmy" -o "$tmp/missing.core" 2>/dev/null; then
   echo 'missing file unexpectedly succeeded' >&2
   exit 1
 fi
 test ! -e "$tmp/missing.core"
 
-cat > "$tmp/ill_typed.lemmy" <<'EOF'
-shell @entry(x : i32) → i8 { return x }
+cat > "$tmp/user_form.lemmy" <<'EOF'
+form bad_form (x : Expr) : Elab Expr := x
+def main() → Int { 0 }
 EOF
 set +e
-./build/lemmy2 "$tmp/ill_typed.lemmy" -o "$tmp/ill.core" 2>/dev/null
+./build/lemmy2 "$tmp/user_form.lemmy" -o "$tmp/user_form.core" 2>/dev/null
 rc=$?
 set -e
 test "$rc" -eq 7
-test ! -e "$tmp/ill.core"
+test ! -e "$tmp/user_form.core"
 
-# 7. Target pointer width flag affects iptr range checks.
+# 7. Target pointer width flag selects 64-bit vs 32-bit Core lowering.
 cat > "$tmp/ptrw.lemmy" <<'EOF'
-shell @big() → iptr { return 4294967296 }
+def main() → Int { 42 }
 EOF
 ./build/lemmy2 --ptr-width=64 "$tmp/ptrw.lemmy" -o "$tmp/ptrw64.core"
-set +e
-./build/lemmy2 --ptr-width=32 "$tmp/ptrw.lemmy" -o "$tmp/ptrw32.core" 2>/dev/null
-rc=$?
-set -e
-test "$rc" -eq 7
-test ! -e "$tmp/ptrw32.core"
+run_core "$tmp/ptrw64.core" 42
+./build/lemmy2 --ptr-width=32 "$tmp/ptrw.lemmy" -o "$tmp/ptrw32.core"
+grep -q 'zext iptr' "$tmp/ptrw32.core"
 
 # 8. CLI flag validation and -- literal file path.
-for bad in "" "--unknown" "-o" "-o a -o b $tmp/single.lemmy"; do
+for bad in "" "--unknown" "-o" "-o a -o b $tmp/single.lemmy" "--verify-evidence"; do
   set +e
   # shellcheck disable=SC2086
   ./build/lemmy2 $bad 2>/dev/null
@@ -358,9 +348,9 @@ cp "$tmp/single.lemmy" "$tmp/-dash.lemmy"
 (cd "$tmp" && "$root/build/lemmy2" -o "$tmp/dash.core" -- -dash.lemmy)
 cmp "$tmp/single.core" "$tmp/dash.core"
 
-# 9. Empty input file produces empty output cleanly.
+# 9. Empty input file with --no-auto-main produces empty output cleanly.
 : > "$tmp/empty.lemmy"
-./build/lemmy2 "$tmp/empty.lemmy" -o "$tmp/empty.core"
+./build/lemmy2 --no-auto-main "$tmp/empty.lemmy" -o "$tmp/empty.core"
 test ! -s "$tmp/empty.core"
 
 # 10. Input larger than 1 MiB (no fixed test-adapter 1 MiB cap).
@@ -370,13 +360,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
   mv "$tmp/pad2.txt" "$tmp/pad.txt"
 done
 {
-  printf 'shell @entry() → i32 {\n'
+  printf 'shell @main() → Int {\n'
   cat "$tmp/pad.txt"
   printf '  return 42\n}\n'
 } > "$tmp/large.lemmy"
 test "$(wc -c < "$tmp/large.lemmy")" -gt 1048576
 ./build/lemmy2 "$tmp/large.lemmy" -o "$tmp/large.core"
-run_core_with_main "$tmp/large.core" 42
+run_core "$tmp/large.core" 42
 
 # 11. Dynamic c99_fns growth (>512 functions) exercised via indirect call.
 {
@@ -412,39 +402,39 @@ test ! -e "$tmp/dir.core"
 
 cat > "$tmp/comment_inc.lemmy" <<'EOF'
 ; include "does_not_exist.lemmy"
-shell @entry() → i32 {
+shell @main() → Int {
   return 42
 }
 EOF
 ./build/lemmy2 "$tmp/comment_inc.lemmy" -o "$tmp/comment_inc.core"
-run_core_with_main "$tmp/comment_inc.core" 42
+run_core "$tmp/comment_inc.core" 42
 
 # 13. Multi-declaration real-code scaling (200 shells + record, ~4k+ tokens).
 {
-  printf 'type Step { v : i32 }\n'
-  printf 'shell @step0(x : i32) → i32 {\n  return x + 1\n}\n'
+  printf 'type Step { v : Int }\n'
+  printf 'shell @step0(x : Int) → Int {\n  return x + 1\n}\n'
   i=1
   while [ "$i" -lt 200 ]; do
     prev=$((i - 1))
-    printf 'shell @step%d(x : i32) → i32 {\n  let t = @step%d(x)\n  return t + 1\n}\n' "$i" "$prev"
+    printf 'shell @step%d(x : Int) → Int {\n  let t = @step%d(x)\n  return t + 1\n}\n' "$i" "$prev"
     i=$((i + 1))
   done
-  printf 'shell @entry() → i32 {\n  var s = Step { v := 0 }\n  s.v = @step199(s.v)\n  return s.v\n}\n'
+  printf 'shell @main() → Int {\n  var s = Step { v := 0 }\n  s.v = @step199(s.v)\n  return s.v\n}\n'
 } > "$tmp/many_decls.lemmy"
 ./build/lemmy2 "$tmp/many_decls.lemmy" -o "$tmp/many_decls.core"
-run_core_with_main "$tmp/many_decls.core" 200
+run_core "$tmp/many_decls.core" 200
 
 # 14. Anchored/commented include, EOF include without trailing LF, identifier prefix, bad escape.
 cat > "$tmp/inc_edge_leaf.lemmy" <<'EOF'
-type include_box { v : i32 }
+type include_box { v : Int }
 EOF
-printf '⚓docs/SPEC.md#top include "inc_edge_leaf.lemmy" ⚓end ; note\nshell @entry() → i32 {\n  let b = include_box { v := 42 }\n  return b.v\n}\n' > "$tmp/inc_edge_root.lemmy"
+printf '⚓docs/SPEC.md#top include "inc_edge_leaf.lemmy" ⚓end ; note\nshell @main() → Int {\n  let b = include_box { v := 42 }\n  return b.v\n}\n' > "$tmp/inc_edge_root.lemmy"
 ./build/lemmy2 "$tmp/inc_edge_root.lemmy" -o "$tmp/inc_edge.core"
-run_core_with_main "$tmp/inc_edge.core" 42
+run_core "$tmp/inc_edge.core" 42
 
-printf 'shell @entry() → i32 { return 42 }\ninclude "inc_edge_leaf.lemmy"' > "$tmp/inc_eof.lemmy"
+printf 'shell @main() → Int { return 42 }\ninclude "inc_edge_leaf.lemmy"' > "$tmp/inc_eof.lemmy"
 ./build/lemmy2 "$tmp/inc_eof.lemmy" -o "$tmp/inc_eof.core"
-run_core_with_main "$tmp/inc_eof.core" 42
+run_core "$tmp/inc_eof.core" 42
 
 printf 'include "bad\\q.lemmy"\n' > "$tmp/inc_bad_esc.lemmy"
 set +e
@@ -453,5 +443,63 @@ rc=$?
 set -e
 test "$rc" -eq 1
 test ! -e "$tmp/inc_bad_esc.core"
+
+# 15. --check-demands flag lowers executable demands (passing exit 0, failing exit 1).
+cat > "$tmp/dmd_ok.lemmy" <<'EOF'
+def sq(x : Int) → Int { x * x }
+demand sq(6) == 36 needs proved
+EOF
+./build/lemmy2 --check-demands "$tmp/dmd_ok.lemmy" -o "$tmp/dmd_ok.core"
+run_core "$tmp/dmd_ok.core" 0
+
+cat > "$tmp/dmd_fail.lemmy" <<'EOF'
+demand 1 + 1 == 3 needs proved
+EOF
+./build/lemmy2 --check-demands "$tmp/dmd_fail.lemmy" -o "$tmp/dmd_fail.core"
+run_core "$tmp/dmd_fail.core" 1
+
+# 16. --verify-evidence and --proved-only via embedded Stage-2 CIC kernel.
+# Build a valid 96-byte LMEV v1 Fuzz record (kind=2, flags=0, samples=100, draws=100).
+python3 - "$tmp/fuzz.lmev" "$tmp/bad.lmev" <<'PY'
+import struct, sys
+fuzz = b"LMEV" + struct.pack("<BBH", 1, 2, 0) + (b"\x11" * 32) + (b"\x22" * 32) + struct.pack("<QQQ", 12345, 100, 100)
+open(sys.argv[1], "wb").write(fuzz)
+open(sys.argv[2], "wb").write(b"LMEV\x01\x01\x00\x00BAD")
+PY
+./build/lemmy2 --verify-evidence "$tmp/fuzz.lmev"
+set +e
+./build/lemmy2 --verify-evidence "$tmp/fuzz.lmev" --proved-only 2>/dev/null
+rc=$?
+set -e
+test "$rc" -eq 8
+set +e
+./build/lemmy2 --verify-evidence "$tmp/bad.lmev" "$tmp/single.lemmy" -o "$tmp/ev_fail.core" 2>/dev/null
+rc=$?
+set -e
+test "$rc" -eq 8
+test ! -e "$tmp/ev_fail.core"
+
+# 17. Multi-return Core calls (>16 results + repeated multi-return calls) exercise dynamic FcSymTable growth.
+python3 - "$tmp/multi_ret.core" <<'PY'
+import sys
+n = 20
+rets_t = ", ".join(["i32"] * n)
+rets_v = ", ".join(str(i + 1) for i in range(n))
+dsts = ", ".join(f"%r{i}" for i in range(n))
+lines = [
+    f"fn @ret20() → ({rets_t}) {{",
+    "entry:",
+    f"  ret({rets_v})",
+    "}",
+    'export "main" fn @main() → (i32) {',
+    "entry:",
+    f"  {dsts} = call @ret20()",
+    "  %s0 = add i32 %r0, %r19",
+    "  ret(%s0)",
+    "}",
+]
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+run_core "$tmp/multi_ret.core" 21
 
 echo 'Stage-2 filesystem checks passed.'

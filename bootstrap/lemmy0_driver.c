@@ -5030,12 +5030,16 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     fprintf(fp, ";\n");
   }
 
+  NativeProgIndex nidx;
+  native_index_init(&nidx, prog, pw);
+
   fputs("#if !defined(LEM_PTHREADS) && !defined(LEM_BOXED_CORE)\n", fp);
   for (i = 0; i < fns.v.seq->len; i++) {
     LemVal f = fns.v.seq->items[i];
-    if (native_function(f, prog, pw)) {
+    uint32_t fsym = lem_rec_get(f, lem_intern_sym("name")).v.sym;
+    if (native_index_is_native(&nidx, fsym)) {
       fputs("static void nfn_", fp);
-      emit_c_ident(fp, lem_sym_str(lem_rec_get(f, lem_intern_sym("name")).v.sym));
+      emit_c_ident(fp, lem_sym_str(fsym));
       fputs("(const uint64_t *, uint64_t *);\n", fp);
     }
   }
@@ -5186,10 +5190,10 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     LemVal ps = lem_rec_get(f, lem_intern_sym("params"));
     LemVal blks = lem_rec_get(f, lem_intern_sym("blocks"));
 
-    int native = native_function(f, prog, pw);
+    int native = native_index_is_native(&nidx, lem_rec_get(f, lem_intern_sym("name")).v.sym);
     if (native) {
       fputs("#if !defined(LEM_PTHREADS) && !defined(LEM_BOXED_CORE)\n", fp);
-      emit_native_function(fp, f, prog, pw);
+      emit_native_function(fp, f, &nidx, pw);
       fputs("#else\n", fp);
     }
     fprintf(fp, "static void cfn_");
@@ -6101,6 +6105,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     fprintf(fp, "}\n#endif\n");
   }
 
+  native_index_free(&nidx);
   fclose(fp);
   return 0;
 }
@@ -6560,6 +6565,7 @@ static LemVal gen_core_program(uint64_t pw) {
 #include "bootstrap/lemmy0_lowering_checks.h"
 #include "bootstrap/lemmy0_lex2_checks.h"
 #include "bootstrap/lemmy0_seed_checks.h"
+#include "bootstrap/lemmy0_fast_check.h"
 
 static LemVal run_c99_alloc_failure(LemVal tcfg, LemVal prog, int metadata) {
   const char *cc = getenv("CC");
@@ -6709,7 +6715,7 @@ int main(int argc, char **argv) {
   {
     LemVal tcfg = make_default_tcfg();
     LemVal prog = parse_core_program(in_core, 64u);
-    LemVal ok = lem_demand_fn_check_program(tcfg, prog);
+    LemVal ok = lem_fast_check_program(tcfg, prog);
     if (!ok.v.b) {
       fprintf(stderr, "lemmy0: check_program rejected %s\n", in_core);
       return 1;

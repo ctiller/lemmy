@@ -1453,9 +1453,8 @@ scalar fields, payload-free enums and other finite records. Records retain nomin
 when layouts match.
 `R{tag:=255,x:=42}` checks each field exactly once and emits `insertvalue`
 operations using declaration-order field indices. The accepted effect-free
-field expressions are evaluated before construction. Evaluation order for
-[effectful fields](../../docs/findings/record-field-evaluation-order.md) remains
-a specification decision.
+field expressions are evaluated left to right as written per
+[§5.1](../../docs/spec/05-proofs-and-evidence.md#51-the-pure-stratum-and-surface-proof-syntax).
 `r.x`, nested paths such as `r.child.value`, constructor projections, and
 explicitly grouped call projections such as
 `(@make()).x` emit `extractvalue`. Copies, whole-record assignments, parameters,
@@ -1490,13 +1489,12 @@ operators and ambiguous unqualified constructors.
 
 Functional updates (`{r with value := e}`) derive a new record of the base's
 exact nominal type. Unmentioned fields and earlier copies retain their values.
-The base and replacement expressions are each evaluated once; field names do
-not bind variables inside replacement expressions. Updates can be nested,
-projected, passed to calls, returned, or assigned across control flow. The base
-resolves before replacement-field type constraints are collected, using the
-existing expression continuation rows. Repeated names remain unsupported pending
-[initializer uniqueness](../../docs/findings/record-initializer-uniqueness.md);
-effectful update ordering shares the existing evaluation-order finding.
+The base and replacement expressions are each evaluated once in source order;
+field names do not bind variables inside replacement expressions. Updates can be
+nested, projected, passed to calls, returned, or assigned across control flow.
+The base resolves before replacement-field type constraints are collected, using
+the existing expression continuation rows. Repeated field names are rejected per
+[§5.1](../../docs/spec/05-proofs-and-evidence.md#51-the-pure-stratum-and-surface-proof-syntax).
 
 Assignments accept a mutable local or a named path (`r.child.value = e`),
 including replacement of a whole nested record. The pass extracts the path and
@@ -1691,24 +1689,30 @@ requests full allocation for capacity fields; the stream's
 1 MiB input bound and 100 ms CPU budget apply. The target remains
 20 ms. This byte-stream executable is a test adapter, not `lemmyc`.
 
-## Filesystem Stage-2 Driver (`build/lemmy2`)
+## Filesystem Stage-2 Driver (`build/lemmy2`) and Stage-3 Compiler (`build/lemmyk1`, `build/lemmyc1`)
 
-`io.lemmy1` and `driver.lemmy1` add a filesystem-facing `build/lemmy2` CLI
-(`make lemmy2` / `make build/lemmy2`) built with `-DLEM_FS`
+`bl-rt.lemmy1`, `bl-parse.lemmy1`, `bl-lower.lemmy1`, `kernel.lemmy1`,
+`io.lemmy1`, and `driver.lemmy1` assemble the filesystem-facing `build/lemmy2`
+CLI (`make lemmy2` / `make build/lemmy2`) built with `-DLEM_FS`
 (`bootstrap/lemmy0_fs.h`, a portable ISO C99 `stdio.h` descriptor table
 accepting `flags ∈ {0, 1, 2}` for `"rb"`/`"wb"`/`"ab"` with `mode == 0`;
-default oracle mode and `-DLEM_STDIO` are unchanged). `build/lemmy2` accepts input
-paths, `-o <file>`, `--ptr-width=32|64`, `--target=x86_64|aarch64|spirv|wgsl`,
-`--emit-core`, and `--`, expands top-level DAG `include "rel/path"` directives
-once per normalized path (rejecting cycles), keeps all stack slots outside
-loops, grows parser/forest/output buffers dynamically without a 1 MiB input cap,
-and writes output only after lowering succeeds. `lemmy0`'s emitted C99 function
-table (`c99_fns`) grows dynamically so compiled programs with more than 512
-functions work cleanly. `bootstrap/check/lemmy2-fs.sh` (`make check-lemmy2`)
-exercises `LEM_FS`, multi-file compilation, DAG includes, cycles, errors,
-pointer widths, empty inputs, >1 MiB inputs, and >512-function indirect calls
-while leaving the serial `make check` and `make check-streams` gates unchanged.
-Full Bootstrap-Lemmy lowering, evidence checking, and self-hosted `lemmyc`
-remain ahead; the portable `extern "open"` flag and mode contract
-(`flags ∈ {0, 1, 2}`, `mode = 0`) is specified in
+default oracle mode and `-DLEM_STDIO` are unchanged). `build/lemmy2` accepts
+input paths, `-o <file>`, `--ptr-width=32|64`, `--ptr32`,
+`--target=x86_64|aarch64|spirv|wgsl`, `--emit-core`, `--check-demands`,
+`--no-auto-main`, repeatable `--verify-evidence <file>`, `--proved-only`, and
+`--`. It expands top-level DAG `include "rel/path"` directives once per
+normalized path (rejecting cycles), verifies LMEV v1 CIC/Fuzz evidence artifacts
+through its embedded `kernel.lemmy1` checker, lowers Bootstrap-Lemmy programs
+(rejecting user `form` declarations) via `@bl.compile_program`, keeps all stack
+slots outside loops, grows buffers dynamically without a 1 MiB input cap, and
+writes output only after lowering succeeds. `lemmy0`'s emitted C99 function
+table (`c99_fns`) grows dynamically, `lemmy0_native_emit.h` indexes declarations
+and block labels in O(1), and `lemmy0_core_alloc.h` tracks stack-frame slots and
+caches allocations in O(1) so large Stage-3 binaries (`make lemmyk1`,
+`make lemmyc1`) compile and execute efficiently. `bootstrap/check/lemmy2-fs.sh`
+(`make check-lemmy2`) and `bootstrap/check/stage3.sh` (`make check-stage3`)
+exercise Stage 2 and Stage 3 while leaving the serial `make check` and
+`make check-streams` gates unchanged. Stage 4–5 full self-hosting
+(`lemmyc1` → `lemmyc2` == `lemmyc3`) remains ahead; the portable `extern "open"`
+flag and mode contract (`flags ∈ {0, 1, 2}`, `mode = 0`) is specified in
 [01-core.md §1.6](../../docs/spec/01-core.md#16-core-environment-and-startup).

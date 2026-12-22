@@ -48,12 +48,27 @@ static inline uint64_t c99_next_addr(const void *aligned_p, size_t sz, size_t al
   return (uint64_t)(uintptr_t)aligned_p;
 }
 
-static inline int c99_try_reg_alloc_at(uint64_t base, uint8_t *ptr, size_t size,
-                                     void *raw, int wr, int mapped,
-                                     size_t *index) {
+#ifndef LEM_PTHREADS
+/* Cache one-based registry indices: registry growth may move the array.
+   Each hit rechecks the current entry, including after frame exit or unmap.
+   Zero-byte lookups retain registry order at adjacent allocation boundaries.
+   The last hit covers adjacent field accesses. A small range cache catches
+   alternating buffers whose addresses collide in the direct-mapped cache.
+   The pthread runtime keeps its existing synchronized registry path. */
+static size_t c99_hot_allocs[8192];
+static size_t c99_last_alloc;
+static size_t c99_recent_allocs[16], c99_recent_next;
+static inline size_t c99_hot_slot(uint64_t addr) {
+  return (size_t)(((addr >> 3) ^ (addr >> 13)) & 8191u);
+}
+#endif
+
+static inline int c99_try_reg_alloc_from(uint64_t base, uint8_t *ptr, size_t size,
+                                         void *raw, int wr, int mapped,
+                                         size_t start, size_t *index) {
   size_t i;
   if (!base || !ptr) return 0;
-  for (i = 0; i < c99_nallocs; i++) if (!c99_allocs[i].live) break;
+  for (i = start; i < c99_nallocs; i++) if (!c99_allocs[i].live) break;
   if (i == c99_nallocs) {
     if (c99_nallocs == c99_alloc_cap) {
       C99Alloc *grown = (C99Alloc *)c99_try_grow(c99_allocs, &c99_alloc_cap, sizeof(*c99_allocs));
@@ -69,8 +84,21 @@ static inline int c99_try_reg_alloc_at(uint64_t base, uint8_t *ptr, size_t size,
   c99_allocs[i].writable = wr;
   c99_allocs[i].is_mapped = mapped;
   c99_allocs[i].live = 1;
+#ifndef LEM_PTHREADS
+  if (size) {
+    c99_hot_allocs[c99_hot_slot(base)] = i + 1u;
+    c99_last_alloc = i + 1u;
+    if (mapped) c99_recent_allocs[c99_recent_next++ & 15u] = i + 1u;
+  }
+#endif
   if (index) *index = i;
   return 1;
+}
+
+static inline int c99_try_reg_alloc_at(uint64_t base, uint8_t *ptr, size_t size,
+                                     void *raw, int wr, int mapped,
+                                     size_t *index) {
+  return c99_try_reg_alloc_from(base, ptr, size, raw, wr, mapped, 0u, index);
 }
 
 static inline int c99_try_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
@@ -86,18 +114,6 @@ static inline void c99_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
   }
 }
 
-#ifndef LEM_PTHREADS
-/* Cache one-based registry indices: registry growth may move the array.
-   Each hit rechecks the current entry, including after frame exit or unmap.
-   Zero-byte lookups retain registry order at adjacent allocation boundaries.
-   The last hit covers adjacent field accesses. A small range cache catches
-   alternating buffers whose addresses collide in the direct-mapped cache.
-   The pthread runtime keeps its existing synchronized registry path. */
-static size_t c99_hot_allocs[128];
-static size_t c99_last_alloc;
-static size_t c99_recent_allocs[8], c99_recent_next;
-#endif
-
 static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {
   size_t i;
 #ifndef LEM_PTHREADS
@@ -106,7 +122,7 @@ static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {
     if (a->live && addr >= a->base && addr - a->base <= a->size &&
         sz <= a->size - (size_t)(addr - a->base)) return a;
   }
-  size_t slot = (size_t)(((addr >> 3) ^ (addr >> 10)) & 127u);
+  size_t slot = c99_hot_slot(addr);
   size_t cached = c99_hot_allocs[slot];
   if (sz && cached && cached <= c99_nallocs) {
     C99Alloc *a = &c99_allocs[cached - 1u];
@@ -116,7 +132,7 @@ static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {
       return a;
     }
   }
-  if (sz) for (i = 0; i < 8u; i++) {
+  if (sz) for (i = 0; i < 16u; i++) {
     size_t recent = c99_recent_allocs[i];
     if (recent && recent <= c99_nallocs) {
       C99Alloc *a = &c99_allocs[recent - 1u];
@@ -128,18 +144,24 @@ static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {
       }
     }
   }
+  if (sz) {
+    for (i = c99_nallocs; i > 0u; i--) {
+      C99Alloc *a = &c99_allocs[i - 1u];
+      if (a->live && addr >= a->base && addr - a->base <= a->size &&
+          sz <= a->size - (size_t)(addr - a->base)) {
+        c99_hot_allocs[slot] = i;
+        c99_last_alloc = i;
+        c99_recent_allocs[c99_recent_next++ & 15u] = i;
+        return a;
+      }
+    }
+    return NULL;
+  }
 #endif
   for (i = 0; i < c99_nallocs; i++) {
     C99Alloc *a = &c99_allocs[i];
     if (a->live && addr >= a->base && addr - a->base <= a->size &&
         sz <= a->size - (size_t)(addr - a->base)) {
-#ifndef LEM_PTHREADS
-      if (sz) {
-        c99_hot_allocs[slot] = i + 1u;
-        c99_last_alloc = i + 1u;
-        c99_recent_allocs[c99_recent_next++ & 7u] = i + 1u;
-      }
-#endif
       return a;
     }
   }
@@ -182,6 +204,7 @@ typedef struct {
 static C99StackChunk *c99_stack_chunks, *c99_stack_current;
 static size_t *c99_stack_entries;
 static size_t c99_stack_count, c99_stack_capacity;
+static size_t c99_stack_free_min;
 
 static inline C99StackMark c99_stack_mark(void) {
   C99StackMark mark;
@@ -192,8 +215,11 @@ static inline C99StackMark c99_stack_mark(void) {
 }
 
 static inline void c99_stack_restore(C99StackMark mark) {
-  while (c99_stack_count > mark.entries)
-    c99_allocs[c99_stack_entries[--c99_stack_count]].live = 0;
+  while (c99_stack_count > mark.entries) {
+    size_t idx = c99_stack_entries[--c99_stack_count];
+    c99_allocs[idx].live = 0;
+    if (idx < c99_stack_free_min) c99_stack_free_min = idx;
+  }
   c99_stack_current = mark.chunk;
   if (mark.chunk) mark.chunk->used = mark.used;
 }
@@ -239,8 +265,10 @@ static inline uint64_t c99_stack_alloc(uint64_t size, uint64_t align) {
   chunk->used += padding + bytes;
   memset(ptr, 0, (size_t)size);
   base = c99_next_addr(ptr, (size_t)size, (size_t)align);
-  if (!c99_try_reg_alloc_at(base, ptr, (size_t)size, NULL, 1, 0, &index))
+  if (!c99_try_reg_alloc_from(base, ptr, (size_t)size, NULL, 1, 0,
+                              c99_stack_free_min, &index))
     goto failure;
+  c99_stack_free_min = index + 1u;
   if (c99_stack_count == c99_stack_capacity)
     c99_stack_entries = (size_t *)c99_grow(c99_stack_entries,
       &c99_stack_capacity, sizeof(*c99_stack_entries));

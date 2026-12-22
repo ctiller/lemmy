@@ -1,19 +1,24 @@
 ; Stage-2 filesystem compiler executable driver (lemmy2).
-; Reads source files from the filesystem, expands DAG includes, parses via the
-; shared grammar recognizer with dynamic arena growth, builds the file syntax
-; forest, lowers supported surface declarations to Erased Core IR, and writes
-; output only on success (never leaving partial output on failure).
+; Reads Bootstrap-Lemmy / .demand / .core source files from the filesystem,
+; expands top-level DAG includes, optionally verifies LMEV v1 proof/fuzz
+; evidence artifacts via the embedded Stage-2 CIC kernel (@kernel.*), lowers
+; programs to Erased Core IR via @bl.compile_program, and writes output only on
+; success (never leaving partial output on failure).
 
 global @drv.flag_o : [2 × i8] const = [45, 111]
 global @drv.flag_dashdash : [2 × i8] const = [45, 45]
 global @drv.flag_emit_core : [11 × i8] const = [45, 45, 101, 109, 105, 116, 45, 99, 111, 114, 101]
 global @drv.flag_pw32 : [14 × i8] const = [45, 45, 112, 116, 114, 45, 119, 105, 100, 116, 104, 61, 51, 50]
 global @drv.flag_pw64 : [14 × i8] const = [45, 45, 112, 116, 114, 45, 119, 105, 100, 116, 104, 61, 54, 52]
+global @drv.flag_ptr32 : [7 × i8] const = [45, 45, 112, 116, 114, 51, 50]
 global @drv.flag_t_x86 : [15 × i8] const = [45, 45, 116, 97, 114, 103, 101, 116, 61, 120, 56, 54, 95, 54, 52]
 global @drv.flag_t_arm : [16 × i8] const = [45, 45, 116, 97, 114, 103, 101, 116, 61, 97, 97, 114, 99, 104, 54, 52]
 global @drv.flag_t_spv : [14 × i8] const = [45, 45, 116, 97, 114, 103, 101, 116, 61, 115, 112, 105, 114, 118]
 global @drv.flag_t_wgsl : [13 × i8] const = [45, 45, 116, 97, 114, 103, 101, 116, 61, 119, 103, 115, 108]
-global @drv.prod_file : [10 × i8] const = "lemmy_file"
+global @drv.flag_check_demands : [15 × i8] const = [45, 45, 99, 104, 101, 99, 107, 45, 100, 101, 109, 97, 110, 100, 115]
+global @drv.flag_no_auto_main : [14 × i8] const = [45, 45, 110, 111, 45, 97, 117, 116, 111, 45, 109, 97, 105, 110]
+global @drv.flag_verify_ev : [17 × i8] const = [45, 45, 118, 101, 114, 105, 102, 121, 45, 101, 118, 105, 100, 101, 110, 99, 101]
+global @drv.flag_proved_only : [13 × i8] const = [45, 45, 112, 114, 111, 118, 101, 100, 45, 111, 110, 108, 121]
 
 global @drv.err_usage : [39 × i8] const = "lemmy2: invalid command-line arguments\n"
 global @drv.err_io : [37 × i8] const = "lemmy2: failed to read or open files\n"
@@ -22,6 +27,7 @@ global @drv.err_delim : [24 × i8] const = "lemmy2: delimiter error\n"
 global @drv.err_syntax : [21 × i8] const = "lemmy2: syntax error\n"
 global @drv.err_ambig : [24 × i8] const = "lemmy2: ambiguous parse\n"
 global @drv.err_lower : [41 × i8] const = "lemmy2: unsupported or ill-typed program\n"
+global @drv.err_ev : [37 × i8] const = "lemmy2: evidence verification failed\n"
 global @drv.err_write : [31 × i8] const = "lemmy2: failed to write output\n"
 
 fn @drv.err(%msg : ptr, %len : iptr) → () {
@@ -46,478 +52,36 @@ e:
   return()
 }
 
-; Lower combined UTF-8 source buffer into out_core (IoBuf).
-; Returns 0 on success, 1 lex, 2 OOM, 3 delim, 5 syntax, 6 ambig, 7 semantic.
-fn @drv.compile_source(%src : ptr, %slen : iptr, %pointer_bits : iptr,
-  %out_core : ptr) → (i32) {
+; Verify an LMEV v1 evidence artifact file via the Stage-2 CIC kernel.
+; Returns 0 on pass, 2 on I/O error, 8 on verification failure.
+fn @drv.verify_evidence_file(%path : ptr, %proved_only : iptr) → (i32) {
 e:
-  let %raw_cap : iptr = (%slen + 1)
-  %kinds, %kinds_cap = call @drv.map_pages(%raw_cap)
-  let %spans_raw : iptr = (%raw_cap * 40)
-  %spans, %spans_cap = call @drv.map_pages(%spans_raw)
-  let %text_raw : iptr = (%raw_cap * 2)
-  %text, %text_cap = call @drv.map_pages(%text_raw)
-  %kn = icmp eq ptr %kinds, null
-  %spn = icmp eq ptr %spans, null
-  %tn = icmp eq ptr %text, null
-  if ((%kn | %spn) | %tn) {
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
+  %plen = call @io.cstr_len(%path)
+  %ev_buf = alloca IoBuf
+  %rok = call @io.read_file(%path, %plen, %ev_buf)
+  if (!%rok) {
     return(2)
   }
-  %raw_count = call @lex.scan(%src, %slen, %kinds, %spans, %text)
-  if (%raw_count == -1) {
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(1)
+  let %dp : ptr = %ev_buf.data
+  let %lp : ptr = %ev_buf.len
+  %data = load ptr, %dp
+  %len = load iptr, %lp
+  slot %vrc : i32 = -1
+  if (%proved_only ≠ 0) {
+    %r0 = call @kernel.verify_proved(%data, %len, null)
+    *%vrc = %r0
+  } else {
+    %r1 = call @kernel.verify_evidence(%data, %len, null)
+    *%vrc = %r1
   }
-  let %words : iptr = ((%raw_count + 1) * 8)
-  %stack, %stack_cap = call @drv.map_pages(%words)
-  %selected, %selected_cap = call @drv.map_pages(%words)
-  %stn = icmp eq ptr %stack, null
-  %sln = icmp eq ptr %selected, null
-  if (%stn | %sln) {
-    call @drv.unmap_opt(%stack, %stack_cap)
-    call @drv.unmap_opt(%selected, %selected_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(2)
+  call @io.buf_free(%ev_buf)
+  %res = load i32, %vrc
+  if (%proved_only ≠ 0) {
+    if (%res == 0) { return(0) }
+    return(8)
   }
-  %count = call @continue.select(%raw_count, %kinds, %spans, %text, %stack, %selected)
-  call @continue.copy(%count, %selected, %kinds, %spans, %kinds, %spans)
-  call @drv.unmap_opt(%stack, %stack_cap)
-  call @drv.unmap_opt(%selected, %selected_cap)
-
-  let %ewords : iptr = ((%count + 1) * 8)
-  %mates, %mates_cap = call @drv.map_pages(%ewords)
-  %parents, %parents_cap = call @drv.map_pages(%ewords)
-  let %idx_raw : iptr = (%ewords * 2)
-  %index, %index_cap = call @drv.map_pages(%idx_raw)
-  %mn = icmp eq ptr %mates, null
-  %pn = icmp eq ptr %parents, null
-  %in = icmp eq ptr %index, null
-  if ((%mn | %pn) | %in) {
-    call @drv.unmap_opt(%mates, %mates_cap)
-    call @drv.unmap_opt(%parents, %parents_cap)
-    call @drv.unmap_opt(%index, %index_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(2)
-  }
-  %paired = call @read.pair(%count, %kinds, %spans, %text, %mates, %parents)
-  if (%paired ≠ %count) {
-    call @drv.unmap_opt(%mates, %mates_cap)
-    call @drv.unmap_opt(%parents, %parents_cap)
-    call @drv.unmap_opt(%index, %index_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(3)
-  }
-  call @syntax.index(%count, %kinds, %spans, %text, %index)
-
-  %prod_name = addr @drv.prod_file
-  %entry = call @grammar.find(%prod_name, 10)
-  %code, %code_count, %words_image, %word_size = call @grammar.image()
-  let %ends_raw : iptr = (%count + 1)
-  %ends, %ends_cap = call @drv.map_pages(%ends_raw)
-  %endn = icmp eq ptr %ends, null
-  if (%endn) {
-    call @drv.unmap_opt(%mates, %mates_cap)
-    call @drv.unmap_opt(%parents, %parents_cap)
-    call @drv.unmap_opt(%index, %index_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(2)
-  }
-
-  ; Run shared-grammar parser with dynamic arena growth on status 1 exhaustion.
-  slot %cap_slot : iptr = ((%count * 32) + 4096)
-  %rows_slot = alloca ptr
-  store ptr null, %rows_slot
-  slot %rows_cap_slot : iptr = 0
-  slot %used_slot : iptr = 0
-  slot %parse_rc_slot : iptr = 2
-  slot %bsize : iptr = 1
-  while true {
-    %cap = load iptr, %cap_slot
-    *%bsize = 1
-    while true {
-      %bs = load iptr, %bsize
-      if (%bs ≥u (%cap * 2)) { break }
-      *%bsize = (%bs * 2)
-    }
-    %bcount = load iptr, %bsize
-    let %rraw : iptr = (%cap * 48)
-    let %braw : iptr = (%bcount * 8)
-    %rows_try, %rcap_try = call @drv.map_pages(%rraw)
-    %buckets_try, %bcap_try = call @drv.map_pages(%braw)
-    %rn = icmp eq ptr %rows_try, null
-    %bn = icmp eq ptr %buckets_try, null
-    if (%rn | %bn) {
-      call @drv.unmap_opt(%rows_try, %rcap_try)
-      call @drv.unmap_opt(%buckets_try, %bcap_try)
-      *%parse_rc_slot = 2
-      break
-    }
-    %pstatus, %pused = call @parse.run(%count, %kinds, %spans, %text, %index,
-      %code, %code_count, %words_image, %word_size, %entry, 0, %rows_try, %cap,
-      %buckets_try, %bcount, %ends)
-    call @drv.unmap_opt(%buckets_try, %bcap_try)
-    if (%pstatus == 1) {
-      call @drv.unmap_opt(%rows_try, %rcap_try)
-      *%cap_slot = (%cap * 2)
-      continue
-    }
-    store ptr %rows_try, %rows_slot
-    *%rows_cap_slot = %rcap_try
-    *%used_slot = %pused
-    *%parse_rc_slot = %pstatus
-    break
-  }
-  %rows = load ptr, %rows_slot
-  %rows_cap = load iptr, %rows_cap_slot
-  %used = load iptr, %used_slot
-  %pstatus_final = load iptr, %parse_rc_slot
-  if (%pstatus_final ≠ 0) {
-    call @drv.unmap_opt(%rows, %rows_cap)
-    call @drv.unmap_opt(%ends, %ends_cap)
-    call @drv.unmap_opt(%mates, %mates_cap)
-    call @drv.unmap_opt(%parents, %parents_cap)
-    call @drv.unmap_opt(%index, %index_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(2)
-  }
-  %endp = ptradd %ends, %count
-  %matched = load i8, %endp
-  call @drv.unmap_opt(%ends, %ends_cap)
-  if (%matched == 0) {
-    call @drv.unmap_opt(%rows, %rows_cap)
-    call @drv.unmap_opt(%mates, %mates_cap)
-    call @drv.unmap_opt(%parents, %parents_cap)
-    call @drv.unmap_opt(%index, %index_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(5)
-  }
-
-  ; Allocate declaration/forest scratch tables
-  let %ts_raw : iptr = (%ewords * 11)
-  let %ps_raw : iptr = (%ewords * 11)
-  let %as_raw : iptr = (%ewords * 17)
-  let %cp_raw : iptr = (%ewords * 6)
-  let %st_raw : iptr = (%ewords * 5)
-  let %ar_raw : iptr = (%ewords * 2)
-  let %bs_raw : iptr = (%ewords * 12)
-  let %bl_raw : iptr = (%ewords * 4)
-  let %ss_raw : iptr = (%ewords * 2)
-  let %sn_raw : iptr = (%ewords * 5)
-  let %sp_raw : iptr = (%ewords * 24)
-  let %ds_raw : iptr = (%ewords * 10)
-  let %dn_raw : iptr = (%ewords * 8)
-  let %da_raw : iptr = (%ewords * 7)
-  let %ca_raw : iptr = (%ewords * 26)
-  let %su_raw : iptr = (%ewords * 4)
-  let %it_raw : iptr = (%ewords * 3)
-  let %ro_raw : iptr = (%ewords * 1)
-  %term_scratch, %ts_cap = call @drv.map_pages(%ts_raw)
-  %postfix_scratch, %ps_cap = call @drv.map_pages(%ps_raw)
-  %atom_scratch, %as_cap = call @drv.map_pages(%as_raw)
-  %components, %cp_cap = call @drv.map_pages(%cp_raw)
-  %steps, %st_cap = call @drv.map_pages(%st_raw)
-  %arguments, %ar_cap = call @drv.map_pages(%ar_raw)
-  %body_scratch, %bs_cap = call @drv.map_pages(%bs_raw)
-  %blocks, %bl_cap = call @drv.map_pages(%bl_raw)
-  %statement_spans, %ss_cap = call @drv.map_pages(%ss_raw)
-  %statement_nodes, %sn_cap = call @drv.map_pages(%sn_raw)
-  %statement_parts, %sp_cap = call @drv.map_pages(%sp_raw)
-  %definition_scratch, %ds_cap = call @drv.map_pages(%ds_raw)
-  %definition_nodes, %dn_cap = call @drv.map_pages(%dn_raw)
-  %data_scratch, %da_cap = call @drv.map_pages(%da_raw)
-  %calls, %ca_cap = call @drv.map_pages(%ca_raw)
-  %suffix, %su_cap = call @drv.map_pages(%su_raw)
-  %items, %it_cap = call @drv.map_pages(%it_raw)
-  %roots, %ro_cap = call @drv.map_pages(%ro_raw)
-
-  %n0 = icmp eq ptr %term_scratch, null
-  %n1 = icmp eq ptr %postfix_scratch, null
-  %n2 = icmp eq ptr %atom_scratch, null
-  %n3 = icmp eq ptr %components, null
-  %n4 = icmp eq ptr %steps, null
-  %n5 = icmp eq ptr %arguments, null
-  %n6 = icmp eq ptr %body_scratch, null
-  %n7 = icmp eq ptr %blocks, null
-  %n8 = icmp eq ptr %statement_spans, null
-  %n9 = icmp eq ptr %statement_nodes, null
-  %n10 = icmp eq ptr %statement_parts, null
-  %n11 = icmp eq ptr %definition_scratch, null
-  %n12 = icmp eq ptr %definition_nodes, null
-  %n13 = icmp eq ptr %data_scratch, null
-  %n14 = icmp eq ptr %calls, null
-  %n15 = icmp eq ptr %suffix, null
-  %n16 = icmp eq ptr %items, null
-  %n17 = icmp eq ptr %roots, null
-  if (((((%n0 | %n1) | (%n2 | %n3)) | ((%n4 | %n5) | (%n6 | %n7))) |
-       (((%n8 | %n9) | (%n10 | %n11)) | ((%n12 | %n13) | (%n14 | %n15)))) |
-      (%n16 | %n17)) {
-    call @drv.unmap_opt(%term_scratch, %ts_cap)
-    call @drv.unmap_opt(%postfix_scratch, %ps_cap)
-    call @drv.unmap_opt(%atom_scratch, %as_cap)
-    call @drv.unmap_opt(%components, %cp_cap)
-    call @drv.unmap_opt(%steps, %st_cap)
-    call @drv.unmap_opt(%arguments, %ar_cap)
-    call @drv.unmap_opt(%body_scratch, %bs_cap)
-    call @drv.unmap_opt(%blocks, %bl_cap)
-    call @drv.unmap_opt(%statement_spans, %ss_cap)
-    call @drv.unmap_opt(%statement_nodes, %sn_cap)
-    call @drv.unmap_opt(%statement_parts, %sp_cap)
-    call @drv.unmap_opt(%definition_scratch, %ds_cap)
-    call @drv.unmap_opt(%definition_nodes, %dn_cap)
-    call @drv.unmap_opt(%data_scratch, %da_cap)
-    call @drv.unmap_opt(%calls, %ca_cap)
-    call @drv.unmap_opt(%suffix, %su_cap)
-    call @drv.unmap_opt(%items, %it_cap)
-    call @drv.unmap_opt(%roots, %ro_cap)
-    call @drv.unmap_opt(%rows, %rows_cap)
-    call @drv.unmap_opt(%mates, %mates_cap)
-    call @drv.unmap_opt(%parents, %parents_cap)
-    call @drv.unmap_opt(%index, %index_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(2)
-  }
-
-  call @declaration.prepare(%count, %kinds, %spans, %text, %mates, %parents,
-    %index, %rows, %used, %term_scratch, %postfix_scratch, %atom_scratch,
-    %body_scratch, %blocks, %statement_spans, %statement_nodes, %statement_parts,
-    %definition_scratch, %data_scratch)
-
-  %arena = alloca FileGraphArena
-  %arena.count = %count
-  %a1 = fieldptr FileGraphArena, %arena, 1
-  store ptr %kinds, %a1
-  %a2 = fieldptr FileGraphArena, %arena, 2
-  store ptr %spans, %a2
-  %a3 = fieldptr FileGraphArena, %arena, 3
-  store ptr %text, %a3
-  %a4 = fieldptr FileGraphArena, %arena, 4
-  store ptr %mates, %a4
-  %a5 = fieldptr FileGraphArena, %arena, 5
-  store ptr %rows, %a5
-  %a6 = fieldptr FileGraphArena, %arena, 6
-  store ptr %index, %a6
-  %a7 = fieldptr FileGraphArena, %arena, 7
-  store ptr %term_scratch, %a7
-  %a8 = fieldptr FileGraphArena, %arena, 8
-  store ptr %postfix_scratch, %a8
-  %a9 = fieldptr FileGraphArena, %arena, 9
-  store ptr %atom_scratch, %a9
-  %a10 = fieldptr FileGraphArena, %arena, 10
-  store ptr %components, %a10
-  %a11 = fieldptr FileGraphArena, %arena, 11
-  store ptr %steps, %a11
-  %a12 = fieldptr FileGraphArena, %arena, 12
-  store ptr %arguments, %a12
-  %a13 = fieldptr FileGraphArena, %arena, 13
-  store ptr %blocks, %a13
-  %a14 = fieldptr FileGraphArena, %arena, 14
-  store ptr %statement_spans, %a14
-  %a15 = fieldptr FileGraphArena, %arena, 15
-  store ptr %statement_nodes, %a15
-  %a16 = fieldptr FileGraphArena, %arena, 16
-  store ptr %statement_parts, %a16
-  %a17 = fieldptr FileGraphArena, %arena, 17
-  store ptr %definition_scratch, %a17
-  %a18 = fieldptr FileGraphArena, %arena, 18
-  store ptr %definition_nodes, %a18
-  %a19 = fieldptr FileGraphArena, %arena, 19
-  store ptr %data_scratch, %a19
-
-  ; Build file syntax forest with dynamic node/part growth on status 1.
-  slot %node_cap_slot : iptr = ((%count + 1) * 8)
-  slot %part_cap_slot : iptr = ((%count + 1) * 16)
-  %nodes_slot = alloca ptr
-  %parts_slot = alloca ptr
-  store ptr null, %nodes_slot
-  store ptr null, %parts_slot
-  slot %nodes_cap_bytes : iptr = 0
-  slot %parts_cap_bytes : iptr = 0
-  slot %item_cnt_slot : iptr = 0
-  slot %node_cnt_slot : iptr = 0
-  slot %part_cnt_slot : iptr = 0
-  slot %fg_status_slot : iptr = 2
-  while true {
-    %nc = load iptr, %node_cap_slot
-    %pc = load iptr, %part_cap_slot
-    let %nb : iptr = (%nc * 56)
-    let %pb : iptr = (%pc * 32)
-    %nodes_try, %ncb = call @drv.map_pages(%nb)
-    %parts_try, %pcb = call @drv.map_pages(%pb)
-    %nn = icmp eq ptr %nodes_try, null
-    %ppn = icmp eq ptr %parts_try, null
-    if (%nn | %ppn) {
-      call @drv.unmap_opt(%nodes_try, %ncb)
-      call @drv.unmap_opt(%parts_try, %pcb)
-      *%fg_status_slot = 2
-      break
-    }
-    let %item_cap_arg : iptr = (%count + 1)
-    %fgs, %icnt, %ncnt, %pcnt = call @file.graph(%arena, %used, %calls, %suffix,
-      %items, %roots, %item_cap_arg, %nodes_try, %nc, %parts_try, %pc)
-    if (%fgs == 1) {
-      call @drv.unmap_opt(%nodes_try, %ncb)
-      call @drv.unmap_opt(%parts_try, %pcb)
-      *%node_cap_slot = (%nc * 2)
-      *%part_cap_slot = (%pc * 2)
-      continue
-    }
-    store ptr %nodes_try, %nodes_slot
-    store ptr %parts_try, %parts_slot
-    *%nodes_cap_bytes = %ncb
-    *%parts_cap_bytes = %pcb
-    *%item_cnt_slot = %icnt
-    *%node_cnt_slot = %ncnt
-    *%part_cnt_slot = %pcnt
-    *%fg_status_slot = %fgs
-    break
-  }
-
-  ; Release parser/declaration scratch now that the forest is complete.
-  call @drv.unmap_opt(%term_scratch, %ts_cap)
-  call @drv.unmap_opt(%postfix_scratch, %ps_cap)
-  call @drv.unmap_opt(%atom_scratch, %as_cap)
-  call @drv.unmap_opt(%components, %cp_cap)
-  call @drv.unmap_opt(%steps, %st_cap)
-  call @drv.unmap_opt(%arguments, %ar_cap)
-  call @drv.unmap_opt(%body_scratch, %bs_cap)
-  call @drv.unmap_opt(%blocks, %bl_cap)
-  call @drv.unmap_opt(%statement_spans, %ss_cap)
-  call @drv.unmap_opt(%statement_nodes, %sn_cap)
-  call @drv.unmap_opt(%statement_parts, %sp_cap)
-  call @drv.unmap_opt(%definition_scratch, %ds_cap)
-  call @drv.unmap_opt(%definition_nodes, %dn_cap)
-  call @drv.unmap_opt(%data_scratch, %da_cap)
-  call @drv.unmap_opt(%calls, %ca_cap)
-  call @drv.unmap_opt(%suffix, %su_cap)
-  call @drv.unmap_opt(%items, %it_cap)
-  call @drv.unmap_opt(%rows, %rows_cap)
-  call @drv.unmap_opt(%mates, %mates_cap)
-  call @drv.unmap_opt(%parents, %parents_cap)
-  call @drv.unmap_opt(%index, %index_cap)
-
-  %nodes = load ptr, %nodes_slot
-  %parts = load ptr, %parts_slot
-  %ncb_final = load iptr, %nodes_cap_bytes
-  %pcb_final = load iptr, %parts_cap_bytes
-  %item_count = load iptr, %item_cnt_slot
-  %node_count = load iptr, %node_cnt_slot
-  %fg_status = load iptr, %fg_status_slot
-  if (%fg_status ≠ 0) {
-    call @drv.unmap_opt(%nodes, %ncb_final)
-    call @drv.unmap_opt(%parts, %pcb_final)
-    call @drv.unmap_opt(%roots, %ro_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    %fg_exit = trunc iptr %fg_status to i32
-    return(%fg_exit)
-  }
-
-  ; Lower file syntax forest to Core IR with dynamic output growth on status 1.
-  let %bind_cap : iptr = (%count + 1)
-  let %bind_raw : iptr = ((%bind_cap + 1) * 32)
-  %bindings, %bind_cap_bytes = call @drv.map_pages(%bind_raw)
-  %val_end = elemptr [1 × ShellValue], null, 1
-  %val_sz = ptrtoint ptr %val_end to iptr
-  let %val_raw : iptr = ((%node_count + 1) * %val_sz)
-  %values, %val_cap_bytes = call @drv.map_pages(%val_raw)
-  %mod_end = elemptr [1 × ShellItem], null, 1
-  %mod_sz = ptrtoint ptr %mod_end to iptr
-  let %mod_raw : iptr = ((%item_count + 1) * %mod_sz)
-  %module, %mod_cap_bytes = call @drv.map_pages(%mod_raw)
-  %bn0 = icmp eq ptr %bindings, null
-  %vn0 = icmp eq ptr %values, null
-  %mn0 = icmp eq ptr %module, null
-  if ((%bn0 | %vn0) | %mn0) {
-    call @drv.unmap_opt(%bindings, %bind_cap_bytes)
-    call @drv.unmap_opt(%values, %val_cap_bytes)
-    call @drv.unmap_opt(%module, %mod_cap_bytes)
-    call @drv.unmap_opt(%nodes, %ncb_final)
-    call @drv.unmap_opt(%parts, %pcb_final)
-    call @drv.unmap_opt(%roots, %ro_cap)
-    call @drv.unmap_opt(%kinds, %kinds_cap)
-    call @drv.unmap_opt(%spans, %spans_cap)
-    call @drv.unmap_opt(%text, %text_cap)
-    return(2)
-  }
-
-  slot %out_cap_slot : iptr = ((%slen * 4) + 8192)
-  slot %sh_status_slot : iptr = 2
-  slot %sh_len_slot : iptr = 0
-  %out_ptr_slot = alloca ptr
-  store ptr null, %out_ptr_slot
-  slot %out_cap_bytes_slot : iptr = 0
-  while true {
-    %oc = load iptr, %out_cap_slot
-    %obuf, %ocb = call @drv.map_pages(%oc)
-    %on = icmp eq ptr %obuf, null
-    if (%on) {
-      *%sh_status_slot = 2
-      break
-    }
-    %shs, %shl = call @shell.file(%kinds, %spans, %text, %roots, %item_count,
-      %nodes, %node_count, %parts, %bindings, %bind_cap, %obuf, %ocb,
-      %values, %node_count, %module, %item_count, %pointer_bits)
-    if (%shs == 1) {
-      call @drv.unmap_opt(%obuf, %ocb)
-      *%out_cap_slot = (%ocb * 2)
-      continue
-    }
-    if (%shs ≠ 0) {
-      call @drv.unmap_opt(%obuf, %ocb)
-      *%sh_status_slot = %shs
-      break
-    }
-    store ptr %obuf, %out_ptr_slot
-    *%out_cap_bytes_slot = %ocb
-    *%sh_status_slot = 0
-    *%sh_len_slot = %shl
-    break
-  }
-
-  call @drv.unmap_opt(%bindings, %bind_cap_bytes)
-  call @drv.unmap_opt(%values, %val_cap_bytes)
-  call @drv.unmap_opt(%module, %mod_cap_bytes)
-  call @drv.unmap_opt(%nodes, %ncb_final)
-  call @drv.unmap_opt(%parts, %pcb_final)
-  call @drv.unmap_opt(%roots, %ro_cap)
-  call @drv.unmap_opt(%kinds, %kinds_cap)
-  call @drv.unmap_opt(%spans, %spans_cap)
-  call @drv.unmap_opt(%text, %text_cap)
-
-  %final_status = load iptr, %sh_status_slot
-  if (%final_status ≠ 0) {
-    %sh_exit = trunc iptr %final_status to i32
-    return(%sh_exit)
-  }
-  %ob_out = elemptr [1 × IoBuf], %out_core, 0
-  let %odp : ptr = %ob_out.data
-  %op = load ptr, %out_ptr_slot
-  %ocb_final = load iptr, %out_cap_bytes_slot
-  %olen_final = load iptr, %sh_len_slot
-  store ptr %op, %odp
-  %ob_out.len = %olen_final
-  %ob_out.cap = %ocb_final
-  return(0)
+  if ((%res == 0) | (%res == 1)) { return(0) }
+  return(8)
 }
 
 export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
@@ -529,14 +93,23 @@ e:
   }
   let %files_raw : iptr = (%argc * 8)
   %files, %files_cap = call @drv.map_pages(%files_raw)
+  %ev_files, %ev_cap = call @drv.map_pages(%files_raw)
   %fn_null = icmp eq ptr %files, null
-  if (%fn_null) { return(2) }
+  %ev_null = icmp eq ptr %ev_files, null
+  if (%fn_null | %ev_null) {
+    call @drv.unmap_opt(%files, %files_cap)
+    call @drv.unmap_opt(%ev_files, %ev_cap)
+    return(2)
+  }
 
   %out_path_slot = alloca ptr
   store ptr null, %out_path_slot
   slot %out_path_len : iptr = 0
   slot %file_count : iptr = 0
+  slot %ev_count : iptr = 0
   slot %pointer_bits : iptr = 64
+  slot %compile_flags : iptr = 0
+  slot %proved_only : iptr = 0
   slot %literal_mode : iptr = 0
   slot %i : iptr = 1
 
@@ -565,6 +138,7 @@ e:
           %next_idx = load iptr, %i
           if ((!%prev_null) | (%next_idx == %argc)) {
             call @drv.unmap_opt(%files, %files_cap)
+            call @drv.unmap_opt(%ev_files, %ev_cap)
             %m1 = addr @drv.err_usage
             call @drv.err(%m1, 39)
             return(2)
@@ -577,12 +151,60 @@ e:
           *%i = (%next_idx + 1)
           continue
         }
+        %f_ve = addr @drv.flag_verify_ev
+        %is_ve = call @io.bytes_eq(%arg, %alen, %f_ve, 17)
+        if (%is_ve) {
+          %ve_idx = load iptr, %i
+          if (%ve_idx == %argc) {
+            call @drv.unmap_opt(%files, %files_cap)
+            call @drv.unmap_opt(%ev_files, %ev_cap)
+            %m_ve = addr @drv.err_usage
+            call @drv.err(%m_ve, 39)
+            return(2)
+          }
+          %ve_p = elemptr [1 × ptr], %argv, %ve_idx
+          %ve_path = load ptr, %ve_p
+          %ec = load iptr, %ev_count
+          %eslot_p = elemptr [1 × ptr], %ev_files, %ec
+          store ptr %ve_path, %eslot_p
+          *%ev_count = (%ec + 1)
+          %cf_ve = load iptr, %compile_flags
+          *%compile_flags = (%cf_ve | 2)
+          *%i = (%ve_idx + 1)
+          continue
+        }
+        %f_po = addr @drv.flag_proved_only
+        %is_po = call @io.bytes_eq(%arg, %alen, %f_po, 13)
+        if (%is_po) {
+          *%proved_only = 1
+          continue
+        }
+        %f_cd = addr @drv.flag_check_demands
+        %is_cd = call @io.bytes_eq(%arg, %alen, %f_cd, 15)
+        if (%is_cd) {
+          %cf_cd = load iptr, %compile_flags
+          *%compile_flags = (%cf_cd | 1)
+          continue
+        }
+        %f_nm = addr @drv.flag_no_auto_main
+        %is_nm = call @io.bytes_eq(%arg, %alen, %f_nm, 14)
+        if (%is_nm) {
+          %cf_nm = load iptr, %compile_flags
+          *%compile_flags = (%cf_nm | 4)
+          continue
+        }
         %f_ec = addr @drv.flag_emit_core
         %is_ec = call @io.bytes_eq(%arg, %alen, %f_ec, 11)
         if (%is_ec) { continue }
         %f_p32 = addr @drv.flag_pw32
         %is_p32 = call @io.bytes_eq(%arg, %alen, %f_p32, 14)
         if (%is_p32) {
+          *%pointer_bits = 32
+          continue
+        }
+        %f_ptr32 = addr @drv.flag_ptr32
+        %is_ptr32 = call @io.bytes_eq(%arg, %alen, %f_ptr32, 7)
+        if (%is_ptr32) {
           *%pointer_bits = 32
           continue
         }
@@ -617,6 +239,7 @@ e:
           continue
         }
         call @drv.unmap_opt(%files, %files_cap)
+        call @drv.unmap_opt(%ev_files, %ev_cap)
         %m2 = addr @drv.err_usage
         call @drv.err(%m2, 39)
         return(2)
@@ -629,11 +252,43 @@ e:
   }
 
   %nfiles = load iptr, %file_count
-  if (%nfiles == 0) {
+  %nev = load iptr, %ev_count
+  if ((%nfiles == 0) & (%nev == 0)) {
     call @drv.unmap_opt(%files, %files_cap)
+    call @drv.unmap_opt(%ev_files, %ev_cap)
     %m3 = addr @drv.err_usage
     call @drv.err(%m3, 39)
     return(2)
+  }
+
+  ; Verify all requested LMEV v1 evidence artifacts before emitting output
+  %po_flag = load iptr, %proved_only
+  slot %ei : iptr = 0
+  while true {
+    %ek = load iptr, %ei
+    if (%ek == %nev) { break }
+    *%ei = (%ek + 1)
+    %ep_p = elemptr [1 × ptr], %ev_files, %ek
+    %epath = load ptr, %ep_p
+    %vrc = call @drv.verify_evidence_file(%epath, %po_flag)
+    if (%vrc ≠ 0) {
+      call @drv.unmap_opt(%files, %files_cap)
+      call @drv.unmap_opt(%ev_files, %ev_cap)
+      if (%vrc == 8) {
+        %mev = addr @drv.err_ev
+        call @drv.err(%mev, 37)
+      } else {
+        %meio = addr @drv.err_io
+        call @drv.err(%meio, 37)
+      }
+      return(%vrc)
+    }
+  }
+  call @drv.unmap_opt(%ev_files, %ev_cap)
+
+  if (%nfiles == 0) {
+    call @drv.unmap_opt(%files, %files_cap)
+    return(0)
   }
 
   %combined = alloca IoBuf
@@ -655,10 +310,12 @@ e:
   %cdata = load ptr, %cdp
   %clen = load iptr, %clp
   %pw = load iptr, %pointer_bits
+  %cflags = load iptr, %compile_flags
   %core_out = alloca IoBuf
-  %comp_rc = call @drv.compile_source(%cdata, %clen, %pw, %core_out)
+  %comp_rc = call @bl.compile_program(%cdata, %clen, %pw, %cflags, %core_out)
   call @io.buf_free(%combined)
   if (%comp_rc ≠ 0) {
+    call @bl.buf_free(%core_out)
     if (%comp_rc == 1) {
       %e1 = addr @drv.err_lex
       call @drv.err(%e1, 22)
@@ -674,6 +331,9 @@ e:
     } else if (%comp_rc == 7) {
       %e7 = addr @drv.err_lower
       call @drv.err(%e7, 41)
+    } else if (%comp_rc == 8) {
+      %e8 = addr @drv.err_ev
+      call @drv.err(%e8, 37)
     } else {
       %e2 = addr @drv.err_io
       call @drv.err(%e2, 37)
@@ -689,14 +349,18 @@ e:
   %opath_null = icmp eq ptr %opath_final, null
   slot %write_ok : iptr = 0
   if (%opath_null) {
-    %wstd = call @io.write_all(1, %odata, %olen)
-    if (%wstd) { *%write_ok = 1 }
+    if (%olen == 0) {
+      *%write_ok = 1
+    } else {
+      %wstd = call @io.write_all(1, %odata, %olen)
+      if (%wstd) { *%write_ok = 1 }
+    }
   } else {
     %oplen = load iptr, %out_path_len
     %wfile = call @io.write_file(%opath_final, %oplen, %odata, %olen)
     if (%wfile) { *%write_ok = 1 }
   }
-  call @io.buf_free(%core_out)
+  call @bl.buf_free(%core_out)
   %wok = load iptr, %write_ok
   if (%wok == 0) {
     %ew = addr @drv.err_write

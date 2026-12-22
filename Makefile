@@ -107,11 +107,15 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all lemmy2 check check-streams check-lemmy2 clean
+.PHONY: all lemmy2 lemmyk1 lemmyc1 check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-stage3 clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
 
 lemmy2: build/lemmy2
+lemmyk1: build/lemmyk1
+lemmyc1: build/lemmyc1
+
+STAGE3_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1
 
 build/lemmy0d: bootstrap/lemmy0d.c
 	@mkdir -p build
@@ -127,7 +131,7 @@ build/lemmyi_gen.h: build/lemmyi_gen.c
 build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
 
-build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0_fast_check.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(CFLAGS) -I. bootstrap/lemmy0_driver.c build/lemmyi_gen.o -o build/lemmy0
 
 build/lemmy2-lexer-library.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/lexer-library.lemmy1 build/lemmy1
@@ -536,7 +540,17 @@ build/lemmy2-shells.c: build/lemmy2-shells.core build/lemmy0-tables
 build/lemmy2-shells-quick: bootstrap/check/lemmy2-shells-budget.c bootstrap/check/cpu-budget.h build/lemmy2-shells.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-shells-budget.c build/lemmyi_gen.o -o $@
 
-LEMMY2_SRCS := $(FILE_GRAPH_SRCS) $(SHELL_SRCS) bootstrap/lemmy2/io.lemmy1 bootstrap/lemmy2/driver.lemmy1
+LEMMY2_SRCS := \
+	bootstrap/lemmy2/lexer.lemmy1 \
+	bootstrap/lemmy2/tokens.lemmy1 \
+	bootstrap/lemmy2/continuations.lemmy1 \
+	bootstrap/lemmy2/reader.lemmy1 \
+	bootstrap/lemmy2/bl-rt.lemmy1 \
+	bootstrap/lemmy2/bl-parse.lemmy1 \
+	bootstrap/lemmy2/bl-lower.lemmy1 \
+	bootstrap/lemmy2/kernel.lemmy1 \
+	bootstrap/lemmy2/io.lemmy1 \
+	bootstrap/lemmy2/driver.lemmy1
 
 build/lemmy2.core: $(LEMMY2_SRCS) build/lemmy1
 	cat $(LEMMY2_SRCS) | ./build/lemmy1 > $@.tmp
@@ -547,6 +561,52 @@ build/lemmy2.c: build/lemmy2.core build/lemmy0-tables
 
 build/lemmy2: build/lemmy2.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(CFLAGS) -DLEM_FS -I. build/lemmy2.c build/lemmyi_gen.o -o $@
+
+LEMMYK_SRCS := \
+	lemmyc/evidence.lemmy \
+	lemmyc/kernel.lemmy \
+	lemmyc/lemmyk_main.lemmy
+
+LEMMYC_SRCS := \
+	lemmyc/ir.lemmy \
+	lemmyc/opt.lemmy \
+	lemmyc/elf64.lemmy \
+	lemmyc/backend_x86_64.lemmy \
+	lemmyc/backend_aarch64.lemmy \
+	lemmyc/backend_spirv.lemmy \
+	lemmyc/backend_wgsl.lemmy \
+	lemmyc/evidence.lemmy \
+	lemmyc/kernel.lemmy \
+	lemmyc/ast.lemmy \
+	lemmyc/lex.lemmy \
+	lemmyc/io.lemmy \
+	lemmyc/parse.lemmy \
+	lemmyc/forms.lemmy \
+	lemmyc/check.lemmy \
+	lemmyc/prover.lemmy \
+	lemmyc/lower_core.lemmy \
+	lemmyc/cli.lemmy \
+	lemmyc/main.lemmy
+
+build/lemmyk1.core: $(LEMMYK_SRCS) build/lemmy2
+	./build/lemmy2 lemmyc/lemmyk_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyk1.c: build/lemmyk1.core build/lemmy0-tables
+	./build/lemmy0-tables $< -o $@
+
+build/lemmyk1: build/lemmyk1.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
+	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -I. build/lemmyk1.c build/lemmyi_gen.o -o $@
+
+build/lemmyc1.core: $(LEMMYC_SRCS) build/lemmy2
+	./build/lemmy2 lemmyc/main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyc1.c: build/lemmyc1.core build/lemmy0-tables
+	./build/lemmy0-tables $< -o $@
+
+build/lemmyc1: build/lemmyc1.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
+	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -I. build/lemmyc1.c build/lemmyi_gen.o -o $@
 
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
@@ -560,6 +620,24 @@ check-streams: all
 
 check-lemmy2: build/lemmy2 build/lemmy0-tables build/lemmyi_gen.o
 	CC="$(CC)" sh bootstrap/check/lemmy2-fs.sh
+
+check-lemmy2-bl: build/lemmy1 build/lemmy0-tables build/lemmyi_gen.o
+	CC="$(CC)" sh bootstrap/check/lemmy2-bl.sh
+
+check-lemmy2-kernel: build/lemmy1 build/lemmy0 build/lemmy0d build/lemmyi_gen.o
+	CC="$(CC)" sh bootstrap/check/lemmy2-kernel.sh
+
+check-lemmyc-kernel: build/lemmy0d
+	CC="$(CC)" sh lemmyc/check/kernel.sh
+
+check-lemmyc-backends: build/lemmy0d
+	CC="$(CC)" sh lemmyc/check/backends.sh
+
+check-lemmyc-frontend: build/lemmy0d
+	CC="$(CC)" sh lemmyc/check/frontend.sh
+
+check-stage3: build/lemmyk1 build/lemmyc1 build/lemmy0-tables
+	CC="$(CC)" sh bootstrap/check/stage3.sh
 
 clean:
 	rm -rf build
