@@ -1396,12 +1396,21 @@ iteration target.
 
 ## Executable scalar shells
 
-`shells.lemmy1` and `shell-values.lemmy1` lower a file syntax forest to Core
-functions for straight-line integer shells. Supported types are `i1`, `i8`,
+`shells.lemmy1`, `shell-values.lemmy1`, and `shell-operators.lemmy1` lower a file
+syntax forest to Core functions for straight-line integer shells. Supported types are `i1`, `i8`,
 `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
 local's value. An explicit final `return` selects a value of the declared
 result type. Parenthesized names, types, call expressions and callees work.
+
+Typed scalar operands support wrapping `+`, `-`, `*`, bitwise `&`, `|`, `^`,
+masked shifts `<<m`, `>>um`, `>>sm`, and comparisons `==`, `≠`, `<u`, `≤u`,
+`>u`, `≥u`, `<s`, `≤s`, `>s`, `≥s`. Both operands must have the same scalar
+type; comparisons produce `i1`, while other operators preserve that type.
+Operands evaluate left to right and may contain calls. A single operator or
+explicitly grouped nesting such as `(a - b) * (c + a)` is supported; ungrouped
+chains remain rejected pending the recorded operator-grouping decision.
+The operator table stores readable spellings and their Core expansions.
 
 Direct calls resolve executable names across the whole file, including forward
 references. Arguments evaluate left to right, including nested calls, and must
@@ -1425,7 +1434,7 @@ when the source variable changes. Local and module lookup compare exact decoded
 name bytes and are linear in their respective table sizes.
 
 Each expression row holds a typed SSA result and a parent/cursor continuation.
-Nested arguments use these rows as an explicit stack. Function rows hold the
+Nested call and operator operands use these rows as an explicit stack. Function rows hold the
 module index and the totality walk's parent/cursor state. The result is
 `(status, length)`: 0 exposes exactly `length` bytes; 1 means capacity exhaustion,
 6 an unresolved syntax graph, and 7 unsupported or ill-typed input. Every
@@ -1437,7 +1446,8 @@ Duplicate executable names are rejected; locals cannot leak between functions.
 This is a partial lowering pass, not a compiler entry point. Files must consist
 entirely of supported shells, with unique parameter/local variable names,
 omitted effect rows (the specified `/ {}` default), and no static parameters or
-contracts. Literal and wildcard binding patterns, literals, arithmetic,
+contracts. Literal and wildcard binding patterns, literals, unary operators,
+division/remainder, unmasked shifts, floating operations, implicit conversions,
 branching, heap values, mutable parameters/arguments, indirect calls, shadowing,
 and evidence elaboration remain unsupported. Explicit effect rows currently
 encounter the existing signature-partition ambiguity; contextual `mut` arguments
