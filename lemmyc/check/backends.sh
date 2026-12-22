@@ -1,0 +1,981 @@
+#!/bin/sh
+# End-to-end verification suite for lemmyc backends, optimizer, ELF64 writer,
+# GPU subset enforcement, and pure-stratum machine models.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+CC="${CC:-cc}"
+CFLAGS="-std=c99 -pedantic -Wall -Wextra -Werror -O1"
+
+TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/lemmyc-backends.XXXXXX")"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+BACKEND_SRCS="
+$ROOT/lemmyc/ir.lemmy
+$ROOT/lemmyc/elf64.lemmy
+$ROOT/lemmyc/opt.lemmy
+$ROOT/lemmyc/backend_x86_64.lemmy
+$ROOT/lemmyc/backend_aarch64.lemmy
+$ROOT/lemmyc/backend_spirv.lemmy
+$ROOT/lemmyc/backend_wgsl.lemmy
+$ROOT/lemmyc/models.lemmy
+"
+
+echo "[1/7] Checking Bootstrap-Lemmy constraints (zero user-defined forms)..."
+for f in $BACKEND_SRCS; do
+  if grep -Eq '^[[:space:]]*form[[:space:]]' "$f"; then
+    echo "FAIL: user-defined form declaration found in $f" >&2
+    exit 1
+  fi
+done
+
+echo "[2/7] Compiling lemmy0d seed + all 8 backend modules + test harness..."
+if [ -x "$ROOT/build/lemmy0d" ]; then
+  LEMMY0D="$ROOT/build/lemmy0d"
+else
+  LEMMY0D="$TMPDIR/lemmy0d"
+  $CC $CFLAGS "$ROOT/bootstrap/lemmy0d.c" -o "$LEMMY0D"
+fi
+
+cat > "$TMPDIR/suite.lemmy" <<'EOF'
+; ---- Optimizer verification suite ----
+def chk_count_loads(f : FnDecl) → Nat {
+  var c : Nat = 0
+  for b in f.blocks {
+    for ins in b.instrs {
+      match ins {
+        Instr.Load(_, _, _, _) ⇒ { c += 1 }
+        _ ⇒ {}
+      }
+    }
+  }
+  return c
+}
+
+def chk_first_load_align(f : FnDecl) → Nat {
+  for b in f.blocks {
+    for ins in b.instrs {
+      match ins {
+        Instr.Load(_, _, _, al) ⇒ { return al }
+        _ ⇒ {}
+      }
+    }
+  }
+  return 0
+}
+
+def chk_has_udiv_exact(f : FnDecl) → Bool {
+  for b in f.blocks {
+    for ins in b.instrs {
+      match ins {
+        Instr.IntBin(_, IntBinOp.UDivExact, _, _, _) ⇒ { return true }
+        _ ⇒ {}
+      }
+    }
+  }
+  return false
+}
+
+def chk_run_opt_tests() → Nat {
+  let fn_noop = FnDecl {
+    name := "@noop", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Ret([]) }]
+  }
+  let fn_f = FnDecl {
+    name := "@opt_target", export_info := none, inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%p1", ty := CoreType.Ptr },
+      Param { name := "%p2", ty := CoreType.Ptr },
+      Param { name := "%x", ty := CoreType.I64 }
+    ],
+    results := [CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          Instr.Load("%v1", CoreType.I64, Operand.Local("%p1"), 8),
+          Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 99)), Operand.Local("%p2"), 8),
+          Instr.Load("%v2", CoreType.I64, Operand.Local("%p1"), 8),
+          Instr.Call([], "@noop", []),
+          Instr.Load("%v3", CoreType.I64, Operand.Local("%p1"), 8),
+          Instr.ICmp("%inb", CmpPred.Ult, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 100))),
+          Instr.IntBin("%q", IntBinOp.UDiv, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 2))),
+          Instr.IntBin("%dead", IntBinOp.Add, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 777))),
+          Instr.Select("%sel", CoreType.I1, Operand.Local("%inb"), CoreType.I64, Operand.Local("%v2"), Operand.Local("%v3")),
+          Instr.IntBin("%s1", IntBinOp.Add, CoreType.I64, Operand.Local("%sel"), Operand.Local("%v1")),
+          Instr.IntBin("%s2", IntBinOp.Add, CoreType.I64, Operand.Local("%s1"), Operand.Local("%q"))
+        ],
+        term := Term.Ret([Operand.Local("%s2")])
+      }
+    ]
+  }
+  let prog = CoreProgram { globals := [], fns := [fn_noop, fn_f], externs := [], arch_defs := [] }
+  let mk_meta = fun (st : FactState) ⇒ ProofMeta {
+    noalias     := [NoAliasFact { fn_name := "@opt_target", ptr_a := "%p1", size_a := 8, ptr_b := "%p2", size_b := 8, state := st }],
+    readonly    := [ReadOnlyFact { fn_name := "@opt_target", ptr_name := "%p1", size_bytes := 8, call_block := "entry", call_idx := 3, state := st }],
+    ranges      := [RangeFact { fn_name := "@opt_target", ssa_name := "%x", is_signed := false, min_val := 0, max_val := 50, state := st }],
+    aligns      := [AlignFact { fn_name := "@opt_target", ptr_name := "%p1", align_bytes := 32, state := st }],
+    exacts      := [ExactFact { fn_name := "@opt_target", block_label := "entry", instr_idx := 6, state := st }],
+    non_nans    := [],
+    obligations := []
+  }
+  let m_proved = IrModule { prog := prog, proofs := mk_meta(FactState.Proved), gpu_meta := none, source_hash := 1 }
+  let m_fuzzed = IrModule { prog := prog, proofs := mk_meta(FactState.Fuzzed), gpu_meta := none, source_hash := 2 }
+
+  var mask : Nat = 0
+  let o2_p = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Proved, trust := TrustMode.Verified }
+  let o2_a = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Any,    trust := TrustMode.Verified }
+  let o2_m = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Proved, trust := TrustMode.Mebro }
+  let o0_p = { default_build_opts(Target.X86_64) with opt := OptLevel.O0 }
+
+  match optimize_module(m_proved, o2_p) {
+    OptOutcome.Ok(r) ⇒ {
+      let f1 = r.module.prog.fns[1]
+      if chk_count_loads(f1) == 1 { mask += 1 }
+      if chk_first_load_align(f1) == 32 { mask += 2 }
+      if chk_has_udiv_exact(f1) { mask += 4 }
+      if r.executed_passes.all(opt_pass_is_grounded) { mask += 8 }
+    }
+    _ ⇒ {}
+  }
+  match optimize_module(m_fuzzed, o2_p) {
+    OptOutcome.Ok(r) ⇒ {
+      let f1 = r.module.prog.fns[1]
+      if chk_count_loads(f1) == 3 { mask += 16 }
+      if chk_first_load_align(f1) == 8 { mask += 32 }
+      if ¬chk_has_udiv_exact(f1) { mask += 64 }
+    }
+    _ ⇒ {}
+  }
+  match optimize_module(m_fuzzed, o2_a) {
+    OptOutcome.Ok(r) ⇒ {
+      let f1 = r.module.prog.fns[1]
+      if chk_count_loads(f1) == 1 { mask += 128 }
+      if chk_first_load_align(f1) == 32 { mask += 256 }
+      if chk_has_udiv_exact(f1) { mask += 512 }
+    }
+    _ ⇒ {}
+  }
+  match optimize_module(m_proved, o0_p) {
+    OptOutcome.Ok(r) ⇒ { if r.executed_passes.length == 0 { mask += 1024 } }
+    _ ⇒ {}
+  }
+  match optimize_module(m_proved, o2_m) {
+    OptOutcome.Ok(r) ⇒ { if ¬r.executed_passes.all(opt_pass_is_grounded) { mask += 2048 } }
+    _ ⇒ {}
+  }
+  return mask
+}
+
+; ---- Shared CPU executable program (works on both X86_64 and Aarch64) ----
+def chk_cpu_prog(banner : String) → IrModule {
+  let msg_bs = String.toBytes(banner)
+  let g_msg = GlobalDecl {
+    name := "@msg", ty := CoreType.Array(msg_bs.length, CoreType.I8),
+    writable := false, align_opt := 1,
+    init_val := Val.Agg(msg_bs.map(fun (b : Nat) ⇒ Val.Bits(8, b))), sym_refs := []
+  }
+  let g_cnt = GlobalDecl {
+    name := "@cnt", ty := CoreType.I64, writable := true, align_opt := 8,
+    init_val := Val.Bits(64, 10), sym_refs := []
+  }
+  let g_path = GlobalDecl {
+    name := "@bad_path", ty := CoreType.Array(4, CoreType.I8), writable := false, align_opt := 1,
+    init_val := Val.Agg([Val.Bits(8, 116), Val.Bits(8, 101), Val.Bits(8, 115), Val.Bits(8, 116)]),
+    sym_refs := []
+  }
+  let ext_write = ExternDecl {
+    name := "@sys_write", is_c := false, extern_sym := "write",
+    params := [Param { name := "%fd", ty := CoreType.I32 }, Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I64]
+  }
+  let ext_open = ExternDecl {
+    name := "@sys_open", is_c := false, extern_sym := "open",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 },
+               Param { name := "%fl", ty := CoreType.I32 }, Param { name := "%md", ty := CoreType.I32 }],
+    results := [CoreType.I32]
+  }
+  let ext_map = ExternDecl {
+    name := "@sys_map", is_c := false, extern_sym := "map",
+    params := [Param { name := "%n", ty := CoreType.I64 }], results := [CoreType.Ptr]
+  }
+  let ext_unmap = ExternDecl {
+    name := "@sys_unmap", is_c := false, extern_sym := "unmap",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I32]
+  }
+  let fn_sum = FnDecl {
+    name := "@sum_tail", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%n", ty := CoreType.I64 }, Param { name := "%acc", ty := CoreType.I64 }],
+    results := [CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [Instr.ICmp("%z", CmpPred.Eq, CoreType.I64, Operand.Local("%n"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))],
+        term := Term.Br(Operand.Local("%z"), "done", [], "step", [])
+      },
+      Block {
+        label := "step", params := [], cold := false,
+        instrs := [
+          Instr.IntBin("%n1", IntBinOp.Sub, CoreType.I64, Operand.Local("%n"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+          Instr.IntBin("%a1", IntBinOp.Add, CoreType.I64, Operand.Local("%acc"), Operand.Local("%n"))
+        ],
+        term := Term.Become("@sum_tail", [Operand.Local("%n1"), Operand.Local("%a1")])
+      },
+      Block { label := "done", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Local("%acc")]) }
+    ]
+  }
+  let fn_pair = FnDecl {
+    name := "@pair_op", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%x", ty := CoreType.I64 }, Param { name := "%y", ty := CoreType.I64 }],
+    results := [CoreType.I64, CoreType.I64],
+    blocks := [
+      Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("swap", [Operand.Local("%y"), Operand.Local("%x")]) },
+      Block {
+        label := "swap", params := [Param { name := "%a", ty := CoreType.I64 }, Param { name := "%b", ty := CoreType.I64 }],
+        cold := false,
+        instrs := [
+          Instr.IntBin("%s", IntBinOp.Add, CoreType.I64, Operand.Local("%b"), Operand.Local("%a")),
+          Instr.IntBin("%d", IntBinOp.Sub, CoreType.I64, Operand.Local("%b"), Operand.Local("%a"))
+        ],
+        term := Term.Ret([Operand.Local("%s"), Operand.Local("%d")])
+      }
+    ]
+  }
+  let fn_main = FnDecl {
+    name := "@main",
+    export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          Instr.Addr("%mp", "@msg"),
+          Instr.Call(["%wr"], "@sys_write", [Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Local("%mp"), Operand.Lit(CoreType.I64, Val.Bits(64, msg_bs.length))]),
+          ; Tail recursion 50000 iterations
+          Instr.Call(["%ts"], "@sum_tail", [Operand.Lit(CoreType.I64, Val.Bits(64, 50000)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))]),
+          Instr.ICmp("%ok1", CmpPred.Eq, CoreType.I64, Operand.Local("%ts"), Operand.Lit(CoreType.I64, Val.Bits(64, 1250025000))),
+          ; 128-bit mul + udiv
+          Instr.Const("%big", CoreType.I128, Val.Bits(128, 18446744073709551623)),
+          Instr.IntBin("%big3", IntBinOp.Mul, CoreType.I128, Operand.Local("%big"), Operand.Lit(CoreType.I128, Val.Bits(128, 3))),
+          Instr.IntBin("%bigq", IntBinOp.UDiv, CoreType.I128, Operand.Local("%big3"), Operand.Lit(CoreType.I128, Val.Bits(128, 3))),
+          Instr.ICmp("%ok2", CmpPred.Eq, CoreType.I128, Operand.Local("%bigq"), Operand.Local("%big")),
+          ; f64 sqrt(9.0) == 3.0
+          Instr.FhwCvt("%f9", FhwCvtOp.SiToFp, CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 9)), CoreType.F64),
+          Instr.FhwUn("%f3", FhwUnOp.Sqrt, CoreType.F64, Operand.Local("%f9")),
+          Instr.FhwCvt("%i3", FhwCvtOp.FpToSi, CoreType.F64, Operand.Local("%f3"), CoreType.I64),
+          Instr.ICmp("%ok3", CmpPred.Eq, CoreType.I64, Operand.Local("%i3"), Operand.Lit(CoreType.I64, Val.Bits(64, 3))),
+          ; atomic.rmw add + atomic.load
+          Instr.Addr("%cp", "@cnt"),
+          Instr.AtomicRmw("%old", MemOrd.SeqCst, RmwOp.Add, CoreType.I64, Operand.Local("%cp"), Operand.Lit(CoreType.I64, Val.Bits(64, 5))),
+          Instr.AtomicLoad("%cur", MemOrd.Acquire, CoreType.I64, Operand.Local("%cp")),
+          Instr.IntBin("%ac", IntBinOp.Add, CoreType.I64, Operand.Local("%old"), Operand.Local("%cur")),
+          Instr.ICmp("%ok4", CmpPred.Eq, CoreType.I64, Operand.Local("%ac"), Operand.Lit(CoreType.I64, Val.Bits(64, 25))),
+          ; map + store/load + unmap
+          Instr.Call(["%buf"], "@sys_map", [Operand.Lit(CoreType.I64, Val.Bits(64, 100))]),
+          Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 77)), Operand.Local("%buf"), 8),
+          Instr.Load("%lv", CoreType.I64, Operand.Local("%buf"), 8),
+          Instr.Call(["%ur"], "@sys_unmap", [Operand.Local("%buf"), Operand.Lit(CoreType.I64, Val.Bits(64, 100))]),
+          Instr.ICmp("%ok5", CmpPred.Eq, CoreType.I64, Operand.Local("%lv"), Operand.Lit(CoreType.I64, Val.Bits(64, 77))),
+          ; multi-return + parallel block-param swap
+          Instr.Call(["%p1", "%p2"], "@pair_op", [Operand.Lit(CoreType.I64, Val.Bits(64, 20)), Operand.Lit(CoreType.I64, Val.Bits(64, 12))]),
+          Instr.IntBin("%ps", IntBinOp.Add, CoreType.I64, Operand.Local("%p1"), Operand.Local("%p2")),
+          Instr.ICmp("%ok6", CmpPred.Eq, CoreType.I64, Operand.Local("%ps"), Operand.Lit(CoreType.I64, Val.Bits(64, 40))),
+          ; open rejects flags=3 and mode=420 with -1
+          Instr.Addr("%bp", "@bad_path"),
+          Instr.Call(["%bf1"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 3)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.Call(["%bf2"], "@sys_open", [Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 420))]),
+          Instr.ICmp("%ok7a", CmpPred.Slt, CoreType.I32, Operand.Local("%bf1"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+          Instr.ICmp("%ok7b", CmpPred.Slt, CoreType.I32, Operand.Local("%bf2"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+          Instr.IntBin("%ok7", IntBinOp.And, CoreType.I1, Operand.Local("%ok7a"), Operand.Local("%ok7b")),
+          ; Combine all 7 checks
+          Instr.IntBin("%c12", IntBinOp.And, CoreType.I1, Operand.Local("%ok1"), Operand.Local("%ok2")),
+          Instr.IntBin("%c34", IntBinOp.And, CoreType.I1, Operand.Local("%ok3"), Operand.Local("%ok4")),
+          Instr.IntBin("%c56", IntBinOp.And, CoreType.I1, Operand.Local("%ok5"), Operand.Local("%ok6")),
+          Instr.IntBin("%c14", IntBinOp.And, CoreType.I1, Operand.Local("%c12"), Operand.Local("%c34")),
+          Instr.IntBin("%c57", IntBinOp.And, CoreType.I1, Operand.Local("%c56"), Operand.Local("%ok7")),
+          Instr.IntBin("%all_ok", IntBinOp.And, CoreType.I1, Operand.Local("%c14"), Operand.Local("%c57")),
+          Instr.Select("%ec", CoreType.I1, Operand.Local("%all_ok"), CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 42)), Operand.Lit(CoreType.I32, Val.Bits(32, 99)))
+        ],
+        term := Term.Ret([Operand.Local("%ec")])
+      }
+    ]
+  }
+  make_ir_module(CoreProgram {
+    globals := [g_msg, g_cnt, g_path],
+    fns := [fn_sum, fn_pair, fn_main],
+    externs := [ext_write, ext_open, ext_map, ext_unmap],
+    arch_defs := []
+  })
+}
+
+; ---- X86_64 C-ABI + Threads + Syscall File I/O + Floats + Probes ----
+def chk_x86_interop_prog(tmp_io_path : String) → IrModule {
+  let path_bs = String.toBytes(tmp_io_path)
+  let g_path = GlobalDecl {
+    name := "@path", ty := CoreType.Array(path_bs.length, CoreType.I8),
+    writable := false, align_opt := 1,
+    init_val := Val.Agg(path_bs.map(fun (b : Nat) ⇒ Val.Bits(8, b))), sym_refs := []
+  }
+  let pay_bs = String.toBytes("LEMMY_IO_OK!")
+  let g_pay = GlobalDecl {
+    name := "@pay", ty := CoreType.Array(pay_bs.length, CoreType.I8),
+    writable := false, align_opt := 1,
+    init_val := Val.Agg(pay_bs.map(fun (b : Nat) ⇒ Val.Bits(8, b))), sym_refs := []
+  }
+  let g_target = GlobalDecl {
+    name := "@g_target", ty := CoreType.I64, writable := true, align_opt := 8,
+    init_val := Val.Bits(64, 987654), sym_refs := []
+  }
+  let g_ptr = GlobalDecl {
+    name := "@g_ptr", ty := CoreType.Ptr, writable := false, align_opt := 8,
+    init_val := Val.Bits(64, 0), sym_refs := [SymRef { offset := 0, sym := "@g_target" }]
+  }
+  let g_box = GlobalDecl {
+    name := "@thr_box", ty := CoreType.I32, writable := true, align_opt := 4,
+    init_val := Val.Bits(32, 0), sym_refs := []
+  }
+  let ext_open = ExternDecl {
+    name := "@sys_open", is_c := false, extern_sym := "open",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 },
+               Param { name := "%fl", ty := CoreType.I32 }, Param { name := "%md", ty := CoreType.I32 }],
+    results := [CoreType.I32]
+  }
+  let ext_read = ExternDecl {
+    name := "@sys_read", is_c := false, extern_sym := "read",
+    params := [Param { name := "%fd", ty := CoreType.I32 }, Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I64]
+  }
+  let ext_write = ExternDecl {
+    name := "@sys_write", is_c := false, extern_sym := "write",
+    params := [Param { name := "%fd", ty := CoreType.I32 }, Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I64]
+  }
+  let ext_close = ExternDecl {
+    name := "@sys_close", is_c := false, extern_sym := "close",
+    params := [Param { name := "%fd", ty := CoreType.I32 }], results := [CoreType.I32]
+  }
+  let ext_clock = ExternDecl {
+    name := "@sys_clock", is_c := false, extern_sym := "clock_ns", params := [], results := [CoreType.I64]
+  }
+  let ext_c = ExternDecl {
+    name := "@c_add7", is_c := true, extern_sym := "c_host_add7",
+    params := [Param { name := "%a", ty := CoreType.I64 }, Param { name := "%b", ty := CoreType.I64 }],
+    results := [CoreType.I64]
+  }
+  let fn_worker = FnDecl {
+    name := "@worker", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%p", ty := CoreType.Ptr }], results := [CoreType.Ptr],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [Instr.AtomicStore(MemOrd.Release, CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 88)), Operand.Local("%p"))],
+      term := Term.Ret([Operand.Local("%p")])
+    }]
+  }
+  let fn_c = FnDecl {
+    name := "@interop",
+    export_info := some(ExportSpec { is_c := true, export_sym := "lemmy_c_interop" }),
+    inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%a0", ty := CoreType.I64 }, Param { name := "%a1", ty := CoreType.I64 },
+      Param { name := "%a2", ty := CoreType.I64 }, Param { name := "%a3", ty := CoreType.I64 },
+      Param { name := "%a4", ty := CoreType.I64 }, Param { name := "%a5", ty := CoreType.I64 },
+      Param { name := "%a6", ty := CoreType.I64 }
+    ],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.IntBin("%s01", IntBinOp.Add, CoreType.I64, Operand.Local("%a0"), Operand.Local("%a1")),
+        Instr.IntBin("%s23", IntBinOp.Add, CoreType.I64, Operand.Local("%a2"), Operand.Local("%a3")),
+        Instr.IntBin("%s45", IntBinOp.Add, CoreType.I64, Operand.Local("%a4"), Operand.Local("%a5")),
+        Instr.IntBin("%s03", IntBinOp.Add, CoreType.I64, Operand.Local("%s01"), Operand.Local("%s23")),
+        Instr.IntBin("%s46", IntBinOp.Add, CoreType.I64, Operand.Local("%s45"), Operand.Local("%a6")),
+        Instr.IntBin("%sum7", IntBinOp.Add, CoreType.I64, Operand.Local("%s03"), Operand.Local("%s46")),
+        Instr.ICmp("%ok0", CmpPred.Eq, CoreType.I64, Operand.Local("%sum7"), Operand.Lit(CoreType.I64, Val.Bits(64, 28))),
+
+        Instr.Call(["%c1"], "@c_add7", [Operand.Lit(CoreType.I64, Val.Bits(64, 10)), Operand.Lit(CoreType.I64, Val.Bits(64, 5))]),
+        Instr.Addr("%cfp", "@c_add7"),
+        Instr.CallInd(["%c2"], true, [CoreType.I64, CoreType.I64], [CoreType.I64], Operand.Local("%cfp"), [Operand.Lit(CoreType.I64, Val.Bits(64, 10)), Operand.Lit(CoreType.I64, Val.Bits(64, 5))]),
+        Instr.IntBin("%cs", IntBinOp.Add, CoreType.I64, Operand.Local("%c1"), Operand.Local("%c2")),
+        Instr.ICmp("%ok1", CmpPred.Eq, CoreType.I64, Operand.Local("%cs"), Operand.Lit(CoreType.I64, Val.Bits(64, 44))),
+
+        Instr.Addr("%pp", "@g_ptr"),
+        Instr.Load("%tp", CoreType.Ptr, Operand.Local("%pp"), 8),
+        Instr.Load("%tv", CoreType.I64, Operand.Local("%tp"), 8),
+        Instr.ICmp("%ok2", CmpPred.Eq, CoreType.I64, Operand.Local("%tv"), Operand.Lit(CoreType.I64, Val.Bits(64, 987654))),
+
+        Instr.Alloca("%bigbuf", CoreType.Array(16384, CoreType.I8), 16),
+        Instr.ElemPtr("%bend", CoreType.Array(16384, CoreType.I8), Operand.Local("%bigbuf"), Operand.Lit(CoreType.I64, Val.Bits(64, 16380))),
+        Instr.Store(CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 321)), Operand.Local("%bend"), 4),
+        Instr.Load("%bv", CoreType.I32, Operand.Local("%bend"), 4),
+        Instr.ICmp("%ok3", CmpPred.Eq, CoreType.I32, Operand.Local("%bv"), Operand.Lit(CoreType.I32, Val.Bits(32, 321))),
+
+        Instr.Addr("%path_p", "@path"),
+        Instr.Addr("%pay_p", "@pay"),
+        Instr.Call(["%fdw"], "@sys_open", [Operand.Local("%path_p"), Operand.Lit(CoreType.I64, Val.Bits(64, path_bs.length)), Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+        Instr.Call(["%nw"], "@sys_write", [Operand.Local("%fdw"), Operand.Local("%pay_p"), Operand.Lit(CoreType.I64, Val.Bits(64, pay_bs.length))]),
+        Instr.Call(["%cw"], "@sys_close", [Operand.Local("%fdw")]),
+        Instr.Call(["%fdr"], "@sys_open", [Operand.Local("%path_p"), Operand.Lit(CoreType.I64, Val.Bits(64, path_bs.length)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+        Instr.Alloca("%rbuf", CoreType.Array(32, CoreType.I8), 8),
+        Instr.Call(["%nr"], "@sys_read", [Operand.Local("%fdr"), Operand.Local("%rbuf"), Operand.Lit(CoreType.I64, Val.Bits(64, 32))]),
+        Instr.Call(["%cr"], "@sys_close", [Operand.Local("%fdr")]),
+        Instr.Load("%rb0", CoreType.I8, Operand.Local("%rbuf"), 1),
+        Instr.ICmp("%ok4a", CmpPred.Eq, CoreType.I64, Operand.Local("%nr"), Operand.Lit(CoreType.I64, Val.Bits(64, pay_bs.length))),
+        Instr.ICmp("%ok4b", CmpPred.Eq, CoreType.I8, Operand.Local("%rb0"), Operand.Lit(CoreType.I8, Val.Bits(8, 76))),
+        Instr.IntBin("%ok4", IntBinOp.And, CoreType.I1, Operand.Local("%ok4a"), Operand.Local("%ok4b")),
+
+        Instr.Call(["%clk"], "@sys_clock", []),
+        Instr.ICmp("%ok5", CmpPred.Sgt, CoreType.I64, Operand.Local("%clk"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+
+        Instr.Addr("%bp", "@thr_box"),
+        Instr.Addr("%wf", "@worker"),
+        Instr.ThreadSpawn("%tid", Operand.Local("%wf"), Operand.Local("%bp")),
+        Instr.ThreadJoin("%jr", Operand.Local("%tid")),
+        Instr.AtomicLoad("%tbv", MemOrd.Acquire, CoreType.I32, Operand.Local("%jr")),
+        Instr.ICmp("%ok6", CmpPred.Eq, CoreType.I32, Operand.Local("%tbv"), Operand.Lit(CoreType.I32, Val.Bits(32, 88))),
+
+        Instr.FhwBin("%frem", FhwBinOp.Rem, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 4620130267728707584)), Operand.Lit(CoreType.F64, Val.Bits(64, 4611686018427387904))),
+        Instr.FhwCmp("%ok7", FCmpPred.Oeq, CoreType.F64, Operand.Local("%frem"), Operand.Lit(CoreType.F64, Val.Bits(64, 4609434218613702656))),
+
+        Instr.FhwBin("%fmn", FhwBinOp.Min, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 9223372036854775808)), Operand.Lit(CoreType.F64, Val.Bits(64, 0))),
+        Instr.Conv("%fmn_i", ConvOp.Bitcast, CoreType.F64, Operand.Local("%fmn"), CoreType.I64),
+        Instr.ICmp("%ok8", CmpPred.Eq, CoreType.I64, Operand.Local("%fmn_i"), Operand.Lit(CoreType.I64, Val.Bits(64, 9223372036854775808))),
+
+        Instr.Splat("%v4", 4, CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 10))),
+        Instr.InsertElement("%v4b", CoreType.Vec(4, CoreType.I32), Operand.Local("%v4"), Operand.Lit(CoreType.I32, Val.Bits(32, 12)), Operand.Lit(CoreType.I32, Val.Bits(32, 2))),
+        Instr.Reduce("%vs", ReduceOp.Add, CoreType.Vec(4, CoreType.I32), Operand.Local("%v4b")),
+        Instr.ICmp("%ok9", CmpPred.Eq, CoreType.I32, Operand.Local("%vs"), Operand.Lit(CoreType.I32, Val.Bits(32, 42))),
+
+        Instr.IntBin("%a01", IntBinOp.And, CoreType.I1, Operand.Local("%ok0"), Operand.Local("%ok1")),
+        Instr.IntBin("%a23", IntBinOp.And, CoreType.I1, Operand.Local("%ok2"), Operand.Local("%ok3")),
+        Instr.IntBin("%a45", IntBinOp.And, CoreType.I1, Operand.Local("%ok4"), Operand.Local("%ok5")),
+        Instr.IntBin("%a67", IntBinOp.And, CoreType.I1, Operand.Local("%ok6"), Operand.Local("%ok7")),
+        Instr.IntBin("%a89", IntBinOp.And, CoreType.I1, Operand.Local("%ok8"), Operand.Local("%ok9")),
+        Instr.IntBin("%b03", IntBinOp.And, CoreType.I1, Operand.Local("%a01"), Operand.Local("%a23")),
+        Instr.IntBin("%b47", IntBinOp.And, CoreType.I1, Operand.Local("%a45"), Operand.Local("%a67")),
+        Instr.IntBin("%b07", IntBinOp.And, CoreType.I1, Operand.Local("%b03"), Operand.Local("%b47")),
+        Instr.IntBin("%all", IntBinOp.And, CoreType.I1, Operand.Local("%b07"), Operand.Local("%a89")),
+        Instr.Conv("%res", ConvOp.ZExt, CoreType.I1, Operand.Local("%all"), CoreType.I64)
+      ],
+      term := Term.Ret([Operand.Local("%res")])
+    }]
+  }
+  make_ir_module(CoreProgram {
+    globals := [g_path, g_pay, g_target, g_ptr, g_box],
+    fns := [fn_worker, fn_c],
+    externs := [ext_open, ext_read, ext_write, ext_close, ext_clock, ext_c],
+    arch_defs := []
+  })
+}
+
+; ---- GPU Shaders (Compute SAXPY + 16-byte Packed Uniform + §7.3 Rejections) ----
+def chk_gpu_saxpy_module() → IrModule {
+  let packed_u = CoreType.PackedStruct([CoreType.F32, CoreType.I32]) ; size 8 < 16 => forces [1 x <4 x u32>] packing!
+  let arr_f32 = CoreType.Array(64, CoreType.F32)
+  let gmeta = GpuShaderMeta {
+    stage := ShaderStage.Compute,
+    workgroup_x := 64, workgroup_y := 1, workgroup_z := 1,
+    bindings := [
+      GpuBinding { param_name := "%u", kind := GpuBindingKind.Uniform, set_idx := 0, binding := 0, val_ty := packed_u },
+      GpuBinding { param_name := "%x", kind := GpuBindingKind.ReadStorage, set_idx := 0, binding := 1, val_ty := arr_f32 },
+      GpuBinding { param_name := "%y", kind := GpuBindingKind.Storage, set_idx := 0, binding := 2, val_ty := arr_f32 }
+    ],
+    inputs := [GpuStageIO { name := "%gid", ty := CoreType.Vec(3, CoreType.I32), builtin := GpuBuiltinKind.GlobalInvocationId }],
+    outputs := [],
+    has_host_caps := false,
+    has_mem_retype := false
+  }
+  let fn_main = FnDecl {
+    name := "@saxpy",
+    export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%u", ty := CoreType.Ptr },
+      Param { name := "%x", ty := CoreType.Ptr },
+      Param { name := "%y", ty := CoreType.Ptr },
+      Param { name := "%gid", ty := CoreType.Vec(3, CoreType.I32) }
+    ],
+    results := [],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.ExtractElement("%idx", CoreType.Vec(3, CoreType.I32), Operand.Local("%gid"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+        Instr.FieldPtr("%ap", packed_u, Operand.Local("%u"), 0),
+        Instr.Load("%a", CoreType.F32, Operand.Local("%ap"), 4),
+        Instr.ElemPtr("%xp", arr_f32, Operand.Local("%x"), Operand.Local("%idx")),
+        Instr.ElemPtr("%yp", arr_f32, Operand.Local("%y"), Operand.Local("%idx")),
+        Instr.Load("%xv", CoreType.F32, Operand.Local("%xp"), 4),
+        Instr.Load("%yv", CoreType.F32, Operand.Local("%yp"), 4),
+        Instr.FhwBin("%ax", FhwBinOp.Mul, CoreType.F32, Operand.Local("%a"), Operand.Local("%xv")),
+        Instr.FhwBin("%out", FhwBinOp.Add, CoreType.F32, Operand.Local("%ax"), Operand.Local("%yv")),
+        Instr.Store(CoreType.F32, Operand.Local("%out"), Operand.Local("%yp"), 4)
+      ],
+      term := Term.Ret([])
+    }]
+  }
+  IrModule {
+    prog := CoreProgram { globals := [], fns := [fn_main], externs := [], arch_defs := [] },
+    proofs := ProofMeta {
+      noalias := [], readonly := [], ranges := [], aligns := [], exacts := [], non_nans := [],
+      obligations := [FnObligation { fn_name := "@saxpy", kind := "bounds", state := FactState.Proved }]
+    },
+    gpu_meta := some(gmeta),
+    source_hash := 42
+  }
+}
+
+def chk_is_err(r : CompileResult) → Bool {
+  match r {
+    CompileResult.Err(_) ⇒ true
+    _ ⇒ false
+  }
+}
+
+def chk_is_ok(r : CompileResult) → Bool {
+  match r {
+    CompileResult.Ok(_, _) ⇒ true
+    _ ⇒ false
+  }
+}
+
+def chk_gpu_reject_suite() → Nat {
+  let base = chk_gpu_saxpy_module()
+  let spv_opts = default_build_opts(Target.SpirV)
+  let wgsl_opts = default_build_opts(Target.Wgsl)
+  var mask : Nat = 0
+
+  ; 0: Valid Compute SAXPY succeeds on both SpirV and Wgsl
+  if chk_is_ok(compile_module(base, spv_opts)) ∧ chk_is_ok(compile_module(base, wgsl_opts)) { mask += 1 }
+
+  ; 1: Term.Trap rejected on both
+  let m_trap = { base with prog := { base.prog with fns := [
+    { base.prog.fns[0] with blocks := [Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Trap }] }
+  ] } }
+  if chk_is_err(compile_module(m_trap, spv_opts)) ∧ chk_is_err(compile_module(m_trap, wgsl_opts)) { mask += 2 }
+
+  ; 2: Checked (⚠️) obligation rejected on both
+  let m_chk = { base with proofs := { base.proofs with obligations := [FnObligation { fn_name := "@saxpy", kind := "div", state := FactState.Checked }] } }
+  if chk_is_err(compile_module(m_chk, spv_opts)) ∧ chk_is_err(compile_module(m_chk, wgsl_opts)) { mask += 4 }
+
+  ; 3: Ungrounded Fuzzed (🎲) / Sorry rejected on both
+  let m_fuz = { base with proofs := { base.proofs with obligations := [FnObligation { fn_name := "@saxpy", kind := "b", state := FactState.Fuzzed }] } }
+  let m_sor = { base with proofs := { base.proofs with obligations := [FnObligation { fn_name := "@saxpy", kind := "b", state := FactState.Sorry }] } }
+  if chk_is_err(compile_module(m_fuz, spv_opts)) ∧ chk_is_err(compile_module(m_fuz, wgsl_opts)) ∧
+     chk_is_err(compile_module(m_sor, spv_opts)) ∧ chk_is_err(compile_module(m_sor, wgsl_opts)) { mask += 8 }
+
+  ; 4: Recursive / cyclic call graph rejected on both
+  let f_rec = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := [Instr.Call([], "@saxpy", [])], term := Term.Ret([]) }]
+  }
+  let m_rec = { base with prog := { base.prog with fns := [f_rec] } }
+  if chk_is_err(compile_module(m_rec, spv_opts)) ∧ chk_is_err(compile_module(m_rec, wgsl_opts)) { mask += 16 }
+
+  ; 5: Irreducible multi-entry loop rejected on both
+  let f_irr = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [Param { name := "%c", ty := CoreType.I1 }], results := [],
+    blocks := [
+      Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Br(Operand.Local("%c"), "L1", [], "L2", []) },
+      Block { label := "L1", params := [], cold := false, instrs := [], term := Term.Br(Operand.Local("%c"), "L2", [], "exit", []) },
+      Block { label := "L2", params := [], cold := false, instrs := [], term := Term.Br(Operand.Local("%c"), "L1", [], "exit", []) },
+      Block { label := "exit", params := [], cold := false, instrs := [], term := Term.Ret([]) }
+    ]
+  }
+  let m_irr = { base with prog := { base.prog with fns := [f_irr] } }
+  if chk_is_err(compile_module(m_irr, spv_opts)) ∧ chk_is_err(compile_module(m_irr, wgsl_opts)) { mask += 32 }
+
+  ; 6: Host capabilities / PtrToInt / PtrAdd rejected on both
+  let m_host = match base.gpu_meta {
+    some(gm) ⇒ { base with gpu_meta := some({ gm with has_host_caps := true }) }
+    none     ⇒ base
+  }
+  let f_p2i = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [],
+    blocks := [Block { label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Alloca("%a", CoreType.I32, 4),
+        Instr.Conv("%i", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%a"), CoreType.I32)
+      ], term := Term.Ret([]) }]
+  }
+  let m_p2i = { base with prog := { base.prog with fns := [f_p2i] } }
+  if chk_is_err(compile_module(m_host, spv_opts)) ∧ chk_is_err(compile_module(m_host, wgsl_opts)) ∧
+     chk_is_err(compile_module(m_p2i, spv_opts)) ∧ chk_is_err(compile_module(m_p2i, wgsl_opts)) { mask += 64 }
+
+  ; 7: Merging pointers from distinct base resources at block parameter rejected on both
+  let f_pmerge = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [Param { name := "%c", ty := CoreType.I1 }], results := [],
+    blocks := [
+      Block { label := "entry", params := [], cold := false,
+        instrs := [Instr.Alloca("%a", CoreType.I32, 4), Instr.Alloca("%b", CoreType.I32, 4)],
+        term := Term.Br(Operand.Local("%c"), "merge", [Operand.Local("%a")], "merge", [Operand.Local("%b")]) },
+      Block { label := "merge", params := [Param { name := "%p", ty := CoreType.Ptr }], cold := false,
+        instrs := [Instr.Store(CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Local("%p"), 4)],
+        term := Term.Ret([]) }
+    ]
+  }
+  let m_pmerge = { base with prog := { base.prog with fns := [f_pmerge] } }
+  if chk_is_err(compile_module(m_pmerge, spv_opts)) ∧ chk_is_err(compile_module(m_pmerge, wgsl_opts)) { mask += 128 }
+
+  ; 8: I128 always rejected; I64/F64 rejected on Wgsl & default SpirV, accepted on SpirV with spirv_int64/float64
+  let f_i128 = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [],
+    blocks := [Block { label := "entry", params := [], cold := false,
+      instrs := [Instr.Const("%v", CoreType.I128, Val.Bits(128, 1))], term := Term.Ret([]) }]
+  }
+  let f_i64 = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [],
+    blocks := [Block { label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Const("%a", CoreType.I64, Val.Bits(64, 5)),
+        Instr.IntBin("%b", IntBinOp.Add, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 7)))
+      ], term := Term.Ret([]) }]
+  }
+  let m_i128 = { base with prog := { base.prog with fns := [f_i128] } }
+  let m_i64  = { base with prog := { base.prog with fns := [f_i64] } }
+  let spv_i64_opts = { spv_opts with spirv_int64 := true }
+  if chk_is_err(compile_module(m_i128, spv_opts)) ∧ chk_is_err(compile_module(m_i128, wgsl_opts)) ∧
+     chk_is_err(compile_module(m_i64, spv_opts)) ∧ chk_is_err(compile_module(m_i64, wgsl_opts)) ∧
+     chk_is_ok(compile_module(m_i64, spv_i64_opts)) { mask += 256 }
+
+  ; 9: NaN payload opacity: float bitcast rejected without NonNanFact, accepted WITH grounded NonNanFact
+  let f_bc = FnDecl {
+    name := "@saxpy", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%u", ty := CoreType.Ptr },
+      Param { name := "%x", ty := CoreType.Ptr },
+      Param { name := "%y", ty := CoreType.Ptr },
+      Param { name := "%gid", ty := CoreType.Vec(3, CoreType.I32) }
+    ],
+    results := [],
+    blocks := [Block { label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.ElemPtr("%xp", CoreType.Array(64, CoreType.F32), Operand.Local("%x"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+        Instr.Load("%fv", CoreType.F32, Operand.Local("%xp"), 4),
+        Instr.Conv("%iv", ConvOp.Bitcast, CoreType.F32, Operand.Local("%fv"), CoreType.I32)
+      ], term := Term.Ret([]) }]
+  }
+  let m_bc_bad = { base with prog := { base.prog with fns := [f_bc] } }
+  let m_bc_ok  = { m_bc_bad with proofs := { m_bc_bad.proofs with non_nans := [NonNanFact { fn_name := "@saxpy", ssa_name := "%fv", state := FactState.Proved }] } }
+  if chk_is_err(compile_module(m_bc_bad, spv_opts)) ∧ chk_is_err(compile_module(m_bc_bad, wgsl_opts)) ∧
+     chk_is_ok(compile_module(m_bc_ok, spv_opts)) ∧ chk_is_ok(compile_module(m_bc_ok, wgsl_opts)) { mask += 512 }
+
+  ; 10: C-ABI rejection on both X86_64 and Aarch64 (multi-return export "C")
+  let f_bad_c = FnDecl {
+    name := "@bad_c", export_info := some(ExportSpec { is_c := true, export_sym := "bad_c" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32, CoreType.I32],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := [],
+      term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Lit(CoreType.I32, Val.Bits(32, 2))]) }]
+  }
+  let m_bad_c = make_ir_module(CoreProgram { globals := [], fns := [f_bad_c], externs := [], arch_defs := [] })
+  if chk_is_err(compile_module(m_bad_c, default_build_opts(Target.X86_64))) ∧
+     chk_is_err(compile_module(m_bad_c, default_build_opts(Target.Aarch64))) { mask += 1024 }
+
+  return mask
+}
+
+; ---- Machine Models (§7.4) cross-checked on REAL emitted target bytes ----
+def chk_simple_ret42_prog() → IrModule {
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.IntBin("%a", IntBinOp.Add, CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 20)), Operand.Lit(CoreType.I32, Val.Bits(32, 22)))
+      ],
+      term := Term.Ret([Operand.Local("%a")])
+    }]
+  }
+  make_ir_module(CoreProgram { globals := [], fns := [fn_main], externs := [], arch_defs := [] })
+}
+
+def chk_models_suite() → Nat {
+  var mask : Nat = 0
+  let m = chk_simple_ret42_prog()
+  let tape = mdl_default_tape()
+
+  ; 0: X86_64 emitted ELF64 executed on pure X86_64 machine model == Exited(42) + recording validation!
+  match compile_module(m, { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }) {
+    CompileResult.Ok(bs, _) ⇒ {
+      let tr = mdl_run_target(Target.X86_64, bs, [], tape, 2000)
+      if tr.status == MdlStatus.Exited(42) { mask += 1 }
+      let rec = MdlRecording {
+        target := Target.X86_64, device_id := "x86_64_ref",
+        module_bytes := bs, input_args := [], observed := tr,
+        model_hash := mdl_model_hash(Target.X86_64)
+      }
+      if mdl_validate_recording(rec, [tape], 2000) { mask += 2 }
+      let bad_rec = { rec with observed := MdlTrace { events := [], status := MdlStatus.Exited(99) } }
+      if ¬mdl_validate_recording(bad_rec, [tape], 2000) { mask += 4 }
+    }
+    _ ⇒ {}
+  }
+
+  ; 1: Aarch64 emitted ELF64 executed on pure Aarch64 machine model == Exited(42)
+  match compile_module(m, { default_build_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true }) {
+    CompileResult.Ok(bs, _) ⇒ {
+      let tr = mdl_run_target(Target.Aarch64, bs, [], tape, 2000)
+      if tr.status == MdlStatus.Exited(42) { mask += 8 }
+    }
+    _ ⇒ {}
+  }
+
+  ; 2: SPIR-V emitted binary validated & executed on pure SPIR-V machine model (not Stuck!)
+  let gpu_m = chk_gpu_saxpy_module()
+  match compile_module(gpu_m, default_build_opts(Target.SpirV)) {
+    CompileResult.Ok(bs, _) ⇒ {
+      let tr = mdl_run_target(Target.SpirV, bs, [], tape, 2000)
+      match tr.status {
+        MdlStatus.Exited(0) ⇒ { mask += 16 }
+        _ ⇒ {}
+      }
+    }
+    _ ⇒ {}
+  }
+
+  ; 3: WGSL emitted UTF-8 source validated & executed on pure WGSL machine model (not Stuck!)
+  match compile_module(gpu_m, default_build_opts(Target.Wgsl)) {
+    CompileResult.Ok(bs, _) ⇒ {
+      let tr = mdl_run_target(Target.Wgsl, bs, [], tape, 2000)
+      match tr.status {
+        MdlStatus.Exited(0) ⇒ { mask += 32 }
+        _ ⇒ {}
+      }
+    }
+    _ ⇒ {}
+  }
+
+  ; 4: Malformed inputs enter Stuck on all 4 models
+  let bad_x86 = mdl_run_target(Target.X86_64, [0, 1, 2], [], tape, 100)
+  let bad_a64 = mdl_run_target(Target.Aarch64, [0, 1, 2], [], tape, 100)
+  let bad_spv = mdl_run_target(Target.SpirV, [0, 1, 2, 3], [], tape, 100)
+  let bad_wg  = mdl_run_target(Target.Wgsl, String.toBytes("not valid {{{ wgsl"), [], tape, 100)
+  let is_stuck = fun (tr : MdlTrace) ⇒ match tr.status { MdlStatus.Stuck(_) ⇒ true, _ ⇒ false }
+  if is_stuck(bad_x86) ∧ is_stuck(bad_a64) ∧ is_stuck(bad_spv) ∧ is_stuck(bad_wg) { mask += 64 }
+
+  ; 5: Refinement relation §7.4(2): Trapped allowed, Stuck forbidden, FactsMode.Any vacuous on false weak obligation
+  if mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Trapped, FactsMode.Proved, false) ∧
+     ¬mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Stuck("x"), FactsMode.Proved, false) ∧
+     ¬mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Proved, true) ∧
+     mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Any, true) {
+    mask += 128
+  }
+
+  return mask
+}
+
+; ---- Artifact emitters for external tool checks ----
+def chk_emit_x86_cc() → CompileResult {
+  compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
+}
+def chk_emit_x86_ld() → CompileResult {
+  compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
+}
+def chk_emit_x86_interop(tmp_path : String) → CompileResult {
+  compile_module(chk_x86_interop_prog(tmp_path), { default_build_opts(Target.X86_64) with opt := OptLevel.O1 })
+}
+def chk_emit_a64_cc() → CompileResult {
+  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := false })
+}
+def chk_emit_a64_ld() → CompileResult {
+  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
+}
+def chk_emit_spv() → CompileResult {
+  compile_module(chk_gpu_saxpy_module(), { default_build_opts(Target.SpirV) with opt := OptLevel.O1 })
+}
+def chk_emit_wgsl() → CompileResult {
+  compile_module(chk_gpu_saxpy_module(), { default_build_opts(Target.Wgsl) with opt := OptLevel.O1 })
+}
+EOF
+
+"$LEMMY0D" -o "$TMPDIR/suite_gen.c" -h "$TMPDIR/suite_gen.h" $BACKEND_SRCS "$TMPDIR/suite.lemmy"
+
+cat > "$TMPDIR/driver.c" <<'EOF'
+#define LEMMY0D_RT_IMPL
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "suite_gen.h"
+
+static void write_compile_ok(const char *path, LemVal res) {
+  if (res.tag != LEM_ENUM || strcmp(lem_sym_str(res.v.en->var_sym), "CompileResult.Ok") != 0) {
+    fprintf(stderr, "FAIL: compile failed for %s: %s\n", path,
+            (res.tag == LEM_ENUM && res.v.en->nargs > 0 && res.v.en->args[0].tag == LEM_STR)
+                ? res.v.en->args[0].v.str.data : "unknown");
+    exit(1);
+  }
+  LemVal bs = res.v.en->args[0];
+  FILE *f = fopen(path, "wb");
+  if (!f) { perror(path); exit(1); }
+  for (size_t i = 0; i < bs.v.seq->len; i++) {
+    fputc((int)(lem_big_to_u64(bs.v.seq->items[i].v.big) & 0xFFu), f);
+  }
+  fclose(f);
+}
+
+int main(int argc, char **argv) {
+  uint64_t m_opt, m_gpu, m_mdl;
+  char p[512];
+  if (argc < 3) return 2;
+
+  m_opt = lem_big_to_u64(lem_fn_chk_run_opt_tests().v.big);
+  printf("  opt suite mask    = 0x%lx (expected 0xfff)\n", (unsigned long)m_opt);
+  if (m_opt != 0xfffu) return 10;
+
+  m_gpu = lem_big_to_u64(lem_fn_chk_gpu_reject_suite().v.big);
+  printf("  gpu/cabi mask     = 0x%lx (expected 0x7ff)\n", (unsigned long)m_gpu);
+  if (m_gpu != 0x7ffu) return 11;
+
+  m_mdl = lem_big_to_u64(lem_fn_chk_models_suite().v.big);
+  printf("  models suite mask = 0x%lx (expected 0xff)\n", (unsigned long)m_mdl);
+  if (m_mdl != 0xffu) return 12;
+
+  snprintf(p, sizeof(p), "%s/x86_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_cc());
+  snprintf(p, sizeof(p), "%s/x86_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_ld());
+  snprintf(p, sizeof(p), "%s/x86_interop.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_interop(lem_mk_str(argv[2])));
+  snprintf(p, sizeof(p), "%s/a64_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_cc());
+  snprintf(p, sizeof(p), "%s/a64_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_ld());
+  snprintf(p, sizeof(p), "%s/saxpy.spv", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_spv());
+  snprintf(p, sizeof(p), "%s/saxpy.wgsl", argv[1]);    write_compile_ok(p, lem_fn_chk_emit_wgsl());
+  return 0;
+}
+EOF
+
+$CC $CFLAGS -I"$ROOT" -I"$TMPDIR" "$TMPDIR/driver.c" "$TMPDIR/suite_gen.c" -o "$TMPDIR/driver"
+
+echo "[3/7] Running optimizer, GPU subset (§7.3), C-ABI, and machine model (§7.4) suites..."
+"$TMPDIR/driver" "$TMPDIR" "$TMPDIR/io_roundtrip.bin"
+
+echo "[4/7] Verifying X86_64 ELF64 structure, disassembly, linking, and native execution..."
+readelf -h "$TMPDIR/x86_cc.o" | grep -q "Advanced Micro Devices X86-64"
+readelf -S "$TMPDIR/x86_cc.o" | grep -q "\.note\.GNU-stack"
+objdump -dr "$TMPDIR/x86_cc.o" > "$TMPDIR/x86_cc.dis"
+if grep -q "(bad)" "$TMPDIR/x86_cc.dis"; then
+  echo "FAIL: invalid x86_64 instruction in objdump output" >&2
+  exit 1
+fi
+
+$CC "$TMPDIR/x86_cc.o" -o "$TMPDIR/prog_x86_cc"
+set +e
+OUT_CC="$("$TMPDIR/prog_x86_cc")"
+RC_CC=$?
+set -e
+if [ "$OUT_CC" != "HELLO_X86_64" ] || [ "$RC_CC" -ne 42 ]; then
+  echo "FAIL: prog_x86_cc output=[$OUT_CC] rc=$RC_CC" >&2
+  exit 1
+fi
+
+ld "$TMPDIR/x86_ld.o" -o "$TMPDIR/prog_x86_ld"
+set +e
+OUT_LD="$("$TMPDIR/prog_x86_ld")"
+RC_LD=$?
+set -e
+if [ "$OUT_LD" != "HELLO_X86_64" ] || [ "$RC_LD" -ne 42 ]; then
+  echo "FAIL: prog_x86_ld output=[$OUT_LD] rc=$RC_LD" >&2
+  exit 1
+fi
+
+cat > "$TMPDIR/c_interop.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+int64_t c_host_add7(int64_t a, int64_t b) { return a + b + 7; }
+extern int64_t lemmy_c_interop(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int main(void) {
+  int64_t r = lemmy_c_interop(1, 2, 3, 4, 5, 6, 7);
+  printf("  x86_64 C-ABI/threads/syscalls/floats/probes = %ld\n", (long)r);
+  return r == 1 ? 0 : 1;
+}
+EOF
+$CC "$TMPDIR/c_interop.c" "$TMPDIR/x86_interop.o" -o "$TMPDIR/run_interop"
+"$TMPDIR/run_interop"
+
+echo "[5/7] Verifying Aarch64 ELF64 structure, disassembly, and optional qemu-aarch64 execution..."
+readelf -h "$TMPDIR/a64_cc.o" | grep -q "AArch64"
+readelf -S "$TMPDIR/a64_cc.o" | grep -q "\.rela\.text"
+readelf -r "$TMPDIR/a64_cc.o" | grep -q "R_AARCH64_CALL26"
+
+A64_OBJDUMP=""
+for cand in llvm-objdump-21 llvm-objdump aarch64-linux-gnu-objdump; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    A64_OBJDUMP="$cand"
+    break
+  fi
+done
+if [ -n "$A64_OBJDUMP" ]; then
+  "$A64_OBJDUMP" -d -r "$TMPDIR/a64_ld.o" > "$TMPDIR/a64_ld.dis"
+  if grep -Eq '<unknown>|\.word|udf' "$TMPDIR/a64_ld.dis"; then
+    echo "FAIL: unknown AArch64 instruction in $A64_OBJDUMP output" >&2
+    exit 1
+  fi
+  echo "  AArch64 disassembly clean ($A64_OBJDUMP)"
+fi
+
+LLD_BIN=""
+for cand in ld.lld-21 ld.lld; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    LLD_BIN="$cand"
+    break
+  fi
+done
+if [ -n "$LLD_BIN" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
+  "$LLD_BIN" -static "$TMPDIR/a64_ld.o" -o "$TMPDIR/prog_a64"
+  set +e
+  OUT_A64="$(qemu-aarch64 "$TMPDIR/prog_a64")"
+  RC_A64=$?
+  set -e
+  if [ "$OUT_A64" != "HELLO_AARCH64" ] || [ "$RC_A64" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64 output=[$OUT_A64] rc=$RC_A64" >&2
+    exit 1
+  fi
+  echo "  AArch64 static binary executed under qemu-aarch64: out=$OUT_A64 exit=$RC_A64"
+fi
+
+echo "[6/7] Verifying SPIR-V 1.3 binary structure (and spirv-val if installed)..."
+python3 - "$TMPDIR/saxpy.spv" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    data = f.read()
+assert len(data) >= 20 and len(data) % 4 == 0, f"bad spv length {len(data)}"
+magic, ver, gen, bound, schema = struct.unpack_from("<5I", data, 0)
+assert magic == 0x07230203, f"bad magic {hex(magic)}"
+assert ver >= 0x00010300, f"bad version {hex(ver)}"
+assert bound > 1 and schema == 0, f"bad header bound={bound} schema={schema}"
+words = struct.unpack(f"<{len(data)//4}I", data)
+i = 5
+ops = []
+while i < len(words):
+    w = words[i]
+    wc = w >> 16
+    op = w & 0xFFFF
+    assert wc >= 1 and i + wc <= len(words), f"truncated spv op at word {i}"
+    ops.append(op)
+    i += wc
+assert 17 in ops, "missing OpCapability"
+assert 14 in ops, "missing OpMemoryModel"
+assert 15 in ops, "missing OpEntryPoint"
+assert 16 in ops, "missing OpExecutionMode"
+assert 54 in ops, "missing OpFunction"
+print(f"  SPIR-V 1.3 valid ({len(data)} bytes, bound={bound}, {len(ops)} instructions)")
+PY
+if command -v spirv-val >/dev/null 2>&1; then
+  spirv-val --target-env spv1.3 "$TMPDIR/saxpy.spv"
+  echo "  spirv-val passed"
+fi
+
+echo "[7/7] Verifying WGSL UTF-8 source & 16-byte uniform packing..."
+grep -q "@compute" "$TMPDIR/saxpy.wgsl"
+grep -q "@workgroup_size(64, 1, 1)" "$TMPDIR/saxpy.wgsl"
+grep -q "@group(0) @binding(0)" "$TMPDIR/saxpy.wgsl"
+grep -q "array<vec4<u32>, 1>" "$TMPDIR/saxpy.wgsl"
+echo "  WGSL output verified ($(wc -c < "$TMPDIR/saxpy.wgsl") bytes, 16-byte packed uniform present)"
+
+echo "ALL LEMMYC BACKEND CHECKS PASSED!"
