@@ -63,6 +63,10 @@ pure_expr    = "if" term "then" term "else" term
 field_init   = ident ":=" term
 ```
 
+- **Record initializers:** Record construction and functional record update
+  evaluate their `field_init` terms left to right as written, an update's base
+  (the term before `with`) first. Elaboration rejects either if two of its
+  `field_init`s have the same `ident`.
 - **Types, blocks, and refinements:** Pure types include `Prop`, universes `Type u`,
   `Unit`, `Nat`, `Int`, `Rat` (exact rationals `num / den`, `den > 0`), `Bool`,
   `Symbol`, `String`, `Bytes`, `BitVec[N]`, `Frac`, `View`, `Mask`, `Res`,
