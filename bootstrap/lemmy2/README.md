@@ -1441,15 +1441,20 @@ existing expression continuation rows. Repeated names remain unsupported pending
 [initializer uniqueness](../../docs/findings/record-initializer-uniqueness.md);
 effectful update ordering shares the existing evaluation-order finding.
 
-Assignments accept a mutable local or one named field (`r.value = e`),
-including a whole nested record.
-Field writes emit `insertvalue`, replacing the root binding's SSA identity;
+Assignments accept a mutable local or a named path (`r.child.value = e`),
+including replacement of a whole nested record. The pass extracts the path and
+rebuilds its containing records with `insertvalue`, replacing the root binding's
+SSA identity;
 other fields and earlier copies remain unchanged. Scalar `+=`, `-=`, and `*=`
 use wrapping arithmetic on both locals and fields. The destination supplies
 literal widths, and the RHS is evaluated once before replacement. Its calls
 remain part of the totality walk. Parameters and `let` bindings are immutable;
-unknown fields, indexed/nested paths, aggregate compound operations, and
-incompatible types reject without exposing output. No heap storage is needed.
+unknown fields, indexed paths, aggregate compound operations, and
+incompatible types reject without exposing output. Each record declaration
+provides one path frame in its existing value row; acyclic layouts ensure that
+a path never needs two frames for the same nominal type. These frames are
+separate from expression, control-flow, and layout-printing continuations.
+No heap storage or additional scratch capacity is needed.
 
 Typed scalar operands support wrapping `+`, `-`, `*`, bitwise `&`, `|`, `^`,
 masked shifts `<<m`, `>>um`, `>>sm`, and comparisons `==`, `≠`, `<u`, `≤u`,
@@ -1574,8 +1579,9 @@ The [expression demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand),
 [loop demands](../../lemmyi/check/bootstrap_lemmy2_loops.demand),
 [record demands](../../lemmyi/check/bootstrap_lemmy2_records.demand),
 [assignment demands](../../lemmyi/check/bootstrap_lemmy2_assignments.demand),
-[update demands](../../lemmyi/check/bootstrap_lemmy2_updates.demand), and
-[nested-record demands](../../lemmyi/check/bootstrap_lemmy2_nested_records.demand) declare
+[update demands](../../lemmyi/check/bootstrap_lemmy2_updates.demand),
+[nested-record demands](../../lemmyi/check/bootstrap_lemmy2_nested_records.demand), and
+[path-assignment demands](../../lemmyi/check/bootstrap_lemmy2_path_assignments.demand) declare
 `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
 `byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`

@@ -1,45 +1,53 @@
 ; Mutable values are updated by replacing their binding's SSA identity. Field
 ; writes insert into the old aggregate, leaving every other field and copy intact.
-; Only a local or one named field is accepted; no path is silently dropped.
+; Named paths may select a scalar or a whole record; indices remain unsupported.
 global @shell.assignment_words : [4 × ShellWord] const = [
   {"=   ",1}, {"+=  ",2}, {"-=  ",2}, {"*=  ",2}
 ]
 
-; Return the mutable root binding, selected value type, and field index (-1 for
-; the whole root). A missing or unsupported destination returns binding -1.
+; Validate the entire named path and return its mutable root binding and final
+; nominal type. A missing or unsupported destination returns binding -1.
 fn @shell.assignment_place(%kinds : ptr, %spans : ptr, %text : ptr,
   %nodes : ptr, %parts : ptr, %edge : iptr, %bindings : ptr, %count : iptr,
-  %module : ptr, %values : ptr) → (iptr, iptr, iptr) {
+  %module : ptr, %values : ptr) → (iptr, iptr) {
 e:
-  if (%edge == 0) { return(-1, 0, -1) }
+  if (%edge == 0) { return(-1, 0) }
   let %part_id : iptr = (%edge - 1)
   %part = elemptr [1 × ExpressionPart], %parts, %part_id
   let %begin_p : ptr = %part.begin
   let %end_p : ptr = %part.end
   %begin = load iptr, %begin_p
   %end = load iptr, %end_p
-  if ((%end ≠ (%begin + 1)) & (%end ≠ (%begin + 3))) { return(-1, 0, -1) }
+  if ((%end ≤u %begin) | (((%end - %begin) & 1) == 0)) { return(-1, 0) }
   %kind = call @token.kind(%kinds, %begin)
-  if (%kind ≠ 0) { return(-1, 0, -1) }
+  if (%kind ≠ 0) { return(-1, 0) }
   %binding = call @shell.lookup(%bindings, %count, %spans, %text, %begin)
-  if (%binding == -1) { return(-1, 0, -1) }
+  if (%binding == -1) { return(-1, 0) }
   %row = elemptr [1 × ShellBinding], %bindings, %binding
   let %mutable_p : ptr = %row.mutable
   let %type_p : ptr = %row.type
   %mutable = load iptr, %mutable_p
   %type = load iptr, %type_p
-  if (%mutable == 0) { return(-1, 0, -1) }
-  if (%end == (%begin + 1)) { return(%binding, %type, -1) }
-  let %dot_id : iptr = (%begin + 1)
-  let %name : iptr = (%begin + 2)
-  %dot = addr @syntax.dot
-  %is_dot = call @token.text(%spans, %text, %dot_id, %dot, 1)
-  %field_kind = call @token.kind(%kinds, %name)
-  if ((!%is_dot) | (%field_kind ≠ 0)) { return(-1, 0, -1) }
-  %field, %ordinal, %field_type = call @shell.record_field(%nodes, %parts,
-    %kinds, %spans, %text, %module, %values, %type, %name)
-  if (%field == 0) { return(-1, 0, -1) }
-  return(%binding, %field_type, %ordinal)
+  if (%mutable == 0) { return(-1, 0) }
+  slot %selected : iptr = %type
+  slot %cursor : iptr = (%begin + 1)
+  while true {
+    %dot_id = load iptr, %cursor
+    if (%dot_id == %end) { break }
+    *%cursor = (%dot_id + 2)
+    let %name : iptr = (%dot_id + 1)
+    %dot = addr @syntax.dot
+    %is_dot = call @token.text(%spans, %text, %dot_id, %dot, 1)
+    %field_kind = call @token.kind(%kinds, %name)
+    if ((!%is_dot) | (%field_kind ≠ 0)) { return(-1, 0) }
+    %record = load iptr, %selected
+    %field, %ordinal, %field_type = call @shell.record_field(%nodes, %parts,
+      %kinds, %spans, %text, %module, %values, %record, %name)
+    if (%field == 0) { return(-1, 0) }
+    *%selected = %field_type
+  }
+  %result_type = load iptr, %selected
+  return(%binding, %result_type)
 }
 
 ; Plain assignment is 0; add/sub/mul use the first three scalar operators.
@@ -96,7 +104,7 @@ e:
   %used = load ptr, %used_p
   %binding_count = load iptr, %used
   %place_edge = call @shell.component(%nodes, %parts, %id, 4)
-  %target_id, %type, %ordinal = call @shell.assignment_place(%kinds,
+  %target_id, %type = call @shell.assignment_place(%kinds,
     %spans, %text, %nodes, %parts, %place_edge, %bindings, %binding_count, %module, %values)
   if (%target_id == -1) { return(7) }
   %operator_edge = call @shell.component(%nodes, %parts, %id, 5)
@@ -114,25 +122,103 @@ e:
   let %root_value_p : ptr = %target.value
   %root_type = load iptr, %root_type_p
   %root_value = load iptr, %root_value_p
-  slot %replacement : iptr = %source
+  %updated = call @shell.assign_path(%context, %place_edge, %root_type,
+    %root_value, %type, %operation, %source)
+  %target.value = %updated
+  return(0)
+}
+
+; The path and RHS are already checked. Descend from the root, retaining each
+; original aggregate, then rebuild from the selected field outward. A finite
+; layout cannot revisit a record type along one path, so each record declaration
+; supplies one frame in its existing value row: parent type, field index, and
+; original SSA value. These rows are disjoint from expressions and control flow,
+; and from the module rows used by type printing. No additional storage is needed.
+fn @shell.assign_path(%context : ptr, %edge : iptr, %root_type : iptr,
+  %root_value : iptr, %type : iptr, %operation : iptr, %source : iptr) → (iptr) {
+e:
+  %ctx = elemptr [1 × ShellBody], %context, 0
+  let %kinds_p : ptr = %ctx.kinds
+  let %spans_p : ptr = %ctx.spans
+  let %text_p : ptr = %ctx.text
+  let %nodes_p : ptr = %ctx.nodes
+  let %parts_p : ptr = %ctx.parts
+  let %module_p : ptr = %ctx.module
+  let %values_p : ptr = %ctx.values
+  let %fresh_p : ptr = %ctx.fresh
+  let %output_p : ptr = %ctx.output
+  %kinds = load ptr, %kinds_p
+  %spans = load ptr, %spans_p
+  %text = load ptr, %text_p
+  %nodes = load ptr, %nodes_p
+  %parts = load ptr, %parts_p
+  %module = load ptr, %module_p
+  %values = load ptr, %values_p
+  %fresh = load ptr, %fresh_p
+  %output = load ptr, %output_p
+  let %part_id : iptr = (%edge - 1)
+  %part = elemptr [1 × ExpressionPart], %parts, %part_id
+  let %begin_p : ptr = %part.begin
+  let %end_p : ptr = %part.end
+  %begin = load iptr, %begin_p
+  %end = load iptr, %end_p
+  slot %cursor : iptr = (%begin + 1)
+  slot %selected : iptr = %root_type
   slot %previous : iptr = %root_value
-  if (%operation ≠ 0) {
-    if (%ordinal ≠ -1) {
-      %field_value = call @shell.write_extract(%output, %fresh, %root_type, %root_value, %ordinal)
-      *%previous = %field_value
+  slot %path : iptr = 0
+  slot %replacement : iptr = %source
+  while true {
+    %dot = load iptr, %cursor
+    if (%dot == %end) { break }
+    let %next : iptr = (%dot + 2)
+    *%cursor = %next
+    let %name : iptr = (%dot + 1)
+    %record = load iptr, %selected
+    %aggregate = load iptr, %previous
+    %field, %ordinal, %field_type = call @shell.record_field(%nodes, %parts,
+      %kinds, %spans, %text, %module, %values, %record, %name)
+    let %record_id : iptr = (%record - 8)
+    %item = elemptr [1 × ShellItem], %module, %record_id
+    let %root_p : ptr = %item.root
+    %root = load iptr, %root_p
+    %frame = elemptr [1 × ShellValue], %values, %root
+    %parent = load iptr, %path
+    %frame.parent = %parent
+    %frame.next = %ordinal
+    %frame.value = %aggregate
+    *%path = %record
+    *%selected = %field_type
+    if ((%next ≠ %end) | (%operation ≠ 0)) {
+      %extracted = call @shell.write_extract(%output, %fresh, %record, %aggregate, %ordinal)
+      *%previous = %extracted
     }
+  }
+  if (%operation ≠ 0) {
     %left = load iptr, %previous
     %combined = call @shell.write_compound(%output, %fresh, %type, %operation, %left, %source)
     *%replacement = %combined
   }
-  %new_value = load iptr, %replacement
-  if (%ordinal == -1) {
-    %target.value = %new_value
-  } else {
-    %updated = call @shell.write_insert(%output, %fresh, %root_type, %root_value, %new_value, %ordinal)
-    %target.value = %updated
+  while true {
+    %enclosing = load iptr, %path
+    if (%enclosing == 0) { break }
+    let %enclosing_id : iptr = (%enclosing - 8)
+    %enclosing_item = elemptr [1 × ShellItem], %module, %enclosing_id
+    let %enclosing_root_p : ptr = %enclosing_item.root
+    %enclosing_root = load iptr, %enclosing_root_p
+    %saved = elemptr [1 × ShellValue], %values, %enclosing_root
+    let %parent_p : ptr = %saved.parent
+    let %ordinal_p : ptr = %saved.next
+    let %aggregate_p : ptr = %saved.value
+    %parent_type = load iptr, %parent_p
+    %field_index = load iptr, %ordinal_p
+    %original = load iptr, %aggregate_p
+    %new_value = load iptr, %replacement
+    %inserted = call @shell.write_insert(%output, %fresh, %enclosing, %original, %new_value, %field_index)
+    *%replacement = %inserted
+    *%path = %parent_type
   }
-  return(0)
+  %result = load iptr, %replacement
+  return(%result)
 }
 
 ; All callers have checked same-typed scalar operands and operation 1..3.
