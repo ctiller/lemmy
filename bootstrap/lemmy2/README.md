@@ -1510,6 +1510,19 @@ return status 6. Unambiguous groups and call arguments can contain selections.
 Type constraints flow between both alternatives and the result, independently
 of the condition. Calls in either alternative remain part of the totality walk.
 
+Value-producing `if c then a else b` uses separate Core blocks and a result
+block parameter. Only the selected alternative executes. Both alternatives
+are type-checked and must share the result's exact scalar or nominal record
+type; the condition is `i1`. Nested conditionals work in conditions, calls,
+operators, record fields, assignments, and returns. Their labels occupy a
+separate namespace from statement branches and loops. The existing two-phase
+expression walk solves constraints before emitting each branch, using the
+same caller-owned rows; no additional scratch storage, recursive calls, heap
+allocation, or external interaction is introduced. Calls in both alternatives
+remain visible to totality checking, including constant conditions. The
+[conditional-value demands](../../lemmyi/check/bootstrap_lemmy2_conditional_values.demand)
+cover laziness, widths, nested results, control flow, errors, capacity, and growth.
+
 Explicit `zext(e, T)`, `sext(e, T)`, `trunc(e, T)`, and integer `bitcast(e, T)`
 keep the source type independent of the destination. Extension requires a
 strictly wider destination; truncation requires a strictly narrower one.
