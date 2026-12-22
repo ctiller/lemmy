@@ -501,6 +501,34 @@ shell @main(args : List[String]) → Int {
   if wfd < 3 { return 26 }
   if Fs.write(wfd, []) ≠ 0 { return 27 }
   if Fs.close(wfd) ≠ 0 { return 28 }
+
+  ; First-class built-in module methods passed as function values (Fs, Int, String, List, Map, Set)
+  let rft : String → Option[String] = Fs.readFileText
+  let rfb : String → Option[List[Nat]] = Fs.readFile
+  let wft : (String, String) → Bool = Fs.writeFileText
+  if ¬wft(path, "eta-ok") { return 29 }
+  match rft(path) {
+    some(s) ⇒ if s ≠ "eta-ok" { return 30 }
+    none ⇒ return 31
+  }
+  match rfb(path) {
+    some(bs) ⇒ if bs ≠ [101, 116, 97, 45, 111, 107] { return 32 }
+    none ⇒ return 33
+  }
+  let to_s = Int.toString
+  if [1, 2, 3].map(to_s) ≠ ["1", "2", "3"] { return 34 }
+  let rev = List.reverse
+  if rev([10, 20, 30]) ≠ [30, 20, 10] { return 35 }
+  let to_b = String.toBytes
+  if to_b("Hi") ≠ [72, 105] { return 36 }
+  let lk = Map.lookup[String, Int]
+  let m = Map.insert(Map.empty[String, Int], "k", 77)
+  match lk(m, "k") {
+    some(v) ⇒ if v ≠ 77 { return 37 }
+    none ⇒ return 38
+  }
+  let sg = Set.singleton
+  if ¬(5 ∈ sg(5)) { return 39 }
   0
 }
 EOF
