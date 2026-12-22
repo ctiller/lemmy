@@ -142,11 +142,26 @@ def fe_test_stub_compile(m : IrModule, opts : BuildOpts) → CompileResult {
   CompileResult.Ok([127, 69, 76, 70, 2, 1, 1, 0], ["stub_backend"])
 }
 
-def fe_test_stub_verify_ev(bs : List[Nat], exp : Option[List[Nat]]) → Result[String, String] {
-  match ev_decode(bs) {
-    EvDecodeResult.EvDecOk(_)  ⇒ Result.Ok("decoded")
-    EvDecodeResult.EvDecErr(m) ⇒ Result.Err(m)
+def fe_expect_prover_reject(label : String, src : String) → Option[String] {
+  let rd = fun (p : String) ⇒ if p == "neg.lemmy" then some(src) else none
+  let r = cli_run_pipeline(
+    ["--check-demands", "--verify-evidence", "neg.lemmy"],
+    rd, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r.exit_code == 0 {
+    return some("FAIL: prover accepted unsound case: " ++ label)
   }
+  none
+}
+
+def fe_expect_cic_ok(label : String, src : String) → Option[String] {
+  let rd = fun (p : String) ⇒ if p == "pos.lemmy" then some(src) else none
+  let r = cli_run_pipeline(
+    ["--check-demands", "--verify-evidence", "pos.lemmy"],
+    rd, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r.exit_code ≠ 0 {
+    return some("FAIL: valid CIC proof rejected (" ++ label ++ "): " ++ r.stderr_text)
+  }
+  none
 }
 
 def fe_expect_check_err(label : String, expected_code : String, src : String) → Option[String] {
@@ -470,6 +485,73 @@ def fe_run_suite(
     Result.Ok(_)   ⇒ return "FAIL unreachable-generator did not fail"
     Result.Err(ds) ⇒ if ds[0].code ≠ "E_UNREACHABLE_GENERATOR" { return "FAIL unreachable code: " ++ ds[0].code }
   }
+  ; Verify obl_om CIC proof + obl_fz Fuzz record against real expected stmt_hash AND reject tampered hash!
+  let exp_om_h = prv_obl_expected_stmt_hash(chk_p, obl_om)
+  match fe_test_stub_verify_ev(pr_ok.evidence_blobs[0].bytes, some(exp_om_h)) {
+    Result.Err(m) ⇒ return "FAIL obl_om real CIC verify: " ++ m
+    Result.Ok(_)  ⇒ { }
+  }
+  let bad_om_h = [if exp_om_h[0] == 0 then 1 else 0] ++ exp_om_h.slice(1, exp_om_h.length)
+  match fe_test_stub_verify_ev(pr_ok.evidence_blobs[0].bytes, some(bad_om_h)) {
+    Result.Ok(_)  ⇒ return "FAIL obl_om accepted tampered stmt_hash!"
+    Result.Err(_) ⇒ { }
+  }
+
+  ; --- 6. Prover soundness & include-scanner regressions (all 9 #48 classes) ---
+  ; 6a. `by <term>` must not assume unchecked term as hypothesis
+  match fe_expect_prover_reject("by_false", "theorem f1() : 1 == 2 by false\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("by_goal", "theorem f1b() : 1 == 2 by (1 == 2)\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6b. `exact <tm>` must not close goal with itself or unrelated hypothesis
+  match fe_expect_prover_reject("exact_self", "theorem f2() : 1 == 2 by { exact (1 == 2) }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("exact_unrel", "theorem f2b() : 0 == 0 → 1 == 2 by {\n  intro h\n  exact h\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6c. `bv_decide` must not wrap Nat/Int/i64 mod 2 or 2^64 mod 2^64; `omega` must not assume untruncated Nat sub
+  match fe_expect_prover_reject("bv_nat", "theorem f3(x : Nat) : x + x == 0 by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bv_int", "theorem f3b(x : Int) : x + x == 0 by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bv_i64", "theorem f3c(x : i64) : x + x == 0 by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("bv_2pow64", "theorem f3d() : 18446744073709551616 == 0 by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("nat_sub", "theorem f3e(x : Nat) : x - 1 < x by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6d. Non-exhaustive `cases` and missing-base-case `induction`
+  match fe_expect_prover_reject("nonexh_cases", "theorem f4(b : Bool) : b == true by { cases b { true ⇒ { simp } } }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("ind_no_base_list", "theorem f4b(xs : List[Nat]) : 1 == 2 by { induction xs { h :: t ⇒ { exact ih } } }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("ind_no_base_nat", "theorem f4c(n : Nat) : 1 == 2 by { induction n { succ(k) ⇒ { exact ih } } }\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6e. Disconnected / incompatible `calc`
+  match fe_expect_prover_reject("calc_disc", "theorem f5() : 1 == 2 by { calc { 0 == 0 by auto } }\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6f. Linear resource duplication & non-affine drop in `frame`
+  match fe_expect_prover_reject("frame_dup", "theorem f6(p : ptr) : p ↦ i32 5 ⊢ p ↦ i32 5 ∗ p ↦ i32 5 by { frame }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("frame_drop", "theorem f6b(p : ptr) : p ↦ i32 5 ⊢ emp by { frame }\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6g. Recursive `grounded` tainting across `apply_spec`/`exact` + cyclic theorem rejection
+  let src_g =
+    "theorem bad_ax() : 1 == 2 by sorry(\"assumed\")\n" ++
+    "theorem derived() : 1 == 2 by { apply_spec bad_ax }\n" ++
+    "theorem derived2() : 1 == 2 by { exact derived }\n"
+  let af_g = match parse_file("g.lemmy", src_g) { Result.Ok(f) ⇒ f, Result.Err(ds) ⇒ return "FAIL parse_g: " ++ ast_diag_format(ds[0]) }
+  let chk_g = match chk_program([af_g], 64) { Result.Ok(c) ⇒ c, Result.Err(ds) ⇒ return "FAIL chk_g: " ++ ast_diag_format(ds[0]) }
+  let rep_g = match prv_verify_program(chk_g, cli_deny_none()) { Result.Ok(r) ⇒ r, Result.Err(ds) ⇒ return "FAIL prv_g: " ++ ast_diag_format(ds[0]) }
+  if ("bad_ax" ∈ rep_g.grounded_syms) ∨ ("derived" ∈ rep_g.grounded_syms) ∨ ("derived2" ∈ rep_g.grounded_syms) {
+    return "FAIL recursive grounded tainting broken"
+  }
+  if rep_g.obl_results.any(fun (r : PrvOblResult) ⇒ r.grounded) ∨ rep_g.evidence_blobs.length ≠ 0 {
+    return "FAIL sorry-tainted theorem marked grounded or emitted CIC blob"
+  }
+  match fe_expect_prover_reject("cyc_thms", "theorem ca() : 1 == 2 by cb\ntheorem cb() : 1 == 2 by ca\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; 6h. Include scanner depth & trailing-token checks
+  match io_scan_includes("body_inc.lemmy", "def f() → Nat {\n  let x = 1\n  include \"does_not_exist.lemmy\"\n  x\n}\n") {
+    Result.Err(ds) ⇒ return "FAIL io body_inc: " ++ ast_diag_format(ds[0])
+    Result.Ok(xs)  ⇒ if xs.length ≠ 0 { return "FAIL spurious include inside body" }
+  }
+  match io_scan_includes("trail_inc.lemmy", "include \"a.lemmy\" + \"b\"\n") {
+    Result.Err(ds) ⇒ return "FAIL io trail_inc: " ++ ast_diag_format(ds[0])
+    Result.Ok(xs)  ⇒ if xs.length ≠ 0 { return "FAIL spurious include with trailing tokens" }
+  }
+  ; 6i. Real zero-axiom CIC proof elaboration verified by `lemmyk` with expected stmt_hash!
+  match fe_expect_cic_ok("cic_prop", "theorem p1(P : Prop, Q : Prop) : P ∧ Q → Q ∧ P by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_ring", "theorem p2(x : Nat, y : Nat, z : Nat) : (x + y) + z == z + (y + x) by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_farkas", "theorem p3(a : Nat, b : Nat, c : Nat) : a < b → a + c < b + c by auto\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_calc", "theorem p4(x : Nat, y : Nat, z : Nat) : x ≤ y → y ≤ z → x ≤ z by {\n  intro h1 h2\n  calc {\n    x ≤ y by exact h1\n    _ ≤ z by exact h2\n  }\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_bv_bool", "theorem p5(a : Bool, b : Bool) : ¬(a ∧ b) ↔ (¬a ∨ ¬b) by bv_decide\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_frame", "theorem p6(p : ptr, q : ptr) : p ↦ i32 5 ∗ q ↦ i32 6 ⊢ q ↦ i32 6 ∗ p ↦ i32 5 by { frame }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_chain", "theorem b_t() : 2 + 3 == 5 by auto\ntheorem c_t() : 2 + 3 == 5 by { apply_spec b_t }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_def", "def dbl(x : Nat) → Nat { x + x }\ntheorem d_t(x : Nat) : dbl(x) == x + x by { simp [dbl] }\n") { some(e) ⇒ return e, none ⇒ { } }
 
   "ALL_FRONTEND_TESTS_PASS"
 }
@@ -478,6 +560,34 @@ LEMMY_EOF
 EXTRA_KERN=""
 if [ "$HAS_KERNEL" -eq 1 ]; then
   EXTRA_KERN="$KERN_FILE"
+  cat > "$TMPDIR/fe_verify_ev.lemmy" << 'VER_EOF'
+def fe_test_stub_verify_ev(bs : List[Nat], exp : Option[List[Nat]]) → Result[String, String] {
+  match kernel_verify_bytes(bs, exp) {
+    KernelVerifyResult.KOk(_)       ⇒ Result.Ok("lemmyk_ok")
+    KernelVerifyResult.KErr(_, msg) ⇒ Result.Err(msg)
+  }
+}
+VER_EOF
+else
+  cat > "$TMPDIR/fe_verify_ev.lemmy" << 'VER_EOF'
+def fe_test_stub_verify_ev(bs : List[Nat], exp : Option[List[Nat]]) → Result[String, String] {
+  match ev_decode(bs) {
+    EvDecodeResult.EvDecOk(art) ⇒ {
+      match exp {
+        none ⇒ Result.Ok("decoded")
+        some(eh) ⇒ {
+          let got = match art {
+            EvArtifact.EvCic(_, sh) ⇒ sh
+            EvArtifact.EvFuzz(rec)  ⇒ rec.stmt_hash
+          }
+          if got == eh then Result.Ok("decoded") else Result.Err("stmt_hash mismatch")
+        }
+      }
+    }
+    EvDecodeResult.EvDecErr(m) ⇒ Result.Err(m)
+  }
+}
+VER_EOF
 fi
 
 "$TMPDIR/lemmy0d" -o "$TMPDIR/fe_gen.c" -h "$TMPDIR/fe_gen.h" \
@@ -485,7 +595,7 @@ fi
   lemmyc/ast.lemmy lemmyc/lex.lemmy lemmyc/io.lemmy \
   lemmyc/parse.lemmy lemmyc/forms.lemmy lemmyc/check.lemmy \
   lemmyc/prover.lemmy lemmyc/lower_core.lemmy lemmyc/cli.lemmy \
-  "$TMPDIR/fe_suite.lemmy"
+  "$TMPDIR/fe_verify_ev.lemmy" "$TMPDIR/fe_suite.lemmy"
 
 cc -std=c99 -O1 -pedantic -Wall -Wextra -Werror -I. -I"$TMPDIR" -c "$TMPDIR/fe_gen.c" -o "$TMPDIR/fe_gen.o"
 echo "PASS: all lemmyc frontend modules compiled cleanly under strict ISO C99 -Werror"
