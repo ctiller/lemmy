@@ -10,8 +10,9 @@ indexing, and grammar recognition to build the Core table library for
 `lemmy0-tables`. The latter uses specialized Core syntax assembly during
 compilation; the generalized recognizer remains separately exercised. C converts
 the indexed values to the seed AST ABI, then the normative semantic validator runs.
-There is no `lemmy2` compiler executable yet: surface tree construction,
-elaboration, evidence checking, and lowering remain to implement.
+There is no `lemmy2` compiler executable yet. Syntax forests and initial scalar
+shell lowering are present; general elaboration, evidence checking, lowering,
+and the compiler driver remain incomplete.
 
 The scanner implements `lex_lemmy` from `lemmyi/grammar.demand`. The
 [executable demands](../../lemmyi/check/bootstrap_lemmy2_lexer.demand) compare
@@ -1392,3 +1393,47 @@ and `Oom`. Its header is `"lemmy_file" item_limit node_limit part_limit,`;
 `99999999` selects the adapter's full allocation. The adapter parses once and
 prepares once. Its existing 100 ms CPU guard is unchanged; 20 ms remains the
 iteration target.
+
+## Executable scalar shells
+
+`shells.lemmy1` lowers a file syntax forest to Core functions for straight-line
+integer shells. Supported types are `i1`, `i8`, `i16`, `i32`, `i64`, `i128`, and
+`iptr`. Parameters are immutable register values. `let` and `var` copy a value;
+plain assignment replaces a mutable local's value. An explicit final `return`
+selects a value of the declared result type. Parenthesized names and types work.
+Normal and `total` shells use the same terminating copy-only implementation.
+
+`@shell.file(kinds, spans, text, roots, item_count, nodes, node_count, parts,
+ bindings, binding_capacity, bytes, byte_capacity)` consumes a successful
+`@file.graph` result and its effective tokens. Supply disjoint, addressable
+`binding_capacity` `ShellBinding` rows and `byte_capacity` output bytes.
+The binding prefix is reused between functions; each local records its name,
+type, current parameter-register identity, and mutability. Copies retain their
+old identity when the source variable changes. Lookup compares exact decoded
+name bytes. This initial lookup is linear in the active binding count.
+
+The result is `(status, length)`. Status 0 exposes exactly `length` bytes;
+1 means capacity exhaustion, 6 an unresolved syntax graph, and 7 unsupported
+or ill-typed input. Every failure returns length zero; scratch and output may
+have been overwritten. Empty files need neither capacity. No heap allocation,
+external calls, recursive traversal, mutable globals, or reparsing occur in the
+lowering pass. Duplicate executable names are rejected before a successful
+file result; local names cannot leak between functions.
+
+This is a partial lowering pass, not a compiler entry point. Files must consist
+entirely of supported shells, with unique parameter/local variable names, omitted effect
+rows (the specified `/ {}` default), and no static parameters or contracts.
+Literal and wildcard binding patterns, literals, arithmetic, calls, branching,
+heap values, mutable parameters,
+shadowing, and evidence elaboration remain unsupported. Explicit effect rows
+currently encounter the existing signature-partition ambiguity. None of these
+constructs is silently erased. Export/entry-point policy is not invented here:
+the demands invoke the emitted symbols from explicit Core test wrappers.
+
+The [executable demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand)
+declare `Sys`, `Alloc`, and `Oom` for their host observations and execute the
+emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
+`byte_limit binding_limit, "lemmy_file" item_limit node_limit part_limit,`
+before source. `99999999` requests the adapter's full allocation; the stream's
+1 MiB input bound and unchanged 100 ms CPU guard apply. The target remains
+20 ms. This byte-stream executable is a test adapter, not `lemmyc`.

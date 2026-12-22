@@ -15,7 +15,7 @@ static int lex2_word(FILE *fp, uint64_t *value) {
 
 /* Only the test adapter owns external interaction; the frontend passes are
    called inside the compiled Lemmy process. */
-static FILE *lex2_observe(LemVal source, int mode, int *code) {
+static FILE *lex2_observe_command(LemVal source, int mode, int *code, const char *command) {
   FILE *fp = NULL;
   *code = -1;
   fp = fopen("build/_tmp_lex2_input", "wb");
@@ -24,7 +24,10 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
     goto finish;
   if (fclose(fp) != 0) { fp = NULL; goto finish; }
   fp = NULL;
-  if (system(mode == 29 ?
+  if (system(command ? command : mode == 30 ?
+      "(./build/lemmy2-shells-quick < build/_tmp_lex2_input "
+      "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
+      "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 29 ?
       "(./build/lemmy2-file-graphs-quick < build/_tmp_lex2_input "
       "> build/_tmp_lex2_output 2> build/_tmp_lex2_error; "
       "printf '%d\\n' $? > build/_tmp_lex2_status)" : mode == 28 ?
@@ -119,13 +122,17 @@ static FILE *lex2_observe(LemVal source, int mode, int *code) {
   if (!fp) goto finish;
   if (fscanf(fp, "%d", code) != 1) goto finish;
   fclose(fp); fp = NULL;
-  if (*code != 0 && !(mode == 1 && *code == 3)) return NULL;
+  if (*code != 0 && mode != 30 && !(mode == 1 && *code == 3)) return NULL;
   fp = fopen("build/_tmp_lex2_output", "rb");
   if (fp) return fp;
 finish:
   if (fp) fclose(fp);
   *code = -1;
   return NULL;
+}
+
+static FILE *lex2_observe(LemVal source, int mode, int *code) {
+  return lex2_observe_command(source,mode,code,NULL);
 }
 
 LemVal lem_demand_fn_scan_lemmy2(LemVal source) {
@@ -1211,6 +1218,57 @@ LemVal lem_demand_fn_read_declaration_graph_limited_lemmy2(LemVal source, LemVal
   if (lem_big_cmp(nodes.v.big,limit)<0) n=lem_big_to_u64(nodes.v.big);
   if (lem_big_cmp(parts.v.big,limit)<0) p=lem_big_to_u64(parts.v.big);
   return lex2_graph_observe(source,2,"lemmy_file",0,0,n,p);
+}
+
+/* Observe Core bytes from the compiled shell lowerer, with caller limits. */
+static LemVal lex2_lower_shells_observe(LemVal source, LemVal bytes, LemVal bindings, const char *command) {
+  LemVal result[2] = {lem_mk_str(""), lem_mk_i64(-1)};
+  LemBig *max = lem_big_from_u64(99999999u);
+  uint64_t b = lem_big_cmp(bytes.v.big, max) < 0 ? lem_big_to_u64(bytes.v.big) : 99999999u;
+  uint64_t n = lem_big_cmp(bindings.v.big, max) < 0 ? lem_big_to_u64(bindings.v.big) : 99999999u;
+  char header[160], *input, *output = NULL;
+  size_t used = 0, capacity = 0;
+  int h = snprintf(header, sizeof header, "%llu %llu, \"lemmy_file\" 99999999 99999999 99999999,",
+                   (unsigned long long)b, (unsigned long long)n);
+  int code, byte;
+  FILE *fp;
+  if (h < 0 || (size_t)h >= sizeof header || source.v.str.len > SIZE_MAX - (size_t)h) return lem_mk_tuple(2u,result);
+  input = (char *)malloc((size_t)h + source.v.str.len);
+  if (!input) return lem_mk_tuple(2u,result);
+  memcpy(input,header,(size_t)h);
+  memcpy(input+h,source.v.str.data,source.v.str.len);
+  fp = lex2_observe_command(lem_mk_str_n(input,(size_t)h+source.v.str.len),30,&code,command);
+  free(input);
+  result[1] = lem_mk_i64(code);
+  if (!fp) return lem_mk_tuple(2u,result);
+  while ((byte = fgetc(fp)) != EOF) {
+    if (used == capacity) {
+      size_t next = capacity ? capacity * 2u : 256u;
+      char *grown;
+      if (next <= capacity) { code = -1; break; }
+      grown = (char *)realloc(output,next);
+      if (!grown) { code = -1; break; }
+      output = grown; capacity = next;
+    }
+    output[used++] = (char)byte;
+  }
+  if (ferror(fp)) code = -1;
+  fclose(fp);
+  result[0] = lem_mk_str_n(output ? output : "",used);
+  result[1] = lem_mk_i64(code);
+  free(output);
+  return lem_mk_tuple(2u,result);
+}
+
+LemVal lem_demand_fn_lower_shells_lemmy2(LemVal source, LemVal bytes, LemVal bindings) {
+  return lex2_lower_shells_observe(source,bytes,bindings,NULL);
+}
+
+/* Exercise the same observer with a child that writes bytes and exits 7. */
+LemVal lem_demand_fn_shell_observer_failure_probe(void) {
+  return lex2_lower_shells_observe(lem_mk_str(""),lem_mk_u64(0),lem_mk_u64(0),
+      "((printf 'fn @leaked_prefix('; exit 7) > build/_tmp_lex2_output "
+      "2> build/_tmp_lex2_error; printf '%d\\n' $? > build/_tmp_lex2_status)");
 }
 
 LemVal lem_demand_fn_read_file_graph_lemmy2(LemVal source) {

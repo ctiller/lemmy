@@ -1,0 +1,440 @@
+; Initial executable shell lowering over the file syntax forest.
+; Straight-line integer parameters, let/var copies, assignment and return use
+; register values. A binding stores a snapshot of a parameter's SSA identity;
+; later assignment changes that binding, not earlier copies. No heap allocation or
+; external interaction occurs in this pass. Unsupported syntax returns 7.
+struct ShellBinding { name : iptr, type : iptr, value : iptr, mutable : iptr }
+struct ShellOutput { bytes : ptr, capacity : iptr, length : iptr, failed : iptr }
+struct ShellWord { text : [4 × i8], length : iptr }
+global @shell.types : [7 × ShellWord] const = [
+  {"i1  ",2}, {"i8  ",2}, {"i16 ",3}, {"i32 ",3},
+  {"i64 ",3}, {"i128",4}, {"iptr",4}
+]
+global @shell.fn : [3 × i8] const = "fn "
+global @shell.open : [1 × i8] const = "("
+global @shell.percent : [1 × i8] const = "%"
+global @shell.colon : [3 × i8] const = " : "
+global @shell.comma : [2 × i8] const = ", "
+global @shell.result : [7 × i8] const = ") → ("
+global @shell.body : [11 × i8] const = ") {\ne:\nret("
+global @shell.close : [4 × i8] const = ")\n}\n"
+global @shell.true : [4 × i8] const = "true"
+global @shell.false : [5 × i8] const = "false"
+global @shell.wildcard : [1 × i8] const = "_"
+global @shell.assign : [1 × i8] const = [61] ; = (string-newline finding)
+
+; Bounded append with sticky failure. A failed file returns no valid prefix.
+fn @shell.write(%output : ptr, %source : ptr, %size : iptr) → () {
+e:
+  %out = elemptr [1 × ShellOutput], %output, 0
+  let %failed_p : ptr = %out.failed
+  %failed = load iptr, %failed_p
+  if (%failed ≠ 0) { return() }
+  let %capacity_p : ptr = %out.capacity
+  let %length_p : ptr = %out.length
+  let %bytes_p : ptr = %out.bytes
+  %capacity = load iptr, %capacity_p
+  %length = load iptr, %length_p
+  %bytes = load ptr, %bytes_p
+  if (%size >u (%capacity - %length)) {
+    %out.failed = 1
+    return()
+  }
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %size) { break }
+    %src = ptradd %source, %i
+    %byte = load i8, %src
+    let %offset : iptr = (%length + %i)
+    %dst = ptradd %bytes, %offset
+    store i8 %byte, %dst
+    *%cursor = (%i + 1)
+  }
+  %out.length = (%length + %size)
+  return()
+}
+fn @shell.token(%output : ptr, %spans : ptr, %text : ptr, %id : iptr) → () {
+e:
+  %offset = call @token.span(%spans, %id, 3)
+  %length = call @token.span(%spans, %id, 4)
+  %bytes = ptradd %text, %offset
+  call @shell.write(%output, %bytes, %length)
+  return()
+}
+fn @shell.same(%spans : ptr, %text : ptr, %a : iptr, %b : iptr) → (i1) {
+e:
+  %offset = call @token.span(%spans, %a, 3)
+  %size = call @token.span(%spans, %a, 4)
+  %word = ptradd %text, %offset
+  %same = call @token.text(%spans, %text, %b, %word, %size)
+  return(%same)
+}
+
+; Find a unique component, encoded as part ID+1; zero means absent.
+; Repeated parameter/block edges are traversed directly by their callers.
+fn @shell.component(%nodes : ptr, %parts : ptr, %id : iptr, %role : iptr) → (iptr) {
+e:
+  %node = elemptr [1 × ExpressionNode], %nodes, %id
+  let %first_p : ptr = %node.first
+  let %count_p : ptr = %node.parts
+  %first = load iptr, %first_p
+  %count = load iptr, %count_p
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %count) { return(0) }
+    let %part_id : iptr = (%first + %i)
+    %part = elemptr [1 × ExpressionPart], %parts, %part_id
+    let %role_p : ptr = %part.role
+    %actual = load iptr, %role_p
+    if (%actual == %role) { return((%part_id + 1)) }
+    *%cursor = (%i + 1)
+  }
+}
+fn @shell.child(%parts : ptr, %encoded : iptr) → (iptr) {
+e:
+  if (%encoded == 0) { return(0) }
+  let %id : iptr = (%encoded - 1)
+  %part = elemptr [1 × ExpressionPart], %parts, %id
+  let %child_p : ptr = %part.child
+  %child = load iptr, %child_p
+  return(%child)
+}
+fn @shell.name(%parts : ptr, %kinds : ptr, %encoded : iptr, %kind : i8) → (iptr) {
+e:
+  if (%encoded == 0) { return(-1) }
+  let %id : iptr = (%encoded - 1)
+  %part = elemptr [1 × ExpressionPart], %parts, %id
+  let %begin_p : ptr = %part.begin
+  let %end_p : ptr = %part.end
+  %begin = load iptr, %begin_p
+  %end = load iptr, %end_p
+  if (%end ≠ (%begin + 1)) { return(-1) }
+  %actual = call @token.kind(%kinds, %begin)
+  if (%actual ≠ %kind) { return(-1) }
+  return(%begin)
+}
+
+; Single-token literal and wildcard patterns do not introduce variables.
+fn @shell.variable(%parts : ptr, %kinds : ptr, %spans : ptr, %text : ptr,
+  %edge : iptr) → (iptr) {
+e:
+  %name = call @shell.name(%parts, %kinds, %edge, 0)
+  if (%name == -1) { return(-1) }
+  %true_word = addr @shell.true
+  %false_word = addr @shell.false
+  %wildcard_word = addr @shell.wildcard
+  %is_true = call @token.text(%spans, %text, %name, %true_word, 4)
+  %is_false = call @token.text(%spans, %text, %name, %false_word, 5)
+  %is_wildcard = call @token.text(%spans, %text, %name, %wildcard_word, 1)
+  if ((%is_true | %is_false) | %is_wildcard) { return(-1) }
+  return(%name)
+}
+
+; Unwrap only single-child postfix/term/group nodes, ending at a bare name.
+; Child IDs advance in the constructor's breadth-first forest: no recursion.
+fn @shell.leaf(%nodes : ptr, %parts : ptr, %kinds : ptr, %encoded : iptr) → (iptr) {
+e:
+  slot %cursor : iptr = %encoded
+  while true {
+    %current = load iptr, %cursor
+    if (%current == 0) { return(-1) }
+    let %id : iptr = (%current - 1)
+    %node = elemptr [1 × ExpressionNode], %nodes, %id
+    let %family_p : ptr = %node.family
+    let %kind_p : ptr = %node.kind
+    let %count_p : ptr = %node.parts
+    let %first_p : ptr = %node.first
+    %family = load iptr, %family_p
+    %kind = load iptr, %kind_p
+    %count = load iptr, %count_p
+    %first = load iptr, %first_p
+    if (%count ≠ 1) { return(-1) }
+    if ((%family == 3) & (%kind == 1)) {
+      let %name_part : iptr = (%first + 1)
+      %name = call @shell.name(%parts, %kinds, %name_part, 0)
+      return(%name)
+    }
+    slot %role : iptr = 0
+    if ((%family == 1) & (%kind == 1)) { *%role = 2 }
+    if ((%family == 2) & (%kind == 1)) { *%role = 1 }
+    if ((%family == 3) & (%kind == 10)) { *%role = 3 }
+    %wanted = load iptr, %role
+    if (%wanted == 0) { return(-1) }
+    %edge = call @shell.component(%nodes, %parts, %id, %wanted)
+    %next = call @shell.child(%parts, %edge)
+    *%cursor = %next
+  }
+}
+fn @shell.type(%nodes : ptr, %parts : ptr, %kinds : ptr, %spans : ptr,
+  %text : ptr, %edge : iptr) → (iptr) {
+e:
+  %child = call @shell.child(%parts, %edge)
+  %leaf = call @shell.leaf(%nodes, %parts, %kinds, %child)
+  if (%leaf == -1) { return(0) }
+  %types = addr @shell.types
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == 7) { return(0) }
+    %word = elemptr [7 × ShellWord], %types, %i
+    let %length_p : ptr = %word.length
+    let %text_p : ptr = %word.text
+    %size = load iptr, %length_p
+    %same = call @token.text(%spans, %text, %leaf, %text_p, %size)
+    if (%same) { return((%i + 1)) }
+    *%cursor = (%i + 1)
+  }
+}
+fn @shell.write_type(%output : ptr, %type : iptr) → () {
+e:
+  %types = addr @shell.types
+  let %id : iptr = (%type - 1)
+  %word = elemptr [7 × ShellWord], %types, %id
+  let %length_p : ptr = %word.length
+  let %text_p : ptr = %word.text
+  %size = load iptr, %length_p
+  call @shell.write(%output, %text_p, %size)
+  return()
+}
+fn @shell.lookup(%bindings : ptr, %count : iptr, %spans : ptr,
+  %text : ptr, %name : iptr) → (iptr) {
+e:
+  if (%name == -1) { return(-1) }
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %count) { return(-1) }
+    %binding = elemptr [1 × ShellBinding], %bindings, %i
+    let %name_p : ptr = %binding.name
+    %candidate = load iptr, %name_p
+    %same = call @shell.same(%spans, %text, %name, %candidate)
+    if (%same) { return(%i) }
+    *%cursor = (%i + 1)
+  }
+}
+
+; One straight-line shell, with a fresh binding prefix for every function.
+fn @shell.function(%kinds : ptr, %spans : ptr, %text : ptr, %nodes : ptr,
+  %parts : ptr, %root : iptr, %bindings : ptr, %binding_capacity : iptr,
+  %output : ptr) → (iptr) {
+e:
+  %decl = elemptr [1 × ExpressionNode], %nodes, %root
+  let %family_p : ptr = %decl.family
+  let %kind_p : ptr = %decl.kind
+  let %first_p : ptr = %decl.first
+  let %count_p : ptr = %decl.parts
+  %family = load iptr, %family_p
+  %kind = load iptr, %kind_p
+  %first = load iptr, %first_p
+  %count = load iptr, %count_p
+  if ((%family ≠ 10) | ((%kind ≠ 3) & (%kind ≠ 4))) { return(7) }
+  %name_edge = call @shell.component(%nodes, %parts, %root, 1)
+  %name = call @shell.name(%parts, %kinds, %name_edge, 2)
+  %result_edge = call @shell.component(%nodes, %parts, %root, 4)
+  %result_type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %result_edge)
+  %body_edge = call @shell.component(%nodes, %parts, %root, 9)
+  %body_child = call @shell.child(%parts, %body_edge)
+  if (((%name == -1) | (%result_type == 0)) | (%body_child == 0)) { return(7) }
+  %function_prefix = addr @shell.fn
+  call @shell.write(%output, %function_prefix, 3)
+  call @shell.token(%output, %spans, %text, %name)
+  %parameter_open = addr @shell.open
+  call @shell.write(%output, %parameter_open, 1)
+  slot %cursor : iptr = 0
+  slot %used : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %count) { break }
+    *%cursor = (%i + 1)
+    let %edge_id : iptr = (%first + %i)
+    %edge = elemptr [1 × ExpressionPart], %parts, %edge_id
+    let %role_p : ptr = %edge.role
+    %role = load iptr, %role_p
+    if (((%role == 1) | (%role == 4)) | (%role == 9)) { continue }
+    ; Do not silently erase statics, contracts, effects or unknown clauses.
+    if (%role ≠ 3) { return(7) }
+    let %parameter_edge : iptr = (%edge_id + 1)
+    %parameter_child = call @shell.child(%parts, %parameter_edge)
+    if (%parameter_child == 0) { return(7) }
+    let %parameter_id : iptr = (%parameter_child - 1)
+    %parameter = elemptr [1 × ExpressionNode], %nodes, %parameter_id
+    let %parameter_kind_p : ptr = %parameter.kind
+    %parameter_kind = load iptr, %parameter_kind_p
+    if (%parameter_kind ≠ 1) { return(7) }
+    %parameter_name_edge = call @shell.component(%nodes, %parts, %parameter_id, 1)
+    %parameter_type_edge = call @shell.component(%nodes, %parts, %parameter_id, 2)
+    %parameter_name = call @shell.variable(%parts, %kinds, %spans, %text, %parameter_name_edge)
+    %parameter_type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %parameter_type_edge)
+    if ((%parameter_name == -1) | (%parameter_type == 0)) { return(7) }
+    %n = load iptr, %used
+    %duplicate = call @shell.lookup(%bindings, %n, %spans, %text, %parameter_name)
+    if (%duplicate ≠ -1) { return(7) }
+    if (%n == %binding_capacity) { return(1) }
+    %binding = elemptr [1 × ShellBinding], %bindings, %n
+    %binding.name = %parameter_name
+    %binding.type = %parameter_type
+    %binding.value = %parameter_name
+    %binding.mutable = 0
+    if (%n ≠ 0) {
+      %parameter_separator = addr @shell.comma
+      call @shell.write(%output, %parameter_separator, 2)
+    }
+    %parameter_sigil = addr @shell.percent
+    call @shell.write(%output, %parameter_sigil, 1)
+    call @shell.token(%output, %spans, %text, %parameter_name)
+    %parameter_colon = addr @shell.colon
+    call @shell.write(%output, %parameter_colon, 3)
+    call @shell.write_type(%output, %parameter_type)
+    *%used = (%n + 1)
+  }
+  %result_prefix = addr @shell.result
+  call @shell.write(%output, %result_prefix, 7)
+  call @shell.write_type(%output, %result_type)
+  %body_prefix = addr @shell.body
+  call @shell.write(%output, %body_prefix, 11)
+  let %body_id : iptr = (%body_child - 1)
+  %body = elemptr [1 × ExpressionNode], %nodes, %body_id
+  let %statement_first_p : ptr = %body.first
+  let %statement_count_p : ptr = %body.parts
+  %statement_first = load iptr, %statement_first_p
+  %statement_count = load iptr, %statement_count_p
+  *%cursor = 0
+  while true {
+    %statement_index = load iptr, %cursor
+    if (%statement_index == %statement_count) { return(7) }
+    *%cursor = (%statement_index + 1)
+    let %statement_edge : iptr = ((%statement_first + %statement_index) + 1)
+    %statement_child = call @shell.child(%parts, %statement_edge)
+    if (%statement_child == 0) { return(7) }
+    let %statement_id : iptr = (%statement_child - 1)
+    %statement = elemptr [1 × ExpressionNode], %nodes, %statement_id
+    let %statement_kind_p : ptr = %statement.kind
+    %statement_kind = load iptr, %statement_kind_p
+    if (((%statement_kind ≠ 1) & (%statement_kind ≠ 2)) &
+        ((%statement_kind ≠ 10) & (%statement_kind ≠ 13))) { return(7) }
+    %value_edge = call @shell.component(%nodes, %parts, %statement_id, 3)
+    %value_child = call @shell.child(%parts, %value_edge)
+    %value_name = call @shell.leaf(%nodes, %parts, %kinds, %value_child)
+    %binding_count = load iptr, %used
+    %source_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %value_name)
+    if (%source_id == -1) { return(7) }
+    %source = elemptr [1 × ShellBinding], %bindings, %source_id
+    let %source_type_p : ptr = %source.type
+    let %source_value_p : ptr = %source.value
+    %source_type = load iptr, %source_type_p
+    %source_value = load iptr, %source_value_p
+    if (%statement_kind == 10) {
+      if ((%source_type ≠ %result_type) | ((%statement_index + 1) ≠ %statement_count)) { return(7) }
+      %return_sigil = addr @shell.percent
+      call @shell.write(%output, %return_sigil, 1)
+      call @shell.token(%output, %spans, %text, %source_value)
+      %function_close = addr @shell.close
+      call @shell.write(%output, %function_close, 4)
+      return(0)
+    }
+    if (%statement_kind == 13) {
+      %place_edge = call @shell.component(%nodes, %parts, %statement_id, 4)
+      %place_name = call @shell.name(%parts, %kinds, %place_edge, 0)
+      %target_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %place_name)
+      if (%target_id == -1) { return(7) }
+      %operator_edge = call @shell.component(%nodes, %parts, %statement_id, 5)
+      %operator_name = call @shell.name(%parts, %kinds, %operator_edge, 10)
+      if (%operator_name == -1) { return(7) }
+      %assign = addr @shell.assign
+      %is_assign = call @token.text(%spans, %text, %operator_name, %assign, 1)
+      if (!%is_assign) { return(7) }
+      %target = elemptr [1 × ShellBinding], %bindings, %target_id
+      let %target_type_p : ptr = %target.type
+      let %target_mutable_p : ptr = %target.mutable
+      %target_type = load iptr, %target_type_p
+      %target_mutable = load iptr, %target_mutable_p
+      if ((%target_mutable == 0) | (%target_type ≠ %source_type)) { return(7) }
+      %target.value = %source_value
+      continue
+    }
+    %binder_edge = call @shell.component(%nodes, %parts, %statement_id, 1)
+    %binder_name = call @shell.variable(%parts, %kinds, %spans, %text, %binder_edge)
+    if (%binder_name == -1) { return(7) }
+    %old = call @shell.lookup(%bindings, %binding_count, %spans, %text, %binder_name)
+    ; Shadowing/rebinding is outside this initial subset.
+    if (%old ≠ -1) { return(7) }
+    %type_edge = call @shell.component(%nodes, %parts, %statement_id, 2)
+    if (%type_edge ≠ 0) {
+      %type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %type_edge)
+      if (%type ≠ %source_type) { return(7) }
+    }
+    if (%binding_count == %binding_capacity) { return(1) }
+    %destination = elemptr [1 × ShellBinding], %bindings, %binding_count
+    %destination.name = %binder_name
+    %destination.type = %source_type
+    %destination.value = %source_value
+    %destination.mutable = (%statement_kind - 1)
+    *%used = (%binding_count + 1)
+  }
+}
+
+; Input is a successful file.graph result and its effective token tables.
+; Caller owns binding_capacity ShellBinding rows and byte_capacity output bytes,
+; disjoint from all inputs. Bindings are reused between functions. Only a zero
+; status exposes output bytes. 1 = capacity, 6 = unresolved graph, 7 = unsupported
+; or ill-typed input. This subset accepts only files consisting of scalar shells.
+fn @shell.file(%kinds : ptr, %spans : ptr, %text : ptr, %roots : ptr,
+  %item_count : iptr, %nodes : ptr, %node_count : iptr, %parts : ptr,
+  %bindings : ptr, %binding_capacity : iptr, %bytes : ptr, %byte_capacity : iptr)
+  → (iptr, iptr) {
+e:
+  %output = alloca ShellOutput
+  let %bytes_p : ptr = %output.bytes
+  store ptr %bytes, %bytes_p
+  %output.capacity = %byte_capacity
+  %output.length = 0
+  %output.failed = 0
+  slot %cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %node_count) { break }
+    %node = elemptr [1 × ExpressionNode], %nodes, %i
+    let %status_p : ptr = %node.status
+    %status = load iptr, %status_p
+    if (%status ≠ 0) { return(%status, 0) }
+    *%cursor = (%i + 1)
+  }
+  *%cursor = 0
+  slot %prior : iptr = 0
+  while true {
+    %item = load iptr, %cursor
+    if (%item == %item_count) { break }
+    %root_p = elemptr [1 × iptr], %roots, %item
+    %encoded = load iptr, %root_p
+    if (%encoded == 0) { return(7, 0) }
+    let %root : iptr = (%encoded - 1)
+    %name_edge = call @shell.component(%nodes, %parts, %root, 1)
+    %name = call @shell.name(%parts, %kinds, %name_edge, 2)
+    if (%name == -1) { return(7, 0) }
+    *%prior = 0
+    while true {
+      %j = load iptr, %prior
+      if (%j == %item) { break }
+      %previous_p = elemptr [1 × iptr], %roots, %j
+      %previous_encoded = load iptr, %previous_p
+      let %previous : iptr = (%previous_encoded - 1)
+      %previous_edge = call @shell.component(%nodes, %parts, %previous, 1)
+      %previous_name = call @shell.name(%parts, %kinds, %previous_edge, 2)
+      %same = call @shell.same(%spans, %text, %name, %previous_name)
+      if (%same) { return(7, 0) }
+      *%prior = (%j + 1)
+    }
+    %result = call @shell.function(%kinds, %spans, %text, %nodes, %parts,
+      %root, %bindings, %binding_capacity, %output)
+    if (%result ≠ 0) { return(%result, 0) }
+    *%cursor = (%item + 1)
+  }
+  let %failed_p : ptr = %output.failed
+  let %length_p : ptr = %output.length
+  %failed = load iptr, %failed_p
+  %length = load iptr, %length_p
+  if (%failed ≠ 0) { return(1, 0) }
+  return(0, %length)
+}
