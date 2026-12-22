@@ -1403,7 +1403,8 @@ iteration target.
 ## Executable scalar shells
 
 `shells.lemmy1`, `shell-values.lemmy1`, `shell-operators.lemmy1`,
-`shell-types.lemmy1`, `shell-literals.lemmy1`, and `shell-select.lemmy1` lower
+`shell-types.lemmy1`, `shell-literals.lemmy1`, `shell-select.lemmy1`, and
+`shell-casts.lemmy1` lower
 a file syntax forest to
 Core functions for straight-line integer shells. Supported types are `i1`, `i8`,
 `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
@@ -1431,6 +1432,15 @@ also admit a [typed-term parse](../../docs/findings/parenthesized-ternary-typed-
 return status 6. Unambiguous groups and call arguments can contain selections.
 Type constraints flow between both alternatives and the result, independently
 of the condition. Calls in either alternative remain part of the totality walk.
+
+Explicit `zext(e, T)`, `sext(e, T)`, `trunc(e, T)`, and integer `bitcast(e, T)`
+keep the source type independent of the destination. Extension requires a
+strictly wider destination; truncation requires a strictly narrower one.
+Bitcasts require equal widths and exclude `i1`. Target-dependent widths use
+`pointer_bits`. The source can contain calls, operators, selections, or nested
+conversions; the destination is a scalar type, not an evaluated operand.
+A source whose width is not determined by its own context remains unsupported,
+as does invoking a conversion name shadowed by a local binding.
 
 Integer literals get their width from the declared return type, a local type
 annotation, an assignment destination, a call parameter, or a typed operand in

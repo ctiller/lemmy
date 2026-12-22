@@ -913,3 +913,153 @@ demand scalar_shell_exits("""
     ret(%answer)
   }
 """,42) needs 🎲
+
+; Conversion endpoints obey the normative Core type relation, including strict
+; width changes, forbidden i1 bitcasts, and both resolutions of iptr.
+⚓docs/spec/04-forms.md#eval-complete-low-level-expression-form
+demand [32,64].all(fun (w : Nat) ⇒
+  let types = [(CoreType.I1,"i1"),(CoreType.I8,"i8"),(CoreType.I16,"i16"),
+    (CoreType.I32,"i32"),(CoreType.I64,"i64"),(CoreType.I128,"i128"),(CoreType.IPtr,"iptr")]
+  [(ConvOp.ZExt,"zext"),(ConvOp.SExt,"sext"),(ConvOp.Trunc,"trunc"),(ConvOp.Bitcast,"bitcast")].all(
+    fun (op : (ConvOp × String)) ⇒ types.all(fun (src : (CoreType × String)) ⇒
+      types.all(fun (dst : (CoreType × String)) ⇒
+        let lowered = @lower_shells_target_lemmy2("shell @f(x:" ++ src.2 ++ ") → " ++ dst.2 ++
+          " {return " ++ op.2 ++ "(x," ++ dst.2 ++ ")}",w)
+        if valid_conv_types(w,op.1,src.1,dst.1) then
+          lowered.2 == 0 ∧ (match @parse_core(w,lowered.1) {
+            none ⇒ false
+            some(p) ⇒ p.fns.length == 1 ∧ p.fns[0].blocks.length == 1 ∧
+              p.fns[0].blocks[0].instrs.length == 1 ∧
+              (match p.fns[0].blocks[0].instrs[0] {
+                Instr.Conv(dest,actual,sty,value,dty) ⇒ actual == op.1 ∧ sty == src.1 ∧ dty == dst.1
+                _ ⇒ false
+              })
+          })
+        else lowered == ("",7))))) needs 🎲
+
+; Independently computed integer results distinguish zero/sign extension,
+; truncation, and bit preservation. Zero also catches stale/high-bit results.
+def scalar_conversion_exits(op : String, src : String, dst : String,
+  input : String, expected : String) → Bool / { Sys, Alloc, Oom } {
+  scalar_shell_exits("shell @f(x:" ++ src ++ ") → " ++ dst ++ " {return " ++ op ++ "(x," ++ dst ++ ")}",
+    "export \"main\" fn @main() → (i32) {\ne:\n%a=call @f(" ++ input ++ ")\n%b=call @f(0)\n%ao=icmp eq " ++ dst ++
+    " %a," ++ expected ++ "\n%bo=icmp eq " ++ dst ++ " %b,0\n%ok=and i1 %ao,%bo\nbr %ok,good,bad\ngood:\nret(42)\nbad:\nret(1)\n}",42)
+}
+demand [
+  ("zext","i1","i8","1","1"),
+  ("sext","i1","i8","1","255"),
+  ("zext","i8","i16","255","255"),
+  ("sext","i8","i16","128","65408"),
+  ("sext","i8","i16","127","127"),
+  ("zext","i16","i32","65535","65535"),
+  ("sext","i16","i32","32768","4294934528"),
+  ("zext","i32","i64","4294967295","4294967295"),
+  ("sext","i32","i64","2147483648","18446744071562067968"),
+  ("zext","i64","i128","18446744073709551615","18446744073709551615"),
+  ("sext","i64","i128","9223372036854775808","340282366920938463454151235394913435648"),
+  ("trunc","i128","i64","340282366920938463454151235394913435690","9223372036854775850"),
+  ("trunc","i64","i32","18446744073709551594","4294967274"),
+  ("trunc","i32","i16","4294967254","65494"),
+  ("trunc","i16","i8","65514","234"),
+  ("trunc","i8","i1","255","1"),
+  ("trunc","i8","i1","254","0"),
+  ("bitcast","i8","i8","255","255"),
+  ("bitcast","i16","i16","65535","65535"),
+  ("bitcast","i32","i32","4294967295","4294967295"),
+  ("bitcast","i64","i64","18446744073709551615","18446744073709551615"),
+  ("bitcast","i128","i128","340282366920938463463374607431768211455","340282366920938463463374607431768211455"),
+  ("bitcast","iptr","i64","18446744073709551615","18446744073709551615"),
+  ("bitcast","i64","iptr","18446744073709551615","18446744073709551615")
+].all(fun (v : (String × String × String × String × String)) ⇒
+  scalar_conversion_exits(v.1,v.2,v.3,v.4,v.5)) needs 🎲
+
+; Explicit destinations determine local, assignment, call, and operator types;
+; the source obtains its own width from a parameter or nested conversion.
+demand scalar_shell_exits("""
+  total shell @f(x:i8,c:i1) → i32 {
+    var value = zext(1 + x,i32)
+    let saved = value
+    value = sext(trunc(saved,i8),i32)
+    let selected = zext(c ? x : 1,i32)
+    return @id((saved + value) + selected)
+  }
+  shell @id(x:i32) → i32 {return x}
+  shell @nested() → i32 {return zext(trunc(@wide(),i8),i32)}
+  shell @wide() → i128 {return 340282366920938463463374607431768211242}
+  shell @same_name(x:i8) → i32 {return zext(@zext(x),i32)}
+  shell @zext(x:i8) → i8 {return x}
+  """, """
+  export "main" fn @main() → (i32) {
+  e:
+    %a=call @f(13,1)
+    %b=call @f(13,0)
+    %c=call @nested()
+    %d=call @same_name(42)
+    %ao=icmp eq i32 %a,41
+    %bo=icmp eq i32 %b,29
+    %co=icmp eq i32 %c,42
+    %do=icmp eq i32 %d,42
+    %ab=and i1 %ao,%bo
+    %cd=and i1 %co,%do
+    %ok=and i1 %ab,%cd
+    br %ok,good,bad
+  good:
+    ret(42)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; The explicit destination cannot leak into the operand or override context.
+; Only a plain source argument and a scalar type argument are supported.
+demand [
+  "shell @f(x:i8) → i16 {return zext(x,i32)}",
+  "shell @f() → i32 {return zext(1,i32)}",
+  "shell @f() → i8 {return trunc(256,i8)}",
+  "shell @f(x:i8) → i32 {return zext(256 + x,i32)}",
+  "shell @f(x:i8) → i32 {return zext(missing,i32)}",
+  "shell @f(x:i8) → i32 {return zext(x)}",
+  "shell @f(x:i8) → i32 {return zext(x,i32,0)}",
+  "shell @f(x:i8) → i32 {return zext(x,32)}",
+  "shell @f(x:i8) → i32 {return zext(x,x)}",
+  "shell @f(x:i8) → i32 {return zext(x,unknown)}",
+  "shell @f(x:i8) → i32 {return zext(x,@type())}\nshell @type() → i32 {return 0}",
+  "shell @f(x:i8) → i32 {return zext(x,f32)}",
+  "shell @f(x:i8) → i32 {return zext(x,ptr)}",
+  "shell @f(zext:i8) → i32 {return zext(zext,i32)}",
+  "shell @f(x:i8) → i32 {return zeroextend(x,i32)}"
+].all(fun (s : String) ⇒ @lower_shells_lemmy2(s,99999999,99999999) == ("",7)) needs 🎲
+
+; Conversion sources still execute calls and participate in totality checks.
+demand [
+  "total shell @f() → i32 {return zext(@g(),i32)}\nshell @g() → i8 {return trunc(@f(),i8)}",
+  "total shell @f() → i32 {let ignored=trunc(@f(),i8)\nreturn 42}"
+].all(fun (s : String) ⇒ @lower_shells_lemmy2(s,99999999,99999999) == ("",7)) needs 🎲
+
+; New instructions retain exact byte and workspace bounds with no failed prefix.
+demand (let source = "shell @f(x:i8) → i32 {return zext(x,i32)}"
+  let full = @lower_shells_lemmy2(source,99999999,99999999)
+  full.2 == 0 ∧ @lower_shells_lemmy2(source,full.1.length,1) == full ∧
+  @lower_shells_lemmy2(source,full.1.length-1,1) == ("",1) ∧
+  (match (@read_file_graph_lemmy2(source)).1 {
+    none ⇒ false
+    some(g) ⇒ @lower_shells_workspace_lemmy2(source,g.nodes.length,1) == full ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length-1,1) == ("",1)
+  })) needs 🎲
+
+; Both pointer targets execute extension, sign extension, truncation and
+; same-width reinterpretation; the host width cannot stand in for the target.
+demand [(32,"i32","4294967295"),(64,"i64","18446744073709551615")].all(
+  fun (v : (Nat × String × String)) ⇒
+    let lowered = @lower_shells_target_lemmy2("shell @z(x:i8) → iptr {return zext(x,iptr)}\n" ++
+      "shell @s(x:i8) → iptr {return sext(x,iptr)}\n" ++
+      "shell @t(x:iptr) → i8 {return trunc(x,i8)}\n" ++
+      "shell @b(x:iptr) → " ++ v.2 ++ " {return bitcast(x," ++ v.2 ++ ")}",v.1)
+    lowered.2 == 0 ∧ (match @parse_core(v.1,lowered.1 ++
+      "export \"main\" fn @main() → (i32) {\ne:\n%z=call @z(255)\n%s=call @s(255)\n%t=call @t(" ++ v.3 ++
+      ")\n%b=call @b(" ++ v.3 ++ ")\n%zo=icmp eq iptr %z,255\n%so=icmp eq iptr %s," ++ v.3 ++
+      "\n%to=icmp eq i8 %t,255\n%bo=icmp eq " ++ v.2 ++ " %b," ++ v.3 ++
+      "\n%zs=and i1 %zo,%so\n%tb=and i1 %to,%bo\n%ok=and i1 %zs,%tb\nbr %ok,good,bad\ngood:\nret(42)\nbad:\nret(1)\n}") {
+      none ⇒ false
+      some(p) ⇒ @run_c99({ default_x86_64_tcfg() with ptr_width := v.1 },p,[]) == ([],Status.Exited(42))
+    })) needs 🎲
