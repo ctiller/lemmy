@@ -300,9 +300,13 @@ syntactic constructs, lowered directly to `.core` by `lemmy1`:
 
 No check fails on CPU time. The programs wrapped by the harness in
 `bootstrap/check/` each have a CPU budget and a wall-clock timeout;
-nothing else the gates run is budgeted or timed. `make check` ends by
-listing every run that went over its budget, with its CPU time. The
-timeout stops a hung run and is the only time limit that fails a check.
+nothing else the gates run is budgeted or timed, except in the
+harness's self-check (`lemmyi/check/bootstrap_budgets.demand`),
+where a supervising parent measures each probe's elapsed time,
+which the demands bound, and kills any probe still running after
+300 ms. `make check` ends by listing every run that went over
+its budget, with its CPU time. The timeout stops a hung run and,
+outside that self-check, is the only time limit that fails a check.
 A note in `lemmyi/check/` that describes cost says why a workload
 exists; it demands nothing. Implementers keep the gates fast (the
 working target is 20 ms per budgeted run), and review weighs gate time
