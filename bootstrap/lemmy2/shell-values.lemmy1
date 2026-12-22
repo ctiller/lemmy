@@ -110,6 +110,7 @@ e:
 ; Return (form, payload). form 1 is a variable token, 2 a wrapped
 ; expression ID+1, 3 a callee index+1, 4 an operator index+1.
 ; Calls and operators also initialize their row's operand range.
+; Forms 5 and 6 are integer and boolean literal tokens, respectively.
 fn @shell.expression_form(%kinds : ptr, %spans : ptr, %text : ptr,
   %nodes : ptr, %parts : ptr, %id : iptr, %functions : ptr,
   %function_count : iptr, %values : ptr) → (iptr, iptr) {
@@ -124,9 +125,18 @@ e:
   %count = load iptr, %count_p
   %first = load iptr, %first_p
   if (%count == 1) {
-    if ((%family == 3) & (%kind == 1)) {
+    if ((%family == 3) & ((%kind == 1) | (%kind == 6))) {
       let %name_edge : iptr = (%first + 1)
+      if (%kind == 6) {
+        %literal = call @shell.name(%parts, %kinds, %name_edge, 6)
+        return(5, %literal)
+      }
       %name = call @shell.name(%parts, %kinds, %name_edge, 0)
+      %true_word = addr @shell.true
+      %false_word = addr @shell.false
+      %is_true = call @token.text(%spans, %text, %name, %true_word, 4)
+      %is_false = call @token.text(%spans, %text, %name, %false_word, 5)
+      if (%is_true | %is_false) { return(6, %name) }
       return(1, %name)
     }
     slot %role : iptr = 0
@@ -139,6 +149,11 @@ e:
     %child = call @shell.child(%parts, %edge)
     if (%child == 0) { return(0, 0) }
     return(2, %child)
+  }
+  if ((%family == 1) & (%kind == 1)) {
+    %unary = call @shell.unary_form(%spans, %text, %nodes, %parts, %id, %values)
+    if (%unary == 0) { return(0, 0) }
+    return(4, %unary)
   }
   if ((%family == 1) & (%kind == 8)) {
     %operation = call @shell.operator_form(%spans, %text, %nodes, %parts, %id, %values)
@@ -171,9 +186,8 @@ e:
   return(3, (%callee + 1))
 }
 
-; All argument results exist before emission. Compare in declaration order,
-; preserving full scalar types and arity, including unused parameters.
-fn @shell.emit_call(%kinds : ptr, %spans : ptr, %text : ptr, %nodes : ptr,
+; Emit a previously checked call after all its operands have values.
+fn @shell.emit_call(%spans : ptr, %text : ptr, %nodes : ptr,
   %parts : ptr, %functions : ptr, %values : ptr, %id : iptr,
   %fresh : ptr, %output : ptr) → (iptr) {
 e:
@@ -186,17 +200,10 @@ e:
   %count = load iptr, %count_p
   let %callee : iptr = (%encoded - 1)
   %function = elemptr [1 × ShellFunction], %functions, %callee
-  let %root_p : ptr = %function.root
   let %name_p : ptr = %function.name
   let %result_p : ptr = %function.result
-  %root = load iptr, %root_p
   %name = load iptr, %name_p
   %result = load iptr, %result_p
-  %decl = elemptr [1 × ExpressionNode], %nodes, %root
-  let %first_p : ptr = %decl.first
-  let %parts_p : ptr = %decl.parts
-  %first = load iptr, %first_p
-  %part_count = load iptr, %parts_p
   %register = load iptr, %fresh
   call @shell.write_value(%output, %register)
   %call_prefix = addr @shell.call
@@ -205,47 +212,22 @@ e:
   %open = addr @shell.open
   call @shell.write(%output, %open, 1)
   slot %cursor : iptr = 0
-  slot %argument_cursor : iptr = 0
   while true {
-    %i = load iptr, %cursor
-    if (%i == %part_count) { break }
-    *%cursor = (%i + 1)
-    let %part_id : iptr = (%first + %i)
-    %part = elemptr [1 × ExpressionPart], %parts, %part_id
-    let %role_p : ptr = %part.role
-    %role = load iptr, %role_p
-    if (%role ≠ 3) { continue }
-    %a = load iptr, %argument_cursor
-    if (%a == %count) { return(7) }
-    let %parameter_edge : iptr = (%part_id + 1)
-    %parameter_child = call @shell.child(%parts, %parameter_edge)
-    if (%parameter_child == 0) { return(7) }
-    let %parameter_id : iptr = (%parameter_child - 1)
-    %parameter = elemptr [1 × ExpressionNode], %nodes, %parameter_id
-    let %kind_p : ptr = %parameter.kind
-    %kind = load iptr, %kind_p
-    if (%kind ≠ 1) { return(7) }
-    %type_edge = call @shell.component(%nodes, %parts, %parameter_id, 2)
-    %type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %type_edge)
+    %a = load iptr, %cursor
+    if (%a == %count) { break }
     let %argument_edge : iptr = ((%args + %a) + 1)
     %child = call @shell.argument(%nodes, %parts, %argument_edge)
-    if (%child == 0) { return(7) }
     let %argument_id : iptr = (%child - 1)
     %argument = elemptr [1 × ShellValue], %values, %argument_id
-    let %type_p : ptr = %argument.type
     let %value_p : ptr = %argument.value
-    %actual = load iptr, %type_p
     %value = load iptr, %value_p
-    if ((%type == 0) | (%actual ≠ %type)) { return(7) }
     if (%a ≠ 0) {
       %comma = addr @shell.comma
       call @shell.write(%output, %comma, 2)
     }
     call @shell.write_value(%output, %value)
-    *%argument_cursor = (%a + 1)
+    *%cursor = (%a + 1)
   }
-  %used = load iptr, %argument_cursor
-  if (%used ≠ %count) { return(7) }
   %close = addr @shell.call_end
   call @shell.write(%output, %close, 2)
   %row.type = %result
@@ -255,116 +237,156 @@ e:
   return(0)
 }
 
+; First collect exact scalar type equalities; then emit in evaluation order.
+; A missing literal type or a conflicting constraint rejects the expression.
 fn @shell.expression(%kinds : ptr, %spans : ptr, %text : ptr,
   %nodes : ptr, %parts : ptr, %encoded : iptr, %bindings : ptr,
   %binding_count : iptr, %functions : ptr, %function_count : iptr,
-  %values : ptr, %fresh : ptr, %output : ptr) → (iptr, iptr, iptr) {
+  %values : ptr, %fresh : ptr, %output : ptr, %expected : iptr, %pointer_bits : iptr) → (iptr, iptr, iptr) {
 e:
   if (%encoded == 0) { return(7, 0, 0) }
   let %root_id : iptr = (%encoded - 1)
   %root = elemptr [1 × ShellValue], %values, %root_id
-  %root.parent = 0
-  %root.next = 0
+  if (%expected ≠ 0) {
+    %expected_ok = call @shell.require_type(%values, %root_id, %expected)
+    if (!%expected_ok) { return(7, 0, 0) }
+  }
   slot %cursor : iptr = %encoded
   slot %descend : iptr = 0
+  slot %phase_slot : iptr = 0
   while true {
-    %current = load iptr, %cursor
-    if (%current == 0) { break }
-    let %id : iptr = (%current - 1)
-    %row = elemptr [1 × ShellValue], %values, %id
-    let %next_p : ptr = %row.next
-    let %args_p : ptr = %row.arguments
-    let %count_p : ptr = %row.count
-    let %parent_p : ptr = %row.parent
-    let %operation_p : ptr = %row.operation
-    %initial = load iptr, %next_p
-    *%descend = 0
-    if (%initial == 0) {
-      %form, %payload = call @shell.expression_form(%kinds, %spans, %text,
-        %nodes, %parts, %id, %functions, %function_count, %values)
-      if (%form == 0) { return(7, 0, 0) }
-      if (%form == 1) {
-        %binding_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %payload)
-        if (%binding_id == -1) { return(7, 0, 0) }
-        %binding = elemptr [1 × ShellBinding], %bindings, %binding_id
-        let %type_p : ptr = %binding.type
-        let %value_p : ptr = %binding.value
-        %type = load iptr, %type_p
-        %value = load iptr, %value_p
-        %row.type = %type
-        %row.value = %value
-        %row.next = -2
-      }
-      if (%form == 2) {
-        %row.arguments = %payload
-        %row.next = -1
-        *%descend = %payload
-      }
-      if (%form == 3) {
-        %row.callee = %payload
-        %row.next = 1
-      }
-      if (%form == 4) {
-        %row.operation = %payload
-        %row.next = 1
-      }
-    }
-    %next = load iptr, %next_p
-    %pending = load iptr, %descend
-    if ((%next == -1) & (%pending == 0)) {
-      %wrapped = load iptr, %args_p
-      let %wrapped_id : iptr = (%wrapped - 1)
-      %child_row = elemptr [1 × ShellValue], %values, %wrapped_id
-      let %child_type_p : ptr = %child_row.type
-      let %child_value_p : ptr = %child_row.value
-      %child_type = load iptr, %child_type_p
-      %child_value = load iptr, %child_value_p
-      %row.type = %child_type
-      %row.value = %child_value
-    }
-    if ((%next ≠ -1) & (%next ≠ -2)) {
-      %count = load iptr, %count_p
-      %operation = load iptr, %operation_p
-      let %index : iptr = (%next - 1)
-      if (%index <u %count) {
-        %args = load iptr, %args_p
-        if (%operation == 0) {
-          let %edge : iptr = ((%args + %index) + 1)
-          %argument = call @shell.argument(%nodes, %parts, %edge)
-          *%descend = %argument
-        } else {
-          ; A binary term's parts are left, operator, right.
-          let %operand_edge : iptr = ((%args + (%index * 2)) + 1)
-          %operand = call @shell.child(%parts, %operand_edge)
-          *%descend = %operand
+    %phase = load iptr, %phase_slot
+    if (%phase == 2) { break }
+    *%phase_slot = (%phase + 1)
+    %root.parent = 0
+    %root.next = 0
+    *%cursor = %encoded
+    while true {
+      %current = load iptr, %cursor
+      if (%current == 0) { break }
+      let %id : iptr = (%current - 1)
+      %row = elemptr [1 × ShellValue], %values, %id
+      let %next_p : ptr = %row.next
+      let %args_p : ptr = %row.arguments
+      let %count_p : ptr = %row.count
+      let %parent_p : ptr = %row.parent
+      let %operation_p : ptr = %row.operation
+      %initial = load iptr, %next_p
+      *%descend = 0
+      if (%initial == 0) {
+        %form, %payload = call @shell.expression_form(%kinds, %spans, %text,
+          %nodes, %parts, %id, %functions, %function_count, %values)
+        if (%form == 0) { return(7, 0, 0) }
+        if (%form == 1) {
+          %binding_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %payload)
+          if (%binding_id == -1) { return(7, 0, 0) }
+          %binding = elemptr [1 × ShellBinding], %bindings, %binding_id
+          let %type_p : ptr = %binding.type
+          let %value_p : ptr = %binding.value
+          %type = load iptr, %type_p
+          %value = load iptr, %value_p
+          if (%phase == 0) {
+            %variable_ok = call @shell.require_type(%values, %id, %type)
+            if (!%variable_ok) { return(7, 0, 0) }
+          } else { %row.type = %type }
+          %row.value = %value
+          %row.next = -2
         }
-        %operand_child = load iptr, %descend
-        if (%operand_child == 0) { return(7, 0, 0) }
-        %row.next = (%next + 1)
+        if (%form == 2) {
+          %row.arguments = %payload
+          %row.next = -1
+          *%descend = %payload
+          if (%phase == 0) {
+            let %constraint_wrapped_id : iptr = (%payload - 1)
+            %wrapped_ok = call @shell.join_types(%values, %id, %constraint_wrapped_id)
+            if (!%wrapped_ok) { return(7, 0, 0) }
+          }
+        }
+        if (%form == 3) {
+          %row.callee = %payload
+          %row.next = 1
+          if (%phase == 0) {
+            %call_ok = call @shell.call_types(%kinds, %spans, %text, %nodes, %parts,
+              %functions, %values, %id)
+            if (!%call_ok) { return(7, 0, 0) }
+          }
+        }
+        if (%form == 4) {
+          %row.operation = %payload
+          %row.next = 1
+          if (%phase == 0) {
+            %operator_ok = call @shell.operator_types(%parts, %values, %id)
+            if (!%operator_ok) { return(7, 0, 0) }
+          }
+        }
+        if ((%form == 5) | (%form == 6)) {
+          if (%phase == 1) {
+            %literal_status = call @shell.emit_literal(%spans, %text, %values,
+              %id, %payload, %form, %pointer_bits, %fresh, %output)
+            if (%literal_status ≠ 0) { return(%literal_status, 0, 0) }
+          }
+          %row.next = -2
+        }
+      }
+      %next = load iptr, %next_p
+      %pending = load iptr, %descend
+      if (((%next == -1) & (%pending == 0)) & (%phase == 1)) {
+        %wrapped = load iptr, %args_p
+        let %wrapped_id : iptr = (%wrapped - 1)
+        %child_row = elemptr [1 × ShellValue], %values, %wrapped_id
+        let %child_type_p : ptr = %child_row.type
+        let %child_value_p : ptr = %child_row.value
+        %child_type = load iptr, %child_type_p
+        %child_value = load iptr, %child_value_p
+        %row.type = %child_type
+        %row.value = %child_value
+      }
+      if ((%next ≠ -1) & (%next ≠ -2)) {
+        %count = load iptr, %count_p
+        %operation = load iptr, %operation_p
+        let %index : iptr = (%next - 1)
+        if (%index <u %count) {
+          %args = load iptr, %args_p
+          if (%operation == 0) {
+            let %edge : iptr = ((%args + %index) + 1)
+            %argument = call @shell.argument(%nodes, %parts, %edge)
+            *%descend = %argument
+          } else {
+            ; A binary term's parts are left, operator, right.
+            let %operand_edge : iptr = ((%args + (%index * 2)) + 1)
+            %operand = call @shell.child(%parts, %operand_edge)
+            *%descend = %operand
+          }
+          %operand_child = load iptr, %descend
+          if (%operand_child == 0) { return(7, 0, 0) }
+          %row.next = (%next + 1)
+        } else {
+          if (%phase == 1) {
+            slot %emitted : iptr = 0
+            if (%operation == 0) {
+              %call_status = call @shell.emit_call(%spans, %text, %nodes, %parts,
+                %functions, %values, %id, %fresh, %output)
+              *%emitted = %call_status
+            } else {
+              %operator_status = call @shell.emit_operator(%parts, %values, %id, %fresh, %output)
+              *%emitted = %operator_status
+            }
+            %status = load iptr, %emitted
+            if (%status ≠ 0) { return(%status, 0, 0) }
+          }
+        }
+      }
+      %child = load iptr, %descend
+      if (%child ≠ 0) {
+        let %child_id : iptr = (%child - 1)
+        %frame = elemptr [1 × ShellValue], %values, %child_id
+        %frame.parent = %current
+        %frame.next = 0
+        *%cursor = %child
       } else {
-        slot %emitted : iptr = 0
-        if (%operation == 0) {
-          %call_status = call @shell.emit_call(%kinds, %spans, %text, %nodes, %parts,
-            %functions, %values, %id, %fresh, %output)
-          *%emitted = %call_status
-        } else {
-          %operator_status = call @shell.emit_operator(%parts, %values, %id, %fresh, %output)
-          *%emitted = %operator_status
-        }
-        %status = load iptr, %emitted
-        if (%status ≠ 0) { return(%status, 0, 0) }
+        %parent = load iptr, %parent_p
+        *%cursor = %parent
       }
-    }
-    %child = load iptr, %descend
-    if (%child ≠ 0) {
-      let %child_id : iptr = (%child - 1)
-      %frame = elemptr [1 × ShellValue], %values, %child_id
-      %frame.parent = %current
-      %frame.next = 0
-      *%cursor = %child
-    } else {
-      %parent = load iptr, %parent_p
-      *%cursor = %parent
     }
   }
   let %result_type_p : ptr = %root.type

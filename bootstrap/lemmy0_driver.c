@@ -4776,6 +4776,7 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   fprintf(fp, "LemVal lem_demand_fn_run_c99_allocation_lookup(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_stack_reuse(LemVal t, LemVal p) { (void)t; (void)p; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_shell_observer_failure_probe(void) { return lem_mk_unit(); }\n\n");
+  fprintf(fp, "LemVal lem_demand_fn_lower_shells_target_lemmy2(LemVal s, LemVal w) { (void)s; (void)w; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_shells_workspace_lemmy2(LemVal s, LemVal v, LemVal f) { (void)s; (void)v; (void)f; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_shells_lemmy2(LemVal s, LemVal b, LemVal n) { (void)s; (void)b; (void)n; return lem_mk_unit(); }\n\n");
   fprintf(fp, "LemVal lem_demand_fn_lower_lemmy1(LemVal s) { (void)s; return lem_mk_unit(); }\n\n");

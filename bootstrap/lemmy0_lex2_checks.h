@@ -1221,17 +1221,18 @@ LemVal lem_demand_fn_read_declaration_graph_limited_lemmy2(LemVal source, LemVal
 }
 
 /* Observe Core bytes from the compiled shell lowerer, with caller limits. */
-static LemVal lex2_lower_shells_observe(LemVal source, LemVal bytes, LemVal bindings, LemVal values, LemVal functions, const char *command) {
+static LemVal lex2_lower_shells_observe(LemVal source, LemVal bytes, LemVal bindings, LemVal values, LemVal functions, LemVal pointer_bits, const char *command) {
   LemVal result[2] = {lem_mk_str(""), lem_mk_i64(-1)};
   LemBig *max = lem_big_from_u64(99999999u);
   uint64_t b = lem_big_cmp(bytes.v.big, max) < 0 ? lem_big_to_u64(bytes.v.big) : 99999999u;
   uint64_t n = lem_big_cmp(bindings.v.big, max) < 0 ? lem_big_to_u64(bindings.v.big) : 99999999u;
   uint64_t v = lem_big_cmp(values.v.big, max) < 0 ? lem_big_to_u64(values.v.big) : 99999999u;
   uint64_t f = lem_big_cmp(functions.v.big, max) < 0 ? lem_big_to_u64(functions.v.big) : 99999999u;
+  uint64_t w = lem_big_cmp(pointer_bits.v.big, max) < 0 ? lem_big_to_u64(pointer_bits.v.big) : 99999999u;
   char header[160], *input, *output = NULL;
   size_t used = 0, capacity = 0;
-  int h = snprintf(header, sizeof header, "%llu %llu %llu %llu, \"lemmy_file\" 99999999 99999999 99999999,",
-                   (unsigned long long)b, (unsigned long long)n, (unsigned long long)v, (unsigned long long)f);
+  int h = snprintf(header, sizeof header, "%llu %llu %llu %llu %llu, \"lemmy_file\" 99999999 99999999 99999999,",
+                   (unsigned long long)b, (unsigned long long)n, (unsigned long long)v, (unsigned long long)f, (unsigned long long)w);
   int code, byte;
   FILE *fp;
   if (h < 0 || (size_t)h >= sizeof header || source.v.str.len > SIZE_MAX - (size_t)h) return lem_mk_tuple(2u,result);
@@ -1263,16 +1264,21 @@ static LemVal lex2_lower_shells_observe(LemVal source, LemVal bytes, LemVal bind
 }
 
 LemVal lem_demand_fn_lower_shells_lemmy2(LemVal source, LemVal bytes, LemVal bindings) {
-  return lex2_lower_shells_observe(source,bytes,bindings,lem_mk_u64(99999999u),lem_mk_u64(99999999u),NULL);
+  return lex2_lower_shells_observe(source,bytes,bindings,lem_mk_u64(99999999u),lem_mk_u64(99999999u),lem_mk_u64(64),NULL);
 }
 
 LemVal lem_demand_fn_lower_shells_workspace_lemmy2(LemVal source, LemVal values, LemVal functions) {
-  return lex2_lower_shells_observe(source,lem_mk_u64(99999999u),lem_mk_u64(99999999u),values,functions,NULL);
+  return lex2_lower_shells_observe(source,lem_mk_u64(99999999u),lem_mk_u64(99999999u),values,functions,lem_mk_u64(64),NULL);
+}
+
+LemVal lem_demand_fn_lower_shells_target_lemmy2(LemVal source, LemVal pointer_bits) {
+  return lex2_lower_shells_observe(source,lem_mk_u64(99999999u),lem_mk_u64(99999999u),
+      lem_mk_u64(99999999u),lem_mk_u64(99999999u),pointer_bits,NULL);
 }
 
 /* Exercise the same observer with a child that writes bytes and exits 7. */
 LemVal lem_demand_fn_shell_observer_failure_probe(void) {
-  return lex2_lower_shells_observe(lem_mk_str(""),lem_mk_u64(0),lem_mk_u64(0),lem_mk_u64(0),lem_mk_u64(0),
+  return lex2_lower_shells_observe(lem_mk_str(""),lem_mk_u64(0),lem_mk_u64(0),lem_mk_u64(0),lem_mk_u64(0),lem_mk_u64(64),
       "((printf 'fn @leaked_prefix('; exit 7) > build/_tmp_lex2_output "
       "2> build/_tmp_lex2_error; printf '%d\\n' $? > build/_tmp_lex2_status)");
 }

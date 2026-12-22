@@ -1,0 +1,164 @@
+; Scalar type equalities use caller-owned expression rows. Representatives
+; carry either a known type or zero; joining incompatible known types fails.
+; Path compression and parent IDs keep traversal iterative and allocation-free.
+fn @shell.type_root(%values : ptr, %id : iptr) → (iptr) {
+e:
+  slot %cursor : iptr = %id
+  while true {
+    %current = load iptr, %cursor
+    %row = elemptr [1 × ShellValue], %values, %current
+    let %parent_p : ptr = %row.type_parent
+    %parent = load iptr, %parent_p
+    if (%parent == %current) { break }
+    *%cursor = %parent
+  }
+  %root = load iptr, %cursor
+  *%cursor = %id
+  while true {
+    %path_id = load iptr, %cursor
+    if (%path_id == %root) { return(%root) }
+    %path_row = elemptr [1 × ShellValue], %values, %path_id
+    let %path_parent_p : ptr = %path_row.type_parent
+    %path_parent = load iptr, %path_parent_p
+    %path_row.type_parent = %root
+    *%cursor = %path_parent
+  }
+}
+fn @shell.resolved_type(%values : ptr, %id : iptr) → (iptr) {
+e:
+  %root = call @shell.type_root(%values, %id)
+  %row = elemptr [1 × ShellValue], %values, %root
+  let %type_p : ptr = %row.type
+  %type = load iptr, %type_p
+  return(%type)
+}
+fn @shell.require_type(%values : ptr, %id : iptr, %type : iptr) → (i1) {
+e:
+  if (%type == 0) { return(false) }
+  %root = call @shell.type_root(%values, %id)
+  %row = elemptr [1 × ShellValue], %values, %root
+  let %type_p : ptr = %row.type
+  %known = load iptr, %type_p
+  if ((%known ≠ 0) & (%known ≠ %type)) { return(false) }
+  %row.type = %type
+  return(true)
+}
+fn @shell.join_types(%values : ptr, %left : iptr, %right : iptr) → (i1) {
+e:
+  %a = call @shell.type_root(%values, %left)
+  %b = call @shell.type_root(%values, %right)
+  if (%a == %b) { return(true) }
+  %a_row = elemptr [1 × ShellValue], %values, %a
+  %b_row = elemptr [1 × ShellValue], %values, %b
+  let %a_type_p : ptr = %a_row.type
+  let %b_type_p : ptr = %b_row.type
+  %a_type = load iptr, %a_type_p
+  %b_type = load iptr, %b_type_p
+  if (((%a_type ≠ 0) & (%b_type ≠ 0)) & (%a_type ≠ %b_type)) { return(false) }
+  slot %type : iptr = %a_type
+  if (%a_type == 0) { *%type = %b_type }
+  %joined_type = load iptr, %type
+  if (%a <u %b) {
+    %b_row.type_parent = %a
+    %a_row.type = %joined_type
+  } else {
+    %a_row.type_parent = %b
+    %b_row.type = %joined_type
+  }
+  return(true)
+}
+
+; Comparisons connect operand types without confusing them with their i1
+; result. Other operators connect their operands and result. ! requires i1.
+fn @shell.operator_types(%parts : ptr, %values : ptr, %id : iptr) → (i1) {
+e:
+  %row = elemptr [1 × ShellValue], %values, %id
+  let %args_p : ptr = %row.arguments
+  let %operation_p : ptr = %row.operation
+  %args = load iptr, %args_p
+  %operation = load iptr, %operation_p
+  let %left_edge : iptr = (%args + 1)
+  %left = call @shell.child(%parts, %left_edge)
+  if (%left == 0) { return(false) }
+  let %left_id : iptr = (%left - 1)
+  if (%operation ≤u 19) {
+    let %right_edge : iptr = (%args + 3)
+    %right = call @shell.child(%parts, %right_edge)
+    if (%right == 0) { return(false) }
+    let %right_id : iptr = (%right - 1)
+    %joined = call @shell.join_types(%values, %left_id, %right_id)
+    if (!%joined) { return(false) }
+  }
+  if ((%operation ≥u 10) & (%operation ≤u 19)) {
+    %comparison = call @shell.require_type(%values, %id, 1)
+    return(%comparison)
+  }
+  %joined_result = call @shell.join_types(%values, %id, %left_id)
+  if (!%joined_result) { return(false) }
+  if (%operation == 22) {
+    %boolean = call @shell.require_type(%values, %id, 1)
+    return(%boolean)
+  }
+  return(true)
+}
+
+; Constrain every call argument from the corresponding declared parameter.
+; This runs before emission, so literals may occur on either side of an operator.
+fn @shell.call_types(%kinds : ptr, %spans : ptr, %text : ptr, %nodes : ptr,
+  %parts : ptr, %functions : ptr, %values : ptr, %id : iptr) → (i1) {
+e:
+  %row = elemptr [1 × ShellValue], %values, %id
+  let %callee_p : ptr = %row.callee
+  let %args_p : ptr = %row.arguments
+  let %count_p : ptr = %row.count
+  %encoded = load iptr, %callee_p
+  %args = load iptr, %args_p
+  %count = load iptr, %count_p
+  let %callee : iptr = (%encoded - 1)
+  %function = elemptr [1 × ShellFunction], %functions, %callee
+  let %root_p : ptr = %function.root
+  let %result_p : ptr = %function.result
+  %root = load iptr, %root_p
+  %result = load iptr, %result_p
+  %decl = elemptr [1 × ExpressionNode], %nodes, %root
+  let %first_p : ptr = %decl.first
+  let %parts_p : ptr = %decl.parts
+  %first = load iptr, %first_p
+  %part_count = load iptr, %parts_p
+  %result_ok = call @shell.require_type(%values, %id, %result)
+  if (!%result_ok) { return(false) }
+  slot %cursor : iptr = 0
+  slot %argument_cursor : iptr = 0
+  while true {
+    %i = load iptr, %cursor
+    if (%i == %part_count) { break }
+    *%cursor = (%i + 1)
+    let %part_id : iptr = (%first + %i)
+    %part = elemptr [1 × ExpressionPart], %parts, %part_id
+    let %role_p : ptr = %part.role
+    %role = load iptr, %role_p
+    if (%role ≠ 3) { continue }
+    %a = load iptr, %argument_cursor
+    if (%a == %count) { return(false) }
+    let %parameter_edge : iptr = (%part_id + 1)
+    %parameter_child = call @shell.child(%parts, %parameter_edge)
+    if (%parameter_child == 0) { return(false) }
+    let %parameter_id : iptr = (%parameter_child - 1)
+    %parameter = elemptr [1 × ExpressionNode], %nodes, %parameter_id
+    let %kind_p : ptr = %parameter.kind
+    %kind = load iptr, %kind_p
+    if (%kind ≠ 1) { return(false) }
+    %type_edge = call @shell.component(%nodes, %parts, %parameter_id, 2)
+    %type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %type_edge)
+    let %argument_edge : iptr = ((%args + %a) + 1)
+    %child = call @shell.argument(%nodes, %parts, %argument_edge)
+    if (%child == 0) { return(false) }
+    let %argument_id : iptr = (%child - 1)
+    %argument_ok = call @shell.require_type(%values, %argument_id, %type)
+    if (!%argument_ok) { return(false) }
+    *%argument_cursor = (%a + 1)
+  }
+  %used = load iptr, %argument_cursor
+  if (%used ≠ %count) { return(false) }
+  return(true)
+}

@@ -1396,8 +1396,9 @@ iteration target.
 
 ## Executable scalar shells
 
-`shells.lemmy1`, `shell-values.lemmy1`, and `shell-operators.lemmy1` lower a file
-syntax forest to Core functions for straight-line integer shells. Supported types are `i1`, `i8`,
+`shells.lemmy1`, `shell-values.lemmy1`, `shell-operators.lemmy1`,
+`shell-types.lemmy1`, and `shell-literals.lemmy1` lower a file syntax forest to
+Core functions for straight-line integer shells. Supported types are `i1`, `i8`,
 `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
 local's value. An explicit final `return` selects a value of the declared
@@ -1410,7 +1411,24 @@ type; comparisons produce `i1`, while other operators preserve that type.
 Operands evaluate left to right and may contain calls. A single operator or
 explicitly grouped nesting such as `(a - b) * (c + a)` is supported; ungrouped
 chains remain rejected pending the recorded operator-grouping decision.
-The operator table stores readable spellings and their Core expansions.
+Unary `-` and `~` preserve the operand type; `!` requires and returns `i1`.
+One prefix or explicitly grouped prefixes work; ungrouped repeated prefixes
+and prefix/binary combinations remain unsupported. The operator table stores
+readable spellings and their Core expansions.
+
+Integer literals get their width from the declared return type, a local type
+annotation, an assignment destination, a call parameter, or a typed operand in
+the same expression. Type equalities are collected before emission, so the
+source of the type may follow the literal. Comparisons connect operand types
+without imposing their `i1` result type on those operands. Literal-only
+comparisons and unannotated literal-only locals remain unsupported when no
+unique scalar type is supplied. `true` and `false` require an `i1` context.
+Decimal and lowercase `0x` hexadecimal literals are accepted; a hexadecimal
+prefix must be followed by a hex digit. The broader token spellings covered by
+the recorded prose/lexer disagreement remain unsupported in elaboration.
+A fixed four-limb check rejects positive
+integer tokens outside their scalar range before emission; unary negation is
+the specified wrapping subtraction from zero.
 
 Direct calls resolve executable names across the whole file, including forward
 references. Arguments evaluate left to right, including nested calls, and must
@@ -1423,8 +1441,10 @@ Unrelated recursive components do not prevent a total shell from lowering.
 
 `@shell.file(kinds, spans, text, roots, item_count, nodes, node_count, parts,
  bindings, binding_capacity, bytes, byte_capacity, values, value_capacity,
- functions, function_capacity)` consumes a successful `@file.graph` result and
-its effective tokens. Supply disjoint, addressable arrays of `ShellBinding`,
+ functions, function_capacity, pointer_bits)` consumes a successful `@file.graph` result and
+its effective tokens. `pointer_bits` must be 32 or 64 and determines `iptr`
+literal bounds; it describes the output target, independently of the compiler
+host. Supply disjoint, addressable arrays of `ShellBinding`,
 output bytes, `ShellValue`, and `ShellFunction` with the stated capacities,
 also disjoint from the inputs. Value capacity must cover `node_count`; function
 capacity must cover `item_count`. Both are checked before accessing scratch.
@@ -1433,8 +1453,10 @@ type, current SSA identity, and mutability. Copies retain their old identity
 when the source variable changes. Local and module lookup compare exact decoded
 name bytes and are linear in their respective table sizes.
 
-Each expression row holds a typed SSA result and a parent/cursor continuation.
-Nested call and operator operands use these rows as an explicit stack. Function rows hold the
+Each expression row holds a typed SSA result, a parent/cursor continuation,
+and a type-equivalence parent. Type representatives use path compression.
+Nested call and operator operands use these rows as an explicit stack during
+constraint collection and emission. Function rows hold the
 module index and the totality walk's parent/cursor state. The result is
 `(status, length)`: 0 exposes exactly `length` bytes; 1 means capacity exhaustion,
 6 an unresolved syntax graph, and 7 unsupported or ill-typed input. Every
@@ -1446,7 +1468,7 @@ Duplicate executable names are rejected; locals cannot leak between functions.
 This is a partial lowering pass, not a compiler entry point. Files must consist
 entirely of supported shells, with unique parameter/local variable names,
 omitted effect rows (the specified `/ {}` default), and no static parameters or
-contracts. Literal and wildcard binding patterns, literals, unary operators,
+contracts. Literal and wildcard binding patterns, non-scalar literals,
 division/remainder, unmasked shifts, floating operations, implicit conversions,
 branching, heap values, mutable parameters/arguments, indirect calls, shadowing,
 and evidence elaboration remain unsupported. Explicit effect rows currently
@@ -1458,7 +1480,9 @@ invoke the emitted symbols from explicit Core test wrappers.
 The [executable demands](../../lemmyi/check/bootstrap_lemmy2_shells.demand)
 declare `Sys`, `Alloc`, and `Oom` for their host observations and execute the
 emitted Core. `build/lemmy2-shells-quick` shares the file-arena adapter and accepts
-`byte_limit binding_limit value_limit function_limit, "lemmy_file" item_limit node_limit part_limit,`
-before source. `99999999` requests the adapter's full allocation; the stream's
+`byte_limit binding_limit value_limit function_limit pointer_bits, "lemmy_file" item_limit node_limit part_limit,`
+before source. The existing demand observers use a 64-bit target;
+`@lower_shells_target_lemmy2` selects the target width explicitly. `99999999`
+requests full allocation for capacity fields; the stream's
 1 MiB input bound and unchanged 100 ms CPU guard apply. The target remains
 20 ms. This byte-stream executable is a test adapter, not `lemmyc`.
