@@ -1,0 +1,3389 @@
+; WGSL UTF-8 source shader backend and GPU subset validator (§7.3).
+; Emits valid UTF-8 WGSL shader modules directly from Erased Core IR + ProofMeta + GpuShaderMeta.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+⚓docs/spec/07-targets-and-models.md#71-target-matrix-c-abi-boundary-and-proof-directed-codegen
+⚓docs/spec/07-targets-and-models.md#73-the-gpu-subset-and-shader-bindings-spirv-and-wgsl
+
+; ============================================================================
+; 1. Identifier Sanitization and Formatting Helpers
+; ============================================================================
+
+def wgsl_strip_sigil(s : String) → String {
+  let bs = String.toBytes(s)
+  if bs.length > 0 ∧ (bs[0] == 37 ∨ bs[0] == 64) {
+    return String.fromBytes(bs.slice(1, bs.length))
+  }
+  return s
+}
+
+def wgsl_names_match(a : String, b : String) → Bool {
+  a == b ∨ wgsl_strip_sigil(a) == wgsl_strip_sigil(b)
+}
+
+def wgsl_is_ident_byte(b : Nat) → Bool {
+  (b ≥ 48 ∧ b ≤ 57) ∨ (b ≥ 65 ∧ b ≤ 90) ∨ (b ≥ 97 ∧ b ≤ 122) ∨ (b == 95)
+}
+
+def wgsl_sanitize_ident(prefix : String, raw : String) → String {
+  let stripped = wgsl_strip_sigil(raw)
+  let bs = String.toBytes(stripped)
+  var out : List[Nat] = []
+  for b in bs {
+    if wgsl_is_ident_byte(b) {
+      out = out ++ [b]
+    } else {
+      out = out ++ [95]
+    }
+  }
+  if out.length == 0 {
+    return prefix ++ "0"
+  }
+  return prefix ++ String.fromBytes(out)
+}
+
+def wgsl_indent(depth : Nat) → String {
+  var s : String = ""
+  for _ in 0..depth {
+    s = s ++ "  "
+  }
+  return s
+}
+
+def wgsl_u32_lit(v : Nat) → String {
+  ir_nat_to_string(v mod 4294967296) ++ "u"
+}
+
+def wgsl_f32_lit(bits : Nat) → String {
+  let u = bits mod 4294967296
+  if u == 0 then "0.0f"
+  else "bitcast<f32>(0x" ++ ir_nat_to_hex_width(u, 8) ++ "u)"
+}
+
+; ============================================================================
+; 2. 16-Byte Uniform Alignment / Packing Predicate (§7.3)
+; ============================================================================
+
+def wgsl_uniform_layout_matches(w : Nat, ty : CoreType) → Bool
+  decreases ir_type_rank(ty)
+{
+  match ir_resolve_type(w, ty) {
+    CoreType.I32 ⇒ true
+    CoreType.F32 ⇒ true
+    CoreType.Vec(k, e) ⇒
+      if k < 2 ∨ k > 4 then false
+      else
+        match ir_resolve_type(w, e) {
+          CoreType.I32 ⇒ true
+          CoreType.F32 ⇒ true
+          _ ⇒ false
+        }
+    CoreType.Array(_, e) ⇒
+      let st = ir_type_stride(w, e)
+      (st ≥ 16) ∧ (st mod 16 == 0) ∧ wgsl_uniform_layout_matches(w, e)
+    CoreType.Struct(fs) ⇒
+      let offs = ir_struct_field_offsets(w, fs)
+      var ok : Bool = true
+      for i in 0..fs.length {
+        let ft = ir_resolve_type(w, fs[i].ty)
+        let off = offs[i]
+        let fsz = ir_type_size(w, ft)
+        if ¬wgsl_uniform_layout_matches(w, ft) {
+          ok = false
+        }
+        match ft {
+          CoreType.Struct(_) ⇒ {
+            if (off mod 16 ≠ 0) ∨ (fsz mod 16 ≠ 0) { ok = false }
+          }
+          CoreType.Array(_, _) ⇒ {
+            if (off mod 16 ≠ 0) ∨ (fsz mod 16 ≠ 0) { ok = false }
+          }
+          _ ⇒ {
+            if off mod ir_type_align(w, ft) ≠ 0 { ok = false }
+            if fs[i].align_override > 1 ∧ fs[i].align_override > ir_type_align(w, ft) { ok = false }
+          }
+        }
+      }
+      return ok ∧ (ir_type_size(w, CoreType.Struct(fs)) mod 16 == 0)
+    CoreType.PackedStruct(_) ⇒ false
+    _ ⇒ false
+  }
+}
+
+def wgsl_needs_uniform_packing(w : Nat, ty : CoreType) → Bool {
+  let sz = ir_type_size(w, ty)
+  (sz < 16) ∨ (sz mod 16 ≠ 0) ∨ (¬wgsl_uniform_layout_matches(w, ty))
+}
+
+def wgsl_uniform_vec4_count(w : Nat, ty : CoreType) → Nat {
+  let sz = ir_type_size(w, ty)
+  let k = (sz + 15) / 16
+  if k == 0 then 1 else k
+}
+
+; ============================================================================
+; 3. Pre-Validation Constant-Branch Folding (§7.3)
+; ============================================================================
+
+def wgsl_eval_int_bin_const(bw : Nat, op : IntBinOp, ua_in : Nat, ub_in : Nat) → Option[Nat] {
+  let max_u = ir_pow2(bw)
+  let ua = ua_in mod max_u
+  let ub = ub_in mod max_u
+  match op {
+    IntBinOp.Add | IntBinOp.AddNuw | IntBinOp.AddNsw ⇒ some((ua + ub) mod max_u)
+    IntBinOp.Sub | IntBinOp.SubNuw | IntBinOp.SubNsw ⇒ some(ir_wrap_bits(bw, Int.ofNat(ua) - Int.ofNat(ub)))
+    IntBinOp.Mul | IntBinOp.MulNuw | IntBinOp.MulNsw ⇒ some((ua * ub) mod max_u)
+    IntBinOp.And ⇒ some(ir_bit_and(bw, ua, ub))
+    IntBinOp.Or  ⇒ some(ir_bit_or(bw, ua, ub))
+    IntBinOp.Xor ⇒ some(ir_bit_xor(bw, ua, ub))
+    IntBinOp.Shl ⇒ if ub < bw then some((ua * ir_pow2(ub)) mod max_u) else none
+    IntBinOp.LShr | IntBinOp.LShrExact ⇒ if ub < bw then some(ua / ir_pow2(ub)) else none
+    IntBinOp.UDiv | IntBinOp.UDivExact ⇒ if ub ≠ 0 then some(ua / ub) else none
+    IntBinOp.URem ⇒ if ub ≠ 0 then some(ua mod ub) else none
+    _ ⇒ none
+  }
+}
+
+def wgsl_eval_icmp_const(bw : Nat, pred : CmpPred, ua_in : Nat, ub_in : Nat) → Nat {
+  let max_u = ir_pow2(bw)
+  let ua = ua_in mod max_u
+  let ub = ub_in mod max_u
+  let sa = ir_s_val(bw, ua)
+  let sb = ir_s_val(bw, ub)
+  let ok = match pred {
+    CmpPred.Eq  ⇒ ua == ub
+    CmpPred.Ne  ⇒ ua ≠ ub
+    CmpPred.Ult ⇒ ua < ub
+    CmpPred.Ule ⇒ ua ≤ ub
+    CmpPred.Ugt ⇒ ua > ub
+    CmpPred.Uge ⇒ ua ≥ ub
+    CmpPred.Slt ⇒ sa < sb
+    CmpPred.Sle ⇒ sa ≤ sb
+    CmpPred.Sgt ⇒ sa > sb
+    CmpPred.Sge ⇒ sa ≥ sb
+  }
+  if ok then 1 else 0
+}
+
+def wgsl_lookup_const_u(consts : Map[String, Nat], op : Operand) → Option[Nat] {
+  match op {
+    Operand.Lit(_, Val.Bits(_, u)) ⇒ some(u)
+    Operand.Local(nm) ⇒ Map.lookup(consts, nm)
+    _ ⇒ none
+  }
+}
+
+def wgsl_fold_const_branches_fn(w : Nat, f : FnDecl) → FnDecl {
+  var consts = Map.empty[String, Nat]
+  var new_blocks : List[Block] = []
+  for b in f.blocks {
+    for ins in b.instrs {
+      match ins {
+        Instr.Const(d, _, Val.Bits(_, u)) ⇒ {
+          consts = Map.insert(consts, d, u)
+        }
+        Instr.IntBin(d, op, ty, a, b_op) ⇒ {
+          match (ir_scalar_bit_width(w, ty), wgsl_lookup_const_u(consts, a), wgsl_lookup_const_u(consts, b_op)) {
+            (some(bw), some(ua), some(ub)) ⇒ {
+              match wgsl_eval_int_bin_const(bw, op, ua, ub) {
+                some(r) ⇒ { consts = Map.insert(consts, d, r) }
+                none ⇒ {}
+              }
+            }
+            _ ⇒ {}
+          }
+        }
+        Instr.IntUn(d, IntUnOp.Not, ty, a) ⇒ {
+          match (ir_scalar_bit_width(w, ty), wgsl_lookup_const_u(consts, a)) {
+            (some(bw), some(ua)) ⇒ {
+              consts = Map.insert(consts, d, ir_bit_not(bw, ua))
+            }
+            _ ⇒ {}
+          }
+        }
+        Instr.ICmp(d, pred, ty, a, b_op) ⇒ {
+          match (ir_scalar_bit_width(w, ty), wgsl_lookup_const_u(consts, a), wgsl_lookup_const_u(consts, b_op)) {
+            (some(bw), some(ua), some(ub)) ⇒ {
+              consts = Map.insert(consts, d, wgsl_eval_icmp_const(bw, pred, ua, ub))
+            }
+            _ ⇒ {}
+          }
+        }
+        _ ⇒ {}
+      }
+    }
+    let nterm = match b.term {
+      Term.Br(c, tl, ta, fl, fa) ⇒
+        match wgsl_lookup_const_u(consts, c) {
+          some(cv) ⇒ if (cv mod 2) == 1 then Term.Jmp(tl, ta) else Term.Jmp(fl, fa)
+          none ⇒ b.term
+        }
+      Term.Switch(sty, sc, dl, da, cases) ⇒
+        match wgsl_lookup_const_u(consts, sc) {
+          some(sv) ⇒ {
+            var chosen : Term = Term.Jmp(dl, da)
+            for cs in cases {
+              if cs.lit_val == sv {
+                chosen = Term.Jmp(cs.target, cs.args)
+              }
+            }
+            chosen
+          }
+          none ⇒ Term.Switch(sty, sc, dl, da, cases)
+        }
+      other ⇒ other
+    }
+    new_blocks = new_blocks ++ [{ b with term := nterm }]
+  }
+  return { f with blocks := new_blocks }
+}
+
+def wgsl_reachable_blocks(blocks : List[Block]) → List[Block] {
+  if blocks.length == 0 { return [] }
+  var bmap = Map.empty[String, Block]
+  for b in blocks {
+    bmap = Map.insert(bmap, b.label, b)
+  }
+  var visited = Set.singleton(blocks[0].label)
+  var work : List[String] = [blocks[0].label]
+  for _ in 0..(blocks.length * 4 + 4) {
+    if work.length > 0 {
+      let cur = work[0]
+      work = work.slice(1, work.length)
+      match Map.lookup(bmap, cur) {
+        some(blk) ⇒ {
+          for tgt in ir_term_targets(blk.term) {
+            if ¬(tgt ∈ visited) {
+              visited = Set.insert(visited, tgt)
+              work = work ++ [tgt]
+            }
+          }
+        }
+        none ⇒ {}
+      }
+    }
+  }
+  var out : List[Block] = []
+  for b in blocks {
+    if b.label ∈ visited {
+      out = out ++ [b]
+    }
+  }
+  return out
+}
+
+; ============================================================================
+; 4. CFG Dominators, Post-Dominators, and Reducibility Check
+; ============================================================================
+
+def wgsl_compute_preds(blocks : List[Block]) → Map[String, List[String]] {
+  var preds = Map.empty[String, List[String]]
+  for b in blocks {
+    preds = Map.insert(preds, b.label, [])
+  }
+  for b in blocks {
+    for tgt in ir_term_targets(b.term) {
+      match Map.lookup(preds, tgt) {
+        some(ps) ⇒ {
+          if ¬(b.label ∈ ps) {
+            preds = Map.insert(preds, tgt, ps ++ [b.label])
+          }
+        }
+        none ⇒ {}
+      }
+    }
+  }
+  return preds
+}
+
+def wgsl_compute_dominators(blocks : List[Block]) → Map[String, Set[String]] {
+  var dom = Map.empty[String, Set[String]]
+  if blocks.length == 0 { return dom }
+  var all_lbls = Set.empty[String]
+  for b in blocks {
+    all_lbls = Set.insert(all_lbls, b.label)
+  }
+  let entry = blocks[0].label
+  for b in blocks {
+    if b.label == entry {
+      dom = Map.insert(dom, b.label, Set.singleton(entry))
+    } else {
+      dom = Map.insert(dom, b.label, all_lbls)
+    }
+  }
+  let preds = wgsl_compute_preds(blocks)
+  let rounds = blocks.length + 3
+  for _ in 0..rounds {
+    for b in blocks {
+      if b.label ≠ entry {
+        let ps = match Map.lookup(preds, b.label) {
+          some(xs) ⇒ xs
+          none ⇒ []
+        }
+        if ps.length > 0 {
+          var acc = match Map.lookup(dom, ps[0]) {
+            some(s) ⇒ s
+            none ⇒ all_lbls
+          }
+          for i in 1..ps.length {
+            let pdom = match Map.lookup(dom, ps[i]) {
+              some(s) ⇒ s
+              none ⇒ all_lbls
+            }
+            acc = Set.intersect(acc, pdom)
+          }
+          dom = Map.insert(dom, b.label, Set.insert(acc, b.label))
+        }
+      }
+    }
+  }
+  return dom
+}
+
+def wgsl_check_reducible(blocks : List[Block], dom : Map[String, Set[String]]) → Bool {
+  let n = blocks.length
+  if n ≤ 1 { return true }
+  var indeg = Map.empty[String, Nat]
+  var adj = Map.empty[String, List[String]]
+  for b in blocks {
+    indeg = Map.insert(indeg, b.label, 0)
+    adj = Map.insert(adj, b.label, [])
+  }
+  for b in blocks {
+    let bdom = match Map.lookup(dom, b.label) {
+      some(s) ⇒ s
+      none ⇒ Set.empty[String]
+    }
+    var seen_t = Set.empty[String]
+    for tgt in ir_term_targets(b.term) {
+      if ¬(tgt ∈ seen_t) ∧ Map.contains(indeg, tgt) {
+        seen_t = Set.insert(seen_t, tgt)
+        if ¬(tgt ∈ bdom) {
+          let cur_adj = match Map.lookup(adj, b.label) { some(xs) ⇒ xs none ⇒ [] }
+          adj = Map.insert(adj, b.label, cur_adj ++ [tgt])
+          let d = match Map.lookup(indeg, tgt) { some(k) ⇒ k none ⇒ 0 }
+          indeg = Map.insert(indeg, tgt, d + 1)
+        }
+      }
+    }
+  }
+  var queue : List[String] = []
+  for b in blocks {
+    let d = match Map.lookup(indeg, b.label) { some(k) ⇒ k none ⇒ 0 }
+    if d == 0 { queue = queue ++ [b.label] }
+  }
+  var popped : Nat = 0
+  for _ in 0..(n * 2 + 2) {
+    if queue.length > 0 {
+      let u = queue[0]
+      queue = queue.slice(1, queue.length)
+      popped += 1
+      let outs = match Map.lookup(adj, u) { some(xs) ⇒ xs none ⇒ [] }
+      for v in outs {
+        let dv = match Map.lookup(indeg, v) { some(k) ⇒ k none ⇒ 0 }
+        let ndv = if dv > 0 then dv - 1 else 0
+        indeg = Map.insert(indeg, v, ndv)
+        if ndv == 0 { queue = queue ++ [v] }
+      }
+    }
+  }
+  return popped == n
+}
+
+def wgsl_compute_postdoms(blocks : List[Block]) → Map[String, Set[String]] {
+  var pdom = Map.empty[String, Set[String]]
+  if blocks.length == 0 { return pdom }
+  let exit_node = "__wgsl_virtual_exit__"
+  var all_lbls = Set.singleton(exit_node)
+  for b in blocks {
+    all_lbls = Set.insert(all_lbls, b.label)
+  }
+  pdom = Map.insert(pdom, exit_node, Set.singleton(exit_node))
+  for b in blocks {
+    pdom = Map.insert(pdom, b.label, all_lbls)
+  }
+  let rounds = blocks.length + 3
+  for _ in 0..rounds {
+    for b in blocks {
+      let succs = ir_term_targets(b.term)
+      var eff : List[String] = []
+      for s in succs {
+        if s ∈ all_lbls { eff = eff ++ [s] }
+      }
+      if eff.length == 0 { eff = [exit_node] }
+      var acc = match Map.lookup(pdom, eff[0]) { some(s) ⇒ s none ⇒ all_lbls }
+      for i in 1..eff.length {
+        let sdom = match Map.lookup(pdom, eff[i]) { some(s) ⇒ s none ⇒ all_lbls }
+        acc = Set.intersect(acc, sdom)
+      }
+      pdom = Map.insert(pdom, b.label, Set.insert(acc, b.label))
+    }
+  }
+  return pdom
+}
+
+def wgsl_find_ipdom(lbl : String, blocks : List[Block], pdom : Map[String, Set[String]]) → Option[String] {
+  let my_pdom = match Map.lookup(pdom, lbl) { some(s) ⇒ s none ⇒ Set.empty[String] }
+  var best : Option[String] = none
+  var best_size : Nat = 0
+  for b in blocks {
+    if b.label ≠ lbl ∧ (b.label ∈ my_pdom) {
+      let bpd = match Map.lookup(pdom, b.label) { some(s) ⇒ s none ⇒ Set.empty[String] }
+      var sz : Nat = 0
+      for x in bpd {
+        let _ = x
+        sz += 1
+      }
+      if sz > best_size {
+        best_size = sz
+        best = some(b.label)
+      }
+    }
+  }
+  return best
+}
+
+; ============================================================================
+; 5. Full WGSL GPU Subset Validator (§7.3 Rules 1–7)
+; ============================================================================
+
+type WgslValidInfo {
+  entry_name      : String
+  gpu_meta        : GpuShaderMeta
+  folded_fns      : Map[String, FnDecl]
+  topo_fns        : List[String]
+  runtime_arrs    : Set[String]
+  atomic_bindings : Set[String]
+}
+
+enum WgslValidOutcome {
+  Ok(info : WgslValidInfo)
+  Err(msg : String)
+}
+
+def wgsl_default_gpu_meta() → GpuShaderMeta {
+  GpuShaderMeta {
+    stage          := ShaderStage.Compute,
+    workgroup_x    := 1,
+    workgroup_y    := 1,
+    workgroup_z    := 1,
+    bindings       := [],
+    inputs         := [],
+    outputs        := [],
+    has_host_caps  := false,
+    has_mem_retype := false
+  }
+}
+
+def wgsl_find_entry_fn(fns : List[FnDecl]) → Option[FnDecl] {
+  for f in fns {
+    match f.export_info {
+      some(es) ⇒ {
+        if ¬es.is_c ∧ es.export_sym == "main" {
+          return some(f)
+        }
+      }
+      none ⇒ {}
+    }
+  }
+  for f in fns {
+    if f.name == "main" ∨ f.name == "@main" {
+      return some(f)
+    }
+  }
+  return none
+}
+
+def wgsl_f32_is_nan(u : Nat) → Bool {
+  let bits = u mod 4294967296
+  let exp = (bits / 8388608) mod 256
+  let mant = bits mod 8388608
+  (exp == 255) ∧ (mant ≠ 0)
+}
+
+def wgsl_lit_has_nan(w : Nat, ty : CoreType, v : Val) → Bool
+  decreases ir_type_rank(ty)
+{
+  match (ir_resolve_type(w, ty), v) {
+    (CoreType.F32, Val.Bits(_, u)) ⇒ wgsl_f32_is_nan(u)
+    (CoreType.Vec(_, e), Val.Agg(es)) ⇒ es.any(fun (ev : Val) ⇒ wgsl_lit_has_nan(w, e, ev))
+    (CoreType.Array(_, e), Val.Agg(es)) ⇒ es.any(fun (ev : Val) ⇒ wgsl_lit_has_nan(w, e, ev))
+    (CoreType.Struct(fs), Val.Agg(es)) ⇒ {
+      var bad : Bool = false
+      for i in 0..fs.length {
+        if i < es.length ∧ wgsl_lit_has_nan(w, fs[i].ty, es[i]) { bad = true }
+      }
+      bad
+    }
+    (CoreType.PackedStruct(ts), Val.Agg(es)) ⇒ {
+      var bad : Bool = false
+      for i in 0..ts.length {
+        if i < es.length ∧ wgsl_lit_has_nan(w, ts[i], es[i]) { bad = true }
+      }
+      bad
+    }
+    _ ⇒ false
+  }
+}
+
+def wgsl_has_grounded_non_nan(proofs : ProofMeta, fn_name : String, ssa : String) → Bool {
+  for nn in proofs.non_nans {
+    if wgsl_names_match(nn.fn_name, fn_name) ∧ wgsl_names_match(nn.ssa_name, ssa) ∧ fact_is_grounded(nn.state) {
+      return true
+    }
+  }
+  return false
+}
+
+def wgsl_check_type(w : Nat, ty : CoreType, allow_top_ptr : Bool) → Option[String]
+  decreases ir_type_rank(ty)
+{
+  match ir_resolve_type(w, ty) {
+    CoreType.I1 | CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.F32 ⇒ none
+    CoreType.I64  ⇒ some("GPU subset violation §7.3(5): i64 is forbidden on Wgsl")
+    CoreType.F64  ⇒ some("GPU subset violation §7.3(5): f64 is forbidden on Wgsl")
+    CoreType.I128 ⇒ some("GPU subset violation §7.3(5): i128 is forbidden on Wgsl")
+    CoreType.FnPtr(_, _, _) ⇒ some("GPU subset violation §7.3(3): fnptr is forbidden on GPU targets")
+    CoreType.Ptr ⇒
+      if allow_top_ptr then none
+      else some("GPU subset violation §7.3(4): storing ptr in memory or aggregates is forbidden on GPU targets")
+    CoreType.Vec(k, e) ⇒ {
+      if k == 0 ∨ k > 1024 {
+        return some("GPU subset violation §7.3(5): invalid vector lane count")
+      }
+      return wgsl_check_type(w, e, false)
+    }
+    CoreType.Array(n, e) ⇒ {
+      if n == 0 { return some("GPU subset violation §7.3(5): zero-length array") }
+      return wgsl_check_type(w, e, false)
+    }
+    CoreType.Struct(fs) ⇒ {
+      for f in fs {
+        match wgsl_check_type(w, f.ty, false) {
+          some(e) ⇒ { return some(e) }
+          none ⇒ {}
+        }
+      }
+      return none
+    }
+    CoreType.PackedStruct(ts) ⇒ {
+      for t in ts {
+        match wgsl_check_type(w, t, false) {
+          some(e) ⇒ { return some(e) }
+          none ⇒ {}
+        }
+      }
+      return none
+    }
+    CoreType.IPtr ⇒ none
+  }
+}
+
+def wgsl_op_prov(prov : Map[String, String], op : Operand) → Option[String] {
+  match op {
+    Operand.Local(nm) ⇒ Map.lookup(prov, nm)
+    _ ⇒ none
+  }
+}
+
+def wgsl_merge_block_ptr_args(
+  bmap     : Map[String, Block],
+  mut prov : Map[String, String],
+  target   : String,
+  args     : List[Operand]
+) → Option[String] {
+  match Map.lookup(bmap, target) {
+    none ⇒ none
+    some(tblk) ⇒ {
+      for i in 0..tblk.params.length {
+        if tblk.params[i].ty == CoreType.Ptr ∧ i < args.length {
+          let pname = tblk.params[i].name
+          match wgsl_op_prov(prov, args[i]) {
+            some(src_base) ⇒ {
+              match Map.lookup(prov, pname) {
+                some(existing) ⇒ {
+                  if existing ≠ src_base {
+                    return some("GPU subset violation §7.3(4): merging pointers from distinct base resources (" ++ existing ++ " vs " ++ src_base ++ ") at block parameter " ++ pname)
+                  }
+                }
+                none ⇒ {
+                  prov = Map.insert(prov, pname, src_base)
+                }
+              }
+            }
+            none ⇒ {
+              match args[i] {
+                Operand.Local(_) ⇒ {}
+                _ ⇒ {
+                  return some("GPU subset violation §7.3(4): non-structured pointer passed to block parameter " ++ pname)
+                }
+              }
+            }
+          }
+        }
+      }
+      return none
+    }
+  }
+}
+
+def wgsl_validate_fn(
+  w                   : Nat,
+  m                   : IrModule,
+  gm                  : GpuShaderMeta,
+  is_entry            : Bool,
+  f                   : FnDecl,
+  extern_names        : Set[String],
+  fn_names            : Set[String],
+  global_names        : Set[String],
+  ro_binding_names    : Set[String],
+  mut runtime_arrs    : Set[String],
+  mut atomic_bindings : Set[String]
+) → Option[String] {
+  for p in f.params {
+    match wgsl_check_type(w, p.ty, true) {
+      some(e) ⇒ { return some(e) }
+      none ⇒ {}
+    }
+  }
+  for rt in f.results {
+    match wgsl_check_type(w, rt, false) {
+      some(e) ⇒ { return some(e) }
+      none ⇒ {}
+    }
+  }
+
+  let rblocks = wgsl_reachable_blocks(f.blocks)
+  if rblocks.length == 0 {
+    return some("GPU subset violation: function " ++ f.name ++ " has no reachable blocks")
+  }
+  let dom = wgsl_compute_dominators(rblocks)
+  if ¬wgsl_check_reducible(rblocks, dom) {
+    return some("GPU subset violation §7.3(3): irreducible control-flow loop in function " ++ f.name)
+  }
+
+  var bmap = Map.empty[String, Block]
+  for b in rblocks {
+    bmap = Map.insert(bmap, b.label, b)
+    for bp in b.params {
+      match wgsl_check_type(w, bp.ty, true) {
+        some(e) ⇒ { return some(e) }
+        none ⇒ {}
+      }
+    }
+  }
+
+  for b in rblocks {
+    for ins in b.instrs {
+      match ins {
+        Instr.IntBin(_, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.IntUn(_, _, ty, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.IntOvf(_, _, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.ICmp(_, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, true) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Conv(_, op, sty, a, dty) ⇒ {
+          match op {
+            ConvOp.PtrToInt ⇒ { return some("GPU subset violation §7.3(4): ptrtoint is forbidden on GPU targets") }
+            ConvOp.IntToPtr ⇒ { return some("GPU subset violation §7.3(4): inttoptr is forbidden on GPU targets") }
+            ConvOp.Bitcast ⇒ {
+              match wgsl_check_type(w, sty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+              match wgsl_check_type(w, dty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+              let rsty = ir_resolve_type(w, sty)
+              let rdty = ir_resolve_type(w, dty)
+              if ir_type_has_float(rsty) ∧ (rsty ≠ rdty) {
+                match a {
+                  Operand.Local(nm) ⇒ {
+                    if ¬wgsl_has_grounded_non_nan(m.proofs, f.name, nm) {
+                      return some("GPU subset violation §7.3(6): float bitcast requires grounded NonNanFact for " ++ nm)
+                    }
+                  }
+                  Operand.Lit(lty, lv) ⇒ {
+                    if wgsl_lit_has_nan(w, lty, lv) {
+                      return some("GPU subset violation §7.3(6): float bitcast of NaN literal is forbidden")
+                    }
+                  }
+                  _ ⇒ {
+                    return some("GPU subset violation §7.3(6): float bitcast operand lacks grounded NonNanFact")
+                  }
+                }
+              }
+            }
+            _ ⇒ {
+              match wgsl_check_type(w, sty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+              match wgsl_check_type(w, dty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+            }
+          }
+        }
+        Instr.Bitpack(_, k, _) ⇒ {
+          if k ≥ 64 {
+            return some("GPU subset violation §7.3(5): bitpack " ++ ir_nat_to_string(k) ++ " is forbidden on Wgsl")
+          }
+        }
+        Instr.Bitunpack(_, k, _) ⇒ {
+          if k ≥ 64 {
+            return some("GPU subset violation §7.3(5): bitunpack " ++ ir_nat_to_string(k) ++ " is forbidden on Wgsl")
+          }
+        }
+        Instr.Select(_, cty, _, vty, _, _) ⇒ {
+          match wgsl_check_type(w, cty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          match wgsl_check_type(w, vty, true) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Const(_, ty, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Addr(_, sym) ⇒ {
+          if sym ∈ extern_names {
+            return some("GPU subset violation §7.3(3): extern address " ++ sym ++ " forbidden in shader")
+          }
+          if sym ∈ fn_names {
+            return some("GPU subset violation §7.3(3): function pointer address " ++ sym ++ " forbidden in shader")
+          }
+          if ¬(sym ∈ global_names) {
+            return some("GPU subset violation §7.3(3): unknown symbol address " ++ sym)
+          }
+        }
+        Instr.PtrAdd(_, _, _, _) ⇒ {
+          return some("GPU subset violation §7.3(4): raw byte ptradd is forbidden on GPU targets")
+        }
+        Instr.FieldPtr(_, sty, _, _) ⇒ {
+          match wgsl_check_type(w, sty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.ElemPtr(_, aty, base, _) ⇒ {
+          match wgsl_check_type(w, aty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          if is_entry {
+            match base {
+              Operand.Local(bnm) ⇒ {
+                for gb in gm.bindings {
+                  if wgsl_names_match(gb.param_name, bnm) {
+                    match gb.kind {
+                      GpuBindingKind.ReadStorage | GpuBindingKind.Storage ⇒ {
+                        match ir_resolve_type(w, gb.val_ty) {
+                          CoreType.Array(_, _) ⇒ {}
+                          _ ⇒ { runtime_arrs = Set.insert(runtime_arrs, gb.param_name) }
+                        }
+                      }
+                      _ ⇒ {}
+                    }
+                  }
+                }
+              }
+              _ ⇒ {}
+            }
+          }
+        }
+        Instr.ExtractValue(_, aty, _, _) ⇒ {
+          match wgsl_check_type(w, aty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.InsertValue(_, aty, _, _, _) ⇒ {
+          match wgsl_check_type(w, aty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Splat(_, k, ety, _) ⇒ {
+          match wgsl_check_type(w, CoreType.Vec(k, ety), false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.ExtractElement(_, vty, _, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.InsertElement(_, vty, _, _, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Shuffle(_, vty, _, _, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Reduce(_, _, vty, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Alloca(_, ty, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Load(_, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Store(ty, _, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Prefetch(_, _, _) ⇒ {}
+        Instr.LoadIo(_, _, _) ⇒ { return some("GPU subset violation §7.3(3): load.io is forbidden on GPU targets") }
+        Instr.StoreIo(_, _, _) ⇒ { return some("GPU subset violation §7.3(3): store.io is forbidden on GPU targets") }
+        Instr.LoadMask(_, vty, _, _, _, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.StoreMask(vty, _, _, _, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.Gather(_, _, _, _, _, _) ⇒ { return some("GPU subset violation §7.3(4): gather is forbidden on GPU targets") }
+        Instr.Scatter(_, _, _, _, _) ⇒ { return some("GPU subset violation §7.3(4): scatter is forbidden on GPU targets") }
+        Instr.Memcpy(_, _, _) ⇒ { return some("GPU subset violation §7.3(4): memcpy is forbidden on GPU targets") }
+        Instr.Memset(_, _, _) ⇒ { return some("GPU subset violation §7.3(4): memset is forbidden on GPU targets") }
+        Instr.AtomicLoad(_, _, ty, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.AtomicStore(_, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.AtomicRmw(_, _, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.AtomicCmpxchg(_, _, _, _, ty, _, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.AtomicFence(_) ⇒ {}
+        Instr.FhwBin(_, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwUn(_, _, ty, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwFma(_, ty, _, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwCmp(_, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwCvt(_, _, sty, _, dty) ⇒ {
+          match wgsl_check_type(w, sty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          match wgsl_check_type(w, dty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwReduceSeq(_, vty, _, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwReduceTree(_, vty, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwFastBin(_, _, ty, _, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwFastUn(_, _, ty, _) ⇒ {
+          match wgsl_check_type(w, ty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.FhwFastReduceAdd(_, vty, _) ⇒ {
+          match wgsl_check_type(w, vty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.ArchOp(_, arch_t, _, _, ptys, rty, _) ⇒ {
+          if arch_t ≠ Target.Wgsl {
+            return some("GPU subset violation §7.3(3): non-Wgsl arch intrinsic in Wgsl shader")
+          }
+          for pt in ptys {
+            match wgsl_check_type(w, pt, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          }
+          match wgsl_check_type(w, rty, false) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Instr.ThreadSpawn(_, _, _) ⇒ { return some("GPU subset violation §7.3(3): thread.spawn is forbidden on GPU targets") }
+        Instr.ThreadJoin(_, _) ⇒ { return some("GPU subset violation §7.3(3): thread.join is forbidden on GPU targets") }
+        Instr.Call(_, callee, _) ⇒ {
+          if callee ∈ extern_names {
+            return some("GPU subset violation §7.3(3): extern call to " ++ callee ++ " is forbidden on GPU targets")
+          }
+        }
+        Instr.CallInd(_, _, _, _, _, _) ⇒ { return some("GPU subset violation §7.3(3): indirect call (call.ind) is forbidden on GPU targets") }
+      }
+      for op in ir_instr_operands(ins) {
+        match op {
+          Operand.Sym(sym) ⇒ {
+            if sym ∈ extern_names {
+              return some("GPU subset violation §7.3(3): extern symbol " ++ sym ++ " referenced in shader")
+            }
+          }
+          Operand.Lit(lty, _) ⇒ {
+            match wgsl_check_type(w, lty, false) {
+              some(e) ⇒ { return some(e) }
+              none ⇒ {}
+            }
+          }
+          _ ⇒ {}
+        }
+      }
+    }
+    match b.term {
+      Term.Trap ⇒ { return some("GPU subset violation §7.3(1): trap terminator is forbidden on GPU targets") }
+      Term.Become(callee, _) ⇒ {
+        if callee ∈ extern_names {
+          return some("GPU subset violation §7.3(3): extern tail-call to " ++ callee ++ " is forbidden on GPU targets")
+        }
+      }
+      _ ⇒ {}
+    }
+  }
+
+  ; Pointer provenance tracking
+  var prov = Map.empty[String, String]
+  for p in f.params {
+    if p.ty == CoreType.Ptr {
+      prov = Map.insert(prov, p.name, "param:" ++ wgsl_strip_sigil(p.name))
+    }
+  }
+  let rounds = rblocks.length + 3
+  for _ in 0..rounds {
+    for b in rblocks {
+      for ins in b.instrs {
+        match ins {
+          Instr.Alloca(dst, _, _) ⇒ { prov = Map.insert(prov, dst, "alloca:" ++ dst) }
+          Instr.Addr(dst, sym) ⇒ { prov = Map.insert(prov, dst, "global:" ++ sym) }
+          Instr.FieldPtr(dst, _, base, _) ⇒ {
+            match wgsl_op_prov(prov, base) {
+              some(bid) ⇒ { prov = Map.insert(prov, dst, bid) }
+              none ⇒ {
+                match base {
+                  Operand.Local(_) ⇒ {}
+                  _ ⇒ { return some("GPU subset violation §7.3(4): fieldptr on non-structured pointer") }
+                }
+              }
+            }
+          }
+          Instr.ElemPtr(dst, _, base, _) ⇒ {
+            match wgsl_op_prov(prov, base) {
+              some(bid) ⇒ { prov = Map.insert(prov, dst, bid) }
+              none ⇒ {
+                match base {
+                  Operand.Local(_) ⇒ {}
+                  _ ⇒ { return some("GPU subset violation §7.3(4): elemptr on non-structured pointer") }
+                }
+              }
+            }
+          }
+          Instr.Select(dst, _, _, CoreType.Ptr, a, b_op) ⇒ {
+            match (wgsl_op_prov(prov, a), wgsl_op_prov(prov, b_op)) {
+              (some(pa), some(pb)) ⇒ {
+                if pa ≠ pb {
+                  return some("GPU subset violation §7.3(4): select merges pointers from distinct base resources (" ++ pa ++ " vs " ++ pb ++ ")")
+                }
+                prov = Map.insert(prov, dst, pa)
+              }
+              _ ⇒ {}
+            }
+          }
+          _ ⇒ {}
+        }
+      }
+      match b.term {
+        Term.Jmp(t, args) ⇒ {
+          match wgsl_merge_block_ptr_args(bmap, mut prov, t, args) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Term.Br(_, tl, ta, fl, fa) ⇒ {
+          match wgsl_merge_block_ptr_args(bmap, mut prov, tl, ta) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          match wgsl_merge_block_ptr_args(bmap, mut prov, fl, fa) { some(e) ⇒ { return some(e) } none ⇒ {} }
+        }
+        Term.Switch(_, _, dl, da, cases) ⇒ {
+          match wgsl_merge_block_ptr_args(bmap, mut prov, dl, da) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          for cs in cases {
+            match wgsl_merge_block_ptr_args(bmap, mut prov, cs.target, cs.args) { some(e) ⇒ { return some(e) } none ⇒ {} }
+          }
+        }
+        _ ⇒ {}
+      }
+    }
+  }
+
+  ; Record bindings touched by atomic operations and reject writes to read-only bindings
+  if is_entry {
+    for b in rblocks {
+      for ins in b.instrs {
+        match ins {
+          Instr.Store(_, _, p, _) ⇒ {
+            match wgsl_op_prov(prov, p) {
+              some(bid) ⇒ {
+                if bid ∈ ro_binding_names {
+                  return some("GPU subset violation §7.3(4): store into read-only GPU binding " ++ bid)
+                }
+              }
+              none ⇒ {}
+            }
+          }
+          Instr.AtomicLoad(_, _, _, p) ⇒ {
+            match wgsl_op_prov(prov, p) {
+              some(bid) ⇒ { atomic_bindings = Set.insert(atomic_bindings, bid) }
+              none ⇒ {}
+            }
+          }
+          Instr.AtomicStore(_, _, _, p) ⇒ {
+            match wgsl_op_prov(prov, p) {
+              some(bid) ⇒ {
+                if bid ∈ ro_binding_names {
+                  return some("GPU subset violation §7.3(4): atomic store into read-only GPU binding " ++ bid)
+                }
+                atomic_bindings = Set.insert(atomic_bindings, bid)
+              }
+              none ⇒ {}
+            }
+          }
+          Instr.AtomicRmw(_, _, _, _, p, _) ⇒ {
+            match wgsl_op_prov(prov, p) {
+              some(bid) ⇒ {
+                if bid ∈ ro_binding_names {
+                  return some("GPU subset violation §7.3(4): atomic rmw into read-only GPU binding " ++ bid)
+                }
+                atomic_bindings = Set.insert(atomic_bindings, bid)
+              }
+              none ⇒ {}
+            }
+          }
+          Instr.AtomicCmpxchg(_, _, _, _, _, p, _, _) ⇒ {
+            match wgsl_op_prov(prov, p) {
+              some(bid) ⇒ {
+                if bid ∈ ro_binding_names {
+                  return some("GPU subset violation §7.3(4): atomic cmpxchg into read-only GPU binding " ++ bid)
+                }
+                atomic_bindings = Set.insert(atomic_bindings, bid)
+              }
+              none ⇒ {}
+            }
+          }
+          _ ⇒ {}
+        }
+      }
+    }
+  }
+
+  return none
+}
+
+def wgsl_validate_module(m : IrModule, opts : BuildOpts) → WgslValidOutcome {
+  let w = opts.ptr_width
+  let gm = match m.gpu_meta {
+    some(g) ⇒ g
+    none ⇒ wgsl_default_gpu_meta()
+  }
+
+  if gm.has_host_caps {
+    return WgslValidOutcome.Err("GPU subset violation §7.3(3): host capabilities (Sys/Foreign/Alloc/Oom/Thread) are forbidden on GPU targets")
+  }
+  if gm.has_mem_retype {
+    return WgslValidOutcome.Err("GPU subset violation §7.3(6): GPU memory retyping (shift / custom Readable/Writable) is forbidden")
+  }
+
+  let entry_fn = match wgsl_find_entry_fn(m.prog.fns) {
+    some(f) ⇒ f
+    none ⇒ { return WgslValidOutcome.Err("GPU subset violation: missing shader entry point 'main'") }
+  }
+
+  var ro_binding_names = Set.empty[String]
+  for gb in gm.bindings {
+    match wgsl_check_type(w, gb.val_ty, false) {
+      some(e) ⇒ { return WgslValidOutcome.Err(e) }
+      none ⇒ {}
+    }
+    let bsz = ir_type_size(w, gb.val_ty)
+    match gb.kind {
+      GpuBindingKind.Uniform ⇒ {
+        if bsz > 65536 {
+          return WgslValidOutcome.Err("GPU subset violation §7.3(5): Uniform binding " ++ gb.param_name ++ " exceeds 65536 bytes")
+        }
+        ro_binding_names = Set.insert(ro_binding_names, "param:" ++ wgsl_strip_sigil(gb.param_name))
+      }
+      GpuBindingKind.PushConstant ⇒ {
+        return WgslValidOutcome.Err("GPU subset violation §7.3(5): PushConstant is only supported on SpirV, forbidden on Wgsl")
+      }
+      GpuBindingKind.ReadStorage ⇒ {
+        ro_binding_names = Set.insert(ro_binding_names, "param:" ++ wgsl_strip_sigil(gb.param_name))
+      }
+      GpuBindingKind.Storage ⇒ {}
+    }
+  }
+  for io in gm.inputs {
+    match wgsl_check_type(w, io.ty, false) {
+      some(e) ⇒ { return WgslValidOutcome.Err(e) }
+      none ⇒ {}
+    }
+  }
+  for io in gm.outputs {
+    match wgsl_check_type(w, io.ty, false) {
+      some(e) ⇒ { return WgslValidOutcome.Err(e) }
+      none ⇒ {}
+    }
+  }
+
+  var extern_names = Set.empty[String]
+  for ex in m.prog.externs { extern_names = Set.insert(extern_names, ex.name) }
+  var global_names = Set.empty[String]
+  for g in m.prog.globals { global_names = Set.insert(global_names, g.name) }
+  var fn_names = Set.empty[String]
+  var folded_fns = Map.empty[String, FnDecl]
+  for f in m.prog.fns {
+    fn_names = Set.insert(fn_names, f.name)
+    let ff = wgsl_fold_const_branches_fn(w, f)
+    let rblks = wgsl_reachable_blocks(ff.blocks)
+    folded_fns = Map.insert(folded_fns, f.name, { ff with blocks := rblks })
+  }
+
+  var reach_set = Set.singleton(entry_fn.name)
+  var reach_list : List[String] = [entry_fn.name]
+  var work : List[String] = [entry_fn.name]
+  var call_edges = Map.empty[String, List[String]]
+
+  for _ in 0..(m.prog.fns.length * 4 + 4) {
+    if work.length > 0 {
+      let cur_nm = work[0]
+      work = work.slice(1, work.length)
+      var callees : List[String] = []
+      match Map.lookup(folded_fns, cur_nm) {
+        some(cf) ⇒ {
+          for b in cf.blocks {
+            for ins in b.instrs {
+              match ins {
+                Instr.Call(_, cal, _) ⇒ {
+                  if cal ∈ extern_names {
+                    return WgslValidOutcome.Err("GPU subset violation §7.3(3): extern call to " ++ cal ++ " in reachable function " ++ cur_nm)
+                  }
+                  if ¬(cal ∈ fn_names) {
+                    return WgslValidOutcome.Err("GPU subset violation §7.3(3): call to undefined function " ++ cal)
+                  }
+                  if cal == cur_nm {
+                    return WgslValidOutcome.Err("GPU subset violation §7.3(3): recursive call in function " ++ cur_nm)
+                  }
+                  if ¬(cal ∈ callees) { callees = callees ++ [cal] }
+                  if ¬(cal ∈ reach_set) {
+                    reach_set = Set.insert(reach_set, cal)
+                    reach_list = reach_list ++ [cal]
+                    work = work ++ [cal]
+                  }
+                }
+                _ ⇒ {}
+              }
+            }
+            match b.term {
+              Term.Become(cal, _) ⇒ {
+                if cal ∈ extern_names {
+                  return WgslValidOutcome.Err("GPU subset violation §7.3(3): extern tail-call to " ++ cal ++ " in reachable function " ++ cur_nm)
+                }
+                if ¬(cal ∈ fn_names) {
+                  return WgslValidOutcome.Err("GPU subset violation §7.3(3): tail-call to undefined function " ++ cal)
+                }
+                if cal == cur_nm {
+                  return WgslValidOutcome.Err("GPU subset violation §7.3(3): recursive tail-call in function " ++ cur_nm)
+                }
+                if ¬(cal ∈ callees) { callees = callees ++ [cal] }
+                if ¬(cal ∈ reach_set) {
+                  reach_set = Set.insert(reach_set, cal)
+                  reach_list = reach_list ++ [cal]
+                  work = work ++ [cal]
+                }
+              }
+              _ ⇒ {}
+            }
+          }
+        }
+        none ⇒ {}
+      }
+      call_edges = Map.insert(call_edges, cur_nm, callees)
+    }
+  }
+
+  var outdeg = Map.empty[String, Nat]
+  var rev_edges = Map.empty[String, List[String]]
+  for nm in reach_list {
+    let cs = match Map.lookup(call_edges, nm) { some(xs) ⇒ xs none ⇒ [] }
+    outdeg = Map.insert(outdeg, nm, cs.length)
+    rev_edges = Map.insert(rev_edges, nm, [])
+  }
+  for nm in reach_list {
+    let cs = match Map.lookup(call_edges, nm) { some(xs) ⇒ xs none ⇒ [] }
+    for cal in cs {
+      let cur_r = match Map.lookup(rev_edges, cal) { some(xs) ⇒ xs none ⇒ [] }
+      rev_edges = Map.insert(rev_edges, cal, cur_r ++ [nm])
+    }
+  }
+  var q : List[String] = []
+  for nm in reach_list {
+    let d = match Map.lookup(outdeg, nm) { some(k) ⇒ k none ⇒ 0 }
+    if d == 0 { q = q ++ [nm] }
+  }
+  var topo : List[String] = []
+  for _ in 0..(reach_list.length * 2 + 2) {
+    if q.length > 0 {
+      let u = q[0]
+      q = q.slice(1, q.length)
+      topo = topo ++ [u]
+      let callers = match Map.lookup(rev_edges, u) { some(xs) ⇒ xs none ⇒ [] }
+      for caller in callers {
+        let d = match Map.lookup(outdeg, caller) { some(k) ⇒ k none ⇒ 0 }
+        let nd = if d > 0 then d - 1 else 0
+        outdeg = Map.insert(outdeg, caller, nd)
+        if nd == 0 { q = q ++ [caller] }
+      }
+    }
+  }
+  if topo.length < reach_list.length {
+    return WgslValidOutcome.Err("GPU subset violation §7.3(3): cyclic / recursive call graph among reachable functions")
+  }
+
+  for obl in m.proofs.obligations {
+    var is_reach : Bool = false
+    for rnm in reach_list {
+      if wgsl_names_match(obl.fn_name, rnm) { is_reach = true }
+    }
+    if is_reach {
+      match obl.state {
+        FactState.Proved ⇒ {}
+        FactState.Checked ⇒ {
+          return WgslValidOutcome.Err("GPU subset violation §7.3(1): runtime-checked obligation (" ++ obl.kind ++ ") in reachable function " ++ obl.fn_name)
+        }
+        FactState.CheckedFuzzed ⇒ {
+          return WgslValidOutcome.Err("GPU subset violation §7.3(1): runtime-checked/fuzzed obligation (" ++ obl.kind ++ ") in reachable function " ++ obl.fn_name)
+        }
+        FactState.Fuzzed ⇒ {
+          return WgslValidOutcome.Err("GPU subset violation §7.3(2): ungrounded fuzzed obligation (" ++ obl.kind ++ ") in reachable function " ++ obl.fn_name)
+        }
+        FactState.Sorry ⇒ {
+          return WgslValidOutcome.Err("GPU subset violation §7.3(2): ungrounded sorry obligation (" ++ obl.kind ++ ") in reachable function " ++ obl.fn_name)
+        }
+      }
+    }
+  }
+
+  var runtime_arrs = Set.empty[String]
+  var atomic_bindings = Set.empty[String]
+  for nm in topo {
+    match Map.lookup(folded_fns, nm) {
+      some(f) ⇒ {
+        match wgsl_validate_fn(w, m, gm, nm == entry_fn.name, f, extern_names, fn_names, global_names, ro_binding_names, mut runtime_arrs, mut atomic_bindings) {
+          some(err) ⇒ { return WgslValidOutcome.Err(err) }
+          none ⇒ {}
+        }
+      }
+      none ⇒ {}
+    }
+  }
+
+  for nm in topo {
+    match Map.lookup(folded_fns, nm) {
+      some(f) ⇒ {
+        for b in f.blocks {
+          for ins in b.instrs {
+            match ins {
+              Instr.Addr(_, sym) ⇒ {
+                for g in m.prog.globals {
+                  if g.name == sym {
+                    match wgsl_check_type(w, g.ty, false) {
+                      some(e) ⇒ { return WgslValidOutcome.Err(e) }
+                      none ⇒ {}
+                    }
+                    if g.sym_refs.length > 0 {
+                      return WgslValidOutcome.Err("GPU subset violation §7.3(4): global " ++ sym ++ " contains pointer relocations")
+                    }
+                  }
+                }
+              }
+              _ ⇒ {}
+            }
+          }
+        }
+      }
+      none ⇒ {}
+    }
+  }
+
+  return WgslValidOutcome.Ok(WgslValidInfo {
+    entry_name      := entry_fn.name,
+    gpu_meta        := gm,
+    folded_fns      := folded_fns,
+    topo_fns        := topo,
+    runtime_arrs    := runtime_arrs,
+    atomic_bindings := atomic_bindings
+  })
+}
+
+; ============================================================================
+; 6. WGSL Type Registry, Struct Emission, and Pointer Representation
+; ============================================================================
+
+enum WgslPtrStep {
+  Field(idx : Nat, byte_off : Nat, res_ty : CoreType)
+  ElemConst(idx : Nat, stride : Nat, res_ty : CoreType)
+  ElemDyn(idx_expr : String, stride : Nat, res_ty : CoreType)
+}
+
+type WgslPtrInfo {
+  base_expr     : String
+  is_packed_uni : Bool
+  is_rt_arr     : Bool
+  is_atomic     : Bool
+  base_ty       : CoreType
+  cur_ty        : CoreType
+  steps         : List[WgslPtrStep]
+}
+
+type WgslModState {
+  w             : Nat
+  next_struct   : Nat
+  next_tmp      : Nat
+  struct_names  : Map[CoreType, String]
+  struct_decls  : String
+  global_decls  : String
+  fn_decls      : String
+  fn_wgsl_names : Map[String, String]
+  fn_ret_struct : Map[String, String]
+  global_ptrs   : Map[String, WgslPtrInfo]
+  stage_out_ty  : String
+}
+
+def wgsl_fresh_tmp(mut ms : WgslModState, pfx : String) → String {
+  let id = ms.next_tmp
+  ms.next_tmp = id + 1
+  return pfx ++ ir_nat_to_string(id)
+}
+
+def wgsl_type_str(mut ms : WgslModState, ty : CoreType) → String
+  decreases ir_type_rank(ty)
+{
+  let rty = ir_resolve_type(ms.w, ty)
+  match rty {
+    CoreType.I1  ⇒ "bool"
+    CoreType.I8  ⇒ "u32"
+    CoreType.I16 ⇒ "u32"
+    CoreType.I32 ⇒ "u32"
+    CoreType.F32 ⇒ "f32"
+    CoreType.Vec(k, e) ⇒ {
+      let es = wgsl_type_str(mut ms, e)
+      if k ≥ 2 ∧ k ≤ 4 then "vec" ++ ir_nat_to_string(k) ++ "<" ++ es ++ ">"
+      else "array<" ++ es ++ ", " ++ ir_nat_to_string(k) ++ ">"
+    }
+    CoreType.Array(n, e) ⇒ {
+      let es = wgsl_type_str(mut ms, e)
+      "array<" ++ es ++ ", " ++ ir_nat_to_string(n) ++ ">"
+    }
+    CoreType.Struct(fs) ⇒ {
+      match Map.lookup(ms.struct_names, rty) {
+        some(nm) ⇒ return nm
+        none ⇒ {
+          var body : String = ""
+          for i in 0..fs.length {
+            let ft = wgsl_type_str(mut ms, fs[i].ty)
+            let al_attr = if fs[i].align_override > 1 then "@align(" ++ ir_nat_to_string(fs[i].align_override) ++ ") " else ""
+            body = body ++ "  " ++ al_attr ++ "f" ++ ir_nat_to_string(i) ++ " : " ++ ft ++ ",\n"
+          }
+          let snm = "S_" ++ ir_nat_to_string(ms.next_struct)
+          ms.next_struct = ms.next_struct + 1
+          ms.struct_names = Map.insert(ms.struct_names, rty, snm)
+          ms.struct_decls = ms.struct_decls ++ "struct " ++ snm ++ " {\n" ++ body ++ "};\n\n"
+          return snm
+        }
+      }
+    }
+    CoreType.PackedStruct(ts) ⇒ {
+      match Map.lookup(ms.struct_names, rty) {
+        some(nm) ⇒ return nm
+        none ⇒ {
+          var body : String = ""
+          for i in 0..ts.length {
+            let ft = wgsl_type_str(mut ms, ts[i])
+            body = body ++ "  f" ++ ir_nat_to_string(i) ++ " : " ++ ft ++ ",\n"
+          }
+          let snm = "S_" ++ ir_nat_to_string(ms.next_struct)
+          ms.next_struct = ms.next_struct + 1
+          ms.struct_names = Map.insert(ms.struct_names, rty, snm)
+          ms.struct_decls = ms.struct_decls ++ "struct " ++ snm ++ " {\n" ++ body ++ "};\n\n"
+          return snm
+        }
+      }
+    }
+    _ ⇒ "u32"
+  }
+}
+
+def wgsl_zero_val(mut ms : WgslModState, ty : CoreType) → String
+  decreases ir_type_rank(ty)
+{
+  let rty = ir_resolve_type(ms.w, ty)
+  match rty {
+    CoreType.I1  ⇒ "false"
+    CoreType.I8 | CoreType.I16 | CoreType.I32 ⇒ "0u"
+    CoreType.F32 ⇒ "0.0f"
+    _ ⇒ wgsl_type_str(mut ms, rty) ++ "()"
+  }
+}
+
+def wgsl_emit_val(mut ms : WgslModState, ty : CoreType, v : Val) → String
+  decreases ir_type_rank(ty)
+{
+  let rty = ir_resolve_type(ms.w, ty)
+  match (rty, v) {
+    (CoreType.I1, Val.Bits(_, u))  ⇒ if (u mod 2) == 1 then "true" else "false"
+    (CoreType.I8, Val.Bits(_, u))  ⇒ wgsl_u32_lit(u mod 256)
+    (CoreType.I16, Val.Bits(_, u)) ⇒ wgsl_u32_lit(u mod 65536)
+    (CoreType.I32, Val.Bits(_, u)) ⇒ wgsl_u32_lit(u mod 4294967296)
+    (CoreType.F32, Val.Bits(_, u)) ⇒ wgsl_f32_lit(u)
+    (CoreType.Vec(k, e), Val.Agg(es)) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      var args : String = ""
+      for i in 0..k {
+        if i > 0 { args = args ++ ", " }
+        let ev = if i < es.length then es[i] else Val.Bits(ir_type_size(ms.w, e) * 8, 0)
+        args = args ++ wgsl_emit_val(mut ms, e, ev)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    (CoreType.Array(n, e), Val.Agg(es)) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      var args : String = ""
+      for i in 0..n {
+        if i > 0 { args = args ++ ", " }
+        let ev = if i < es.length then es[i] else Val.Bits(ir_type_size(ms.w, e) * 8, 0)
+        args = args ++ wgsl_emit_val(mut ms, e, ev)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    (CoreType.Struct(fs), Val.Agg(es)) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      var args : String = ""
+      for i in 0..fs.length {
+        if i > 0 { args = args ++ ", " }
+        let ev = if i < es.length then es[i] else Val.Bits(ir_type_size(ms.w, fs[i].ty) * 8, 0)
+        args = args ++ wgsl_emit_val(mut ms, fs[i].ty, ev)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    (CoreType.PackedStruct(ts), Val.Agg(es)) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      var args : String = ""
+      for i in 0..ts.length {
+        if i > 0 { args = args ++ ", " }
+        let ev = if i < es.length then es[i] else Val.Bits(ir_type_size(ms.w, ts[i]) * 8, 0)
+        args = args ++ wgsl_emit_val(mut ms, ts[i], ev)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    _ ⇒ wgsl_zero_val(mut ms, rty)
+  }
+}
+
+def wgsl_builtin_attr(bi : GpuBuiltinKind) → String {
+  match bi {
+    GpuBuiltinKind.GlobalInvocationId ⇒ "@builtin(global_invocation_id)"
+    GpuBuiltinKind.LocalInvocationId  ⇒ "@builtin(local_invocation_id)"
+    GpuBuiltinKind.WorkgroupId        ⇒ "@builtin(workgroup_id)"
+    GpuBuiltinKind.NumWorkgroups      ⇒ "@builtin(num_workgroups)"
+    GpuBuiltinKind.VertexIndex        ⇒ "@builtin(vertex_index)"
+    GpuBuiltinKind.InstanceIndex      ⇒ "@builtin(instance_index)"
+    GpuBuiltinKind.Position           ⇒ "@builtin(position)"
+    GpuBuiltinKind.FragCoord          ⇒ "@builtin(position)"
+    GpuBuiltinKind.Location(loc)      ⇒ "@location(" ++ ir_nat_to_string(loc) ++ ")"
+  }
+}
+
+; ============================================================================
+; 7. 16-Byte Packed Uniform Unpacking & Structured Pointer Expressions (§7.3)
+; ============================================================================
+
+def wgsl_packed_word_expr(base : String, word_idx : Nat) → String {
+  let vi = word_idx / 4
+  let ln = word_idx mod 4
+  base ++ "[" ++ ir_nat_to_string(vi) ++ "u][" ++ ir_nat_to_string(ln) ++ "u]"
+}
+
+def wgsl_packed_word_dyn_expr(base : String, word_expr : String) → String {
+  base ++ "[(" ++ word_expr ++ ") >> 2u][(" ++ word_expr ++ ") & 3u]"
+}
+
+def wgsl_unpack_u32_static(base : String, byte_off : Nat) → String {
+  let widx = byte_off / 4
+  let rem = byte_off mod 4
+  let w0 = wgsl_packed_word_expr(base, widx)
+  if rem == 0 then w0
+  else
+    let w1 = wgsl_packed_word_expr(base, widx + 1)
+    let sh0 = ir_nat_to_string(rem * 8) ++ "u"
+    let sh1 = ir_nat_to_string((4 - rem) * 8) ++ "u"
+    "((" ++ w0 ++ " >> " ++ sh0 ++ ") | (" ++ w1 ++ " << " ++ sh1 ++ "))"
+}
+
+def wgsl_unpack_packed_uniform(
+  mut ms      : WgslModState,
+  base        : String,
+  load_ty     : CoreType,
+  static_off  : Nat,
+  dyn_off_opt : Option[String]
+) → String
+  decreases ir_type_rank(load_ty)
+{
+  let rty = ir_resolve_type(ms.w, load_ty)
+  match rty {
+    CoreType.I1 ⇒ {
+      let b = wgsl_unpack_packed_uniform(mut ms, base, CoreType.I8, static_off, dyn_off_opt)
+      "((" ++ b ++ " & 1u) != 0u)"
+    }
+    CoreType.I8 ⇒ {
+      match dyn_off_opt {
+        none ⇒ {
+          let w0 = wgsl_packed_word_expr(base, static_off / 4)
+          let sh = (static_off mod 4) * 8
+          if sh == 0 then "(" ++ w0 ++ " & 0xffu)"
+          else "((" ++ w0 ++ " >> " ++ ir_nat_to_string(sh) ++ "u) & 0xffu)"
+        }
+        some(doff) ⇒ {
+          let boff = if static_off == 0 then doff else "(" ++ doff ++ " + " ++ wgsl_u32_lit(static_off) ++ ")"
+          let w0 = wgsl_packed_word_dyn_expr(base, "(" ++ boff ++ ") >> 2u")
+          "((" ++ w0 ++ " >> (((" ++ boff ++ ") & 3u) << 3u)) & 0xffu)"
+        }
+      }
+    }
+    CoreType.I16 ⇒ {
+      match dyn_off_opt {
+        none ⇒ {
+          let widx = static_off / 4
+          let rem = static_off mod 4
+          let w0 = wgsl_packed_word_expr(base, widx)
+          if rem ≤ 2 then
+            if rem == 0 then "(" ++ w0 ++ " & 0xffffu)"
+            else "((" ++ w0 ++ " >> " ++ ir_nat_to_string(rem * 8) ++ "u) & 0xffffu)"
+          else
+            let w1 = wgsl_packed_word_expr(base, widx + 1)
+            "((" ++ w0 ++ " >> 24u) | ((" ++ w1 ++ " & 0xffu) << 8u))"
+        }
+        some(doff) ⇒ {
+          let boff = if static_off == 0 then doff else "(" ++ doff ++ " + " ++ wgsl_u32_lit(static_off) ++ ")"
+          let w0 = wgsl_packed_word_dyn_expr(base, "(" ++ boff ++ ") >> 2u")
+          "((" ++ w0 ++ " >> (((" ++ boff ++ ") & 3u) << 3u)) & 0xffffu)"
+        }
+      }
+    }
+    CoreType.I32 ⇒ {
+      match dyn_off_opt {
+        none ⇒ wgsl_unpack_u32_static(base, static_off)
+        some(doff) ⇒ {
+          let boff = if static_off == 0 then doff else "(" ++ doff ++ " + " ++ wgsl_u32_lit(static_off) ++ ")"
+          wgsl_packed_word_dyn_expr(base, "(" ++ boff ++ ") >> 2u")
+        }
+      }
+    }
+    CoreType.F32 ⇒ {
+      let raw = wgsl_unpack_packed_uniform(mut ms, base, CoreType.I32, static_off, dyn_off_opt)
+      "bitcast<f32>(" ++ raw ++ ")"
+    }
+    CoreType.Vec(k, e) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      let esz = ir_type_size(ms.w, e)
+      var args : String = ""
+      for i in 0..k {
+        if i > 0 { args = args ++ ", " }
+        args = args ++ wgsl_unpack_packed_uniform(mut ms, base, e, static_off + i * esz, dyn_off_opt)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    CoreType.Array(n, e) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      let est = ir_type_stride(ms.w, e)
+      var args : String = ""
+      for i in 0..n {
+        if i > 0 { args = args ++ ", " }
+        args = args ++ wgsl_unpack_packed_uniform(mut ms, base, e, static_off + i * est, dyn_off_opt)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    CoreType.Struct(fs) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      let offs = ir_struct_field_offsets(ms.w, fs)
+      var args : String = ""
+      for i in 0..fs.length {
+        if i > 0 { args = args ++ ", " }
+        args = args ++ wgsl_unpack_packed_uniform(mut ms, base, fs[i].ty, static_off + offs[i], dyn_off_opt)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    CoreType.PackedStruct(ts) ⇒ {
+      let tstr = wgsl_type_str(mut ms, rty)
+      let offs = ir_packed_field_offsets(ms.w, ts)
+      var args : String = ""
+      for i in 0..ts.length {
+        if i > 0 { args = args ++ ", " }
+        args = args ++ wgsl_unpack_packed_uniform(mut ms, base, ts[i], static_off + offs[i], dyn_off_opt)
+      }
+      tstr ++ "(" ++ args ++ ")"
+    }
+    _ ⇒ "0u"
+  }
+}
+
+def wgsl_ptr_lvalue(pi : WgslPtrInfo) → String {
+  var expr = pi.base_expr
+  if pi.is_rt_arr ∧ pi.steps.length == 0 {
+    return expr ++ "[0u]"
+  }
+  for step in pi.steps {
+    match step {
+      WgslPtrStep.Field(idx, _, _) ⇒ {
+        expr = expr ++ ".f" ++ ir_nat_to_string(idx)
+      }
+      WgslPtrStep.ElemConst(idx, _, _) ⇒ {
+        expr = expr ++ "[" ++ ir_nat_to_string(idx) ++ "u]"
+      }
+      WgslPtrStep.ElemDyn(iexpr, _, _) ⇒ {
+        expr = expr ++ "[" ++ iexpr ++ "]"
+      }
+    }
+  }
+  return expr
+}
+
+def wgsl_ptr_load_expr(mut ms : WgslModState, pi : WgslPtrInfo, load_ty : CoreType) → String {
+  if pi.is_packed_uni {
+    var static_off : Nat = 0
+    var dyn_opt : Option[String] = none
+    for step in pi.steps {
+      match step {
+        WgslPtrStep.Field(_, boff, _) ⇒ { static_off += boff }
+        WgslPtrStep.ElemConst(idx, stride, _) ⇒ { static_off += idx * stride }
+        WgslPtrStep.ElemDyn(iexpr, stride, _) ⇒ {
+          let term = if stride == 1 then iexpr else "((" ++ iexpr ++ ") * " ++ wgsl_u32_lit(stride) ++ ")"
+          dyn_opt = match dyn_opt {
+            none ⇒ some(term)
+            some(prev) ⇒ some("(" ++ prev ++ " + " ++ term ++ ")")
+          }
+        }
+      }
+    }
+    return wgsl_unpack_packed_uniform(mut ms, pi.base_expr, load_ty, static_off, dyn_opt)
+  }
+  let lv = wgsl_ptr_lvalue(pi)
+  match ir_resolve_type(ms.w, load_ty) {
+    CoreType.I8  ⇒ "(" ++ lv ++ " & 0xffu)"
+    CoreType.I16 ⇒ "(" ++ lv ++ " & 0xffffu)"
+    _            ⇒ lv
+  }
+}
+
+; ============================================================================
+; 8. WGSL Expression and Instruction Emitters
+; ============================================================================
+
+type WgslFnCtx {
+  is_entry     : Bool
+  fn_name      : String
+  ssa_vars     : Map[String, String]     ; SSA name -> WGSL var/let identifier
+  hoisted_ssas : Set[String]             ; SSA names declared as function-level `var`
+  ptrs         : Map[String, WgslPtrInfo]
+  var_decls    : String                  ; hoisted function-level `var` declarations
+}
+
+def wgsl_eval_op(mut ms : WgslModState, fc : WgslFnCtx, op : Operand, fallback_ty : CoreType) → String {
+  match op {
+    Operand.Local(nm) ⇒
+      match Map.lookup(fc.ssa_vars, nm) {
+        some(v) ⇒ v
+        none ⇒ wgsl_sanitize_ident("v_", nm)
+      }
+    Operand.Lit(ty, v) ⇒ wgsl_emit_val(mut ms, ty, v)
+    Operand.Sym(_) ⇒ wgsl_zero_val(mut ms, fallback_ty)
+  }
+}
+
+def wgsl_mask_small(w : Nat, ty : CoreType, expr : String) → String {
+  match ir_resolve_type(w, ty) {
+    CoreType.I8  ⇒ "((" ++ expr ++ ") & 0xffu)"
+    CoreType.I16 ⇒ "((" ++ expr ++ ") & 0xffffu)"
+    _            ⇒ expr
+  }
+}
+
+def wgsl_sext_i32(w : Nat, ty : CoreType, expr : String) → String {
+  match ir_resolve_type(w, ty) {
+    CoreType.I8  ⇒ "((bitcast<i32>(" ++ expr ++ ") << 24u) >> 24u)"
+    CoreType.I16 ⇒ "((bitcast<i32>(" ++ expr ++ ") << 16u) >> 16u)"
+    _            ⇒ "bitcast<i32>(" ++ expr ++ ")"
+  }
+}
+
+def wgsl_scalar_int_bin(w : Nat, op : IntBinOp, ty : CoreType, a : String, b : String) → String {
+  let rty = ir_resolve_type(w, ty)
+  if rty == CoreType.I1 {
+    return match op {
+      IntBinOp.And | IntBinOp.Mul | IntBinOp.MulNuw | IntBinOp.MulNsw | IntBinOp.UMin ⇒
+        "(" ++ a ++ " && " ++ b ++ ")"
+      IntBinOp.Or | IntBinOp.UMax ⇒
+        "(" ++ a ++ " || " ++ b ++ ")"
+      IntBinOp.Xor | IntBinOp.Add | IntBinOp.Sub | IntBinOp.AddNuw | IntBinOp.SubNuw | IntBinOp.AddNsw | IntBinOp.SubNsw ⇒
+        "(" ++ a ++ " != " ++ b ++ ")"
+      _ ⇒ a
+    }
+  }
+  let bw = match rty {
+    CoreType.I8  ⇒ 8
+    CoreType.I16 ⇒ 16
+    _            ⇒ 32
+  }
+  let sa = wgsl_sext_i32(w, rty, a)
+  let sb = wgsl_sext_i32(w, rty, b)
+  let raw = match op {
+    IntBinOp.Add | IntBinOp.AddNuw | IntBinOp.AddNsw ⇒ "(" ++ a ++ " + " ++ b ++ ")"
+    IntBinOp.Sub | IntBinOp.SubNuw | IntBinOp.SubNsw ⇒ "(" ++ a ++ " - " ++ b ++ ")"
+    IntBinOp.Mul | IntBinOp.MulNuw | IntBinOp.MulNsw ⇒ "(" ++ a ++ " * " ++ b ++ ")"
+    IntBinOp.UAddSat ⇒ {
+      let max_s = wgsl_u32_lit(ir_pow2(bw) - 1)
+      if bw < 32 then "min((" ++ a ++ " + " ++ b ++ "), " ++ max_s ++ ")"
+      else "select((" ++ a ++ " + " ++ b ++ "), 0xffffffffu, (" ++ a ++ " + " ++ b ++ ") < " ++ a ++ ")"
+    }
+    IntBinOp.USubSat ⇒ "select((" ++ a ++ " - " ++ b ++ "), 0u, " ++ a ++ " < " ++ b ++ ")"
+    IntBinOp.SAddSat ⇒ "bitcast<u32>(" ++ sa ++ " + " ++ sb ++ ")"
+    IntBinOp.SSubSat ⇒ "bitcast<u32>(" ++ sa ++ " - " ++ sb ++ ")"
+    IntBinOp.UDiv | IntBinOp.UDivExact ⇒ "(" ++ a ++ " / " ++ b ++ ")"
+    IntBinOp.URem ⇒ "(" ++ a ++ " % " ++ b ++ ")"
+    IntBinOp.SDiv | IntBinOp.SDivExact ⇒ "bitcast<u32>(" ++ sa ++ " / " ++ sb ++ ")"
+    IntBinOp.SRem ⇒ "bitcast<u32>(" ++ sa ++ " % " ++ sb ++ ")"
+    IntBinOp.UMin ⇒ "min(" ++ a ++ ", " ++ b ++ ")"
+    IntBinOp.UMax ⇒ "max(" ++ a ++ ", " ++ b ++ ")"
+    IntBinOp.SMin ⇒ "bitcast<u32>(min(" ++ sa ++ ", " ++ sb ++ "))"
+    IntBinOp.SMax ⇒ "bitcast<u32>(max(" ++ sa ++ ", " ++ sb ++ "))"
+    IntBinOp.And  ⇒ "(" ++ a ++ " & " ++ b ++ ")"
+    IntBinOp.Or   ⇒ "(" ++ a ++ " | " ++ b ++ ")"
+    IntBinOp.Xor  ⇒ "(" ++ a ++ " ^ " ++ b ++ ")"
+    IntBinOp.Shl  ⇒ "(" ++ a ++ " << (" ++ b ++ " & 31u))"
+    IntBinOp.LShr | IntBinOp.LShrExact ⇒ "(" ++ a ++ " >> (" ++ b ++ " & 31u))"
+    IntBinOp.AShr | IntBinOp.AShrExact ⇒ "bitcast<u32>(" ++ sa ++ " >> (" ++ b ++ " & 31u))"
+    IntBinOp.ShlMask  ⇒ "(" ++ a ++ " << (" ++ b ++ " & " ++ wgsl_u32_lit(bw - 1) ++ "))"
+    IntBinOp.LShrMask ⇒ "(" ++ a ++ " >> (" ++ b ++ " & " ++ wgsl_u32_lit(bw - 1) ++ "))"
+    IntBinOp.AShrMask ⇒ "bitcast<u32>(" ++ sa ++ " >> (" ++ b ++ " & " ++ wgsl_u32_lit(bw - 1) ++ "))"
+  }
+  wgsl_mask_small(w, rty, raw)
+}
+
+def wgsl_scalar_int_un(w : Nat, op : IntUnOp, ty : CoreType, a : String) → String {
+  let rty = ir_resolve_type(w, ty)
+  if rty == CoreType.I1 {
+    return match op {
+      IntUnOp.Not ⇒ "(!" ++ a ++ ")"
+      _ ⇒ a
+    }
+  }
+  let bw = match rty {
+    CoreType.I8  ⇒ 8
+    CoreType.I16 ⇒ 16
+    _            ⇒ 32
+  }
+  let raw = match op {
+    IntUnOp.Not ⇒ "(~" ++ a ++ ")"
+    IntUnOp.Ctpop ⇒ "countOneBits(" ++ a ++ ")"
+    IntUnOp.Clz ⇒
+      if bw < 32 then "(countLeadingZeros(" ++ a ++ ") - " ++ wgsl_u32_lit(32 - bw) ++ ")"
+      else "countLeadingZeros(" ++ a ++ ")"
+    IntUnOp.Ctz ⇒
+      if bw < 32 then "min(countTrailingZeros(" ++ a ++ "), " ++ wgsl_u32_lit(bw) ++ ")"
+      else "countTrailingZeros(" ++ a ++ ")"
+    IntUnOp.Bitreverse ⇒
+      if bw < 32 then "(reverseBits(" ++ a ++ ") >> " ++ wgsl_u32_lit(32 - bw) ++ ")"
+      else "reverseBits(" ++ a ++ ")"
+    IntUnOp.Bswap ⇒
+      if bw == 16 then "(((" ++ a ++ " & 0xffu) << 8u) | ((" ++ a ++ " >> 8u) & 0xffu))"
+      else "(((" ++ a ++ " & 0xffu) << 24u) | ((" ++ a ++ " & 0xff00u) << 8u) | ((" ++ a ++ " >> 8u) & 0xff00u) | ((" ++ a ++ " >> 24u) & 0xffu))"
+  }
+  wgsl_mask_small(w, rty, raw)
+}
+
+def wgsl_scalar_icmp(w : Nat, pred : CmpPred, ty : CoreType, a : String, b : String) → String {
+  let rty = ir_resolve_type(w, ty)
+  if rty == CoreType.I1 {
+    return match pred {
+      CmpPred.Eq ⇒ "(" ++ a ++ " == " ++ b ++ ")"
+      CmpPred.Ne ⇒ "(" ++ a ++ " != " ++ b ++ ")"
+      _ ⇒ {
+        let ua = "select(0u, 1u, " ++ a ++ ")"
+        let ub = "select(0u, 1u, " ++ b ++ ")"
+        wgsl_scalar_icmp(w, pred, CoreType.I32, ua, ub)
+      }
+    }
+  }
+  let sa = wgsl_sext_i32(w, rty, a)
+  let sb = wgsl_sext_i32(w, rty, b)
+  match pred {
+    CmpPred.Eq  ⇒ "(" ++ a ++ " == " ++ b ++ ")"
+    CmpPred.Ne  ⇒ "(" ++ a ++ " != " ++ b ++ ")"
+    CmpPred.Ult ⇒ "(" ++ a ++ " < " ++ b ++ ")"
+    CmpPred.Ule ⇒ "(" ++ a ++ " <= " ++ b ++ ")"
+    CmpPred.Ugt ⇒ "(" ++ a ++ " > " ++ b ++ ")"
+    CmpPred.Uge ⇒ "(" ++ a ++ " >= " ++ b ++ ")"
+    CmpPred.Slt ⇒ "(" ++ sa ++ " < " ++ sb ++ ")"
+    CmpPred.Sle ⇒ "(" ++ sa ++ " <= " ++ sb ++ ")"
+    CmpPred.Sgt ⇒ "(" ++ sa ++ " > " ++ sb ++ ")"
+    CmpPred.Sge ⇒ "(" ++ sa ++ " >= " ++ sb ++ ")"
+  }
+}
+
+def wgsl_fhw_bin_expr(op : FhwBinOp, a : String, b : String) → String {
+  match op {
+    FhwBinOp.Add ⇒ "(" ++ a ++ " + " ++ b ++ ")"
+    FhwBinOp.Sub ⇒ "(" ++ a ++ " - " ++ b ++ ")"
+    FhwBinOp.Mul ⇒ "(" ++ a ++ " * " ++ b ++ ")"
+    FhwBinOp.Div ⇒ "(" ++ a ++ " / " ++ b ++ ")"
+    FhwBinOp.Rem ⇒ "(" ++ a ++ " - trunc(" ++ a ++ " / " ++ b ++ ") * " ++ b ++ ")"
+    FhwBinOp.Min ⇒ "min(" ++ a ++ ", " ++ b ++ ")"
+    FhwBinOp.Max ⇒ "max(" ++ a ++ ", " ++ b ++ ")"
+  }
+}
+
+def wgsl_fhw_un_expr(op : FhwUnOp, a : String) → String {
+  match op {
+    FhwUnOp.Neg  ⇒ "(-" ++ a ++ ")"
+    FhwUnOp.Abs  ⇒ "abs(" ++ a ++ ")"
+    FhwUnOp.Sqrt ⇒ "sqrt(" ++ a ++ ")"
+  }
+}
+
+def wgsl_fhw_fast_un_expr(op : FhwFastUnOp, a : String) → String {
+  match op {
+    FhwFastUnOp.Sqrt  ⇒ "sqrt(" ++ a ++ ")"
+    FhwFastUnOp.Rcp   ⇒ "(1.0f / " ++ a ++ ")"
+    FhwFastUnOp.Rsqrt ⇒ "inverseSqrt(" ++ a ++ ")"
+    FhwFastUnOp.Sin   ⇒ "sin(" ++ a ++ ")"
+    FhwFastUnOp.Cos   ⇒ "cos(" ++ a ++ ")"
+    FhwFastUnOp.Exp2  ⇒ "exp2(" ++ a ++ ")"
+    FhwFastUnOp.Log2  ⇒ "log2(" ++ a ++ ")"
+  }
+}
+
+def wgsl_fcmp_expr(pred : FCmpPred, a : String, b : String) → String {
+  match pred {
+    FCmpPred.Oeq ⇒ "(" ++ a ++ " == " ++ b ++ ")"
+    FCmpPred.One ⇒ "((" ++ a ++ " != " ++ b ++ ") && (" ++ a ++ " == " ++ a ++ ") && (" ++ b ++ " == " ++ b ++ "))"
+    FCmpPred.Olt ⇒ "(" ++ a ++ " < " ++ b ++ ")"
+    FCmpPred.Ole ⇒ "(" ++ a ++ " <= " ++ b ++ ")"
+    FCmpPred.Ogt ⇒ "(" ++ a ++ " > " ++ b ++ ")"
+    FCmpPred.Oge ⇒ "(" ++ a ++ " >= " ++ b ++ ")"
+    FCmpPred.Ord ⇒ "((" ++ a ++ " == " ++ a ++ ") && (" ++ b ++ " == " ++ b ++ "))"
+    FCmpPred.Uno ⇒ "((" ++ a ++ " != " ++ a ++ ") || (" ++ b ++ " != " ++ b ++ "))"
+    FCmpPred.Ueq ⇒ "((" ++ a ++ " == " ++ b ++ ") || (" ++ a ++ " != " ++ a ++ ") || (" ++ b ++ " != " ++ b ++ "))"
+    FCmpPred.Une ⇒ "(" ++ a ++ " != " ++ b ++ ")"
+    FCmpPred.Ult ⇒ "((" ++ a ++ " < " ++ b ++ ") || (" ++ a ++ " != " ++ a ++ ") || (" ++ b ++ " != " ++ b ++ "))"
+    FCmpPred.Ule ⇒ "((" ++ a ++ " <= " ++ b ++ ") || (" ++ a ++ " != " ++ a ++ ") || (" ++ b ++ " != " ++ b ++ "))"
+    FCmpPred.Ugt ⇒ "((" ++ a ++ " > " ++ b ++ ") || (" ++ a ++ " != " ++ a ++ ") || (" ++ b ++ " != " ++ b ++ "))"
+    FCmpPred.Uge ⇒ "((" ++ a ++ " >= " ++ b ++ ") || (" ++ a ++ " != " ++ a ++ ") || (" ++ b ++ " != " ++ b ++ "))"
+  }
+}
+
+def wgsl_scalar_conv(mut ms : WgslModState, op : ConvOp, sty : CoreType, a : String, dty : CoreType) → String {
+  let rs = ir_resolve_type(ms.w, sty)
+  let rd = ir_resolve_type(ms.w, dty)
+  if rs == rd { return a }
+  match op {
+    ConvOp.Bitcast ⇒ "bitcast<" ++ wgsl_type_str(mut ms, rd) ++ ">(" ++ a ++ ")"
+    ConvOp.Trunc ⇒
+      if rd == CoreType.I1 then "((" ++ a ++ " & 1u) != 0u)"
+      else wgsl_mask_small(ms.w, rd, a)
+    ConvOp.ZExt ⇒
+      if rs == CoreType.I1 then "select(0u, 1u, " ++ a ++ ")"
+      else a
+    ConvOp.SExt ⇒
+      if rs == CoreType.I1 then wgsl_mask_small(ms.w, rd, "select(0u, 0xffffffffu, " ++ a ++ ")")
+      else wgsl_mask_small(ms.w, rd, "bitcast<u32>(" ++ wgsl_sext_i32(ms.w, rs, a) ++ ")")
+    _ ⇒ a
+  }
+}
+
+def wgsl_scalar_fhw_cvt(w : Nat, op : FhwCvtOp, sty : CoreType, a : String, dty : CoreType) → String {
+  let rs = ir_resolve_type(w, sty)
+  let rd = ir_resolve_type(w, dty)
+  match op {
+    FhwCvtOp.FpTrunc | FhwCvtOp.FpExt ⇒ "f32(" ++ a ++ ")"
+    FhwCvtOp.UiToFp ⇒ "f32(" ++ a ++ ")"
+    FhwCvtOp.SiToFp ⇒ "f32(" ++ wgsl_sext_i32(w, rs, a) ++ ")"
+    FhwCvtOp.FpToUi | FhwCvtOp.FpToUiSat ⇒ wgsl_mask_small(w, rd, "u32(" ++ a ++ ")")
+    FhwCvtOp.FpToSi | FhwCvtOp.FpToSiSat ⇒ wgsl_mask_small(w, rd, "bitcast<u32>(i32(" ++ a ++ "))")
+  }
+}
+
+def wgsl_emit_bind(mut ms : WgslModState, mut fc : WgslFnCtx, ind : String, dst : String, ty : CoreType, expr : String) → String {
+  let vnm = wgsl_sanitize_ident("v_", dst)
+  fc.ssa_vars = Map.insert(fc.ssa_vars, dst, vnm)
+  let _ = wgsl_type_str(mut ms, ty)
+  if dst ∈ fc.hoisted_ssas {
+    return ind ++ vnm ++ " = " ++ expr ++ ";\n"
+  }
+  return ind ++ "let " ++ vnm ++ " = " ++ expr ++ ";\n"
+}
+
+def wgsl_emit_instr(mut ms : WgslModState, mut fc : WgslFnCtx, ind : String, ins : Instr, fns_map : Map[String, FnDecl]) → String {
+  let w = ms.w
+  match ins {
+    Instr.IntBin(dst, op, ty, a_op, b_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rty)
+      match rty {
+        CoreType.Vec(k, e) ⇒ {
+          let tstr = wgsl_type_str(mut ms, rty)
+          var elems : String = ""
+          for i in 0..k {
+            if i > 0 { elems = elems ++ ", " }
+            let la = a ++ "[" ++ ir_nat_to_string(i) ++ "u]"
+            let lb = b ++ "[" ++ ir_nat_to_string(i) ++ "u]"
+            elems = elems ++ wgsl_scalar_int_bin(w, op, e, la, lb)
+          }
+          wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_scalar_int_bin(w, op, rty, a, b))
+      }
+    }
+    Instr.IntUn(dst, op, ty, a_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      match rty {
+        CoreType.Vec(k, e) ⇒ {
+          let tstr = wgsl_type_str(mut ms, rty)
+          var elems : String = ""
+          for i in 0..k {
+            if i > 0 { elems = elems ++ ", " }
+            elems = elems ++ wgsl_scalar_int_un(w, op, e, a ++ "[" ++ ir_nat_to_string(i) ++ "u]")
+          }
+          wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_scalar_int_un(w, op, rty, a))
+      }
+    }
+    Instr.IntOvf(dst_val, dst_ovf, op, ty, a_op, b_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rty)
+      let sa = wgsl_sext_i32(w, rty, a)
+      let sb = wgsl_sext_i32(w, rty, b)
+      let vnm = wgsl_sanitize_ident("v_", dst_val)
+      let (v_expr, o_expr) = match op {
+        OvfOp.UAddOvf ⇒ (wgsl_mask_small(w, rty, "(" ++ a ++ " + " ++ b ++ ")"), "(" ++ vnm ++ " < " ++ a ++ ")")
+        OvfOp.USubOvf ⇒ (wgsl_mask_small(w, rty, "(" ++ a ++ " - " ++ b ++ ")"), "(" ++ a ++ " < " ++ b ++ ")")
+        OvfOp.UMulOvf ⇒ (wgsl_mask_small(w, rty, "(" ++ a ++ " * " ++ b ++ ")"), "((" ++ b ++ " != 0u) && ((" ++ vnm ++ " / " ++ b ++ ") != " ++ a ++ "))")
+        OvfOp.SAddOvf ⇒ (wgsl_mask_small(w, rty, "(" ++ a ++ " + " ++ b ++ ")"), "(bitcast<i32>((" ++ vnm ++ " ^ " ++ a ++ ") & (" ++ vnm ++ " ^ " ++ b ++ ")) < 0i)")
+        OvfOp.SSubOvf ⇒ (wgsl_mask_small(w, rty, "(" ++ a ++ " - " ++ b ++ ")"), "(bitcast<i32>((" ++ a ++ " ^ " ++ b ++ ") & (" ++ vnm ++ " ^ " ++ a ++ ")) < 0i)")
+        OvfOp.SMulOvf ⇒ (wgsl_mask_small(w, rty, "(" ++ a ++ " * " ++ b ++ ")"), "((" ++ sb ++ " != 0i) && ((bitcast<i32>(" ++ vnm ++ ") / " ++ sb ++ ") != " ++ sa ++ "))")
+      }
+      let s1 = wgsl_emit_bind(mut ms, mut fc, ind, dst_val, rty, v_expr)
+      let s2 = wgsl_emit_bind(mut ms, mut fc, ind, dst_ovf, CoreType.I1, o_expr)
+      s1 ++ s2
+    }
+    Instr.ICmp(dst, pred, ty, a_op, b_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rty)
+      match rty {
+        CoreType.Vec(k, e) ⇒ {
+          let rcty = CoreType.Vec(k, CoreType.I1)
+          let tstr = wgsl_type_str(mut ms, rcty)
+          var elems : String = ""
+          for i in 0..k {
+            if i > 0 { elems = elems ++ ", " }
+            elems = elems ++ wgsl_scalar_icmp(w, pred, e, a ++ "[" ++ ir_nat_to_string(i) ++ "u]", b ++ "[" ++ ir_nat_to_string(i) ++ "u]")
+          }
+          wgsl_emit_bind(mut ms, mut fc, ind, dst, rcty, tstr ++ "(" ++ elems ++ ")")
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, CoreType.I1, wgsl_scalar_icmp(w, pred, rty, a, b))
+      }
+    }
+    Instr.Conv(dst, op, sty, a_op, dty) ⇒ {
+      let rs = ir_resolve_type(w, sty)
+      let rd = ir_resolve_type(w, dty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rs)
+      match (rs, rd) {
+        (CoreType.Vec(k1, e1), CoreType.Vec(k2, e2)) ⇒ {
+          let tstr = wgsl_type_str(mut ms, rd)
+          if op == ConvOp.Bitcast ∧ k1 ≥ 2 ∧ k1 ≤ 4 ∧ k2 ≥ 2 ∧ k2 ≤ 4 {
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rd, "bitcast<" ++ tstr ++ ">(" ++ a ++ ")")
+          } else {
+            var elems : String = ""
+            for i in 0..k2 {
+              if i > 0 { elems = elems ++ ", " }
+              elems = elems ++ wgsl_scalar_conv(mut ms, op, e1, a ++ "[" ++ ir_nat_to_string(i) ++ "u]", e2)
+            }
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rd, tstr ++ "(" ++ elems ++ ")")
+          }
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rd, wgsl_scalar_conv(mut ms, op, rs, a, rd))
+      }
+    }
+    Instr.Bitpack(dst, k, a_op) ⇒ {
+      let a = wgsl_eval_op(mut ms, fc, a_op, CoreType.Vec(k, CoreType.I1))
+      var expr : String = "0u"
+      for i in 0..k {
+        expr = "(" ++ expr ++ " | select(0u, " ++ wgsl_u32_lit(ir_pow2(i)) ++ ", " ++ a ++ "[" ++ ir_nat_to_string(i) ++ "u]))"
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, CoreType.I32, expr)
+    }
+    Instr.Bitunpack(dst, k, a_op) ⇒ {
+      let a = wgsl_eval_op(mut ms, fc, a_op, CoreType.I32)
+      let rty = CoreType.Vec(k, CoreType.I1)
+      let tstr = wgsl_type_str(mut ms, rty)
+      var elems : String = ""
+      for i in 0..k {
+        if i > 0 { elems = elems ++ ", " }
+        elems = elems ++ "(((" ++ a ++ " >> " ++ ir_nat_to_string(i) ++ "u) & 1u) != 0u)"
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+    }
+    Instr.Select(dst, cty, c_op, vty, a_op, b_op) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      if rvty == CoreType.Ptr {
+        match a_op {
+          Operand.Local(anm) ⇒ {
+            match Map.lookup(fc.ptrs, anm) {
+              some(pi) ⇒ { fc.ptrs = Map.insert(fc.ptrs, dst, pi) }
+              none ⇒ {}
+            }
+          }
+          _ ⇒ {}
+        }
+        return ""
+      }
+      let c = wgsl_eval_op(mut ms, fc, c_op, cty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rvty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rvty)
+      ; CRITICAL WGSL argument order: select(false_val, true_val, cond) = select(b, a, c)
+      match (ir_resolve_type(w, cty), rvty) {
+        (CoreType.Vec(k, _), CoreType.Vec(_, _)) ⇒ {
+          if k ≥ 2 ∧ k ≤ 4 {
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rvty, "select(" ++ b ++ ", " ++ a ++ ", " ++ c ++ ")")
+          } else {
+            let tstr = wgsl_type_str(mut ms, rvty)
+            var elems : String = ""
+            for i in 0..k {
+              if i > 0 { elems = elems ++ ", " }
+              let idx = "[" ++ ir_nat_to_string(i) ++ "u]"
+              elems = elems ++ "select(" ++ b ++ idx ++ ", " ++ a ++ idx ++ ", " ++ c ++ idx ++ ")"
+            }
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rvty, tstr ++ "(" ++ elems ++ ")")
+          }
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rvty, "select(" ++ b ++ ", " ++ a ++ ", " ++ c ++ ")")
+      }
+    }
+    Instr.Const(dst, ty, v) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let expr = wgsl_emit_val(mut ms, rty, v)
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, expr)
+    }
+    Instr.Addr(dst, sym) ⇒ {
+      match Map.lookup(ms.global_ptrs, sym) {
+        some(pi) ⇒ { fc.ptrs = Map.insert(fc.ptrs, dst, pi) }
+        none ⇒ {}
+      }
+      return ""
+    }
+    Instr.FieldPtr(dst, sty, base, idx) ⇒ {
+      match base {
+        Operand.Local(bnm) ⇒ {
+          match Map.lookup(fc.ptrs, bnm) {
+            some(pi) ⇒ {
+              let boff = ir_field_offset(w, sty, idx)
+              let fty = match ir_field_type(w, sty, idx) { some(t) ⇒ t none ⇒ CoreType.I32 }
+              let npi = { pi with cur_ty := fty, steps := pi.steps ++ [WgslPtrStep.Field(idx, boff, fty)] }
+              fc.ptrs = Map.insert(fc.ptrs, dst, npi)
+            }
+            none ⇒ {}
+          }
+        }
+        _ ⇒ {}
+      }
+      return ""
+    }
+    Instr.ElemPtr(dst, aty, base, idx_op) ⇒ {
+      match base {
+        Operand.Local(bnm) ⇒ {
+          match Map.lookup(fc.ptrs, bnm) {
+            some(pi) ⇒ {
+              let ety = match ir_resolve_type(w, aty) {
+                CoreType.Array(_, e) ⇒ e
+                CoreType.Vec(_, e)   ⇒ e
+                other                ⇒ other
+              }
+              let stride = ir_type_stride(w, ety)
+              let step = match idx_op {
+                Operand.Lit(_, Val.Bits(_, u)) ⇒ WgslPtrStep.ElemConst(u, stride, ety)
+                _ ⇒ WgslPtrStep.ElemDyn(wgsl_eval_op(mut ms, fc, idx_op, CoreType.I32), stride, ety)
+              }
+              let npi = { pi with cur_ty := ety, steps := pi.steps ++ [step] }
+              fc.ptrs = Map.insert(fc.ptrs, dst, npi)
+            }
+            none ⇒ {}
+          }
+        }
+        _ ⇒ {}
+      }
+      return ""
+    }
+    Instr.ExtractValue(dst, aty, agg_op, idx) ⇒ {
+      let agg = wgsl_eval_op(mut ms, fc, agg_op, aty)
+      let fty = match ir_field_type(w, aty, idx) { some(t) ⇒ t none ⇒ CoreType.I32 }
+      let expr = match ir_resolve_type(w, aty) {
+        CoreType.Array(_, _) | CoreType.Vec(_, _) ⇒ agg ++ "[" ++ ir_nat_to_string(idx) ++ "u]"
+        _ ⇒ agg ++ ".f" ++ ir_nat_to_string(idx)
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, fty, expr)
+    }
+    Instr.InsertValue(dst, aty, agg_op, v_op, idx) ⇒ {
+      let rty = ir_resolve_type(w, aty)
+      let fty = match ir_field_type(w, rty, idx) { some(t) ⇒ t none ⇒ CoreType.I32 }
+      let agg = wgsl_eval_op(mut ms, fc, agg_op, rty)
+      let v = wgsl_eval_op(mut ms, fc, v_op, fty)
+      let tmp = wgsl_fresh_tmp(mut ms, "_ins")
+      let acc = match rty {
+        CoreType.Array(_, _) | CoreType.Vec(_, _) ⇒ tmp ++ "[" ++ ir_nat_to_string(idx) ++ "u]"
+        _ ⇒ tmp ++ ".f" ++ ir_nat_to_string(idx)
+      }
+      let s1 = ind ++ "var " ++ tmp ++ " = " ++ agg ++ ";\n" ++ ind ++ acc ++ " = " ++ v ++ ";\n"
+      s1 ++ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tmp)
+    }
+    Instr.Splat(dst, k, ety, v_op) ⇒ {
+      let rty = CoreType.Vec(k, ety)
+      let tstr = wgsl_type_str(mut ms, rty)
+      let v = wgsl_eval_op(mut ms, fc, v_op, ety)
+      if k ≥ 2 ∧ k ≤ 4 {
+        return wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ v ++ ")")
+      }
+      var args : String = ""
+      for i in 0..k {
+        if i > 0 { args = args ++ ", " }
+        args = args ++ v
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ args ++ ")")
+    }
+    Instr.ExtractElement(dst, vty, vec_op, idx_op) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let ety = match rvty { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.I32 }
+      let v = wgsl_eval_op(mut ms, fc, vec_op, rvty)
+      let idx = wgsl_eval_op(mut ms, fc, idx_op, CoreType.I32)
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, ety, v ++ "[" ++ idx ++ "]")
+    }
+    Instr.InsertElement(dst, vty, vec_op, val_op, idx_op) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let ety = match rvty { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.I32 }
+      let vec = wgsl_eval_op(mut ms, fc, vec_op, rvty)
+      let val = wgsl_eval_op(mut ms, fc, val_op, ety)
+      let idx = wgsl_eval_op(mut ms, fc, idx_op, CoreType.I32)
+      let tmp = wgsl_fresh_tmp(mut ms, "_vins")
+      let s1 = ind ++ "var " ++ tmp ++ " = " ++ vec ++ ";\n" ++ ind ++ tmp ++ "[" ++ idx ++ "] = " ++ val ++ ";\n"
+      s1 ++ wgsl_emit_bind(mut ms, mut fc, ind, dst, rvty, tmp)
+    }
+    Instr.Shuffle(dst, vty, a_op, b_op, mask) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let (k, ety) = match rvty { CoreType.Vec(n, e) ⇒ (n, e) _ ⇒ (1, CoreType.I32) }
+      let a = wgsl_eval_op(mut ms, fc, a_op, rvty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rvty)
+      let out_ty = CoreType.Vec(mask.length, ety)
+      let tstr = wgsl_type_str(mut ms, out_ty)
+      var elems : String = ""
+      for i in 0..mask.length {
+        if i > 0 { elems = elems ++ ", " }
+        let m = mask[i]
+        if m < k {
+          elems = elems ++ a ++ "[" ++ ir_nat_to_string(m) ++ "u]"
+        } else {
+          elems = elems ++ b ++ "[" ++ ir_nat_to_string(m - k) ++ "u]"
+        }
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, out_ty, tstr ++ "(" ++ elems ++ ")")
+    }
+    Instr.Reduce(dst, rop, vty, vec_op) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let (k, ety) = match rvty { CoreType.Vec(n, e) ⇒ (n, e) _ ⇒ (1, CoreType.I32) }
+      let v = wgsl_eval_op(mut ms, fc, vec_op, rvty)
+      let bop = match rop {
+        ReduceOp.Add  ⇒ IntBinOp.Add
+        ReduceOp.And  ⇒ IntBinOp.And
+        ReduceOp.Or   ⇒ IntBinOp.Or
+        ReduceOp.Xor  ⇒ IntBinOp.Xor
+        ReduceOp.UMin ⇒ IntBinOp.UMin
+        ReduceOp.UMax ⇒ IntBinOp.UMax
+        ReduceOp.SMin ⇒ IntBinOp.SMin
+        ReduceOp.SMax ⇒ IntBinOp.SMax
+      }
+      var acc = v ++ "[0u]"
+      for i in 1..k {
+        acc = wgsl_scalar_int_bin(w, bop, ety, acc, v ++ "[" ++ ir_nat_to_string(i) ++ "u]")
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, ety, acc)
+    }
+    Instr.Alloca(dst, ty, _) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let anm = wgsl_sanitize_ident("a_", dst)
+      let tstr = wgsl_type_str(mut ms, rty)
+      let z = wgsl_zero_val(mut ms, rty)
+      fc.var_decls = fc.var_decls ++ "  var " ++ anm ++ " : " ++ tstr ++ " = " ++ z ++ ";\n"
+      fc.ptrs = Map.insert(fc.ptrs, dst, WgslPtrInfo {
+        base_expr     := anm,
+        is_packed_uni := false,
+        is_rt_arr     := false,
+        is_atomic     := false,
+        base_ty       := rty,
+        cur_ty        := rty,
+        steps         := []
+      })
+      return ""
+    }
+    Instr.Load(dst, ty, ptr_op, _) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let expr = match ptr_op {
+        Operand.Local(pnm) ⇒
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ wgsl_ptr_load_expr(mut ms, pi, rty)
+            none ⇒ wgsl_zero_val(mut ms, rty)
+          }
+        _ ⇒ wgsl_zero_val(mut ms, rty)
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, expr)
+    }
+    Instr.Store(ty, val_op, ptr_op, _) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let v = wgsl_eval_op(mut ms, fc, val_op, rty)
+      match ptr_op {
+        Operand.Local(pnm) ⇒ {
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ return ind ++ wgsl_ptr_lvalue(pi) ++ " = " ++ v ++ ";\n"
+            none ⇒ return ""
+          }
+        }
+        _ ⇒ return ""
+      }
+    }
+    Instr.Prefetch(_, _, _) ⇒ ""
+    Instr.LoadMask(dst, vty, ptr_op, mask_op, pass_op, _) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let (k, ety) = match rvty { CoreType.Vec(n, e) ⇒ (n, e) _ ⇒ (1, CoreType.I32) }
+      let m = wgsl_eval_op(mut ms, fc, mask_op, CoreType.Vec(k, CoreType.I1))
+      let p = wgsl_eval_op(mut ms, fc, pass_op, rvty)
+      let tmp = wgsl_fresh_tmp(mut ms, "_lm")
+      var code = ind ++ "var " ++ tmp ++ " = " ++ p ++ ";\n"
+      match ptr_op {
+        Operand.Local(pnm) ⇒ {
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ {
+              for i in 0..k {
+                let epi = { pi with cur_ty := ety, steps := pi.steps ++ [WgslPtrStep.ElemConst(i, ir_type_size(w, ety), ety)] }
+                let ld = wgsl_ptr_load_expr(mut ms, epi, ety)
+                let istr = ir_nat_to_string(i) ++ "u"
+                code = code ++ ind ++ "if (" ++ m ++ "[" ++ istr ++ "]) { " ++ tmp ++ "[" ++ istr ++ "] = " ++ ld ++ "; }\n"
+              }
+            }
+            none ⇒ {}
+          }
+        }
+        _ ⇒ {}
+      }
+      code ++ wgsl_emit_bind(mut ms, mut fc, ind, dst, rvty, tmp)
+    }
+    Instr.StoreMask(vty, val_op, ptr_op, mask_op, _) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let (k, ety) = match rvty { CoreType.Vec(n, e) ⇒ (n, e) _ ⇒ (1, CoreType.I32) }
+      let v = wgsl_eval_op(mut ms, fc, val_op, rvty)
+      let m = wgsl_eval_op(mut ms, fc, mask_op, CoreType.Vec(k, CoreType.I1))
+      var code : String = ""
+      match ptr_op {
+        Operand.Local(pnm) ⇒ {
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ {
+              for i in 0..k {
+                let epi = { pi with cur_ty := ety, steps := pi.steps ++ [WgslPtrStep.ElemConst(i, ir_type_size(w, ety), ety)] }
+                let lv = wgsl_ptr_lvalue(epi)
+                let istr = ir_nat_to_string(i) ++ "u"
+                code = code ++ ind ++ "if (" ++ m ++ "[" ++ istr ++ "]) { " ++ lv ++ " = " ++ v ++ "[" ++ istr ++ "]; }\n"
+              }
+            }
+            none ⇒ {}
+          }
+        }
+        _ ⇒ {}
+      }
+      return code
+    }
+    Instr.AtomicLoad(dst, _, ty, ptr_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let expr = match ptr_op {
+        Operand.Local(pnm) ⇒
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ "atomicLoad(&(" ++ wgsl_ptr_lvalue(pi) ++ "))"
+            none ⇒ "0u"
+          }
+        _ ⇒ "0u"
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_mask_small(w, rty, expr))
+    }
+    Instr.AtomicStore(_, ty, val_op, ptr_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let v = wgsl_eval_op(mut ms, fc, val_op, rty)
+      match ptr_op {
+        Operand.Local(pnm) ⇒ {
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ return ind ++ "atomicStore(&(" ++ wgsl_ptr_lvalue(pi) ++ "), " ++ v ++ ");\n"
+            none ⇒ return ""
+          }
+        }
+        _ ⇒ return ""
+      }
+    }
+    Instr.AtomicRmw(dst, _, op, ty, ptr_op, val_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let v = wgsl_eval_op(mut ms, fc, val_op, rty)
+      let afn = match op {
+        RmwOp.Xchg ⇒ "atomicExchange"
+        RmwOp.Add  ⇒ "atomicAdd"
+        RmwOp.Sub  ⇒ "atomicSub"
+        RmwOp.And  ⇒ "atomicAnd"
+        RmwOp.Nand ⇒ "atomicAnd"
+        RmwOp.Or   ⇒ "atomicOr"
+        RmwOp.Xor  ⇒ "atomicXor"
+        RmwOp.UMin ⇒ "atomicMin"
+        RmwOp.UMax ⇒ "atomicMax"
+        RmwOp.SMin ⇒ "atomicMin"
+        RmwOp.SMax ⇒ "atomicMax"
+      }
+      let expr = match ptr_op {
+        Operand.Local(pnm) ⇒
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ afn ++ "(&(" ++ wgsl_ptr_lvalue(pi) ++ "), " ++ v ++ ")"
+            none ⇒ "0u"
+          }
+        _ ⇒ "0u"
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_mask_small(w, rty, expr))
+    }
+    Instr.AtomicCmpxchg(dst_old, dst_ok, _, _, ty, ptr_op, exp_op, new_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let e = wgsl_eval_op(mut ms, fc, exp_op, rty)
+      let n = wgsl_eval_op(mut ms, fc, new_op, rty)
+      let tmp = wgsl_fresh_tmp(mut ms, "_cas")
+      let call_e = match ptr_op {
+        Operand.Local(pnm) ⇒
+          match Map.lookup(fc.ptrs, pnm) {
+            some(pi) ⇒ "atomicCompareExchangeWeak(&(" ++ wgsl_ptr_lvalue(pi) ++ "), " ++ e ++ ", " ++ n ++ ")"
+            none ⇒ "atomicCompareExchangeWeak(&dummy, " ++ e ++ ", " ++ n ++ ")"
+          }
+        _ ⇒ "atomicCompareExchangeWeak(&dummy, " ++ e ++ ", " ++ n ++ ")"
+      }
+      let s0 = ind ++ "let " ++ tmp ++ " = " ++ call_e ++ ";\n"
+      let s1 = wgsl_emit_bind(mut ms, mut fc, ind, dst_old, rty, tmp ++ ".old_value")
+      let s2 = wgsl_emit_bind(mut ms, mut fc, ind, dst_ok, CoreType.I1, tmp ++ ".exchanged")
+      s0 ++ s1 ++ s2
+    }
+    Instr.AtomicFence(_) ⇒ ind ++ "storageBarrier();\n"
+    Instr.FhwBin(dst, op, ty, a_op, b_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rty)
+      match rty {
+        CoreType.Vec(k, _) ⇒ {
+          if k ≥ 2 ∧ k ≤ 4 {
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_fhw_bin_expr(op, a, b))
+          } else {
+            let tstr = wgsl_type_str(mut ms, rty)
+            var elems : String = ""
+            for i in 0..k {
+              if i > 0 { elems = elems ++ ", " }
+              elems = elems ++ wgsl_fhw_bin_expr(op, a ++ "[" ++ ir_nat_to_string(i) ++ "u]", b ++ "[" ++ ir_nat_to_string(i) ++ "u]")
+            }
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+          }
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_fhw_bin_expr(op, a, b))
+      }
+    }
+    Instr.FhwUn(dst, op, ty, a_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      match rty {
+        CoreType.Vec(k, _) ⇒ {
+          if k ≥ 2 ∧ k ≤ 4 {
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_fhw_un_expr(op, a))
+          } else {
+            let tstr = wgsl_type_str(mut ms, rty)
+            var elems : String = ""
+            for i in 0..k {
+              if i > 0 { elems = elems ++ ", " }
+              elems = elems ++ wgsl_fhw_un_expr(op, a ++ "[" ++ ir_nat_to_string(i) ++ "u]")
+            }
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+          }
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_fhw_un_expr(op, a))
+      }
+    }
+    Instr.FhwFma(dst, ty, a_op, b_op, c_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rty)
+      let c = wgsl_eval_op(mut ms, fc, c_op, rty)
+      match rty {
+        CoreType.Vec(k, _) ⇒ {
+          if k ≥ 2 ∧ k ≤ 4 {
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, "fma(" ++ a ++ ", " ++ b ++ ", " ++ c ++ ")")
+          } else {
+            let tstr = wgsl_type_str(mut ms, rty)
+            var elems : String = ""
+            for i in 0..k {
+              if i > 0 { elems = elems ++ ", " }
+              let ix = "[" ++ ir_nat_to_string(i) ++ "u]"
+              elems = elems ++ "fma(" ++ a ++ ix ++ ", " ++ b ++ ix ++ ", " ++ c ++ ix ++ ")"
+            }
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+          }
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, "fma(" ++ a ++ ", " ++ b ++ ", " ++ c ++ ")")
+      }
+    }
+    Instr.FhwCmp(dst, pred, ty, a_op, b_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      let b = wgsl_eval_op(mut ms, fc, b_op, rty)
+      match rty {
+        CoreType.Vec(k, _) ⇒ {
+          let rcty = CoreType.Vec(k, CoreType.I1)
+          let tstr = wgsl_type_str(mut ms, rcty)
+          var elems : String = ""
+          for i in 0..k {
+            if i > 0 { elems = elems ++ ", " }
+            let ix = "[" ++ ir_nat_to_string(i) ++ "u]"
+            elems = elems ++ wgsl_fcmp_expr(pred, a ++ ix, b ++ ix)
+          }
+          wgsl_emit_bind(mut ms, mut fc, ind, dst, rcty, tstr ++ "(" ++ elems ++ ")")
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, CoreType.I1, wgsl_fcmp_expr(pred, a, b))
+      }
+    }
+    Instr.FhwCvt(dst, op, sty, a_op, dty) ⇒ {
+      let rs = ir_resolve_type(w, sty)
+      let rd = ir_resolve_type(w, dty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rs)
+      match (rs, rd) {
+        (CoreType.Vec(k, e1), CoreType.Vec(_, e2)) ⇒ {
+          let tstr = wgsl_type_str(mut ms, rd)
+          var elems : String = ""
+          for i in 0..k {
+            if i > 0 { elems = elems ++ ", " }
+            elems = elems ++ wgsl_scalar_fhw_cvt(w, op, e1, a ++ "[" ++ ir_nat_to_string(i) ++ "u]", e2)
+          }
+          wgsl_emit_bind(mut ms, mut fc, ind, dst, rd, tstr ++ "(" ++ elems ++ ")")
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rd, wgsl_scalar_fhw_cvt(w, op, rs, a, rd))
+      }
+    }
+    Instr.FhwReduceSeq(dst, vty, init_op, vec_op) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let (k, ety) = match rvty { CoreType.Vec(n, e) ⇒ (n, e) _ ⇒ (1, CoreType.F32) }
+      var acc = wgsl_eval_op(mut ms, fc, init_op, ety)
+      let v = wgsl_eval_op(mut ms, fc, vec_op, rvty)
+      for i in 0..k {
+        acc = "(" ++ acc ++ " + " ++ v ++ "[" ++ ir_nat_to_string(i) ++ "u])"
+      }
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, ety, acc)
+    }
+    Instr.FhwReduceTree(dst, vty, vec_op) ⇒ {
+      let rvty = ir_resolve_type(w, vty)
+      let (k, ety) = match rvty { CoreType.Vec(n, e) ⇒ (n, e) _ ⇒ (1, CoreType.F32) }
+      let v = wgsl_eval_op(mut ms, fc, vec_op, rvty)
+      var cur : List[String] = []
+      for i in 0..k {
+        cur = cur ++ [v ++ "[" ++ ir_nat_to_string(i) ++ "u]"]
+      }
+      for _ in 0..12 {
+        if cur.length > 1 {
+          var nxt : List[String] = []
+          let pairs = cur.length / 2
+          for j in 0..pairs {
+            nxt = nxt ++ ["(" ++ cur[j * 2] ++ " + " ++ cur[j * 2 + 1] ++ ")"]
+          }
+          if (cur.length mod 2) == 1 {
+            nxt = nxt ++ [cur[cur.length - 1]]
+          }
+          cur = nxt
+        }
+      }
+      let expr = if cur.length > 0 then cur[0] else "0.0f"
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, ety, expr)
+    }
+    Instr.FhwFastBin(dst, op, ty, a_op, b_op) ⇒ {
+      let mapped = match op {
+        FhwFastBinOp.Add ⇒ FhwBinOp.Add
+        FhwFastBinOp.Sub ⇒ FhwBinOp.Sub
+        FhwFastBinOp.Mul ⇒ FhwBinOp.Mul
+        FhwFastBinOp.Div ⇒ FhwBinOp.Div
+        FhwFastBinOp.Rem ⇒ FhwBinOp.Rem
+        FhwFastBinOp.Min ⇒ FhwBinOp.Min
+        FhwFastBinOp.Max ⇒ FhwBinOp.Max
+      }
+      wgsl_emit_instr(mut ms, mut fc, ind, Instr.FhwBin(dst, mapped, ty, a_op, b_op), fns_map)
+    }
+    Instr.FhwFastUn(dst, op, ty, a_op) ⇒ {
+      let rty = ir_resolve_type(w, ty)
+      let a = wgsl_eval_op(mut ms, fc, a_op, rty)
+      match rty {
+        CoreType.Vec(k, _) ⇒ {
+          if k ≥ 2 ∧ k ≤ 4 {
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_fhw_fast_un_expr(op, a))
+          } else {
+            let tstr = wgsl_type_str(mut ms, rty)
+            var elems : String = ""
+            for i in 0..k {
+              if i > 0 { elems = elems ++ ", " }
+              elems = elems ++ wgsl_fhw_fast_un_expr(op, a ++ "[" ++ ir_nat_to_string(i) ++ "u]")
+            }
+            wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, tstr ++ "(" ++ elems ++ ")")
+          }
+        }
+        _ ⇒ wgsl_emit_bind(mut ms, mut fc, ind, dst, rty, wgsl_fhw_fast_un_expr(op, a))
+      }
+    }
+    Instr.FhwFastReduceAdd(dst, vty, vec_op) ⇒ {
+      wgsl_emit_instr(mut ms, mut fc, ind, Instr.FhwReduceTree(dst, vty, vec_op), fns_map)
+    }
+    Instr.ArchOp(dst, _, _, _, _, rty, _) ⇒ {
+      let rrty = ir_resolve_type(w, rty)
+      wgsl_emit_bind(mut ms, mut fc, ind, dst, rrty, wgsl_zero_val(mut ms, rrty))
+    }
+    Instr.Call(dsts, callee, args) ⇒ {
+      let cname = match Map.lookup(ms.fn_wgsl_names, callee) {
+        some(n) ⇒ n
+        none ⇒ wgsl_sanitize_ident("fn_", callee)
+      }
+      let callee_decl = Map.lookup(fns_map, callee)
+      var arg_s : String = ""
+      var idx : Nat = 0
+      for arg in args {
+        let pty = match callee_decl {
+          some(cd) ⇒ if idx < cd.params.length then cd.params[idx].ty else CoreType.I32
+          none ⇒ CoreType.I32
+        }
+        if pty ≠ CoreType.Ptr {
+          if arg_s ≠ "" { arg_s = arg_s ++ ", " }
+          arg_s = arg_s ++ wgsl_eval_op(mut ms, fc, arg, pty)
+        }
+        idx += 1
+      }
+      let call_expr = cname ++ "(" ++ arg_s ++ ")"
+      if dsts.length == 0 {
+        return ind ++ call_expr ++ ";\n"
+      } else if dsts.length == 1 {
+        let rty = match callee_decl {
+          some(cd) ⇒ if cd.results.length > 0 then cd.results[0] else CoreType.I32
+          none ⇒ CoreType.I32
+        }
+        return wgsl_emit_bind(mut ms, mut fc, ind, dsts[0], rty, call_expr)
+      } else {
+        let tmp = wgsl_fresh_tmp(mut ms, "_ret")
+        var code = ind ++ "let " ++ tmp ++ " = " ++ call_expr ++ ";\n"
+        for i in 0..dsts.length {
+          let rty = match callee_decl {
+            some(cd) ⇒ if i < cd.results.length then cd.results[i] else CoreType.I32
+            none ⇒ CoreType.I32
+          }
+          code = code ++ wgsl_emit_bind(mut ms, mut fc, ind, dsts[i], rty, tmp ++ ".r" ++ ir_nat_to_string(i))
+        }
+        return code
+      }
+    }
+    _ ⇒ ""
+  }
+}
+
+; ============================================================================
+; 9. WGSL Function Control Flow Emission (Structured + Reducible Dispatcher)
+; ============================================================================
+
+def wgsl_instr_res_types(w : Nat, ins : Instr, fns_map : Map[String, FnDecl]) → List[(String × CoreType)] {
+  match ins {
+    Instr.IntBin(d, _, ty, _, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.IntUn(d, _, ty, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.IntOvf(dv, do, _, ty, _, _) ⇒ [(dv, ir_resolve_type(w, ty)), (do, CoreType.I1)]
+    Instr.ICmp(d, _, ty, _, _) ⇒
+      match ir_resolve_type(w, ty) {
+        CoreType.Vec(k, _) ⇒ [(d, CoreType.Vec(k, CoreType.I1))]
+        _ ⇒ [(d, CoreType.I1)]
+      }
+    Instr.Conv(d, _, _, _, dty) ⇒ [(d, ir_resolve_type(w, dty))]
+    Instr.Bitpack(d, _, _) ⇒ [(d, CoreType.I32)]
+    Instr.Bitunpack(d, k, _) ⇒ [(d, CoreType.Vec(k, CoreType.I1))]
+    Instr.Select(d, _, _, vty, _, _) ⇒
+      if vty == CoreType.Ptr then [] else [(d, ir_resolve_type(w, vty))]
+    Instr.Const(d, ty, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.ExtractValue(d, aty, _, idx) ⇒
+      let fty = match ir_field_type(w, aty, idx) { some(t) ⇒ t none ⇒ CoreType.I32 }
+      [(d, ir_resolve_type(w, fty))]
+    Instr.InsertValue(d, aty, _, _, _) ⇒ [(d, ir_resolve_type(w, aty))]
+    Instr.Splat(d, k, ety, _) ⇒ [(d, CoreType.Vec(k, ir_resolve_type(w, ety)))]
+    Instr.ExtractElement(d, vty, _, _) ⇒
+      let ety = match ir_resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.I32 }
+      [(d, ety)]
+    Instr.InsertElement(d, vty, _, _, _) ⇒ [(d, ir_resolve_type(w, vty))]
+    Instr.Shuffle(d, vty, _, _, mask) ⇒
+      let ety = match ir_resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.I32 }
+      [(d, CoreType.Vec(mask.length, ety))]
+    Instr.Reduce(d, _, vty, _) ⇒
+      let ety = match ir_resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.I32 }
+      [(d, ety)]
+    Instr.Load(d, ty, _, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.LoadMask(d, vty, _, _, _, _) ⇒ [(d, ir_resolve_type(w, vty))]
+    Instr.AtomicLoad(d, _, ty, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.AtomicRmw(d, _, _, ty, _, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.AtomicCmpxchg(do, dok, _, _, ty, _, _, _) ⇒ [(do, ir_resolve_type(w, ty)), (dok, CoreType.I1)]
+    Instr.FhwBin(d, _, ty, _, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.FhwUn(d, _, ty, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.FhwFma(d, ty, _, _, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.FhwCmp(d, _, ty, _, _) ⇒
+      match ir_resolve_type(w, ty) {
+        CoreType.Vec(k, _) ⇒ [(d, CoreType.Vec(k, CoreType.I1))]
+        _ ⇒ [(d, CoreType.I1)]
+      }
+    Instr.FhwCvt(d, _, _, _, dty) ⇒ [(d, ir_resolve_type(w, dty))]
+    Instr.FhwReduceSeq(d, vty, _, _) ⇒
+      let ety = match ir_resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.F32 }
+      [(d, ety)]
+    Instr.FhwReduceTree(d, vty, _) ⇒
+      let ety = match ir_resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.F32 }
+      [(d, ety)]
+    Instr.FhwFastBin(d, _, ty, _, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.FhwFastUn(d, _, ty, _) ⇒ [(d, ir_resolve_type(w, ty))]
+    Instr.FhwFastReduceAdd(d, vty, _) ⇒
+      let ety = match ir_resolve_type(w, vty) { CoreType.Vec(_, e) ⇒ e _ ⇒ CoreType.F32 }
+      [(d, ety)]
+    Instr.ArchOp(d, _, _, _, _, rty, _) ⇒ [(d, ir_resolve_type(w, rty))]
+    Instr.Call(ds, callee, _) ⇒ {
+      var out : List[(String × CoreType)] = []
+      let cd = Map.lookup(fns_map, callee)
+      for i in 0..ds.length {
+        let rt = match cd {
+          some(f) ⇒ if i < f.results.length then ir_resolve_type(w, f.results[i]) else CoreType.I32
+          none ⇒ CoreType.I32
+        }
+        out = out ++ [(ds[i], rt)]
+      }
+      out
+    }
+    _ ⇒ []
+  }
+}
+
+def wgsl_emit_assign_bparams(
+  mut ms : WgslModState,
+  mut fc : WgslFnCtx,
+  ind    : String,
+  bmap   : Map[String, Block],
+  target : String,
+  args   : List[Operand]
+) → String {
+  match Map.lookup(bmap, target) {
+    none ⇒ return ""
+    some(tblk) ⇒ {
+      ; Parallel copy via temps to avoid clobbering swaps like jmp L(%b, %a)
+      var tmps : List[(String × String)] = []
+      var code : String = ""
+      for i in 0..tblk.params.length {
+        if i < args.length {
+          let p = tblk.params[i]
+          if p.ty == CoreType.Ptr {
+            match args[i] {
+              Operand.Local(anm) ⇒ {
+                match Map.lookup(fc.ptrs, anm) {
+                  some(pi) ⇒ { fc.ptrs = Map.insert(fc.ptrs, p.name, pi) }
+                  none ⇒ {}
+                }
+              }
+              _ ⇒ {}
+            }
+          } else {
+            let expr = wgsl_eval_op(mut ms, fc, args[i], p.ty)
+            let tmp = wgsl_fresh_tmp(mut ms, "_arg")
+            code = code ++ ind ++ "let " ++ tmp ++ " = " ++ expr ++ ";\n"
+            tmps = tmps ++ [(wgsl_sanitize_ident("v_", p.name), tmp)]
+          }
+        }
+      }
+      for pair in tmps {
+        let (pvar, tmp) = pair
+        code = code ++ ind ++ pvar ++ " = " ++ tmp ++ ";\n"
+      }
+      return code
+    }
+  }
+}
+
+def wgsl_emit_return(
+  mut ms   : WgslModState,
+  fc       : WgslFnCtx,
+  ind      : String,
+  f        : FnDecl,
+  gm       : GpuShaderMeta,
+  vals     : List[Operand]
+) → String {
+  if fc.is_entry {
+    match gm.stage {
+      ShaderStage.Compute ⇒ return ind ++ "return;\n"
+      _ ⇒ {
+        if gm.outputs.length == 0 {
+          return ind ++ "return;\n"
+        } else if gm.outputs.length == 1 {
+          let oty = gm.outputs[0].ty
+          let expr = if vals.length > 0 then wgsl_eval_op(mut ms, fc, vals[0], oty) else wgsl_zero_val(mut ms, oty)
+          return ind ++ "return " ++ expr ++ ";\n"
+        } else {
+          var args : String = ""
+          for i in 0..gm.outputs.length {
+            if i > 0 { args = args ++ ", " }
+            let oty = gm.outputs[i].ty
+            let e = if i < vals.length then wgsl_eval_op(mut ms, fc, vals[i], oty) else wgsl_zero_val(mut ms, oty)
+            args = args ++ e
+          }
+          return ind ++ "return " ++ ms.stage_out_ty ++ "(" ++ args ++ ");\n"
+        }
+      }
+    }
+  }
+  if f.results.length == 0 {
+    return ind ++ "return;\n"
+  } else if f.results.length == 1 {
+    let expr = if vals.length > 0 then wgsl_eval_op(mut ms, fc, vals[0], f.results[0]) else wgsl_zero_val(mut ms, f.results[0])
+    return ind ++ "return " ++ expr ++ ";\n"
+  } else {
+    let rstruct = match Map.lookup(ms.fn_ret_struct, f.name) { some(s) ⇒ s none ⇒ "Ret_0" }
+    var args : String = ""
+    for i in 0..f.results.length {
+      if i > 0 { args = args ++ ", " }
+      let e = if i < vals.length then wgsl_eval_op(mut ms, fc, vals[i], f.results[i]) else wgsl_zero_val(mut ms, f.results[i])
+      args = args ++ e
+    }
+    return ind ++ "return " ++ rstruct ++ "(" ++ args ++ ");\n"
+  }
+}
+
+def wgsl_default_return(mut ms : WgslModState, is_entry : Bool, f : FnDecl, gm : GpuShaderMeta) → String {
+  if is_entry {
+    match gm.stage {
+      ShaderStage.Compute ⇒ return "  return;\n"
+      _ ⇒ {
+        if gm.outputs.length == 0 {
+          return "  return;\n"
+        } else if gm.outputs.length == 1 {
+          return "  return " ++ wgsl_zero_val(mut ms, gm.outputs[0].ty) ++ ";\n"
+        } else {
+          return "  return " ++ ms.stage_out_ty ++ "();\n"
+        }
+      }
+    }
+  }
+  if f.results.length == 0 then "  return;\n"
+  else if f.results.length == 1 then "  return " ++ wgsl_zero_val(mut ms, f.results[0]) ++ ";\n"
+  else
+    let rstruct = match Map.lookup(ms.fn_ret_struct, f.name) { some(s) ⇒ s none ⇒ "Ret_0" }
+    "  return " ++ rstruct ++ "();\n"
+}
+
+; Try clean direct structured emission (if/else/switch without _bb dispatcher) for acyclic structured CFGs
+def wgsl_try_structured_blk(
+  mut ms      : WgslModState,
+  mut fc      : WgslFnCtx,
+  f           : FnDecl,
+  gm          : GpuShaderMeta,
+  bmap        : Map[String, Block],
+  pdom        : Map[String, Set[String]],
+  fns_map     : Map[String, FnDecl],
+  lbl         : String,
+  stop_lbl    : String,
+  depth       : Nat,
+  fuel        : Nat,
+  mut visited : Set[String]
+) → Option[String]
+  decreases fuel
+{
+  if lbl == stop_lbl { return some("") }
+  if fuel == 0 { return none }
+  if lbl ∈ visited { return none }
+  visited = Set.insert(visited, lbl)
+  let ind = wgsl_indent(depth)
+  match Map.lookup(bmap, lbl) {
+    none ⇒ return none
+    some(b) ⇒ {
+      var code : String = ""
+      for ins in b.instrs {
+        code = code ++ wgsl_emit_instr(mut ms, mut fc, ind, ins, fns_map)
+      }
+      match b.term {
+        Term.Ret(vals) ⇒ {
+          return some(code ++ wgsl_emit_return(mut ms, fc, ind, f, gm, vals))
+        }
+        Term.Unreachable | Term.Trap ⇒ {
+          return some(code ++ wgsl_emit_return(mut ms, fc, ind, f, gm, []))
+        }
+        Term.Become(callee, args) ⇒ {
+          let cname = match Map.lookup(ms.fn_wgsl_names, callee) { some(n) ⇒ n none ⇒ wgsl_sanitize_ident("fn_", callee) }
+          var arg_s : String = ""
+          for arg in args {
+            if arg_s ≠ "" { arg_s = arg_s ++ ", " }
+            arg_s = arg_s ++ wgsl_eval_op(mut ms, fc, arg, CoreType.I32)
+          }
+          if fc.is_entry ∨ f.results.length == 0 {
+            return some(code ++ ind ++ cname ++ "(" ++ arg_s ++ ");\n" ++ ind ++ "return;\n")
+          }
+          return some(code ++ ind ++ "return " ++ cname ++ "(" ++ arg_s ++ ");\n")
+        }
+        Term.Jmp(tgt, args) ⇒ {
+          code = code ++ wgsl_emit_assign_bparams(mut ms, mut fc, ind, bmap, tgt, args)
+          if tgt == stop_lbl {
+            return some(code)
+          }
+          match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, tgt, stop_lbl, depth, fuel - 1, mut visited) {
+            some(rest) ⇒ return some(code ++ rest)
+            none ⇒ return none
+          }
+        }
+        Term.Br(cond, tl, ta, fl, fa) ⇒ {
+          let c_expr = wgsl_eval_op(mut ms, fc, cond, CoreType.I1)
+          let merge_lbl = match wgsl_find_ipdom(lbl, f.blocks, pdom) {
+            some(m) ⇒ m
+            none ⇒ stop_lbl
+          }
+          let inner_ind = wgsl_indent(depth + 1)
+          let t_assign = wgsl_emit_assign_bparams(mut ms, mut fc, inner_ind, bmap, tl, ta)
+          let t_body = match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, tl, merge_lbl, depth + 1, fuel - 1, mut visited) {
+            some(s) ⇒ s
+            none ⇒ { return none }
+          }
+          let f_assign = wgsl_emit_assign_bparams(mut ms, mut fc, inner_ind, bmap, fl, fa)
+          let f_body = match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, fl, merge_lbl, depth + 1, fuel - 1, mut visited) {
+            some(s) ⇒ s
+            none ⇒ { return none }
+          }
+          code = code ++ ind ++ "if (" ++ c_expr ++ ") {\n" ++ t_assign ++ t_body ++ ind ++ "} else {\n" ++ f_assign ++ f_body ++ ind ++ "}\n"
+          if merge_lbl == stop_lbl {
+            return some(code)
+          }
+          match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, merge_lbl, stop_lbl, depth, fuel - 1, mut visited) {
+            some(rest) ⇒ return some(code ++ rest)
+            none ⇒ return none
+          }
+        }
+        Term.Switch(sty, sc, dl, da, cases) ⇒ {
+          let sc_expr = wgsl_eval_op(mut ms, fc, sc, sty)
+          let merge_lbl = match wgsl_find_ipdom(lbl, f.blocks, pdom) {
+            some(m) ⇒ m
+            none ⇒ stop_lbl
+          }
+          let case_ind = wgsl_indent(depth + 1)
+          let body_ind = wgsl_indent(depth + 2)
+          var sw_body : String = ""
+          for cs in cases {
+            let ca = wgsl_emit_assign_bparams(mut ms, mut fc, body_ind, bmap, cs.target, cs.args)
+            let cb = match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, cs.target, merge_lbl, depth + 2, fuel - 1, mut visited) {
+              some(s) ⇒ s
+              none ⇒ { return none }
+            }
+            sw_body = sw_body ++ case_ind ++ "case " ++ wgsl_u32_lit(cs.lit_val) ++ ": {\n" ++ ca ++ cb ++ case_ind ++ "}\n"
+          }
+          let d_assign = wgsl_emit_assign_bparams(mut ms, mut fc, body_ind, bmap, dl, da)
+          let d_body = match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, dl, merge_lbl, depth + 2, fuel - 1, mut visited) {
+            some(s) ⇒ s
+            none ⇒ { return none }
+          }
+          sw_body = sw_body ++ case_ind ++ "default: {\n" ++ d_assign ++ d_body ++ case_ind ++ "}\n"
+          code = code ++ ind ++ "switch (" ++ sc_expr ++ ") {\n" ++ sw_body ++ ind ++ "}\n"
+          if merge_lbl == stop_lbl {
+            return some(code)
+          }
+          match wgsl_try_structured_blk(mut ms, mut fc, f, gm, bmap, pdom, fns_map, merge_lbl, stop_lbl, depth, fuel - 1, mut visited) {
+            some(rest) ⇒ return some(code ++ rest)
+            none ⇒ return none
+          }
+        }
+      }
+    }
+  }
+}
+
+def wgsl_emit_function(
+  mut ms       : WgslModState,
+  f            : FnDecl,
+  is_entry     : Bool,
+  gm           : GpuShaderMeta,
+  entry_ptrs   : Map[String, WgslPtrInfo],
+  fns_map      : Map[String, FnDecl]
+) → Nat {
+  let w = ms.w
+
+  ; Compute function header & parameter bindings
+  var ssa_vars = Map.empty[String, String]
+  var sig_params : String = ""
+  if is_entry {
+    for p in f.params {
+      if p.ty ≠ CoreType.Ptr {
+        var found_io : Option[GpuStageIO] = none
+        for io in gm.inputs {
+          if wgsl_names_match(io.name, p.name) {
+            found_io = some(io)
+          }
+        }
+        let vnm = wgsl_sanitize_ident("in_", p.name)
+        ssa_vars = Map.insert(ssa_vars, p.name, vnm)
+        match found_io {
+          some(io) ⇒ {
+            if sig_params ≠ "" { sig_params = sig_params ++ ", " }
+            let attr = wgsl_builtin_attr(io.builtin)
+            let tstr = wgsl_type_str(mut ms, io.ty)
+            sig_params = sig_params ++ attr ++ " " ++ vnm ++ " : " ++ tstr
+          }
+          none ⇒ {}
+        }
+      }
+    }
+    ; Include any gm.inputs not already listed in f.params
+    for io in gm.inputs {
+      var matched : Bool = false
+      for p in f.params {
+        if wgsl_names_match(io.name, p.name) { matched = true }
+      }
+      if ¬matched {
+        let vnm = wgsl_sanitize_ident("in_", io.name)
+        ssa_vars = Map.insert(ssa_vars, io.name, vnm)
+        if sig_params ≠ "" { sig_params = sig_params ++ ", " }
+        sig_params = sig_params ++ wgsl_builtin_attr(io.builtin) ++ " " ++ vnm ++ " : " ++ wgsl_type_str(mut ms, io.ty)
+      }
+    }
+  } else {
+    for p in f.params {
+      if p.ty ≠ CoreType.Ptr {
+        let vnm = wgsl_sanitize_ident("v_", p.name)
+        ssa_vars = Map.insert(ssa_vars, p.name, vnm)
+        if sig_params ≠ "" { sig_params = sig_params ++ ", " }
+        sig_params = sig_params ++ vnm ++ " : " ++ wgsl_type_str(mut ms, p.ty)
+      }
+    }
+  }
+
+  var fn_hdr : String = ""
+  if is_entry {
+    match gm.stage {
+      ShaderStage.Compute ⇒ {
+        let wx = ir_max_nat(1, gm.workgroup_x)
+        let wy = ir_max_nat(1, gm.workgroup_y)
+        let wz = ir_max_nat(1, gm.workgroup_z)
+        fn_hdr = "@compute @workgroup_size(" ++ ir_nat_to_string(wx) ++ ", " ++ ir_nat_to_string(wy) ++ ", " ++ ir_nat_to_string(wz) ++ ")\n"
+        fn_hdr = fn_hdr ++ "fn main(" ++ sig_params ++ ") {\n"
+      }
+      ShaderStage.Vertex ⇒ {
+        fn_hdr = "@vertex\nfn main(" ++ sig_params ++ ")"
+        if gm.outputs.length == 1 {
+          let attr = wgsl_builtin_attr(gm.outputs[0].builtin)
+          let tstr = wgsl_type_str(mut ms, gm.outputs[0].ty)
+          fn_hdr = fn_hdr ++ " -> " ++ attr ++ " " ++ tstr
+        } else if gm.outputs.length > 1 {
+          fn_hdr = fn_hdr ++ " -> " ++ ms.stage_out_ty
+        }
+        fn_hdr = fn_hdr ++ " {\n"
+      }
+      ShaderStage.Fragment ⇒ {
+        fn_hdr = "@fragment\nfn main(" ++ sig_params ++ ")"
+        if gm.outputs.length == 1 {
+          let attr = wgsl_builtin_attr(gm.outputs[0].builtin)
+          let tstr = wgsl_type_str(mut ms, gm.outputs[0].ty)
+          fn_hdr = fn_hdr ++ " -> " ++ attr ++ " " ++ tstr
+        } else if gm.outputs.length > 1 {
+          fn_hdr = fn_hdr ++ " -> " ++ ms.stage_out_ty
+        }
+        fn_hdr = fn_hdr ++ " {\n"
+      }
+    }
+  } else {
+    let fn_wname = match Map.lookup(ms.fn_wgsl_names, f.name) {
+      some(n) ⇒ n
+      none ⇒ wgsl_sanitize_ident("fn_", f.name)
+    }
+    var ret_sig : String = ""
+    if f.results.length == 1 {
+      ret_sig = " -> " ++ wgsl_type_str(mut ms, f.results[0])
+    } else if f.results.length > 1 {
+      let rsnm = match Map.lookup(ms.fn_ret_struct, f.name) { some(s) ⇒ s none ⇒ "Ret_0" }
+      ret_sig = " -> " ++ rsnm
+    }
+    fn_hdr = "fn " ++ fn_wname ++ "(" ++ sig_params ++ ")" ++ ret_sig ++ " {\n"
+  }
+
+  ; Determine cross-block SSA variables & block parameters that must be hoisted as `var`
+  var def_blk = Map.empty[String, String]
+  var def_ty = Map.empty[String, CoreType]
+  var hoisted = Set.empty[String]
+  var hoisted_list : List[(String × CoreType)] = []
+
+  for b in f.blocks {
+    for bp in b.params {
+      if bp.ty ≠ CoreType.Ptr {
+        if ¬(bp.name ∈ hoisted) {
+          hoisted = Set.insert(hoisted, bp.name)
+          hoisted_list = hoisted_list ++ [(bp.name, ir_resolve_type(w, bp.ty))]
+          ssa_vars = Map.insert(ssa_vars, bp.name, wgsl_sanitize_ident("v_", bp.name))
+        }
+      }
+    }
+    for ins in b.instrs {
+      for pair in wgsl_instr_res_types(w, ins, fns_map) {
+        let (d, dt) = pair
+        def_blk = Map.insert(def_blk, d, b.label)
+        def_ty = Map.insert(def_ty, d, dt)
+      }
+    }
+  }
+
+  if f.blocks.length > 1 {
+    for b in f.blocks {
+      for ins in b.instrs {
+        for op in ir_instr_operands(ins) {
+          match op {
+            Operand.Local(nm) ⇒ {
+              match Map.lookup(def_blk, nm) {
+                some(dblk) ⇒ {
+                  if dblk ≠ b.label ∧ ¬(nm ∈ hoisted) {
+                    hoisted = Set.insert(hoisted, nm)
+                    let dt = match Map.lookup(def_ty, nm) { some(t) ⇒ t none ⇒ CoreType.I32 }
+                    hoisted_list = hoisted_list ++ [(nm, dt)]
+                    ssa_vars = Map.insert(ssa_vars, nm, wgsl_sanitize_ident("v_", nm))
+                  }
+                }
+                none ⇒ {}
+              }
+            }
+            _ ⇒ {}
+          }
+        }
+      }
+      for op in ir_term_operands(b.term) {
+        match op {
+          Operand.Local(nm) ⇒ {
+            match Map.lookup(def_blk, nm) {
+              some(dblk) ⇒ {
+                if dblk ≠ b.label ∧ ¬(nm ∈ hoisted) {
+                  hoisted = Set.insert(hoisted, nm)
+                  let dt = match Map.lookup(def_ty, nm) { some(t) ⇒ t none ⇒ CoreType.I32 }
+                  hoisted_list = hoisted_list ++ [(nm, dt)]
+                  ssa_vars = Map.insert(ssa_vars, nm, wgsl_sanitize_ident("v_", nm))
+                }
+              }
+              none ⇒ {}
+            }
+          }
+          _ ⇒ {}
+        }
+      }
+    }
+  }
+
+  var init_decls : String = ""
+  for item in hoisted_list {
+    let (nm, ty) = item
+    let vnm = wgsl_sanitize_ident("v_", nm)
+    let tstr = wgsl_type_str(mut ms, ty)
+    let zv = wgsl_zero_val(mut ms, ty)
+    init_decls = init_decls ++ "  var " ++ vnm ++ " : " ++ tstr ++ " = " ++ zv ++ ";\n"
+  }
+
+  var bmap = Map.empty[String, Block]
+  var lbl_idx = Map.empty[String, Nat]
+  for i in 0..f.blocks.length {
+    bmap = Map.insert(bmap, f.blocks[i].label, f.blocks[i])
+    lbl_idx = Map.insert(lbl_idx, f.blocks[i].label, i)
+  }
+
+  var fc = WgslFnCtx {
+    is_entry     := is_entry,
+    fn_name      := f.name,
+    ssa_vars     := ssa_vars,
+    hoisted_ssas := hoisted,
+    ptrs         := entry_ptrs,
+    var_decls    := init_decls
+  }
+
+  ; Case 1: single-block function — direct emission
+  if f.blocks.length == 1 {
+    let b = f.blocks[0]
+    var body : String = ""
+    for ins in b.instrs {
+      body = body ++ wgsl_emit_instr(mut ms, mut fc, "  ", ins, fns_map)
+    }
+    match b.term {
+      Term.Ret(vals) ⇒ { body = body ++ wgsl_emit_return(mut ms, fc, "  ", f, gm, vals) }
+      Term.Become(callee, args) ⇒ {
+        let cname = match Map.lookup(ms.fn_wgsl_names, callee) { some(n) ⇒ n none ⇒ wgsl_sanitize_ident("fn_", callee) }
+        var arg_s : String = ""
+        for arg in args {
+          if arg_s ≠ "" { arg_s = arg_s ++ ", " }
+          arg_s = arg_s ++ wgsl_eval_op(mut ms, fc, arg, CoreType.I32)
+        }
+        if is_entry ∨ f.results.length == 0 {
+          body = body ++ "  " ++ cname ++ "(" ++ arg_s ++ ");\n  return;\n"
+        } else {
+          body = body ++ "  return " ++ cname ++ "(" ++ arg_s ++ ");\n"
+        }
+      }
+      _ ⇒ { body = body ++ wgsl_default_return(mut ms, is_entry, f, gm) }
+    }
+    ms.fn_decls = ms.fn_decls ++ fn_hdr ++ fc.var_decls ++ body ++ "}\n\n"
+    return 0
+  }
+
+  ; Case 2: try clean structured control-flow emission for acyclic if/else/switch CFGs
+  let pdom = wgsl_compute_postdoms(f.blocks)
+  var vis = Set.empty[String]
+  var fc_try = fc
+  let struct_res = wgsl_try_structured_blk(
+    mut ms, mut fc_try, f, gm, bmap, pdom, fns_map,
+    f.blocks[0].label, "", 1, f.blocks.length * 4 + 4, mut vis
+  )
+  match struct_res {
+    some(sbody) ⇒ {
+      ms.fn_decls = ms.fn_decls ++ fn_hdr ++ fc_try.var_decls ++ sbody ++ "}\n\n"
+      return 0
+    }
+    none ⇒ {}
+  }
+
+  ; Case 3: reducible structured loop + switch block dispatcher (handles all loops & multi-exit reducible CFGs)
+  var disp_body : String = "  var _bb : u32 = 0u;\n  loop {\n    switch (_bb) {\n"
+  for bi in 0..f.blocks.length {
+    let b = f.blocks[bi]
+    disp_body = disp_body ++ "      case " ++ ir_nat_to_string(bi) ++ "u: {\n"
+    for ins in b.instrs {
+      disp_body = disp_body ++ wgsl_emit_instr(mut ms, mut fc, "        ", ins, fns_map)
+    }
+    match b.term {
+      Term.Jmp(tgt, args) ⇒ {
+        disp_body = disp_body ++ wgsl_emit_assign_bparams(mut ms, mut fc, "        ", bmap, tgt, args)
+        let tidx = match Map.lookup(lbl_idx, tgt) { some(k) ⇒ k none ⇒ 0 }
+        disp_body = disp_body ++ "        _bb = " ++ ir_nat_to_string(tidx) ++ "u;\n"
+      }
+      Term.Br(cond, tl, ta, fl, fa) ⇒ {
+        let c_expr = wgsl_eval_op(mut ms, fc, cond, CoreType.I1)
+        let t_idx = match Map.lookup(lbl_idx, tl) { some(k) ⇒ k none ⇒ 0 }
+        let f_idx = match Map.lookup(lbl_idx, fl) { some(k) ⇒ k none ⇒ 0 }
+        let t_asgn = wgsl_emit_assign_bparams(mut ms, mut fc, "          ", bmap, tl, ta)
+        let f_asgn = wgsl_emit_assign_bparams(mut ms, mut fc, "          ", bmap, fl, fa)
+        disp_body = disp_body ++
+          "        if (" ++ c_expr ++ ") {\n" ++ t_asgn ++ "          _bb = " ++ ir_nat_to_string(t_idx) ++ "u;\n" ++
+          "        } else {\n" ++ f_asgn ++ "          _bb = " ++ ir_nat_to_string(f_idx) ++ "u;\n        }\n"
+      }
+      Term.Switch(sty, sc, dl, da, cases) ⇒ {
+        let sc_expr = wgsl_eval_op(mut ms, fc, sc, sty)
+        disp_body = disp_body ++ "        switch (" ++ sc_expr ++ ") {\n"
+        for cs in cases {
+          let c_idx = match Map.lookup(lbl_idx, cs.target) { some(k) ⇒ k none ⇒ 0 }
+          let c_asgn = wgsl_emit_assign_bparams(mut ms, mut fc, "            ", bmap, cs.target, cs.args)
+          disp_body = disp_body ++ "          case " ++ wgsl_u32_lit(cs.lit_val) ++ ": {\n" ++ c_asgn ++ "            _bb = " ++ ir_nat_to_string(c_idx) ++ "u;\n          }\n"
+        }
+        let d_idx = match Map.lookup(lbl_idx, dl) { some(k) ⇒ k none ⇒ 0 }
+        let d_asgn = wgsl_emit_assign_bparams(mut ms, mut fc, "            ", bmap, dl, da)
+        disp_body = disp_body ++ "          default: {\n" ++ d_asgn ++ "            _bb = " ++ ir_nat_to_string(d_idx) ++ "u;\n          }\n        }\n"
+      }
+      Term.Ret(vals) ⇒ {
+        disp_body = disp_body ++ wgsl_emit_return(mut ms, fc, "        ", f, gm, vals)
+      }
+      Term.Become(callee, args) ⇒ {
+        let cname = match Map.lookup(ms.fn_wgsl_names, callee) { some(n) ⇒ n none ⇒ wgsl_sanitize_ident("fn_", callee) }
+        var arg_s : String = ""
+        for arg in args {
+          if arg_s ≠ "" { arg_s = arg_s ++ ", " }
+          arg_s = arg_s ++ wgsl_eval_op(mut ms, fc, arg, CoreType.I32)
+        }
+        if is_entry ∨ f.results.length == 0 {
+          disp_body = disp_body ++ "        " ++ cname ++ "(" ++ arg_s ++ ");\n        return;\n"
+        } else {
+          disp_body = disp_body ++ "        return " ++ cname ++ "(" ++ arg_s ++ ");\n"
+        }
+      }
+      Term.Unreachable | Term.Trap ⇒ {
+        disp_body = disp_body ++ "        break;\n"
+      }
+    }
+    disp_body = disp_body ++ "      }\n"
+  }
+  disp_body = disp_body ++ "      default: { break; }\n    }\n  }\n" ++ wgsl_default_return(mut ms, is_entry, f, gm)
+  ms.fn_decls = ms.fn_decls ++ fn_hdr ++ fc.var_decls ++ disp_body ++ "}\n\n"
+  return 0
+}
+
+; ============================================================================
+; 10. Top-Level WGSL UTF-8 Module Emission Entrypoint
+; ============================================================================
+
+def emit_wgsl(m : IrModule, opts : BuildOpts) → CompileResult {
+  match wgsl_validate_module(m, opts) {
+    WgslValidOutcome.Err(msg) ⇒ return CompileResult.Err(msg)
+    WgslValidOutcome.Ok(vinfo) ⇒ {
+      let w = opts.ptr_width
+      let gm = vinfo.gpu_meta
+
+      var ms = WgslModState {
+        w             := w,
+        next_struct   := 0,
+        next_tmp      := 0,
+        struct_names  := Map.empty[CoreType, String],
+        struct_decls  := "",
+        global_decls  := "",
+        fn_decls      := "",
+        fn_wgsl_names := Map.empty[String, String],
+        fn_ret_struct := Map.empty[String, String],
+        global_ptrs   := Map.empty[String, WgslPtrInfo],
+        stage_out_ty  := ""
+      }
+
+      ; 1. Register WGSL helper function names & multi-return structs
+      for nm in vinfo.topo_fns {
+        if nm ≠ vinfo.entry_name {
+          let wnm = wgsl_sanitize_ident("fn_", nm)
+          ms.fn_wgsl_names = Map.insert(ms.fn_wgsl_names, nm, wnm)
+          match Map.lookup(vinfo.folded_fns, nm) {
+            some(fn_d) ⇒ {
+              if fn_d.results.length > 1 {
+                let rsnm = "Ret_" ++ wgsl_strip_sigil(wnm)
+                ms.fn_ret_struct = Map.insert(ms.fn_ret_struct, nm, rsnm)
+                var body : String = ""
+                for i in 0..fn_d.results.length {
+                  let rt = wgsl_type_str(mut ms, fn_d.results[i])
+                  body = body ++ "  r" ++ ir_nat_to_string(i) ++ " : " ++ rt ++ ",\n"
+                }
+                ms.struct_decls = ms.struct_decls ++ "struct " ++ rsnm ++ " {\n" ++ body ++ "};\n\n"
+              }
+            }
+            none ⇒ {}
+          }
+        }
+      }
+
+      ; 2. Emit StageOut struct when Vertex/Fragment has >1 output
+      match gm.stage {
+        ShaderStage.Compute ⇒ {}
+        _ ⇒ {
+          if gm.outputs.length > 1 {
+            ms.stage_out_ty = "StageOut"
+            var obody : String = ""
+            for i in 0..gm.outputs.length {
+              let io = gm.outputs[i]
+              let attr = wgsl_builtin_attr(io.builtin)
+              let tstr = wgsl_type_str(mut ms, io.ty)
+              obody = obody ++ "  " ++ attr ++ " o" ++ ir_nat_to_string(i) ++ " : " ++ tstr ++ ",\n"
+            }
+            ms.struct_decls = ms.struct_decls ++ "struct StageOut {\n" ++ obody ++ "};\n\n"
+          }
+        }
+      }
+
+      ; 3. Emit module-level private constants for referenced CoreProgram globals
+      for g in m.prog.globals {
+        var is_used : Bool = false
+        for nm in vinfo.topo_fns {
+          match Map.lookup(vinfo.folded_fns, nm) {
+            some(fn_d) ⇒ {
+              for b in fn_d.blocks {
+                for ins in b.instrs {
+                  match ins {
+                    Instr.Addr(_, sym) ⇒ { if sym == g.name { is_used = true } }
+                    _ ⇒ {}
+                  }
+                }
+              }
+            }
+            none ⇒ {}
+          }
+        }
+        if is_used {
+          let rty = ir_resolve_type(w, g.ty)
+          let gnm = wgsl_sanitize_ident("c_", g.name)
+          let tstr = wgsl_type_str(mut ms, rty)
+          let init_e = wgsl_emit_val(mut ms, rty, g.init_val)
+          ms.global_decls = ms.global_decls ++ "var<private> " ++ gnm ++ " : " ++ tstr ++ " = " ++ init_e ++ ";\n"
+          ms.global_ptrs = Map.insert(ms.global_ptrs, g.name, WgslPtrInfo {
+            base_expr     := gnm,
+            is_packed_uni := false,
+            is_rt_arr     := false,
+            is_atomic     := false,
+            base_ty       := rty,
+            cur_ty        := rty,
+            steps         := []
+          })
+        }
+      }
+
+      ; 4. Emit @group(S) @binding(B) uniform & storage declarations (with §7.3 16-byte uniform packing!)
+      let entry_fn = match Map.lookup(vinfo.folded_fns, vinfo.entry_name) {
+        some(f) ⇒ f
+        none ⇒ { return CompileResult.Err("internal error: missing entry function") }
+      }
+      var entry_ptrs = Map.empty[String, WgslPtrInfo]
+
+      for gb in gm.bindings {
+        let rty = ir_resolve_type(w, gb.val_ty)
+        let bnm = wgsl_sanitize_ident("b_", gb.param_name)
+        let is_packed_uni = match gb.kind {
+          GpuBindingKind.Uniform ⇒ wgsl_needs_uniform_packing(w, rty)
+          _ ⇒ false
+        }
+        let is_rt_arr = gb.param_name ∈ vinfo.runtime_arrs
+        let is_atomic = ("param:" ++ wgsl_strip_sigil(gb.param_name)) ∈ vinfo.atomic_bindings
+        let attr = "@group(" ++ ir_nat_to_string(gb.set_idx) ++ ") @binding(" ++ ir_nat_to_string(gb.binding) ++ ") "
+
+        match gb.kind {
+          GpuBindingKind.Uniform ⇒ {
+            if is_packed_uni {
+              let k = wgsl_uniform_vec4_count(w, rty)
+              ms.global_decls = ms.global_decls ++ attr ++ "var<uniform> " ++ bnm ++ " : array<vec4<u32>, " ++ ir_nat_to_string(k) ++ ">;\n"
+            } else {
+              let tstr = wgsl_type_str(mut ms, rty)
+              ms.global_decls = ms.global_decls ++ attr ++ "var<uniform> " ++ bnm ++ " : " ++ tstr ++ ";\n"
+            }
+          }
+          GpuBindingKind.ReadStorage ⇒ {
+            let tstr = if is_rt_arr
+              then "array<" ++ wgsl_type_str(mut ms, rty) ++ ">"
+              else wgsl_type_str(mut ms, rty)
+            ms.global_decls = ms.global_decls ++ attr ++ "var<storage, read> " ++ bnm ++ " : " ++ tstr ++ ";\n"
+          }
+          GpuBindingKind.Storage ⇒ {
+            let tstr = if is_atomic then
+                if is_rt_arr then "array<atomic<u32>>"
+                else match rty {
+                  CoreType.Array(n, _) ⇒ "array<atomic<u32>, " ++ ir_nat_to_string(n) ++ ">"
+                  _ ⇒ "atomic<u32>"
+                }
+              else if is_rt_arr then "array<" ++ wgsl_type_str(mut ms, rty) ++ ">"
+              else wgsl_type_str(mut ms, rty)
+            ms.global_decls = ms.global_decls ++ attr ++ "var<storage, read_write> " ++ bnm ++ " : " ++ tstr ++ ";\n"
+          }
+          GpuBindingKind.PushConstant ⇒ {}
+        }
+
+        let pinfo = WgslPtrInfo {
+          base_expr     := bnm,
+          is_packed_uni := is_packed_uni,
+          is_rt_arr     := is_rt_arr,
+          is_atomic     := is_atomic,
+          base_ty       := rty,
+          cur_ty        := rty,
+          steps         := []
+        }
+        entry_ptrs = Map.insert(entry_ptrs, gb.param_name, pinfo)
+        for ep in entry_fn.params {
+          if wgsl_names_match(ep.name, gb.param_name) {
+            entry_ptrs = Map.insert(entry_ptrs, ep.name, pinfo)
+          }
+        }
+      }
+
+      ; 5. Emit helper functions in bottom-up topological order, then entry point `main`
+      for nm in vinfo.topo_fns {
+        match Map.lookup(vinfo.folded_fns, nm) {
+          some(f) ⇒ {
+            let is_ep = nm == vinfo.entry_name
+            let _ = wgsl_emit_function(
+              mut ms,
+              f,
+              is_ep,
+              gm,
+              if is_ep then entry_ptrs else Map.empty[String, WgslPtrInfo],
+              vinfo.folded_fns
+            )
+          }
+          none ⇒ {}
+        }
+      }
+
+      var full_src : String = ""
+      if ms.struct_decls ≠ "" {
+        full_src = full_src ++ ms.struct_decls
+      }
+      if ms.global_decls ≠ "" {
+        full_src = full_src ++ ms.global_decls ++ "\n"
+      }
+      full_src = full_src ++ ms.fn_decls
+
+      return CompileResult.Ok(String.toBytes(full_src), ["gpu_subset_check", "emit_wgsl"])
+    }
+  }
+}
