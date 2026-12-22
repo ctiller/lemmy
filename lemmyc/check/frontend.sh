@@ -553,6 +553,94 @@ def fe_run_suite(
   match fe_expect_cic_ok("cic_chain", "theorem b_t() : 2 + 3 == 5 by auto\ntheorem c_t() : 2 + 3 == 5 by { apply_spec b_t }\n") { some(e) ⇒ return e, none ⇒ { } }
   match fe_expect_cic_ok("cic_def", "def dbl(x : Nat) → Nat { x + x }\ntheorem d_t(x : Nat) : dbl(x) == x + x by { simp [dbl] }\n") { some(e) ⇒ return e, none ⇒ { } }
 
+  ; --- 6j. Round-2 soundness regressions (all 5 #68 classes + positive Int/Exists/Opaque CIC) ---
+  ; E1 & E2: Nat theorem applied to Int via exact / apply_spec / bare apply_spec
+  match fe_expect_prover_reject("int_as_nat_exact",
+    "theorem nat_ge0(n : Nat) : n ≥ 0 by { omega }\n" ++
+    "theorem int_ge0(x : Int) : x ≥ 0 by { exact nat_ge0(x) }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("int_as_nat_apply_spec",
+    "theorem nat_ge0(n : Nat) : n ≥ 0 by { omega }\n" ++
+    "theorem int_ge0(x : Int) : x ≥ 0 by { apply_spec nat_ge0(x) }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("int_as_nat_bare_apply_spec",
+    "theorem nat_ge0(n : Nat) : n ≥ 0 by { omega }\n" ++
+    "theorem int_ge0(x : Int) : x ≥ 0 by { apply_spec nat_ge0 }\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; E3: User-defined `def u` / `opaque def u` / `u(x : Int)` must NEVER be hijacked as non-negative Nat
+  match fe_expect_prover_reject("user_def_u",
+    "def u(x : Int) → Int { 0 - 1 }\n" ++
+    "theorem u_ge0(x : Int) : u(x) ≥ 0 by { omega }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("opaque_def_u",
+    "opaque def u(x : Int) → Int { 0 - 1 }\n" ++
+    "theorem u_ge0(x : Int) : u(x) ≥ 0 by { omega }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("u_on_int",
+    "theorem u_int_ge0(x : Int) : u(x) ≥ 0 by { omega }\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; E4: Unchecked Prop parameter (`exfalso(0)`) rejected even under sorry-taint
+  match fe_expect_prover_reject("exfalso_zero",
+    "theorem exfalso(h : False) : 0 == 1 by { exact False.elim(h) }\n" ++
+    "theorem boom() : 0 == 1 by { exact exfalso(0) }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("exfalso_zero_tainted",
+    "theorem s_dep() : 0 == 0 by { sorry(\"taint\") }\n" ++
+    "theorem exfalso(h : False) : 0 == 1 by { exact False.elim(h) }\n" ++
+    "theorem boom() : 0 == 1 by {\n  have _ : 0 == 0 by exact s_dep\n  exact exfalso(0)\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; E5: `induction` must generalize dependent hypotheses + not fabricate `x == x + 1` on binder shadowing
+  match fe_expect_prover_reject("ind_dep_hyp",
+    "theorem ind_boom(x : Nat) : (x == 1) → (0 == 1) by {\n" ++
+    "  intro h\n" ++
+    "  induction x {\n" ++
+    "    zero ⇒ { omega }\n" ++
+    "    succ(k) ⇒ { exact ih }\n" ++
+    "  }\n" ++
+    "}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("ind_dep_hyp_tainted",
+    "theorem s_dep() : 0 == 0 by { sorry(\"taint\") }\n" ++
+    "theorem ind_boom(x : Nat) : (x == 1) → (0 == 1) by {\n" ++
+    "  have _ : 0 == 0 by exact s_dep\n" ++
+    "  intro h\n" ++
+    "  induction x {\n" ++
+    "    zero ⇒ { omega }\n" ++
+    "    succ(k) ⇒ { exact ih }\n" ++
+    "  }\n" ++
+    "}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("cases_shadow",
+    "theorem sh_boom(x : Nat) : (x == 0) ∨ (0 == 1) by {\n" ++
+    "  cases x {\n" ++
+    "    zero ⇒ { omega }\n" ++
+    "    succ(x) ⇒ { omega }\n" ++
+    "  }\n" ++
+    "}\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; E6 & E7: `use` witness must match existential binder type (reject `-1 : Nat` and `0 : False`)
+  match fe_expect_prover_reject("use_neg_nat",
+    "theorem neg_nat_ex() : ∃ (n : Nat), n < 0 by {\n  use -1\n  omega\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("use_neg_nat_tainted",
+    "theorem s_dep() : 0 == 0 by { sorry(\"taint\") }\n" ++
+    "theorem neg_nat_ex() : ∃ (n : Nat), n < 0 by {\n  have _ : 0 == 0 by exact s_dep\n  use -1\n  omega\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("use_zero_false",
+    "theorem false_ex() : ∃ (h : False), 0 == 0 by {\n  use 0\n  exact rfl\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_prover_reject("use_zero_false_tainted",
+    "theorem s_dep() : 0 == 0 by { sorry(\"taint\") }\n" ++
+    "theorem false_ex() : ∃ (h : False), 0 == 0 by {\n  have _ : 0 == 0 by exact s_dep\n  use 0\n  exact rfl\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  ; Positive real-`lemmyk` CIC proofs for Int, Exists, False.elim, and opaque user types
+  match fe_expect_cic_ok("cic_int_trans",
+    "theorem int_tr(a : Int, b : Int, c : Int) : a ≤ b → b ≤ c → a ≤ c by {\n" ++
+    "  intro h1 h2\n" ++
+    "  calc {\n" ++
+    "    a ≤ b by exact h1\n" ++
+    "    _ ≤ c by exact h2\n" ++
+    "  }\n" ++
+    "}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_int_sub_neg",
+    "theorem int_neg() : (0 - 1) < 0 by { omega }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_int_lit_neg",
+    "theorem int_neg2() : -1 < 0 by { omega }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_exists_nat",
+    "theorem ex_n() : ∃ (n : Nat), n == 0 by {\n  use 0\n  exact rfl\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_exists_int",
+    "theorem ex_i() : ∃ (x : Int), x < 0 by {\n  use -1\n  omega\n}\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_exfalso_ok",
+    "theorem ef(h : False) : 0 == 1 by { exact False.elim(h) }\n") { some(e) ⇒ return e, none ⇒ { } }
+  match fe_expect_cic_ok("cic_opaque_ty",
+    "type OpaqueTok { v : Nat }\n" ++
+    "theorem oq_eq(a : OpaqueTok) : a == a by { exact rfl }\n") { some(e) ⇒ return e, none ⇒ { } }
+
   "ALL_FRONTEND_TESTS_PASS"
 }
 LEMMY_EOF

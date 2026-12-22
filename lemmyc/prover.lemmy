@@ -381,12 +381,34 @@ def prv_is_prop_like_term(t : AstTerm, ctx_binders : List[(String × AstTerm)]) 
   }
 }
 
-def prv_init_named_hyps(ctx_binders : List[(String × AstTerm)]) → (Map[String, AstTerm] × List[AstTerm]) {
-  var nh = Map.empty[String, AstTerm]
+def prv_nh_lookup(nh : List[(String × AstTerm)], nm : String) → Option[AstTerm] {
+  var res : Option[AstTerm] = none
+  for pair in nh {
+    if pair.1 == nm {
+      res = some(pair.2)
+    }
+  }
+  res
+}
+
+def prv_nh_insert(nh : List[(String × AstTerm)], nm : String, ty : AstTerm) → List[(String × AstTerm)] {
+  nh ++ [(nm, ty)]
+}
+
+def prv_nh_subst(nh : List[(String × AstTerm)], subs : Map[String, AstTerm]) → List[(String × AstTerm)] {
+  var out : List[(String × AstTerm)] = []
+  for pair in nh {
+    out = out ++ [(pair.1, prv_subst_term(pair.2, subs, 16))]
+  }
+  out
+}
+
+def prv_init_named_hyps(ctx_binders : List[(String × AstTerm)]) → (List[(String × AstTerm)] × List[AstTerm]) {
+  var nh : List[(String × AstTerm)] = []
   var extra : List[AstTerm] = []
   for pair in ctx_binders {
     if prv_is_prop_like_term(pair.2, ctx_binders) {
-      nh = Map.insert(nh, pair.1, pair.2)
+      nh = prv_nh_insert(nh, pair.1, pair.2)
       extra = extra ++ [pair.2]
     }
   }
@@ -833,7 +855,37 @@ def prv_is_non_int_ty(ty : AstTerm) → Bool {
   k == "Bool" ∨ k == "Prop" ∨ k == "Rat" ∨ k == "f32" ∨ k == "f64" ∨ k == "String" ∨ k == "Unit" ∨ k == "Res"
 }
 
-def prv_term_has_nat_var(ctx_binders : List[(String × AstTerm)], t : AstTerm, fuel : Nat) → Bool
+def prv_is_builtin_u_call(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  arg         : AstTerm
+) → Bool {
+  ; Never hijack a user-defined `def u(...)`!
+  match Map.lookup(env.defs, "u") {
+    some(_) ⇒ return false
+    none    ⇒ { }
+  }
+  let ak = prv_term_key(arg, 8)
+  match prv_lookup_ctx_ty(ctx_binders, ak) {
+    some(ty) ⇒
+      match prv_bv_width_of_ty(ty, env.ptr_width) {
+        some(_) ⇒ true
+        none    ⇒ false
+      }
+    none ⇒
+      match arg {
+        AstTerm.Ssa(_, _) ⇒ true
+        _                 ⇒ false
+      }
+  }
+}
+
+def prv_term_has_nat_var(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  t           : AstTerm,
+  fuel        : Nat
+) → Bool
   decreases fuel
 {
   if fuel == 0 { return false }
@@ -844,16 +896,31 @@ def prv_term_has_nat_var(ctx_binders : List[(String × AstTerm)], t : AstTerm, f
         some(ty) ⇒ prv_term_key(ty, 8) == "Nat"
         none     ⇒ false
       }
-    AstTerm.Unary(_, x, _) ⇒ prv_term_has_nat_var(ctx_binders, x, f1)
+    AstTerm.Unary(_, x, _) ⇒ prv_term_has_nat_var(env, ctx_binders, x, f1)
     AstTerm.Binary(_, a, b, _) ⇒
-      prv_term_has_nat_var(ctx_binders, a, f1) ∨ prv_term_has_nat_var(ctx_binders, b, f1)
-    AstTerm.FieldProj(_, "length", _) ⇒ true
-    AstTerm.Call(AstTerm.Ident("u", _), _, _) ⇒ true
+      prv_term_has_nat_var(env, ctx_binders, a, f1) ∨ prv_term_has_nat_var(env, ctx_binders, b, f1)
+    AstTerm.FieldProj(base, "length", _) ⇒ {
+      let bk = prv_term_key(base, 8)
+      match prv_lookup_ctx_ty(ctx_binders, bk) {
+        some(ty) ⇒ {
+          let th = prv_type_head_and_args(ty).1
+          th == "List" ∨ th == "String" ∨ th == "Bytes" ∨ th == "ByteSlice"
+        }
+        none ⇒ true
+      }
+    }
+    AstTerm.Call(AstTerm.Ident("u", _), args, _) ⇒
+      args.length == 1 ∧ prv_is_builtin_u_call(env, ctx_binders, args[0].expr)
     _ ⇒ false
   }
 }
 
-def prv_to_lin_expr_ctx(ctx_binders : List[(String × AstTerm)], t : AstTerm, fuel : Nat) → Option[PrvLinExpr]
+def prv_to_lin_expr_ctx(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  t           : AstTerm,
+  fuel        : Nat
+) → Option[PrvLinExpr]
   decreases fuel
 {
   if fuel == 0 {
@@ -880,30 +947,30 @@ def prv_to_lin_expr_ctx(ctx_binders : List[(String × AstTerm)], t : AstTerm, fu
     AstTerm.Call(AstTerm.Ident("s", _), _, _) ⇒
       some(PrvLinExpr { coeffs := [(prv_term_key(t, 10), 1)], const := 0, weights := [] })
     AstTerm.Unary("-", x, _) ⇒
-      match prv_to_lin_expr_ctx(ctx_binders, x, f1) {
+      match prv_to_lin_expr_ctx(env, ctx_binders, x, f1) {
         some(lx) ⇒ some(prv_lin_scale(lx, -1))
         none     ⇒ none
       }
     AstTerm.Binary("+", a, b, _) ⇒
-      match (prv_to_lin_expr_ctx(ctx_binders, a, f1), prv_to_lin_expr_ctx(ctx_binders, b, f1)) {
+      match (prv_to_lin_expr_ctx(env, ctx_binders, a, f1), prv_to_lin_expr_ctx(env, ctx_binders, b, f1)) {
         (some(la), some(lb)) ⇒ some(prv_lin_combine(la, lb, 1))
         _ ⇒ none
       }
     AstTerm.Binary("-", a, b, _) ⇒ {
       ; Truncated Nat subtraction `a - b` is NOT exact integer subtraction when operands are Nat!
-      if prv_term_has_nat_var(ctx_binders, a, 8) ∨ prv_term_has_nat_var(ctx_binders, b, 8) {
+      if prv_term_has_nat_var(env, ctx_binders, a, 8) ∨ prv_term_has_nat_var(env, ctx_binders, b, 8) {
         return some(PrvLinExpr { coeffs := [(prv_term_key(t, 10), 1)], const := 0, weights := [] })
       }
-      match (prv_to_lin_expr_ctx(ctx_binders, a, f1), prv_to_lin_expr_ctx(ctx_binders, b, f1)) {
+      match (prv_to_lin_expr_ctx(env, ctx_binders, a, f1), prv_to_lin_expr_ctx(env, ctx_binders, b, f1)) {
         (some(la), some(lb)) ⇒ some(prv_lin_combine(la, lb, -1))
         _ ⇒ none
       }
     }
     AstTerm.Binary("*", a, b, _) ⇒
-      match (prv_eval_const_int(a, 6), prv_to_lin_expr_ctx(ctx_binders, b, f1)) {
+      match (prv_eval_const_int(a, 6), prv_to_lin_expr_ctx(env, ctx_binders, b, f1)) {
         (some(ka), some(lb)) ⇒ some(prv_lin_scale(lb, ka))
         _ ⇒
-          match (prv_to_lin_expr_ctx(ctx_binders, a, f1), prv_eval_const_int(b, 6)) {
+          match (prv_to_lin_expr_ctx(env, ctx_binders, a, f1), prv_eval_const_int(b, 6)) {
             (some(la), some(kb)) ⇒ some(prv_lin_scale(la, kb))
             _ ⇒ none
           }
@@ -912,16 +979,21 @@ def prv_to_lin_expr_ctx(ctx_binders : List[(String × AstTerm)], t : AstTerm, fu
   }
 }
 
-def prv_extract_ineqs_ctx(ctx_binders : List[(String × AstTerm)], t : AstTerm, negated : Bool) → List[PrvLinExpr] {
+def prv_extract_ineqs_ctx(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  t           : AstTerm,
+  negated     : Bool
+) → List[PrvLinExpr] {
   match t {
     AstTerm.Binary(op, a, b, _) ⇒ {
       if (¬negated) ∧ op == "∧" {
-        return prv_extract_ineqs_ctx(ctx_binders, a, false) ++ prv_extract_ineqs_ctx(ctx_binders, b, false)
+        return prv_extract_ineqs_ctx(env, ctx_binders, a, false) ++ prv_extract_ineqs_ctx(env, ctx_binders, b, false)
       }
       if negated ∧ op == "∨" {
-        return prv_extract_ineqs_ctx(ctx_binders, a, true) ++ prv_extract_ineqs_ctx(ctx_binders, b, true)
+        return prv_extract_ineqs_ctx(env, ctx_binders, a, true) ++ prv_extract_ineqs_ctx(env, ctx_binders, b, true)
       }
-      match (prv_to_lin_expr_ctx(ctx_binders, a, 12), prv_to_lin_expr_ctx(ctx_binders, b, 12)) {
+      match (prv_to_lin_expr_ctx(env, ctx_binders, a, 12), prv_to_lin_expr_ctx(env, ctx_binders, b, 12)) {
         (some(la), some(lb)) ⇒ {
           let diff = prv_lin_combine(la, lb, -1)
           let rev = prv_lin_combine(lb, la, -1)
@@ -945,8 +1017,8 @@ def prv_extract_ineqs_ctx(ctx_binders : List[(String × AstTerm)], t : AstTerm, 
         _ ⇒ []
       }
     }
-    AstTerm.Unary("¬", inner, _) ⇒ prv_extract_ineqs_ctx(ctx_binders, inner, ¬negated)
-    AstTerm.Unary("!", inner, _) ⇒ prv_extract_ineqs_ctx(ctx_binders, inner, ¬negated)
+    AstTerm.Unary("¬", inner, _) ⇒ prv_extract_ineqs_ctx(env, ctx_binders, inner, ¬negated)
+    AstTerm.Unary("!", inner, _) ⇒ prv_extract_ineqs_ctx(env, ctx_binders, inner, ¬negated)
     _ ⇒ []
   }
 }
@@ -1073,15 +1145,35 @@ def prv_ineqs_has_non_int_var(ctx_binders : List[(String × AstTerm)], ineqs : L
   false
 }
 
-def prv_collect_nn_ineqs(ineqs : List[PrvLinExpr]) → List[PrvLinExpr] {
+def prv_collect_nn_ineqs(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  ineqs       : List[PrvLinExpr]
+) → List[PrvLinExpr] {
   var seen_nonneg = Set.empty[String]
   var extra_nn : List[PrvLinExpr] = []
+  let u_shadowed = match Map.lookup(env.defs, "u") { some(_) ⇒ true, none ⇒ false }
   for le in ineqs {
     for p in le.coeffs {
       let vn = p.1
       let bs = String.toBytes(vn)
-      let is_u = bs.length ≥ 2 ∧ bs[0] == 117 ∧ bs[1] == 40
-      let is_len = bs.length ≥ 7 ∧ String.fromBytes(bs.slice(bs.length - 7, bs.length)) == ".length"
+      let is_u = (¬u_shadowed) ∧ bs.length ≥ 4 ∧ bs[0] == 117 ∧ bs[1] == 40 ∧ bs[bs.length - 1] == 41 ∧ {
+        let inner = String.fromBytes(bs.slice(2, bs.length - 1))
+        match prv_lookup_ctx_ty(ctx_binders, inner) {
+          some(ty) ⇒ match prv_bv_width_of_ty(ty, env.ptr_width) { some(_) ⇒ true, none ⇒ false }
+          none     ⇒ bs[2] == 37
+        }
+      }
+      let is_len = bs.length ≥ 8 ∧ String.fromBytes(bs.slice(bs.length - 7, bs.length)) == ".length" ∧ {
+        let base_nm = String.fromBytes(bs.slice(0, bs.length - 7))
+        match prv_lookup_ctx_ty(ctx_binders, base_nm) {
+          some(ty) ⇒ {
+            let th = prv_type_head_and_args(ty).1
+            th == "List" ∨ th == "String" ∨ th == "Bytes" ∨ th == "ByteSlice"
+          }
+          none ⇒ bs[0] == 37
+        }
+      }
       if (is_u ∨ is_len) ∧ ¬(vn ∈ seen_nonneg) {
         seen_nonneg = Set.insert(seen_nonneg, vn)
         extra_nn = extra_nn ++ [PrvLinExpr { coeffs := [(vn, -1)], const := 0, weights := [] }]
@@ -1092,20 +1184,21 @@ def prv_collect_nn_ineqs(ineqs : List[PrvLinExpr]) → List[PrvLinExpr] {
 }
 
 def prv_stage3_omega(
+  env         : PrvEnv,
   ctx_binders : List[(String × AstTerm)],
   hyps        : List[AstTerm],
   goal        : AstTerm,
-  w           : Nat,
   bud         : PrvBudget
 ) → (Bool × PrvBudget) {
+  let w = env.ptr_width
   var base_ineqs = prv_ctx_range_ineqs(ctx_binders, w)
   for h in hyps {
-    base_ineqs = base_ineqs ++ prv_extract_ineqs_ctx(ctx_binders, h, false)
+    base_ineqs = base_ineqs ++ prv_extract_ineqs_ctx(env, ctx_binders, h, false)
   }
 
   match goal {
     AstTerm.Binary("==", la, rb, _) ⇒ {
-      match (prv_to_lin_expr_ctx(ctx_binders, la, 12), prv_to_lin_expr_ctx(ctx_binders, rb, 12)) {
+      match (prv_to_lin_expr_ctx(env, ctx_binders, la, 12), prv_to_lin_expr_ctx(env, ctx_binders, rb, 12)) {
         (some(ea), some(eb)) ⇒ {
           let d1 = prv_lin_combine(ea, eb, -1)
           let d2 = prv_lin_combine(eb, ea, -1)
@@ -1114,7 +1207,7 @@ def prv_stage3_omega(
           if prv_ineqs_has_non_int_var(ctx_binders, [lt_ab]) {
             return (false, bud)
           }
-          let extra_nn = prv_collect_nn_ineqs(base_ineqs ++ [lt_ab])
+          let extra_nn = prv_collect_nn_ineqs(env, ctx_binders, base_ineqs ++ [lt_ab])
           let (u1, b1) = prv_fm_unsat(base_ineqs ++ extra_nn ++ [lt_ab], bud, 24)
           if ¬u1 { return (false, b1) }
           prv_fm_unsat(base_ineqs ++ extra_nn ++ [lt_ba], b1, 24)
@@ -1123,14 +1216,14 @@ def prv_stage3_omega(
       }
     }
     _ ⇒ {
-      let neg_goal = prv_extract_ineqs_ctx(ctx_binders, goal, true)
+      let neg_goal = prv_extract_ineqs_ctx(env, ctx_binders, goal, true)
       if neg_goal.length == 0 {
         return (false, bud)
       }
       if prv_ineqs_has_non_int_var(ctx_binders, neg_goal) {
         return (false, bud)
       }
-      let extra_nn = prv_collect_nn_ineqs(base_ineqs ++ neg_goal)
+      let extra_nn = prv_collect_nn_ineqs(env, ctx_binders, base_ineqs ++ neg_goal)
       prv_fm_unsat(base_ineqs ++ extra_nn ++ neg_goal, bud, 24)
     }
   }
@@ -1771,7 +1864,7 @@ def prv_auto_solve_deps(
   }
 
   ; Stage 3: Linear integer arithmetic (`omega`)
-  let (om_ok, b2) = prv_stage3_omega(ctx_binders, hyps_simp, g_simp, env.ptr_width, b_s)
+  let (om_ok, b2) = prv_stage3_omega(env, ctx_binders, hyps_simp, g_simp, b_s)
   if om_ok {
     return (true, "omega", b2, d_s)
   }
@@ -1804,18 +1897,208 @@ def prv_auto_solve(
 }
 
 ; ============================================================================
-; 9. Strictly Sound Proof Term Checker and `by { ... }` Tactic Interpreter
+; 9. Strictly Sound Argument/Proof-Term Checker and `by { ... }` Interpreter
 ; ============================================================================
 
-def prv_check_proof_term(
+def prv_is_int_like_ty_name(k : String) → Bool {
+  k == "Int" ∨ k == "i8" ∨ k == "i16" ∨ k == "i32" ∨ k == "i64" ∨ k == "i128" ∨ k == "iptr"
+}
+
+def prv_is_nat_like_ty_name(k : String) → Bool {
+  k == "Nat" ∨ k == "ptr" ∨ io_has_prefix(k, "BitVec[")
+}
+
+def prv_infer_term_type(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  tm          : AstTerm,
+  fuel        : Nat
+) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match tm {
+    AstTerm.BoolLit(_, _) ⇒ some("Bool")
+    AstTerm.StrLit(_, _)  ⇒ some("String")
+    AstTerm.IntLit(_, _)  ⇒ some("_NonNegLit")
+    AstTerm.Zero(_)       ⇒ some("_NonNegLit")
+    AstTerm.Emp(_)        ⇒ some("Res")
+    AstTerm.PureRes(_, _) ⇒ some("Res")
+    AstTerm.PointsTo(_, _, _, _, _, _, _) ⇒ some("Res")
+    AstTerm.ListLit(_, _) ⇒ some("List")
+    AstTerm.Ident(nm, _) ⇒ {
+      if nm == "true" ∨ nm == "false" ∨ nm == "Bool.true" ∨ nm == "Bool.false" { return some("Bool") }
+      if nm == "Nat.zero" { return some("Nat") }
+      if nm == "True" ∨ nm == "False" { return some("Prop") }
+      match prv_lookup_ctx_ty(ctx_binders, nm) {
+        some(ty) ⇒ some(prv_term_key(ty, 8))
+        none     ⇒ none
+      }
+    }
+    AstTerm.Ssa(nm, _) ⇒ {
+      match prv_lookup_ctx_ty(ctx_binders, nm) {
+        some(ty) ⇒ some(prv_term_key(ty, 8))
+        none     ⇒ none
+      }
+    }
+    AstTerm.Unary(op, x, _) ⇒ {
+      if op == "-" {
+        ; Negative numbers are Int (NEVER Nat!)
+        let neg_ty = match prv_infer_term_type(env, ctx_binders, x, f1) {
+          some("_NonNegLit") ⇒ some("Int")
+          some(tx) ⇒
+            if prv_is_int_like_ty_name(tx) then some(tx)
+            else if tx == "Nat" then some("Int")
+            else none
+          none ⇒ none
+        }
+        return neg_ty
+      }
+      if op == "+" {
+        return prv_infer_term_type(env, ctx_binders, x, f1)
+      }
+      if op == "¬" ∨ op == "!" {
+        let neg_b = match prv_infer_term_type(env, ctx_binders, x, f1) {
+          some("Bool") ⇒ some("Bool")
+          some("Prop") ⇒ some("Prop")
+          _            ⇒ none
+        }
+        return neg_b
+      }
+      none
+    }
+    AstTerm.Binary(op, a, b, _) ⇒ {
+      if op == "+" ∨ op == "-" ∨ op == "*" {
+        let arith_ty = match (prv_infer_term_type(env, ctx_binders, a, f1), prv_infer_term_type(env, ctx_binders, b, f1)) {
+          (some("_NonNegLit"), some("_NonNegLit")) ⇒
+            if op == "-" then {
+              match (prv_eval_const_int(a, 6), prv_eval_const_int(b, 6)) {
+                (some(va), some(vb)) ⇒ if va ≥ vb then some("_NonNegLit") else some("Int")
+                _ ⇒ some("Int")
+              }
+            } else some("_NonNegLit")
+          (some("_NonNegLit"), some(tb)) ⇒
+            if prv_is_nat_like_ty_name(tb) ∨ prv_is_int_like_ty_name(tb) then some(tb) else none
+          (some(ta), some("_NonNegLit")) ⇒
+            if prv_is_nat_like_ty_name(ta) ∨ prv_is_int_like_ty_name(ta) then some(ta) else none
+          (some(ta), some(tb)) ⇒ if ta == tb then some(ta) else none
+          _ ⇒ none
+        }
+        return arith_ty
+      }
+      if op == "==" ∨ op == "≠" ∨ op == "<" ∨ op == "≤" ∨ op == ">" ∨ op == "≥" ∨
+         op == "<u" ∨ op == "≤u" ∨ op == ">u" ∨ op == "≥u" ∨
+         op == "<s" ∨ op == "≤s" ∨ op == ">s" ∨ op == "≥s" ∨
+         op == "∧" ∨ op == "∨" ∨ op == "→" ∨ op == "↔" {
+        return some("Prop")
+      }
+      if op == "∗" { return some("Res") }
+      if op == "++" ∨ op == "::" { return some("List") }
+      none
+    }
+    AstTerm.FieldProj(base, "length", _) ⇒ {
+      match prv_infer_term_type(env, ctx_binders, base, f1) {
+        some(tb) ⇒
+          if io_has_prefix(tb, "List") ∨ tb == "String" ∨ tb == "Bytes" ∨ tb == "ByteSlice" then some("Nat")
+          else none
+        none ⇒ none
+      }
+    }
+    AstTerm.Call(callee, args, _) ⇒ {
+      let cname = prv_term_key(callee, 8)
+      match Map.lookup(env.defs, cname) {
+        some(di) ⇒ {
+          if di.params.length == args.length {
+            return some(prv_term_key(di.ret_ty, 8))
+          }
+          return none
+        }
+        none ⇒ { }
+      }
+      if (cname == "Nat.succ" ∨ cname == "succ") ∧ args.length == 1 {
+        match prv_infer_term_type(env, ctx_binders, args[0].expr, f1) {
+          some("Nat")        ⇒ return some("Nat")
+          some("_NonNegLit") ⇒ return some("Nat")
+          _                  ⇒ return none
+        }
+      }
+      if cname == "u" ∧ args.length == 1 ∧ prv_is_builtin_u_call(env, ctx_binders, args[0].expr) {
+        return some("Nat")
+      }
+      if cname == "s" ∧ args.length == 1 {
+        match Map.lookup(env.defs, "s") {
+          some(_) ⇒ return none
+          none ⇒ {
+            let ak = prv_term_key(args[0].expr, 8)
+            match prv_lookup_ctx_ty(ctx_binders, ak) {
+              some(ty) ⇒ match prv_bv_width_of_ty(ty, env.ptr_width) { some(_) ⇒ return some("Int"), none ⇒ return none }
+              none     ⇒ return none
+            }
+          }
+        }
+      }
+      none
+    }
+    _ ⇒ none
+  }
+}
+
+def prv_val_type_matches(actual_ty : String, expected_ty : String) → Bool {
+  if actual_ty == expected_ty { return true }
+  if actual_ty == "_NonNegLit" {
+    return prv_is_nat_like_ty_name(expected_ty) ∨ prv_is_int_like_ty_name(expected_ty)
+  }
+  if actual_ty == "List" ∧ io_has_prefix(expected_ty, "List[") { return true }
+  false
+}
+
+; Strictly validate an argument / witness `arg_tm` against `expected_ty`:
+; - If `expected_ty` is a Prop-like goal (e.g. `False`, `x == y`, `P`), `arg_tm` MUST be a valid proof term!
+; - If `expected_ty` is `Prop`, `arg_tm` must be a valid proposition.
+; - Otherwise, `arg_tm`'s statically inferred type MUST match `expected_ty` (e.g. `Int` ≠ `Nat`, `-1` ≠ `Nat`).
+def prv_check_arg_has_type(
   env         : PrvEnv,
   owner_sym   : String,
   ctx_binders : List[(String × AstTerm)],
-  named_hyps  : Map[String, AstTerm],
+  named_hyps  : List[(String × AstTerm)],
+  arg_tm      : AstTerm,
+  expected_ty : AstTerm,
+  bud         : PrvBudget,
+  depth       : Nat
+) → (Bool × PrvBudget × List[String])
+  decreases depth
+{
+  if depth == 0 { return (false, bud, []) }
+  let exp_k = prv_term_key(expected_ty, 8)
+  if exp_k == "Prop" {
+    let ok_p = prv_is_prop_like_term(arg_tm, ctx_binders) ∨
+      match arg_tm { AstTerm.BoolLit(_, _) ⇒ true, _ ⇒ false }
+    return (ok_p, bud, [])
+  }
+  if prv_is_prop_like_term(expected_ty, ctx_binders) {
+    let (ok, _, b1, ds) = prv_check_proof_term_rec(env, owner_sym, ctx_binders, named_hyps, expected_ty, arg_tm, bud, depth - 1)
+    return (ok, b1, ds)
+  }
+  match prv_infer_term_type(env, ctx_binders, arg_tm, 12) {
+    some(act_ty) ⇒ (prv_val_type_matches(act_ty, exp_k), bud, [])
+    none         ⇒ (false, bud, [])
+  }
+}
+
+def prv_check_proof_term_rec(
+  env         : PrvEnv,
+  owner_sym   : String,
+  ctx_binders : List[(String × AstTerm)],
+  named_hyps  : List[(String × AstTerm)],
   cur_goal    : AstTerm,
   tm          : AstTerm,
-  bud         : PrvBudget
-) → (Bool × String × PrvBudget × List[String]) {
+  bud         : PrvBudget,
+  depth       : Nat
+) → (Bool × String × PrvBudget × List[String])
+  decreases depth
+{
+  if depth == 0 { return (false, "proof_term_depth", bud, []) }
   let b0 = match prv_budget_tick(bud, 2) { some(nb) ⇒ nb, none ⇒ return (false, "budget_exhausted", bud, []) }
   let tk = prv_term_key(tm, 16)
 
@@ -1839,7 +2122,7 @@ def prv_check_proof_term(
     return (false, "exact_rfl_mismatch", b0, [])
   }
   match tm {
-    AstTerm.Call(c, args, _) ⇒ {
+    AstTerm.Call(c, args, sp) ⇒ {
       let cn = prv_term_key(c, 8)
       if (cn == "Eq.refl" ∨ cn == "rfl" ∨ cn == "refl") ∧ args.length == 1 {
         match cur_goal {
@@ -1853,17 +2136,17 @@ def prv_check_proof_term(
         return (false, "exact_eq_refl_mismatch", b0, [])
       }
       if cn == "False.elim" ∧ args.length == 1 {
-        let arg_k = prv_term_key(args[0].expr, 8)
-        match Map.lookup(named_hyps, arg_k) {
-          some(hty) ⇒ {
-            let hk = prv_term_key(hty, 8)
-            if hk == "False" ∨ hk == "false" {
-              return (true, "exact_false_elim", b0, [])
-            }
-          }
-          none ⇒ { }
+        let (ok_f, _, b1, fdeps) = prv_check_proof_term_rec(
+          env, owner_sym, ctx_binders, named_hyps, AstTerm.Ident("False", sp), args[0].expr, b0, depth - 1)
+        if ok_f {
+          return (true, "exact_false_elim", b1, fdeps)
         }
-        return (false, "exact_false_elim_invalid", b0, [])
+        let (ok_f2, _, b2, fdeps2) = prv_check_proof_term_rec(
+          env, owner_sym, ctx_binders, named_hyps, AstTerm.BoolLit(false, sp), args[0].expr, b1, depth - 1)
+        if ok_f2 {
+          return (true, "exact_false_elim", b2, fdeps2)
+        }
+        return (false, "exact_false_elim_invalid", b2, [])
       }
     }
     _ ⇒ { }
@@ -1881,7 +2164,7 @@ def prv_check_proof_term(
   ; 3. Named local hypothesis `h` (from `intro`, `have`, `induction` `ih`, or prop-typed `ctx_binders`)
   match tm {
     AstTerm.Ident(nm, _) ⇒ {
-      match Map.lookup(named_hyps, nm) {
+      match prv_nh_lookup(named_hyps, nm) {
         some(hty) ⇒ {
           if prv_term_eq(hty, cur_goal) {
             return (true, "exact_hyp", b0, [])
@@ -1892,7 +2175,7 @@ def prv_check_proof_term(
       }
     }
     AstTerm.Ssa(nm, _) ⇒ {
-      match Map.lookup(named_hyps, nm) {
+      match prv_nh_lookup(named_hyps, nm) {
         some(hty) ⇒ {
           if prv_term_eq(hty, cur_goal) {
             return (true, "exact_hyp", b0, [])
@@ -1905,7 +2188,7 @@ def prv_check_proof_term(
     _ ⇒ { }
   }
 
-  ; 4. Declared theorem application `thm` or `thm(a1, ..., ak)` (acyclic: never `owner_sym`!)
+  ; 4. Declared theorem application `thm` or `thm(a1, ..., ak)` (acyclic + strictly type-checked args!)
   let (thm_nm, call_args_opt) = match tm {
     AstTerm.Call(AstTerm.Index(c, _, _), args, _) ⇒ (prv_term_key(c, 8), some(args))
     AstTerm.Call(c, args, _)                      ⇒ (prv_term_key(c, 8), some(args))
@@ -1918,32 +2201,53 @@ def prv_check_proof_term(
         return (false, "exact_self_cycle", b0, [])
       }
       var subs = Map.empty[String, AstTerm]
+      var cur_b = b0
+      var arg_deps : List[String] = [thm_nm]
       match call_args_opt {
         some(args) ⇒ {
           if args.length ≠ ti.params.length {
-            return (false, "exact_thm_arity_mismatch", b0, [])
+            return (false, "exact_thm_arity_mismatch", cur_b, [])
           }
           for i in 0 .. ti.params.length {
+            let exp_ty_i = prv_subst_term(ti.params[i].2, subs, 16)
+            let (aok, b_next, ads) = prv_check_arg_has_type(
+              env, owner_sym, ctx_binders, named_hyps, args[i].expr, exp_ty_i, cur_b, depth - 1)
+            cur_b = b_next
+            if ¬aok {
+              return (false, "exact_thm_arg_type_mismatch", cur_b, [])
+            }
+            arg_deps = prv_deps_union(arg_deps, ads)
             subs = Map.insert(subs, ti.params[i].1, args[i].expr)
           }
         }
         none ⇒ {
           if ti.params.length > 0 {
-            return (false, "exact_thm_missing_args", b0, [])
+            return (false, "exact_thm_missing_args", cur_b, [])
           }
         }
       }
       let inst_prop = prv_subst_term(ti.prop, subs, 16)
       if prv_term_eq(inst_prop, cur_goal) {
-        return (true, "exact_thm", b0, [thm_nm])
+        return (true, "exact_thm", cur_b, arg_deps)
       }
-      return (false, "exact_thm_goal_mismatch", b0, [])
+      return (false, "exact_thm_goal_mismatch", cur_b, [])
     }
     none ⇒ { }
   }
 
-  let _ = ctx_binders
   (false, "invalid_proof_term", b0, [])
+}
+
+def prv_check_proof_term(
+  env         : PrvEnv,
+  owner_sym   : String,
+  ctx_binders : List[(String × AstTerm)],
+  named_hyps  : List[(String × AstTerm)],
+  cur_goal    : AstTerm,
+  tm          : AstTerm,
+  bud         : PrvBudget
+) → (Bool × String × PrvBudget × List[String]) {
+  prv_check_proof_term_rec(env, owner_sym, ctx_binders, named_hyps, cur_goal, tm, bud, 8)
 }
 
 ; Helpers for exhaustive `cases` and `induction` checking (Fix #4)
@@ -2226,7 +2530,7 @@ def prv_run_tactics_full(
   env         : PrvEnv,
   owner_sym   : String,
   ctx_binders : List[(String × AstTerm)],
-  named_hyps  : Map[String, AstTerm],
+  named_hyps  : List[(String × AstTerm)],
   hyps        : List[AstTerm],
   goal        : AstTerm,
   steps       : List[AstTactic],
@@ -2270,7 +2574,7 @@ def prv_run_tactics_full(
               }
             }
             none ⇒ {
-              match Map.lookup(cur_nh, ln) {
+              match prv_nh_lookup(cur_nh, ln) {
                 some(hty) ⇒ { extra_hyps = extra_hyps ++ [hty] }
                 none      ⇒ { }
               }
@@ -2292,7 +2596,7 @@ def prv_run_tactics_full(
         }
       }
       AstTactic.Omega(_) ⇒ {
-        let (ok, b1) = prv_stage3_omega(cur_ctx, cur_hyps, cur_goal, env.ptr_width, cur_bud)
+        let (ok, b1) = prv_stage3_omega(env, cur_ctx, cur_hyps, cur_goal, cur_bud)
         cur_bud = b1
         if ok {
           return (true, cur_sorry, "tactic_omega", cur_bud, cur_deps)
@@ -2320,34 +2624,44 @@ def prv_run_tactics_full(
           match cur_goal {
             AstTerm.Quant(true, bs, body, sp) ⇒ {
               if bs.length > 0 {
-                let (orig_nm, bty) = match bs[0] {
-                  AstQuantBinder.Typed(n, some(t), _) ⇒ (n, t)
-                  AstQuantBinder.Typed(n, none, bsp)  ⇒ (n, AstTerm.Ident("Any", bsp))
-                  AstQuantBinder.Group(ps, _) ⇒
-                    if ps.length > 0 then (ps[0].name, ps[0].ty) else ("_", AstTerm.Ident("Any", sp))
-                  _ ⇒ ("_", AstTerm.Ident("Any", sp))
+                let (orig_nm, bty, rem_bs) = match bs[0] {
+                  AstQuantBinder.Typed(n, some(t), _) ⇒ (n, t, bs.slice(1, bs.length))
+                  AstQuantBinder.Typed(n, none, bsp)  ⇒ (n, AstTerm.Ident("Any", bsp), bs.slice(1, bs.length))
+                  AstQuantBinder.Group(ps, gsp) ⇒
+                    if ps.length > 1 then (ps[0].name, ps[0].ty, [AstQuantBinder.Group(ps.slice(1, ps.length), gsp)] ++ bs.slice(1, bs.length))
+                    else if ps.length == 1 then (ps[0].name, ps[0].ty, bs.slice(1, bs.length))
+                    else ("_", AstTerm.Ident("Any", sp), bs.slice(1, bs.length))
+                  _ ⇒ ("_", AstTerm.Ident("Any", sp), bs.slice(1, bs.length))
                 }
                 cur_ctx = cur_ctx ++ [(nm, bty)]
+                if prv_is_prop_like_term(bty, cur_ctx) {
+                  cur_hyps = cur_hyps ++ [bty]
+                  cur_nh = prv_nh_insert(cur_nh, nm, bty)
+                }
                 let rest_body = if orig_nm ≠ nm then
                   prv_subst_term(body, Map.insert(Map.empty[String, AstTerm], orig_nm, AstTerm.Ident(nm, sp)), 16)
                   else body
-                if bs.length == 1 {
+                if rem_bs.length == 0 {
                   cur_goal = rest_body
                 } else {
-                  cur_goal = AstTerm.Quant(true, bs.slice(1, bs.length), rest_body, sp)
+                  cur_goal = AstTerm.Quant(true, rem_bs, rest_body, sp)
                 }
+              } else {
+                return (false, cur_sorry, "tactic_intro_empty_binders", cur_bud, cur_deps)
               }
             }
             AstTerm.Binary("→", prem, concl, _) ⇒ {
               cur_hyps = cur_hyps ++ [prem]
-              cur_nh = Map.insert(cur_nh, nm, prem)
+              cur_nh = prv_nh_insert(cur_nh, nm, prem)
               cur_goal = concl
             }
             AstTerm.Unary(op, inner, sp) ⇒ {
               if op == "¬" ∨ op == "!" {
                 cur_hyps = cur_hyps ++ [inner]
-                cur_nh = Map.insert(cur_nh, nm, inner)
+                cur_nh = prv_nh_insert(cur_nh, nm, inner)
                 cur_goal = AstTerm.Ident("False", sp)
+              } else {
+                return (false, cur_sorry, "tactic_intro_nothing_to_intro", cur_bud, cur_deps)
               }
             }
             _ ⇒ {
@@ -2360,13 +2674,27 @@ def prv_run_tactics_full(
         match cur_goal {
           AstTerm.Quant(false, bs, body, sp) ⇒ {
             if bs.length > 0 {
-              let bname = match bs[0] {
-                AstQuantBinder.Typed(n, _, _) ⇒ n
-                AstQuantBinder.Group(ps, _)   ⇒ if ps.length > 0 then ps[0].name else "_"
-                _                             ⇒ "_"
+              let (bname, bty_opt, rem_bs) = match bs[0] {
+                AstQuantBinder.Typed(n, ty_o, _) ⇒ (n, ty_o, bs.slice(1, bs.length))
+                AstQuantBinder.Group(ps, gsp) ⇒
+                  if ps.length > 1 then (ps[0].name, some(ps[0].ty), [AstQuantBinder.Group(ps.slice(1, ps.length), gsp)] ++ bs.slice(1, bs.length))
+                  else if ps.length == 1 then (ps[0].name, some(ps[0].ty), bs.slice(1, bs.length))
+                  else ("_", none, bs.slice(1, bs.length))
+                _ ⇒ ("_", none, bs.slice(1, bs.length))
+              }
+              let bty = match bty_opt {
+                some(t) ⇒ t
+                none    ⇒ return (false, cur_sorry, "tactic_use_untyped_binder", cur_bud, cur_deps)
+              }
+              let (wok, b1, wdeps) = prv_check_arg_has_type(
+                env, owner_sym, cur_ctx, cur_nh, witness, bty, cur_bud, 8)
+              cur_bud = b1
+              cur_deps = prv_deps_union(cur_deps, wdeps)
+              if ¬wok {
+                return (false, cur_sorry, "tactic_use_witness_type_mismatch", cur_bud, cur_deps)
               }
               let next_b = prv_subst_term(body, Map.insert(Map.empty[String, AstTerm], bname, witness), 16)
-              cur_goal = if bs.length == 1 then next_b else AstTerm.Quant(false, bs.slice(1, bs.length), next_b, sp)
+              cur_goal = if rem_bs.length == 0 then next_b else AstTerm.Quant(false, rem_bs, next_b, sp)
             } else {
               return (false, cur_sorry, "tactic_use_empty_binders", cur_bud, cur_deps)
             }
@@ -2383,7 +2711,7 @@ def prv_run_tactics_full(
         }
         if hsor { cur_sorry = true }
         cur_hyps = cur_hyps ++ [hty]
-        cur_nh = Map.insert(cur_nh, hnm, hty)
+        cur_nh = prv_nh_insert(cur_nh, hnm, hty)
       }
       AstTactic.Exact(tm, _) ⇒ {
         let (ok, m, b1, edeps) = prv_check_proof_term(env, owner_sym, cur_ctx, cur_nh, cur_goal, tm, cur_bud)
@@ -2394,7 +2722,7 @@ def prv_run_tactics_full(
         }
         return (false, cur_sorry, "tactic_exact_failed:" ++ m, cur_bud, cur_deps)
       }
-      AstTactic.ApplySpec(tm, sp) ⇒ {
+      AstTactic.ApplySpec(tm, _) ⇒ {
         let base_nm = match tm {
           AstTerm.Call(AstTerm.Index(c, _, _), _, _) ⇒ prv_term_key(c, 8)
           AstTerm.Call(c, _, _)                      ⇒ prv_term_key(c, 8)
@@ -2413,17 +2741,48 @@ def prv_run_tactics_full(
                   return (false, cur_sorry, "tactic_apply_spec_arity", cur_bud, cur_deps)
                 }
                 for i in 0 .. ti.params.length {
+                  let exp_ty_i = prv_subst_term(ti.params[i].2, subs, 16)
+                  let (aok, b_next, ads) = prv_check_arg_has_type(
+                    env, owner_sym, cur_ctx, cur_nh, args[i].expr, exp_ty_i, cur_bud, 8)
+                  cur_bud = b_next
+                  cur_deps = prv_deps_union(cur_deps, ads)
+                  if ¬aok {
+                    return (false, cur_sorry, "tactic_apply_spec_arg_type", cur_bud, cur_deps)
+                  }
                   subs = Map.insert(subs, ti.params[i].1, args[i].expr)
                 }
               }
               _ ⇒ {
                 if ti.params.length > 0 {
                   match frm_apply_spec_unify(ti.params, ti.prop, cur_goal) {
-                    Result.Ok((usubs, _)) ⇒ { subs = usubs }
-                    Result.Err(_) ⇒ {
-                      ; Prevent variable capture by freshening unbound theorem params
+                    Result.Err(_) ⇒ return (false, cur_sorry, "tactic_apply_spec_unify_failed", cur_bud, cur_deps)
+                    Result.Ok((usubs, _)) ⇒ {
                       for i in 0 .. ti.params.length {
-                        subs = Map.insert(subs, ti.params[i].1, AstTerm.Ident("__spec_p_" ++ ast_nat_to_string(i), sp))
+                        let exp_ty_i = prv_subst_term(ti.params[i].2, subs, 16)
+                        match Map.lookup(usubs, ti.params[i].1) {
+                          some(val_i) ⇒ {
+                            let (aok, b_next, ads) = prv_check_arg_has_type(
+                              env, owner_sym, cur_ctx, cur_nh, val_i, exp_ty_i, cur_bud, 8)
+                            cur_bud = b_next
+                            cur_deps = prv_deps_union(cur_deps, ads)
+                            if ¬aok {
+                              return (false, cur_sorry, "tactic_apply_spec_unify_type", cur_bud, cur_deps)
+                            }
+                            subs = Map.insert(subs, ti.params[i].1, val_i)
+                          }
+                          none ⇒ {
+                            if prv_is_prop_like_term(exp_ty_i, cur_ctx) {
+                              let (hok, _, b_h, hds) = prv_auto_solve_deps(env, cur_ctx, cur_hyps, exp_ty_i, cur_bud, 6)
+                              cur_bud = b_h
+                              cur_deps = prv_deps_union(cur_deps, hds)
+                              if ¬hok {
+                                return (false, cur_sorry, "tactic_apply_spec_unproved_prem", cur_bud, cur_deps)
+                              }
+                            } else {
+                              return (false, cur_sorry, "tactic_apply_spec_unbound_param", cur_bud, cur_deps)
+                            }
+                          }
+                        }
                       }
                     }
                   }
@@ -2461,14 +2820,29 @@ def prv_run_tactics_full(
           for pat in arm.pats {
             let (p_term_opt, new_bnds) = prv_pat_to_term_and_binders(env, ty_head, ty_args, pat, arm.span)
             let arm_ctx = cur_ctx ++ new_bnds
-            let (arm_hyps, sub_g) = match p_term_opt {
-              some(pt) ⇒
-                (cur_hyps ++ [AstTerm.Binary("==", scrut, pt, arm.span)],
-                 prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], scrut_k, pt), 16))
-              none ⇒ (cur_hyps, cur_goal)
+            var arm_hyps = cur_hyps
+            var arm_nh = cur_nh
+            var sub_g = cur_goal
+            match p_term_opt {
+              some(pt) ⇒ {
+                let pt_sub = Map.insert(Map.empty[String, AstTerm], scrut_k, pt)
+                let shadowed = (scrut_k ∈ prv_collect_vars(pt, [], 16)) ∨
+                  new_bnds.any(fun (b : (String × AstTerm)) ⇒ b.1 == scrut_k)
+                var next_hyps : List[AstTerm] = []
+                for h in cur_hyps {
+                  next_hyps = next_hyps ++ [prv_subst_term(h, pt_sub, 16)]
+                }
+                if ¬shadowed {
+                  next_hyps = next_hyps ++ [AstTerm.Binary("==", scrut, pt, arm.span)]
+                }
+                arm_hyps = next_hyps
+                arm_nh = prv_nh_subst(cur_nh, pt_sub)
+                sub_g = prv_subst_term(cur_goal, pt_sub, 16)
+              }
+              none ⇒ { }
             }
             let (aok, asor, _, bn, adeps) = prv_run_tactics_full(
-              env, owner_sym, arm_ctx, cur_nh, arm_hyps, sub_g, arm.body, cur_bud, d1)
+              env, owner_sym, arm_ctx, arm_nh, arm_hyps, sub_g, arm.body, cur_bud, d1)
             cur_bud = bn
             cur_deps = prv_deps_union(cur_deps, adeps)
             if ¬aok { all_ok = false }
@@ -2526,6 +2900,23 @@ def prv_run_tactics_full(
           return (false, cur_sorry, "tactic_induction_missing_base", cur_bud, cur_deps)
         }
 
+        ; Generalize ALL hypotheses in `cur_hyps` mentioning `scrut_k` into the induction motive!
+        ; That way `ih` is `(h1[x:=k] → ... → goal[x:=k])`, NEVER dropping `h1(x)` (fixes ind_boom)!
+        var dep_hyps : List[AstTerm] = []
+        var indep_hyps : List[AstTerm] = []
+        for h in cur_hyps {
+          if scrut_k ∈ prv_collect_vars(h, [], 16) {
+            dep_hyps = dep_hyps ++ [h]
+          } else {
+            indep_hyps = indep_hyps ++ [h]
+          }
+        }
+        var gen_motive = cur_goal
+        for hi in 0 .. dep_hyps.length {
+          let rhi = (dep_hyps.length - 1) - hi
+          gen_motive = AstTerm.Binary("→", dep_hyps[rhi], gen_motive, ast_term_span(cur_goal))
+        }
+
         var all_ok = true
         var any_sorry = cur_sorry
         for arm in arms {
@@ -2544,37 +2935,49 @@ def prv_run_tactics_full(
             } else {
               let (p_term_opt, new_bnds) = prv_pat_to_term_and_binders(env, ty_head, ty_args, pat, arm.span)
               let arm_ctx = cur_ctx ++ new_bnds
-              var arm_hyps = cur_hyps
+              var arm_hyps = indep_hyps
               var arm_nh = cur_nh
               var sub_g = cur_goal
               match p_term_opt {
                 some(pt) ⇒ {
-                  arm_hyps = arm_hyps ++ [AstTerm.Binary("==", scrut, pt, arm.span)]
-                  sub_g = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], scrut_k, pt), 16)
+                  let pt_sub = Map.insert(Map.empty[String, AstTerm], scrut_k, pt)
+                  let shadowed = (scrut_k ∈ prv_collect_vars(pt, [], 16)) ∨
+                    new_bnds.any(fun (b : (String × AstTerm)) ⇒ b.1 == scrut_k)
+                  for dh in dep_hyps {
+                    arm_hyps = arm_hyps ++ [prv_subst_term(dh, pt_sub, 16)]
+                  }
+                  if ¬shadowed {
+                    arm_hyps = arm_hyps ++ [AstTerm.Binary("==", scrut, pt, arm.span)]
+                  }
+                  sub_g = prv_subst_term(cur_goal, pt_sub, 16)
+                  arm_nh = prv_nh_subst(cur_nh, pt_sub)
                 }
-                none ⇒ { }
+                none ⇒ {
+                  arm_hyps = cur_hyps
+                  arm_nh = cur_nh
+                }
               }
-              ; Supply genuine inductive hypothesis ONLY for strictly smaller recursive subterms!
+              ; Supply genuine generalized inductive hypothesis ONLY for strictly smaller recursive subterms!
               match pat {
                 AstPat.Cons(_, tl, psp) ⇒ {
                   if ty_head == "List" {
                     let tl_nm = match prv_pat_binder_name(tl) { some(n) ⇒ n, none ⇒ "_tl" }
-                    let ih_prop = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(tl_nm, psp)), 16)
+                    let ih_prop = prv_subst_term(gen_motive, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(tl_nm, psp)), 16)
                     arm_hyps = arm_hyps ++ [ih_prop]
-                    arm_nh = Map.insert(arm_nh, "ih", ih_prop)
+                    arm_nh = prv_nh_insert(arm_nh, "ih", ih_prop)
                   }
                 }
                 AstPat.Ctor(p, pargs, _, psp) ⇒ {
                   if (p == "succ" ∨ p == "Nat.succ") ∧ ty_head == "Nat" ∧ pargs.length == 1 {
                     let kn = match prv_pat_binder_name(pargs[0]) { some(n) ⇒ n, none ⇒ "_k" }
-                    let ih_prop = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(kn, psp)), 16)
+                    let ih_prop = prv_subst_term(gen_motive, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(kn, psp)), 16)
                     arm_hyps = arm_hyps ++ [ih_prop]
-                    arm_nh = Map.insert(arm_nh, "ih", ih_prop)
+                    arm_nh = prv_nh_insert(arm_nh, "ih", ih_prop)
                   } else if p == "List.cons" ∧ ty_head == "List" ∧ pargs.length == 2 {
                     let tl_nm = match prv_pat_binder_name(pargs[1]) { some(n) ⇒ n, none ⇒ "_tl" }
-                    let ih_prop = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(tl_nm, psp)), 16)
+                    let ih_prop = prv_subst_term(gen_motive, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(tl_nm, psp)), 16)
                     arm_hyps = arm_hyps ++ [ih_prop]
-                    arm_nh = Map.insert(arm_nh, "ih", ih_prop)
+                    arm_nh = prv_nh_insert(arm_nh, "ih", ih_prop)
                   } else {
                     match Map.lookup(env.enums, ty_head) {
                       some(vs) ⇒ {
@@ -2584,9 +2987,9 @@ def prv_run_tactics_full(
                             for fi in 0 .. v.field_tys.length {
                               if fi < pargs.length ∧ prv_type_head_and_args(v.field_tys[fi]).1 == ty_head {
                                 let fnm = match prv_pat_binder_name(pargs[fi]) { some(n) ⇒ n, none ⇒ "_a" ++ ast_nat_to_string(fi) }
-                                let ih_prop = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(fnm, psp)), 16)
+                                let ih_prop = prv_subst_term(gen_motive, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(fnm, psp)), 16)
                                 arm_hyps = arm_hyps ++ [ih_prop]
-                                arm_nh = Map.insert(arm_nh, "ih", ih_prop)
+                                arm_nh = prv_nh_insert(arm_nh, "ih", ih_prop)
                               }
                             }
                           }
@@ -2697,7 +3100,7 @@ def prv_run_proof_full(
   env         : PrvEnv,
   owner_sym   : String,
   ctx_binders : List[(String × AstTerm)],
-  named_hyps  : Map[String, AstTerm],
+  named_hyps  : List[(String × AstTerm)],
   hyps        : List[AstTerm],
   goal        : AstTerm,
   pf          : AstProof,
@@ -2895,10 +3298,39 @@ def cic_prop() → CicExpr { CicExpr.Sort(cic_l0()) }
 def cic_type0() → CicExpr { CicExpr.Sort(cic_l1()) }
 def cic_type1() → CicExpr { CicExpr.Sort(cic_l2()) }
 def cic_nat_ty() → CicExpr { CicExpr.Const("Nat", []) }
+def cic_int_ty() → CicExpr { CicExpr.Const("Int", []) }
 def cic_bool_ty() → CicExpr { CicExpr.Const("Bool", []) }
 def cic_res_ty() → CicExpr { CicExpr.Const("Res", []) }
 def cic_true_c() → CicExpr { CicExpr.Const("True", []) }
 def cic_false_c() → CicExpr { CicExpr.Const("False", []) }
+
+def cic_mk_int_of_nat(a : CicExpr) → CicExpr {
+  CicExpr.App(CicExpr.Const("Int.ofNat", []), a)
+}
+
+def cic_mk_int_neg_succ(a : CicExpr) → CicExpr {
+  CicExpr.App(CicExpr.Const("Int.negSucc", []), a)
+}
+
+def cic_mk_int_add(a : CicExpr, b : CicExpr) → CicExpr {
+  cic_apps(CicExpr.Const("Int.add", []), [a, b])
+}
+
+def cic_mk_int_sub(a : CicExpr, b : CicExpr) → CicExpr {
+  cic_apps(CicExpr.Const("Int.sub", []), [a, b])
+}
+
+def cic_mk_int_mul(a : CicExpr, b : CicExpr) → CicExpr {
+  cic_apps(CicExpr.Const("Int.mul", []), [a, b])
+}
+
+def cic_mk_int_le(a : CicExpr, b : CicExpr) → CicExpr {
+  cic_apps(CicExpr.Const("Int.le", []), [a, b])
+}
+
+def cic_mk_int_lt(a : CicExpr, b : CicExpr) → CicExpr {
+  cic_apps(CicExpr.Const("Int.lt", []), [a, b])
+}
 
 def cic_mk_eq(lvl : CicLevel, ty : CicExpr, a : CicExpr, b : CicExpr) → CicExpr {
   cic_apps(CicExpr.Const("Eq", [lvl]), [ty, a, b])
@@ -4232,30 +4664,249 @@ def cic_prelude_res() → List[CicConstInfo] {
   ]
 }
 
-; --- CIC Statement & Value Elaborator (Real CIC propositions, ZERO tag_n!) ---
+; --- CIC Prelude Module F: Signed Integers `Int` + Order + Arithmetic (ZERO axioms!) ---
+def cic_prelude_int() → List[CicConstInfo] {
+  let nty = cic_nat_ty()
+  let ity = cic_int_ty()
+  let prop = cic_prop()
+  let l0 = cic_l0()
+  let l1 = cic_l1()
+  let lu = cic_lu()
+  let su = CicExpr.Sort(lu)
+  let nz = CicExpr.Const("Nat.zero", [])
+  let fa = CicExpr.FVar(1)
+  let fb = CicExpr.FVar(2)
+  let fc = CicExpr.FVar(3)
+  let fd = CicExpr.FVar(4)
+  let fe = CicExpr.FVar(5)
+  let ff = CicExpr.FVar(6)
+
+  ; Int.rec.{u}
+  let irec_motive = cic_arrow(ity, su)
+  let irec_f0_ty = cic_forall("a", 10, nty, CicExpr.App(fa, cic_mk_int_of_nat(CicExpr.FVar(10))))
+  let irec_f1_ty = cic_forall("a", 11, nty, CicExpr.App(fa, cic_mk_int_neg_succ(CicExpr.FVar(11))))
+  let irec_ty = cic_forall("m", 1, irec_motive,
+    cic_forall("f0", 2, irec_f0_ty,
+      cic_forall("f1", 3, irec_f1_ty,
+        cic_forall("t", 4, ity, CicExpr.App(fa, fd)))))
+  let irec_ofnat_rhs = cic_lam("m", 1, irec_motive,
+    cic_lam("f0", 2, irec_f0_ty,
+      cic_lam("f1", 3, irec_f1_ty,
+        cic_lam("a", 4, nty, CicExpr.App(fb, fd)))))
+  let irec_negsucc_rhs = cic_lam("m", 1, irec_motive,
+    cic_lam("f0", 2, irec_f0_ty,
+      cic_lam("f1", 3, irec_f1_ty,
+        cic_lam("a", 4, nty, CicExpr.App(fc, fd)))))
+
+  let icase = fun (lvl : CicLevel, ret_ty : CicExpr, on_pos : CicExpr, on_neg : CicExpr, scrut : CicExpr) ⇒
+    cic_apps(CicExpr.Const("Int.rec", [lvl]), [cic_lam("_", 95, ity, ret_ty), on_pos, on_neg, scrut])
+
+  ; Int.le : Int → Int → Prop (ofNat 0 ≤ negSucc 0 reduces to False!)
+  let ile_val = cic_lam("a", 1, ity, cic_lam("b", 2, ity,
+    icase(l1, prop,
+      cic_lam("na", 3, nty,
+        icase(l1, prop,
+          cic_lam("nb", 4, nty, cic_mk_nat_le(fc, fd)),
+          cic_lam("nb", 4, nty, cic_false_c()),
+          fb)),
+      cic_lam("na", 3, nty,
+        icase(l1, prop,
+          cic_lam("nb", 4, nty, cic_true_c()),
+          cic_lam("nb", 4, nty, cic_mk_nat_le(fd, fc)),
+          fb)),
+      fa)))
+
+  ; Int.lt : Int → Int → Prop
+  let ilt_val = cic_lam("a", 1, ity, cic_lam("b", 2, ity,
+    icase(l1, prop,
+      cic_lam("na", 3, nty,
+        icase(l1, prop,
+          cic_lam("nb", 4, nty, cic_mk_nat_lt(fc, fd)),
+          cic_lam("nb", 4, nty, cic_false_c()),
+          fb)),
+      cic_lam("na", 3, nty,
+        icase(l1, prop,
+          cic_lam("nb", 4, nty, cic_true_c()),
+          cic_lam("nb", 4, nty, cic_mk_nat_lt(fd, fc)),
+          fb)),
+      fa)))
+
+  ; Int.le_refl : ∀ a, Int.le a a
+  let ile_refl_ty = cic_forall("a", 1, ity, cic_mk_int_le(fa, fa))
+  let ile_refl_val = cic_lam("a", 1, ity,
+    cic_apps(CicExpr.Const("Int.rec", [l0]), [
+      cic_lam("x", 2, ity, cic_mk_int_le(fb, fb)),
+      cic_lam("n", 2, nty, CicExpr.App(CicExpr.Const("Nat.le_refl", []), fb)),
+      cic_lam("n", 2, nty, CicExpr.App(CicExpr.Const("Nat.le_refl", []), fb)),
+      fa]))
+
+  ; Int.le_of_lt : ∀ a b, Int.lt a b → Int.le a b
+  let ile_olt_ty = cic_forall("a", 1, ity, cic_forall("b", 2, ity,
+    cic_arrow(cic_mk_int_lt(fa, fb), cic_mk_int_le(fa, fb))))
+  let ile_olt_val = cic_lam("a", 1, ity,
+    cic_apps(CicExpr.Const("Int.rec", [l0]), [
+      cic_lam("x", 2, ity, cic_forall("y", 3, ity, cic_arrow(cic_mk_int_lt(fb, fc), cic_mk_int_le(fb, fc)))),
+      cic_lam("na", 2, nty,
+        cic_apps(CicExpr.Const("Int.rec", [l0]), [
+          cic_lam("y", 3, ity, cic_arrow(cic_mk_int_lt(cic_mk_int_of_nat(fb), fc), cic_mk_int_le(cic_mk_int_of_nat(fb), fc))),
+          cic_lam("nb", 3, nty, cic_lam("h", 4, cic_mk_nat_lt(fb, fc),
+            cic_apps(CicExpr.Const("Nat.le_of_lt", []), [fb, fc, fd]))),
+          cic_lam("nb", 3, nty, cic_lam("h", 4, cic_false_c(), fd))])),
+      cic_lam("na", 2, nty,
+        cic_apps(CicExpr.Const("Int.rec", [l0]), [
+          cic_lam("y", 3, ity, cic_arrow(cic_mk_int_lt(cic_mk_int_neg_succ(fb), fc), cic_mk_int_le(cic_mk_int_neg_succ(fb), fc))),
+          cic_lam("nb", 3, nty, cic_lam("h", 4, cic_true_c(), fd)),
+          cic_lam("nb", 3, nty, cic_lam("h", 4, cic_mk_nat_lt(fc, fb),
+            cic_apps(CicExpr.Const("Nat.le_of_lt", []), [fc, fb, fd])))])),
+      fa]))
+
+  ; Int.le_trans : ∀ a b c, Int.le a b → Int.le b c → Int.le a c
+  let ile_tr_ty = cic_forall("a", 1, ity, cic_forall("b", 2, ity, cic_forall("c", 3, ity,
+    cic_arrow(cic_mk_int_le(fa, fb), cic_arrow(cic_mk_int_le(fb, fc), cic_mk_int_le(fa, fc))))))
+  let tr_motive_c = fun (xa : CicExpr, yb : CicExpr) ⇒
+    cic_lam("z", 4, ity, cic_arrow(cic_mk_int_le(xa, yb), cic_arrow(cic_mk_int_le(yb, fd), cic_mk_int_le(xa, fd))))
+  let tr_motive_b = fun (xa : CicExpr) ⇒
+    cic_lam("y", 3, ity, cic_forall("z", 4, ity, cic_arrow(cic_mk_int_le(xa, fc), cic_arrow(cic_mk_int_le(fc, fd), cic_mk_int_le(xa, fd)))))
+  let ile_tr_val = cic_lam("a", 1, ity,
+    cic_apps(CicExpr.Const("Int.rec", [l0]), [
+      cic_lam("x", 2, ity, cic_forall("y", 3, ity, cic_forall("z", 4, ity,
+        cic_arrow(cic_mk_int_le(fb, fc), cic_arrow(cic_mk_int_le(fc, fd), cic_mk_int_le(fb, fd)))))),
+      ; a = ofNat na (FVar 2)
+      cic_lam("na", 2, nty,
+        cic_apps(CicExpr.Const("Int.rec", [l0]), [
+          tr_motive_b(cic_mk_int_of_nat(fb)),
+          ; b = ofNat nb (FVar 3)
+          cic_lam("nb", 3, nty,
+            cic_apps(CicExpr.Const("Int.rec", [l0]), [
+              tr_motive_c(cic_mk_int_of_nat(fb), cic_mk_int_of_nat(fc)),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_mk_nat_le(fb, fc), cic_lam("h2", 6, cic_mk_nat_le(fc, fd),
+                cic_apps(CicExpr.Const("Nat.le_trans", []), [fb, fc, fd, fe, ff])))),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_mk_nat_le(fb, fc), cic_lam("h2", 6, cic_false_c(), ff)))])),
+          ; b = negSucc nb (FVar 3)
+          cic_lam("nb", 3, nty,
+            cic_apps(CicExpr.Const("Int.rec", [l0]), [
+              tr_motive_c(cic_mk_int_of_nat(fb), cic_mk_int_neg_succ(fc)),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_false_c(), cic_lam("h2", 6, cic_true_c(),
+                cic_apps(CicExpr.Const("False.rec", [l0]), [cic_mk_nat_le(fb, fd), fe])))),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_false_c(), cic_lam("h2", 6, cic_mk_nat_le(fd, fc), fe)))]))])),
+      ; a = negSucc na (FVar 2)
+      cic_lam("na", 2, nty,
+        cic_apps(CicExpr.Const("Int.rec", [l0]), [
+          tr_motive_b(cic_mk_int_neg_succ(fb)),
+          ; b = ofNat nb (FVar 3)
+          cic_lam("nb", 3, nty,
+            cic_apps(CicExpr.Const("Int.rec", [l0]), [
+              tr_motive_c(cic_mk_int_neg_succ(fb), cic_mk_int_of_nat(fc)),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_true_c(), cic_lam("h2", 6, cic_mk_nat_le(fc, fd), CicExpr.Const("True.intro", [])))),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_true_c(), cic_lam("h2", 6, cic_false_c(),
+                cic_apps(CicExpr.Const("False.rec", [l0]), [cic_mk_nat_le(fd, fb), ff]))))])),
+          ; b = negSucc nb (FVar 3)
+          cic_lam("nb", 3, nty,
+            cic_apps(CicExpr.Const("Int.rec", [l0]), [
+              tr_motive_c(cic_mk_int_neg_succ(fb), cic_mk_int_neg_succ(fc)),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_mk_nat_le(fc, fb), cic_lam("h2", 6, cic_true_c(), CicExpr.Const("True.intro", [])))),
+              cic_lam("nc", 4, nty, cic_lam("h1", 5, cic_mk_nat_le(fc, fb), cic_lam("h2", 6, cic_mk_nat_le(fd, fc),
+                cic_apps(CicExpr.Const("Nat.le_trans", []), [fd, fc, fb, ff, fe]))))]))])),
+      fa]))
+
+  ; Int.neg, Int.subNatNat, Int.add, Int.sub, Int.mul
+  let ineg_val = cic_lam("a", 1, ity,
+    icase(l1, ity,
+      cic_lam("n", 2, nty,
+        cic_apps(CicExpr.Const("Nat.rec", [l1]), [
+          cic_lam("_", 3, nty, ity),
+          cic_mk_int_of_nat(nz),
+          cic_lam("k", 3, nty, cic_lam("_", 4, ity, cic_mk_int_neg_succ(fc))),
+          fb])),
+      cic_lam("n", 2, nty, cic_mk_int_of_nat(cic_mk_nat_succ(fb))),
+      fa))
+
+  let isubnn_val = cic_lam("m", 1, nty, cic_lam("n", 2, nty,
+    cic_apps(CicExpr.Const("Nat.rec", [l1]), [
+      cic_lam("_", 3, nty, ity),
+      cic_mk_int_of_nat(cic_mk_nat_sub(fa, fb)),
+      cic_lam("k", 3, nty, cic_lam("_", 4, ity, cic_mk_int_neg_succ(fc))),
+      cic_mk_nat_sub(fb, fa)])))
+
+  let iadd_val = cic_lam("a", 1, ity, cic_lam("b", 2, ity,
+    icase(l1, ity,
+      cic_lam("na", 3, nty,
+        icase(l1, ity,
+          cic_lam("nb", 4, nty, cic_mk_int_of_nat(cic_mk_nat_add(fc, fd))),
+          cic_lam("nb", 4, nty, cic_apps(CicExpr.Const("Int.subNatNat", []), [fc, cic_mk_nat_succ(fd)])),
+          fb)),
+      cic_lam("na", 3, nty,
+        icase(l1, ity,
+          cic_lam("nb", 4, nty, cic_apps(CicExpr.Const("Int.subNatNat", []), [fd, cic_mk_nat_succ(fc)])),
+          cic_lam("nb", 4, nty, cic_mk_int_neg_succ(cic_mk_nat_succ(cic_mk_nat_add(fc, fd)))),
+          fb)),
+      fa)))
+
+  let isub_val = cic_lam("a", 1, ity, cic_lam("b", 2, ity,
+    cic_mk_int_add(fa, CicExpr.App(CicExpr.Const("Int.neg", []), fb))))
+
+  let imul_val = cic_lam("a", 1, ity, cic_lam("b", 2, ity,
+    icase(l1, ity,
+      cic_lam("na", 3, nty,
+        icase(l1, ity,
+          cic_lam("nb", 4, nty, cic_mk_int_of_nat(cic_mk_nat_mul(fc, fd))),
+          cic_lam("nb", 4, nty, CicExpr.App(CicExpr.Const("Int.neg", []), cic_mk_int_of_nat(cic_mk_nat_mul(fc, cic_mk_nat_succ(fd))))),
+          fb)),
+      cic_lam("na", 3, nty,
+        icase(l1, ity,
+          cic_lam("nb", 4, nty, CicExpr.App(CicExpr.Const("Int.neg", []), cic_mk_int_of_nat(cic_mk_nat_mul(cic_mk_nat_succ(fc), fd)))),
+          cic_lam("nb", 4, nty, cic_mk_int_of_nat(cic_mk_nat_mul(cic_mk_nat_succ(fc), cic_mk_nat_succ(fd)))),
+          fb)),
+      fa)))
+
+  [
+    CicConstInfo.Inductive("Int", [], cic_type0(), 0, 0, ["Int.ofNat", "Int.negSucc"], false, false),
+    CicConstInfo.Constructor("Int.ofNat", [], cic_arrow(nty, ity), "Int", 0, 0, 1),
+    CicConstInfo.Constructor("Int.negSucc", [], cic_arrow(nty, ity), "Int", 1, 0, 1),
+    CicConstInfo.Recursor("Int.rec", ["u"], irec_ty, "Int", 0, 0, 1, 2, [
+      CicRecursorRule { ctor_name := "Int.ofNat", num_fields := 1, rhs := irec_ofnat_rhs },
+      CicRecursorRule { ctor_name := "Int.negSucc", num_fields := 1, rhs := irec_negsucc_rhs }
+    ], false, false),
+    CicConstInfo.Definition("Int.le", [], cic_arrow(ity, cic_arrow(ity, prop)), ile_val, CicReducibility.Regular, 3),
+    CicConstInfo.Definition("Int.lt", [], cic_arrow(ity, cic_arrow(ity, prop)), ilt_val, CicReducibility.Regular, 4),
+    CicConstInfo.Theorem("Int.le_refl", [], ile_refl_ty, ile_refl_val),
+    CicConstInfo.Theorem("Int.le_of_lt", [], ile_olt_ty, ile_olt_val),
+    CicConstInfo.Theorem("Int.le_trans", [], ile_tr_ty, ile_tr_val),
+    CicConstInfo.Definition("Int.neg", [], cic_arrow(ity, ity), ineg_val, CicReducibility.Regular, 2),
+    CicConstInfo.Definition("Int.subNatNat", [], cic_arrow(nty, cic_arrow(nty, ity)), isubnn_val, CicReducibility.Regular, 3),
+    CicConstInfo.Definition("Int.add", [], cic_arrow(ity, cic_arrow(ity, ity)), iadd_val, CicReducibility.Regular, 4),
+    CicConstInfo.Definition("Int.sub", [], cic_arrow(ity, cic_arrow(ity, ity)), isub_val, CicReducibility.Regular, 5),
+    CicConstInfo.Definition("Int.mul", [], cic_arrow(ity, cic_arrow(ity, ity)), imul_val, CicReducibility.Regular, 4)
+  ]
+}
+
+; --- CIC Statement & Value Elaborator (Real CIC propositions, ZERO tag_n, NO Int->Nat collapse!) ---
 enum CicValSort {
   SNat
+  SInt
   SBool
   SProp
   SListNat
   SRes
+  SOpaque(ty_name : String)
 }
 
 def cic_sort_to_ty(s : CicValSort) → CicExpr {
   match s {
-    CicValSort.SNat     ⇒ cic_nat_ty()
-    CicValSort.SBool    ⇒ cic_bool_ty()
-    CicValSort.SProp    ⇒ cic_prop()
-    CicValSort.SListNat ⇒ CicExpr.App(CicExpr.Const("List", []), cic_nat_ty())
-    CicValSort.SRes     ⇒ cic_res_ty()
+    CicValSort.SNat        ⇒ cic_nat_ty()
+    CicValSort.SInt        ⇒ cic_int_ty()
+    CicValSort.SBool       ⇒ cic_bool_ty()
+    CicValSort.SProp       ⇒ cic_prop()
+    CicValSort.SListNat    ⇒ CicExpr.App(CicExpr.Const("List", []), cic_nat_ty())
+    CicValSort.SRes        ⇒ cic_res_ty()
+    CicValSort.SOpaque(tn) ⇒ CicExpr.Const("lemmy.ty." ++ tn, [])
   }
 }
 
 def cic_sort_lvl(s : CicValSort) → CicLevel {
   match s {
-    CicValSort.SProp ⇒ cic_l0()
-    CicValSort.SRes  ⇒ cic_l2()
-    _                ⇒ cic_l1()
+    CicValSort.SRes ⇒ cic_l2()
+    _               ⇒ cic_l1()
   }
 }
 
@@ -4264,9 +4915,11 @@ def cic_classify_ast_ty(ty : AstTerm) → CicValSort {
   if k == "Prop" then CicValSort.SProp
   else if k == "Bool" ∨ k == "i1" then CicValSort.SBool
   else if k == "Res" then CicValSort.SRes
+  else if prv_is_int_like_ty_name(k) then CicValSort.SInt
+  else if prv_is_nat_like_ty_name(k) then CicValSort.SNat
   else match ty {
     AstTerm.Index(AstTerm.Ident("List", _), _, _) ⇒ CicValSort.SListNat
-    _ ⇒ CicValSort.SNat
+    _ ⇒ CicValSort.SOpaque(if k == "" then "Any" else k)
   }
 }
 
@@ -4281,26 +4934,58 @@ type CicBinderEntry {
 }
 
 type CicElabState {
-  binders  : List[CicBinderEntry]
-  key_map  : Map[String, Nat]
-  next_fv  : Nat
-  need_bool : Bool
-  need_nat  : Bool
-  need_list : Bool
-  need_res  : Bool
-  used_defs : List[String]
+  binders     : List[CicBinderEntry]
+  key_map     : Map[String, Nat]
+  next_fv     : Nat
+  need_bool   : Bool
+  need_nat    : Bool
+  need_int    : Bool
+  need_list   : Bool
+  need_res    : Bool
+  opaque_tys  : List[String]
+  used_defs   : List[String]
+  ctx_binders : List[(String × AstTerm)]
 }
 
-def cic_elab_init() → CicElabState {
+def cic_elab_init_ctx(ctx_binders : List[(String × AstTerm)]) → CicElabState {
   CicElabState {
-    binders   := [],
-    key_map   := Map.empty[String, Nat],
-    next_fv   := 1000,
-    need_bool := false,
-    need_nat  := false,
-    need_list := false,
-    need_res  := false,
-    used_defs := []
+    binders     := [],
+    key_map     := Map.empty[String, Nat],
+    next_fv     := 1000,
+    need_bool   := false,
+    need_nat    := false,
+    need_int    := false,
+    need_list   := false,
+    need_res    := false,
+    opaque_tys  := [],
+    used_defs   := [],
+    ctx_binders := ctx_binders
+  }
+}
+
+def cic_elab_mark_sort(mut st : CicElabState, sort : CicValSort) → Unit {
+  match sort {
+    CicValSort.SBool ⇒ { st.need_bool = true }
+    CicValSort.SNat  ⇒ { st.need_nat = true }
+    CicValSort.SInt  ⇒ {
+      st.need_nat = true
+      st.need_int = true
+    }
+    CicValSort.SListNat ⇒ {
+      st.need_nat = true
+      st.need_list = true
+    }
+    CicValSort.SRes ⇒ {
+      st.need_nat = true
+      st.need_bool = true
+      st.need_res = true
+    }
+    CicValSort.SOpaque(tn) ⇒ {
+      if ¬(tn ∈ st.opaque_tys) {
+        st.opaque_tys = st.opaque_tys ++ [tn]
+      }
+    }
+    CicValSort.SProp ⇒ { }
   }
 }
 
@@ -4318,17 +5003,7 @@ def cic_elab_add_var(mut st : CicElabState, key : String, nm : String, sort : Ci
       let fid = st.next_fv
       st.next_fv = fid + 1
       let idx = st.binders.length
-      if sort == CicValSort.SBool { st.need_bool = true }
-      if sort == CicValSort.SNat { st.need_nat = true }
-      if sort == CicValSort.SListNat {
-        st.need_nat = true
-        st.need_list = true
-      }
-      if sort == CicValSort.SRes {
-        st.need_nat = true
-        st.need_bool = true
-        st.need_res = true
-      }
+      cic_elab_mark_sort(mut st, sort)
       let entry = CicBinderEntry {
         key := key, name := nm, fv_id := fid, sort := sort,
         ty_cic := cic_sort_to_ty(sort), is_hyp := false, ast_ty := ast_ty
@@ -4355,6 +5030,115 @@ def cic_elab_add_hyp_binder(mut st : CicElabState, key : String, nm : String, ty
   fid
 }
 
+def cic_infer_term_sort(st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) → Option[CicValSort]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  let k = prv_term_key(t, 12)
+  match cic_elab_lookup_key(st, k) {
+    some(e) ⇒ if ¬e.is_hyp { return some(e.sort) }
+    none    ⇒ { }
+  }
+  match t {
+    AstTerm.BoolLit(_, _) ⇒ some(CicValSort.SBool)
+    AstTerm.ListLit(_, _) ⇒ some(CicValSort.SListNat)
+    AstTerm.Emp(_)        ⇒ some(CicValSort.SRes)
+    AstTerm.PureRes(_, _) ⇒ some(CicValSort.SRes)
+    AstTerm.PointsTo(_, _, _, _, _, _, _) ⇒ some(CicValSort.SRes)
+    AstTerm.Unary(op, _, _) ⇒
+      if op == "-" then some(CicValSort.SInt)
+      else if op == "¬" ∨ op == "!" then some(CicValSort.SBool)
+      else none
+    AstTerm.Binary(op, a, b, _) ⇒ {
+      if op == "++" ∨ op == "::" { return some(CicValSort.SListNat) }
+      if op == "∗" { return some(CicValSort.SRes) }
+      if op == "+" ∨ op == "-" ∨ op == "*" {
+        let sa = cic_infer_term_sort(st, env, a, f1)
+        let sb = cic_infer_term_sort(st, env, b, f1)
+        if sa == some(CicValSort.SInt) ∨ sb == some(CicValSort.SInt) {
+          return some(CicValSort.SInt)
+        }
+        if op == "-" {
+          match (prv_eval_const_int(a, 6), prv_eval_const_int(b, 6)) {
+            (some(va), some(vb)) ⇒ if va < vb { return some(CicValSort.SInt) }
+            _ ⇒ { }
+          }
+        }
+        if sa == some(CicValSort.SNat) ∨ sb == some(CicValSort.SNat) {
+          return some(CicValSort.SNat)
+        }
+        return none
+      }
+      none
+    }
+    AstTerm.FieldProj(base, "length", _) ⇒ {
+      let bk = prv_term_key(base, 8)
+      let is_builtin_len = match prv_lookup_ctx_ty(st.ctx_binders, bk) {
+        some(ty) ⇒ {
+          let th = prv_type_head_and_args(ty).1
+          th == "List" ∨ th == "String" ∨ th == "Bytes" ∨ th == "ByteSlice"
+        }
+        none ⇒
+          match base {
+            AstTerm.Ssa(_, _)     ⇒ true
+            AstTerm.ListLit(_, _) ⇒ true
+            AstTerm.StrLit(_, _)  ⇒ true
+            _ ⇒ false
+          }
+      }
+      if is_builtin_len then some(CicValSort.SNat) else none
+    }
+    AstTerm.Call(callee, args, _) ⇒ {
+      let cname = prv_term_key(callee, 8)
+      match Map.lookup(env.defs, cname) {
+        some(di) ⇒ return some(cic_classify_ast_ty(di.ret_ty))
+        none     ⇒ { }
+      }
+      if cname == "Nat.succ" ∨ cname == "succ" { return some(CicValSort.SNat) }
+      if cname == "u" ∧ args.length == 1 ∧ prv_is_builtin_u_call(env, st.ctx_binders, args[0].expr) {
+        return some(CicValSort.SNat)
+      }
+      if cname == "s" ∧ args.length == 1 { return some(CicValSort.SInt) }
+      none
+    }
+    AstTerm.Ident(nm, _) ⇒
+      if nm == "Bool.true" ∨ nm == "Bool.false" ∨ nm == "true" ∨ nm == "false" then some(CicValSort.SBool)
+      else if nm == "Nat.zero" then some(CicValSort.SNat)
+      else none
+    _ ⇒ none
+  }
+}
+
+def cic_infer_val_hint(st : CicElabState, env : PrvEnv, a : AstTerm, b : AstTerm, op : String) → CicValSort {
+  if op == "≤s" ∨ op == "<s" ∨ op == "≥s" ∨ op == ">s" {
+    return CicValSort.SInt
+  }
+  let sa = cic_infer_term_sort(st, env, a, 12)
+  let sb = cic_infer_term_sort(st, env, b, 12)
+  if sa == some(CicValSort.SInt) ∨ sb == some(CicValSort.SInt) {
+    return CicValSort.SInt
+  }
+  match sa {
+    some(s) ⇒ return s
+    none    ⇒ { }
+  }
+  match sb {
+    some(s) ⇒ return s
+    none    ⇒ { }
+  }
+  CicValSort.SNat
+}
+
+def cic_lift_to_int(mut st : CicElabState, e : CicExpr, s : CicValSort) → CicExpr {
+  if s == CicValSort.SNat {
+    st.need_nat = true
+    st.need_int = true
+    return cic_mk_int_of_nat(e)
+  }
+  e
+}
+
 def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicValSort, fuel : Nat) → (CicExpr × CicValSort)
   decreases fuel
 {
@@ -4374,11 +5158,21 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       (CicExpr.Const(if bv then "Bool.true" else "Bool.false", []), CicValSort.SBool)
     }
     AstTerm.IntLit(raw, _) ⇒ {
-      st.need_nat = true
       let n = match ast_parse_nat_raw(raw) { some(v) ⇒ v, none ⇒ 0 }
+      if hint == CicValSort.SInt {
+        st.need_nat = true
+        st.need_int = true
+        return (cic_mk_int_of_nat(cic_mk_nat_lit(n)), CicValSort.SInt)
+      }
+      st.need_nat = true
       (cic_mk_nat_lit(n), CicValSort.SNat)
     }
     AstTerm.Zero(_) ⇒ {
+      if hint == CicValSort.SInt {
+        st.need_nat = true
+        st.need_int = true
+        return (cic_mk_int_of_nat(cic_mk_nat_lit(0)), CicValSort.SInt)
+      }
       st.need_nat = true
       (cic_mk_nat_lit(0), CicValSort.SNat)
     }
@@ -4427,26 +5221,49 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         let (ex, _) = cic_elab_val(mut st, env, x, CicValSort.SBool, f1)
         return (CicExpr.App(CicExpr.Const("Bool.not", []), ex), CicValSort.SBool)
       }
+      if op == "-" {
+        st.need_nat = true
+        st.need_int = true
+        match x {
+          AstTerm.IntLit(raw, _) ⇒ {
+            let n = match ast_parse_nat_raw(raw) { some(v) ⇒ v, none ⇒ 0 }
+            if n == 0 {
+              return (cic_mk_int_of_nat(cic_mk_nat_lit(0)), CicValSort.SInt)
+            }
+            return (cic_mk_int_neg_succ(cic_mk_nat_lit(n - 1)), CicValSort.SInt)
+          }
+          _ ⇒ {
+            let (ex, sx) = cic_elab_val(mut st, env, x, CicValSort.SInt, f1)
+            let exi = cic_lift_to_int(mut st, ex, sx)
+            return (CicExpr.App(CicExpr.Const("Int.neg", []), exi), CicValSort.SInt)
+          }
+        }
+      }
+      if op == "+" {
+        return cic_elab_val(mut st, env, x, hint, f1)
+      }
       let fid = cic_elab_add_var(mut st, k, "v_" ++ ast_nat_to_string(st.binders.length), hint, t)
       (CicExpr.FVar(fid), hint)
     }
     AstTerm.Binary(op, a, b, _) ⇒ {
-      if op == "+" {
+      if op == "+" ∨ op == "-" ∨ op == "*" {
+        let is_int_op = (hint == CicValSort.SInt) ∨ (cic_infer_term_sort(st, env, t, 8) == some(CicValSort.SInt))
+        if is_int_op {
+          st.need_nat = true
+          st.need_int = true
+          let (ea, sa) = cic_elab_val(mut st, env, a, CicValSort.SInt, f1)
+          let (eb, sb) = cic_elab_val(mut st, env, b, CicValSort.SInt, f1)
+          let eai = cic_lift_to_int(mut st, ea, sa)
+          let ebi = cic_lift_to_int(mut st, eb, sb)
+          if op == "+" { return (cic_mk_int_add(eai, ebi), CicValSort.SInt) }
+          if op == "-" { return (cic_mk_int_sub(eai, ebi), CicValSort.SInt) }
+          return (cic_mk_int_mul(eai, ebi), CicValSort.SInt)
+        }
         st.need_nat = true
         let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
         let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
-        return (cic_mk_nat_add(ea, eb), CicValSort.SNat)
-      }
-      if op == "-" {
-        st.need_nat = true
-        let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
-        return (cic_mk_nat_sub(ea, eb), CicValSort.SNat)
-      }
-      if op == "*" {
-        st.need_nat = true
-        let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
+        if op == "+" { return (cic_mk_nat_add(ea, eb), CicValSort.SNat) }
+        if op == "-" { return (cic_mk_nat_sub(ea, eb), CicValSort.SNat) }
         return (cic_mk_nat_mul(ea, eb), CicValSort.SNat)
       }
       if op == "++" {
@@ -4493,37 +5310,41 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       (CicExpr.FVar(fid), hint)
     }
     AstTerm.FieldProj(base, "length", _) ⇒ {
-      st.need_nat = true
       let bk = prv_term_key(base, 12)
       match cic_elab_lookup_key(st, bk) {
         some(e) ⇒
           if e.sort == CicValSort.SListNat {
+            st.need_nat = true
             st.need_list = true
             return (cic_apps(CicExpr.Const("List.length", []), [cic_nat_ty(), CicExpr.FVar(e.fv_id)]), CicValSort.SNat)
           }
         none ⇒ { }
       }
-      let fid = cic_elab_add_var(mut st, k, "len_" ++ ast_nat_to_string(st.binders.length), CicValSort.SNat, t)
-      (CicExpr.FVar(fid), CicValSort.SNat)
+      let is_builtin_len = match prv_lookup_ctx_ty(st.ctx_binders, bk) {
+        some(ty) ⇒ {
+          let th = prv_type_head_and_args(ty).1
+          th == "List" ∨ th == "String" ∨ th == "Bytes" ∨ th == "ByteSlice"
+        }
+        none ⇒
+          match base {
+            AstTerm.Ssa(_, _)     ⇒ true
+            AstTerm.ListLit(_, _) ⇒ true
+            AstTerm.StrLit(_, _)  ⇒ true
+            _ ⇒ false
+          }
+      }
+      let lsort = if is_builtin_len then CicValSort.SNat else hint
+      let fid = cic_elab_add_var(mut st, k, "len_" ++ ast_nat_to_string(st.binders.length), lsort, t)
+      (CicExpr.FVar(fid), lsort)
     }
     AstTerm.Call(callee, args, _) ⇒ {
       let cname = prv_term_key(callee, 8)
-      if cname == "Nat.succ" ∨ cname == "succ" {
-        if args.length == 1 {
-          st.need_nat = true
-          let (ea, _) = cic_elab_val(mut st, env, args[0].expr, CicValSort.SNat, f1)
-          return (cic_mk_nat_succ(ea), CicValSort.SNat)
-        }
-      }
-      if cname == "u" {
-        st.need_nat = true
-        let fid = cic_elab_add_var(mut st, k, "u_" ++ ast_nat_to_string(st.binders.length), CicValSort.SNat, t)
-        return (CicExpr.FVar(fid), CicValSort.SNat)
-      }
+      ; ALWAYS check user `env.defs` BEFORE built-in `u(...)` (fixes user `def u` hijacking!)
       match Map.lookup(env.defs, cname) {
         some(di) ⇒ {
+          let rsort = cic_classify_ast_ty(di.ret_ty)
+          cic_elab_mark_sort(mut st, rsort)
           if (¬di.is_opaque) ∧ di.params.length == args.length {
-            let rsort = cic_classify_ast_ty(di.ret_ty)
             var eargs : List[CicExpr] = []
             for i in 0 .. args.length {
               let psort = cic_classify_ast_ty(di.params[i].2)
@@ -4535,8 +5356,28 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
             }
             return (cic_apps(CicExpr.Const("lemmy.def." ++ cname, []), eargs), rsort)
           }
+          let fid = cic_elab_add_var(mut st, k, "call_" ++ ast_nat_to_string(st.binders.length), rsort, t)
+          return (CicExpr.FVar(fid), rsort)
         }
         none ⇒ { }
+      }
+      if cname == "Nat.succ" ∨ cname == "succ" {
+        if args.length == 1 {
+          st.need_nat = true
+          let (ea, _) = cic_elab_val(mut st, env, args[0].expr, CicValSort.SNat, f1)
+          return (cic_mk_nat_succ(ea), CicValSort.SNat)
+        }
+      }
+      if cname == "u" ∧ args.length == 1 ∧ prv_is_builtin_u_call(env, st.ctx_binders, args[0].expr) {
+        st.need_nat = true
+        let fid = cic_elab_add_var(mut st, k, "u_" ++ ast_nat_to_string(st.binders.length), CicValSort.SNat, t)
+        return (CicExpr.FVar(fid), CicValSort.SNat)
+      }
+      if cname == "s" ∧ args.length == 1 {
+        st.need_nat = true
+        st.need_int = true
+        let fid = cic_elab_add_var(mut st, k, "s_" ++ ast_nat_to_string(st.binders.length), CicValSort.SInt, t)
+        return (CicExpr.FVar(fid), CicValSort.SInt)
       }
       let fid = cic_elab_add_var(mut st, k, "v_" ++ ast_nat_to_string(st.binders.length), hint, t)
       (CicExpr.FVar(fid), hint)
@@ -4562,25 +5403,6 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       (CicExpr.FVar(fid), hint)
     }
   }
-}
-
-def cic_infer_val_hint(st : CicElabState, a : AstTerm, b : AstTerm) → CicValSort {
-  match (a, b) {
-    (AstTerm.BoolLit(_, _), _) ⇒ return CicValSort.SBool
-    (_, AstTerm.BoolLit(_, _)) ⇒ return CicValSort.SBool
-    (AstTerm.ListLit(_, _), _) ⇒ return CicValSort.SListNat
-    (_, AstTerm.ListLit(_, _)) ⇒ return CicValSort.SListNat
-    _ ⇒ { }
-  }
-  match cic_elab_lookup_key(st, prv_term_key(a, 12)) {
-    some(e) ⇒ if ¬e.is_hyp { return e.sort }
-    none    ⇒ { }
-  }
-  match cic_elab_lookup_key(st, prv_term_key(b, 12)) {
-    some(e) ⇒ if ¬e.is_hyp { return e.sort }
-    none    ⇒ { }
-  }
-  CicValSort.SNat
 }
 
 def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) → CicExpr
@@ -4614,40 +5436,38 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
       if op == "↔" {
         return cic_mk_iff(cic_elab_prop(mut st, env, a, f1), cic_elab_prop(mut st, env, b, f1))
       }
-      if op == "==" {
-        let h = cic_infer_val_hint(st, a, b)
+      if op == "==" ∨ op == "≠" {
+        let h = cic_infer_val_hint(st, env, a, b, op)
         let (ea, sa) = cic_elab_val(mut st, env, a, h, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, sa, f1)
-        return cic_mk_eq(cic_sort_lvl(sa), cic_sort_to_ty(sa), ea, eb)
+        let (eb, sb) = cic_elab_val(mut st, env, b, sa, f1)
+        let (final_s, fa_e, fb_e) =
+          if sa == CicValSort.SInt ∨ sb == CicValSort.SInt then
+            (CicValSort.SInt, cic_lift_to_int(mut st, ea, sa), cic_lift_to_int(mut st, eb, sb))
+          else (sa, ea, eb)
+        let eq_p = cic_mk_eq(cic_sort_lvl(final_s), cic_sort_to_ty(final_s), fa_e, fb_e)
+        return if op == "==" then eq_p else cic_mk_not(eq_p)
       }
-      if op == "≠" {
-        let h = cic_infer_val_hint(st, a, b)
-        let (ea, sa) = cic_elab_val(mut st, env, a, h, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, sa, f1)
-        return cic_mk_not(cic_mk_eq(cic_sort_lvl(sa), cic_sort_to_ty(sa), ea, eb))
-      }
-      if op == "≤" ∨ op == "≤u" ∨ op == "≤s" {
+      if op == "≤" ∨ op == "≤u" ∨ op == "≤s" ∨ op == "<" ∨ op == "<u" ∨ op == "<s" ∨
+         op == "≥" ∨ op == "≥u" ∨ op == "≥s" ∨ op == ">" ∨ op == ">u" ∨ op == ">s" {
+        let h = cic_infer_val_hint(st, env, a, b, op)
+        if h == CicValSort.SInt {
+          st.need_nat = true
+          st.need_int = true
+          let (ea, sa) = cic_elab_val(mut st, env, a, CicValSort.SInt, f1)
+          let (eb, sb) = cic_elab_val(mut st, env, b, CicValSort.SInt, f1)
+          let eai = cic_lift_to_int(mut st, ea, sa)
+          let ebi = cic_lift_to_int(mut st, eb, sb)
+          if op == "≤" ∨ op == "≤u" ∨ op == "≤s" { return cic_mk_int_le(eai, ebi) }
+          if op == "<" ∨ op == "<u" ∨ op == "<s" { return cic_mk_int_lt(eai, ebi) }
+          if op == "≥" ∨ op == "≥u" ∨ op == "≥s" { return cic_mk_int_le(ebi, eai) }
+          return cic_mk_int_lt(ebi, eai)
+        }
         st.need_nat = true
         let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
         let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
-        return cic_mk_nat_le(ea, eb)
-      }
-      if op == "<" ∨ op == "<u" ∨ op == "<s" {
-        st.need_nat = true
-        let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
-        return cic_mk_nat_lt(ea, eb)
-      }
-      if op == "≥" ∨ op == "≥u" ∨ op == "≥s" {
-        st.need_nat = true
-        let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
-        return cic_mk_nat_le(eb, ea)
-      }
-      if op == ">" ∨ op == ">u" ∨ op == ">s" {
-        st.need_nat = true
-        let (ea, _) = cic_elab_val(mut st, env, a, CicValSort.SNat, f1)
-        let (eb, _) = cic_elab_val(mut st, env, b, CicValSort.SNat, f1)
+        if op == "≤" ∨ op == "≤u" ∨ op == "≤s" { return cic_mk_nat_le(ea, eb) }
+        if op == "<" ∨ op == "<u" ∨ op == "<s" { return cic_mk_nat_lt(ea, eb) }
+        if op == "≥" ∨ op == "≥u" ∨ op == "≥s" { return cic_mk_nat_le(eb, ea) }
         return cic_mk_nat_lt(eb, ea)
       }
       if op == "⊢" ∨ op == "==∗" {
@@ -4664,75 +5484,61 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
       cic_mk_eq(cic_l1(), cic_bool_ty(), ev, CicExpr.Const("Bool.true", []))
     }
     AstTerm.Quant(is_fa, bs, body, sp) ⇒ {
-      var local_fvs : List[(String × Nat × CicExpr)] = []
+      var local_fvs : List[(String × Nat × CicExpr × CicLevel)] = []
       let saved_map = st.key_map
       let saved_len = st.binders.length
+      let saved_ctx = st.ctx_binders
+      var flat_bs : List[(String × AstTerm)] = []
       for b in bs {
         match b {
           AstQuantBinder.Typed(nm, ty_opt, _) ⇒ {
             let bty = match ty_opt { some(ty) ⇒ ty, none ⇒ AstTerm.Ident("Nat", sp) }
-            let bsrt = cic_classify_ast_ty(bty)
-            let fid = st.next_fv
-            st.next_fv = fid + 1
-            if bsrt == CicValSort.SBool { st.need_bool = true }
-            if bsrt == CicValSort.SNat { st.need_nat = true }
-            if bsrt == CicValSort.SListNat {
-              st.need_nat = true
-              st.need_list = true
-            }
-            if bsrt == CicValSort.SRes {
-              st.need_nat = true
-              st.need_bool = true
-              st.need_res = true
-            }
-            let idx = st.binders.length
-            let ty_c = cic_sort_to_ty(bsrt)
-            st.binders = st.binders ++ [CicBinderEntry {
-              key := nm, name := nm, fv_id := fid, sort := bsrt, ty_cic := ty_c, is_hyp := false, ast_ty := bty
-            }]
-            st.key_map = Map.insert(st.key_map, nm, idx)
-            local_fvs = local_fvs ++ [(nm, fid, ty_c)]
+            flat_bs = flat_bs ++ [(nm, bty)]
           }
           AstQuantBinder.Group(ps, _) ⇒ {
-            for p in ps {
-              let bsrt = cic_classify_ast_ty(p.ty)
-              let fid = st.next_fv
-              st.next_fv = fid + 1
-              if bsrt == CicValSort.SBool { st.need_bool = true }
-              if bsrt == CicValSort.SNat { st.need_nat = true }
-              if bsrt == CicValSort.SListNat {
-                st.need_nat = true
-                st.need_list = true
-              }
-              if bsrt == CicValSort.SRes {
-                st.need_nat = true
-                st.need_bool = true
-                st.need_res = true
-              }
-              let idx = st.binders.length
-              let ty_c = cic_sort_to_ty(bsrt)
-              st.binders = st.binders ++ [CicBinderEntry {
-                key := p.name, name := p.name, fv_id := fid, sort := bsrt, ty_cic := ty_c, is_hyp := false, ast_ty := p.ty
-              }]
-              st.key_map = Map.insert(st.key_map, p.name, idx)
-              local_fvs = local_fvs ++ [(p.name, fid, ty_c)]
-            }
+            for p in ps { flat_bs = flat_bs ++ [(p.name, p.ty)] }
           }
           _ ⇒ { }
         }
       }
+      for bp in flat_bs {
+        let nm = bp.1
+        let bty = bp.2
+        st.ctx_binders = st.ctx_binders ++ [(nm, bty)]
+        let fid = st.next_fv
+        st.next_fv = fid + 1
+        let idx = st.binders.length
+        if prv_is_prop_like_term(bty, st.ctx_binders) {
+          let ty_c = cic_elab_prop(mut st, env, bty, f1)
+          st.binders = st.binders ++ [CicBinderEntry {
+            key := nm, name := nm, fv_id := fid, sort := CicValSort.SProp, ty_cic := ty_c, is_hyp := true, ast_ty := bty
+          }]
+          st.key_map = Map.insert(st.key_map, nm, idx)
+          local_fvs = local_fvs ++ [(nm, fid, ty_c, cic_l0())]
+        } else {
+          let bsrt = cic_classify_ast_ty(bty)
+          cic_elab_mark_sort(mut st, bsrt)
+          let ty_c = cic_sort_to_ty(bsrt)
+          let u_lvl = cic_sort_lvl(bsrt)
+          st.binders = st.binders ++ [CicBinderEntry {
+            key := nm, name := nm, fv_id := fid, sort := bsrt, ty_cic := ty_c, is_hyp := false, ast_ty := bty
+          }]
+          st.key_map = Map.insert(st.key_map, nm, idx)
+          local_fvs = local_fvs ++ [(nm, fid, ty_c, u_lvl)]
+        }
+      }
       var res = cic_elab_prop(mut st, env, body, f1)
-      ; Restore outer scope (keep newly discovered free outer vars, drop inner local binders)
+      ; Restore outer scope
       st.binders = st.binders.slice(0, saved_len)
       st.key_map = saved_map
+      st.ctx_binders = saved_ctx
       for i in 0 .. local_fvs.length {
         let rev_i = (local_fvs.length - 1) - i
-        let (bnm, bfv, bty_c) = local_fvs[rev_i]
+        let (bnm, bfv, bty_c, u_lvl) = local_fvs[rev_i]
         if is_fa {
           res = cic_forall(bnm, bfv, bty_c, res)
         } else {
-          let lvl = if bty_c == cic_prop() then cic_l0() else if bty_c == cic_res_ty() then cic_l2() else cic_l1()
-          res = cic_mk_exists(lvl, bty_c, cic_lam(bnm, bfv, bty_c, res))
+          res = cic_mk_exists(u_lvl, bty_c, cic_lam(bnm, bfv, bty_c, res))
         }
       }
       res
@@ -4765,7 +5571,7 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
             st.need_bool = true
             return cic_mk_eq(cic_l1(), cic_bool_ty(), CicExpr.FVar(e.fv_id), CicExpr.Const("Bool.true", []))
           } else {
-            return cic_mk_eq_nat(CicExpr.FVar(e.fv_id), CicExpr.FVar(e.fv_id))
+            return cic_mk_eq(cic_sort_lvl(e.sort), e.ty_cic, CicExpr.FVar(e.fv_id), CicExpr.FVar(e.fv_id))
           }
         none ⇒ {
           let fid = cic_elab_add_var(mut st, nm, nm, CicValSort.SProp, t)
@@ -4781,16 +5587,18 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
 }
 
 ; Elaborate user pure non-opaque `def` to `CicConstInfo.Definition` for genuine δ-reduction!
-def cic_elab_user_defs(env : PrvEnv, names : List[String]) → (List[CicConstInfo] × Bool × Bool × Bool) {
+def cic_elab_user_defs(env : PrvEnv, names : List[String]) → (List[CicConstInfo] × Bool × Bool × Bool × Bool × List[String]) {
   var decls : List[CicConstInfo] = []
   var nb = false
   var nn = false
+  var ni = false
   var nl = false
+  var oqs : List[String] = []
   for nm in names {
     match Map.lookup(env.defs, nm) {
       some(di) ⇒ {
         if ¬di.is_opaque {
-          var dst = cic_elab_init()
+          var dst = cic_elab_init_ctx(di.params)
           var pinfo : List[(String × Nat × CicExpr)] = []
           for p in di.params {
             let ps = cic_classify_ast_ty(p.2)
@@ -4798,12 +5606,16 @@ def cic_elab_user_defs(env : PrvEnv, names : List[String]) → (List[CicConstInf
             pinfo = pinfo ++ [(p.1, fid, cic_sort_to_ty(ps))]
           }
           let rsort = cic_classify_ast_ty(di.ret_ty)
-          let (ebody, _) = cic_elab_val(mut dst, env, di.body, rsort, 24)
+          cic_elab_mark_sort(mut dst, rsort)
+          let (ebody, sb) = cic_elab_val(mut dst, env, di.body, rsort, 24)
+          let ebody_final = if rsort == CicValSort.SInt then cic_lift_to_int(mut dst, ebody, sb) else ebody
           if dst.need_bool { nb = true }
           if dst.need_nat { nn = true }
+          if dst.need_int { ni = true }
           if dst.need_list { nl = true }
+          oqs = prv_deps_union(oqs, dst.opaque_tys)
           var def_ty = cic_sort_to_ty(rsort)
-          var def_val = ebody
+          var def_val = ebody_final
           for i in 0 .. pinfo.length {
             let ri = (pinfo.length - 1) - i
             let (pnm, pfv, pty) = pinfo[ri]
@@ -4818,7 +5630,7 @@ def cic_elab_user_defs(env : PrvEnv, names : List[String]) → (List[CicConstInf
       none ⇒ { }
     }
   }
-  (decls, nb, nn, nl)
+  (decls, nb, nn, ni, nl, oqs)
 }
 
 type CicElabObl {
@@ -4831,7 +5643,7 @@ type CicElabObl {
 
 ; Build the canonical closed CIC proposition `∀ ctx_binders, ∀ free_vars, hyps → goal`
 def cic_elaborate_obligation(env : PrvEnv, obl : CheckObligation) → CicElabObl {
-  var st = cic_elab_init()
+  var st = cic_elab_init_ctx(obl.ctx_binders)
   var hyp_fvs : List[(AstTerm × CicExpr × Nat)] = []
 
   ; 1. Register explicit ctx_binders in order (distinguishing value binders vs Prop-hyp binders!)
@@ -5883,11 +6695,154 @@ def cic_prove_res_entails(lhs : CicExpr, rhs : CicExpr) → Option[CicExpr] {
   some(p_all)
 }
 
-; --- Core Recursive CIC Proof Synthesizer (Propositional + Eq + Nat LIA + Bool SAT + Res) ---
+def cic_eval_ground_nat(e : CicExpr, fuel : Nat) → Option[Nat]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.Lit(CicLiteral.NatVal(n)) ⇒ some(n)
+    CicExpr.Const("Nat.zero", _)      ⇒ some(0)
+    CicExpr.App(CicExpr.Const("Nat.succ", _), a) ⇒
+      match cic_eval_ground_nat(a, f1) { some(v) ⇒ some(v + 1), none ⇒ none }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Nat.add", _), a), b) ⇒
+      match (cic_eval_ground_nat(a, f1), cic_eval_ground_nat(b, f1)) {
+        (some(va), some(vb)) ⇒ some(va + vb)
+        _ ⇒ none
+      }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Nat.sub", _), a), b) ⇒
+      match (cic_eval_ground_nat(a, f1), cic_eval_ground_nat(b, f1)) {
+        (some(va), some(vb)) ⇒ some(if va ≥ vb then va - vb else 0)
+        _ ⇒ none
+      }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Nat.mul", _), a), b) ⇒
+      match (cic_eval_ground_nat(a, f1), cic_eval_ground_nat(b, f1)) {
+        (some(va), some(vb)) ⇒ some(va * vb)
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def cic_eval_ground_int(e : CicExpr, fuel : Nat) → Option[Int]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.App(CicExpr.Const("Int.ofNat", _), a) ⇒
+      match cic_eval_ground_nat(a, f1) { some(n) ⇒ some(Int.ofNat(n)), none ⇒ none }
+    CicExpr.App(CicExpr.Const("Int.negSucc", _), a) ⇒
+      match cic_eval_ground_nat(a, f1) { some(n) ⇒ some(0 - Int.ofNat(n + 1)), none ⇒ none }
+    CicExpr.App(CicExpr.Const("Int.neg", _), a) ⇒
+      match cic_eval_ground_int(a, f1) { some(z) ⇒ some(0 - z), none ⇒ none }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Int.add", _), a), b) ⇒
+      match (cic_eval_ground_int(a, f1), cic_eval_ground_int(b, f1)) {
+        (some(za), some(zb)) ⇒ some(za + zb)
+        _ ⇒ none
+      }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Int.sub", _), a), b) ⇒
+      match (cic_eval_ground_int(a, f1), cic_eval_ground_int(b, f1)) {
+        (some(za), some(zb)) ⇒ some(za - zb)
+        _ ⇒ none
+      }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Int.mul", _), a), b) ⇒
+      match (cic_eval_ground_int(a, f1), cic_eval_ground_int(b, f1)) {
+        (some(za), some(zb)) ⇒ some(za * zb)
+        _ ⇒ none
+      }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Int.subNatNat", _), a), b) ⇒
+      match (cic_eval_ground_nat(a, f1), cic_eval_ground_nat(b, f1)) {
+        (some(na), some(nb)) ⇒ some(Int.ofNat(na) - Int.ofNat(nb))
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def cic_mk_nat_le_const_pf(na : Nat, nb : Nat) → Option[CicExpr] {
+  if na ≤ nb ∧ (nb - na) ≤ 256 {
+    let k = nb - na
+    return some(cic_apps(CicExpr.Const("Exists.intro", [cic_l1()]), [
+      cic_nat_ty(),
+      cic_lam("k", 92, cic_nat_ty(), cic_mk_eq_nat(cic_mk_nat_add(cic_mk_nat_lit(na), CicExpr.FVar(92)), cic_mk_nat_lit(nb))),
+      cic_mk_nat_lit(k),
+      cic_mk_refl_nat(cic_mk_nat_lit(nb))
+    ]))
+  }
+  none
+}
+
+def cic_collect_int_le_hyps(hyps : List[CicHypEntry]) → List[(CicExpr × CicExpr × CicExpr)] {
+  var out : List[(CicExpr × CicExpr × CicExpr)] = []
+  for h in hyps {
+    match h.cic_ty {
+      CicExpr.App(CicExpr.App(CicExpr.Const("Int.le", _), a), b) ⇒ {
+        out = out ++ [(a, b, h.pf)]
+      }
+      CicExpr.App(CicExpr.App(CicExpr.Const("Int.lt", _), a), b) ⇒ {
+        out = out ++ [(a, b, cic_apps(CicExpr.Const("Int.le_of_lt", []), [a, b, h.pf]))]
+      }
+      CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", _), CicExpr.Const("Int", _)), a), b) ⇒ {
+        let p_ab = cic_mk_subst(cic_l1(), cic_int_ty(),
+          cic_lam("t", 60, cic_int_ty(), cic_mk_int_le(a, CicExpr.FVar(60))),
+          a, b, h.pf, CicExpr.App(CicExpr.Const("Int.le_refl", []), a))
+        let p_ba = cic_mk_subst(cic_l1(), cic_int_ty(),
+          cic_lam("t", 61, cic_int_ty(), cic_mk_int_le(b, CicExpr.FVar(61))),
+          b, a, cic_mk_symm(cic_l1(), cic_int_ty(), a, b, h.pf), CicExpr.App(CicExpr.Const("Int.le_refl", []), b))
+        out = out ++ [(a, b, p_ab), (b, a, p_ba)]
+      }
+      _ ⇒ { }
+    }
+  }
+  out
+}
+
+def cic_is_value_dom(dom : CicExpr) → Bool {
+  if dom == cic_nat_ty() ∨ dom == cic_int_ty() ∨ dom == cic_bool_ty() ∨ dom == cic_prop() ∨ dom == cic_res_ty() {
+    return true
+  }
+  match dom {
+    CicExpr.App(CicExpr.Const("List", _), _) ⇒ true
+    CicExpr.Const(nm, _) ⇒ io_has_prefix(nm, "lemmy.ty.")
+    _ ⇒ false
+  }
+}
+
+def cic_collect_use_steps(steps : List[AstTactic], fuel : Nat) → List[AstTerm]
+  decreases fuel
+{
+  if fuel == 0 { return [] }
+  let f1 = fuel - 1
+  var out : List[AstTerm] = []
+  for st in steps {
+    match st {
+      AstTactic.Use(w, _) ⇒ { out = out ++ [w] }
+      AstTactic.Cases(_, arms, _) ⇒ {
+        for arm in arms { out = out ++ cic_collect_use_steps(arm.body, f1) }
+      }
+      AstTactic.Induction(_, arms, _) ⇒ {
+        for arm in arms { out = out ++ cic_collect_use_steps(arm.body, f1) }
+      }
+      _ ⇒ { }
+    }
+  }
+  out
+}
+
+def cic_collect_use_terms(ev : AstEvidence) → List[AstTerm] {
+  match ev {
+    AstEvidence.By(AstProof.TacticBlock(steps, _)) ⇒ cic_collect_use_steps(steps, 8)
+    _ ⇒ []
+  }
+}
+
+; --- Core Recursive CIC Proof Synthesizer (Propositional + Eq + Nat LIA + Int + Exists + Bool SAT + Res) ---
 def cic_synth_proof(
   hyps      : List[CicHypEntry],
   nat_fvs   : List[Nat],
   bool_fvs  : List[Nat],
+  witnesses : List[(CicExpr × CicExpr)],
   goal      : CicExpr,
   next_fv   : Nat,
   depth     : Nat
@@ -5925,7 +6880,7 @@ def cic_synth_proof(
     }
   }
 
-  ; 3. Intro rules: True, ForallE/Arrow, Not, And, Iff
+  ; 3. Intro rules: True, ForallE/Arrow, Not, And, Iff, Or, Exists
   if goal == cic_true_c() {
     return some(CicExpr.Const("True.intro", []))
   }
@@ -5937,11 +6892,11 @@ def cic_synth_proof(
       let opened = cic_inst_bvar0(body, fv, 0, 256)
       let is_nat_d = dom == cic_nat_ty()
       let is_bool_d = dom == cic_bool_ty()
-      let nhyps = if is_nat_d ∨ is_bool_d ∨ dom == cic_prop() ∨ dom == cic_res_ty() then hyps
+      let nhyps = if cic_is_value_dom(dom) then hyps
                   else cic_add_hyp_expand(hyps, dom, fv, 4)
       let nnats = if is_nat_d then nat_fvs ++ [fid] else nat_fvs
       let nbools = if is_bool_d then bool_fvs ++ [fid] else bool_fvs
-      match cic_synth_proof(nhyps, nnats, nbools, opened, next_fv + 1, d1) {
+      match cic_synth_proof(nhyps, nnats, nbools, witnesses, opened, next_fv + 1, d1) {
         some(pb) ⇒ return some(cic_lam(nm, fid, dom, pb))
         none     ⇒ return none
       }
@@ -5949,15 +6904,15 @@ def cic_synth_proof(
     CicExpr.App(CicExpr.Const("Not", _), inner) ⇒ {
       let fid = next_fv
       let nhyps = cic_add_hyp_expand(hyps, inner, CicExpr.FVar(fid), 4)
-      match cic_synth_proof(nhyps, nat_fvs, bool_fvs, cic_false_c(), next_fv + 1, d1) {
+      match cic_synth_proof(nhyps, nat_fvs, bool_fvs, witnesses, cic_false_c(), next_fv + 1, d1) {
         some(pb) ⇒ return some(cic_lam("_hn", fid, inner, pb))
         none     ⇒ { }
       }
     }
     CicExpr.App(CicExpr.App(CicExpr.Const("And", _), a), b) ⇒ {
-      match cic_synth_proof(hyps, nat_fvs, bool_fvs, a, next_fv, d1) {
+      match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, a, next_fv, d1) {
         some(pa) ⇒
-          match cic_synth_proof(hyps, nat_fvs, bool_fvs, b, next_fv + 16, d1) {
+          match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, b, next_fv + 16, d1) {
             some(pb) ⇒ return some(cic_apps(CicExpr.Const("And.intro", []), [a, b, pa, pb]))
             none     ⇒ { }
           }
@@ -5965,9 +6920,9 @@ def cic_synth_proof(
       }
     }
     CicExpr.App(CicExpr.App(CicExpr.Const("Iff", _), a), b) ⇒ {
-      match cic_synth_proof(hyps, nat_fvs, bool_fvs, cic_arrow(a, b), next_fv, d1) {
+      match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, cic_arrow(a, b), next_fv, d1) {
         some(p1) ⇒
-          match cic_synth_proof(hyps, nat_fvs, bool_fvs, cic_arrow(b, a), next_fv + 16, d1) {
+          match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, cic_arrow(b, a), next_fv + 16, d1) {
             some(p2) ⇒ return some(cic_apps(CicExpr.Const("Iff.intro", []), [a, b, p1, p2]))
             none     ⇒ { }
           }
@@ -5975,13 +6930,56 @@ def cic_synth_proof(
       }
     }
     CicExpr.App(CicExpr.App(CicExpr.Const("Or", _), a), b) ⇒ {
-      match cic_synth_proof(hyps, nat_fvs, bool_fvs, a, next_fv, d1) {
+      match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, a, next_fv, d1) {
         some(pa) ⇒ return some(cic_apps(CicExpr.Const("Or.inl", []), [a, b, pa]))
         none ⇒
-          match cic_synth_proof(hyps, nat_fvs, bool_fvs, b, next_fv, d1) {
+          match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, b, next_fv, d1) {
             some(pb) ⇒ return some(cic_apps(CicExpr.Const("Or.inr", []), [a, b, pb]))
             none     ⇒ { }
           }
+      }
+    }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Exists", lvls), ty), pred) ⇒ {
+      let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
+      if lvl == cic_l0() {
+        ; Prop witness: synthesize a genuine proof of `ty` first!
+        match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, ty, next_fv, d1) {
+          some(w_pf) ⇒ {
+            let pred_w = match pred {
+              CicExpr.Lam(_, _, pbody, _) ⇒ cic_inst_bvar0(pbody, w_pf, 0, 256)
+              _ ⇒ CicExpr.App(pred, w_pf)
+            }
+            match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, pred_w, next_fv + 16, d1) {
+              some(pw) ⇒ return some(cic_apps(CicExpr.Const("Exists.intro", [lvl]), [ty, pred, w_pf, pw]))
+              none     ⇒ { }
+            }
+          }
+          none ⇒ { }
+        }
+      } else {
+        var cands : List[CicExpr] = []
+        for wp in witnesses {
+          if wp.1 == ty {
+            cands = cands ++ [wp.2]
+          }
+        }
+        if ty == cic_nat_ty() {
+          cands = cands ++ [cic_mk_nat_lit(0)]
+        } else if ty == cic_int_ty() {
+          cands = cands ++ [cic_mk_int_of_nat(cic_mk_nat_lit(0)), cic_mk_int_neg_succ(cic_mk_nat_lit(0))]
+        } else if ty == cic_bool_ty() {
+          cands = cands ++ [CicExpr.Const("Bool.false", []), CicExpr.Const("Bool.true", [])]
+        }
+        for wc in cands {
+          let pred_w = match pred {
+            CicExpr.Lam(_, _, pbody, _) ⇒ cic_inst_bvar0(pbody, wc, 0, 256)
+            _ ⇒ CicExpr.App(pred, wc)
+          }
+          match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, pred_w, next_fv, d1) {
+            some(pw) ⇒ return some(cic_apps(CicExpr.Const("Exists.intro", [lvl]), [ty, pred, wc, pw]))
+            none     ⇒ { }
+          }
+        }
       }
     }
     _ ⇒ { }
@@ -6001,7 +6999,7 @@ def cic_synth_proof(
         }
         if depth > 2 ∧ inner ≠ goal {
           let rest_h = hyps.slice(0, i) ++ hyps.slice(i + 1, hyps.length)
-          match cic_synth_proof(rest_h, nat_fvs, bool_fvs, inner, next_fv, d1) {
+          match cic_synth_proof(rest_h, nat_fvs, bool_fvs, witnesses, inner, next_fv, d1) {
             some(p_in) ⇒ {
               let pf_f = CicExpr.App(h.pf, p_in)
               if goal == cic_false_c() { return some(pf_f) }
@@ -6016,7 +7014,7 @@ def cic_synth_proof(
           let cod = cic_unshift_bvar0(body, 0, 128)
           if cod == goal {
             let rest_h = hyps.slice(0, i) ++ hyps.slice(i + 1, hyps.length)
-            match cic_synth_proof(rest_h, nat_fvs, bool_fvs, dom, next_fv, d1) {
+            match cic_synth_proof(rest_h, nat_fvs, bool_fvs, witnesses, dom, next_fv, d1) {
               some(pa) ⇒ return some(CicExpr.App(h.pf, pa))
               none     ⇒ { }
             }
@@ -6034,9 +7032,9 @@ def cic_synth_proof(
         let rest_h = hyps.slice(0, i) ++ hyps.slice(i + 1, hyps.length)
         let fa_id = next_fv
         let fb_id = next_fv + 1
-        match cic_synth_proof(cic_add_hyp_expand(rest_h, a, CicExpr.FVar(fa_id), 3), nat_fvs, bool_fvs, goal, next_fv + 2, d1) {
+        match cic_synth_proof(cic_add_hyp_expand(rest_h, a, CicExpr.FVar(fa_id), 3), nat_fvs, bool_fvs, witnesses, goal, next_fv + 2, d1) {
           some(pl) ⇒
-            match cic_synth_proof(cic_add_hyp_expand(rest_h, b, CicExpr.FVar(fb_id), 3), nat_fvs, bool_fvs, goal, next_fv + 32, d1) {
+            match cic_synth_proof(cic_add_hyp_expand(rest_h, b, CicExpr.FVar(fb_id), 3), nat_fvs, bool_fvs, witnesses, goal, next_fv + 32, d1) {
               some(pr) ⇒
                 return some(cic_apps(CicExpr.Const("Or.rec", []), [
                   a, b, goal, cic_lam("_hl", fa_id, a, pl), cic_lam("_hr", fb_id, b, pr), hyps[i].pf]))
@@ -6056,10 +7054,16 @@ def cic_synth_proof(
       if lhs == rhs {
         return some(cic_mk_refl(lvl, ty, lhs))
       }
-      ; Ground Bool definitional equality
+      ; Ground Bool / Int definitional equality
       if ty == cic_bool_ty() {
         match (cic_eval_ground_bool(lhs, 16), cic_eval_ground_bool(rhs, 16)) {
           (some(va), some(vb)) ⇒ if va == vb { return some(cic_mk_refl(lvl, ty, lhs)) }
+          _ ⇒ { }
+        }
+      }
+      if ty == cic_int_ty() {
+        match (cic_eval_ground_int(lhs, 16), cic_eval_ground_int(rhs, 16)) {
+          (some(za), some(zb)) ⇒ if za == zb ∧ Int.natAbs(za) ≤ 256 { return some(cic_mk_refl(lvl, ty, lhs)) }
           _ ⇒ { }
         }
       }
@@ -6072,8 +7076,8 @@ def cic_synth_proof(
       match (lhs, rhs) {
         (CicExpr.App(CicExpr.App(f1, a1), b1), CicExpr.App(CicExpr.App(f2, a2), b2)) ⇒ {
           if f1 == f2 ∧ ty == cic_nat_ty() {
-            match (cic_synth_proof(hyps, nat_fvs, bool_fvs, cic_mk_eq_nat(a1, a2), next_fv, d1),
-                   cic_synth_proof(hyps, nat_fvs, bool_fvs, cic_mk_eq_nat(b1, b2), next_fv + 16, d1)) {
+            match (cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, cic_mk_eq_nat(a1, a2), next_fv, d1),
+                   cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, cic_mk_eq_nat(b1, b2), next_fv + 16, d1)) {
               (some(pa), some(pb)) ⇒
                 return some(cic_mk_congr2(cic_nat_ty(), cic_nat_ty(), cic_nat_ty(), f1, a1, a2, b1, b2, pa, pb))
               _ ⇒ { }
@@ -6082,7 +7086,7 @@ def cic_synth_proof(
         }
         (CicExpr.App(f1, a1), CicExpr.App(f2, a2)) ⇒ {
           if f1 == f2 ∧ ty == cic_nat_ty() {
-            match cic_synth_proof(hyps, nat_fvs, bool_fvs, cic_mk_eq_nat(a1, a2), next_fv, d1) {
+            match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, cic_mk_eq_nat(a1, a2), next_fv, d1) {
               some(pa) ⇒ return some(cic_mk_congr(cic_l1(), cic_l1(), cic_nat_ty(), cic_nat_ty(), f1, a1, a2, pa))
               none     ⇒ { }
             }
@@ -6117,7 +7121,7 @@ def cic_synth_proof(
     _ ⇒ { }
   }
 
-  ; 7. Linear Nat inequalities (`Nat.le`, `Nat.lt`, `False`) via pure CIC Farkas certificates!
+  ; 7. Linear Nat & Int inequalities (`Nat.le`, `Nat.lt`, `Int.le`, `Int.lt`, `False`)
   match goal {
     CicExpr.App(CicExpr.App(CicExpr.Const("Nat.le", _), a), b) ⇒ {
       if a == b { return some(CicExpr.App(CicExpr.Const("Nat.le_refl", []), a)) }
@@ -6180,6 +7184,83 @@ def cic_synth_proof(
         none ⇒ { }
       }
     }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Int.le", _), a), b) ⇒ {
+      if a == b { return some(CicExpr.App(CicExpr.Const("Int.le_refl", []), a)) }
+      ; Ground concrete `Int.le`
+      match (cic_eval_ground_int(a, 16), cic_eval_ground_int(b, 16)) {
+        (some(za), some(zb)) ⇒ {
+          if za ≤ zb {
+            if za < 0 ∧ zb ≥ 0 {
+              return some(CicExpr.Const("True.intro", []))
+            }
+            if za ≥ 0 ∧ zb ≥ 0 {
+              match cic_mk_nat_le_const_pf(Int.natAbs(za), Int.natAbs(zb)) {
+                some(p) ⇒ return some(p)
+                none    ⇒ { }
+              }
+            }
+            if za < 0 ∧ zb < 0 {
+              let na = Int.natAbs(0 - za) - 1
+              let nb = Int.natAbs(0 - zb) - 1
+              match cic_mk_nat_le_const_pf(nb, na) {
+                some(p) ⇒ return some(p)
+                none    ⇒ { }
+              }
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+      ; Transitive `Int.le` / `Int.lt` BFS (`Int.le_trans` + `Int.le_of_lt`)
+      let ile_edges = cic_collect_int_le_hyps(hyps)
+      var ile_front : List[(CicExpr × CicExpr)] = [(a, CicExpr.App(CicExpr.Const("Int.le_refl", []), a))]
+      var ile_vis : List[CicExpr] = [a]
+      for _ in 0 .. 8 {
+        var next_if : List[(CicExpr × CicExpr)] = []
+        for nd in ile_front {
+          for ed in ile_edges {
+            if ed.1 == nd.1 {
+              let npf = if nd.1 == a then ed.3
+                        else cic_apps(CicExpr.Const("Int.le_trans", []), [a, nd.1, ed.2, nd.2, ed.3])
+              if ed.2 == b {
+                return some(npf)
+              }
+              if ¬(ed.2 ∈ ile_vis) ∧ next_if.length < 32 {
+                ile_vis = ile_vis ++ [ed.2]
+                next_if = next_if ++ [(ed.2, npf)]
+              }
+            }
+          }
+        }
+        ile_front = next_if
+      }
+    }
+    CicExpr.App(CicExpr.App(CicExpr.Const("Int.lt", _), a), b) ⇒ {
+      match (cic_eval_ground_int(a, 16), cic_eval_ground_int(b, 16)) {
+        (some(za), some(zb)) ⇒ {
+          if za < zb {
+            if za < 0 ∧ zb ≥ 0 {
+              return some(CicExpr.Const("True.intro", []))
+            }
+            if za ≥ 0 ∧ zb ≥ 0 {
+              match cic_mk_nat_le_const_pf(Int.natAbs(za) + 1, Int.natAbs(zb)) {
+                some(p) ⇒ return some(p)
+                none    ⇒ { }
+              }
+            }
+            if za < 0 ∧ zb < 0 {
+              let na = Int.natAbs(0 - za) - 1
+              let nb = Int.natAbs(0 - zb) - 1
+              match cic_mk_nat_le_const_pf(nb + 1, na) {
+                some(p) ⇒ return some(p)
+                none    ⇒ { }
+              }
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+    }
     CicExpr.Const("False", _) ⇒ {
       let le_hyps = cic_collect_nat_le_hyps(hyps, nat_fvs)
       match cic_prove_nat_farkas_false(le_hyps) {
@@ -6224,9 +7305,9 @@ def cic_synth_proof(
     }
     let goal_f = cic_subst_fv(motive_body, bfid, bf, 128)
     let goal_t = cic_subst_fv(motive_body, bfid, bt, 128)
-    match cic_synth_proof(indep_hyps, nat_fvs, rest_bools, goal_f, next_fv + 1, d1) {
+    match cic_synth_proof(indep_hyps, nat_fvs, rest_bools, witnesses, goal_f, next_fv + 1, d1) {
       some(pf_f) ⇒
-        match cic_synth_proof(indep_hyps, nat_fvs, rest_bools, goal_t, next_fv + 64, d1) {
+        match cic_synth_proof(indep_hyps, nat_fvs, rest_bools, witnesses, goal_t, next_fv + 64, d1) {
           some(pf_t) ⇒ {
             let motive = cic_lam("_b", bfid, cic_bool_ty(), motive_body)
             let rec_call = cic_apps(CicExpr.Const("Bool.rec", [cic_l0()]),
@@ -6317,15 +7398,17 @@ def cic_contains_fv(e : CicExpr, fv_id : Nat, fuel : Nat) → Bool
 }
 
 type PrvCicThmCache {
-  cic_name  : String
-  stmt_expr : CicExpr
-  proof_val : CicExpr
-  need_bool : Bool
-  need_nat  : Bool
-  need_list : Bool
-  need_res  : Bool
-  used_defs : List[String]
-  dep_thms  : List[String]
+  cic_name   : String
+  stmt_expr  : CicExpr
+  proof_val  : CicExpr
+  need_bool  : Bool
+  need_nat   : Bool
+  need_int   : Bool
+  need_list  : Bool
+  need_res   : Bool
+  opaque_tys : List[String]
+  used_defs  : List[String]
+  dep_thms   : List[String]
 }
 
 ; Collect all constant names transitively referenced by a CicExpr (including canonical Nat for LitNat)
@@ -6519,8 +7602,10 @@ def prv_build_real_cic_proof(
   ; Include referenced earlier proved theorems in `hyps` and collect their prelude requirements
   var need_b = eo.state.need_bool
   var need_n = eo.state.need_nat
+  var need_i = eo.state.need_int
   var need_l = eo.state.need_list
   var need_r = eo.state.need_res
+  var all_oqs = eo.state.opaque_tys
   var all_defs = eo.state.used_defs
   var included_thms : List[String] = []
   var thm_decls : List[CicConstInfo] = []
@@ -6550,8 +7635,10 @@ def prv_build_real_cic_proof(
       some(tc) ⇒ {
         if tc.need_bool { need_b = true }
         if tc.need_nat { need_n = true }
+        if tc.need_int { need_i = true }
         if tc.need_list { need_l = true }
         if tc.need_res { need_r = true }
+        all_oqs = prv_deps_union(all_oqs, tc.opaque_tys)
         all_defs = prv_deps_union(all_defs, tc.used_defs)
         included_thms = included_thms ++ [tnm]
         thm_decls = thm_decls ++ [CicConstInfo.Theorem(tc.cic_name, [], tc.stmt_expr, tc.proof_val)]
@@ -6561,8 +7648,38 @@ def prv_build_real_cic_proof(
     }
   }
 
+  ; Elaborate any `use` witnesses from `obl.evidence` using only existing scope binders (no new free vars!)
+  var witnesses : List[(CicExpr × CicExpr)] = []
+  let use_terms = cic_collect_use_terms(obl.evidence)
+  if use_terms.length > 0 {
+    let base_b_len = eo.state.binders.length
+    for wt in use_terms {
+      var wst1 = eo.state
+      let h_sort = match cic_infer_term_sort(wst1, env, wt, 12) {
+        some(s) ⇒ s
+        none    ⇒ CicValSort.SNat
+      }
+      let (we1, ws1) = cic_elab_val(mut wst1, env, wt, h_sort, 16)
+      if wst1.binders.length == base_b_len {
+        witnesses = witnesses ++ [(cic_sort_to_ty(ws1), we1)]
+        if wst1.need_bool { need_b = true }
+        if wst1.need_nat { need_n = true }
+        if wst1.need_int { need_i = true }
+      }
+      if need_i ∧ ws1 == CicValSort.SNat {
+        var wst2 = eo.state
+        let (we2, ws2) = cic_elab_val(mut wst2, env, wt, CicValSort.SInt, 16)
+        if wst2.binders.length == base_b_len {
+          witnesses = witnesses ++ [(cic_sort_to_ty(ws2), we2)]
+          if wst2.need_nat { need_n = true }
+          if wst2.need_int { need_i = true }
+        }
+      }
+    }
+  }
+
   ; Synthesize genuine proof term for `eo.goal_cic`
-  let body_pf_opt = match cic_synth_proof(hyps, nat_fvs, bool_fvs, eo.goal_cic, eo.state.next_fv + 100, 14) {
+  let body_pf_opt = match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, eo.goal_cic, eo.state.next_fv + 100, 14) {
     some(p) ⇒ some(p)
     none ⇒ {
       ; Fallback for user `def` unfolding (definitional equality `Eq.refl` after δ-reduction in `lemmyk`)!
@@ -6593,11 +7710,17 @@ def prv_build_real_cic_proof(
     proof_val = cic_lam(b.name, b.fv_id, b.ty_cic, proof_val)
   }
 
-  ; Assemble required prelude modules + user defs + dep theorems + target theorem!
-  let (udefs, dnb, dnn, dnl) = cic_elab_user_defs(env, all_defs)
+  ; Assemble required prelude modules + opaque user types + user defs + dep theorems + target theorem!
+  let (udefs, dnb, dnn, dni, dnl, doqs) = cic_elab_user_defs(env, all_defs)
   if dnb { need_b = true }
   if dnn { need_n = true }
+  if dni { need_i = true }
   if dnl { need_l = true }
+  all_oqs = prv_deps_union(all_oqs, doqs)
+  if need_i {
+    need_n = true
+    need_b = true
+  }
   if need_n { need_b = true }
   if need_l {
     need_n = true
@@ -6611,8 +7734,12 @@ def prv_build_real_cic_proof(
   var decls = cic_prelude_core()
   if need_b { decls = decls ++ cic_prelude_bool() }
   if need_n { decls = decls ++ cic_prelude_nat() }
+  if need_i { decls = decls ++ cic_prelude_int() }
   if need_l { decls = decls ++ cic_prelude_list() }
   if need_r { decls = decls ++ cic_prelude_res() }
+  for oq in all_oqs {
+    decls = decls ++ [CicConstInfo.Inductive("lemmy.ty." ++ oq, [], cic_type0(), 0, 0, [], false, false)]
+  }
   decls = decls ++ udefs ++ thm_decls
 
   let thm_name = "lemmy.obl." ++ ast_nat_to_string(obl.id)
@@ -6624,15 +7751,17 @@ def prv_build_real_cic_proof(
     stmt_expr   := eo.stmt_expr
   }
   let cache_entry = PrvCicThmCache {
-    cic_name  := thm_name,
-    stmt_expr := eo.stmt_expr,
-    proof_val := proof_val,
-    need_bool := need_b,
-    need_nat  := need_n,
-    need_list := need_l,
-    need_res  := need_r,
-    used_defs := all_defs,
-    dep_thms  := included_thms
+    cic_name   := thm_name,
+    stmt_expr  := eo.stmt_expr,
+    proof_val  := proof_val,
+    need_bool  := need_b,
+    need_nat   := need_n,
+    need_int   := need_i,
+    need_list  := need_l,
+    need_res   := need_r,
+    opaque_tys := all_oqs,
+    used_defs  := all_defs,
+    dep_thms   := included_thms
   }
   some((pf, cache_entry))
 }
