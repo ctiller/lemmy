@@ -283,6 +283,169 @@ def main() → Int {
 EOF
 compile_and_run t_collections "" 0
 
+# ---- Test 1b2: Persistent AVL Map/Set (5,000 entries, rotations, deletes, ordering) & ListBuf O(1) append/slice ----
+cat > "$tmp/t_avl_stress.lemmy" <<'EOF'
+type RecAcc {
+  xs : List[Int],
+  n : Int
+}
+
+def main() → Int {
+  ; 1. 5,000-entry Map stress (scrambled order exercising LL/LR/RR/RL rotations + persistence)
+  var m = Map.empty[Int, Int]
+  var m_snap = Map.empty[Int, Int]
+  for i in 0 .. 5000 {
+    let k = (i * 1999 + 7) mod 5000
+    m = Map.insert(m, k, k * 3 + 1)
+    if i == 2499 {
+      m_snap = m
+    }
+  }
+  ; Overwrite every 10th key
+  for i in 0 .. 500 {
+    let k = i * 10
+    m = Map.insert(m, k, k * 7 + 2)
+  }
+  ; Verify all 5,000 lookups & non-membership
+  if Map.contains(m, -1) ∨ Map.contains(m, 5000) { return 1 }
+  for k in 0 .. 5000 {
+    let want = if k mod 10 == 0 then k * 7 + 2 else k * 3 + 1
+    match Map.lookup(m, k) {
+      some(v) ⇒ if v ≠ want { return 2 }
+      none ⇒ return 3
+    }
+  }
+  ; Verify sorted Map.keys and Map.entries
+  let ks = Map.keys(m)
+  if ks.length ≠ 5000 { return 4 }
+  for i in 0 .. 5000 {
+    if ks[i] ≠ i { return 5 }
+  }
+  let es = Map.entries(m)
+  if es.length ≠ 5000 { return 6 }
+  if es[0].1 ≠ 0 ∨ es[0].2 ≠ 2 ∨ es[4999].1 ≠ 4999 ∨ es[4999].2 ≠ 14998 { return 7 }
+  ; Verify persistence of m_snap (first 2,500 scrambled keys, pre-overwrite)
+  let k0 = 7
+  match Map.lookup(m_snap, k0) {
+    some(v) ⇒ if v ≠ k0 * 3 + 1 { return 8 }
+    none ⇒ return 9
+  }
+  let k_late = (2500 * 1999 + 7) mod 5000
+  if Map.contains(m_snap, k_late) { return 10 }
+  ; Remove all even keys (2,500 deletions across 0/1/2-child cases) and verify persistence of m
+  var m_odd = m
+  for i in 0 .. 2500 {
+    m_odd = Map.remove(m_odd, i * 2)
+  }
+  let odd_ks = Map.keys(m_odd)
+  if odd_ks.length ≠ 2500 { return 11 }
+  for i in 0 .. 2500 {
+    if odd_ks[i] ≠ i * 2 + 1 { return 12 }
+  }
+  if ¬Map.contains(m, 0) ∨ Map.contains(m_odd, 0) { return 13 }
+  ; Remove remaining odd keys down to empty
+  var m_emp = m_odd
+  for i in 0 .. 2500 {
+    m_emp = Map.remove(m_emp, i * 2 + 1)
+  }
+  if m_emp ≠ Map.empty[Int, Int] ∨ Map.keys(m_emp).length ≠ 0 { return 14 }
+  ; Structural == and < across distinct insertion orders (different AVL shapes!)
+  var ma = Map.empty[Int, Int]
+  var md = Map.empty[Int, Int]
+  for i in 0 .. 200 {
+    ma = Map.insert(ma, i, i + 10)
+    md = Map.insert(md, 199 - i, (199 - i) + 10)
+  }
+  if ma ≠ md { return 15 }
+  let md2 = Map.insert(md, 100, 999)
+  if ¬(ma < md2) ∨ (md2 < ma) { return 16 }
+
+  ; 2. 5,000-entry Set stress (scrambled + monotonic + union/intersect/subset/remove/==)
+  var s = Set.empty[Int]
+  var s_snap = Set.empty[Int]
+  for i in 0 .. 5000 {
+    let k = (i * 1999 + 13) mod 5000
+    s = Set.insert(s, k)
+    if i == 2499 {
+      s_snap = s
+    }
+  }
+  ; Duplicate insert idempotence
+  s = Set.insert(s, 42)
+  let sl = Set.toList(s)
+  if sl.length ≠ 5000 { return 17 }
+  for i in 0 .. 5000 {
+    if sl[i] ≠ i { return 18 }
+  }
+  if ¬(s_snap ⊆ s) ∨ (s ⊆ s_snap) { return 19 }
+  var sa = Set.empty[Int]
+  var sd = Set.empty[Int]
+  for i in 0 .. 300 {
+    sa = Set.insert(sa, i)
+    sd = Set.insert(sd, 299 - i)
+  }
+  if sa ≠ sd { return 20 }
+  let sb = Set.ofList(200 .. 500)
+  let su = sa ∪ sb
+  let si = sa ∩ sb
+  if Set.toList(su).length ≠ 500 { return 21 }
+  if Set.toList(si) ≠ (200 .. 300) { return 22 }
+  if ¬(si ⊆ sa) ∨ ¬(si ⊆ sb) ∨ ¬(sa ⊆ su) ∨ ¬(sb ⊆ su) { return 23 }
+  ; Remove all elements from sa down to empty
+  var sr = sa
+  for i in 0 .. 300 {
+    sr = Set.remove(sr, (i * 97) mod 300)
+  }
+  if sr ≠ Set.empty[Int] ∨ Set.toList(sr).length ≠ 0 { return 24 }
+  if ¬(150 ∈ sa) { return 25 }
+
+  ; 3. ListBuf O(1) append inside a Record (rc >= 2!) + branch persistence + zero-copy slice
+  var acc = RecAcc { xs := [], n := 0 }
+  var snap_xs : List[Int] = []
+  for i in 0 .. 5000 {
+    acc.xs = acc.xs ++ [i]
+    acc.n = acc.n + 1
+    if i == 2499 {
+      snap_xs = acc.xs
+    }
+  }
+  if acc.xs.length ≠ 5000 ∨ acc.n ≠ 5000 { return 26 }
+  ; Branch off mid-way snapshot: must NOT clobber acc.xs[2500]
+  let branched = snap_xs ++ [99999]
+  if snap_xs.length ≠ 2500 ∨ branched.length ≠ 2501 { return 27 }
+  if branched[2500] ≠ 99999 ∨ acc.xs[2500] ≠ 2500 { return 28 }
+  ; Self-concat + List.push inside Record
+  var acc2 = RecAcc { xs := [], n := 0 }
+  for i in 0 .. 2000 {
+    acc2.xs = List.push(acc2.xs, i)
+    acc2.n = acc2.n + 1
+  }
+  if acc2.xs.length ≠ 2000 ∨ acc2.xs[1999] ≠ 1999 { return 29 }
+  let sm = [1, 2, 3]
+  if (sm ++ sm) ≠ [1, 2, 3, 1, 2, 3] { return 30 }
+  ; Zero-copy slice chain (5,000 tail slices) + ops on non-zero-offset slices
+  var cur = acc.xs
+  var sum = 0
+  while cur.length > 0 {
+    sum += cur[0]
+    cur = cur.slice(1, cur.length)
+  }
+  if sum ≠ 12497500 { return 31 }
+  let mid_sl = acc.xs.slice(65, 68)
+  if mid_sl ≠ [65, 66, 67] { return 32 }
+  if String.fromBytes(mid_sl) ≠ "ABC" { return 33 }
+  if (mid_sl ++ [68]) ≠ [65, 66, 67, 68] ∨ acc.xs[68] ≠ 68 { return 34 }
+  let suf_sl = acc.xs.slice(4998, 5000)
+  let suf_ext = suf_sl ++ [5000]
+  if suf_sl ≠ [4998, 4999] ∨ suf_ext ≠ [4998, 4999, 5000] ∨ acc.xs.length ≠ 5000 { return 35 }
+  if List.reverse(mid_sl) ≠ [67, 66, 65] { return 36 }
+  if mid_sl.map(fun (v : Int) ⇒ v + 1) ≠ [66, 67, 68] { return 37 }
+  if ¬(66 ∈ mid_sl) ∨ (65 ∈ mid_sl.slice(1, 3)) { return 38 }
+  0
+}
+EOF
+compile_and_run t_avl_stress "" 0
+
 # ---- Test 1c: Enums, nested & or-patterns, mut params, MVS loops, break/continue/defer, compound assign ----
 cat > "$tmp/t_control.lemmy" <<'EOF'
 enum Tree {
