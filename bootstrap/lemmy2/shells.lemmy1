@@ -1,13 +1,14 @@
 ; Initial executable shell lowering over the file syntax forest.
-; Straight-line integer parameters, calls, scalar operators, copies, assignment and return use
+; Integer parameters, calls, scalar operators, copies, assignment and branches use
 ; register values. A binding stores a snapshot of an SSA identity;
 ; later assignment changes that binding, not earlier copies. No heap allocation or
 ; external interaction occurs in this pass. Unsupported syntax returns 7.
 struct ShellBinding { name : iptr, type : iptr, value : iptr, mutable : iptr }
-; Expression rows also form an explicit traversal stack through parent IDs.
+; Expression and block rows hold separate iterative traversal continuations.
+struct ShellControl { parent : iptr, next : iptr, bindings : iptr, then_falls : iptr }
 struct ShellValue {
   type : iptr, value : iptr, parent : iptr, next : iptr,
-  callee : iptr, arguments : iptr, count : iptr, operation : iptr, type_parent : iptr
+  callee : iptr, arguments : iptr, count : iptr, operation : iptr, type_parent : iptr, control : ShellControl
 }
 ; Function rows hold module lookup and the totality walk's stack/cursor.
 struct ShellFunction {
@@ -15,6 +16,23 @@ struct ShellFunction {
   total : iptr, color : iptr, parent : iptr, cursor : iptr
 }
 struct ShellOutput { bytes : ptr, capacity : iptr, length : iptr, failed : iptr }
+struct ShellBody {
+  kinds : ptr,
+  spans : ptr,
+  text : ptr,
+  nodes : ptr,
+  parts : ptr,
+  bindings : ptr,
+  binding_capacity : iptr,
+  output : ptr,
+  functions : ptr,
+  function_count : iptr,
+  values : ptr,
+  pointer_bits : iptr,
+  result_type : iptr,
+  fresh : ptr,
+  used : ptr
+}
 struct ShellWord { text : [4 × i8], length : iptr }
 global @shell.types : [7 × ShellWord] const = [
   {"i1  ",2}, {"i8  ",2}, {"i16 ",3}, {"i32 ",3},
@@ -234,7 +252,7 @@ e:
   }
 }
 
-; One straight-line shell, with a fresh binding prefix for every function.
+; One scalar shell, with a fresh binding prefix for every function.
 fn @shell.function(%kinds : ptr, %spans : ptr, %text : ptr, %nodes : ptr,
   %parts : ptr, %root : iptr, %bindings : ptr, %binding_capacity : iptr,
   %output : ptr, %functions : ptr, %function_count : iptr, %values : ptr, %pointer_bits : iptr) → (iptr) {
@@ -313,103 +331,38 @@ e:
   call @shell.write(%output, %body_prefix, 7)
   %parameter_count = load iptr, %used
   slot %fresh : iptr = %parameter_count
-  slot %expected_slot : iptr = 0
-  let %body_id : iptr = (%body_child - 1)
-  %body = elemptr [1 × ExpressionNode], %nodes, %body_id
-  let %statement_first_p : ptr = %body.first
-  let %statement_count_p : ptr = %body.parts
-  %statement_first = load iptr, %statement_first_p
-  %statement_count = load iptr, %statement_count_p
-  *%cursor = 0
-  while true {
-    %statement_index = load iptr, %cursor
-    if (%statement_index == %statement_count) { return(7) }
-    *%cursor = (%statement_index + 1)
-    let %statement_edge : iptr = ((%statement_first + %statement_index) + 1)
-    %statement_child = call @shell.child(%parts, %statement_edge)
-    if (%statement_child == 0) { return(7) }
-    let %statement_id : iptr = (%statement_child - 1)
-    %statement = elemptr [1 × ExpressionNode], %nodes, %statement_id
-    let %statement_kind_p : ptr = %statement.kind
-    %statement_kind = load iptr, %statement_kind_p
-    if (((%statement_kind ≠ 1) & (%statement_kind ≠ 2)) &
-        ((%statement_kind ≠ 10) & (%statement_kind ≠ 13))) { return(7) }
-    %value_edge = call @shell.component(%nodes, %parts, %statement_id, 3)
-    %value_child = call @shell.child(%parts, %value_edge)
-    %binding_count = load iptr, %used
-    *%expected_slot = 0
-    if (%statement_kind == 10) { *%expected_slot = %result_type }
-    if ((%statement_kind == 1) | (%statement_kind == 2)) {
-      %annotation_edge = call @shell.component(%nodes, %parts, %statement_id, 2)
-      if (%annotation_edge ≠ 0) {
-        %annotation = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %annotation_edge)
-        if (%annotation == 0) { return(7) }
-        *%expected_slot = %annotation
-      }
-    }
-    if (%statement_kind == 13) {
-      %destination_edge = call @shell.component(%nodes, %parts, %statement_id, 4)
-      %destination_name = call @shell.name(%parts, %kinds, %destination_edge, 0)
-      %destination_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %destination_name)
-      if (%destination_id == -1) { return(7) }
-      %assigned = elemptr [1 × ShellBinding], %bindings, %destination_id
-      let %assigned_type_p : ptr = %assigned.type
-      %assigned_type = load iptr, %assigned_type_p
-      *%expected_slot = %assigned_type
-    }
-    %expected = load iptr, %expected_slot
-    %value_status, %source_type, %source_value = call @shell.expression(
-      %kinds, %spans, %text, %nodes, %parts, %value_child,
-      %bindings, %binding_count, %functions, %function_count, %values, %fresh, %output, %expected, %pointer_bits)
-    if (%value_status ≠ 0) { return(%value_status) }
-    if (%statement_kind == 10) {
-      if ((%source_type ≠ %result_type) | ((%statement_index + 1) ≠ %statement_count)) { return(7) }
-      %return_prefix = addr @shell.ret
-      call @shell.write(%output, %return_prefix, 4)
-      call @shell.write_value(%output, %source_value)
-      %function_close = addr @shell.close
-      call @shell.write(%output, %function_close, 4)
-      return(0)
-    }
-    if (%statement_kind == 13) {
-      %place_edge = call @shell.component(%nodes, %parts, %statement_id, 4)
-      %place_name = call @shell.name(%parts, %kinds, %place_edge, 0)
-      %target_id = call @shell.lookup(%bindings, %binding_count, %spans, %text, %place_name)
-      if (%target_id == -1) { return(7) }
-      %operator_edge = call @shell.component(%nodes, %parts, %statement_id, 5)
-      %operator_name = call @shell.name(%parts, %kinds, %operator_edge, 10)
-      if (%operator_name == -1) { return(7) }
-      %assign = addr @shell.assign
-      %is_assign = call @token.text(%spans, %text, %operator_name, %assign, 1)
-      if (!%is_assign) { return(7) }
-      %target = elemptr [1 × ShellBinding], %bindings, %target_id
-      let %target_type_p : ptr = %target.type
-      let %target_mutable_p : ptr = %target.mutable
-      %target_type = load iptr, %target_type_p
-      %target_mutable = load iptr, %target_mutable_p
-      if ((%target_mutable == 0) | (%target_type ≠ %source_type)) { return(7) }
-      %target.value = %source_value
-      continue
-    }
-    %binder_edge = call @shell.component(%nodes, %parts, %statement_id, 1)
-    %binder_name = call @shell.variable(%parts, %kinds, %spans, %text, %binder_edge)
-    if (%binder_name == -1) { return(7) }
-    %old = call @shell.lookup(%bindings, %binding_count, %spans, %text, %binder_name)
-    ; Shadowing/rebinding is outside this initial subset.
-    if (%old ≠ -1) { return(7) }
-    %type_edge = call @shell.component(%nodes, %parts, %statement_id, 2)
-    if (%type_edge ≠ 0) {
-      %type = call @shell.type(%nodes, %parts, %kinds, %spans, %text, %type_edge)
-      if (%type ≠ %source_type) { return(7) }
-    }
-    if (%binding_count == %binding_capacity) { return(1) }
-    %destination = elemptr [1 × ShellBinding], %bindings, %binding_count
-    %destination.name = %binder_name
-    %destination.type = %source_type
-    %destination.value = %source_value
-    %destination.mutable = (%statement_kind - 1)
-    *%used = (%binding_count + 1)
-  }
+  %context = alloca ShellBody
+  let %context_kinds_p : ptr = %context.kinds
+  store ptr %kinds, %context_kinds_p
+  let %context_spans_p : ptr = %context.spans
+  store ptr %spans, %context_spans_p
+  let %context_text_p : ptr = %context.text
+  store ptr %text, %context_text_p
+  let %context_nodes_p : ptr = %context.nodes
+  store ptr %nodes, %context_nodes_p
+  let %context_parts_p : ptr = %context.parts
+  store ptr %parts, %context_parts_p
+  let %context_bindings_p : ptr = %context.bindings
+  store ptr %bindings, %context_bindings_p
+  %context.binding_capacity = %binding_capacity
+  let %context_output_p : ptr = %context.output
+  store ptr %output, %context_output_p
+  let %context_functions_p : ptr = %context.functions
+  store ptr %functions, %context_functions_p
+  %context.function_count = %function_count
+  let %context_values_p : ptr = %context.values
+  store ptr %values, %context_values_p
+  %context.pointer_bits = %pointer_bits
+  %context.result_type = %result_type
+  let %context_fresh_p : ptr = %context.fresh
+  store ptr %fresh, %context_fresh_p
+  let %context_used_p : ptr = %context.used
+  store ptr %used, %context_used_p
+  %status = call @shell.lower_body(%context, %body_child)
+  if (%status ≠ 0) { return(%status) }
+  %end = addr @shell.function_end
+  call @shell.write(%output, %end, 2)
+  return(0)
 }
 
 ; Input is a successful file.graph result and its effective token tables.
