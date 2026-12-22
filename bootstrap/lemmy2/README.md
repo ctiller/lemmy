@@ -1538,6 +1538,20 @@ Constructor/aggregate patterns and block arm execution remain unsupported;
 status 6. [Match-value demands](../../lemmyi/check/bootstrap_lemmy2_match_values.demand)
 exercise dispatch, captures, lazy calls, records, loop interaction, and capacity.
 
+Value-producing `let pattern [: Type] = initializer` followed by a newline
+and a body evaluates the initializer once, then returns the body's value.
+Single names, wildcards, and their unary groups are supported. The initializer
+sees the outer scope; the new immutable binding exists only in the body.
+Nested lets and matches share lexical scope rows, including shadowing and
+restoration. An annotation constrains the initializer independently of the
+result; uses in the body may also determine its type. Discarded initializers
+still execute and participate in type and totality checks.
+`shell-scopes.lemmy1` stores these scopes in existing syntax rows, without
+additional binding slots, allocation, or recursive traversal. The
+[let-value demands](../../lemmyi/check/bootstrap_lemmy2_let_values.demand)
+check evaluation counts, exact types, records, scope, control flow, and capacity.
+Refutable and decomposing let patterns remain unsupported.
+
 Explicit `zext(e, T)`, `sext(e, T)`, `trunc(e, T)`, and integer `bitcast(e, T)`
 keep the source type independent of the destination. Extension requires a
 strictly wider destination; truncation requires a strictly narrower one.
@@ -1626,7 +1640,7 @@ This is a partial lowering pass, not a compiler entry point. Files must consist
 entirely of supported shells and record declarations, with unique simultaneously
 live parameter/local variable names,
 omitted effect rows (the specified `/ {}` default), and no static parameters or
-contracts. Literal and wildcard binding patterns, other non-scalar literals,
+contracts. Literal binding patterns, wildcard statement bindings, other non-scalar literals,
 division/remainder, unmasked shifts, floating operations, implicit conversions,
 `for` loops, heap values, mutable parameters/arguments, indirect calls, shadowing,
 and evidence elaboration remain unsupported. Explicit effect rows currently

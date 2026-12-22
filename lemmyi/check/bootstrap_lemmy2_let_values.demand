@@ -1,0 +1,217 @@
+; A value let evaluates its initializer once, binds an immutable snapshot in
+; its body, and returns that body's exact type and value.
+⚓docs/spec/05-proofs-and-evidence.md#51-the-pure-stratum-and-surface-proof-syntax
+
+demand [("i1","1"),("i8","255"),("i16","65535"),("i32","4294967295"),
+  ("i64","18446744073709551615"),("i128","340282366920938463463374607431768211455"),
+  ("iptr","18446744073709551615")].all(fun (v : String × String) ⇒
+  scalar_shell_exits("total shell @f() → " ++ v.1 ++ " {return let x=" ++ v.2 ++
+    "\nlet (y):" ++ v.1 ++ "=x\ny}",
+    "export \"main\" fn @main() → (i32) {\ne:\n%r=call @f()\n%ok=icmp eq " ++ v.1 ++
+    " %r," ++ v.2 ++ "\nbr %ok,good,bad\ngood:\nret(42)\nbad:\nret(1)\n}\n",42)) needs 🎲
+
+; An initializer sees the outer scope. Nested initializers restore it before
+; the outer body starts; successive lets may shadow with different types.
+demand scalar_shell_exits("""
+  shell @f(x:i32) → i32 {
+    return let y=let x=x + 1
+    x
+    let x:i8=255
+    let z:i32=if x == 255 then 20 else 0
+    y + z
+  }
+  shell @inferred() → i32 {return let x=let y=42
+    y
+    x}
+  ""","""
+  export "main" fn @main() → (i32) {
+  e:
+    %a=call @f(21)
+    %b=call @inferred()
+    %ao=icmp eq i32 %a,42
+    %bo=icmp eq i32 %b,42
+    %ok=and i1 %ao,%bo
+    br %ok,good,bad
+  good:
+    ret(42)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; Let and match scopes nest in both directions and leave sibling arms and
+; operands with their original names.
+demand scalar_shell_exits("""
+  shell @f(x:i32) → i32 {
+    return let y=x
+    (match x {0⇒let x:i32=19
+      x, n⇒let x=n + 1
+      x}) + y
+  }
+  shell @g(x:i32) → i32 {
+    return match x {n⇒let y=n
+      (match y {y⇒let n=y + 1
+        n}) + n}
+  }
+  ""","""
+  export "main" fn @main() → (i32) {
+  e:
+    %a=call @f(0)
+    %b=call @f(11)
+    %c=call @g(20)
+    %ao=icmp eq i32 %a,19
+    %bo=icmp eq i32 %b,23
+    %co=icmp eq i32 %c,41
+    %ab=and i1 %ao,%bo
+    %ok=and i1 %ab,%co
+    br %ok,good,bad
+  good:
+    ret(42)
+  bad:
+    ret(1)
+  }
+""",42) needs 🎲
+
+; Records keep nominal identity and snapshots through bindings and updates.
+demand scalar_shell_exits("""
+  packed type Pair {tag:i8,wide:i128}
+  type Box {pair:Pair,value:i32}
+  shell @f() → i32 {
+    return let r=Box{pair:=Pair{tag:=255,wide:=340282366920938463463374607431768211455},value:=19}
+    let saved=r
+    let r={r with value:=23}
+    if r.pair.tag == 255 then
+      (if saved.pair.wide == 340282366920938463463374607431768211455 then saved.value + r.value else 0)
+    else 0
+  }
+  ""","""
+  export "main" fn @main() → (i32) {
+  e:
+    %r=call @f()
+    ret(%r)
+  }
+""",42) needs 🎲
+
+; Initializers and bodies remain ordinary expressions within loop control.
+demand scalar_shell_exits("""
+  shell @id(x:i32) → i32 {return x}
+  shell @f() → i32 {
+    var n:i32=0
+    var sum:i32=0
+    while (match n {i⇒let keep=i <u 3
+      keep}) {
+      n+=1
+      if n == 2 {continue}
+      sum+=match n {x⇒let add=if x == 1 then 19 else 23
+        @id(add)}
+    }
+    return sum
+  }
+  ""","""
+  export "main" fn @main() → (i32) {
+  e:
+    %r=call @f()
+    ret(%r)
+  }
+""",42) needs 🎲
+
+; Count actual initializer calls, including discarded results. Only the probe
+; callee's body is instrumented; emitted caller instructions remain untouched.
+def let_initializer_calls(source : String, calls : String) → Bool / { Sys, Alloc, Oom } {
+  let lowered=@lower_shells_lemmy2("shell @probe(x:i32) → i32 {return x}\n" ++ source,99999999,99999999)
+  lowered.2 == 0 ∧ (match @parse_core(64,lowered.1 ++ """
+    global @calls : i32 mut = 0
+    fn @observe(%v0:i32) → (i32) {
+    e:
+      %p=addr @calls
+      %n=load i32,%p
+      %next=add i32 %n,1
+      store i32 %next,%p
+      ret(%v0)
+    }
+    export "main" fn @main() → (i32) {
+    e:
+      %r=call @f()
+      %p=addr @calls
+      %count=load i32,%p
+      %value_ok=icmp eq i32 %r,42
+      %count_ok=icmp eq i32 %count,
+    """ ++ calls ++ "\n" ++ """
+      %ok=and i1 %value_ok,%count_ok
+      br %ok,good,bad
+    good:
+      ret(42)
+    bad:
+      ret(1)
+    }
+    """) {
+    none ⇒ false
+    some(prog) ⇒
+      let body=prog.fns.filter(fun (f : FnDecl) ⇒ f.name == .observe)[0].blocks
+      let observed={prog with fns := prog.fns.map(fun (f : FnDecl) ⇒
+        if f.name == .probe then {f with blocks := body} else f)}
+      @run_c99(default_x86_64_tcfg(),observed,[]) == ([],Status.Exited(42))
+  })
+}
+demand let_initializer_calls("""
+  shell @f() → i32 {
+    return let first=@probe(19)
+    let _=@probe(0)
+    let last=@probe(23)
+    first + last
+  }
+""","3") needs 🎲
+
+demand let_initializer_calls("""
+  shell @g(c:i1,x:i32) → i32 {
+    return if c then match x {n⇒let _=@probe(n)
+      n} else x
+  }
+  shell @f() → i32 {return @g(false,19) + @g(true,23)}
+""","1") needs 🎲
+
+; Refutable/decomposing patterns await their elaboration. A name cannot see
+; itself in its initializer, escape its body, or determine an unrelated width.
+demand [
+  "shell @f() → i32 {return let x=x\nx}",
+  "shell @f() → i32 {return let _=1\n42}",
+  "shell @f() → i32 {return let x:i8=256\n42}",
+  "shell @f() → i32 {return let x:i8=1\nx}",
+  "shell @f() → i32 {return let x:Missing=1\n42}",
+  "shell @f() → i32 {return let x:i32=missing\n42}",
+  "shell @f() → i32 {return let _ : i32=42\n_}",
+  "shell @f() → i32 {return let true=true\n42}",
+  "shell @f() → i32 {return let 1:i32=1\n42}",
+  "shell @f(x:i32) → i32 {return let (a,b)=x\na}",
+  "shell @f(x:i32) → i32 {return let A(a)=x\na}",
+  "shell @f(x:i32) → i32 {return let a.b=x\n42}",
+  "shell @f() → i32 {return let x=let y:i32=19\ny\ny}",
+  "shell @f() → i32 {return let zext:i32=1\nzext(1,i32)}",
+  "type R{x:i32}\nshell @f() → R {return let R:i32=1\nR{x:=42}}",
+  "type A{x:i32}\ntype B{x:i32}\nshell @f() → A {return let r:B=B{x:=42}\nr}"
+].all(fun (source : String) ⇒ @lower_shells_lemmy2(source,99999999,99999999) == ("",7)) needs 🎲
+
+; Discarding an initializer does not hide its call from totality checking.
+demand [
+  "total shell @f() → i32 {return let _=@f()\n42}",
+  "shell @loop() → i32 {return @loop()}\ntotal shell @f() → i32 {return let _=@loop()\n42}"
+].all(fun (source : String) ⇒ @lower_shells_lemmy2(source,99999999,99999999) == ("",7)) needs 🎲
+
+; Expression bindings consume syntax rows, not caller binding slots.
+demand (let source="shell @f() → i32 {return let x=19\nlet y:i32=23\nx + y}"
+  let full=@lower_shells_lemmy2(source,99999999,0)
+  full.2 == 0 ∧ @lower_shells_lemmy2(source,full.1.length,0) == full ∧
+  @lower_shells_lemmy2(source,full.1.length-1,0) == ("",1) ∧
+  (match @read_file_graph_lemmy2(source).1 {
+    none ⇒ false, some(g) ⇒
+      @lower_shells_workspace_lemmy2(source,g.nodes.length,1) == full ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length-1,1) == ("",1) ∧
+      @lower_shells_workspace_lemmy2(source,g.nodes.length,0) == ("",1)
+  })) needs 🎲
+
+; Repeated shadowing and inference walk syntax-owned stacks at increasing depth.
+demand [8,32].all(fun (n : Nat) ⇒
+  let body=List.range(n).foldl(fun (s : String, i : Nat) ⇒ "let x=x + 1\n" ++ s,"x")
+  scalar_shell_exits("shell @f(x:i32) → i32 {return " ++ body ++ "}",
+    "export \"main\" fn @main() → (i32) {\ne:\n%r=call @f(" ++
+      (if n == 8 then "34" else "10") ++ ")\nret(%r)\n}\n",42)) needs 🎲
