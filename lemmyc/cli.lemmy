@@ -1,0 +1,255 @@
+; Self-hosted filesystem CLI pipeline orchestrator:
+; arg parsing -> DAG include loading -> parsing -> form expansion ->
+; type/effect/provenance/demand checking -> proving/fuzzing/evidence verification ->
+; pre-erasure proof metadata & Core IR lowering -> target codegen / --emit-core.
+; Guarantees zero partial output on any failure.
+; Authored strictly in Bootstrap-Lemmy (zero user form declarations).
+
+; 1. Convert CliOpts to ir.lemmy BuildOpts
+def cli_to_build_opts(opts : CliOpts) → BuildOpts {
+  let tgt = if opts.target_name == "aarch64" then Target.Aarch64
+            else if opts.target_name == "spirv" then Target.SpirV
+            else if opts.target_name == "wgsl" then Target.Wgsl
+            else Target.X86_64
+  let opt_lvl = if opts.opt_level == "O0" then OptLevel.O0
+                else if opts.opt_level == "O2" then OptLevel.O2
+                else OptLevel.O1
+  let f_mode = if opts.facts_mode == "any" then FactsMode.Any else FactsMode.Proved
+  let tr_mode = if opts.trust_mode == "mebro" then TrustMode.Mebro else TrustMode.Verified
+  let pw = io_effective_ptr_width(opts)
+  BuildOpts {
+    target             := tgt,
+    ptr_width          := pw,
+    opt                := opt_lvl,
+    facts              := f_mode,
+    trust              := tr_mode,
+    features           := Set.ofList(opts.features),
+    allow_denorm_flush := false,
+    spirv_int64        := opts.spirv_int64,
+    spirv_float64      := opts.spirv_float64,
+    standalone_exec    := opts.standalone_exec
+  }
+}
+
+; 2. Diagnostic, demand-check, and evidence verification formatters
+def cli_format_diags(ds : List[Diag]) → String {
+  var lines : List[String] = []
+  for d in ds {
+    lines = lines ++ [ast_diag_format(d)]
+  }
+  ast_str_join(lines, "\n") ++ (if lines.length > 0 then "\n" else "")
+}
+
+def cli_format_demands_report(rep : PrvReport) → String {
+  var n_proved : Nat = 0
+  var n_fuzzed : Nat = 0
+  var n_checked : Nat = 0
+  var n_sorry : Nat = 0
+  for r in rep.obl_results {
+    match r.tier {
+      PrvTier.Proved        ⇒ { n_proved += 1 }
+      PrvTier.Fuzzed        ⇒ { n_fuzzed += 1 }
+      PrvTier.Checked       ⇒ { n_checked += 1 }
+      PrvTier.CheckedFuzzed ⇒ { n_checked += 1 }
+      PrvTier.Sorry         ⇒ { n_sorry += 1 }
+      _                     ⇒ { }
+    }
+  }
+  "demands checked: total=" ++ ast_nat_to_string(rep.obl_results.length) ++
+  " proved=" ++ ast_nat_to_string(n_proved) ++
+  " fuzzed=" ++ ast_nat_to_string(n_fuzzed) ++
+  " checked=" ++ ast_nat_to_string(n_checked) ++
+  " sorry=" ++ ast_nat_to_string(n_sorry) ++
+  " artifacts=" ++ ast_nat_to_string(rep.evidence_blobs.length) ++ "\n"
+}
+
+def cli_has_suffix(s : String, suf : String) → Bool {
+  let sb = String.toBytes(s)
+  let ub = String.toBytes(suf)
+  if sb.length < ub.length {
+    return false
+  }
+  let off = sb.length - ub.length
+  for i in 0 .. ub.length {
+    if sb[off + i] ≠ ub[i] {
+      return false
+    }
+  }
+  true
+}
+
+def cli_is_source_path(p : String) → Bool {
+  cli_has_suffix(p, ".lemmy") ∨ cli_has_suffix(p, ".demand") ∨
+  cli_has_suffix(p, ".core") ∨ cli_has_suffix(p, ".lemmy1")
+}
+
+def cli_verify_standalone_evidence(
+  paths        : List[String],
+  read_bytes   : String → Option[List[Nat]],
+  verify_ev_fn : List[Nat] → Option[List[Nat]] → Result[String, String]
+) → CliRunOutcome {
+  var lines : List[String] = []
+  for p in paths {
+    match read_bytes(p) {
+      none ⇒ return cli_fail(1, "lemmyc: unable to read evidence file: " ++ p ++ "\n")
+      some(bs) ⇒ {
+        match verify_ev_fn(bs, none) {
+          Result.Err(msg) ⇒ return cli_fail(8, "lemmyc: evidence verification failed (" ++ p ++ "): " ++ msg ++ "\n")
+          Result.Ok(info) ⇒ {
+            lines = lines ++ ["verified " ++ p ++ ": " ++ info]
+          }
+        }
+      }
+    }
+  }
+  cli_ok(ast_str_join(lines, "\n") ++ (if lines.length > 0 then "\n" else ""), none)
+}
+
+def cli_check_verified_codegen_gate(chk : CheckedProgram, bopts : BuildOpts) → List[Diag] {
+  var ds : List[Diag] = []
+  for fi in chk.fn_infos {
+    for g in fi.gates {
+      match g {
+        AstGate.Safe | AstGate.VerifiedCodegen ⇒ {
+          if bopts.trust ≠ TrustMode.Verified {
+            ds = ds ++ [diag_err(fi.span, "E_VERIFIED_CODEGEN", "meets safe/verified_codegen requires --trust=verified for " ++ fi.sym)]
+          }
+          if bopts.facts ≠ FactsMode.Proved {
+            ds = ds ++ [diag_err(fi.span, "E_VERIFIED_CODEGEN", "meets safe/verified_codegen requires --facts=proved for " ++ fi.sym)]
+          }
+        }
+        _ ⇒ { }
+      }
+    }
+  }
+  ds
+}
+
+; 3. Complete End-to-End Compilation Pipeline
+def cli_run_pipeline(
+  args         : List[String],
+  read_text    : String → Option[String],
+  read_bytes   : String → Option[List[Nat]],
+  compile_fn   : IrModule → BuildOpts → CompileResult,
+  verify_ev_fn : List[Nat] → Option[List[Nat]] → Result[String, String]
+) → CliRunOutcome {
+  let opts = match io_parse_cli_args(args) {
+    Result.Err(msg) ⇒ return cli_fail(2, "lemmyc: " ++ msg ++ "\n")
+    Result.Ok(o)    ⇒ o
+  }
+
+  ; Standalone `--verify-evidence <artifact>...` mode when inputs are raw evidence files
+  if opts.verify_evidence ∧ opts.inputs.length > 0 ∧ opts.inputs.all(fun (p : String) ⇒ ¬cli_is_source_path(p)) {
+    return cli_verify_standalone_evidence(opts.inputs, read_bytes, verify_ev_fn)
+  }
+
+  if opts.inputs.length == 0 {
+    return cli_fail(2, "lemmyc: no input files specified\n")
+  }
+
+  ; Step 1: Load source files + transitive DAG includes from filesystem
+  let loaded_files = match io_load_dag_with(opts.inputs, read_text) {
+    Result.Err(ds) ⇒ return cli_fail(1, cli_format_diags(ds))
+    Result.Ok(fs)  ⇒ fs
+  }
+
+  ; Step 2: Lex & parse every file across all strata
+  var parsed_files : List[AstFile] = []
+  var parse_diags : List[Diag] = []
+  for lf in loaded_files {
+    match parse_file(lf.path, lf.src) {
+      Result.Err(ds) ⇒ { parse_diags = parse_diags ++ ds }
+      Result.Ok(af)  ⇒ { parsed_files = parsed_files ++ [af] }
+    }
+  }
+  if parse_diags.length > 0 {
+    return cli_fail(5, cli_format_diags(parse_diags))
+  }
+
+  ; Step 3: Hygienic `form` expansion (standard + arbitrary user forms, 2^24 step cap)
+  let expanded_files = match frm_expand_files(parsed_files) {
+    Result.Err(ds)     ⇒ return cli_fail(6, cli_format_diags(ds))
+    Result.Ok((efs, _)) ⇒ efs
+  }
+
+  ; Step 4: Multi-stratum type, generics, capability, TCB, provenance, place, shell & demand checker
+  let bopts = cli_to_build_opts(opts)
+  let checked = match chk_program(expanded_files, bopts.ptr_width) {
+    Result.Err(ds) ⇒ return cli_fail(7, cli_format_diags(ds))
+    Result.Ok(cp)  ⇒ cp
+  }
+
+  var stdout_acc = ""
+  if opts.audit_tcb {
+    stdout_acc = stdout_acc ++ chk_format_tcb_manifest(checked.tcb_manifest)
+  }
+
+  ; Step 5: Prover (`auto`, tactics, `⚠️`/`🎲`/`⚠️🎲`/`sorry`, recursive `grounded`, `--deny`, `meets`)
+  let prv_rep = match prv_verify_program(checked, opts.deny) {
+    Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
+    Result.Ok(rep) ⇒ rep
+  }
+
+  ; Step 6: Verify every generated CIC / Fuzz evidence artifact via `lemmyk` if `--verify-evidence`
+  if opts.verify_evidence {
+    for blob in prv_rep.evidence_blobs {
+      match verify_ev_fn(blob.bytes, none) {
+        Result.Err(msg) ⇒ {
+          return cli_fail(8, "lemmyc: generated evidence failed kernel check (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg ++ "\n")
+        }
+        Result.Ok(_) ⇒ { }
+      }
+    }
+    stdout_acc = stdout_acc ++ "evidence verified: " ++ ast_nat_to_string(prv_rep.evidence_blobs.length) ++ " artifacts ok\n"
+  }
+
+  if opts.check_demands {
+    stdout_acc = stdout_acc ++ cli_format_demands_report(prv_rep)
+    if (¬opts.emit_core) ∧ (match opts.output_path { none ⇒ true, some(_) ⇒ false }) {
+      return cli_ok(stdout_acc, none)
+    }
+  }
+
+  ; Step 7: Enforce `meets safe` / `verified_codegen` option constraints
+  let vc_diags = cli_check_verified_codegen_gate(checked, bopts)
+  if vc_diags.length > 0 {
+    return cli_fail(8, cli_format_diags(vc_diags))
+  }
+
+  ; Audit-only mode if `--audit-tcb` without `-o` and without `--emit-core`
+  if opts.audit_tcb ∧ (¬opts.emit_core) ∧ (match opts.output_path { none ⇒ true, some(_) ⇒ false }) {
+    return cli_ok(stdout_acc, none)
+  }
+
+  ; Step 8: Pre-erasure proof metadata extraction + Erased Core IR lowering + in-language `lower`
+  let lowered = match low_program_to_core(checked, prv_rep.obl_states, bopts, compile_fn) {
+    Result.Err(ds) ⇒ return cli_fail(9, cli_format_diags(ds))
+    Result.Ok(lr)  ⇒ lr
+  }
+
+  ; Step 9: Emit `.core` text or invoke native/GPU target backend (zero partial output on failure!)
+  if opts.emit_core {
+    let core_bytes = String.toBytes(lowered.core_text)
+    match opts.output_path {
+      some(out_p) ⇒ return cli_ok(stdout_acc, some((out_p, core_bytes)))
+      none        ⇒ return cli_ok(stdout_acc ++ lowered.core_text, none)
+    }
+  }
+
+  match compile_fn(lowered.module, bopts) {
+    CompileResult.Err(msg) ⇒ cli_fail(10, "lemmyc: codegen error: " ++ msg ++ "\n")
+    CompileResult.Ok(out_bytes, _) ⇒ {
+      match opts.output_path {
+        some(out_p) ⇒ cli_ok(stdout_acc, some((out_p, out_bytes)))
+        none ⇒ {
+          if opts.target_name == "wgsl" {
+            cli_ok(stdout_acc ++ String.fromBytes(out_bytes), none)
+          } else {
+            let def_out = if opts.target_name == "spirv" then "a.spv" else "a.o"
+            cli_ok(stdout_acc, some((def_out, out_bytes)))
+          }
+        }
+      }
+    }
+  }
+}

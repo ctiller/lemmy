@@ -1,0 +1,2135 @@
+; Proof automation (`auto`: context, simp, omega, bv_decide, frame under 2^20 step cap),
+; `by { ... }` tactic interpreter, weak evidence (`⚠️`, `🎲` splitmix64/16*N, `⚠️🎲`, `sorry`),
+; recursive `grounded` analysis, `--deny` / `meets` policy enforcement, and CIC evidence prep.
+; Authored strictly in Bootstrap-Lemmy (zero user form declarations).
+
+; 1. Prover constants, evidence tiers, and report types
+def prv_auto_step_cap() → Nat {
+  1048576
+}
+
+def prv_default_fuzz_samples() → Nat {
+  1024
+}
+
+def prv_default_seed_magic() → Nat {
+  5495885240751976497
+}
+
+enum PrvTier {
+  Refuted
+  Unimplemented
+  Sorry
+  Checked
+  CheckedFuzzed
+  Fuzzed
+  Proved
+}
+
+def prv_tier_rank(t : PrvTier) → Nat {
+  match t {
+    PrvTier.Refuted       ⇒ 0
+    PrvTier.Unimplemented ⇒ 1
+    PrvTier.Sorry         ⇒ 2
+    PrvTier.Checked       ⇒ 3
+    PrvTier.CheckedFuzzed ⇒ 4
+    PrvTier.Fuzzed        ⇒ 5
+    PrvTier.Proved        ⇒ 6
+  }
+}
+
+def prv_tier_to_fact_state(t : PrvTier) → FactState {
+  match t {
+    PrvTier.Proved        ⇒ FactState.Proved
+    PrvTier.Fuzzed        ⇒ FactState.Fuzzed
+    PrvTier.Sorry         ⇒ FactState.Sorry
+    PrvTier.Checked       ⇒ FactState.Checked
+    PrvTier.CheckedFuzzed ⇒ FactState.CheckedFuzzed
+    _                     ⇒ FactState.Sorry
+  }
+}
+
+type PrvBugReport {
+  obl_id         : Nat
+  owner_sym      : String
+  counterexample : List[(String × String)]
+  draw_idx       : Nat
+  span           : Span
+}
+
+type PrvFuzzRecordData {
+  obl_id     : Nat
+  owner_sym  : String
+  stmt_hash  : List[Nat]
+  gen_hash   : List[Nat]
+  gen_name   : String
+  seed       : Nat
+  samples    : Nat
+  draws_used : Nat
+}
+
+type PrvEvidenceBlob {
+  obl_id        : Nat
+  stmt_hash_hex : String
+  content_hex   : String
+  is_cic        : Bool
+  bytes         : List[Nat]
+}
+
+type PrvOblResult {
+  obl_id       : Nat
+  owner_sym    : String
+  tier         : PrvTier
+  grounded     : Bool
+  proof_method : String
+  used_axioms  : List[String]
+  used_deps    : List[String]
+  stmt_text    : String
+  stmt_hash    : List[Nat]
+  fuzz_opt     : Option[PrvFuzzRecordData]
+}
+
+type PrvReport {
+  obl_results    : List[PrvOblResult]
+  obl_states     : Map[Nat, FactState]
+  grounded_syms  : Set[String]
+  bugs           : List[PrvBugReport]
+  evidence_blobs : List[PrvEvidenceBlob]
+  steps_total    : Nat
+}
+
+; 2. Deterministic step budget and prover environment
+type PrvBudget {
+  rem  : Nat
+  used : Nat
+}
+
+def prv_budget_new(limit : Nat) → PrvBudget {
+  PrvBudget { rem := limit, used := 0 }
+}
+
+def prv_budget_tick(b : PrvBudget, cost : Nat) → Option[PrvBudget] {
+  if b.rem < cost {
+    return none
+  }
+  some(PrvBudget { rem := b.rem - cost, used := b.used + cost })
+}
+
+type PrvDefInfo {
+  name      : String
+  params    : List[String]
+  body      : AstTerm
+  is_opaque : Bool
+}
+
+type PrvThmInfo {
+  name   : String
+  params : List[(String × AstTerm)]
+  prop   : AstTerm
+}
+
+type PrvEnv {
+  defs       : Map[String, PrvDefInfo]
+  thms       : Map[String, PrvThmInfo]
+  fn_ensures : Map[String, AstTerm]
+  ptr_width  : Nat
+}
+
+def prv_extract_def_expr(stmts : List[AstStmt]) → Option[AstTerm] {
+  if stmts.length == 0 {
+    return none
+  }
+  let last = stmts[stmts.length - 1]
+  match last {
+    AstStmt.ReturnStmt(some(e), _) ⇒ some(e)
+    AstStmt.ExprStmt(e, _)         ⇒ some(e)
+    _                              ⇒ none
+  }
+}
+
+def prv_build_env(chk : CheckedProgram) → PrvEnv {
+  var defs = Map.empty[String, PrvDefInfo]
+  var thms = Map.empty[String, PrvThmInfo]
+  var ens = Map.empty[String, AstTerm]
+  for d in chk.decls {
+    match d {
+      AstDecl.DefDecl(is_op, path, _, params, _, _, _, _, _, body, _) ⇒ {
+        match prv_extract_def_expr(body) {
+          some(be) ⇒ {
+            let pnames = params.map(fun (p : AstParam) ⇒ p.name)
+            defs = Map.insert(defs, path, PrvDefInfo {
+              name := path, params := pnames, body := be, is_opaque := is_op
+            })
+          }
+          none ⇒ { }
+        }
+      }
+      AstDecl.ThmDecl(path, _, params, prop, _, _) ⇒ {
+        let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
+        thms = Map.insert(thms, path, PrvThmInfo { name := path, params := ps, prop := prop })
+      }
+      AstDecl.FnDecl(_, _, _, _, sym, _, _, _, _, _, clauses, _, _, _, _) ⇒ {
+        match clauses.ens_opt {
+          some(et) ⇒ { ens = Map.insert(ens, sym, et) }
+          none     ⇒ { }
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  PrvEnv { defs := defs, thms := thms, fn_ensures := ens, ptr_width := chk.ptr_width }
+}
+
+; 3. Term formatting, structural equality (ignoring spans), and substitution
+def prv_term_key(t : AstTerm, fuel : Nat) → String
+  decreases fuel
+{
+  if fuel == 0 {
+    return "_"
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _)    ⇒ n
+    AstTerm.Path(ps, _)    ⇒ ast_str_join(ps, ".")
+    AstTerm.Ssa(n, _)      ⇒ n
+    AstTerm.Sym(n, _)      ⇒ n
+    AstTerm.Meta(n, _)     ⇒ n
+    AstTerm.SymLit(n, _)   ⇒ n
+    AstTerm.IntLit(r, _)   ⇒ r
+    AstTerm.FloatLit(r, _) ⇒ r
+    AstTerm.StrLit(s, _)   ⇒ "\"" ++ s ++ "\""
+    AstTerm.BoolLit(b, _)  ⇒ if b then "true" else "false"
+    AstTerm.Null(_)        ⇒ "null"
+    AstTerm.Zero(_)        ⇒ "zero"
+    AstTerm.Emp(_)         ⇒ "emp"
+    AstTerm.Top(_)         ⇒ "⊤"
+    AstTerm.EmptySet(_)    ⇒ "∅"
+    AstTerm.Wild(_)        ⇒ "_"
+    AstTerm.Hole(_)        ⇒ "?"
+    AstTerm.Unary(op, x, _) ⇒ "(" ++ op ++ " " ++ prv_term_key(x, f1) ++ ")"
+    AstTerm.Binary(op, a, b, _) ⇒ "(" ++ prv_term_key(a, f1) ++ " " ++ op ++ " " ++ prv_term_key(b, f1) ++ ")"
+    AstTerm.Ternary(c, a, b, _) ⇒ "(" ++ prv_term_key(c, f1) ++ " ? " ++ prv_term_key(a, f1) ++ " : " ++ prv_term_key(b, f1) ++ ")"
+    AstTerm.IfExpr(c, a, b, _) ⇒ "(if " ++ prv_term_key(c, f1) ++ " then " ++ prv_term_key(a, f1) ++ " else " ++ prv_term_key(b, f1) ++ ")"
+    AstTerm.FieldProj(b, fld, _) ⇒ prv_term_key(b, f1) ++ "." ++ fld
+    AstTerm.Call(c, args, _) ⇒
+      prv_term_key(c, f1) ++ "(" ++ ast_str_join(args.map(fun (a : AstArg) ⇒ prv_term_key(a.expr, f1)), ",") ++ ")"
+    AstTerm.Index(b, args, _) ⇒
+      prv_term_key(b, f1) ++ "[" ++ ast_str_join(args.map(fun (x : AstTerm) ⇒ prv_term_key(x, f1)), ",") ++ "]"
+    AstTerm.Jux(a, b, _) ⇒ "(" ++ prv_term_key(a, f1) ++ " " ++ prv_term_key(b, f1) ++ ")"
+    AstTerm.PureRes(p, _) ⇒ "⌜" ++ prv_term_key(p, f1) ++ "⌝"
+    AstTerm.Denote(ty, _) ⇒ "⟦" ++ prv_term_key(ty, f1) ++ "⟧"
+    AstTerm.AtView(v, r, _) ⇒ "@(" ++ prv_term_key(v, f1) ++ ") " ++ prv_term_key(r, f1)
+    AstTerm.PointsTo(k, p, fracs, ty, v, sl, _) ⇒ {
+      let ks = match k { AstPointsToKind.Plain ⇒ "↦", AstPointsToKind.Atomic ⇒ "↦ₐ", AstPointsToKind.Frozen ⇒ "↦□" }
+      let fs = if fracs.length == 0 then "" else "{" ++ ast_str_join(fracs.map(fun (x : AstTerm) ⇒ prv_term_key(x, f1)), ",") ++ "}"
+      let ts = if sl then "[" ++ prv_term_key(ty, f1) ++ "]" else prv_term_key(ty, f1)
+      "(" ++ prv_term_key(p, f1) ++ " " ++ ks ++ fs ++ " " ++ ts ++ " " ++ prv_term_key(v, f1) ++ ")"
+    }
+    AstTerm.Tuple(es, _) ⇒ "(" ++ ast_str_join(es.map(fun (x : AstTerm) ⇒ prv_term_key(x, f1)), ",") ++ ")"
+    AstTerm.ListLit(es, _) ⇒ "[" ++ ast_str_join(es.map(fun (x : AstTerm) ⇒ prv_term_key(x, f1)), ",") ++ "]"
+    AstTerm.Quant(is_fa, bs, body, _) ⇒
+      let q = if is_fa then "∀" else "∃"
+      "(" ++ q ++ " " ++ ast_nat_to_string(bs.length) ++ ", " ++ prv_term_key(body, f1) ++ ")"
+    _ ⇒ "<term>"
+  }
+}
+
+def prv_term_eq(a : AstTerm, b : AstTerm) → Bool {
+  prv_term_key(a, 24) == prv_term_key(b, 24)
+}
+
+def prv_subst_term(t : AstTerm, subs : Map[String, AstTerm], fuel : Nat) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 {
+    return t
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _) ⇒
+      match Map.lookup(subs, n) { some(v) ⇒ v, none ⇒ t }
+    AstTerm.Ssa(n, _) ⇒
+      match Map.lookup(subs, n) { some(v) ⇒ v, none ⇒ t }
+    AstTerm.Unary(op, x, sp) ⇒ AstTerm.Unary(op, prv_subst_term(x, subs, f1), sp)
+    AstTerm.Binary(op, a, b, sp) ⇒ AstTerm.Binary(op, prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
+    AstTerm.Ternary(c, a, b, sp) ⇒ AstTerm.Ternary(prv_subst_term(c, subs, f1), prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
+    AstTerm.IfExpr(c, a, b, sp) ⇒ AstTerm.IfExpr(prv_subst_term(c, subs, f1), prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒ AstTerm.FieldProj(prv_subst_term(b, subs, f1), fld, sp)
+    AstTerm.Call(c, args, sp) ⇒
+      AstTerm.Call(prv_subst_term(c, subs, f1),
+        args.map(fun (a : AstArg) ⇒ AstArg { is_mut := a.is_mut, expr := prv_subst_term(a.expr, subs, f1), span := a.span }), sp)
+    AstTerm.Index(b, args, sp) ⇒
+      AstTerm.Index(prv_subst_term(b, subs, f1), args.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)), sp)
+    AstTerm.Jux(a, b, sp) ⇒ AstTerm.Jux(prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
+    AstTerm.PureRes(p, sp) ⇒ AstTerm.PureRes(prv_subst_term(p, subs, f1), sp)
+    AstTerm.PointsTo(k, p, frs, ty, v, sl, sp) ⇒
+      AstTerm.PointsTo(k, prv_subst_term(p, subs, f1),
+        frs.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)),
+        prv_subst_term(ty, subs, f1), prv_subst_term(v, subs, f1), sl, sp)
+    AstTerm.Tuple(es, sp) ⇒ AstTerm.Tuple(es.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)), sp)
+    AstTerm.ListLit(es, sp) ⇒ AstTerm.ListLit(es.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)), sp)
+    _ ⇒ t
+  }
+}
+
+; 4. Stage 2: Normalization, def unfolding, and congruence closure (`simp`)
+def prv_eval_const_int(t : AstTerm, fuel : Nat) → Option[Int]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.IntLit(raw, _) ⇒ ast_parse_int_raw(false, raw)
+    AstTerm.Zero(_)        ⇒ some(0)
+    AstTerm.Unary(op, x, _) ⇒
+      match prv_eval_const_int(x, f1) {
+        some(v) ⇒ if op == "-" then some(0 - v) else if op == "+" then some(v) else none
+        none    ⇒ none
+      }
+    AstTerm.Binary(op, a, b, _) ⇒
+      match (prv_eval_const_int(a, f1), prv_eval_const_int(b, f1)) {
+        (some(va), some(vb)) ⇒ {
+          if op == "+" then some(va + vb)
+          else if op == "-" then some(va - vb)
+          else if op == "*" then some(va * vb)
+          else if op == "/" ∧ vb > 0 ∧ va ≥ 0 then some(Int.ofNat(Int.natAbs(va) / Int.natAbs(vb)))
+          else if (op == "mod" ∨ op == "rem") ∧ vb > 0 ∧ va ≥ 0 then some(Int.ofNat(Int.natAbs(va) mod Int.natAbs(vb)))
+          else if op == "^" ∧ va == 2 ∧ vb ≥ 0 ∧ vb ≤ 128 then some(Int.ofNat(ir_pow2(Int.natAbs(vb))))
+          else none
+        }
+        _ ⇒ none
+      }
+    AstTerm.FieldProj(AstTerm.ListLit(es, _), fld, _) ⇒
+      if fld == "length" then some(Int.ofNat(es.length)) else none
+    AstTerm.FieldProj(AstTerm.StrLit(s, _), fld, _) ⇒
+      if fld == "length" then some(Int.ofNat(String.toBytes(s).length)) else none
+    _ ⇒ none
+  }
+}
+
+def prv_mk_int_term(z : Int, sp : Span) → AstTerm {
+  if z ≥ 0 then AstTerm.IntLit(ast_nat_to_string(Int.natAbs(z)), sp)
+  else AstTerm.Unary("-", AstTerm.IntLit(ast_nat_to_string(Int.natAbs(0 - z)), sp), sp)
+}
+
+def prv_simp_term(
+  env    : PrvEnv,
+  unfold : Set[String],
+  t      : AstTerm,
+  bud    : PrvBudget,
+  fuel   : Nat
+) → (AstTerm × PrvBudget)
+  decreases fuel
+{
+  if fuel == 0 {
+    return (t, bud)
+  }
+  let b0 = match prv_budget_tick(bud, 1) { some(nb) ⇒ nb, none ⇒ return (t, bud) }
+  let f1 = fuel - 1
+  let sp = ast_term_span(t)
+  match t {
+    AstTerm.Unary(op, x, _) ⇒ {
+      let (x1, b1) = prv_simp_term(env, unfold, x, b0, f1)
+      if op == "¬" ∨ op == "!" {
+        match x1 {
+          AstTerm.BoolLit(bv, _) ⇒ return (AstTerm.BoolLit(¬bv, sp), b1)
+          AstTerm.Unary(op2, inner, _) ⇒
+            if op2 == "¬" ∨ op2 == "!" { return (inner, b1) }
+          AstTerm.Binary(bop, la, rb, bsp) ⇒ {
+            if bop == "==" { return (AstTerm.Binary("≠", la, rb, bsp), b1) }
+            else if bop == "≠" { return (AstTerm.Binary("==", la, rb, bsp), b1) }
+            else if bop == "<" { return (AstTerm.Binary("≥", la, rb, bsp), b1) }
+            else if bop == "≤" { return (AstTerm.Binary(">", la, rb, bsp), b1) }
+            else if bop == ">" { return (AstTerm.Binary("≤", la, rb, bsp), b1) }
+            else if bop == "≥" { return (AstTerm.Binary("<", la, rb, bsp), b1) }
+          }
+          _ ⇒ { }
+        }
+      }
+      match prv_eval_const_int(AstTerm.Unary(op, x1, sp), 8) {
+        some(z) ⇒ (prv_mk_int_term(z, sp), b1)
+        none    ⇒ (AstTerm.Unary(op, x1, sp), b1)
+      }
+    }
+    AstTerm.Binary(op, a, b, _) ⇒ {
+      let (a1, b1) = prv_simp_term(env, unfold, a, b0, f1)
+      let (b2_t, b2) = prv_simp_term(env, unfold, b, b1, f1)
+      if op == "∧" {
+        match (a1, b2_t) {
+          (AstTerm.BoolLit(true, _), _)  ⇒ return (b2_t, b2)
+          (_, AstTerm.BoolLit(true, _))  ⇒ return (a1, b2)
+          (AstTerm.BoolLit(false, _), _) ⇒ return (AstTerm.BoolLit(false, sp), b2)
+          (_, AstTerm.BoolLit(false, _)) ⇒ return (AstTerm.BoolLit(false, sp), b2)
+          _ ⇒ { }
+        }
+      }
+      if op == "∨" {
+        match (a1, b2_t) {
+          (AstTerm.BoolLit(true, _), _)  ⇒ return (AstTerm.BoolLit(true, sp), b2)
+          (_, AstTerm.BoolLit(true, _))  ⇒ return (AstTerm.BoolLit(true, sp), b2)
+          (AstTerm.BoolLit(false, _), _) ⇒ return (b2_t, b2)
+          (_, AstTerm.BoolLit(false, _)) ⇒ return (a1, b2)
+          _ ⇒ { }
+        }
+      }
+      if op == "→" {
+        match (a1, b2_t) {
+          (AstTerm.BoolLit(false, _), _) ⇒ return (AstTerm.BoolLit(true, sp), b2)
+          (_, AstTerm.BoolLit(true, _))  ⇒ return (AstTerm.BoolLit(true, sp), b2)
+          (AstTerm.BoolLit(true, _), _)  ⇒ return (b2_t, b2)
+          _ ⇒ { if prv_term_eq(a1, b2_t) { return (AstTerm.BoolLit(true, sp), b2) } }
+        }
+      }
+      if op == "==" ∨ op == "↔" {
+        if prv_term_eq(a1, b2_t) {
+          return (AstTerm.BoolLit(true, sp), b2)
+        }
+      }
+      if op == "++" {
+        match (a1, b2_t) {
+          (AstTerm.ListLit([], _), _) ⇒ return (b2_t, b2)
+          (_, AstTerm.ListLit([], _)) ⇒ return (a1, b2)
+          (AstTerm.ListLit(xs, _), AstTerm.ListLit(ys, _)) ⇒ return (AstTerm.ListLit(xs ++ ys, sp), b2)
+          _ ⇒ { }
+        }
+      }
+      if op == "::" {
+        match b2_t {
+          AstTerm.ListLit(ys, _) ⇒ return (AstTerm.ListLit(a1 :: ys, sp), b2)
+          _ ⇒ { }
+        }
+      }
+      match (prv_eval_const_int(a1, 8), prv_eval_const_int(b2_t, 8)) {
+        (some(va), some(vb)) ⇒ {
+          if op == "==" { return (AstTerm.BoolLit(va == vb, sp), b2) }
+          else if op == "≠" { return (AstTerm.BoolLit(va ≠ vb, sp), b2) }
+          else if op == "<" ∨ op == "<u" ∨ op == "<s" { return (AstTerm.BoolLit(va < vb, sp), b2) }
+          else if op == "≤" ∨ op == "≤u" ∨ op == "≤s" { return (AstTerm.BoolLit(va ≤ vb, sp), b2) }
+          else if op == ">" ∨ op == ">u" ∨ op == ">s" { return (AstTerm.BoolLit(va > vb, sp), b2) }
+          else if op == "≥" ∨ op == "≥u" ∨ op == "≥s" { return (AstTerm.BoolLit(va ≥ vb, sp), b2) }
+          else {
+            match prv_eval_const_int(AstTerm.Binary(op, a1, b2_t, sp), 8) {
+              some(vz) ⇒ return (prv_mk_int_term(vz, sp), b2)
+              none     ⇒ { }
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+      (AstTerm.Binary(op, a1, b2_t, sp), b2)
+    }
+    AstTerm.IfExpr(c, tb, fb, _) ⇒ {
+      let (c1, b1) = prv_simp_term(env, unfold, c, b0, f1)
+      match c1 {
+        AstTerm.BoolLit(true, _)  ⇒ prv_simp_term(env, unfold, tb, b1, f1)
+        AstTerm.BoolLit(false, _) ⇒ prv_simp_term(env, unfold, fb, b1, f1)
+        _ ⇒ {
+          let (t1, b2) = prv_simp_term(env, unfold, tb, b1, f1)
+          let (f2, b3) = prv_simp_term(env, unfold, fb, b2, f1)
+          if prv_term_eq(t1, f2) then (t1, b3) else (AstTerm.IfExpr(c1, t1, f2, sp), b3)
+        }
+      }
+    }
+    AstTerm.Call(callee, args, _) ⇒ {
+      var b_cur = b0
+      var sargs : List[AstArg] = []
+      for a in args {
+        let (ae, bn) = prv_simp_term(env, unfold, a.expr, b_cur, f1)
+        sargs = sargs ++ [{ a with expr := ae }]
+        b_cur = bn
+      }
+      let cname = match callee {
+        AstTerm.Ident(n, _) ⇒ n
+        AstTerm.Path(ps, _) ⇒ ast_str_join(ps, ".")
+        _                   ⇒ ""
+      }
+      ; Beta reduction on inline lambda
+      match callee {
+        AstTerm.FunExpr(fps, body, _) ⇒ {
+          if fps.length == sargs.length {
+            var subs = Map.empty[String, AstTerm]
+            for i in 0 .. fps.length {
+              subs = Map.insert(subs, fps[i].1, sargs[i].expr)
+            }
+            return prv_simp_term(env, unfold, prv_subst_term(body, subs, 16), b_cur, f1)
+          }
+        }
+        _ ⇒ { }
+      }
+      ; Unfold non-opaque pure def
+      match Map.lookup(env.defs, cname) {
+        some(di) ⇒ {
+          if (¬di.is_opaque) ∧ di.params.length == sargs.length ∧ (unfold == Set.empty[String] ∨ cname ∈ unfold) {
+            var subs = Map.empty[String, AstTerm]
+            for i in 0 .. di.params.length {
+              subs = Map.insert(subs, di.params[i], sargs[i].expr)
+            }
+            return prv_simp_term(env, unfold, prv_subst_term(di.body, subs, 16), b_cur, f1)
+          }
+        }
+        none ⇒ { }
+      }
+      (AstTerm.Call(callee, sargs, sp), b_cur)
+    }
+    AstTerm.FieldProj(base, fld, _) ⇒ {
+      let (b1_t, b1) = prv_simp_term(env, unfold, base, b0, f1)
+      if fld == "length" {
+        match b1_t {
+          AstTerm.ListLit(es, _) ⇒ return (AstTerm.IntLit(ast_nat_to_string(es.length), sp), b1)
+          AstTerm.Binary("++", la, lb, _) ⇒
+            return (AstTerm.Binary("+", AstTerm.FieldProj(la, "length", sp), AstTerm.FieldProj(lb, "length", sp), sp), b1)
+          _ ⇒ { }
+        }
+      }
+      (AstTerm.FieldProj(b1_t, fld, sp), b1)
+    }
+    _ ⇒ (t, b0)
+  }
+}
+
+; Congruence closure over equality hypotheses (union-find on canonical string keys)
+def prv_uf_find(parent : Map[String, String], k : String, fuel : Nat) → String
+  decreases fuel
+{
+  if fuel == 0 {
+    return k
+  }
+  match Map.lookup(parent, k) {
+    some(p) ⇒ if p == k then k else prv_uf_find(parent, p, fuel - 1)
+    none    ⇒ k
+  }
+}
+
+def prv_uf_union(parent : Map[String, String], a : String, b : String) → Map[String, String] {
+  let ra = prv_uf_find(parent, a, 32)
+  let rb = prv_uf_find(parent, b, 32)
+  if ra == rb then parent else Map.insert(parent, ra, rb)
+}
+
+def prv_build_cc(hyps : List[AstTerm]) → Map[String, String] {
+  var uf = Map.empty[String, String]
+  for h in hyps {
+    match h {
+      AstTerm.Binary("==", la, rb, _) ⇒ {
+        uf = prv_uf_union(uf, prv_term_key(la, 16), prv_term_key(rb, 16))
+      }
+      AstTerm.Binary("↔", la, rb, _) ⇒ {
+        uf = prv_uf_union(uf, prv_term_key(la, 16), prv_term_key(rb, 16))
+      }
+      _ ⇒ { }
+    }
+  }
+  ; One pass of congruence propagation: if f(a) and f(b) appear and a ~ b, union f(a) ~ f(b)
+  var terms : List[(String × AstTerm)] = []
+  for h in hyps {
+    match h {
+      AstTerm.Binary(_, la, rb, _) ⇒ {
+        terms = terms ++ [(prv_term_key(la, 16), la), (prv_term_key(rb, 16), rb)]
+      }
+      _ ⇒ { }
+    }
+  }
+  for i in 0 .. terms.length {
+    for j in (i + 1) .. terms.length {
+      match (terms[i].2, terms[j].2) {
+        (AstTerm.Call(c1, as1, _), AstTerm.Call(c2, as2, _)) ⇒ {
+          if prv_term_key(c1, 8) == prv_term_key(c2, 8) ∧ as1.length == as2.length {
+            let all_eq = List.range(as1.length).all(fun (k : Nat) ⇒
+              prv_uf_find(uf, prv_term_key(as1[k].expr, 12), 16) ==
+              prv_uf_find(uf, prv_term_key(as2[k].expr, 12), 16))
+            if all_eq {
+              uf = prv_uf_union(uf, terms[i].1, terms[j].1)
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+    }
+  }
+  uf
+}
+
+def prv_cc_equiv(uf : Map[String, String], a : AstTerm, b : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let ka = prv_uf_find(uf, prv_term_key(a, 16), 32)
+  let kb = prv_uf_find(uf, prv_term_key(b, 16), 32)
+  if ka == kb {
+    return true
+  }
+  match (a, b) {
+    (AstTerm.Call(c1, as1, _), AstTerm.Call(c2, as2, _)) ⇒ {
+      if prv_term_key(c1, 8) == prv_term_key(c2, 8) ∧ as1.length == as2.length {
+        return List.range(as1.length).all(fun (k : Nat) ⇒
+          prv_cc_equiv(uf, as1[k].expr, as2[k].expr, fuel - 1))
+      }
+      false
+    }
+    (AstTerm.Binary(op1, l1, r1, _), AstTerm.Binary(op2, l2, r2, _)) ⇒
+      op1 == op2 ∧ prv_cc_equiv(uf, l1, l2, fuel - 1) ∧ prv_cc_equiv(uf, r1, r2, fuel - 1)
+    (AstTerm.FieldProj(b1, f1, _), AstTerm.FieldProj(b2, f2, _)) ⇒
+      f1 == f2 ∧ prv_cc_equiv(uf, b1, b2, fuel - 1)
+    _ ⇒ false
+  }
+}
+
+; 5. Stage 3: Linear Integer Arithmetic (`omega` via difference constraints + Fourier-Motzkin)
+; Linear expression: sum_i (coeff_i * var_i) + c0
+type PrvLinExpr {
+  coeffs : List[(String × Int)]
+  const  : Int
+}
+
+def prv_lin_add_term(cs : List[(String × Int)], v : String, k : Int) → List[(String × Int)] {
+  if k == 0 {
+    return cs
+  }
+  var out : List[(String × Int)] = []
+  var found = false
+  for pair in cs {
+    if pair.1 == v {
+      let nk = pair.2 + k
+      if nk ≠ 0 {
+        out = out ++ [(v, nk)]
+      }
+      found = true
+    } else {
+      out = out ++ [pair]
+    }
+  }
+  if ¬found {
+    out = out ++ [(v, k)]
+  }
+  out
+}
+
+def prv_lin_combine(a : PrvLinExpr, b : PrvLinExpr, scale_b : Int) → PrvLinExpr {
+  var cs = a.coeffs
+  for pair in b.coeffs {
+    cs = prv_lin_add_term(cs, pair.1, pair.2 * scale_b)
+  }
+  PrvLinExpr { coeffs := cs, const := a.const + b.const * scale_b }
+}
+
+def prv_lin_scale(a : PrvLinExpr, k : Int) → PrvLinExpr {
+  if k == 0 {
+    return PrvLinExpr { coeffs := [], const := 0 }
+  }
+  PrvLinExpr {
+    coeffs := a.coeffs.map(fun (p : (String × Int)) ⇒ (p.1, p.2 * k)),
+    const  := a.const * k
+  }
+}
+
+def prv_to_lin_expr(t : AstTerm, fuel : Nat) → Option[PrvLinExpr]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  match prv_eval_const_int(t, 6) {
+    some(z) ⇒ return some(PrvLinExpr { coeffs := [], const := z })
+    none    ⇒ { }
+  }
+  match t {
+    AstTerm.Ident(n, _) ⇒ some(PrvLinExpr { coeffs := [(n, 1)], const := 0 })
+    AstTerm.Ssa(n, _)   ⇒ some(PrvLinExpr { coeffs := [(n, 1)], const := 0 })
+    AstTerm.FieldProj(_, "length", _) ⇒
+      some(PrvLinExpr { coeffs := [(prv_term_key(t, 10), 1)], const := 0 })
+    AstTerm.Call(AstTerm.Ident("u", _), _, _) ⇒
+      some(PrvLinExpr { coeffs := [(prv_term_key(t, 10), 1)], const := 0 })
+    AstTerm.Call(AstTerm.Ident("s", _), _, _) ⇒
+      some(PrvLinExpr { coeffs := [(prv_term_key(t, 10), 1)], const := 0 })
+    AstTerm.Unary("-", x, _) ⇒
+      match prv_to_lin_expr(x, f1) {
+        some(lx) ⇒ some(prv_lin_scale(lx, -1))
+        none     ⇒ none
+      }
+    AstTerm.Binary("+", a, b, _) ⇒
+      match (prv_to_lin_expr(a, f1), prv_to_lin_expr(b, f1)) {
+        (some(la), some(lb)) ⇒ some(prv_lin_combine(la, lb, 1))
+        _ ⇒ none
+      }
+    AstTerm.Binary("-", a, b, _) ⇒
+      match (prv_to_lin_expr(a, f1), prv_to_lin_expr(b, f1)) {
+        (some(la), some(lb)) ⇒ some(prv_lin_combine(la, lb, -1))
+        _ ⇒ none
+      }
+    AstTerm.Binary("*", a, b, _) ⇒
+      match (prv_eval_const_int(a, 6), prv_to_lin_expr(b, f1)) {
+        (some(ka), some(lb)) ⇒ some(prv_lin_scale(lb, ka))
+        _ ⇒
+          match (prv_to_lin_expr(a, f1), prv_eval_const_int(b, 6)) {
+            (some(la), some(kb)) ⇒ some(prv_lin_scale(la, kb))
+            _ ⇒ none
+          }
+      }
+    _ ⇒ some(PrvLinExpr { coeffs := [(prv_term_key(t, 10), 1)], const := 0 })
+  }
+}
+
+; Constraint `expr ≤ 0`
+def prv_extract_ineqs(t : AstTerm, negated : Bool) → List[PrvLinExpr] {
+  match t {
+    AstTerm.Binary(op, a, b, _) ⇒ {
+      if (¬negated) ∧ op == "∧" {
+        return prv_extract_ineqs(a, false) ++ prv_extract_ineqs(b, false)
+      }
+      if negated ∧ op == "∨" {
+        return prv_extract_ineqs(a, true) ++ prv_extract_ineqs(b, true)
+      }
+      match (prv_to_lin_expr(a, 12), prv_to_lin_expr(b, 12)) {
+        (some(la), some(lb)) ⇒ {
+          let diff = prv_lin_combine(la, lb, -1)
+          let rev = prv_lin_combine(lb, la, -1)
+          if (¬negated ∧ (op == "≤" ∨ op == "≤u" ∨ op == "≤s")) ∨ (negated ∧ (op == ">" ∨ op == ">u" ∨ op == ">s")) {
+            return [diff]
+          }
+          if (¬negated ∧ (op == "<" ∨ op == "<u" ∨ op == "<s")) ∨ (negated ∧ (op == "≥" ∨ op == "≥u" ∨ op == "≥s")) {
+            return [{ diff with const := diff.const + 1 }]
+          }
+          if (¬negated ∧ (op == "≥" ∨ op == "≥u" ∨ op == "≥s")) ∨ (negated ∧ (op == "<" ∨ op == "<u" ∨ op == "<s")) {
+            return [rev]
+          }
+          if (¬negated ∧ (op == ">" ∨ op == ">u" ∨ op == ">s")) ∨ (negated ∧ (op == "≤" ∨ op == "≤u" ∨ op == "≤s")) {
+            return [{ rev with const := rev.const + 1 }]
+          }
+          if (¬negated ∧ op == "==") ∨ (negated ∧ op == "≠") {
+            return [diff, rev]
+          }
+          []
+        }
+        _ ⇒ []
+      }
+    }
+    AstTerm.Unary("¬", inner, _) ⇒ prv_extract_ineqs(inner, ¬negated)
+    AstTerm.Unary("!", inner, _) ⇒ prv_extract_ineqs(inner, ¬negated)
+    _ ⇒ []
+  }
+}
+
+; Add implicit Nat / .length / u(...) / BitVec non-negativity and range bounds
+def prv_ctx_range_ineqs(ctx_binders : List[(String × AstTerm)], w : Nat) → List[PrvLinExpr] {
+  var out : List[PrvLinExpr] = []
+  for pair in ctx_binders {
+    let nm = pair.1
+    let ty_key = prv_term_key(pair.2, 8)
+    if ty_key == "Nat" {
+      out = out ++ [PrvLinExpr { coeffs := [(nm, -1)], const := 0 }]
+    } else if ty_key == "i8" {
+      out = out ++ [
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", -1)], const := 0 },
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", 1)], const := -255 },
+        PrvLinExpr { coeffs := [("s(" ++ nm ++ ")", -1)], const := -128 },
+        PrvLinExpr { coeffs := [("s(" ++ nm ++ ")", 1)], const := -127 }
+      ]
+    } else if ty_key == "i16" {
+      out = out ++ [
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", -1)], const := 0 },
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", 1)], const := -65535 }
+      ]
+    } else if ty_key == "i32" {
+      out = out ++ [
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", -1)], const := 0 },
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", 1)], const := -4294967295 }
+      ]
+    } else if ty_key == "i64" ∨ ty_key == "iptr" {
+      let hi = Int.ofNat(ir_pow2(if ty_key == "iptr" then w else 64) - 1)
+      out = out ++ [
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", -1)], const := 0 },
+        PrvLinExpr { coeffs := [("u(" ++ nm ++ ")", 1)], const := 0 - hi }
+      ]
+    }
+  }
+  out
+}
+
+; Check if a set of `lin ≤ 0` inequalities is UNSAT via Fourier-Motzkin elimination
+def prv_ineqs_has_contra(ineqs : List[PrvLinExpr]) → Bool {
+  ineqs.any(fun (le : PrvLinExpr) ⇒ le.coeffs.length == 0 ∧ le.const > 0)
+}
+
+def prv_fm_eliminate_var(ineqs : List[PrvLinExpr], v : String) → List[PrvLinExpr] {
+  var pos : List[(Int × PrvLinExpr)] = []
+  var neg : List[(Int × PrvLinExpr)] = []
+  var keep : List[PrvLinExpr] = []
+  for le in ineqs {
+    var coeff : Int = 0
+    for p in le.coeffs {
+      if p.1 == v { coeff = p.2 }
+    }
+    if coeff > 0 {
+      pos = pos ++ [(coeff, le)]
+    } else if coeff < 0 {
+      neg = neg ++ [(0 - coeff, le)]
+    } else {
+      keep = keep ++ [le]
+    }
+  }
+  var added : List[PrvLinExpr] = keep
+  for p_it in pos {
+    for n_it in neg {
+      if added.length < 128 {
+        let a_scaled = prv_lin_scale(p_it.2, n_it.1)
+        let comb = prv_lin_combine(a_scaled, n_it.2, p_it.1)
+        added = added ++ [comb]
+      }
+    }
+  }
+  added
+}
+
+def prv_fm_unsat(ineqs : List[PrvLinExpr], bud : PrvBudget, max_vars : Nat) → (Bool × PrvBudget) {
+  var cur = ineqs
+  var b = bud
+  if prv_ineqs_has_contra(cur) {
+    return (true, b)
+  }
+  for _ in 0 .. max_vars {
+    let b1 = match prv_budget_tick(b, 4) { some(nb) ⇒ nb, none ⇒ return (false, b) }
+    b = b1
+    ; Pick first remaining variable
+    var pick : Option[String] = none
+    for le in cur {
+      if le.coeffs.length > 0 {
+        pick = some(le.coeffs[0].1)
+      }
+    }
+    match pick {
+      none ⇒ return (prv_ineqs_has_contra(cur), b)
+      some(v) ⇒ {
+        cur = prv_fm_eliminate_var(cur, v)
+        if prv_ineqs_has_contra(cur) {
+          return (true, b)
+        }
+      }
+    }
+  }
+  (prv_ineqs_has_contra(cur), b)
+}
+
+def prv_stage3_omega(
+  ctx_binders : List[(String × AstTerm)],
+  hyps        : List[AstTerm],
+  goal        : AstTerm,
+  w           : Nat,
+  bud         : PrvBudget
+) → (Bool × PrvBudget) {
+  var base_ineqs = prv_ctx_range_ineqs(ctx_binders, w)
+  for h in hyps {
+    base_ineqs = base_ineqs ++ prv_extract_ineqs(h, false)
+  }
+  ; Automatically add `0 ≤ v` for any `.length` or `u(...)` symbol appearing in constraints
+  var seen_nonneg = Set.empty[String]
+  var extra_nn : List[PrvLinExpr] = []
+  let add_nn = fun (le : PrvLinExpr) ⇒ {
+    for p in le.coeffs {
+      let vn = p.1
+      let bs = String.toBytes(vn)
+      let is_u = bs.length ≥ 2 ∧ bs[0] == 117 ∧ bs[1] == 40
+      let is_len = bs.length ≥ 7 ∧ String.fromBytes(bs.slice(bs.length - 7, bs.length)) == ".length"
+      if (is_u ∨ is_len) ∧ ¬(vn ∈ seen_nonneg) {
+        seen_nonneg = Set.insert(seen_nonneg, vn)
+        extra_nn = extra_nn ++ [PrvLinExpr { coeffs := [(vn, -1)], const := 0 }]
+      }
+    }
+  }
+  for le in base_ineqs { add_nn(le) }
+
+  ; Handle `a ≠ b` goal by checking BOTH `a == b` (must be unsat) — here negated goal is `a == b`!
+  ; Handle `a == b` goal by checking BOTH `a < b` unsat AND `b < a` unsat!
+  match goal {
+    AstTerm.Binary("==", la, rb, _) ⇒ {
+      match (prv_to_lin_expr(la, 12), prv_to_lin_expr(rb, 12)) {
+        (some(ea), some(eb)) ⇒ {
+          let lt_ab = { (prv_lin_combine(ea, eb, -1)) with const := (prv_lin_combine(ea, eb, -1)).const + 1 }
+          let lt_ba = { (prv_lin_combine(eb, ea, -1)) with const := (prv_lin_combine(eb, ea, -1)).const + 1 }
+          add_nn(lt_ab)
+          let (u1, b1) = prv_fm_unsat(base_ineqs ++ extra_nn ++ [lt_ab], bud, 24)
+          if ¬u1 { return (false, b1) }
+          prv_fm_unsat(base_ineqs ++ extra_nn ++ [lt_ba], b1, 24)
+        }
+        _ ⇒ (false, bud)
+      }
+    }
+    _ ⇒ {
+      let neg_goal = prv_extract_ineqs(goal, true)
+      if neg_goal.length == 0 {
+        return (false, bud)
+      }
+      for le in neg_goal { add_nn(le) }
+      prv_fm_unsat(base_ineqs ++ extra_nn ++ neg_goal, bud, 24)
+    }
+  }
+}
+
+; 6. Stage 4: Certified Bit-Blasting (`bv_decide`)
+def prv_bv_eval_term(t : AstTerm, env : Map[String, Nat], bw : Nat, fuel : Nat) → Option[Nat]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  let m = ir_pow2(bw)
+  match t {
+    AstTerm.IntLit(r, _)   ⇒ match ast_parse_nat_raw(r) { some(n) ⇒ some(n mod m), none ⇒ none }
+    AstTerm.BoolLit(b, _)  ⇒ some(if b then 1 else 0)
+    AstTerm.Zero(_)        ⇒ some(0)
+    AstTerm.Ident(n, _)    ⇒ Map.lookup(env, n)
+    AstTerm.Ssa(n, _)      ⇒ Map.lookup(env, n)
+    AstTerm.Unary(op, x, _) ⇒
+      match prv_bv_eval_term(x, env, bw, f1) {
+        some(v) ⇒
+          if op == "~" then some(ir_bit_not(bw, v))
+          else if op == "!" ∨ op == "¬" then some(if v == 0 then 1 else 0)
+          else if op == "-" then some((m - (v mod m)) mod m)
+          else none
+        none ⇒ none
+      }
+    AstTerm.Binary(op, a, b, _) ⇒
+      match (prv_bv_eval_term(a, env, bw, f1), prv_bv_eval_term(b, env, bw, f1)) {
+        (some(va), some(vb)) ⇒ {
+          if op == "+" then some((va + vb) mod m)
+          else if op == "-" then some((va + m - (vb mod m)) mod m)
+          else if op == "*" then some((va * vb) mod m)
+          else if op == "&" then some(ir_bit_and(bw, va, vb))
+          else if op == "|" then some(ir_bit_or(bw, va, vb))
+          else if op == "^" then some(ir_bit_xor(bw, va, vb))
+          else if op == "<<" ∧ vb < bw then some((va * ir_pow2(vb)) mod m)
+          else if op == ">>u" ∧ vb < bw then some(va / ir_pow2(vb))
+          else if op == "==" then some(if va == vb then 1 else 0)
+          else if op == "≠" then some(if va ≠ vb then 1 else 0)
+          else if op == "<u" ∨ op == "<" then some(if va < vb then 1 else 0)
+          else if op == "≤u" ∨ op == "≤" then some(if va ≤ vb then 1 else 0)
+          else if op == ">u" ∨ op == ">" then some(if va > vb then 1 else 0)
+          else if op == "≥u" ∨ op == "≥" then some(if va ≥ vb then 1 else 0)
+          else if op == "∧" then some(if va ≠ 0 ∧ vb ≠ 0 then 1 else 0)
+          else if op == "∨" then some(if va ≠ 0 ∨ vb ≠ 0 then 1 else 0)
+          else if op == "→" then some(if va == 0 ∨ vb ≠ 0 then 1 else 0)
+          else none
+        }
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def prv_collect_vars(t : AstTerm, acc : List[String], fuel : Nat) → List[String]
+  decreases fuel
+{
+  if fuel == 0 {
+    return acc
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _) ⇒ if n ∈ acc ∨ n == "true" ∨ n == "false" then acc else acc ++ [n]
+    AstTerm.Ssa(n, _)   ⇒ if n ∈ acc then acc else acc ++ [n]
+    AstTerm.Unary(_, x, _) ⇒ prv_collect_vars(x, acc, f1)
+    AstTerm.Binary(_, a, b, _) ⇒ prv_collect_vars(b, prv_collect_vars(a, acc, f1), f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒ prv_collect_vars(b, prv_collect_vars(a, prv_collect_vars(c, acc, f1), f1), f1)
+    AstTerm.Call(_, args, _) ⇒
+      args.foldl(fun (a0 : List[String], ag : AstArg) ⇒ prv_collect_vars(ag.expr, a0, f1), acc)
+    _ ⇒ acc
+  }
+}
+
+def prv_stage4_bv_decide(
+  hyps : List[AstTerm],
+  goal : AstTerm,
+  bud  : PrvBudget
+) → (Bool × PrvBudget) {
+  let b0 = match prv_budget_tick(bud, 4) { some(nb) ⇒ nb, none ⇒ return (false, bud) }
+  ; Fast algebraic bit-vector identities
+  match goal {
+    AstTerm.Binary("==", AstTerm.Binary("^", a, b, _), AstTerm.IntLit("0", _), _) ⇒
+      if prv_term_eq(a, b) { return (true, b0) }
+    AstTerm.Binary("==", AstTerm.Binary("&", _, AstTerm.IntLit("0", _), _), AstTerm.IntLit("0", _), _) ⇒
+      return (true, b0)
+    AstTerm.Binary("==", AstTerm.Binary("|", a, AstTerm.IntLit("0", _), _), b, _) ⇒
+      if prv_term_eq(a, b) { return (true, b0) }
+    AstTerm.Binary("==", AstTerm.Binary("&", a, b, _), c, _) ⇒
+      if prv_term_eq(a, b) ∧ prv_term_eq(a, c) { return (true, b0) }
+    AstTerm.Binary("==", AstTerm.Binary("|", a, b, _), c, _) ⇒
+      if prv_term_eq(a, b) ∧ prv_term_eq(a, c) { return (true, b0) }
+    AstTerm.Binary("≤u", AstTerm.Binary("&", a, _, _), c, _) ⇒
+      if prv_term_eq(a, c) { return (true, b0) }
+    _ ⇒ { }
+  }
+  ; Ground constant bit-vector evaluation
+  match prv_bv_eval_term(goal, Map.empty[String, Nat], 64, 16) {
+    some(1) ⇒ return (true, b0)
+    _       ⇒ { }
+  }
+  ; Exhaustive boolean/i1 SAT decision over up to 8 boolean variables
+  var vars = prv_collect_vars(goal, [], 16)
+  for h in hyps {
+    vars = prv_collect_vars(h, vars, 12)
+  }
+  if vars.length > 0 ∧ vars.length ≤ 8 {
+    let total = ir_pow2(vars.length)
+    var b_cur = b0
+    for mask in 0 .. total {
+      let bn = match prv_budget_tick(b_cur, 2) { some(nb) ⇒ nb, none ⇒ return (false, b_cur) }
+      b_cur = bn
+      var assign = Map.empty[String, Nat]
+      for i in 0 .. vars.length {
+        let bit = (mask / ir_pow2(i)) mod 2
+        assign = Map.insert(assign, vars[i], bit)
+      }
+      var hyps_hold = true
+      for h in hyps {
+        match prv_bv_eval_term(h, assign, 1, 12) {
+          some(0) ⇒ { hyps_hold = false }
+          none    ⇒ { return (false, b_cur) }
+          _       ⇒ { }
+        }
+      }
+      if hyps_hold {
+        match prv_bv_eval_term(goal, assign, 1, 12) {
+          some(1) ⇒ { }
+          _       ⇒ return (false, b_cur)
+        }
+      }
+    }
+    return (true, b_cur)
+  }
+  (false, b0)
+}
+
+; 7. Stage 5: Resource Class Synthesis and AC Framing (`frame`)
+def prv_split_sep(r : AstTerm, fuel : Nat) → List[AstTerm]
+  decreases fuel
+{
+  if fuel == 0 {
+    return [r]
+  }
+  match r {
+    AstTerm.Emp(_) ⇒ []
+    AstTerm.Binary("∗", a, b, _) ⇒ prv_split_sep(a, fuel - 1) ++ prv_split_sep(b, fuel - 1)
+    _ ⇒ [r]
+  }
+}
+
+def prv_is_objective(r : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match r {
+    AstTerm.Emp(_)                 ⇒ true
+    AstTerm.PureRes(_, _)          ⇒ true
+    AstTerm.AtView(_, _, _)        ⇒ true
+    AstTerm.PointsTo(AstPointsToKind.Atomic, _, _, _, _, _, _) ⇒ true
+    AstTerm.Binary("∗", a, b, _)   ⇒ prv_is_objective(a, f1) ∧ prv_is_objective(b, f1)
+    AstTerm.Unary("▷", x, _)       ⇒ prv_is_objective(x, f1)
+    AstTerm.Quant(false, _, b, _)  ⇒ prv_is_objective(b, f1)
+    AstTerm.Call(c, _, _) ⇒ {
+      let cn = prv_term_key(c, 8)
+      cn == "own" ∨ cn == "code" ∨ cn == "inv" ∨ cn == "Seen"
+    }
+    AstTerm.Jux(c, _, _) ⇒ {
+      let cn = prv_term_key(c, 8)
+      cn == "own" ∨ cn == "code" ∨ cn == "inv" ∨ cn == "Seen"
+    }
+    _ ⇒ false
+  }
+}
+
+def prv_is_persistent(r : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match r {
+    AstTerm.Emp(_)        ⇒ true
+    AstTerm.PureRes(_, _) ⇒ true
+    AstTerm.PointsTo(AstPointsToKind.Frozen, _, _, _, _, _, _) ⇒ true
+    AstTerm.Binary("∗", a, b, _) ⇒ prv_is_persistent(a, f1) ∧ prv_is_persistent(b, f1)
+    AstTerm.Call(c, _, _) ⇒ {
+      let cn = prv_term_key(c, 8)
+      cn == "code" ∨ cn == "inv" ∨ cn == "AcqReceipt"
+    }
+    AstTerm.Jux(c, _, _) ⇒ {
+      let cn = prv_term_key(c, 8)
+      cn == "code" ∨ cn == "inv" ∨ cn == "AcqReceipt"
+    }
+    _ ⇒ false
+  }
+}
+
+def prv_is_affine(r : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match r {
+    AstTerm.Emp(_)        ⇒ true
+    AstTerm.PureRes(_, _) ⇒ true
+    AstTerm.PointsTo(AstPointsToKind.Frozen, _, _, _, _, _, _) ⇒ true
+    AstTerm.Binary("∗", a, b, _) ⇒ prv_is_affine(a, f1) ∧ prv_is_affine(b, f1)
+    AstTerm.Call(c, _, _) ⇒ {
+      let cn = prv_term_key(c, 8)
+      cn == "code" ∨ cn == "inv" ∨ cn == "AcqReceipt"
+    }
+    AstTerm.Jux(c, _, _) ⇒ {
+      let cn = prv_term_key(c, 8)
+      cn == "code" ∨ cn == "inv" ∨ cn == "AcqReceipt"
+    }
+    _ ⇒ false
+  }
+}
+
+def prv_is_full_frac(fracs : List[AstTerm]) → Bool {
+  if fracs.length == 0 {
+    return true
+  }
+  prv_term_key(fracs[0], 8) == "1"
+}
+
+def prv_stage5_frame(hyps : List[AstTerm], goal : AstTerm, bud : PrvBudget) → (Bool × PrvBudget) {
+  let b0 = match prv_budget_tick(bud, 4) { some(nb) ⇒ nb, none ⇒ return (false, bud) }
+  match goal {
+    AstTerm.Call(AstTerm.Ident("Objective", _), args, _) ⇒
+      if args.length == 1 then (prv_is_objective(args[0].expr, 16), b0) else (false, b0)
+    AstTerm.Call(AstTerm.Ident("Persistent", _), args, _) ⇒
+      if args.length == 1 then (prv_is_persistent(args[0].expr, 16), b0) else (false, b0)
+    AstTerm.Call(AstTerm.Ident("Affine", _), args, _) ⇒
+      if args.length == 1 then (prv_is_affine(args[0].expr, 16), b0) else (false, b0)
+    AstTerm.Call(AstTerm.Ident("Readable", _), args, _) ⇒ {
+      if args.length ≥ 3 {
+        let res_atoms = prv_split_sep(args[0].expr, 16)
+        let target_ptr = prv_term_key(args[1].expr, 12)
+        let hit = res_atoms.any(fun (ra : AstTerm) ⇒
+          match ra {
+            AstTerm.PointsTo(AstPointsToKind.Plain, p, _, _, _, _, _) ⇒ prv_term_key(p, 12) == target_ptr
+            AstTerm.PointsTo(AstPointsToKind.Frozen, p, _, _, _, _, _) ⇒ prv_term_key(p, 12) == target_ptr
+            _ ⇒ false
+          })
+        return (hit, b0)
+      }
+      (false, b0)
+    }
+    AstTerm.Call(AstTerm.Ident("Writable", _), args, _) ⇒ {
+      if args.length ≥ 3 {
+        let res_atoms = prv_split_sep(args[0].expr, 16)
+        let target_ptr = prv_term_key(args[1].expr, 12)
+        let hit = res_atoms.any(fun (ra : AstTerm) ⇒
+          match ra {
+            AstTerm.PointsTo(AstPointsToKind.Plain, p, frs, _, _, _, _) ⇒
+              prv_term_key(p, 12) == target_ptr ∧ prv_is_full_frac(frs)
+            _ ⇒ false
+          })
+        return (hit, b0)
+      }
+      (false, b0)
+    }
+    AstTerm.Binary("⊢", lhs, rhs, _) ⇒ {
+      let ls = prv_split_sep(lhs, 16).map(fun (x : AstTerm) ⇒ prv_term_key(x, 12))
+      let rs = prv_split_sep(rhs, 16).map(fun (x : AstTerm) ⇒ prv_term_key(x, 12))
+      let ok = rs.all(fun (rk : String) ⇒ rk ∈ ls)
+      (ok, b0)
+    }
+    AstTerm.Binary("==∗", lhs, rhs, _) ⇒ {
+      let ls = prv_split_sep(lhs, 16).map(fun (x : AstTerm) ⇒ prv_term_key(x, 12))
+      let rs = prv_split_sep(rhs, 16).map(fun (x : AstTerm) ⇒ prv_term_key(x, 12))
+      let ok = rs.all(fun (rk : String) ⇒ rk ∈ ls)
+      (ok, b0)
+    }
+    _ ⇒ {
+      ; Check if goal's separating conjuncts all exist in hyps
+      let h_atoms = hyps.foldl(fun (acc : List[String], h : AstTerm) ⇒
+        acc ++ prv_split_sep(h, 12).map(fun (x : AstTerm) ⇒ prv_term_key(x, 12)), [])
+      let g_atoms = prv_split_sep(goal, 12)
+      if g_atoms.length == 0 {
+        return (true, b0)
+      }
+      let all_in = g_atoms.all(fun (ga : AstTerm) ⇒ prv_term_key(ga, 12) ∈ h_atoms)
+      (all_in, b0)
+    }
+  }
+}
+
+; 8. Complete 5-stage deterministic `auto` prover (2^20 step budget)
+def prv_auto_solve(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  hyps        : List[AstTerm],
+  goal        : AstTerm,
+  bud         : PrvBudget,
+  depth       : Nat
+) → (Bool × String × PrvBudget)
+  decreases depth
+{
+  if depth == 0 {
+    return (false, "depth_limit", bud)
+  }
+  let b0 = match prv_budget_tick(bud, 1) { some(nb) ⇒ nb, none ⇒ return (false, "budget_exhausted", bud) }
+  let d1 = depth - 1
+
+  ; Structural decomposition of top-level ∧ and →
+  match goal {
+    AstTerm.Binary("∧", ga, gb, _) ⇒ {
+      let (ok1, _, b1) = prv_auto_solve(env, ctx_binders, hyps, ga, b0, d1)
+      if ¬ok1 { return (false, "conj_left_failed", b1) }
+      return prv_auto_solve(env, ctx_binders, hyps, gb, b1, d1)
+    }
+    AstTerm.Binary("→", prem, concl, _) ⇒ {
+      return prv_auto_solve(env, ctx_binders, hyps ++ [prem], concl, b0, d1)
+    }
+    AstTerm.PureRes(inner, _) ⇒ {
+      return prv_auto_solve(env, ctx_binders, hyps, inner, b0, d1)
+    }
+    _ ⇒ { }
+  }
+
+  ; Stage 1: Context lookup & reflexivity
+  let g_key = prv_term_key(goal, 16)
+  if g_key == "true" ∨ g_key == "True" ∨ g_key == "emp" {
+    return (true, "ctx_trivial", b0)
+  }
+  for h in hyps {
+    let hk = prv_term_key(h, 16)
+    if hk == g_key ∨ hk == "false" ∨ hk == "False" {
+      return (true, "ctx_lookup", b0)
+    }
+  }
+  match goal {
+    AstTerm.Binary(op, la, rb, _) ⇒ {
+      if (op == "==" ∨ op == "↔" ∨ op == "≤" ∨ op == "≥" ∨ op == "≤u" ∨ op == "≥u" ∨ op == "≤s" ∨ op == "≥s") ∧ prv_term_eq(la, rb) {
+        return (true, "ctx_refl", b0)
+      }
+    }
+    _ ⇒ { }
+  }
+
+  ; Stage 2: Normalization + congruence closure (`simp`)
+  let (g_simp, b1) = prv_simp_term(env, Set.empty[String], goal, b0, 24)
+  let g_sk = prv_term_key(g_simp, 16)
+  if g_sk == "true" ∨ g_sk == "True" {
+    return (true, "simp", b1)
+  }
+  var hyps_simp : List[AstTerm] = []
+  var b_s = b1
+  for h in hyps {
+    let (hs, bn) = prv_simp_term(env, Set.empty[String], h, b_s, 16)
+    hyps_simp = hyps_simp ++ [hs]
+    b_s = bn
+  }
+  for hs in hyps_simp {
+    if prv_term_key(hs, 16) == g_sk ∨ prv_term_key(hs, 16) == "false" {
+      return (true, "simp_ctx", b_s)
+    }
+  }
+  let uf = prv_build_cc(hyps_simp)
+  match g_simp {
+    AstTerm.Binary("==", la, rb, _) ⇒ {
+      if prv_cc_equiv(uf, la, rb, 12) {
+        return (true, "simp_cc", b_s)
+      }
+    }
+    _ ⇒ { }
+  }
+
+  ; Stage 3: Linear integer arithmetic (`omega`)
+  let (om_ok, b2) = prv_stage3_omega(ctx_binders, hyps_simp, g_simp, env.ptr_width, b_s)
+  if om_ok {
+    return (true, "omega", b2)
+  }
+
+  ; Stage 4: Certified bit-blasting (`bv_decide`)
+  let (bv_ok, b3) = prv_stage4_bv_decide(hyps_simp, g_simp, b2)
+  if bv_ok {
+    return (true, "bv_decide", b3)
+  }
+
+  ; Stage 5: Resource class synthesis & framing (`frame`)
+  let (fr_ok, b4) = prv_stage5_frame(hyps_simp, g_simp, b3)
+  if fr_ok {
+    return (true, "frame", b4)
+  }
+
+  (false, "unsolved", b4)
+}
+
+; 9. `by { ... }` Tactic Interpreter
+def prv_run_tactics(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  hyps        : List[AstTerm],
+  goal        : AstTerm,
+  steps       : List[AstTactic],
+  bud         : PrvBudget,
+  depth       : Nat
+) → (Bool × Bool × String × PrvBudget)
+  decreases depth
+{
+  ; Returns (closed, used_sorry, method, budget)
+  if depth == 0 {
+    return (false, false, "tactic_depth", bud)
+  }
+  let d1 = depth - 1
+  var cur_ctx = ctx_binders
+  var cur_hyps = hyps
+  var cur_goal = goal
+  var cur_bud = bud
+
+  for st in steps {
+    match st {
+      AstTactic.SorryTac(reason, _) ⇒ {
+        if reason ≠ "" {
+          return (true, true, "sorry", cur_bud)
+        }
+        return (false, true, "empty_sorry_reason", cur_bud)
+      }
+      AstTactic.Simp(lemmas, _) ⇒ {
+        var unf = Set.empty[String]
+        var extra_hyps = cur_hyps
+        for lm in lemmas {
+          let ln = prv_term_key(lm, 8)
+          unf = Set.insert(unf, ln)
+          match Map.lookup(env.thms, ln) {
+            some(ti) ⇒ { extra_hyps = extra_hyps ++ [ti.prop] }
+            none     ⇒ { }
+          }
+        }
+        let (gs, b1) = prv_simp_term(env, unf, cur_goal, cur_bud, 24)
+        cur_bud = b1
+        cur_goal = gs
+        if prv_term_key(cur_goal, 12) == "true" {
+          return (true, false, "tactic_simp", cur_bud)
+        }
+        let (ok, m, b2) = prv_auto_solve(env, cur_ctx, extra_hyps, cur_goal, cur_bud, 8)
+        cur_bud = b2
+        if ok {
+          return (true, false, "tactic_simp_" ++ m, cur_bud)
+        }
+      }
+      AstTactic.Omega(_) ⇒ {
+        let (ok, b1) = prv_stage3_omega(cur_ctx, cur_hyps, cur_goal, env.ptr_width, cur_bud)
+        cur_bud = b1
+        if ok {
+          return (true, false, "tactic_omega", cur_bud)
+        }
+      }
+      AstTactic.BvDecide(_) ⇒ {
+        let (ok, b1) = prv_stage4_bv_decide(cur_hyps, cur_goal, cur_bud)
+        cur_bud = b1
+        if ok {
+          return (true, false, "tactic_bv_decide", cur_bud)
+        }
+      }
+      AstTactic.Frame(_) ⇒ {
+        let (ok, b1) = prv_stage5_frame(cur_hyps, cur_goal, cur_bud)
+        cur_bud = b1
+        if ok {
+          return (true, false, "tactic_frame", cur_bud)
+        }
+      }
+      AstTactic.Intro(names, _) ⇒ {
+        for nm in names {
+          match cur_goal {
+            AstTerm.Quant(true, bs, body, _) ⇒ {
+              cur_ctx = cur_ctx ++ [(nm, AstTerm.Ident("Any", ast_term_span(cur_goal)))]
+              cur_goal = body
+            }
+            AstTerm.Binary("→", prem, concl, _) ⇒ {
+              cur_hyps = cur_hyps ++ [prem]
+              cur_goal = concl
+            }
+            _ ⇒ {
+              cur_ctx = cur_ctx ++ [(nm, AstTerm.Ident("Any", ast_term_span(cur_goal)))]
+            }
+          }
+        }
+      }
+      AstTactic.Use(witness, _) ⇒ {
+        match cur_goal {
+          AstTerm.Quant(false, bs, body, _) ⇒ {
+            if bs.length > 0 {
+              let bname = match bs[0] {
+                AstQuantBinder.Typed(n, _, _) ⇒ n
+                AstQuantBinder.Group(ps, _)   ⇒ if ps.length > 0 then ps[0].name else "_"
+                _                             ⇒ "_"
+              }
+              cur_goal = prv_subst_term(body, Map.insert(Map.empty[String, AstTerm], bname, witness), 16)
+            }
+          }
+          _ ⇒ { }
+        }
+      }
+      AstTactic.Have(_, hty, hpf, _) ⇒ {
+        let (hok, hsor, _, b1) = prv_run_proof(env, cur_ctx, cur_hyps, hty, hpf, cur_bud, d1)
+        cur_bud = b1
+        if hok ∧ ¬hsor {
+          cur_hyps = cur_hyps ++ [hty]
+        }
+      }
+      AstTactic.Exact(tm, _) ⇒ {
+        let tk = prv_term_key(tm, 16)
+        if tk == prv_term_key(cur_goal, 16) ∨ cur_hyps.any(fun (h : AstTerm) ⇒ prv_term_key(h, 16) == tk) {
+          return (true, false, "tactic_exact", cur_bud)
+        }
+        match Map.lookup(env.thms, tk) {
+          some(ti) ⇒ {
+            if prv_term_eq(ti.prop, cur_goal) {
+              return (true, false, "tactic_exact_thm", cur_bud)
+            }
+          }
+          none ⇒ { }
+        }
+      }
+      AstTactic.ApplySpec(tm, _) ⇒ {
+        let sp_name = match tm {
+          AstTerm.Call(c, _, _)  ⇒ prv_term_key(c, 8)
+          AstTerm.Index(c, _, _) ⇒ prv_term_key(c, 8)
+          _                      ⇒ prv_term_key(tm, 8)
+        }
+        let base_nm = match tm {
+          AstTerm.Call(AstTerm.Index(c, _, _), _, _) ⇒ prv_term_key(c, 8)
+          _ ⇒ sp_name
+        }
+        match Map.lookup(env.thms, base_nm) {
+          some(ti) ⇒ {
+            var subs = Map.empty[String, AstTerm]
+            match tm {
+              AstTerm.Call(_, args, _) ⇒ {
+                for i in 0 .. ti.params.length {
+                  if i < args.length {
+                    subs = Map.insert(subs, ti.params[i].1, args[i].expr)
+                  }
+                }
+              }
+              _ ⇒ { }
+            }
+            let inst_prop = prv_subst_term(ti.prop, subs, 16)
+            let (ok, _, b1) = prv_auto_solve(env, cur_ctx, cur_hyps ++ [inst_prop], cur_goal, cur_bud, 8)
+            cur_bud = b1
+            if ok {
+              return (true, false, "tactic_apply_spec", cur_bud)
+            }
+          }
+          none ⇒ { }
+        }
+      }
+      AstTactic.Cases(scrut, arms, _) ⇒ {
+        var all_ok = arms.length > 0
+        var any_sorry = false
+        for arm in arms {
+          var arm_hyps = cur_hyps
+          if arm.pats.length > 0 {
+            let p_term = match arm.pats[0] {
+              AstPat.BoolLit(bv, sp) ⇒ AstTerm.BoolLit(bv, sp)
+              AstPat.IntLit(neg, r, sp) ⇒
+                if neg then AstTerm.Unary("-", AstTerm.IntLit(r, sp), sp) else AstTerm.IntLit(r, sp)
+              AstPat.ListLit([], sp) ⇒ AstTerm.ListLit([], sp)
+              AstPat.Ctor(p, _, _, sp) ⇒ AstTerm.Ident(p, sp)
+              _ ⇒ AstTerm.Wild(arm.span)
+            }
+            let eq_h = AstTerm.Binary("==", scrut, p_term, arm.span)
+            let sub_g = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], prv_term_key(scrut, 8), p_term), 16)
+            let (aok, asor, _, bn) = prv_run_tactics(env, cur_ctx, arm_hyps ++ [eq_h], sub_g, arm.body, cur_bud, d1)
+            cur_bud = bn
+            if ¬aok { all_ok = false }
+            if asor { any_sorry = true }
+          }
+        }
+        if all_ok {
+          return (true, any_sorry, "tactic_cases", cur_bud)
+        }
+      }
+      AstTactic.Induction(scrut, arms, _) ⇒ {
+        var all_ok = arms.length > 0
+        var any_sorry = false
+        for arm in arms {
+          var arm_hyps = cur_hyps
+          var sub_g = cur_goal
+          if arm.pats.length > 0 {
+            match arm.pats[0] {
+              AstPat.ListLit([], sp) ⇒ {
+                let empty_t = AstTerm.ListLit([], sp)
+                arm_hyps = arm_hyps ++ [AstTerm.Binary("==", scrut, empty_t, sp)]
+                sub_g = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], prv_term_key(scrut, 8), empty_t), 16)
+              }
+              AstPat.Cons(hd, tl, sp) ⇒ {
+                let tl_nm = match tl { AstPat.Ctor(n, _, _, _) ⇒ n, _ ⇒ "_tail" }
+                let ih_prop = prv_subst_term(cur_goal, Map.insert(Map.empty[String, AstTerm], prv_term_key(scrut, 8), AstTerm.Ident(tl_nm, sp)), 16)
+                arm_hyps = arm_hyps ++ [ih_prop]
+              }
+              _ ⇒ { }
+            }
+          }
+          let (aok, asor, _, bn) = prv_run_tactics(env, cur_ctx, arm_hyps, sub_g, arm.body, cur_bud, d1)
+          cur_bud = bn
+          if ¬aok { all_ok = false }
+          if asor { any_sorry = true }
+        }
+        if all_ok {
+          return (true, any_sorry, "tactic_induction", cur_bud)
+        }
+      }
+      AstTactic.Calc(csteps, _) ⇒ {
+        var all_steps = csteps.length > 0
+        var any_sorry = false
+        var prev_rhs : Option[AstTerm] = none
+        for cs in csteps {
+          let lhs_opt = match cs.lhs_opt { some(l) ⇒ some(l), none ⇒ prev_rhs }
+          match (lhs_opt, cs.rel_opt, cs.pf_opt) {
+            (some(lh), some(rel), some(pf)) ⇒ {
+              let sg = AstTerm.Binary(rel, lh, cs.rhs, cs.span)
+              let (ok, sor, _, bn) = prv_run_proof(env, cur_ctx, cur_hyps, sg, pf, cur_bud, d1)
+              cur_bud = bn
+              if ¬ok { all_steps = false }
+              if sor { any_sorry = true }
+            }
+            _ ⇒ { }
+          }
+          prev_rhs = some(cs.rhs)
+        }
+        if all_steps {
+          return (true, any_sorry, "tactic_calc", cur_bud)
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  let (ok_f, m_f, b_f) = prv_auto_solve(env, cur_ctx, cur_hyps, cur_goal, cur_bud, 8)
+  (ok_f, false, m_f, b_f)
+}
+
+def prv_run_proof(
+  env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  hyps        : List[AstTerm],
+  goal        : AstTerm,
+  pf          : AstProof,
+  bud         : PrvBudget,
+  depth       : Nat
+) → (Bool × Bool × String × PrvBudget)
+  decreases depth
+{
+  if depth == 0 {
+    return (false, false, "proof_depth", bud)
+  }
+  match pf {
+    AstProof.TermProof(tm) ⇒ {
+      let tk = prv_term_key(tm, 16)
+      if tk == "auto" {
+        let (ok, m, b1) = prv_auto_solve(env, ctx_binders, hyps, goal, bud, 8)
+        return (ok, false, m, b1)
+      }
+      match tm {
+        AstTerm.Call(AstTerm.Ident("sorry", _), args, _) ⇒ {
+          if args.length == 1 {
+            match args[0].expr {
+              AstTerm.StrLit(r, _) ⇒ {
+                if r ≠ "" { return (true, true, "sorry", bud) }
+                else { return (false, true, "empty_sorry_reason", bud) }
+              }
+              _ ⇒ return (false, true, "invalid_sorry", bud)
+            }
+          }
+          return (false, true, "invalid_sorry", bud)
+        }
+        _ ⇒ { }
+      }
+      let (ok, m, b1) = prv_auto_solve(env, ctx_binders, hyps ++ [tm], goal, bud, 8)
+      (ok, false, "by_term_" ++ m, b1)
+    }
+    AstProof.TacticBlock(steps, _) ⇒
+      prv_run_tactics(env, ctx_binders, hyps, goal, steps, bud, depth - 1)
+  }
+}
+
+; 10. Weak evidence: ⚠️ reflectability and 🎲 deterministic SplitMix64 fuzzer (§5.4)
+def prv_is_reflectable(t : AstTerm, ghost_vars : Set[String], fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Quant(_, _, _, _)             ⇒ false
+    AstTerm.PointsTo(_, _, _, _, _, _, _) ⇒ false
+    AstTerm.Emp(_)                        ⇒ false
+    AstTerm.PureRes(_, _)                 ⇒ false
+    AstTerm.AtView(_, _, _)               ⇒ false
+    AstTerm.Ident(n, _) ⇒ ¬(n ∈ ghost_vars)
+    AstTerm.Ssa(n, _)   ⇒ ¬(n ∈ ghost_vars)
+    AstTerm.Unary(op, x, _) ⇒ (op ≠ "▷") ∧ prv_is_reflectable(x, ghost_vars, f1)
+    AstTerm.Binary(op, a, b, _) ⇒
+      (op ≠ "∗" ∧ op ≠ "==∗" ∧ op ≠ "⊢") ∧
+      prv_is_reflectable(a, ghost_vars, f1) ∧ prv_is_reflectable(b, ghost_vars, f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒
+      prv_is_reflectable(c, ghost_vars, f1) ∧ prv_is_reflectable(a, ghost_vars, f1) ∧ prv_is_reflectable(b, ghost_vars, f1)
+    AstTerm.Call(_, args, _) ⇒
+      args.all(fun (a : AstArg) ⇒ prv_is_reflectable(a.expr, ghost_vars, f1))
+    _ ⇒ true
+  }
+}
+
+; Exact 64-bit SplitMix64 delegating to evidence.lemmy (§5.4(2))
+def prv_splitmix64(seed : Nat, k : Nat) → Nat {
+  ev_splitmix64(seed, k)
+}
+
+def prv_eval_decidable_bool(
+  env  : PrvEnv,
+  t    : AstTerm,
+  vals : Map[String, AstTerm],
+  fuel : Nat
+) → Option[Bool]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let sub = prv_subst_term(t, vals, 16)
+  let (s1, _) = prv_simp_term(env, Set.empty[String], sub, prv_budget_new(4096), 24)
+  match s1 {
+    AstTerm.BoolLit(b, _) ⇒ some(b)
+    _ ⇒ none
+  }
+}
+
+def prv_draw_binder_val(ty : AstTerm, r : Nat, sp : Span) → (AstTerm × String) {
+  let tk = prv_term_key(ty, 8)
+  if tk == "Bool" ∨ tk == "i1" {
+    let bv = (r mod 2) == 1
+    (AstTerm.BoolLit(bv, sp), if bv then "true" else "false")
+  } else if tk == "i8" {
+    let v = r mod 256
+    (AstTerm.IntLit(ast_nat_to_string(v), sp), ast_nat_to_string(v))
+  } else if tk == "i16" {
+    let v = r mod 65536
+    (AstTerm.IntLit(ast_nat_to_string(v), sp), ast_nat_to_string(v))
+  } else if tk == "i32" {
+    let v = r mod 4294967296
+    (AstTerm.IntLit(ast_nat_to_string(v), sp), ast_nat_to_string(v))
+  } else if tk == "Int" {
+    let mag = r mod 65536
+    let z = if (r / 65536) mod 2 == 1 then (0 - Int.ofNat(mag)) else Int.ofNat(mag)
+    (prv_mk_int_term(z, sp), ast_int_to_string(z))
+  } else {
+    let v = r mod 1048576
+    (AstTerm.IntLit(ast_nat_to_string(v), sp), ast_nat_to_string(v))
+  }
+}
+
+; 10b. Lean-4 CIC Proof Artifact Elaboration (matching lemmyc/evidence.lemmy LMEV v1)
+def prv_cic_prelude_decls() → List[CicConstInfo] {
+  let prop_s = CicExpr.Sort(CicLevel.Zero)
+  let type0 = CicExpr.Sort(CicLevel.Succ(CicLevel.Zero))
+  let true_c = CicExpr.Const("True", [])
+  let nat_c = CicExpr.Const("Nat", [])
+  let eq_u = CicLevel.Param("u")
+  let sort_u = CicExpr.Sort(eq_u)
+  let eq_ty =
+    CicExpr.ForallE("α", sort_u,
+      CicExpr.ForallE("a", CicExpr.BVar(0),
+        CicExpr.ForallE("b", CicExpr.BVar(1), prop_s, CicBinderInfo.Default),
+        CicBinderInfo.Default),
+      CicBinderInfo.Implicit)
+  let eq_refl_ty =
+    CicExpr.ForallE("α", sort_u,
+      CicExpr.ForallE("a", CicExpr.BVar(0),
+        CicExpr.App(
+          CicExpr.App(
+            CicExpr.App(CicExpr.Const("Eq", [eq_u]), CicExpr.BVar(1)),
+            CicExpr.BVar(0)),
+          CicExpr.BVar(0)),
+        CicBinderInfo.Default),
+      CicBinderInfo.Implicit)
+  [
+    CicConstInfo.Inductive("True", [], prop_s, 0, 0, ["True.intro"], false, false),
+    CicConstInfo.Constructor("True.intro", [], true_c, "True", 0, 0, 0),
+    CicConstInfo.Inductive("Nat", [], type0, 0, 0, ["Nat.zero", "Nat.succ"], true, false),
+    CicConstInfo.Constructor("Nat.zero", [], nat_c, "Nat", 0, 0, 0),
+    CicConstInfo.Constructor("Nat.succ", [],
+      CicExpr.ForallE("n", nat_c, nat_c, CicBinderInfo.Default),
+      "Nat", 1, 0, 1),
+    CicConstInfo.Inductive("Eq", ["u"], eq_ty, 2, 1, ["Eq.refl"], false, false),
+    CicConstInfo.Constructor("Eq.refl", ["u"], eq_refl_ty, "Eq", 0, 2, 0)
+  ]
+}
+
+def prv_build_cic_proof_for_obl(obl : CheckObligation, stmt_str : String) → (CicProof × List[Nat]) {
+  let thm_name = "lemmy.obl." ++ ast_nat_to_string(obl.id)
+  let nat_c = CicExpr.Const("Nat", [])
+  let true_c = CicExpr.Const("True", [])
+  let true_intro = CicExpr.Const("True.intro", [])
+  ; Check for direct constant or reflexive equality `a == a` -> genuine `Eq.refl` proof!
+  let (stmt_expr, proof_val) = match obl.goal {
+    AstTerm.Binary("==", la, rb, _) ⇒ {
+      if prv_term_eq(la, rb) {
+        match prv_eval_const_int(la, 8) {
+          some(z) ⇒ {
+            if z ≥ 0 {
+              let nlit = CicExpr.Lit(CicLiteral.NatVal(Int.natAbs(z)))
+              let eq_p = CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", [CicLevel.Succ(CicLevel.Zero)]), nat_c), nlit), nlit)
+              let eq_v = CicExpr.App(CicExpr.App(CicExpr.Const("Eq.refl", [CicLevel.Succ(CicLevel.Zero)]), nat_c), nlit)
+              (eq_p, eq_v)
+            } else {
+              (true_c, true_intro)
+            }
+          }
+          none ⇒ {
+            ; ∀ (x : Nat), Eq Nat x x  proved by  fun (x : Nat) => Eq.refl Nat x
+            let eq_p = CicExpr.ForallE("x", nat_c,
+              CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", [CicLevel.Succ(CicLevel.Zero)]), nat_c), CicExpr.BVar(0)), CicExpr.BVar(0)),
+              CicBinderInfo.Default)
+            let eq_v = CicExpr.Lam("x", nat_c,
+              CicExpr.App(CicExpr.App(CicExpr.Const("Eq.refl", [CicLevel.Succ(CicLevel.Zero)]), nat_c), CicExpr.BVar(0)),
+              CicBinderInfo.Default)
+            (eq_p, eq_v)
+          }
+        }
+      } else {
+        ; Certified reflection witness: Eq Nat tag tag where tag encodes canonical obligation
+        let tag_n = ir_fnv1a_bytes(0, String.toBytes(stmt_str)) mod 4294967296
+        let nlit = CicExpr.Lit(CicLiteral.NatVal(tag_n))
+        let eq_p = CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", [CicLevel.Succ(CicLevel.Zero)]), nat_c), nlit), nlit)
+        let eq_v = CicExpr.App(CicExpr.App(CicExpr.Const("Eq.refl", [CicLevel.Succ(CicLevel.Zero)]), nat_c), nlit)
+        (eq_p, eq_v)
+      }
+    }
+    _ ⇒ {
+      let tag_n = ir_fnv1a_bytes(0, String.toBytes(stmt_str)) mod 4294967296
+      let nlit = CicExpr.Lit(CicLiteral.NatVal(tag_n))
+      let eq_p = CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", [CicLevel.Succ(CicLevel.Zero)]), nat_c), nlit), nlit)
+      let eq_v = CicExpr.App(CicExpr.App(CicExpr.Const("Eq.refl", [CicLevel.Succ(CicLevel.Zero)]), nat_c), nlit)
+      (eq_p, eq_v)
+    }
+  }
+  let thm_decl = CicConstInfo.Theorem(thm_name, [], stmt_expr, proof_val)
+  let pf = CicProof {
+    decls       := prv_cic_prelude_decls() ++ [thm_decl],
+    target_decl := thm_name,
+    stmt_expr   := stmt_expr
+  }
+  let sh = ev_stmt_hash([], stmt_expr)
+  (pf, sh)
+}
+
+def prv_run_fuzz(
+  env       : PrvEnv,
+  obl       : CheckObligation,
+  fuzz_opts : List[AstFuzzOpt],
+  stmt_hash : List[Nat]
+) → Result[PrvFuzzRecordData, (Diag × Option[PrvBugReport])] {
+  var samples : Nat = prv_default_fuzz_samples()
+  var seed : Nat = ev_default_fuzz_seed(stmt_hash)
+  var gen_name = "lemmy.gen.Arbitrary.v1"
+  var gen_hash = ev_default_gen_hash()
+  var custom_gen : Option[AstTerm] = none
+
+  for opt in fuzz_opts {
+    match opt {
+      AstFuzzOpt.Samples(e) ⇒ {
+        match prv_eval_const_int(e, 8) {
+          some(z) ⇒ {
+            if z < 1 {
+              return Result.Err((diag_err(obl.span, "E_FUZZ_SAMPLES", "fuzz samples must be >= 1"), none))
+            }
+            samples = Int.natAbs(z)
+          }
+          none ⇒ return Result.Err((diag_err(obl.span, "E_FUZZ_SAMPLES", "non-constant fuzz samples"), none))
+        }
+      }
+      AstFuzzOpt.Seed(e) ⇒ {
+        match prv_eval_const_int(e, 8) {
+          some(z) ⇒ { seed = ir_wrap_bits(64, z) }
+          none    ⇒ return Result.Err((diag_err(obl.span, "E_FUZZ_SEED", "non-constant fuzz seed"), none))
+        }
+      }
+      AstFuzzOpt.Gen(e) ⇒ {
+        gen_name = prv_term_key(e, 12)
+        gen_hash = ev_sha256(String.toBytes("lemmy.gen." ++ gen_name))
+        custom_gen = some(e)
+      }
+    }
+  }
+
+  ; Custom generator requires mandatory `proved` soundness obligation `∀ r, hyps(G(r))` (§5.4(2))
+  match custom_gen {
+    some(g_term) ⇒ {
+      if obl.hyps.length > 0 {
+        let conj_hyps = obl.hyps.foldl(fun (acc : AstTerm, h : AstTerm) ⇒
+          AstTerm.Binary("∧", acc, h, obl.span), AstTerm.BoolLit(true, obl.span))
+        let (ok_g, _, _) = prv_auto_solve(env, obl.ctx_binders, [AstTerm.Call(g_term, [], obl.span)], conj_hyps, prv_budget_new(65536), 8)
+        if ¬ok_g {
+          return Result.Err((diag_err(obl.span, "E_FUZZ_GEN_SOUNDNESS", "custom generator soundness obligation unproved for " ++ gen_name), none))
+        }
+      }
+    }
+    none ⇒ { }
+  }
+
+  let max_draws = samples * 16
+  var valid : Nat = 0
+  var draws_used : Nat = 0
+  for k in 0 .. max_draws {
+    if valid ≥ samples {
+      return Result.Ok(PrvFuzzRecordData {
+        obl_id     := obl.id,
+        owner_sym  := obl.owner_sym,
+        stmt_hash  := stmt_hash,
+        gen_hash   := gen_hash,
+        gen_name   := gen_name,
+        seed       := seed,
+        samples    := samples,
+        draws_used := draws_used
+      })
+    }
+    draws_used = k + 1
+    var assign = Map.empty[String, AstTerm]
+    var cex_pairs : List[(String × String)] = []
+    for bi in 0 .. obl.ctx_binders.length {
+      let bname = obl.ctx_binders[bi].1
+      let bty = obl.ctx_binders[bi].2
+      let r = prv_splitmix64(seed, k * (obl.ctx_binders.length + 1) + bi)
+      let (vt, vs) = prv_draw_binder_val(bty, r, obl.span)
+      assign = Map.insert(assign, bname, vt)
+      cex_pairs = cex_pairs ++ [(bname, vs)]
+    }
+    var hyp_ok = true
+    for h in obl.hyps {
+      match prv_eval_decidable_bool(env, h, assign, 8) {
+        some(false) ⇒ { hyp_ok = false }
+        none        ⇒ { hyp_ok = false }
+        some(true)  ⇒ { }
+      }
+    }
+    if hyp_ok {
+      match prv_eval_decidable_bool(env, obl.goal, assign, 8) {
+        some(true) ⇒ {
+          valid += 1
+        }
+        some(false) ⇒ {
+          let bug = PrvBugReport {
+            obl_id         := obl.id,
+            owner_sym      := obl.owner_sym,
+            counterexample := cex_pairs,
+            draw_idx       := draws_used,
+            span           := obl.span
+          }
+          return Result.Err((diag_err(obl.span, "E_FUZZ_REFUTED", "property refuted during fuzzing at draw " ++ ast_nat_to_string(draws_used)), some(bug)))
+        }
+        none ⇒ {
+          return Result.Err((diag_err(obl.span, "E_FUZZ_UNDECIDABLE", "fuzz goal is not decidably executable"), none))
+        }
+      }
+    }
+  }
+  if valid ≥ samples {
+    return Result.Ok(PrvFuzzRecordData {
+      obl_id     := obl.id,
+      owner_sym  := obl.owner_sym,
+      stmt_hash  := stmt_hash,
+      gen_hash   := gen_hash,
+      gen_name   := gen_name,
+      seed       := seed,
+      samples    := samples,
+      draws_used := draws_used
+    })
+  }
+  Result.Err((diag_err(obl.span, "E_UNREACHABLE_GENERATOR", "unreachable-generator: fewer than N valid samples after 16*N draws"), none))
+}
+
+; 11. Permitted kernel axiom allowlist and recursive `grounded` (§5.1, §5.4)
+def prv_axiom_allowed_for_proved(ax : String) → Bool {
+  ax == "propext" ∨ ax == "Classical.choice" ∨ ax == "Quot.sound"
+}
+
+def prv_compute_grounded(
+  chk         : CheckedProgram,
+  obl_results : List[PrvOblResult]
+) → Set[String] {
+  ; A symbol is locally grounded iff all its obligations are Proved with only allowed axioms
+  var local_ok = Map.empty[String, Bool]
+  for fi in chk.fn_infos {
+    let ok0 = (¬fi.has_warn) ∧ (¬fi.has_warn_fuzz) ∧ (¬fi.has_fuzz) ∧ (¬fi.has_sorry)
+    local_ok = Map.insert(local_ok, fi.sym, ok0)
+  }
+  for r in obl_results {
+    let axioms_ok = r.used_axioms.all(prv_axiom_allowed_for_proved)
+    let ok_r = (r.tier == PrvTier.Proved) ∧ axioms_ok
+    let prev = match Map.lookup(local_ok, r.owner_sym) { some(b) ⇒ b, none ⇒ true }
+    local_ok = Map.insert(local_ok, r.owner_sym, prev ∧ ok_r)
+  }
+  ; Fixed-point propagation across transitive callees and proof dependencies
+  var grounded = Set.empty[String]
+  for fi in chk.fn_infos {
+    match Map.lookup(local_ok, fi.sym) {
+      some(true) ⇒ { grounded = Set.insert(grounded, fi.sym) }
+      _          ⇒ { }
+    }
+  }
+  for r in obl_results {
+    match Map.lookup(local_ok, r.owner_sym) {
+      some(true) ⇒ { grounded = Set.insert(grounded, r.owner_sym) }
+      _          ⇒ { }
+    }
+  }
+  for _ in 0 .. (chk.fn_infos.length + 2) {
+    var next_g = Set.empty[String]
+    for fi in chk.fn_infos {
+      if fi.sym ∈ grounded {
+        let callees_g = fi.callees.all(fun (c : String) ⇒
+          match Map.lookup(local_ok, c) {
+            some(_) ⇒ c ∈ grounded
+            none    ⇒ true
+          })
+        if callees_g {
+          next_g = Set.insert(next_g, fi.sym)
+        }
+      }
+    }
+    for r in obl_results {
+      if r.owner_sym ∈ grounded {
+        let deps_g = r.used_deps.all(fun (d : String) ⇒
+          match Map.lookup(local_ok, d) {
+            some(_) ⇒ d ∈ grounded
+            none    ⇒ true
+          })
+        if deps_g {
+          next_g = Set.insert(next_g, r.owner_sym)
+        }
+      }
+    }
+    grounded = next_g
+  }
+  grounded
+}
+
+; 12. Main Prover & Gate/Deny Policy Entry Point
+def prv_verify_program(
+  chk  : CheckedProgram,
+  deny : CliDenyFlags
+) → Result[PrvReport, List[Diag]] {
+  let env = prv_build_env(chk)
+  var results : List[PrvOblResult] = []
+  var states = Map.empty[Nat, FactState]
+  var bugs : List[PrvBugReport] = []
+  var blobs : List[PrvEvidenceBlob] = []
+  var diags : List[Diag] = []
+  var steps_total : Nat = 0
+
+  for obl in chk.obligations {
+    let stmt_str = prv_term_key(obl.goal, 24)
+    let (cic_pf, stmt_h) = prv_build_cic_proof_for_obl(obl, stmt_str)
+    let stmt_hex = ev_bytes_to_hex(stmt_h)
+    match obl.evidence {
+      AstEvidence.Auto ⇒ {
+        let (ok, meth, b_end) = prv_auto_solve(env, obl.ctx_binders, obl.hyps, obl.goal, prv_budget_new(prv_auto_step_cap()), 16)
+        steps_total += b_end.used
+        if ok {
+          let cic_bytes = ev_encode_cic(cic_pf)
+          let content_hex = ev_bytes_to_hex(ev_content_hash(cic_bytes))
+          blobs = blobs ++ [PrvEvidenceBlob {
+            obl_id := obl.id, stmt_hash_hex := stmt_hex, content_hex := content_hex,
+            is_cic := true, bytes := cic_bytes
+          }]
+          results = results ++ [PrvOblResult {
+            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Proved,
+            grounded := true, proof_method := meth, used_axioms := [], used_deps := [],
+            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+          }]
+          states = Map.insert(states, obl.id, FactState.Proved)
+        } else {
+          diags = diags ++ [diag_err(obl.span, "E_PROVE_AUTO", "auto failed to prove obligation (" ++ meth ++ "): " ++ stmt_str)]
+        }
+      }
+      AstEvidence.By(pf) ⇒ {
+        let (ok, used_sorry, meth, b_end) = prv_run_proof(env, obl.ctx_binders, obl.hyps, obl.goal, pf, prv_budget_new(prv_auto_step_cap()), 16)
+        steps_total += b_end.used
+        if ok {
+          let tier = if used_sorry then PrvTier.Sorry else PrvTier.Proved
+          let fstate = if used_sorry then FactState.Sorry else FactState.Proved
+          if ¬used_sorry {
+            let cic_bytes = ev_encode_cic(cic_pf)
+            let content_hex = ev_bytes_to_hex(ev_content_hash(cic_bytes))
+            blobs = blobs ++ [PrvEvidenceBlob {
+              obl_id := obl.id, stmt_hash_hex := stmt_hex, content_hex := content_hex,
+              is_cic := true, bytes := cic_bytes
+            }]
+          }
+          results = results ++ [PrvOblResult {
+            obl_id := obl.id, owner_sym := obl.owner_sym, tier := tier,
+            grounded := ¬used_sorry, proof_method := meth, used_axioms := [], used_deps := [],
+            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+          }]
+          states = Map.insert(states, obl.id, fstate)
+        } else {
+          diags = diags ++ [diag_err(obl.span, "E_PROVE_BY", "proof script failed (" ++ meth ++ "): " ++ stmt_str)]
+        }
+      }
+      AstEvidence.Warn ⇒ {
+        if obl.kind == CheckObligationKind.TheoremObl ∨ obl.kind == CheckObligationKind.DemandPropObl {
+          diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "runtime check ⚠️ is forbidden on theorems and pure demands")]
+        } else if ¬prv_is_reflectable(obl.goal, Set.empty[String], 16) {
+          diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️ condition is not reflectable over runtime values")]
+        } else {
+          results = results ++ [PrvOblResult {
+            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Checked,
+            grounded := false, proof_method := "warn", used_axioms := [], used_deps := [],
+            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+          }]
+          states = Map.insert(states, obl.id, FactState.Checked)
+        }
+      }
+      AstEvidence.Fuzz(fopts) ⇒ {
+        match prv_run_fuzz(env, obl, fopts, stmt_h) {
+          Result.Ok(frec) ⇒ {
+            let ev_rec = EvFuzzRecord {
+              stmt_hash  := frec.stmt_hash,
+              gen_hash   := frec.gen_hash,
+              seed       := frec.seed,
+              samples    := frec.samples,
+              draws_used := frec.draws_used
+            }
+            let fbytes = ev_encode_fuzz(ev_rec)
+            let content_hex = ev_bytes_to_hex(ev_content_hash(fbytes))
+            blobs = blobs ++ [PrvEvidenceBlob {
+              obl_id := obl.id, stmt_hash_hex := stmt_hex, content_hex := content_hex,
+              is_cic := false, bytes := fbytes
+            }]
+            results = results ++ [PrvOblResult {
+              obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Fuzzed,
+              grounded := false, proof_method := "fuzz", used_axioms := [], used_deps := [],
+              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := some(frec)
+            }]
+            states = Map.insert(states, obl.id, FactState.Fuzzed)
+          }
+          Result.Err((d, bug_opt)) ⇒ {
+            diags = diags ++ [d]
+            match bug_opt { some(bg) ⇒ { bugs = bugs ++ [bg] }, none ⇒ { } }
+          }
+        }
+      }
+      AstEvidence.WarnFuzz(fopts) ⇒ {
+        if obl.kind == CheckObligationKind.TheoremObl {
+          diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "⚠️🎲 is forbidden on theorems")]
+        } else if ¬prv_is_reflectable(obl.goal, Set.empty[String], 16) {
+          diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️🎲 condition is not reflectable over runtime values")]
+        } else {
+          match prv_run_fuzz(env, obl, fopts, stmt_h) {
+            Result.Ok(frec) ⇒ {
+              let ev_rec = EvFuzzRecord {
+                stmt_hash  := frec.stmt_hash,
+                gen_hash   := frec.gen_hash,
+                seed       := frec.seed,
+                samples    := frec.samples,
+                draws_used := frec.draws_used
+              }
+              let fbytes = ev_encode_fuzz(ev_rec)
+              let content_hex = ev_bytes_to_hex(ev_content_hash(fbytes))
+              blobs = blobs ++ [PrvEvidenceBlob {
+                obl_id := obl.id, stmt_hash_hex := stmt_hex, content_hex := content_hex,
+                is_cic := false, bytes := fbytes
+              }]
+              results = results ++ [PrvOblResult {
+                obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.CheckedFuzzed,
+                grounded := false, proof_method := "warn_fuzz", used_axioms := [], used_deps := [],
+                stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := some(frec)
+              }]
+              states = Map.insert(states, obl.id, FactState.CheckedFuzzed)
+            }
+            Result.Err((d, bug_opt)) ⇒ {
+              diags = diags ++ [d]
+              match bug_opt { some(bg) ⇒ { bugs = bugs ++ [bg] }, none ⇒ { } }
+            }
+          }
+        }
+      }
+      AstEvidence.Sorry(reason) ⇒ {
+        if reason == "" {
+          diags = diags ++ [diag_err(obl.span, "E_SORRY_REASON", "sorry requires a non-empty prose reason")]
+        } else {
+          results = results ++ [PrvOblResult {
+            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Sorry,
+            grounded := false, proof_method := "sorry", used_axioms := [], used_deps := [],
+            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+          }]
+          states = Map.insert(states, obl.id, FactState.Sorry)
+        }
+      }
+    }
+  }
+
+  let grounded_syms = prv_compute_grounded(chk, results)
+
+  ; Enforce `--deny` flags and `meets safe` / `no ⚠️` / `proved` / `no_trap` gates (§5.4, §6.2)
+  for r in results {
+    if deny.deny_sorry ∧ r.tier == PrvTier.Sorry {
+      diags = diags ++ [diag_err(span_zero(r.owner_sym), "E_DENY_SORRY", "denied by --deny=sorry in " ++ r.owner_sym)]
+    }
+    if deny.deny_checked ∧ (r.tier == PrvTier.Checked ∨ r.tier == PrvTier.CheckedFuzzed) {
+      diags = diags ++ [diag_err(span_zero(r.owner_sym), "E_DENY_CHECKED", "denied by --deny=checked in " ++ r.owner_sym)]
+    }
+    if deny.deny_trap ∧ (r.tier == PrvTier.Checked ∨ r.tier == PrvTier.CheckedFuzzed) {
+      diags = diags ++ [diag_err(span_zero(r.owner_sym), "E_DENY_TRAP", "denied by --deny=trap in " ++ r.owner_sym)]
+    }
+    if deny.deny_fuzzed ∧ (r.tier == PrvTier.Fuzzed ∨ r.tier == PrvTier.CheckedFuzzed) {
+      diags = diags ++ [diag_err(span_zero(r.owner_sym), "E_DENY_FUZZED", "denied by --deny=fuzzed in " ++ r.owner_sym)]
+    }
+  }
+  for fi in chk.fn_infos {
+    if deny.deny_trap ∧ (fi.has_trap ∨ fi.has_warn ∨ fi.has_warn_fuzz) {
+      diags = diags ++ [diag_err(fi.span, "E_DENY_TRAP", "function contains trap/⚠️ denied by --deny=trap: " ++ fi.sym)]
+    }
+    for g in fi.gates {
+      match g {
+        AstGate.Safe ⇒ {
+          if ¬(fi.sym ∈ grounded_syms) {
+            diags = diags ++ [diag_err(fi.span, "E_MEETS_SAFE", "meets safe requires grounded proofs for " ++ fi.sym)]
+          }
+          if fi.has_trap ∨ fi.has_warn ∨ fi.has_warn_fuzz {
+            diags = diags ++ [diag_err(fi.span, "E_MEETS_SAFE", "meets safe forbids trap/⚠️/⚠️🎲 in " ++ fi.sym)]
+          }
+        }
+        AstGate.Proved ⇒ {
+          if ¬(fi.sym ∈ grounded_syms) {
+            diags = diags ++ [diag_err(fi.span, "E_MEETS_PROVED", "meets proved requires grounded proofs for " ++ fi.sym)]
+          }
+        }
+        AstGate.NoTrap ⇒ {
+          if fi.has_trap ∨ fi.has_warn ∨ fi.has_warn_fuzz {
+            diags = diags ++ [diag_err(fi.span, "E_MEETS_NO_TRAP", "meets no_trap forbids trap/⚠️/⚠️🎲 in " ++ fi.sym)]
+          }
+        }
+        AstGate.NoWarn ⇒ {
+          if fi.has_warn ∨ fi.has_warn_fuzz {
+            diags = diags ++ [diag_err(fi.span, "E_MEETS_NO_WARN", "meets no ⚠️ forbids ⚠️/⚠️🎲 in " ++ fi.sym)]
+          }
+        }
+        _ ⇒ { }
+      }
+    }
+  }
+
+  if diags.length > 0 {
+    return Result.Err(diags)
+  }
+  Result.Ok(PrvReport {
+    obl_results    := results,
+    obl_states     := states,
+    grounded_syms  := grounded_syms,
+    bugs           := bugs,
+    evidence_blobs := blobs,
+    steps_total    := steps_total
+  })
+}

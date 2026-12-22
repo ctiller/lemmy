@@ -1,0 +1,607 @@
+; Filesystem path canonicalization, DAG include loader, and CLI argument parser.
+; Pure filesystem-based design (zero store daemon dependency).
+; Authored strictly in Bootstrap-Lemmy (zero user form declarations).
+
+; 1. Path utilities (POSIX-style UTF-8 paths)
+def io_split_bytes(bs : List[Nat], sep : Nat) → List[List[Nat]] {
+  var parts : List[List[Nat]] = []
+  var start : Nat = 0
+  for i in 0 .. bs.length {
+    if bs[i] == sep {
+      parts = parts ++ [bs.slice(start, i)]
+      start = i + 1
+    }
+  }
+  parts = parts ++ [bs.slice(start, bs.length)]
+  parts
+}
+
+def io_split_str(s : String, sep : Nat) → List[String] {
+  io_split_bytes(String.toBytes(s), sep).map(fun (b : List[Nat]) ⇒ String.fromBytes(b))
+}
+
+def io_has_prefix(s : String, prefix : String) → Bool {
+  let sb = String.toBytes(s)
+  let pb = String.toBytes(prefix)
+  if sb.length < pb.length {
+    return false
+  }
+  for i in 0 .. pb.length {
+    if sb[i] ≠ pb[i] {
+      return false
+    }
+  }
+  true
+}
+
+def io_strip_prefix(s : String, prefix : String) → Option[String] {
+  if ¬io_has_prefix(s, prefix) {
+    return none
+  }
+  let sb = String.toBytes(s)
+  let pb = String.toBytes(prefix)
+  some(String.fromBytes(sb.slice(pb.length, sb.length)))
+}
+
+def io_normalize_path(raw : String) → String {
+  let bs = String.toBytes(raw)
+  if bs.length == 0 {
+    return ""
+  }
+  let is_abs = bs[0] == 47
+  let segs = io_split_bytes(bs, 47)
+  var stack : List[List[Nat]] = []
+  for seg in segs {
+    if seg.length == 0 ∨ seg == [46] {
+      stack = stack
+    } else if seg == [46, 46] {
+      if stack.length > 0 ∧ stack[stack.length - 1] ≠ [46, 46] {
+        stack = stack.slice(0, stack.length - 1)
+      } else if ¬is_abs {
+        stack = stack ++ [seg]
+      }
+    } else {
+      stack = stack ++ [seg]
+    }
+  }
+  var out : List[Nat] = if is_abs then [47] else []
+  for i in 0 .. stack.length {
+    if i > 0 {
+      out = out ++ [47]
+    }
+    out = out ++ stack[i]
+  }
+  if out.length == 0 {
+    return "."
+  }
+  String.fromBytes(out)
+}
+
+def io_dirname(path : String) → String {
+  let norm = io_normalize_path(path)
+  let bs = String.toBytes(norm)
+  var last_slash : Option[Nat] = none
+  for i in 0 .. bs.length {
+    if bs[i] == 47 {
+      last_slash = some(i)
+    }
+  }
+  match last_slash {
+    none ⇒ "."
+    some(idx) ⇒
+      if idx == 0 then "/"
+      else String.fromBytes(bs.slice(0, idx))
+  }
+}
+
+def io_join_path(dir : String, rel : String) → String {
+  let rb = String.toBytes(rel)
+  if rb.length > 0 ∧ rb[0] == 47 {
+    return io_normalize_path(rel)
+  }
+  if dir == "" ∨ dir == "." {
+    return io_normalize_path(rel)
+  }
+  let db = String.toBytes(dir)
+  if db.length > 0 ∧ db[db.length - 1] == 47 {
+    return io_normalize_path(String.fromBytes(db ++ rb))
+  }
+  io_normalize_path(String.fromBytes(db ++ [47] ++ rb))
+}
+
+def io_path_has_nul(s : String) → Bool {
+  let bs = String.toBytes(s)
+  bs.any(fun (b : Nat) ⇒ b == 0)
+}
+
+; 2. DAG include scanner and recursive loader (with cycle detection & deduplication)
+type IoLoadedFile {
+  path : String
+  src  : String
+}
+
+def io_extract_includes_from_toks(toks : List[LexTok]) → List[(String × Span)] {
+  var out : List[(String × Span)] = []
+  var at_stmt_start = true
+  var i : Nat = 0
+  for _ in 0 .. toks.length {
+    if i ≥ toks.length {
+      return out
+    }
+    let tk = toks[i]
+    if tk.kind == LexTokKind.Newline {
+      at_stmt_start = true
+      i += 1
+    } else if at_stmt_start ∧ tk.kind == LexTokKind.Ident ∧ lex_tok_str(tk) == "include" {
+      if i + 1 < toks.length ∧ toks[i + 1].kind == LexTokKind.StrLit {
+        out = out ++ [(lex_tok_str(toks[i + 1]), span_join(tk.span, toks[i + 1].span))]
+        i += 2
+        at_stmt_start = false
+      } else {
+        i += 1
+        at_stmt_start = false
+      }
+    } else {
+      at_stmt_start = false
+      i += 1
+    }
+  }
+  out
+}
+
+def io_scan_includes(path : String, src : String) → Result[List[(String × Span)], List[Diag]] {
+  match lex_scan_file(path, String.toBytes(src)) {
+    Result.Err(ds) ⇒ Result.Err(ds)
+    Result.Ok(lr)  ⇒ Result.Ok(io_extract_includes_from_toks(lr.effective_toks))
+  }
+}
+
+type IoDagState {
+  visiting : Set[String]
+  visited  : Set[String]
+  loaded   : List[IoLoadedFile]
+}
+
+def io_dag_empty() → IoDagState {
+  IoDagState {
+    visiting := Set.empty[String],
+    visited  := Set.empty[String],
+    loaded   := []
+  }
+}
+
+def io_load_one_dag(
+  fuel      : Nat,
+  canon     : String,
+  inc_span  : Span,
+  read_file : String → Option[String],
+  st        : IoDagState
+) → Result[IoDagState, List[Diag]]
+  decreases fuel
+{
+  if fuel == 0 {
+    return Result.Err([diag_err(inc_span, "E_IO_INCLUDE_DEPTH", "include depth limit exceeded at " ++ canon)])
+  }
+  if canon == "" ∨ io_path_has_nul(canon) {
+    return Result.Err([diag_err(inc_span, "E_IO_PATH", "invalid empty or NUL-containing path")])
+  }
+  if canon ∈ st.visited {
+    return Result.Ok(st)
+  }
+  if canon ∈ st.visiting {
+    return Result.Err([diag_err(inc_span, "E_IO_INCLUDE_CYCLE", "cyclic include detected involving " ++ canon)])
+  }
+  match read_file(canon) {
+    none ⇒ Result.Err([diag_err(inc_span, "E_IO_READ", "unable to read source file: " ++ canon)])
+    some(src) ⇒ {
+      let st1 = { st with visiting := Set.insert(st.visiting, canon) }
+      match io_scan_includes(canon, src) {
+        Result.Err(ds) ⇒ Result.Err(ds)
+        Result.Ok(incs) ⇒ {
+          let base_dir = io_dirname(canon)
+          var cur_st = st1
+          for pair in incs {
+            let rel_path = pair.1
+            let sp = pair.2
+            if rel_path == "" ∨ io_path_has_nul(rel_path) {
+              return Result.Err([diag_err(sp, "E_IO_PATH", "invalid include path")])
+            }
+            let child_canon = io_join_path(base_dir, rel_path)
+            match io_load_one_dag(fuel - 1, child_canon, sp, read_file, cur_st) {
+              Result.Err(ds) ⇒ return Result.Err(ds)
+              Result.Ok(nxt_st) ⇒ {
+                cur_st = nxt_st
+              }
+            }
+          }
+          let done_st = IoDagState {
+            visiting := cur_st.visiting,
+            visited  := Set.insert(cur_st.visited, canon),
+            loaded   := cur_st.loaded ++ [IoLoadedFile { path := canon, src := src }]
+          }
+          Result.Ok(done_st)
+        }
+      }
+    }
+  }
+}
+
+def io_load_dag_with(
+  roots     : List[String],
+  read_file : String → Option[String]
+) → Result[List[IoLoadedFile], List[Diag]] {
+  var st = io_dag_empty()
+  for root in roots {
+    let canon = io_normalize_path(root)
+    let sp = span_zero(canon)
+    match io_load_one_dag(512, canon, sp, read_file, st) {
+      Result.Err(ds)    ⇒ return Result.Err(ds)
+      Result.Ok(nxt_st) ⇒ {
+        st = nxt_st
+      }
+    }
+  }
+  Result.Ok(st.loaded)
+}
+
+; 3. CLI option types and parser (full filesystem CLI flags)
+type CliDenyFlags {
+  deny_unimplemented : Bool
+  deny_sorry         : Bool
+  deny_checked       : Bool
+  deny_trap          : Bool
+  deny_fuzzed        : Bool
+}
+
+def cli_deny_none() → CliDenyFlags {
+  CliDenyFlags {
+    deny_unimplemented := false,
+    deny_sorry         := false,
+    deny_checked       := false,
+    deny_trap          := false,
+    deny_fuzzed        := false
+  }
+}
+
+type CliOpts {
+  inputs          : List[String]
+  output_path     : Option[String]
+  target_name     : String
+  ptr_width_opt   : Option[Nat]
+  emit_core       : Bool
+  opt_level       : String
+  facts_mode      : String
+  trust_mode      : String
+  features        : List[String]
+  spirv_int64     : Bool
+  spirv_float64   : Bool
+  deny            : CliDenyFlags
+  audit_tcb       : Bool
+  check_demands   : Bool
+  verify_evidence : Bool
+  evidence_dir    : String
+  standalone_exec : Bool
+}
+
+def cli_default_opts() → CliOpts {
+  CliOpts {
+    inputs          := [],
+    output_path     := none,
+    target_name     := "x86_64",
+    ptr_width_opt   := none,
+    emit_core       := false,
+    opt_level       := "O1",
+    facts_mode      := "proved",
+    trust_mode      := "verified",
+    features        := [],
+    spirv_int64     := false,
+    spirv_float64   := false,
+    deny            := cli_deny_none(),
+    audit_tcb       := false,
+    check_demands   := false,
+    verify_evidence := false,
+    evidence_dir    := ".lemmy/evidence",
+    standalone_exec := false
+  }
+}
+
+def io_apply_deny_list(cur : CliDenyFlags, raw : String) → Result[CliDenyFlags, String] {
+  let parts = io_split_str(raw, 44)
+  var d = cur
+  for p in parts {
+    if p == "unimplemented" {
+      d = { d with deny_unimplemented := true }
+    } else if p == "sorry" {
+      d = { d with deny_sorry := true }
+    } else if p == "checked" {
+      d = { d with deny_checked := true }
+    } else if p == "trap" {
+      d = { d with deny_trap := true }
+    } else if p == "fuzzed" {
+      d = { d with deny_fuzzed := true }
+    } else if p == "" {
+      return Result.Err("empty entry in --deny list")
+    } else {
+      return Result.Err("unknown --deny category: " ++ p)
+    }
+  }
+  Result.Ok(d)
+}
+
+def io_valid_target(t : String) → Bool {
+  t == "x86_64" ∨ t == "aarch64" ∨ t == "spirv" ∨ t == "wgsl"
+}
+
+def io_valid_opt(o : String) → Bool {
+  o == "O0" ∨ o == "O1" ∨ o == "O2"
+}
+
+def io_valid_facts(f : String) → Bool {
+  f == "proved" ∨ f == "any"
+}
+
+def io_valid_trust(tr : String) → Bool {
+  tr == "verified" ∨ tr == "mebro"
+}
+
+def io_parse_cli_args(args : List[String]) → Result[CliOpts, String] {
+  var opts = cli_default_opts()
+  var positional_only = false
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i ≥ args.length {
+      if opts.inputs.length == 0 ∧ ¬opts.verify_evidence {
+        return Result.Err("no input files specified")
+      }
+      return Result.Ok(opts)
+    }
+    let a = args[i]
+    if positional_only {
+      opts = { opts with inputs := opts.inputs ++ [a] }
+      i += 1
+    } else if a == "--" {
+      positional_only = true
+      i += 1
+    } else if a == "-o" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after -o")
+      }
+      let out_p = args[i + 1]
+      if out_p == "" ∨ io_path_has_nul(out_p) {
+        return Result.Err("invalid output path")
+      }
+      opts = { opts with output_path := some(out_p) }
+      i += 2
+    } else if a == "--emit-core" {
+      opts = { opts with emit_core := true }
+      i += 1
+    } else if a == "--spirv-int64" {
+      opts = { opts with spirv_int64 := true }
+      i += 1
+    } else if a == "--spirv-float64" {
+      opts = { opts with spirv_float64 := true }
+      i += 1
+    } else if a == "--audit-tcb" {
+      opts = { opts with audit_tcb := true }
+      i += 1
+    } else if a == "--check-demands" {
+      opts = { opts with check_demands := true }
+      i += 1
+    } else if a == "--verify-evidence" {
+      opts = { opts with verify_evidence := true }
+      i += 1
+    } else if a == "--standalone" {
+      opts = { opts with standalone_exec := true }
+      i += 1
+    } else if a == "--target" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --target")
+      }
+      let tv = args[i + 1]
+      if ¬io_valid_target(tv) {
+        return Result.Err("unsupported --target: " ++ tv)
+      }
+      opts = { opts with target_name := tv }
+      i += 2
+    } else if a == "--opt" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --opt")
+      }
+      let ov = args[i + 1]
+      if ¬io_valid_opt(ov) {
+        return Result.Err("unsupported --opt: " ++ ov)
+      }
+      opts = { opts with opt_level := ov }
+      i += 2
+    } else if a == "--facts" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --facts")
+      }
+      let fv = args[i + 1]
+      if ¬io_valid_facts(fv) {
+        return Result.Err("unsupported --facts: " ++ fv)
+      }
+      opts = { opts with facts_mode := fv }
+      i += 2
+    } else if a == "--trust" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --trust")
+      }
+      let trv = args[i + 1]
+      if ¬io_valid_trust(trv) {
+        return Result.Err("unsupported --trust: " ++ trv)
+      }
+      opts = { opts with trust_mode := trv }
+      i += 2
+    } else if a == "--deny" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --deny")
+      }
+      match io_apply_deny_list(opts.deny, args[i + 1]) {
+        Result.Err(msg) ⇒ return Result.Err(msg)
+        Result.Ok(d1)   ⇒ {
+          opts = { opts with deny := d1 }
+          i += 2
+        }
+      }
+    } else if a == "--features" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --features")
+      }
+      let fs = io_split_str(args[i + 1], 44).filter(fun (x : String) ⇒ x ≠ "")
+      opts = { opts with features := opts.features ++ fs }
+      i += 2
+    } else if a == "--evidence-dir" {
+      if i + 1 ≥ args.length {
+        return Result.Err("missing argument after --evidence-dir")
+      }
+      opts = { opts with evidence_dir := args[i + 1] }
+      i += 2
+    } else {
+      match io_strip_prefix(a, "--target=") {
+        some(tv) ⇒ {
+          if ¬io_valid_target(tv) {
+            return Result.Err("unsupported --target: " ++ tv)
+          }
+          opts = { opts with target_name := tv }
+          i += 1
+        }
+        none ⇒ {
+          match io_strip_prefix(a, "--opt=") {
+            some(ov) ⇒ {
+              if ¬io_valid_opt(ov) {
+                return Result.Err("unsupported --opt: " ++ ov)
+              }
+              opts = { opts with opt_level := ov }
+              i += 1
+            }
+            none ⇒ {
+              match io_strip_prefix(a, "--facts=") {
+                some(fv) ⇒ {
+                  if ¬io_valid_facts(fv) {
+                    return Result.Err("unsupported --facts: " ++ fv)
+                  }
+                  opts = { opts with facts_mode := fv }
+                  i += 1
+                }
+                none ⇒ {
+                  match io_strip_prefix(a, "--trust=") {
+                    some(trv) ⇒ {
+                      if ¬io_valid_trust(trv) {
+                        return Result.Err("unsupported --trust: " ++ trv)
+                      }
+                      opts = { opts with trust_mode := trv }
+                      i += 1
+                    }
+                    none ⇒ {
+                      match io_strip_prefix(a, "--features=") {
+                        some(fraw) ⇒ {
+                          let fs = io_split_str(fraw, 44).filter(fun (x : String) ⇒ x ≠ "")
+                          opts = { opts with features := opts.features ++ fs }
+                          i += 1
+                        }
+                        none ⇒ {
+                          match io_strip_prefix(a, "--deny=") {
+                            some(draw) ⇒ {
+                              match io_apply_deny_list(opts.deny, draw) {
+                                Result.Err(msg) ⇒ return Result.Err(msg)
+                                Result.Ok(d1)   ⇒ {
+                                  opts = { opts with deny := d1 }
+                                  i += 1
+                                }
+                              }
+                            }
+                            none ⇒ {
+                              match io_strip_prefix(a, "--ptr-width=") {
+                                some(pw) ⇒ {
+                                  if pw == "32" {
+                                    opts = { opts with ptr_width_opt := some(32) }
+                                  } else if pw == "64" {
+                                    opts = { opts with ptr_width_opt := some(64) }
+                                  } else {
+                                    return Result.Err("unsupported --ptr-width: " ++ pw)
+                                  }
+                                  i += 1
+                                }
+                                none ⇒ {
+                                  match io_strip_prefix(a, "--evidence-dir=") {
+                                    some(ed) ⇒ {
+                                      opts = { opts with evidence_dir := ed }
+                                      i += 1
+                                    }
+                                    none ⇒ {
+                                      match io_strip_prefix(a, "-o=") {
+                                        some(op) ⇒ {
+                                          if op == "" ∨ io_path_has_nul(op) {
+                                            return Result.Err("invalid output path")
+                                          }
+                                          opts = { opts with output_path := some(op) }
+                                          i += 1
+                                        }
+                                        none ⇒ {
+                                          if io_has_prefix(a, "-") ∧ a ≠ "-" {
+                                            return Result.Err("unknown command-line flag: " ++ a)
+                                          }
+                                          opts = { opts with inputs := opts.inputs ++ [a] }
+                                          i += 1
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if opts.inputs.length == 0 ∧ ¬opts.verify_evidence {
+    return Result.Err("no input files specified")
+  }
+  Result.Ok(opts)
+}
+
+def io_effective_ptr_width(opts : CliOpts) → Nat {
+  match opts.ptr_width_opt {
+    some(w) ⇒ w
+    none ⇒
+      if opts.target_name == "x86_64" ∨ opts.target_name == "aarch64" then 64
+      else 32
+  }
+}
+
+; Atomic write outcome carrier: out_file is present ONLY when exit_code == 0,
+; guaranteeing zero partial output on any compilation/check/proof failure.
+type CliRunOutcome {
+  exit_code   : Int
+  stdout_text : String
+  stderr_text : String
+  out_file    : Option[(String × List[Nat])]
+}
+
+def cli_fail(code : Int, err_msg : String) → CliRunOutcome {
+  CliRunOutcome {
+    exit_code   := code,
+    stdout_text := "",
+    stderr_text := err_msg,
+    out_file    := none
+  }
+}
+
+def cli_ok(stdout_msg : String, out_file : Option[(String × List[Nat])]) → CliRunOutcome {
+  CliRunOutcome {
+    exit_code   := 0,
+    stdout_text := stdout_msg,
+    stderr_text := "",
+    out_file    := out_file
+  }
+}
