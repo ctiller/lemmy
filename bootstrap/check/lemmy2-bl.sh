@@ -957,7 +957,7 @@ ${CC:-cc} -std=c99 -pedantic -Wall -Wextra -Werror -O0 "$FS_FLAG" -I. \
 "$tmp/lemmyi_all"
 echo "  PASS: ALL 8 lemmyi/*.demand combined compiled & executed cleanly (exit 0)!"
 
-# ---- Test Suite 3: Compile all lemmyc/*.lemmy files present in repo to valid .core ----
+# ---- Test Suite 3: Compile all lemmyc/*.lemmy files individually + combined 19-module lemmyc/main.lemmy ----
 if ls lemmyc/*.lemmy > /dev/null 2>&1; then
   echo "[lemmy2-bl] Compiling all lemmyc/*.lemmy modules to valid .core..."
   for lm in lemmyc/*.lemmy; do
@@ -966,6 +966,18 @@ if ls lemmyc/*.lemmy > /dev/null 2>&1; then
     ./build/lemmy0-tables "$tmp/lm_$bn.core" -o "$tmp/lm_$bn.c"
     echo "  PASS: $lm -> valid .core ($(wc -c < "$tmp/lm_$bn.core") B)"
   done
+  if test -f lemmyc/main.lemmy; then
+    echo "[lemmy2-bl] Compiling combined 19-module lemmyc/main.lemmy..."
+    : > "$tmp/lemmyc_combined.lemmy"
+    for mod in ir opt elf64 backend_x86_64 backend_aarch64 backend_spirv backend_wgsl \
+               evidence kernel ast lex io parse forms check prover lower_core cli main; do
+      sed '/^[[:space:]]*include[[:space:]]*"/d' "lemmyc/$mod.lemmy" >> "$tmp/lemmyc_combined.lemmy"
+      printf '\n' >> "$tmp/lemmyc_combined.lemmy"
+    done
+    "$tmp/bl_compile" < "$tmp/lemmyc_combined.lemmy" > "$tmp/lemmyc_combined.core"
+    test -s "$tmp/lemmyc_combined.core"
+    echo "  PASS: combined 19-module lemmyc/main.lemmy -> $(wc -c < "$tmp/lemmyc_combined.core") B .core"
+  fi
 fi
 
 echo "Stage-2 Bootstrap-Lemmy compiler checks passed."
