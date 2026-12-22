@@ -174,6 +174,40 @@ def opt_eval_conv(w : Nat, op : ConvOp, src_ty : CoreType, ua : Nat, dst_ty : Co
 ; 3. Operand Substitution / Copy Propagation Helpers
 ; ============================================================================
 
+def opt_chase_key(
+  env      : Map[String, Operand],
+  norm     : Map[String, Operand],
+  start_k  : String,
+  max_hops : Nat
+) → (Operand × List[String]) {
+  var cur : Operand = Operand.Local(start_k)
+  var chain : List[String] = []
+  var visited = Set.empty[String]
+  for _ in 0..max_hops {
+    match cur {
+      Operand.Local(nm) ⇒ {
+        match Map.lookup(norm, nm) {
+          some(cached) ⇒ { return (cached, chain) }
+          none ⇒ {
+            if nm ∈ visited { return (cur, chain) }
+            match Map.lookup(env, nm) {
+              some(repl) ⇒ {
+                visited = Set.insert(visited, nm)
+                chain = chain ++ [nm]
+                if repl == cur { return (cur, chain) }
+                cur = repl
+              }
+              none ⇒ { return (cur, chain) }
+            }
+          }
+        }
+      }
+      _ ⇒ { return (cur, chain) }
+    }
+  }
+  return (cur, chain)
+}
+
 ; Resolve a substitution map to full transitive normal form in O(|keys|) time
 ; using path compression + cycle protection so arbitrarily long reversed chains
 ; collapse to 1-hop lookups.
@@ -184,42 +218,9 @@ def opt_normalize_env(env : Map[String, Operand], keys : List[String]) → Map[S
     match Map.lookup(norm, k) {
       some(_) ⇒ {}
       none ⇒ {
-        var cur : Operand = Operand.Local(k)
-        var chain : List[String] = []
-        var visited = Set.empty[String]
-        var done : Bool = false
-        for _ in 0..max_hops {
-          if ¬done {
-            match cur {
-              Operand.Local(nm) ⇒ {
-                match Map.lookup(norm, nm) {
-                  some(cached) ⇒ {
-                    cur = cached
-                    done = true
-                  }
-                  none ⇒ {
-                    if nm ∈ visited {
-                      done = true
-                    } else {
-                      match Map.lookup(env, nm) {
-                        some(repl) ⇒ {
-                          visited = Set.insert(visited, nm)
-                          chain = chain ++ [nm]
-                          if repl == cur { done = true }
-                          else { cur = repl }
-                        }
-                        none ⇒ { done = true }
-                      }
-                    }
-                  }
-                }
-              }
-              _ ⇒ { done = true }
-            }
-          }
-        }
+        let (root_op, chain) = opt_chase_key(env, norm, k, max_hops)
         for m in chain {
-          norm = Map.insert(norm, m, cur)
+          norm = Map.insert(norm, m, root_op)
         }
       }
     }
@@ -974,21 +975,19 @@ def opt_reachable_labels(blocks : List[Block]) → Set[String] {
   }
   var visited = Set.singleton(blocks[0].label)
   var worklist : List[String] = [blocks[0].label]
-  for _ in 0..(blocks.length * 4 + 4) {
-    if worklist.length > 0 {
-      let cur = worklist[0]
-      worklist = worklist.slice(1, worklist.length)
-      match Map.lookup(block_map, cur) {
-        some(blk) ⇒ {
-          for tgt in ir_term_targets(blk.term) {
-            if ¬(tgt ∈ visited) {
-              visited = Set.insert(visited, tgt)
-              worklist = worklist ++ [tgt]
-            }
+  for wi in 0..blocks.length {
+    if wi ≥ worklist.length { return visited }
+    let cur = worklist[wi]
+    match Map.lookup(block_map, cur) {
+      some(blk) ⇒ {
+        for tgt in ir_term_targets(blk.term) {
+          if ¬(tgt ∈ visited) {
+            visited = Set.insert(visited, tgt)
+            worklist = worklist ++ [tgt]
           }
         }
-        none ⇒ {}
       }
+      none ⇒ {}
     }
   }
   return visited
@@ -1023,11 +1022,12 @@ def opt_dce_fn(f : FnDecl) → FnDecl {
       live_blocks = live_blocks ++ [b]
     }
   }
-  ; Two rounds of dead pure instruction pruning
+  ; Up to 3 rounds of dead pure instruction pruning (early exit once stable)
   var cur_blocks = live_blocks
   for _ in 0..3 {
     let used = opt_collect_used_locals(cur_blocks)
     var next_blocks : List[Block] = []
+    var dropped_any : Bool = false
     for b in cur_blocks {
       var kept : List[Instr] = []
       for ins in b.instrs {
@@ -1037,12 +1037,15 @@ def opt_dce_fn(f : FnDecl) → FnDecl {
           let dsts = ir_instr_dsts(ins)
           if dsts.length == 0 ∨ dsts.any(fun (d : String) ⇒ d ∈ used) {
             kept = kept ++ [ins]
+          } else {
+            dropped_any = true
           }
         }
       }
       next_blocks = next_blocks ++ [{ b with instrs := kept }]
     }
     cur_blocks = next_blocks
+    if ¬dropped_any { return { f with blocks := cur_blocks } }
   }
   return { f with blocks := cur_blocks }
 }

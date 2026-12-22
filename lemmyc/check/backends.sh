@@ -1125,6 +1125,61 @@ def chk_adv_regression_prog() → IrModule {
   }
 }
 
+; ---- Large-function scaling stress test (1000 blocks, ~6000 instrs, block params & branches) ----
+def chk_large_fn_stress_prog() → IrModule {
+  var blks : List[Block] = [
+    Block {
+      label := "entry", params := [], cold := false,
+      instrs := [Instr.Const("%s0", CoreType.I64, Val.Bits(64, 0))],
+      term := Term.Jmp("b0", [Operand.Local("%s0")])
+    }
+  ]
+  for i in 0..1000 {
+    let is = ir_nat_to_string(i)
+    let pnm = "%acc_" ++ is
+    let a1 = "%a1_" ++ is
+    let a2 = "%a2_" ++ is
+    let a3 = "%a3_" ++ is
+    let cmp = "%c_" ++ is
+    let nxt = if i + 1 < 1000 then "b" ++ ir_nat_to_string(i + 1) else "done"
+    blks = blks ++ [Block {
+      label := "b" ++ is,
+      params := [Param { name := pnm, ty := CoreType.I64 }],
+      cold := false,
+      instrs := [
+        Instr.IntBin(a1, IntBinOp.Add, CoreType.I64, Operand.Local(pnm), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+        Instr.IntBin(a2, IntBinOp.Xor, CoreType.I64, Operand.Local(a1), Operand.Lit(CoreType.I64, Val.Bits(64, 3))),
+        Instr.IntBin(a3, IntBinOp.Xor, CoreType.I64, Operand.Local(a2), Operand.Lit(CoreType.I64, Val.Bits(64, 3))),
+        Instr.ICmp(cmp, CmpPred.Uge, CoreType.I64, Operand.Local(a3), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+      ],
+      term := Term.Br(Operand.Local(cmp), nxt, [Operand.Local(a3)], "done", [Operand.Lit(CoreType.I64, Val.Bits(64, 999))])
+    }]
+  }
+  blks = blks ++ [Block {
+    label := "done",
+    params := [Param { name := "%fin", ty := CoreType.I64 }],
+    cold := false,
+    instrs := [
+      Instr.ICmp("%ok", CmpPred.Eq, CoreType.I64, Operand.Local("%fin"), Operand.Lit(CoreType.I64, Val.Bits(64, 1000))),
+      Instr.Select("%ec", CoreType.I1, Operand.Local("%ok"), CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 42)), Operand.Lit(CoreType.I32, Val.Bits(32, 99)))
+    ],
+    term := Term.Ret([Operand.Local("%ec")])
+  }]
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := blks
+  }
+  make_ir_module(CoreProgram { globals := [], fns := [fn_main], externs := [], arch_defs := [] })
+}
+
+def chk_emit_x86_large() → CompileResult {
+  compile_module(chk_large_fn_stress_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_a64_large() → CompileResult {
+  compile_module(chk_large_fn_stress_prog(), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+}
+
 ; ---- §1.6 extern "open" precondition trap probes (bad_open_len / bad_open_flags / bad_open_mode) ----
 def chk_open_trap_prog(n_bits : Nat, fl_bits : Nat, md_bits : Nat) → IrModule {
   let ext_open = ExternDecl {
@@ -1256,6 +1311,8 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/a64_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_cc());
   snprintf(p, sizeof(p), "%s/a64_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_ld());
   snprintf(p, sizeof(p), "%s/a64_adv.o", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_a64_adv());
+  snprintf(p, sizeof(p), "%s/x86_large.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_large());
+  snprintf(p, sizeof(p), "%s/a64_large.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_large());
   snprintf(p, sizeof(p), "%s/x86_open_len.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_len());
   snprintf(p, sizeof(p), "%s/x86_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_fl3());
   snprintf(p, sizeof(p), "%s/x86_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_flneg());
@@ -1342,6 +1399,17 @@ for tcase in len fl3 flneg mode; do
 done
 echo "  x86_64 §1.6 extern \"open\" traps (bad_open_len/bad_open_flags[3,-1]/bad_open_mode): all SIGILL(132) before NULL path read"
 
+ld "$TMPDIR/x86_large.o" -o "$TMPDIR/prog_x86_large"
+set +e
+"$TMPDIR/prog_x86_large"
+RC_XLG=$?
+set -e
+if [ "$RC_XLG" -ne 42 ]; then
+  echo "FAIL: prog_x86_large rc=$RC_XLG (expected 42)" >&2
+  exit 1
+fi
+echo "  x86_64 1000-block/4000-instr stress test (chunked O(N) fixup patching): exit=42"
+
 echo "[5/7] Verifying Aarch64 ELF64 structure, disassembly, and optional qemu-aarch64 execution..."
 readelf -h "$TMPDIR/a64_cc.o" | grep -q "AArch64"
 readelf -S "$TMPDIR/a64_cc.o" | grep -q "\.rela\.text"
@@ -1403,6 +1471,16 @@ if [ -n "$LLD_BIN" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
     fi
   done
   echo "  AArch64 §1.6 extern \"open\" traps under qemu-aarch64 (bad_open_len/bad_open_flags[3,-1]/bad_open_mode): all SIGTRAP(133) before NULL path read"
+  "$LLD_BIN" -static "$TMPDIR/a64_large.o" -o "$TMPDIR/prog_a64_large"
+  set +e
+  qemu-aarch64 "$TMPDIR/prog_a64_large"
+  RC_ALG=$?
+  set -e
+  if [ "$RC_ALG" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64_large rc=$RC_ALG (expected 42)" >&2
+    exit 1
+  fi
+  echo "  AArch64 1000-block/4000-instr stress test under qemu-aarch64: exit=42"
 fi
 
 echo "[6/7] Verifying SPIR-V 1.3 binary structure (and spirv-val if installed)..."

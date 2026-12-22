@@ -140,15 +140,89 @@ def elf_is_local(b : ElfBind) → Bool {
   }
 }
 
+; Balanced pairwise list-of-lists flattening: O(N log K) in lemmy0d and O(N) in bl-rt.
+def elf_concat_byte_chunks(chunks : List[List[Nat]]) → List[Nat] {
+  var cur : List[List[Nat]] = []
+  for ch in chunks {
+    if ch.length > 0 { cur = cur ++ [ch] }
+  }
+  if cur.length == 0 { return [] }
+  for _ in 0..32 {
+    if cur.length ≤ 1 { return cur[0] }
+    var next : List[List[Nat]] = []
+    let pairs = (cur.length + 1) / 2
+    for p in 0..pairs {
+      let i = p * 2
+      if i + 1 < cur.length {
+        next = next ++ [cur[i] ++ cur[i + 1]]
+      } else {
+        next = next ++ [cur[i]]
+      }
+    }
+    cur = next
+  }
+  return cur[0]
+}
+
+def elf_concat_reloc_chunks(chunks : List[List[ElfReloc]]) → List[ElfReloc] {
+  var cur : List[List[ElfReloc]] = []
+  for ch in chunks {
+    if ch.length > 0 { cur = cur ++ [ch] }
+  }
+  if cur.length == 0 { return [] }
+  for _ in 0..32 {
+    if cur.length ≤ 1 { return cur[0] }
+    var next : List[List[ElfReloc]] = []
+    let pairs = (cur.length + 1) / 2
+    for p in 0..pairs {
+      let i = p * 2
+      if i + 1 < cur.length {
+        next = next ++ [cur[i] ++ cur[i + 1]]
+      } else {
+        next = next ++ [cur[i]]
+      }
+    }
+    cur = next
+  }
+  return cur[0]
+}
+
+def elf_concat_sym_chunks(chunks : List[List[ElfSymbol]]) → List[ElfSymbol] {
+  var cur : List[List[ElfSymbol]] = []
+  for ch in chunks {
+    if ch.length > 0 { cur = cur ++ [ch] }
+  }
+  if cur.length == 0 { return [] }
+  for _ in 0..32 {
+    if cur.length ≤ 1 { return cur[0] }
+    var next : List[List[ElfSymbol]] = []
+    let pairs = (cur.length + 1) / 2
+    for p in 0..pairs {
+      let i = p * 2
+      if i + 1 < cur.length {
+        next = next ++ [cur[i] ++ cur[i + 1]]
+      } else {
+        next = next ++ [cur[i]]
+      }
+    }
+    cur = next
+  }
+  return cur[0]
+}
+
 type ElfStrTab {
-  bytes   : List[Nat]
-  offsets : Map[String, Nat]
+  chunks   : List[List[Nat]]
+  cur      : List[Nat]
+  byte_len : Nat
+  offsets  : Map[String, Nat]
 }
 
 def elf_strtab_new() → ElfStrTab {
   ElfStrTab {
-    bytes   := [0],
-    offsets := Map.insert(Map.empty[String, Nat], "", 0)
+    chunks   := [],
+    cur      := [0],
+    byte_len := 1,
+    offsets  := Map.insert(Map.empty[String, Nat], "", 0)
   }
 }
 
@@ -156,13 +230,25 @@ def elf_strtab_add(mut tab : ElfStrTab, s : String) → Nat {
   match Map.lookup(tab.offsets, s) {
     some(off) ⇒ return off
     none ⇒ {
-      let off = tab.bytes.length
+      let off = tab.byte_len
       let bs = String.toBytes(s)
-      tab.bytes = tab.bytes ++ bs ++ [0]
+      let next_cur = tab.cur ++ bs ++ [0]
+      tab.byte_len = off + bs.length + 1
+      if next_cur.length ≥ 256 {
+        tab.chunks = tab.chunks ++ [next_cur]
+        tab.cur = []
+      } else {
+        tab.cur = next_cur
+      }
       tab.offsets = Map.insert(tab.offsets, s, off)
       return off
     }
   }
+}
+
+def elf_strtab_bytes(tab : ElfStrTab) → List[Nat] {
+  if tab.cur.length > 0 then elf_concat_byte_chunks(tab.chunks ++ [tab.cur])
+  else elf_concat_byte_chunks(tab.chunks)
 }
 
 def elf_encode_sym(name_off : Nat, bind : ElfBind, stype : ElfSymType, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
@@ -245,17 +331,27 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
   let sh_note_nm   = elf_strtab_add(mut shstr, ".note.GNU-stack")
 
   ; 2. Deduplicate and partition symbols: local symbols MUST precede global/weak symbols
-  var local_syms : List[ElfSymbol] = []
-  var global_syms : List[ElfSymbol] = []
+  var local_sym_chunks : List[List[ElfSymbol]] = []
+  var local_sym_cur : List[ElfSymbol] = []
+  var global_sym_chunks : List[List[ElfSymbol]] = []
+  var global_sym_cur : List[ElfSymbol] = []
   var seen_names = Set.empty[String]
 
   for s in obj.symbols {
     if ¬(s.name ∈ seen_names) {
       seen_names = Set.insert(seen_names, s.name)
       if elf_is_local(s.bind) {
-        local_syms = local_syms ++ [s]
+        local_sym_cur = local_sym_cur ++ [s]
+        if local_sym_cur.length ≥ 128 {
+          local_sym_chunks = local_sym_chunks ++ [local_sym_cur]
+          local_sym_cur = []
+        }
       } else {
-        global_syms = global_syms ++ [s]
+        global_sym_cur = global_sym_cur ++ [s]
+        if global_sym_cur.length ≥ 128 {
+          global_sym_chunks = global_sym_chunks ++ [global_sym_cur]
+          global_sym_cur = []
+        }
       }
     }
   }
@@ -264,7 +360,7 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
   for r in obj.relocs {
     if ¬(r.sym_name ∈ seen_names) ∧ r.sym_name ≠ ".text" ∧ r.sym_name ≠ ".rodata" ∧ r.sym_name ≠ ".data" ∧ r.sym_name ≠ ".bss" {
       seen_names = Set.insert(seen_names, r.sym_name)
-      global_syms = global_syms ++ [ElfSymbol {
+      global_sym_cur = global_sym_cur ++ [ElfSymbol {
         name     := r.sym_name,
         bind     := ElfBind.Global,
         sym_type := ElfSymType.NoType,
@@ -272,23 +368,29 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
         value    := 0,
         size     := 0
       }]
+      if global_sym_cur.length ≥ 128 {
+        global_sym_chunks = global_sym_chunks ++ [global_sym_cur]
+        global_sym_cur = []
+      }
     }
   }
+  if local_sym_cur.length > 0 { local_sym_chunks = local_sym_chunks ++ [local_sym_cur] }
+  if global_sym_cur.length > 0 { global_sym_chunks = global_sym_chunks ++ [global_sym_cur] }
+  let local_syms = elf_concat_sym_chunks(local_sym_chunks)
+  let global_syms = elf_concat_sym_chunks(global_sym_chunks)
 
   ; 3. Encode .symtab and .strtab
   ; Symbol 0: STN_UNDEF
   ; Symbols 1..4: STT_SECTION for .text, .rodata, .data, .bss
   var strtab = elf_strtab_new()
   var sym_idx_map = Map.empty[String, Nat]
-  var symtab_bytes : List[Nat] = []
-
-  ; Index 0: null symbol
-  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.NoType, 0, 0, 0)
-  ; Index 1..4: section symbols
-  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 1, 0, 0)
-  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 2, 0, 0)
-  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 3, 0, 0)
-  symtab_bytes = symtab_bytes ++ elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 4, 0, 0)
+  var symtab_chunks : List[List[Nat]] = []
+  var symtab_cur : List[Nat] =
+    elf_encode_sym(0, ElfBind.Local, ElfSymType.NoType, 0, 0, 0) ++
+    elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 1, 0, 0) ++
+    elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 2, 0, 0) ++
+    elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 3, 0, 0) ++
+    elf_encode_sym(0, ElfBind.Local, ElfSymType.Section, 4, 0, 0)
   sym_idx_map = Map.insert(sym_idx_map, ".text", 1)
   sym_idx_map = Map.insert(sym_idx_map, ".rodata", 2)
   sym_idx_map = Map.insert(sym_idx_map, ".data", 3)
@@ -297,7 +399,11 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
   var cur_sym_idx : Nat = 5
   for s in local_syms {
     let noff = elf_strtab_add(mut strtab, s.name)
-    symtab_bytes = symtab_bytes ++ elf_encode_sym(noff, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size)
+    symtab_cur = symtab_cur ++ elf_encode_sym(noff, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size)
+    if symtab_cur.length ≥ 1024 {
+      symtab_chunks = symtab_chunks ++ [symtab_cur]
+      symtab_cur = []
+    }
     sym_idx_map = Map.insert(sym_idx_map, s.name, cur_sym_idx)
     cur_sym_idx += 1
   }
@@ -306,15 +412,26 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
 
   for s in global_syms {
     let noff = elf_strtab_add(mut strtab, s.name)
-    symtab_bytes = symtab_bytes ++ elf_encode_sym(noff, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size)
+    symtab_cur = symtab_cur ++ elf_encode_sym(noff, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size)
+    if symtab_cur.length ≥ 1024 {
+      symtab_chunks = symtab_chunks ++ [symtab_cur]
+      symtab_cur = []
+    }
     sym_idx_map = Map.insert(sym_idx_map, s.name, cur_sym_idx)
     cur_sym_idx += 1
   }
+  if symtab_cur.length > 0 { symtab_chunks = symtab_chunks ++ [symtab_cur] }
+  let symtab_bytes = elf_concat_byte_chunks(symtab_chunks)
+  let strtab_bytes = elf_strtab_bytes(strtab)
+  let shstr_bytes = elf_strtab_bytes(shstr)
 
   ; 4. Encode relocation sections (.rela.text, .rela.rodata, .rela.data)
-  var rela_text : List[Nat] = []
-  var rela_rodata : List[Nat] = []
-  var rela_data : List[Nat] = []
+  var rtext_chunks : List[List[Nat]] = []
+  var rtext_cur : List[Nat] = []
+  var rro_chunks : List[List[Nat]] = []
+  var rro_cur : List[Nat] = []
+  var rdata_chunks : List[List[Nat]] = []
+  var rdata_cur : List[Nat] = []
 
   for r in obj.relocs {
     let sidx = match Map.lookup(sym_idx_map, r.sym_name) {
@@ -323,90 +440,163 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
     }
     let ent = elf_encode_rela(r.offset, sidx, r.reloc_type, r.addend)
     match r.section {
-      ElfSection.Text   ⇒ { rela_text = rela_text ++ ent }
-      ElfSection.Rodata ⇒ { rela_rodata = rela_rodata ++ ent }
-      ElfSection.Data   ⇒ { rela_data = rela_data ++ ent }
-      _                 ⇒ { rela_text = rela_text ++ ent }
+      ElfSection.Text ⇒ {
+        rtext_cur = rtext_cur ++ ent
+        if rtext_cur.length ≥ 1024 {
+          rtext_chunks = rtext_chunks ++ [rtext_cur]
+          rtext_cur = []
+        }
+      }
+      ElfSection.Rodata ⇒ {
+        rro_cur = rro_cur ++ ent
+        if rro_cur.length ≥ 1024 {
+          rro_chunks = rro_chunks ++ [rro_cur]
+          rro_cur = []
+        }
+      }
+      ElfSection.Data ⇒ {
+        rdata_cur = rdata_cur ++ ent
+        if rdata_cur.length ≥ 1024 {
+          rdata_chunks = rdata_chunks ++ [rdata_cur]
+          rdata_cur = []
+        }
+      }
+      _ ⇒ {
+        rtext_cur = rtext_cur ++ ent
+        if rtext_cur.length ≥ 1024 {
+          rtext_chunks = rtext_chunks ++ [rtext_cur]
+          rtext_cur = []
+        }
+      }
     }
   }
+  if rtext_cur.length > 0 { rtext_chunks = rtext_chunks ++ [rtext_cur] }
+  if rro_cur.length > 0 { rro_chunks = rro_chunks ++ [rro_cur] }
+  if rdata_cur.length > 0 { rdata_chunks = rdata_chunks ++ [rdata_cur] }
+  let rela_text = elf_concat_byte_chunks(rtext_chunks)
+  let rela_rodata = elf_concat_byte_chunks(rro_chunks)
+  let rela_data = elf_concat_byte_chunks(rdata_chunks)
 
-  ; 5. Layout file payload after 64-byte ELF header
+  ; 5. Layout file payload after 64-byte ELF header (chunked O(N) assembly)
   let text_align : Nat = 16
   let ro_align : Nat = ir_max_nat(1, obj.rodata_align)
   let da_align : Nat = ir_max_nat(1, obj.data_align)
   let bs_align : Nat = ir_max_nat(1, obj.bss_align)
 
-  var body : List[Nat] = []
-  ; Start after 64-byte header
+  var body_chunks : List[List[Nat]] = []
+  var body_len : Nat = 0
   let hdr_len : Nat = 64
 
   ; .text
-  let text_off : Nat = ir_round_up(hdr_len + body.length, text_align)
-  if text_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(text_off - (hdr_len + body.length))
+  let text_off : Nat = ir_round_up(hdr_len + body_len, text_align)
+  if text_off > hdr_len + body_len {
+    let p = text_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ obj.text
+  if obj.text.length > 0 {
+    body_chunks = body_chunks ++ [obj.text]
+    body_len += obj.text.length
+  }
 
   ; .rodata
-  let rodata_off : Nat = ir_round_up(hdr_len + body.length, ro_align)
-  if rodata_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(rodata_off - (hdr_len + body.length))
+  let rodata_off : Nat = ir_round_up(hdr_len + body_len, ro_align)
+  if rodata_off > hdr_len + body_len {
+    let p = rodata_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ obj.rodata
+  if obj.rodata.length > 0 {
+    body_chunks = body_chunks ++ [obj.rodata]
+    body_len += obj.rodata.length
+  }
 
   ; .data
-  let data_off : Nat = ir_round_up(hdr_len + body.length, da_align)
-  if data_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(data_off - (hdr_len + body.length))
+  let data_off : Nat = ir_round_up(hdr_len + body_len, da_align)
+  if data_off > hdr_len + body_len {
+    let p = data_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ obj.data
+  if obj.data.length > 0 {
+    body_chunks = body_chunks ++ [obj.data]
+    body_len += obj.data.length
+  }
 
   ; .bss (SHT_NOBITS: occupies 0 file bytes)
-  let bss_off : Nat = ir_round_up(hdr_len + body.length, bs_align)
+  let bss_off : Nat = ir_round_up(hdr_len + body_len, bs_align)
 
   ; .rela.text
-  let rtext_off : Nat = ir_round_up(hdr_len + body.length, 8)
-  if rtext_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(rtext_off - (hdr_len + body.length))
+  let rtext_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rtext_off > hdr_len + body_len {
+    let p = rtext_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ rela_text
+  if rela_text.length > 0 {
+    body_chunks = body_chunks ++ [rela_text]
+    body_len += rela_text.length
+  }
 
   ; .rela.rodata
-  let rro_off : Nat = ir_round_up(hdr_len + body.length, 8)
-  if rro_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(rro_off - (hdr_len + body.length))
+  let rro_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rro_off > hdr_len + body_len {
+    let p = rro_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ rela_rodata
+  if rela_rodata.length > 0 {
+    body_chunks = body_chunks ++ [rela_rodata]
+    body_len += rela_rodata.length
+  }
 
   ; .rela.data
-  let rdata_off : Nat = ir_round_up(hdr_len + body.length, 8)
-  if rdata_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(rdata_off - (hdr_len + body.length))
+  let rdata_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rdata_off > hdr_len + body_len {
+    let p = rdata_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ rela_data
+  if rela_data.length > 0 {
+    body_chunks = body_chunks ++ [rela_data]
+    body_len += rela_data.length
+  }
 
   ; .symtab
-  let symtab_off : Nat = ir_round_up(hdr_len + body.length, 8)
-  if symtab_off > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(symtab_off - (hdr_len + body.length))
+  let symtab_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if symtab_off > hdr_len + body_len {
+    let p = symtab_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
-  body = body ++ symtab_bytes
+  if symtab_bytes.length > 0 {
+    body_chunks = body_chunks ++ [symtab_bytes]
+    body_len += symtab_bytes.length
+  }
 
   ; .strtab
-  let strtab_off : Nat = hdr_len + body.length
-  body = body ++ strtab.bytes
+  let strtab_off : Nat = hdr_len + body_len
+  if strtab_bytes.length > 0 {
+    body_chunks = body_chunks ++ [strtab_bytes]
+    body_len += strtab_bytes.length
+  }
 
   ; .shstrtab
-  let shstr_off : Nat = hdr_len + body.length
-  body = body ++ shstr.bytes
+  let shstr_off : Nat = hdr_len + body_len
+  if shstr_bytes.length > 0 {
+    body_chunks = body_chunks ++ [shstr_bytes]
+    body_len += shstr_bytes.length
+  }
 
   ; .note.GNU-stack (empty, 0 bytes)
-  let note_off : Nat = hdr_len + body.length
+  let note_off : Nat = hdr_len + body_len
 
   ; Section Header Table (8-byte aligned)
-  let shoff : Nat = ir_round_up(hdr_len + body.length, 8)
-  if shoff > hdr_len + body.length {
-    body = body ++ ir_zero_bytes(shoff - (hdr_len + body.length))
+  let shoff : Nat = ir_round_up(hdr_len + body_len, 8)
+  if shoff > hdr_len + body_len {
+    let p = shoff - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len += p
   }
 
   ; 6. Encode 64-byte Elf64_Ehdr
@@ -449,11 +639,11 @@ def elf64_emit(obj : ElfObject) → List[Nat] {
     ; 8: .symtab (SHT_SYMTAB=2, link=.strtab(9), info=first_global_idx)
     elf_encode_shdr(sh_sym_nm, 2, 0, 0, symtab_off, symtab_bytes.length, 9, first_global_idx, 8, 24) ++
     ; 9: .strtab (SHT_STRTAB=3)
-    elf_encode_shdr(sh_str_nm, 3, 0, 0, strtab_off, strtab.bytes.length, 0, 0, 1, 0) ++
+    elf_encode_shdr(sh_str_nm, 3, 0, 0, strtab_off, strtab_bytes.length, 0, 0, 1, 0) ++
     ; 10: .shstrtab (SHT_STRTAB=3)
-    elf_encode_shdr(sh_shstr_nm, 3, 0, 0, shstr_off, shstr.bytes.length, 0, 0, 1, 0) ++
+    elf_encode_shdr(sh_shstr_nm, 3, 0, 0, shstr_off, shstr_bytes.length, 0, 0, 1, 0) ++
     ; 11: .note.GNU-stack (SHT_PROGBITS=1, flags=0 => non-executable stack)
     elf_encode_shdr(sh_note_nm, 1, 0, 0, note_off, 0, 0, 0, 1, 0)
 
-  return ehdr ++ body ++ shdrs
+  return elf_concat_byte_chunks([ehdr] ++ body_chunks ++ [shdrs])
 }
