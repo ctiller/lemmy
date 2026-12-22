@@ -99,6 +99,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_conditional_values.demand \
 	lemmyi/check/bootstrap_lemmy2_match_values.demand \
 	lemmyi/check/bootstrap_lemmy2_let_values.demand \
+	lemmyi/check/bootstrap_lemmy2_enum_values.demand \
 	lemmyi/check/bootstrap_lemmy2_loops.demand \
 	lemmyi/check/bootstrap_lemmy2_records.demand \
 	lemmyi/check/bootstrap_lemmy2_assignments.demand \
@@ -521,8 +522,8 @@ build/lemmy2-file-graphs.c: build/lemmy2-file-graphs.core build/lemmy0-tables
 build/lemmy2-file-graphs-quick: bootstrap/check/lemmy2-file-graphs-budget.c bootstrap/check/cpu-budget.h build/lemmy2-file-graphs.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-file-graphs-budget.c build/lemmyi_gen.o -o $@
 
-build/lemmy2-shells.core: $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
-	cat $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
+build/lemmy2-shells.core: $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-enums.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
+	cat $(FILE_GRAPH_SRCS) bootstrap/lemmy2/shells.lemmy1 bootstrap/lemmy2/shell-enums.lemmy1 bootstrap/lemmy2/shell-values.lemmy1 bootstrap/lemmy2/shell-operators.lemmy1 bootstrap/lemmy2/shell-types.lemmy1 bootstrap/lemmy2/shell-literals.lemmy1 bootstrap/lemmy2/shell-select.lemmy1 bootstrap/lemmy2/shell-conditionals.lemmy1 bootstrap/lemmy2/shell-match.lemmy1 bootstrap/lemmy2/shell-scopes.lemmy1 bootstrap/lemmy2/shell-casts.lemmy1 bootstrap/lemmy2/shell-control.lemmy1 bootstrap/lemmy2/shell-records.lemmy1 bootstrap/lemmy2/shell-assignment.lemmy1 bootstrap/check/lemmy2-file-arena.lemmy1 bootstrap/check/lemmy2-shells.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp
 	mv $@.tmp $@
 
 build/lemmy2-shells.c: build/lemmy2-shells.core build/lemmy0-tables

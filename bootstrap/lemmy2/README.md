@@ -1217,7 +1217,7 @@ scratch clearing. Construction adds no heap allocation, external interaction,
 or recursive calls. The [match-arm demands](../../lemmyi/check/bootstrap_lemmy2_match_arms.demand)
 cover pattern punctuation, nested matches, term/block bodies, ambiguity,
 selected roots, capacity limits, file rebasing, and growth, including the
-96–256-level regression under the unchanged 100 ms CPU guard.
+96–256-level regression under the subsecond CPU guard.
 
 `pattern-graph.lemmy1` connects patterns in match arms and both expression
 and statement `let` bindings. Constructor arguments, tuple/list elements, and
@@ -1234,7 +1234,10 @@ cover nested shapes, literal punctuation, both `let` forms, and growth.
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_expressions.demand)
 observe exact graphs, links, opaque/unresolved components, selected roots,
 exact/exhausted output capacities, and 64-item/level growth. Adapters declare
-`Sys/Alloc/Oom` and retain the 100 ms CPU guard, with a 20 ms target. The native
+`Sys/Alloc/Oom`. The expression-graph adapter has a 500 ms CPU ceiling and
+900 ms wall ceiling, following the owner's subsecond iteration guidance; 20 ms
+remains the target. Its depth-256 nested-match fixture currently takes about
+100 ms, so the former 100 ms acceptance limit is no longer claimed. The native
 observer header is `"production" begin end node_limit part_limit,`; `0 0`
 selects the whole term, and limits of `99999999` use its full allocation.
 The test adapter allocates eight nodes and sixteen edges per token including
@@ -1438,8 +1441,8 @@ iteration target.
 `shells.lemmy1`, `shell-values.lemmy1`, `shell-operators.lemmy1`,
 `shell-types.lemmy1`, `shell-literals.lemmy1`, `shell-select.lemmy1`,
 `shell-casts.lemmy1`, `shell-control.lemmy1`, `shell-records.lemmy1`, and
-`shell-assignment.lemmy1` lower
-a file syntax forest to Core functions for integer and fixed-record shells.
+`shell-assignment.lemmy1`, and `shell-enums.lemmy1` lower
+a file syntax forest to Core functions for integer, fixed-record and enum shells.
 Supported scalar types are `i1`, `i8`, `i16`, `i32`, `i64`, `i128`, and `iptr`. Parameters are immutable register
 values. `let` and `var` copy a value; plain assignment replaces a mutable
 local's value. Function fallthrough is rejected; returning paths use an explicit
@@ -1447,7 +1450,7 @@ local's value. Function fallthrough is rejected; returning paths use an explicit
 and callees work.
 
 Nonempty `type R { x:i32, tag:i8 }` and `packed type` declarations support
-scalar fields and other finite records. Records retain nominal identity even
+scalar fields, payload-free enums and other finite records. Records retain nominal identity even
 when layouts match.
 `R{tag:=255,x:=42}` checks each field exactly once and emits `insertvalue`
 operations using declaration-order field indices. The accepted effect-free
@@ -1463,6 +1466,28 @@ and `select` remain scalar-only. Empty, recursive, generic, heap-backed,
 field-aligned, or invariant-bearing records and mixed ungrouped call/index paths
 remain unsupported. A constructor
 name shadowed by a local is also unsupported.
+
+Closed, nonempty `enum` declarations with payload-free variants lower to
+nominal values represented by `i32` tags. `E.A` constructs a bare variant;
+`E.B()` constructs a variant declared with empty parentheses. Unqualified
+constructors work when their names identify one declaration. Local value names
+remain lexical, and a local receiver such as `E.field` is a normal projection.
+Enums pass through parameters, calls, returns, record fields, snapshots,
+assignments, conditional values and loop block parameters. Equal tags do not
+make different enums or integers interchangeable.
+
+`shell-enums.lemmy1` resolves constructor patterns and checks coverage of every
+variant, or accepts a final capture/wildcard. Unique unqualified constructor
+patterns resolve as tests; ambiguous names reject. Duplicate alternatives do not
+increase coverage. Constructor names never silently become catch-all captures
+or irrefutable let binders. Each match resets and completes its coverage check
+before visiting its bodies; declaration-owned metadata uses existing syntax
+rows. No additional workspace, allocation, or external interaction is needed.
+The [enum-value demands](../../lemmyi/check/bootstrap_lemmy2_enum_values.demand)
+execute constructors, dispatch, scopes, records and loops and check nominal
+errors, capacity, laziness, totality and both target widths. Payload-carrying,
+empty, generic and invariant-bearing enums remain unsupported, as do enum
+operators and ambiguous unqualified constructors.
 
 Functional updates (`{r with value := e}`) derive a new record of the base's
 exact nominal type. Unmentioned fields and earlier copies retain their values.
@@ -1528,12 +1553,12 @@ its own Core block, joining exact scalar or nominal record result types.
 Supported tests are boolean and integer literals (including negative spellings
 and unary groups); negative patterns must fit Core's signed literal range
 (`i1` permits only negative zero). `|` alternatives share one body. Coverage requires both
-boolean values or a final single wildcard/capture pattern. Captures are
+boolean values, every variant of a closed enum, or a final single wildcard/capture pattern. Captures are
 immutable scrutinee snapshots scoped to their arm; nested captures shadow and
 restore outer names. The match expression's unused control component holds
 its lexical scope. Captures need no binding slots, and the existing node-count
 value-row contract is unchanged. All arm bodies remain type-checked and visible to totality checking.
-Constructor/aggregate patterns and block arm execution remain unsupported;
+Payload constructor/aggregate patterns and block arm execution remain unsupported;
 [ambiguous arm bodies](../../docs/findings/match-arm-body-ambiguity.md) retain
 status 6. [Match-value demands](../../lemmyi/check/bootstrap_lemmy2_match_values.demand)
 exercise dispatch, captures, lazy calls, records, loop interaction, and capacity.
@@ -1637,7 +1662,7 @@ recursive traversal, mutable globals, or reparsing occur in the lowering pass.
 Duplicate executable names are rejected; locals cannot leak between functions.
 
 This is a partial lowering pass, not a compiler entry point. Files must consist
-entirely of supported shells and record declarations, with unique simultaneously
+entirely of supported shells, record declarations and enums, with unique simultaneously
 live parameter/local variable names,
 omitted effect rows (the specified `/ {}` default), and no static parameters or
 contracts. Literal binding patterns, wildcard statement bindings, other non-scalar literals,
