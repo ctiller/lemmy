@@ -1,0 +1,813 @@
+; Shared UTF-8 lexer, anchor stripper, §2.1 line continuation filter,
+; anchored note collector, GFM heading slugifier, and balanced delimiter reader.
+; Authored strictly in Bootstrap-Lemmy (zero user form declarations).
+
+; 1. Character classification and GFM heading slugification (§8.3)
+def lex_is_ascii_alpha(b : Nat) → Bool {
+  (65 ≤ b ∧ b ≤ 90) ∨ (97 ≤ b ∧ b ≤ 122)
+}
+
+def lex_is_ascii_digit(b : Nat) → Bool {
+  48 ≤ b ∧ b ≤ 57
+}
+
+def lex_is_hex_digit(b : Nat) → Bool {
+  lex_is_ascii_digit(b) ∨ (65 ≤ b ∧ b ≤ 70) ∨ (97 ≤ b ∧ b ≤ 102)
+}
+
+def lex_hex_val(b : Nat) → Nat {
+  if 48 ≤ b ∧ b ≤ 57 then b - 48
+  else if 65 ≤ b ∧ b ≤ 70 then b - 55
+  else b - 87
+}
+
+def lex_is_ascii_alnum(b : Nat) → Bool {
+  lex_is_ascii_alpha(b) ∨ lex_is_ascii_digit(b)
+}
+
+def lex_is_ident_start(b : Nat) → Bool {
+  lex_is_ascii_alpha(b) ∨ b == 95
+}
+
+def lex_ident_start_len(bs : List[Nat], idx : Nat) → Nat {
+  if idx < bs.length ∧ lex_is_ident_start(bs[idx]) then 1
+  else if idx + 1 < bs.length ∧
+          ((bs[idx] == 206 ∧ 145 ≤ bs[idx + 1] ∧ bs[idx + 1] ≤ 191) ∨
+           (bs[idx] == 207 ∧ 128 ≤ bs[idx + 1] ∧ bs[idx + 1] ≤ 137)) then 2
+  else 0
+}
+
+def lex_ident_cont_len(bs : List[Nat], idx : Nat) → Nat {
+  let sl = lex_ident_start_len(bs, idx)
+  if sl > 0 then sl
+  else if idx < bs.length ∧ (lex_is_ascii_digit(bs[idx]) ∨ bs[idx] == 39) then 1
+  else 0
+}
+
+def lex_scan_ident_cont(bs : List[Nat], idx : Nat) → Nat {
+  var k = idx
+  for _ in idx .. bs.length {
+    let step = lex_ident_cont_len(bs, k)
+    if step > 0 {
+      k += step
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+def lex_is_anchor_char(b : Nat) → Bool {
+  lex_is_ascii_alnum(b) ∨ b == 95 ∨ b == 45 ∨ b == 46 ∨ b == 47 ∨ b == 35 ∨ b == 64
+}
+
+def lex_to_ascii_lower(b : Nat) → Nat {
+  if 65 ≤ b ∧ b ≤ 90 then b + 32 else b
+}
+
+def lex_heading_slug_bytes(bs : List[Nat]) → List[Nat] {
+  var acc : List[Nat] = []
+  var in_dash = false
+  for idx in 0 .. bs.length {
+    let b = lex_to_ascii_lower(bs[idx])
+    if lex_is_ascii_alnum(b) ∨ b == 95 {
+      if in_dash ∧ acc.length > 0 {
+        acc = acc ++ [45, b]
+      } else {
+        acc = acc ++ [b]
+      }
+      in_dash = false
+    } else if b == 32 ∨ b == 9 ∨ b == 45 {
+      if acc.length > 0 {
+        in_dash = true
+      }
+    }
+  }
+  if acc.length > 0 ∧ acc[acc.length - 1] == 45 {
+    return acc.slice(0, acc.length - 1)
+  }
+  acc
+}
+
+; 2. Prefix scanning helpers
+def lex_has_prefix(bs : List[Nat], idx : Nat, pat : List[Nat]) → Bool {
+  if idx + pat.length > bs.length {
+    return false
+  }
+  for i in 0 .. pat.length {
+    if bs[idx + i] ≠ pat[i] {
+      return false
+    }
+  }
+  true
+}
+
+def lex_has_prefix_str(bs : List[Nat], idx : Nat, s : String) → Bool {
+  lex_has_prefix(bs, idx, String.toBytes(s))
+}
+
+def lex_scan_while(bs : List[Nat], idx : Nat, pred : Nat → Bool) → Nat {
+  var k = idx
+  for _ in idx .. bs.length {
+    if k < bs.length ∧ pred(bs[k]) {
+      k += 1
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+def lex_scan_sym_path(bs : List[Nat], idx : Nat) → Nat {
+  var k = lex_scan_ident_cont(bs, idx)
+  for _ in idx .. bs.length {
+    if k < bs.length ∧ bs[k] == 46 ∧ lex_ident_start_len(bs, k + 1) > 0 {
+      k = lex_scan_ident_cont(bs, k + 1 + lex_ident_start_len(bs, k + 1))
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+; 3. Delimiter & expression-ending classification
+def lex_is_open_pba(t : LexTok) → Bool {
+  t.kind == LexTokKind.Delim ∧
+  (t.text == [40] ∨ t.text == [91] ∨ t.text == [226, 159, 168] ∨ t.text == [226, 140, 156] ∨ t.text == [226, 159, 166])
+}
+
+def lex_is_close_pba(t : LexTok) → Bool {
+  t.kind == LexTokKind.Delim ∧
+  (t.text == [41] ∨ t.text == [93] ∨ t.text == [226, 159, 169] ∨ t.text == [226, 140, 157] ∨ t.text == [226, 159, 167])
+}
+
+def lex_tok_ends_expr(t : LexTok) → Bool {
+  t.kind == LexTokKind.Ident ∨ t.kind == LexTokKind.IntLit ∨ t.kind == LexTokKind.FloatLit ∨
+  t.kind == LexTokKind.StrLit ∨ t.kind == LexTokKind.SymbolLit ∨ t.kind == LexTokKind.SsaName ∨
+  t.kind == LexTokKind.SymName ∨ t.kind == LexTokKind.MetaName ∨ lex_is_close_pba(t) ∨
+  (t.kind == LexTokKind.Delim ∧ t.text == [125])
+}
+
+def lex_tok_str(t : LexTok) → String {
+  String.fromBytes(t.text)
+}
+
+; 4. Anchored note parser (; current, ;! due, ; \! escaped literal !)
+def lex_parse_note(bs : List[Nat], semi_idx : Nat, ln : Nat, site : Nat) → (NoteAnn × Nat) {
+  let end_idx = lex_scan_while(bs, semi_idx + 1, fun (c : Nat) ⇒ c ≠ 10)
+  var p = semi_idx + 1
+  var kind = NoteKind.Current
+  if p < end_idx ∧ bs[p] == 33 {
+    kind = NoteKind.Due
+    p += 1
+  }
+  if p < end_idx ∧ bs[p] == 32 {
+    p += 1
+  }
+  var body_bytes = bs.slice(p, end_idx)
+  if kind == NoteKind.Current ∧ body_bytes.length ≥ 2 ∧ body_bytes[0] == 92 ∧ body_bytes[1] == 33 {
+    body_bytes = body_bytes.slice(1, body_bytes.length)
+  }
+  let note = NoteAnn {
+    kind := kind,
+    text := String.fromBytes(body_bytes),
+    line := ln,
+    site := site
+  }
+  (note, end_idx)
+}
+
+; 5. String literal lexers (triple-quoted raw and single-line escaped)
+def lex_triple_str(bs : List[Nat], start_idx : Nat, start_ln : Nat, start_col : Nat) → Option[(List[Nat] × Nat × Nat × Nat)] {
+  var k = start_idx
+  var ln = start_ln
+  var col = start_col
+  for _ in start_idx .. bs.length {
+    if k + 3 ≤ bs.length ∧ bs[k] == 34 ∧ bs[k + 1] == 34 ∧ bs[k + 2] == 34 {
+      return some((bs.slice(start_idx, k), k + 3, ln, col + 3))
+    }
+    if k ≥ bs.length {
+      return none
+    }
+    if bs[k] == 10 {
+      ln += 1
+      col = 1
+    } else {
+      col += 1
+    }
+    k += 1
+  }
+  none
+}
+
+def lex_single_str(bs : List[Nat], start_idx : Nat) → Option[(List[Nat] × Nat)] {
+  var k = start_idx
+  var acc : List[Nat] = []
+  for _ in start_idx .. bs.length {
+    if k ≥ bs.length ∨ bs[k] == 10 {
+      return none
+    }
+    if bs[k] == 34 {
+      return some((acc, k + 1))
+    }
+    if bs[k] == 92 {
+      if k + 1 ≥ bs.length {
+        return none
+      }
+      let e = bs[k + 1]
+      if e == 110 {
+        acc = acc ++ [10]
+        k += 2
+      } else if e == 116 {
+        acc = acc ++ [9]
+        k += 2
+      } else if e == 34 {
+        acc = acc ++ [34]
+        k += 2
+      } else if e == 92 {
+        acc = acc ++ [92]
+        k += 2
+      } else if e == 120 ∧ k + 3 < bs.length ∧ lex_is_hex_digit(bs[k + 2]) ∧ lex_is_hex_digit(bs[k + 3]) {
+        let hv = lex_hex_val(bs[k + 2]) * 16 + lex_hex_val(bs[k + 3])
+        acc = acc ++ [hv]
+        k += 4
+      } else {
+        return none
+      }
+    } else {
+      acc = acc ++ [bs[k]]
+      k += 1
+    }
+  }
+  none
+}
+
+; 6. Multi-character operator table (longest-first, including form ,* and ,+)
+def lex_multi_ops_table() → List[String] {
+  [
+    "⚠️🎲", "⚠️", "🎲", "↦ₐ", "↦□", "==∗",
+    "≤u", "≥u", "≤s", "≥s", "≠f", "≤f", "≥f",
+    "<<m", ">>um", ">>sm", ">>u", ">>s", "<<",
+    "<u", ">u", "<s", ">s", "==f", "+f", "-f", "*f", "/f", "<f", ">f", "/u", "/s",
+    ":=", "::", "++", "==", "..", "+=", "-=", "*=", ",*", ",+",
+    "→", "⇒", "↔", "∀", "∃", "∧", "∨", "¬", "≠", "≤", "≥",
+    "∈", "∉", "∪", "∩", "⊆", "⊑", "⊒", "⊔", "⊤", "∅",
+    "×", "·", "↦", "∗", "▷", "⊢"
+  ]
+}
+
+def lex_match_first_op(bs : List[Nat], idx : Nat, ops : List[String]) → Option[List[Nat]] {
+  for op in ops {
+    let pat = String.toBytes(op)
+    if lex_has_prefix(bs, idx, pat) ∧
+       (pat.length == 0 ∨ ¬lex_is_ascii_alpha(pat[pat.length - 1]) ∨ lex_ident_cont_len(bs, idx + pat.length) == 0) {
+      return some(pat)
+    }
+  }
+  none
+}
+
+; 7. Anchor stripping and §2.1 effective newline filtering
+def lex_strip_anchors(toks : List[LexTok]) → List[LexTok] {
+  toks.filter(fun (t : LexTok) ⇒ t.kind ≠ LexTokKind.Anchor)
+}
+
+def lex_is_rule2_trailing(t : LexTok) → Bool {
+  if t.kind ≠ LexTokKind.OpOrPunct ∧ t.kind ≠ LexTokKind.Ident {
+    return false
+  }
+  let s = String.fromBytes(t.text)
+  if t.kind == LexTokKind.Ident {
+    return s ∈ ["mod", "rem", "urem", "srem", "then", "else", "with", "in"]
+  }
+  s ∈ [
+    ",", "=", "/", "/u", "/s", "|", "+", "-", "*", "<", ">", "&", "^",
+    ":=", "++", "::", "==", "..", "+=", "-=", "*=",
+    "<<", ">>u", ">>s", "<<m", ">>um", ">>sm",
+    "<u", "≤u", ">u", "≥u", "<s", "≤s", ">s", "≥s",
+    "+f", "-f", "*f", "/f", "==f", "≠f", "<f", "≤f", ">f", "≥f",
+    "→", "⇒", "↔", "∧", "∨", "≠", "≤", "≥", "∈", "∉", "∪", "∩",
+    "⊆", "⊑", "⊒", "⊔", "×", "·", "∗", "==∗", "⊢"
+  ]
+}
+
+def lex_is_rule3_leading(t : LexTok) → Bool {
+  if t.kind ≠ LexTokKind.OpOrPunct ∧ t.kind ≠ LexTokKind.Ident {
+    return false
+  }
+  let s = String.fromBytes(t.text)
+  if t.kind == LexTokKind.OpOrPunct {
+    return s ∈ ["|", ":", "/", "→", "⇒", "∀", "∃"]
+  }
+  s ∈ [
+    "ghost", "lin", "mask", "unwind", "cleanup", "catch",
+    "requires", "ensures", "decreases", "inv", "commits", "give", "take",
+    "refines", "fills", "under", "meets", "needs", "where", "by",
+    "handle", "to", "then", "else", "as", "sealed", "ends", "start", "on",
+    "write", "read", "close"
+  ]
+}
+
+def lex_next_non_nl_idx(toks : List[LexTok], idx : Nat) → Option[Nat] {
+  var k = idx
+  for _ in idx .. toks.length {
+    if k < toks.length ∧ toks[k].kind ≠ LexTokKind.Newline {
+      return some(k)
+    }
+    k += 1
+  }
+  none
+}
+
+def lex_starts_rule3_at(toks : List[LexTok], k : Nat) → Bool {
+  if k ≥ toks.length {
+    return false
+  }
+  let nt = toks[k]
+  if ¬lex_is_rule3_leading(nt) {
+    return false
+  }
+  let s = String.fromBytes(nt.text)
+  if s == "ghost" ∨ s == "inv" {
+    return ¬(k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧
+             toks[k + 1].kind == LexTokKind.OpOrPunct ∧ toks[k + 1].text == [46])
+  }
+  if s == "unwind" {
+    return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧ toks[k + 1].kind == LexTokKind.Ident
+  }
+  if s == "write" {
+    return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧ String.fromBytes(toks[k + 1].text) == "while"
+  }
+  if s == "read" {
+    return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧ String.fromBytes(toks[k + 1].text) == "from"
+  }
+  if s == "close" {
+    return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧ toks[k + 1].kind == LexTokKind.SsaName
+  }
+  true
+}
+
+def lex_filter_effective_newlines(toks : List[LexTok]) → List[LexTok] {
+  let clean = lex_strip_anchors(toks)
+  var dstack : List[Nat] = []
+  var prev_t : Option[LexTok] = none
+  var acc : List[LexTok] = []
+  for idx in 0 .. clean.length {
+    let cur = clean[idx]
+    if cur.kind == LexTokKind.Newline {
+      let r1 = dstack.length > 0 ∧ dstack[0] == 1
+      let r2 = match prev_t { some(pt) ⇒ lex_is_rule2_trailing(pt), none ⇒ true }
+      let r3 = match lex_next_non_nl_idx(clean, idx + 1) { some(nk) ⇒ lex_starts_rule3_at(clean, nk), none ⇒ true }
+      if ¬(r1 ∨ r2 ∨ r3) {
+        if acc.length == 0 ∨ acc[acc.length - 1].kind ≠ LexTokKind.Newline {
+          acc = acc ++ [cur]
+        }
+        prev_t = none
+      }
+    } else {
+      if lex_is_open_pba(cur) {
+        dstack = 1 :: dstack
+      } else if cur.kind == LexTokKind.Delim ∧ cur.text == [123] {
+        dstack = 2 :: dstack
+      } else if lex_is_close_pba(cur) ∧ dstack.length > 0 ∧ dstack[0] == 1 {
+        dstack = dstack.slice(1, dstack.length)
+      } else if cur.kind == LexTokKind.Delim ∧ cur.text == [125] ∧ dstack.length > 0 ∧ dstack[0] == 2 {
+        dstack = dstack.slice(1, dstack.length)
+      }
+      prev_t = some(cur)
+      acc = acc ++ [cur]
+    }
+  }
+  acc
+}
+
+; 8. Main UTF-8 lexer entry point
+def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag]] {
+  let ops = lex_multi_ops_table()
+  var idx : Nat = 0
+  var ln : Nat = 1
+  var col : Nat = 1
+  var site : Nat = 0
+  var prev_opt : Option[LexTok] = none
+  var raw : List[LexTok] = []
+  var notes : List[NoteAnn] = []
+  var anchors : List[AnchorAnn] = []
+
+  for _ in 0 .. bs.length {
+    if idx ≥ bs.length {
+      let eff_done = lex_filter_effective_newlines(raw)
+      return Result.Ok(LexResult {
+        raw_toks       := raw,
+        effective_toks := eff_done,
+        notes          := notes,
+        anchors        := anchors
+      })
+    }
+    let b = bs[idx]
+    if b == 32 ∨ b == 9 ∨ b == 13 {
+      idx += 1
+      col += 1
+    } else if b == 10 {
+      let sp = Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.Newline, text := [10], span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      ln += 1
+      col = 1
+      idx += 1
+    } else if b == 59 {
+      let (nt, end_idx) = lex_parse_note(bs, idx, ln, site)
+      notes = notes ++ [nt]
+      col += (end_idx - idx)
+      idx = end_idx
+    } else if lex_has_prefix(bs, idx, [226, 154, 147]) {
+      let j = lex_scan_while(bs, idx + 3, lex_is_anchor_char)
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      let abytes = bs.slice(idx + 3, j)
+      let tk = LexTok { kind := LexTokKind.Anchor, text := abytes, span := sp }
+      raw = raw ++ [tk]
+      anchors = anchors ++ [AnchorAnn { target := String.fromBytes(abytes), line := ln }]
+      col += (j - idx)
+      idx = j
+    } else if idx + 3 ≤ bs.length ∧ b == 34 ∧ bs[idx + 1] == 34 ∧ bs[idx + 2] == 34 {
+      let has_nl = idx + 3 < bs.length ∧ bs[idx + 3] == 10
+      let st0 = if has_nl then idx + 4 else idx + 3
+      let ln0 = if has_nl then ln + 1 else ln
+      let col0 = if has_nl then 1 else col + 3
+      match lex_triple_str(bs, st0, ln0, col0) {
+        none ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := bs.length, line := ln, col := col }
+          return Result.Err([diag_err(sp, "E_LEX_STR", "unterminated triple-quoted raw string literal")])
+        }
+        some((sbytes, nxt, ln1, col1)) ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := nxt, line := ln, col := col }
+          let tk = LexTok { kind := LexTokKind.StrLit, text := sbytes, span := sp }
+          raw = raw ++ [tk]
+          prev_opt = some(tk)
+          ln = ln1
+          col = col1
+          idx = nxt
+          site += 1
+        }
+      }
+    } else if b == 34 {
+      match lex_single_str(bs, idx + 1) {
+        none ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }
+          return Result.Err([diag_err(sp, "E_LEX_STR", "unterminated or invalid string literal")])
+        }
+        some((sbytes, nxt)) ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := nxt, line := ln, col := col }
+          let tk = LexTok { kind := LexTokKind.StrLit, text := sbytes, span := sp }
+          raw = raw ++ [tk]
+          prev_opt = some(tk)
+          col += (nxt - idx)
+          idx = nxt
+          site += 1
+        }
+      }
+    } else if b == 40 ∨ b == 41 ∨ b == 91 ∨ b == 93 ∨ b == 123 ∨ b == 125 {
+      let sp = Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.Delim, text := [b], span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += 1
+      idx += 1
+    } else if lex_has_prefix(bs, idx, [226, 159, 168]) ∨ lex_has_prefix(bs, idx, [226, 159, 169]) ∨
+              lex_has_prefix(bs, idx, [226, 140, 156]) ∨ lex_has_prefix(bs, idx, [226, 140, 157]) ∨
+              lex_has_prefix(bs, idx, [226, 159, 166]) ∨ lex_has_prefix(bs, idx, [226, 159, 167]) {
+      let sp = Span { file := file, start := idx, end_pos := idx + 3, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.Delim, text := bs.slice(idx, idx + 3), span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += 1
+      idx += 3
+    } else if b == 37 ∧ lex_ident_start_len(bs, idx + 1) > 0 {
+      let j = lex_scan_ident_cont(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.SsaName, text := bs.slice(idx, j), span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += (j - idx)
+      idx = j
+      site += 1
+    } else if b == 64 ∧ lex_ident_start_len(bs, idx + 1) > 0 {
+      if lex_has_prefix_str(bs, idx, "@align") ∧ lex_ident_cont_len(bs, idx + 6) == 0 {
+        let sp = Span { file := file, start := idx, end_pos := idx + 6, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.OpOrPunct, text := String.toBytes("@align"), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += 6
+        idx += 6
+      } else if lex_has_prefix_str(bs, idx, "@inline") ∧ lex_ident_cont_len(bs, idx + 7) == 0 {
+        let sp = Span { file := file, start := idx, end_pos := idx + 7, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.OpOrPunct, text := String.toBytes("@inline"), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += 7
+        idx += 7
+      } else if lex_has_prefix_str(bs, idx, "@cold") ∧ lex_ident_cont_len(bs, idx + 5) == 0 {
+        let sp = Span { file := file, start := idx, end_pos := idx + 5, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.OpOrPunct, text := String.toBytes("@cold"), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += 5
+        idx += 5
+      } else {
+        let j = lex_scan_sym_path(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
+        let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.SymName, text := bs.slice(idx, j), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += (j - idx)
+        idx = j
+        site += 1
+      }
+    } else if b == 63 ∧ lex_ident_start_len(bs, idx + 1) > 0 {
+      let j = lex_scan_ident_cont(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.MetaName, text := bs.slice(idx, j), span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += (j - idx)
+      idx = j
+      site += 1
+    } else if b == 35 ∧ idx + 1 < bs.length ∧ lex_is_hex_digit(bs[idx + 1]) {
+      let j = lex_scan_while(bs, idx + 1, lex_is_hex_digit)
+      let hlen = j - (idx + 1)
+      if hlen < 8 ∨ hlen > 64 ∨ lex_ident_cont_len(bs, j) > 0 {
+        let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+        return Result.Err([diag_err(sp, "E_LEX_HASH", "invalid hash pin length or suffix")])
+      }
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.HashPin, text := bs.slice(idx, j), span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += (j - idx)
+      idx = j
+    } else if b == 46 ∧ lex_ident_start_len(bs, idx + 1) > 0 ∧
+              (match prev_opt { some(pt) ⇒ ¬lex_tok_ends_expr(pt), none ⇒ true }) {
+      let j = lex_scan_ident_cont(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.SymbolLit, text := bs.slice(idx, j), span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += (j - idx)
+      idx = j
+      site += 1
+    } else if lex_is_ascii_digit(b) {
+      if lex_has_prefix_str(bs, idx, "0f32:") ∨ lex_has_prefix_str(bs, idx, "0f64:") {
+        let req_hex = if lex_has_prefix_str(bs, idx, "0f32:") then 8 else 16
+        let j = lex_scan_while(bs, idx + 5, lex_is_hex_digit)
+        if j - (idx + 5) ≠ req_hex ∨ lex_ident_cont_len(bs, j) > 0 {
+          let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+          return Result.Err([diag_err(sp, "E_LEX_FLOAT", "invalid hex float literal")])
+        }
+        let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.FloatLit, text := bs.slice(idx, j), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += (j - idx)
+        idx = j
+        site += 1
+      } else if b == 48 ∧ idx + 1 < bs.length ∧ (bs[idx + 1] == 120 ∨ bs[idx + 1] == 88) {
+        let j = lex_scan_while(bs, idx + 2, fun (c : Nat) ⇒ lex_is_hex_digit(c) ∨ c == 95)
+        if j == idx + 2 ∨ lex_ident_cont_len(bs, j) > 0 {
+          let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+          return Result.Err([diag_err(sp, "E_LEX_INT", "invalid hexadecimal integer literal")])
+        }
+        let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.IntLit, text := bs.slice(idx, j), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += (j - idx)
+        idx = j
+        site += 1
+      } else {
+        let j0 = lex_scan_while(bs, idx + 1, fun (c : Nat) ⇒ lex_is_ascii_digit(c) ∨ c == 95)
+        if j0 + 1 < bs.length ∧ bs[j0] == 46 ∧ lex_is_ascii_digit(bs[j0 + 1]) {
+          let j1 = lex_scan_while(bs, j0 + 1, fun (c : Nat) ⇒ lex_is_ascii_digit(c) ∨ c == 95)
+          if j1 < bs.length ∧ (bs[j1] == 101 ∨ bs[j1] == 69) {
+            let k0 = if j1 + 1 < bs.length ∧ (bs[j1 + 1] == 43 ∨ bs[j1 + 1] == 45) then j1 + 2 else j1 + 1
+            let j2 = lex_scan_while(bs, k0, lex_is_ascii_digit)
+            if j2 == k0 ∨ lex_ident_cont_len(bs, j2) > 0 {
+              let sp = Span { file := file, start := idx, end_pos := j2, line := ln, col := col }
+              return Result.Err([diag_err(sp, "E_LEX_FLOAT", "invalid float exponent")])
+            }
+            let sp = Span { file := file, start := idx, end_pos := j2, line := ln, col := col }
+            let tk = LexTok { kind := LexTokKind.FloatLit, text := bs.slice(idx, j2), span := sp }
+            raw = raw ++ [tk]
+            prev_opt = some(tk)
+            col += (j2 - idx)
+            idx = j2
+            site += 1
+          } else {
+            if lex_ident_cont_len(bs, j1) > 0 {
+              let sp = Span { file := file, start := idx, end_pos := j1, line := ln, col := col }
+              return Result.Err([diag_err(sp, "E_LEX_FLOAT", "invalid float literal suffix")])
+            }
+            let sp = Span { file := file, start := idx, end_pos := j1, line := ln, col := col }
+            let tk = LexTok { kind := LexTokKind.FloatLit, text := bs.slice(idx, j1), span := sp }
+            raw = raw ++ [tk]
+            prev_opt = some(tk)
+            col += (j1 - idx)
+            idx = j1
+            site += 1
+          }
+        } else {
+          if lex_ident_cont_len(bs, j0) > 0 {
+            let sp = Span { file := file, start := idx, end_pos := j0, line := ln, col := col }
+            return Result.Err([diag_err(sp, "E_LEX_INT", "invalid integer literal suffix")])
+          }
+          let sp = Span { file := file, start := idx, end_pos := j0, line := ln, col := col }
+          let tk = LexTok { kind := LexTokKind.IntLit, text := bs.slice(idx, j0), span := sp }
+          raw = raw ++ [tk]
+          prev_opt = some(tk)
+          col += (j0 - idx)
+          idx = j0
+          site += 1
+        }
+      }
+    } else if lex_ident_start_len(bs, idx) > 0 {
+      let j = lex_scan_ident_cont(bs, idx + lex_ident_start_len(bs, idx))
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      let tk = LexTok { kind := LexTokKind.Ident, text := bs.slice(idx, j), span := sp }
+      raw = raw ++ [tk]
+      prev_opt = some(tk)
+      col += (j - idx)
+      idx = j
+      site += 1
+    } else if lex_has_prefix(bs, idx, [226, 154, 160]) {
+      let after_warn =
+        if lex_has_prefix(bs, idx + 3, [239, 184, 143]) then idx + 6 else idx + 3
+      if lex_has_prefix(bs, after_warn, [240, 159, 142, 178]) {
+        let sp = Span { file := file, start := idx, end_pos := after_warn + 4, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.OpOrPunct, text := String.toBytes("⚠️🎲"), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += 2
+        idx = after_warn + 4
+      } else {
+        let sp = Span { file := file, start := idx, end_pos := after_warn, line := ln, col := col }
+        let tk = LexTok { kind := LexTokKind.OpOrPunct, text := String.toBytes("⚠️"), span := sp }
+        raw = raw ++ [tk]
+        prev_opt = some(tk)
+        col += 1
+        idx = after_warn
+      }
+    } else {
+      match lex_match_first_op(bs, idx, ops) {
+        some(pat) ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := idx + pat.length, line := ln, col := col }
+          let tk = LexTok { kind := LexTokKind.OpOrPunct, text := pat, span := sp }
+          raw = raw ++ [tk]
+          prev_opt = some(tk)
+          col += pat.length
+          idx += pat.length
+        }
+        none ⇒ {
+          if b ∈ [44, 61, 58, 124, 43, 45, 42, 47, 60, 62, 46, 38, 94, 126, 33, 63, 64] {
+            let sp = Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }
+            let tk = LexTok { kind := LexTokKind.OpOrPunct, text := [b], span := sp }
+            raw = raw ++ [tk]
+            prev_opt = some(tk)
+            col += 1
+            idx += 1
+          } else {
+            let sp = Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }
+            return Result.Err([diag_err(sp, "E_LEX_CHAR", "unexpected byte in source")])
+          }
+        }
+      }
+    }
+  }
+
+  let eff = lex_filter_effective_newlines(raw)
+  Result.Ok(LexResult {
+    raw_toks       := raw,
+    effective_toks := eff,
+    notes          := notes,
+    anchors        := anchors
+  })
+}
+
+; 9. Balanced delimiter tree reader (§4.1)
+def lex_open_delim_kind(t : LexTok) → Option[DelimKind] {
+  if t.kind ≠ LexTokKind.Delim {
+    return none
+  }
+  if t.text == [40] then some(DelimKind.Paren)
+  else if t.text == [91] then some(DelimKind.Bracket)
+  else if t.text == [123] then some(DelimKind.Brace)
+  else if t.text == [226, 159, 168] then some(DelimKind.Angle)
+  else if t.text == [226, 140, 156] then some(DelimKind.Corner)
+  else if t.text == [226, 159, 166] then some(DelimKind.DoubleBracket)
+  else none
+}
+
+def lex_close_delim_kind(t : LexTok) → Option[DelimKind] {
+  if t.kind ≠ LexTokKind.Delim {
+    return none
+  }
+  if t.text == [41] then some(DelimKind.Paren)
+  else if t.text == [93] then some(DelimKind.Bracket)
+  else if t.text == [125] then some(DelimKind.Brace)
+  else if t.text == [226, 159, 169] then some(DelimKind.Angle)
+  else if t.text == [226, 140, 157] then some(DelimKind.Corner)
+  else if t.text == [226, 159, 167] then some(DelimKind.DoubleBracket)
+  else none
+}
+
+def lex_read_syn_group(
+  toks      : List[LexTok],
+  pos       : Nat,
+  end_delim : Option[DelimKind],
+  open_sp   : Span
+) → Result[(List[SynTree] × Nat × Span), List[Diag]] {
+  var i = pos
+  var items : List[SynTree] = []
+  for _ in pos .. toks.length {
+    if i ≥ toks.length {
+      return match end_delim {
+        none    ⇒ Result.Ok((items, i, open_sp))
+        some(_) ⇒ Result.Err([diag_err(open_sp, "E_DELIM_UNCLOSED", "unclosed opening delimiter")])
+      }
+    }
+    let tk = toks[i]
+    match lex_open_delim_kind(tk) {
+      some(dk) ⇒ {
+        match lex_read_syn_group(toks, i + 1, some(dk), tk.span) {
+          Result.Err(ds) ⇒ return Result.Err(ds)
+          Result.Ok((sub_items, nxt, close_sp)) ⇒ {
+            items = items ++ [SynTree.Group(dk, tk.span, close_sp, sub_items)]
+            i = nxt
+          }
+        }
+      }
+      none ⇒ {
+        match lex_close_delim_kind(tk) {
+          some(ck) ⇒ {
+            match end_delim {
+              some(expected) ⇒ {
+                if ck == expected {
+                  return Result.Ok((items, i + 1, tk.span))
+                } else {
+                  return Result.Err([diag_err(tk.span, "E_DELIM_MISMATCH", "mismatched closing delimiter")])
+                }
+              }
+              none ⇒ {
+                return Result.Err([diag_err(tk.span, "E_DELIM_UNEXPECTED", "unexpected closing delimiter")])
+              }
+            }
+          }
+          none ⇒ {
+            items = items ++ [SynTree.Leaf(tk)]
+            i += 1
+          }
+        }
+      }
+    }
+  }
+  match end_delim {
+    none    ⇒ Result.Ok((items, i, open_sp))
+    some(_) ⇒ Result.Err([diag_err(open_sp, "E_DELIM_UNCLOSED", "unclosed opening delimiter")])
+  }
+}
+
+def lex_read_syn_trees(file : String, toks : List[LexTok]) → Result[List[SynTree], List[Diag]] {
+  match lex_read_syn_group(toks, 0, none, span_zero(file)) {
+    Result.Err(ds)           ⇒ Result.Err(ds)
+    Result.Ok((trees, _, _)) ⇒ Result.Ok(trees)
+  }
+}
+
+; Flatten a SynTree back into its token sequence (used by form pattern matcher)
+def lex_flatten_syn_tree(tr : SynTree) → List[LexTok] {
+  match tr {
+    SynTree.Leaf(tk) ⇒ [tk]
+    SynTree.Group(dk, osp, csp, items) ⇒ {
+      let ob = match dk {
+        DelimKind.Paren         ⇒ [40]
+        DelimKind.Bracket       ⇒ [91]
+        DelimKind.Brace         ⇒ [123]
+        DelimKind.Angle         ⇒ [226, 159, 168]
+        DelimKind.Corner        ⇒ [226, 140, 156]
+        DelimKind.DoubleBracket ⇒ [226, 159, 166]
+      }
+      let cb = match dk {
+        DelimKind.Paren         ⇒ [41]
+        DelimKind.Bracket       ⇒ [93]
+        DelimKind.Brace         ⇒ [125]
+        DelimKind.Angle         ⇒ [226, 159, 169]
+        DelimKind.Corner        ⇒ [226, 140, 157]
+        DelimKind.DoubleBracket ⇒ [226, 159, 167]
+      }
+      var acc : List[LexTok] = [LexTok { kind := LexTokKind.Delim, text := ob, span := osp }]
+      for it in items {
+        acc = acc ++ lex_flatten_syn_tree(it)
+      }
+      acc = acc ++ [LexTok { kind := LexTokKind.Delim, text := cb, span := csp }]
+      acc
+    }
+  }
+}
