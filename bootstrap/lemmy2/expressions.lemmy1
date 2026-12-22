@@ -81,6 +81,7 @@ e:
       if (((%role == 3) | (%role == 5)) | (((%role == 8) | (%role == 9)) | ((%role == 11) | (%role == 19)))) { *%child_family = 1 }
       if ((%role == 3) & (%kind == 16)) { *%child_family = 7 }
       if (%role == 6) { *%child_family = 2 }
+      if ((%kind == 25) & (%role == 20)) { *%child_family = 16 }
       if (%role == 10) { *%child_family = 3 }
       if ((%kind == 24) & ((%role == 14) | (%role == 15))) { *%child_family = 1 }
       if (%bodies & ((%kind == 26) & (%role == 17))) { *%child_family = 8 }
@@ -544,18 +545,88 @@ e:
   return(0, 2)
 }
 
+; All component rule tables have the same spelling/length layout. Keep the
+; first column when grammar rules share an entry, as the standalone indexes do.
+fn @expression.rule_index(%names : ptr, %size : iptr, %entries : ptr) → () {
+e:
+  memset %entries, 0, 4096
+  slot %cursor : iptr = 0
+  while true {
+    %column = load iptr, %cursor
+    if (%column == %size) { return() }
+    %name = elemptr [1 × TermWord], %names, %column
+    %length_ptr = fieldptr TermWord, %name, 1
+    %length_byte = load i8, %length_ptr
+    %length = zext i8 %length_byte to iptr
+    %entry = call @grammar.find(%name, %length)
+    %address = ptradd %entries, %entry
+    %prior = load i8, %address
+    if (%prior == 0) {
+      let %encoded : iptr = (%column + 1)
+      %byte = trunc iptr %encoded to i8
+      store i8 %byte, %address
+    }
+    *%cursor = (%column + 1)
+  }
+}
+
 fn @expression.prepare(%count : iptr, %kinds : ptr, %spans : ptr, %text : ptr,
   %mates : ptr, %parents : ptr, %rows : ptr, %used : iptr,
   %term_scratch : ptr, %postfix_scratch : ptr, %atom_scratch : ptr) → () {
 e:
-  call @term.prepare(%count, %rows, %used, %term_scratch)
-  call @postfix.prepare(%count, %kinds, %spans, %text, %mates, %parents, %rows, %used, %postfix_scratch)
-  call @atom.prepare(%count, %rows, %used, %atom_scratch)
+  %terms = alloca [4096 × i8]
+  %postfixes = alloca [4096 × i8]
+  %atoms = alloca [4096 × i8]
+  %term_rules = addr @term.rules
+  %postfix_rules = addr @postfix.rules
+  %atom_rules = addr @atom.rules
+  call @expression.rule_index(%term_rules, 7, %terms)
+  call @expression.rule_index(%postfix_rules, 6, %postfixes)
+  call @expression.rule_index(%atom_rules, 13, %atoms)
+  let %term_words : iptr = ((%count + 1) * 11)
+  let %atom_words : iptr = ((%count + 1) * 17)
+  call @parse.clear_words(%term_scratch, %term_words)
+  call @parse.clear_words(%postfix_scratch, %term_words)
+  call @parse.clear_words(%atom_scratch, %atom_words)
+  ; Fill all three component indexes in one pass over the shared arena.
+  slot %cursor : iptr = 0
+  while true {
+    %id = load iptr, %cursor
+    if (%id == %used) { break }
+    *%cursor = (%id + 1)
+    %tag = call @parse.get(%rows, %id, 0)
+    if (%tag ≠ 1) { continue }
+    %entry = call @parse.get(%rows, %id, 1)
+    %begin = call @parse.get(%rows, %id, 2)
+    let %encoded : iptr = (%id + 1)
+    %term_address = ptradd %terms, %entry
+    %term_byte = load i8, %term_address
+    if (%term_byte ≠ 0) {
+      %term_column = zext i8 %term_byte to iptr
+      let %term_index : iptr = (%term_column - 1)
+      call @term.set(%term_scratch, %begin, %term_index, %encoded)
+    }
+    %postfix_address = ptradd %postfixes, %entry
+    %postfix_byte = load i8, %postfix_address
+    if (%postfix_byte ≠ 0) {
+      %postfix_column = zext i8 %postfix_byte to iptr
+      let %postfix_index : iptr = (%postfix_column - 1)
+      call @postfix.set(%postfix_scratch, %begin, %postfix_index, %encoded)
+    }
+    %atom_address = ptradd %atoms, %entry
+    %atom_byte = load i8, %atom_address
+    if (%atom_byte ≠ 0) {
+      %atom_column = zext i8 %atom_byte to iptr
+      let %atom_index : iptr = (%atom_column - 1)
+      call @atom.set(%atom_scratch, %begin, %atom_index, %encoded)
+    }
+  }
+  call @postfix.lists(%count, %kinds, %spans, %text, %mates, %parents, %rows, %postfix_scratch)
   return()
 }
 
 ; Families: term=1, postfix=2, atom=3, step=4, argument=5, juxtaposition=6,
-; aggregate_element=7. Node kinds/part roles for families 1..3 retain the
+; aggregate_element=7, match_arm=16. Node kinds/part roles for families 1..3 retain the
 ; existing component tags. Juxtaposition kinds: leaf=1, pure_quote=2,
 ; semantic_quote=3; roles: leaf=1, body=2. Argument role: value=1.
 ;
@@ -622,6 +693,9 @@ e:
   %root.first = 0
   %root.parts = 0
   slot %cursor : iptr = 0
+  slot %status : iptr = 0
+  slot %kind : iptr = 0
+  slot %stored : i1 = true
   while true {
     %id = load iptr, %cursor
     %node_count = load iptr, %node_countp
@@ -636,9 +710,9 @@ e:
     %initial_kind = load iptr, %kp
     %at = load iptr, %bp
     %last = load iptr, %ep
-    slot %status : iptr = 0
-    slot %kind : iptr = %initial_kind
-    slot %stored : i1 = true
+    *%status = 0
+    *%kind = %initial_kind
+    *%stored = true
     if (%family == 1) {
       %term_status, %term_kind, %term_n = call @term.build(%count, %kinds,
         %spans, %text, %mates, %index, %rows, %term_scratch, %at, %last, %components)
@@ -759,6 +833,12 @@ e:
         %spans, %text, %index, %rows, %atom_scratch, %output, %at, %last)
       *%status = %item_status
       *%kind = %item_kind
+    }
+    if (%family == 16) {
+      %arm_status = call @match_arm.build(%count, %kinds, %spans, %text,
+        %index, %rows, %term_scratch, %atom_scratch, %output, %at, %last, %bodies)
+      *%status = %arm_status
+      *%kind = 1
     }
     %okay = load i1, %stored
     if (!%okay) { return(1, 0, 0) }

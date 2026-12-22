@@ -92,6 +92,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_data_graph.demand \
 	lemmyi/check/bootstrap_lemmy2_files.demand \
 	lemmyi/check/bootstrap_lemmy2_file_graphs.demand \
+	lemmyi/check/bootstrap_lemmy2_match_arms.demand \
 	lemmyi/check/bootstrap_lemmy2_shells.demand \
 	lemmyi/check/bootstrap_lemmy2_branches.demand \
 	lemmyi/check/bootstrap_lemmy2_loops.demand \
@@ -472,7 +473,7 @@ build/lemmy2-terms.c: build/lemmy2-terms.core build/lemmy0-tables
 build/lemmy2-terms-quick: bootstrap/check/lemmy2-terms-budget.c bootstrap/check/cpu-budget.h build/lemmy2-terms.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lemmy2-terms-budget.c build/lemmyi_gen.o -o $@
 
-EXPRESSION_SRCS := $(TERM_SRCS) bootstrap/lemmy2/blocks.lemmy1 bootstrap/lemmy2/statements.lemmy1 bootstrap/lemmy2/postfix.lemmy1 bootstrap/lemmy2/atoms.lemmy1 bootstrap/lemmy2/definitions.lemmy1 bootstrap/lemmy2/data.lemmy1 bootstrap/lemmy2/expressions.lemmy1
+EXPRESSION_SRCS := $(TERM_SRCS) bootstrap/lemmy2/blocks.lemmy1 bootstrap/lemmy2/statements.lemmy1 bootstrap/lemmy2/postfix.lemmy1 bootstrap/lemmy2/atoms.lemmy1 bootstrap/lemmy2/definitions.lemmy1 bootstrap/lemmy2/data.lemmy1 bootstrap/lemmy2/expressions.lemmy1 bootstrap/lemmy2/match-arms.lemmy1
 
 build/lemmy2-expressions.core: $(EXPRESSION_SRCS) bootstrap/check/lemmy2-expressions.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 build/lemmy1
 	cat $(EXPRESSION_SRCS) bootstrap/check/lemmy2-expressions.lemmy1 bootstrap/check/lemmy2-stream.lemmy1 | ./build/lemmy1 > $@.tmp

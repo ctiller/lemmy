@@ -1151,7 +1151,7 @@ iterative node queue. Node IDs and edge offsets refer to caller-owned arrays;
 construction makes no external calls, heap allocations, or recursive calls.
 This is syntax assembly. It does not assign semantic operator grouping, bind
 names, elaborate types, or lower code. Patterns, parameters, quantified binders,
-signatures, match arms, handlers, bodies, and resource/lowering clauses retain
+signatures, handlers, block bodies, and resource/lowering clauses retain
 explicit opaque edges for those later passes.
 
 `@expression.prepare(count, kinds, spans, text, mates, parents, rows, used,
@@ -1191,6 +1191,7 @@ each resolved node are ordered, nonempty, disjoint, and bounded by its span.
 | 5 argument | Kinds 1 plain, 2 mut; role 1 value |
 | 6 juxtaposition | Kinds 1 leaf, 2 pure quote, 3 semantic quote; roles 1 leaf, 2 body |
 | 7 aggregate element | Kinds 1 plain, 2 aligned; roles 1 value, 2 alignment attribute |
+| 16 match arm | Kind 1 arm; roles 1 pattern (opaque), 2 body (term or block) |
 
 Call arguments check both optional-`mut` derivations; aggregate elements check
 both term-level and field-level alignment boundaries. The
@@ -1199,6 +1200,23 @@ both term-level and field-level alignment boundaries. The
 record the unresolved contract choices. Juxtaposition leaves are constructed
 from their own grammar production, which need not create `.term_atom` calls
 for the same span. Quoted juxtaposition arguments link to their inner terms.
+
+`match-arms.lemmy1` connects each match arm to its ordered alternative-pattern
+spans and body. Completed grammar calls determine the boundaries; reusable
+term scratch counts complete alternatives before edges are written. Arm lists
+and postfix suffixes visit their own nesting level, skipping balanced-group
+interiors; an arm scans only its pattern prefix before querying its body. Distinct
+pattern lists or a body accepted as both block and term leave only that arm
+unresolved, preserving its siblings. See the
+[body ambiguity finding](../../docs/findings/match-arm-body-ambiguity.md).
+Caller workspace sizes are unchanged. Preparation fills all three component
+indexes in one arena pass using three fixed 4 KiB dispatch tables. The graph
+queue reuses its control slots across nodes; failed operator lookahead skips
+scratch clearing. Construction adds no heap allocation, external interaction,
+or recursive calls. The [match-arm demands](../../lemmyi/check/bootstrap_lemmy2_match_arms.demand)
+cover pattern punctuation, nested matches, term/block bodies, ambiguity,
+selected roots, capacity limits, file rebasing, and growth, including the
+96–256-level regression under the unchanged 100 ms CPU guard.
 
 The [expression demands](../../lemmyi/check/bootstrap_lemmy2_expressions.demand)
 observe exact graphs, links, opaque/unresolved components, selected roots,
@@ -1243,7 +1261,8 @@ parts point to blocks; `otherwise` points to a block or an else-if statement.
 A store's pointer points to a postfix node. Assignment places, binders,
 handlers, proofs, gates, and forms remain opaque. A `with` expression's body
 points to a block in body queries; standalone expression queries retain their
-previous opaque body edge. Match arms still await their own constructor.
+previous opaque body edge. Match arms likewise connect uniquely selected block
+bodies; standalone expression graphs keep those block edges opaque.
 
 Return statuses and output invalidation follow `@expression.build`. An
 ambiguous root returns 6 with zero counts; an ambiguous descendant remains a
