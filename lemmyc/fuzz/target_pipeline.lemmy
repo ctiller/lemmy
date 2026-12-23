@@ -1,0 +1,154 @@
+; Coverage-guided end-to-end fuzz target for the full lemmyc compilation pipeline:
+; lex -> parse -> forms -> check -> prover (+ kernel verification) ->
+; lower_core -> opt -> backend_x86_64 / backend_aarch64 / backend_spirv / backend_wgsl.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+
+include "../ir.lemmy"
+include "../opt.lemmy"
+include "../elf64.lemmy"
+include "../backend_x86_64.lemmy"
+include "../backend_aarch64.lemmy"
+include "../backend_spirv.lemmy"
+include "../backend_wgsl.lemmy"
+include "../evidence.lemmy"
+include "../kernel.lemmy"
+include "../ast.lemmy"
+include "../lex.lemmy"
+include "../io.lemmy"
+include "../parse.lemmy"
+include "../forms.lemmy"
+include "../check.lemmy"
+include "../prover.lemmy"
+include "../runtime_core.lemmy"
+include "../lower_core.lemmy"
+include "../cli.lemmy"
+
+def fuzz_pipe_check_elf(bs : List[Nat]) → Bool {
+  if bs.length < 64 {
+    return false
+  }
+  bs[0] == 127 ∧ bs[1] == 69 ∧ bs[2] == 76 ∧ bs[3] == 70
+}
+
+def fuzz_pipe_check_spv(bs : List[Nat]) → Bool {
+  if bs.length < 20 ∨ (bs.length mod 4 ≠ 0) {
+    return false
+  }
+  bs[0] == 3 ∧ bs[1] == 2 ∧ bs[2] == 35 ∧ bs[3] == 7
+}
+
+def fuzz_pipe_select_opt(sel : Nat) → OptLevel {
+  let m = sel mod 3
+  if m == 0 then OptLevel.O0
+  else if m == 1 then OptLevel.O1
+  else OptLevel.O2
+}
+
+def fuzz_target(data : List[Nat]) → Int {
+  if data.length == 0 ∨ data.length > 8192 {
+    return 0
+  }
+  let src = String.fromBytes(data)
+
+  ; 1. Lex + Parse
+  let af = match parse_file("fuzz_pipe.lemmy", src) {
+    Result.Err(_) ⇒ return 0
+    Result.Ok(f)  ⇒ f
+  }
+
+  ; 2. Hygienic form expansion
+  let efs = match frm_expand_files([af]) {
+    Result.Err(_)      ⇒ return 0
+    Result.Ok((fs, _)) ⇒ fs
+  }
+
+  ; Deterministic target/opt selector derived from input bytes
+  let sel = (data.length + data[0] + data[data.length - 1]) mod 12
+  let opt_lvl = fuzz_pipe_select_opt(sel)
+
+  ; 3. 64-bit CPU path: check -> prover -> kernel verify -> lower_core -> opt -> x86_64 & aarch64
+  var try_gpu : Bool = true
+  match chk_program_for_target(efs, 64, false) {
+    Result.Err(_) ⇒ { }
+    Result.Ok(cp64) ⇒ {
+      match prv_verify_program(cp64, cli_deny_none()) {
+        Result.Err(_) ⇒ { }
+        Result.Ok(rep) ⇒ {
+          ; Any compiler-generated CIC/Fuzz evidence MUST pass lemmyk!
+          for blob in rep.evidence_blobs {
+            match kernel_verify_bytes(blob.bytes, some(blob.stmt_hash)) {
+              KernelVerifyResult.KErr(_, _) ⇒ return 1
+              KernelVerifyResult.KOk(_)     ⇒ { }
+            }
+          }
+          let x86_opts = { default_build_opts(Target.X86_64) with opt := opt_lvl }
+          match low_program_to_core_opts(cp64, rep.obl_states, x86_opts, compile_module, false) {
+            Result.Err(_) ⇒ { }
+            Result.Ok(lr) ⇒ {
+              if lr.module.prog.fns.length > 32 {
+                try_gpu = false
+              }
+              ; Compile for x86_64
+              match compile_module(lr.module, x86_opts) {
+                CompileResult.Err(_) ⇒ { }
+                CompileResult.Ok(bs, _) ⇒ {
+                  if ¬fuzz_pipe_check_elf(bs) {
+                    return 2
+                  }
+                }
+              }
+              ; Compile for aarch64
+              let a64_opts = { default_build_opts(Target.Aarch64) with opt := opt_lvl }
+              match compile_module(lr.module, a64_opts) {
+                CompileResult.Err(_) ⇒ { }
+                CompileResult.Ok(bs, _) ⇒ {
+                  if ¬fuzz_pipe_check_elf(bs) {
+                    return 3
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ; 4. 32-bit GPU path: check -> prover -> lower_core -> opt -> spirv & wgsl
+  if try_gpu {
+    match chk_program_for_target(efs, 32, true) {
+      Result.Err(_) ⇒ { }
+      Result.Ok(cp32) ⇒ {
+        match prv_verify_program(cp32, cli_deny_none()) {
+          Result.Err(_) ⇒ { }
+          Result.Ok(rep32) ⇒ {
+            let spv_opts = { default_build_opts(Target.SpirV) with opt := opt_lvl }
+            match low_program_to_core_opts(cp32, rep32.obl_states, spv_opts, compile_module, false) {
+              Result.Err(_) ⇒ { }
+              Result.Ok(lr32) ⇒ {
+                match compile_module(lr32.module, spv_opts) {
+                  CompileResult.Err(_) ⇒ { }
+                  CompileResult.Ok(bs, _) ⇒ {
+                    if ¬fuzz_pipe_check_spv(bs) {
+                      return 4
+                    }
+                  }
+                }
+                let wgsl_opts = { default_build_opts(Target.Wgsl) with opt := opt_lvl }
+                match compile_module(lr32.module, wgsl_opts) {
+                  CompileResult.Err(_) ⇒ { }
+                  CompileResult.Ok(bs, _) ⇒ {
+                    if bs.length == 0 {
+                      return 5
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  0
+}

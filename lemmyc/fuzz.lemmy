@@ -1,0 +1,1885 @@
+; Native coverage-guided mutation fuzzer engine for Lemmy.
+; Zero external fuzzing libraries, zero LLVM, zero libc.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+; Expects lemmyc/evidence.lemmy definitions (`ev_sha256`, `ev_bytes_to_hex`) in scope.
+
+; ============================================================================
+; 1. Core Data Structures & Configuration
+; ============================================================================
+
+type FuzzConfig {
+  target_name   : String
+  corpus_dir    : String
+  crashes_dir   : String
+  seed_dirs     : List[String]
+  max_runs      : Nat
+  max_time_sec  : Nat
+  seed          : Nat
+  timeout_ms    : Nat
+  max_len       : Nat
+  dict_name     : String
+  custom_tokens : List[List[Nat]]
+  fork_mode     : Bool
+  replay_only   : Bool
+  stop_on_crash : Bool
+  quiet         : Bool
+}
+
+type FuzzCorpusEntry {
+  id          : Nat
+  data        : List[Nat]
+  hash16      : String
+  edges       : Nat
+  new_buckets : Nat
+  exec_us     : Nat
+  fuzz_count  : Nat
+  from_seed   : Bool
+}
+
+type FuzzCovDelta {
+  edges_hit   : Nat
+  new_edges   : Nat
+  new_buckets : Nat
+}
+
+type FuzzExecResult {
+  ; status: 0 = ok, 1 = crash by signal, 2 = crash by nonzero exit/return, 3 = timeout
+  status      : Nat
+  sig_or_code : Nat
+  exec_us     : Nat
+}
+
+type FuzzStats {
+  execs          : Nat
+  corpus_count   : Nat
+  seeds_loaded   : Nat
+  new_from_fuzz  : Nat
+  unique_edges   : Nat
+  unique_buckets : Nat
+  crashes        : Nat
+  timeouts       : Nat
+  elapsed_ms     : Nat
+  seed           : Nat
+}
+
+type FuzzRng {
+  s_lo : Nat
+  s_hi : Nat
+}
+
+type FuzzEngineState {
+  cfg            : FuzzConfig
+  rng            : FuzzRng
+  trace_ptr      : Int
+  virgin_ptr     : Int
+  trash_ptr      : Int
+  work_ptr       : Int
+  tmp_ptr        : Int
+  work_cap       : Nat
+  dict           : List[List[Nat]]
+  corpus         : List[FuzzCorpusEntry]
+  seen_hashes    : Set[String]
+  seen_crashes   : Set[String]
+  next_seq       : Nat
+  execs          : Nat
+  seeds_loaded   : Nat
+  new_from_fuzz  : Nat
+  unique_edges   : Nat
+  unique_buckets : Nat
+  crashes        : Nat
+  timeouts       : Nat
+  total_len      : Nat
+  total_us       : Nat
+  start_ns       : Nat
+  last_print_ns  : Nat
+  saved_dirs_ok  : Bool
+}
+
+def fuzz_default_config(target_name : String) → FuzzConfig {
+  FuzzConfig {
+    target_name   := target_name,
+    corpus_dir    := "build/fuzz/" ++ target_name ++ "/corpus",
+    crashes_dir   := "build/fuzz/" ++ target_name ++ "/crashes",
+    seed_dirs     := [],
+    max_runs      := 10000,
+    max_time_sec  := 0,
+    seed          := 1,
+    timeout_ms    := 1000,
+    max_len       := 4096,
+    dict_name     := "none",
+    custom_tokens := [],
+    fork_mode     := true,
+    replay_only   := false,
+    stop_on_crash := false,
+    quiet         := false
+  }
+}
+
+; ============================================================================
+; 2. Standalone String, Number, Path & Hashing Utilities
+; ============================================================================
+
+def fuzz_min_nat(a : Nat, b : Nat) → Nat {
+  if a ≤ b then a else b
+}
+
+def fuzz_max_nat(a : Nat, b : Nat) → Nat {
+  if a ≥ b then a else b
+}
+
+def fuzz_nat_to_str(n : Nat) → String {
+  if n == 0 {
+    return "0"
+  }
+  var cur : Nat = n
+  var rev : List[Nat] = []
+  var done : Bool = false
+  for _ in 0 .. 32 {
+    if ¬done {
+      if cur == 0 {
+        done = true
+      } else {
+        rev = rev ++ [48 + (cur mod 10)]
+        cur = cur / 10
+      }
+    }
+  }
+  var out : List[Nat] = []
+  for k in 0 .. rev.length {
+    out = out ++ [rev[(rev.length - 1) - k]]
+  }
+  String.fromBytes(out)
+}
+
+def fuzz_pad_nat6(n : Nat) → String {
+  let s = fuzz_nat_to_str(n)
+  let bs = String.toBytes(s)
+  if bs.length ≥ 6 {
+    return s
+  }
+  var pad : List[Nat] = []
+  let need = 6 - bs.length
+  for _ in 0 .. need {
+    pad = pad ++ [48]
+  }
+  String.fromBytes(pad ++ bs)
+}
+
+def fuzz_parse_nat(s : String) → Option[Nat] {
+  let bs = String.toBytes(s)
+  if bs.length == 0 {
+    return none
+  }
+  var acc : Nat = 0
+  for i in 0 .. bs.length {
+    let b = bs[i]
+    if b < 48 ∨ b > 57 {
+      return none
+    }
+    acc = acc * 10 + (b - 48)
+  }
+  some(acc)
+}
+
+def fuzz_has_prefix(s : String, pref : String) → Bool {
+  let sb = String.toBytes(s)
+  let pb = String.toBytes(pref)
+  if sb.length < pb.length {
+    return false
+  }
+  for i in 0 .. pb.length {
+    if sb[i] ≠ pb[i] {
+      return false
+    }
+  }
+  true
+}
+
+def fuzz_strip_prefix(s : String, pref : String) → Option[String] {
+  if ¬fuzz_has_prefix(s, pref) {
+    return none
+  }
+  let sb = String.toBytes(s)
+  let pb = String.toBytes(pref)
+  some(String.fromBytes(sb.slice(pb.length, sb.length)))
+}
+
+def fuzz_join_path(dir : String, name : String) → String {
+  let db = String.toBytes(dir)
+  if db.length == 0 ∨ dir == "." {
+    return name
+  }
+  if db[db.length - 1] == 47 {
+    return dir ++ name
+  }
+  dir ++ "/" ++ name
+}
+
+def fuzz_mkdir_p(path : String) → Unit {
+  let bs = String.toBytes(path)
+  if bs.length == 0 {
+    return ()
+  }
+  var i : Nat = 0
+  for _ in 0 .. bs.length {
+    if i < bs.length {
+      if bs[i] == 47 ∧ i > 0 {
+        let sub = String.fromBytes(bs.slice(0, i))
+        let _ = fs_mkdir(sub)
+      }
+      i = i + 1
+    }
+  }
+  let _ = fs_mkdir(path)
+  ()
+}
+
+def fuzz_str_lt(a : String, b : String) → Bool {
+  let ab = String.toBytes(a)
+  let bb = String.toBytes(b)
+  let n = fuzz_min_nat(ab.length, bb.length)
+  for i in 0 .. n {
+    if ab[i] < bb[i] { return true }
+    if ab[i] > bb[i] { return false }
+  }
+  ab.length < bb.length
+}
+
+def fuzz_sort_strings(xs : List[String]) → List[String] {
+  ; Deterministic insertion sort (seed/corpus directory listings are typically small-to-medium)
+  var out : List[String] = []
+  for x in xs {
+    var inserted : Bool = false
+    var nxt : List[String] = []
+    for y in out {
+      if (¬inserted) ∧ fuzz_str_lt(x, y) {
+        nxt = nxt ++ [x]
+        inserted = true
+      }
+      nxt = nxt ++ [y]
+    }
+    if ¬inserted {
+      nxt = nxt ++ [x]
+    }
+    out = nxt
+  }
+  out
+}
+
+def fuzz_sha256_hex16(bs : List[Nat]) → String {
+  let digest = ev_sha256(bs)
+  ev_bytes_to_hex(digest.slice(0, 8))
+}
+
+def fuzz_clock_ns_nat() → Nat {
+  let t = clock_ns()
+  if t > 0 then Int.natAbs(t) else 0
+}
+
+def fuzz_elapsed_ms(start_ns : Nat, now_ns : Nat) → Nat {
+  if now_ns ≤ start_ns then 0 else (now_ns - start_ns) / 1000000
+}
+
+def fuzz_elapsed_us(start_ns : Nat, now_ns : Nat) → Nat {
+  if now_ns ≤ start_ns then 0 else (now_ns - start_ns) / 1000
+}
+
+; ============================================================================
+; 3. Exact SplitMix64 PRNG (Zero-Allocation Two-Limb 32-bit Implementation)
+; ============================================================================
+
+def fuzz_u32_mod() → Nat { 4294967296 }
+
+def fuzz_u64_add(a_lo : Nat, a_hi : Nat, b_lo : Nat, b_hi : Nat) → (Nat × Nat) {
+  let s_lo = a_lo + b_lo
+  let r_lo = s_lo mod 4294967296
+  let carry = s_lo / 4294967296
+  let r_hi = (a_hi + b_hi + carry) mod 4294967296
+  (r_lo, r_hi)
+}
+
+def fuzz_u64_mul(a_lo : Nat, a_hi : Nat, b_lo : Nat, b_hi : Nat) → (Nat × Nat) {
+  ; Every intermediate product is <= (2^32 - 1) * (2^16 - 1) < 2^48 < 2^62 (unboxed small int!)
+  let b0 = b_lo mod 65536
+  let b1 = b_lo / 65536
+  let p0 = a_lo * b0
+  let p1 = a_lo * b1
+  let lo0 = p0 mod 4294967296
+  let c0 = p0 / 4294967296
+  let lo1 = (p1 mod 65536) * 65536
+  let c1 = p1 / 65536
+  let lo_sum = lo0 + lo1
+  let r_lo = lo_sum mod 4294967296
+  let carry = c0 + c1 + (lo_sum / 4294967296)
+
+  let bh0 = b_hi mod 65536
+  let bh1 = b_hi / 65536
+  let ah0 = a_hi mod 65536
+  let ah1 = a_hi / 65536
+  let cross1 = ((a_lo * bh0) mod 4294967296) + (((a_lo mod 65536) * bh1) mod 65536) * 65536
+  let cross2 = ((b_lo * ah0) mod 4294967296) + (((b_lo mod 65536) * ah1) mod 65536) * 65536
+  let r_hi = (cross1 + cross2 + carry) mod 4294967296
+  (r_lo, r_hi)
+}
+
+def fuzz_u32_xor(a : Nat, b : Nat) → Nat {
+  Int.natAbs(Int.bxor(Int.ofNat(a mod 4294967296), Int.ofNat(b mod 4294967296)))
+}
+
+def fuzz_u8_and(a : Nat, b : Nat) → Nat {
+  Int.natAbs(Int.band(Int.ofNat(a mod 256), Int.ofNat(b mod 256)))
+}
+
+def fuzz_u8_xor(a : Nat, b : Nat) → Nat {
+  Int.natAbs(Int.bxor(Int.ofNat(a mod 256), Int.ofNat(b mod 256)))
+}
+
+def fuzz_rng_init(seed : Nat) → FuzzRng {
+  let lo = seed mod 4294967296
+  let hi = (seed / 4294967296) mod 4294967296
+  FuzzRng { s_lo := lo, s_hi := hi }
+}
+
+def fuzz_rng_next64(mut rng : FuzzRng) → (Nat × Nat) {
+  ; state += 0x9E3779B97F4A7C15 (hi=2654435769, lo=2135587861)
+  let (n_lo, n_hi) = fuzz_u64_add(rng.s_lo, rng.s_hi, 2135587861, 2654435769)
+  rng.s_lo = n_lo
+  rng.s_hi = n_hi
+  ; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9 (hi=3210233709, lo=484763065)
+  let sh30_lo = (n_lo / 1073741824) + ((n_hi mod 1073741824) * 4)
+  let sh30_hi = n_hi / 1073741824
+  let x1_lo = fuzz_u32_xor(n_lo, sh30_lo)
+  let x1_hi = fuzz_u32_xor(n_hi, sh30_hi)
+  let (m1_lo, m1_hi) = fuzz_u64_mul(x1_lo, x1_hi, 484763065, 3210233709)
+  ; z = (z ^ (z >> 27)) * 0x94D049BB133111EB (hi=2496678331, lo=321982955)
+  let sh27_lo = (m1_lo / 134217728) + ((m1_hi mod 134217728) * 32)
+  let sh27_hi = m1_hi / 134217728
+  let x2_lo = fuzz_u32_xor(m1_lo, sh27_lo)
+  let x2_hi = fuzz_u32_xor(m1_hi, sh27_hi)
+  let (m2_lo, m2_hi) = fuzz_u64_mul(x2_lo, x2_hi, 321982955, 2496678331)
+  ; z = z ^ (z >> 31)
+  let sh31_lo = (m2_lo / 2147483648) + ((m2_hi mod 2147483648) * 2)
+  let sh31_hi = m2_hi / 2147483648
+  (fuzz_u32_xor(m2_lo, sh31_lo), fuzz_u32_xor(m2_hi, sh31_hi))
+}
+
+def fuzz_rng_u32(mut rng : FuzzRng) → Nat {
+  let (lo, _) = fuzz_rng_next64(mut rng)
+  lo
+}
+
+def fuzz_rng_below(mut rng : FuzzRng, bound : Nat) → Nat {
+  if bound ≤ 1 {
+    return 0
+  }
+  fuzz_rng_u32(mut rng) mod bound
+}
+
+def fuzz_rng_range(mut rng : FuzzRng, lo : Nat, hi : Nat) → Nat {
+  if hi ≤ lo {
+    return lo
+  }
+  lo + fuzz_rng_below(mut rng, (hi - lo) + 1)
+}
+
+def fuzz_rng_byte(mut rng : FuzzRng) → Nat {
+  fuzz_rng_u32(mut rng) mod 256
+}
+
+def fuzz_pow2_small(k : Nat) → Nat {
+  if k == 0 then 1
+  else if k == 1 then 2
+  else if k == 2 then 4
+  else if k == 3 then 8
+  else if k == 4 then 16
+  else if k == 5 then 32
+  else if k == 6 then 64
+  else if k == 7 then 128
+  else 256
+}
+
+; ============================================================================
+; 4. AFL-Style Hit-Count Bucketing & 64 KiB Coverage Map Classification
+; ============================================================================
+
+def fuzz_cov_map_bytes() → Nat { 65536 }
+
+def fuzz_hit_bucket(cnt : Nat) → Nat {
+  if cnt == 0 then 0
+  else if cnt == 1 then 1
+  else if cnt == 2 then 2
+  else if cnt == 3 then 4
+  else if cnt ≤ 7 then 8
+  else if cnt ≤ 15 then 16
+  else if cnt ≤ 31 then 32
+  else if cnt ≤ 127 then 64
+  else 128
+}
+
+def fuzz_virgin_init(virgin_ptr : Int) → Unit {
+  for i in 0 .. 65536 {
+    mem_store_u8(virgin_ptr + Int.ofNat(i), 255)
+  }
+  ()
+}
+
+def fuzz_classify_coverage(trace_ptr : Int, virgin_ptr : Int, commit : Bool) → FuzzCovDelta {
+  var edges_hit : Nat = 0
+  var new_edges : Nat = 0
+  var new_buckets : Nat = 0
+  ; AFL fast-path: scan 65536 bytes as 8192 qwords, skipping all-zero qwords in one check!
+  for w in 0 .. 8192 {
+    let off = Int.ofNat(w * 8)
+    let q = mem_load_u64(trace_ptr + off)
+    if q ≠ 0 {
+      for b in 0 .. 8 {
+        let addr_off = off + Int.ofNat(b)
+        let cnt_i = mem_load_u8(trace_ptr + addr_off)
+        if cnt_i > 0 {
+          let cnt = Int.natAbs(cnt_i)
+          edges_hit = edges_hit + 1
+          let bucket = fuzz_hit_bucket(cnt)
+          let v_i = mem_load_u8(virgin_ptr + addr_off)
+          let v = Int.natAbs(v_i) mod 256
+          if fuzz_u8_and(v, bucket) ≠ 0 {
+            if v == 255 {
+              new_edges = new_edges + 1
+            }
+            new_buckets = new_buckets + 1
+            if commit {
+              let nv = fuzz_u8_and(v, 255 - bucket)
+              mem_store_u8(virgin_ptr + addr_off, Int.ofNat(nv))
+            }
+          }
+        }
+      }
+    }
+  }
+  FuzzCovDelta {
+    edges_hit   := edges_hit,
+    new_edges   := new_edges,
+    new_buckets := new_buckets
+  }
+}
+
+def fuzz_trace_sig(trace_ptr : Int) → Nat {
+  ; Fast 32-bit FNV-1a hash of active (edge_idx, hit_bucket) pairs in trace_ptr
+  var h : Nat = 2166136261
+  for w in 0 .. 8192 {
+    let off = Int.ofNat(w * 8)
+    let q = mem_load_u64(trace_ptr + off)
+    if q ≠ 0 {
+      for b in 0 .. 8 {
+        let idx = w * 8 + b
+        let cnt_i = mem_load_u8(trace_ptr + Int.ofNat(idx))
+        if cnt_i > 0 {
+          let bkt = fuzz_hit_bucket(Int.natAbs(cnt_i))
+          let mix = (idx * 257 + bkt) mod 4294967296
+          h = (fuzz_u32_xor(h, mix) * 16777619) mod 4294967296
+        }
+      }
+    }
+  }
+  h
+}
+
+; ============================================================================
+; 5. Built-in Dictionaries (Lemmy Compiler Syntax & LMEV v1 Proof Format)
+; ============================================================================
+
+def fuzz_dict_lemmy() → List[List[Nat]] {
+  let strs : List[String] = [
+    "fn ", "def ", "shell ", "type ", "enum ", "form ", "theorem ", "demand ",
+    "capability ", "handler ", "tcb ", "extern ", "export ", "global ", "include ",
+    "lower ", "handle ", "meets ", "requires ", "ensures ", "decreases ", "inv ",
+    "by { ", "auto", "sorry", "entry:\n", "ret(", "br ", "jmp ", "become ",
+    "alloca ", "load ", "store ", "add ", "sub ", "mul ", "udiv ", "sdiv ",
+    "icmp ", "fhw.add ", "fhw.mul ", "fhw.cmp ", "call ", "select ", "bitcast ", "trap", "unreachable",
+    "i1", "i8", "i16", "i32", "i64", "i128", "iptr", "f32", "f64", "ptr",
+    "Nat", "Int", "Bool", "Unit", "List", "String", "Option", "Result", "Map", "Set",
+    "SpirV", "Wgsl", "X86_64", "Aarch64", "safe", "verified_codegen",
+    "→", "⇒", "⚠️", "🎲", "⚓", "∀", "∃", "∧", "∨", "¬", "≠", "≤", "≥",
+    " @", " %", " := ", " == ", " {\n  ", "\n}\n", "let ", "var ", "match ", "if ", "for "
+  ]
+  var out : List[List[Nat]] = []
+  for s in strs {
+    out = out ++ [String.toBytes(s)]
+  }
+  out
+}
+
+def fuzz_dict_lmev() → List[List[Nat]] {
+  var out : List[List[Nat]] = [
+    [76, 77, 69, 86],
+    [76, 77, 69, 86, 1, 1, 0, 0],
+    [76, 77, 69, 86, 1, 2, 0, 0],
+    [0, 0, 0, 0],
+    [1, 0, 0, 0],
+    [2, 0, 0, 0],
+    [3, 0, 0, 0],
+    [4, 0, 0, 0],
+    [255, 255, 255, 255]
+  ]
+  let strs : List[String] = [
+    "LMEV", "LMSTMTv1", "LME0", "LME2", "LME3", "LME4", "LME5", "LME6",
+    "LML0", "LML1", "LML2", "LML3", "LML4", "Prop", "Type", "Nat", "Eq",
+    "True", "False", "And", "Or", "Quot", "lemmy.gen.Arbitrary.v1"
+  ]
+  for s in strs {
+    out = out ++ [String.toBytes(s)]
+  }
+  out
+}
+
+def fuzz_build_dict(dict_name : String, custom : List[List[Nat]]) → List[List[Nat]] {
+  var base : List[List[Nat]] =
+    if dict_name == "lemmy" then fuzz_dict_lemmy()
+    else if dict_name == "lmev" then fuzz_dict_lmev()
+    else []
+  for tok in custom {
+    if tok.length > 0 {
+      base = base ++ [tok]
+    }
+  }
+  base
+}
+
+; ============================================================================
+; 6. Rich Raw-Buffer In-Place Mutation Engine
+; ============================================================================
+
+def fuzz_interesting_8() → List[Nat] {
+  [0, 1, 16, 32, 64, 127, 128, 255]
+}
+
+def fuzz_interesting_16() → List[Nat] {
+  [0, 1, 16, 32, 64, 127, 128, 255, 256, 32767, 32768, 65535]
+}
+
+def fuzz_interesting_32() → List[Nat] {
+  [0, 1, 16, 32, 64, 127, 128, 255, 256, 32767, 32768, 65535, 2147483647, 2147483648, 4294967295]
+}
+
+def fuzz_buf_get(buf : Int, idx : Nat) → Nat {
+  Int.natAbs(mem_load_u8(buf + Int.ofNat(idx))) mod 256
+}
+
+def fuzz_buf_set(buf : Int, idx : Nat, v : Nat) → Unit {
+  mem_store_u8(buf + Int.ofNat(idx), Int.ofNat(v mod 256))
+}
+
+def fuzz_buf_read_u16(buf : Int, pos : Nat, be : Bool) → Nat {
+  let b0 = fuzz_buf_get(buf, pos)
+  let b1 = fuzz_buf_get(buf, pos + 1)
+  if be then b0 * 256 + b1 else b0 + b1 * 256
+}
+
+def fuzz_buf_write_u16(buf : Int, pos : Nat, v : Nat, be : Bool) → Unit {
+  let lo = v mod 256
+  let hi = (v / 256) mod 256
+  if be {
+    fuzz_buf_set(buf, pos, hi)
+    fuzz_buf_set(buf, pos + 1, lo)
+  } else {
+    fuzz_buf_set(buf, pos, lo)
+    fuzz_buf_set(buf, pos + 1, hi)
+  }
+}
+
+def fuzz_buf_read_u32(buf : Int, pos : Nat, be : Bool) → Nat {
+  let b0 = fuzz_buf_get(buf, pos)
+  let b1 = fuzz_buf_get(buf, pos + 1)
+  let b2 = fuzz_buf_get(buf, pos + 2)
+  let b3 = fuzz_buf_get(buf, pos + 3)
+  if be then b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+  else b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+def fuzz_buf_write_u32(buf : Int, pos : Nat, v : Nat, be : Bool) → Unit {
+  let b0 = v mod 256
+  let b1 = (v / 256) mod 256
+  let b2 = (v / 65536) mod 256
+  let b3 = (v / 16777216) mod 256
+  if be {
+    fuzz_buf_set(buf, pos, b3)
+    fuzz_buf_set(buf, pos + 1, b2)
+    fuzz_buf_set(buf, pos + 2, b1)
+    fuzz_buf_set(buf, pos + 3, b0)
+  } else {
+    fuzz_buf_set(buf, pos, b0)
+    fuzz_buf_set(buf, pos + 1, b1)
+    fuzz_buf_set(buf, pos + 2, b2)
+    fuzz_buf_set(buf, pos + 3, b3)
+  }
+}
+
+def fuzz_choose_block_len(mut rng : FuzzRng, limit : Nat) → Nat {
+  if limit ≤ 1 {
+    return 1
+  }
+  let tier = fuzz_rng_below(mut rng, 10)
+  let cap = if tier < 6 then fuzz_min_nat(limit, 8)
+            else if tier < 9 then fuzz_min_nat(limit, 32)
+            else fuzz_min_nat(limit, 128)
+  1 + fuzz_rng_below(mut rng, cap)
+}
+
+def fuzz_rand_printable(mut rng : FuzzRng) → Nat {
+  let r = fuzz_rng_below(mut rng, 96)
+  if r == 95 then 10 else 32 + r
+}
+
+def fuzz_mut_flip_bits(buf : Int, len : Nat, width : Nat, mut rng : FuzzRng) → Unit {
+  if len == 0 {
+    return ()
+  }
+  let pos = fuzz_rng_below(mut rng, len)
+  let bit = fuzz_rng_below(mut rng, 8)
+  for k in 0 .. width {
+    let total_bit = bit + k
+    let bpos = pos + (total_bit / 8)
+    let bbit = total_bit mod 8
+    if bpos < len {
+      let cur = fuzz_buf_get(buf, bpos)
+      fuzz_buf_set(buf, bpos, fuzz_u8_xor(cur, fuzz_pow2_small(bbit)))
+    }
+  }
+}
+
+def fuzz_mut_flip_bytes(buf : Int, len : Nat, width : Nat, mut rng : FuzzRng) → Unit {
+  if len < width {
+    return ()
+  }
+  let pos = fuzz_rng_below(mut rng, (len - width) + 1)
+  for k in 0 .. width {
+    let cur = fuzz_buf_get(buf, pos + k)
+    fuzz_buf_set(buf, pos + k, 255 - cur)
+  }
+}
+
+def fuzz_mut_arith8(buf : Int, len : Nat, mut rng : FuzzRng) → Unit {
+  if len == 0 { return () }
+  let pos = fuzz_rng_below(mut rng, len)
+  let delta = 1 + fuzz_rng_below(mut rng, 35)
+  let cur = fuzz_buf_get(buf, pos)
+  let add_dir = fuzz_rng_below(mut rng, 2) == 0
+  let nv = if add_dir then (cur + delta) mod 256 else (cur + 256 - delta) mod 256
+  fuzz_buf_set(buf, pos, nv)
+}
+
+def fuzz_mut_arith16(buf : Int, len : Nat, mut rng : FuzzRng) → Unit {
+  if len < 2 { return () }
+  let pos = fuzz_rng_below(mut rng, len - 1)
+  let be = fuzz_rng_below(mut rng, 2) == 1
+  let delta = 1 + fuzz_rng_below(mut rng, 35)
+  let cur = fuzz_buf_read_u16(buf, pos, be)
+  let add_dir = fuzz_rng_below(mut rng, 2) == 0
+  let nv = if add_dir then (cur + delta) mod 65536 else (cur + 65536 - delta) mod 65536
+  fuzz_buf_write_u16(buf, pos, nv, be)
+}
+
+def fuzz_mut_arith32(buf : Int, len : Nat, mut rng : FuzzRng) → Unit {
+  if len < 4 { return () }
+  let pos = fuzz_rng_below(mut rng, len - 3)
+  let be = fuzz_rng_below(mut rng, 2) == 1
+  let delta = 1 + fuzz_rng_below(mut rng, 35)
+  let cur = fuzz_buf_read_u32(buf, pos, be)
+  let add_dir = fuzz_rng_below(mut rng, 2) == 0
+  let nv = if add_dir then (cur + delta) mod 4294967296 else (cur + 4294967296 - delta) mod 4294967296
+  fuzz_buf_write_u32(buf, pos, nv, be)
+}
+
+def fuzz_mut_interesting8(buf : Int, len : Nat, mut rng : FuzzRng) → Unit {
+  if len == 0 { return () }
+  let vals = fuzz_interesting_8()
+  let pos = fuzz_rng_below(mut rng, len)
+  let v = vals[fuzz_rng_below(mut rng, vals.length)]
+  fuzz_buf_set(buf, pos, v)
+}
+
+def fuzz_mut_interesting16(buf : Int, len : Nat, mut rng : FuzzRng) → Unit {
+  if len < 2 { return () }
+  let vals = fuzz_interesting_16()
+  let pos = fuzz_rng_below(mut rng, len - 1)
+  let be = fuzz_rng_below(mut rng, 2) == 1
+  let v = vals[fuzz_rng_below(mut rng, vals.length)]
+  fuzz_buf_write_u16(buf, pos, v, be)
+}
+
+def fuzz_mut_interesting32(buf : Int, len : Nat, mut rng : FuzzRng) → Unit {
+  if len < 4 { return () }
+  let pos = fuzz_rng_below(mut rng, len - 3)
+  let vals = fuzz_interesting_32()
+  let be = fuzz_rng_below(mut rng, 2) == 1
+  let v = vals[fuzz_rng_below(mut rng, vals.length)]
+  fuzz_buf_write_u32(buf, pos, v, be)
+}
+
+def fuzz_mut_block_delete(buf : Int, len : Nat, mut rng : FuzzRng) → Nat {
+  if len ≤ 1 { return len }
+  let del_len = fuzz_choose_block_len(mut rng, len - 1)
+  let pos = fuzz_rng_below(mut rng, (len - del_len) + 1)
+  let tail = len - (pos + del_len)
+  for i in 0 .. tail {
+    fuzz_buf_set(buf, pos + i, fuzz_buf_get(buf, pos + del_len + i))
+  }
+  len - del_len
+}
+
+def fuzz_mut_block_insert(buf : Int, len : Nat, max_len : Nat, repeated : Bool, mut rng : FuzzRng) → Nat {
+  if len ≥ max_len { return len }
+  let avail = max_len - len
+  let ins_len = fuzz_choose_block_len(mut rng, avail)
+  let pos = fuzz_rng_below(mut rng, len + 1)
+  ; Shift [pos .. len) right by ins_len from back to front
+  let tail = len - pos
+  for k in 0 .. tail {
+    let src_i = (len - 1) - k
+    fuzz_buf_set(buf, src_i + ins_len, fuzz_buf_get(buf, src_i))
+  }
+  if repeated {
+    let b = fuzz_rng_byte(mut rng)
+    for i in 0 .. ins_len {
+      fuzz_buf_set(buf, pos + i, b)
+    }
+  } else {
+    for i in 0 .. ins_len {
+      fuzz_buf_set(buf, pos + i, fuzz_rng_byte(mut rng))
+    }
+  }
+  len + ins_len
+}
+
+def fuzz_mut_block_overwrite(buf : Int, len : Nat, repeated : Bool, mut rng : FuzzRng) → Unit {
+  if len == 0 { return () }
+  let ov_len = fuzz_choose_block_len(mut rng, len)
+  let pos = fuzz_rng_below(mut rng, (len - ov_len) + 1)
+  if repeated {
+    let b = fuzz_rng_byte(mut rng)
+    for i in 0 .. ov_len {
+      fuzz_buf_set(buf, pos + i, b)
+    }
+  } else {
+    for i in 0 .. ov_len {
+      fuzz_buf_set(buf, pos + i, fuzz_rng_byte(mut rng))
+    }
+  }
+}
+
+def fuzz_mut_clone_block(buf : Int, tmp : Int, len : Nat, max_len : Nat, do_insert : Bool, mut rng : FuzzRng) → Nat {
+  if len == 0 { return len }
+  let clen_cap = if do_insert then fuzz_min_nat(len, max_len - len) else len
+  if clen_cap == 0 { return len }
+  let clen = fuzz_choose_block_len(mut rng, clen_cap)
+  let src = fuzz_rng_below(mut rng, (len - clen) + 1)
+  for i in 0 .. clen {
+    fuzz_buf_set(tmp, i, fuzz_buf_get(buf, src + i))
+  }
+  if do_insert {
+    let dst = fuzz_rng_below(mut rng, len + 1)
+    let tail = len - dst
+    for k in 0 .. tail {
+      let si = (len - 1) - k
+      fuzz_buf_set(buf, si + clen, fuzz_buf_get(buf, si))
+    }
+    for i in 0 .. clen {
+      fuzz_buf_set(buf, dst + i, fuzz_buf_get(tmp, i))
+    }
+    len + clen
+  } else {
+    let dst = fuzz_rng_below(mut rng, (len - clen) + 1)
+    for i in 0 .. clen {
+      fuzz_buf_set(buf, dst + i, fuzz_buf_get(tmp, i))
+    }
+    len
+  }
+}
+
+def fuzz_mut_extend(buf : Int, len : Nat, max_len : Nat, mut rng : FuzzRng) → Nat {
+  if len ≥ max_len { return len }
+  let avail = max_len - len
+  let add_n = if fuzz_rng_below(mut rng, 2) == 0 then 1
+              else 1 + fuzz_rng_below(mut rng, fuzz_min_nat(avail, 16))
+  let ascii_bias = fuzz_rng_below(mut rng, 2) == 0
+  for i in 0 .. add_n {
+    let b = if ascii_bias then fuzz_rand_printable(mut rng) else fuzz_rng_byte(mut rng)
+    fuzz_buf_set(buf, len + i, b)
+  }
+  len + add_n
+}
+
+def fuzz_mut_truncate(len : Nat, mut rng : FuzzRng) → Nat {
+  if len ≤ 1 { return len }
+  1 + fuzz_rng_below(mut rng, len - 1)
+}
+
+def fuzz_mut_dict_op(
+  buf       : Int,
+  len       : Nat,
+  max_len   : Nat,
+  dict      : List[List[Nat]],
+  do_insert : Bool,
+  mut rng   : FuzzRng
+) → Nat {
+  if dict.length == 0 { return len }
+  let tok = dict[fuzz_rng_below(mut rng, dict.length)]
+  let tlen = tok.length
+  if tlen == 0 ∨ tlen > max_len { return len }
+  if do_insert ∧ len + tlen ≤ max_len {
+    let pos = fuzz_rng_below(mut rng, len + 1)
+    let tail = len - pos
+    for k in 0 .. tail {
+      let si = (len - 1) - k
+      fuzz_buf_set(buf, si + tlen, fuzz_buf_get(buf, si))
+    }
+    for i in 0 .. tlen {
+      fuzz_buf_set(buf, pos + i, tok[i])
+    }
+    return len + tlen
+  }
+  ; Overwrite at pos (extending up to max_len if near end)
+  let max_pos = if len ≥ tlen then (len - tlen) + 1 else 1
+  let pos = fuzz_rng_below(mut rng, max_pos)
+  let end_pos = fuzz_min_nat(pos + tlen, max_len)
+  for i in 0 .. (end_pos - pos) {
+    fuzz_buf_set(buf, pos + i, tok[i])
+  }
+  fuzz_max_nat(len, end_pos)
+}
+
+def fuzz_apply_single_op(
+  buf     : Int,
+  tmp     : Int,
+  len_in  : Nat,
+  max_len : Nat,
+  dict    : List[List[Nat]],
+  mut rng : FuzzRng
+) → Nat {
+  var len : Nat = len_in
+  if len == 0 {
+    return fuzz_mut_extend(buf, 0, max_len, mut rng)
+  }
+  let op = fuzz_rng_below(mut rng, 26)
+  if op == 0 {
+    fuzz_mut_flip_bits(buf, len, 1, mut rng)
+  } else if op == 1 {
+    fuzz_mut_flip_bits(buf, len, 2, mut rng)
+  } else if op == 2 {
+    fuzz_mut_flip_bits(buf, len, 4, mut rng)
+  } else if op == 3 {
+    fuzz_mut_flip_bytes(buf, len, 1, mut rng)
+  } else if op == 4 {
+    fuzz_mut_flip_bytes(buf, len, 2, mut rng)
+  } else if op == 5 {
+    fuzz_mut_flip_bytes(buf, len, 4, mut rng)
+  } else if op == 6 {
+    fuzz_mut_arith8(buf, len, mut rng)
+  } else if op == 7 {
+    fuzz_mut_arith16(buf, len, mut rng)
+  } else if op == 8 {
+    fuzz_mut_arith32(buf, len, mut rng)
+  } else if op == 9 {
+    fuzz_mut_interesting8(buf, len, mut rng)
+  } else if op == 10 {
+    fuzz_mut_interesting16(buf, len, mut rng)
+  } else if op == 11 {
+    fuzz_mut_interesting32(buf, len, mut rng)
+  } else if op == 12 ∨ op == 13 {
+    let pos = fuzz_rng_below(mut rng, len)
+    fuzz_buf_set(buf, pos, fuzz_rng_byte(mut rng))
+  } else if op == 14 {
+    let pos = fuzz_rng_below(mut rng, len)
+    fuzz_buf_set(buf, pos, fuzz_rand_printable(mut rng))
+  } else if op == 15 {
+    len = fuzz_mut_block_delete(buf, len, mut rng)
+  } else if op == 16 {
+    len = fuzz_mut_block_insert(buf, len, max_len, false, mut rng)
+  } else if op == 17 {
+    len = fuzz_mut_block_insert(buf, len, max_len, true, mut rng)
+  } else if op == 18 {
+    fuzz_mut_block_overwrite(buf, len, false, mut rng)
+  } else if op == 19 {
+    fuzz_mut_block_overwrite(buf, len, true, mut rng)
+  } else if op == 20 {
+    len = fuzz_mut_clone_block(buf, tmp, len, max_len, false, mut rng)
+  } else if op == 21 {
+    len = fuzz_mut_clone_block(buf, tmp, len, max_len, true, mut rng)
+  } else if op == 22 {
+    len = fuzz_mut_extend(buf, len, max_len, mut rng)
+  } else if op == 23 {
+    len = fuzz_mut_truncate(len, mut rng)
+  } else if op == 24 {
+    if dict.length > 0 {
+      len = fuzz_mut_dict_op(buf, len, max_len, dict, false, mut rng)
+    } else {
+      ; Focus on last byte overwrite when no dictionary (helps magic-byte ladders!)
+      fuzz_buf_set(buf, len - 1, fuzz_rng_byte(mut rng))
+    }
+  } else {
+    if dict.length > 0 {
+      len = fuzz_mut_dict_op(buf, len, max_len, dict, true, mut rng)
+    } else {
+      len = fuzz_mut_extend(buf, len, max_len, mut rng)
+    }
+  }
+  len
+}
+
+def fuzz_splice_into_buf(
+  buf     : Int,
+  len_a   : Nat,
+  other   : List[Nat],
+  max_len : Nat,
+  mut rng : FuzzRng
+) → Nat {
+  if other.length == 0 {
+    return len_a
+  }
+  let split_a = if len_a == 0 then 0 else fuzz_rng_below(mut rng, len_a + 1)
+  let split_b = fuzz_rng_below(mut rng, other.length)
+  let rem_b = other.length - split_b
+  let space = if max_len > split_a then max_len - split_a else 0
+  let copy_n = fuzz_min_nat(rem_b, space)
+  for i in 0 .. copy_n {
+    fuzz_buf_set(buf, split_a + i, other[split_b + i])
+  }
+  split_a + copy_n
+}
+
+def fuzz_generate_mutant(mut st : FuzzEngineState, parent_idx : Nat) → List[Nat] {
+  let parent = st.corpus[parent_idx]
+  let max_len = st.cfg.max_len
+  let pdata = if parent.data.length > max_len then parent.data.slice(0, max_len) else parent.data
+  mem_copy_from_bytes(st.work_ptr, pdata)
+  var len : Nat = pdata.length
+  var rng : FuzzRng = st.rng
+
+  ; Compact AFL-style deterministic frontier stage for short newly-discovered inputs (<= 32B):
+  ; step 1: extend by 1 byte; steps 2..96: seed-permuted printable ASCII sweep on frontier byte;
+  ; steps 97..104: interesting/tag byte sweep; step 105: truncate to 1B to unlock prefix search.
+  let fc = parent.fuzz_count
+  if len ≤ 32 ∧ fc ≥ 1 ∧ fc ≤ 105 {
+    if fc == 1 {
+      if len < max_len {
+        fuzz_buf_set(st.work_ptr, len, 65)
+        len = len + 1
+      } else if len > 0 {
+        fuzz_buf_set(st.work_ptr, len - 1, 65)
+      }
+      st.rng = rng
+      return mem_copy_to_bytes(st.work_ptr, Int.ofNat(len))
+    }
+    if fc ≤ 96 ∧ len > 0 {
+      let idx = ((fc - 2) + (st.cfg.seed mod 95)) mod 95
+      fuzz_buf_set(st.work_ptr, len - 1, 32 + idx)
+      st.rng = rng
+      return mem_copy_to_bytes(st.work_ptr, Int.ofNat(len))
+    }
+    if fc ≤ 104 ∧ len > 0 {
+      let tags : List[Nat] = [0, 1, 2, 3, 4, 16, 128, 255]
+      fuzz_buf_set(st.work_ptr, len - 1, tags[(fc - 97) mod tags.length])
+      st.rng = rng
+      return mem_copy_to_bytes(st.work_ptr, Int.ofNat(len))
+    }
+    if fc == 105 ∧ len > 1 {
+      st.rng = rng
+      return mem_copy_to_bytes(st.work_ptr, 1)
+    }
+  }
+
+  ; 15% chance of splice/crossover when corpus has >= 2 entries
+  var did_splice : Bool = false
+  if st.corpus.length ≥ 2 ∧ fuzz_rng_below(mut rng, 100) < 15 {
+    let other_idx = fuzz_rng_below(mut rng, st.corpus.length)
+    if other_idx ≠ parent_idx {
+      len = fuzz_splice_into_buf(st.work_ptr, len, st.corpus[other_idx].data, max_len, mut rng)
+      did_splice = true
+    }
+  }
+
+  ; Mix single surgical mutations (25%) with AFL havoc stacked mutations (1..16 ops, 75%)
+  let roll = fuzz_rng_below(mut rng, 100)
+  if (¬did_splice) ∧ roll < 25 {
+    len = fuzz_apply_single_op(st.work_ptr, st.tmp_ptr, len, max_len, st.dict, mut rng)
+  } else {
+    let n_ops = if did_splice then 1 + fuzz_rng_below(mut rng, 4)
+                else 1 + fuzz_rng_below(mut rng, 16)
+    for _ in 0 .. n_ops {
+      len = fuzz_apply_single_op(st.work_ptr, st.tmp_ptr, len, max_len, st.dict, mut rng)
+    }
+  }
+
+  st.rng = rng
+  mem_copy_to_bytes(st.work_ptr, Int.ofNat(len))
+}
+
+; ============================================================================
+; 7. Energy Scheduling & Parent Selection
+; ============================================================================
+
+def fuzz_entry_energy(e : FuzzCorpusEntry, avg_len : Nat, avg_us : Nat) → Nat {
+  var w : Nat = 100
+  if e.fuzz_count == 0 {
+    w = w * 6
+  } else if e.data.length ≤ 32 ∧ e.fuzz_count < 105 {
+    w = w * 4
+  } else if e.fuzz_count < 4 {
+    w = w * 2
+  }
+  if (¬e.from_seed) ∧ e.new_buckets > 0 {
+    w = w + 60
+  }
+  let elen = e.data.length
+  if elen ≤ (avg_len / 2) {
+    w = w + 60
+  } else if elen ≤ avg_len {
+    w = w + 30
+  } else if avg_len > 0 ∧ elen > avg_len * 4 {
+    w = w / 2
+  }
+  if e.exec_us ≤ (avg_us / 2) {
+    w = w + 40
+  } else if avg_us > 0 ∧ e.exec_us > avg_us * 4 {
+    w = w / 2
+  }
+  w = w + fuzz_min_nat(50, e.edges / 4)
+  let decay = 1 + (e.fuzz_count / 32)
+  let out = w / decay
+  if out < 5 then 5 else out
+}
+
+def fuzz_pick_parent(mut st : FuzzEngineState) → Nat {
+  let n = st.corpus.length
+  if n ≤ 1 {
+    return 0
+  }
+  ; Prioritize the newest never-fuzzed discovery first so frontier climbs immediately
+  for k in 0 .. n {
+    let idx = (n - 1) - k
+    if st.corpus[idx].fuzz_count == 0 {
+      return idx
+    }
+  }
+  let avg_len = fuzz_max_nat(1, st.total_len / n)
+  let avg_us = fuzz_max_nat(1, st.total_us / n)
+  var rng : FuzzRng = st.rng
+  ; Sample up to 64 candidates when corpus is large so scheduling stays O(1)
+  if n ≤ 64 {
+    var total_w : Nat = 0
+    var ws : List[Nat] = []
+    for i in 0 .. n {
+      let ew = fuzz_entry_energy(st.corpus[i], avg_len, avg_us)
+      ws = ws ++ [ew]
+      total_w = total_w + ew
+    }
+    let pick = fuzz_rng_below(mut rng, total_w)
+    st.rng = rng
+    var acc : Nat = 0
+    for i in 0 .. n {
+      acc = acc + ws[i]
+      if pick < acc {
+        return i
+      }
+    }
+    return n - 1
+  }
+  var best_idx : Nat = fuzz_rng_below(mut rng, n)
+  var best_w : Nat = fuzz_entry_energy(st.corpus[best_idx], avg_len, avg_us)
+  for _ in 0 .. 15 {
+    let cand = fuzz_rng_below(mut rng, n)
+    let cw = fuzz_entry_energy(st.corpus[cand], avg_len, avg_us)
+    if cw > best_w {
+      best_idx = cand
+      best_w = cw
+    }
+  }
+  st.rng = rng
+  best_idx
+}
+
+; ============================================================================
+; 8. Safe Execution (Fork-Isolated + Fast In-Process) & Crash Minimization
+; ============================================================================
+
+def fuzz_decode_wstatus(wstatus : Int, exec_us : Nat) → FuzzExecResult {
+  if wstatus < 0 {
+    return FuzzExecResult { status := 2, sig_or_code := 255, exec_us := exec_us }
+  }
+  let wu = Int.natAbs(wstatus)
+  let term_sig = fuzz_u8_and(wu, 127)
+  let exit_code = fuzz_u8_and(wu / 256, 255)
+  if term_sig ≠ 0 {
+    if term_sig == 14 {
+      return FuzzExecResult { status := 3, sig_or_code := 14, exec_us := exec_us }
+    }
+    return FuzzExecResult { status := 1, sig_or_code := term_sig, exec_us := exec_us }
+  }
+  if exit_code ≠ 0 {
+    return FuzzExecResult { status := 2, sig_or_code := exit_code, exec_us := exec_us }
+  }
+  FuzzExecResult { status := 0, sig_or_code := 0, exec_us := exec_us }
+}
+
+def fuzz_exec_fork(
+  trace_ptr  : Int,
+  trash_ptr  : Int,
+  timeout_ms : Nat,
+  data       : List[Nat],
+  target_fn  : List[Nat] → Int
+) → FuzzExecResult {
+  ; Zero shared trace map in parent before fork so even instant child crashes start clean
+  __lemmy_cov_set_map(trace_ptr)
+  __lemmy_cov_reset()
+  __lemmy_cov_set_map(trash_ptr)
+
+  let t0 = fuzz_clock_ns_nat()
+  let pid = proc_fork()
+  if pid == 0 {
+    ; Child process: arm ms timeout, switch coverage to shared map, execute target!
+    if timeout_ms > 0 {
+      let _ = proc_alarm_ms(Int.ofNat(timeout_ms))
+    }
+    __lemmy_cov_set_map(trace_ptr)
+    let rc = target_fn(data)
+    __lemmy_cov_set_map(trash_ptr)
+    if rc == 0 {
+      proc_exit(0)
+    } else {
+      let code = if rc > 0 ∧ rc < 126 then rc else 1
+      proc_exit(code)
+    }
+    return FuzzExecResult { status := 0, sig_or_code := 0, exec_us := 0 }
+  }
+  if pid < 0 {
+    return FuzzExecResult { status := 2, sig_or_code := 254, exec_us := 0 }
+  }
+  let wstatus = proc_waitpid(pid)
+  let t1 = fuzz_clock_ns_nat()
+  fuzz_decode_wstatus(wstatus, fuzz_elapsed_us(t0, t1))
+}
+
+def fuzz_exec_inproc(
+  trace_ptr : Int,
+  trash_ptr : Int,
+  data      : List[Nat],
+  target_fn : List[Nat] → Int
+) → FuzzExecResult {
+  let t0 = fuzz_clock_ns_nat()
+  __lemmy_cov_set_map(trace_ptr)
+  __lemmy_cov_reset()
+  let rc = target_fn(data)
+  __lemmy_cov_set_map(trash_ptr)
+  let t1 = fuzz_clock_ns_nat()
+  let us = fuzz_elapsed_us(t0, t1)
+  if rc == 0 {
+    FuzzExecResult { status := 0, sig_or_code := 0, exec_us := us }
+  } else {
+    let code = if rc > 0 ∧ rc < 126 then Int.natAbs(rc) else 1
+    FuzzExecResult { status := 2, sig_or_code := code, exec_us := us }
+  }
+}
+
+def fuzz_exec_one(
+  st        : FuzzEngineState,
+  data      : List[Nat],
+  force_fk  : Bool,
+  target_fn : List[Nat] → Int
+) → FuzzExecResult {
+  if st.cfg.fork_mode ∨ force_fk {
+    fuzz_exec_fork(st.trace_ptr, st.trash_ptr, st.cfg.timeout_ms, data, target_fn)
+  } else {
+    fuzz_exec_inproc(st.trace_ptr, st.trash_ptr, data, target_fn)
+  }
+}
+
+def fuzz_trim_tail(
+  st        : FuzzEngineState,
+  orig      : List[Nat],
+  orig_sig  : Nat,
+  target_fn : List[Nat] → Int
+) → (List[Nat] × Nat) {
+  ; Fast AFL-style coverage-preserving tail trimmer with 1-exec early exit.
+  ; Keeps newly discovered corpus inputs small and aligns the frontier byte at len-1.
+  let n = orig.length
+  if n ≤ 2 ∨ n > 256 {
+    return (orig, 0)
+  }
+  ; 1-exec probe: if removing the last byte changes coverage, the tail is load-bearing -> stop!
+  let probe = orig.slice(0, n - 1)
+  let r0 = fuzz_exec_one(st, probe, false, target_fn)
+  var extra_execs : Nat = 1
+  if r0.status ≠ 0 ∨ fuzz_trace_sig(st.trace_ptr) ≠ orig_sig {
+    ; Re-execute orig once to restore trace_ptr before returning
+    let _ = fuzz_exec_one(st, orig, false, target_fn)
+    return (orig, extra_execs + 1)
+  }
+  ; Tail has redundant bytes: binary search smallest prefix [1 .. n-1] preserving exact coverage sig
+  var lo : Nat = 1
+  var hi : Nat = n - 1
+  var done : Bool = false
+  for _ in 0 .. 10 {
+    if (¬done) ∧ lo < hi {
+      let mid = (lo + hi) / 2
+      let cand = orig.slice(0, mid)
+      let rm = fuzz_exec_one(st, cand, false, target_fn)
+      extra_execs = extra_execs + 1
+      if rm.status == 0 ∧ fuzz_trace_sig(st.trace_ptr) == orig_sig {
+        hi = mid
+      } else {
+        lo = mid + 1
+      }
+    } else {
+      done = true
+    }
+  }
+  let trimmed = orig.slice(0, hi)
+  let _ = fuzz_exec_one(st, trimmed, false, target_fn)
+  (trimmed, extra_execs + 1)
+}
+
+def fuzz_minimize_crash(
+  st          : FuzzEngineState,
+  orig        : List[Nat],
+  want_status : Nat,
+  want_sig    : Nat,
+  target_fn   : List[Nat] → Int
+) → List[Nat] {
+  var cur : List[Nat] = orig
+  if cur.length ≤ 1 {
+    return cur
+  }
+  ; Use shorter timeout when minimizing timeouts so minimization finishes rapidly
+  let min_tmo = if want_status == 3 then fuzz_min_nat(st.cfg.timeout_ms, 500) else st.cfg.timeout_ms
+  var tries : Nat = 0
+  let max_tries : Nat = 128
+  var chunk : Nat = fuzz_max_nat(1, cur.length / 2)
+  var done_chunks : Bool = false
+
+  for _ in 0 .. 16 {
+    if (¬done_chunks) ∧ tries < max_tries ∧ cur.length > 1 {
+      var pos : Nat = 0
+      var done_sweep : Bool = false
+      for _ in 0 .. 128 {
+        if (¬done_sweep) ∧ tries < max_tries ∧ pos < cur.length ∧ cur.length > 1 {
+          let del_n = fuzz_min_nat(chunk, cur.length - pos)
+          if del_n > 0 ∧ del_n < cur.length {
+            let cand = cur.slice(0, pos) ++ cur.slice(pos + del_n, cur.length)
+            tries = tries + 1
+            let res = fuzz_exec_fork(st.trace_ptr, st.trash_ptr, min_tmo, cand, target_fn)
+            if res.status == want_status ∧ res.sig_or_code == want_sig {
+              cur = cand
+            } else {
+              pos = pos + chunk
+            }
+          } else {
+            done_sweep = true
+          }
+        } else {
+          done_sweep = true
+        }
+      }
+      if chunk == 1 {
+        done_chunks = true
+      } else {
+        chunk = chunk / 2
+      }
+    }
+  }
+  cur
+}
+
+; ============================================================================
+; 9. Disk Persistence, Status Reporting, Seed Loading & Campaign Loop
+; ============================================================================
+
+def fuzz_ensure_dirs(mut st : FuzzEngineState) → Unit {
+  if ¬st.saved_dirs_ok {
+    fuzz_mkdir_p(st.cfg.corpus_dir)
+    fuzz_mkdir_p(st.cfg.crashes_dir)
+    st.saved_dirs_ok = true
+  }
+}
+
+def fuzz_print_status(st : FuzzEngineState, tag : String) → Unit {
+  if st.cfg.quiet {
+    return ()
+  }
+  let now = fuzz_clock_ns_nat()
+  let ms = fuzz_elapsed_ms(st.start_ns, now)
+  let eps = if ms > 0 then (st.execs * 1000) / ms else st.execs
+  let line =
+    "[fuzz:" ++ st.cfg.target_name ++ "] " ++ tag ++
+    " execs=" ++ fuzz_nat_to_str(st.execs) ++
+    " exec/s=" ++ fuzz_nat_to_str(eps) ++
+    " corpus=" ++ fuzz_nat_to_str(st.corpus.length) ++
+    " edges=" ++ fuzz_nat_to_str(st.unique_edges) ++
+    " buckets=" ++ fuzz_nat_to_str(st.unique_buckets) ++
+    " new=" ++ fuzz_nat_to_str(st.new_from_fuzz) ++
+    " crashes=" ++ fuzz_nat_to_str(st.crashes) ++
+    " timeouts=" ++ fuzz_nat_to_str(st.timeouts) ++
+    " seed=" ++ fuzz_nat_to_str(st.cfg.seed) ++ "\n"
+  Fs.eprint(line)
+}
+
+def fuzz_record_corpus_entry(
+  mut st       : FuzzEngineState,
+  data         : List[Nat],
+  delta        : FuzzCovDelta,
+  exec_us      : Nat,
+  from_seed    : Bool,
+  save_to_disk : Bool
+) → Bool {
+  let h16 = fuzz_sha256_hex16(data)
+  if h16 ∈ st.seen_hashes {
+    return false
+  }
+  st.seen_hashes = Set.insert(st.seen_hashes, h16)
+  let eid = st.next_seq
+  st.next_seq = eid + 1
+  let entry = FuzzCorpusEntry {
+    id          := eid,
+    data        := data,
+    hash16      := h16,
+    edges       := delta.edges_hit,
+    new_buckets := delta.new_buckets,
+    exec_us     := fuzz_max_nat(1, exec_us),
+    fuzz_count  := 0,
+    from_seed   := from_seed
+  }
+  st.corpus = st.corpus ++ [entry]
+  st.total_len = st.total_len + data.length
+  st.total_us = st.total_us + entry.exec_us
+  if ¬from_seed {
+    st.new_from_fuzz = st.new_from_fuzz + 1
+  }
+  if save_to_disk {
+    fuzz_ensure_dirs(mut st)
+    let fname = "id_" ++ fuzz_pad_nat6(eid) ++ "_edges_" ++ fuzz_nat_to_str(delta.edges_hit) ++ "_" ++ h16
+    let fpath = fuzz_join_path(st.cfg.corpus_dir, fname)
+    let _ = Fs.writeFile(fpath, data)
+  }
+  true
+}
+
+def fuzz_record_crash(
+  mut st    : FuzzEngineState,
+  data      : List[Nat],
+  res       : FuzzExecResult,
+  target_fn : List[Nat] → Int
+) → Bool {
+  let raw_h16 = fuzz_sha256_hex16(data)
+  let prefix = if res.status == 1 then "crash_sig" ++ fuzz_nat_to_str(res.sig_or_code)
+               else if res.status == 2 then "crash_exit" ++ fuzz_nat_to_str(res.sig_or_code)
+               else "timeout"
+  let raw_key = prefix ++ ":" ++ raw_h16
+  if raw_key ∈ st.seen_crashes {
+    return false
+  }
+  ; Minimize crashing input so saved reproducers are small and readable
+  let minimized = fuzz_minimize_crash(st, data, res.status, res.sig_or_code, target_fn)
+  let min_h16 = fuzz_sha256_hex16(minimized)
+  let min_key = prefix ++ ":" ++ min_h16
+  if min_key ∈ st.seen_crashes {
+    st.seen_crashes = Set.insert(st.seen_crashes, raw_key)
+    return false
+  }
+  st.seen_crashes = Set.insert(st.seen_crashes, raw_key)
+  st.seen_crashes = Set.insert(st.seen_crashes, min_key)
+
+  if res.status == 3 {
+    st.timeouts = st.timeouts + 1
+  } else {
+    st.crashes = st.crashes + 1
+  }
+
+  fuzz_ensure_dirs(mut st)
+  let fname = prefix ++ "_" ++ min_h16
+  let fpath = fuzz_join_path(st.cfg.crashes_dir, fname)
+  let _ = Fs.writeFile(fpath, minimized)
+  if ¬st.cfg.quiet {
+    Fs.eprint("[fuzz:" ++ st.cfg.target_name ++ "] SAVED " ++ fpath ++
+      " (len=" ++ fuzz_nat_to_str(minimized.length) ++
+      ", orig_len=" ++ fuzz_nat_to_str(data.length) ++ ")\n")
+  }
+  true
+}
+
+def fuzz_load_dir_seeds(
+  mut st    : FuzzEngineState,
+  dir       : String,
+  target_fn : List[Nat] → Int
+) → Unit {
+  let raw_names = fs_list_dir(dir)
+  if raw_names.length == 0 {
+    return ()
+  }
+  let names = fuzz_sort_strings(raw_names)
+  for nm in names {
+    ; Skip dotfiles / hidden metadata files
+    let nb = String.toBytes(nm)
+    if nb.length > 0 ∧ nb[0] ≠ 46 {
+      let fpath = fuzz_join_path(dir, nm)
+      match Fs.readFile(fpath) {
+        some(bs) ⇒ {
+          let capped = if bs.length > st.cfg.max_len then bs.slice(0, st.cfg.max_len) else bs
+          let res = fuzz_exec_one(st, capped, false, target_fn)
+          st.execs = st.execs + 1
+          let delta = fuzz_classify_coverage(st.trace_ptr, st.virgin_ptr, true)
+          st.unique_edges = st.unique_edges + delta.new_edges
+          st.unique_buckets = st.unique_buckets + delta.new_buckets
+          st.seeds_loaded = st.seeds_loaded + 1
+          if res.status ≠ 0 {
+            let _ = fuzz_record_crash(mut st, capped, res, target_fn)
+          }
+          ; Always add seeds to in-memory corpus (deduplicated by SHA-256), never re-saving to corpus_dir
+          let _ = fuzz_record_corpus_entry(mut st, capped, delta, res.exec_us, true, false)
+        }
+        none ⇒ { }
+      }
+    }
+  }
+}
+
+def fuzz_make_stats(st : FuzzEngineState) → FuzzStats {
+  let now = fuzz_clock_ns_nat()
+  FuzzStats {
+    execs          := st.execs,
+    corpus_count   := st.corpus.length,
+    seeds_loaded   := st.seeds_loaded,
+    new_from_fuzz  := st.new_from_fuzz,
+    unique_edges   := st.unique_edges,
+    unique_buckets := st.unique_buckets,
+    crashes        := st.crashes,
+    timeouts       := st.timeouts,
+    elapsed_ms     := fuzz_elapsed_ms(st.start_ns, now),
+    seed           := st.cfg.seed
+  }
+}
+
+def fuzz_run_with_cfg(cfg : FuzzConfig, target_fn : List[Nat] → Int) → FuzzStats {
+  let orig_cov_map = __lemmy_cov_get_map()
+  let raw_map_sz = __lemmy_cov_map_size()
+  let map_sz : Int = if raw_map_sz > 0 then raw_map_sz else 65536
+  let buf_sz : Int = Int.ofNat(cfg.max_len + 256)
+  let trace_ptr = mmap_shared(map_sz)
+  let virgin_ptr = mmap_shared(map_sz)
+  let trash_ptr = mmap_shared(map_sz)
+  let work_ptr = mmap_shared(buf_sz)
+  let tmp_ptr = mmap_shared(buf_sz)
+  if trace_ptr == 0 ∨ virgin_ptr == 0 ∨ trash_ptr == 0 ∨ work_ptr == 0 ∨ tmp_ptr == 0 {
+    Fs.eprint("lemmy-fuzz: mmap_shared allocation failed\n")
+    return FuzzStats {
+      execs          := 0,
+      corpus_count   := 0,
+      seeds_loaded   := 0,
+      new_from_fuzz  := 0,
+      unique_edges   := 0,
+      unique_buckets := 0,
+      crashes        := 0,
+      timeouts       := 0,
+      elapsed_ms     := 0,
+      seed           := cfg.seed
+    }
+  }
+
+  ; Park coverage writes on trash_ptr so engine initialization never pollutes trace_ptr
+  __lemmy_cov_set_map(trash_ptr)
+  fuzz_virgin_init(virgin_ptr)
+
+  let t_start = fuzz_clock_ns_nat()
+  var st = FuzzEngineState {
+    cfg            := cfg,
+    rng            := fuzz_rng_init(cfg.seed),
+    trace_ptr      := trace_ptr,
+    virgin_ptr     := virgin_ptr,
+    trash_ptr      := trash_ptr,
+    work_ptr       := work_ptr,
+    tmp_ptr        := tmp_ptr,
+    work_cap       := cfg.max_len + 256,
+    dict           := fuzz_build_dict(cfg.dict_name, cfg.custom_tokens),
+    corpus         := [],
+    seen_hashes    := Set.empty[String],
+    seen_crashes   := Set.empty[String],
+    next_seq       := 0,
+    execs          := 0,
+    seeds_loaded   := 0,
+    new_from_fuzz  := 0,
+    unique_edges   := 0,
+    unique_buckets := 0,
+    crashes        := 0,
+    timeouts       := 0,
+    total_len      := 0,
+    total_us       := 0,
+    start_ns       := t_start,
+    last_print_ns  := t_start,
+    saved_dirs_ok  := false
+  }
+
+  ; 1. Load & evaluate all initial seeds from --seed-dir(s) and any pre-existing --corpus entries
+  for sdir in cfg.seed_dirs {
+    fuzz_load_dir_seeds(mut st, sdir, target_fn)
+  }
+  fuzz_load_dir_seeds(mut st, cfg.corpus_dir, target_fn)
+
+  ; 2. If --replay mode, report replay summary, clean up, and return immediately
+  if cfg.replay_only {
+    fuzz_print_status(st, "REPLAY")
+    __lemmy_cov_set_map(orig_cov_map)
+    let _ = munmap_mem(trace_ptr, map_sz)
+    let _ = munmap_mem(virgin_ptr, map_sz)
+    let _ = munmap_mem(trash_ptr, map_sz)
+    let _ = munmap_mem(work_ptr, buf_sz)
+    let _ = munmap_mem(tmp_ptr, buf_sz)
+    return fuzz_make_stats(st)
+  }
+
+  ; Ensure output directories exist even if 0 new inputs are discovered
+  fuzz_ensure_dirs(mut st)
+
+  ; Bootstrap with a minimal 1-byte seed if all seed/corpus dirs were empty
+  if st.corpus.length == 0 {
+    let init_bs : List[Nat] = [65]
+    let res = fuzz_exec_one(st, init_bs, false, target_fn)
+    st.execs = st.execs + 1
+    let delta = fuzz_classify_coverage(st.trace_ptr, st.virgin_ptr, true)
+    st.unique_edges = st.unique_edges + delta.new_edges
+    st.unique_buckets = st.unique_buckets + delta.new_buckets
+    if res.status ≠ 0 {
+      let _ = fuzz_record_crash(mut st, init_bs, res, target_fn)
+    }
+    let _ = fuzz_record_corpus_entry(mut st, init_bs, delta, res.exec_us, true, false)
+  }
+
+  fuzz_print_status(st, "INIT")
+
+  ; 3. Main coverage-guided mutation loop
+  let iter_cap : Nat = if cfg.max_runs > 0 then cfg.max_runs else 1000000000
+  let max_ms : Nat = cfg.max_time_sec * 1000
+  var stopped : Bool = false
+
+  for iter in 0 .. iter_cap {
+    if ¬stopped {
+      ; Check wall-clock time limit periodically
+      if max_ms > 0 ∧ (iter mod 16 == 0) {
+        let now_t = fuzz_clock_ns_nat()
+        if fuzz_elapsed_ms(st.start_ns, now_t) ≥ max_ms {
+          stopped = true
+        }
+      }
+      if ¬stopped {
+        let p_idx = fuzz_pick_parent(mut st)
+        ; Increment parent fuzz_count cleanly without field +=
+        let p_old = st.corpus[p_idx]
+        let p_upd = { p_old with fuzz_count := p_old.fuzz_count + 1 }
+        st.corpus = st.corpus.slice(0, p_idx) ++ [p_upd] ++ st.corpus.slice(p_idx + 1, st.corpus.length)
+
+        let cand = fuzz_generate_mutant(mut st, p_idx)
+        let res = fuzz_exec_one(st, cand, false, target_fn)
+        st.execs = st.execs + 1
+
+        let preview = fuzz_classify_coverage(st.trace_ptr, st.virgin_ptr, false)
+        let got_new_cov = preview.new_edges > 0 ∨ preview.new_buckets > 0
+
+        if res.status ≠ 0 {
+          if got_new_cov {
+            let cdelta = fuzz_classify_coverage(st.trace_ptr, st.virgin_ptr, true)
+            st.unique_edges = st.unique_edges + cdelta.new_edges
+            st.unique_buckets = st.unique_buckets + cdelta.new_buckets
+          }
+          let saved_c = fuzz_record_crash(mut st, cand, res, target_fn)
+          if saved_c {
+            fuzz_print_status(st, "CRASH")
+          }
+          if cfg.stop_on_crash ∧ st.crashes > 0 {
+            stopped = true
+          }
+        } else if got_new_cov {
+          var final_cand : List[Nat] = cand
+          if cand.length > 2 ∧ cand.length ≤ 256 ∧ res.exec_us ≤ 5000 {
+            let orig_sig = fuzz_trace_sig(st.trace_ptr)
+            let (trimmed, t_execs) = fuzz_trim_tail(st, cand, orig_sig, target_fn)
+            st.execs = st.execs + t_execs
+            final_cand = trimmed
+          }
+          let delta = fuzz_classify_coverage(st.trace_ptr, st.virgin_ptr, true)
+          st.unique_edges = st.unique_edges + delta.new_edges
+          st.unique_buckets = st.unique_buckets + delta.new_buckets
+          let added = fuzz_record_corpus_entry(mut st, final_cand, delta, res.exec_us, false, true)
+          if added {
+            let now_n = fuzz_clock_ns_nat()
+            if st.new_from_fuzz ≤ 12 ∨ fuzz_elapsed_ms(st.last_print_ns, now_n) ≥ 250 {
+              st.last_print_ns = now_n
+              fuzz_print_status(st, "NEW")
+            }
+          }
+        }
+
+        ; Periodic heartbeat status line every 1 second
+        if (¬stopped) ∧ (iter mod 64 == 63) {
+          let now_hb = fuzz_clock_ns_nat()
+          if fuzz_elapsed_ms(st.last_print_ns, now_hb) ≥ 1000 {
+            st.last_print_ns = now_hb
+            fuzz_print_status(st, "STAT")
+          }
+        }
+      }
+    }
+  }
+
+  fuzz_print_status(st, "DONE")
+
+  ; Restore original coverage map and release mmap buffers cleanly
+  __lemmy_cov_set_map(orig_cov_map)
+  let _ = munmap_mem(trace_ptr, map_sz)
+  let _ = munmap_mem(virgin_ptr, map_sz)
+  let _ = munmap_mem(trash_ptr, map_sz)
+  let _ = munmap_mem(work_ptr, buf_sz)
+  let _ = munmap_mem(tmp_ptr, buf_sz)
+
+  fuzz_make_stats(st)
+}
+
+; ============================================================================
+; 10. CLI Argument Parser & Reusable Entrypoints (`lemmyc --fuzz`)
+; ============================================================================
+
+def fuzz_parse_cli_args(base_cfg : FuzzConfig, args : List[String]) → Result[FuzzConfig, String] {
+  var cfg = base_cfg
+  var seen_runs : Bool = false
+  var seen_seed_dir : Bool = false
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if a == "--corpus" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --corpus") }
+        cfg = { cfg with corpus_dir := args[i + 1] }
+        i = i + 2
+      } else if a == "--crashes" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --crashes") }
+        cfg = { cfg with crashes_dir := args[i + 1] }
+        i = i + 2
+      } else if a == "--seed-dir" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --seed-dir") }
+        if ¬seen_seed_dir {
+          cfg = { cfg with seed_dirs := [args[i + 1]] }
+          seen_seed_dir = true
+        } else {
+          cfg = { cfg with seed_dirs := cfg.seed_dirs ++ [args[i + 1]] }
+        }
+        i = i + 2
+      } else if a == "--no-default-seeds" {
+        cfg = { cfg with seed_dirs := [] }
+        seen_seed_dir = true
+        i = i + 1
+      } else if a == "--runs" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --runs") }
+        match fuzz_parse_nat(args[i + 1]) {
+          some(n) ⇒ {
+            cfg = { cfg with max_runs := n }
+            seen_runs = true
+          }
+          none ⇒ return Result.Err("invalid --runs integer: " ++ args[i + 1])
+        }
+        i = i + 2
+      } else if a == "--time" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --time") }
+        match fuzz_parse_nat(args[i + 1]) {
+          some(n) ⇒ { cfg = { cfg with max_time_sec := n } }
+          none    ⇒ return Result.Err("invalid --time integer: " ++ args[i + 1])
+        }
+        i = i + 2
+      } else if a == "--seed" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --seed") }
+        match fuzz_parse_nat(args[i + 1]) {
+          some(n) ⇒ { cfg = { cfg with seed := n } }
+          none    ⇒ return Result.Err("invalid --seed integer: " ++ args[i + 1])
+        }
+        i = i + 2
+      } else if a == "--timeout-ms" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --timeout-ms") }
+        match fuzz_parse_nat(args[i + 1]) {
+          some(n) ⇒ { cfg = { cfg with timeout_ms := n } }
+          none    ⇒ return Result.Err("invalid --timeout-ms integer: " ++ args[i + 1])
+        }
+        i = i + 2
+      } else if a == "--max-len" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --max-len") }
+        match fuzz_parse_nat(args[i + 1]) {
+          some(n) ⇒ { cfg = { cfg with max_len := fuzz_max_nat(1, n) } }
+          none    ⇒ return Result.Err("invalid --max-len integer: " ++ args[i + 1])
+        }
+        i = i + 2
+      } else if a == "--dict" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --dict") }
+        cfg = { cfg with dict_name := args[i + 1] }
+        i = i + 2
+      } else if a == "--dict-token" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --dict-token") }
+        cfg = { cfg with custom_tokens := cfg.custom_tokens ++ [String.toBytes(args[i + 1])] }
+        i = i + 2
+      } else if a == "--target-name" {
+        if i + 1 ≥ args.length { return Result.Err("missing value after --target-name") }
+        cfg = { cfg with target_name := args[i + 1] }
+        i = i + 2
+      } else if a == "--fork" {
+        cfg = { cfg with fork_mode := true }
+        i = i + 1
+      } else if a == "--in-process" {
+        cfg = { cfg with fork_mode := false }
+        i = i + 1
+      } else if a == "--replay" {
+        cfg = { cfg with replay_only := true }
+        i = i + 1
+      } else if a == "--stop-on-crash" {
+        cfg = { cfg with stop_on_crash := true }
+        i = i + 1
+      } else if a == "--quiet" {
+        cfg = { cfg with quiet := true }
+        i = i + 1
+      } else {
+        match fuzz_strip_prefix(a, "--corpus=") {
+          some(v) ⇒ {
+            cfg = { cfg with corpus_dir := v }
+            i = i + 1
+          }
+          none ⇒ match fuzz_strip_prefix(a, "--crashes=") {
+            some(v) ⇒ {
+              cfg = { cfg with crashes_dir := v }
+              i = i + 1
+            }
+            none ⇒ match fuzz_strip_prefix(a, "--seed-dir=") {
+              some(v) ⇒ {
+                if ¬seen_seed_dir {
+                  cfg = { cfg with seed_dirs := [v] }
+                  seen_seed_dir = true
+                } else {
+                  cfg = { cfg with seed_dirs := cfg.seed_dirs ++ [v] }
+                }
+                i = i + 1
+              }
+              none ⇒ match fuzz_strip_prefix(a, "--runs=") {
+                some(v) ⇒ match fuzz_parse_nat(v) {
+                  some(n) ⇒ {
+                    cfg = { cfg with max_runs := n }
+                    seen_runs = true
+                    i = i + 1
+                  }
+                  none ⇒ return Result.Err("invalid --runs integer: " ++ v)
+                }
+                none ⇒ match fuzz_strip_prefix(a, "--time=") {
+                  some(v) ⇒ match fuzz_parse_nat(v) {
+                    some(n) ⇒ {
+                      cfg = { cfg with max_time_sec := n }
+                      i = i + 1
+                    }
+                    none ⇒ return Result.Err("invalid --time integer: " ++ v)
+                  }
+                  none ⇒ match fuzz_strip_prefix(a, "--seed=") {
+                    some(v) ⇒ match fuzz_parse_nat(v) {
+                      some(n) ⇒ {
+                        cfg = { cfg with seed := n }
+                        i = i + 1
+                      }
+                      none ⇒ return Result.Err("invalid --seed integer: " ++ v)
+                    }
+                    none ⇒ match fuzz_strip_prefix(a, "--timeout-ms=") {
+                      some(v) ⇒ match fuzz_parse_nat(v) {
+                        some(n) ⇒ {
+                          cfg = { cfg with timeout_ms := n }
+                          i = i + 1
+                        }
+                        none ⇒ return Result.Err("invalid --timeout-ms integer: " ++ v)
+                      }
+                      none ⇒ match fuzz_strip_prefix(a, "--max-len=") {
+                        some(v) ⇒ match fuzz_parse_nat(v) {
+                          some(n) ⇒ {
+                            cfg = { cfg with max_len := fuzz_max_nat(1, n) }
+                            i = i + 1
+                          }
+                          none ⇒ return Result.Err("invalid --max-len integer: " ++ v)
+                        }
+                        none ⇒ match fuzz_strip_prefix(a, "--dict=") {
+                          some(v) ⇒ {
+                            cfg = { cfg with dict_name := v }
+                            i = i + 1
+                          }
+                          none ⇒ match fuzz_strip_prefix(a, "--dict-token=") {
+                            some(v) ⇒ {
+                              cfg = { cfg with custom_tokens := cfg.custom_tokens ++ [String.toBytes(v)] }
+                              i = i + 1
+                            }
+                            none ⇒ match fuzz_strip_prefix(a, "--target-name=") {
+                              some(v) ⇒ {
+                                cfg = { cfg with target_name := v }
+                                i = i + 1
+                              }
+                              none ⇒ {
+                                if fuzz_has_prefix(a, "-") {
+                                  return Result.Err("unknown fuzzer flag: " ++ a)
+                                }
+                                if ¬seen_seed_dir {
+                                  cfg = { cfg with seed_dirs := [a] }
+                                  seen_seed_dir = true
+                                } else {
+                                  cfg = { cfg with seed_dirs := cfg.seed_dirs ++ [a] }
+                                }
+                                i = i + 1
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ; If --time was set without explicit --runs, allow unlimited runs until time expires
+  if cfg.max_time_sec > 0 ∧ ¬seen_runs {
+    cfg = { cfg with max_runs := 0 }
+  }
+  Result.Ok(cfg)
+}
+
+def fuzz_cli_main_with_defaults(
+  target_name      : String,
+  default_dict     : String,
+  default_seed_dir : String,
+  args             : List[String],
+  target_fn        : List[Nat] → Int
+) → Int {
+  let cli_args = if args.length > 0 ∧ ¬fuzz_has_prefix(args[0], "-") then args.slice(1, args.length) else args
+  var base = fuzz_default_config(target_name)
+  base = { base with dict_name := default_dict }
+  if String.toBytes(default_seed_dir).length > 0 {
+    base = { base with seed_dirs := [default_seed_dir] }
+  }
+  match fuzz_parse_cli_args(base, cli_args) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmy-fuzz: " ++ msg ++ "\n")
+      return 2
+    }
+    Result.Ok(cfg) ⇒ {
+      let stats = fuzz_run_with_cfg(cfg, target_fn)
+      if cfg.replay_only ∧ (stats.crashes > 0 ∨ stats.timeouts > 0) {
+        return 1
+      }
+      0
+    }
+  }
+}
+
+def fuzz_cli_main(args : List[String], target_fn : List[Nat] → Int) → Int {
+  fuzz_cli_main_with_defaults("target", "none", "", args, target_fn)
+}
+
+; Helper for fuzzing boolean `🎲` properties: returns 0 when property holds, 1 when falsified
+def fuzz_cli_main_prop(args : List[String], prop_fn : List[Nat] → Bool) → Int {
+  fuzz_cli_main(args, fun (bs : List[Nat]) ⇒ if prop_fn(bs) then 0 else 1)
+}
