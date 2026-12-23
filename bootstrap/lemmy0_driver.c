@@ -5456,8 +5456,9 @@ LDRV_API LemVal driver_find_main_fn(LemVal fns) {
     LemVal exi = lem_rec_get(f, sym_exp);
     if (strcmp(lem_sym_str(exi.v.en->var_sym), "some") == 0) {
       LemVal es = exi.v.en->args[0];
+      LemVal esym = lem_rec_get(es, sym_es);
       if (!lem_rec_get(es, sym_isc).v.b &&
-          strcmp(lem_rec_get(es, sym_es).v.str.data, "main") == 0) {
+          esym.v.str.len == 4u && memcmp(esym.v.str.data, "main", 4u) == 0) {
         return lem_mk_some(f);
       }
     }
@@ -8047,8 +8048,12 @@ typedef struct {
   size_t open_brace; /* for fn: offset of body '{' */
   size_t name_start; /* offset of "@name" for global, extern, fn */
   size_t name_len;
+  size_t exp_start;  /* for fn with export: raw slice inside quotes */
+  size_t exp_len;
   size_t fn_idx;
   size_t glob_idx;
+  int has_export;
+  int exp_is_c;
   int is_main;
 } RawCoreItem;
 
@@ -8263,7 +8268,11 @@ static size_t raw_skip_string(const char *s, size_t n, size_t pos) {
   }
   pos++;
   while (pos < n) {
-    if (s[pos] == '\\') { pos += 2u; continue; }
+    if (s[pos] == '\\') {
+      if (pos + 1u >= n || s[pos + 1u] == '\n') return n + 1u;
+      pos += 2u;
+      continue;
+    }
     if (s[pos] == '"') return pos + 1u;
     if (s[pos] == '\n') return n + 1u;
     pos++;
@@ -8271,36 +8280,100 @@ static size_t raw_skip_string(const char *s, size_t n, size_t pos) {
   return n + 1u;
 }
 
-static int raw_find_fn_name(const char *s, size_t start, size_t limit,
-                            size_t *out_ns, size_t *out_nl, int *out_is_main) {
-  size_t p = start;
-  int exported_main = 0;
+static int raw_parse_simple_str(const char *s, size_t limit, size_t pos,
+                                size_t *out_s, size_t *out_len, size_t *out_next) {
+  size_t p;
+  if (pos >= limit || s[pos] != '"') return 0;
+  if (pos + 3u <= limit && s[pos + 1u] == '"' && s[pos + 2u] == '"') return 0;
+  p = pos + 1u;
   while (p < limit) {
-    p = raw_skip_ws_comments(s, limit, p);
-    if (p >= limit) break;
-    if (s[p] == '"') {
-      size_t pe = raw_skip_string(s, limit, p);
-      if (pe > limit) return 0;
-      if (pe - p == 6u && memcmp(s + p, "\"main\"", 6u) == 0) exported_main = 1;
-      p = pe;
-      continue;
-    }
-    if (raw_match_kw(s, limit, p, "fn")) {
-      size_t np = raw_skip_ws_comments(s, limit, p + 2u);
-      size_t ne;
-      if (np >= limit || s[np] != '@') return 0;
-      ne = np + 1u;
-      while (ne < limit && raw_is_sym_char((unsigned char)s[ne])) ne++;
-      *out_ns = np;
-      *out_nl = ne - np;
-      if (out_is_main) {
-        *out_is_main = exported_main || (ne - np == 5u && memcmp(s + np, "@main", 5u) == 0);
-      }
+    char c = s[p];
+    if (c == '\\' || c == '\n') return 0;
+    if (c == '"') {
+      *out_s = pos + 1u;
+      *out_len = p - (pos + 1u);
+      *out_next = p + 1u;
       return 1;
     }
     p++;
   }
   return 0;
+}
+
+static int raw_parse_decl_header(const char *s, size_t start, size_t limit, int is_extern,
+                                 RawCoreItem *it) {
+  size_t p = raw_skip_ws_comments(s, limit, start);
+  size_t np, ne;
+  it->has_export = 0;
+  it->exp_is_c = 0;
+  it->exp_start = 0u;
+  it->exp_len = 0u;
+  it->is_main = 0;
+
+  if (is_extern) {
+    size_t s1, l1, next1, s2, l2, next2;
+    if (!raw_match_kw(s, limit, p, "extern")) return 0;
+    p = raw_skip_ws_comments(s, limit, p + 6u);
+    if (!raw_parse_simple_str(s, limit, p, &s1, &l1, &next1)) return 0;
+    p = raw_skip_ws_comments(s, limit, next1);
+    if (p < limit && s[p] == '"') {
+      if (l1 != 1u || s[s1] != 'C') return 0;
+      if (!raw_parse_simple_str(s, limit, p, &s2, &l2, &next2)) return 0;
+      p = raw_skip_ws_comments(s, limit, next2);
+    } else if (l1 == 1u && s[s1] == 'C') {
+      return 0;
+    }
+  } else {
+    if (raw_match_kw(s, limit, p, "export")) {
+      size_t s1, l1, next1, s2, l2, next2;
+      p = raw_skip_ws_comments(s, limit, p + 6u);
+      if (!raw_parse_simple_str(s, limit, p, &s1, &l1, &next1)) return 0;
+      p = raw_skip_ws_comments(s, limit, next1);
+      if (p < limit && s[p] == '"') {
+        if (l1 != 1u || s[s1] != 'C') return 0;
+        if (!raw_parse_simple_str(s, limit, p, &s2, &l2, &next2)) return 0;
+        it->has_export = 1;
+        it->exp_is_c = 1;
+        it->exp_start = s2;
+        it->exp_len = l2;
+        p = raw_skip_ws_comments(s, limit, next2);
+      } else {
+        if (l1 == 1u && s[s1] == 'C') return 0;
+        it->has_export = 1;
+        it->exp_is_c = 0;
+        it->exp_start = s1;
+        it->exp_len = l1;
+      }
+    }
+    while (p < limit && raw_match_kw(s, limit, p, "@inline")) {
+      p = raw_skip_ws_comments(s, limit, p + 7u);
+      if (p >= limit || s[p] != '(') return 0;
+      p = raw_skip_ws_comments(s, limit, p + 1u);
+      if (raw_match_kw(s, limit, p, "always")) p += 6u;
+      else if (raw_match_kw(s, limit, p, "never")) p += 5u;
+      else return 0;
+      p = raw_skip_ws_comments(s, limit, p);
+      if (p >= limit || s[p] != ')') return 0;
+      p = raw_skip_ws_comments(s, limit, p + 1u);
+    }
+  }
+
+  if (!raw_match_kw(s, limit, p, "fn")) return 0;
+  np = raw_skip_ws_comments(s, limit, p + 2u);
+  if (np >= limit || s[np] != '@') return 0;
+  ne = np + 1u;
+  while (ne < limit && raw_is_sym_char((unsigned char)s[ne])) ne++;
+  if (ne <= np + 1u) return 0;
+  p = raw_skip_ws_comments(s, limit, ne);
+  if (p >= limit || s[p] != '(') return 0;
+
+  it->name_start = np;
+  it->name_len = ne - np;
+  if (!is_extern && it->has_export && !it->exp_is_c &&
+      it->exp_len == 4u && memcmp(s + it->exp_start, "main", 4u) == 0) {
+    it->is_main = 1;
+  }
+  return 1;
 }
 
 LDRV_API int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_items,
@@ -8331,14 +8404,16 @@ LDRV_API int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_ite
       it.kind = raw_match_kw(s, n, pos, "global") ? 0 : 1;
       if (it.kind == 0) {
         size_t np = raw_skip_ws_comments(s, n, pos + 6u);
-        size_t ne;
+        size_t ne, after;
         if (np >= n || s[np] != '@') { free(items); return 0; }
         ne = np + 1u;
         while (ne < n && raw_is_sym_char((unsigned char)s[ne])) ne++;
+        after = raw_skip_ws_comments(s, n, ne);
+        if (ne <= np + 1u || after >= n || s[after] != ':') { free(items); return 0; }
         it.name_start = np;
         it.name_len = ne - np;
         it.glob_idx = nglobs++;
-        pos = ne;
+        pos = after;
       }
       while (pos < n) {
         char ch;
@@ -8364,7 +8439,7 @@ LDRV_API int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_ite
       }
       it.end = pos;
       if (it.kind == 1) {
-        if (!raw_find_fn_name(s, it.start, it.end, &it.name_start, &it.name_len, NULL)) {
+        if (!raw_parse_decl_header(s, it.start, it.end, 1, &it)) {
           free(items); return 0;
         }
       }
@@ -8416,7 +8491,7 @@ LDRV_API int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_ite
       if (!found_open || cdepth != 0) { free(items); return 0; }
       it.end = pos;
       if (it.kind == 3) {
-        if (!raw_find_fn_name(s, it.start, it.open_brace, &it.name_start, &it.name_len, &it.is_main)) {
+        if (!raw_parse_decl_header(s, it.start, it.open_brace, 0, &it)) {
           free(items); return 0;
         }
       }
@@ -8463,13 +8538,14 @@ static uint64_t raw_hash_slice(const char *p, size_t len) {
 }
 
 LDRV_API int raw_nametab_build(RawNameTab *nt, const char *src, const RawCoreItem *items, size_t nitems) {
-  size_t cap = 64u, i;
+  size_t cap = 64u, ecap = 64u, nexp = 0u, i;
   while (cap < nitems * 2u + 16u) cap *= 2u;
   nt->slots = (size_t *)calloc(cap, sizeof(size_t));
   if (!nt->slots) exit(2);
   nt->cap = cap;
   for (i = 0; i < nitems; i++) {
     size_t pos, mask = cap - 1u;
+    if (items[i].kind == 3 && items[i].has_export) nexp++;
     if (items[i].kind == 2 || items[i].name_len == 0u) continue;
     pos = (size_t)raw_hash_slice(src + items[i].name_start, items[i].name_len) & mask;
     while (nt->slots[pos]) {
@@ -8481,6 +8557,30 @@ LDRV_API int raw_nametab_build(RawNameTab *nt, const char *src, const RawCoreIte
       pos = (pos + 1u) & mask;
     }
     nt->slots[pos] = i + 1u;
+  }
+  if (nexp > 1u) {
+    size_t *eslots, emask;
+    while (ecap < nexp * 2u + 16u) ecap *= 2u;
+    eslots = (size_t *)calloc(ecap, sizeof(size_t));
+    if (!eslots) exit(2);
+    emask = ecap - 1u;
+    for (i = 0; i < nitems; i++) {
+      size_t pos;
+      if (items[i].kind != 3 || !items[i].has_export) continue;
+      pos = (size_t)raw_hash_slice(src + items[i].exp_start, items[i].exp_len) & emask;
+      while (eslots[pos]) {
+        size_t prev = eslots[pos] - 1u;
+        if (items[prev].exp_len == items[i].exp_len &&
+            (items[i].exp_len == 0u ||
+             memcmp(src + items[prev].exp_start, src + items[i].exp_start, items[i].exp_len) == 0)) {
+          free(eslots);
+          return 0; /* duplicate export symbol name */
+        }
+        pos = (pos + 1u) & emask;
+      }
+      eslots[pos] = i + 1u;
+    }
+    free(eslots);
   }
   return 1;
 }
@@ -8669,10 +8769,16 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
     goto seq_fallback;
   }
 
-  for (i = 0; i < nitems; i++) {
-    if (items[i].kind == 3 && items[i].is_main) { main_item = i; break; }
+  {
+    size_t main_cnt = 0u;
+    for (i = 0; i < nitems; i++) {
+      if (items[i].kind == 3 && items[i].is_main) {
+        main_item = i;
+        main_cnt++;
+      }
+    }
+    if (main_cnt != 1u) goto seq_fallback;
   }
-  if (main_item == SIZE_MAX) goto seq_fallback;
 
   pure_native = (narch == 0u) ? 1 : 0;
 
