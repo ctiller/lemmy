@@ -17,9 +17,11 @@ static inline int64_t c99_s64(uint64_t u) {
   return -(int64_t)(UINT64_MAX - u) - 1;
 }
 
+#ifndef LEM_PURE_NATIVE
 static inline uint64_t c99_scalar_value(LemVal value) {
   return lem_big_to_u64(value.v.en->args[1].v.big);
 }
+#endif
 
 #if defined(LEM_CORE_SHARDED) && !defined(LEM_CORE_SHARD_IMPL)
 extern uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y);
@@ -47,9 +49,11 @@ C99_SHARD_FN uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, ui
 }
 #endif
 
+#ifndef LEM_PURE_NATIVE
 static inline LemVal c99_scalar_bin(unsigned op, uint64_t width, LemVal a, LemVal b) {
   return c99_bits(width, c99_native_bin(op, width, c99_scalar_value(a), c99_scalar_value(b)));
 }
+#endif
 
 static inline uint64_t c99_native_cmp(unsigned op, uint64_t width, uint64_t x, uint64_t y) {
   int result;
@@ -69,9 +73,11 @@ static inline uint64_t c99_native_cmp(unsigned op, uint64_t width, uint64_t x, u
   return (uint64_t)result;
 }
 
+#ifndef LEM_PURE_NATIVE
 static inline LemVal c99_scalar_cmp(unsigned op, uint64_t width, LemVal a, LemVal b) {
   return c99_bits(1u, c99_native_cmp(op, width, c99_scalar_value(a), c99_scalar_value(b)));
 }
+#endif
 
 #if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
     defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(__aarch64__)
@@ -138,9 +144,11 @@ static inline uint64_t c99_native_load(uint64_t addr, uint64_t width, uint64_t a
   return value & c99_scalar_mask(width);
 }
 
+#ifndef LEM_PURE_NATIVE
 static inline void c99_scalar_load(uint64_t addr, uint64_t width, uint64_t align, LemVal *out) {
   *out = c99_bits(width, c99_native_load(addr, width, align));
 }
+#endif
 
 static inline void c99_native_store(uint64_t addr, uint64_t width, uint64_t align, uint64_t value) {
   size_t size = (size_t)((width + 7u) / 8u), i;
@@ -198,9 +206,11 @@ static inline void c99_native_store(uint64_t addr, uint64_t width, uint64_t alig
 #endif
 }
 
+#ifndef LEM_PURE_NATIVE
 static inline void c99_scalar_store(uint64_t addr, uint64_t width, uint64_t align, LemVal value) {
   c99_native_store(addr, width, align, c99_scalar_value(value));
 }
+#endif
 
 static inline void c99_native_copy(uint64_t dst, uint64_t src, uint64_t count) {
   size_t n = (size_t)count;
@@ -244,5 +254,56 @@ static inline void c99_native_fill(uint64_t dst, uint64_t byte, uint64_t count) 
     memset(to->ptr + (size_t)(dst - to->base), (int)(byte & 255u), n);
   }
 }
+
+#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS) && C99_HOST_LE
+static inline uint64_t c99_ld64(uint64_t a, uint64_t al) {
+  if (C99_PW == 64ULL) { uint64_t v; (void)al; memcpy(&v, (const void *)(uintptr_t)a, 8u); return v; }
+  return c99_native_load(a, 64u, al);
+}
+static inline uint64_t c99_ld32(uint64_t a, uint64_t al) {
+  if (C99_PW == 64ULL) { uint32_t v; (void)al; memcpy(&v, (const void *)(uintptr_t)a, 4u); return (uint64_t)v; }
+  return c99_native_load(a, 32u, al);
+}
+static inline uint64_t c99_ld16(uint64_t a, uint64_t al) {
+  if (C99_PW == 64ULL) { uint16_t v; (void)al; memcpy(&v, (const void *)(uintptr_t)a, 2u); return (uint64_t)v; }
+  return c99_native_load(a, 16u, al);
+}
+static inline uint64_t c99_ld8(uint64_t a, uint64_t al) {
+  if (C99_PW == 64ULL) { (void)al; return (uint64_t)*(const uint8_t *)(uintptr_t)a; }
+  return c99_native_load(a, 8u, al);
+}
+static inline void c99_st64(uint64_t a, uint64_t al, uint64_t v) {
+  if (C99_PW == 64ULL) { (void)al; memcpy((void *)(uintptr_t)a, &v, 8u); return; }
+  c99_native_store(a, 64u, al, v);
+}
+static inline void c99_st32(uint64_t a, uint64_t al, uint64_t v) {
+  if (C99_PW == 64ULL) { uint32_t x = (uint32_t)v; (void)al; memcpy((void *)(uintptr_t)a, &x, 4u); return; }
+  c99_native_store(a, 32u, al, v);
+}
+static inline void c99_st16(uint64_t a, uint64_t al, uint64_t v) {
+  if (C99_PW == 64ULL) { uint16_t x = (uint16_t)v; (void)al; memcpy((void *)(uintptr_t)a, &x, 2u); return; }
+  c99_native_store(a, 16u, al, v);
+}
+static inline void c99_st8(uint64_t a, uint64_t al, uint64_t v) {
+  if (C99_PW == 64ULL) { (void)al; *(uint8_t *)(uintptr_t)a = (uint8_t)v; return; }
+  c99_native_store(a, 8u, al, v);
+}
+#else
+static inline uint64_t c99_ld64(uint64_t a, uint64_t al) { return c99_native_load(a, 64u, al); }
+static inline uint64_t c99_ld32(uint64_t a, uint64_t al) { return c99_native_load(a, 32u, al); }
+static inline uint64_t c99_ld16(uint64_t a, uint64_t al) { return c99_native_load(a, 16u, al); }
+static inline uint64_t c99_ld8(uint64_t a, uint64_t al)  { return c99_native_load(a, 8u, al); }
+static inline void c99_st64(uint64_t a, uint64_t al, uint64_t v) { c99_native_store(a, 64u, al, v); }
+static inline void c99_st32(uint64_t a, uint64_t al, uint64_t v) { c99_native_store(a, 32u, al, v); }
+static inline void c99_st16(uint64_t a, uint64_t al, uint64_t v) { c99_native_store(a, 16u, al, v); }
+static inline void c99_st8(uint64_t a, uint64_t al, uint64_t v)  { c99_native_store(a, 8u, al, v); }
+#endif
+
+#if defined(LEM_PURE_NATIVE) && defined(LEM_CORE_SHARD_IMPL)
+uint64_t c99_native_load_fn(uint64_t a, uint64_t w, uint64_t al) { return c99_native_load(a, w, al); }
+void c99_native_store_fn(uint64_t a, uint64_t w, uint64_t al, uint64_t v) { c99_native_store(a, w, al, v); }
+void c99_native_copy_fn(uint64_t d, uint64_t s, uint64_t n) { c99_native_copy(d, s, n); }
+void c99_native_fill_fn(uint64_t d, uint64_t b, uint64_t n) { c99_native_fill(d, b, n); }
+#endif
 
 #endif

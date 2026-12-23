@@ -76,6 +76,7 @@ LemBig *lem_big_mul(const LemBig *a, const LemBig *b);
 LemBig *lem_big_div(const LemBig *a, const LemBig *b);
 LemBig *lem_big_mod(const LemBig *a, const LemBig *b);
 LemBig *lem_big_from_str(const char *s);
+LemBig *lem_big_persist(const LemBig *b);
 
 static inline LemBig *lem_big_zero(void) {
   if (!lem_small_bigs_ready) lem_init_small_bigs();
@@ -750,6 +751,20 @@ LemBig *lem_big_abs(const LemBig *a) {
   r->sign = 1;
   r->len = a->len;
   r->limbs = a->limbs;
+  return r;
+}
+
+LemBig *lem_big_persist(const LemBig *b) {
+  LemBig *r = (LemBig *)malloc(sizeof(LemBig) + b->len * sizeof(uint32_t));
+  if (!r) { fprintf(stderr, "lemmy0: out of memory\n"); exit(2); }
+  r->sign = b->sign;
+  r->len = b->len;
+  if (b->len > 0u) {
+    r->limbs = (uint32_t *)(void *)(r + 1);
+    memcpy(r->limbs, b->limbs, b->len * sizeof(uint32_t));
+  } else {
+    r->limbs = NULL;
+  }
   return r;
 }
 

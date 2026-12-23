@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef LEM0D_PART
+#define L0D_API
+#else
+#define L0D_API static
+#endif
+
 /* ---- Dynamic string buffer ---- */
 
 typedef struct Buf {
@@ -15,7 +21,8 @@ typedef struct Buf {
   size_t cap;
 } Buf;
 
-static void buf_init(Buf *b) {
+#if !defined(LEM0D_PART) || LEM0D_PART == 1
+L0D_API void buf_init(Buf *b) {
   b->data = NULL;
   b->len = 0;
   b->cap = 0;
@@ -36,18 +43,18 @@ static void buf_reserve(Buf *b, size_t add) {
   }
 }
 
-static void buf_put(Buf *b, const char *s, size_t n) {
+L0D_API void buf_put(Buf *b, const char *s, size_t n) {
   buf_reserve(b, n);
   if (n > 0) memcpy(b->data + b->len, s, n);
   b->len += n;
   b->data[b->len] = '\0';
 }
 
-static void buf_puts(Buf *b, const char *s) {
+L0D_API void buf_puts(Buf *b, const char *s) {
   buf_put(b, s, strlen(s));
 }
 
-static void buf_printf(Buf *b, const char *fmt, ...) {
+L0D_API void buf_printf(Buf *b, const char *fmt, ...) {
   char tmp[1024];
   va_list ap;
   int n;
@@ -68,7 +75,7 @@ static void buf_printf(Buf *b, const char *fmt, ...) {
   }
 }
 
-static char *xstrdup(const char *s) {
+L0D_API char *xstrdup(const char *s) {
   size_t n = strlen(s);
   char *r = (char *)malloc(n + 1u);
   if (!r) exit(2);
@@ -76,13 +83,21 @@ static char *xstrdup(const char *s) {
   return r;
 }
 
-static char *xstrndup(const char *s, size_t n) {
+L0D_API char *xstrndup(const char *s, size_t n) {
   char *r = (char *)malloc(n + 1u);
   if (!r) exit(2);
   if (n > 0) memcpy(r, s, n);
   r[n] = '\0';
   return r;
 }
+#else
+extern void buf_init(Buf *b);
+extern void buf_put(Buf *b, const char *s, size_t n);
+extern void buf_puts(Buf *b, const char *s);
+extern void buf_printf(Buf *b, const char *fmt, ...);
+extern char *xstrdup(const char *s);
+extern char *xstrndup(const char *s, size_t n);
+#endif
 
 /* ---- Lexer & §2.1 Anchor Stripping / Effective Newline Filter ---- */
 
@@ -114,6 +129,7 @@ typedef struct TokVec {
   size_t cap;
 } TokVec;
 
+#if !defined(LEM0D_PART) || LEM0D_PART == 1
 static void tv_push(TokVec *v, Tok t) {
   if (v->len == v->cap) {
     size_t nc = v->cap ? v->cap * 2u : 1024u;
@@ -142,7 +158,7 @@ static void lex_error(const char *file, int line, const char *msg) {
   exit(1);
 }
 
-static void lex_file(const char *path, TokVec *raw) {
+L0D_API void lex_file(const char *path, TokVec *raw) {
   FILE *fp = fopen(path, "rb");
   char *src;
   long fsz;
@@ -475,17 +491,17 @@ static int is_rule3_tok(const Tok *t) {
   return 0;
 }
 
-static int is_open_pba_tok(const Tok *t) {
+L0D_API int is_open_pba_tok(const Tok *t) {
   return t->kind == TK_DELIM &&
          (strcmp(t->text, "(") == 0 || strcmp(t->text, "[") == 0 || strcmp(t->text, "⟨") == 0);
 }
 
-static int is_close_pba_tok(const Tok *t) {
+L0D_API int is_close_pba_tok(const Tok *t) {
   return t->kind == TK_DELIM &&
          (strcmp(t->text, ")") == 0 || strcmp(t->text, "]") == 0 || strcmp(t->text, "⟩") == 0);
 }
 
-static void filter_tokens(const TokVec *raw, TokVec *out) {
+L0D_API void filter_tokens(const TokVec *raw, TokVec *out) {
   TokVec no_anc;
   int dstack[512];
   int dtop = 0;
@@ -526,6 +542,12 @@ static void filter_tokens(const TokVec *raw, TokVec *out) {
   }
   free(no_anc.items);
 }
+#else
+extern void lex_file(const char *path, TokVec *raw);
+extern void filter_tokens(const TokVec *raw, TokVec *out);
+extern int is_open_pba_tok(const Tok *t);
+extern int is_close_pba_tok(const Tok *t);
+#endif
 
 /* ---- AST ---- */
 
@@ -535,7 +557,8 @@ typedef struct StrList {
   size_t cap;
 } StrList;
 
-static void sl_push(StrList *l, const char *s) {
+#if !defined(LEM0D_PART) || LEM0D_PART == 1
+L0D_API void sl_push(StrList *l, const char *s) {
   if (l->len == l->cap) {
     size_t nc = l->cap ? l->cap * 2u : 8u;
     char **ni = (char **)realloc(l->items, nc * sizeof(char *));
@@ -546,13 +569,17 @@ static void sl_push(StrList *l, const char *s) {
   l->items[l->len++] = xstrdup(s);
 }
 
-static int sl_contains(const StrList *l, const char *s) {
+L0D_API int sl_contains(const StrList *l, const char *s) {
   size_t i;
   for (i = 0; i < l->len; i++) {
     if (strcmp(l->items[i], s) == 0) return 1;
   }
   return 0;
 }
+#else
+extern void sl_push(StrList *l, const char *s);
+extern int sl_contains(const StrList *l, const char *s);
+#endif
 
 typedef enum PatKind {
   PK_WILD = 0,
@@ -733,28 +760,34 @@ typedef struct DemandPropDecl {
   Expr *prop;
 } DemandPropDecl;
 
-static TypeDefInfo *g_types = NULL;
-static size_t g_ntypes = 0;
+typedef struct SymHashTab {
+  size_t *slots; /* 1-based index into target array */
+  size_t cap;
+} SymHashTab;
 
-static EnumVarInfo *g_evars = NULL;
-static size_t g_nevars = 0;
+#if !defined(LEM0D_PART) || LEM0D_PART == 1
+L0D_API TypeDefInfo *g_types = NULL;
+L0D_API size_t g_ntypes = 0;
 
-static CapMethodInfo *g_cap_methods = NULL;
-static size_t g_ncap_methods = 0;
+L0D_API EnumVarInfo *g_evars = NULL;
+L0D_API size_t g_nevars = 0;
 
-static DefDecl *g_defs = NULL;
-static size_t g_ndefs = 0;
+L0D_API CapMethodInfo *g_cap_methods = NULL;
+L0D_API size_t g_ncap_methods = 0;
 
-static HandlerDecl *g_handlers = NULL;
-static size_t g_nhandlers = 0;
+L0D_API DefDecl *g_defs = NULL;
+L0D_API size_t g_ndefs = 0;
 
-static DemandFnDecl *g_demand_fns = NULL;
-static size_t g_ndemand_fns = 0;
+L0D_API HandlerDecl *g_handlers = NULL;
+L0D_API size_t g_nhandlers = 0;
 
-static DemandPropDecl *g_demand_props = NULL;
-static size_t g_ndemand_props = 0;
+L0D_API DemandFnDecl *g_demand_fns = NULL;
+L0D_API size_t g_ndemand_fns = 0;
 
-static void add_enum_var(const char *ename, const char *vname, const char *qname, size_t arity) {
+L0D_API DemandPropDecl *g_demand_props = NULL;
+L0D_API size_t g_ndemand_props = 0;
+
+L0D_API void add_enum_var(const char *ename, const char *vname, const char *qname, size_t arity) {
   g_evars = (EnumVarInfo *)realloc(g_evars, (g_nevars + 1u) * sizeof(EnumVarInfo));
   if (!g_evars) exit(2);
   g_evars[g_nevars].enum_name = xstrdup(ename);
@@ -766,18 +799,13 @@ static void add_enum_var(const char *ename, const char *vname, const char *qname
 
 /* ---- Hash tables for Pass 2 symbol lookup ---- */
 
-typedef struct SymHashTab {
-  size_t *slots; /* 1-based index into target array */
-  size_t cap;
-} SymHashTab;
-
 static SymHashTab g_ht_evars = { NULL, 0 };
 static SymHashTab g_ht_types = { NULL, 0 };
-static SymHashTab g_ht_defs = { NULL, 0 };
+L0D_API SymHashTab g_ht_defs = { NULL, 0 };
 static SymHashTab g_ht_handlers = { NULL, 0 };
 static SymHashTab g_ht_demand_fns = { NULL, 0 };
 
-static uint64_t str_hash64(const char *s) {
+L0D_API uint64_t str_hash64(const char *s) {
   uint64_t h = UINT64_C(14695981039346656037);
   while (*s) {
     h ^= (unsigned char)*s++;
@@ -795,7 +823,7 @@ static void ht_init(SymHashTab *ht, size_t count) {
   ht->cap = cap;
 }
 
-static void build_sym_indices(void) {
+L0D_API void build_sym_indices(void) {
   size_t i;
   ht_init(&g_ht_evars, g_nevars);
   for (i = 0; i < g_nevars; i++) {
@@ -829,7 +857,7 @@ static void build_sym_indices(void) {
   }
 }
 
-static const EnumVarInfo *find_enum_var(const char *qname) {
+L0D_API const EnumVarInfo *find_enum_var(const char *qname) {
   size_t i;
   if (g_ht_evars.slots) {
     size_t pos = (size_t)str_hash64(qname) & (g_ht_evars.cap - 1u);
@@ -846,7 +874,7 @@ static const EnumVarInfo *find_enum_var(const char *qname) {
   return NULL;
 }
 
-static const TypeDefInfo *find_type_def(const char *name) {
+L0D_API const TypeDefInfo *find_type_def(const char *name) {
   size_t i;
   if (g_ht_types.slots) {
     size_t pos = (size_t)str_hash64(name) & (g_ht_types.cap - 1u);
@@ -863,7 +891,7 @@ static const TypeDefInfo *find_type_def(const char *name) {
   return NULL;
 }
 
-static const CapMethodInfo *find_cap_method(const char *cap, const char *meth) {
+L0D_API const CapMethodInfo *find_cap_method(const char *cap, const char *meth) {
   size_t i;
   for (i = 0; i < g_ncap_methods; i++) {
     if (strcmp(g_cap_methods[i].cap_name, cap) == 0 &&
@@ -874,7 +902,7 @@ static const CapMethodInfo *find_cap_method(const char *cap, const char *meth) {
   return NULL;
 }
 
-static const DefDecl *find_def(const char *name) {
+L0D_API const DefDecl *find_def(const char *name) {
   size_t i;
   if (g_ht_defs.slots) {
     size_t pos = (size_t)str_hash64(name) & (g_ht_defs.cap - 1u);
@@ -891,7 +919,7 @@ static const DefDecl *find_def(const char *name) {
   return NULL;
 }
 
-static const HandlerDecl *find_handler(const char *name) {
+L0D_API const HandlerDecl *find_handler(const char *name) {
   size_t i;
   if (g_ht_handlers.slots) {
     size_t pos = (size_t)str_hash64(name) & (g_ht_handlers.cap - 1u);
@@ -908,7 +936,7 @@ static const HandlerDecl *find_handler(const char *name) {
   return NULL;
 }
 
-static const DemandFnDecl *find_demand_fn(const char *name) {
+L0D_API const DemandFnDecl *find_demand_fn(const char *name) {
   size_t i;
   if (g_ht_demand_fns.slots) {
     size_t pos = (size_t)str_hash64(name) & (g_ht_demand_fns.cap - 1u);
@@ -927,8 +955,8 @@ static const DemandFnDecl *find_demand_fn(const char *name) {
 
 /* ---- Pre-interned symbol collector for generated C99 ---- */
 
-static char **g_gsyms = NULL;
-static size_t g_ngsyms = 0;
+L0D_API char **g_gsyms = NULL;
+L0D_API size_t g_ngsyms = 0;
 static size_t g_gsyms_cap = 0;
 static size_t *g_gsyms_ht = NULL;
 static size_t g_gsyms_ht_cap = 0;
@@ -973,11 +1001,11 @@ static size_t gsym_intern(const char *s) {
   return g_ngsyms++;
 }
 
-static void emit_gsym(Buf *b, const char *s) {
+L0D_API void emit_gsym(Buf *b, const char *s) {
   buf_printf(b, "lem_gsym[%luu]", (unsigned long)gsym_intern(s));
 }
 
-static int try_parse_u64_lit(const char *s, uint64_t *out) {
+L0D_API int try_parse_u64_lit(const char *s, uint64_t *out) {
   uint64_t base = 10u, acc = 0u;
   int saw_digit = 0;
   if (!s || !s[0] || s[0] == '-') return 0;
@@ -1001,6 +1029,36 @@ static int try_parse_u64_lit(const char *s, uint64_t *out) {
   *out = acc;
   return 1;
 }
+#else
+extern TypeDefInfo *g_types;
+extern size_t g_ntypes;
+extern EnumVarInfo *g_evars;
+extern size_t g_nevars;
+extern CapMethodInfo *g_cap_methods;
+extern size_t g_ncap_methods;
+extern DefDecl *g_defs;
+extern size_t g_ndefs;
+extern HandlerDecl *g_handlers;
+extern size_t g_nhandlers;
+extern DemandFnDecl *g_demand_fns;
+extern size_t g_ndemand_fns;
+extern DemandPropDecl *g_demand_props;
+extern size_t g_ndemand_props;
+extern SymHashTab g_ht_defs;
+extern char **g_gsyms;
+extern size_t g_ngsyms;
+extern void add_enum_var(const char *ename, const char *vname, const char *qname, size_t arity);
+extern uint64_t str_hash64(const char *s);
+extern void build_sym_indices(void);
+extern const EnumVarInfo *find_enum_var(const char *qname);
+extern const TypeDefInfo *find_type_def(const char *name);
+extern const CapMethodInfo *find_cap_method(const char *cap, const char *meth);
+extern const DefDecl *find_def(const char *name);
+extern const HandlerDecl *find_handler(const char *name);
+extern const DemandFnDecl *find_demand_fn(const char *name);
+extern void emit_gsym(Buf *b, const char *s);
+extern int try_parse_u64_lit(const char *s, uint64_t *out);
+#endif
 
 /* ---- Parser ---- */
 
@@ -1010,36 +1068,37 @@ typedef struct Parser {
   size_t pos;
 } Parser;
 
+#if !defined(LEM0D_PART) || LEM0D_PART == 2
 static Tok p_eof_tok = { TK_EOF, "", "<eof>", 0, 0 };
 
-static const Tok *p_peek(const Parser *p, size_t off) {
+L0D_API const Tok *p_peek(const Parser *p, size_t off) {
   if (p->pos + off >= p->len) return &p_eof_tok;
   return &p->toks[p->pos + off];
 }
 
-static const Tok *p_cur(const Parser *p) {
+L0D_API const Tok *p_cur(const Parser *p) {
   return p_peek(p, 0u);
 }
 
-static void p_skip_nls(Parser *p) {
+L0D_API void p_skip_nls(Parser *p) {
   while (p->pos < p->len && p->toks[p->pos].kind == TK_NL) {
     p->pos++;
   }
 }
 
-static void p_err(const Parser *p, const char *msg) {
+L0D_API void p_err(const Parser *p, const char *msg) {
   const Tok *t = p_cur(p);
   fprintf(stderr, "%s:%d: parse error near '%s': %s\n", t->file, t->line, t->text, msg);
   exit(1);
 }
 
-static int p_is(const Parser *p, const char *s) {
+L0D_API int p_is(const Parser *p, const char *s) {
   const Tok *t = p_cur(p);
   return t->kind != TK_EOF && t->kind != TK_STR && t->kind != TK_SYMBOL_LIT &&
          t->kind != TK_SSA && t->kind != TK_SYM_NAME && strcmp(t->text, s) == 0;
 }
 
-static int p_eat(Parser *p, const char *s) {
+L0D_API int p_eat(Parser *p, const char *s) {
   if (p_is(p, s)) {
     p->pos++;
     return 1;
@@ -1047,7 +1106,7 @@ static int p_eat(Parser *p, const char *s) {
   return 0;
 }
 
-static void p_expect(Parser *p, const char *s) {
+L0D_API void p_expect(Parser *p, const char *s) {
   if (!p_eat(p, s)) {
     char msg[128];
     snprintf(msg, sizeof(msg), "expected '%s'", s);
@@ -1055,14 +1114,14 @@ static void p_expect(Parser *p, const char *s) {
   }
 }
 
-static char *p_ident(Parser *p) {
+L0D_API char *p_ident(Parser *p) {
   const Tok *t = p_cur(p);
   if (t->kind != TK_IDENT) p_err(p, "expected identifier");
   p->pos++;
   return xstrdup(t->text);
 }
 
-static char *p_path(Parser *p) {
+L0D_API char *p_path(Parser *p) {
   Buf b;
   buf_init(&b);
   buf_puts(&b, p_ident(p));
@@ -1076,7 +1135,7 @@ static char *p_path(Parser *p) {
 }
 
 /* Parse a type expression into a normalized type string (e.g. "Nat", "List[Nat]", "Map[Symbol, CoreType]") */
-static char *parse_type_str(Parser *p) {
+L0D_API char *parse_type_str(Parser *p) {
   Buf b;
   int depth = 0;
   buf_init(&b);
@@ -1148,7 +1207,7 @@ static int paren_followed_by_arrow(const Parser *p) {
   return (k < p->len && strcmp(p->toks[k].text, "→") == 0);
 }
 
-static void skip_static_params(Parser *p) {
+L0D_API void skip_static_params(Parser *p) {
   while (1) {
     if (p_eat(p, "static")) {
       while (p_is(p, "(") && !paren_followed_by_arrow(p)) {
@@ -1174,7 +1233,7 @@ static void skip_static_params(Parser *p) {
   }
 }
 
-static void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n) {
+L0D_API void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n) {
   FnParamInfo *ps = NULL;
   size_t n = 0;
   p_skip_nls(p);
@@ -1205,7 +1264,7 @@ static void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n) {
   *out_n = n;
 }
 
-static Expr *new_expr(ExprKind k, const Parser *p) {
+L0D_API Expr *new_expr(ExprKind k, const Parser *p) {
   Expr *e = (Expr *)calloc(1u, sizeof(Expr));
   if (!e) exit(2);
   e->kind = k;
@@ -1214,7 +1273,7 @@ static Expr *new_expr(ExprKind k, const Parser *p) {
   return e;
 }
 
-static Stmt *new_stmt(StmtKind k, const Parser *p) {
+L0D_API Stmt *new_stmt(StmtKind k, const Parser *p) {
   Stmt *s = (Stmt *)calloc(1u, sizeof(Stmt));
   if (!s) exit(2);
   s->kind = k;
@@ -1223,10 +1282,15 @@ static Stmt *new_stmt(StmtKind k, const Parser *p) {
   return s;
 }
 
-static Expr *parse_expr(Parser *p);
-static Pat *parse_pat(Parser *p);
+L0D_API Expr *parse_expr(Parser *p);
+L0D_API Pat *parse_pat(Parser *p);
+#ifdef LEM0D_PART
+extern Stmt *parse_stmt(Parser *p);
+extern void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
+#else
 static Stmt *parse_stmt(Parser *p);
 static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
+#endif
 
 static Expr *parse_let_seq_expr(Parser *p) {
   p_skip_nls(p);
@@ -1388,7 +1452,7 @@ static Pat *parse_pat_atom(Parser *p) {
   return pt;
 }
 
-static Pat *parse_pat(Parser *p) {
+L0D_API Pat *parse_pat(Parser *p) {
   Pat *lhs = parse_pat_atom(p);
   if (p_eat(p, "::")) {
     Pat *rhs = parse_pat(p);
@@ -2013,11 +2077,31 @@ static Expr *parse_imp(Parser *p) {
   return e;
 }
 
-static Expr *parse_expr(Parser *p) {
+L0D_API Expr *parse_expr(Parser *p) {
   return parse_imp(p);
 }
+#else
+extern const Tok *p_peek(const Parser *p, size_t off);
+extern const Tok *p_cur(const Parser *p);
+extern void p_skip_nls(Parser *p);
+extern void p_err(const Parser *p, const char *msg);
+extern int p_is(const Parser *p, const char *s);
+extern int p_eat(Parser *p, const char *s);
+extern void p_expect(Parser *p, const char *s);
+extern char *p_ident(Parser *p);
+extern char *p_path(Parser *p);
+extern char *parse_type_str(Parser *p);
+extern void skip_static_params(Parser *p);
+extern void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n);
+extern Expr *new_expr(ExprKind k, const Parser *p);
+extern Stmt *new_stmt(StmtKind k, const Parser *p);
+extern Pat *parse_pat(Parser *p);
+extern Expr *parse_expr(Parser *p);
+#endif
 
-static Stmt *parse_stmt(Parser *p) {
+#if !defined(LEM0D_PART) || LEM0D_PART == 5
+L0D_API void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
+L0D_API Stmt *parse_stmt(Parser *p) {
   p_skip_nls(p);
   if (p_is(p, "let")) {
     Stmt *s = new_stmt(SK_LET, p);
@@ -2119,7 +2203,7 @@ static Stmt *parse_stmt(Parser *p) {
   }
 }
 
-static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n) {
+L0D_API void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n) {
   Stmt **ss = NULL;
   size_t n = 0;
   p_expect(p, "{");
@@ -2150,7 +2234,7 @@ static void p_data_separators(Parser *p, int record) {
     p_err(p, "expected data member after separator");
 }
 
-static void parse_file_decls(Parser *p) {
+L0D_API void parse_file_decls(Parser *p) {
   p_skip_nls(p);
   while (p_cur(p)->kind != TK_EOF) {
     p_skip_nls(p);
@@ -2488,7 +2572,41 @@ static void parse_file_decls(Parser *p) {
     p_err(p, "unexpected top-level declaration");
   }
 }
+#else
+extern void parse_file_decls(Parser *p);
+#endif
 
+typedef struct CodeGen {
+  Buf hoisted;   /* hoisted closure functions */
+  size_t tmp_id;
+  size_t clos_id;
+  int has_with;
+  StrList scope_vars;
+  StrList mut_ptr_vars; /* variables represented as `LemVal *lv_foo` */
+  /* Optional sharded chunking context (used for large EK_LIST / EK_MATCH) */
+  Buf *hdr_decls;
+  struct CodeGen *all_cgs;
+  Buf *all_funcs;
+  size_t *all_loads;
+  size_t nshards;
+  size_t *chunk_seq;
+} CodeGen;
+
+#if !defined(LEM0D_PART) || LEM0D_PART == 3 || LEM0D_PART == 6
+static inline size_t cg_fresh(CodeGen *cg) {
+  return ++cg->tmp_id;
+}
+
+static inline int cg_in_scope(const CodeGen *cg, const char *v) {
+  return sl_contains(&cg->scope_vars, v) || sl_contains(&cg->mut_ptr_vars, v);
+}
+
+static inline int cg_is_mut_ptr(const CodeGen *cg, const char *v) {
+  return sl_contains(&cg->mut_ptr_vars, v);
+}
+#endif
+
+#if !defined(LEM0D_PART) || LEM0D_PART == 3
 /* ---- Local type inference for unannotated ∀/∃ binders ---- */
 
 static void set_inferred_type(DemandPropDecl *dp, const char *vname, const char *ty) {
@@ -2502,7 +2620,7 @@ static void set_inferred_type(DemandPropDecl *dp, const char *vname, const char 
   }
 }
 
-static void infer_expr_types(DemandPropDecl *dp, const Expr *e) {
+L0D_API void infer_expr_types(DemandPropDecl *dp, const Expr *e) {
   size_t i;
   if (!e) return;
   if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
@@ -2583,7 +2701,7 @@ static void infer_expr_types(DemandPropDecl *dp, const Expr *e) {
 
 /* ---- Pass 2: C99 Code Generation ---- */
 
-static void emit_mangled(Buf *b, const char *s) {
+L0D_API void emit_mangled(Buf *b, const char *s) {
   while (*s) {
     if (*s == '.') buf_puts(b, "__");
     else buf_put(b, s, 1u);
@@ -2591,7 +2709,7 @@ static void emit_mangled(Buf *b, const char *s) {
   }
 }
 
-static void emit_c_str_n(Buf *b, const char *s, size_t length) {
+L0D_API void emit_c_str_n(Buf *b, const char *s, size_t length) {
   size_t i;
   buf_puts(b, "\"");
   for (i = 0; i < length; i++) {
@@ -2606,36 +2724,8 @@ static void emit_c_str_n(Buf *b, const char *s, size_t length) {
   buf_puts(b, "\"");
 }
 
-static void emit_c_str(Buf *b, const char *s) {
+L0D_API void emit_c_str(Buf *b, const char *s) {
   emit_c_str_n(b, s, strlen(s));
-}
-
-typedef struct CodeGen {
-  Buf hoisted;   /* hoisted closure functions */
-  size_t tmp_id;
-  size_t clos_id;
-  int has_with;
-  StrList scope_vars;
-  StrList mut_ptr_vars; /* variables represented as `LemVal *lv_foo` */
-  /* Optional sharded chunking context (used for large EK_LIST literals) */
-  Buf *hdr_decls;
-  struct CodeGen *all_cgs;
-  Buf *all_funcs;
-  size_t *all_loads;
-  size_t nshards;
-  size_t *chunk_seq;
-} CodeGen;
-
-static size_t cg_fresh(CodeGen *cg) {
-  return ++cg->tmp_id;
-}
-
-static int cg_in_scope(const CodeGen *cg, const char *v) {
-  return sl_contains(&cg->scope_vars, v) || sl_contains(&cg->mut_ptr_vars, v);
-}
-
-static int cg_is_mut_ptr(const CodeGen *cg, const char *v) {
-  return sl_contains(&cg->mut_ptr_vars, v);
 }
 
 static void collect_pat_vars(const Pat *pt, StrList *out) {
@@ -2647,7 +2737,7 @@ static void collect_pat_vars(const Pat *pt, StrList *out) {
   for (i = 0; i < pt->nsubs; i++) collect_pat_vars(pt->subs[i], out);
 }
 
-static void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs);
+L0D_API void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs);
 static void collect_free_vars_stmts(Stmt *const *ss, size_t n, const CodeGen *outer, StrList *bound, StrList *fvs) {
   size_t i, j;
   for (i = 0; i < n; i++) {
@@ -2672,7 +2762,7 @@ static void collect_free_vars_stmts(Stmt *const *ss, size_t n, const CodeGen *ou
   }
 }
 
-static void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs) {
+L0D_API void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs) {
   size_t i, j;
   if (!e) return;
   if (e->kind == EK_VAR) {
@@ -2719,7 +2809,7 @@ static void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const St
   for (i = 0; i < e->nargs; i++) collect_free_vars_expr(e->args[i], outer, bound, fvs);
 }
 
-static void emit_pat_cond(Buf *out, const Pat *pt, const char *val_c) {
+L0D_API void emit_pat_cond(Buf *out, const Pat *pt, const char *val_c) {
   size_t i;
   switch (pt->kind) {
     case PK_WILD:
@@ -2799,7 +2889,7 @@ static void emit_pat_cond(Buf *out, const Pat *pt, const char *val_c) {
   }
 }
 
-static void emit_pat_binds(CodeGen *cg, Buf *stmts, const Pat *pt, const char *val_c) {
+L0D_API void emit_pat_binds(CodeGen *cg, Buf *stmts, const Pat *pt, const char *val_c) {
   size_t i;
   switch (pt->kind) {
     case PK_VAR:
@@ -2850,10 +2940,73 @@ static void emit_pat_binds(CodeGen *cg, Buf *stmts, const Pat *pt, const char *v
   }
 }
 
-static size_t expr_weight(const Expr *e);
+L0D_API size_t expr_weight(const Expr *e);
+#ifdef LEM0D_PART
+extern char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e);
+#else
 static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e);
-static void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var);
+#endif
+L0D_API void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var);
 
+L0D_API int expr_has_return(const Expr *e);
+static int stmts_has_return(Stmt *const *ss, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (ss[i]->kind == SK_RETURN) return 1;
+    if (expr_has_return(ss[i]->expr) || expr_has_return(ss[i]->expr2)) return 1;
+    if (stmts_has_return(ss[i]->body, ss[i]->nbody)) return 1;
+    if (stmts_has_return(ss[i]->else_body, ss[i]->nelse)) return 1;
+  }
+  return 0;
+}
+
+L0D_API int expr_has_return(const Expr *e) {
+  size_t i;
+  if (!e) return 0;
+  if (e->kind == EK_FUN) return 0;
+  if (expr_has_return(e->a) || expr_has_return(e->b) || expr_has_return(e->c)) return 1;
+  for (i = 0; i < e->nargs; i++) if (expr_has_return(e->args[i])) return 1;
+  for (i = 0; i < e->narms; i++) if (expr_has_return(e->arms[i].body)) return 1;
+  return stmts_has_return(e->stmts, e->nstmts);
+}
+
+static int expr_has_chunkable_match(const Expr *e);
+L0D_API int stmts_has_chunkable_match(Stmt *const *ss, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (expr_has_chunkable_match(ss[i]->expr) || expr_has_chunkable_match(ss[i]->expr2)) return 1;
+    if (stmts_has_chunkable_match(ss[i]->body, ss[i]->nbody)) return 1;
+    if (stmts_has_chunkable_match(ss[i]->else_body, ss[i]->nelse)) return 1;
+  }
+  return 0;
+}
+
+static int expr_has_chunkable_match(const Expr *e) {
+  size_t i;
+  if (!e) return 0;
+  if (e->kind == EK_MATCH && e->narms >= 20u && !expr_has_return(e)) return 1;
+  if (expr_has_chunkable_match(e->a) || expr_has_chunkable_match(e->b) || expr_has_chunkable_match(e->c)) return 1;
+  for (i = 0; i < e->nargs; i++) if (expr_has_chunkable_match(e->args[i])) return 1;
+  for (i = 0; i < e->narms; i++) if (expr_has_chunkable_match(e->arms[i].body)) return 1;
+  return stmts_has_chunkable_match(e->stmts, e->nstmts);
+}
+#else
+extern void infer_expr_types(DemandPropDecl *dp, const Expr *e);
+extern void emit_mangled(Buf *b, const char *s);
+extern void emit_c_str_n(Buf *b, const char *s, size_t length);
+extern void emit_c_str(Buf *b, const char *s);
+extern void collect_free_vars_expr(const Expr *e, const CodeGen *outer, const StrList *bound, StrList *fvs);
+extern void emit_pat_cond(Buf *out, const Pat *pt, const char *val_c);
+extern void emit_pat_binds(CodeGen *cg, Buf *stmts, const Pat *pt, const char *val_c);
+extern int expr_has_return(const Expr *e);
+extern int stmts_has_chunkable_match(Stmt *const *ss, size_t n);
+extern void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var);
+extern int stmts_use_with(Stmt *const *ss, size_t n);
+extern size_t stmts_weight(Stmt *const *ss, size_t n);
+extern size_t expr_weight(const Expr *e);
+#endif
+
+#if !defined(LEM0D_PART) || LEM0D_PART == 6
 static char *qual_expr_name(const Expr *e) {
   if (e->kind == EK_VAR) return xstrdup(e->op);
   if (e->kind == EK_FIELD && e->a->kind == EK_VAR) {
@@ -2865,7 +3018,7 @@ static char *qual_expr_name(const Expr *e) {
   return NULL;
 }
 
-static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
+L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
   Buf res;
   size_t i;
   buf_init(&res);
@@ -3590,26 +3743,103 @@ static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
       snprintf(rvar, sizeof(rvar), "_mr_%lu", (unsigned long)tid);
       buf_printf(stmts, "LemVal %s = %s;\nLemVal %s = lem_mk_unit();\n", svar, sc, rvar);
       free(sc);
-      for (i = 0; i < e->narms; i++) {
-        size_t pi, old_sc = cg->scope_vars.len;
-        buf_printf(stmts, "%sif (", (i == 0) ? "" : "else ");
-        for (pi = 0; pi < e->arms[i].npats; pi++) {
-          if (pi > 0) buf_puts(stmts, " || ");
-          emit_pat_cond(stmts, e->arms[i].pats[pi], svar);
+      if (e->narms >= 20u && cg->nshards > 1u &&
+          cg->mut_ptr_vars.len == 0u && cg->scope_vars.len <= 12u && !cg->has_with &&
+          !expr_has_return(e)) {
+        size_t chunk_sz = 12u;
+        size_t pos;
+        for (pos = 0; pos < e->narms; pos += chunk_sz) {
+          size_t end = (pos + chunk_sz < e->narms) ? (pos + chunk_sz) : e->narms;
+          size_t cid = ++(*cg->chunk_seq);
+          size_t best = 0u, si, k, w = 0u;
+          CodeGen sub;
+          Buf fn_buf;
+          for (k = pos; k < end; k++) w += 2u + expr_weight(e->arms[k].body);
+          for (si = 1u; si < cg->nshards; si++) {
+            if (cg->all_loads[si] < cg->all_loads[best]) best = si;
+          }
+          cg->all_loads[best] += w;
+          memset(&sub, 0, sizeof(sub));
+          buf_init(&sub.hoisted);
+          buf_init(&fn_buf);
+          sub.tmp_id = cg->all_cgs[best].tmp_id;
+          sub.clos_id = cg->all_cgs[best].clos_id;
+          for (k = 0; k < cg->scope_vars.len; k++) sl_push(&sub.scope_vars, cg->scope_vars.items[k]);
+
+          buf_printf(cg->hdr_decls, "int lem_mchunk_%lu(LemVal _ms, LemVal *_mr", (unsigned long)cid);
+          buf_printf(&fn_buf, "int lem_mchunk_%lu(LemVal _ms, LemVal *_mr", (unsigned long)cid);
+          for (k = 0; k < cg->scope_vars.len; k++) {
+            buf_puts(cg->hdr_decls, ", LemVal lv_");
+            emit_mangled(cg->hdr_decls, cg->scope_vars.items[k]);
+            buf_puts(&fn_buf, ", LemVal lv_");
+            emit_mangled(&fn_buf, cg->scope_vars.items[k]);
+          }
+          buf_puts(cg->hdr_decls, ");\n");
+          buf_puts(&fn_buf, ") {\n(void)_ms; (void)_mr;\n");
+          for (k = 0; k < cg->scope_vars.len; k++) {
+            buf_puts(&fn_buf, "(void)lv_");
+            emit_mangled(&fn_buf, cg->scope_vars.items[k]);
+            buf_puts(&fn_buf, ";\n");
+          }
+          for (k = pos; k < end; k++) {
+            size_t pi, old_sc = sub.scope_vars.len;
+            buf_printf(&fn_buf, "%sif (", (k == pos) ? "" : "else ");
+            for (pi = 0; pi < e->arms[k].npats; pi++) {
+              if (pi > 0) buf_puts(&fn_buf, " || ");
+              emit_pat_cond(&fn_buf, e->arms[k].pats[pi], "_ms");
+            }
+            buf_puts(&fn_buf, ") {\n");
+            if (e->arms[k].npats == 1u) {
+              emit_pat_binds(&sub, &fn_buf, e->arms[k].pats[0], "_ms");
+            }
+            {
+              char *bc = emit_expr(&sub, &fn_buf, e->arms[k].body);
+              buf_printf(&fn_buf, "*_mr = %s;\nreturn 1;\n}\n", bc);
+              free(bc);
+            }
+            while (sub.scope_vars.len > old_sc) free(sub.scope_vars.items[--sub.scope_vars.len]);
+          }
+          buf_puts(&fn_buf, "return 0;\n}\n\n");
+          cg->all_cgs[best].tmp_id = sub.tmp_id;
+          cg->all_cgs[best].clos_id = sub.clos_id;
+          if (sub.hoisted.len > 0) buf_put(&cg->all_cgs[best].hoisted, sub.hoisted.data, sub.hoisted.len);
+          buf_put(&cg->all_cgs[best].hoisted, fn_buf.data, fn_buf.len);
+          free(sub.hoisted.data);
+          free(fn_buf.data);
+          for (k = 0; k < sub.scope_vars.len; k++) free(sub.scope_vars.items[k]);
+          free(sub.scope_vars.items);
+
+          buf_printf(stmts, "if (!lem_mchunk_%lu(%s, &%s", (unsigned long)cid, svar, rvar);
+          for (k = 0; k < cg->scope_vars.len; k++) {
+            buf_puts(stmts, ", lv_");
+            emit_mangled(stmts, cg->scope_vars.items[k]);
+          }
+          buf_puts(stmts, "))\n");
         }
-        buf_puts(stmts, ") {\n");
-        if (e->arms[i].npats == 1u) {
-          emit_pat_binds(cg, stmts, e->arms[i].pats[0], svar);
+        buf_printf(stmts, "{ fprintf(stderr, \"lemmy0: non-exhaustive match at %s:%d\\n\"); exit(2); }\n",
+                   e->file, e->line);
+      } else {
+        for (i = 0; i < e->narms; i++) {
+          size_t pi, old_sc = cg->scope_vars.len;
+          buf_printf(stmts, "%sif (", (i == 0) ? "" : "else ");
+          for (pi = 0; pi < e->arms[i].npats; pi++) {
+            if (pi > 0) buf_puts(stmts, " || ");
+            emit_pat_cond(stmts, e->arms[i].pats[pi], svar);
+          }
+          buf_puts(stmts, ") {\n");
+          if (e->arms[i].npats == 1u) {
+            emit_pat_binds(cg, stmts, e->arms[i].pats[0], svar);
+          }
+          {
+            char *bc = emit_expr(cg, stmts, e->arms[i].body);
+            buf_printf(stmts, "%s = %s;\n}\n", rvar, bc);
+            free(bc);
+          }
+          while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
         }
-        {
-          char *bc = emit_expr(cg, stmts, e->arms[i].body);
-          buf_printf(stmts, "%s = %s;\n}\n", rvar, bc);
-          free(bc);
-        }
-        while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+        buf_printf(stmts, "else { fprintf(stderr, \"lemmy0: non-exhaustive match at %s:%d\\n\"); exit(2); }\n",
+                   e->file, e->line);
       }
-      buf_printf(stmts, "else { fprintf(stderr, \"lemmy0: non-exhaustive match at %s:%d\\n\"); exit(2); }\n",
-                 e->file, e->line);
       buf_puts(&res, rvar);
       return res.data;
     }
@@ -3704,7 +3934,11 @@ static char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
   }
   return xstrdup("lem_mk_unit()");
 }
+#else
+extern char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e);
+#endif
 
+#if !defined(LEM0D_PART) || LEM0D_PART == 3
 static void emit_lval_assign(CodeGen *cg, Buf *stmts, const Stmt *s, const char *rhs_c) {
   int is_ptr = cg_is_mut_ptr(cg, s->var_name);
   if (s->lval_fields.len == 0) {
@@ -3731,7 +3965,7 @@ static void emit_lval_assign(CodeGen *cg, Buf *stmts, const Stmt *s, const char 
   }
 }
 
-static void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var) {
+L0D_API void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var) {
   size_t i;
   for (i = 0; i < n; i++) {
     const Stmt *s = ss[i];
@@ -3857,7 +4091,7 @@ static void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, 
   }
 }
 
-static int stmts_use_with(Stmt *const *ss, size_t n) {
+L0D_API int stmts_use_with(Stmt *const *ss, size_t n) {
   size_t i;
   for (i = 0; i < n; i++) {
     if (ss[i]->kind == SK_WITH) return 1;
@@ -3866,8 +4100,8 @@ static int stmts_use_with(Stmt *const *ss, size_t n) {
   return 0;
 }
 
-static size_t expr_weight(const Expr *e);
-static size_t stmts_weight(Stmt *const *ss, size_t n) {
+L0D_API size_t expr_weight(const Expr *e);
+L0D_API size_t stmts_weight(Stmt *const *ss, size_t n) {
   size_t i, w = 1u;
   for (i = 0; i < n; i++) {
     w += 2u + expr_weight(ss[i]->expr) + expr_weight(ss[i]->expr2);
@@ -3877,7 +4111,7 @@ static size_t stmts_weight(Stmt *const *ss, size_t n) {
   return w;
 }
 
-static size_t expr_weight(const Expr *e) {
+L0D_API size_t expr_weight(const Expr *e) {
   size_t i, w = 1u;
   if (!e) return 0u;
   if (e->kind == EK_STR) w += e->string_length / 32u;
@@ -3887,7 +4121,9 @@ static size_t expr_weight(const Expr *e) {
   w += stmts_weight(e->stmts, e->nstmts);
   return w;
 }
+#endif
 
+#if !defined(LEM0D_PART) || LEM0D_PART == 4
 static void emit_header_c99(Buf *hdr) {
   size_t i, j;
   buf_puts(hdr, "/* Generated by lemmy0d from lemmyi demand files — ISO C99 */\n");
@@ -3979,12 +4215,50 @@ static void emit_one_handler(CodeGen *cg, Buf *funcs, size_t i) {
   buf_puts(funcs, "fprintf(stderr, \"lemmy0: unknown handler method %s\\n\", lem_sym_str(method_sym));\nexit(2);\n}\n\n");
 }
 
+static int expr_is_pure_nat_self_rec(const Expr *e, const char *fn_name, int *saw_rec) {
+  size_t i;
+  if (!e) return 1;
+  switch (e->kind) {
+    case EK_INT:
+    case EK_VAR:
+      return 1;
+    case EK_UNOP:
+      return expr_is_pure_nat_self_rec(e->a, fn_name, saw_rec);
+    case EK_BINOP:
+      return expr_is_pure_nat_self_rec(e->a, fn_name, saw_rec) &&
+             expr_is_pure_nat_self_rec(e->b, fn_name, saw_rec);
+    case EK_IF:
+      return expr_is_pure_nat_self_rec(e->a, fn_name, saw_rec) &&
+             expr_is_pure_nat_self_rec(e->b, fn_name, saw_rec) &&
+             expr_is_pure_nat_self_rec(e->c, fn_name, saw_rec);
+    case EK_CALL:
+      if (!e->a || e->a->kind != EK_VAR || strcmp(e->a->op, fn_name) != 0) return 0;
+      *saw_rec = 1;
+      for (i = 0; i < e->nargs; i++) {
+        if (!expr_is_pure_nat_self_rec(e->args[i], fn_name, saw_rec)) return 0;
+      }
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 static void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
   const DefDecl *dd = &g_defs[i];
   size_t j, k;
+  int memo_nat = 0;
   cg->scope_vars.len = 0;
   cg->mut_ptr_vars.len = 0;
   cg->has_with = stmts_use_with(dd->body, dd->nbody);
+
+  if (dd->nparams == 1u && !dd->params[0].is_mut && dd->params[0].type_str &&
+      strcmp(dd->params[0].type_str, "Nat") == 0 && !cg->has_with &&
+      dd->nbody == 1u && dd->body[0]->kind == SK_EXPR) {
+    int saw_rec = 0;
+    if (expr_is_pure_nat_self_rec(dd->body[0]->expr, dd->name, &saw_rec) && saw_rec) {
+      memo_nat = 1;
+    }
+  }
 
   buf_puts(funcs, "LemVal lem_fn_");
   emit_mangled(funcs, dd->name);
@@ -4001,6 +4275,17 @@ static void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
     }
   }
   buf_puts(funcs, ") {\nLemVal _fn_ret = lem_mk_unit();\n");
+  if (memo_nat) {
+    buf_puts(funcs, "static LemBig *_memo[257];\nuint64_t _mk = UINT64_MAX;\n");
+    buf_puts(funcs, "if (lv_"); emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".tag == LEM_INT && lv_"); emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.big->sign >= 0 && lv_"); emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.big->len <= 1u) {\n  uint64_t _mv = lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.big->len ? (uint64_t)lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.big->limbs[0] : 0ULL;\n  if (_mv <= 256u) { _mk = _mv; if (_memo[_mk]) return lem_mk_big(_memo[_mk]); }\n}\n");
+  }
   buf_puts(funcs, "if (!lem_gsym_ready) lem_init_gsyms();\n");
   if (cg->has_with) {
     buf_puts(funcs, "LemHandlerFrame *_saved_htop = lem_handler_top;\n");
@@ -4013,6 +4298,9 @@ static void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
   emit_block_into(cg, funcs, dd->body, dd->nbody, "_fn_ret");
   if (cg->has_with) {
     buf_puts(funcs, "lem_handler_top = _saved_htop;\n");
+  }
+  if (memo_nat) {
+    buf_puts(funcs, "if (_mk <= 256u && _fn_ret.tag == LEM_INT && !_memo[_mk]) _memo[_mk] = lem_big_persist(_fn_ret.v.big);\n");
   }
   buf_puts(funcs, "return _fn_ret;\n}\n\n");
   for (k = 0; k < cg->scope_vars.len; k++) free(cg->scope_vars.items[k]);
@@ -4230,7 +4518,76 @@ static int cmp_shard_item_desc(const void *a, const void *b) {
   return (ia->idx < ib->idx) ? -1 : (ia->idx > ib->idx ? 1 : 0);
 }
 
-static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir, size_t nshards) {
+static void collect_expr_def_refs(const Expr *e, uint8_t *keep, size_t *queue, size_t *qtail);
+
+static void mark_def_name(const char *name, uint8_t *keep, size_t *queue, size_t *qtail) {
+  if (!name || !g_ht_defs.slots) return;
+  {
+    size_t pos = (size_t)str_hash64(name) & (g_ht_defs.cap - 1u);
+    while (g_ht_defs.slots[pos]) {
+      size_t idx = g_ht_defs.slots[pos] - 1u;
+      if (strcmp(g_defs[idx].name, name) == 0) {
+        if (!keep[idx]) {
+          keep[idx] = 1u;
+          queue[(*qtail)++] = idx;
+        }
+        return;
+      }
+      pos = (pos + 1u) & (g_ht_defs.cap - 1u);
+    }
+  }
+}
+
+static void collect_stmts_def_refs(Stmt *const *ss, size_t n, uint8_t *keep, size_t *queue, size_t *qtail) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    collect_expr_def_refs(ss[i]->expr, keep, queue, qtail);
+    collect_expr_def_refs(ss[i]->expr2, keep, queue, qtail);
+    collect_stmts_def_refs(ss[i]->body, ss[i]->nbody, keep, queue, qtail);
+    collect_stmts_def_refs(ss[i]->else_body, ss[i]->nelse, keep, queue, qtail);
+  }
+}
+
+static void collect_expr_def_refs(const Expr *e, uint8_t *keep, size_t *queue, size_t *qtail) {
+  size_t i;
+  if (!e) return;
+  if (e->kind == EK_VAR) mark_def_name(e->op, keep, queue, qtail);
+  collect_expr_def_refs(e->a, keep, queue, qtail);
+  collect_expr_def_refs(e->b, keep, queue, qtail);
+  collect_expr_def_refs(e->c, keep, queue, qtail);
+  for (i = 0; i < e->nargs; i++) collect_expr_def_refs(e->args[i], keep, queue, qtail);
+  for (i = 0; i < e->narms; i++) collect_expr_def_refs(e->arms[i].body, keep, queue, qtail);
+  collect_stmts_def_refs(e->stmts, e->nstmts, keep, queue, qtail);
+}
+
+static uint8_t *compute_reachable_defs(const char *roots_csv) {
+  uint8_t *keep = (uint8_t *)calloc(g_ndefs ? g_ndefs : 1u, 1u);
+  size_t *queue = (size_t *)malloc((g_ndefs ? g_ndefs : 1u) * sizeof(size_t));
+  size_t qhead = 0u, qtail = 0u;
+  const char *p = roots_csv;
+  if (!keep || !queue) exit(2);
+  while (*p) {
+    const char *st = p;
+    char *tok;
+    while (*p && *p != ',') p++;
+    if (p > st) {
+      tok = xstrndup(st, (size_t)(p - st));
+      mark_def_name(tok, keep, queue, &qtail);
+      free(tok);
+    }
+    if (*p == ',') p++;
+  }
+  while (qhead < qtail) {
+    size_t idx = queue[qhead++];
+    collect_stmts_def_refs(g_defs[idx].body, g_defs[idx].nbody, keep, queue, &qtail);
+  }
+  free(queue);
+  return keep;
+}
+
+static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
+                             size_t nshards, const char *roots_csv) {
+  uint8_t *def_keep = roots_csv ? compute_reachable_defs(roots_csv) : NULL;
   size_t total = g_nhandlers + g_ndefs + g_ndemand_fns + g_ndemand_props;
   ShardItem *items = (ShardItem *)malloc((total ? total : 1u) * sizeof(ShardItem));
   size_t *loads = (size_t *)calloc(nshards, sizeof(size_t));
@@ -4241,30 +4598,35 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
   if (!items || !loads || !cgs || !funcs) exit(2);
   emit_header_c99(hdr);
 
-  for (i = 0; i < g_nhandlers; i++) {
-    size_t j, w = 4u;
-    for (j = 0; j < g_handlers[i].nmethods; j++)
-      w += stmts_weight(g_handlers[i].methods[j].body, g_handlers[i].methods[j].nbody);
-    items[n].kind = 0; items[n].idx = i; items[n].weight = w; n++;
+  if (!def_keep) {
+    for (i = 0; i < g_nhandlers; i++) {
+      size_t j, w = 4u;
+      for (j = 0; j < g_handlers[i].nmethods; j++)
+        w += stmts_weight(g_handlers[i].methods[j].body, g_handlers[i].methods[j].nbody);
+      items[n].kind = 0; items[n].idx = i; items[n].weight = w; n++;
+    }
   }
   for (i = 0; i < g_ndefs; i++) {
+    if (def_keep && !def_keep[i]) continue;
     items[n].kind = 1; items[n].idx = i;
     items[n].weight = stmts_weight(g_defs[i].body, g_defs[i].nbody);
     n++;
   }
-  for (i = 0; i < g_ndemand_fns; i++) {
-    if (!g_demand_fns[i].target_name) continue;
-    items[n].kind = 2; items[n].idx = i; items[n].weight = 1u; n++;
-  }
-  for (i = 0; i < g_ndemand_props; i++) {
-    size_t w = 2u + expr_weight(g_demand_props[i].prop) + expr_weight(g_demand_props[i].guard) +
-               expr_weight(g_demand_props[i].bound_domain);
-    items[n].kind = 3; items[n].idx = i; items[n].weight = w; n++;
+  if (!def_keep) {
+    for (i = 0; i < g_ndemand_fns; i++) {
+      if (!g_demand_fns[i].target_name) continue;
+      items[n].kind = 2; items[n].idx = i; items[n].weight = 1u; n++;
+    }
+    for (i = 0; i < g_ndemand_props; i++) {
+      size_t w = 2u + expr_weight(g_demand_props[i].prop) + expr_weight(g_demand_props[i].guard) +
+                 expr_weight(g_demand_props[i].bound_domain);
+      items[n].kind = 3; items[n].idx = i; items[n].weight = w; n++;
+    }
   }
   if (n > 1u) qsort(items, n, sizeof(ShardItem), cmp_shard_item_desc);
 
   /* Give shard 0 a small initial load for gsym table + demand_props table */
-  loads[0] = 8u + g_ndemand_props / 4u;
+  loads[0] = 8u + (def_keep ? 0u : g_ndemand_props / 4u);
   {
     size_t chunk_seq = 0u;
     for (s = 0; s < nshards; s++) {
@@ -4282,8 +4644,10 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
       for (s = 1u; s < nshards; s++) {
         if (loads[s] < loads[best]) best = s;
       }
-      if (items[i].kind == 1 && strcmp(g_defs[items[i].idx].name, "lemmy_grammar") == 0) {
-        /* lemmy_grammar splits its giant list across shards, so its own body is tiny */
+      if (items[i].kind == 1 &&
+          (strcmp(g_defs[items[i].idx].name, "lemmy_grammar") == 0 ||
+           stmts_has_chunkable_match(g_defs[items[i].idx].body, g_defs[items[i].idx].nbody))) {
+        /* Large lists/matches split their chunks across shards, so the body itself is tiny */
         loads[best] += 16u;
       } else {
         loads[best] += items[i].weight;
@@ -4309,9 +4673,9 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
     }
     if (cgs[s].hoisted.len > 0) buf_put(&out, cgs[s].hoisted.data, cgs[s].hoisted.len);
     if (funcs[s].len > 0) buf_put(&out, funcs[s].data, funcs[s].len);
-    if (s == 0u) {
+    if (s == 0u && !def_keep) {
       emit_demand_props_table(&out, 1);
-    } else if (cgs[s].hoisted.len == 0 && funcs[s].len == 0) {
+    } else if (s > 0u && cgs[s].hoisted.len == 0 && funcs[s].len == 0) {
       buf_puts(&out, "typedef int lem_empty_shard_dummy;\n");
     }
     snprintf(path, sizeof(path), "%s/shard_%03lu.c", out_dir, (unsigned long)s);
@@ -4329,6 +4693,7 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
     free(funcs[s].data);
   }
 
+  free(def_keep);
   free(items);
   free(loads);
   free(cgs);
@@ -4339,6 +4704,7 @@ int main(int argc, char **argv) {
   const char *out_c = "build/lemmyi_gen.c";
   const char *out_h = "build/lemmyi_gen.h";
   const char *out_dir = NULL;
+  const char *roots_csv = NULL;
   size_t nshards = 0u;
   int i;
   Buf hdr, src;
@@ -4361,8 +4727,12 @@ int main(int argc, char **argv) {
       nshards = (size_t)strtoul(argv[i] + 9, NULL, 10);
     } else if (strcmp(argv[i], "--shards") == 0 && i + 1 < argc) {
       nshards = (size_t)strtoul(argv[++i], NULL, 10);
+    } else if (strncmp(argv[i], "--roots=", 8) == 0) {
+      roots_csv = argv[i] + 8;
+    } else if (strcmp(argv[i], "--roots") == 0 && i + 1 < argc) {
+      roots_csv = argv[++i];
     } else if (argv[i][0] == '-') {
-      fprintf(stderr, "usage: lemmy0d [-o out.c | -d out_dir --shards=N] [-h out.h] file1.demand ...\n");
+      fprintf(stderr, "usage: lemmy0d [-o out.c | -d out_dir --shards=N [--roots=a,b]] [-h out.h] file1.demand ...\n");
       return 1;
     } else {
       TokVec raw, filt;
@@ -4386,7 +4756,7 @@ int main(int argc, char **argv) {
 
   if (out_dir != NULL) {
     if (nshards < 1u) nshards = 16u;
-    emit_sharded_c99(&hdr, out_h, out_dir, nshards);
+    emit_sharded_c99(&hdr, out_h, out_dir, nshards, roots_csv);
   } else {
     emit_all_c99(&hdr, &src, out_h);
   }
@@ -4413,3 +4783,4 @@ int main(int argc, char **argv) {
   free(src.data);
   return 0;
 }
+#endif /* !LEM0D_PART || LEM0D_PART == 4 */

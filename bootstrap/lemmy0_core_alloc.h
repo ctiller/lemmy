@@ -362,6 +362,15 @@ failure:
   exit(2);
 }
 #endif
+
+#if defined(LEM_PURE_NATIVE) && defined(LEM_CORE_SHARD_IMPL)
+uint64_t c99_next_addr_fn(const void *p, size_t sz, size_t al) { return c99_next_addr(p, sz, al); }
+void c99_reg_alloc_fn(uint64_t base, uint8_t *ptr, size_t size, void *raw, int writable, int is_mapped) {
+  c99_reg_alloc(base, ptr, size, raw, writable, is_mapped);
+}
+C99StackMark c99_stack_mark_fn(void) { return c99_stack_mark(); }
+void c99_stack_restore_fn(C99StackMark m) { c99_stack_restore(m); }
+#endif
 #endif
 
 #endif
