@@ -7154,7 +7154,7 @@ static void emit_shard_globals(FILE *fs, size_t shard_id, LemVal globals,
       ents[ei].al = (size_t)al;
       ents[ei].wr = lem_rec_get(g, lem_intern_sym("writable")).v.b;
 
-      if (al <= 8u && sz <= 65536u) {
+      if (al <= 8u && sz <= 4u * 1024u * 1024u) {
         uint8_t *tmp = sz ? (uint8_t *)calloc((size_t)sz, 1u) : NULL;
         int has_nz = 0;
         if (sz && !tmp) exit(2);
@@ -7836,8 +7836,7 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
 
   if (nglobs > 0u) {
     CoreShardItem *gitems = (CoreShardItem *)malloc(nglobs * sizeof(CoreShardItem));
-    size_t *gloads = (size_t *)calloc(nshards, sizeof(size_t));
-    if (!gitems || !gloads) exit(2);
+    if (!gitems) exit(2);
     for (i = 0; i < nitems; i++) {
       if (items[i].kind == 0) {
         gitems[items[i].glob_idx].idx = items[i].glob_idx;
@@ -7847,12 +7846,11 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
     qsort(gitems, nglobs, sizeof(CoreShardItem), cmp_core_shard_item_desc);
     for (i = 0; i < nglobs; i++) {
       size_t best = 0u;
-      for (s = 1u; s < nshards; s++) if (gloads[s] < gloads[best]) best = s;
-      gloads[best] += gitems[i].weight;
+      for (s = 1u; s < nshards; s++) if (sloads[s] < sloads[best]) best = s;
+      sloads[best] += gitems[i].weight;
       glob_shard[gitems[i].idx] = best;
     }
     free(gitems);
-    free(gloads);
   }
   free(sloads);
 
