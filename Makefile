@@ -2,13 +2,20 @@ CC      ?= gcc
 LD      ?= ld
 CFLAGS  ?= -std=c99 -pedantic -Wall -Wextra -Werror -O2
 PIPE_FLAG ?= -pipe
-_ENV_PROBE := $(shell printf '%s %s %s' \
+_ENV_PROBE := $(shell printf '%s %s %s %s' \
 	"$$($(CC) --version 2>/dev/null | grep -q 'Free Software Foundation' && echo 1 || echo 0)" \
 	"$$(command -v ld.lld >/dev/null 2>&1 && echo -fuse-ld=lld || echo _)" \
-	"$$(nproc 2>/dev/null || echo 16)")
+	"$$(nproc 2>/dev/null || echo 16)" \
+	"$$(command -v ld.lld 2>/dev/null || command -v ld.lld-21 2>/dev/null || echo _)")
 CC_IS_GCC := $(word 1,$(_ENV_PROBE))
 LD_FAST   := $(filter-out _,$(word 2,$(_ENV_PROBE)))
 NJOBS     := $(word 3,$(_ENV_PROBE))
+_LD_LLD   := $(filter-out _,$(word 4,$(_ENV_PROBE)))
+ifneq (,$(filter default file,$(origin LD)))
+STAGE4_LD := $(if $(_LD_LLD),$(_LD_LLD),$(LD))
+else
+STAGE4_LD := $(LD)
+endif
 LEMMY0D_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0 $(PIPE_FLAG)
 BOOTSTRAP_O1   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1 $(PIPE_FLAG)
 ifeq ($(CC_IS_GCC),1)
@@ -721,7 +728,7 @@ build/stage4/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc1
 	mv $@.tmp $@
 
 build/lemmyk2: build/stage4/lemmyk.o
-	cd build/stage4 && $(LD) -static lemmyk.o -o ../lemmyk2
+	cd build/stage4 && $(STAGE4_LD) -static lemmyk.o -o ../lemmyk2
 
 build/stage4/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc1
 	@mkdir -p build/stage4
@@ -729,7 +736,7 @@ build/stage4/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc1
 	mv $@.tmp $@
 
 build/lemmyc2: build/stage4/lemmyc.o
-	cd build/stage4 && $(LD) -static lemmyc.o -o ../lemmyc2
+	cd build/stage4 && $(STAGE4_LD) -static lemmyc.o -o ../lemmyc2
 
 build/stage4/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc1
 	@mkdir -p build/stage4
@@ -737,7 +744,7 @@ build/stage4/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc1
 	mv $@.tmp $@
 
 build/lemmyi2: build/stage4/lemmyi.o
-	cd build/stage4 && $(LD) -static lemmyi.o -o ../lemmyi2
+	cd build/stage4 && $(STAGE4_LD) -static lemmyi.o -o ../lemmyi2
 
 # Stage 5: forced-knot native x86_64 recompilation via Stage-4 lemmyc2 (zero C99).
 build/stage5/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc2
@@ -746,7 +753,7 @@ build/stage5/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc2
 	mv $@.tmp $@
 
 build/lemmyk3: build/stage5/lemmyk.o
-	cd build/stage5 && $(LD) -static lemmyk.o -o ../lemmyk3
+	cd build/stage5 && $(STAGE4_LD) -static lemmyk.o -o ../lemmyk3
 
 build/stage5/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc2
 	@mkdir -p build/stage5
@@ -754,7 +761,7 @@ build/stage5/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc2
 	mv $@.tmp $@
 
 build/lemmyc3: build/stage5/lemmyc.o
-	cd build/stage5 && $(LD) -static lemmyc.o -o ../lemmyc3
+	cd build/stage5 && $(STAGE4_LD) -static lemmyc.o -o ../lemmyc3
 
 build/stage5/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc2
 	@mkdir -p build/stage5
@@ -762,7 +769,7 @@ build/stage5/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc2
 	mv $@.tmp $@
 
 build/lemmyi3: build/stage5/lemmyi.o
-	cd build/stage5 && $(LD) -static lemmyi.o -o ../lemmyi3
+	cd build/stage5 && $(STAGE4_LD) -static lemmyi.o -o ../lemmyi3
 
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
@@ -796,7 +803,7 @@ check-stage3: build/lemmyk1 build/lemmyc1 build/lemmy0-tables
 	CC="$(CC)" sh bootstrap/check/stage3.sh
 
 check-stage45: build/lemmyk2 build/lemmyc2 build/lemmyi2 build/lemmyk3 build/lemmyc3 build/lemmyi3 build/lemmy0-tables
-	CC="$(CC)" LD="$(LD)" sh bootstrap/check/stage45.sh
+	CC="$(CC)" LD="$(STAGE4_LD)" sh bootstrap/check/stage45.sh
 
 clean:
 	rm -rf build
