@@ -513,23 +513,11 @@ def opt_fold_term(term : Term) → Term {
 }
 
 def opt_const_fold_fn(w : Nat, f : FnDecl) → FnDecl {
-  var any_fold = false
-  for b in f.blocks {
-    if opt_term_is_foldable(b.term) {
-      any_fold = true
-    } else {
-      for ins in b.instrs {
-        if opt_instr_is_foldable(ins) {
-          any_fold = true
-        }
-      }
-    }
-  }
-  if ¬any_fold {
-    return f
-  }
   var nblocks : List[Block] = []
-  for b in f.blocks {
+  var any_fold = false
+  let nb = f.blocks.length
+  for bi in 0 .. nb {
+    let b = f.blocks[bi]
     var blk_fold = opt_term_is_foldable(b.term)
     if ¬blk_fold {
       for ins in b.instrs {
@@ -539,18 +527,26 @@ def opt_const_fold_fn(w : Nat, f : FnDecl) → FnDecl {
       }
     }
     if blk_fold {
+      if ¬any_fold {
+        any_fold = true
+        for j in 0 .. bi { nblocks = nblocks ++ [f.blocks[j]] }
+      }
+      var nins : List[Instr] = []
+      for ins in b.instrs {
+        nins = nins ++ [opt_fold_instr(w, ins)]
+      }
       nblocks = nblocks ++ [Block {
         label  := b.label,
         params := b.params,
         cold   := b.cold,
-        instrs := b.instrs.map(fun (ins : Instr) ⇒ opt_fold_instr(w, ins)),
+        instrs := nins,
         term   := opt_fold_term(b.term)
       }]
-    } else {
+    } else if any_fold {
       nblocks = nblocks ++ [b]
     }
   }
-  { f with blocks := nblocks }
+  if any_fold then { f with blocks := nblocks } else f
 }
 
 ; ============================================================================
@@ -578,9 +574,10 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
   ; Only inspect candidate instructions (Const/IntBin/IntUn/ICmp/Select/Conv), skipping Calls/Loads/Stores.
   let max_rounds = ir_min_nat(f.blocks.length + 2, 64)
   var keep_going : Bool = true
-  for _ in 0..max_rounds {
+  for round_i in 0..max_rounds {
     if keep_going {
       var changed : Bool = false
+      var may_chain : Bool = false
       let has_env = env_keys.length > 0
       for b in f.blocks {
         for raw_ins in b.instrs {
@@ -595,6 +592,7 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
               }
             }
             Instr.IntBin(d, op, ty, a0, b0) ⇒ {
+              may_chain = true
               let a = if has_env then opt_subst_op_norm(env, a0) else a0
               let b_op = if has_env then opt_subst_op_norm(env, b0) else b0
               let ins = opt_fold_instr(w, Instr.IntBin(d, op, ty, a, b_op))
@@ -646,6 +644,7 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
               }
             }
             Instr.IntUn(d, IntUnOp.Not, ty, a0) ⇒ {
+              may_chain = true
               let a = if has_env then opt_subst_op_norm(env, a0) else a0
               match opt_fold_instr(w, Instr.IntUn(d, IntUnOp.Not, ty, a)) {
                 Instr.Const(_, cty, cv) ⇒ { new_bind = some((d, Operand.Lit(cty, cv), false)) }
@@ -653,6 +652,7 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
               }
             }
             Instr.ICmp(d, pred, ty, a0, b0) ⇒ {
+              may_chain = true
               if has_env {
                 let a = opt_subst_op_norm(env, a0)
                 let b_op = opt_subst_op_norm(env, b0)
@@ -668,6 +668,7 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
               }
             }
             Instr.Select(d, cty, c0, vty, a0, b0) ⇒ {
+              may_chain = true
               let c = if has_env then opt_subst_op_norm(env, c0) else c0
               match (cty, c) {
                 (CoreType.I1, Operand.Lit(_, Val.Bits(_, cv))) ⇒ {
@@ -679,6 +680,7 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
               }
             }
             Instr.Conv(d, op, sty, a0, dty) ⇒ {
+              may_chain = true
               let a = if has_env then opt_subst_op_norm(env, a0) else a0
               match opt_fold_instr(w, Instr.Conv(d, op, sty, a, dty)) {
                 Instr.Const(_, cty, cv) ⇒ { new_bind = some((d, Operand.Lit(cty, cv), false)) }
@@ -717,6 +719,7 @@ def opt_copy_prop_fn(w : Nat, f : FnDecl) → FnDecl {
       }
       if changed {
         env = opt_normalize_env(env, env_keys)
+        if ¬may_chain ∧ round_i == 0 { keep_going = false }
       } else {
         keep_going = false
       }
@@ -1416,43 +1419,44 @@ def opt_dce_fn(f : FnDecl) → FnDecl {
       dropped_blocks = true
     }
   }
-  ; Up to 3 rounds of dead pure instruction pruning (early exit once stable)
+  ; Up to 3 rounds of dead pure instruction pruning (single Set lookup per instr per round!)
   var cur_blocks = live_blocks
   var modified = dropped_blocks
   for _ in 0..3 {
     let used = opt_collect_used_locals(cur_blocks)
     var dropped_any : Bool = false
-    for b in cur_blocks {
-      for ins in b.instrs {
+    var next_blocks : List[Block] = []
+    let nb = cur_blocks.length
+    for bi in 0 .. nb {
+      let b = cur_blocks[bi]
+      let ni = b.instrs.length
+      var blk_drop = false
+      var kept : List[Instr] = []
+      for ii in 0 .. ni {
+        let ins = b.instrs[ii]
         if opt_instr_is_dead_pure(used, ins) {
-          dropped_any = true
+          if ¬blk_drop {
+            blk_drop = true
+            if ii > 0 { kept = b.instrs.slice(0, ii) }
+          }
+        } else if blk_drop {
+          kept = kept ++ [ins]
         }
+      }
+      if blk_drop {
+        if ¬dropped_any {
+          dropped_any = true
+          for j in 0 .. bi { next_blocks = next_blocks ++ [cur_blocks[j]] }
+        }
+        next_blocks = next_blocks ++ [{ b with instrs := kept }]
+      } else if dropped_any {
+        next_blocks = next_blocks ++ [b]
       }
     }
     if ¬dropped_any {
       return if modified then { f with blocks := cur_blocks } else f
     }
     modified = true
-    var next_blocks : List[Block] = []
-    for b in cur_blocks {
-      var blk_drop = false
-      for ins in b.instrs {
-        if opt_instr_is_dead_pure(used, ins) {
-          blk_drop = true
-        }
-      }
-      if blk_drop {
-        var kept : List[Instr] = []
-        for ins in b.instrs {
-          if ¬opt_instr_is_dead_pure(used, ins) {
-            kept = kept ++ [ins]
-          }
-        }
-        next_blocks = next_blocks ++ [{ b with instrs := kept }]
-      } else {
-        next_blocks = next_blocks ++ [b]
-      }
-    }
     cur_blocks = next_blocks
   }
   return { f with blocks := cur_blocks }

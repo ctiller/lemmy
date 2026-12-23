@@ -2200,11 +2200,16 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
       }
       AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, _, _) ⇒ {
         has_hl_code = true
-        let csym = "@u_" ++ low_strip_sigil(path, 64)
-        let muts = params.map(fun (p : AstParam) ⇒ p.mode == AstParamMode.Mut)
+        let csym = "@u_" ++ path
+        var muts : List[Bool] = []
+        for p in params {
+          muts = muts ++ [p.mode == AstParamMode.Mut]
+        }
         let sig = LowHlFnSig { sym := csym, param_is_mut := muts, arity := params.length }
         fn_infos = Map.insert(fn_infos, path, sig)
-        fn_infos = Map.insert(fn_infos, low_ensure_sym(path), sig)
+        if path == "main" {
+          fn_infos = Map.insert(fn_infos, "@main", sig)
+        }
       }
       AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, _, _) ⇒ {
         has_hl_code = true
@@ -7555,7 +7560,7 @@ type LowChunkShared {
   hl_base           : LowHlMod
   enum_cell_loc_ext : Map[Nat, (String × Nat)]
   ep_global         : Option[GlobalDecl]
-  all_fn_externs    : List[ExternDecl]
+  rt_ext_map        : Map[String, ExternDecl]
   ext_groups        : Set[String]
   source_hash       : Nat
 }
@@ -7565,9 +7570,14 @@ def low_chunk_mk_rt_ext(nm : String, ptys : List[CoreType], rtys : List[CoreType
   for i in 0 .. ptys.length {
     ps = ps ++ [Param { name := "%p_" ++ ast_nat_to_string(i), ty := ptys[i] }]
   }
+  ; All `@rt.<foo>` names sanitize directly to `lemmy_fn_rt__<foo>` (avoiding 200 byte-loops!)
+  let bs = String.toBytes(nm)
+  let esym = if bs.length > 4 ∧ bs[0] == 64 ∧ bs[1] == 114 ∧ bs[2] == 116 ∧ bs[3] == 46
+             then "lemmy_fn_rt__" ++ String.fromBytes(bs.slice(4, bs.length))
+             else "lemmy_fn_" ++ low_x86_sanitize_ident(nm)
   ExternDecl {
     name := nm, is_c := false,
-    extern_sym := "lemmy_fn_" ++ low_x86_sanitize_ident(nm),
+    extern_sym := esym,
     params := ps, results := rtys
   }
 }
@@ -7575,6 +7585,7 @@ def low_chunk_mk_rt_ext(nm : String, ptys : List[CoreType], rtys : List[CoreType
 def low_chunk_known_rt_externs() → List[ExternDecl] {
   let i64 = CoreType.I64
   let i32 = CoreType.I32
+  let i1  = CoreType.I1
   let ptr = CoreType.Ptr
   var out : List[ExternDecl] = [
     ExternDecl {
@@ -7604,51 +7615,104 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     low_chunk_mk_rt_ext("@rt.list_data", [ptr], [ptr]),
     low_chunk_mk_rt_ext("@rt.i64_to_ptr", [i64], [ptr]),
     low_chunk_mk_rt_ext("@rt.ptr_to_i64", [ptr], [i64]),
-    low_chunk_mk_rt_ext("@rt.ptr_off", [ptr, i64], [ptr])
+    low_chunk_mk_rt_ext("@rt.ptr_off", [ptr, i64], [ptr]),
+    ; Internal runtime helpers for split runtime workers (rt_part 0/1/2)
+    low_chunk_mk_rt_ext("@rt.alloc", [i64], [ptr]),
+    low_chunk_mk_rt_ext("@rt.free", [ptr, i64], []),
+    low_chunk_mk_rt_ext("@rt.cell_new", [i64, i64, i64, i64], [ptr, i64]),
+    low_chunk_mk_rt_ext("@rt.copy_bytes", [ptr, ptr, i64], []),
+    low_chunk_mk_rt_ext("@rt.fill_bytes", [ptr, CoreType.I8, i64], []),
+    low_chunk_mk_rt_ext("@rt.bytes_eq", [ptr, ptr, i64], [i1]),
+    low_chunk_mk_rt_ext("@rt.bytes_cmp", [ptr, i64, ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.hash_bytes", [ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.arr_cmp", [ptr, i64, ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.bytes_to_list", [ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.cstr_len", [ptr], [i64]),
+    low_chunk_mk_rt_ext("@rt.sym_idx_grow", [], []),
+    low_chunk_mk_rt_ext("@rt.init_user_syms", [], []),
+    low_chunk_mk_rt_ext("@rt.dispatch_closure", [i64, ptr, i64, ptr], [i64]),
+    low_chunk_mk_rt_ext("@rt.dispatch_handler", [i64, ptr, i64, i64, ptr], [i64]),
+    low_chunk_mk_rt_ext("@rt.int_view", [i64, ptr], [i64, ptr, i64]),
+    low_chunk_mk_rt_ext("@rt.big_norm", [i64, ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.ucmp", [ptr, i64, ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.uadd", [ptr, i64, ptr, i64, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.usub", [ptr, i64, ptr, i64, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.big_add_s", [i64, ptr, i64, i64, ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.udivrem", [ptr, i64, ptr, i64, i1, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.set_from_sorted", [ptr, i64, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.set_node_ins", [i64, i64], [i1, i64]),
+    low_chunk_mk_rt_ext("@rt.set_node_rm", [i64, i64], [i1, i64]),
+    low_chunk_mk_rt_ext("@rt.set_node_rm_min", [i64], [i64, i64]),
+    low_chunk_mk_rt_ext("@rt.map_node_rm", [i64, i64], [i1, i64]),
+    low_chunk_mk_rt_ext("@rt.map_node_rm_min", [i64], [i64, i64, i64]),
+    low_chunk_mk_rt_ext("@rt.to_i32_exact", [i64], [i1, i32]),
+    low_chunk_mk_rt_ext("@rt.to_i64_exact", [i64], [i1, i64]),
+    low_chunk_mk_rt_ext("@rt.unpack_bytes", [i64], [ptr, i64, i1]),
+    low_chunk_mk_rt_ext("@rt.write_all_raw", [i32, ptr, i64], [i1]),
+    low_chunk_mk_rt_ext("@rt.read_fd_all", [i32], [i1, ptr, i64, i64]),
+    low_chunk_mk_rt_ext("@rt.i64_to_iptr", [i64], [CoreType.IPtr]),
+    low_chunk_mk_rt_ext("@rt.iptr_to_i64", [CoreType.IPtr], [i64]),
+    low_chunk_mk_rt_ext("@rt.ldptr", [ptr, i64], [ptr]),
+    low_chunk_mk_rt_ext("@rt.stptr", [ptr, i64, ptr], []),
+    low_chunk_mk_rt_ext("@rt.is_heap", [i64], [i1]),
+    low_chunk_mk_rt_ext("@rt.size_class", [i64], [i64, i64]),
+    low_chunk_mk_rt_ext("@rt.mk_bool", [i1], [i64]),
+    low_chunk_mk_rt_ext("@rt.to_bool", [i64], [i1]),
+    low_chunk_mk_rt_ext("@rt.retain_range", [ptr, i64], []),
+    low_chunk_mk_rt_ext("@rt.list_buf_release", [ptr], [])
   ]
   for nm in [
     "@rt.cov_get_map", "@rt.cov_map_size", "@rt.cov_reset", "@rt.fs_read_stdin",
     "@rt.host_args", "@rt.host_clock_ns", "@rt.list_empty", "@rt.map_empty",
-    "@rt.mk_none", "@rt.proc_fork", "@rt.set_empty"
+    "@rt.mk_none", "@rt.mk_unit", "@rt.proc_fork", "@rt.set_empty", "@rt.slab_size"
   ] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [], [i64])]
   }
   for nm in [
-    "@rt.apply0", "@rt.bnot", "@rt.cov_set_map", "@rt.enum_tag", "@rt.fs_close",
+    "@rt.apply0", "@rt.avl_h", "@rt.avl_root", "@rt.avl_sz", "@rt.bnot",
+    "@rt.cell_tag", "@rt.cov_set_map", "@rt.enum_nargs", "@rt.enum_tag", "@rt.fs_close",
     "@rt.fs_list_dir", "@rt.fs_mkdir", "@rt.fs_read_file", "@rt.fs_read_file_text",
     "@rt.fs_unlink", "@rt.host_exit", "@rt.int_to_str", "@rt.list_len", "@rt.list_new",
     "@rt.list_range", "@rt.list_reverse", "@rt.map_entries", "@rt.map_keys",
-    "@rt.mem_load_u64", "@rt.mem_load_u8", "@rt.mk_some", "@rt.mmap_shared",
-    "@rt.nat_abs", "@rt.neg", "@rt.of_nat", "@rt.proc_alarm", "@rt.proc_alarm_ms",
-    "@rt.proc_waitpid", "@rt.rec_clone", "@rt.set_of_list", "@rt.set_singleton",
-    "@rt.set_to_list", "@rt.str_from_bytes", "@rt.str_len", "@rt.str_to_bytes",
-    "@rt.sym_of_str", "@rt.sym_to_str", "@rt.sys_getenv", "@rt.to_i64", "@rt.tuple_new"
+    "@rt.mem_load_u64", "@rt.mem_load_u8", "@rt.mk_int", "@rt.mk_some", "@rt.mk_u64",
+    "@rt.mmap_shared", "@rt.nat_abs", "@rt.neg", "@rt.of_nat", "@rt.proc_alarm",
+    "@rt.proc_alarm_ms", "@rt.proc_waitpid", "@rt.rec_clone", "@rt.set_of_list",
+    "@rt.set_singleton", "@rt.set_to_list", "@rt.str_from_bytes", "@rt.str_len",
+    "@rt.str_to_bytes", "@rt.sym_of_str", "@rt.sym_to_str", "@rt.sys_getenv",
+    "@rt.to_i64", "@rt.to_u64", "@rt.tuple_new", "@rt.untag_small"
   ] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [i64], [i64])]
   }
   for nm in [
-    "@rt.add", "@rt.apply1", "@rt.ashr", "@rt.band", "@rt.bor", "@rt.bxor",
-    "@rt.clos_new", "@rt.concat", "@rt.div", "@rt.enum_arg", "@rt.enum_new",
-    "@rt.eq", "@rt.fs_read", "@rt.fs_write", "@rt.fs_write_file", "@rt.ge",
-    "@rt.gt", "@rt.in", "@rt.le", "@rt.list_all", "@rt.list_any", "@rt.list_cons",
-    "@rt.list_filter", "@rt.list_idx", "@rt.list_map", "@rt.list_push",
-    "@rt.list_range2", "@rt.lshr", "@rt.lt", "@rt.map_contains", "@rt.map_lookup",
-    "@rt.map_remove", "@rt.mem_copy_from_bytes", "@rt.mem_copy_to_bytes",
-    "@rt.mem_store_u64", "@rt.mem_store_u8", "@rt.mod", "@rt.mul", "@rt.munmap_mem",
-    "@rt.ne", "@rt.proc_execve", "@rt.proc_kill", "@rt.rec_get", "@rt.rec_new",
-    "@rt.set_contains", "@rt.set_insert", "@rt.set_intersect", "@rt.set_remove",
-    "@rt.set_subset", "@rt.set_union", "@rt.shl", "@rt.sub", "@rt.tuple_proj"
+    "@rt.add", "@rt.apply1", "@rt.ashr", "@rt.ashr64", "@rt.band", "@rt.big_cmp", "@rt.bor",
+    "@rt.bxor", "@rt.clos_new", "@rt.cmp", "@rt.concat", "@rt.div", "@rt.enum_arg",
+    "@rt.enum_new", "@rt.eq", "@rt.fs_read", "@rt.fs_write", "@rt.fs_write_file",
+    "@rt.ge", "@rt.gt", "@rt.in", "@rt.le", "@rt.list_all", "@rt.list_any",
+    "@rt.list_cons", "@rt.list_filter", "@rt.list_idx", "@rt.list_map",
+    "@rt.list_new_cap", "@rt.list_push", "@rt.list_range2", "@rt.lshr", "@rt.lt",
+    "@rt.map_cmp", "@rt.map_contains", "@rt.map_lookup", "@rt.map_remove",
+    "@rt.mem_copy_from_bytes", "@rt.mem_copy_to_bytes", "@rt.mem_store_u64",
+    "@rt.mem_store_u8", "@rt.mod", "@rt.mul", "@rt.munmap_mem", "@rt.ne",
+    "@rt.proc_execve", "@rt.proc_kill", "@rt.rec_get", "@rt.rec_new",
+    "@rt.set_cmp", "@rt.set_contains", "@rt.set_insert", "@rt.set_intersect",
+    "@rt.set_remove", "@rt.set_subset", "@rt.set_union", "@rt.shl",
+    "@rt.str_cmp", "@rt.str_idx", "@rt.sub", "@rt.tuple_proj"
   ] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [i64, i64], [i64])]
   }
   for nm in [
-    "@rt.apply2", "@rt.fs_open", "@rt.list_foldl", "@rt.list_set", "@rt.list_slice",
-    "@rt.map_insert", "@rt.rec_set", "@rt.str_slice"
+    "@rt.apply2", "@rt.big_bitop", "@rt.fs_open", "@rt.list_foldl", "@rt.list_set",
+    "@rt.list_slice", "@rt.map_insert", "@rt.map_node_ins", "@rt.rec_set",
+    "@rt.set_node_bal", "@rt.set_node_mk", "@rt.str_slice"
   ] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [i64, i64, i64], [i64])]
   }
+  for nm in [
+    "@rt.apply3", "@rt.map_node_bal", "@rt.map_node_mk"
+  ] {
+    out = out ++ [low_chunk_mk_rt_ext(nm, [i64, i64, i64, i64], [i64])]
+  }
   out = out ++ [
-    low_chunk_mk_rt_ext("@rt.apply3", [i64, i64, i64, i64], [i64]),
     low_chunk_mk_rt_ext("@rt.apply4", [i64, i64, i64, i64, i64], [i64])
   ]
   out
@@ -7702,7 +7766,8 @@ def low_chunk_build_shared(
     if hl.str_globs.length > 1 {
       return LowChunkShared {
         can_use := false, w := w, header_decls := header_decls, hl_base := hl,
-        enum_cell_loc_ext := enum_cell_loc_ext, ep_global := none, all_fn_externs := [],
+        enum_cell_loc_ext := enum_cell_loc_ext, ep_global := none,
+        rt_ext_map := Map.empty[String, ExternDecl],
         ext_groups := ext_groups, source_hash := 0
       }
     }
@@ -7718,57 +7783,11 @@ def low_chunk_build_shared(
   }
   hl.prescan_frozen = true
 
-  ; Build cross-chunk non-C ExternDecl table (ZERO Core IR runtime parsing in parent!)
-  var p_i64 : List[Param] = []
-  var p_ptr : List[Param] = []
-  for pi in 0 .. 16 {
-    let pn = "%p_" ++ ast_nat_to_string(pi)
-    p_i64 = p_i64 ++ [Param { name := pn, ty := CoreType.I64 }]
-    p_ptr = p_ptr ++ [Param { name := pn, ty := CoreType.Ptr }]
-  }
-  var all_exts : List[ExternDecl] = low_chunk_known_rt_externs()
-  var seen_ext = Set.empty[String]
-  for e in all_exts { seen_ext = Set.insert(seen_ext, e.name) }
-  for d in header_decls {
-    match d {
-      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, _, _) ⇒ {
-        let csym = "@u_" ++ low_strip_sigil(path, 64)
-        if ¬(csym ∈ seen_ext) {
-          seen_ext = Set.insert(seen_ext, csym)
-          var c_ps : List[Param] = []
-          for i in 0 .. params.length {
-            let is_mut = params[i].mode == AstParamMode.Mut
-            let pr = if i < 16 then (if is_mut then p_ptr[i] else p_i64[i])
-                     else Param { name := "%p_" ++ ast_nat_to_string(i), ty := if is_mut then CoreType.Ptr else CoreType.I64 }
-            c_ps = c_ps ++ [pr]
-          }
-          all_exts = all_exts ++ [ExternDecl {
-            name := csym, is_c := false,
-            extern_sym := "lemmy_fn_" ++ low_x86_sanitize_ident(csym),
-            params := c_ps, results := [CoreType.I64]
-          }]
-        }
-      }
-      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, _, _) ⇒ {
-        let csym = "@u__" ++ low_strip_sigil(sym, 64)
-        if ¬(csym ∈ seen_ext) {
-          seen_ext = Set.insert(seen_ext, csym)
-          var c_ps : List[Param] = []
-          for i in 0 .. params.length {
-            let is_mut = params[i].mode == AstParamMode.Mut
-            let pr = if i < 16 then (if is_mut then p_ptr[i] else p_i64[i])
-                     else Param { name := "%p_" ++ ast_nat_to_string(i), ty := if is_mut then CoreType.Ptr else CoreType.I64 }
-            c_ps = c_ps ++ [pr]
-          }
-          all_exts = all_exts ++ [ExternDecl {
-            name := csym, is_c := false,
-            extern_sym := "lemmy_fn_" ++ low_x86_sanitize_ident(csym),
-            params := c_ps, results := [CoreType.I64]
-          }]
-        }
-      }
-      _ ⇒ { }
-    }
+  ; Index ONLY the ~150 @rt.* externs in parent (~1ms!). User @u_* externs are resolved
+  ; on-demand in parallel inside each worker from `hl_base.tabs.fn_infos`!
+  var rt_ext_map = Map.empty[String, ExternDecl]
+  for e in low_chunk_known_rt_externs() {
+    rt_ext_map = Map.insert(rt_ext_map, e.name, e)
   }
   let shash = ir_fnv1a_bytes(0, String.toBytes(
     ast_nat_to_string(header_decls.length) ++ ":" ++ ast_nat_to_string(hl.syms.length)))
@@ -7780,7 +7799,7 @@ def low_chunk_build_shared(
     hl_base           := hl,
     enum_cell_loc_ext := enum_cell_loc_ext,
     ep_global         := ep_glob,
-    all_fn_externs    := all_exts,
+    rt_ext_map        := rt_ext_map,
     ext_groups        := ext_groups,
     source_hash       := shash
   }
@@ -7795,46 +7814,170 @@ def low_chunk_ext_groups_covered(used : Set[String], avail : Set[String]) → Bo
 }
 
 def low_chunk_interleave_for_shard0(owned_fns : List[FnDecl]) → List[FnDecl] {
+  let pad_fn = FnDecl {
+    name := "@__sh_pad",
+    export_info := none,
+    inline_hint := InlineHint.Default,
+    params := [],
+    results := [],
+    blocks := []
+  }
   var out : List[FnDecl] = []
   for i in 0 .. owned_fns.length {
-    out = out ++ [
-      owned_fns[i],
-      FnDecl {
-        name := "@__sh_pad_" ++ ast_nat_to_string(i),
-        export_info := none,
-        inline_hint := InlineHint.Default,
-        params := [],
-        results := [],
-        blocks := []
-      }
-    ]
+    out = out ++ [owned_fns[i], pad_fn]
   }
   out
 }
 
-def low_chunk_collect_refs(fns : List[FnDecl], globs : List[GlobalDecl]) → Set[String] {
-  var refs = Set.empty[String]
+def low_chunk_interleave_for_shard1(owned_fns : List[FnDecl]) → List[FnDecl] {
+  let pad_fn = FnDecl {
+    name := "@__sh_pad",
+    export_info := none,
+    inline_hint := InlineHint.Default,
+    params := [],
+    results := [],
+    blocks := []
+  }
+  var out : List[FnDecl] = []
+  for i in 0 .. owned_fns.length {
+    out = out ++ [pad_fn, owned_fns[i]]
+  }
+  out
+}
+
+def low_chunk_collect_ref_list(fns : List[FnDecl], globs : List[GlobalDecl]) → List[String] {
+  var seen = Set.empty[String]
+  var out : List[String] = []
   for f in fns {
     for b in f.blocks {
       for ins in b.instrs {
         match ins {
-          Instr.Call(_, callee, _) ⇒ { refs = Set.insert(refs, callee) }
-          Instr.Addr(_, sym)       ⇒ { refs = Set.insert(refs, sym) }
-          _                        ⇒ { }
+          Instr.Call(_, callee, _) ⇒ {
+            if ¬(callee ∈ seen) {
+              seen = Set.insert(seen, callee)
+              out = out ++ [callee]
+            }
+          }
+          Instr.Addr(_, sym) ⇒ {
+            if ¬(sym ∈ seen) {
+              seen = Set.insert(seen, sym)
+              out = out ++ [sym]
+            }
+          }
+          _ ⇒ { }
         }
       }
       match b.term {
-        Term.Become(callee, _) ⇒ { refs = Set.insert(refs, callee) }
-        _                      ⇒ { }
+        Term.Become(callee, _) ⇒ {
+          if ¬(callee ∈ seen) {
+            seen = Set.insert(seen, callee)
+            out = out ++ [callee]
+          }
+        }
+        _ ⇒ { }
       }
     }
   }
   for g in globs {
     for sr in g.sym_refs {
-      refs = Set.insert(refs, sr.sym)
+      if ¬(sr.sym ∈ seen) {
+        seen = Set.insert(seen, sr.sym)
+        out = out ++ [sr.sym]
+      }
     }
   }
-  refs
+  out
+}
+
+def low_chunk_resolve_externs(
+  ref_list    : List[String],
+  owned_names : Set[String],
+  rt_ext_map  : Map[String, ExternDecl],
+  fn_infos    : Map[String, LowHlFnSig]
+) → List[ExternDecl] {
+  var out : List[ExternDecl] = []
+  for nm in ref_list {
+    if ¬(nm ∈ owned_names) {
+      match Map.lookup(rt_ext_map, nm) {
+        some(re) ⇒ { out = out ++ [re] }
+        none ⇒ {
+          let bs = String.toBytes(nm)
+          if bs.length > 3 ∧ bs[0] == 64 ∧ bs[1] == 117 ∧ bs[2] == 95 {
+            let key = if bs.length > 4 ∧ bs[3] == 95 then String.fromBytes(bs.slice(4, bs.length))
+                      else String.fromBytes(bs.slice(3, bs.length))
+            match Map.lookup(fn_infos, key) {
+              some(sig) ⇒ {
+                var ps : List[Param] = []
+                for i in 0 .. sig.param_is_mut.length {
+                  let ty = if sig.param_is_mut[i] then CoreType.Ptr else CoreType.I64
+                  ps = ps ++ [Param { name := "%p_" ++ ast_nat_to_string(i), ty := ty }]
+                }
+                out = out ++ [ExternDecl {
+                  name := nm, is_c := false,
+                  extern_sym := "lemmy_fn_" ++ low_x86_sanitize_ident(nm),
+                  params := ps, results := [CoreType.I64]
+                }]
+              }
+              none ⇒ { }
+            }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+def low_chunk_to_core_rt_part(
+  shared   : LowChunkShared,
+  part_idx : Nat,
+  n_parts  : Nat
+) → Option[IrModule] {
+  var hl = shared.hl_base
+  hl.ro_pfx = "@__lemmy_ro_rt" ++ ast_nat_to_string(part_idx) ++ "_"
+  hl.clos_pfx = "rt" ++ ast_nat_to_string(part_idx) ++ "_"
+  hl.prescan_frozen = false
+
+  let (rt_globals, rt_externs, rt_fns) = rt_core_emit_runtime_part(shared.w, part_idx, n_parts)
+  var owned_fns : List[FnDecl] = []
+  var globals : List[GlobalDecl] = []
+  var base_exts : List[ExternDecl] = rt_externs
+  if part_idx == 0 {
+    let (ext_globals, ext_externs, ext_fns) =
+      if shared.ext_groups ≠ Set.empty[String] then rt_core_emit_ext_runtime(shared.w, shared.ext_groups)
+      else ([], [], [])
+    let hooks = low_hl_emit_runtime_hooks(mut hl, false)
+    low_hl_flush_ro_pool(mut hl)
+    owned_fns = rt_fns ++ ext_fns ++ hooks
+    var ep_gs : List[GlobalDecl] = []
+    match shared.ep_global {
+      some(ep) ⇒ { ep_gs = [ep] }
+      none     ⇒ { }
+    }
+    globals = rt_globals ++ ext_globals ++ ep_gs ++ hl.str_globs
+    base_exts = rt_externs ++ ext_externs
+  } else {
+    owned_fns = rt_fns
+    globals = rt_globals
+  }
+  var owned_names = Set.empty[String]
+  for f in owned_fns { owned_names = Set.insert(owned_names, f.name) }
+  for e in base_exts { owned_names = Set.insert(owned_names, e.name) }
+  let refs = low_chunk_collect_ref_list(owned_fns, globals)
+  let fexts = low_chunk_resolve_externs(refs, owned_names, shared.rt_ext_map, shared.hl_base.tabs.fn_infos)
+  let fns_arranged = if part_idx == 0 then low_chunk_interleave_for_shard0(owned_fns)
+                     else low_chunk_interleave_for_shard1(owned_fns)
+  some(IrModule {
+    prog := CoreProgram {
+      globals   := globals,
+      fns       := fns_arranged,
+      externs   := base_exts ++ fexts,
+      arch_defs := []
+    },
+    proofs      := empty_proof_meta(),
+    gpu_meta    := none,
+    source_hash := shared.source_hash
+  })
 }
 
 def low_chunk_to_core(
@@ -7842,13 +7985,14 @@ def low_chunk_to_core(
   chunk_idx   : Nat,
   chunk_decls : List[AstDecl]
 ) → Option[IrModule] {
+  if chunk_idx == 0 {
+    return low_chunk_to_core_rt_part(shared, 0, 1)
+  }
   var hl = shared.hl_base
   hl.ro_pfx = "@__lemmy_ro_s" ++ ast_nat_to_string(chunk_idx) ++ "_"
   hl.clos_pfx = "s" ++ ast_nat_to_string(chunk_idx) ++ "_"
   hl.prescan_frozen = false
-  if chunk_idx > 0 {
-    hl.enum_cell_loc = shared.enum_cell_loc_ext
-  }
+  hl.enum_cell_loc = shared.enum_cell_loc_ext
 
   var chunk_fns : List[FnDecl] = []
   var owned_names = Set.empty[String]
@@ -7881,40 +8025,12 @@ def low_chunk_to_core(
     return none
   }
 
-  var owned_fns : List[FnDecl] = []
-  var globals : List[GlobalDecl] = []
-  var externs : List[ExternDecl] = []
-  if chunk_idx == 0 {
-    let (rt_globals, rt_externs, rt_fns) = rt_core_emit_runtime(shared.w)
-    let (ext_globals, ext_externs, ext_fns) =
-      if shared.ext_groups ≠ Set.empty[String] then rt_core_emit_ext_runtime(shared.w, shared.ext_groups)
-      else ([], [], [])
-    let hooks = low_hl_emit_runtime_hooks(mut hl, false)
-    low_hl_flush_ro_pool(mut hl)
-    owned_fns = rt_fns ++ ext_fns ++ chunk_fns ++ hl.extra_fns ++ hooks
-    for f in owned_fns { owned_names = Set.insert(owned_names, f.name) }
-    var ep_gs : List[GlobalDecl] = []
-    match shared.ep_global {
-      some(ep) ⇒ { ep_gs = [ep] }
-      none     ⇒ { }
-    }
-    globals = rt_globals ++ ext_globals ++ ep_gs ++ hl.str_globs
-    let refs = low_chunk_collect_refs(owned_fns, globals)
-    var fexts : List[ExternDecl] = []
-    for e in shared.all_fn_externs {
-      if (e.name ∈ refs) ∧ ¬(e.name ∈ owned_names) { fexts = fexts ++ [e] }
-    }
-    externs = rt_externs ++ ext_externs ++ fexts
-  } else {
-    low_hl_flush_ro_pool(mut hl)
-    owned_fns = chunk_fns ++ hl.extra_fns
-    for f in owned_fns { owned_names = Set.insert(owned_names, f.name) }
-    globals = hl.str_globs
-    let refs = low_chunk_collect_refs(owned_fns, globals)
-    for e in shared.all_fn_externs {
-      if (e.name ∈ refs) ∧ ¬(e.name ∈ owned_names) { externs = externs ++ [e] }
-    }
-  }
+  low_hl_flush_ro_pool(mut hl)
+  let owned_fns = chunk_fns ++ hl.extra_fns
+  for f in owned_fns { owned_names = Set.insert(owned_names, f.name) }
+  let globals = hl.str_globs
+  let refs = low_chunk_collect_ref_list(owned_fns, globals)
+  let externs = low_chunk_resolve_externs(refs, owned_names, shared.rt_ext_map, shared.hl_base.tabs.fn_infos)
 
   some(IrModule {
     prog := CoreProgram {

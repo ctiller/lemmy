@@ -63,6 +63,7 @@ type X86BufMeta {
   fixup_cur    : List[X86Fixup]
   label_seq    : Nat
   base_off     : Nat
+  feat_mask    : Nat
 }
 
 type X86Buf {
@@ -82,8 +83,17 @@ def x86_buf_new(base_off : Nat) → X86Buf {
       fixup_chunks := [],
       fixup_cur    := [],
       label_seq    := 0,
-      base_off     := base_off
+      base_off     := base_off,
+      feat_mask    := 0
     }
+  }
+}
+
+def x86_buf_mark_feat(mut buf : X86Buf, bit : Nat) → Unit {
+  let m = buf.meta
+  let fm = m.feat_mask
+  if ((fm / bit) mod 2) == 0 {
+    buf.meta = { m with feat_mask := fm + bit }
   }
 }
 
@@ -267,10 +277,13 @@ def x86_mov_rm64_rbp_neg(mut buf : X86Buf, dst : Nat, off : Nat) → Unit {
     x86_emit_bs(mut buf, [rex, 139, 69 + (dst mod 8) * 8, 256 - off])
   } else {
     let du = 4294967296 - off
-    x86_emit_bs(mut buf, [
-      rex, 139, 133 + (dst mod 8) * 8,
-      du mod 256, (du / 256) mod 256, (du / 65536) mod 256, (du / 16777216) mod 256
-    ])
+    let q1 = du / 256
+    let d0 = du - q1 * 256
+    let q2 = q1 / 256
+    let d1 = q1 - q2 * 256
+    let d3 = q2 / 256
+    let d2 = q2 - d3 * 256
+    x86_emit_bs(mut buf, [rex, 139, 133 + (dst mod 8) * 8, d0, d1, d2, d3])
   }
 }
 
@@ -280,10 +293,13 @@ def x86_mov_mr64_rbp_neg(mut buf : X86Buf, off : Nat, src : Nat) → Unit {
     x86_emit_bs(mut buf, [rex, 137, 69 + (src mod 8) * 8, 256 - off])
   } else {
     let du = 4294967296 - off
-    x86_emit_bs(mut buf, [
-      rex, 137, 133 + (src mod 8) * 8,
-      du mod 256, (du / 256) mod 256, (du / 65536) mod 256, (du / 16777216) mod 256
-    ])
+    let q1 = du / 256
+    let d0 = du - q1 * 256
+    let q2 = q1 / 256
+    let d1 = q1 - q2 * 256
+    let d3 = q2 / 256
+    let d2 = q2 - d3 * 256
+    x86_emit_bs(mut buf, [rex, 137, 133 + (src mod 8) * 8, d0, d1, d2, d3])
   }
 }
 
@@ -322,10 +338,12 @@ def x86_mov_r64_imm(mut buf : X86Buf, dst : Nat, imm : Nat) → Unit {
     else { x86_emit_bs(mut buf, [49, m]) }
   } else if imm < 4294967296 {
     let op = 184 + (dst mod 8)
-    let b0 = imm mod 256
-    let b1 = (imm / 256) mod 256
-    let b2 = (imm / 65536) mod 256
-    let b3 = (imm / 16777216) mod 256
+    let q1 = imm / 256
+    let b0 = imm - q1 * 256
+    let q2 = q1 / 256
+    let b1 = q1 - q2 * 256
+    let b3 = q2 / 256
+    let b2 = q2 - b3 * 256
     if dst ≥ 8 { x86_emit_bs(mut buf, [65, op, b0, b1, b2, b3]) }
     else { x86_emit_bs(mut buf, [op, b0, b1, b2, b3]) }
   } else {
@@ -968,12 +986,13 @@ def x86_is_builtin_host_extern(sym : String) → Bool {
 }
 
 type X86SymInfo {
-  elf_name    : String
-  is_external : Bool    ; true => undefined external C symbol (use GOT for addr)
-  is_c_abi    : Bool
-  is_func     : Bool
-  params      : List[CoreType]
-  results     : List[CoreType]
+  elf_name     : String
+  is_external  : Bool    ; true => undefined external C symbol (use GOT for addr)
+  is_c_abi     : Bool
+  is_func      : Bool
+  is_fast_gp64 : Bool    ; true => internal, <=6 GP64 params, <=1 GP64 result
+  params       : List[CoreType]
+  results      : List[CoreType]
 }
 
 type X86FnCtx {
@@ -1043,6 +1062,14 @@ def x86_needs_sret(results : List[CoreType]) → Bool {
 
 def x86_alloc_slot(mut slots : Map[String, Nat], mut cur_off : Nat, name : String, ty : CoreType) → Unit {
   if Map.contains(slots, name) { return () }
+  match ty {
+    CoreType.I64 | CoreType.Ptr | CoreType.IPtr | CoreType.I32 | CoreType.I16 | CoreType.I8 | CoreType.I1 | CoreType.F64 | CoreType.F32 ⇒ {
+      cur_off = cur_off + 8
+      slots = Map.insert(slots, name, cur_off)
+      return ()
+    }
+    _ ⇒ { }
+  }
   let raw_sz = ir_max_nat(8, ir_round_up(ir_type_size(64, ty), 8))
   let al = if raw_sz ≥ 16 then 16 else 8
   cur_off = ir_round_up(cur_off + raw_sz, al)
@@ -3906,6 +3933,7 @@ def x86_emit_instr(mut buf : X86Buf, ctx : X86FnCtx, ins : Instr, blk_idx : Nat)
       match ir_resolve_type(64, ty) {
         CoreType.Vec(k, ety) ⇒ {
           let is64 = ety == CoreType.F64
+          if ¬("Fma" ∈ ctx.opts.features) { x86_buf_mark_feat(mut buf, if is64 then 4 else 2) }
           let esz = if is64 then 8 else 4
           let da = match a { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
           let db = match b { Operand.Local(nm) ⇒ x86_slot_disp(ctx, nm), _ ⇒ 0 - Int.ofNat(ctx.scratch_off) }
@@ -3922,6 +3950,7 @@ def x86_emit_instr(mut buf : X86Buf, ctx : X86FnCtx, ins : Instr, blk_idx : Nat)
         }
         rty ⇒ {
           let is64 = rty == CoreType.F64
+          if ¬("Fma" ∈ ctx.opts.features) { x86_buf_mark_feat(mut buf, if is64 then 4 else 2) }
           x86_load_op64(mut buf, ctx, a, x86_rdi())
           x86_load_op64(mut buf, ctx, b, x86_rsi())
           x86_load_op64(mut buf, ctx, c, x86_rdx())
@@ -4096,12 +4125,14 @@ def x86_emit_instr(mut buf : X86Buf, ctx : X86FnCtx, ins : Instr, blk_idx : Nat)
       }
     }
     Instr.ThreadSpawn(d, fn_op, arg_op) ⇒ {
+      x86_buf_mark_feat(mut buf, 1)
       x86_load_op64(mut buf, ctx, fn_op, x86_rdi())
       x86_load_op64(mut buf, ctx, arg_op, x86_rsi())
       x86_call_sym(mut buf, "__lemmy_thread_spawn")
       x86_store_slot64(mut buf, ctx, d, x86_rax())
     }
     Instr.ThreadJoin(d, tid_op) ⇒ {
+      x86_buf_mark_feat(mut buf, 1)
       x86_load_op64(mut buf, ctx, tid_op, x86_rdi())
       x86_call_sym(mut buf, "__lemmy_thread_join")
       x86_store_slot64(mut buf, ctx, d, x86_rax())
@@ -4110,7 +4141,17 @@ def x86_emit_instr(mut buf : X86Buf, ctx : X86FnCtx, ins : Instr, blk_idx : Nat)
       match Map.lookup(ctx.sym_map, callee) {
         none ⇒ { return some("x86_64: unknown callee " ++ callee) }
         some(si) ⇒ {
-          x86_emit_call_args_and_invoke(mut buf, ctx, some(si.elf_name), none, si.is_c_abi, si.params, si.results, args, dsts)
+          if si.is_fast_gp64 ∧ args.length ≤ 6 ∧ dsts.length ≤ 1 {
+            for i in 0..args.length {
+              x86_load_op64(mut buf, ctx, args[i], x86_gp_arg_reg(i))
+            }
+            x86_call_sym(mut buf, si.elf_name)
+            if dsts.length == 1 {
+              x86_store_slot64(mut buf, ctx, dsts[0], x86_rax())
+            }
+          } else {
+            x86_emit_call_args_and_invoke(mut buf, ctx, some(si.elf_name), none, si.is_c_abi, si.params, si.results, args, dsts)
+          }
         }
       }
     }
@@ -4322,7 +4363,7 @@ def x86_emit_term(mut buf : X86Buf, ctx : X86FnCtx, term : Term) → Option[Stri
 ; 7. Function Prologue, Parameter Spill, & Body Emission
 ; ============================================================================
 
-def x86_emit_fn(f : FnDecl, base_off : Nat, sym_map : Map[String, X86SymInfo], arch_defs : List[ArchOpDef], opts : BuildOpts) → Result[(List[Nat] × List[ElfReloc]), String] {
+def x86_emit_fn_with_feats(f : FnDecl, base_off : Nat, sym_map : Map[String, X86SymInfo], arch_defs : List[ArchOpDef], opts : BuildOpts) → Result[(List[Nat] × List[ElfReloc] × Nat), String] {
   let ctx = x86_build_fn_ctx(f, sym_map, arch_defs, opts)
   var buf = x86_buf_new(base_off)
 
@@ -4416,7 +4457,17 @@ def x86_emit_fn(f : FnDecl, base_off : Nat, sym_map : Map[String, X86SymInfo], a
     b_idx += 1
   }
 
-  return x86_finish_buf(buf)
+  match x86_finish_buf(buf) {
+    Result.Err(e) ⇒ Result.Err(e)
+    Result.Ok((bs, rs)) ⇒ Result.Ok((bs, rs, buf.meta.feat_mask))
+  }
+}
+
+def x86_emit_fn(f : FnDecl, base_off : Nat, sym_map : Map[String, X86SymInfo], arch_defs : List[ArchOpDef], opts : BuildOpts) → Result[(List[Nat] × List[ElfReloc]), String] {
+  match x86_emit_fn_with_feats(f, base_off, sym_map, arch_defs, opts) {
+    Result.Err(e) ⇒ Result.Err(e)
+    Result.Ok((bs, rs, _)) ⇒ Result.Ok((bs, rs))
+  }
 }
 
 ; ============================================================================
@@ -5617,6 +5668,17 @@ def x86_ext_sys_kind(sym : String) → String {
   else ""
 }
 
+def x86_sig_is_fast_gp64(is_c : Bool, ptys : List[CoreType], rtys : List[CoreType]) → Bool {
+  if is_c ∨ ptys.length > 6 ∨ rtys.length > 1 { return false }
+  for pt in ptys {
+    if ¬x86_is_gp64_ty(pt) { return false }
+  }
+  for rt in rtys {
+    if ¬x86_is_gp64_ty(rt) { return false }
+  }
+  true
+}
+
 def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_count : Nat) → CompileResult {
   let tcfg = build_opts_to_tcfg({ opts with target := Target.X86_64, ptr_width := 64 })
   let prog = m.prog
@@ -5656,97 +5718,108 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
   for g in prog.globals {
     let ename = "lemmy_glob_" ++ x86_sanitize_ident(g.name)
     sym_map = Map.insert(sym_map, g.name, X86SymInfo {
-      elf_name    := ename,
-      is_external := false,
-      is_c_abi    := false,
-      is_func     := false,
-      params      := [],
-      results     := []
+      elf_name     := ename,
+      is_external  := false,
+      is_c_abi     := false,
+      is_func      := false,
+      is_fast_gp64 := false,
+      params       := [],
+      results      := []
     })
   }
 
   var main_fn_opt : Option[FnDecl] = none
   for f in prog.fns {
-    let ename = match f.export_info {
-      some(es) ⇒
-        if es.is_c then es.export_sym
-        else "lemmy_fn_" ++ x86_sanitize_ident(f.name)
-      none ⇒ "lemmy_fn_" ++ x86_sanitize_ident(f.name)
-    }
-    let is_c = match f.export_info {
-      some(es) ⇒ es.is_c
-      none     ⇒ false
-    }
-    match f.export_info {
-      some(es) ⇒ {
-        if ¬es.is_c ∧ es.export_sym == "main" {
-          main_fn_opt = some(f)
-        }
+    if f.name ≠ "@__sh_pad" {
+      let ename = match f.export_info {
+        some(es) ⇒
+          if es.is_c then es.export_sym
+          else "lemmy_fn_" ++ x86_sanitize_ident(f.name)
+        none ⇒ "lemmy_fn_" ++ x86_sanitize_ident(f.name)
       }
-      none ⇒ {}
+      let is_c = match f.export_info {
+        some(es) ⇒ es.is_c
+        none     ⇒ false
+      }
+      match f.export_info {
+        some(es) ⇒ {
+          if ¬es.is_c ∧ es.export_sym == "main" {
+            main_fn_opt = some(f)
+          }
+        }
+        none ⇒ {}
+      }
+      let f_ptys = f.params.map(fun (p : Param) ⇒ p.ty)
+      sym_map = Map.insert(sym_map, f.name, X86SymInfo {
+        elf_name     := ename,
+        is_external  := false,
+        is_c_abi     := is_c,
+        is_func      := true,
+        is_fast_gp64 := x86_sig_is_fast_gp64(is_c, f_ptys, f.results),
+        params       := f_ptys,
+        results      := f.results
+      })
     }
-    sym_map = Map.insert(sym_map, f.name, X86SymInfo {
-      elf_name    := ename,
-      is_external := false,
-      is_c_abi    := is_c,
-      is_func     := true,
-      params      := f.params.map(fun (p : Param) ⇒ p.ty),
-      results     := f.results
-    })
   }
 
   for e in prog.externs {
+    let e_ptys = e.params.map(fun (p : Param) ⇒ p.ty)
     if e.is_c {
       if ir_is_native_cov_extern(e.extern_sym) {
         cov_extern_used = true
         sym_map = Map.insert(sym_map, e.name, X86SymInfo {
-          elf_name    := e.extern_sym,
-          is_external := false,
-          is_c_abi    := false,
-          is_func     := true,
-          params      := e.params.map(fun (p : Param) ⇒ p.ty),
-          results     := e.results
+          elf_name     := e.extern_sym,
+          is_external  := false,
+          is_c_abi     := false,
+          is_func      := true,
+          is_fast_gp64 := x86_sig_is_fast_gp64(false, e_ptys, e.results),
+          params       := e_ptys,
+          results      := e.results
         })
       } else if ir_is_native_ext_sys_extern(e.extern_sym) {
         let sk = x86_ext_sys_kind(e.extern_sym)
         needed_sys_stubs = Set.insert(needed_sys_stubs, sk)
         sym_map = Map.insert(sym_map, e.name, X86SymInfo {
-          elf_name    := e.extern_sym,
-          is_external := false,
-          is_c_abi    := false,
-          is_func     := true,
-          params      := e.params.map(fun (p : Param) ⇒ p.ty),
-          results     := e.results
+          elf_name     := e.extern_sym,
+          is_external  := false,
+          is_c_abi     := false,
+          is_func      := true,
+          is_fast_gp64 := x86_sig_is_fast_gp64(false, e_ptys, e.results),
+          params       := e_ptys,
+          results      := e.results
         })
       } else {
         sym_map = Map.insert(sym_map, e.name, X86SymInfo {
-          elf_name    := e.extern_sym,
-          is_external := true,
-          is_c_abi    := true,
-          is_func     := true,
-          params      := e.params.map(fun (p : Param) ⇒ p.ty),
-          results     := e.results
+          elf_name     := e.extern_sym,
+          is_external  := true,
+          is_c_abi     := true,
+          is_func      := true,
+          is_fast_gp64 := false,
+          params       := e_ptys,
+          results      := e.results
         })
       }
     } else if x86_is_builtin_host_extern(e.extern_sym) {
       let sname = "__lemmy_sys_" ++ e.extern_sym
       needed_sys_stubs = Set.insert(needed_sys_stubs, e.extern_sym)
       sym_map = Map.insert(sym_map, e.name, X86SymInfo {
-        elf_name    := sname,
-        is_external := false,
-        is_c_abi    := false,
-        is_func     := true,
-        params      := e.params.map(fun (p : Param) ⇒ p.ty),
-        results     := e.results
+        elf_name     := sname,
+        is_external  := false,
+        is_c_abi     := false,
+        is_func      := true,
+        is_fast_gp64 := x86_sig_is_fast_gp64(false, e_ptys, e.results),
+        params       := e_ptys,
+        results      := e.results
       })
     } else {
       sym_map = Map.insert(sym_map, e.name, X86SymInfo {
-        elf_name    := e.extern_sym,
-        is_external := true,
-        is_c_abi    := false,
-        is_func     := true,
-        params      := e.params.map(fun (p : Param) ⇒ p.ty),
-        results     := e.results
+        elf_name     := e.extern_sym,
+        is_external  := true,
+        is_c_abi     := false,
+        is_func      := true,
+        is_fast_gp64 := x86_sig_is_fast_gp64(false, e_ptys, e.results),
+        params       := e_ptys,
+        results      := e.results
       })
     }
   }
@@ -5921,24 +5994,23 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
   let want_soft_fma = ¬("Fma" ∈ opts.features)
 
   if emit_shared ∧ is_sharded {
-    ; Scan all functions once so shard 0 emits every runtime stub required by any shard
-    for f in prog.fns {
-      let ft = x86_scan_fn_features(f, want_soft_fma)
-      if ft.1 { uses_threads = true }
-      if ft.2 { uses_fma32 = true }
-      if ft.3 { uses_fma64 = true }
+    ; Only scan non-owned non-empty functions; owned functions report features during emission!
+    for fi in 0 .. prog.fns.length {
+      if (fi mod shard_count) ≠ shard_idx {
+        let f = prog.fns[fi]
+        if f.blocks.length > 0 {
+          let ft = x86_scan_fn_features(f, want_soft_fma)
+          if ft.1 { uses_threads = true }
+          if ft.2 { uses_fma32 = true }
+          if ft.3 { uses_fma64 = true }
+        }
+      }
     }
   }
 
   let fn_idxs = ir_shard_fn_indices(prog.fns, shard_idx, shard_count)
   for fi in fn_idxs {
     let f = prog.fns[fi]
-    if ¬is_sharded {
-      let ft = x86_scan_fn_features(f, want_soft_fma)
-      if ft.1 { uses_threads = true }
-      if ft.2 { uses_fma32 = true }
-      if ft.3 { uses_fma64 = true }
-    }
     let pad = ir_round_up(text_len, 16) - text_len
     if pad > 0 {
       var nops : List[Nat] = []
@@ -5947,9 +6019,14 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
       text_len += pad
     }
     let fn_off = text_len
-    match x86_emit_fn(f, fn_off, sym_map, prog.arch_defs, opts) {
+    match x86_emit_fn_with_feats(f, fn_off, sym_map, prog.arch_defs, opts) {
       Result.Err(err) ⇒ { return CompileResult.Err(err) }
-      Result.Ok((fbytes, frelocs)) ⇒ {
+      Result.Ok((fbytes, frelocs, fmask)) ⇒ {
+        if fmask > 0 {
+          if (fmask mod 2) == 1 { uses_threads = true }
+          if ((fmask / 2) mod 2) == 1 { uses_fma32 = true }
+          if ((fmask / 4) mod 2) == 1 { uses_fma64 = true }
+        }
         if fbytes.length > 0 {
           text_chunks = text_chunks ++ [fbytes]
           text_len += fbytes.length

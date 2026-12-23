@@ -44,6 +44,7 @@ type CliHostOps {
   read_bytes   : String → Option[List[Nat]]
   write_bytes  : String → List[Nat] → Bool
   write_text   : String → String → Bool
+  str_slice    : String → Nat → Nat → String
   compile_fn   : IrModule → BuildOpts → CompileResult
   verify_ev_fn : List[Nat] → Option[List[Nat]] → Result[String, String]
   merge_objs   : List[List[Nat]] → Result[List[Nat], String]
@@ -70,6 +71,10 @@ def cli_h_write_bytes(h : CliHostOps, p : String, bs : List[Nat]) → Bool {
 def cli_h_write_text(h : CliHostOps, p : String, s : String) → Bool {
   let f = h.write_text
   f(p, s)
+}
+def cli_h_str_slice(h : CliHostOps, s : String, lo : Nat, hi : Nat) → String {
+  let f = h.str_slice
+  f(s, lo, hi)
 }
 def cli_h_compile(h : CliHostOps, m : IrModule, o : BuildOpts) → CompileResult {
   let f = h.compile_fn
@@ -289,6 +294,21 @@ def cli_elf_rd_i64(bs : List[Nat], off : Nat) → Int {
   }
 }
 
+def cli_elf_rd_cstr_pair(bs : List[Nat], base : Nat, str_len : Nat, off : Nat) → (String × List[Nat]) {
+  if off ≥ str_len { return ("", []) }
+  let start : Nat = base + off
+  let lim : Nat = base + str_len
+  for p in start .. lim {
+    if bs[p] == 0 {
+      if p ≤ start { return ("", []) }
+      let sl = bs.slice(start, p)
+      return (String.fromBytes(sl), sl)
+    }
+  }
+  let sl = bs.slice(start, lim)
+  (String.fromBytes(sl), sl)
+}
+
 def cli_elf_rd_cstr(bs : List[Nat], base : Nat, str_len : Nat, off : Nat) → String {
   if off ≥ str_len { return "" }
   let start : Nat = base + off
@@ -363,13 +383,31 @@ def cli_concat_byte_chunks(chunks : List[List[Nat]]) → List[Nat] {
 
 def cli_elf_enc_sym_raw(noff : Nat, info : Nat, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
   if noff < 4294967296 ∧ val < 4294967296 ∧ sz < 4294967296 ∧ shndx < 256 {
+    let n1 = noff / 256
+    let n0 = noff - n1 * 256
+    let n2 = n1 / 256
+    let n1b = n1 - n2 * 256
+    let n3 = n2 / 256
+    let n2b = n2 - n3 * 256
+    let v1 = val / 256
+    let v0 = val - v1 * 256
+    let v2 = v1 / 256
+    let v1b = v1 - v2 * 256
+    let v3 = v2 / 256
+    let v2b = v2 - v3 * 256
+    let s1 = sz / 256
+    let s0 = sz - s1 * 256
+    let s2 = s1 / 256
+    let s1b = s1 - s2 * 256
+    let s3 = s2 / 256
+    let s2b = s2 - s3 * 256
     [
-      noff mod 256, (noff / 256) mod 256, (noff / 65536) mod 256, noff / 16777216,
+      n0, n1b, n2b, n3,
       info, 0,
       shndx, 0,
-      val mod 256, (val / 256) mod 256, (val / 65536) mod 256, val / 16777216,
+      v0, v1b, v2b, v3,
       0, 0, 0, 0,
-      sz mod 256, (sz / 256) mod 256, (sz / 65536) mod 256, sz / 16777216,
+      s0, s1b, s2b, s3,
       0, 0, 0, 0
     ]
   } else {
@@ -914,7 +952,7 @@ def cli_fast_merge_elf64(shard_objs : List[List[Nat]]) → Option[List[Nat]] {
 ; (zero `List[Nat]` allocation!), `.rela.*` is remapped directly to `String`
 ; chunks with 2x-unrolled 3-div fast path, and final `.o` is assembled as `String`
 ; and written via `Fs.writeFileText`!
-def cli_write_split_shard_obj(host : CliHostOps, spath : String, sbytes : List[Nat]) → Bool {
+def cli_write_split_shard_obj(host : CliHostOps, spath : String, sbytes : List[Nat], pad_to_16 : Bool) → Bool {
   if sbytes.length ≥ 64 {
     let shoff = cli_elf_rd_u64(sbytes, 40)
     let shnum = cli_elf_rd_u16(sbytes, 60)
@@ -924,7 +962,12 @@ def cli_write_split_shard_obj(host : CliHostOps, spath : String, sbytes : List[N
       let rt_off = cli_elf_rd_u64(sbytes, shoff + 5 * 64 + 24)
       let rt_sz  = cli_elf_rd_u64(sbytes, shoff + 5 * 64 + 32)
       if t_off == 64 ∧ t_sz > 0 ∧ rt_off ≥ t_off + t_sz ∧ rt_off + rt_sz ≤ shoff {
-        let ok_t = cli_h_write_text(host, spath ++ ".t", String.fromBytes(sbytes.slice(t_off, t_off + t_sz)))
+        let pad_n : Nat = if pad_to_16 then (ir_round_up(t_sz, 16) - t_sz) else 0
+        var t_slice = sbytes.slice(t_off, t_off + t_sz)
+        if pad_n > 0 {
+          for _ in 0 .. pad_n { t_slice = t_slice ++ [144] }
+        }
+        let ok_t = cli_h_write_text(host, spath ++ ".t", String.fromBytes(t_slice))
         if ¬ok_t { return false }
         if rt_sz > 0 {
           let ok_r = cli_h_write_text(host, spath ++ ".r", String.fromBytes(sbytes.slice(rt_off, rt_off + rt_sz)))
@@ -1176,13 +1219,15 @@ def cli_elf_remap_rela_sec_str(
 }
 
 def cli_fast_merge_split_elf64_str(
-  host        : CliHostOps,
-  tmp_pfx     : String,
-  shard_paths : List[String],
-  shard_texts : List[String],
-  shard_metas : List[List[Nat]]
+  host             : CliHostOps,
+  tmp_pfx          : String,
+  shard_paths      : List[String],
+  pre_aligned_txts : List[String],
+  txt_pid          : Int,
+  all_txt_path     : String,
+  shard_metas      : List[List[Nat]]
 ) → Option[String] {
-  if shard_metas.length == 0 ∨ shard_texts.length ≠ shard_metas.length { return none }
+  if shard_metas.length == 0 ∨ (txt_pid ≤ 0 ∧ pre_aligned_txts.length == 0) { return none }
   let m0 = shard_metas[0]
   if m0.length < 96 { return none }
   let t0_off  = cli_elf_rd_u64(m0, 0)
@@ -1211,7 +1256,8 @@ def cli_fast_merge_split_elf64_str(
   let sh_nm_10 = cli_elf_rd_u32(m0, shoff0 + 10 * 64)
   let sh_nm_11 = cli_elf_rd_u32(m0, shoff0 + 11 * 64)
 
-  var text_s_chunks : List[String] = []
+  let n_sh = shard_metas.length
+  let text_s_chunks : List[String] = pre_aligned_txts
   var text_len : Nat = 0
   var rodata_s_chunks : List[String] = []
   var rodata_len : Nat = 0
@@ -1242,7 +1288,7 @@ def cli_fast_merge_split_elf64_str(
   var metas : List[CliShardMeta] = []
 
   var rt_ext_flags : List[Bool] = []
-  for k in 0 .. shard_metas.length {
+  for k in 0 .. n_sh {
     let mbs = shard_metas[k]
     if mbs.length < 96 { return none }
     let t_off_s  = cli_elf_rd_u64(mbs, 0)
@@ -1255,8 +1301,8 @@ def cli_fast_merge_split_elf64_str(
     let shnum = cli_elf_rd_u16(mbs, 32 + 60)
     if shnum ≠ 12 ∨ shoff + 12 * 64 > mbs.length { return none }
 
-    let t_off  = cli_elf_rd_u64(mbs, shoff + 1 * 64 + 24)
     let t_sz   = cli_elf_rd_u64(mbs, shoff + 1 * 64 + 32)
+    if t_sz == 0 ∨ t_sz_s ≠ t_sz { return none }
     let ro_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 2 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
     let ro_sz  = cli_elf_rd_u64(mbs, shoff + 2 * 64 + 32)
     let ro_al  = ir_max_nat(1, cli_elf_rd_u64(mbs, shoff + 2 * 64 + 48))
@@ -1279,22 +1325,9 @@ def cli_fast_merge_split_elf64_str(
     let str_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 9 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
     let str_sz  = cli_elf_rd_u64(mbs, shoff + 9 * 64 + 32)
 
-    let t_pad = ir_round_up(text_len, 16) - text_len
-    if t_pad > 0 ∧ t_sz > 0 {
-      var nops : List[Nat] = []
-      for _ in 0 .. t_pad { nops = nops ++ [144] }
-      text_s_chunks = text_s_chunks ++ [String.fromBytes(nops)]
-      text_len = text_len + t_pad
-    }
+    ; Pre-aligned `.text`: shards 0..n_sh-2 are already 16-byte NOP-padded; last shard is exact
     let t_base = text_len
-    if t_sz > 0 {
-      if t_sz_s > 0 {
-        text_s_chunks = text_s_chunks ++ [shard_texts[k]]
-      } else {
-        text_s_chunks = text_s_chunks ++ [String.fromBytes(mbs.slice(32 + t_off, 32 + t_off + t_sz))]
-      }
-      text_len = text_len + t_sz
-    }
+    text_len = text_len + (if k + 1 < n_sh then ir_round_up(t_sz, 16) else t_sz)
 
     if ro_al > ro_align { ro_align = ro_al }
     let ro_base = ir_round_up(rodata_len, ro_al)
@@ -1323,7 +1356,6 @@ def cli_fast_merge_split_elf64_str(
     if bs_sz > 0 { bss_size = bs_base + bs_sz }
 
     let nsyms = st_sz / 24
-    let loc_pref_bs = String.toBytes(".Ls" ++ ast_nat_to_string(k) ++ "_")
     var remap_chunks : List[List[Nat]] = []
     var remap_cur : List[Nat] = []
     for si in 0 .. nsyms {
@@ -1348,8 +1380,8 @@ def cli_fast_merge_split_elf64_str(
           else if shndx == 3 then da_base
           else if shndx == 4 then bs_base
           else 0
-        let raw_nm = cli_elf_rd_cstr(mbs, str_off, str_sz, name_off)
-        let nm_bs = loc_pref_bs ++ String.toBytes(raw_nm)
+        let (_, raw_bs) = cli_elf_rd_cstr_pair(mbs, str_off, str_sz, name_off)
+        let nm_bs = String.toBytes(".Ls" ++ ast_nat_to_string(k) ++ "_") ++ raw_bs
         let noff = str_len
         str_cur = str_cur ++ nm_bs ++ [0]
         str_len = noff + nm_bs.length + 1
@@ -1366,15 +1398,14 @@ def cli_fast_merge_split_elf64_str(
         remap_cur = remap_cur ++ [cur_local_idx]
         cur_local_idx = cur_local_idx + 1
       } else {
-        let raw_nm = cli_elf_rd_cstr(mbs, str_off, str_sz, name_off)
+        let (raw_nm, raw_bs) = cli_elf_rd_cstr_pair(mbs, str_off, str_sz, name_off)
         let gid = match Map.lookup(glob_name_to_gid, raw_nm) {
           some(eg) ⇒ eg
           none ⇒ {
             let ng = glob_name_offs.length
-            let nm_bs = String.toBytes(raw_nm)
             let noff = str_len
-            str_cur = str_cur ++ nm_bs ++ [0]
-            str_len = noff + nm_bs.length + 1
+            str_cur = str_cur ++ raw_bs ++ [0]
+            str_len = noff + raw_bs.length + 1
             if str_cur.length ≥ 1536 {
               str_s_chunks = str_s_chunks ++ [String.fromBytes(str_cur)]
               str_cur = []
@@ -1400,11 +1431,16 @@ def cli_fast_merge_split_elf64_str(
         remap_cur = []
       }
     }
-    if remap_cur.length > 0 { remap_chunks = remap_chunks ++ [remap_cur] }
+    let flat_remap =
+      if remap_chunks.length == 0 then remap_cur
+      else {
+        if remap_cur.length > 0 { remap_chunks = remap_chunks ++ [remap_cur] }
+        cli_concat_byte_chunks(remap_chunks)
+      }
     metas = metas ++ [CliShardMeta {
       t_base := t_base, ro_base := ro_base, da_base := da_base, bs_base := bs_base,
       rt_off := rt_off, rt_sz := rt_sz, rr_off := rr_off, rr_sz := rr_sz,
-      rd_off := rd_off, rd_sz := rd_sz, remap := cli_concat_byte_chunks(remap_chunks)
+      rd_off := rd_off, rd_sz := rd_sz, remap := flat_remap
     }]
   }
 
@@ -1438,7 +1474,7 @@ def cli_fast_merge_split_elf64_str(
   var rdata_len : Nat = 0
 
   ; Remap tiny .rela.rodata & .rela.data inline (< 0.1ms) and compute total .rela.text size
-  for k in 0 .. shard_metas.length {
+  for k in 0 .. n_sh {
     let mbs = shard_metas[k]
     let mt = metas[k]
     rtext_len = rtext_len + mt.rt_sz
@@ -1448,9 +1484,8 @@ def cli_fast_merge_split_elf64_str(
   if rro_cur.length > 0 { rro_s_chunks = rro_s_chunks ++ [String.fromBytes(rro_cur)] }
   if rdata_cur.length > 0 { rdata_s_chunks = rdata_s_chunks ++ [String.fromBytes(rdata_cur)] }
 
-  ; Parallel 12-way .rela.text remapping (cuts Pass 2 by ~10x & eliminates ~150MB parent RSS!)
-  let n_sh = shard_metas.length
-  let n_mw : Nat = if host.can_fork ∧ n_sh ≥ 16 ∧ rtext_len ≥ 65536 then 12 else 1
+  ; Parallel 16-way .rela.text remapping
+  let n_mw : Nat = if host.can_fork ∧ n_sh ≥ 16 ∧ rtext_len ≥ 65536 then 16 else 1
   if n_mw > 1 {
     let per_w = (n_sh + n_mw - 1) / n_mw
     var mpids : List[Int] = []
@@ -1531,34 +1566,34 @@ def cli_fast_merge_split_elf64_str(
 
   let text_align : Nat = 16
   let hdr_len : Nat = 64
-  var body_s_chunks : List[String] = []
+  var pre_text_s : String = ""
   var body_len : Nat = 0
 
   let text_off : Nat = ir_round_up(hdr_len + body_len, text_align)
   if text_off > hdr_len + body_len {
     let p = text_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    pre_text_s = String.fromBytes(ir_zero_bytes(p))
     body_len = body_len + p
   }
-  for c in text_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
   body_len = body_len + text_len
 
+  var rest_s_chunks : List[String] = []
   let rodata_off : Nat = ir_round_up(hdr_len + body_len, ro_align)
   if rodata_off > hdr_len + body_len {
     let p = rodata_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
-  for c in rodata_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in rodata_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + rodata_len
 
   let data_off : Nat = ir_round_up(hdr_len + body_len, da_align)
   if data_off > hdr_len + body_len {
     let p = data_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
-  for c in data_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in data_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + data_len
 
   let bss_off : Nat = ir_round_up(hdr_len + body_len, bs_align)
@@ -1566,46 +1601,46 @@ def cli_fast_merge_split_elf64_str(
   let rtext_off : Nat = ir_round_up(hdr_len + body_len, 8)
   if rtext_off > hdr_len + body_len {
     let p = rtext_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
-  for c in rtext_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in rtext_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + rtext_len
 
   let rro_off : Nat = ir_round_up(hdr_len + body_len, 8)
   if rro_off > hdr_len + body_len {
     let p = rro_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
-  for c in rro_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in rro_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + rro_len
 
   let rdata_off : Nat = ir_round_up(hdr_len + body_len, 8)
   if rdata_off > hdr_len + body_len {
     let p = rdata_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
-  for c in rdata_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in rdata_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + rdata_len
 
   let symtab_off : Nat = ir_round_up(hdr_len + body_len, 8)
   if symtab_off > hdr_len + body_len {
     let p = symtab_off - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
-  for c in sym_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in sym_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + sym_len
 
   let strtab_off : Nat = hdr_len + body_len
-  for c in str_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  for c in str_s_chunks { rest_s_chunks = rest_s_chunks ++ [c] }
   body_len = body_len + str_len
 
   let shstr_off : Nat = hdr_len + body_len
   if shstr_sz0 > 0 {
-    body_s_chunks = body_s_chunks ++ [shstr_str]
+    rest_s_chunks = rest_s_chunks ++ [shstr_str]
     body_len = body_len + shstr_sz0
   }
 
@@ -1613,7 +1648,7 @@ def cli_fast_merge_split_elf64_str(
   let shoff_out : Nat = ir_round_up(hdr_len + body_len, 8)
   if shoff_out > hdr_len + body_len {
     let p = shoff_out - (hdr_len + body_len)
-    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    rest_s_chunks = rest_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
     body_len = body_len + p
   }
 
@@ -1647,7 +1682,27 @@ def cli_fast_merge_split_elf64_str(
     cli_elf_enc_shdr(sh_nm_10, 3, 0,  0, shstr_off,  shstr_sz0,  0, 0, 1,          0) ++
     cli_elf_enc_shdr(sh_nm_11, 1, 0,  0, note_off,   0,          0, 0, 1,          0)
 
-  some(cli_concat_str_chunks([String.fromBytes(ehdr)] ++ body_s_chunks ++ [String.fromBytes(shdrs)]))
+  ; Assemble `.text` (collecting background pre-merged `all_txt_path` after Pass 1+2!)
+  let head_str = if pre_text_s == "" then String.fromBytes(ehdr) else String.fromBytes(ehdr) ++ pre_text_s
+  let rest_str = cli_concat_str_chunks(rest_s_chunks ++ [String.fromBytes(shdrs)])
+  if txt_pid > 0 {
+    let tst = cli_h_waitpid(host, txt_pid)
+    let ts_opt = if tst == 0 then cli_h_read_text(host, all_txt_path) else none
+    let _ = cli_h_unlink(host, all_txt_path)
+    match ts_opt {
+      none ⇒ return none
+      some(all_t) ⇒ return some((head_str ++ all_t) ++ rest_str)
+    }
+  }
+  if text_s_chunks.length == 0 {
+    return some(head_str ++ rest_str)
+  }
+  var t_with_hdr : List[String] = [head_str ++ text_s_chunks[0]]
+  for i in 1 .. text_s_chunks.length {
+    t_with_hdr = t_with_hdr ++ [text_s_chunks[i]]
+  }
+  let head_and_text = cli_concat_str_chunks(t_with_hdr)
+  some(head_and_text ++ rest_str)
 }
 
 def cli_merge_shard_objs(host : CliHostOps, shard_objs : List[List[Nat]]) → Result[List[Nat], String] {
@@ -1988,76 +2043,110 @@ def cli_compact_hdr_slice(bs : List[Nat], s : Nat, e : Nat, collapse_paren_nl : 
   out
 }
 
+type CliFileScanRes {
+  ext_mask   : Nat
+  tot_bytes  : Nat
+  saw_tq     : Bool
+  extra_syms : List[String]
+  ranges     : List[(Nat × Nat × Nat)]
+  sigs       : List[(Nat × String × Nat × Nat)]
+  types      : List[(String × List[String])]
+  enums      : List[(String × List[(String × Nat)])]
+  hdr_str    : String
+}
+
 def cli_scan_one_line_compact(
   bs             : List[Nat],
   pos            : Nat,
+  lim            : Nat,
   in_tq0         : Bool,
   ext_mask0      : Nat,
   mut extra_syms : List[String],
   mut seen_esyms : Set[String]
-) → (Nat × Bool × Nat) {
-  let n = bs.length
+) → (Nat × Bool × Nat × Nat × Bool) {
   var p = pos
   var in_tq = in_tq0
   var ext_mask = ext_mask0
-  for _ in pos .. (n + 1) {
-    if p ≥ n { return (n, in_tq, ext_mask) }
+  var bonus_wt : Nat = 0
+  var saw_tq = in_tq0
+  for _ in pos .. (lim + 1) {
+    if p ≥ lim {
+      let nbytes = lim - pos
+      let wt = if in_tq0 then nbytes / 4 else nbytes + bonus_wt
+      return (lim, in_tq, ext_mask, wt, saw_tq)
+    }
     let b = bs[p]
     if in_tq {
       if b == 10 {
-        return (p + 1, true, ext_mask)
-      } else if b == 34 ∧ p + 2 < n ∧ bs[p + 1] == 34 ∧ bs[p + 2] == 34 {
+        return (p + 1, true, ext_mask, (p + 1 - pos) / 4, true)
+      } else if b == 34 ∧ p + 2 < lim ∧ bs[p + 1] == 34 ∧ bs[p + 2] == 34 {
         in_tq = false
         p = p + 3
       } else {
         p = p + 1
       }
     } else if b > 59 {
-      if b == 95 {
-        if p ≥ 4 ∧ bs[p - 1] == 99 ∧ bs[p - 2] == 111 ∧ bs[p - 3] == 114 ∧ bs[p - 4] == 112 {
-          if (ext_mask mod 2) == 0 { ext_mask = ext_mask + 1 }
-        } else if p ≥ 2 ∧ p + 1 < n ∧ bs[p - 1] == 115 ∧ bs[p - 2] == 102 {
-          let nb = bs[p + 1]
-          if nb == 108 {
-            if ((ext_mask / 4) mod 2) == 0 { ext_mask = ext_mask + 4 }
-          } else if nb == 109 ∨ nb == 117 {
-            if ((ext_mask / 2) mod 2) == 0 { ext_mask = ext_mask + 2 }
+      if b == 123 {
+        bonus_wt = bonus_wt + 10
+      } else if b == 95 {
+        let pb = if p > 0 then bs[p - 1] else 0
+        if pb == 99 {
+          if p ≥ 4 ∧ bs[p - 2] == 111 ∧ bs[p - 3] == 114 ∧ bs[p - 4] == 112 {
+            if (ext_mask mod 2) == 0 { ext_mask = ext_mask + 1 }
           }
-        } else if p ≥ 3 ∧ p + 1 < n ∧ bs[p - 1] == 115 ∧ bs[p - 2] == 121 ∧ bs[p - 3] == 115 ∧ bs[p + 1] == 103 {
-          if ((ext_mask / 8) mod 2) == 0 { ext_mask = ext_mask + 8 }
-        } else if p ≥ 3 ∧ bs[p - 1] == 112 ∧ bs[p - 2] == 97 ∧ bs[p - 3] == 109 {
-          if ((ext_mask / 16) mod 2) == 0 { ext_mask = ext_mask + 16 }
-        } else if p ≥ 3 ∧ bs[p - 1] == 109 ∧ bs[p - 2] == 101 ∧ bs[p - 3] == 109 {
-          if ((ext_mask / 32) mod 2) == 0 { ext_mask = ext_mask + 32 }
-        } else if p + 3 < n ∧ bs[p + 1] == 99 ∧ bs[p + 2] == 111 ∧ bs[p + 3] == 118 {
+        } else if pb == 115 {
+          if p ≥ 2 ∧ p + 1 < lim ∧ bs[p - 2] == 102 {
+            let nb = bs[p + 1]
+            if nb == 108 {
+              if ((ext_mask / 4) mod 2) == 0 { ext_mask = ext_mask + 4 }
+            } else if nb == 109 ∨ nb == 117 {
+              if ((ext_mask / 2) mod 2) == 0 { ext_mask = ext_mask + 2 }
+            }
+          } else if p ≥ 3 ∧ p + 1 < lim ∧ bs[p - 2] == 121 ∧ bs[p - 3] == 115 ∧ bs[p + 1] == 103 {
+            if ((ext_mask / 8) mod 2) == 0 { ext_mask = ext_mask + 8 }
+          }
+        } else if pb == 112 {
+          if p ≥ 3 ∧ bs[p - 2] == 97 ∧ bs[p - 3] == 109 {
+            if ((ext_mask / 16) mod 2) == 0 { ext_mask = ext_mask + 16 }
+          }
+        } else if pb == 109 {
+          if p ≥ 3 ∧ bs[p - 2] == 101 ∧ bs[p - 3] == 109 {
+            if ((ext_mask / 32) mod 2) == 0 { ext_mask = ext_mask + 32 }
+          }
+        } else if p + 3 < lim ∧ bs[p + 1] == 99 ∧ bs[p + 2] == 111 ∧ bs[p + 3] == 118 {
           if ((ext_mask / 64) mod 2) == 0 { ext_mask = ext_mask + 64 }
         }
       }
       p = p + 1
     } else if b == 10 {
-      return (p + 1, false, ext_mask)
+      let wt = if in_tq0 then (p + 1 - pos) / 4 else (p + 1 - pos) + bonus_wt
+      return (p + 1, false, ext_mask, wt, saw_tq)
     } else if b == 59 {
       let nl = lex_scan_not_nl(bs, p + 1)
-      return (if nl < n then nl + 1 else n, false, ext_mask)
+      let ep = if nl < lim then nl + 1 else lim
+      let wt = if in_tq0 then (p - pos) / 4 else (p - pos) + bonus_wt
+      return (ep, false, ext_mask, wt, saw_tq)
     } else if b == 34 {
-      if p + 2 < n ∧ bs[p + 1] == 34 ∧ bs[p + 2] == 34 {
+      if p + 2 < lim ∧ bs[p + 1] == 34 ∧ bs[p + 2] == 34 {
         in_tq = true
+        saw_tq = true
         p = p + 3
       } else {
         let nl = lex_scan_not_nl(bs, p + 1)
-        p = cli_skip_single_str_line(bs, p + 1, nl)
+        p = cli_skip_single_str_line(bs, p + 1, if nl < lim then nl else lim)
       }
     } else if b == 46 {
+      bonus_wt = bonus_wt + 10
       let prev_ok =
         if p == pos then true
         else {
           let pb = bs[p - 1]
           (¬cli_is_ident_byte(pb)) ∧ pb ≠ 41 ∧ pb ≠ 93 ∧ pb ≠ 46
         }
-      if prev_ok ∧ p + 1 < n {
+      if prev_ok ∧ p + 1 < lim {
         let nb = bs[p + 1]
         if (65 ≤ nb ∧ nb ≤ 90) ∨ (97 ≤ nb ∧ nb ≤ 122) ∨ nb == 95 {
-          let j = cli_scan_ident_end(bs, p + 2, n)
+          let j = cli_scan_ident_end(bs, p + 2, lim)
           let sym = String.fromBytes(bs.slice(p + 1, j))
           if ¬(sym ∈ seen_esyms) {
             seen_esyms = Set.insert(seen_esyms, sym)
@@ -2074,7 +2163,8 @@ def cli_scan_one_line_compact(
       p = p + 1
     }
   }
-  (n, in_tq, ext_mask)
+  let wt = if in_tq0 then (lim - pos) / 4 else (lim - pos) + bonus_wt
+  (lim, in_tq, ext_mask, wt, saw_tq)
 }
 
 def cli_skip_ws_cmts_in_sig(bs : List[Nat], start : Nat, lim : Nat) → Nat {
@@ -2092,6 +2182,191 @@ def cli_skip_ws_cmts_in_sig(bs : List[Nat], start : Nat, lim : Nat) → Nat {
     }
   }
   lim
+}
+
+def cli_skip_type_field_end(bs : List[Nat], start : Nat, tend : Nat) → Option[Nat] {
+  var q = start
+  var pd : Nat = 0
+  var bd : Nat = 0
+  var brd : Nat = 0
+  for _ in start .. tend {
+    if q ≥ tend { return some(tend) }
+    let b = bs[q]
+    if b == 64 { return none }
+    if b == 59 {
+      let nl = lex_scan_not_nl(bs, q + 1)
+      let nq = if nl < tend then nl + 1 else tend
+      if pd == 0 ∧ bd == 0 ∧ brd == 0 { return some(nq) }
+      q = nq
+    } else if b == 34 {
+      let nl = lex_scan_not_nl(bs, q + 1)
+      q = cli_skip_single_str_line(bs, q + 1, if nl < tend then nl else tend)
+    } else if b == 40 {
+      pd = pd + 1
+      q = q + 1
+    } else if b == 41 {
+      if pd > 0 { pd = pd - 1 }
+      q = q + 1
+    } else if b == 91 {
+      bd = bd + 1
+      q = q + 1
+    } else if b == 93 {
+      if bd > 0 { bd = bd - 1 }
+      q = q + 1
+    } else if b == 123 {
+      brd = brd + 1
+      q = q + 1
+    } else if b == 125 {
+      if pd == 0 ∧ bd == 0 ∧ brd == 0 { return some(q) }
+      if brd > 0 { brd = brd - 1 }
+      q = q + 1
+    } else if (b == 10 ∨ b == 44) ∧ pd == 0 ∧ bd == 0 ∧ brd == 0 {
+      return some(q + 1)
+    } else {
+      q = q + 1
+    }
+  }
+  some(q)
+}
+
+def cli_count_enum_variant_arity(bs : List[Nat], start : Nat, tend : Nat) → Option[(Nat × Nat)] {
+  var q = start
+  var pd : Nat = 1
+  var bd : Nat = 0
+  var commas : Nat = 0
+  var any_p = false
+  for _ in start .. tend {
+    if q ≥ tend { return none }
+    let b = bs[q]
+    if b == 59 {
+      let nl = lex_scan_not_nl(bs, q + 1)
+      q = if nl < tend then nl + 1 else tend
+    } else if b == 34 {
+      let nl = lex_scan_not_nl(bs, q + 1)
+      q = cli_skip_single_str_line(bs, q + 1, if nl < tend then nl else tend)
+    } else if b == 40 {
+      any_p = true
+      pd = pd + 1
+      q = q + 1
+    } else if b == 41 {
+      pd = pd - 1
+      q = q + 1
+      if pd == 0 { return some((if any_p then commas + 1 else 0, q)) }
+    } else if b == 91 {
+      any_p = true
+      bd = bd + 1
+      q = q + 1
+    } else if b == 93 {
+      if bd > 0 { bd = bd - 1 }
+      q = q + 1
+    } else if b == 44 ∧ pd == 1 ∧ bd == 0 {
+      commas = commas + 1
+      q = q + 1
+    } else {
+      if b ≠ 32 ∧ b ≠ 9 ∧ b ≠ 13 ∧ b ≠ 10 { any_p = true }
+      q = q + 1
+    }
+  }
+  none
+}
+
+; Fast parser for plain `type Foo { f1 : T1, ... }` (falls back to hdr_str on generics/where/struct/packed/@align)
+def cli_parse_type_fast(bs : List[Nat], pos : Nat, tend : Nat) → Option[(String × List[String])] {
+  let p0 = cli_skip_ws_cmts_in_sig(bs, pos + 4, tend)
+  if p0 ≥ tend { return none }
+  let ne = cli_scan_ident_end(bs, p0, tend)
+  if ne ≤ p0 { return none }
+  let tname = String.fromBytes(bs.slice(p0, ne))
+  if tname == "struct" ∨ tname == "packed" { return none }
+  let lb = cli_skip_ws_cmts_in_sig(bs, ne, tend)
+  if lb ≥ tend ∨ bs[lb] ≠ 123 { return none }
+  var p = lb + 1
+  var flds : List[String] = []
+  for _ in (lb + 1) .. tend {
+    p = cli_skip_ws_cmts_in_sig(bs, p, tend)
+    if p ≥ tend { return none }
+    if bs[p] == 125 { return some((tname, flds)) }
+    if bs[p] == 44 {
+      p = p + 1
+    } else {
+      let fe = cli_scan_ident_end(bs, p, tend)
+      if fe ≤ p { return none }
+      let fnm = String.fromBytes(bs.slice(p, fe))
+      let col = cli_skip_ws_cmts_in_sig(bs, fe, tend)
+      if col ≥ tend ∨ bs[col] ≠ 58 { return none }
+      flds = flds ++ [fnm]
+      match cli_skip_type_field_end(bs, col + 1, tend) {
+        none    ⇒ return none
+        some(q) ⇒ { p = q }
+      }
+    }
+  }
+  none
+}
+
+; Fast parser for plain `enum Bar { V1, V2(a : T1, b : T2) }`
+def cli_parse_enum_fast(bs : List[Nat], pos : Nat, tend : Nat) → Option[(String × List[(String × Nat)])] {
+  let p0 = cli_skip_ws_cmts_in_sig(bs, pos + 4, tend)
+  if p0 ≥ tend { return none }
+  let ne = cli_scan_ident_end(bs, p0, tend)
+  if ne ≤ p0 { return none }
+  let ename = String.fromBytes(bs.slice(p0, ne))
+  let lb = cli_skip_ws_cmts_in_sig(bs, ne, tend)
+  if lb ≥ tend ∨ bs[lb] ≠ 123 { return none }
+  var p = lb + 1
+  var vars : List[(String × Nat)] = []
+  for _ in (lb + 1) .. tend {
+    p = cli_skip_ws_cmts_in_sig(bs, p, tend)
+    if p ≥ tend { return none }
+    if bs[p] == 125 { return some((ename, vars)) }
+    if bs[p] == 124 ∨ bs[p] == 44 {
+      p = p + 1
+    } else {
+      let ve = cli_scan_ident_end(bs, p, tend)
+      if ve ≤ p { return none }
+      let vnm = String.fromBytes(bs.slice(p, ve))
+      let q = lex_scan_hws(bs, ve)
+      if q < tend ∧ bs[q] == 40 {
+        match cli_count_enum_variant_arity(bs, q + 1, tend) {
+          none ⇒ return none
+          some((ar, nq)) ⇒ {
+            vars = vars ++ [(vnm, ar)]
+            p = nq
+          }
+        }
+      } else if q < tend ∧ (bs[q] == 10 ∨ bs[q] == 13 ∨ bs[q] == 59 ∨ bs[q] == 125 ∨ bs[q] == 44 ∨ bs[q] == 124) {
+        vars = vars ++ [(vnm, 0)]
+        p = q
+      } else {
+        return none
+      }
+    }
+  }
+  none
+}
+
+def cli_sig_has_slash(bs : List[Nat], start : Nat, bpos : Nat) → Bool {
+  var p = start
+  var pd : Nat = 0
+  for _ in start .. bpos {
+    if p ≥ bpos { return false }
+    let b = bs[p]
+    if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = if nl < bpos then nl + 1 else bpos
+    } else if b == 40 {
+      pd = pd + 1
+      p = p + 1
+    } else if b == 41 {
+      if pd > 0 { pd = pd - 1 }
+      p = p + 1
+    } else if pd == 0 ∧ b == 47 {
+      return true
+    } else {
+      p = p + 1
+    }
+  }
+  false
 }
 
 ; Fast parser for `def`/`shell` signatures: extracts (is_shell, name, nparams, mut_mask)
@@ -2179,10 +2454,33 @@ def cli_parse_def_sig_fast(
   none
 }
 
-def cli_scan_one_file_compact(
+def cli_find_decl_cut(bs : List[Nat], start : Nat, lim : Nat) → Option[Nat] {
+  let kw_type  : List[Nat] = [116, 121, 112, 101]
+  let kw_enum  : List[Nat] = [101, 110, 117, 109]
+  let kw_def   : List[Nat] = [100, 101, 102]
+  let kw_shell : List[Nat] = [115, 104, 101, 108, 108]
+  var p = start
+  for _ in start .. lim {
+    if p ≥ lim { return none }
+    let nl = lex_scan_not_nl(bs, p)
+    if nl + 1 ≥ lim { return none }
+    let np = nl + 1
+    let b0 = bs[np]
+    if b0 == 100 ∧ cli_bytes_match_kw(bs, np, kw_def) { return some(np) }
+    if b0 == 115 ∧ cli_bytes_match_kw(bs, np, kw_shell) { return some(np) }
+    if b0 == 116 ∧ cli_bytes_match_kw(bs, np, kw_type) { return some(np) }
+    if b0 == 101 ∧ cli_bytes_match_kw(bs, np, kw_enum) { return some(np) }
+    p = np
+  }
+  none
+}
+
+def cli_scan_file_range_compact(
   bs            : List[Nat],
+  lo            : Nat,
+  hi            : Nat,
   allow_include : Bool
-) → Option[(Nat × List[String] × List[(Nat × Nat)] × List[(Nat × String × Nat × Nat)] × Nat × String)] {
+) → Option[CliFileScanRes] {
   let kw_type    : List[Nat] = [116, 121, 112, 101]
   let kw_enum    : List[Nat] = [101, 110, 117, 109]
   let kw_def     : List[Nat] = [100, 101, 102]
@@ -2190,39 +2488,65 @@ def cli_scan_one_file_compact(
   let kw_include : List[Nat] = [105, 110, 99, 108, 117, 100, 101]
   let kw_demand  : List[Nat] = [100, 101, 109, 97, 110, 100]
   let stub_tail  : List[Nat] = [32, 123, 32, 40, 41, 32, 125, 10]
-  let n = bs.length
   var hdr_s_chunks : List[String] = []
-  var ranges : List[(Nat × Nat)] = []
+  var ranges : List[(Nat × Nat × Nat)] = []
   var sigs : List[(Nat × String × Nat × Nat)] = []
+  var types : List[(String × List[String])] = []
+  var enums : List[(String × List[(String × Nat)])] = []
   var total_item_bytes : Nat = 0
   var ext_mask : Nat = 0
   var extra_syms : List[String] = []
   var seen_esyms = Set.empty[String]
-  var pos : Nat = 0
+  var pos : Nat = lo
   var in_tq = false
+  var saw_tq = false
   var in_def = false
-  var def_start : Nat = 0
+  var def_start : Nat = lo
+  var def_wt : Nat = 0
 
-  for _ in 0 .. (n + 1) {
-    if pos ≥ n {
-      if in_def ∧ n > def_start {
-        ranges = ranges ++ [(def_start, n)]
-        total_item_bytes = total_item_bytes + (n - def_start)
+  for _ in lo .. (hi + 1) {
+    if pos ≥ hi {
+      if in_def ∧ hi > def_start {
+        let wi = if def_wt > 0 then def_wt else 16
+        ranges = ranges ++ [(def_start, hi, wi)]
+        total_item_bytes = total_item_bytes + (hi - def_start)
       }
-      return some((ext_mask, extra_syms, ranges, sigs, total_item_bytes, cli_concat_str_chunks(hdr_s_chunks)))
+      return some(CliFileScanRes {
+        ext_mask := ext_mask, tot_bytes := total_item_bytes, saw_tq := saw_tq,
+        extra_syms := extra_syms, ranges := ranges, sigs := sigs,
+        types := types, enums := enums, hdr_str := cli_concat_str_chunks(hdr_s_chunks)
+      })
     }
     let b0 = bs[pos]
     if (¬in_tq) ∧ b0 ≥ 97 ∧ b0 ≤ 122 {
       if in_def ∧ pos > def_start {
-        ranges = ranges ++ [(def_start, pos)]
+        let wi = if def_wt > 0 then def_wt else 16
+        ranges = ranges ++ [(def_start, pos, wi)]
         total_item_bytes = total_item_bytes + (pos - def_start)
         in_def = false
+        def_wt = 0
       }
-      if cli_bytes_match_kw(bs, pos, kw_type) ∨ cli_bytes_match_kw(bs, pos, kw_enum) {
+      if cli_bytes_match_kw(bs, pos, kw_type) {
         match cli_find_type_end(bs, pos) {
           none       ⇒ return none
           some(tend) ⇒ {
-            hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, tend, false) ++ [10])]
+            if tend > hi { return none }
+            match cli_parse_type_fast(bs, pos, tend) {
+              some(td) ⇒ { types = types ++ [td] }
+              none     ⇒ { hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, tend, false) ++ [10])] }
+            }
+            pos = tend
+          }
+        }
+      } else if cli_bytes_match_kw(bs, pos, kw_enum) {
+        match cli_find_type_end(bs, pos) {
+          none       ⇒ return none
+          some(tend) ⇒ {
+            if tend > hi { return none }
+            match cli_parse_enum_fast(bs, pos, tend) {
+              some(ed) ⇒ { enums = enums ++ [ed] }
+              none     ⇒ { hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, tend, false) ++ [10])] }
+            }
             pos = tend
           }
         }
@@ -2231,27 +2555,31 @@ def cli_scan_one_file_compact(
         match cli_find_def_body_brace(bs, pos) {
           none       ⇒ return none
           some(bpos) ⇒ {
+            ; Soundness guard: non-shell `def` with explicit effect row `/` needs full type checking
+            if (¬is_sh) ∧ cli_sig_has_slash(bs, pos, bpos) { return none }
             match cli_parse_def_sig_fast(bs, pos, bpos, is_sh) {
               some(sg) ⇒ { sigs = sigs ++ [sg] }
               none     ⇒ { hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, bpos, true) ++ stub_tail)] }
             }
             in_def = true
             def_start = pos
-            let (npos, ntq, nem) = cli_scan_one_line_compact(bs, pos, false, ext_mask, mut extra_syms, mut seen_esyms)
+            let (npos, ntq, nem, lwt, stq) = cli_scan_one_line_compact(bs, pos, hi, false, ext_mask, mut extra_syms, mut seen_esyms)
             pos = npos
             in_tq = ntq
             ext_mask = nem
+            def_wt = lwt
+            if stq { saw_tq = true }
           }
         }
       } else if cli_bytes_match_kw(bs, pos, kw_include) {
         if ¬allow_include { return none }
         let lend = lex_scan_not_nl(bs, pos)
-        pos = if lend < n then lend + 1 else n
+        pos = if lend < hi then lend + 1 else hi
       } else if cli_bytes_match_kw(bs, pos, kw_demand) {
         let after_d = lex_scan_hws(bs, pos + 6)
         if cli_bytes_match_kw(bs, after_d, kw_def) {
           let lend = lex_scan_not_nl(bs, pos)
-          pos = if lend < n then lend + 1 else n
+          pos = if lend < hi then lend + 1 else hi
         } else {
           return none
         }
@@ -2261,17 +2589,52 @@ def cli_scan_one_file_compact(
     } else {
       if (¬allow_include) ∧ (¬in_tq) ∧ (b0 == 32 ∨ b0 == 9) {
         let h = lex_scan_hws(bs, pos + 1)
-        if h < n ∧ bs[h] == 105 ∧ cli_bytes_match_kw(bs, h, kw_include) {
+        if h < hi ∧ bs[h] == 105 ∧ cli_bytes_match_kw(bs, h, kw_include) {
           return none
         }
       }
-      let (npos, ntq, nem) = cli_scan_one_line_compact(bs, pos, in_tq, ext_mask, mut extra_syms, mut seen_esyms)
+      let (npos, ntq, nem, lwt, stq) = cli_scan_one_line_compact(bs, pos, hi, in_tq, ext_mask, mut extra_syms, mut seen_esyms)
       pos = npos
       in_tq = ntq
       ext_mask = nem
+      if stq { saw_tq = true }
+      if in_def { def_wt = def_wt + lwt }
     }
   }
-  some((ext_mask, extra_syms, ranges, sigs, total_item_bytes, cli_concat_str_chunks(hdr_s_chunks)))
+  some(CliFileScanRes {
+    ext_mask := ext_mask, tot_bytes := total_item_bytes, saw_tq := saw_tq,
+    extra_syms := extra_syms, ranges := ranges, sigs := sigs,
+    types := types, enums := enums, hdr_str := cli_concat_str_chunks(hdr_s_chunks)
+  })
+}
+
+def cli_scan_one_file_compact(
+  bs            : List[Nat],
+  allow_include : Bool
+) → Option[CliFileScanRes] {
+  cli_scan_file_range_compact(bs, 0, bs.length, allow_include)
+}
+
+def cli_merge_file_scan_res(a : CliFileScanRes, b : CliFileScanRes) → CliFileScanRes {
+  var es = a.extra_syms
+  var seen = Set.ofList(es)
+  for s in b.extra_syms {
+    if ¬(s ∈ seen) {
+      seen = Set.insert(seen, s)
+      es = es ++ [s]
+    }
+  }
+  CliFileScanRes {
+    ext_mask   := cli_merge_ext_mask(a.ext_mask, b.ext_mask),
+    tot_bytes  := a.tot_bytes + b.tot_bytes,
+    saw_tq     := a.saw_tq ∨ b.saw_tq,
+    extra_syms := es,
+    ranges     := a.ranges ++ b.ranges,
+    sigs       := a.sigs ++ b.sigs,
+    types      := a.types ++ b.types,
+    enums      := a.enums ++ b.enums,
+    hdr_str    := a.hdr_str ++ b.hdr_str
+  }
 }
 
 def cli_skip_ws_nl(bs : List[Nat], start : Nat) → Nat {
@@ -2315,24 +2678,20 @@ def cli_rd_word_ws(bs : List[Nat], start : Nat) → (String × Nat) {
   (String.fromBytes(bs.slice(p0, n)), n)
 }
 
-def cli_serialize_file_scan(
-  ext_mask : Nat,
-  tot_b    : Nat,
-  esyms    : List[String],
-  ranges   : List[(Nat × Nat)],
-  sigs     : List[(Nat × String × Nat × Nat)],
-  hdr_str  : String
-) → String {
+def cli_serialize_file_scan(sr : CliFileScanRes) → String {
   var parts : List[String] = [
-    ast_nat_to_string(ext_mask) ++ " " ++ ast_nat_to_string(tot_b) ++ " " ++
-    ast_nat_to_string(esyms.length) ++ " " ++ ast_nat_to_string(ranges.length) ++ " " ++
-    ast_nat_to_string(sigs.length) ++ "\n"
+    ast_nat_to_string(sr.ext_mask) ++ " " ++ ast_nat_to_string(sr.tot_bytes) ++ " " ++
+    (if sr.saw_tq then "1 " else "0 ") ++
+    ast_nat_to_string(sr.extra_syms.length) ++ " " ++ ast_nat_to_string(sr.ranges.length) ++ " " ++
+    ast_nat_to_string(sr.sigs.length) ++ " " ++ ast_nat_to_string(sr.types.length) ++ " " ++
+    ast_nat_to_string(sr.enums.length) ++ "\n"
   ]
-  for es in esyms { parts = parts ++ [es ++ "\n"] }
+  for es in sr.extra_syms { parts = parts ++ [es ++ "\n"] }
   var rcur = ""
   var rcnt : Nat = 0
-  for rg in ranges {
-    rcur = rcur ++ ast_nat_to_string(rg.1) ++ " " ++ ast_nat_to_string(rg.2) ++ "\n"
+  for rg in sr.ranges {
+    rcur = rcur ++ ast_nat_to_string(rg.1) ++ " " ++ ast_nat_to_string(rg.2) ++ " " ++
+           ast_nat_to_string(rg.3) ++ "\n"
     rcnt = rcnt + 1
     if rcnt ≥ 64 {
       parts = parts ++ [rcur]
@@ -2343,7 +2702,7 @@ def cli_serialize_file_scan(
   if rcnt > 0 { parts = parts ++ [rcur] }
   var scur = ""
   var scnt : Nat = 0
-  for sg in sigs {
+  for sg in sr.sigs {
     scur = scur ++ ast_nat_to_string(sg.1) ++ " " ++ sg.2 ++ " " ++
            ast_nat_to_string(sg.3) ++ " " ++ ast_nat_to_string(sg.4) ++ "\n"
     scnt = scnt + 1
@@ -2354,22 +2713,51 @@ def cli_serialize_file_scan(
     }
   }
   if scnt > 0 { parts = parts ++ [scur] }
-  parts = parts ++ [hdr_str]
+  var tcur = ""
+  var tcnt : Nat = 0
+  for td in sr.types {
+    tcur = tcur ++ td.1 ++ " " ++ ast_nat_to_string(td.2.length)
+    for fnm in td.2 { tcur = tcur ++ " " ++ fnm }
+    tcur = tcur ++ "\n"
+    tcnt = tcnt + 1
+    if tcnt ≥ 32 {
+      parts = parts ++ [tcur]
+      tcur = ""
+      tcnt = 0
+    }
+  }
+  if tcnt > 0 { parts = parts ++ [tcur] }
+  var ecur = ""
+  var ecnt : Nat = 0
+  for ed in sr.enums {
+    ecur = ecur ++ ed.1 ++ " " ++ ast_nat_to_string(ed.2.length)
+    for vr in ed.2 { ecur = ecur ++ " " ++ vr.1 ++ " " ++ ast_nat_to_string(vr.2) }
+    ecur = ecur ++ "\n"
+    ecnt = ecnt + 1
+    if ecnt ≥ 32 {
+      parts = parts ++ [ecur]
+      ecur = ""
+      ecnt = 0
+    }
+  }
+  if ecnt > 0 { parts = parts ++ [ecur] }
+  parts = parts ++ [sr.hdr_str]
   cli_concat_str_chunks(parts)
 }
 
-def cli_parse_file_scan(
-  raw : String
-) → Option[(Nat × Nat × List[String] × List[(Nat × Nat)] × List[(Nat × String × Nat × Nat)] × String)] {
+def cli_parse_file_scan(raw : String) → Option[CliFileScanRes] {
   let bs = String.toBytes(raw)
   let n = bs.length
   if n == 0 { return none }
   let (em, p1) = cli_rd_nat_ws(bs, 0)
   let (tb, p2) = cli_rd_nat_ws(bs, p1)
-  let (nes, p3) = cli_rd_nat_ws(bs, p2)
+  let (stq, p2b) = cli_rd_nat_ws(bs, p2)
+  let (nes, p3) = cli_rd_nat_ws(bs, p2b)
   let (nrg, p4) = cli_rd_nat_ws(bs, p3)
   let (nsg, p5) = cli_rd_nat_ws(bs, p4)
-  var pos = if p5 < n ∧ bs[p5] == 10 then p5 + 1 else p5
+  let (nty, p6) = cli_rd_nat_ws(bs, p5)
+  let (nen, p7) = cli_rd_nat_ws(bs, p6)
+  var pos = if p7 < n ∧ bs[p7] == 10 then p7 + 1 else p7
   var esyms : List[String] = []
   for _ in 0 .. nes {
     if pos ≥ n { return none }
@@ -2377,12 +2765,13 @@ def cli_parse_file_scan(
     esyms = esyms ++ [String.fromBytes(bs.slice(pos, e))]
     pos = if e < n then e + 1 else n
   }
-  var ranges : List[(Nat × Nat)] = []
+  var ranges : List[(Nat × Nat × Nat)] = []
   for _ in 0 .. nrg {
     let (a, qa) = cli_rd_nat_ws(bs, pos)
     let (b, qb) = cli_rd_nat_ws(bs, qa)
-    ranges = ranges ++ [(a, b)]
-    pos = if qb < n ∧ bs[qb] == 10 then qb + 1 else qb
+    let (w, qw) = cli_rd_nat_ws(bs, qb)
+    ranges = ranges ++ [(a, b, w)]
+    pos = if qw < n ∧ bs[qw] == 10 then qw + 1 else qw
   }
   var sigs : List[(Nat × String × Nat × Nat)] = []
   for _ in 0 .. nsg {
@@ -2393,8 +2782,79 @@ def cli_parse_file_scan(
     sigs = sigs ++ [(ish, nm, np, mm)]
     pos = if q4 < n ∧ bs[q4] == 10 then q4 + 1 else q4
   }
+  var types : List[(String × List[String])] = []
+  for _ in 0 .. nty {
+    let (tnm, q1) = cli_rd_word_ws(bs, pos)
+    let (nf, q2) = cli_rd_nat_ws(bs, q1)
+    var q = q2
+    var flds : List[String] = []
+    for _ in 0 .. nf {
+      let (fnm, qf) = cli_rd_word_ws(bs, q)
+      flds = flds ++ [fnm]
+      q = qf
+    }
+    types = types ++ [(tnm, flds)]
+    pos = if q < n ∧ bs[q] == 10 then q + 1 else q
+  }
+  var enums : List[(String × List[(String × Nat)])] = []
+  for _ in 0 .. nen {
+    let (enm, q1) = cli_rd_word_ws(bs, pos)
+    let (nv, q2) = cli_rd_nat_ws(bs, q1)
+    var q = q2
+    var vars : List[(String × Nat)] = []
+    for _ in 0 .. nv {
+      let (vnm, qv) = cli_rd_word_ws(bs, q)
+      let (ar, qa) = cli_rd_nat_ws(bs, qv)
+      vars = vars ++ [(vnm, ar)]
+      q = qa
+    }
+    enums = enums ++ [(enm, vars)]
+    pos = if q < n ∧ bs[q] == 10 then q + 1 else q
+  }
   let hdr_str = if pos < n then String.fromBytes(bs.slice(pos, n)) else ""
-  some((em, tb, esyms, ranges, sigs, hdr_str))
+  some(CliFileScanRes {
+    ext_mask := em, tot_bytes := tb, saw_tq := stq ≠ 0,
+    extra_syms := esyms, ranges := ranges, sigs := sigs,
+    types := types, enums := enums, hdr_str := hdr_str
+  })
+}
+
+def cli_build_stub_decls_from_te(
+  types : List[(String × List[String])],
+  enums : List[(String × List[(String × Nat)])]
+) → List[AstDecl] {
+  let sp0 = span_zero("<headers>")
+  let unit_ty = AstTerm.Ident("Unit", sp0)
+  let emp_st = ast_empty_statics()
+  let vp0 = AstVariantParam { name_opt := none, ty := unit_ty }
+  var vp_lists : List[List[AstVariantParam]] = [[]]
+  var vcur : List[AstVariantParam] = []
+  for _ in 0 .. 20 {
+    vcur = vcur ++ [vp0]
+    vp_lists = vp_lists ++ [vcur]
+  }
+  var out : List[AstDecl] = []
+  for td in types {
+    var flds : List[AstFieldDecl] = []
+    for fnm in td.2 {
+      flds = flds ++ [AstFieldDecl { name := fnm, ty := unit_ty, align_opt := 0, span := sp0 }]
+    }
+    out = out ++ [AstDecl.TypeDecl(false, false, td.1, emp_st, flds, none, sp0)]
+  }
+  for ed in enums {
+    var vds : List[AstVariantDecl] = []
+    for vr in ed.2 {
+      let ar = vr.2
+      let vps = if ar ≤ 20 then vp_lists[ar] else {
+        var extra : List[AstVariantParam] = []
+        for _ in 0 .. ar { extra = extra ++ [vp0] }
+        extra
+      }
+      vds = vds ++ [AstVariantDecl { name := vr.1, params := vps, where_opt := none, span := sp0 }]
+    }
+    out = out ++ [AstDecl.EnumDecl(ed.1, emp_st, vds, sp0)]
+  }
+  out
 }
 
 def cli_build_stub_decls_from_sigs(
@@ -2432,14 +2892,14 @@ def cli_build_stub_decls_from_sigs(
 }
 
 def cli_retry_chunk_with_dec_helpers_ranges(
-  file_ranges : List[List[(Nat × Nat)]],
-  file_bs_map : Map[Nat, List[Nat]],
-  chunk_fidxs : List[Nat],
-  base_chk    : ChkCtx,
-  caf         : AstFile,
-  checked0    : CheckedProgram,
-  parse_tabs  : ParseTables,
-  opts        : CliOpts
+  file_ranges  : List[List[(Nat × Nat × Nat)]],
+  file_src_map : Map[Nat, String],
+  chunk_fidxs  : List[Nat],
+  base_chk     : ChkCtx,
+  caf          : AstFile,
+  checked0     : CheckedProgram,
+  parse_tabs   : ParseTables,
+  opts         : CliOpts
 ) → Option[CheckedProgram] {
   var owners = Set.empty[String]
   var has_owner = false
@@ -2462,8 +2922,9 @@ def cli_retry_chunk_with_dec_helpers_ranges(
   ; Collect candidate items ONLY from the 1-2 source files touched by this chunk!
   var cand_items : List[List[Nat]] = []
   for fi in chunk_fidxs {
-    match Map.lookup(file_bs_map, fi) {
-      some(fbs) ⇒ {
+    match Map.lookup(file_src_map, fi) {
+      some(fsrc) ⇒ {
+        let fbs = String.toBytes(fsrc)
         for rg in file_ranges[fi] {
           cand_items = cand_items ++ [fbs.slice(rg.1, rg.2)]
         }
@@ -2534,9 +2995,10 @@ def cli_retry_chunk_with_dec_helpers_ranges(
 def cli_run_one_chunk_worker(
   k           : Nat,
   spath       : String,
+  pad_to_16   : Bool,
   ch          : (String × List[(Nat × Nat × Nat)]),
   all_paths   : List[String],
-  file_ranges : List[List[(Nat × Nat)]],
+  file_ranges : List[List[(Nat × Nat × Nat)]],
   parse_tabs  : ParseTables,
   base_chk    : ChkCtx,
   shared      : LowChunkShared,
@@ -2545,28 +3007,27 @@ def cli_run_one_chunk_worker(
   sbopts      : BuildOpts,
   host        : CliHostOps
 ) → Int {
-  var file_bs_map = Map.empty[Nat, List[Nat]]
+  var file_src_map = Map.empty[Nat, String]
   var chunk_fidxs : List[Nat] = []
-  var ch_parts : List[List[Nat]] = []
+  var ch_parts : List[String] = []
   for rg in ch.2 {
     let fi = rg.1
-    let fbs = match Map.lookup(file_bs_map, fi) {
-      some(b) ⇒ b
+    let fsrc = match Map.lookup(file_src_map, fi) {
+      some(s) ⇒ s
       none ⇒ {
         match cli_h_read_text(host, all_paths[fi]) {
           none ⇒ return 42
-          some(fsrc) ⇒ {
-            let nb = String.toBytes(fsrc)
-            file_bs_map = Map.insert(file_bs_map, fi, nb)
+          some(s) ⇒ {
+            file_src_map = Map.insert(file_src_map, fi, s)
             chunk_fidxs = chunk_fidxs ++ [fi]
-            nb
+            s
           }
         }
       }
     }
-    ch_parts = ch_parts ++ [fbs.slice(rg.2, rg.3), [10]]
+    ch_parts = ch_parts ++ [cli_h_str_slice(host, fsrc, rg.2, rg.3), "\n"]
   }
-  let ch_src = String.fromBytes(cli_concat_byte_chunks(ch_parts))
+  let ch_src = cli_concat_str_chunks(ch_parts)
   match parse_file_with_tables(ch.1, ch_src, parse_tabs) {
     Result.Err(_) ⇒ 42
     Result.Ok(caf) ⇒ {
@@ -2575,7 +3036,7 @@ def cli_run_one_chunk_worker(
         Result.Ok(checked0) ⇒ {
           let checked_opt : Option[CheckedProgram] =
             if checked0.obligations.length > 0 then {
-              match cli_retry_chunk_with_dec_helpers_ranges(file_ranges, file_bs_map, chunk_fidxs, base_chk, caf, checked0, parse_tabs, opts) {
+              match cli_retry_chunk_with_dec_helpers_ranges(file_ranges, file_src_map, chunk_fidxs, base_chk, caf, checked0, parse_tabs, opts) {
                 some(c2) ⇒ some(c2)
                 none ⇒ match prv_verify_program_opts(checked0, opts.deny, false) {
                   Result.Ok(_)  ⇒ some(checked0)
@@ -2597,7 +3058,7 @@ def cli_run_one_chunk_worker(
                 some(sh_mod) ⇒ {
                   match cli_h_compile(host, sh_mod, sbopts) {
                     CompileResult.Ok(sbytes, _) ⇒
-                      if cli_write_split_shard_obj(host, spath, sbytes) then 0 else 2
+                      if cli_write_split_shard_obj(host, spath, sbytes, pad_to_16) then 0 else 2
                     CompileResult.Err(_) ⇒ 42
                   }
                 }
@@ -2607,6 +3068,81 @@ def cli_run_one_chunk_worker(
         }
       }
     }
+  }
+}
+
+def cli_scan_file_worker_exec(
+  host      : CliHostOps,
+  bs        : List[Nat],
+  allow_inc : Bool,
+  hpath     : String
+) → Int {
+  let n = bs.length
+  if host.can_fork ∧ (¬allow_inc) ∧ n ≥ 160000 {
+    let c1_opt = cli_find_decl_cut(bs, n / 3, (2 * n) / 3)
+    let c2_opt = cli_find_decl_cut(bs, (2 * n) / 3, n)
+    match (c1_opt, c2_opt) {
+      (some(cut1), some(cut2)) ⇒ {
+        if 0 < cut1 ∧ cut1 < cut2 ∧ cut2 < n {
+          let p1_path = hpath ++ ".1"
+          let p2_path = hpath ++ ".2"
+          let pid1 = cli_h_fork(host, 0)
+          if pid1 == 0 {
+            match cli_scan_file_range_compact(bs, cut1, cut2, false) {
+              none ⇒ { let _ = cli_h_exit(host, 42) }
+              some(sr1) ⇒ {
+                let ok = cli_h_write_text(host, p1_path, cli_serialize_file_scan(sr1))
+                let _ = cli_h_exit(host, if ok then 0 else 42)
+              }
+            }
+            let _ = cli_h_exit(host, 42)
+          }
+          let pid2 = if pid1 > 0 then cli_h_fork(host, 0) else -1
+          if pid2 == 0 {
+            match cli_scan_file_range_compact(bs, cut2, n, false) {
+              none ⇒ { let _ = cli_h_exit(host, 42) }
+              some(sr2) ⇒ {
+                let ok = cli_h_write_text(host, p2_path, cli_serialize_file_scan(sr2))
+                let _ = cli_h_exit(host, if ok then 0 else 42)
+              }
+            }
+            let _ = cli_h_exit(host, 42)
+          }
+          if pid1 > 0 ∧ pid2 > 0 {
+            let sr0_opt = cli_scan_file_range_compact(bs, 0, cut1, false)
+            let st1 = cli_h_waitpid(host, pid1)
+            let st2 = cli_h_waitpid(host, pid2)
+            let r1_opt = if st1 == 0 then cli_h_read_text(host, p1_path) else none
+            let r2_opt = if st2 == 0 then cli_h_read_text(host, p2_path) else none
+            let _ = cli_h_unlink(host, p1_path)
+            let _ = cli_h_unlink(host, p2_path)
+            match (sr0_opt, r1_opt, r2_opt) {
+              (some(sr0), some(raw1), some(raw2)) ⇒ {
+                match (cli_parse_file_scan(raw1), cli_parse_file_scan(raw2)) {
+                  (some(sr1), some(sr2)) ⇒ {
+                    if (¬sr0.saw_tq) ∧ (¬sr1.saw_tq) ∧ (¬sr2.saw_tq) {
+                      let merged = cli_merge_file_scan_res(cli_merge_file_scan_res(sr0, sr1), sr2)
+                      return if cli_h_write_text(host, hpath, cli_serialize_file_scan(merged)) then 0 else 42
+                    }
+                  }
+                  _ ⇒ { }
+                }
+              }
+              _ ⇒ { }
+            }
+          } else {
+            if pid1 > 0 { let _ = cli_h_waitpid(host, pid1) }
+            let _ = cli_h_unlink(host, p1_path)
+            let _ = cli_h_unlink(host, p2_path)
+          }
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  match cli_scan_one_file_compact(bs, allow_inc) {
+    none ⇒ 42
+    some(sr) ⇒ if cli_h_write_text(host, hpath, cli_serialize_file_scan(sr)) then 0 else 42
   }
 }
 
@@ -2645,7 +3181,7 @@ def cli_try_parallel_project_compile(
   let n_files = all_paths.length
   let tmp_pfx = out_p ++ ".p"
 
-  ; Phase 1: Parallel multi-file header extraction (parent RSS = ~2.5 MB!)
+  ; Phase 1: Parallel multi-file header extraction (3-way sharded for files >= 160 KB!)
   var spids : List[Int] = []
   var spaths : List[String] = []
   for fi in 0 .. n_files {
@@ -2658,14 +3194,8 @@ def cli_try_parallel_project_compile(
         some(src) ⇒ {
           let bs = String.toBytes(src)
           let allow_inc = (fi + 1 == n_files)
-          match cli_scan_one_file_compact(bs, allow_inc) {
-            none ⇒ { let _ = cli_h_exit(host, 42) }
-            some((em, esyms, rgs, sgs, tb, hstr)) ⇒ {
-              let out_s = cli_serialize_file_scan(em, tb, esyms, rgs, sgs, hstr)
-              let ok = cli_h_write_text(host, hpath, out_s)
-              let _ = cli_h_exit(host, if ok then 0 else 42)
-            }
-          }
+          let rc = cli_scan_file_worker_exec(host, bs, allow_inc, hpath)
+          let _ = cli_h_exit(host, rc)
         }
       }
       let _ = cli_h_exit(host, 42)
@@ -2685,12 +3215,15 @@ def cli_try_parallel_project_compile(
   }
   var ext_mask : Nat = 0
   var total_item_bytes : Nat = 0
+  var total_item_wt : Nat = 0
   var extra_syms : List[String] = []
   var seen_esyms = Set.empty[String]
   var hdr_s_chunks : List[String] = []
   var all_sigs : List[(Nat × String × Nat × Nat)] = []
-  var file_ranges : List[List[(Nat × Nat)]] = []
-  var flat_ranges : List[(Nat × Nat × Nat)] = []
+  var all_types : List[(String × List[String])] = []
+  var all_enums : List[(String × List[(String × Nat)])] = []
+  var file_ranges : List[List[(Nat × Nat × Nat)]] = []
+  var flat_ranges : List[(Nat × Nat × Nat × Nat)] = []
   for fi in 0 .. n_files {
     let hp = spaths[fi]
     if ¬scan_fail {
@@ -2699,20 +3232,23 @@ def cli_try_parallel_project_compile(
         some(raw) ⇒ {
           match cli_parse_file_scan(raw) {
             none ⇒ { scan_fail = true }
-            some((em, tb, esyms, rgs, sgs, hstr)) ⇒ {
-              ext_mask = cli_merge_ext_mask(ext_mask, em)
-              total_item_bytes = total_item_bytes + tb
-              for es in esyms {
+            some(sr) ⇒ {
+              ext_mask = cli_merge_ext_mask(ext_mask, sr.ext_mask)
+              total_item_bytes = total_item_bytes + sr.tot_bytes
+              for es in sr.extra_syms {
                 if ¬(es ∈ seen_esyms) {
                   seen_esyms = Set.insert(seen_esyms, es)
                   extra_syms = extra_syms ++ [es]
                 }
               }
-              hdr_s_chunks = hdr_s_chunks ++ [hstr]
-              all_sigs = all_sigs ++ sgs
-              file_ranges = file_ranges ++ [rgs]
-              for rg in rgs {
-                flat_ranges = flat_ranges ++ [(fi, rg.1, rg.2)]
+              if sr.hdr_str ≠ "" { hdr_s_chunks = hdr_s_chunks ++ [sr.hdr_str] }
+              all_sigs = all_sigs ++ sr.sigs
+              all_types = all_types ++ sr.types
+              all_enums = all_enums ++ sr.enums
+              file_ranges = file_ranges ++ [sr.ranges]
+              for rg in sr.ranges {
+                total_item_wt = total_item_wt + rg.3
+                flat_ranges = flat_ranges ++ [(fi, rg.1, rg.2, rg.3)]
               }
             }
           }
@@ -2736,40 +3272,47 @@ def cli_try_parallel_project_compile(
 
   let target_chunks : Nat =
     if opts.jobs ≥ 2 then (if opts.jobs > 88 then 88 else opts.jobs)
-    else 68
-  let target_sz = ir_max_nat(8192, (total_item_bytes + target_chunks - 1) / target_chunks)
-  let half_sz = target_sz / 2
+    else 72
+  let target_wt = ir_max_nat(1024, (total_item_wt + target_chunks - 1) / target_chunks)
+  let half_wt = target_wt / 2
   var chunks : List[(String × List[(Nat × Nat × Nat)])] = []
   var cur_rgs : List[(Nat × Nat × Nat)] = []
-  var cur_bytes : Nat = 0
+  var cur_wt : Nat = 0
+  var cur_fi : Nat = 0
   var cur_path = ""
   for rg in flat_ranges {
-    let rg_sz = (rg.3 - rg.2) + 1
-    if cur_bytes > 0 ∧ cur_bytes + rg_sz > target_sz ∧ (cur_bytes ≥ half_sz ∨ rg_sz ≥ half_sz) {
+    let rg_wt = rg.4
+    let file_chg = cur_wt > 0 ∧ cur_fi ≠ rg.1 ∧ cur_wt ≥ half_wt
+    if file_chg ∨ (cur_wt > 0 ∧ cur_wt + rg_wt > target_wt ∧ (cur_wt ≥ half_wt ∨ rg_wt ≥ half_wt)) {
       chunks = chunks ++ [(cur_path, cur_rgs)]
       cur_rgs = []
-      cur_bytes = 0
+      cur_wt = 0
     }
-    if cur_bytes == 0 { cur_path = all_paths[rg.1] }
-    cur_rgs = cur_rgs ++ [rg]
-    cur_bytes = cur_bytes + rg_sz
-    if cur_bytes ≥ target_sz {
+    if cur_wt == 0 {
+      cur_fi = rg.1
+      cur_path = all_paths[rg.1]
+    }
+    cur_rgs = cur_rgs ++ [(rg.1, rg.2, rg.3)]
+    cur_wt = cur_wt + rg_wt
+    if cur_wt ≥ target_wt {
       chunks = chunks ++ [(cur_path, cur_rgs)]
       cur_rgs = []
-      cur_bytes = 0
+      cur_wt = 0
     }
   }
-  if cur_bytes > 0 { chunks = chunks ++ [(cur_path, cur_rgs)] }
+  if cur_wt > 0 { chunks = chunks ++ [(cur_path, cur_rgs)] }
   if chunks.length < 2 { return false }
 
-  ; Phase 2: Parse ONLY types/enums (~50 KB!) + build synthetic def stubs + pre-index ChkCtx ONCE!
+  ; Phase 2: Build synthetic type/enum/def stubs directly (0ms header parse when hdr_str == ""!)
   let header_src = cli_concat_str_chunks(hdr_s_chunks)
   let parse_tabs = parse_build_tables()
-  let hdr_af = match parse_file_with_tables("<headers>", header_src, parse_tabs) {
-    Result.Err(_) ⇒ return false
-    Result.Ok(af) ⇒ af
-  }
-  let all_hdr_decls = hdr_af.decls ++ cli_build_stub_decls_from_sigs(all_sigs)
+  let parsed_hdr_decls : List[AstDecl] =
+    if header_src == "" then []
+    else match parse_file_with_tables("<headers>", header_src, parse_tabs) {
+      Result.Err(_) ⇒ return false
+      Result.Ok(af) ⇒ af.decls
+    }
+  let all_hdr_decls = parsed_hdr_decls ++ cli_build_stub_decls_from_te(all_types, all_enums) ++ cli_build_stub_decls_from_sigs(all_sigs)
   let base_chk = match chk_build_header_ctx(all_hdr_decls, bopts.ptr_width) {
     none    ⇒ return false
     some(c) ⇒ c
@@ -2777,54 +3320,72 @@ def cli_try_parallel_project_compile(
   let shared = low_chunk_build_shared(all_hdr_decls, extra_syms, ext_grps, bopts.ptr_width)
   if ¬shared.can_use { return false }
 
-  ; Phase 3: 2-level parallel fork tree (Worker 0 first + 8 group leaders x ~8 chunk workers = ~32ms fork latency!)
+  ; Phase 3: 2-level parallel fork tree: 4 runtime workers + 8 group leaders x ~10 balanced chunks
+  let n_rt : Nat = 4
   let n_chunks = chunks.length
-  let n_workers = 1 + n_chunks
-  let sbopts = ir_with_shard(bopts, 0, 2)
+  let n_workers = n_rt + n_chunks
+  let sbopts0 = ir_with_shard(bopts, 0, 2)
+  let sbopts1 = ir_with_shard(bopts, 1, 2)
   var paths : List[String] = []
   for k in 0 .. n_workers {
     paths = paths ++ [tmp_pfx ++ ast_nat_to_string(k)]
   }
   var wait_pids : List[Int] = []
 
-  ; Fork Worker 0 (runtime + hooks + shared enum pool) FIRST so it overlaps with fork tree!
-  let p0 = cli_h_fork(host, 0)
-  if p0 == 0 {
-    match low_chunk_to_core(shared, 0, []) {
-      none ⇒ { let _ = cli_h_exit(host, 42) }
-      some(sh_mod) ⇒ {
-        match cli_h_compile(host, sh_mod, sbopts) {
-          CompileResult.Ok(sbytes, _) ⇒ {
-            let ok = cli_write_split_shard_obj(host, paths[0], sbytes)
-            let _ = cli_h_exit(host, if ok then 0 else 2)
+  ; Fork the 4 runtime workers FIRST so they overlap with the chunk fork tree!
+  for rp in 0 .. n_rt {
+    let rpid = cli_h_fork(host, 0)
+    if rpid == 0 {
+      match low_chunk_to_core_rt_part(shared, rp, n_rt) {
+        none ⇒ { let _ = cli_h_exit(host, 42) }
+        some(sh_mod) ⇒ {
+          let rbopts = if rp == 0 then sbopts0 else sbopts1
+          match cli_h_compile(host, sh_mod, rbopts) {
+            CompileResult.Ok(sbytes, _) ⇒ {
+              let ok = cli_write_split_shard_obj(host, paths[rp], sbytes, true)
+              let _ = cli_h_exit(host, if ok then 0 else 2)
+            }
+            CompileResult.Err(_) ⇒ { let _ = cli_h_exit(host, 42) }
           }
-          CompileResult.Err(_) ⇒ { let _ = cli_h_exit(host, 42) }
         }
       }
+      let _ = cli_h_exit(host, 42)
+    } else if rpid < 0 {
+      for wp in wait_pids { let _ = cli_h_waitpid(host, wp) }
+      for ri in 0 .. rp {
+        let _ = cli_h_unlink(host, paths[ri] ++ ".t")
+        let _ = cli_h_unlink(host, paths[ri] ++ ".m")
+        let _ = cli_h_unlink(host, paths[ri] ++ ".r")
+      }
+      return false
+    } else {
+      wait_pids = wait_pids ++ [rpid]
     }
-    let _ = cli_h_exit(host, 42)
-  } else if p0 < 0 {
-    return false
-  } else {
-    wait_pids = wait_pids ++ [p0]
   }
 
-  let n_groups : Nat = if n_chunks ≥ 16 then 8 else 1
+  let n_groups : Nat = if n_chunks ≥ 24 then 12 else if n_chunks ≥ 16 then 8 else 1
   let per_g = (n_chunks + n_groups - 1) / n_groups
+  var gt_paths : List[String] = []
+  var gm_paths : List[String] = []
+  var grp_counts : List[Nat] = []
   for g in 0 .. n_groups {
     let lo = g * per_g
     if lo < n_chunks {
       let hi_raw = lo + per_g
       let hi = if hi_raw < n_chunks then hi_raw else n_chunks
+      let gt_path = tmp_pfx ++ "gt" ++ ast_nat_to_string(g)
+      let gm_path = tmp_pfx ++ "gm" ++ ast_nat_to_string(g)
       let gpid = cli_h_fork(host, 0)
       if gpid == 0 {
-        ; Group leader: fork chunk workers [lo+1 .. hi] in parallel, then wait!
+        ; Group leader: fork chunk workers [lo .. hi), wait, then bundle `.t` & `.m` in parallel!
         var cpids : List[Int] = []
         for ci in lo .. hi {
-          let k = ci + 1
+          let widx = n_rt + ci
+          let k_ch = ci + 1
+          let pad16 = (widx + 1 < n_workers)
           let cpid = cli_h_fork(host, 0)
           if cpid == 0 {
-            let rc = cli_run_one_chunk_worker(k, paths[k], chunks[ci], all_paths, file_ranges, parse_tabs, base_chk, shared, opts, bopts, sbopts, host)
+            let rc = cli_run_one_chunk_worker(k_ch, paths[widx], pad16, chunks[ci], all_paths, file_ranges, parse_tabs, base_chk, shared, opts, bopts, sbopts0, host)
             let _ = cli_h_exit(host, rc)
           } else if cpid < 0 {
             for wp in cpids { let _ = cli_h_waitpid(host, wp) }
@@ -2837,9 +3398,33 @@ def cli_try_parallel_project_compile(
         for wp in cpids {
           if cli_h_waitpid(host, wp) ≠ 0 { gfail = true }
         }
+        var gt_chunks : List[String] = []
+        var gm_chunks : List[List[Nat]] = []
+        for ci in lo .. hi {
+          let tp = paths[n_rt + ci] ++ ".t"
+          let mp = paths[n_rt + ci] ++ ".m"
+          if ¬gfail {
+            match cli_h_read_text(host, tp) {
+              some(ts) ⇒ { gt_chunks = gt_chunks ++ [ts] }
+              none     ⇒ { gfail = true }
+            }
+            match cli_h_read_bytes(host, mp) {
+              some(mb) ⇒ { gm_chunks = gm_chunks ++ [ir_u32_le(mb.length), mb] }
+              none     ⇒ { gfail = true }
+            }
+          }
+          let _ = cli_h_unlink(host, tp)
+          let _ = cli_h_unlink(host, mp)
+        }
+        if ¬gfail {
+          if ¬cli_h_write_text(host, gt_path, cli_concat_str_chunks(gt_chunks)) { gfail = true }
+          if ¬cli_h_write_bytes(host, gm_path, cli_concat_byte_chunks(gm_chunks)) { gfail = true }
+        }
         let _ = cli_h_exit(host, if gfail then 42 else 0)
       } else if gpid < 0 {
         for wp in wait_pids { let _ = cli_h_waitpid(host, wp) }
+        for gp in gt_paths { let _ = cli_h_unlink(host, gp) }
+        for gp in gm_paths { let _ = cli_h_unlink(host, gp) }
         for up in paths {
           let _ = cli_h_unlink(host, up ++ ".t")
           let _ = cli_h_unlink(host, up ++ ".m")
@@ -2848,6 +3433,9 @@ def cli_try_parallel_project_compile(
         return false
       } else {
         wait_pids = wait_pids ++ [gpid]
+        gt_paths = gt_paths ++ [gt_path]
+        gm_paths = gm_paths ++ [gm_path]
+        grp_counts = grp_counts ++ [hi - lo]
       }
     }
   }
@@ -2856,30 +3444,128 @@ def cli_try_parallel_project_compile(
   for wp in wait_pids {
     if cli_h_waitpid(host, wp) ≠ 0 { any_fail = true }
   }
-  var shard_texts : List[String] = []
-  var shard_metas : List[List[Nat]] = []
-  for spath in paths {
-    if ¬any_fail {
-      match cli_h_read_text(host, spath ++ ".t") {
-        some(ts) ⇒ { shard_texts = shard_texts ++ [ts] }
-        none     ⇒ { any_fail = true }
+  ; Overlap `.text` concatenation (4 rt.t + 8 gt) in a background worker while Parent runs Pass 1+2!
+  var txt_pid : Int = -1
+  let all_txt_path = tmp_pfx ++ "at.tmp"
+  if (¬any_fail) ∧ host.can_fork ∧ gt_paths.length ≥ 4 {
+    let pid_t = cli_h_fork(host, 0)
+    if pid_t == 0 {
+      var rt_txts : List[String] = []
+      var tf = false
+      for rp in 0 .. n_rt {
+        let tp = paths[rp] ++ ".t"
+        if ¬tf {
+          match cli_h_read_text(host, tp) {
+            some(ts) ⇒ { rt_txts = rt_txts ++ [ts] }
+            none     ⇒ { tf = true }
+          }
+        }
+        let _ = cli_h_unlink(host, tp)
       }
-      match cli_h_read_bytes(host, spath ++ ".m") {
+      var all_ts : List[String] = []
+      if ¬tf {
+        let rt_s = cli_concat_str_chunks(rt_txts)
+        for gi in 0 .. gt_paths.length {
+          let gtp = gt_paths[gi]
+          if ¬tf {
+            match cli_h_read_text(host, gtp) {
+              some(ts) ⇒ {
+                if gi == 0 { all_ts = all_ts ++ [rt_s ++ ts] }
+                else { all_ts = all_ts ++ [ts] }
+              }
+              none ⇒ { tf = true }
+            }
+          }
+          let _ = cli_h_unlink(host, gtp)
+        }
+      } else {
+        for gtp in gt_paths { let _ = cli_h_unlink(host, gtp) }
+      }
+      if ¬tf {
+        if ¬cli_h_write_text(host, all_txt_path, cli_concat_str_chunks(all_ts)) { tf = true }
+      }
+      let _ = cli_h_exit(host, if tf then 42 else 0)
+    } else if pid_t > 0 {
+      txt_pid = pid_t
+    }
+  }
+  var pre_aligned_txts : List[String] = []
+  var shard_metas : List[List[Nat]] = []
+  for rp in 0 .. n_rt {
+    if txt_pid ≤ 0 {
+      let tp = paths[rp] ++ ".t"
+      if ¬any_fail {
+        match cli_h_read_text(host, tp) {
+          some(ts) ⇒ { pre_aligned_txts = pre_aligned_txts ++ [ts] }
+          none     ⇒ { any_fail = true }
+        }
+      }
+      let _ = cli_h_unlink(host, tp)
+    }
+    let mp = paths[rp] ++ ".m"
+    if ¬any_fail {
+      match cli_h_read_bytes(host, mp) {
         some(mb) ⇒ { shard_metas = shard_metas ++ [mb] }
         none     ⇒ { any_fail = true }
       }
     }
-    let _ = cli_h_unlink(host, spath ++ ".t")
-    let _ = cli_h_unlink(host, spath ++ ".m")
+    let _ = cli_h_unlink(host, mp)
+  }
+  for gi in 0 .. gt_paths.length {
+    if txt_pid ≤ 0 {
+      let gtp = gt_paths[gi]
+      if ¬any_fail {
+        match cli_h_read_text(host, gtp) {
+          some(ts) ⇒ { pre_aligned_txts = pre_aligned_txts ++ [ts] }
+          none     ⇒ { any_fail = true }
+        }
+      }
+      let _ = cli_h_unlink(host, gtp)
+    }
+    let gmp = gm_paths[gi]
+    if ¬any_fail {
+      match cli_h_read_bytes(host, gmp) {
+        some(gm) ⇒ {
+          let cnt = grp_counts[gi]
+          var off : Nat = 0
+          for _ in 0 .. cnt {
+            if off + 4 > gm.length {
+              any_fail = true
+            } else {
+              let mlen = cli_elf_rd_u32(gm, off)
+              off = off + 4
+              if off + mlen > gm.length {
+                any_fail = true
+              } else {
+                shard_metas = shard_metas ++ [gm.slice(off, off + mlen)]
+                off = off + mlen
+              }
+            }
+          }
+        }
+        none ⇒ { any_fail = true }
+      }
+    }
+    let _ = cli_h_unlink(host, gmp)
   }
   if any_fail {
+    if txt_pid > 0 {
+      let _ = cli_h_waitpid(host, txt_pid)
+      let _ = cli_h_unlink(host, all_txt_path)
+    }
     for up in paths { let _ = cli_h_unlink(host, up ++ ".r") }
     return false
   }
-  let merged_opt = cli_fast_merge_split_elf64_str(host, tmp_pfx, paths, shard_texts, shard_metas)
+  let merged_opt = cli_fast_merge_split_elf64_str(host, tmp_pfx, paths, pre_aligned_txts, txt_pid, all_txt_path, shard_metas)
   for up in paths { let _ = cli_h_unlink(host, up ++ ".r") }
   match merged_opt {
-    none ⇒ false
+    none ⇒ {
+      if txt_pid > 0 {
+        let _ = cli_h_waitpid(host, txt_pid)
+        let _ = cli_h_unlink(host, all_txt_path)
+      }
+      false
+    }
     some(merged_str) ⇒ cli_h_write_text(host, out_p, merged_str)
   }
 }
@@ -3245,6 +3931,7 @@ def cli_run_pipeline(
     read_bytes   := read_bytes,
     write_bytes  := fun (p : String, bs : List[Nat]) ⇒ false,
     write_text   := fun (p : String, s : String) ⇒ false,
+    str_slice    := fun (s : String, lo : Nat, hi : Nat) ⇒ String.fromBytes(String.toBytes(s).slice(lo, hi)),
     compile_fn   := compile_fn,
     verify_ev_fn := verify_ev_fn,
     merge_objs   := fun (objs : List[List[Nat]]) ⇒
