@@ -52,9 +52,9 @@ type X86Fixup {
   label     : String
 }
 
-type X86Buf {
+; Cold metadata split out so hot byte writes mutate a 2-field X86Buf (5x fewer rec_set retains!)
+type X86BufMeta {
   byte_chunks  : List[List[Nat]]
-  byte_cur     : List[Nat]
   chunks_len   : Nat
   reloc_chunks : List[List[ElfReloc]]
   reloc_cur    : List[ElfReloc]
@@ -65,40 +65,50 @@ type X86Buf {
   base_off     : Nat
 }
 
+type X86Buf {
+  byte_cur : List[Nat]
+  meta     : X86BufMeta
+}
+
 def x86_buf_new(base_off : Nat) → X86Buf {
   X86Buf {
-    byte_chunks  := [],
-    byte_cur     := [],
-    chunks_len   := 0,
-    reloc_chunks := [],
-    reloc_cur    := [],
-    labels       := Map.empty[String, Nat],
-    fixup_chunks := [],
-    fixup_cur    := [],
-    label_seq    := 0,
-    base_off     := base_off
+    byte_cur := [],
+    meta     := X86BufMeta {
+      byte_chunks  := [],
+      chunks_len   := 0,
+      reloc_chunks := [],
+      reloc_cur    := [],
+      labels       := Map.empty[String, Nat],
+      fixup_chunks := [],
+      fixup_cur    := [],
+      label_seq    := 0,
+      base_off     := base_off
+    }
   }
 }
 
 def x86_cur_len(buf : X86Buf) → Nat {
-  buf.chunks_len + buf.byte_cur.length
+  buf.meta.chunks_len + buf.byte_cur.length
 }
 
 def x86_fresh_lbl(mut buf : X86Buf, prefix : String) → String {
-  let id = buf.label_seq
-  buf.label_seq = id + 1
+  let m = buf.meta
+  let id = m.label_seq
+  buf.meta = { m with label_seq := id + 1 }
   return "__L_" ++ prefix ++ "_" ++ ir_nat_to_string(id)
 }
 
 def x86_bind_lbl(mut buf : X86Buf, lbl : String) → Unit {
-  buf.labels = Map.insert(buf.labels, lbl, x86_cur_len(buf))
+  let m = buf.meta
+  let pos = m.chunks_len + buf.byte_cur.length
+  buf.meta = { m with labels := Map.insert(m.labels, lbl, pos) }
 }
 
 def x86_emit1(mut buf : X86Buf, b : Nat) → Unit {
   let next_cur = buf.byte_cur ++ [b mod 256]
-  if next_cur.length ≥ 4096 {
-    buf.chunks_len = buf.chunks_len + next_cur.length
-    buf.byte_chunks = buf.byte_chunks ++ [next_cur]
+  if next_cur.length ≥ 16384 {
+    let m = buf.meta
+    buf.meta = { m with chunks_len := m.chunks_len + next_cur.length, byte_chunks := m.byte_chunks ++ [next_cur] }
     buf.byte_cur = []
   } else {
     buf.byte_cur = next_cur
@@ -108,9 +118,9 @@ def x86_emit1(mut buf : X86Buf, b : Nat) → Unit {
 def x86_emit_bs(mut buf : X86Buf, bs : List[Nat]) → Unit {
   if bs.length == 0 { return () }
   let next_cur = buf.byte_cur ++ bs
-  if next_cur.length ≥ 4096 {
-    buf.chunks_len = buf.chunks_len + next_cur.length
-    buf.byte_chunks = buf.byte_chunks ++ [next_cur]
+  if next_cur.length ≥ 16384 {
+    let m = buf.meta
+    buf.meta = { m with chunks_len := m.chunks_len + next_cur.length, byte_chunks := m.byte_chunks ++ [next_cur] }
     buf.byte_cur = []
   } else {
     buf.byte_cur = next_cur
@@ -118,22 +128,22 @@ def x86_emit_bs(mut buf : X86Buf, bs : List[Nat]) → Unit {
 }
 
 def x86_add_reloc(mut buf : X86Buf, r : ElfReloc) → Unit {
-  let next_cur = buf.reloc_cur ++ [r]
-  if next_cur.length ≥ 64 {
-    buf.reloc_chunks = buf.reloc_chunks ++ [next_cur]
-    buf.reloc_cur = []
+  let m = buf.meta
+  let next_cur = m.reloc_cur ++ [r]
+  if next_cur.length ≥ 128 {
+    buf.meta = { m with reloc_chunks := m.reloc_chunks ++ [next_cur], reloc_cur := [] }
   } else {
-    buf.reloc_cur = next_cur
+    buf.meta = { m with reloc_cur := next_cur }
   }
 }
 
 def x86_add_fixup(mut buf : X86Buf, fx : X86Fixup) → Unit {
-  let next_cur = buf.fixup_cur ++ [fx]
-  if next_cur.length ≥ 64 {
-    buf.fixup_chunks = buf.fixup_chunks ++ [next_cur]
-    buf.fixup_cur = []
+  let m = buf.meta
+  let next_cur = m.fixup_cur ++ [fx]
+  if next_cur.length ≥ 128 {
+    buf.meta = { m with fixup_chunks := m.fixup_chunks ++ [next_cur], fixup_cur := [] }
   } else {
-    buf.fixup_cur = next_cur
+    buf.meta = { m with fixup_cur := next_cur }
   }
 }
 
@@ -145,6 +155,20 @@ def x86_modrm(md : Nat, reg : Nat, rm : Nat) → Nat {
   (md * 64) + ((reg mod 8) * 8) + (rm mod 8)
 }
 
+; Fast displacement encoding helpers (avoids ir_emod overhead on common [-4GiB, +4GiB) offsets)
+def x86_disp8_u(disp : Int) → Nat {
+  if disp ≥ 0 then Int.natAbs(disp) mod 256
+  else
+    let a = Int.natAbs(0 - disp)
+    if a ≤ 256 then 256 - a else ir_emod(disp, 256)
+}
+
+def x86_disp32_u(disp : Int) → Nat {
+  if disp ≥ 0 ∧ disp < 4294967296 then Int.natAbs(disp)
+  else if disp < 0 ∧ disp ≥ (0 - 4294967296) then 4294967296 - Int.natAbs(0 - disp)
+  else ir_emod(disp, 4294967296)
+}
+
 def x86_emit_mem(mut buf : X86Buf, reg_code : Nat, base : Nat, disp : Int) → Unit {
   let b3 = base mod 8
   if disp == 0 ∧ b3 ≠ 5 {
@@ -152,11 +176,11 @@ def x86_emit_mem(mut buf : X86Buf, reg_code : Nat, base : Nat, disp : Int) → U
     if b3 == 4 { x86_emit_bs(mut buf, [m0, 36]) } else { x86_emit1(mut buf, m0) }
   } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
     let m1 = x86_modrm(1, reg_code, base)
-    let d8 = ir_emod(disp, 256)
+    let d8 = x86_disp8_u(disp)
     if b3 == 4 { x86_emit_bs(mut buf, [m1, 36, d8]) } else { x86_emit_bs(mut buf, [m1, d8]) }
   } else {
     let m2 = x86_modrm(2, reg_code, base)
-    let du = ir_emod(disp, 4294967296)
+    let du = x86_disp32_u(disp)
     let d0 = du mod 256
     let d1 = (du / 256) mod 256
     let d2 = (du / 65536) mod 256
@@ -175,12 +199,12 @@ def x86_emit_op1_mem(mut buf : X86Buf, b0 : Nat, reg_code : Nat, base : Nat, dis
     else { x86_emit_bs(mut buf, [b0, m0]) }
   } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
     let m1 = x86_modrm(1, reg_code, base)
-    let d8 = ir_emod(disp, 256)
+    let d8 = x86_disp8_u(disp)
     if b3 == 4 { x86_emit_bs(mut buf, [b0, m1, 36, d8]) }
     else { x86_emit_bs(mut buf, [b0, m1, d8]) }
   } else {
     let m2 = x86_modrm(2, reg_code, base)
-    let du = ir_emod(disp, 4294967296)
+    let du = x86_disp32_u(disp)
     let d0 = du mod 256
     let d1 = (du / 256) mod 256
     let d2 = (du / 65536) mod 256
@@ -198,12 +222,12 @@ def x86_emit_op2_mem(mut buf : X86Buf, b0 : Nat, b1 : Nat, reg_code : Nat, base 
     else { x86_emit_bs(mut buf, [b0, b1, m0]) }
   } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
     let m1 = x86_modrm(1, reg_code, base)
-    let d8 = ir_emod(disp, 256)
+    let d8 = x86_disp8_u(disp)
     if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, m1, 36, d8]) }
     else { x86_emit_bs(mut buf, [b0, b1, m1, d8]) }
   } else {
     let m2 = x86_modrm(2, reg_code, base)
-    let du = ir_emod(disp, 4294967296)
+    let du = x86_disp32_u(disp)
     let d0 = du mod 256
     let d1 = (du / 256) mod 256
     let d2 = (du / 65536) mod 256
@@ -221,18 +245,45 @@ def x86_emit_op3_mem(mut buf : X86Buf, b0 : Nat, b1 : Nat, b2 : Nat, reg_code : 
     else { x86_emit_bs(mut buf, [b0, b1, b2, m0]) }
   } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
     let m1 = x86_modrm(1, reg_code, base)
-    let d8 = ir_emod(disp, 256)
+    let d8 = x86_disp8_u(disp)
     if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, b2, m1, 36, d8]) }
     else { x86_emit_bs(mut buf, [b0, b1, b2, m1, d8]) }
   } else {
     let m2 = x86_modrm(2, reg_code, base)
-    let du = ir_emod(disp, 4294967296)
+    let du = x86_disp32_u(disp)
     let d0 = du mod 256
     let d1 = (du / 256) mod 256
     let d2 = (du / 65536) mod 256
     let d3 = (du / 16777216) mod 256
     if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, b2, m2, 36, d0, d1, d2, d3]) }
     else { x86_emit_bs(mut buf, [b0, b1, b2, m2, d0, d1, d2, d3]) }
+  }
+}
+
+; Direct [rbp - off] fast paths (zero Int conversion / ir_emod)
+def x86_mov_rm64_rbp_neg(mut buf : X86Buf, dst : Nat, off : Nat) → Unit {
+  let rex = if dst ≥ 8 then 76 else 72
+  if off ≤ 128 {
+    x86_emit_bs(mut buf, [rex, 139, 69 + (dst mod 8) * 8, 256 - off])
+  } else {
+    let du = 4294967296 - off
+    x86_emit_bs(mut buf, [
+      rex, 139, 133 + (dst mod 8) * 8,
+      du mod 256, (du / 256) mod 256, (du / 65536) mod 256, (du / 16777216) mod 256
+    ])
+  }
+}
+
+def x86_mov_mr64_rbp_neg(mut buf : X86Buf, off : Nat, src : Nat) → Unit {
+  let rex = if src ≥ 8 then 76 else 72
+  if off ≤ 128 {
+    x86_emit_bs(mut buf, [rex, 137, 69 + (src mod 8) * 8, 256 - off])
+  } else {
+    let du = 4294967296 - off
+    x86_emit_bs(mut buf, [
+      rex, 137, 133 + (src mod 8) * 8,
+      du mod 256, (du / 256) mod 256, (du / 65536) mod 256, (du / 16777216) mod 256
+    ])
   }
 }
 
@@ -263,33 +314,45 @@ def x86_mov_rr(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
   }
 }
 
-; mov r64, imm64 (48 B8+r imm64)
+; mov r64, imm64 (48 B8+r imm64) — fast path avoids 65-bit BigInt mod for < 2^32
 def x86_mov_r64_imm(mut buf : X86Buf, dst : Nat, imm : Nat) → Unit {
-  let u = imm mod 18446744073709551616
-  if u == 0 {
-    ; xor r32, r32 (clears upper 32 bits too)
+  if imm == 0 {
     let m = x86_modrm(3, dst, dst)
     if dst ≥ 8 { x86_emit_bs(mut buf, [x86_rex(false, dst, 0, dst), 49, m]) }
     else { x86_emit_bs(mut buf, [49, m]) }
-  } else if u < 4294967296 {
-    ; mov r32, imm32 (zero-extends to 64 bits)
+  } else if imm < 4294967296 {
     let op = 184 + (dst mod 8)
-    let b0 = u mod 256
-    let b1 = (u / 256) mod 256
-    let b2 = (u / 65536) mod 256
-    let b3 = (u / 16777216) mod 256
+    let b0 = imm mod 256
+    let b1 = (imm / 256) mod 256
+    let b2 = (imm / 65536) mod 256
+    let b3 = (imm / 16777216) mod 256
     if dst ≥ 8 { x86_emit_bs(mut buf, [65, op, b0, b1, b2, b3]) }
     else { x86_emit_bs(mut buf, [op, b0, b1, b2, b3]) }
   } else {
-    let rex = x86_rex(true, 0, 0, dst)
-    let op = 184 + (dst mod 8)
-    let lo = u mod 4294967296
-    let hi = (u / 4294967296) mod 4294967296
-    x86_emit_bs(mut buf, [
-      rex, op,
-      lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256,
-      hi mod 256, (hi / 256) mod 256, (hi / 65536) mod 256, (hi / 16777216) mod 256
-    ])
+    let u = imm mod 18446744073709551616
+    if u == 0 {
+      let m = x86_modrm(3, dst, dst)
+      if dst ≥ 8 { x86_emit_bs(mut buf, [x86_rex(false, dst, 0, dst), 49, m]) }
+      else { x86_emit_bs(mut buf, [49, m]) }
+    } else if u < 4294967296 {
+      let op = 184 + (dst mod 8)
+      let b0 = u mod 256
+      let b1 = (u / 256) mod 256
+      let b2 = (u / 65536) mod 256
+      let b3 = (u / 16777216) mod 256
+      if dst ≥ 8 { x86_emit_bs(mut buf, [65, op, b0, b1, b2, b3]) }
+      else { x86_emit_bs(mut buf, [op, b0, b1, b2, b3]) }
+    } else {
+      let rex = x86_rex(true, 0, 0, dst)
+      let op = 184 + (dst mod 8)
+      let lo = u mod 4294967296
+      let hi = (u / 4294967296) mod 4294967296
+      x86_emit_bs(mut buf, [
+        rex, op,
+        lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256,
+        hi mod 256, (hi / 256) mod 256, (hi / 65536) mod 256, (hi / 16777216) mod 256
+      ])
+    }
   }
 }
 
@@ -383,7 +446,7 @@ def x86_lea_rm(mut buf : X86Buf, dst : Nat, base : Nat, disp : Int) → Unit {
 
 ; lea r64, [rip + sym] (PC32 for defined local/internal symbols)
 def x86_lea_rip_sym(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
-  let roff = buf.base_off + x86_cur_len(buf) + 3
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 3
   x86_emit_bs(mut buf, [x86_rex(true, dst, 0, 0), 141, x86_modrm(0, dst, 5), 0, 0, 0, 0])
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
@@ -396,7 +459,7 @@ def x86_lea_rip_sym(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
 
 ; mov r64, [rip + sym@GOTPCREL] (PIE-safe for external C symbols)
 def x86_mov_rip_got(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
-  let roff = buf.base_off + x86_cur_len(buf) + 3
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 3
   x86_emit_bs(mut buf, [x86_rex(true, dst, 0, 0), 139, x86_modrm(0, dst, 5), 0, 0, 0, 0])
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
@@ -405,6 +468,81 @@ def x86_mov_rip_got(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
     reloc_type := elf_r_x86_64_gotpcrel(),
     addend     := 0 - 4
   })
+}
+
+; mov r64, [rip + sym] (PC32 load from defined local/global symbol)
+def x86_mov_rm64_rip_sym(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 3
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, 0), 139, x86_modrm(0, dst, 5), 0, 0, 0, 0])
+  x86_add_reloc(mut buf, ElfReloc {
+    section    := ElfSection.Text,
+    offset     := roff,
+    sym_name   := sym,
+    reloc_type := elf_r_x86_64_pc32(),
+    addend     := 0 - 4
+  })
+}
+
+; mov [rip + sym], r64 (PC32 store to defined local/global symbol)
+def x86_mov_mr64_rip_sym(mut buf : X86Buf, sym : String, src : Nat) → Unit {
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 3
+  x86_emit_bs(mut buf, [x86_rex(true, src, 0, 0), 137, x86_modrm(0, src, 5), 0, 0, 0, 0])
+  x86_add_reloc(mut buf, ElfReloc {
+    section    := ElfSection.Text,
+    offset     := roff,
+    sym_name   := sym,
+    reloc_type := elf_r_x86_64_pc32(),
+    addend     := 0 - 4
+  })
+}
+
+; mov r32, [rip + sym] (PC32 zero-extended 32-bit load, dst < 8)
+def x86_mov_rm32_rip_sym(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 2
+  x86_emit_bs(mut buf, [139, x86_modrm(0, dst, 5), 0, 0, 0, 0])
+  x86_add_reloc(mut buf, ElfReloc {
+    section    := ElfSection.Text,
+    offset     := roff,
+    sym_name   := sym,
+    reloc_type := elf_r_x86_64_pc32(),
+    addend     := 0 - 4
+  })
+}
+
+; mov dword ptr [rip + sym], imm32 (PC32 with addend = -8 since imm32 follows disp32)
+def x86_mov_mi32_rip_sym(mut buf : X86Buf, sym : String, imm32 : Nat) → Unit {
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 2
+  let x = if imm32 < 4294967296 then imm32 else imm32 mod 4294967296
+  x86_emit_bs(mut buf, [
+    199, 5, 0, 0, 0, 0,
+    x mod 256, (x / 256) mod 256, (x / 65536) mod 256, (x / 16777216) mod 256
+  ])
+  x86_add_reloc(mut buf, ElfReloc {
+    section    := ElfSection.Text,
+    offset     := roff,
+    sym_name   := sym,
+    reloc_type := elf_r_x86_64_pc32(),
+    addend     := 0 - 8
+  })
+}
+
+; Branchless saturating u8 edge-coverage probe at basic block entry (clobbers rax, rcx, rdx & flags)
+def x86_emit_cov_block_probe(mut buf : X86Buf, cur_loc : Nat) → Unit {
+  let loc = cur_loc mod 65536
+  let l0 = loc mod 256
+  let l1 = (loc / 256) mod 256
+  x86_mov_rm64_rip_sym(mut buf, x86_rdx(), "__lemmy_cov_ptr")
+  x86_mov_rm32_rip_sym(mut buf, x86_rax(), "__lemmy_cov_prev")
+  ; shr eax, 1; xor eax, loc; movzx ecx, byte [rdx+rax]; add cl, 1; sbb cl, 0; mov byte [rdx+rax], cl
+  x86_emit_bs(mut buf, [
+    209, 232,
+    53, l0, l1, 0, 0,
+    15, 182, 12, 2,
+    128, 193, 1,
+    128, 217, 0,
+    136, 12, 2
+  ])
+  x86_mov_mi32_rip_sym(mut buf, "__lemmy_cov_prev", loc)
 }
 
 ; Generic 64-bit ALU reg, reg (opcode: add=0x01, or=0x09, adc=0x11, sbb=0x19, and=0x21, sub=0x29, xor=0x31, cmp=0x39, test=0x85)
@@ -544,7 +682,7 @@ def x86_jcc_lbl(mut buf : X86Buf, cc : Nat, lbl : String) → Unit {
 }
 
 def x86_call_sym(mut buf : X86Buf, sym : String) → Unit {
-  let roff = buf.base_off + x86_cur_len(buf) + 1
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 1
   x86_emit_bs(mut buf, [232, 0, 0, 0, 0]) ; E8 rel32
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
@@ -556,7 +694,7 @@ def x86_call_sym(mut buf : X86Buf, sym : String) → Unit {
 }
 
 def x86_jmp_sym(mut buf : X86Buf, sym : String) → Unit {
-  let roff = buf.base_off + x86_cur_len(buf) + 1
+  let roff = buf.meta.base_off + x86_cur_len(buf) + 1
   x86_emit_bs(mut buf, [233, 0, 0, 0, 0]) ; E9 rel32
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
@@ -711,20 +849,21 @@ def x86_cvtts2si_64(mut buf : X86Buf, is_f64 : Bool, r : Nat, xmm : Nat) → Uni
 }
 
 def x86_finish_buf(buf : X86Buf) → Result[(List[Nat] × List[ElfReloc]), String] {
+  let m = buf.meta
   let raw_bytes =
-    if buf.byte_chunks.length == 0 then buf.byte_cur
-    else if buf.byte_cur.length > 0 then elf_concat_byte_chunks(buf.byte_chunks ++ [buf.byte_cur])
-    else elf_concat_byte_chunks(buf.byte_chunks)
+    if m.byte_chunks.length == 0 then buf.byte_cur
+    else if buf.byte_cur.length > 0 then elf_concat_byte_chunks(m.byte_chunks ++ [buf.byte_cur])
+    else elf_concat_byte_chunks(m.byte_chunks)
   let all_relocs =
-    if buf.reloc_chunks.length == 0 then buf.reloc_cur
-    else if buf.reloc_cur.length > 0 then elf_concat_reloc_chunks(buf.reloc_chunks ++ [buf.reloc_cur])
-    else elf_concat_reloc_chunks(buf.reloc_chunks)
+    if m.reloc_chunks.length == 0 then m.reloc_cur
+    else if m.reloc_cur.length > 0 then elf_concat_reloc_chunks(m.reloc_chunks ++ [m.reloc_cur])
+    else elf_concat_reloc_chunks(m.reloc_chunks)
   var all_fixups : List[X86Fixup] = []
-  for fc in buf.fixup_chunks {
+  for fc in m.fixup_chunks {
     all_fixups = all_fixups ++ fc
   }
-  if buf.fixup_cur.length > 0 {
-    all_fixups = all_fixups ++ buf.fixup_cur
+  if m.fixup_cur.length > 0 {
+    all_fixups = all_fixups ++ m.fixup_cur
   }
   if all_fixups.length == 0 {
     return Result.Ok((raw_bytes, all_relocs))
@@ -735,7 +874,7 @@ def x86_finish_buf(buf : X86Buf) → Result[(List[Nat] × List[ElfReloc]), Strin
   var pos : Nat = 0
   var in_order : Bool = true
   for fx in all_fixups {
-    match Map.lookup(buf.labels, fx.label) {
+    match Map.lookup(m.labels, fx.label) {
       none ⇒ { return Result.Err("x86_64: unresolved label " ++ fx.label) }
       some(tgt) ⇒ {
         let rel : Int = Int.ofNat(tgt) - Int.ofNat(fx.next_ip)
@@ -768,7 +907,7 @@ def x86_finish_buf(buf : X86Buf) → Result[(List[Nat] × List[ElfReloc]), Strin
   ; Defensive fallback if fixups were ever out of order: single O(B) pass with Map
   var patch_map = Map.empty[Nat, List[Nat]]
   for fx in all_fixups {
-    match Map.lookup(buf.labels, fx.label) {
+    match Map.lookup(m.labels, fx.label) {
       some(tgt) ⇒ {
         let rel : Int = Int.ofNat(tgt) - Int.ofNat(fx.next_ip)
         patch_map = Map.insert(patch_map, fx.patch_off, ir_i32_le(rel))
@@ -837,16 +976,10 @@ type X86SymInfo {
   results     : List[CoreType]
 }
 
-type X86Slot {
-  off  : Nat          ; positive distance below RBP: address is [rbp - off]
-  size : Nat
-  ty   : CoreType
-}
-
 type X86FnCtx {
   fn_decl       : FnDecl
   block_map     : Map[String, Block]
-  slots         : Map[String, X86Slot]
+  slots         : Map[String, Nat]
   alloca_offs   : Map[String, Nat]    ; static entry-block alloca payload offsets
   phi_tmp_off   : Nat                 ; reserved temp region for parallel block-arg copies
   phi_tmp_size  : Nat
@@ -908,133 +1041,152 @@ def x86_needs_sret(results : List[CoreType]) → Bool {
   return results.any(fun (t : CoreType) ⇒ ir_type_size(64, t) > 8)
 }
 
-def x86_alloc_slot(mut slots : Map[String, X86Slot], mut cur_off : Nat, name : String, ty : CoreType) → Unit {
+def x86_alloc_slot(mut slots : Map[String, Nat], mut cur_off : Nat, name : String, ty : CoreType) → Unit {
   if Map.contains(slots, name) { return () }
   let raw_sz = ir_max_nat(8, ir_round_up(ir_type_size(64, ty), 8))
   let al = if raw_sz ≥ 16 then 16 else 8
   cur_off = ir_round_up(cur_off + raw_sz, al)
-  slots = Map.insert(slots, name, X86Slot { off := cur_off, size := raw_sz, ty := ty })
+  slots = Map.insert(slots, name, cur_off)
 }
 
-def x86_instr_dst_types(sym_map : Map[String, X86SymInfo], ins : Instr) → List[(String × CoreType)] {
+def x86_alloc_slot8(mut slots : Map[String, Nat], mut cur_off : Nat, name : String) → Unit {
+  if Map.contains(slots, name) { return () }
+  cur_off = cur_off + 8
+  slots = Map.insert(slots, name, cur_off)
+}
+
+def x86_alloc_instr_slots(mut slots : Map[String, Nat], mut cur_off : Nat, sym_map : Map[String, X86SymInfo], ins : Instr) → Unit {
   match ins {
-    Instr.IntBin(d, _, ty, _, _) ⇒ [(d, ty)]
-    Instr.IntUn(d, _, ty, _) ⇒ [(d, ty)]
-    Instr.IntOvf(dv, do, _, ty, _, _) ⇒
-      let ovf_ty = match ir_resolve_type(64, ty) {
+    Instr.IntBin(d, _, ty, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.IntUn(d, _, ty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.IntOvf(dv, do, _, ty, _, _) ⇒ {
+      let ovf_ty = match ty {
         CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1)
         _                  ⇒ CoreType.I1
       }
-      [(dv, ty), (do, ovf_ty)]
-    Instr.ICmp(d, _, ty, _, _) ⇒
-      let rty = match ir_resolve_type(64, ty) {
-        CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1)
-        _                  ⇒ CoreType.I1
+      x86_alloc_slot(mut slots, mut cur_off, dv, ty)
+      x86_alloc_slot(mut slots, mut cur_off, do, ovf_ty)
+    }
+    Instr.ICmp(d, _, ty, _, _) ⇒ {
+      match ty {
+        CoreType.Vec(k, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, CoreType.Vec(k, CoreType.I1)) }
+        _                  ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
       }
-      [(d, rty)]
-    Instr.Conv(d, _, _, _, dty) ⇒ [(d, dty)]
-    Instr.Bitpack(d, k, _) ⇒
+    }
+    Instr.Conv(d, _, _, _, dty) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, dty) }
+    Instr.Bitpack(d, k, _) ⇒ {
       let rty = if k == 8 then CoreType.I8 else if k == 16 then CoreType.I16 else if k == 32 then CoreType.I32 else if k == 64 then CoreType.I64 else CoreType.I128
-      [(d, rty)]
-    Instr.Bitunpack(d, k, _) ⇒ [(d, CoreType.Vec(k, CoreType.I1))]
-    Instr.Select(d, _, _, vty, _, _) ⇒ [(d, vty)]
-    Instr.Const(d, ty, _) ⇒ [(d, ty)]
-    Instr.Addr(d, _) ⇒ [(d, CoreType.Ptr)]
-    Instr.PtrAdd(d, _, _, _) ⇒ [(d, CoreType.Ptr)]
-    Instr.FieldPtr(d, _, _, _) ⇒ [(d, CoreType.Ptr)]
-    Instr.ElemPtr(d, _, _, _) ⇒ [(d, CoreType.Ptr)]
-    Instr.ExtractValue(d, aty, _, idx) ⇒
+      x86_alloc_slot(mut slots, mut cur_off, d, rty)
+    }
+    Instr.Bitunpack(d, k, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, CoreType.Vec(k, CoreType.I1)) }
+    Instr.Select(d, _, _, vty, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, vty) }
+    Instr.Const(d, ty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.Addr(d, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.PtrAdd(d, _, _, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.FieldPtr(d, _, _, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.ElemPtr(d, _, _, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.ExtractValue(d, aty, _, idx) ⇒ {
       let fty = match ir_field_type(64, aty, idx) {
         some(t) ⇒ t
         none    ⇒ CoreType.I64
       }
-      [(d, fty)]
-    Instr.InsertValue(d, aty, _, _, _) ⇒ [(d, aty)]
-    Instr.Splat(d, k, ety, _) ⇒ [(d, CoreType.Vec(k, ety))]
-    Instr.ExtractElement(d, vty, _, _) ⇒
+      x86_alloc_slot(mut slots, mut cur_off, d, fty)
+    }
+    Instr.InsertValue(d, aty, _, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, aty) }
+    Instr.Splat(d, k, ety, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, CoreType.Vec(k, ety)) }
+    Instr.ExtractElement(d, vty, _, _) ⇒ {
       let ety = match ir_resolve_type(64, vty) {
         CoreType.Vec(_, e) ⇒ e
         _                  ⇒ CoreType.I64
       }
-      [(d, ety)]
-    Instr.InsertElement(d, vty, _, _, _) ⇒ [(d, vty)]
-    Instr.Shuffle(d, vty, _, _, mask) ⇒
+      x86_alloc_slot(mut slots, mut cur_off, d, ety)
+    }
+    Instr.InsertElement(d, vty, _, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, vty) }
+    Instr.Shuffle(d, vty, _, _, mask) ⇒ {
       let ety = match ir_resolve_type(64, vty) {
         CoreType.Vec(_, e) ⇒ e
         _                  ⇒ CoreType.I64
       }
-      [(d, CoreType.Vec(mask.length, ety))]
-    Instr.Reduce(d, _, vty, _) ⇒
+      x86_alloc_slot(mut slots, mut cur_off, d, CoreType.Vec(mask.length, ety))
+    }
+    Instr.Reduce(d, _, vty, _) ⇒ {
       let ety = match ir_resolve_type(64, vty) {
         CoreType.Vec(_, e) ⇒ e
         _                  ⇒ CoreType.I64
       }
-      [(d, ety)]
-    Instr.Alloca(d, _, _) ⇒ [(d, CoreType.Ptr)]
-    Instr.Load(d, ty, _, _) ⇒ [(d, ty)]
-    Instr.LoadIo(d, ty, _) ⇒ [(d, ty)]
-    Instr.LoadMask(d, vty, _, _, _, _) ⇒ [(d, vty)]
-    Instr.Gather(d, vty, _, _, _, _) ⇒ [(d, vty)]
-    Instr.AtomicLoad(d, _, ty, _) ⇒ [(d, ty)]
-    Instr.AtomicRmw(d, _, _, ty, _, _) ⇒ [(d, ty)]
-    Instr.AtomicCmpxchg(do, dok, _, _, ty, _, _, _) ⇒ [(do, ty), (dok, CoreType.I1)]
-    Instr.FhwBin(d, _, ty, _, _) ⇒ [(d, ty)]
-    Instr.FhwUn(d, _, ty, _) ⇒ [(d, ty)]
-    Instr.FhwFma(d, ty, _, _, _) ⇒ [(d, ty)]
-    Instr.FhwCmp(d, _, ty, _, _) ⇒
-      let rty = match ir_resolve_type(64, ty) {
-        CoreType.Vec(k, _) ⇒ CoreType.Vec(k, CoreType.I1)
-        _                  ⇒ CoreType.I1
+      x86_alloc_slot(mut slots, mut cur_off, d, ety)
+    }
+    Instr.Alloca(d, _, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.Load(d, ty, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.LoadIo(d, ty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.LoadMask(d, vty, _, _, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, vty) }
+    Instr.Gather(d, vty, _, _, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, vty) }
+    Instr.AtomicLoad(d, _, ty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.AtomicRmw(d, _, _, ty, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.AtomicCmpxchg(do, dok, _, _, ty, _, _, _) ⇒ {
+      x86_alloc_slot(mut slots, mut cur_off, do, ty)
+      x86_alloc_slot8(mut slots, mut cur_off, dok)
+    }
+    Instr.FhwBin(d, _, ty, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.FhwUn(d, _, ty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.FhwFma(d, ty, _, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.FhwCmp(d, _, ty, _, _) ⇒ {
+      match ty {
+        CoreType.Vec(k, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, CoreType.Vec(k, CoreType.I1)) }
+        _                  ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
       }
-      [(d, rty)]
-    Instr.FhwCvt(d, _, _, _, dty) ⇒ [(d, dty)]
-    Instr.FhwReduceSeq(d, vty, _, _) ⇒
+    }
+    Instr.FhwCvt(d, _, _, _, dty) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, dty) }
+    Instr.FhwReduceSeq(d, vty, _, _) ⇒ {
       let ety = match ir_resolve_type(64, vty) {
         CoreType.Vec(_, e) ⇒ e
         _                  ⇒ CoreType.F64
       }
-      [(d, ety)]
-    Instr.FhwReduceTree(d, vty, _) ⇒
+      x86_alloc_slot(mut slots, mut cur_off, d, ety)
+    }
+    Instr.FhwReduceTree(d, vty, _) ⇒ {
       let ety = match ir_resolve_type(64, vty) {
         CoreType.Vec(_, e) ⇒ e
         _                  ⇒ CoreType.F64
       }
-      [(d, ety)]
-    Instr.FhwFastBin(d, _, ty, _, _) ⇒ [(d, ty)]
-    Instr.FhwFastUn(d, _, ty, _) ⇒ [(d, ty)]
-    Instr.FhwFastReduceAdd(d, vty, _) ⇒
+      x86_alloc_slot(mut slots, mut cur_off, d, ety)
+    }
+    Instr.FhwFastBin(d, _, ty, _, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.FhwFastUn(d, _, ty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, ty) }
+    Instr.FhwFastReduceAdd(d, vty, _) ⇒ {
       let ety = match ir_resolve_type(64, vty) {
         CoreType.Vec(_, e) ⇒ e
         _                  ⇒ CoreType.F64
       }
-      [(d, ety)]
-    Instr.ArchOp(d, _, _, _, _, rty, _) ⇒ [(d, rty)]
-    Instr.ThreadSpawn(d, _, _) ⇒ [(d, CoreType.I64)]
-    Instr.ThreadJoin(d, _) ⇒ [(d, CoreType.Ptr)]
-    Instr.Call(ds, callee, _) ⇒
-      let rtys = match Map.lookup(sym_map, callee) {
-        some(si) ⇒ si.results
-        none     ⇒ []
+      x86_alloc_slot(mut slots, mut cur_off, d, ety)
+    }
+    Instr.ArchOp(d, _, _, _, _, rty, _) ⇒ { x86_alloc_slot(mut slots, mut cur_off, d, rty) }
+    Instr.ThreadSpawn(d, _, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.ThreadJoin(d, _) ⇒ { x86_alloc_slot8(mut slots, mut cur_off, d) }
+    Instr.Call(ds, callee, _) ⇒ {
+      if ds.length > 0 {
+        let rtys = match Map.lookup(sym_map, callee) {
+          some(si) ⇒ si.results
+          none     ⇒ []
+        }
+        for i in 0..ds.length {
+          let rt = if i < rtys.length then rtys[i] else CoreType.I64
+          x86_alloc_slot(mut slots, mut cur_off, ds[i], rt)
+        }
       }
-      var out : List[(String × CoreType)] = []
+    }
+    Instr.CallInd(ds, _, _, rtys, _, _) ⇒ {
       for i in 0..ds.length {
         let rt = if i < rtys.length then rtys[i] else CoreType.I64
-        out = out ++ [(ds[i], rt)]
+        x86_alloc_slot(mut slots, mut cur_off, ds[i], rt)
       }
-      return out
-    Instr.CallInd(ds, _, _, rtys, _, _) ⇒
-      var out : List[(String × CoreType)] = []
-      for i in 0..ds.length {
-        let rt = if i < rtys.length then rtys[i] else CoreType.I64
-        out = out ++ [(ds[i], rt)]
-      }
-      return out
-    _ ⇒ []
+    }
+    _ ⇒ {}
   }
 }
 
 def x86_build_fn_ctx(f : FnDecl, sym_map : Map[String, X86SymInfo], arch_defs : List[ArchOpDef], opts : BuildOpts) → X86FnCtx {
-  var slots = Map.empty[String, X86Slot]
+  var slots = Map.empty[String, Nat]
   var alloca_offs = Map.empty[String, Nat]
   var cur_off : Nat = 0
 
@@ -1066,9 +1218,7 @@ def x86_build_fn_ctx(f : FnDecl, sym_map : Map[String, X86SymInfo], arch_defs : 
     if bp_bytes > max_phi_bytes { max_phi_bytes = bp_bytes }
 
     for ins in b.instrs {
-      for pair in x86_instr_dst_types(sym_map, ins) {
-        x86_alloc_slot(mut slots, mut cur_off, pair.1, pair.2)
-      }
+      x86_alloc_instr_slots(mut slots, mut cur_off, sym_map, ins)
       ; Static entry-block alloca payload (when align <= 16)
       if blk_idx == 0 {
         match ins {
@@ -1123,8 +1273,8 @@ def x86_build_fn_ctx(f : FnDecl, sym_map : Map[String, X86SymInfo], arch_defs : 
 
 def x86_slot_off(ctx : X86FnCtx, name : String) → Nat {
   match Map.lookup(ctx.slots, name) {
-    some(s) ⇒ s.off
-    none    ⇒ ctx.scratch_off
+    some(off) ⇒ off
+    none      ⇒ ctx.scratch_off
   }
 }
 
@@ -1163,12 +1313,21 @@ def x86_sext_scalar(mut buf : X86Buf, reg : Nat, bw : Nat) → Unit {
 def x86_load_op64(mut buf : X86Buf, ctx : X86FnCtx, op : Operand, dst : Nat) → Unit {
   match op {
     Operand.Local(nm) ⇒ {
-      x86_mov_rm64(mut buf, dst, x86_rbp(), x86_slot_disp(ctx, nm))
+      x86_mov_rm64_rbp_neg(mut buf, dst, x86_slot_off(ctx, nm))
     }
     Operand.Lit(ty, Val.Bits(_, u)) ⇒ {
-      let mask_v = match ir_scalar_bit_width(64, ty) {
-        some(bw) ⇒ if bw < 64 then u mod ir_pow2(bw) else u mod 18446744073709551616
-        none     ⇒ u mod 18446744073709551616
+      let mask_v = match ty {
+        CoreType.I64 | CoreType.Ptr | CoreType.IPtr ⇒
+          if u < 4294967296 then u else u mod 18446744073709551616
+        CoreType.I1 ⇒ u mod 2
+        CoreType.I8 ⇒ u mod 256
+        CoreType.I16 ⇒ u mod 65536
+        CoreType.I32 ⇒ if u < 4294967296 then u else u mod 4294967296
+        _ ⇒
+          match ir_scalar_bit_width(64, ty) {
+            some(bw) ⇒ if bw < 64 then u mod ir_pow2(bw) else if u < 4294967296 then u else u mod 18446744073709551616
+            none     ⇒ if u < 4294967296 then u else u mod 18446744073709551616
+          }
       }
       x86_mov_r64_imm(mut buf, dst, mask_v)
     }
@@ -1214,7 +1373,7 @@ def x86_load_op128(mut buf : X86Buf, ctx : X86FnCtx, op : Operand, lo : Nat, hi 
 }
 
 def x86_store_slot64(mut buf : X86Buf, ctx : X86FnCtx, dst_nm : String, reg : Nat) → Unit {
-  x86_mov_mr64(mut buf, x86_rbp(), x86_slot_disp(ctx, dst_nm), reg)
+  x86_mov_mr64_rbp_neg(mut buf, x86_slot_off(ctx, dst_nm), reg)
 }
 
 def x86_store_slot128(mut buf : X86Buf, ctx : X86FnCtx, dst_nm : String, lo : Nat, hi : Nat) → Unit {
@@ -1299,7 +1458,6 @@ def x86_materialize_op(mut buf : X86Buf, ctx : X86FnCtx, ty : CoreType, op : Ope
 
 ; Emit scalar integer binary op on <=64-bit values in RAX (a) and RCX (b), result in RAX
 def x86_emit_int_bin_scalar64(mut buf : X86Buf, op : IntBinOp, bw : Nat) → Unit {
-  let max_u = ir_pow2(bw) - 1
   match op {
     IntBinOp.Add | IntBinOp.AddNuw | IntBinOp.AddNsw ⇒ {
       x86_add_rr(mut buf, x86_rax(), x86_rcx())
@@ -1314,6 +1472,7 @@ def x86_emit_int_bin_scalar64(mut buf : X86Buf, op : IntBinOp, bw : Nat) → Uni
       x86_mask_scalar(mut buf, x86_rax(), bw)
     }
     IntBinOp.UAddSat ⇒ {
+      let max_u = ir_pow2(bw) - 1
       x86_mask_scalar(mut buf, x86_rax(), bw)
       x86_mask_scalar(mut buf, x86_rcx(), bw)
       x86_mov_r64_imm(mut buf, x86_rdx(), max_u)
@@ -2653,6 +2812,14 @@ def x86_emit_arch_expr(mut buf : X86Buf, ctx : X86FnCtx, expr : ArchExpr, args :
   }
 }
 
+def x86_is_gp64_ty(ty : CoreType) → Bool {
+  match ty {
+    CoreType.I1 | CoreType.I8 | CoreType.I16 | CoreType.I32 | CoreType.I64 |
+    CoreType.IPtr | CoreType.Ptr | CoreType.FnPtr(_, _, _) ⇒ true
+    _ ⇒ false
+  }
+}
+
 def x86_emit_call_args_and_invoke(
   mut buf      : X86Buf,
   ctx          : X86FnCtx,
@@ -2664,6 +2831,34 @@ def x86_emit_call_args_and_invoke(
   args         : List[Operand],
   dsts         : List[String]
 ) → Unit {
+  ; Zero-allocation fast path for simple direct internal scalar GP calls (bit-for-bit identical!)
+  if (¬is_c) ∧ args.length ≤ 6 ∧ dsts.length ≤ 1 {
+    match callee_opt {
+      some(sym) ⇒ {
+        var fast_ok : Bool = true
+        for pt in param_tys {
+          if ¬x86_is_gp64_ty(pt) { fast_ok = false }
+        }
+        if fast_ok {
+          for rt in res_tys {
+            if ¬x86_is_gp64_ty(rt) { fast_ok = false }
+          }
+        }
+        if fast_ok ∧ res_tys.length ≤ 1 {
+          for i in 0..args.length {
+            x86_load_op64(mut buf, ctx, args[i], x86_gp_arg_reg(i))
+          }
+          x86_call_sym(mut buf, sym)
+          if dsts.length == 1 {
+            x86_store_slot64(mut buf, ctx, dsts[0], x86_rax())
+          }
+          return ()
+        }
+      }
+      none ⇒ {}
+    }
+  }
+
   let uses_sret = x86_needs_sret(res_tys)
   ; Compute total return buffer size if sret is used
   var sret_total : Nat = 0
@@ -3934,21 +4129,40 @@ def x86_emit_branch_edge(mut buf : X86Buf, ctx : X86FnCtx, target : String, args
   if args.length > 0 {
     match Map.lookup(ctx.block_map, target) {
       some(tb) ⇒ {
-        ; Phase 1: copy all outgoing args into reserved phi temp buffer [rbp - phi_tmp_off + off]
-        var cur : Nat = 0
-        let tmp_base = 0 - Int.ofNat(ctx.phi_tmp_off)
-        for i in 0..ir_min_nat(args.length, tb.params.length) {
-          let pty = tb.params[i].ty
-          x86_materialize_op(mut buf, ctx, pty, args[i], x86_rbp(), tmp_base + Int.ofNat(cur))
-          cur += ir_max_nat(8, ir_round_up(ir_type_size(64, pty), 8))
-        }
-        ; Phase 2: copy from temp buffer into target block parameter slots
-        cur = 0
-        for i in 0..ir_min_nat(args.length, tb.params.length) {
-          let pty = tb.params[i].ty
-          let sz = ir_type_size(64, pty)
-          x86_emit_copy_bytes(mut buf, x86_rbp(), x86_slot_disp(ctx, tb.params[i].name), x86_rbp(), tmp_base + Int.ofNat(cur), sz)
-          cur += ir_max_nat(8, ir_round_up(sz, 8))
+        let n = ir_min_nat(args.length, tb.params.length)
+        if n == 1 ∧ x86_is_scalar64_ty(tb.params[0].ty) {
+          ; Fast path: single scalar block argument needs zero temp staging
+          x86_load_op64(mut buf, ctx, args[0], x86_r11())
+          x86_mov_mr64_rbp_neg(mut buf, x86_slot_off(ctx, tb.params[0].name), x86_r11())
+        } else {
+          ; Phase 1: copy all outgoing args into reserved phi temp buffer [rbp - phi_tmp_off + off]
+          var cur : Nat = 0
+          let tmp_base = 0 - Int.ofNat(ctx.phi_tmp_off)
+          for i in 0..n {
+            let pty = tb.params[i].ty
+            if x86_is_scalar64_ty(pty) {
+              x86_load_op64(mut buf, ctx, args[i], x86_r11())
+              x86_mov_mr64(mut buf, x86_rbp(), tmp_base + Int.ofNat(cur), x86_r11())
+              cur = cur + 8
+            } else {
+              x86_materialize_op(mut buf, ctx, pty, args[i], x86_rbp(), tmp_base + Int.ofNat(cur))
+              cur = cur + ir_max_nat(8, ir_round_up(ir_type_size(64, pty), 8))
+            }
+          }
+          ; Phase 2: copy from temp buffer into target block parameter slots
+          cur = 0
+          for i in 0..n {
+            let pty = tb.params[i].ty
+            if x86_is_scalar64_ty(pty) {
+              x86_mov_rm64(mut buf, x86_r11(), x86_rbp(), tmp_base + Int.ofNat(cur))
+              x86_mov_mr64_rbp_neg(mut buf, x86_slot_off(ctx, tb.params[i].name), x86_r11())
+              cur = cur + 8
+            } else {
+              let sz = ir_type_size(64, pty)
+              x86_emit_copy_bytes(mut buf, x86_rbp(), x86_slot_disp(ctx, tb.params[i].name), x86_rbp(), tmp_base + Int.ofNat(cur), sz)
+              cur = cur + ir_max_nat(8, ir_round_up(sz, 8))
+            }
+          }
         }
       }
       none ⇒ {}
@@ -3991,12 +4205,17 @@ def x86_emit_term(mut buf : X86Buf, ctx : X86FnCtx, term : Term) → Option[Stri
         }
       } else {
         let bw = match ir_scalar_bit_width(64, rsty) { some(n) ⇒ n, none ⇒ 64 }
+        let sw_mod : Nat = if bw < 64 then ir_pow2(bw) else 0
         x86_load_op64(mut buf, ctx, scrut, x86_r8())
         x86_mask_scalar(mut buf, x86_r8(), bw)
         for i in 0..cases.length {
           let cl = x86_fresh_lbl(mut buf, "sw_c")
           case_lbls = case_lbls ++ [cl]
-          x86_mov_r64_imm(mut buf, x86_rax(), cases[i].lit_val mod ir_pow2(bw))
+          let lv = cases[i].lit_val
+          let mv =
+            if bw == 64 then (if lv < 4294967296 then lv else lv mod 18446744073709551616)
+            else lv mod sw_mod
+          x86_mov_r64_imm(mut buf, x86_rax(), mv)
           x86_cmp_rr(mut buf, x86_r8(), x86_rax())
           x86_jcc_lbl(mut buf, x86_cc_e(), cl)
         }
@@ -4176,10 +4395,14 @@ def x86_emit_fn(f : FnDecl, base_off : Nat, sym_map : Map[String, X86SymInfo], a
     x86_emit_copy_bytes(mut buf, x86_rbp(), dst_d, x86_rbp(), Int.ofNat(sp.3), sz)
   }
 
-  ; Emit basic blocks
+  ; Emit basic blocks (with optional native edge-coverage instrumentation)
+  let cov_inst = ir_has_coverage(opts) ∧ ir_cov_should_instrument_fn(f.name)
   var b_idx : Nat = 0
   for b in f.blocks {
     x86_bind_lbl(mut buf, "blk_" ++ b.label)
+    if cov_inst {
+      x86_emit_cov_block_probe(mut buf, ir_cov_block_id(f.name, b_idx))
+    }
     for ins in b.instrs {
       match x86_emit_instr(mut buf, ctx, ins, b_idx) {
         some(err) ⇒ { return Result.Err(err) }
@@ -4358,6 +4581,199 @@ def x86_emit_sys_stub(kind : String, base_off : Nat) → (List[Nat] × List[ElfR
     x86_mov_r64_imm(mut buf, x86_rax(), 231) ; __NR_exit_group
     x86_syscall(mut buf)
     x86_ud2(mut buf)
+  } else if kind == "map_shared" {
+    ; (n: i64 in rdi) -> ptr (MAP_SHARED|MAP_ANONYMOUS=0x21=33, or 0 on failure)
+    let l_fail = x86_fresh_lbl(mut buf, "msh_fail")
+    let l_ok   = x86_fresh_lbl(mut buf, "msh_ok")
+    x86_cmp_ri(mut buf, x86_rdi(), 0)
+    x86_jcc_lbl(mut buf, x86_cc_le(), l_fail)
+    x86_mov_rr(mut buf, x86_rsi(), x86_rdi())
+    x86_add_ri(mut buf, x86_rsi(), 4095)
+    x86_and_ri(mut buf, x86_rsi(), 0 - 4096)
+    x86_mov_r64_imm(mut buf, x86_rdi(), 0)
+    x86_mov_r64_imm(mut buf, x86_rdx(), 3)  ; PROT_READ | PROT_WRITE
+    x86_mov_r64_imm(mut buf, x86_r10(), 33) ; MAP_SHARED | MAP_ANONYMOUS
+    x86_mov_r64_imm(mut buf, x86_r8(), ir_wrap_bits(64, 0 - 1))
+    x86_mov_r64_imm(mut buf, x86_r9(), 0)
+    x86_mov_r64_imm(mut buf, x86_rax(), 9)  ; __NR_mmap
+    x86_syscall(mut buf)
+    x86_mov_r64_imm(mut buf, x86_rcx(), ir_wrap_bits(64, 0 - 4095))
+    x86_cmp_rr(mut buf, x86_rax(), x86_rcx())
+    x86_jcc_lbl(mut buf, x86_cc_b(), l_ok)
+    x86_bind_lbl(mut buf, l_fail)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_bind_lbl(mut buf, l_ok)
+    x86_ret(mut buf)
+  } else if kind == "fork" {
+    ; () -> i64 (0 in child, pid > 0 in parent, < 0 on error)
+    x86_mov_r64_imm(mut buf, x86_rax(), 57) ; __NR_fork
+    x86_syscall(mut buf)
+    x86_ret(mut buf)
+  } else if kind == "wait4" {
+    ; (pid: i64 in rdi, options: i32 in rsi) -> i64 (raw wstatus >= 0 or -errno < 0)
+    let l_retry = x86_fresh_lbl(mut buf, "w4_rt")
+    let l_chk   = x86_fresh_lbl(mut buf, "w4_ck")
+    let l_done  = x86_fresh_lbl(mut buf, "w4_dn")
+    x86_mov_rr(mut buf, x86_r8(), x86_rdi())
+    x86_movsx_r64_r32(mut buf, x86_r9(), x86_rsi())
+    x86_sub_ri(mut buf, x86_rsp(), 16)
+    x86_bind_lbl(mut buf, l_retry)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_mr32(mut buf, x86_rsp(), 0, x86_rax())
+    x86_mov_rr(mut buf, x86_rdi(), x86_r8())
+    x86_mov_rr(mut buf, x86_rsi(), x86_rsp())
+    x86_mov_rr(mut buf, x86_rdx(), x86_r9())
+    x86_mov_r64_imm(mut buf, x86_r10(), 0)
+    x86_mov_r64_imm(mut buf, x86_rax(), 61) ; __NR_wait4
+    x86_syscall(mut buf)
+    x86_test_rr(mut buf, x86_r9(), x86_r9())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_chk)
+    x86_cmp_ri(mut buf, x86_rax(), 0 - 4) ; -EINTR
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_retry)
+    x86_bind_lbl(mut buf, l_chk)
+    x86_cmp_ri(mut buf, x86_rax(), 0)
+    x86_jcc_lbl(mut buf, x86_cc_l(), l_done)
+    x86_mov_rm32(mut buf, x86_rax(), x86_rsp(), 0)
+    x86_bind_lbl(mut buf, l_done)
+    x86_add_ri(mut buf, x86_rsp(), 16)
+    x86_ret(mut buf)
+  } else if kind == "kill" {
+    ; (pid: i64 in rdi, sig: i32 in rsi) -> i32
+    x86_movsx_r64_r32(mut buf, x86_rsi(), x86_rsi())
+    x86_mov_r64_imm(mut buf, x86_rax(), 62) ; __NR_kill
+    x86_syscall(mut buf)
+    x86_ret(mut buf)
+  } else if kind == "alarm_ms" {
+    ; (ms: i64 in rdi) -> i32 via setitimer(ITIMER_REAL=0, &itimerval, NULL)
+    let l_call = x86_fresh_lbl(mut buf, "alm_cl")
+    x86_sub_ri(mut buf, x86_rsp(), 32)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_mr64(mut buf, x86_rsp(), 0, x86_rax())
+    x86_mov_mr64(mut buf, x86_rsp(), 8, x86_rax())
+    x86_mov_mr64(mut buf, x86_rsp(), 16, x86_rax())
+    x86_mov_mr64(mut buf, x86_rsp(), 24, x86_rax())
+    x86_cmp_ri(mut buf, x86_rdi(), 0)
+    x86_jcc_lbl(mut buf, x86_cc_le(), l_call)
+    x86_mov_rr(mut buf, x86_rax(), x86_rdi())
+    x86_mov_r64_imm(mut buf, x86_rdx(), 0)
+    x86_mov_r64_imm(mut buf, x86_rcx(), 1000)
+    x86_div_r(mut buf, x86_rcx()) ; rax = sec, rdx = rem_ms
+    x86_mov_mr64(mut buf, x86_rsp(), 16, x86_rax())
+    x86_imul_rr(mut buf, x86_rdx(), x86_rcx()) ; rdx = usec
+    x86_mov_mr64(mut buf, x86_rsp(), 24, x86_rdx())
+    x86_bind_lbl(mut buf, l_call)
+    x86_mov_r64_imm(mut buf, x86_rdi(), 0) ; ITIMER_REAL
+    x86_mov_rr(mut buf, x86_rsi(), x86_rsp())
+    x86_mov_r64_imm(mut buf, x86_rdx(), 0)
+    x86_mov_r64_imm(mut buf, x86_rax(), 38) ; __NR_setitimer
+    x86_syscall(mut buf)
+    x86_add_ri(mut buf, x86_rsp(), 32)
+    x86_ret(mut buf)
+  } else if kind == "mkdir" {
+    ; (path: ptr in rdi, len: i64 in rsi, mode: i32 in rdx) -> i32
+    x86_push(mut buf, x86_rbp())
+    x86_mov_rr(mut buf, x86_rbp(), x86_rsp())
+    let l_bad = x86_fresh_lbl(mut buf, "mkd_bad")
+    let l_cp  = x86_fresh_lbl(mut buf, "mkd_cp")
+    let l_cpd = x86_fresh_lbl(mut buf, "mkd_cpd")
+    let l_mok = x86_fresh_lbl(mut buf, "mkd_mok")
+    x86_cmp_ri(mut buf, x86_rsi(), 0)
+    x86_jcc_lbl(mut buf, x86_cc_le(), l_bad)
+    x86_test_rr(mut buf, x86_rdi(), x86_rdi())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
+    x86_cmp_ri(mut buf, x86_rsi(), 4095)
+    x86_jcc_lbl(mut buf, x86_cc_g(), l_bad)
+    x86_mov_r32_r32(mut buf, x86_r8(), x86_rdx())
+    x86_test_rr(mut buf, x86_r8(), x86_r8())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_mok)
+    x86_mov_r64_imm(mut buf, x86_r8(), 493) ; 0755
+    x86_bind_lbl(mut buf, l_mok)
+    x86_sub_ri(mut buf, x86_rsp(), 4096)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_mr64(mut buf, x86_rsp(), 0, x86_rax())
+    x86_sub_ri(mut buf, x86_rsp(), 16)
+    x86_mov_rr(mut buf, x86_rcx(), x86_rsi())
+    x86_mov_rr(mut buf, x86_r10(), x86_rsp())
+    x86_bind_lbl(mut buf, l_cp)
+    x86_test_rr(mut buf, x86_rcx(), x86_rcx())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_cpd)
+    x86_movzx_rm8(mut buf, x86_rax(), x86_rdi(), 0)
+    x86_test_rr(mut buf, x86_rax(), x86_rax())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
+    x86_mov_mr8(mut buf, x86_r10(), 0, x86_rax())
+    x86_add_ri(mut buf, x86_rdi(), 1)
+    x86_add_ri(mut buf, x86_r10(), 1)
+    x86_sub_ri(mut buf, x86_rcx(), 1)
+    x86_jmp_lbl(mut buf, l_cp)
+    x86_bind_lbl(mut buf, l_cpd)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_mr8(mut buf, x86_r10(), 0, x86_rax())
+    x86_mov_r64_imm(mut buf, x86_rdi(), ir_wrap_bits(64, 0 - 100)) ; AT_FDCWD
+    x86_mov_rr(mut buf, x86_rsi(), x86_rsp())
+    x86_mov_rr(mut buf, x86_rdx(), x86_r8())
+    x86_mov_r64_imm(mut buf, x86_rax(), 258) ; __NR_mkdirat
+    x86_syscall(mut buf)
+    x86_leave(mut buf)
+    x86_ret(mut buf)
+    x86_bind_lbl(mut buf, l_bad)
+    x86_mov_r64_imm(mut buf, x86_rax(), ir_wrap_bits(64, 0 - 1))
+    x86_leave(mut buf)
+    x86_ret(mut buf)
+  } else if kind == "unlink" {
+    ; (path: ptr in rdi, len: i64 in rsi) -> i32
+    x86_push(mut buf, x86_rbp())
+    x86_mov_rr(mut buf, x86_rbp(), x86_rsp())
+    let l_bad = x86_fresh_lbl(mut buf, "unl_bad")
+    let l_cp  = x86_fresh_lbl(mut buf, "unl_cp")
+    let l_cpd = x86_fresh_lbl(mut buf, "unl_cpd")
+    x86_cmp_ri(mut buf, x86_rsi(), 0)
+    x86_jcc_lbl(mut buf, x86_cc_le(), l_bad)
+    x86_test_rr(mut buf, x86_rdi(), x86_rdi())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
+    x86_cmp_ri(mut buf, x86_rsi(), 4095)
+    x86_jcc_lbl(mut buf, x86_cc_g(), l_bad)
+    x86_sub_ri(mut buf, x86_rsp(), 4096)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_mr64(mut buf, x86_rsp(), 0, x86_rax())
+    x86_sub_ri(mut buf, x86_rsp(), 16)
+    x86_mov_rr(mut buf, x86_rcx(), x86_rsi())
+    x86_mov_rr(mut buf, x86_r10(), x86_rsp())
+    x86_bind_lbl(mut buf, l_cp)
+    x86_test_rr(mut buf, x86_rcx(), x86_rcx())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_cpd)
+    x86_movzx_rm8(mut buf, x86_rax(), x86_rdi(), 0)
+    x86_test_rr(mut buf, x86_rax(), x86_rax())
+    x86_jcc_lbl(mut buf, x86_cc_e(), l_bad)
+    x86_mov_mr8(mut buf, x86_r10(), 0, x86_rax())
+    x86_add_ri(mut buf, x86_rdi(), 1)
+    x86_add_ri(mut buf, x86_r10(), 1)
+    x86_sub_ri(mut buf, x86_rcx(), 1)
+    x86_jmp_lbl(mut buf, l_cp)
+    x86_bind_lbl(mut buf, l_cpd)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_mr8(mut buf, x86_r10(), 0, x86_rax())
+    x86_mov_r64_imm(mut buf, x86_rdi(), ir_wrap_bits(64, 0 - 100)) ; AT_FDCWD
+    x86_mov_rr(mut buf, x86_rsi(), x86_rsp())
+    x86_mov_r64_imm(mut buf, x86_rdx(), 0) ; flags = 0
+    x86_mov_r64_imm(mut buf, x86_rax(), 263) ; __NR_unlinkat
+    x86_syscall(mut buf)
+    x86_leave(mut buf)
+    x86_ret(mut buf)
+    x86_bind_lbl(mut buf, l_bad)
+    x86_mov_r64_imm(mut buf, x86_rax(), ir_wrap_bits(64, 0 - 1))
+    x86_leave(mut buf)
+    x86_ret(mut buf)
+  } else if kind == "getdents64" {
+    ; (fd: i32 in rdi, buf: ptr in rsi, count: i64 in rdx) -> i64
+    x86_movsx_r64_r32(mut buf, x86_rdi(), x86_rdi())
+    x86_mov_r64_imm(mut buf, x86_rax(), 217) ; __NR_getdents64
+    x86_syscall(mut buf)
+    x86_ret(mut buf)
+  } else if kind == "execve" {
+    ; (path: ptr in rdi, argv: ptr in rsi, envp: ptr in rdx) -> i64
+    x86_mov_r64_imm(mut buf, x86_rax(), 59) ; __NR_execve
+    x86_syscall(mut buf)
+    x86_ret(mut buf)
   } else if kind == "thread_spawn" {
     ; __lemmy_thread_spawn(fn_ptr in rdi, arg in rsi) -> tid_handle (ptr to 64KiB block)
     ; Layout of 64KiB mmap block: [base+0]=futex(1->0 on exit), [base+8]=result, [base+65520]=fn, [base+65528]=arg
@@ -4453,7 +4869,51 @@ def x86_emit_sys_stub(kind : String, base_off : Nat) → (List[Nat] × List[ElfR
   }
 }
 
-def x86_emit_main_shim(main_sym : String, has_args : Bool, has_ret : Bool, standalone : Bool, base_off : Nat) → (List[Nat] × List[ElfReloc]) {
+def x86_emit_cov_stub(kind : String, base_off : Nat) → (List[Nat] × List[ElfReloc]) {
+  var buf = x86_buf_new(base_off)
+  if kind == "__lemmy_cov_get_map" {
+    let l_ok = x86_fresh_lbl(mut buf, "cov_gm")
+    x86_mov_rm64_rip_sym(mut buf, x86_rax(), "__lemmy_cov_ptr")
+    x86_test_rr(mut buf, x86_rax(), x86_rax())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_ok)
+    x86_lea_rip_sym(mut buf, x86_rax(), "__lemmy_cov_default_map")
+    x86_mov_mr64_rip_sym(mut buf, "__lemmy_cov_ptr", x86_rax())
+    x86_bind_lbl(mut buf, l_ok)
+    x86_ret(mut buf)
+  } else if kind == "__lemmy_cov_set_map" {
+    let l_set = x86_fresh_lbl(mut buf, "cov_sm")
+    x86_test_rr(mut buf, x86_rdi(), x86_rdi())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_set)
+    x86_lea_rip_sym(mut buf, x86_rdi(), "__lemmy_cov_default_map")
+    x86_bind_lbl(mut buf, l_set)
+    x86_mov_mr64_rip_sym(mut buf, "__lemmy_cov_ptr", x86_rdi())
+    x86_ret(mut buf)
+  } else if kind == "__lemmy_cov_reset" {
+    let l_has = x86_fresh_lbl(mut buf, "cov_rs")
+    x86_mov_rm64_rip_sym(mut buf, x86_rdi(), "__lemmy_cov_ptr")
+    x86_test_rr(mut buf, x86_rdi(), x86_rdi())
+    x86_jcc_lbl(mut buf, x86_cc_ne(), l_has)
+    x86_lea_rip_sym(mut buf, x86_rdi(), "__lemmy_cov_default_map")
+    x86_mov_mr64_rip_sym(mut buf, "__lemmy_cov_ptr", x86_rdi())
+    x86_bind_lbl(mut buf, l_has)
+    x86_mov_r64_imm(mut buf, x86_rax(), 0)
+    x86_mov_r64_imm(mut buf, x86_rcx(), 8192)
+    ; cld; rep stosq (zeros 8192 * 8 = 65536 bytes)
+    x86_emit_bs(mut buf, [252, 243, 72, 171])
+    x86_mov_mi32_rip_sym(mut buf, "__lemmy_cov_prev", 0)
+    x86_ret(mut buf)
+  } else {
+    ; __lemmy_cov_map_size() -> 65536
+    x86_mov_r64_imm(mut buf, x86_rax(), 65536)
+    x86_ret(mut buf)
+  }
+  match x86_finish_buf(buf) {
+    Result.Ok(pr) ⇒ return pr
+    Result.Err(_) ⇒ return ([], [])
+  }
+}
+
+def x86_emit_main_shim(main_sym : String, has_args : Bool, has_ret : Bool, standalone : Bool, cov_init : Bool, base_off : Nat) → (List[Nat] × List[ElfReloc]) {
   var buf = x86_buf_new(base_off)
   if standalone {
     ; _start: argc = [rsp], argv = rsp + 8, align rsp to 16, call main_sym, exit_group(code & 255)
@@ -4462,6 +4922,15 @@ def x86_emit_main_shim(main_sym : String, has_args : Bool, has_ret : Bool, stand
       x86_lea_rm(mut buf, x86_rsi(), x86_rsp(), 8)
     }
     x86_and_ri(mut buf, x86_rsp(), 0 - 16)
+    if cov_init {
+      let l_cov_ok = x86_fresh_lbl(mut buf, "cov_init")
+      x86_mov_rm64_rip_sym(mut buf, x86_rax(), "__lemmy_cov_ptr")
+      x86_test_rr(mut buf, x86_rax(), x86_rax())
+      x86_jcc_lbl(mut buf, x86_cc_ne(), l_cov_ok)
+      x86_lea_rip_sym(mut buf, x86_rax(), "__lemmy_cov_default_map")
+      x86_mov_mr64_rip_sym(mut buf, "__lemmy_cov_ptr", x86_rax())
+      x86_bind_lbl(mut buf, l_cov_ok)
+    }
     x86_call_sym(mut buf, main_sym)
     if has_ret {
       x86_mov_rr(mut buf, x86_rdi(), x86_rax())
@@ -4478,6 +4947,15 @@ def x86_emit_main_shim(main_sym : String, has_args : Bool, has_ret : Bool, stand
     x86_mov_rr(mut buf, x86_rbp(), x86_rsp())
     if has_args {
       x86_movsx_r64_r32(mut buf, x86_rdi(), x86_rdi())
+    }
+    if cov_init {
+      let l_cov_ok = x86_fresh_lbl(mut buf, "cov_init")
+      x86_mov_rm64_rip_sym(mut buf, x86_rax(), "__lemmy_cov_ptr")
+      x86_test_rr(mut buf, x86_rax(), x86_rax())
+      x86_jcc_lbl(mut buf, x86_cc_ne(), l_cov_ok)
+      x86_lea_rip_sym(mut buf, x86_rax(), "__lemmy_cov_default_map")
+      x86_mov_mr64_rip_sym(mut buf, "__lemmy_cov_ptr", x86_rax())
+      x86_bind_lbl(mut buf, l_cov_ok)
     }
     x86_call_sym(mut buf, main_sym)
     if has_ret {
@@ -5086,25 +5564,66 @@ def x86_fn_uses_fma(f : FnDecl, want_f64 : Bool) → Bool {
 }
 
 ; ============================================================================
-; 9. Top-Level X86_64 ELF64 Module Emitter (`emit_x86_64`)
+; 9. Top-Level X86_64 ELF64 Module & Shard Emitter (`emit_x86_64` / `emit_x86_64_shard`)
 ; ============================================================================
 
-def x86_fn_uses_threads(f : FnDecl) → Bool {
-  f.blocks.any(fun (b : Block) ⇒
-    b.instrs.any(fun (ins : Instr) ⇒
+def x86_scan_fn_features(f : FnDecl, want_fma : Bool) → (Bool × Bool × Bool) {
+  var u_thr : Bool = false
+  var u_f32 : Bool = false
+  var u_f64 : Bool = false
+  for b in f.blocks {
+    for ins in b.instrs {
       match ins {
-        Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) ⇒ true
-        _ ⇒ false
-      }))
+        Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) ⇒ { u_thr = true }
+        Instr.FhwFma(_, ty, _, _, _) ⇒ {
+          if want_fma {
+            match ir_resolve_type(64, ty) {
+              CoreType.F64 ⇒ { u_f64 = true }
+              CoreType.F32 ⇒ { u_f32 = true }
+              CoreType.Vec(_, ety) ⇒ {
+                if ety == CoreType.F64 { u_f64 = true }
+                else if ety == CoreType.F32 { u_f32 = true }
+              }
+              _ ⇒ {}
+            }
+          }
+        }
+        _ ⇒ {}
+      }
+    }
+  }
+  return (u_thr, u_f32, u_f64)
 }
 
 def x86_bytes_all_zero(bs : List[Nat]) → Bool {
-  bs.all(fun (b : Nat) ⇒ (b mod 256) == 0)
+  for b in bs {
+    if b ≠ 0 {
+      if (b mod 256) ≠ 0 { return false }
+    }
+  }
+  return true
 }
 
-def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
+def x86_ext_sys_kind(sym : String) → String {
+  if sym == "__lemmy_sys_map_shared" then "map_shared"
+  else if sym == "__lemmy_sys_fork" then "fork"
+  else if sym == "__lemmy_sys_wait4" then "wait4"
+  else if sym == "__lemmy_sys_kill" then "kill"
+  else if sym == "__lemmy_sys_alarm_ms" then "alarm_ms"
+  else if sym == "__lemmy_sys_mkdir" then "mkdir"
+  else if sym == "__lemmy_sys_unlink" then "unlink"
+  else if sym == "__lemmy_sys_getdents64" then "getdents64"
+  else if sym == "__lemmy_sys_execve" then "execve"
+  else ""
+}
+
+def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_count : Nat) → CompileResult {
   let tcfg = build_opts_to_tcfg({ opts with target := Target.X86_64, ptr_width := 64 })
   let prog = m.prog
+  let is_sharded = shard_count > 1
+  let emit_shared = (¬is_sharded) ∨ (shard_idx == 0)
+  let def_bind = if is_sharded then ElfBind.Global else ElfBind.Local
+  let cov_on = ir_has_coverage(opts)
 
   ; 1. Validate all C-ABI signatures (§7.1)
   for f in prog.fns {
@@ -5132,6 +5651,7 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
   ; 2. Build module symbol table (globals, functions, externs)
   var sym_map = Map.empty[String, X86SymInfo]
   var needed_sys_stubs = Set.empty[String]
+  var cov_extern_used : Bool = false
 
   for g in prog.globals {
     let ename = "lemmy_glob_" ++ x86_sanitize_ident(g.name)
@@ -5177,14 +5697,37 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
 
   for e in prog.externs {
     if e.is_c {
-      sym_map = Map.insert(sym_map, e.name, X86SymInfo {
-        elf_name    := e.extern_sym,
-        is_external := true,
-        is_c_abi    := true,
-        is_func     := true,
-        params      := e.params.map(fun (p : Param) ⇒ p.ty),
-        results     := e.results
-      })
+      if ir_is_native_cov_extern(e.extern_sym) {
+        cov_extern_used = true
+        sym_map = Map.insert(sym_map, e.name, X86SymInfo {
+          elf_name    := e.extern_sym,
+          is_external := false,
+          is_c_abi    := false,
+          is_func     := true,
+          params      := e.params.map(fun (p : Param) ⇒ p.ty),
+          results     := e.results
+        })
+      } else if ir_is_native_ext_sys_extern(e.extern_sym) {
+        let sk = x86_ext_sys_kind(e.extern_sym)
+        needed_sys_stubs = Set.insert(needed_sys_stubs, sk)
+        sym_map = Map.insert(sym_map, e.name, X86SymInfo {
+          elf_name    := e.extern_sym,
+          is_external := false,
+          is_c_abi    := false,
+          is_func     := true,
+          params      := e.params.map(fun (p : Param) ⇒ p.ty),
+          results     := e.results
+        })
+      } else {
+        sym_map = Map.insert(sym_map, e.name, X86SymInfo {
+          elf_name    := e.extern_sym,
+          is_external := true,
+          is_c_abi    := true,
+          is_func     := true,
+          params      := e.params.map(fun (p : Param) ⇒ p.ty),
+          results     := e.results
+        })
+      }
     } else if x86_is_builtin_host_extern(e.extern_sym) {
       let sname = "__lemmy_sys_" ++ e.extern_sym
       needed_sys_stubs = Set.insert(needed_sys_stubs, e.extern_sym)
@@ -5208,8 +5751,11 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
     }
   }
 
-  ; 3. Emit globals into .rodata / .data / .bss (chunked O(N) assembly)
+  let cov_needed = cov_on ∨ cov_extern_used
+
+  ; 3. Emit globals into .rodata / .data / .bss (shard 0 / unsharded only)
   var rodata_chunks : List[List[Nat]] = []
+  var rodata_cur : List[Nat] = []
   var rodata_len : Nat = 0
   var ro_align : Nat = 16
   var data_chunks : List[List[Nat]] = []
@@ -5222,103 +5768,176 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
   var reloc_chunks : List[List[ElfReloc]] = []
   var data_reloc_cur : List[ElfReloc] = []
 
-  for g in prog.globals {
-    let ename = match Map.lookup(sym_map, g.name) {
-      some(si) ⇒ si.elf_name
-      none     ⇒ "lemmy_glob_" ++ x86_sanitize_ident(g.name)
-    }
-    let al = ir_max_nat(ir_type_align(64, g.ty), g.align_opt)
-    let init_bs = ir_encode_zero(64, g.ty, g.init_val)
-    let has_refs = g.sym_refs.length > 0
+  if emit_shared {
+    for g in prog.globals {
+      let ename = match Map.lookup(sym_map, g.name) {
+        some(si) ⇒ si.elf_name
+        none     ⇒ "lemmy_glob_" ++ x86_sanitize_ident(g.name)
+      }
+      let al = ir_max_nat(ir_type_align(64, g.ty), g.align_opt)
+      let has_refs = g.sym_refs.length > 0
 
-    if g.writable ∧ ¬has_refs ∧ x86_bytes_all_zero(init_bs) {
-      if al > bs_align { bs_align = al }
-      let off = ir_round_up(bss_sz, al)
-      bss_sz = off + init_bs.length
-      sym_cur = sym_cur ++ [ElfSymbol {
-        name     := ename,
-        bind     := ElfBind.Local,
-        sym_type := ElfSymType.Object,
-        section  := ElfSection.Bss,
-        value    := off,
-        size     := init_bs.length
-      }]
-    } else if ¬g.writable ∧ ¬has_refs {
-      if al > ro_align { ro_align = al }
-      let off = ir_round_up(rodata_len, al)
-      if off > rodata_len {
-        rodata_chunks = rodata_chunks ++ [ir_zero_bytes(off - rodata_len)]
-        rodata_len = off
-      }
-      if init_bs.length > 0 {
-        rodata_chunks = rodata_chunks ++ [init_bs]
-        rodata_len += init_bs.length
-      }
-      sym_cur = sym_cur ++ [ElfSymbol {
-        name     := ename,
-        bind     := ElfBind.Local,
-        sym_type := ElfSymType.Object,
-        section  := ElfSection.Rodata,
-        value    := off,
-        size     := init_bs.length
-      }]
-    } else {
-      ; Writable non-zero or has pointer relocations (PIE-safe in .data)
-      if al > da_align { da_align = al }
-      let off = ir_round_up(data_len, al)
-      if off > data_len {
-        data_chunks = data_chunks ++ [ir_zero_bytes(off - data_len)]
-        data_len = off
-      }
-      if init_bs.length > 0 {
-        data_chunks = data_chunks ++ [init_bs]
-        data_len += init_bs.length
-      }
-      for sr in g.sym_refs {
-        let target_ename = match Map.lookup(sym_map, sr.sym) {
-          some(tsi) ⇒ tsi.elf_name
-          none      ⇒ x86_sanitize_ident(sr.sym)
-        }
-        data_reloc_cur = data_reloc_cur ++ [ElfReloc {
-          section    := ElfSection.Data,
-          offset     := off + sr.offset,
-          sym_name   := target_ename,
-          reloc_type := elf_r_x86_64_64(),
-          addend     := 0
+      if g.writable ∧ ¬has_refs ∧ ir_val_is_zero(g.init_val) {
+        let gsz = ir_type_size(64, g.ty)
+        if al > bs_align { bs_align = al }
+        let off = ir_round_up(bss_sz, al)
+        bss_sz = off + gsz
+        sym_cur = sym_cur ++ [ElfSymbol {
+          name     := ename,
+          bind     := def_bind,
+          sym_type := ElfSymType.Object,
+          section  := ElfSection.Bss,
+          value    := off,
+          size     := gsz
         }]
-        if data_reloc_cur.length ≥ 128 {
-          reloc_chunks = reloc_chunks ++ [data_reloc_cur]
-          data_reloc_cur = []
+      } else {
+        let init_bs = ir_encode_zero(64, g.ty, g.init_val)
+        if g.writable ∧ ¬has_refs ∧ x86_bytes_all_zero(init_bs) {
+          if al > bs_align { bs_align = al }
+          let off = ir_round_up(bss_sz, al)
+          bss_sz = off + init_bs.length
+          sym_cur = sym_cur ++ [ElfSymbol {
+            name     := ename,
+            bind     := def_bind,
+            sym_type := ElfSymType.Object,
+            section  := ElfSection.Bss,
+            value    := off,
+            size     := init_bs.length
+          }]
+        } else if ¬g.writable ∧ ¬has_refs {
+          if al > ro_align { ro_align = al }
+          let off = ir_round_up(rodata_len, al)
+          if off > rodata_len {
+            rodata_cur = rodata_cur ++ ir_zero_bytes(off - rodata_len)
+            rodata_len = off
+          }
+          if init_bs.length > 0 {
+            if rodata_cur.length + init_bs.length ≥ 4096 {
+              if rodata_cur.length > 0 {
+                rodata_chunks = rodata_chunks ++ [rodata_cur]
+                rodata_cur = []
+              }
+              if init_bs.length ≥ 4096 {
+                rodata_chunks = rodata_chunks ++ [init_bs]
+              } else {
+                rodata_cur = init_bs
+              }
+            } else {
+              rodata_cur = rodata_cur ++ init_bs
+            }
+            rodata_len = rodata_len + init_bs.length
+          }
+          sym_cur = sym_cur ++ [ElfSymbol {
+            name     := ename,
+            bind     := def_bind,
+            sym_type := ElfSymType.Object,
+            section  := ElfSection.Rodata,
+            value    := off,
+            size     := init_bs.length
+          }]
+        } else {
+          ; Writable non-zero or has pointer relocations (PIE-safe in .data)
+          if al > da_align { da_align = al }
+          let off = ir_round_up(data_len, al)
+          if off > data_len {
+            data_chunks = data_chunks ++ [ir_zero_bytes(off - data_len)]
+            data_len = off
+          }
+          if init_bs.length > 0 {
+            data_chunks = data_chunks ++ [init_bs]
+            data_len += init_bs.length
+          }
+          for sr in g.sym_refs {
+            let target_ename = match Map.lookup(sym_map, sr.sym) {
+              some(tsi) ⇒ tsi.elf_name
+              none      ⇒ x86_sanitize_ident(sr.sym)
+            }
+            data_reloc_cur = data_reloc_cur ++ [ElfReloc {
+              section    := ElfSection.Data,
+              offset     := off + sr.offset,
+              sym_name   := target_ename,
+              reloc_type := elf_r_x86_64_64(),
+              addend     := 0
+            }]
+            if data_reloc_cur.length ≥ 128 {
+              reloc_chunks = reloc_chunks ++ [data_reloc_cur]
+              data_reloc_cur = []
+            }
+          }
+          sym_cur = sym_cur ++ [ElfSymbol {
+            name     := ename,
+            bind     := def_bind,
+            sym_type := ElfSymType.Object,
+            section  := ElfSection.Data,
+            value    := off,
+            size     := init_bs.length
+          }]
         }
       }
-      sym_cur = sym_cur ++ [ElfSymbol {
-        name     := ename,
-        bind     := ElfBind.Local,
-        sym_type := ElfSymType.Object,
-        section  := ElfSection.Data,
-        value    := off,
-        size     := init_bs.length
-      }]
+      if sym_cur.length ≥ 128 {
+        sym_chunks = sym_chunks ++ [sym_cur]
+        sym_cur = []
+      }
     }
-    if sym_cur.length ≥ 128 {
-      sym_chunks = sym_chunks ++ [sym_cur]
-      sym_cur = []
+
+    ; Coverage globals (0 bytes emitted when cov_needed is false!)
+    if cov_needed {
+      if 64 > bs_align { bs_align = 64 }
+      let map_off = ir_round_up(bss_sz, 64)
+      bss_sz = map_off + 65536
+      let prev_off = ir_round_up(bss_sz, 8)
+      bss_sz = prev_off + 8
+      if 8 > da_align { da_align = 8 }
+      let ptr_off = ir_round_up(data_len, 8)
+      if ptr_off > data_len {
+        data_chunks = data_chunks ++ [ir_zero_bytes(ptr_off - data_len)]
+        data_len = ptr_off
+      }
+      data_chunks = data_chunks ++ [[0, 0, 0, 0, 0, 0, 0, 0]]
+      data_len += 8
+      data_reloc_cur = data_reloc_cur ++ [ElfReloc {
+        section    := ElfSection.Data,
+        offset     := ptr_off,
+        sym_name   := "__lemmy_cov_default_map",
+        reloc_type := elf_r_x86_64_64(),
+        addend     := 0
+      }]
+      sym_cur = sym_cur ++ [
+        ElfSymbol { name := "__lemmy_cov_default_map", bind := ElfBind.Global, sym_type := ElfSymType.Object, section := ElfSection.Bss,  value := map_off,  size := 65536 },
+        ElfSymbol { name := "__lemmy_cov_prev",        bind := ElfBind.Global, sym_type := ElfSymType.Object, section := ElfSection.Bss,  value := prev_off, size := 8 },
+        ElfSymbol { name := "__lemmy_cov_ptr",         bind := ElfBind.Global, sym_type := ElfSymType.Object, section := ElfSection.Data, value := ptr_off,  size := 8 }
+      ]
     }
   }
+  if rodata_cur.length > 0 { rodata_chunks = rodata_chunks ++ [rodata_cur] }
   if data_reloc_cur.length > 0 { reloc_chunks = reloc_chunks ++ [data_reloc_cur] }
 
-  ; 4. Emit all functions into .text (chunked O(N) assembly)
+  ; 4. Emit assigned functions into .text (chunked O(N) assembly)
   var text_chunks : List[List[Nat]] = []
   var text_len : Nat = 0
   var uses_threads : Bool = false
   var uses_fma32 : Bool = false
   var uses_fma64 : Bool = false
+  let want_soft_fma = ¬("Fma" ∈ opts.features)
 
-  for f in prog.fns {
-    if x86_fn_uses_threads(f) { uses_threads = true }
-    if ¬("Fma" ∈ opts.features) {
-      if x86_fn_uses_fma(f, false) { uses_fma32 = true }
-      if x86_fn_uses_fma(f, true) { uses_fma64 = true }
+  if emit_shared ∧ is_sharded {
+    ; Scan all functions once so shard 0 emits every runtime stub required by any shard
+    for f in prog.fns {
+      let ft = x86_scan_fn_features(f, want_soft_fma)
+      if ft.1 { uses_threads = true }
+      if ft.2 { uses_fma32 = true }
+      if ft.3 { uses_fma64 = true }
+    }
+  }
+
+  let fn_idxs = ir_shard_fn_indices(prog.fns, shard_idx, shard_count)
+  for fi in fn_idxs {
+    let f = prog.fns[fi]
+    if ¬is_sharded {
+      let ft = x86_scan_fn_features(f, want_soft_fma)
+      if ft.1 { uses_threads = true }
+      if ft.2 { uses_fma32 = true }
+      if ft.3 { uses_fma64 = true }
     }
     let pad = ir_round_up(text_len, 16) - text_len
     if pad > 0 {
@@ -5340,10 +5959,11 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
           some(si) ⇒ si.elf_name
           none     ⇒ "lemmy_fn_" ++ x86_sanitize_ident(f.name)
         }
-        let bind = match f.export_info {
-          some(es) ⇒ if es.is_c then ElfBind.Global else ElfBind.Local
-          none     ⇒ ElfBind.Local
-        }
+        let bind = if is_sharded then ElfBind.Global else
+          match f.export_info {
+            some(es) ⇒ if es.is_c then ElfBind.Global else ElfBind.Local
+            none     ⇒ ElfBind.Local
+          }
         sym_cur = sym_cur ++ [ElfSymbol {
           name     := ename,
           bind     := bind,
@@ -5360,10 +5980,67 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
     }
   }
 
-  ; 5. Emit needed native Linux x86-64 syscall stubs
-  let all_sys : List[String] = ["read", "write", "open", "close", "map", "unmap", "clock_ns", "exit"]
-  for sk in all_sys {
-    if sk ∈ needed_sys_stubs {
+  ; 5. Emit needed native Linux x86-64 syscall, runtime, coverage stubs & entry shim (shard 0 / unsharded)
+  if emit_shared {
+    let all_sys : List[String] = [
+      "read", "write", "open", "close", "map", "unmap", "clock_ns", "exit",
+      "map_shared", "fork", "wait4", "kill", "alarm_ms", "mkdir", "unlink", "getdents64", "execve"
+    ]
+    for sk in all_sys {
+      if sk ∈ needed_sys_stubs {
+        let pad = ir_round_up(text_len, 16) - text_len
+        if pad > 0 {
+          var nops : List[Nat] = []
+          for _ in 0..pad { nops = nops ++ [144] }
+          text_chunks = text_chunks ++ [nops]
+          text_len += pad
+        }
+        let soff = text_len
+        let (sbytes, srelocs) = x86_emit_sys_stub(sk, soff)
+        if sbytes.length > 0 {
+          text_chunks = text_chunks ++ [sbytes]
+          text_len += sbytes.length
+        }
+        if srelocs.length > 0 { reloc_chunks = reloc_chunks ++ [srelocs] }
+        sym_cur = sym_cur ++ [ElfSymbol {
+          name     := "__lemmy_sys_" ++ sk,
+          bind     := def_bind,
+          sym_type := ElfSymType.Func,
+          section  := ElfSection.Text,
+          value    := soff,
+          size     := sbytes.length
+        }]
+      }
+    }
+
+    if uses_threads {
+      for tk in ["thread_spawn", "thread_join"] {
+        let pad = ir_round_up(text_len, 16) - text_len
+        if pad > 0 {
+          var nops : List[Nat] = []
+          for _ in 0..pad { nops = nops ++ [144] }
+          text_chunks = text_chunks ++ [nops]
+          text_len += pad
+        }
+        let soff = text_len
+        let (sbytes, srelocs) = x86_emit_sys_stub(tk, soff)
+        if sbytes.length > 0 {
+          text_chunks = text_chunks ++ [sbytes]
+          text_len += sbytes.length
+        }
+        if srelocs.length > 0 { reloc_chunks = reloc_chunks ++ [srelocs] }
+        sym_cur = sym_cur ++ [ElfSymbol {
+          name     := "__lemmy_" ++ tk,
+          bind     := def_bind,
+          sym_type := ElfSymType.Func,
+          section  := ElfSection.Text,
+          value    := soff,
+          size     := sbytes.length
+        }]
+      }
+    }
+
+    if uses_fma32 {
       let pad = ir_round_up(text_len, 16) - text_len
       if pad > 0 {
         var nops : List[Nat] = []
@@ -5372,25 +6049,23 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
         text_len += pad
       }
       let soff = text_len
-      let (sbytes, srelocs) = x86_emit_sys_stub(sk, soff)
+      let (sbytes, srelocs) = x86_emit_fma_stub(false, soff)
       if sbytes.length > 0 {
         text_chunks = text_chunks ++ [sbytes]
         text_len += sbytes.length
       }
       if srelocs.length > 0 { reloc_chunks = reloc_chunks ++ [srelocs] }
       sym_cur = sym_cur ++ [ElfSymbol {
-        name     := "__lemmy_sys_" ++ sk,
-        bind     := ElfBind.Local,
+        name     := "__lemmy_rt_fma32",
+        bind     := def_bind,
         sym_type := ElfSymType.Func,
         section  := ElfSection.Text,
         value    := soff,
         size     := sbytes.length
       }]
     }
-  }
 
-  if uses_threads {
-    for tk in ["thread_spawn", "thread_join"] {
+    if uses_fma64 {
       let pad = ir_round_up(text_len, 16) - text_len
       if pad > 0 {
         var nops : List[Nat] = []
@@ -5399,119 +6074,96 @@ def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
         text_len += pad
       }
       let soff = text_len
-      let (sbytes, srelocs) = x86_emit_sys_stub(tk, soff)
+      let (sbytes, srelocs) = x86_emit_fma_stub(true, soff)
       if sbytes.length > 0 {
         text_chunks = text_chunks ++ [sbytes]
         text_len += sbytes.length
       }
       if srelocs.length > 0 { reloc_chunks = reloc_chunks ++ [srelocs] }
       sym_cur = sym_cur ++ [ElfSymbol {
-        name     := "__lemmy_" ++ tk,
-        bind     := ElfBind.Local,
+        name     := "__lemmy_rt_fma64",
+        bind     := def_bind,
         sym_type := ElfSymType.Func,
         section  := ElfSection.Text,
         value    := soff,
         size     := sbytes.length
       }]
     }
-  }
 
-  if uses_fma32 {
-    let pad = ir_round_up(text_len, 16) - text_len
-    if pad > 0 {
-      var nops : List[Nat] = []
-      for _ in 0..pad { nops = nops ++ [144] }
-      text_chunks = text_chunks ++ [nops]
-      text_len += pad
+    if cov_needed {
+      for ck in ["__lemmy_cov_get_map", "__lemmy_cov_set_map", "__lemmy_cov_reset", "__lemmy_cov_map_size"] {
+        let pad = ir_round_up(text_len, 16) - text_len
+        if pad > 0 {
+          var nops : List[Nat] = []
+          for _ in 0..pad { nops = nops ++ [144] }
+          text_chunks = text_chunks ++ [nops]
+          text_len += pad
+        }
+        let coff = text_len
+        let (cbytes, crelocs) = x86_emit_cov_stub(ck, coff)
+        if cbytes.length > 0 {
+          text_chunks = text_chunks ++ [cbytes]
+          text_len += cbytes.length
+        }
+        if crelocs.length > 0 { reloc_chunks = reloc_chunks ++ [crelocs] }
+        sym_cur = sym_cur ++ [ElfSymbol {
+          name     := ck,
+          bind     := ElfBind.Global,
+          sym_type := ElfSymType.Func,
+          section  := ElfSection.Text,
+          value    := coff,
+          size     := cbytes.length
+        }]
+      }
     }
-    let soff = text_len
-    let (sbytes, srelocs) = x86_emit_fma_stub(false, soff)
-    if sbytes.length > 0 {
-      text_chunks = text_chunks ++ [sbytes]
-      text_len += sbytes.length
-    }
-    if srelocs.length > 0 { reloc_chunks = reloc_chunks ++ [srelocs] }
-    sym_cur = sym_cur ++ [ElfSymbol {
-      name     := "__lemmy_rt_fma32",
-      bind     := ElfBind.Local,
-      sym_type := ElfSymType.Func,
-      section  := ElfSection.Text,
-      value    := soff,
-      size     := sbytes.length
-    }]
-  }
 
-  if uses_fma64 {
-    let pad = ir_round_up(text_len, 16) - text_len
-    if pad > 0 {
-      var nops : List[Nat] = []
-      for _ in 0..pad { nops = nops ++ [144] }
-      text_chunks = text_chunks ++ [nops]
-      text_len += pad
-    }
-    let soff = text_len
-    let (sbytes, srelocs) = x86_emit_fma_stub(true, soff)
-    if sbytes.length > 0 {
-      text_chunks = text_chunks ++ [sbytes]
-      text_len += sbytes.length
-    }
-    if srelocs.length > 0 { reloc_chunks = reloc_chunks ++ [srelocs] }
-    sym_cur = sym_cur ++ [ElfSymbol {
-      name     := "__lemmy_rt_fma64",
-      bind     := ElfBind.Local,
-      sym_type := ElfSymType.Func,
-      section  := ElfSection.Text,
-      value    := soff,
-      size     := sbytes.length
-    }]
-  }
-
-  ; 6. Emit entry shim (`main` for cc linking, or `_start` for standalone ld linking)
-  match main_fn_opt {
-    some(mf) ⇒ {
-      let pad = ir_round_up(text_len, 16) - text_len
-      if pad > 0 {
-        var nops : List[Nat] = []
-        for _ in 0..pad { nops = nops ++ [144] }
-        text_chunks = text_chunks ++ [nops]
-        text_len += pad
+    ; 6. Emit entry shim (`main` for cc linking, or `_start` for standalone ld linking)
+    match main_fn_opt {
+      some(mf) ⇒ {
+        let pad = ir_round_up(text_len, 16) - text_len
+        if pad > 0 {
+          var nops : List[Nat] = []
+          for _ in 0..pad { nops = nops ++ [144] }
+          text_chunks = text_chunks ++ [nops]
+          text_len += pad
+        }
+        let moff = text_len
+        let m_ename = match Map.lookup(sym_map, mf.name) {
+          some(si) ⇒ si.elf_name
+          none     ⇒ "lemmy_fn_" ++ x86_sanitize_ident(mf.name)
+        }
+        let (mbytes, mrelocs) = x86_emit_main_shim(m_ename, mf.params.length == 2, mf.results.length > 0, opts.standalone_exec, cov_needed, moff)
+        if mbytes.length > 0 {
+          text_chunks = text_chunks ++ [mbytes]
+          text_len += mbytes.length
+        }
+        if mrelocs.length > 0 { reloc_chunks = reloc_chunks ++ [mrelocs] }
+        sym_cur = sym_cur ++ [ElfSymbol {
+          name     := if opts.standalone_exec then "_start" else "main",
+          bind     := ElfBind.Global,
+          sym_type := ElfSymType.Func,
+          section  := ElfSection.Text,
+          value    := moff,
+          size     := mbytes.length
+        }]
       }
-      let moff = text_len
-      let m_ename = match Map.lookup(sym_map, mf.name) {
-        some(si) ⇒ si.elf_name
-        none     ⇒ "lemmy_fn_" ++ x86_sanitize_ident(mf.name)
-      }
-      let (mbytes, mrelocs) = x86_emit_main_shim(m_ename, mf.params.length == 2, mf.results.length > 0, opts.standalone_exec, moff)
-      if mbytes.length > 0 {
-        text_chunks = text_chunks ++ [mbytes]
-        text_len += mbytes.length
-      }
-      if mrelocs.length > 0 { reloc_chunks = reloc_chunks ++ [mrelocs] }
-      sym_cur = sym_cur ++ [ElfSymbol {
-        name     := if opts.standalone_exec then "_start" else "main",
-        bind     := ElfBind.Global,
-        sym_type := ElfSymType.Func,
-        section  := ElfSection.Text,
-        value    := moff,
-        size     := mbytes.length
-      }]
+      none ⇒ {}
     }
-    none ⇒ {}
   }
 
   if sym_cur.length > 0 { sym_chunks = sym_chunks ++ [sym_cur] }
 
-  let obj = ElfObject {
-    machine      := elf_em_x86_64(),
-    text         := elf_concat_byte_chunks(text_chunks),
-    rodata       := elf_concat_byte_chunks(rodata_chunks),
-    rodata_align := ro_align,
-    data         := elf_concat_byte_chunks(data_chunks),
-    data_align   := da_align,
-    bss_size     := bss_sz,
-    bss_align    := bs_align,
-    symbols      := elf_concat_sym_chunks(sym_chunks),
-    relocs       := elf_concat_reloc_chunks(reloc_chunks)
-  }
-  return CompileResult.Ok(elf64_emit(obj), ["emit_x86_64"])
+  return CompileResult.Ok(elf64_emit_chunked(
+    elf_em_x86_64(),
+    text_chunks, text_len,
+    rodata_chunks, rodata_len, ro_align,
+    data_chunks, data_len, da_align,
+    bss_sz, bs_align,
+    sym_chunks, reloc_chunks
+  ), ["emit_x86_64"])
+}
+
+def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
+  let sh = ir_parse_shard_opts(opts)
+  return emit_x86_64_shard(m, opts, sh.1, sh.2)
 }

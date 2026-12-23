@@ -1269,6 +1269,9 @@ def chk_emit_x86_cc() → CompileResult {
 def chk_emit_x86_ld() → CompileResult {
   compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
 }
+def chk_emit_x86_nocov() → CompileResult {
+  compile_module(chk_cpu_prog("HELLO_X86_64\n"), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true }, false))
+}
 def chk_emit_x86_adv() → CompileResult {
   compile_module(chk_adv_regression_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
 }
@@ -1284,6 +1287,637 @@ def chk_emit_a64_cc() → CompileResult {
 def chk_emit_a64_ld() → CompileResult {
   compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
 }
+def chk_emit_a64_nocov() → CompileResult {
+  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), ir_with_coverage({ default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true }, false))
+}
+
+; ---- Native Edge-Coverage (--coverage) + Extended Linux OS Syscalls Suite ----
+def chk_cov_sys_prog(tmp_dir : String) → IrModule {
+  let dir_s = tmp_dir ++ "/sub"
+  let file_s = dir_s ++ "/f.bin"
+  let dir_bs = String.toBytes(dir_s)
+  let file_bs = String.toBytes(file_s)
+  let g_dir = GlobalDecl {
+    name := "@cov_dir", ty := CoreType.Array(dir_bs.length, CoreType.I8),
+    writable := false, align_opt := 16,
+    init_val := Val.Agg(dir_bs.map(fun (b : Nat) ⇒ Val.Bits(8, b))), sym_refs := []
+  }
+  let g_file = GlobalDecl {
+    name := "@cov_file", ty := CoreType.Array(file_bs.length, CoreType.I8),
+    writable := false, align_opt := 16,
+    init_val := Val.Agg(file_bs.map(fun (b : Nat) ⇒ Val.Bits(8, b))), sym_refs := []
+  }
+
+  let ext_open = ExternDecl {
+    name := "@sys_open", is_c := false, extern_sym := "open",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 },
+               Param { name := "%fl", ty := CoreType.I32 }, Param { name := "%md", ty := CoreType.I32 }],
+    results := [CoreType.I32]
+  }
+  let ext_close = ExternDecl {
+    name := "@sys_close", is_c := false, extern_sym := "close",
+    params := [Param { name := "%fd", ty := CoreType.I32 }], results := [CoreType.I32]
+  }
+  let ext_unmap = ExternDecl {
+    name := "@sys_unmap", is_c := false, extern_sym := "unmap",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I32]
+  }
+  let ext_exit = ExternDecl {
+    name := "@sys_exit", is_c := false, extern_sym := "exit",
+    params := [Param { name := "%c", ty := CoreType.I32 }], results := []
+  }
+
+  let ext_cov_get = ExternDecl {
+    name := "@cov_get_map", is_c := true, extern_sym := "__lemmy_cov_get_map",
+    params := [], results := [CoreType.Ptr]
+  }
+  let ext_cov_set = ExternDecl {
+    name := "@cov_set_map", is_c := true, extern_sym := "__lemmy_cov_set_map",
+    params := [Param { name := "%p", ty := CoreType.Ptr }], results := []
+  }
+  let ext_cov_rst = ExternDecl {
+    name := "@cov_reset", is_c := true, extern_sym := "__lemmy_cov_reset",
+    params := [], results := []
+  }
+  let ext_cov_sz = ExternDecl {
+    name := "@cov_map_size", is_c := true, extern_sym := "__lemmy_cov_map_size",
+    params := [], results := [CoreType.I64]
+  }
+
+  let ext_map_sh = ExternDecl {
+    name := "@sys_map_shared", is_c := true, extern_sym := "__lemmy_sys_map_shared",
+    params := [Param { name := "%n", ty := CoreType.I64 }], results := [CoreType.Ptr]
+  }
+  let ext_fork = ExternDecl {
+    name := "@sys_fork", is_c := true, extern_sym := "__lemmy_sys_fork",
+    params := [], results := [CoreType.I64]
+  }
+  let ext_wait4 = ExternDecl {
+    name := "@sys_wait4", is_c := true, extern_sym := "__lemmy_sys_wait4",
+    params := [Param { name := "%pid", ty := CoreType.I64 }, Param { name := "%opt", ty := CoreType.I32 }],
+    results := [CoreType.I64]
+  }
+  let ext_kill = ExternDecl {
+    name := "@sys_kill", is_c := true, extern_sym := "__lemmy_sys_kill",
+    params := [Param { name := "%pid", ty := CoreType.I64 }, Param { name := "%sig", ty := CoreType.I32 }],
+    results := [CoreType.I32]
+  }
+  let ext_alarm = ExternDecl {
+    name := "@sys_alarm_ms", is_c := true, extern_sym := "__lemmy_sys_alarm_ms",
+    params := [Param { name := "%ms", ty := CoreType.I64 }], results := [CoreType.I32]
+  }
+  let ext_mkdir = ExternDecl {
+    name := "@sys_mkdir", is_c := true, extern_sym := "__lemmy_sys_mkdir",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 },
+               Param { name := "%md", ty := CoreType.I32 }],
+    results := [CoreType.I32]
+  }
+  let ext_unlink = ExternDecl {
+    name := "@sys_unlink", is_c := true, extern_sym := "__lemmy_sys_unlink",
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I32]
+  }
+  let ext_getdents = ExternDecl {
+    name := "@sys_getdents64", is_c := true, extern_sym := "__lemmy_sys_getdents64",
+    params := [Param { name := "%fd", ty := CoreType.I32 }, Param { name := "%b", ty := CoreType.Ptr },
+               Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I64]
+  }
+
+  let fn_branch = FnDecl {
+    name := "@branch_target", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%mode", ty := CoreType.I64 }], results := [CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [Instr.ICmp("%is1", CmpPred.Eq, CoreType.I64, Operand.Local("%mode"), Operand.Lit(CoreType.I64, Val.Bits(64, 1)))],
+        term := Term.Br(Operand.Local("%is1"), "b_one", [], "b_chk2", [])
+      },
+      Block { label := "b_one", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 101))]) },
+      Block {
+        label := "b_chk2", params := [], cold := false,
+        instrs := [Instr.ICmp("%is2", CmpPred.Eq, CoreType.I64, Operand.Local("%mode"), Operand.Lit(CoreType.I64, Val.Bits(64, 2)))],
+        term := Term.Br(Operand.Local("%is2"), "b_two", [], "b_other", [])
+      },
+      Block { label := "b_two", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 202))]) },
+      Block { label := "b_other", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 303))]) }
+    ]
+  }
+
+  let fn_loop = FnDecl {
+    name := "@loop_target", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%n", ty := CoreType.I64 }], results := [CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false, instrs := [],
+        term := Term.Jmp("lp", [Operand.Lit(CoreType.I64, Val.Bits(64, 0)), Operand.Lit(CoreType.I64, Val.Bits(64, 0))])
+      },
+      Block {
+        label := "lp", params := [Param { name := "%i", ty := CoreType.I64 }, Param { name := "%acc", ty := CoreType.I64 }], cold := false,
+        instrs := [Instr.ICmp("%lt", CmpPred.Slt, CoreType.I64, Operand.Local("%i"), Operand.Local("%n"))],
+        term := Term.Br(Operand.Local("%lt"), "body", [], "done", [])
+      },
+      Block {
+        label := "body", params := [], cold := false,
+        instrs := [
+          Instr.IntBin("%i1", IntBinOp.Add, CoreType.I64, Operand.Local("%i"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+          Instr.IntBin("%a1", IntBinOp.Add, CoreType.I64, Operand.Local("%acc"), Operand.Local("%i1"))
+        ],
+        term := Term.Jmp("lp", [Operand.Local("%i1"), Operand.Local("%a1")])
+      },
+      Block { label := "done", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Local("%acc")]) }
+    ]
+  }
+
+  ; Uninstrumented scanner (prefix @__lemmy_cov_) so scanning never perturbs any map!
+  let fn_scan = FnDecl {
+    name := "@__lemmy_cov_scan_map", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%p", ty := CoreType.Ptr }],
+    results := [CoreType.I64, CoreType.I64, CoreType.I64],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false, instrs := [],
+        term := Term.Jmp("lp", [
+          Operand.Lit(CoreType.I64, Val.Bits(64, 0)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, 0)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, 0)),
+          Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+        ])
+      },
+      Block {
+        label := "lp",
+        params := [
+          Param { name := "%i", ty := CoreType.I64 },
+          Param { name := "%cnt", ty := CoreType.I64 },
+          Param { name := "%sat", ty := CoreType.I64 },
+          Param { name := "%h", ty := CoreType.I64 }
+        ],
+        cold := false,
+        instrs := [Instr.ICmp("%lt", CmpPred.Ult, CoreType.I64, Operand.Local("%i"), Operand.Lit(CoreType.I64, Val.Bits(64, 65536)))],
+        term := Term.Br(Operand.Local("%lt"), "step", [], "done", [])
+      },
+      Block {
+        label := "step", params := [], cold := false,
+        instrs := [
+          Instr.PtrAdd("%ep", Operand.Local("%p"), Operand.Local("%i"), 1),
+          Instr.Load("%b", CoreType.I8, Operand.Local("%ep"), 1),
+          Instr.Conv("%v", ConvOp.ZExt, CoreType.I8, Operand.Local("%b"), CoreType.I64),
+          Instr.ICmp("%nz", CmpPred.Ne, CoreType.I64, Operand.Local("%v"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+          Instr.ICmp("%is255", CmpPred.Eq, CoreType.I64, Operand.Local("%v"), Operand.Lit(CoreType.I64, Val.Bits(64, 255))),
+          Instr.IntBin("%cnt1", IntBinOp.Add, CoreType.I64, Operand.Local("%cnt"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+          Instr.Select("%ncnt", CoreType.I1, Operand.Local("%nz"), CoreType.I64, Operand.Local("%cnt1"), Operand.Local("%cnt")),
+          Instr.IntBin("%sat1", IntBinOp.Add, CoreType.I64, Operand.Local("%sat"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+          Instr.Select("%nsat", CoreType.I1, Operand.Local("%is255"), CoreType.I64, Operand.Local("%sat1"), Operand.Local("%sat")),
+          Instr.IntBin("%h1", IntBinOp.Mul, CoreType.I64, Operand.Local("%h"), Operand.Lit(CoreType.I64, Val.Bits(64, 131))),
+          Instr.IntBin("%i257", IntBinOp.Mul, CoreType.I64, Operand.Local("%i"), Operand.Lit(CoreType.I64, Val.Bits(64, 257))),
+          Instr.IntBin("%term", IntBinOp.Add, CoreType.I64, Operand.Local("%i257"), Operand.Local("%v")),
+          Instr.IntBin("%h2", IntBinOp.Add, CoreType.I64, Operand.Local("%h1"), Operand.Local("%term")),
+          Instr.Select("%nh", CoreType.I1, Operand.Local("%nz"), CoreType.I64, Operand.Local("%h2"), Operand.Local("%h")),
+          Instr.IntBin("%ni", IntBinOp.Add, CoreType.I64, Operand.Local("%i"), Operand.Lit(CoreType.I64, Val.Bits(64, 1)))
+        ],
+        term := Term.Jmp("lp", [Operand.Local("%ni"), Operand.Local("%ncnt"), Operand.Local("%nsat"), Operand.Local("%nh")])
+      },
+      Block {
+        label := "done", params := [], cold := false, instrs := [],
+        term := Term.Ret([Operand.Local("%cnt"), Operand.Local("%sat"), Operand.Local("%h")])
+      }
+    ]
+  }
+
+  let fn_spin = FnDecl {
+    name := "@spin_forever", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [
+      Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("sp", []) },
+      Block { label := "sp", params := [], cold := false, instrs := [], term := Term.Jmp("sp", []) }
+    ]
+  }
+
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          ; 1. map_size == 65536
+          Instr.Call(["%msz"], "@cov_map_size", []),
+          Instr.ICmp("%ok1", CmpPred.Eq, CoreType.I64, Operand.Local("%msz"), Operand.Lit(CoreType.I64, Val.Bits(64, 65536)))
+        ],
+        term := Term.Br(Operand.Local("%ok1"), "s2", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 1))])
+      },
+      Block {
+        label := "s2", params := [], cold := false,
+        instrs := [
+          ; 2. default map auto-initialized & non-zero
+          Instr.Call(["%dmap"], "@cov_get_map", []),
+          Instr.Conv("%dmap_i", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%dmap"), CoreType.I64),
+          Instr.ICmp("%ok2", CmpPred.Ne, CoreType.I64, Operand.Local("%dmap_i"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+        ],
+        term := Term.Br(Operand.Local("%ok2"), "s3", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 2))])
+      },
+      Block {
+        label := "s3", params := [], cold := false,
+        instrs := [
+          ; 3. MAP_SHARED buffer allocation
+          Instr.Call(["%shm"], "@sys_map_shared", [Operand.Lit(CoreType.I64, Val.Bits(64, 65536))]),
+          Instr.Conv("%shm_i", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%shm"), CoreType.I64),
+          Instr.ICmp("%ok3", CmpPred.Ne, CoreType.I64, Operand.Local("%shm_i"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+        ],
+        term := Term.Br(Operand.Local("%ok3"), "s4", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 3))])
+      },
+      Block {
+        label := "s4", params := [], cold := false,
+        instrs := [
+          ; 4. Default map records edge hits on branch_target(1)
+          Instr.Call([], "@cov_reset", []),
+          Instr.Call(["%r_def"], "@branch_target", [Operand.Lit(CoreType.I64, Val.Bits(64, 1))]),
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call(["%c_def", "%s_def", "%h_def"], "@__lemmy_cov_scan_map", [Operand.Local("%dmap")]),
+          Instr.ICmp("%ok4a", CmpPred.Uge, CoreType.I64, Operand.Local("%c_def"), Operand.Lit(CoreType.I64, Val.Bits(64, 2))),
+          Instr.ICmp("%ok4b", CmpPred.Eq, CoreType.I64, Operand.Local("%r_def"), Operand.Lit(CoreType.I64, Val.Bits(64, 101))),
+          Instr.IntBin("%ok4", IntBinOp.And, CoreType.I1, Operand.Local("%ok4a"), Operand.Local("%ok4b"))
+        ],
+        term := Term.Br(Operand.Local("%ok4"), "s5", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 4))])
+      },
+      Block {
+        label := "s5", params := [], cold := false,
+        instrs := [
+          ; 5. cov_reset clears custom shared map, cov_set_map(0) restores default map
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call([], "@cov_reset", []),
+          Instr.Call([], "@cov_set_map", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0))]),
+          Instr.Call(["%cz", "%sz", "%hz"], "@__lemmy_cov_scan_map", [Operand.Local("%shm")]),
+          Instr.Call(["%rmap"], "@cov_get_map", []),
+          Instr.Conv("%rmap_i", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%rmap"), CoreType.I64),
+          Instr.ICmp("%ok5a", CmpPred.Eq, CoreType.I64, Operand.Local("%cz"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+          Instr.ICmp("%ok5b", CmpPred.Eq, CoreType.I64, Operand.Local("%rmap_i"), Operand.Local("%dmap_i")),
+          Instr.IntBin("%ok5", IntBinOp.And, CoreType.I1, Operand.Local("%ok5a"), Operand.Local("%ok5b"))
+        ],
+        term := Term.Br(Operand.Local("%ok5"), "s6", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 5))])
+      },
+      Block {
+        label := "s6", params := [], cold := false,
+        instrs := [
+          ; 6. Distinct branches produce distinct non-empty edge fingerprints
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call([], "@cov_reset", []),
+          Instr.Call(["%r1"], "@branch_target", [Operand.Lit(CoreType.I64, Val.Bits(64, 1))]),
+          Instr.Call([], "@cov_set_map", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0))]),
+          Instr.Call(["%c1", "%s1", "%h1"], "@__lemmy_cov_scan_map", [Operand.Local("%shm")]),
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call([], "@cov_reset", []),
+          Instr.Call(["%r2"], "@branch_target", [Operand.Lit(CoreType.I64, Val.Bits(64, 2))]),
+          Instr.Call([], "@cov_set_map", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0))]),
+          Instr.Call(["%c2", "%s2", "%h2"], "@__lemmy_cov_scan_map", [Operand.Local("%shm")]),
+          Instr.ICmp("%ok6a", CmpPred.Uge, CoreType.I64, Operand.Local("%c1"), Operand.Lit(CoreType.I64, Val.Bits(64, 2))),
+          Instr.ICmp("%ok6b", CmpPred.Uge, CoreType.I64, Operand.Local("%c2"), Operand.Lit(CoreType.I64, Val.Bits(64, 2))),
+          Instr.ICmp("%ok6c", CmpPred.Ne, CoreType.I64, Operand.Local("%h1"), Operand.Local("%h2")),
+          Instr.IntBin("%ok6ab", IntBinOp.And, CoreType.I1, Operand.Local("%ok6a"), Operand.Local("%ok6b")),
+          Instr.IntBin("%ok6", IntBinOp.And, CoreType.I1, Operand.Local("%ok6ab"), Operand.Local("%ok6c"))
+        ],
+        term := Term.Br(Operand.Local("%ok6"), "s7", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 6))])
+      },
+      Block {
+        label := "s7", params := [], cold := false,
+        instrs := [
+          ; 7. 300-iteration loop saturates u8 edge counter at 255 (never wraps to 0)
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call([], "@cov_reset", []),
+          Instr.Call(["%rlp"], "@loop_target", [Operand.Lit(CoreType.I64, Val.Bits(64, 300))]),
+          Instr.Call([], "@cov_set_map", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0))]),
+          Instr.Call(["%clp", "%slp", "%hlp"], "@__lemmy_cov_scan_map", [Operand.Local("%shm")]),
+          Instr.ICmp("%ok7a", CmpPred.Uge, CoreType.I64, Operand.Local("%slp"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+          Instr.ICmp("%ok7b", CmpPred.Eq, CoreType.I64, Operand.Local("%rlp"), Operand.Lit(CoreType.I64, Val.Bits(64, 45150))),
+          Instr.IntBin("%ok7", IntBinOp.And, CoreType.I1, Operand.Local("%ok7a"), Operand.Local("%ok7b"))
+        ],
+        term := Term.Br(Operand.Local("%ok7"), "s8", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 7))])
+      },
+      Block {
+        label := "s8", params := [], cold := false,
+        instrs := [
+          ; 8. Fork + shared-memory coverage transfer + wait4 normal exit status
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call([], "@cov_reset", []),
+          Instr.Call([], "@cov_set_map", [Operand.Lit(CoreType.Ptr, Val.Bits(64, 0))]),
+          Instr.Call(["%pid1"], "@sys_fork", []),
+          Instr.ICmp("%is_ch1", CmpPred.Eq, CoreType.I64, Operand.Local("%pid1"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+        ],
+        term := Term.Br(Operand.Local("%is_ch1"), "ch1", [], "par1", [])
+      },
+      Block {
+        label := "ch1", params := [], cold := false,
+        instrs := [
+          Instr.Call([], "@cov_set_map", [Operand.Local("%shm")]),
+          Instr.Call(["%rc1"], "@branch_target", [Operand.Lit(CoreType.I64, Val.Bits(64, 2))]),
+          Instr.Call([], "@sys_exit", [Operand.Lit(CoreType.I32, Val.Bits(32, 17))])
+        ],
+        term := Term.Trap
+      },
+      Block {
+        label := "par1", params := [], cold := false,
+        instrs := [
+          Instr.ICmp("%p1ok", CmpPred.Sgt, CoreType.I64, Operand.Local("%pid1"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+          Instr.Call(["%ws1"], "@sys_wait4", [Operand.Local("%pid1"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.IntBin("%ec1_sh", IntBinOp.LShr, CoreType.I64, Operand.Local("%ws1"), Operand.Lit(CoreType.I64, Val.Bits(64, 8))),
+          Instr.IntBin("%ec1", IntBinOp.And, CoreType.I64, Operand.Local("%ec1_sh"), Operand.Lit(CoreType.I64, Val.Bits(64, 255))),
+          Instr.Call(["%cf", "%sf", "%hf"], "@__lemmy_cov_scan_map", [Operand.Local("%shm")]),
+          Instr.ICmp("%ok8a", CmpPred.Eq, CoreType.I64, Operand.Local("%ec1"), Operand.Lit(CoreType.I64, Val.Bits(64, 17))),
+          Instr.ICmp("%ok8b", CmpPred.Uge, CoreType.I64, Operand.Local("%cf"), Operand.Lit(CoreType.I64, Val.Bits(64, 2))),
+          Instr.IntBin("%ok8t", IntBinOp.And, CoreType.I1, Operand.Local("%p1ok"), Operand.Local("%ok8a")),
+          Instr.IntBin("%ok8", IntBinOp.And, CoreType.I1, Operand.Local("%ok8t"), Operand.Local("%ok8b"))
+        ],
+        term := Term.Br(Operand.Local("%ok8"), "s9", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 8))])
+      },
+      Block {
+        label := "s9", params := [], cold := false,
+        instrs := [
+          ; 9. Fork + kill(SIGKILL=9) + wait4 signal status
+          Instr.Call(["%pid2"], "@sys_fork", []),
+          Instr.ICmp("%is_ch2", CmpPred.Eq, CoreType.I64, Operand.Local("%pid2"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+        ],
+        term := Term.Br(Operand.Local("%is_ch2"), "ch2", [], "par2", [])
+      },
+      Block {
+        label := "ch2", params := [], cold := false,
+        instrs := [Instr.Call(["%sp2"], "@spin_forever", [])],
+        term := Term.Trap
+      },
+      Block {
+        label := "par2", params := [], cold := false,
+        instrs := [
+          Instr.Call(["%kr"], "@sys_kill", [Operand.Local("%pid2"), Operand.Lit(CoreType.I32, Val.Bits(32, 9))]),
+          Instr.Call(["%ws2"], "@sys_wait4", [Operand.Local("%pid2"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.IntBin("%sig2", IntBinOp.And, CoreType.I64, Operand.Local("%ws2"), Operand.Lit(CoreType.I64, Val.Bits(64, 127))),
+          Instr.ICmp("%ok9", CmpPred.Eq, CoreType.I64, Operand.Local("%sig2"), Operand.Lit(CoreType.I64, Val.Bits(64, 9)))
+        ],
+        term := Term.Br(Operand.Local("%ok9"), "s10", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 9))])
+      },
+      Block {
+        label := "s10", params := [], cold := false,
+        instrs := [
+          ; 10. Fork + alarm_ms(40) + wait4 -> SIGALRM(14)
+          Instr.Call(["%pid3"], "@sys_fork", []),
+          Instr.ICmp("%is_ch3", CmpPred.Eq, CoreType.I64, Operand.Local("%pid3"), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+        ],
+        term := Term.Br(Operand.Local("%is_ch3"), "ch3", [], "par3", [])
+      },
+      Block {
+        label := "ch3", params := [], cold := false,
+        instrs := [
+          Instr.Call(["%ar"], "@sys_alarm_ms", [Operand.Lit(CoreType.I64, Val.Bits(64, 40))]),
+          Instr.Call(["%sp3"], "@spin_forever", [])
+        ],
+        term := Term.Trap
+      },
+      Block {
+        label := "par3", params := [], cold := false,
+        instrs := [
+          Instr.Call(["%ws3"], "@sys_wait4", [Operand.Local("%pid3"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.IntBin("%sig3", IntBinOp.And, CoreType.I64, Operand.Local("%ws3"), Operand.Lit(CoreType.I64, Val.Bits(64, 127))),
+          Instr.ICmp("%ok10", CmpPred.Eq, CoreType.I64, Operand.Local("%sig3"), Operand.Lit(CoreType.I64, Val.Bits(64, 14)))
+        ],
+        term := Term.Br(Operand.Local("%ok10"), "s11", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 10))])
+      },
+      Block {
+        label := "s11", params := [], cold := false,
+        instrs := [
+          ; 11. mkdir + open/close + getdents64 + unlink + unmap
+          Instr.Addr("%dp", "@cov_dir"),
+          Instr.Addr("%fp", "@cov_file"),
+          Instr.Call(["%mkr"], "@sys_mkdir", [Operand.Local("%dp"), Operand.Lit(CoreType.I64, Val.Bits(64, dir_bs.length)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.Call(["%ffd"], "@sys_open", [Operand.Local("%fp"), Operand.Lit(CoreType.I64, Val.Bits(64, file_bs.length)), Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.Call(["%c1r"], "@sys_close", [Operand.Local("%ffd")]),
+          Instr.Call(["%dfd"], "@sys_open", [Operand.Local("%dp"), Operand.Lit(CoreType.I64, Val.Bits(64, dir_bs.length)), Operand.Lit(CoreType.I32, Val.Bits(32, 0)), Operand.Lit(CoreType.I32, Val.Bits(32, 0))]),
+          Instr.Alloca("%dbuf", CoreType.Array(1024, CoreType.I8), 8),
+          Instr.Call(["%gd"], "@sys_getdents64", [Operand.Local("%dfd"), Operand.Local("%dbuf"), Operand.Lit(CoreType.I64, Val.Bits(64, 1024))]),
+          Instr.Call(["%c2r"], "@sys_close", [Operand.Local("%dfd")]),
+          Instr.Call(["%ulr"], "@sys_unlink", [Operand.Local("%fp"), Operand.Lit(CoreType.I64, Val.Bits(64, file_bs.length))]),
+          Instr.Call(["%umr"], "@sys_unmap", [Operand.Local("%shm"), Operand.Lit(CoreType.I64, Val.Bits(64, 65536))]),
+          Instr.ICmp("%ok11a", CmpPred.Eq, CoreType.I32, Operand.Local("%mkr"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+          Instr.ICmp("%ok11b", CmpPred.Sgt, CoreType.I64, Operand.Local("%gd"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+          Instr.ICmp("%ok11c", CmpPred.Eq, CoreType.I32, Operand.Local("%ulr"), Operand.Lit(CoreType.I32, Val.Bits(32, 0))),
+          Instr.IntBin("%ok11t", IntBinOp.And, CoreType.I1, Operand.Local("%ok11a"), Operand.Local("%ok11b")),
+          Instr.IntBin("%ok11", IntBinOp.And, CoreType.I1, Operand.Local("%ok11t"), Operand.Local("%ok11c"))
+        ],
+        term := Term.Br(Operand.Local("%ok11"), "pass", [], "fail", [Operand.Lit(CoreType.I32, Val.Bits(32, 11))])
+      },
+      Block { label := "pass", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 42))]) },
+      Block { label := "fail", params := [Param { name := "%ec", ty := CoreType.I32 }], cold := false, instrs := [], term := Term.Ret([Operand.Local("%ec")]) }
+    ]
+  }
+
+  make_ir_module(CoreProgram {
+    globals := [g_dir, g_file],
+    fns := [fn_branch, fn_loop, fn_scan, fn_spin, fn_main],
+    externs := [
+      ext_open, ext_close, ext_unmap, ext_exit,
+      ext_cov_get, ext_cov_set, ext_cov_rst, ext_cov_sz,
+      ext_map_sh, ext_fork, ext_wait4, ext_kill, ext_alarm, ext_mkdir, ext_unlink, ext_getdents
+    ],
+    arch_defs := []
+  })
+}
+
+def chk_emit_x86_cov_ld(tmp_dir : String) → CompileResult {
+  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }, true))
+}
+def chk_emit_x86_cov_cc(tmp_dir : String) → CompileResult {
+  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := false }, true))
+}
+def chk_emit_a64_cov_ld(tmp_dir : String) → CompileResult {
+  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true }, true))
+}
+
+; ---- 4-Shard Object Emission & Pure-Lemmy elf64_merge_objs Suite ----
+; 8 functions spread across 4 shards (fn_idx mod 4):
+;   shard 0: @sh_f0, @sh_f4 (+ globals, syscall stubs, _start)
+;   shard 1: @sh_f1, @sh_f5
+;   shard 2: @sh_f2 (f64 .Lro pool), @sh_f6
+;   shard 3: @sh_f3 (f64 .Lro pool), @main (cross-shard _start -> @main!)
+def chk_sharded_prog() → IrModule {
+  let msg_bs = String.toBytes("SHARD_OK\n")
+  let g_msg = GlobalDecl {
+    name := "@sh_msg", ty := CoreType.Array(msg_bs.length, CoreType.I8),
+    writable := false, align_opt := 16,
+    init_val := Val.Agg(msg_bs.map(fun (b : Nat) ⇒ Val.Bits(8, b))), sym_refs := []
+  }
+  let g_ro = GlobalDecl {
+    name := "@sh_ro_val", ty := CoreType.I64, writable := false, align_opt := 16,
+    init_val := Val.Bits(64, 10), sym_refs := []
+  }
+  let g_bss = GlobalDecl {
+    name := "@sh_bss_acc", ty := CoreType.I64, writable := true, align_opt := 8,
+    init_val := Val.Bits(64, 0), sym_refs := []
+  }
+  let g_dptr = GlobalDecl {
+    name := "@sh_data_ptr", ty := CoreType.Ptr, writable := true, align_opt := 8,
+    init_val := Val.Bits(64, 0), sym_refs := [SymRef { offset := 0, sym := "@sh_ro_val" }]
+  }
+  let ext_write = ExternDecl {
+    name := "@sys_write", is_c := false, extern_sym := "write",
+    params := [Param { name := "%fd", ty := CoreType.I32 }, Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%n", ty := CoreType.I64 }],
+    results := [CoreType.I64]
+  }
+  let f0 = FnDecl {
+    name := "@sh_f0", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Call(["%a"], "@sh_f1", []),
+        Instr.Call(["%b"], "@sh_f2", []),
+        Instr.IntBin("%s", IntBinOp.Add, CoreType.I64, Operand.Local("%a"), Operand.Local("%b"))
+      ],
+      term := Term.Ret([Operand.Local("%s")])
+    }]
+  }
+  let f1 = FnDecl {
+    name := "@sh_f1", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Addr("%rp", "@sh_ro_val"),
+        Instr.Load("%rv", CoreType.I64, Operand.Local("%rp"), 8),
+        Instr.Call(["%c"], "@sh_f3", []),
+        Instr.IntBin("%s", IntBinOp.Add, CoreType.I64, Operand.Local("%rv"), Operand.Local("%c"))
+      ],
+      term := Term.Ret([Operand.Local("%s")])
+    }]
+  }
+  ; f2: 1.5 (0x3ff8000000000000=4609434218613702656) + 2.5 (0x4004000000000000=4612811918334230528) = 4.0 -> 4 + sh_f5(7) = 11
+  let f2 = FnDecl {
+    name := "@sh_f2", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.FhwBin("%fs", FhwBinOp.Add, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 4609434218613702656)), Operand.Lit(CoreType.F64, Val.Bits(64, 4612811918334230528))),
+        Instr.FhwCvt("%fi", FhwCvtOp.FpToSi, CoreType.F64, Operand.Local("%fs"), CoreType.I64),
+        Instr.Call(["%d"], "@sh_f5", []),
+        Instr.IntBin("%s", IntBinOp.Add, CoreType.I64, Operand.Local("%fi"), Operand.Local("%d"))
+      ],
+      term := Term.Ret([Operand.Local("%s")])
+    }]
+  }
+  ; f3: 3.5 (0x400c000000000000=4615063718147915776) + 4.5 (0x4012000000000000=4616752568008179712) = 8.0 -> 8 + sh_f6(9) = 17
+  let f3 = FnDecl {
+    name := "@sh_f3", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.FhwBin("%fs", FhwBinOp.Add, CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 4615063718147915776)), Operand.Lit(CoreType.F64, Val.Bits(64, 4616752568008179712))),
+        Instr.FhwCvt("%fi", FhwCvtOp.FpToSi, CoreType.F64, Operand.Local("%fs"), CoreType.I64),
+        Instr.Call(["%e"], "@sh_f6", []),
+        Instr.IntBin("%s", IntBinOp.Add, CoreType.I64, Operand.Local("%fi"), Operand.Local("%e"))
+      ],
+      term := Term.Ret([Operand.Local("%s")])
+    }]
+  }
+  ; f4: writes 4 into @sh_bss_acc, loads *@sh_data_ptr (=10), returns 4 + 10 = 14
+  let f4 = FnDecl {
+    name := "@sh_f4", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Addr("%bp", "@sh_bss_acc"),
+        Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Local("%bp"), 8),
+        Instr.Load("%bv", CoreType.I64, Operand.Local("%bp"), 8),
+        Instr.Addr("%dp", "@sh_data_ptr"),
+        Instr.Load("%tp", CoreType.Ptr, Operand.Local("%dp"), 8),
+        Instr.Load("%tv", CoreType.I64, Operand.Local("%tp"), 8),
+        Instr.IntBin("%s", IntBinOp.Add, CoreType.I64, Operand.Local("%bv"), Operand.Local("%tv"))
+      ],
+      term := Term.Ret([Operand.Local("%s")])
+    }]
+  }
+  let f5 = FnDecl {
+    name := "@sh_f5", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 7))]) }]
+  }
+  let f6 = FnDecl {
+    name := "@sh_f6", export_info := none, inline_hint := InlineHint.Never,
+    params := [], results := [CoreType.I64],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 9))]) }]
+  }
+  ; Expected total: f0 = f1(10 + f3(8+9=17) = 27) + f2(4+7 = 11) = 38; f4 = 14; total = 52; 52 - 10 = 42!
+  let f_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Addr("%mp", "@sh_msg"),
+        Instr.Call(["%nw"], "@sys_write", [Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Local("%mp"), Operand.Lit(CoreType.I64, Val.Bits(64, msg_bs.length))]),
+        Instr.Call(["%v0"], "@sh_f0", []),
+        Instr.Call(["%v4"], "@sh_f4", []),
+        Instr.IntBin("%tot", IntBinOp.Add, CoreType.I64, Operand.Local("%v0"), Operand.Local("%v4")),
+        Instr.IntBin("%res", IntBinOp.Sub, CoreType.I64, Operand.Local("%tot"), Operand.Lit(CoreType.I64, Val.Bits(64, 10))),
+        Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%res"), CoreType.I32)
+      ],
+      term := Term.Ret([Operand.Local("%rc")])
+    }]
+  }
+  make_ir_module(CoreProgram {
+    globals := [g_msg, g_ro, g_bss, g_dptr],
+    fns := [f0, f1, f2, f3, f4, f5, f6, f_main],
+    externs := [ext_write],
+    arch_defs := []
+  })
+}
+
+def chk_emit_shard(tgt : Target, k : Nat) → CompileResult {
+  let base_opts = { default_build_opts(tgt) with opt := OptLevel.O0, standalone_exec := true }
+  compile_module(chk_sharded_prog(), ir_with_shard(base_opts, k, 4))
+}
+
+def chk_emit_x86_sh0() → CompileResult { chk_emit_shard(Target.X86_64, 0) }
+def chk_emit_x86_sh1() → CompileResult { chk_emit_shard(Target.X86_64, 1) }
+def chk_emit_x86_sh2() → CompileResult { chk_emit_shard(Target.X86_64, 2) }
+def chk_emit_x86_sh3() → CompileResult { chk_emit_shard(Target.X86_64, 3) }
+def chk_emit_a64_sh0() → CompileResult { chk_emit_shard(Target.Aarch64, 0) }
+def chk_emit_a64_sh1() → CompileResult { chk_emit_shard(Target.Aarch64, 1) }
+def chk_emit_a64_sh2() → CompileResult { chk_emit_shard(Target.Aarch64, 2) }
+def chk_emit_a64_sh3() → CompileResult { chk_emit_shard(Target.Aarch64, 3) }
+
+def chk_merge_4_shards(m : IrModule, base_opts : BuildOpts) → CompileResult {
+  var objs : List[List[Nat]] = []
+  for k in 0..4 {
+    match compile_module(m, ir_with_shard(base_opts, k, 4)) {
+      CompileResult.Ok(bs, _) ⇒ { objs = objs ++ [bs] }
+      CompileResult.Err(e) ⇒ return CompileResult.Err(e)
+    }
+  }
+  match elf64_merge_objs(objs) {
+    Result.Err(e) ⇒ CompileResult.Err(e)
+    Result.Ok(merged1) ⇒
+      match elf64_merge_objs(objs) {
+        Result.Err(e) ⇒ CompileResult.Err(e)
+        Result.Ok(merged2) ⇒
+          if merged1 == merged2 then CompileResult.Ok(merged1, ["elf64_merge_objs"])
+          else CompileResult.Err("elf64_merge_objs: non-deterministic output")
+      }
+  }
+}
+
+def chk_emit_x86_merged() → CompileResult {
+  chk_merge_4_shards(chk_sharded_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true })
+}
+def chk_emit_a64_merged() → CompileResult {
+  chk_merge_4_shards(chk_sharded_prog(), { default_build_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true })
+}
+def chk_emit_x86_cov_merged(tmp_dir : String) → CompileResult {
+  chk_merge_4_shards(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }, true))
+}
+def chk_emit_a64_cov_merged(tmp_dir : String) → CompileResult {
+  chk_merge_4_shards(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true }, true))
+}
+
 def chk_emit_spv() → CompileResult {
   compile_module(chk_gpu_saxpy_module(), { default_build_opts(Target.SpirV) with opt := OptLevel.O1 })
 }
@@ -1336,10 +1970,12 @@ int main(int argc, char **argv) {
 
   snprintf(p, sizeof(p), "%s/x86_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_cc());
   snprintf(p, sizeof(p), "%s/x86_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_ld());
+  snprintf(p, sizeof(p), "%s/x86_nocov.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_nocov());
   snprintf(p, sizeof(p), "%s/x86_adv.o", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_x86_adv());
   snprintf(p, sizeof(p), "%s/x86_interop.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_interop(lem_mk_str(argv[2])));
   snprintf(p, sizeof(p), "%s/a64_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_cc());
   snprintf(p, sizeof(p), "%s/a64_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_ld());
+  snprintf(p, sizeof(p), "%s/a64_nocov.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_nocov());
   snprintf(p, sizeof(p), "%s/a64_adv.o", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_a64_adv());
   snprintf(p, sizeof(p), "%s/x86_large.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_large());
   snprintf(p, sizeof(p), "%s/a64_large.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_a64_large());
@@ -1351,6 +1987,22 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/a64_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_fl3());
   snprintf(p, sizeof(p), "%s/a64_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_flneg());
   snprintf(p, sizeof(p), "%s/a64_open_mode.o", argv[1]);  write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_mode());
+  char d[512];
+  snprintf(d, sizeof(d), "%s/cov_x86_ld", argv[1]); snprintf(p, sizeof(p), "%s/x86_cov_ld.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_cov_ld(lem_mk_str(d)));
+  snprintf(d, sizeof(d), "%s/cov_x86_cc", argv[1]); snprintf(p, sizeof(p), "%s/x86_cov_cc.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_cov_cc(lem_mk_str(d)));
+  snprintf(d, sizeof(d), "%s/cov_a64_ld", argv[1]); snprintf(p, sizeof(p), "%s/a64_cov_ld.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_cov_ld(lem_mk_str(d)));
+  snprintf(p, sizeof(p), "%s/x86_sh0.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_sh0());
+  snprintf(p, sizeof(p), "%s/x86_sh1.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_sh1());
+  snprintf(p, sizeof(p), "%s/x86_sh2.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_sh2());
+  snprintf(p, sizeof(p), "%s/x86_sh3.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_sh3());
+  snprintf(p, sizeof(p), "%s/a64_sh0.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_sh0());
+  snprintf(p, sizeof(p), "%s/a64_sh1.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_sh1());
+  snprintf(p, sizeof(p), "%s/a64_sh2.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_sh2());
+  snprintf(p, sizeof(p), "%s/a64_sh3.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_sh3());
+  snprintf(p, sizeof(p), "%s/x86_merged.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_merged());
+  snprintf(p, sizeof(p), "%s/a64_merged.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_merged());
+  snprintf(d, sizeof(d), "%s/cov_x86_mg", argv[1]); snprintf(p, sizeof(p), "%s/x86_cov_merged.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_cov_merged(lem_mk_str(d)));
+  snprintf(d, sizeof(d), "%s/cov_a64_mg", argv[1]); snprintf(p, sizeof(p), "%s/a64_cov_merged.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_cov_merged(lem_mk_str(d)));
   snprintf(p, sizeof(p), "%s/saxpy.spv", argv[1]);     write_compile_ok(p, lem_fn_chk_emit_spv());
   snprintf(p, sizeof(p), "%s/saxpy.wgsl", argv[1]);    write_compile_ok(p, lem_fn_chk_emit_wgsl());
   return 0;
@@ -1440,6 +2092,71 @@ if [ "$RC_XLG" -ne 42 ]; then
 fi
 echo "  x86_64 1000-block/4000-instr stress test (chunked O(N) fixup patching): exit=42"
 
+cmp "$TMPDIR/x86_ld.o" "$TMPDIR/x86_nocov.o"
+if readelf -sW "$TMPDIR/x86_ld.o" | grep -q "__lemmy_cov_"; then
+  echo "FAIL: coverage symbols leaked into x86_ld.o when --coverage is OFF" >&2
+  exit 1
+fi
+objdump -dr "$TMPDIR/x86_cov_ld.o" > "$TMPDIR/x86_cov_ld.dis"
+if grep -q "(bad)" "$TMPDIR/x86_cov_ld.dis"; then
+  echo "FAIL: invalid x86_64 instruction in x86_cov_ld.o disassembly" >&2
+  exit 1
+fi
+mkdir -p "$TMPDIR/cov_x86_ld" "$TMPDIR/cov_x86_cc" "$TMPDIR/cov_x86_mg"
+ld "$TMPDIR/x86_cov_ld.o" -o "$TMPDIR/prog_x86_cov_ld"
+set +e
+"$TMPDIR/prog_x86_cov_ld"
+RC_XCOV=$?
+set -e
+if [ "$RC_XCOV" -ne 42 ]; then
+  echo "FAIL: prog_x86_cov_ld rc=$RC_XCOV (expected 42)" >&2
+  exit 1
+fi
+$CC "$TMPDIR/x86_cov_cc.o" -o "$TMPDIR/prog_x86_cov_cc"
+set +e
+"$TMPDIR/prog_x86_cov_cc"
+RC_XCOVC=$?
+set -e
+if [ "$RC_XCOVC" -ne 42 ]; then
+  echo "FAIL: prog_x86_cov_cc (PIE) rc=$RC_XCOVC (expected 42)" >&2
+  exit 1
+fi
+echo "  x86_64 --coverage + shared-map/fork/wait4/kill/alarm_ms/fs syscalls (standalone + PIE): exit=42, zero-overhead OFF parity verified"
+
+ld "$TMPDIR/x86_sh0.o" "$TMPDIR/x86_sh1.o" "$TMPDIR/x86_sh2.o" "$TMPDIR/x86_sh3.o" -o "$TMPDIR/prog_x86_sh"
+set +e
+OUT_XSH="$("$TMPDIR/prog_x86_sh")"
+RC_XSH=$?
+set -e
+if [ "$OUT_XSH" != "SHARD_OK" ] || [ "$RC_XSH" -ne 42 ]; then
+  echo "FAIL: prog_x86_sh output=[$OUT_XSH] rc=$RC_XSH" >&2
+  exit 1
+fi
+objdump -dr "$TMPDIR/x86_merged.o" > "$TMPDIR/x86_merged.dis"
+if grep -q "(bad)" "$TMPDIR/x86_merged.dis"; then
+  echo "FAIL: invalid x86_64 instruction in x86_merged.o disassembly" >&2
+  exit 1
+fi
+ld "$TMPDIR/x86_merged.o" -o "$TMPDIR/prog_x86_merged"
+set +e
+OUT_XMG="$("$TMPDIR/prog_x86_merged")"
+RC_XMG=$?
+set -e
+if [ "$OUT_XMG" != "SHARD_OK" ] || [ "$RC_XMG" -ne 42 ]; then
+  echo "FAIL: prog_x86_merged output=[$OUT_XMG] rc=$RC_XMG" >&2
+  exit 1
+fi
+ld "$TMPDIR/x86_cov_merged.o" -o "$TMPDIR/prog_x86_cov_merged"
+set +e
+"$TMPDIR/prog_x86_cov_merged"
+RC_XCMG=$?
+set -e
+if [ "$RC_XCMG" -ne 42 ]; then
+  echo "FAIL: prog_x86_cov_merged rc=$RC_XCMG (expected 42)" >&2
+  exit 1
+fi
+echo "  x86_64 4-shard .o direct link + pure-Lemmy elf64_merge_objs (plain & --coverage): out=$OUT_XMG exit=42"
+
 echo "[5/7] Verifying Aarch64 ELF64 structure, disassembly, and optional qemu-aarch64 execution..."
 readelf -h "$TMPDIR/a64_cc.o" | grep -q "AArch64"
 readelf -S "$TMPDIR/a64_cc.o" | grep -q "\.rela\.text"
@@ -1458,7 +2175,23 @@ if [ -n "$A64_OBJDUMP" ]; then
     echo "FAIL: unknown AArch64 instruction in $A64_OBJDUMP output" >&2
     exit 1
   fi
-  echo "  AArch64 disassembly clean ($A64_OBJDUMP)"
+  "$A64_OBJDUMP" -d -r "$TMPDIR/a64_cov_ld.o" > "$TMPDIR/a64_cov_ld.dis"
+  if grep -Eq '<unknown>|\.word|udf' "$TMPDIR/a64_cov_ld.dis"; then
+    echo "FAIL: unknown AArch64 instruction in a64_cov_ld.o ($A64_OBJDUMP)" >&2
+    exit 1
+  fi
+  "$A64_OBJDUMP" -d -r "$TMPDIR/a64_merged.o" > "$TMPDIR/a64_merged.dis"
+  if grep -Eq '<unknown>|\.word|udf' "$TMPDIR/a64_merged.dis"; then
+    echo "FAIL: unknown AArch64 instruction in a64_merged.o ($A64_OBJDUMP)" >&2
+    exit 1
+  fi
+  echo "  AArch64 disassembly clean ($A64_OBJDUMP: plain, --coverage, merged)"
+fi
+
+cmp "$TMPDIR/a64_ld.o" "$TMPDIR/a64_nocov.o"
+if readelf -sW "$TMPDIR/a64_ld.o" | grep -q "__lemmy_cov_"; then
+  echo "FAIL: coverage symbols leaked into a64_ld.o when --coverage is OFF" >&2
+  exit 1
 fi
 
 LLD_BIN=""
@@ -1511,6 +2244,47 @@ if [ -n "$LLD_BIN" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
     exit 1
   fi
   echo "  AArch64 1000-block/4000-instr stress test under qemu-aarch64: exit=42"
+
+  mkdir -p "$TMPDIR/cov_a64_ld" "$TMPDIR/cov_a64_mg"
+  "$LLD_BIN" -static "$TMPDIR/a64_cov_ld.o" -o "$TMPDIR/prog_a64_cov_ld"
+  set +e
+  qemu-aarch64 "$TMPDIR/prog_a64_cov_ld"
+  RC_ACOV=$?
+  set -e
+  if [ "$RC_ACOV" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64_cov_ld rc=$RC_ACOV (expected 42)" >&2
+    exit 1
+  fi
+  echo "  AArch64 --coverage + shared-map/fork/wait4/kill/alarm_ms/fs syscalls under qemu-aarch64: exit=42, zero-overhead OFF parity verified"
+
+  "$LLD_BIN" -static "$TMPDIR/a64_sh0.o" "$TMPDIR/a64_sh1.o" "$TMPDIR/a64_sh2.o" "$TMPDIR/a64_sh3.o" -o "$TMPDIR/prog_a64_sh"
+  set +e
+  OUT_ASH="$(qemu-aarch64 "$TMPDIR/prog_a64_sh")"
+  RC_ASH=$?
+  set -e
+  if [ "$OUT_ASH" != "SHARD_OK" ] || [ "$RC_ASH" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64_sh output=[$OUT_ASH] rc=$RC_ASH" >&2
+    exit 1
+  fi
+  "$LLD_BIN" -static "$TMPDIR/a64_merged.o" -o "$TMPDIR/prog_a64_merged"
+  set +e
+  OUT_AMG="$(qemu-aarch64 "$TMPDIR/prog_a64_merged")"
+  RC_AMG=$?
+  set -e
+  if [ "$OUT_AMG" != "SHARD_OK" ] || [ "$RC_AMG" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64_merged output=[$OUT_AMG] rc=$RC_AMG" >&2
+    exit 1
+  fi
+  "$LLD_BIN" -static "$TMPDIR/a64_cov_merged.o" -o "$TMPDIR/prog_a64_cov_merged"
+  set +e
+  qemu-aarch64 "$TMPDIR/prog_a64_cov_merged"
+  RC_ACMG=$?
+  set -e
+  if [ "$RC_ACMG" -ne 42 ]; then
+    echo "FAIL: qemu-aarch64 prog_a64_cov_merged rc=$RC_ACMG (expected 42)" >&2
+    exit 1
+  fi
+  echo "  AArch64 4-shard .o direct link + pure-Lemmy elf64_merge_objs (plain & --coverage) under qemu-aarch64: out=$OUT_AMG exit=42"
 fi
 
 echo "[6/7] Verifying SPIR-V 1.3 binary structure (and spirv-val if installed)..."
