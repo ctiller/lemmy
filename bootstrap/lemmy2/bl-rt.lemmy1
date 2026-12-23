@@ -62,18 +62,15 @@ e:
   if (%extra ≤u (%cap - %len)) { return(true) }
   let %need : iptr = (%len + %extra)
   if (%need <u %len) { return(false) }
-  slot %ncap : iptr = %cap
-  if (%cap == 0) { *%ncap = 4096 }
-  while true {
-    %c = load iptr, %ncap
-    if (%c ≥u %need) { break }
-    if (%c >u 4611686018427387903) {
-      *%ncap = %need
-      break
-    }
-    *%ncap = (%c * 2)
-  }
-  %raw_cap = load iptr, %ncap
+  let %is0 : i1 = (%cap == 0)
+  %c0 = select i1 %is0, iptr 4096, %cap
+  jmp grow_loop(%c0)
+grow_loop(%c : iptr):
+  if (%c ≥u %need) { jmp do_alloc(%c) }
+  if (%c >u 4611686018427387903) { jmp do_alloc(%need) }
+  let %c2 : iptr = (%c * 2)
+  jmp grow_loop(%c2)
+do_alloc(%raw_cap : iptr):
   %new_cap = call @bl.round_page(%raw_cap)
   if (%new_cap <u %need) { return(false) }
   %new_p = call @bl.map(%new_cap)
@@ -100,41 +97,52 @@ e:
   let %lp : ptr = %b.len
   let %cp : ptr = %b.cap
   %old_d = load ptr, %dp
+  %len = load iptr, %lp
   %old_c = load iptr, %cp
+  if (%n ≤u (%old_c - %len)) {
+    %dst0 = ptradd %old_d, %len
+    memcpy %dst0, %src, %n
+    %b.len = (%len + %n)
+    return(true)
+  }
   %old_null = icmp eq ptr %old_d, null
-  slot %self_off : iptr = -1
   if ((!%old_null) & (%old_c >u 0)) {
     %da = ptrtoint ptr %old_d to iptr
     %sa = ptrtoint ptr %src to iptr
     if ((%sa ≥u %da) & ((%sa - %da) <u %old_c)) {
-      *%self_off = (%sa - %da)
+      let %soff : iptr = (%sa - %da)
+      %ok_s = call @bl.buf_reserve(%buf, %n)
+      if (!%ok_s) { return(false) }
+      %data_s = load ptr, %dp
+      %dst_s = ptradd %data_s, %len
+      %src_s = ptradd %data_s, %soff
+      memcpy %dst_s, %src_s, %n
+      %b.len = (%len + %n)
+      return(true)
     }
   }
   %ok = call @bl.buf_reserve(%buf, %n)
   if (!%ok) { return(false) }
   %data = load ptr, %dp
-  %len = load iptr, %lp
   %dst = ptradd %data, %len
-  %soff = load iptr, %self_off
-  if (%soff ≥s 0) {
-    %src2 = ptradd %data, %soff
-    memcpy %dst, %src2, %n
-  } else {
-    memcpy %dst, %src, %n
-  }
+  memcpy %dst, %src, %n
   %b.len = (%len + %n)
   return(true)
 }
 
 fn @bl.buf_byte(%buf : ptr, %byte : i8) → (i1) {
 e:
-  %ok = call @bl.buf_reserve(%buf, 1)
-  if (!%ok) { return(false) }
   %b = elemptr [1 × BlBuf], %buf, 0
   let %dp : ptr = %b.data
   let %lp : ptr = %b.len
-  %data = load ptr, %dp
+  let %cp : ptr = %b.cap
   %len = load iptr, %lp
+  %cap = load iptr, %cp
+  if (%len ≥u %cap) {
+    %ok = call @bl.buf_reserve(%buf, 1)
+    if (!%ok) { return(false) }
+  }
+  %data = load ptr, %dp
   %dst = ptradd %data, %len
   store i8 %byte, %dst
   %b.len = (%len + 1)
@@ -143,30 +151,83 @@ e:
 
 fn @bl.buf_u64(%buf : ptr, %v : i64) → (i1) {
 e:
-  %tmp = alloca [24 × i8]
-  slot %cur : i64 = %v
-  slot %pos : iptr = 24
-  if (%v == 0) {
-    %z_ok = call @bl.buf_byte(%buf, 48)
-    return(%z_ok)
+  %b = elemptr [1 × BlBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %lp : ptr = %b.len
+  let %cp : ptr = %b.cap
+  %len = load iptr, %lp
+  %cap = load iptr, %cp
+  if (24 >u (%cap - %len)) {
+    %ok = call @bl.buf_reserve(%buf, 24)
+    if (!%ok) { return(false) }
   }
-  while true {
-    %x = load i64, %cur
-    if (%x == 0) { break }
-    %p = load iptr, %pos
-    let %np : iptr = (%p - 1)
-    let %d64 : i64 = ((%x urem 10) + 48)
-    %d8 = trunc i64 %d64 to i8
-    %dst = ptradd %tmp, %np
-    store i8 %d8, %dst
-    *%pos = %np
-    *%cur = (%x /u 10)
+  %data = load ptr, %dp
+  if (%v <u 10) {
+    let %d0 : i64 = (%v + 48)
+    %c0 = trunc i64 %d0 to i8
+    %p0 = ptradd %data, %len
+    store i8 %c0, %p0
+    %b.len = (%len + 1)
+    return(true)
   }
-  %start_pos = load iptr, %pos
-  let %count : iptr = (24 - %start_pos)
-  %src = ptradd %tmp, %start_pos
-  %ok = call @bl.buf_put(%buf, %src, %count)
-  return(%ok)
+  if (%v <u 100) {
+    let %hi : i64 = ((%v /u 10) + 48)
+    let %lo : i64 = ((%v urem 10) + 48)
+    %ch0 = trunc i64 %hi to i8
+    %ch1 = trunc i64 %lo to i8
+    %p1 = ptradd %data, %len
+    let %len1 : iptr = (%len + 1)
+    %p2 = ptradd %data, %len1
+    store i8 %ch0, %p1
+    store i8 %ch1, %p2
+    %b.len = (%len + 2)
+    return(true)
+  }
+  if (%v <u 1000) {
+    let %d2 : i64 = ((%v /u 100) + 48)
+    let %rem2 : i64 = (%v urem 100)
+    let %d1 : i64 = ((%rem2 /u 10) + 48)
+    let %d0_3 : i64 = ((%rem2 urem 10) + 48)
+    %c2 = trunc i64 %d2 to i8
+    %c1 = trunc i64 %d1 to i8
+    %c0_3 = trunc i64 %d0_3 to i8
+    %q0 = ptradd %data, %len
+    let %l1 : iptr = (%len + 1)
+    let %l2 : iptr = (%len + 2)
+    %q1 = ptradd %data, %l1
+    %q2 = ptradd %data, %l2
+    store i8 %c2, %q0
+    store i8 %c1, %q1
+    store i8 %c0_3, %q2
+    %b.len = (%len + 3)
+    return(true)
+  }
+  jmp emit(%v, 0)
+emit(%x : i64, %n : iptr):
+  if (%x == 0) {
+    %b.len = (%len + %n)
+    let %end_idx : iptr = ((%len + %n) - 1)
+    jmp rev(%len, %end_idx)
+  }
+  let %d64 : i64 = ((%x urem 10) + 48)
+  %d8 = trunc i64 %d64 to i8
+  let %pos : iptr = (%len + %n)
+  %pd = ptradd %data, %pos
+  store i8 %d8, %pd
+  let %nx : i64 = (%x /u 10)
+  let %nn : iptr = (%n + 1)
+  jmp emit(%nx, %nn)
+rev(%lo_i : iptr, %hi_i : iptr):
+  if (%lo_i ≥u %hi_i) { return(true) }
+  %pl = ptradd %data, %lo_i
+  %ph = ptradd %data, %hi_i
+  %bl = load i8, %pl
+  %bh = load i8, %ph
+  store i8 %bh, %pl
+  store i8 %bl, %ph
+  let %nlo : iptr = (%lo_i + 1)
+  let %nhi : iptr = (%hi_i - 1)
+  jmp rev(%nlo, %nhi)
 }
 
 fn @bl.buf_i64(%buf : ptr, %v : i64) → (i1) {
@@ -180,6 +241,117 @@ e:
   }
   %p_ok = call @bl.buf_u64(%buf, %v)
   return(%p_ok)
+}
+
+; Fast helper: append two prefix bytes (e.g. '%', 'r' or '%', 'p') + decimal u64 in one reserve.
+fn @bl.buf_put_pfx2_u64(%buf : ptr, %b0 : i8, %b1 : i8, %v : i64) → (i1) {
+e:
+  %b = elemptr [1 × BlBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %lp : ptr = %b.len
+  let %cp : ptr = %b.cap
+  %len = load iptr, %lp
+  %cap = load iptr, %cp
+  if (26 >u (%cap - %len)) {
+    %ok = call @bl.buf_reserve(%buf, 26)
+    if (!%ok) { return(false) }
+  }
+  %data = load ptr, %dp
+  %pa = ptradd %data, %len
+  let %l1 : iptr = (%len + 1)
+  %pb = ptradd %data, %l1
+  store i8 %b0, %pa
+  store i8 %b1, %pb
+  let %base : iptr = (%len + 2)
+  if (%v <u 10) {
+    let %d0 : i64 = (%v + 48)
+    %c0 = trunc i64 %d0 to i8
+    %p0 = ptradd %data, %base
+    store i8 %c0, %p0
+    %b.len = (%base + 1)
+    return(true)
+  }
+  if (%v <u 100) {
+    let %hi : i64 = ((%v /u 10) + 48)
+    let %lo : i64 = ((%v urem 10) + 48)
+    %ch0 = trunc i64 %hi to i8
+    %ch1 = trunc i64 %lo to i8
+    %p1 = ptradd %data, %base
+    let %b1p : iptr = (%base + 1)
+    %p2 = ptradd %data, %b1p
+    store i8 %ch0, %p1
+    store i8 %ch1, %p2
+    %b.len = (%base + 2)
+    return(true)
+  }
+  if (%v <u 1000) {
+    let %d2 : i64 = ((%v /u 100) + 48)
+    let %rem2 : i64 = (%v urem 100)
+    let %d1 : i64 = ((%rem2 /u 10) + 48)
+    let %d0_3 : i64 = ((%rem2 urem 10) + 48)
+    %c2 = trunc i64 %d2 to i8
+    %c1 = trunc i64 %d1 to i8
+    %c0_3 = trunc i64 %d0_3 to i8
+    %q0 = ptradd %data, %base
+    let %b1q : iptr = (%base + 1)
+    let %b2q : iptr = (%base + 2)
+    %q1 = ptradd %data, %b1q
+    %q2 = ptradd %data, %b2q
+    store i8 %c2, %q0
+    store i8 %c1, %q1
+    store i8 %c0_3, %q2
+    %b.len = (%base + 3)
+    return(true)
+  }
+  jmp emit(%v, 0)
+emit(%x : i64, %n : iptr):
+  if (%x == 0) {
+    %b.len = (%base + %n)
+    let %end_idx : iptr = ((%base + %n) - 1)
+    jmp rev(%base, %end_idx)
+  }
+  let %d64 : i64 = ((%x urem 10) + 48)
+  %d8 = trunc i64 %d64 to i8
+  let %pos : iptr = (%base + %n)
+  %pd = ptradd %data, %pos
+  store i8 %d8, %pd
+  let %nx : i64 = (%x /u 10)
+  let %nn : iptr = (%n + 1)
+  jmp emit(%nx, %nn)
+rev(%lo_i : iptr, %hi_i : iptr):
+  if (%lo_i ≥u %hi_i) { return(true) }
+  %pl = ptradd %data, %lo_i
+  %ph = ptradd %data, %hi_i
+  %bl = load i8, %pl
+  %bh = load i8, %ph
+  store i8 %bh, %pl
+  store i8 %bl, %ph
+  let %nlo : iptr = (%lo_i + 1)
+  let %nhi : iptr = (%hi_i - 1)
+  jmp rev(%nlo, %nhi)
+}
+
+; Fast helper: append two raw bytes in one reserve.
+fn @bl.buf_put2(%buf : ptr, %b0 : i8, %b1 : i8) → (i1) {
+e:
+  %b = elemptr [1 × BlBuf], %buf, 0
+  let %dp : ptr = %b.data
+  let %lp : ptr = %b.len
+  let %cp : ptr = %b.cap
+  %len = load iptr, %lp
+  %cap = load iptr, %cp
+  if (2 >u (%cap - %len)) {
+    %ok = call @bl.buf_reserve(%buf, 2)
+    if (!%ok) { return(false) }
+  }
+  %data = load ptr, %dp
+  %p0 = ptradd %data, %len
+  let %l1 : iptr = (%len + 1)
+  %p1 = ptradd %data, %l1
+  store i8 %b0, %p0
+  store i8 %b1, %p1
+  %b.len = (%len + 2)
+  return(true)
 }
 
 global @bl.rt_pw64 : [1073 × i8] const = """
@@ -2672,7 +2844,7 @@ ret(%r)
 }
 """
 
-global @bl.rt_c4 : [14420 × i8] const = """
+global @bl.rt_c4 : [15667 × i8] const = """
 fn @rt.retain_range(%arr : ptr, %n : i64) → () {
 e:
 jmp lp(0)
@@ -2790,6 +2962,39 @@ e:
 %o = shl i64 %idx, 3
 call @rt.st64(%dp, %o, %rv)
 ret()
+}
+fn @rt.ls1(%a0 : i64) → (i64) {
+e:
+%h = call @rt.list_new_cap(1, 1)
+%p = call @rt.i64_to_ptr(%h)
+%dp = call @rt.list_data(%p)
+%r0 = call @rt.retain(%a0)
+call @rt.st64(%dp, 0, %r0)
+ret(%h)
+}
+fn @rt.ls2(%a0 : i64, %a1 : i64) → (i64) {
+e:
+%h = call @rt.list_new_cap(2, 2)
+%p = call @rt.i64_to_ptr(%h)
+%dp = call @rt.list_data(%p)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+call @rt.st64(%dp, 0, %r0)
+call @rt.st64(%dp, 8, %r1)
+ret(%h)
+}
+fn @rt.ls3(%a0 : i64, %a1 : i64, %a2 : i64) → (i64) {
+e:
+%h = call @rt.list_new_cap(3, 3)
+%p = call @rt.i64_to_ptr(%h)
+%dp = call @rt.list_data(%p)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+%r2 = call @rt.retain(%a2)
+call @rt.st64(%dp, 0, %r0)
+call @rt.st64(%dp, 8, %r1)
+call @rt.st64(%dp, 16, %r2)
+ret(%h)
 }
 fn @rt.bytes_to_list(%src : ptr, %n : i64) → (i64) {
 e:
@@ -3335,6 +3540,26 @@ e:
 call @rt.st64(%p, %o, %rv)
 ret()
 }
+fn @rt.t2(%a0 : i64, %a1 : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(4, 48, 2, 0)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+call @rt.st64(%p, 32, %r0)
+call @rt.st64(%p, 40, %r1)
+ret(%h)
+}
+fn @rt.t3(%a0 : i64, %a1 : i64, %a2 : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(4, 56, 3, 0)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+%r2 = call @rt.retain(%a2)
+call @rt.st64(%p, 32, %r0)
+call @rt.st64(%p, 40, %r1)
+call @rt.st64(%p, 48, %r2)
+ret(%h)
+}
 fn @rt.tuple_proj(%t : i64, %one_based : i64) → (i64) {
 e:
 %p = call @rt.i64_to_ptr(%t)
@@ -3355,7 +3580,7 @@ trap
 }
 """
 
-global @bl.rt_c5 : [2686 × i8] const = """
+global @bl.rt_c5 : [3801 × i8] const = """
 fn @rt.rec_new(%type_sym : i64, %nfields : i64) → (i64) {
 e:
 %by = shl i64 %nfields, 4
@@ -3439,6 +3664,51 @@ e:
 %o = add i64 %o0, 32
 call @rt.st64(%p, %o, %rv)
 ret()
+}
+fn @rt.en0(%vsym : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(6, 32, 0, %vsym)
+ret(%h)
+}
+fn @rt.en1(%vsym : i64, %a0 : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(6, 40, 1, %vsym)
+%r0 = call @rt.retain(%a0)
+call @rt.st64(%p, 32, %r0)
+ret(%h)
+}
+fn @rt.en2(%vsym : i64, %a0 : i64, %a1 : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(6, 48, 2, %vsym)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+call @rt.st64(%p, 32, %r0)
+call @rt.st64(%p, 40, %r1)
+ret(%h)
+}
+fn @rt.en3(%vsym : i64, %a0 : i64, %a1 : i64, %a2 : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(6, 56, 3, %vsym)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+%r2 = call @rt.retain(%a2)
+call @rt.st64(%p, 32, %r0)
+call @rt.st64(%p, 40, %r1)
+call @rt.st64(%p, 48, %r2)
+ret(%h)
+}
+fn @rt.en4(%vsym : i64, %a0 : i64, %a1 : i64, %a2 : i64, %a3 : i64) → (i64) {
+e:
+%p, %h = call @rt.cell_new(6, 64, 4, %vsym)
+%r0 = call @rt.retain(%a0)
+%r1 = call @rt.retain(%a1)
+%r2 = call @rt.retain(%a2)
+%r3 = call @rt.retain(%a3)
+call @rt.st64(%p, 32, %r0)
+call @rt.st64(%p, 40, %r1)
+call @rt.st64(%p, 48, %r2)
+call @rt.st64(%p, 56, %r3)
+ret(%h)
 }
 fn @rt.enum_tag(%e : i64) → (i64) {
 e:
@@ -5142,6 +5412,47 @@ ret(%e)
 }
 """
 
+global @bl.rt_sys_proc : [878 × i8] const = """
+extern "C" "__lemmy_sys_fork" fn @rt.sys_fork() → (i64)
+extern "C" "__lemmy_sys_wait4" fn @rt.sys_wait4(%pid : i64, %opts : i32) → (i64)
+extern "C" "__lemmy_sys_unlink" fn @rt.sys_unlink(%p : ptr, %n : i64) → (i32)
+extern "C" "__lemmy_sys_execve" fn @rt.sys_execve(%p : ptr, %av : ptr, %ev : ptr) → (i64)
+fn @rt.proc_fork() → (i64) {
+e:
+%pid = call @rt.sys_fork()
+%r = call @rt.mk_int(%pid)
+ret(%r)
+}
+fn @rt.proc_waitpid(%pid : i64) → (i64) {
+e:
+%raw = call @rt.to_i64(%pid)
+%st = call @rt.sys_wait4(%raw, 0)
+%r = call @rt.mk_int(%st)
+ret(%r)
+}
+fn @rt.fs_unlink(%path : i64) → (i64) {
+e:
+%pp = call @rt.i64_to_ptr(%path)
+%plen = call @rt.ld64(%pp, 16)
+%pdata = call @rt.ptr_off(%pp, 32)
+%rc = call @rt.sys_unlink(%pdata, %plen)
+%rc64 = sext i32 %rc to i64
+%r = call @rt.mk_int(%rc64)
+ret(%r)
+}
+fn @rt.proc_execve(%path : i64, %argv : i64) → (i64) {
+e:
+ret(-1)
+}
+"""
+
+fn @bl.rt_emit_sys_proc(%out : ptr) → (i1) {
+e:
+  %sp = addr @bl.rt_sys_proc
+  %ok = call @bl.buf_put(%out, %sp, 878)
+  return(%ok)
+}
+
 fn @bl.rt_emit_core(%out : ptr, %pointer_bits : iptr) → (i1) {
 e:
   if (%pointer_bits == 64) {
@@ -5168,10 +5479,10 @@ e:
   %k3 = call @bl.buf_put(%out, %p3, 5923)
   if (!%k3) { return(false) }
   %p4 = addr @bl.rt_c4
-  %k4 = call @bl.buf_put(%out, %p4, 14420)
+  %k4 = call @bl.buf_put(%out, %p4, 15667)
   if (!%k4) { return(false) }
   %p5 = addr @bl.rt_c5
-  %k5 = call @bl.buf_put(%out, %p5, 2686)
+  %k5 = call @bl.buf_put(%out, %p5, 3801)
   if (!%k5) { return(false) }
   %p6 = addr @bl.rt_c6
   %k6 = call @bl.buf_put(%out, %p6, 24608)
