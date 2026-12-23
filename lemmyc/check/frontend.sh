@@ -1032,6 +1032,11 @@ shell @main(args : List[String]) → Int / { Alloc } {
   if Symbol.toString(sym) ≠ "hello_sym" { return 7 }
   let big = 100000000000000000000 * 100000000000000000000
   if Int.toString(big) ≠ "10000000000000000000000000000000000000000" { return 8 }
+  ; Type ascription `(e : T)` & cast `(e as T)` lowering (incl. inside closure FVs)
+  let asc_v = (1 : Int) - 10
+  let cast_v = (42 : Nat as Int)
+  let asc_fn = fun (d : Int) ⇒ (1 : Int) - d + asc_v
+  if asc_v ≠ -9 ∨ cast_v ≠ 42 ∨ asc_fn(5) ≠ -13 { return 11 }
   let arg1 = if args.length ≥ 2 then args[1] else "none"
   Fs.print("HL_NATIVE_OK:" ++ arg1 ++ ":" ++ Int.toString(v1 + cv + sum) ++ "\n")
   return 0
