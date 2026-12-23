@@ -1,4 +1,5 @@
 CC      ?= gcc
+LD      ?= ld
 CFLAGS  ?= -std=c99 -pedantic -Wall -Wextra -Werror -O2
 
 DEMAND_SRCS := \
@@ -108,13 +109,20 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all lemmy2 lemmyk1 lemmyc1 check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-stage3 clean
+.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-stage3 check-stage45 clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
 
 lemmy2: build/lemmy2
 lemmyk1: build/lemmyk1
 lemmyc1: build/lemmyc1
+lemmyk2: build/lemmyk2
+lemmyc2: build/lemmyc2
+lemmyi2: build/lemmyi2
+lemmyk3: build/lemmyk3
+lemmyc3: build/lemmyc3
+lemmyi3: build/lemmyi3
+lemmyc: build/lemmyc2
 
 STAGE3_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1
 
@@ -585,9 +593,21 @@ LEMMYC_SRCS := \
 	lemmyc/forms.lemmy \
 	lemmyc/check.lemmy \
 	lemmyc/prover.lemmy \
+	lemmyc/runtime_core.lemmy \
 	lemmyc/lower_core.lemmy \
 	lemmyc/cli.lemmy \
 	lemmyc/main.lemmy
+
+LEMMYI_SRCS := \
+	lemmyi/ast.demand \
+	lemmyi/layout.demand \
+	lemmyi/ops.demand \
+	lemmyi/mem.demand \
+	lemmyi/step.demand \
+	lemmyi/grammar.demand \
+	lemmyi/store.demand \
+	lemmyi/lemmyi.demand \
+	lemmyc/lemmyi_main.lemmy
 
 build/lemmyk1.core: $(LEMMYK_SRCS) build/lemmy2
 	./build/lemmy2 lemmyc/lemmyk_main.lemmy -o $@.tmp
@@ -608,6 +628,57 @@ build/lemmyc1.c: build/lemmyc1.core build/lemmy0-tables
 
 build/lemmyc1: build/lemmyc1.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
 	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -I. build/lemmyc1.c build/lemmyi_gen.o -o $@
+
+# Stage 4: native x86_64 ELF64 compilation via Stage-3 lemmyc1 (zero C99).
+# Identical .o basenames under build/stage4/ and build/stage5/ keep ld STT_FILE deterministic.
+build/stage4/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc1
+	@mkdir -p build/stage4
+	./build/lemmyc1 --target=x86_64 --standalone lemmyc/lemmyk_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyk2: build/stage4/lemmyk.o
+	cd build/stage4 && $(LD) -static lemmyk.o -o ../lemmyk2
+
+build/stage4/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc1
+	@mkdir -p build/stage4
+	./build/lemmyc1 --target=x86_64 --standalone lemmyc/main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyc2: build/stage4/lemmyc.o
+	cd build/stage4 && $(LD) -static lemmyc.o -o ../lemmyc2
+
+build/stage4/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc1
+	@mkdir -p build/stage4
+	./build/lemmyc1 --target=x86_64 --standalone lemmyc/lemmyi_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyi2: build/stage4/lemmyi.o
+	cd build/stage4 && $(LD) -static lemmyi.o -o ../lemmyi2
+
+# Stage 5: forced-knot native x86_64 recompilation via Stage-4 lemmyc2 (zero C99).
+build/stage5/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc2
+	@mkdir -p build/stage5
+	./build/lemmyc2 --target=x86_64 --standalone lemmyc/lemmyk_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyk3: build/stage5/lemmyk.o
+	cd build/stage5 && $(LD) -static lemmyk.o -o ../lemmyk3
+
+build/stage5/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc2
+	@mkdir -p build/stage5
+	./build/lemmyc2 --target=x86_64 --standalone lemmyc/main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyc3: build/stage5/lemmyc.o
+	cd build/stage5 && $(LD) -static lemmyc.o -o ../lemmyc3
+
+build/stage5/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc2
+	@mkdir -p build/stage5
+	./build/lemmyc2 --target=x86_64 --standalone lemmyc/lemmyi_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyi3: build/stage5/lemmyi.o
+	cd build/stage5 && $(LD) -static lemmyi.o -o ../lemmyi3
 
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
@@ -639,6 +710,9 @@ check-lemmyc-frontend: build/lemmy0d
 
 check-stage3: build/lemmyk1 build/lemmyc1 build/lemmy0-tables
 	CC="$(CC)" sh bootstrap/check/stage3.sh
+
+check-stage45: build/lemmyk2 build/lemmyc2 build/lemmyi2 build/lemmyk3 build/lemmyc3 build/lemmyi3 build/lemmy0-tables
+	CC="$(CC)" LD="$(LD)" sh bootstrap/check/stage45.sh
 
 clean:
 	rm -rf build

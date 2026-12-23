@@ -229,3 +229,9 @@ parsing, but normative validation of nested record layouts still exceeds the
 translation budget. [Its demand](../lemmyi/check/known_bootstrap_nested_layout.demand)
 remains excluded while [the finding](../docs/findings/bootstrap-nested-layout-validation-cost.md)
 is open; the passing AST checks do not establish fast complete translation.
+
+Stages 3–5 (`make lemmyk1 lemmyc1`, `make lemmyk2 lemmyc2 lemmyi2`,
+`make lemmyk3 lemmyc3 lemmyi3`, `make check-stage3`, and `make check-stage45`)
+compile the self-hosted compiler, proof checker, and `lemmyi` harness through
+`build/lemmy2` into native x86_64 ELF64 fixed-point binaries without altering
+`all`, `check`, or `check-streams`; see [lemmyc/README.md](../lemmyc/README.md).
