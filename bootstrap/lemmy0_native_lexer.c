@@ -29,7 +29,7 @@ static NativeScratch native_scratch(size_t bytes) {
   return s;
 }
 static void native_scratch_free(NativeScratch s) {
-  c99_allocs[s.registration].live = 0;
+  c99_unreg_alloc(s.registration);
   free(s.bytes);
 }
 static uint64_t native_address(NativeScratch s) { return (uint64_t)(uintptr_t)s.bytes; }
@@ -107,7 +107,7 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
     nfn_source_2etable(args, result);
     tables->events = (const uint8_t *)(uintptr_t)result[0];
     /* The generated passes are finished; C now owns this read-only snapshot. */
-    c99_allocs[storage.registration].live = 0;
+    c99_unreg_alloc(storage.registration);
   } else native_scratch_free(storage);
 #else
   index = native_scratch(n * 16u); ends = native_scratch(n + 1u);
@@ -123,7 +123,7 @@ static size_t native_effective(size_t count, uint64_t tags, uint64_t spans, uint
         sizeof(name) - 1u, NULL, 0, 0, &registration)) exit(2);
     args[0] = (uint64_t)(uintptr_t)name; args[1] = sizeof(name) - 1u;
     nfn_grammar_2efind(args, result);
-    c99_allocs[registration].live = 0;
+    c99_unreg_alloc(registration);
   }
   args[0] = n; args[1] = tags; args[2] = spans; args[3] = text;
   args[4] = native_address(index); args[5] = grammar[0]; args[6] = grammar[1];
@@ -218,7 +218,7 @@ static LemVal native_source_tokens(const char *source, size_t length, int *accep
     }
     tokens = lem_mk_some(tokens);
   }
-  for (i = 0; i < 4u; i++) c99_allocs[registrations[i]].live = 0;
+  for (i = 0; i < 4u; i++) c99_unreg_alloc(registrations[i]);
   free(tags); free(text); free(spans);
   return tokens;
 invalid:
@@ -253,5 +253,60 @@ LemVal lem_native_core_frontend(const char *source, size_t length,
   memset(tables, 0, sizeof(*tables));
   *accepted = 0;
   return native_source_tokens(source, length, accepted, tables);
+}
+
+int lem_native_core_frontend_flat(const char *source, size_t length,
+                                  int *accepted, LemNativeCoreTables *tables,
+                                  LemNativeFlatTokens *flat) {
+  uint8_t *tags, *text;
+  uint64_t *spans, args[5], result[1];
+  size_t capacity, registrations[4], i;
+  int ok = 0;
+  memset(tables, 0, sizeof(*tables));
+  memset(flat, 0, sizeof(*flat));
+  *accepted = 0;
+  if (length >= SIZE_MAX / (5u * sizeof(uint64_t))) {
+    fprintf(stderr, "lemmy0: cannot allocate native lexer storage\n");
+    exit(2);
+  }
+  capacity = length + 1u;
+  tags = (uint8_t *)malloc(capacity);
+  text = (uint8_t *)malloc(capacity * 2u);
+  spans = (uint64_t *)malloc(capacity * 5u * sizeof(uint64_t));
+  if (!tags || !text || !spans) {
+    free(tags); free(text); free(spans);
+    fprintf(stderr, "lemmy0: cannot allocate native lexer storage\n");
+    exit(2);
+  }
+  args[0] = (uint64_t)(uintptr_t)source;
+  args[1] = (uint64_t)length;
+  args[2] = (uint64_t)(uintptr_t)tags;
+  args[3] = (uint64_t)(uintptr_t)spans;
+  args[4] = (uint64_t)(uintptr_t)text;
+  if (!c99_try_reg_alloc_at(args[0], (uint8_t *)source, length, NULL, 0, 0, &registrations[0]) ||
+      !c99_try_reg_alloc_at(args[2], tags, capacity, NULL, 1, 0, &registrations[1]) ||
+      !c99_try_reg_alloc_at(args[3], (uint8_t *)spans, capacity * 5u * sizeof(uint64_t), NULL, 1, 0, &registrations[2]) ||
+      !c99_try_reg_alloc_at(args[4], text, capacity * 2u, NULL, 1, 0, &registrations[3])) {
+    fprintf(stderr, "lemmy0: cannot allocate native lexer storage\n");
+    exit(2);
+  }
+  nfn_lex_2escan(args, result);
+  if (result[0] != UINT64_MAX) {
+    if (result[0] > length) {
+      fprintf(stderr, "lemmy0: invalid native lexer output\n");
+      exit(2);
+    }
+    result[0] = native_effective((size_t)result[0], args[2], args[3], args[4], accepted, tables);
+    ok = 1;
+    flat->tags = tags;
+    flat->text = text;
+    flat->spans = spans;
+    flat->count = (size_t)result[0];
+    flat->text_cap = capacity * 2u;
+  } else {
+    free(tags); free(text); free(spans);
+  }
+  for (i = 0; i < 4u; i++) c99_unreg_alloc(registrations[i]);
+  return ok;
 }
 #endif

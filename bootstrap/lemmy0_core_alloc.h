@@ -4,6 +4,21 @@
 #ifndef LEMMY0_CORE_ALLOC_H
 #define LEMMY0_CORE_ALLOC_H
 
+#ifdef LEM_CORE_SHARDED
+#ifdef LEM_CORE_SHARD_IMPL
+#define C99_GLOBAL
+#define C99_GLOBAL_INIT(v) = v
+#define C99_SHARD_FN
+#else
+#define C99_GLOBAL extern
+#define C99_GLOBAL_INIT(v)
+#endif
+#else
+#define C99_GLOBAL static
+#define C99_GLOBAL_INIT(v) = v
+#define C99_SHARD_FN static inline
+#endif
+
 typedef struct {
   uint64_t base;
   uint8_t *ptr;
@@ -12,9 +27,15 @@ typedef struct {
   int writable, is_mapped, live;
 } C99Alloc;
 
-static C99Alloc *c99_allocs;
-static size_t c99_nallocs, c99_alloc_cap;
-static uint64_t c99_vbase32 = 0x10000ULL;
+C99_GLOBAL C99Alloc *c99_allocs;
+C99_GLOBAL size_t c99_nallocs, c99_alloc_cap;
+C99_GLOBAL size_t c99_alloc_free_min;
+C99_GLOBAL uint64_t c99_vbase32 C99_GLOBAL_INIT(0x10000ULL);
+
+static inline void c99_unreg_alloc(size_t idx) {
+  c99_allocs[idx].live = 0;
+  if (idx < c99_alloc_free_min) c99_alloc_free_min = idx;
+}
 
 static inline void *c99_try_grow(void *old, size_t *capacity, size_t item_size) {
   size_t next = *capacity ? *capacity * 2u : 32u;
@@ -52,14 +73,28 @@ static inline uint64_t c99_next_addr(const void *aligned_p, size_t sz, size_t al
 /* Cache one-based registry indices: registry growth may move the array.
    Each hit rechecks the current entry, including after frame exit or unmap.
    Zero-byte lookups retain registry order at adjacent allocation boundaries.
-   The last hit covers adjacent field accesses. A small range cache catches
-   alternating buffers whose addresses collide in the direct-mapped cache.
+   The last hit covers adjacent field accesses; a 2-way 4 KiB page cache
+   covers large heap/mapped slabs; an 8B word cache covers sub-page stack
+   allocas; a small range cache catches alternating colliding buffers.
    The pthread runtime keeps its existing synchronized registry path. */
-static size_t c99_hot_allocs[8192];
-static size_t c99_last_alloc;
-static size_t c99_recent_allocs[16], c99_recent_next;
+C99_GLOBAL uint32_t c99_page_allocs[4096][2];
+C99_GLOBAL uint32_t c99_hot_allocs[2048];
+C99_GLOBAL size_t c99_last_alloc;
+C99_GLOBAL size_t c99_recent_allocs[16], c99_recent_next;
+static inline size_t c99_page_slot(uint64_t addr) {
+  return (size_t)(((addr >> 12) ^ (addr >> 24)) & 4095u);
+}
 static inline size_t c99_hot_slot(uint64_t addr) {
-  return (size_t)(((addr >> 3) ^ (addr >> 13)) & 8191u);
+  return (size_t)(((addr >> 3) ^ (addr >> 13)) & 2047u);
+}
+static inline void c99_page_cache_put(size_t pslot, size_t idx1) {
+  if (idx1 <= UINT32_MAX) {
+    uint32_t v = (uint32_t)idx1;
+    if (c99_page_allocs[pslot][0] != v) {
+      c99_page_allocs[pslot][1] = c99_page_allocs[pslot][0];
+      c99_page_allocs[pslot][0] = v;
+    }
+  }
 }
 #endif
 
@@ -68,6 +103,9 @@ static inline int c99_try_reg_alloc_from(uint64_t base, uint8_t *ptr, size_t siz
                                          size_t start, size_t *index) {
   size_t i;
   if (!base || !ptr) return 0;
+#ifdef LEM_FAST_MEM
+  if (start < c99_alloc_free_min) start = c99_alloc_free_min;
+#endif
   for (i = start; i < c99_nallocs; i++) if (!c99_allocs[i].live) break;
   if (i == c99_nallocs) {
     if (c99_nallocs == c99_alloc_cap) {
@@ -77,6 +115,9 @@ static inline int c99_try_reg_alloc_from(uint64_t base, uint8_t *ptr, size_t siz
     }
     c99_nallocs++;
   }
+#ifdef LEM_FAST_MEM
+  if (start <= c99_alloc_free_min) c99_alloc_free_min = i + 1u;
+#endif
   c99_allocs[i].base = base;
   c99_allocs[i].ptr = ptr;
   c99_allocs[i].size = size;
@@ -86,9 +127,11 @@ static inline int c99_try_reg_alloc_from(uint64_t base, uint8_t *ptr, size_t siz
   c99_allocs[i].live = 1;
 #ifndef LEM_PTHREADS
   if (size) {
-    c99_hot_allocs[c99_hot_slot(base)] = i + 1u;
-    c99_last_alloc = i + 1u;
-    if (mapped) c99_recent_allocs[c99_recent_next++ & 15u] = i + 1u;
+    size_t idx1 = i + 1u;
+    c99_page_cache_put(c99_page_slot(base), idx1);
+    if (idx1 <= UINT32_MAX) c99_hot_allocs[c99_hot_slot(base)] = (uint32_t)idx1;
+    c99_last_alloc = idx1;
+    if (mapped) c99_recent_allocs[c99_recent_next++ & 15u] = idx1;
   }
 #endif
   if (index) *index = i;
@@ -117,39 +160,63 @@ static inline void c99_reg_alloc(uint64_t base, uint8_t *ptr, size_t size,
 static inline C99Alloc *c99_find_alloc(uint64_t addr, size_t sz) {
   size_t i;
 #ifndef LEM_PTHREADS
-  if (sz && c99_last_alloc && c99_last_alloc <= c99_nallocs) {
-    C99Alloc *a = &c99_allocs[c99_last_alloc - 1u];
-    if (a->live && addr >= a->base && addr - a->base <= a->size &&
-        sz <= a->size - (size_t)(addr - a->base)) return a;
-  }
-  size_t slot = c99_hot_slot(addr);
-  size_t cached = c99_hot_allocs[slot];
-  if (sz && cached && cached <= c99_nallocs) {
-    C99Alloc *a = &c99_allocs[cached - 1u];
-    if (a->live && addr >= a->base && addr - a->base <= a->size &&
-        sz <= a->size - (size_t)(addr - a->base)) {
-      c99_last_alloc = cached;
-      return a;
+  if (sz) {
+    size_t pslot, hslot, cached;
+    if (c99_last_alloc && c99_last_alloc <= c99_nallocs) {
+      C99Alloc *a = &c99_allocs[c99_last_alloc - 1u];
+      if (a->live && addr >= a->base && addr - a->base <= a->size &&
+          sz <= a->size - (size_t)(addr - a->base)) return a;
     }
-  }
-  if (sz) for (i = 0; i < 16u; i++) {
-    size_t recent = c99_recent_allocs[i];
-    if (recent && recent <= c99_nallocs) {
-      C99Alloc *a = &c99_allocs[recent - 1u];
+    pslot = c99_page_slot(addr);
+    cached = (size_t)c99_page_allocs[pslot][0];
+    if (cached && cached <= c99_nallocs) {
+      C99Alloc *a = &c99_allocs[cached - 1u];
       if (a->live && addr >= a->base && addr - a->base <= a->size &&
           sz <= a->size - (size_t)(addr - a->base)) {
-        c99_hot_allocs[slot] = recent;
-        c99_last_alloc = recent;
+        c99_last_alloc = cached;
         return a;
       }
     }
-  }
-  if (sz) {
+    cached = (size_t)c99_page_allocs[pslot][1];
+    if (cached && cached <= c99_nallocs) {
+      C99Alloc *a = &c99_allocs[cached - 1u];
+      if (a->live && addr >= a->base && addr - a->base <= a->size &&
+          sz <= a->size - (size_t)(addr - a->base)) {
+        c99_page_allocs[pslot][1] = c99_page_allocs[pslot][0];
+        c99_page_allocs[pslot][0] = (uint32_t)cached;
+        c99_last_alloc = cached;
+        return a;
+      }
+    }
+    hslot = c99_hot_slot(addr);
+    cached = (size_t)c99_hot_allocs[hslot];
+    if (cached && cached <= c99_nallocs) {
+      C99Alloc *a = &c99_allocs[cached - 1u];
+      if (a->live && addr >= a->base && addr - a->base <= a->size &&
+          sz <= a->size - (size_t)(addr - a->base)) {
+        c99_last_alloc = cached;
+        return a;
+      }
+    }
+    for (i = 0; i < 16u; i++) {
+      size_t recent = c99_recent_allocs[i];
+      if (recent && recent <= c99_nallocs) {
+        C99Alloc *a = &c99_allocs[recent - 1u];
+        if (a->live && addr >= a->base && addr - a->base <= a->size &&
+            sz <= a->size - (size_t)(addr - a->base)) {
+          c99_page_cache_put(pslot, recent);
+          if (recent <= UINT32_MAX) c99_hot_allocs[hslot] = (uint32_t)recent;
+          c99_last_alloc = recent;
+          return a;
+        }
+      }
+    }
     for (i = c99_nallocs; i > 0u; i--) {
       C99Alloc *a = &c99_allocs[i - 1u];
       if (a->live && addr >= a->base && addr - a->base <= a->size &&
           sz <= a->size - (size_t)(addr - a->base)) {
-        c99_hot_allocs[slot] = i;
+        c99_page_cache_put(pslot, i);
+        if (i <= UINT32_MAX) c99_hot_allocs[hslot] = (uint32_t)i;
         c99_last_alloc = i;
         c99_recent_allocs[c99_recent_next++ & 15u] = i;
         return a;
@@ -201,10 +268,10 @@ typedef struct {
   size_t used, entries;
 } C99StackMark;
 
-static C99StackChunk *c99_stack_chunks, *c99_stack_current;
-static size_t *c99_stack_entries;
-static size_t c99_stack_count, c99_stack_capacity;
-static size_t c99_stack_free_min;
+C99_GLOBAL C99StackChunk *c99_stack_chunks, *c99_stack_current;
+C99_GLOBAL size_t *c99_stack_entries;
+C99_GLOBAL size_t c99_stack_count, c99_stack_capacity;
+C99_GLOBAL size_t c99_stack_free_min;
 
 static inline C99StackMark c99_stack_mark(void) {
   C99StackMark mark;
@@ -215,16 +282,26 @@ static inline C99StackMark c99_stack_mark(void) {
 }
 
 static inline void c99_stack_restore(C99StackMark mark) {
+#if defined(LEM_FAST_MEM)
+  if (C99_PW == 64ULL) {
+    c99_stack_current = mark.chunk;
+    if (mark.chunk) mark.chunk->used = mark.used;
+    return;
+  }
+#endif
   while (c99_stack_count > mark.entries) {
     size_t idx = c99_stack_entries[--c99_stack_count];
-    c99_allocs[idx].live = 0;
+    c99_unreg_alloc(idx);
     if (idx < c99_stack_free_min) c99_stack_free_min = idx;
   }
   c99_stack_current = mark.chunk;
   if (mark.chunk) mark.chunk->used = mark.used;
 }
 
-static inline uint64_t c99_stack_alloc(uint64_t size, uint64_t align) {
+#if defined(LEM_CORE_SHARDED) && !defined(LEM_CORE_SHARD_IMPL)
+extern uint64_t c99_stack_alloc(uint64_t size, uint64_t align);
+#else
+C99_SHARD_FN uint64_t c99_stack_alloc(uint64_t size, uint64_t align) {
   C99StackChunk *chunk = c99_stack_current;
   size_t bytes, needed, padding = 0, index;
   uint8_t *ptr;
@@ -264,6 +341,12 @@ static inline uint64_t c99_stack_alloc(uint64_t size, uint64_t align) {
   ptr = chunk->data + chunk->used + padding;
   chunk->used += padding + bytes;
   memset(ptr, 0, (size_t)size);
+#if defined(LEM_FAST_MEM)
+  if (C99_PW == 64ULL) {
+    (void)index; (void)base;
+    return (uint64_t)(uintptr_t)ptr;
+  }
+#endif
   base = c99_next_addr(ptr, (size_t)size, (size_t)align);
   if (!c99_try_reg_alloc_from(base, ptr, (size_t)size, NULL, 1, 0,
                               c99_stack_free_min, &index))
@@ -278,6 +361,7 @@ failure:
   fprintf(stderr, "lemmy0: cannot allocate Core stack storage\n");
   exit(2);
 }
+#endif
 #endif
 
 #endif

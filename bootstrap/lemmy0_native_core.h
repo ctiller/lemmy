@@ -60,6 +60,17 @@ static inline size_t lem_native_body_field(const LemNativeCoreTables *tables,
   return (size_t)lem_native_table_word(tables->bodies, id * 7u + field);
 }
 
+typedef struct {
+  uint8_t *tags;
+  uint8_t *text;
+  uint64_t *spans;
+  size_t count;
+  size_t text_cap;
+} LemNativeFlatTokens;
+
 LemVal lem_native_core_frontend(const char *source, size_t length,
                                int *accepted, LemNativeCoreTables *tables);
+int lem_native_core_frontend_flat(const char *source, size_t length,
+                                  int *accepted, LemNativeCoreTables *tables,
+                                  LemNativeFlatTokens *flat);
 #endif

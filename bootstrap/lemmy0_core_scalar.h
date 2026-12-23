@@ -7,11 +7,24 @@ static inline uint64_t c99_scalar_mask(uint64_t width) {
   return width == 64u ? UINT64_MAX : (UINT64_C(1) << width) - 1u;
 }
 
+static inline int64_t c99_s32(uint64_t u) {
+  uint64_t v = u & 0xFFFFFFFFULL;
+  return (v & 0x80000000ULL) ? -(int64_t)(0x100000000ULL - v) : (int64_t)v;
+}
+
+static inline int64_t c99_s64(uint64_t u) {
+  if (u <= (uint64_t)INT64_MAX) return (int64_t)u;
+  return -(int64_t)(UINT64_MAX - u) - 1;
+}
+
 static inline uint64_t c99_scalar_value(LemVal value) {
   return lem_big_to_u64(value.v.en->args[1].v.big);
 }
 
-static inline uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y) {
+#if defined(LEM_CORE_SHARDED) && !defined(LEM_CORE_SHARD_IMPL)
+extern uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y);
+#else
+C99_SHARD_FN uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y) {
   uint64_t value;
   switch (op) {
   case 0: value = x + y; break;
@@ -32,6 +45,7 @@ static inline uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, u
   }
   return value & c99_scalar_mask(width);
 }
+#endif
 
 static inline LemVal c99_scalar_bin(unsigned op, uint64_t width, LemVal a, LemVal b) {
   return c99_bits(width, c99_native_bin(op, width, c99_scalar_value(a), c99_scalar_value(b)));
@@ -59,17 +73,50 @@ static inline LemVal c99_scalar_cmp(unsigned op, uint64_t width, LemVal a, LemVa
   return c99_bits(1u, c99_native_cmp(op, width, c99_scalar_value(a), c99_scalar_value(b)));
 }
 
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(__aarch64__)
+#define C99_HOST_LE 1
+#else
+#define C99_HOST_LE 0
+#endif
+
 static inline uint64_t c99_native_load(uint64_t addr, uint64_t width, uint64_t align) {
   size_t size = (size_t)((width + 7u) / 8u), i;
-  C99Alloc *allocation;
   uint64_t value = 0;
   const uint8_t *bytes;
-  if (align > 1u && addr % align) {
-    fprintf(stderr, "STATUS: Stuck(misaligned_or_oob_load)\n"); exit(126);
+#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)
+  if (C99_PW == 64ULL) {
+    (void)align;
+    bytes = (const uint8_t *)(uintptr_t)addr;
+  } else
+#endif
+  {
+    C99Alloc *allocation;
+    if (align > 1u && addr % align) {
+      fprintf(stderr, "STATUS: Stuck(misaligned_or_oob_load)\n"); exit(126);
+    }
+    allocation = c99_find_alloc(addr, size);
+    if (!allocation) { fprintf(stderr, "STATUS: Stuck(oob_read)\n"); exit(126); }
+    bytes = allocation->ptr + (size_t)(addr - allocation->base);
   }
-  allocation = c99_find_alloc(addr, size);
-  if (!allocation) { fprintf(stderr, "STATUS: Stuck(oob_read)\n"); exit(126); }
-  bytes = allocation->ptr + (size_t)(addr - allocation->base);
+#if C99_HOST_LE
+  (void)i;
+  if (size == 8u) {
+    memcpy(&value, bytes, 8u);
+  } else if (size == 4u) {
+    uint32_t v32;
+    memcpy(&v32, bytes, 4u);
+    value = (uint64_t)v32;
+  } else if (size == 2u) {
+    uint16_t v16;
+    memcpy(&v16, bytes, 2u);
+    value = (uint64_t)v16;
+  } else if (size == 1u) {
+    value = (uint64_t)bytes[0];
+  } else {
+    memcpy(&value, bytes, size);
+  }
+#else
   /* Fixed scalar widths avoid a byte-loop branch for every compiler word. */
   switch (size) {
   case 1: value = bytes[0]; break;
@@ -87,6 +134,7 @@ static inline uint64_t c99_native_load(uint64_t addr, uint64_t width, uint64_t a
   default:
     for (i = 0; i < size; i++) value |= (uint64_t)bytes[i] << (8u * i);
   }
+#endif
   return value & c99_scalar_mask(width);
 }
 
@@ -96,16 +144,40 @@ static inline void c99_scalar_load(uint64_t addr, uint64_t width, uint64_t align
 
 static inline void c99_native_store(uint64_t addr, uint64_t width, uint64_t align, uint64_t value) {
   size_t size = (size_t)((width + 7u) / 8u), i;
-  C99Alloc *allocation;
   uint64_t bits = value & c99_scalar_mask(width);
   uint8_t *bytes;
-  if (align > 1u && addr % align) {
-    fprintf(stderr, "STATUS: Stuck(misaligned_or_oob_store)\n"); exit(126);
+#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)
+  if (C99_PW == 64ULL) {
+    (void)align;
+    bytes = (uint8_t *)(uintptr_t)addr;
+  } else
+#endif
+  {
+    C99Alloc *allocation;
+    if (align > 1u && addr % align) {
+      fprintf(stderr, "STATUS: Stuck(misaligned_or_oob_store)\n"); exit(126);
+    }
+    allocation = c99_find_alloc(addr, size);
+    if (!allocation) { fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126); }
+    if (!allocation->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
+    bytes = allocation->ptr + (size_t)(addr - allocation->base);
   }
-  allocation = c99_find_alloc(addr, size);
-  if (!allocation) { fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126); }
-  if (!allocation->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
-  bytes = allocation->ptr + (size_t)(addr - allocation->base);
+#if C99_HOST_LE
+  (void)i;
+  if (size == 8u) {
+    memcpy(bytes, &bits, 8u);
+  } else if (size == 4u) {
+    uint32_t v32 = (uint32_t)bits;
+    memcpy(bytes, &v32, 4u);
+  } else if (size == 2u) {
+    uint16_t v16 = (uint16_t)bits;
+    memcpy(bytes, &v16, 2u);
+  } else if (size == 1u) {
+    bytes[0] = (uint8_t)bits;
+  } else {
+    memcpy(bytes, &bits, size);
+  }
+#else
   switch (size) {
   case 8:
     bytes[7] = (uint8_t)(bits >> 56u); bytes[6] = (uint8_t)(bits >> 48u);
@@ -123,6 +195,7 @@ static inline void c99_native_store(uint64_t addr, uint64_t width, uint64_t alig
   default:
     for (i = 0; i < size; i++) bytes[i] = (uint8_t)(bits >> (8u * i));
   }
+#endif
 }
 
 static inline void c99_scalar_store(uint64_t addr, uint64_t width, uint64_t align, LemVal value) {
@@ -131,29 +204,45 @@ static inline void c99_scalar_store(uint64_t addr, uint64_t width, uint64_t alig
 
 static inline void c99_native_copy(uint64_t dst, uint64_t src, uint64_t count) {
   size_t n = (size_t)count;
-  C99Alloc *from, *to;
   if (!count) return;
-  if (count != n || dst + count < dst || src + count < src ||
-      !(dst + count <= src || src + count <= dst)) {
-    fprintf(stderr, "STATUS: Stuck(memcpy_overlap_or_oob)\n"); exit(126);
+#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)
+  if (C99_PW == 64ULL) {
+    memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    return;
   }
-  from = c99_find_alloc(src, n);
-  to = c99_find_alloc(dst, n);
-  if (!from) { fprintf(stderr, "STATUS: Stuck(oob_read)\n"); exit(126); }
-  if (!to) { fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126); }
-  if (!to->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
-  memcpy(to->ptr + (size_t)(dst - to->base), from->ptr + (size_t)(src - from->base), n);
+#endif
+  {
+    C99Alloc *from, *to;
+    if (count != n || dst + count < dst || src + count < src ||
+        !(dst + count <= src || src + count <= dst)) {
+      fprintf(stderr, "STATUS: Stuck(memcpy_overlap_or_oob)\n"); exit(126);
+    }
+    from = c99_find_alloc(src, n);
+    to = c99_find_alloc(dst, n);
+    if (!from) { fprintf(stderr, "STATUS: Stuck(oob_read)\n"); exit(126); }
+    if (!to) { fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126); }
+    if (!to->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
+    memcpy(to->ptr + (size_t)(dst - to->base), from->ptr + (size_t)(src - from->base), n);
+  }
 }
 
 static inline void c99_native_fill(uint64_t dst, uint64_t byte, uint64_t count) {
   size_t n = (size_t)count;
-  C99Alloc *to;
   if (!count) return;
-  if (count != n || dst + count < dst || !(to = c99_find_alloc(dst, n))) {
-    fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126);
+#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)
+  if (C99_PW == 64ULL) {
+    memset((void *)(uintptr_t)dst, (int)(byte & 255u), n);
+    return;
   }
-  if (!to->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
-  memset(to->ptr + (size_t)(dst - to->base), (int)(byte & 255u), n);
+#endif
+  {
+    C99Alloc *to;
+    if (count != n || dst + count < dst || !(to = c99_find_alloc(dst, n))) {
+      fprintf(stderr, "STATUS: Stuck(oob_write)\n"); exit(126);
+    }
+    if (!to->writable) { fprintf(stderr, "STATUS: Stuck(readonly_write)\n"); exit(126); }
+    memset(to->ptr + (size_t)(dst - to->base), (int)(byte & 255u), n);
+  }
 }
 
 #endif

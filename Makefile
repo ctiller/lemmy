@@ -1,6 +1,25 @@
 CC      ?= gcc
 LD      ?= ld
 CFLAGS  ?= -std=c99 -pedantic -Wall -Wextra -Werror -O2
+LEMMY0D_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0
+BOOTSTRAP_O1   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1
+BOOTSTRAP_O0   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0
+LD_FAST := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fuse-ld=lld -x c - -o /dev/null >/dev/null 2>&1 && echo -fuse-ld=lld)
+
+MIN_DEMAND_SRCS := \
+	lemmyi/ast.demand \
+	lemmyi/layout.demand \
+	lemmyi/ops.demand
+
+SHARDS_16 := 000 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015
+SHARDS_48 := $(SHARDS_16) \
+	016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 \
+	032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047
+SHARDS_64 := $(SHARDS_48) \
+	048 049 050 051 052 053 054 055 056 057 058 059 060 061 062 063
+SHARDS_96 := $(SHARDS_64) \
+	064 065 066 067 068 069 070 071 072 073 074 075 076 077 078 079 \
+	080 081 082 083 084 085 086 087 088 089 090 091 092 093 094 095
 
 DEMAND_SRCS := \
 	lemmyi/ast.demand \
@@ -128,8 +147,39 @@ STAGE3_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1
 
 build/lemmy0d: bootstrap/lemmy0d.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) bootstrap/lemmy0d.c -o build/lemmy0d
+	$(CC) $(LEMMY0D_CFLAGS) $(LD_FAST) bootstrap/lemmy0d.c -o build/lemmy0d
 
+build/lemmy0d_rt.o: bootstrap/lemmy0d_rt.h
+	@mkdir -p build
+	@printf '#define LEMMY0D_RT_IMPL\n#include "bootstrap/lemmy0d_rt.h"\n' > build/lemmy0d_rt.c
+	$(CC) $(BOOTSTRAP_O1) -I. -c build/lemmy0d_rt.c -o $@
+
+# Minimal compiled lemmyi subset (ast + layout + ops: normative check_program + layout/ops)
+LEMMYI_MIN_SRCS := $(foreach s,$(SHARDS_64),build/lemmyi_min_s/shard_$(s).c)
+LEMMYI_MIN_OBJS := $(LEMMYI_MIN_SRCS:.c=.o)
+
+build/lemmyi_min_s/.stamp: build/lemmy0d $(MIN_DEMAND_SRCS)
+	@mkdir -p build/lemmyi_min_s
+	./build/lemmy0d -d build/lemmyi_min_s -h build/lemmyi_min.h --shards=64 $(MIN_DEMAND_SRCS)
+	@touch $@
+
+$(LEMMYI_MIN_SRCS) build/lemmyi_min.h: build/lemmyi_min_s/.stamp
+	@test -f $@
+
+build/lemmyi_min_s/shard_%.o: build/lemmyi_min_s/shard_%.c build/lemmyi_min.h build/lemmyi_min_s/.stamp bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -I. -c $< -o $@
+
+build/lemmyi_min.o: $(LEMMYI_MIN_OBJS)
+	$(LD) -r $(LEMMYI_MIN_OBJS) -o $@
+
+build/lemmy0_driver_fast.o: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h
+	@mkdir -p build
+	$(CC) $(BOOTSTRAP_O0) -DLEM_FAST_DRIVER -DLEM_EXT_RT -DLEM_FAST_NO_GEN_HDR -I. -c bootstrap/lemmy0_driver.c -o $@
+
+build/lemmy0-fast: build/lemmy0_driver_fast.o build/lemmy0d_rt.o build/lemmyi_min.o
+	$(CC) $(LD_FAST) build/lemmy0_driver_fast.o build/lemmy0d_rt.o build/lemmyi_min.o -o $@
+
+# Preserve exact single-file generation rules for parallel-generation.sh
 build/lemmyi_gen.c: build/lemmy0d $(DEMAND_SRCS)
 	@mkdir -p build
 	./build/lemmy0d -o build/lemmyi_gen.c -h build/lemmyi_gen.h $(DEMAND_SRCS)
@@ -137,11 +187,26 @@ build/lemmyi_gen.c: build/lemmy0d $(DEMAND_SRCS)
 build/lemmyi_gen.h: build/lemmyi_gen.c
 	@test -f $@ || ./build/lemmy0d -o build/lemmyi_gen.c -h build/lemmyi_gen.h $(DEMAND_SRCS)
 
-build/lemmyi_gen.o: build/lemmyi_gen.c build/lemmyi_gen.h bootstrap/lemmy0d_rt.h
-	$(CC) $(CFLAGS) -I. -c build/lemmyi_gen.c -o build/lemmyi_gen.o
+# Sharded parallel compilation of all 110 demand files into build/lemmyi_gen.o
+LEMMYI_GEN_SRCS := $(foreach s,$(SHARDS_64),build/lemmyi_gen_s/shard_$(s).c)
+LEMMYI_GEN_OBJS := $(LEMMYI_GEN_SRCS:.c=.o)
 
-build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h
-	$(CC) $(CFLAGS) -I. bootstrap/lemmy0_driver.c build/lemmyi_gen.o -o build/lemmy0
+build/lemmyi_gen_s/.stamp: build/lemmy0d $(DEMAND_SRCS)
+	@mkdir -p build/lemmyi_gen_s
+	./build/lemmy0d -d build/lemmyi_gen_s -h build/lemmyi_gen_s/lemmyi_gen.h --shards=64 $(DEMAND_SRCS)
+	@touch $@
+
+$(LEMMYI_GEN_SRCS) build/lemmyi_gen_s/lemmyi_gen.h: build/lemmyi_gen_s/.stamp
+	@test -f $@
+
+build/lemmyi_gen_s/shard_%.o: build/lemmyi_gen_s/shard_%.c build/lemmyi_gen_s/lemmyi_gen.h build/lemmyi_gen_s/.stamp bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -I. -c $< -o $@
+
+build/lemmyi_gen.o: $(LEMMYI_GEN_OBJS)
+	$(LD) -r $(LEMMYI_GEN_OBJS) -o $@
+
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h build/lemmy0d_rt.o
+	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmyi_gen.o -o build/lemmy0
 
 build/lemmy2-lexer-library.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/lexer-library.lemmy1 build/lemmy1
 	cat bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/lexer-library.lemmy1 | ./build/lemmy1 > $@.tmp
@@ -151,13 +216,13 @@ build/lemmy2-lexer-library.c: build/lemmy2-lexer-library.core build/lemmy0
 	./build/lemmy0 $< -o $@
 
 build/lemmy0_native_lexer.o: bootstrap/lemmy0_native_lexer.c build/lemmy2-lexer-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
-	$(CC) $(CFLAGS) -I. -c bootstrap/lemmy0_native_lexer.c -o $@
+	$(CC) $(CFLAGS) -DLEM_FAST_MEM -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
-build/lemmy0-native: build/lemmy0 build/lemmy0_native_lexer.o
-	$(CC) $(CFLAGS) -DLEM_NATIVE_LEXER -I. bootstrap/lemmy0_driver.c build/lemmy0_native_lexer.o build/lemmyi_gen.o -o $@
+build/lemmy0-native: build/lemmy0 build/lemmy0_native_lexer.o build/lemmy0d_rt.o
+	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -DLEM_NATIVE_LEXER -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmy0_native_lexer.o build/lemmyi_gen.o -o $@
 
 build/lemmy0-native-quick: bootstrap/check/native-core-budget.c bootstrap/check/cpu-budget.h build/lemmy0-native
-	$(CC) $(CFLAGS) -I. bootstrap/check/native-core-budget.c build/lemmy0_native_lexer.o build/lemmyi_gen.o -o $@
+	$(CC) $(CFLAGS) $(LD_FAST) -I. bootstrap/check/native-core-budget.c build/lemmy0_native_lexer.o build/lemmyi_gen.o -o $@
 
 FRONTEND_SRCS := bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/terminals.lemmy1 bootstrap/lemmy2/continuations.lemmy1 bootstrap/lemmy2/parser.lemmy1 bootstrap/lemmy2/grammar.lemmy1 bootstrap/lemmy2/lexer-library.lemmy1
 
@@ -169,13 +234,13 @@ build/lemmy2-frontend-library.c: build/lemmy2-frontend-library.core build/lemmy0
 	./build/lemmy0-native $< -o $@
 
 build/lemmy0_native_frontend.o: bootstrap/lemmy0_native_lexer.c build/lemmy2-frontend-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
-	$(CC) $(CFLAGS) -DLEM_NATIVE_FRONTEND -I. -c bootstrap/lemmy0_native_lexer.c -o $@
+	$(CC) $(CFLAGS) -DLEM_FAST_MEM -DLEM_NATIVE_FRONTEND -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
-build/lemmy0-front: build/lemmy0-native build/lemmy0_native_frontend.o
-	$(CC) $(CFLAGS) -DLEM_NATIVE_LEXER -DLEM_NATIVE_FRONTEND -I. bootstrap/lemmy0_driver.c build/lemmy0_native_frontend.o build/lemmyi_gen.o -o $@
+build/lemmy0-front: build/lemmy0-native build/lemmy0_native_frontend.o build/lemmy0d_rt.o
+	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -DLEM_NATIVE_LEXER -DLEM_NATIVE_FRONTEND -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmy0_native_frontend.o build/lemmyi_gen.o -o $@
 
 build/lemmy0-front-quick: bootstrap/check/frontend-core-budget.c bootstrap/check/cpu-budget.h build/lemmy0-front
-	$(CC) $(CFLAGS) -I. bootstrap/check/frontend-core-budget.c build/lemmy0_native_frontend.o build/lemmyi_gen.o -o $@
+	$(CC) $(CFLAGS) $(LD_FAST) -I. bootstrap/check/frontend-core-budget.c build/lemmy0_native_frontend.o build/lemmyi_gen.o -o $@
 
 CORE_ASSEMBLY_SRCS := bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/reader.lemmy1 bootstrap/lemmy2/tokens.lemmy1 bootstrap/lemmy2/types.lemmy1 bootstrap/lemmy2/initializers.lemmy1 bootstrap/lemmy2/control.lemmy1 bootstrap/lemmy2/instruction-tables.lemmy1 bootstrap/lemmy2/instructions.lemmy1 bootstrap/lemmy2/declarations.lemmy1 bootstrap/lemmy2/headers.lemmy1 bootstrap/lemmy2/lines.lemmy1 bootstrap/lemmy2/bodies.lemmy1 bootstrap/lemmy2/arch-expressions.lemmy1 bootstrap/lemmy2/programs.lemmy1 bootstrap/lemmy2/continuations.lemmy1 bootstrap/lemmy2/core-source.lemmy1
 
@@ -187,19 +252,36 @@ build/lemmy2-core-library.c: build/lemmy2-core-library.core build/lemmy0-front
 	./build/lemmy0-front $< -o $@
 
 build/lemmy0_native_core.o: bootstrap/lemmy0_native_core.h bootstrap/lemmy0_native_lexer.c build/lemmy2-core-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
-	$(CC) $(CFLAGS) -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. -c bootstrap/lemmy0_native_lexer.c -o $@
+	$(CC) $(CFLAGS) -DLEM_FAST_MEM -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
-build/lemmy0-tables: build/lemmy0-front build/lemmy0_native_core.o
-	$(CC) $(CFLAGS) -DLEM_NATIVE_LEXER -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. bootstrap/lemmy0_driver.c build/lemmy0_native_core.o build/lemmyi_gen.o -o $@
+build/lemmy0-tables: build/lemmy0-front build/lemmy0_native_core.o build/lemmy0d_rt.o
+	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -DLEM_NATIVE_LEXER -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmy0_native_core.o build/lemmyi_gen.o -o $@
 
 build/lemmy0-tables-quick: bootstrap/check/frontend-core-budget.c bootstrap/check/cpu-budget.h build/lemmy0-tables
-	$(CC) $(CFLAGS) -DLEM_CORE_TABLES -I. bootstrap/check/frontend-core-budget.c build/lemmy0_native_core.o build/lemmyi_gen.o -o $@
+	$(CC) $(CFLAGS) $(LD_FAST) -DLEM_CORE_TABLES -I. bootstrap/check/frontend-core-budget.c build/lemmy0_native_core.o build/lemmyi_gen.o -o $@
 
 build/lemmy1.c: bootstrap/lemmy1.core build/lemmy0
 	./build/lemmy0 bootstrap/lemmy1.core -o $@
 
-build/lemmy1: build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
-	$(CC) $(CFLAGS) -DLEM_STDIO -I. build/lemmy1.c build/lemmyi_gen.o -o $@
+LEMMY1_SHARD_SRCS := build/lemmy1_s/rt.c $(foreach s,$(SHARDS_16),build/lemmy1_s/shard_$(s).c)
+LEMMY1_SHARD_OBJS := $(LEMMY1_SHARD_SRCS:.c=.o)
+
+build/lemmy1_s/.stamp: bootstrap/lemmy1.core build/lemmy0-fast
+	@mkdir -p build/lemmy1_s
+	./build/lemmy0-fast bootstrap/lemmy1.core -d build/lemmy1_s --shards=16
+	@touch $@
+
+$(LEMMY1_SHARD_SRCS) build/lemmy1_s/common.h: build/lemmy1_s/.stamp
+	@test -f $@
+
+build/lemmy1_s/rt.o: build/lemmy1_s/rt.c build/lemmy1_s/common.h build/lemmy1_s/.stamp build/lemmyi_min.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -DLEM_STDIO -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmy1_s -c $< -o $@
+
+build/lemmy1_s/shard_%.o: build/lemmy1_s/shard_%.c build/lemmy1_s/common.h build/lemmy1_s/.stamp bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -DLEM_STDIO -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmy1_s -c $< -o $@
+
+build/lemmy1: $(LEMMY1_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o
+	$(CC) $(LD_FAST) $(LEMMY1_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o -o $@
 
 build/lemmy1-quick: bootstrap/check/lowering-budget.c bootstrap/check/cpu-budget.h build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lowering-budget.c build/lemmyi_gen.o -o $@
@@ -568,8 +650,25 @@ build/lemmy2.core: $(LEMMY2_SRCS) build/lemmy1
 build/lemmy2.c: build/lemmy2.core build/lemmy0-tables
 	./build/lemmy0-tables $< -o $@
 
-build/lemmy2: build/lemmy2.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
-	$(CC) $(CFLAGS) -DLEM_FS -I. build/lemmy2.c build/lemmyi_gen.o -o $@
+LEMMY2_SHARD_SRCS := build/lemmy2_s/rt.c $(foreach s,$(SHARDS_48),build/lemmy2_s/shard_$(s).c)
+LEMMY2_SHARD_OBJS := $(LEMMY2_SHARD_SRCS:.c=.o)
+
+build/lemmy2_s/.stamp: build/lemmy2.core build/lemmy0-fast
+	@mkdir -p build/lemmy2_s
+	./build/lemmy0-fast build/lemmy2.core -d build/lemmy2_s --shards=48
+	@touch $@
+
+$(LEMMY2_SHARD_SRCS) build/lemmy2_s/common.h: build/lemmy2_s/.stamp
+	@test -f $@
+
+build/lemmy2_s/rt.o: build/lemmy2_s/rt.c build/lemmy2_s/common.h build/lemmy2_s/.stamp build/lemmyi_min.h bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmy2_s -c $< -o $@
+
+build/lemmy2_s/shard_%.o: build/lemmy2_s/shard_%.c build/lemmy2_s/common.h build/lemmy2_s/.stamp bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmy2_s -c $< -o $@
+
+build/lemmy2: $(LEMMY2_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o
+	$(CC) $(LD_FAST) $(LEMMY2_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o -o $@
 
 LEMMYK_SRCS := \
 	lemmyc/evidence.lemmy \
@@ -616,8 +715,25 @@ build/lemmyk1.core: $(LEMMYK_SRCS) build/lemmy2
 build/lemmyk1.c: build/lemmyk1.core build/lemmy0-tables
 	./build/lemmy0-tables $< -o $@
 
-build/lemmyk1: build/lemmyk1.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
-	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -I. build/lemmyk1.c build/lemmyi_gen.o -o $@
+LEMMYK1_SHARD_SRCS := build/lemmyk1_s/rt.c $(foreach s,$(SHARDS_48),build/lemmyk1_s/shard_$(s).c)
+LEMMYK1_SHARD_OBJS := $(LEMMYK1_SHARD_SRCS:.c=.o)
+
+build/lemmyk1_s/.stamp: build/lemmyk1.core build/lemmy0-fast
+	@mkdir -p build/lemmyk1_s
+	./build/lemmy0-fast build/lemmyk1.core -d build/lemmyk1_s --shards=48
+	@touch $@
+
+$(LEMMYK1_SHARD_SRCS) build/lemmyk1_s/common.h: build/lemmyk1_s/.stamp
+	@test -f $@
+
+build/lemmyk1_s/rt.o: build/lemmyk1_s/rt.c build/lemmyk1_s/common.h build/lemmyk1_s/.stamp build/lemmyi_min.h bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmyk1_s -c $< -o $@
+
+build/lemmyk1_s/shard_%.o: build/lemmyk1_s/shard_%.c build/lemmyk1_s/common.h build/lemmyk1_s/.stamp bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0d_rt.h
+	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmyk1_s -c $< -o $@
+
+build/lemmyk1: $(LEMMYK1_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o
+	$(CC) $(LD_FAST) $(LEMMYK1_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o -o $@
 
 build/lemmyc1.core: $(LEMMYC_SRCS) build/lemmy2
 	./build/lemmy2 lemmyc/main.lemmy -o $@.tmp
@@ -626,8 +742,25 @@ build/lemmyc1.core: $(LEMMYC_SRCS) build/lemmy2
 build/lemmyc1.c: build/lemmyc1.core build/lemmy0-tables
 	./build/lemmy0-tables $< -o $@
 
-build/lemmyc1: build/lemmyc1.c bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o build/lemmyi_gen.h
-	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -I. build/lemmyc1.c build/lemmyi_gen.o -o $@
+LEMMYC1_SHARD_SRCS := build/lemmyc1_s/rt.c $(foreach s,$(SHARDS_96),build/lemmyc1_s/shard_$(s).c)
+LEMMYC1_SHARD_OBJS := $(LEMMYC1_SHARD_SRCS:.c=.o)
+
+build/lemmyc1_s/.stamp: build/lemmyc1.core build/lemmy0-fast
+	@mkdir -p build/lemmyc1_s
+	./build/lemmy0-fast build/lemmyc1.core -d build/lemmyc1_s --shards=96
+	@touch $@
+
+$(LEMMYC1_SHARD_SRCS) build/lemmyc1_s/common.h: build/lemmyc1_s/.stamp
+	@test -f $@
+
+build/lemmyc1_s/rt.o: build/lemmyc1_s/rt.c build/lemmyc1_s/common.h build/lemmyc1_s/.stamp build/lemmyi_min.h bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
+	$(CC) $(BOOTSTRAP_O1) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmyc1_s -c $< -o $@
+
+build/lemmyc1_s/shard_%.o: build/lemmyc1_s/shard_%.c build/lemmyc1_s/common.h build/lemmyc1_s/.stamp bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0d_rt.h
+	$(CC) $(STAGE3_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT -DLEM_CORE_HDR=\"build/lemmyi_min.h\" -I. -Ibuild/lemmyc1_s -c $< -o $@
+
+build/lemmyc1: $(LEMMYC1_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o
+	$(CC) $(LD_FAST) $(LEMMYC1_SHARD_OBJS) build/lemmy0d_rt.o build/lemmyi_min.o -o $@
 
 # Stage 4: native x86_64 ELF64 compilation via Stage-3 lemmyc1 (zero C99).
 # Identical .o basenames under build/stage4/ and build/stage5/ keep ld STT_FILE deterministic.
