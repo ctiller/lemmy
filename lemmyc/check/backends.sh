@@ -1160,17 +1160,47 @@ def chk_large_fn_stress_prog() → IrModule {
     params := [Param { name := "%fin", ty := CoreType.I64 }],
     cold := false,
     instrs := [
-      Instr.ICmp("%ok", CmpPred.Eq, CoreType.I64, Operand.Local("%fin"), Operand.Lit(CoreType.I64, Val.Bits(64, 1000))),
+      ; Verify O(n) ir_encode_zero on [4096 x i8] and [2 x Struct(I8, I64)] globals
+      Instr.Addr("%bp", "@big_ro_str"),
+      Instr.ElemPtr("%bp_last", CoreType.Array(4096, CoreType.I8), Operand.Local("%bp"), Operand.Lit(CoreType.I64, Val.Bits(64, 4095))),
+      Instr.Load("%b_last", CoreType.I8, Operand.Local("%bp_last"), 1),
+      Instr.ICmp("%ok_b", CmpPred.Eq, CoreType.I8, Operand.Local("%b_last"), Operand.Lit(CoreType.I8, Val.Bits(8, 252))),
+      Instr.Addr("%pp", "@padded_arr"),
+      Instr.ElemPtr("%pe1", CoreType.Array(2, CoreType.Struct([FieldType { ty := CoreType.I8, align_override := 0 }, FieldType { ty := CoreType.I64, align_override := 0 }])), Operand.Local("%pp"), Operand.Lit(CoreType.I64, Val.Bits(64, 1))),
+      Instr.FieldPtr("%pf1", CoreType.Struct([FieldType { ty := CoreType.I8, align_override := 0 }, FieldType { ty := CoreType.I64, align_override := 0 }]), Operand.Local("%pe1"), 1),
+      Instr.Load("%pv1", CoreType.I64, Operand.Local("%pf1"), 8),
+      Instr.ICmp("%ok_p", CmpPred.Eq, CoreType.I64, Operand.Local("%pv1"), Operand.Lit(CoreType.I64, Val.Bits(64, 200))),
+      Instr.ICmp("%ok_f", CmpPred.Eq, CoreType.I64, Operand.Local("%fin"), Operand.Lit(CoreType.I64, Val.Bits(64, 1000))),
+      Instr.IntBin("%ok_bp", IntBinOp.And, CoreType.I1, Operand.Local("%ok_b"), Operand.Local("%ok_p")),
+      Instr.IntBin("%ok", IntBinOp.And, CoreType.I1, Operand.Local("%ok_f"), Operand.Local("%ok_bp")),
       Instr.Select("%ec", CoreType.I1, Operand.Local("%ok"), CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 42)), Operand.Lit(CoreType.I32, Val.Bits(32, 99)))
     ],
     term := Term.Ret([Operand.Local("%ec")])
   }]
+  var big_vs : List[Val] = []
+  for j in 0..4096 {
+    big_vs = big_vs ++ [Val.Bits(8, (j * 7 + 3) mod 256)]
+  }
+  let g_big = GlobalDecl {
+    name := "@big_ro_str", ty := CoreType.Array(4096, CoreType.I8),
+    writable := false, align_opt := 1, init_val := Val.Agg(big_vs), sym_refs := []
+  }
+  let sty = CoreType.Struct([FieldType { ty := CoreType.I8, align_override := 0 }, FieldType { ty := CoreType.I64, align_override := 0 }])
+  let g_pad = GlobalDecl {
+    name := "@padded_arr", ty := CoreType.Array(2, sty),
+    writable := false, align_opt := 8,
+    init_val := Val.Agg([
+      Val.Agg([Val.Bits(8, 1), Val.Bits(64, 100)]),
+      Val.Agg([Val.Bits(8, 2), Val.Bits(64, 200)])
+    ]),
+    sym_refs := []
+  }
   let fn_main = FnDecl {
     name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
     inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
     blocks := blks
   }
-  make_ir_module(CoreProgram { globals := [], fns := [fn_main], externs := [], arch_defs := [] })
+  make_ir_module(CoreProgram { globals := [g_big, g_pad], fns := [fn_main], externs := [], arch_defs := [] })
 }
 
 def chk_emit_x86_large() → CompileResult {

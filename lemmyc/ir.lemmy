@@ -834,7 +834,10 @@ def ir_u32_le(v : Nat) → List[Nat] {
 def ir_u64_le(v : Nat) → List[Nat] {
   let lo = v mod 4294967296
   let hi = (v / 4294967296) mod 4294967296
-  ir_u32_le(lo) ++ ir_u32_le(hi)
+  [
+    lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256,
+    hi mod 256, (hi / 256) mod 256, (hi / 65536) mod 256, (hi / 16777216) mod 256
+  ]
 }
 
 def ir_i32_le(z : Int) → List[Nat] {
@@ -856,9 +859,15 @@ def ir_nat_of_le_bytes(bs : List[Nat]) → Nat {
 }
 
 def ir_zero_bytes(n : Nat) → List[Nat] {
+  if n == 0 { return [] }
   var out : List[Nat] = []
-  for _ in 0..n {
-    out = out ++ [0]
+  var chunk : List[Nat] = [0]
+  var rem : Nat = n
+  for _ in 0..64 {
+    if rem == 0 { return out }
+    if (rem mod 2) == 1 { out = out ++ chunk }
+    rem = rem / 2
+    if rem > 0 { chunk = chunk ++ chunk }
   }
   return out
 }
@@ -866,15 +875,10 @@ def ir_zero_bytes(n : Nat) → List[Nat] {
 def ir_splice_bytes(base : List[Nat], off : Nat, patch : List[Nat]) → List[Nat] {
   let n = base.length
   let plen = patch.length
-  var out : List[Nat] = []
-  for i in 0..n {
-    if i ≥ off ∧ i < off + plen {
-      out = out ++ [patch[i - off] mod 256]
-    } else {
-      out = out ++ [base[i] mod 256]
-    }
-  }
-  return out
+  if plen == 0 ∨ off ≥ n { return base }
+  let take = ir_min_nat(plen, n - off)
+  let p = patch.slice(0, take).map(fun (b : Nat) ⇒ b mod 256)
+  base.slice(0, off) ++ p ++ base.slice(off + take, n)
 }
 
 def ir_type_rank_fields(fs : List[FieldType]) → Nat
@@ -1138,12 +1142,20 @@ def ir_encode_zero(w : Nat, ty : CoreType, v : Val) → List[Nat]
       return buf
     (CoreType.Struct(fs), Val.Agg(es)) ⇒
       let offs = ir_struct_field_offsets(w, fs)
-      var buf = ir_zero_bytes(sz)
+      var buf : List[Nat] = []
       for i in 0..fs.length {
-        if i < es.length {
-          let fbs = ir_encode_zero(w, fs[i].ty, es[i])
-          buf = ir_splice_bytes(buf, offs[i], fbs)
+        let foff = offs[i]
+        if foff > buf.length {
+          buf = buf ++ ir_zero_bytes(foff - buf.length)
         }
+        if i < es.length {
+          buf = buf ++ ir_encode_zero(w, fs[i].ty, es[i])
+        } else {
+          buf = buf ++ ir_zero_bytes(ir_type_size(w, fs[i].ty))
+        }
+      }
+      if sz > buf.length {
+        buf = buf ++ ir_zero_bytes(sz - buf.length)
       }
       return buf
     (CoreType.PackedStruct(ts), Val.Agg(es)) ⇒
@@ -1157,15 +1169,42 @@ def ir_encode_zero(w : Nat, ty : CoreType, v : Val) → List[Nat]
       }
       return buf
     (CoreType.Array(n, e), Val.Agg(es)) ⇒
-      let st = ir_type_stride(w, e)
-      var buf = ir_zero_bytes(sz)
-      for i in 0..n {
-        if i < es.length {
-          let ebs = ir_encode_zero(w, e, es[i])
-          buf = ir_splice_bytes(buf, i * st, ebs)
-        }
+      let lim = ir_min_nat(n, es.length)
+      match ir_resolve_type(w, e) {
+        CoreType.I8 ⇒
+          ; Fast O(n) path for byte-array/string globals (zero recursion, zero splicing)
+          var chunks : List[List[Nat]] = []
+          var cur : List[Nat] = []
+          for i in 0..lim {
+            let bv = match es[i] {
+              Val.Bits(_, u) ⇒ u mod 256
+              _              ⇒ 0
+            }
+            cur = cur ++ [bv]
+            if cur.length ≥ 256 {
+              chunks = chunks ++ [cur]
+              cur = []
+            }
+          }
+          if cur.length > 0 { chunks = chunks ++ [cur] }
+          if n > lim { chunks = chunks ++ [ir_zero_bytes(n - lim)] }
+          var out : List[Nat] = []
+          for ch in chunks { out = out ++ ch }
+          return out
+        _ ⇒
+          let st = ir_type_stride(w, e)
+          let esz = ir_type_size(w, e)
+          let pad_len = if st > esz then st - esz else 0
+          let pad_bs = if pad_len > 0 then ir_zero_bytes(pad_len) else []
+          var buf : List[Nat] = []
+          for i in 0..lim {
+            buf = buf ++ ir_encode_zero(w, e, es[i])
+            if pad_len > 0 { buf = buf ++ pad_bs }
+          }
+          if n > lim { buf = buf ++ ir_zero_bytes((n - lim) * st) }
+          if sz > buf.length { buf = buf ++ ir_zero_bytes(sz - buf.length) }
+          return buf
       }
-      return buf
     _ ⇒ ir_zero_bytes(sz)
   }
 }

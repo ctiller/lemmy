@@ -55,7 +55,7 @@ type X86Fixup {
 type X86Buf {
   byte_chunks  : List[List[Nat]]
   byte_cur     : List[Nat]
-  byte_len     : Nat
+  chunks_len   : Nat
   reloc_chunks : List[List[ElfReloc]]
   reloc_cur    : List[ElfReloc]
   labels       : Map[String, Nat]
@@ -69,7 +69,7 @@ def x86_buf_new(base_off : Nat) → X86Buf {
   X86Buf {
     byte_chunks  := [],
     byte_cur     := [],
-    byte_len     := 0,
+    chunks_len   := 0,
     reloc_chunks := [],
     reloc_cur    := [],
     labels       := Map.empty[String, Nat],
@@ -80,6 +80,10 @@ def x86_buf_new(base_off : Nat) → X86Buf {
   }
 }
 
+def x86_cur_len(buf : X86Buf) → Nat {
+  buf.chunks_len + buf.byte_cur.length
+}
+
 def x86_fresh_lbl(mut buf : X86Buf, prefix : String) → String {
   let id = buf.label_seq
   buf.label_seq = id + 1
@@ -87,13 +91,13 @@ def x86_fresh_lbl(mut buf : X86Buf, prefix : String) → String {
 }
 
 def x86_bind_lbl(mut buf : X86Buf, lbl : String) → Unit {
-  buf.labels = Map.insert(buf.labels, lbl, buf.byte_len)
+  buf.labels = Map.insert(buf.labels, lbl, x86_cur_len(buf))
 }
 
 def x86_emit1(mut buf : X86Buf, b : Nat) → Unit {
   let next_cur = buf.byte_cur ++ [b mod 256]
-  buf.byte_len = buf.byte_len + 1
-  if next_cur.length ≥ 256 {
+  if next_cur.length ≥ 4096 {
+    buf.chunks_len = buf.chunks_len + next_cur.length
     buf.byte_chunks = buf.byte_chunks ++ [next_cur]
     buf.byte_cur = []
   } else {
@@ -104,8 +108,8 @@ def x86_emit1(mut buf : X86Buf, b : Nat) → Unit {
 def x86_emit_bs(mut buf : X86Buf, bs : List[Nat]) → Unit {
   if bs.length == 0 { return () }
   let next_cur = buf.byte_cur ++ bs
-  buf.byte_len = buf.byte_len + bs.length
-  if next_cur.length ≥ 256 {
+  if next_cur.length ≥ 4096 {
+    buf.chunks_len = buf.chunks_len + next_cur.length
     buf.byte_chunks = buf.byte_chunks ++ [next_cur]
     buf.byte_cur = []
   } else {
@@ -144,33 +148,102 @@ def x86_modrm(md : Nat, reg : Nat, rm : Nat) → Nat {
 def x86_emit_mem(mut buf : X86Buf, reg_code : Nat, base : Nat, disp : Int) → Unit {
   let b3 = base mod 8
   if disp == 0 ∧ b3 ≠ 5 {
-    x86_emit1(mut buf, x86_modrm(0, reg_code, base))
-    if b3 == 4 {
-      x86_emit1(mut buf, 36) ; SIB 0x24: [rsp/r12]
-    }
+    let m0 = x86_modrm(0, reg_code, base)
+    if b3 == 4 { x86_emit_bs(mut buf, [m0, 36]) } else { x86_emit1(mut buf, m0) }
   } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
-    x86_emit1(mut buf, x86_modrm(1, reg_code, base))
-    if b3 == 4 {
-      x86_emit1(mut buf, 36)
-    }
-    x86_emit1(mut buf, ir_emod(disp, 256))
+    let m1 = x86_modrm(1, reg_code, base)
+    let d8 = ir_emod(disp, 256)
+    if b3 == 4 { x86_emit_bs(mut buf, [m1, 36, d8]) } else { x86_emit_bs(mut buf, [m1, d8]) }
   } else {
-    x86_emit1(mut buf, x86_modrm(2, reg_code, base))
-    if b3 == 4 {
-      x86_emit1(mut buf, 36)
-    }
-    x86_emit_bs(mut buf, ir_i32_le(disp))
+    let m2 = x86_modrm(2, reg_code, base)
+    let du = ir_emod(disp, 4294967296)
+    let d0 = du mod 256
+    let d1 = (du / 256) mod 256
+    let d2 = (du / 65536) mod 256
+    let d3 = (du / 16777216) mod 256
+    if b3 == 4 { x86_emit_bs(mut buf, [m2, 36, d0, d1, d2, d3]) }
+    else { x86_emit_bs(mut buf, [m2, d0, d1, d2, d3]) }
+  }
+}
+
+; Fast single-emit helpers for 1/2/3-byte prefix + ModRM/SIB/disp memory operand
+def x86_emit_op1_mem(mut buf : X86Buf, b0 : Nat, reg_code : Nat, base : Nat, disp : Int) → Unit {
+  let b3 = base mod 8
+  if disp == 0 ∧ b3 ≠ 5 {
+    let m0 = x86_modrm(0, reg_code, base)
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, m0, 36]) }
+    else { x86_emit_bs(mut buf, [b0, m0]) }
+  } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
+    let m1 = x86_modrm(1, reg_code, base)
+    let d8 = ir_emod(disp, 256)
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, m1, 36, d8]) }
+    else { x86_emit_bs(mut buf, [b0, m1, d8]) }
+  } else {
+    let m2 = x86_modrm(2, reg_code, base)
+    let du = ir_emod(disp, 4294967296)
+    let d0 = du mod 256
+    let d1 = (du / 256) mod 256
+    let d2 = (du / 65536) mod 256
+    let d3 = (du / 16777216) mod 256
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, m2, 36, d0, d1, d2, d3]) }
+    else { x86_emit_bs(mut buf, [b0, m2, d0, d1, d2, d3]) }
+  }
+}
+
+def x86_emit_op2_mem(mut buf : X86Buf, b0 : Nat, b1 : Nat, reg_code : Nat, base : Nat, disp : Int) → Unit {
+  let b3 = base mod 8
+  if disp == 0 ∧ b3 ≠ 5 {
+    let m0 = x86_modrm(0, reg_code, base)
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, m0, 36]) }
+    else { x86_emit_bs(mut buf, [b0, b1, m0]) }
+  } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
+    let m1 = x86_modrm(1, reg_code, base)
+    let d8 = ir_emod(disp, 256)
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, m1, 36, d8]) }
+    else { x86_emit_bs(mut buf, [b0, b1, m1, d8]) }
+  } else {
+    let m2 = x86_modrm(2, reg_code, base)
+    let du = ir_emod(disp, 4294967296)
+    let d0 = du mod 256
+    let d1 = (du / 256) mod 256
+    let d2 = (du / 65536) mod 256
+    let d3 = (du / 16777216) mod 256
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, m2, 36, d0, d1, d2, d3]) }
+    else { x86_emit_bs(mut buf, [b0, b1, m2, d0, d1, d2, d3]) }
+  }
+}
+
+def x86_emit_op3_mem(mut buf : X86Buf, b0 : Nat, b1 : Nat, b2 : Nat, reg_code : Nat, base : Nat, disp : Int) → Unit {
+  let b3 = base mod 8
+  if disp == 0 ∧ b3 ≠ 5 {
+    let m0 = x86_modrm(0, reg_code, base)
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, b2, m0, 36]) }
+    else { x86_emit_bs(mut buf, [b0, b1, b2, m0]) }
+  } else if disp ≥ (0 - 128) ∧ disp ≤ 127 {
+    let m1 = x86_modrm(1, reg_code, base)
+    let d8 = ir_emod(disp, 256)
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, b2, m1, 36, d8]) }
+    else { x86_emit_bs(mut buf, [b0, b1, b2, m1, d8]) }
+  } else {
+    let m2 = x86_modrm(2, reg_code, base)
+    let du = ir_emod(disp, 4294967296)
+    let d0 = du mod 256
+    let d1 = (du / 256) mod 256
+    let d2 = (du / 65536) mod 256
+    let d3 = (du / 16777216) mod 256
+    if b3 == 4 { x86_emit_bs(mut buf, [b0, b1, b2, m2, 36, d0, d1, d2, d3]) }
+    else { x86_emit_bs(mut buf, [b0, b1, b2, m2, d0, d1, d2, d3]) }
   }
 }
 
 def x86_push(mut buf : X86Buf, r : Nat) → Unit {
-  if r ≥ 8 { x86_emit1(mut buf, 65) }
-  x86_emit1(mut buf, 80 + (r mod 8))
+  if r ≥ 8 { x86_emit_bs(mut buf, [65, 80 + (r mod 8)]) }
+  else { x86_emit1(mut buf, 80 + (r mod 8)) }
 }
 
 def x86_pop(mut buf : X86Buf, r : Nat) → Unit {
-  if r ≥ 8 { x86_emit1(mut buf, 65) }
-  x86_emit1(mut buf, 88 + (r mod 8))
+  if r ≥ 8 { x86_emit_bs(mut buf, [65, 88 + (r mod 8)]) }
+  else { x86_emit1(mut buf, 88 + (r mod 8)) }
 }
 
 def x86_leave(mut buf : X86Buf) → Unit { x86_emit1(mut buf, 201) }
@@ -186,9 +259,7 @@ def x86_rep_stosb(mut buf : X86Buf) → Unit { x86_emit_bs(mut buf, [243, 170]) 
 ; mov dst, src (64-bit)
 def x86_mov_rr(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
   if dst ≠ src {
-    x86_emit1(mut buf, x86_rex(true, src, 0, dst))
-    x86_emit1(mut buf, 137) ; 0x89 /r
-    x86_emit1(mut buf, x86_modrm(3, src, dst))
+    x86_emit_bs(mut buf, [x86_rex(true, src, 0, dst), 137, x86_modrm(3, src, dst)])
   }
 }
 
@@ -197,123 +268,123 @@ def x86_mov_r64_imm(mut buf : X86Buf, dst : Nat, imm : Nat) → Unit {
   let u = imm mod 18446744073709551616
   if u == 0 {
     ; xor r32, r32 (clears upper 32 bits too)
-    if dst ≥ 8 { x86_emit1(mut buf, x86_rex(false, dst, 0, dst)) }
-    x86_emit1(mut buf, 49)
-    x86_emit1(mut buf, x86_modrm(3, dst, dst))
+    let m = x86_modrm(3, dst, dst)
+    if dst ≥ 8 { x86_emit_bs(mut buf, [x86_rex(false, dst, 0, dst), 49, m]) }
+    else { x86_emit_bs(mut buf, [49, m]) }
   } else if u < 4294967296 {
     ; mov r32, imm32 (zero-extends to 64 bits)
-    if dst ≥ 8 { x86_emit1(mut buf, 65) }
-    x86_emit1(mut buf, 184 + (dst mod 8))
-    x86_emit_bs(mut buf, ir_u32_le(u))
+    let op = 184 + (dst mod 8)
+    let b0 = u mod 256
+    let b1 = (u / 256) mod 256
+    let b2 = (u / 65536) mod 256
+    let b3 = (u / 16777216) mod 256
+    if dst ≥ 8 { x86_emit_bs(mut buf, [65, op, b0, b1, b2, b3]) }
+    else { x86_emit_bs(mut buf, [op, b0, b1, b2, b3]) }
   } else {
-    x86_emit1(mut buf, x86_rex(true, 0, 0, dst))
-    x86_emit1(mut buf, 184 + (dst mod 8))
-    x86_emit_bs(mut buf, ir_u64_le(u))
+    let rex = x86_rex(true, 0, 0, dst)
+    let op = 184 + (dst mod 8)
+    let lo = u mod 4294967296
+    let hi = (u / 4294967296) mod 4294967296
+    x86_emit_bs(mut buf, [
+      rex, op,
+      lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256,
+      hi mod 256, (hi / 256) mod 256, (hi / 65536) mod 256, (hi / 16777216) mod 256
+    ])
   }
 }
 
 ; mov r64, [base + disp]
 def x86_mov_rm64(mut buf : X86Buf, dst : Nat, base : Nat, disp : Int) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, base))
-  x86_emit1(mut buf, 139) ; 0x8B /r
-  x86_emit_mem(mut buf, dst, base, disp)
+  x86_emit_op2_mem(mut buf, x86_rex(true, dst, 0, base), 139, dst, base, disp)
 }
 
 ; mov [base + disp], r64
 def x86_mov_mr64(mut buf : X86Buf, base : Nat, disp : Int, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, src, 0, base))
-  x86_emit1(mut buf, 137) ; 0x89 /r
-  x86_emit_mem(mut buf, src, base, disp)
+  x86_emit_op2_mem(mut buf, x86_rex(true, src, 0, base), 137, src, base, disp)
 }
 
 ; mov r32, [base + disp] (zero-extends to 64 bits)
 def x86_mov_rm32(mut buf : X86Buf, dst : Nat, base : Nat, disp : Int) → Unit {
-  if dst ≥ 8 ∨ base ≥ 8 { x86_emit1(mut buf, x86_rex(false, dst, 0, base)) }
-  x86_emit1(mut buf, 139)
-  x86_emit_mem(mut buf, dst, base, disp)
+  if dst ≥ 8 ∨ base ≥ 8 {
+    x86_emit_op2_mem(mut buf, x86_rex(false, dst, 0, base), 139, dst, base, disp)
+  } else {
+    x86_emit_op1_mem(mut buf, 139, dst, base, disp)
+  }
 }
 
 ; mov [base + disp], r32
 def x86_mov_mr32(mut buf : X86Buf, base : Nat, disp : Int, src : Nat) → Unit {
-  if src ≥ 8 ∨ base ≥ 8 { x86_emit1(mut buf, x86_rex(false, src, 0, base)) }
-  x86_emit1(mut buf, 137)
-  x86_emit_mem(mut buf, src, base, disp)
+  if src ≥ 8 ∨ base ≥ 8 {
+    x86_emit_op2_mem(mut buf, x86_rex(false, src, 0, base), 137, src, base, disp)
+  } else {
+    x86_emit_op1_mem(mut buf, 137, src, base, disp)
+  }
 }
 
 ; movzx r64, byte [base + disp]
 def x86_movzx_rm8(mut buf : X86Buf, dst : Nat, base : Nat, disp : Int) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, base))
-  x86_emit_bs(mut buf, [15, 182])
-  x86_emit_mem(mut buf, dst, base, disp)
+  x86_emit_op3_mem(mut buf, x86_rex(true, dst, 0, base), 15, 182, dst, base, disp)
 }
 
 ; movzx r64, word [base + disp]
 def x86_movzx_rm16(mut buf : X86Buf, dst : Nat, base : Nat, disp : Int) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, base))
-  x86_emit_bs(mut buf, [15, 183])
-  x86_emit_mem(mut buf, dst, base, disp)
+  x86_emit_op3_mem(mut buf, x86_rex(true, dst, 0, base), 15, 183, dst, base, disp)
 }
 
 ; mov byte [base + disp], r8
 def x86_mov_mr8(mut buf : X86Buf, base : Nat, disp : Int, src : Nat) → Unit {
-  if src ≥ 4 ∨ base ≥ 8 { x86_emit1(mut buf, x86_rex(false, src, 0, base)) }
-  x86_emit1(mut buf, 136) ; 0x88 /r
-  x86_emit_mem(mut buf, src, base, disp)
+  if src ≥ 4 ∨ base ≥ 8 {
+    x86_emit_op2_mem(mut buf, x86_rex(false, src, 0, base), 136, src, base, disp)
+  } else {
+    x86_emit_op1_mem(mut buf, 136, src, base, disp)
+  }
 }
 
 ; mov word [base + disp], r16
 def x86_mov_mr16(mut buf : X86Buf, base : Nat, disp : Int, src : Nat) → Unit {
-  x86_emit1(mut buf, 102) ; 0x66
-  if src ≥ 8 ∨ base ≥ 8 { x86_emit1(mut buf, x86_rex(false, src, 0, base)) }
-  x86_emit1(mut buf, 137)
-  x86_emit_mem(mut buf, src, base, disp)
+  if src ≥ 8 ∨ base ≥ 8 {
+    x86_emit_op3_mem(mut buf, 102, x86_rex(false, src, 0, base), 137, src, base, disp)
+  } else {
+    x86_emit_op2_mem(mut buf, 102, 137, src, base, disp)
+  }
 }
 
 ; movsx r64, r8 / r16 / r32
 def x86_movsx_r64_r8(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 190, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 190, x86_modrm(3, dst, src)])
 }
 
 def x86_movsx_r64_r16(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 191, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 191, x86_modrm(3, dst, src)])
 }
 
 def x86_movsx_r64_r32(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [99, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 99, x86_modrm(3, dst, src)])
 }
 
 def x86_movzx_r64_r8(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 182, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 182, x86_modrm(3, dst, src)])
 }
 
 def x86_movzx_r64_r16(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 183, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 183, x86_modrm(3, dst, src)])
 }
 
 def x86_mov_r32_r32(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  if dst ≥ 8 ∨ src ≥ 8 { x86_emit1(mut buf, x86_rex(false, src, 0, dst)) }
-  x86_emit_bs(mut buf, [137, x86_modrm(3, src, dst)])
+  let m = x86_modrm(3, src, dst)
+  if dst ≥ 8 ∨ src ≥ 8 { x86_emit_bs(mut buf, [x86_rex(false, src, 0, dst), 137, m]) }
+  else { x86_emit_bs(mut buf, [137, m]) }
 }
 
 ; lea r64, [base + disp]
 def x86_lea_rm(mut buf : X86Buf, dst : Nat, base : Nat, disp : Int) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, base))
-  x86_emit1(mut buf, 141) ; 0x8D /r
-  x86_emit_mem(mut buf, dst, base, disp)
+  x86_emit_op2_mem(mut buf, x86_rex(true, dst, 0, base), 141, dst, base, disp)
 }
 
 ; lea r64, [rip + sym] (PC32 for defined local/internal symbols)
 def x86_lea_rip_sym(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, 0))
-  x86_emit1(mut buf, 141)
-  x86_emit1(mut buf, x86_modrm(0, dst, 5))
-  let roff = buf.base_off + buf.byte_len
-  x86_emit_bs(mut buf, [0, 0, 0, 0])
+  let roff = buf.base_off + x86_cur_len(buf) + 3
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, 0), 141, x86_modrm(0, dst, 5), 0, 0, 0, 0])
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
     offset     := roff,
@@ -325,11 +396,8 @@ def x86_lea_rip_sym(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
 
 ; mov r64, [rip + sym@GOTPCREL] (PIE-safe for external C symbols)
 def x86_mov_rip_got(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, 0))
-  x86_emit1(mut buf, 139)
-  x86_emit1(mut buf, x86_modrm(0, dst, 5))
-  let roff = buf.base_off + buf.byte_len
-  x86_emit_bs(mut buf, [0, 0, 0, 0])
+  let roff = buf.base_off + x86_cur_len(buf) + 3
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, 0), 139, x86_modrm(0, dst, 5), 0, 0, 0, 0])
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
     offset     := roff,
@@ -341,22 +409,21 @@ def x86_mov_rip_got(mut buf : X86Buf, dst : Nat, sym : String) → Unit {
 
 ; Generic 64-bit ALU reg, reg (opcode: add=0x01, or=0x09, adc=0x11, sbb=0x19, and=0x21, sub=0x29, xor=0x31, cmp=0x39, test=0x85)
 def x86_alu64_rr(mut buf : X86Buf, op : Nat, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, src, 0, dst))
-  x86_emit1(mut buf, op)
-  x86_emit1(mut buf, x86_modrm(3, src, dst))
+  x86_emit_bs(mut buf, [x86_rex(true, src, 0, dst), op, x86_modrm(3, src, dst)])
 }
 
 ; Generic 64-bit ALU reg, imm32 (ext: add=0, or=1, adc=2, sbb=3, and=4, sub=5, xor=6, cmp=7)
 def x86_alu64_ri32(mut buf : X86Buf, ext : Nat, dst : Nat, imm : Int) → Unit {
-  x86_emit1(mut buf, x86_rex(true, 0, 0, dst))
+  let rex = x86_rex(true, 0, 0, dst)
+  let m = x86_modrm(3, ext, dst)
   if imm ≥ (0 - 128) ∧ imm ≤ 127 {
-    x86_emit1(mut buf, 131) ; 0x83 /ext ib
-    x86_emit1(mut buf, x86_modrm(3, ext, dst))
-    x86_emit1(mut buf, ir_emod(imm, 256))
+    x86_emit_bs(mut buf, [rex, 131, m, ir_emod(imm, 256)])
   } else {
-    x86_emit1(mut buf, 129) ; 0x81 /ext id
-    x86_emit1(mut buf, x86_modrm(3, ext, dst))
-    x86_emit_bs(mut buf, ir_i32_le(imm))
+    let iu = ir_emod(imm, 4294967296)
+    x86_emit_bs(mut buf, [
+      rex, 129, m,
+      iu mod 256, (iu / 256) mod 256, (iu / 65536) mod 256, (iu / 16777216) mod 256
+    ])
   }
 }
 
@@ -379,14 +446,12 @@ def x86_cmp_ri(mut buf : X86Buf, d : Nat, imm : Int) → Unit { x86_alu64_ri32(m
 
 ; imul dst, src (64-bit: REX.W 0F AF /r)
 def x86_imul_rr(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 175, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 175, x86_modrm(3, dst, src)])
 }
 
 ; Unary F7 /ext (not=2, neg=3, mul=4, imul=5, div=6, idiv=7)
 def x86_un64_r(mut buf : X86Buf, ext : Nat, r : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, 0, 0, r))
-  x86_emit_bs(mut buf, [247, x86_modrm(3, ext, r)])
+  x86_emit_bs(mut buf, [x86_rex(true, 0, 0, r), 247, x86_modrm(3, ext, r)])
 }
 
 def x86_not_r(mut buf : X86Buf, r : Nat) → Unit  { x86_un64_r(mut buf, 2, r) }
@@ -398,8 +463,7 @@ def x86_idiv_r(mut buf : X86Buf, r : Nat) → Unit { x86_un64_r(mut buf, 7, r) }
 
 ; Shifts by CL (D3 /ext: shl=4, shr=5, sar=7)
 def x86_shift64_cl(mut buf : X86Buf, ext : Nat, dst : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, 0, 0, dst))
-  x86_emit_bs(mut buf, [211, x86_modrm(3, ext, dst)])
+  x86_emit_bs(mut buf, [x86_rex(true, 0, 0, dst), 211, x86_modrm(3, ext, dst)])
 }
 
 def x86_shl_cl(mut buf : X86Buf, d : Nat) → Unit { x86_shift64_cl(mut buf, 4, d) }
@@ -408,8 +472,7 @@ def x86_sar_cl(mut buf : X86Buf, d : Nat) → Unit { x86_shift64_cl(mut buf, 7, 
 
 ; Shifts by imm8 (C1 /ext ib)
 def x86_shift64_imm(mut buf : X86Buf, ext : Nat, dst : Nat, sh : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, 0, 0, dst))
-  x86_emit_bs(mut buf, [193, x86_modrm(3, ext, dst), sh mod 64])
+  x86_emit_bs(mut buf, [x86_rex(true, 0, 0, dst), 193, x86_modrm(3, ext, dst), sh mod 64])
 }
 
 def x86_shl_imm(mut buf : X86Buf, d : Nat, sh : Nat) → Unit { x86_shift64_imm(mut buf, 4, d, sh) }
@@ -418,74 +481,71 @@ def x86_sar_imm(mut buf : X86Buf, d : Nat, sh : Nat) → Unit { x86_shift64_imm(
 
 ; shld dst, src, cl (REX.W 0F A5 /r) / shrd dst, src, cl (REX.W 0F AD /r)
 def x86_shld_cl(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, src, 0, dst))
-  x86_emit_bs(mut buf, [15, 165, x86_modrm(3, src, dst)])
+  x86_emit_bs(mut buf, [x86_rex(true, src, 0, dst), 15, 165, x86_modrm(3, src, dst)])
 }
 
 def x86_shrd_cl(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, src, 0, dst))
-  x86_emit_bs(mut buf, [15, 173, x86_modrm(3, src, dst)])
+  x86_emit_bs(mut buf, [x86_rex(true, src, 0, dst), 15, 173, x86_modrm(3, src, dst)])
 }
 
 ; rcr r64, 1 (REX.W D1 /3)
 def x86_rcr1(mut buf : X86Buf, r : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, 0, 0, r))
-  x86_emit_bs(mut buf, [209, x86_modrm(3, 3, r)])
+  x86_emit_bs(mut buf, [x86_rex(true, 0, 0, r), 209, x86_modrm(3, 3, r)])
 }
 
 ; bsf / bsr (64-bit)
 def x86_bsf_rr(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 188, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 188, x86_modrm(3, dst, src)])
 }
 
 def x86_bsr_rr(mut buf : X86Buf, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 189, x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 189, x86_modrm(3, dst, src)])
 }
 
 def x86_bswap64(mut buf : X86Buf, r : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, 0, 0, r))
-  x86_emit_bs(mut buf, [15, 200 + (r mod 8)])
+  x86_emit_bs(mut buf, [x86_rex(true, 0, 0, r), 15, 200 + (r mod 8)])
 }
 
 def x86_bswap32(mut buf : X86Buf, r : Nat) → Unit {
-  if r ≥ 8 { x86_emit1(mut buf, 65) }
-  x86_emit_bs(mut buf, [15, 200 + (r mod 8)])
+  let op = 200 + (r mod 8)
+  if r ≥ 8 { x86_emit_bs(mut buf, [65, 15, op]) }
+  else { x86_emit_bs(mut buf, [15, op]) }
 }
 
 ; setcc r8 + zero-extend to r64
 def x86_setcc_r64(mut buf : X86Buf, cc : Nat, dst : Nat) → Unit {
-  if dst ≥ 4 { x86_emit1(mut buf, x86_rex(false, 0, 0, dst)) }
-  x86_emit_bs(mut buf, [15, 144 + (cc mod 16), x86_modrm(3, 0, dst)])
-  x86_movzx_r64_r8(mut buf, dst, dst)
+  let op = 144 + (cc mod 16)
+  let m_set = x86_modrm(3, 0, dst)
+  let rex_zx = x86_rex(true, dst, 0, dst)
+  let m_zx = x86_modrm(3, dst, dst)
+  if dst ≥ 4 {
+    x86_emit_bs(mut buf, [x86_rex(false, 0, 0, dst), 15, op, m_set, rex_zx, 15, 182, m_zx])
+  } else {
+    x86_emit_bs(mut buf, [15, op, m_set, rex_zx, 15, 182, m_zx])
+  }
 }
 
 ; cmovcc r64, r64
 def x86_cmovcc_rr(mut buf : X86Buf, cc : Nat, dst : Nat, src : Nat) → Unit {
-  x86_emit1(mut buf, x86_rex(true, dst, 0, src))
-  x86_emit_bs(mut buf, [15, 64 + (cc mod 16), x86_modrm(3, dst, src)])
+  x86_emit_bs(mut buf, [x86_rex(true, dst, 0, src), 15, 64 + (cc mod 16), x86_modrm(3, dst, src)])
 }
 
 ; Control flow: jmp / jcc to local label, call / jmp to ELF symbol, indirect call
 def x86_jmp_lbl(mut buf : X86Buf, lbl : String) → Unit {
-  x86_emit1(mut buf, 233) ; E9 rel32
-  let poff = buf.byte_len
-  x86_emit_bs(mut buf, [0, 0, 0, 0])
-  x86_add_fixup(mut buf, X86Fixup { patch_off := poff, next_ip := buf.byte_len, label := lbl })
+  let poff = x86_cur_len(buf) + 1
+  x86_emit_bs(mut buf, [233, 0, 0, 0, 0]) ; E9 rel32
+  x86_add_fixup(mut buf, X86Fixup { patch_off := poff, next_ip := poff + 4, label := lbl })
 }
 
 def x86_jcc_lbl(mut buf : X86Buf, cc : Nat, lbl : String) → Unit {
-  x86_emit_bs(mut buf, [15, 128 + (cc mod 16)]) ; 0F 8x rel32
-  let poff = buf.byte_len
-  x86_emit_bs(mut buf, [0, 0, 0, 0])
-  x86_add_fixup(mut buf, X86Fixup { patch_off := poff, next_ip := buf.byte_len, label := lbl })
+  let poff = x86_cur_len(buf) + 2
+  x86_emit_bs(mut buf, [15, 128 + (cc mod 16), 0, 0, 0, 0]) ; 0F 8x rel32
+  x86_add_fixup(mut buf, X86Fixup { patch_off := poff, next_ip := poff + 4, label := lbl })
 }
 
 def x86_call_sym(mut buf : X86Buf, sym : String) → Unit {
-  x86_emit1(mut buf, 232) ; E8 rel32
-  let roff = buf.base_off + buf.byte_len
-  x86_emit_bs(mut buf, [0, 0, 0, 0])
+  let roff = buf.base_off + x86_cur_len(buf) + 1
+  x86_emit_bs(mut buf, [232, 0, 0, 0, 0]) ; E8 rel32
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
     offset     := roff,
@@ -496,9 +556,8 @@ def x86_call_sym(mut buf : X86Buf, sym : String) → Unit {
 }
 
 def x86_jmp_sym(mut buf : X86Buf, sym : String) → Unit {
-  x86_emit1(mut buf, 233) ; E9 rel32
-  let roff = buf.base_off + buf.byte_len
-  x86_emit_bs(mut buf, [0, 0, 0, 0])
+  let roff = buf.base_off + x86_cur_len(buf) + 1
+  x86_emit_bs(mut buf, [233, 0, 0, 0, 0]) ; E9 rel32
   x86_add_reloc(mut buf, ElfReloc {
     section    := ElfSection.Text,
     offset     := roff,
@@ -509,8 +568,9 @@ def x86_jmp_sym(mut buf : X86Buf, sym : String) → Unit {
 }
 
 def x86_call_r(mut buf : X86Buf, r : Nat) → Unit {
-  if r ≥ 8 { x86_emit1(mut buf, 65) }
-  x86_emit_bs(mut buf, [255, x86_modrm(3, 2, r)])
+  let m = x86_modrm(3, 2, r)
+  if r ≥ 8 { x86_emit_bs(mut buf, [65, 255, m]) }
+  else { x86_emit_bs(mut buf, [255, m]) }
 }
 
 def x86_prefetch_m(mut buf : X86Buf, lvl : PrefetchLvl, base : Nat) → Unit {
@@ -652,10 +712,12 @@ def x86_cvtts2si_64(mut buf : X86Buf, is_f64 : Bool, r : Nat, xmm : Nat) → Uni
 
 def x86_finish_buf(buf : X86Buf) → Result[(List[Nat] × List[ElfReloc]), String] {
   let raw_bytes =
-    if buf.byte_cur.length > 0 then elf_concat_byte_chunks(buf.byte_chunks ++ [buf.byte_cur])
+    if buf.byte_chunks.length == 0 then buf.byte_cur
+    else if buf.byte_cur.length > 0 then elf_concat_byte_chunks(buf.byte_chunks ++ [buf.byte_cur])
     else elf_concat_byte_chunks(buf.byte_chunks)
   let all_relocs =
-    if buf.reloc_cur.length > 0 then elf_concat_reloc_chunks(buf.reloc_chunks ++ [buf.reloc_cur])
+    if buf.reloc_chunks.length == 0 then buf.reloc_cur
+    else if buf.reloc_cur.length > 0 then elf_concat_reloc_chunks(buf.reloc_chunks ++ [buf.reloc_cur])
     else elf_concat_reloc_chunks(buf.reloc_chunks)
   var all_fixups : List[X86Fixup] = []
   for fc in buf.fixup_chunks {
