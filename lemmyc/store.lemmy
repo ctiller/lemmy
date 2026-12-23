@@ -5902,6 +5902,61 @@ def store_render_pres(pres : PresRecord) → String {
   if had_nl then body ++ "\n" else body
 }
 
+; Synchronize `leading_ws` and `surface_src` text with updated `note_sites` (`;` <-> `;!`)
+; so `pres_hash` is idempotent across checkout -> re-ingest (e.g. `git checkout -` + `post-checkout`).
+def store_sync_pres_note_text(pr : PresRecord) → PresRecord {
+  if pr.note_sites.length == 0 { return pr }
+  let lws_bs = String.toBytes(pr.leading_ws)
+  let lws_ends_nl = lws_bs.length == 0 ∨ lws_bs[lws_bs.length - 1] == 10
+  if ¬lws_ends_nl { return pr }
+  var lws_nl_cnt : Nat = 0
+  for b in lws_bs {
+    if b == 10 { lws_nl_cnt = lws_nl_cnt + 1 }
+  }
+  let full = pr.leading_ws ++ pr.surface_src
+  let bs = String.toBytes(full)
+  let had_nl = bs.length > 0 ∧ bs[bs.length - 1] == 10
+  let work_bs = if had_nl then bs.slice(0, bs.length - 1) else bs
+  let lines = io_split_bytes(work_bs, 10)
+  if lws_nl_cnt > lines.length { return pr }
+  var note_by_line = Map.empty[Nat, PresNoteSite]
+  for ns in pr.note_sites {
+    note_by_line = Map.insert(note_by_line, ns.line_offset, ns)
+  }
+  var out_lines : List[String] = []
+  var changed = false
+  for idx in 0 .. lines.length {
+    let lbs = lines[idx]
+    match Map.lookup(note_by_line, idx) {
+      none ⇒ { out_lines = List.push(out_lines, String.fromBytes(lbs)) }
+      some(ns) ⇒ {
+        match store_find_note_semi_in_line(lbs) {
+          some(spos) ⇒ {
+            let prefix = String.fromBytes(lbs.slice(0, spos))
+            let orig_note = String.fromBytes(lbs.slice(spos, lbs.length))
+            let rendered_note = store_format_note(ns.state, ns.text)
+            if orig_note ≠ rendered_note {
+              changed = true
+              out_lines = List.push(out_lines, prefix ++ rendered_note)
+            } else {
+              out_lines = List.push(out_lines, String.fromBytes(lbs))
+            }
+          }
+          none ⇒ { out_lines = List.push(out_lines, String.fromBytes(lbs)) }
+        }
+      }
+    }
+  }
+  if ¬changed { return pr }
+  let new_lws =
+    if lws_nl_cnt == 0 then ""
+    else ast_str_join(out_lines.slice(0, lws_nl_cnt), "\n") ++ "\n"
+  let surf_lines = out_lines.slice(lws_nl_cnt, out_lines.length)
+  let surf_body = ast_str_join(surf_lines, "\n")
+  let new_surf = if had_nl then surf_body ++ "\n" else surf_body
+  { pr with leading_ws := new_lws, surface_src := new_surf }
+}
+
 ; ============================================================================
 ; 5. `.lemmy/manifest` Parser, Canonical Serializer, and Exact Diffing (§8.2)
 ; ============================================================================
@@ -8296,12 +8351,19 @@ def store_extract_item_notes_and_anchors(
       let raw = String.fromBytes(bs.slice(i, j))
       match store_parse_note_line(raw) {
         some((nst, ntxt)) ⇒ {
+          let init_rev = match nst {
+            NoteState.Current ⇒ cur_id_hash
+            NoteState.Due     ⇒
+              if cur_id_hash == "0000000000000000000000000000000000000000000000000000000000000000"
+              then "1111111111111111111111111111111111111111111111111111111111111111"
+              else "0000000000000000000000000000000000000000000000000000000000000000"
+          }
           notes = List.push(notes, PresNoteSite {
             site          := site_idx,
             line_offset   := line_idx,
             state         := nst,
             text          := ntxt,
-            reviewed_hash := cur_id_hash
+            reviewed_hash := init_rev
           })
           site_idx += 1
         }
@@ -9763,7 +9825,7 @@ def store_reconcile_commit_notes(
                         }
                       }
                       if any_changed {
-                        let p1 = { cur_pr with note_sites := upd_sites }
+                        let p1 = store_sync_pres_note_text({ cur_pr with note_sites := upd_sites })
                         cur_pr = { p1 with pres_hash := store_compute_pres_hash(p1) }
                         match store_save_pres(ops, root, cur_pr) {
                           Result.Err(e) ⇒ return Result.Err(e)
@@ -10409,7 +10471,7 @@ def store_ack_notes(
               reviewed_hash := rev_hex
             })
           }
-          let p1 = { pr with note_sites := upd_sites }
+          let p1 = store_sync_pres_note_text({ pr with note_sites := upd_sites })
           let p2 = { p1 with pres_hash := store_compute_pres_hash(p1) }
           match store_save_pres(ops, root, p2) {
             Result.Err(e) ⇒ return Result.Err(e)
