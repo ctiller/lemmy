@@ -25,25 +25,31 @@ interpreter.
 - **Evidence & Kernel**: `evidence.lemmy` (LMEV v1 codec + SHA-256 Merkle
   statement hashing), `kernel.lemmy` (independent CIC type checker), and
   `lemmyk_main.lemmy`.
+- **Native Coverage Fuzzer**: `fuzz.lemmy` (zero-dependency 64 KiB edge-coverage
+  mutation fuzzer using `MAP_SHARED` bitmaps, fork/alarm isolation, SHA-256
+  deduplication, and crash/timeout minimization) and `lemmyc/fuzz/` (targets
+  `demo`, `lemmyk`, `frontend`, `pipeline`, drivers, and curated seed corpora).
 
 ## CLI Usage
 
 ```sh
 ./build/lemmyc2 [options] <input.lemmy...> -o <out>
+./build/lemmyc2 --fuzz <target.lemmy> [fuzzer options]
 ```
 
 Key flags: `--target=x86_64|aarch64|spirv|wgsl`, `--standalone`,
-`--opt=O0|O1|O2`, `--ptr-width=32|64`, `--facts=proved|any`,
-`--trust=verified|mebro`, `--emit-core`, `--check-demands`, `--verify-evidence`,
-`--audit-tcb`, `--deny=unimplemented|sorry|checked|trap|fuzzed`.
+`--opt=O0|O1|O2`, `--jobs=N`, `--coverage`, `--fuzz`, `--ptr-width=32|64`,
+`--facts=proved|any`, `--trust=verified|mebro`, `--emit-core`,
+`--check-demands`, `--verify-evidence`, `--audit-tcb`,
+`--deny=unimplemented|sorry|checked|trap|fuzzed`.
 
 ## Bootstrap Targets (Stages 3–5)
 
 - `make lemmyk1 lemmyc1` / `make check-stage3`: Stage-3 binaries compiled from
-  `lemmyc/` via `build/lemmy2` → `build/lemmy0-tables` → C99 (`-DLEM_FS`).
+  `lemmyc/` via `build/lemmy2` → `build/lemmy0-fast` → sharded C99 (`-DLEM_FS`).
 - `make lemmyk2 lemmyc2 lemmyi2` (`make lemmyc`): Stage-4 native x86_64 ELF64
   binaries compiled directly by `build/lemmyc1 --target=x86_64 --standalone`
-  and linked with `ld -static` (zero C99).
+  and linked statically (`ld.lld` auto-detected, fallback `$(LD)`, zero C99).
 - `make lemmyk3 lemmyc3 lemmyi3`: Stage-5 native x86_64 ELF64 binaries
   recompiled by `build/lemmyc2`.
 - `make check-stage45`: Forced-knot gate verifying byte-for-byte identity
@@ -51,5 +57,13 @@ Key flags: `--target=x86_64|aarch64|spirv|wgsl`, `--standalone`,
   evidence checks, native `lemmyi3` execution alongside `lemmy0-tables`, all 4
   targets, `--emit-core`, `--audit-tcb`, DAG `include`, user `form`s,
   in-language `lower`, and `meets safe`.
+- `make check-fuzz`: Native coverage-guided fuzzer suite (deterministic corpus
+  replay, `target_demo` 6-byte magic-ladder crash + minimization, timeout
+  capture, `lemmyc --fuzz` CLI, `--in-process` mode, and live smoke fuzzing of
+  `lemmyk`, `frontend`, and `pipeline`).
+- `make fuzz-demo`, `make fuzz-lemmyk`, `make fuzz-frontend`,
+  `make fuzz-pipeline`: Run standalone native coverage-guided fuzzers (override
+  duration/flags via `FUZZ_ARGS="--time 30"`), saving discoveries under
+  `build/fuzz/<target>/`.
 - Component suites: `make check-lemmyc-kernel`, `make check-lemmyc-backends`,
   `make check-lemmyc-frontend`.

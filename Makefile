@@ -151,7 +151,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-stage3 check-stage45 clean
+.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
 
@@ -817,6 +817,29 @@ check-stage3: build/lemmyk1 build/lemmyc1 build/lemmy0-tables
 
 check-stage45: build/lemmyk2 build/lemmyc2 build/lemmyi2 build/lemmyk3 build/lemmyc3 build/lemmyi3 build/lemmy0-tables
 	CC="$(CC)" LD="$(STAGE4_LD)" sh bootstrap/check/stage45.sh
+
+FUZZ_ARGS ?= --time 10
+
+build/fuzz/fuzz_%: lemmyc/fuzz/run_%.lemmy lemmyc/fuzz/target_%.lemmy lemmyc/fuzz.lemmy build/lemmyc2
+	@mkdir -p build/fuzz
+	./build/lemmyc2 --target=x86_64 --standalone --coverage $< -o $@.o.tmp
+	mv $@.o.tmp $@.o
+	$(STAGE4_LD) -static $@.o -o $@
+
+check-fuzz: build/lemmyc2
+	LD="$(STAGE4_LD)" LEMMYC_BIN="./build/lemmyc2" sh lemmyc/check/fuzz.sh
+
+fuzz-demo: build/fuzz/fuzz_demo
+	./build/fuzz/fuzz_demo --corpus build/fuzz/demo/corpus --crashes build/fuzz/demo/crashes --stop-on-crash $(FUZZ_ARGS)
+
+fuzz-lemmyk: build/fuzz/fuzz_lemmyk
+	./build/fuzz/fuzz_lemmyk --corpus build/fuzz/lemmyk/corpus --crashes build/fuzz/lemmyk/crashes $(FUZZ_ARGS)
+
+fuzz-frontend: build/fuzz/fuzz_frontend
+	./build/fuzz/fuzz_frontend --corpus build/fuzz/frontend/corpus --crashes build/fuzz/frontend/crashes $(FUZZ_ARGS)
+
+fuzz-pipeline: build/fuzz/fuzz_pipeline
+	./build/fuzz/fuzz_pipeline --corpus build/fuzz/pipeline/corpus --crashes build/fuzz/pipeline/crashes $(FUZZ_ARGS)
 
 clean:
 	rm -rf build
