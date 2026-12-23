@@ -1,0 +1,1151 @@
+; Framed AF_UNIX stream IPC, lock/PID files, atomic filesystem helpers, and
+; safe zero-shell subprocess execution for `lemmyd` and `lemmy`.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations, zero include deps.
+
+; ============================================================================
+; 1. Protocol Constants and Core Data Types
+; ============================================================================
+
+def ipc_magic() → List[Nat] {
+  ; "LMD1"
+  [76, 77, 68, 49]
+}
+
+def ipc_max_frame_bytes() → Nat {
+  ; 16 MiB hard frame payload cap
+  16777216
+}
+
+def ipc_max_fields() → Nat {
+  ; Hard cap on args / kv entries per message
+  4096
+}
+
+def ipc_max_unix_path() → Nat {
+  ; Linux sockaddr_un.sun_path is 108 bytes including trailing NUL
+  107
+}
+
+type IpcRequest {
+  op   : String
+  args : List[String]
+  kv   : List[(String × String)]
+  body : List[Nat]
+}
+
+type IpcResponse {
+  ok        : Bool
+  exit_code : Int
+  stdout    : String
+  stderr    : String
+  kv        : List[(String × String)]
+  body      : List[Nat]
+}
+
+type IpcExecResult {
+  exit_code : Int
+  stdout    : String
+  stderr    : String
+}
+
+def ipc_ok_response(stdout : String) → IpcResponse {
+  IpcResponse {
+    ok        := true,
+    exit_code := 0,
+    stdout    := stdout,
+    stderr    := "",
+    kv        := [],
+    body      := []
+  }
+}
+
+def ipc_err_response(exit_code : Int, stderr : String) → IpcResponse {
+  let ec = if exit_code == 0 then 1 else exit_code
+  IpcResponse {
+    ok        := false,
+    exit_code := ec,
+    stdout    := "",
+    stderr    := stderr,
+    kv        := [],
+    body      := []
+  }
+}
+
+def ipc_kv_get(kv : List[(String × String)], key : String) → Option[String] {
+  for p in kv {
+    if p.1 == key {
+      return some(p.2)
+    }
+  }
+  none
+}
+
+def ipc_kv_set(kv : List[(String × String)], key : String, val : String) → List[(String × String)] {
+  var out : List[(String × String)] = []
+  var replaced = false
+  for p in kv {
+    if p.1 == key {
+      if ¬replaced {
+        out = out ++ [(key, val)]
+        replaced = true
+      }
+    } else {
+      out = out ++ [p]
+    }
+  }
+  if ¬replaced {
+    out = out ++ [(key, val)]
+  }
+  out
+}
+
+; ============================================================================
+; 2. Self-Contained Numeric & String Helpers
+; ============================================================================
+
+def ipc_nat_to_str(n : Nat) → String {
+  if n == 0 {
+    return "0"
+  }
+  var rev : List[Nat] = []
+  var v = n
+  for _ in 0..32 {
+    if v > 0 {
+      rev = rev ++ [48 + (v mod 10)]
+      v = v / 10
+    }
+  }
+  var out : List[Nat] = []
+  let len = rev.length
+  for i in 0..len {
+    out = out ++ [rev[len - 1 - i]]
+  }
+  String.fromBytes(out)
+}
+
+def ipc_int_to_str(v : Int) → String {
+  if v < 0 {
+    "-" ++ ipc_nat_to_str(Int.natAbs(0 - v))
+  } else {
+    ipc_nat_to_str(Int.natAbs(v))
+  }
+}
+
+def ipc_trim_ws_bytes(bs : List[Nat]) → List[Nat] {
+  let n = bs.length
+  var lo : Nat = 0
+  var lo_done = false
+  for i in 0..n {
+    if ¬lo_done {
+      let b = bs[i]
+      if b == 32 ∨ b == 9 ∨ b == 10 ∨ b == 13 {
+        lo = i + 1
+      } else {
+        lo_done = true
+      }
+    }
+  }
+  if lo ≥ n {
+    return []
+  }
+  var hi : Nat = n
+  var hi_done = false
+  for k in 0..(n - lo) {
+    if ¬hi_done {
+      let idx = n - 1 - k
+      let b = bs[idx]
+      if b == 32 ∨ b == 9 ∨ b == 10 ∨ b == 13 {
+        hi = idx
+      } else {
+        hi_done = true
+      }
+    }
+  }
+  if hi ≤ lo then [] else bs.slice(lo, hi)
+}
+
+def ipc_parse_pos_int(s : String) → Option[Int] {
+  let bs = ipc_trim_ws_bytes(String.toBytes(s))
+  if bs.length == 0 ∨ bs.length > 10 {
+    return none
+  }
+  var acc : Nat = 0
+  for b in bs {
+    if b < 48 ∨ b > 57 {
+      return none
+    }
+    acc = acc * 10 + (b - 48)
+  }
+  ; Strict signed 32-bit pid_t bound (prevents 32-bit truncation to kill(0)/kill(-1))
+  if acc == 0 ∨ acc > 2147483647 {
+    return none
+  }
+  some(Int.ofNat(acc))
+}
+
+def ipc_has_nul(s : String) → Bool {
+  let bs = String.toBytes(s)
+  for b in bs {
+    if b == 0 {
+      return true
+    }
+  }
+  false
+}
+
+def ipc_split_bytes(bs : List[Nat], sep : Nat) → List[List[Nat]] {
+  var parts : List[List[Nat]] = []
+  var start : Nat = 0
+  for i in 0..bs.length {
+    if bs[i] == sep {
+      parts = parts ++ [bs.slice(start, i)]
+      start = i + 1
+    }
+  }
+  parts = parts ++ [bs.slice(start, bs.length)]
+  parts
+}
+
+; ============================================================================
+; 3. Path Validation & Atomic Filesystem Helpers
+; ============================================================================
+
+def ipc_validate_unix_sock_path(path : String) → Result[String, String] {
+  let bs = String.toBytes(path)
+  if bs.length == 0 {
+    return Result.Err("empty unix socket path")
+  }
+  if bs.length > ipc_max_unix_path() {
+    return Result.Err("unix socket path exceeds 107-byte sun_path limit")
+  }
+  for b in bs {
+    if b == 0 {
+      return Result.Err("unix socket path contains NUL byte")
+    }
+  }
+  Result.Ok(path)
+}
+
+def ipc_validate_rel_path(path : String) → Result[String, String] {
+  let bs = String.toBytes(path)
+  if bs.length == 0 {
+    return Result.Err("empty relative path")
+  }
+  for b in bs {
+    if b == 0 {
+      return Result.Err("path contains NUL byte")
+    }
+  }
+  if bs[0] == 47 {
+    return Result.Err("absolute path rejected where relative path required: " ++ path)
+  }
+  let segs = ipc_split_bytes(bs, 47)
+  for seg in segs {
+    if seg == [46, 46] {
+      return Result.Err("path traversal ('..') rejected: " ++ path)
+    }
+  }
+  Result.Ok(path)
+}
+
+def ipc_mkdir_p(path : String) → Int {
+  let bs = String.toBytes(path)
+  if bs.length == 0 ∨ ipc_has_nul(path) {
+    return 0 - 22
+  }
+  if fs_is_dir(path) {
+    return 0
+  }
+  for i in 1..bs.length {
+    if bs[i] == 47 {
+      let sub = String.fromBytes(bs.slice(0, i))
+      if ¬fs_is_dir(sub) {
+        let rc = fs_mkdir(sub)
+        if rc < 0 ∧ ¬fs_is_dir(sub) {
+          return rc
+        }
+      }
+    }
+  }
+  let rc = fs_mkdir(path)
+  if rc == 0 ∨ fs_is_dir(path) then 0 else rc
+}
+
+def ipc_open_temp_excl(prefix : String, mode : Int) → Result[(String × Int), String] {
+  if prefix == "" ∨ ipc_has_nul(prefix) {
+    return Result.Err("invalid temp file prefix")
+  }
+  let pid_s = ipc_int_to_str(sys_getpid())
+  let ns0 = Host.clockNs()
+  for attempt in 0..64 {
+    let cand = prefix ++ "." ++ pid_s ++ "." ++ ipc_nat_to_str(ns0) ++ "." ++ ipc_nat_to_str(attempt)
+    let fd = fd_open_raw(cand, 3, mode)
+    if fd ≥ 0 {
+      return Result.Ok((cand, fd))
+    }
+    if fd ≠ (0 - 17) {
+      return Result.Err("failed to create exclusive temp file (" ++ ipc_int_to_str(fd) ++ "): " ++ cand)
+    }
+  }
+  Result.Err("exhausted O_EXCL temp file retries for: " ++ prefix)
+}
+
+def ipc_atomic_write_bytes(path : String, data : List[Nat]) → Result[Unit, String] {
+  if path == "" ∨ ipc_has_nul(path) {
+    return Result.Err("invalid target path for atomic write")
+  }
+  let (tmp, fd) = match ipc_open_temp_excl(path ++ ".tmp", 420) {
+    Result.Err(e) ⇒ return Result.Err(e)
+    Result.Ok(r)  ⇒ r
+  }
+  let wrote = fd_write_all(fd, data)
+  let cl = fd_close(fd)
+  if (¬wrote) ∨ cl < 0 {
+    let _ = fs_unlink(tmp)
+    return Result.Err("failed to write temp file for atomic write: " ++ tmp)
+  }
+  let rrc = fs_rename(tmp, path)
+  if rrc < 0 {
+    let _ = fs_unlink(tmp)
+    return Result.Err("atomic rename failed (" ++ ipc_int_to_str(rrc) ++ "): " ++ path)
+  }
+  Result.Ok(())
+}
+
+def ipc_atomic_write_text(path : String, text : String) → Result[Unit, String] {
+  if path == "" ∨ ipc_has_nul(path) {
+    return Result.Err("invalid target path for atomic write")
+  }
+  let (tmp, fd) = match ipc_open_temp_excl(path ++ ".tmp", 420) {
+    Result.Err(e) ⇒ return Result.Err(e)
+    Result.Ok(r)  ⇒ r
+  }
+  let wrote = fd_write_all_text(fd, text)
+  let cl = fd_close(fd)
+  if (¬wrote) ∨ cl < 0 {
+    let _ = fs_unlink(tmp)
+    return Result.Err("failed to write temp file for atomic write: " ++ tmp)
+  }
+  let rrc = fs_rename(tmp, path)
+  if rrc < 0 {
+    let _ = fs_unlink(tmp)
+    return Result.Err("atomic rename failed (" ++ ipc_int_to_str(rrc) ++ "): " ++ path)
+  }
+  Result.Ok(())
+}
+
+; ============================================================================
+; 4. Bounded Overflow-Safe Binary Request / Response Codec
+; ============================================================================
+
+def ipc_enc_u32(n : Nat) → List[Nat] {
+  let v = n mod 4294967296
+  [
+    v mod 256,
+    (v / 256) mod 256,
+    (v / 65536) mod 256,
+    (v / 16777216) mod 256
+  ]
+}
+
+def ipc_dec_u32(bs : List[Nat], pos : Nat) → Option[(Nat × Nat)] {
+  if pos > bs.length ∨ bs.length - pos < 4 {
+    return none
+  }
+  let b0 = bs[pos] mod 256
+  let b1 = bs[pos + 1] mod 256
+  let b2 = bs[pos + 2] mod 256
+  let b3 = bs[pos + 3] mod 256
+  let v = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+  some((v, pos + 4))
+}
+
+def ipc_enc_i32(v : Int) → List[Nat] {
+  let u : Nat =
+    if v ≥ 0 then Int.natAbs(v) mod 4294967296
+    else {
+      let m = Int.natAbs(0 - v) mod 4294967296
+      if m == 0 then 0 else 4294967296 - m
+    }
+  ipc_enc_u32(u)
+}
+
+def ipc_dec_i32(bs : List[Nat], pos : Nat) → Option[(Int × Nat)] {
+  match ipc_dec_u32(bs, pos) {
+    none ⇒ none
+    some((u, nxt)) ⇒ {
+      let iv : Int =
+        if u ≥ 2147483648 then Int.ofNat(u) - 4294967296
+        else Int.ofNat(u)
+      some((iv, nxt))
+    }
+  }
+}
+
+def ipc_enc_bytes(bs : List[Nat]) → List[Nat] {
+  ipc_enc_u32(bs.length) ++ bs
+}
+
+def ipc_enc_str(s : String) → List[Nat] {
+  ipc_enc_bytes(String.toBytes(s))
+}
+
+def ipc_dec_bytes(bs : List[Nat], pos : Nat, max_len : Nat) → Option[(List[Nat] × Nat)] {
+  match ipc_dec_u32(bs, pos) {
+    none ⇒ none
+    some((len, p1)) ⇒ {
+      if len > max_len ∨ len > bs.length - p1 {
+        return none
+      }
+      some((bs.slice(p1, p1 + len), p1 + len))
+    }
+  }
+}
+
+def ipc_dec_str(bs : List[Nat], pos : Nat, max_len : Nat) → Option[(String × Nat)] {
+  match ipc_dec_bytes(bs, pos, max_len) {
+    none ⇒ none
+    some((raw, p1)) ⇒ some((String.fromBytes(raw), p1))
+  }
+}
+
+def ipc_encode_request(req : IpcRequest) → Result[List[Nat], String] {
+  let op_bs = String.toBytes(req.op)
+  if op_bs.length == 0 ∨ op_bs.length > 256 {
+    return Result.Err("invalid request op length")
+  }
+  if req.args.length > ipc_max_fields() {
+    return Result.Err("request args exceed field cap")
+  }
+  if req.kv.length > ipc_max_fields() {
+    return Result.Err("request kv exceeds field cap")
+  }
+  let cap = ipc_max_frame_bytes()
+  if req.body.length > cap {
+    return Result.Err("request body exceeds frame cap")
+  }
+  var out : List[Nat] = [1] ++ ipc_enc_bytes(op_bs) ++ ipc_enc_u32(req.args.length)
+  for a in req.args {
+    let ab = String.toBytes(a)
+    if ab.length > cap ∨ out.length > cap ∨ cap - out.length < 4 ∨ cap - out.length - 4 < ab.length {
+      return Result.Err("encoded request exceeds frame cap")
+    }
+    out = out ++ ipc_enc_bytes(ab)
+  }
+  if out.length > cap ∨ cap - out.length < 4 {
+    return Result.Err("encoded request exceeds frame cap")
+  }
+  out = out ++ ipc_enc_u32(req.kv.length)
+  for p in req.kv {
+    let kb = String.toBytes(p.1)
+    let vb = String.toBytes(p.2)
+    if kb.length > cap ∨ vb.length > cap ∨ out.length > cap ∨ cap - out.length < 8 {
+      return Result.Err("encoded request exceeds frame cap")
+    }
+    let rem = cap - out.length - 8
+    if kb.length > rem ∨ vb.length > rem - kb.length {
+      return Result.Err("encoded request exceeds frame cap")
+    }
+    out = out ++ ipc_enc_bytes(kb) ++ ipc_enc_bytes(vb)
+  }
+  if out.length > cap ∨ cap - out.length < 4 ∨ req.body.length > cap - out.length - 4 {
+    return Result.Err("encoded request exceeds frame cap")
+  }
+  out = out ++ ipc_enc_bytes(req.body)
+  Result.Ok(out)
+}
+
+def ipc_decode_request(bs : List[Nat]) → Result[IpcRequest, String] {
+  let cap = ipc_max_frame_bytes()
+  if bs.length == 0 ∨ bs.length > cap {
+    return Result.Err("request payload empty or oversized")
+  }
+  if bs[0] ≠ 1 {
+    return Result.Err("invalid request message tag")
+  }
+  let (op, p1) = match ipc_dec_str(bs, 1, 256) {
+    none    ⇒ return Result.Err("malformed request op")
+    some(r) ⇒ r
+  }
+  if op == "" {
+    return Result.Err("empty request op")
+  }
+  let (nargs, p2) = match ipc_dec_u32(bs, p1) {
+    none    ⇒ return Result.Err("malformed request args count")
+    some(r) ⇒ r
+  }
+  if nargs > ipc_max_fields() {
+    return Result.Err("request args count exceeds field cap")
+  }
+  var pos = p2
+  var args : List[String] = []
+  for _ in 0..nargs {
+    match ipc_dec_str(bs, pos, cap) {
+      none ⇒ return Result.Err("malformed request arg")
+      some((a, nxt)) ⇒ {
+        args = args ++ [a]
+        pos = nxt
+      }
+    }
+  }
+  let (nkv, p3) = match ipc_dec_u32(bs, pos) {
+    none    ⇒ return Result.Err("malformed request kv count")
+    some(r) ⇒ r
+  }
+  if nkv > ipc_max_fields() {
+    return Result.Err("request kv count exceeds field cap")
+  }
+  pos = p3
+  var kv : List[(String × String)] = []
+  for _ in 0..nkv {
+    let (k, pk) = match ipc_dec_str(bs, pos, cap) {
+      none    ⇒ return Result.Err("malformed request kv key")
+      some(r) ⇒ r
+    }
+    let (v, pv) = match ipc_dec_str(bs, pk, cap) {
+      none    ⇒ return Result.Err("malformed request kv value")
+      some(r) ⇒ r
+    }
+    kv = kv ++ [(k, v)]
+    pos = pv
+  }
+  let (body, p4) = match ipc_dec_bytes(bs, pos, cap) {
+    none    ⇒ return Result.Err("malformed request body")
+    some(r) ⇒ r
+  }
+  if p4 ≠ bs.length {
+    return Result.Err("unexpected trailing bytes in request")
+  }
+  Result.Ok(IpcRequest {
+    op   := op,
+    args := args,
+    kv   := kv,
+    body := body
+  })
+}
+
+def ipc_encode_response(resp : IpcResponse) → Result[List[Nat], String] {
+  if resp.kv.length > ipc_max_fields() {
+    return Result.Err("response kv exceeds field cap")
+  }
+  let cap = ipc_max_frame_bytes()
+  let out_bs = String.toBytes(resp.stdout)
+  let err_bs = String.toBytes(resp.stderr)
+  if out_bs.length > cap ∨ err_bs.length > cap ∨ resp.body.length > cap {
+    return Result.Err("response field exceeds frame cap")
+  }
+  let ok_b : Nat = if resp.ok then 1 else 0
+  var out : List[Nat] = [2, ok_b] ++ ipc_enc_i32(resp.exit_code)
+  if out.length > cap ∨ cap - out.length < 8 {
+    return Result.Err("encoded response exceeds frame cap")
+  }
+  let rem0 = cap - out.length - 8
+  if out_bs.length > rem0 ∨ err_bs.length > rem0 - out_bs.length {
+    return Result.Err("encoded response exceeds frame cap")
+  }
+  out = out ++ ipc_enc_bytes(out_bs) ++ ipc_enc_bytes(err_bs)
+  if out.length > cap ∨ cap - out.length < 4 {
+    return Result.Err("encoded response exceeds frame cap")
+  }
+  out = out ++ ipc_enc_u32(resp.kv.length)
+  for p in resp.kv {
+    let kb = String.toBytes(p.1)
+    let vb = String.toBytes(p.2)
+    if kb.length > cap ∨ vb.length > cap ∨ out.length > cap ∨ cap - out.length < 8 {
+      return Result.Err("encoded response exceeds frame cap")
+    }
+    let rem = cap - out.length - 8
+    if kb.length > rem ∨ vb.length > rem - kb.length {
+      return Result.Err("encoded response exceeds frame cap")
+    }
+    out = out ++ ipc_enc_bytes(kb) ++ ipc_enc_bytes(vb)
+  }
+  if out.length > cap ∨ cap - out.length < 4 ∨ resp.body.length > cap - out.length - 4 {
+    return Result.Err("encoded response exceeds frame cap")
+  }
+  out = out ++ ipc_enc_bytes(resp.body)
+  Result.Ok(out)
+}
+
+def ipc_decode_response(bs : List[Nat]) → Result[IpcResponse, String] {
+  let cap = ipc_max_frame_bytes()
+  if bs.length < 6 ∨ bs.length > cap {
+    return Result.Err("response payload truncated or oversized")
+  }
+  if bs[0] ≠ 2 {
+    return Result.Err("invalid response message tag")
+  }
+  let ok_b = bs[1]
+  if ok_b ≠ 0 ∧ ok_b ≠ 1 {
+    return Result.Err("invalid response ok flag")
+  }
+  let (ec, p1) = match ipc_dec_i32(bs, 2) {
+    none    ⇒ return Result.Err("malformed response exit_code")
+    some(r) ⇒ r
+  }
+  let (stdout_s, p2) = match ipc_dec_str(bs, p1, cap) {
+    none    ⇒ return Result.Err("malformed response stdout")
+    some(r) ⇒ r
+  }
+  let (stderr_s, p3) = match ipc_dec_str(bs, p2, cap) {
+    none    ⇒ return Result.Err("malformed response stderr")
+    some(r) ⇒ r
+  }
+  let (nkv, p4) = match ipc_dec_u32(bs, p3) {
+    none    ⇒ return Result.Err("malformed response kv count")
+    some(r) ⇒ r
+  }
+  if nkv > ipc_max_fields() {
+    return Result.Err("response kv count exceeds field cap")
+  }
+  var pos = p4
+  var kv : List[(String × String)] = []
+  for _ in 0..nkv {
+    let (k, pk) = match ipc_dec_str(bs, pos, cap) {
+      none    ⇒ return Result.Err("malformed response kv key")
+      some(r) ⇒ r
+    }
+    let (v, pv) = match ipc_dec_str(bs, pk, cap) {
+      none    ⇒ return Result.Err("malformed response kv value")
+      some(r) ⇒ r
+    }
+    kv = kv ++ [(k, v)]
+    pos = pv
+  }
+  let (body, p5) = match ipc_dec_bytes(bs, pos, cap) {
+    none    ⇒ return Result.Err("malformed response body")
+    some(r) ⇒ r
+  }
+  if p5 ≠ bs.length {
+    return Result.Err("unexpected trailing bytes in response")
+  }
+  Result.Ok(IpcResponse {
+    ok        := ok_b == 1,
+    exit_code := ec,
+    stdout    := stdout_s,
+    stderr    := stderr_s,
+    kv        := kv,
+    body      := body
+  })
+}
+
+; ============================================================================
+; 5. Framed AF_UNIX Socket Transport Primitives
+; ============================================================================
+
+def ipc_server_listen(sock_path : String) → Result[Int, String] {
+  match ipc_validate_unix_sock_path(sock_path) {
+    Result.Err(msg) ⇒ return Result.Err(msg)
+    Result.Ok(_)    ⇒ { }
+  }
+  let lfd = sock_unix_listen(sock_path)
+  if lfd < 0 {
+    if lfd == (0 - 98) {
+      return Result.Err("unix socket already in use by live daemon or non-socket: " ++ sock_path)
+    }
+    return Result.Err("failed to listen on unix socket (" ++ ipc_int_to_str(lfd) ++ "): " ++ sock_path)
+  }
+  Result.Ok(lfd)
+}
+
+def ipc_server_accept(lfd : Int) → Result[Int, String] {
+  if lfd < 0 {
+    return Result.Err("invalid listening socket fd")
+  }
+  let cfd = sock_unix_accept(lfd)
+  if cfd < 0 {
+    return Result.Err("accept failed (" ++ ipc_int_to_str(cfd) ++ ")")
+  }
+  Result.Ok(cfd)
+}
+
+def ipc_server_close(lfd : Int, sock_path : String) → Unit {
+  if lfd ≥ 0 {
+    let _ = fd_close(lfd)
+    if sock_path ≠ "" {
+      let _ = fs_unlink(sock_path)
+    }
+  }
+  ()
+}
+
+def ipc_client_connect(sock_path : String) → Result[Int, String] {
+  match ipc_validate_unix_sock_path(sock_path) {
+    Result.Err(msg) ⇒ return Result.Err(msg)
+    Result.Ok(_)    ⇒ { }
+  }
+  let cfd = sock_unix_connect(sock_path)
+  if cfd < 0 {
+    return Result.Err("connect failed (" ++ ipc_int_to_str(cfd) ++ "): " ++ sock_path)
+  }
+  Result.Ok(cfd)
+}
+
+def ipc_close(fd : Int) → Int {
+  if fd < 0 then 0 else fd_close(fd)
+}
+
+def ipc_write_frame(fd : Int, payload : List[Nat]) → Result[Unit, String] {
+  if fd < 0 {
+    return Result.Err("invalid fd for frame write")
+  }
+  if payload.length > ipc_max_frame_bytes() {
+    return Result.Err("frame payload exceeds maximum size")
+  }
+  let hdr = ipc_magic() ++ ipc_enc_u32(payload.length)
+  if ¬fd_write_all(fd, hdr) {
+    return Result.Err("failed to write frame header")
+  }
+  if payload.length > 0 {
+    if ¬fd_write_all(fd, payload) {
+      return Result.Err("failed to write frame payload")
+    }
+  }
+  Result.Ok(())
+}
+
+def ipc_read_frame(fd : Int, max_bytes : Nat) → Result[List[Nat], String] {
+  if fd < 0 {
+    return Result.Err("invalid fd for frame read")
+  }
+  let hard = ipc_max_frame_bytes()
+  let cap = if max_bytes > hard then hard else max_bytes
+  let hdr = match fd_read_exact(fd, 8) {
+    none    ⇒ return Result.Err("eof or truncated frame header")
+    some(h) ⇒ h
+  }
+  let mag = ipc_magic()
+  if hdr.length ≠ 8 ∨ hdr[0] ≠ mag[0] ∨ hdr[1] ≠ mag[1] ∨ hdr[2] ≠ mag[2] ∨ hdr[3] ≠ mag[3] {
+    return Result.Err("invalid frame magic")
+  }
+  let plen = match ipc_dec_u32(hdr, 4) {
+    none         ⇒ return Result.Err("malformed frame length")
+    some((v, _)) ⇒ v
+  }
+  if plen > cap {
+    return Result.Err("frame exceeds maximum size")
+  }
+  if plen == 0 {
+    return Result.Ok([])
+  }
+  match fd_read_exact(fd, plen) {
+    none    ⇒ Result.Err("truncated frame payload")
+    some(p) ⇒ Result.Ok(p)
+  }
+}
+
+def ipc_write_msg(fd : Int, payload : List[Nat]) → Result[Unit, String] {
+  ipc_write_frame(fd, payload)
+}
+
+def ipc_read_msg(fd : Int) → Result[List[Nat], String] {
+  ipc_read_frame(fd, ipc_max_frame_bytes())
+}
+
+def ipc_write_request(fd : Int, req : IpcRequest) → Result[Unit, String] {
+  match ipc_encode_request(req) {
+    Result.Err(e)  ⇒ Result.Err(e)
+    Result.Ok(bs)  ⇒ ipc_write_frame(fd, bs)
+  }
+}
+
+def ipc_read_request(fd : Int) → Result[IpcRequest, String] {
+  match ipc_read_frame(fd, ipc_max_frame_bytes()) {
+    Result.Err(e) ⇒ Result.Err(e)
+    Result.Ok(bs) ⇒ ipc_decode_request(bs)
+  }
+}
+
+def ipc_write_response(fd : Int, resp : IpcResponse) → Result[Unit, String] {
+  match ipc_encode_response(resp) {
+    Result.Err(e) ⇒ Result.Err(e)
+    Result.Ok(bs) ⇒ ipc_write_frame(fd, bs)
+  }
+}
+
+def ipc_read_response(fd : Int) → Result[IpcResponse, String] {
+  match ipc_read_frame(fd, ipc_max_frame_bytes()) {
+    Result.Err(e) ⇒ Result.Err(e)
+    Result.Ok(bs) ⇒ ipc_decode_response(bs)
+  }
+}
+
+def ipc_client_call(sock_path : String, req : IpcRequest) → Result[IpcResponse, String] {
+  let fd = match ipc_client_connect(sock_path) {
+    Result.Err(e) ⇒ return Result.Err(e)
+    Result.Ok(f)  ⇒ f
+  }
+  match ipc_write_request(fd, req) {
+    Result.Err(e) ⇒ {
+      let _ = fd_close(fd)
+      return Result.Err(e)
+    }
+    Result.Ok(_) ⇒ { }
+  }
+  let res = ipc_read_response(fd)
+  let _ = fd_close(fd)
+  res
+}
+
+def ipc_wait_ready(sock_path : String, timeout_ms : Nat, poll_ms : Nat) → Result[Int, String] {
+  match ipc_validate_unix_sock_path(sock_path) {
+    Result.Err(msg) ⇒ return Result.Err(msg)
+    Result.Ok(_)    ⇒ { }
+  }
+  let step : Nat = if poll_ms == 0 then 10 else poll_ms
+  let max_iters : Nat = (timeout_ms / step) + 2
+  var elapsed : Nat = 0
+  for _ in 0..max_iters {
+    let cfd = sock_unix_connect(sock_path)
+    if cfd ≥ 0 {
+      return Result.Ok(cfd)
+    }
+    if elapsed ≥ timeout_ms {
+      return Result.Err("timed out waiting for daemon socket: " ++ sock_path)
+    }
+    let _ = sys_nanosleep_ms(Int.ofNat(step))
+    elapsed = elapsed + step
+  }
+  Result.Err("timed out waiting for daemon socket: " ++ sock_path)
+}
+
+; ============================================================================
+; 6. Lock / PID File Helpers
+; ============================================================================
+
+def ipc_pid_file_read(pid_path : String) → Option[Int] {
+  if pid_path == "" ∨ ipc_has_nul(pid_path) {
+    return none
+  }
+  match Fs.readFileText(pid_path) {
+    none      ⇒ none
+    some(txt) ⇒ ipc_parse_pos_int(txt)
+  }
+}
+
+def ipc_pid_is_alive(pid : Int) → Bool {
+  if pid ≤ 0 ∨ pid > 2147483647 {
+    return false
+  }
+  let rc = proc_kill(pid, 0)
+  ; 0 = alive (same uid), -1 (-EPERM) = alive (different uid)
+  rc == 0 ∨ rc == (0 - 1)
+}
+
+def ipc_lock_finish(fd : Int, pid : Int, lock_path : String, pid_path : String) → Result[Int, String] {
+  let body = ipc_int_to_str(pid) ++ "\n"
+  let wrote = fd_write_all_text(fd, body)
+  let cl = fd_close(fd)
+  if (¬wrote) ∨ cl < 0 {
+    let _ = fs_unlink(lock_path)
+    return Result.Err("failed to write daemon lockfile: " ++ lock_path)
+  }
+  if pid_path ≠ "" ∧ pid_path ≠ lock_path {
+    match ipc_atomic_write_text(pid_path, body) {
+      Result.Err(e) ⇒ {
+        let _ = fs_unlink(lock_path)
+        return Result.Err(e)
+      }
+      Result.Ok(_) ⇒ { }
+    }
+  }
+  Result.Ok(pid)
+}
+
+def ipc_lock_acquire(lock_path : String, pid_path : String) → Result[Int, String] {
+  if lock_path == "" ∨ ipc_has_nul(lock_path) {
+    return Result.Err("invalid daemon lockfile path")
+  }
+  if pid_path ≠ "" ∧ ipc_has_nul(pid_path) {
+    return Result.Err("invalid daemon pidfile path")
+  }
+  let my_pid = sys_getpid()
+  let fd0 = fd_open_raw(lock_path, 3, 420)
+  if fd0 ≥ 0 {
+    return ipc_lock_finish(fd0, my_pid, lock_path, pid_path)
+  }
+  if fd0 ≠ (0 - 17) {
+    return Result.Err("failed to create daemon lockfile (" ++ ipc_int_to_str(fd0) ++ "): " ++ lock_path)
+  }
+  ; Existing lockfile: check if holder PID is still alive (with brief retry for startup race)
+  var holder = ipc_pid_file_read(lock_path)
+  match holder {
+    none ⇒ {
+      let _ = sys_nanosleep_ms(20)
+      holder = ipc_pid_file_read(lock_path)
+    }
+    some(_) ⇒ { }
+  }
+  match holder {
+    none ⇒ {
+      if pid_path ≠ "" ∧ pid_path ≠ lock_path {
+        holder = ipc_pid_file_read(pid_path)
+      }
+    }
+    some(_) ⇒ { }
+  }
+  match holder {
+    some(opid) ⇒ {
+      if ipc_pid_is_alive(opid) {
+        return Result.Err("daemon already running with pid " ++ ipc_int_to_str(opid))
+      }
+    }
+    none ⇒ { }
+  }
+  ; Stale lockfile from crashed process: unlink and atomically re-acquire once
+  let _ = fs_unlink(lock_path)
+  let fd1 = fd_open_raw(lock_path, 3, 420)
+  if fd1 < 0 {
+    return Result.Err("failed to re-acquire stale daemon lockfile: " ++ lock_path)
+  }
+  ipc_lock_finish(fd1, my_pid, lock_path, pid_path)
+}
+
+def ipc_lock_release(lock_path : String, pid_path : String, sock_path : String) → Unit {
+  let my_pid = sys_getpid()
+  var owned_lock = false
+  if lock_path ≠ "" {
+    owned_lock = match ipc_pid_file_read(lock_path) {
+      some(p) ⇒ p == my_pid
+      none    ⇒ false
+    }
+    if owned_lock {
+      let _ = fs_unlink(lock_path)
+    }
+  }
+  if pid_path ≠ "" ∧ pid_path ≠ lock_path {
+    let owned_pid = match ipc_pid_file_read(pid_path) {
+      some(p) ⇒ p == my_pid
+      none    ⇒ false
+    }
+    if owned_pid {
+      let _ = fs_unlink(pid_path)
+      if lock_path == "" {
+        owned_lock = true
+      }
+    }
+  }
+  if lock_path == "" ∧ pid_path == "" {
+    owned_lock = true
+  }
+  if owned_lock ∧ sock_path ≠ "" {
+    let _ = fs_unlink(sock_path)
+  }
+  ()
+}
+
+; ============================================================================
+; 7. Safe Zero-Shell Subprocess Execution
+; ============================================================================
+
+def ipc_is_executable_file(path : String) → Bool {
+  let mode = fs_stat_mode(path)
+  if mode < 0 {
+    return false
+  }
+  let m = Int.natAbs(mode)
+  let is_reg = ((m / 4096) mod 16) == 8
+  let has_exec = ((m mod 2) == 1) ∨ (((m / 8) mod 2) == 1) ∨ (((m / 64) mod 2) == 1)
+  is_reg ∧ has_exec
+}
+
+def ipc_join_dir(dir : String, name : String) → String {
+  let db = String.toBytes(dir)
+  if db.length == 0 ∨ dir == "." {
+    return name
+  }
+  if db[db.length - 1] == 47 {
+    dir ++ name
+  } else {
+    dir ++ "/" ++ name
+  }
+}
+
+def ipc_find_executable(name : String) → Option[String] {
+  if name == "" ∨ ipc_has_nul(name) {
+    return none
+  }
+  let nbs = String.toBytes(name)
+  var has_slash = false
+  for b in nbs {
+    if b == 47 {
+      has_slash = true
+    }
+  }
+  if has_slash {
+    return if ipc_is_executable_file(name) then some(name) else none
+  }
+  var dirs : List[String] = []
+  match sys_getenv("PATH") {
+    some(pv) ⇒ {
+      let parts = ipc_split_bytes(String.toBytes(pv), 58)
+      for p in parts {
+        if p.length > 0 {
+          dirs = dirs ++ [String.fromBytes(p)]
+        }
+      }
+    }
+    none ⇒ { }
+  }
+  dirs = dirs ++ ["/usr/bin", "/bin", "/usr/local/bin"]
+  for d in dirs {
+    let cand = ipc_join_dir(d, name)
+    if ipc_is_executable_file(cand) {
+      return some(cand)
+    }
+  }
+  none
+}
+
+def ipc_decode_wait_status(wstatus : Int) → Int {
+  if wstatus < 0 {
+    return wstatus
+  }
+  let u = Int.natAbs(wstatus)
+  let sig = u mod 128
+  if sig == 0 {
+    Int.ofNat((u / 256) mod 256)
+  } else {
+    Int.ofNat(128 + sig)
+  }
+}
+
+def ipc_reloc_fd_above2(fd : Int) → Int {
+  if fd < 0 ∨ fd > 2 {
+    return fd
+  }
+  let nfd = sys_dup_above2(fd)
+  let _ = fd_close(fd)
+  nfd
+}
+
+def ipc_exec_capture(
+  path         : String,
+  argv         : List[String],
+  cwd_opt      : Option[String],
+  merge_stderr : Bool
+) → Result[IpcExecResult, String] {
+  if path == "" ∨ ipc_has_nul(path) {
+    return Result.Err("invalid executable path")
+  }
+  for a in argv {
+    if ipc_has_nul(a) {
+      return Result.Err("subprocess argument contains NUL byte")
+    }
+  }
+  match cwd_opt {
+    some(cd) ⇒ {
+      if cd == "" ∨ ipc_has_nul(cd) {
+        return Result.Err("invalid working directory")
+      }
+    }
+    none ⇒ { }
+  }
+  let eff_argv = if argv.length == 0 then [path] else argv
+  let (rfd, wfd) = sys_pipe()
+  if rfd < 0 ∨ wfd < 0 {
+    return Result.Err("pipe() failed before subprocess spawn")
+  }
+  var err_path = ""
+  var efd : Int = 0 - 1
+  if ¬merge_stderr {
+    let tmp_dir = match sys_getenv("TMPDIR") {
+      some(td) ⇒ if td ≠ "" ∧ ¬ipc_has_nul(td) then td else "/tmp"
+      none     ⇒ "/tmp"
+    }
+    match ipc_open_temp_excl(ipc_join_dir(tmp_dir, "lemmy-exec-err"), 384) {
+      Result.Err(e) ⇒ {
+        let _ = fd_close(rfd)
+        let _ = fd_close(wfd)
+        return Result.Err(e)
+      }
+      Result.Ok((ep, f)) ⇒ {
+        err_path = ep
+        efd = f
+      }
+    }
+  }
+  let pid = proc_fork()
+  if pid < 0 {
+    let _ = fd_close(rfd)
+    let _ = fd_close(wfd)
+    if efd ≥ 0 {
+      let _ = fd_close(efd)
+      let _ = fs_unlink(err_path)
+    }
+    return Result.Err("fork() failed (" ++ ipc_int_to_str(pid) ++ ")")
+  }
+  if pid == 0 {
+    ; Child process: relocate target fds above 2 so dup2 always clears FD_CLOEXEC
+    ; and never clobbers another source fd even when fds 0/1/2 are closed.
+    let cwfd = ipc_reloc_fd_above2(wfd)
+    if cwfd < 0 {
+      let _ = Host.exit(126)
+    }
+    let cefd = if efd ≥ 0 then ipc_reloc_fd_above2(efd) else (0 - 1)
+    if efd ≥ 0 ∧ cefd < 0 {
+      let _ = Host.exit(126)
+    }
+    let _ = fd_close(rfd)
+    match cwd_opt {
+      some(cd) ⇒ {
+        if sys_chdir(cd) < 0 {
+          let _ = Host.exit(126)
+        }
+      }
+      none ⇒ { }
+    }
+    let dn0_raw = fd_open_raw("/dev/null", 0, 0)
+    let dn0 = ipc_reloc_fd_above2(dn0_raw)
+    if dn0 < 0 {
+      let _ = Host.exit(126)
+    }
+    if sys_dup2(dn0, 0) < 0 {
+      let _ = Host.exit(126)
+    }
+    let _ = fd_close(dn0)
+    if sys_dup2(cwfd, 1) < 0 {
+      let _ = Host.exit(126)
+    }
+    if merge_stderr {
+      if sys_dup2(cwfd, 2) < 0 {
+        let _ = Host.exit(126)
+      }
+    } else {
+      if sys_dup2(cefd, 2) < 0 {
+        let _ = Host.exit(126)
+      }
+    }
+    let _ = fd_close(cwfd)
+    if cefd ≥ 0 { let _ = fd_close(cefd) }
+    let _ = proc_execve(path, eff_argv)
+    let _ = Host.exit(127)
+    return Result.Err("unreachable")
+  }
+  ; Parent process
+  let _ = fd_close(wfd)
+  if efd ≥ 0 { let _ = fd_close(efd) }
+  let out_opt = fd_read_all(rfd, 67108864)
+  let _ = fd_close(rfd)
+  let wstatus = proc_waitpid(pid)
+  var stderr_s = ""
+  if err_path ≠ "" {
+    match Fs.readFileText(err_path) {
+      some(es) ⇒ { stderr_s = es }
+      none     ⇒ { }
+    }
+    let _ = fs_unlink(err_path)
+  }
+  if wstatus < 0 {
+    return Result.Err("waitpid() failed (" ++ ipc_int_to_str(wstatus) ++ ")")
+  }
+  let stdout_s = match out_opt {
+    some(bs) ⇒ String.fromBytes(bs)
+    none     ⇒ return Result.Err("subprocess stdout read failed or exceeded 64 MiB limit")
+  }
+  Result.Ok(IpcExecResult {
+    exit_code := ipc_decode_wait_status(wstatus),
+    stdout    := stdout_s,
+    stderr    := stderr_s
+  })
+}

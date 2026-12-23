@@ -5858,6 +5858,217 @@ LDRV_API void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgInd
             "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
         } else if (strcmp(es, "__lemmy_sys_kill") == 0 && np == 2u && nr == 1u) {
           fputs("#ifdef LEM_FS\n  return (uint64_t)(uint32_t)lem_fs_kill(c99_s64(_p0), (int32_t)c99_s32(_p1));\n#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_rename") == 0 && np == 4u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n0 = c99_s64(_p1), _n1 = c99_s64(_p3);\n"
+            "  const uint8_t *_b0 = NULL, *_b1 = NULL;\n"
+            "  if (_n0 < 0 || _n1 < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n0 > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _b0 = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n0);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _b0 = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  if (_n1 > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _b1 = (const uint8_t *)(uintptr_t)_p2;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p2, (size_t)_n1);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _b1 = _al->ptr + (size_t)(_p2 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_rename(_b0, (size_t)_n0, _b1, (size_t)_n1);\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_rmdir") == 0 && np == 2u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_rmdir(_bp, (size_t)_n);\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_chmod") == 0 && np == 3u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_chmod(_bp, (size_t)_n, (int32_t)c99_s32(_p2));\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_stat_mode") == 0 && np == 3u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return (uint64_t)(int64_t)(-22);\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)lem_fs_stat_mode(_bp, (size_t)_n, (int32_t)c99_s32(_p2));\n"
+            "#else\n  return UINT64_MAX;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_getcwd") == 0 && np == 2u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); uint8_t *_bp = NULL;\n"
+            "  if (_n <= 0) return UINT64_MAX;\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "  if (C99_PW == 64ULL) _bp = (uint8_t *)(uintptr_t)_p0;\n"
+            "  else\n"
+            "#endif\n"
+            "  { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "    if (!_al || !_al->writable) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+            "    _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  return (uint64_t)lem_fs_getcwd(_bp, (size_t)_n);\n"
+            "#else\n  return UINT64_MAX;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_chdir") == 0 && np == 2u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_chdir(_bp, (size_t)_n);\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_pipe") == 0 && np == 1u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  uint8_t *_bp = NULL;\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "  if (C99_PW == 64ULL) _bp = (uint8_t *)(uintptr_t)_p0;\n"
+            "  else\n"
+            "#endif\n"
+            "  { C99Alloc *_al = c99_find_alloc(_p0, 8u);\n"
+            "    if (!_al || !_al->writable) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+            "    _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_pipe(_bp);\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_dup2") == 0 && np == 2u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)(uint32_t)lem_fs_dup2((int32_t)c99_s32(_p0), (int32_t)c99_s32(_p1));\n#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_dup_above2") == 0 && np == 1u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)(uint32_t)lem_fs_dup_above2((int32_t)c99_s32(_p0));\n#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_getpid") == 0 && np == 0u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)lem_fs_getpid();\n#else\n  return UINT64_MAX;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_setsid") == 0 && np == 0u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)lem_fs_setsid();\n#else\n  return UINT64_MAX;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_nanosleep_ms") == 0 && np == 1u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)(uint32_t)lem_fs_nanosleep_ms(c99_s64(_p0));\n#else\n  return 0ULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_open_raw") == 0 && np == 4u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_open_raw(_bp, (size_t)_n, (int32_t)c99_s32(_p2), (int32_t)c99_s32(_p3));\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_fd_read") == 0 && np == 3u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p2); uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return UINT64_MAX;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (uint8_t *)(uintptr_t)_p1;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p1, (size_t)_n);\n"
+            "      if (!_al || !_al->writable) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p1 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)lem_fs_fd_read((int32_t)c99_s32(_p0), _bp, (size_t)_n);\n"
+            "#else\n  return UINT64_MAX;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_fd_write") == 0 && np == 3u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p2); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return UINT64_MAX;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p1;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p1, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p1 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)lem_fs_fd_write((int32_t)c99_s32(_p0), _bp, (size_t)_n);\n"
+            "#else\n  return UINT64_MAX;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_fd_close") == 0 && np == 1u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)(uint32_t)lem_fs_fd_close((int32_t)c99_s32(_p0));\n#else\n  return 0ULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_sock_unix_bind_listen") == 0 && np == 3u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_sock_unix_bind_listen(_bp, (size_t)_n, (int32_t)c99_s32(_p2));\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_sock_unix_connect") == 0 && np == 2u && nr == 1u) {
+          fputs(
+            "#ifdef LEM_FS\n"
+            "  int64_t _n = c99_s64(_p1); const uint8_t *_bp = NULL;\n"
+            "  if (_n < 0) return 0xFFFFFFEAULL;\n"
+            "  if (_n > 0) {\n"
+            "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS)\n"
+            "    if (C99_PW == 64ULL) _bp = (const uint8_t *)(uintptr_t)_p0;\n"
+            "    else\n"
+            "#endif\n"
+            "    { C99Alloc *_al = c99_find_alloc(_p0, (size_t)_n);\n"
+            "      if (!_al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+            "      _bp = _al->ptr + (size_t)(_p0 - _al->base); }\n"
+            "  }\n"
+            "  return (uint64_t)(uint32_t)lem_fs_sock_unix_connect(_bp, (size_t)_n);\n"
+            "#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
+        } else if (strcmp(es, "__lemmy_sys_sock_unix_accept") == 0 && np == 1u && nr == 1u) {
+          fputs("#ifdef LEM_FS\n  return (uint64_t)(uint32_t)lem_fs_sock_unix_accept((int32_t)c99_s32(_p0));\n#else\n  return 0xFFFFFFFFULL;\n#endif\n", fp);
         } else if (strcmp(es, "__lemmy_sys_execve") == 0 && nr == 1u) {
           fputs("  return UINT64_MAX;\n", fp);
         } else if (nr == 1u) {
