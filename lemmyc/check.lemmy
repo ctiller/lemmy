@@ -554,6 +554,10 @@ type ChkCtx {
   export_roots    : List[String]
   main_roots      : List[String]
   all_fn_roots    : List[String]
+  has_caps        : Bool
+  has_externs     : Bool
+  has_fn_sigs     : Bool
+  need_call_edges : Bool
 }
 
 def chk_empty_ctx(ptr_width : Nat) → ChkCtx {
@@ -598,7 +602,11 @@ def chk_empty_ctx(ptr_width : Nat) → ChkCtx {
     call_edges      := Map.empty[String, List[String]],
     export_roots    := [],
     main_roots      := [],
-    all_fn_roots    := []
+    all_fn_roots    := [],
+    has_caps        := false,
+    has_externs     := false,
+    has_fn_sigs     := false,
+    need_call_edges := false
   }
 }
 
@@ -652,6 +660,9 @@ def chk_add_fact(
 }
 
 def chk_add_call_edge(mut ctx : ChkCtx, from_sym : String, to_sym : String) → Unit {
+  if ¬ctx.need_call_edges {
+    return ()
+  }
   let cur = match Map.lookup(ctx.call_edges, from_sym) {
     some(xs) ⇒ xs
     none     ⇒ []
@@ -2103,11 +2114,17 @@ def chk_builtin_cap_is_ctl(name : String) → Bool {
   name ∈ ["Abort", "Oom", "Throw", "Yield", "Fail", "Panic"]
 }
 
+def chk_builtin_cap_known_ident(name : String) → Bool {
+  match name {
+    "Alloc" | "Oom" | "Abort" | "Float" | "FastMath" | "Sys" | "Fs" | "Stdio" |
+    "Net" | "Clock" | "Rng" | "Foreign" | "Thread" | "CoreMem" | "Os" ⇒ true
+    _ ⇒ false
+  }
+}
+
 def chk_builtin_cap_known(name : String) → Bool {
-  name ∈ [
-    "Alloc", "Oom", "Abort", "Float", "FastMath", "Sys", "Fs", "Stdio",
-    "Net", "Clock", "Rng", "Foreign", "Thread", "CoreMem", "Os"
-  ] ∨ chk_str_starts_with(name, "X86_64.") ∨ chk_str_starts_with(name, "Aarch64.") ∨
+  chk_builtin_cap_known_ident(name) ∨
+  chk_str_starts_with(name, "X86_64.") ∨ chk_str_starts_with(name, "Aarch64.") ∨
   chk_str_starts_with(name, "Gpu.")
 }
 
@@ -5551,6 +5568,7 @@ type ChkMvsState {
   is_shell       : Bool
   is_total       : Bool
   in_tcb_handler : Bool
+  need_alloc_chk : Bool
   caps           : List[String]
   row_open       : Bool
   in_cleanup     : Bool
@@ -5565,8 +5583,7 @@ type ChkMvsState {
   ctx_binders    : List[(String × AstTerm)]
   hyps           : List[AstTerm]
   param_names    : List[String]
-  self_calls     : List[List[AstArg]]
-  struct_subvars : List[String]
+  has_self_call  : Bool
 }
 
 def chk_pat_binders(p : AstPat) → List[String] {
@@ -5608,10 +5625,72 @@ def chk_check_shell_alloc_req(
   ()
 }
 
+def chk_is_heap_stdlib_fn(cnm : String) → Bool {
+  match cnm {
+    "List.range" | "Set.singleton" | "Set.ofList" | "Set.insert" | "Set.union" | "Set.intersect" |
+    "Map.insert" | "Map.remove" | "String.fromBytes" | "String.toBytes" | "Bytes.ofList" | "Bytes.fromString" ⇒ true
+    _ ⇒ false
+  }
+}
+
+def chk_is_heap_stdlib_meth(meth : String) → Bool {
+  match meth {
+    "map" | "filter" | "slice" | "push" | "append" | "insert" | "remove" ⇒ true
+    _ ⇒ false
+  }
+}
+
+def chk_check_cap_method_fast(
+  mut ctx  : ChkCtx,
+  mst      : ChkMvsState,
+  cap_nm   : String,
+  meth     : String,
+  is_ident : Bool,
+  sp       : Span
+) → Unit {
+  if mst.row_open ∧ ¬mst.in_cleanup {
+    return ()
+  }
+  var matched = false
+  var is_ctl_meth = false
+  if ctx.has_caps {
+    match Map.lookup(ctx.caps, cap_nm) {
+      some(ci) ⇒ {
+        matched = true
+        is_ctl_meth = ci.has_ctl
+        for m in ci.members {
+          if m.name == meth {
+            is_ctl_meth = (m.kind == AstCapMemberKind.CtlMem)
+          }
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  if ¬matched {
+    let is_bi = if is_ident then chk_builtin_cap_known_ident(cap_nm) else chk_builtin_cap_known(cap_nm)
+    if is_bi {
+      matched = true
+      is_ctl_meth = chk_builtin_cap_is_ctl(cap_nm)
+    }
+  }
+  if matched {
+    if ¬mst.row_open ∧ ¬(cap_nm ∈ mst.caps) {
+      chk_err(mut ctx, sp, "E_CAP_MISSING",
+        "capability call " ++ cap_nm ++ "." ++ meth ++ " requires " ++ cap_nm ++ " in row")
+    }
+    if is_ctl_meth ∧ mst.in_cleanup {
+      chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
+        "ctl capability call " ++ cap_nm ++ "." ++ meth ++ " is forbidden inside defer/cleanup")
+    }
+  }
+  ()
+}
+
 def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) → Unit {
   match t {
     AstTerm.ListLit(es, sp) ⇒ {
-      if es.length > 0 {
+      if mst.need_alloc_chk ∧ es.length > 0 {
         chk_check_shell_alloc_req(mut ctx, mst, sp, "non-empty List literal construction")
       }
       for e in es {
@@ -5621,7 +5700,7 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
     AstTerm.Binary(op, l, r, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, l)
       chk_mvs_check_term(mut ctx, mut mst, r)
-      if op == "::" ∨ op == "++" {
+      if mst.need_alloc_chk ∧ (op == "::" ∨ op == "++") {
         chk_check_shell_alloc_req(mut ctx, mst, sp, "heap sequence operation '" ++ op ++ "'")
       }
     }
@@ -5638,29 +5717,21 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
     }
     AstTerm.LetExpr(_, ty_opt, val_t, body, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, val_t)
-      match ty_opt {
-        some(ty) ⇒ {
-          if chk_is_heap_type(ctx, ty, []) {
-            chk_check_shell_alloc_req(mut ctx, mst, sp, "heap-typed binding")
+      if mst.need_alloc_chk {
+        match ty_opt {
+          some(ty) ⇒ {
+            if chk_is_heap_type(ctx, ty, []) {
+              chk_check_shell_alloc_req(mut ctx, mst, sp, "heap-typed binding")
+            }
           }
+          none ⇒ ()
         }
-        none ⇒ ()
       }
       chk_mvs_check_term(mut ctx, mut mst, body)
     }
     AstTerm.MatchExpr(scrut, arms, _) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, scrut)
-      let scrut_is_param = match scrut {
-        AstTerm.Ident(nm, _) ⇒ nm ∈ mst.param_names
-        _ ⇒ false
-      }
       for arm in arms {
-        let saved_sv = mst.struct_subvars
-        if scrut_is_param {
-          for p in arm.pats {
-            mst.struct_subvars = chk_list_union(mst.struct_subvars, chk_pat_structural_subvars(p))
-          }
-        }
         match arm.body_term {
           some(bt) ⇒ chk_mvs_check_term(mut ctx, mut mst, bt)
           none     ⇒ ()
@@ -5673,22 +5744,27 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
           }
           none ⇒ ()
         }
-        mst.struct_subvars = saved_sv
       }
     }
     AstTerm.FunExpr(_, body, _) ⇒ chk_mvs_check_term(mut ctx, mut mst, body)
     AstTerm.WithExpr(handlers, body, sp) ⇒ {
       let saved_caps = mst.caps
+      let saved_alloc = mst.need_alloc_chk
       for h in handlers {
         chk_check_call_mut_disjointness(mut ctx, h.args, h.span)
         for a in h.args {
           chk_mvs_check_term(mut ctx, mut mst, a.expr)
         }
-        mst.callees = chk_list_add_uniq(mst.callees, h.sym)
-        chk_add_call_edge(mut ctx, mst.owner_sym, h.sym)
+        if ¬mst.is_def {
+          mst.callees = chk_list_add_uniq(mst.callees, h.sym)
+        }
+        if ctx.need_call_edges {
+          chk_add_call_edge(mut ctx, mst.owner_sym, h.sym)
+        }
         match Map.lookup(ctx.handlers, h.sym) {
           some(hi) ⇒ {
             mst.caps = chk_list_add_uniq(mst.caps, hi.for_cap)
+            mst.need_alloc_chk = mst.is_shell ∧ ¬mst.row_open ∧ ¬("Alloc" ∈ mst.caps)
             let (_, h_caps) = chk_expand_row(ctx, hi.row_opt)
             if ¬chk_row_subset(ctx, h_caps, mst.row_open, saved_caps) {
               chk_err(mut ctx, h.span, "E_CAP_MISSING",
@@ -5702,6 +5778,7 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
         chk_mvs_check_stmt(mut ctx, mut mst, s)
       }
       mst.caps = saved_caps
+      mst.need_alloc_chk = saved_alloc
       let _ = sp
     }
     AstTerm.FieldProj(b, _, _) ⇒ chk_mvs_check_term(mut ctx, mut mst, b)
@@ -5712,112 +5789,143 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
       }
     }
     AstTerm.Call(callee, args, sp) ⇒ {
-      let is_sym_call = match chk_term_head_name(callee) {
-        some(cnm) ⇒ chk_str_starts_with(cnm, "@")
-        none      ⇒ false
+      var has_mut = false
+      for a in args {
+        if a.is_mut {
+          has_mut = true
+        }
       }
-      chk_check_call_mut_disjointness_opts(mut ctx, args, (¬mst.is_def) ∨ is_sym_call, sp)
+      let head_opt = chk_term_head_name(callee)
+      if has_mut {
+        let is_sym_call = match head_opt {
+          some(cnm) ⇒ chk_str_starts_with(cnm, "@")
+          none      ⇒ false
+        }
+        chk_check_call_mut_disjointness_opts(mut ctx, args, (¬mst.is_def) ∨ is_sym_call, sp)
+      }
       chk_mvs_check_term(mut ctx, mut mst, callee)
       for a in args {
         chk_mvs_check_term(mut ctx, mut mst, a.expr)
       }
-      match chk_term_head_name(callee) {
+      match head_opt {
         some(cnm) ⇒ {
-          if cnm == mst.owner_sym {
-            mst.self_calls = mst.self_calls ++ [args]
+          if cnm == mst.owner_sym ∧ ¬mst.has_self_call {
+            mst.has_self_call = true
           }
-          ; Heap container stdlib constructors / mutators
-          if cnm ∈ [
-            "List.range", "Set.singleton", "Set.ofList", "Set.insert", "Set.union", "Set.intersect",
-            "Map.insert", "Map.remove", "String.fromBytes", "String.toBytes", "Bytes.ofList", "Bytes.fromString"
-          ] {
-            chk_check_shell_alloc_req(mut ctx, mst, sp, "heap container operation " ++ cnm)
+          if mst.need_alloc_chk {
+            if chk_is_heap_stdlib_fn(cnm) {
+              chk_check_shell_alloc_req(mut ctx, mst, sp, "heap container operation " ++ cnm)
+            }
+            let parts = chk_str_split_char(cnm, 46)
+            if parts.length ≥ 2 ∧ chk_is_heap_type_name(ctx, parts[0], []) {
+              chk_check_shell_alloc_req(mut ctx, mst, sp, "heap/recursive ADT constructor " ++ cnm)
+            }
           }
           match callee {
             AstTerm.FieldProj(base_e, meth, _) ⇒ {
-              if meth ∈ ["map", "filter", "slice", "push", "append", "insert", "remove"] {
+              if mst.need_alloc_chk ∧ chk_is_heap_stdlib_meth(meth) {
                 chk_check_shell_alloc_req(mut ctx, mst, sp, "heap container method ." ++ meth)
               }
-              ; Check capability call `Cap.method(...)`
-              let cap_cand = chk_term_str(base_e) ++ "." ++ meth
-              match chk_is_cap_method_call(ctx, cap_cand) {
-                some((cap_nm, _, is_ctl_meth)) ⇒ {
-                  if ¬mst.row_open ∧ ¬(cap_nm ∈ mst.caps) {
-                    chk_err(mut ctx, sp, "E_CAP_MISSING",
-                      "capability call " ++ cap_cand ++ " requires " ++ cap_nm ++ " in row")
-                  }
-                  if is_ctl_meth ∧ mst.in_cleanup {
-                    chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
-                      "ctl capability call " ++ cap_cand ++ " is forbidden inside defer/cleanup")
-                  }
+              if ¬mst.row_open ∨ mst.in_cleanup {
+                match base_e {
+                  AstTerm.Ident(bnm, _) ⇒ chk_check_cap_method_fast(mut ctx, mst, bnm, meth, true, sp)
+                  _ ⇒ chk_check_cap_method_fast(mut ctx, mst, chk_term_str(base_e), meth, false, sp)
                 }
-                none ⇒ ()
+              }
+            }
+            AstTerm.Sym(_, _) ⇒ {
+              if ¬mst.row_open ∨ mst.in_cleanup {
+                match chk_is_cap_method_call(ctx, cnm) {
+                  some((cap_nm, _, is_ctl_meth)) ⇒ {
+                    if ¬mst.row_open ∧ ¬(cap_nm ∈ mst.caps) {
+                      chk_err(mut ctx, sp, "E_CAP_MISSING",
+                        "capability call " ++ cnm ++ " requires " ++ cap_nm ++ " in row")
+                    }
+                    if is_ctl_meth ∧ mst.in_cleanup {
+                      chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
+                        "ctl capability call " ++ cnm ++ " is forbidden inside defer/cleanup")
+                    }
+                  }
+                  none ⇒ ()
+                }
+              }
+            }
+            AstTerm.Path(_, _) ⇒ {
+              if ¬mst.row_open ∨ mst.in_cleanup {
+                match chk_is_cap_method_call(ctx, cnm) {
+                  some((cap_nm, _, is_ctl_meth)) ⇒ {
+                    if ¬mst.row_open ∧ ¬(cap_nm ∈ mst.caps) {
+                      chk_err(mut ctx, sp, "E_CAP_MISSING",
+                        "capability call " ++ cnm ++ " requires " ++ cap_nm ++ " in row")
+                    }
+                    if is_ctl_meth ∧ mst.in_cleanup {
+                      chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
+                        "ctl capability call " ++ cnm ++ " is forbidden inside defer/cleanup")
+                    }
+                  }
+                  none ⇒ ()
+                }
               }
             }
             _ ⇒ ()
           }
-          ; Check recursive ADT constructor allocation
-          let parts = chk_str_split_char(cnm, 46)
-          if parts.length ≥ 2 ∧ chk_is_heap_type_name(ctx, parts[0], []) {
-            chk_check_shell_alloc_req(mut ctx, mst, sp, "heap/recursive ADT constructor " ++ cnm)
-          }
           ; Check extern call outside TCB handler
-          if Map.contains(ctx.externs, cnm) {
-            mst.callees = chk_list_add_uniq(mst.callees, cnm)
-            mst.tcb_uses = chk_list_add_uniq(mst.tcb_uses, cnm)
-            chk_add_call_edge(mut ctx, mst.owner_sym, cnm)
+          if ctx.has_externs ∧ Map.contains(ctx.externs, cnm) {
+            if ¬mst.is_def {
+              mst.callees = chk_list_add_uniq(mst.callees, cnm)
+              mst.tcb_uses = chk_list_add_uniq(mst.tcb_uses, cnm)
+            }
+            if ctx.need_call_edges {
+              chk_add_call_edge(mut ctx, mst.owner_sym, cnm)
+            }
             if ¬mst.in_tcb_handler {
               chk_err(mut ctx, sp, "E_TCB_OUTSIDE_HANDLER",
                 "extern call " ++ cnm ++ " is forbidden outside tcb handler declarations")
             }
           }
-          ; Check capability method call via @Cap.method
-          match chk_is_cap_method_call(ctx, cnm) {
-            some((cap_nm, _, is_ctl_meth)) ⇒ {
-              if ¬mst.row_open ∧ ¬(cap_nm ∈ mst.caps) {
-                chk_err(mut ctx, sp, "E_CAP_MISSING",
-                  "capability call " ++ cnm ++ " requires " ++ cap_nm ++ " in row")
-              }
-              if is_ctl_meth ∧ mst.in_cleanup {
-                chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
-                  "ctl capability call " ++ cnm ++ " is forbidden inside defer/cleanup")
-              }
-            }
-            none ⇒ ()
-          }
           ; Check call to known fn/shell
-          match Map.lookup(ctx.fn_sigs, cnm) {
-            some(csig) ⇒ {
-              mst.callees = chk_list_add_uniq(mst.callees, cnm)
-              chk_add_call_edge(mut ctx, mst.owner_sym, cnm)
-              if ¬chk_row_subset(ctx, csig.caps, mst.row_open, mst.caps) {
-                chk_err(mut ctx, sp, "E_CAP_MISSING",
-                  "call to " ++ cnm ++ " requires capabilities not in caller row")
-              }
-              if csig.has_ctl ∧ mst.in_cleanup {
-                chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
-                  "cannot call ctl-bearing function " ++ cnm ++ " inside defer/cleanup")
-              }
-              match csig.clauses.req_opt {
-                some(req_t) ⇒ {
-                  let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.RequiresObl,
-                    mst.ctx_binders, mst.hyps, req_t, AstEvidence.Auto, sp, false, "", 0)
+          if ctx.has_fn_sigs {
+            match Map.lookup(ctx.fn_sigs, cnm) {
+              some(csig) ⇒ {
+                if ¬mst.is_def {
+                  mst.callees = chk_list_add_uniq(mst.callees, cnm)
                 }
-                none ⇒ ()
+                if ctx.need_call_edges {
+                  chk_add_call_edge(mut ctx, mst.owner_sym, cnm)
+                }
+                if ¬chk_row_subset(ctx, csig.caps, mst.row_open, mst.caps) {
+                  chk_err(mut ctx, sp, "E_CAP_MISSING",
+                    "call to " ++ cnm ++ " requires capabilities not in caller row")
+                }
+                if csig.has_ctl ∧ mst.in_cleanup {
+                  chk_err(mut ctx, sp, "E_CLEANUP_NOT_CTL_FREE",
+                    "cannot call ctl-bearing function " ++ cnm ++ " inside defer/cleanup")
+                }
+                match csig.clauses.req_opt {
+                  some(req_t) ⇒ {
+                    let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.RequiresObl,
+                      mst.ctx_binders, mst.hyps, req_t, AstEvidence.Auto, sp, false, "", 0)
+                  }
+                  none ⇒ ()
+                }
               }
+              none ⇒ ()
             }
-            none ⇒ ()
           }
-          if Map.contains(ctx.defs, cnm) {
-            mst.callees = chk_list_add_uniq(mst.callees, cnm)
-            chk_add_call_edge(mut ctx, mst.owner_sym, cnm)
+          if (¬mst.is_def ∨ ctx.need_call_edges) ∧ Map.contains(ctx.defs, cnm) {
+            if ¬mst.is_def {
+              mst.callees = chk_list_add_uniq(mst.callees, cnm)
+            }
+            if ctx.need_call_edges {
+              chk_add_call_edge(mut ctx, mst.owner_sym, cnm)
+            }
           }
         }
         none ⇒ ()
       }
     }
     AstTerm.Record(nm, fs, sp) ⇒ {
-      if chk_is_heap_type_name(ctx, nm, []) {
+      if mst.need_alloc_chk ∧ chk_is_heap_type_name(ctx, nm, []) {
         chk_check_shell_alloc_req(mut ctx, mst, sp, "heap record construction " ++ nm)
       }
       for pr in fs {
@@ -5854,48 +5962,54 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
   match s {
     AstStmt.LetStmt(pat, ty_opt, rhs, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, rhs)
-      match ty_opt {
-        some(ty) ⇒ {
-          for b in chk_pat_binders(pat) {
-            mst.local_tys = Map.insert(mst.local_tys, b, ty)
+      if mst.need_alloc_chk {
+        match ty_opt {
+          some(ty) ⇒ {
+            for b in chk_pat_binders(pat) {
+              mst.local_tys = Map.insert(mst.local_tys, b, ty)
+            }
+            if chk_is_heap_type(ctx, ty, []) {
+              chk_check_shell_alloc_req(mut ctx, mst, sp, "heap-typed let binding " ++ chk_term_str(ty))
+            }
           }
-          if chk_is_heap_type(ctx, ty, []) {
-            chk_check_shell_alloc_req(mut ctx, mst, sp, "heap-typed let binding " ++ chk_term_str(ty))
-          }
+          none ⇒ ()
         }
-        none ⇒ ()
       }
     }
     AstStmt.VarStmt(nm, ty_opt, rhs, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, rhs)
-      match ty_opt {
-        some(ty) ⇒ {
-          mst.local_tys = Map.insert(mst.local_tys, nm, ty)
-          if chk_is_heap_type(ctx, ty, []) {
-            chk_check_shell_alloc_req(mut ctx, mst, sp, "heap-typed var " ++ nm ++ " : " ++ chk_term_str(ty))
+      if mst.need_alloc_chk {
+        match ty_opt {
+          some(ty) ⇒ {
+            mst.local_tys = Map.insert(mst.local_tys, nm, ty)
+            if chk_is_heap_type(ctx, ty, []) {
+              chk_check_shell_alloc_req(mut ctx, mst, sp, "heap-typed var " ++ nm ++ " : " ++ chk_term_str(ty))
+            }
           }
+          none ⇒ ()
         }
-        none ⇒ ()
       }
     }
     AstStmt.Assign(lval, _, rhs, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, lval)
       chk_mvs_check_term(mut ctx, mut mst, rhs)
-      match chk_extract_place_path(lval) {
-        some(p) ⇒ {
-          match Map.lookup(mst.local_tys, p.root) {
-            some(lty) ⇒ {
-              if chk_is_heap_type(ctx, lty, []) {
-                chk_check_shell_alloc_req(mut ctx, mst, sp, "mutating heap container " ++ p.root)
+      if mst.need_alloc_chk {
+        match chk_extract_place_path(lval) {
+          some(p) ⇒ {
+            match Map.lookup(mst.local_tys, p.root) {
+              some(lty) ⇒ {
+                if chk_is_heap_type(ctx, lty, []) {
+                  chk_check_shell_alloc_req(mut ctx, mst, sp, "mutating heap container " ++ p.root)
+                }
               }
+              none ⇒ ()
             }
-            none ⇒ ()
+            if p.segs.any(fun (sg : ChkPathSeg) ⇒ sg == ChkPathSeg.Index) {
+              chk_check_shell_alloc_req(mut ctx, mst, sp, "indexed mutation on " ++ p.root)
+            }
           }
-          if p.segs.any(fun (sg : ChkPathSeg) ⇒ sg == ChkPathSeg.Index) {
-            chk_check_shell_alloc_req(mut ctx, mst, sp, "indexed mutation on " ++ p.root)
-          }
+          none ⇒ ()
         }
-        none ⇒ ()
       }
     }
     AstStmt.DerefAssign(tgt, _, rhs, _) ⇒ {
@@ -5954,17 +6068,7 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
     }
     AstStmt.MatchStmt(scrut, arms, _) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, scrut)
-      let scrut_is_param = match scrut {
-        AstTerm.Ident(nm, _) ⇒ nm ∈ mst.param_names
-        _ ⇒ false
-      }
       for arm in arms {
-        let saved_sv = mst.struct_subvars
-        if scrut_is_param {
-          for p in arm.pats {
-            mst.struct_subvars = chk_list_union(mst.struct_subvars, chk_pat_structural_subvars(p))
-          }
-        }
         match arm.body_term {
           some(bt) ⇒ chk_mvs_check_term(mut ctx, mut mst, bt)
           none     ⇒ ()
@@ -5977,21 +6081,26 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
           }
           none ⇒ ()
         }
-        mst.struct_subvars = saved_sv
       }
     }
     AstStmt.ShellWith(handlers, body, catch_opt, _) ⇒ {
       let saved_caps = mst.caps
+      let saved_alloc = mst.need_alloc_chk
       for h in handlers {
         chk_check_call_mut_disjointness(mut ctx, h.args, h.span)
         for a in h.args {
           chk_mvs_check_term(mut ctx, mut mst, a.expr)
         }
-        mst.callees = chk_list_add_uniq(mst.callees, h.sym)
-        chk_add_call_edge(mut ctx, mst.owner_sym, h.sym)
+        if ¬mst.is_def {
+          mst.callees = chk_list_add_uniq(mst.callees, h.sym)
+        }
+        if ctx.need_call_edges {
+          chk_add_call_edge(mut ctx, mst.owner_sym, h.sym)
+        }
         match Map.lookup(ctx.handlers, h.sym) {
           some(hi) ⇒ {
             mst.caps = chk_list_add_uniq(mst.caps, hi.for_cap)
+            mst.need_alloc_chk = mst.is_shell ∧ ¬mst.row_open ∧ ¬("Alloc" ∈ mst.caps)
             let (_, h_caps) = chk_expand_row(ctx, hi.row_opt)
             if ¬chk_row_subset(ctx, h_caps, mst.row_open, saved_caps) {
               chk_err(mut ctx, h.span, "E_CAP_MISSING",
@@ -6005,6 +6114,7 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
         chk_mvs_check_stmt(mut ctx, mut mst, st)
       }
       mst.caps = saved_caps
+      mst.need_alloc_chk = saved_alloc
       match catch_opt {
         some(ct) ⇒ {
           for st in ct.body {
@@ -7724,13 +7834,15 @@ def chk_check_decreases_sites(
 
 def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
   let (row_open, caps) = chk_expand_row(ctx, di.row_opt)
-  var ltys : Map[String, AstTerm] = Map.empty[String, AstTerm]
+  let need_cbs = match (di.req_opt, di.ens_opt, di.dec_opt) {
+    (none, none, none) ⇒ false
+    _                  ⇒ true
+  }
   var cbs : List[(String × AstTerm)] = []
-  var pnames : List[String] = []
-  for p in di.params {
-    ltys = Map.insert(ltys, p.name, p.ty)
-    cbs = cbs ++ [(p.name, p.ty)]
-    pnames = pnames ++ [p.name]
+  if need_cbs {
+    for p in di.params {
+      cbs = cbs ++ [(p.name, p.ty)]
+    }
   }
   var init_hyps : List[AstTerm] = []
   match di.req_opt {
@@ -7743,6 +7855,7 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
     is_shell       := false,
     is_total       := true,
     in_tcb_handler := false,
+    need_alloc_chk := false,
     caps           := caps,
     row_open       := row_open,
     in_cleanup     := false,
@@ -7753,18 +7866,17 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
     has_sorry      := false,
     callees        := [],
     tcb_uses       := [],
-    local_tys      := ltys,
+    local_tys      := Map.empty[String, AstTerm],
     ctx_binders    := cbs,
     hyps           := init_hyps,
-    param_names    := pnames,
-    self_calls     := [],
-    struct_subvars := []
+    param_names    := [],
+    has_self_call  := false
   }
   for st in di.body {
     chk_mvs_check_stmt(mut ctx, mut mst, st)
   }
   ; Check recursion termination (structural decrease or explicit decreases)
-  if mst.self_calls.length > 0 {
+  if mst.has_self_call {
     match di.dec_opt {
       some(dm) ⇒ {
         chk_check_decreases_sites(mut ctx, di.path, di.params, cbs, init_hyps, dm, di.body, di.span)
@@ -7806,13 +7918,14 @@ def chk_check_shell_decl(
     none ⇒ if sym == "@main" then chk_list_add_uniq(caps0, "Alloc") else caps0
     some(_) ⇒ caps0
   }
+  let need_alloc = ¬row_open ∧ ¬("Alloc" ∈ caps)
   var ltys : Map[String, AstTerm] = Map.empty[String, AstTerm]
   var cbs : List[(String × AstTerm)] = []
-  var pnames : List[String] = []
   for p in params {
-    ltys = Map.insert(ltys, p.name, p.ty)
+    if need_alloc {
+      ltys = Map.insert(ltys, p.name, p.ty)
+    }
     cbs = cbs ++ [(p.name, p.ty)]
-    pnames = pnames ++ [p.name]
   }
   var init_hyps : List[AstTerm] = []
   match req_opt {
@@ -7825,6 +7938,7 @@ def chk_check_shell_decl(
     is_shell       := true,
     is_total       := is_total,
     in_tcb_handler := false,
+    need_alloc_chk := need_alloc,
     caps           := caps,
     row_open       := row_open,
     in_cleanup     := false,
@@ -7838,14 +7952,13 @@ def chk_check_shell_decl(
     local_tys      := ltys,
     ctx_binders    := cbs,
     hyps           := init_hyps,
-    param_names    := pnames,
-    self_calls     := [],
-    struct_subvars := []
+    param_names    := [],
+    has_self_call  := false
   }
   for st in body {
     chk_mvs_check_stmt(mut ctx, mut mst, st)
   }
-  if is_total ∧ mst.self_calls.length > 0 {
+  if is_total ∧ mst.has_self_call {
     match dec_opt {
       some(dm) ⇒ {
         chk_check_decreases_sites(mut ctx, sym, params, cbs, init_hyps, dm, body, sp)
@@ -8049,6 +8162,7 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         is_shell       := false,
         is_total       := hi.is_total,
         in_tcb_handler := is_tcb,
+        need_alloc_chk := false,
         caps           := m_caps,
         row_open       := m_open,
         in_cleanup     := false,
@@ -8063,8 +8177,7 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         ctx_binders    := cbs,
         hyps           := [],
         param_names    := pnames,
-        self_calls     := [],
-        struct_subvars := []
+        has_self_call  := false
       }
       for st in m.stmts {
         chk_mvs_check_stmt(mut ctx, mut mst, st)
@@ -8651,6 +8764,9 @@ def chk_sort_tcb_entries(entries : List[TcbAuditEntry]) → List[TcbAuditEntry] 
 }
 
 def chk_build_tcb_manifest(ctx : ChkCtx) → TcbAuditManifest {
+  if ctx.handler_syms.length == 0 ∧ ctx.extern_syms.length == 0 {
+    return TcbAuditManifest { entries := [] }
+  }
   let roots =
     if ctx.main_roots.length > 0 then ctx.main_roots
     else if ctx.export_roots.length > 0 then ctx.export_roots
@@ -8796,6 +8912,7 @@ def chk_pass1_index_decls(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
       }
       AstDecl.CapDecl(is_ssa, path, statics, alias_row, members, sp) ⇒ {
         let has_ctl = members.any(fun (m : AstCapMember) ⇒ m.kind == AstCapMemberKind.CtlMem)
+        ctx.has_caps = true
         ctx.caps = Map.insert(ctx.caps, path, ChkCapInfo {
           is_ssa    := is_ssa,
           path      := path,
@@ -8808,6 +8925,7 @@ def chk_pass1_index_decls(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
       }
       AstDecl.ChoicesDecl(name, statics, members, sp) ⇒ {
         let has_ctl = members.any(fun (m : AstCapMember) ⇒ m.kind == AstCapMemberKind.CtlMem)
+        ctx.has_caps = true
         ctx.caps = Map.insert(ctx.caps, name, ChkCapInfo {
           is_ssa    := false,
           path      := name,
@@ -9092,6 +9210,7 @@ def chk_pass2_coherence_and_specs(mut ctx : ChkCtx, decls : List[AstDecl]) → U
         let ptys = params.map(fun (p : AstParam) ⇒ p.ty)
         let pmodes = params.map(fun (p : AstParam) ⇒ p.mode)
         let rtys = chk_ret_tys_of_demand_ret(ret)
+        ctx.has_fn_sigs = true
         ctx.fn_sigs = Map.insert(ctx.fn_sigs, encoded_sym, ChkFnSig {
           sym         := encoded_sym,
           base_sym    := sym,
@@ -9129,6 +9248,7 @@ def chk_pass2_coherence_and_specs(mut ctx : ChkCtx, decls : List[AstDecl]) → U
           give_opt    := none,
           take_opt    := none
         }
+        ctx.has_fn_sigs = true
         ctx.fn_sigs = Map.insert(ctx.fn_sigs, sym, ChkFnSig {
           sym         := sym,
           base_sym    := sym,
@@ -9445,6 +9565,8 @@ def chk_program_for_target(files : List[AstFile], ptr_width : Nat, is_gpu : Bool
   }
   chk_pass1_index_decls(mut ctx, all_decls)
   chk_pass2_coherence_and_specs(mut ctx, all_decls)
+  ctx.has_externs = ctx.extern_syms.length > 0
+  ctx.need_call_edges = ctx.demand_fn_syms.length > 0 ∨ ctx.extern_syms.length > 0 ∨ ctx.handler_syms.length > 0
   chk_pass3_check_bodies(mut ctx, all_decls)
   chk_check_demands_and_gates(mut ctx, all_decls)
   let tcb_manifest = chk_build_tcb_manifest(ctx)
@@ -9465,4 +9587,64 @@ def chk_program_for_target(files : List[AstFile], ptr_width : Nat, is_gpu : Bool
 
 def chk_program(files : List[AstFile], ptr_width : Nat) → Result[CheckedProgram, List[Diag]] {
   chk_program_for_target(files, ptr_width, false)
+}
+
+; Pre-index shared header decls ONCE in parent so parallel workers skip O(2785) re-indexing & stub checking!
+def chk_build_header_ctx(header_decls : List[AstDecl], ptr_width : Nat) → Option[ChkCtx] {
+  let eff_w = if ptr_width == 32 then 32 else 64
+  var ctx = { chk_empty_ctx(eff_w) with is_gpu := false }
+  chk_pass1_index_decls(mut ctx, header_decls)
+  chk_pass2_coherence_and_specs(mut ctx, header_decls)
+  ctx.has_externs = ctx.extern_syms.length > 0
+  ctx.need_call_edges = ctx.demand_fn_syms.length > 0 ∨ ctx.extern_syms.length > 0 ∨ ctx.handler_syms.length > 0
+  if ctx.diags.length > 0 { return none }
+  some(ctx)
+}
+
+def chk_check_chunk_with_base(
+  base_ctx      : ChkCtx,
+  caf           : AstFile,
+  extra_helpers : List[AstDecl]
+) → Result[CheckedProgram, List[Diag]] {
+  var ctx = base_ctx
+  for d in extra_helpers {
+    match d {
+      AstDecl.DefDecl(is_opaque, path, statics, params, ret, row_opt, req_opt, ens_opt, dec_opt, body, sp) ⇒ {
+        ctx.defs = Map.insert(ctx.defs, path, ChkDefInfo {
+          is_opaque := is_opaque, path := path, statics := statics, params := params,
+          ret := ret, row_opt := row_opt, req_opt := req_opt, ens_opt := ens_opt,
+          dec_opt := dec_opt, body := body, span := sp
+        })
+      }
+      _ ⇒ { }
+    }
+  }
+  for d in caf.decls {
+    match d {
+      AstDecl.DefDecl(is_opaque, path, statics, params, ret, row_opt, req_opt, ens_opt, dec_opt, body, sp) ⇒ {
+        ctx.defs = Map.insert(ctx.defs, path, ChkDefInfo {
+          is_opaque := is_opaque, path := path, statics := statics, params := params,
+          ret := ret, row_opt := row_opt, req_opt := req_opt, ens_opt := ens_opt,
+          dec_opt := dec_opt, body := body, span := sp
+        })
+      }
+      _ ⇒ { }
+    }
+  }
+  chk_pass3_check_bodies(mut ctx, caf.decls)
+  chk_check_demands_and_gates(mut ctx, caf.decls)
+  let tcb_manifest = chk_build_tcb_manifest(ctx)
+  if ctx.diags.length > 0 {
+    return Result.Err(ctx.diags)
+  }
+  Result.Ok(CheckedProgram {
+    files           := [caf],
+    decls           := caf.decls,
+    fn_infos        := ctx.fn_infos,
+    specializations := ctx.specializations,
+    obligations     := ctx.obligations,
+    pre_facts       := ctx.pre_facts,
+    tcb_manifest    := tcb_manifest,
+    ptr_width       := ctx.ptr_width
+  })
 }

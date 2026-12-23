@@ -5,7 +5,7 @@
 ; Guarantees zero partial output on any failure.
 ; Authored strictly in Bootstrap-Lemmy (zero user form declarations).
 
-; 1. Convert CliOpts to ir.lemmy BuildOpts
+; 1. Convert CliOpts to ir.lemmy BuildOpts (encoding --coverage and --shard via features)
 def cli_to_build_opts(opts : CliOpts) → BuildOpts {
   let tgt = if opts.target_name == "aarch64" then Target.Aarch64
             else if opts.target_name == "spirv" then Target.SpirV
@@ -17,18 +17,91 @@ def cli_to_build_opts(opts : CliOpts) → BuildOpts {
   let f_mode = if opts.facts_mode == "any" then FactsMode.Any else FactsMode.Proved
   let tr_mode = if opts.trust_mode == "mebro" then TrustMode.Mebro else TrustMode.Verified
   let pw = io_effective_ptr_width(opts)
-  BuildOpts {
+  var feats = Set.ofList(opts.features)
+  if opts.coverage ∨ opts.fuzz_mode {
+    feats = Set.insert(feats, "__lemmy_coverage")
+  }
+  let base = BuildOpts {
     target             := tgt,
     ptr_width          := pw,
     opt                := opt_lvl,
     facts              := f_mode,
     trust              := tr_mode,
-    features           := Set.ofList(opts.features),
+    features           := feats,
     allow_denorm_flush := false,
     spirv_int64        := opts.spirv_int64,
     spirv_float64      := opts.spirv_float64,
-    standalone_exec    := opts.standalone_exec
+    standalone_exec    := opts.standalone_exec ∨ opts.fuzz_mode
   }
+  if opts.shard_count > 1 then ir_with_shard(base, opts.shard_idx, opts.shard_count)
+  else base
+}
+
+; Host operations record for parallel compilation (--jobs=N) and --fuzz execution.
+; Pure 5-arg `cli_run_pipeline` stays host-independent for frontend verification tests.
+type CliHostOps {
+  read_text    : String → Option[String]
+  read_bytes   : String → Option[List[Nat]]
+  write_bytes  : String → List[Nat] → Bool
+  write_text   : String → String → Bool
+  compile_fn   : IrModule → BuildOpts → CompileResult
+  verify_ev_fn : List[Nat] → Option[List[Nat]] → Result[String, String]
+  merge_objs   : List[List[Nat]] → Result[List[Nat], String]
+  fork_fn      : Nat → Int
+  waitpid_fn   : Int → Int
+  unlink_fn    : String → Int
+  execve_fn    : String → List[String] → Int
+  exit_fn      : Int → Int
+  can_fork     : Bool
+}
+
+def cli_h_read_text(h : CliHostOps, p : String) → Option[String] {
+  let f = h.read_text
+  f(p)
+}
+def cli_h_read_bytes(h : CliHostOps, p : String) → Option[List[Nat]] {
+  let f = h.read_bytes
+  f(p)
+}
+def cli_h_write_bytes(h : CliHostOps, p : String, bs : List[Nat]) → Bool {
+  let f = h.write_bytes
+  f(p, bs)
+}
+def cli_h_write_text(h : CliHostOps, p : String, s : String) → Bool {
+  let f = h.write_text
+  f(p, s)
+}
+def cli_h_compile(h : CliHostOps, m : IrModule, o : BuildOpts) → CompileResult {
+  let f = h.compile_fn
+  f(m, o)
+}
+def cli_h_verify_ev(h : CliHostOps, bs : List[Nat], exp : Option[List[Nat]]) → Result[String, String] {
+  let f = h.verify_ev_fn
+  f(bs, exp)
+}
+def cli_h_merge_objs(h : CliHostOps, objs : List[List[Nat]]) → Result[List[Nat], String] {
+  let f = h.merge_objs
+  f(objs)
+}
+def cli_h_fork(h : CliHostOps, u : Nat) → Int {
+  let f = h.fork_fn
+  f(u)
+}
+def cli_h_waitpid(h : CliHostOps, pid : Int) → Int {
+  let f = h.waitpid_fn
+  f(pid)
+}
+def cli_h_unlink(h : CliHostOps, p : String) → Int {
+  let f = h.unlink_fn
+  f(p)
+}
+def cli_h_execve(h : CliHostOps, p : String, av : List[String]) → Int {
+  let f = h.execve_fn
+  f(p, av)
+}
+def cli_h_exit(h : CliHostOps, c : Int) → Int {
+  let f = h.exit_fn
+  f(c)
 }
 
 ; 2. Diagnostic, demand-check, and evidence verification formatters
@@ -125,13 +198,2827 @@ def cli_check_verified_codegen_gate(chk : CheckedProgram, bopts : BuildOpts) →
   ds
 }
 
-; 3. Complete End-to-End Compilation Pipeline
-def cli_run_pipeline(
-  args         : List[String],
-  read_text    : String → Option[String],
-  read_bytes   : String → Option[List[Nat]],
-  compile_fn   : IrModule → BuildOpts → CompileResult,
-  verify_ev_fn : List[Nat] → Option[List[Nat]] → Result[String, String]
+; 3. Complete End-to-End Compilation Pipeline (host-enabled + pure wrapper)
+def cli_probe_file(cands : List[String], read_text : String → Option[String]) → Option[String] {
+  for p in cands {
+    let norm = io_normalize_path(p)
+    match read_text(norm) {
+      some(_) ⇒ return some(norm)
+      none    ⇒ { }
+    }
+  }
+  none
+}
+
+def cli_files_have_main(parsed : List[AstFile]) → Bool {
+  for af in parsed {
+    for d in af.decls {
+      match d {
+        AstDecl.ShellDecl(_, sym, _, _, _, _, _, _, _, _, _) ⇒ {
+          if sym == "@main" ∨ sym == "main" { return true }
+        }
+        AstDecl.FnDecl(_, some(es), _, _, _, _, _, _, _, _, _, _, _, _, _) ⇒ {
+          if es.export_sym == "main" { return true }
+        }
+        _ ⇒ { }
+      }
+    }
+  }
+  false
+}
+
+def cli_files_have_fuzz(loaded : List[IoLoadedFile]) → Bool {
+  for lf in loaded {
+    if lf.path == "fuzz.lemmy" ∨ cli_has_suffix(lf.path, "/fuzz.lemmy") {
+      return true
+    }
+  }
+  false
+}
+
+def cli_choose_eff_jobs(opts : CliOpts, host : CliHostOps, n_fns : Nat) → Nat {
+  let is_native_elf = opts.target_name == "x86_64" ∨ opts.target_name == "aarch64"
+  if (¬host.can_fork) ∨ (¬is_native_elf) ∨ opts.emit_core ∨ opts.shard_count > 1 {
+    return 1
+  }
+  if opts.jobs == 1 { return 1 }
+  if opts.jobs ≥ 2 {
+    return if opts.jobs > 255 then 255 else opts.jobs
+  }
+  ; Deterministic auto-parallelism based strictly on function count (identical across Stage 4 & Stage 5)
+  if n_fns ≥ 1024 then 32
+  else if n_fns ≥ 256 then 16
+  else if n_fns ≥ 64 then 8
+  else 1
+}
+
+; ============================================================================
+; Direct Binary Deterministic ELF64 Object Merger (`cli_fast_merge_elf64`)
+; ============================================================================
+; Zero ElfReloc/ElfSymbol record allocation, zero Map.lookup per relocation!
+; Uses flat O(1) per-shard `sym_remap[old_sidx]` + verbatim copy of `r_type`
+; and non-section `r_addend` bytes. Falls back cleanly to `host.merge_objs` if
+; any shard deviates from the canonical 12-section relocatable ELF64 layout.
+
+def cli_elf_rd_u16(bs : List[Nat], off : Nat) → Nat {
+  bs[off] + bs[off + 1] * 256
+}
+
+def cli_elf_rd_u32(bs : List[Nat], off : Nat) → Nat {
+  bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216
+}
+
+def cli_elf_rd_u64(bs : List[Nat], off : Nat) → Nat {
+  let lo = cli_elf_rd_u32(bs, off)
+  let hi = cli_elf_rd_u32(bs, off + 4)
+  if hi == 0 then lo else lo + hi * 4294967296
+}
+
+def cli_elf_rd_i64(bs : List[Nat], off : Nat) → Int {
+  let lo = cli_elf_rd_u32(bs, off)
+  let hi = cli_elf_rd_u32(bs, off + 4)
+  if hi == 0 {
+    return Int.ofNat(lo)
+  } else if hi == 4294967295 {
+    return 0 - Int.ofNat(4294967296 - lo)
+  } else if hi ≥ 2147483648 {
+    let mag = (4294967295 - hi) * 4294967296 + (4294967296 - lo)
+    return 0 - Int.ofNat(mag)
+  } else {
+    return Int.ofNat(lo + hi * 4294967296)
+  }
+}
+
+def cli_elf_rd_cstr(bs : List[Nat], base : Nat, str_len : Nat, off : Nat) → String {
+  if off ≥ str_len { return "" }
+  let start : Nat = base + off
+  let lim : Nat = base + str_len
+  for p in start .. lim {
+    if bs[p] == 0 {
+      return if p ≤ start then "" else String.fromBytes(bs.slice(start, p))
+    }
+  }
+  String.fromBytes(bs.slice(start, lim))
+}
+
+def cli_concat_str_chunks(chunks : List[String]) → String {
+  var cur : List[String] = []
+  for ch in chunks {
+    if ch ≠ "" { cur = cur ++ [ch] }
+  }
+  if cur.length == 0 { return "" }
+  if cur.length == 1 { return cur[0] }
+  for _ in 0 .. 12 {
+    if cur.length == 1 { return cur[0] }
+    var next : List[String] = []
+    var i : Nat = 0
+    for _ in 0 .. cur.length {
+      if i + 1 < cur.length {
+        next = next ++ [cur[i] ++ cur[i + 1]]
+        i = i + 2
+      } else if i < cur.length {
+        next = next ++ [cur[i]]
+        i = i + 1
+      }
+    }
+    cur = next
+  }
+  var fb = ""
+  for ch in cur { fb = fb ++ ch }
+  fb
+}
+
+def cli_concat_byte_chunks(chunks : List[List[Nat]]) → List[Nat] {
+  var cur : List[List[Nat]] = []
+  for ch in chunks {
+    if ch.length > 0 { cur = cur ++ [ch] }
+  }
+  if cur.length == 0 { return [] }
+  if cur.length == 1 { return cur[0] }
+  for _ in 0 .. 8 {
+    if cur.length ≤ 64 {
+      var out : List[Nat] = []
+      for ch in cur { out = out ++ ch }
+      return out
+    }
+    var next : List[List[Nat]] = []
+    var acc : List[Nat] = []
+    var cnt : Nat = 0
+    for ch in cur {
+      acc = acc ++ ch
+      cnt = cnt + 1
+      if cnt ≥ 64 {
+        next = next ++ [acc]
+        acc = []
+        cnt = 0
+      }
+    }
+    if cnt > 0 { next = next ++ [acc] }
+    cur = next
+  }
+  var out_fb : List[Nat] = []
+  for ch in cur { out_fb = out_fb ++ ch }
+  out_fb
+}
+
+def cli_elf_enc_sym_raw(noff : Nat, info : Nat, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
+  if noff < 4294967296 ∧ val < 4294967296 ∧ sz < 4294967296 ∧ shndx < 256 {
+    [
+      noff mod 256, (noff / 256) mod 256, (noff / 65536) mod 256, noff / 16777216,
+      info, 0,
+      shndx, 0,
+      val mod 256, (val / 256) mod 256, (val / 65536) mod 256, val / 16777216,
+      0, 0, 0, 0,
+      sz mod 256, (sz / 256) mod 256, (sz / 65536) mod 256, sz / 16777216,
+      0, 0, 0, 0
+    ]
+  } else {
+    let no = if noff < 4294967296 then noff else noff mod 4294967296
+    let sh = shndx mod 65536
+    let vlo = if val < 4294967296 then val else val mod 4294967296
+    let vhi = if val < 4294967296 then 0 else (val / 4294967296) mod 4294967296
+    let slo = if sz < 4294967296 then sz else sz mod 4294967296
+    let shi = if sz < 4294967296 then 0 else (sz / 4294967296) mod 4294967296
+    [
+      no mod 256, (no / 256) mod 256, (no / 65536) mod 256, no / 16777216,
+      info, 0,
+      sh mod 256, sh / 256,
+      vlo mod 256, (vlo / 256) mod 256, (vlo / 65536) mod 256, vlo / 16777216,
+      vhi mod 256, (vhi / 256) mod 256, (vhi / 65536) mod 256, vhi / 16777216,
+      slo mod 256, (slo / 256) mod 256, (slo / 65536) mod 256, slo / 16777216,
+      shi mod 256, (shi / 256) mod 256, (shi / 65536) mod 256, shi / 16777216
+    ]
+  }
+}
+
+def cli_elf_enc_i64(v : Int) → List[Nat] {
+  if v == 0 {
+    return [0, 0, 0, 0, 0, 0, 0, 0]
+  } else if v > 0 ∧ v < 4294967296 {
+    let lo = Int.natAbs(v)
+    return [lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, lo / 16777216, 0, 0, 0, 0]
+  } else if v < 0 ∧ v ≥ (0 - 4294967296) {
+    let lo = 4294967296 - Int.natAbs(0 - v)
+    return [lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, lo / 16777216, 255, 255, 255, 255]
+  }
+  let au = ir_emod(v, 18446744073709551616)
+  let alo = au mod 4294967296
+  let ahi = (au / 4294967296) mod 4294967296
+  [
+    alo mod 256, (alo / 256) mod 256, (alo / 65536) mod 256, alo / 16777216,
+    ahi mod 256, (ahi / 256) mod 256, (ahi / 65536) mod 256, ahi / 16777216
+  ]
+}
+
+def cli_elf_enc_shdr(
+  sh_name      : Nat,
+  sh_type      : Nat,
+  sh_flags     : Nat,
+  sh_addr      : Nat,
+  sh_offset    : Nat,
+  sh_size      : Nat,
+  sh_link      : Nat,
+  sh_info      : Nat,
+  sh_addralign : Nat,
+  sh_entsize   : Nat
+) → List[Nat] {
+  ir_u32_le(sh_name) ++
+  ir_u32_le(sh_type) ++
+  ir_u64_le(sh_flags) ++
+  ir_u64_le(sh_addr) ++
+  ir_u64_le(sh_offset) ++
+  ir_u64_le(sh_size) ++
+  ir_u32_le(sh_link) ++
+  ir_u32_le(sh_info) ++
+  ir_u64_le(sh_addralign) ++
+  ir_u64_le(sh_entsize)
+}
+
+type CliShardMeta {
+  t_base  : Nat
+  ro_base : Nat
+  da_base : Nat
+  bs_base : Nat
+  rt_off  : Nat
+  rt_sz   : Nat
+  rr_off  : Nat
+  rr_sz   : Nat
+  rd_off  : Nat
+  rd_sz   : Nat
+  remap   : List[Nat]
+}
+
+def cli_elf_remap_rela_sec(
+  bs      : List[Nat],
+  ro      : Nat,
+  rsz     : Nat,
+  rbase   : Nat,
+  t_base  : Nat,
+  ro_base : Nat,
+  da_base : Nat,
+  bs_base : Nat,
+  remap   : List[Nat],
+  first_g : Nat,
+  mut out_chunks : List[List[Nat]],
+  mut out_cur    : List[Nat],
+  mut out_len    : Nat
+) → Unit {
+  if rsz == 0 { return () }
+  let nrel = rsz / 24
+  let rlen = remap.length
+  for ri in 0 .. nrel {
+    let eo = ro + ri * 24
+    let old_sidx = bs[eo + 12] + bs[eo + 13] * 256 + bs[eo + 14] * 65536 + bs[eo + 15] * 16777216
+    let raw_new = if old_sidx < rlen then remap[old_sidx] else 0
+    let new_sidx = if raw_new ≥ 1000000000 then first_g + (raw_new - 1000000000) else raw_new
+    let off_lo = bs[eo] + bs[eo + 1] * 256 + bs[eo + 2] * 65536 + bs[eo + 3] * 16777216
+    let off_hi = bs[eo + 4] + bs[eo + 5] * 256 + bs[eo + 6] * 65536 + bs[eo + 7] * 16777216
+    let new_off = off_lo + rbase
+    let sec_delta : Nat =
+      if new_sidx == 1 then t_base
+      else if new_sidx == 2 then ro_base
+      else if new_sidx == 3 then da_base
+      else if new_sidx == 4 then bs_base
+      else 0
+    if off_hi == 0 ∧ new_off < 4294967296 ∧ new_sidx < 65536 ∧ sec_delta == 0 {
+      out_cur = out_cur ++ [
+        new_off mod 256, (new_off / 256) mod 256, (new_off / 65536) mod 256, new_off / 16777216,
+        0, 0, 0, 0,
+        bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+        new_sidx mod 256, new_sidx / 256, 0, 0,
+        bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+        bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+      ]
+    } else {
+      let full_off = (if off_hi == 0 then off_lo else off_lo + off_hi * 4294967296) + rbase
+      let olo = if full_off < 4294967296 then full_off else full_off mod 4294967296
+      let ohi = if full_off < 4294967296 then 0 else (full_off / 4294967296) mod 4294967296
+      let add_bs = if sec_delta == 0 then [
+        bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+        bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+      ] else cli_elf_enc_i64(cli_elf_rd_i64(bs, eo + 16) + Int.ofNat(sec_delta))
+      out_cur = out_cur ++ [
+        olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, olo / 16777216,
+        ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, ohi / 16777216,
+        bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+        new_sidx mod 256, (new_sidx / 256) mod 256, (new_sidx / 65536) mod 256, new_sidx / 16777216
+      ] ++ add_bs
+    }
+    out_len = out_len + 24
+    if out_cur.length ≥ 4096 {
+      out_chunks = out_chunks ++ [out_cur]
+      out_cur = []
+    }
+  }
+}
+
+def cli_fast_merge_elf64(shard_objs : List[List[Nat]]) → Option[List[Nat]] {
+  if shard_objs.length == 0 { return none }
+  if shard_objs.length == 1 { return some(shard_objs[0]) }
+  let first = shard_objs[0]
+  if first.length < 64 { return none }
+  let machine = cli_elf_rd_u16(first, 18)
+  let shoff0 = cli_elf_rd_u64(first, 40)
+  let shnum0 = cli_elf_rd_u16(first, 60)
+  let shstrndx0 = cli_elf_rd_u16(first, 62)
+  if shnum0 ≠ 12 ∨ shstrndx0 ≠ 10 ∨ shoff0 + 12 * 64 > first.length {
+    return none
+  }
+  let shstr_off0 = cli_elf_rd_u64(first, shoff0 + 10 * 64 + 24)
+  let shstr_sz0  = cli_elf_rd_u64(first, shoff0 + 10 * 64 + 32)
+  if shstr_off0 + shstr_sz0 > first.length { return none }
+  let shstr_bytes = first.slice(shstr_off0, shstr_off0 + shstr_sz0)
+  let sh_nm_1  = cli_elf_rd_u32(first, shoff0 + 1 * 64)
+  let sh_nm_2  = cli_elf_rd_u32(first, shoff0 + 2 * 64)
+  let sh_nm_3  = cli_elf_rd_u32(first, shoff0 + 3 * 64)
+  let sh_nm_4  = cli_elf_rd_u32(first, shoff0 + 4 * 64)
+  let sh_nm_5  = cli_elf_rd_u32(first, shoff0 + 5 * 64)
+  let sh_nm_6  = cli_elf_rd_u32(first, shoff0 + 6 * 64)
+  let sh_nm_7  = cli_elf_rd_u32(first, shoff0 + 7 * 64)
+  let sh_nm_8  = cli_elf_rd_u32(first, shoff0 + 8 * 64)
+  let sh_nm_9  = cli_elf_rd_u32(first, shoff0 + 9 * 64)
+  let sh_nm_10 = cli_elf_rd_u32(first, shoff0 + 10 * 64)
+  let sh_nm_11 = cli_elf_rd_u32(first, shoff0 + 11 * 64)
+
+  let a64_nop4 : List[Nat] = ir_u32_le(3573751839)
+  var text_chunks : List[List[Nat]] = []
+  var text_len : Nat = 0
+  var rodata_chunks : List[List[Nat]] = []
+  var rodata_len : Nat = 0
+  var ro_align : Nat = 16
+  var data_chunks : List[List[Nat]] = []
+  var data_len : Nat = 0
+  var da_align : Nat = 16
+  var bss_size : Nat = 0
+  var bs_align : Nat = 16
+
+  ; Merged .strtab (starts with NUL)
+  var str_chunks : List[List[Nat]] = []
+  var str_cur : List[Nat] = [0]
+  var str_len : Nat = 1
+
+  ; Merged .symtab: symbol 0 (STN_UNDEF) + symbols 1..4 (STT_SECTION .text/.rodata/.data/.bss)
+  var sym_chunks : List[List[Nat]] = []
+  var sym_cur : List[Nat] =
+    cli_elf_enc_sym_raw(0, 0, 0, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 1, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 2, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 3, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 4, 0, 0)
+  var sym_len : Nat = 120
+  var cur_local_idx : Nat = 5
+
+  ; Global/Weak symbol deduplication table (0-based gid -> resolved at first_global_idx + gid)
+  var glob_name_to_gid = Map.empty[String, Nat]
+  var glob_name_offs : List[Nat] = []
+  var glob_defs = Map.empty[Nat, (Nat × Nat × Nat × Nat)]
+  var metas : List[CliShardMeta] = []
+
+  ; Pass 1: append section payloads + merge .symtab + build per-shard O(1) remap tables
+  for k in 0 .. shard_objs.length {
+    let bs = shard_objs[k]
+    if bs.length < 64 { return none }
+    if cli_elf_rd_u16(bs, 18) ≠ machine { return none }
+    let shoff = cli_elf_rd_u64(bs, 40)
+    let shnum = cli_elf_rd_u16(bs, 60)
+    if shnum ≠ 12 ∨ shoff + 12 * 64 > bs.length { return none }
+
+    let t_off  = cli_elf_rd_u64(bs, shoff + 1 * 64 + 24)
+    let t_sz   = cli_elf_rd_u64(bs, shoff + 1 * 64 + 32)
+    let ro_off = cli_elf_rd_u64(bs, shoff + 2 * 64 + 24)
+    let ro_sz  = cli_elf_rd_u64(bs, shoff + 2 * 64 + 32)
+    let ro_al  = ir_max_nat(1, cli_elf_rd_u64(bs, shoff + 2 * 64 + 48))
+    let da_off = cli_elf_rd_u64(bs, shoff + 3 * 64 + 24)
+    let da_sz  = cli_elf_rd_u64(bs, shoff + 3 * 64 + 32)
+    let da_al  = ir_max_nat(1, cli_elf_rd_u64(bs, shoff + 3 * 64 + 48))
+    let bs_sz  = cli_elf_rd_u64(bs, shoff + 4 * 64 + 32)
+    let bs_al  = ir_max_nat(1, cli_elf_rd_u64(bs, shoff + 4 * 64 + 48))
+
+    let rt_off = cli_elf_rd_u64(bs, shoff + 5 * 64 + 24)
+    let rt_sz  = cli_elf_rd_u64(bs, shoff + 5 * 64 + 32)
+    let rr_off = cli_elf_rd_u64(bs, shoff + 6 * 64 + 24)
+    let rr_sz  = cli_elf_rd_u64(bs, shoff + 6 * 64 + 32)
+    let rd_off = cli_elf_rd_u64(bs, shoff + 7 * 64 + 24)
+    let rd_sz  = cli_elf_rd_u64(bs, shoff + 7 * 64 + 32)
+
+    let st_off  = cli_elf_rd_u64(bs, shoff + 8 * 64 + 24)
+    let st_sz   = cli_elf_rd_u64(bs, shoff + 8 * 64 + 32)
+    let str_off = cli_elf_rd_u64(bs, shoff + 9 * 64 + 24)
+    let str_sz  = cli_elf_rd_u64(bs, shoff + 9 * 64 + 32)
+
+    ; Align & append .text
+    let t_pad = ir_round_up(text_len, 16) - text_len
+    if t_pad > 0 ∧ t_sz > 0 {
+      if machine == 183 {
+        var nops : List[Nat] = []
+        for _ in 0 .. (t_pad / 4) { nops = nops ++ a64_nop4 }
+        text_chunks = text_chunks ++ [nops]
+      } else {
+        var nops : List[Nat] = []
+        for _ in 0 .. t_pad { nops = nops ++ [144] }
+        text_chunks = text_chunks ++ [nops]
+      }
+      text_len = text_len + t_pad
+    }
+    let t_base = text_len
+    if t_sz > 0 {
+      text_chunks = text_chunks ++ [bs.slice(t_off, t_off + t_sz)]
+      text_len = text_len + t_sz
+    }
+
+    ; Align & append .rodata
+    if ro_al > ro_align { ro_align = ro_al }
+    let ro_base = ir_round_up(rodata_len, ro_al)
+    if ro_sz > 0 {
+      if ro_base > rodata_len {
+        rodata_chunks = rodata_chunks ++ [ir_zero_bytes(ro_base - rodata_len)]
+        rodata_len = ro_base
+      }
+      rodata_chunks = rodata_chunks ++ [bs.slice(ro_off, ro_off + ro_sz)]
+      rodata_len = rodata_len + ro_sz
+    }
+
+    ; Align & append .data
+    if da_al > da_align { da_align = da_al }
+    let da_base = ir_round_up(data_len, da_al)
+    if da_sz > 0 {
+      if da_base > data_len {
+        data_chunks = data_chunks ++ [ir_zero_bytes(da_base - data_len)]
+        data_len = da_base
+      }
+      data_chunks = data_chunks ++ [bs.slice(da_off, da_off + da_sz)]
+      data_len = data_len + da_sz
+    }
+
+    ; Align & reserve .bss
+    if bs_al > bs_align { bs_align = bs_al }
+    let bs_base = ir_round_up(bss_size, bs_al)
+    if bs_sz > 0 {
+      bss_size = bs_base + bs_sz
+    }
+
+    ; Scan shard .symtab
+    let nsyms = st_sz / 24
+    let loc_pref_bs = String.toBytes(".Ls" ++ ast_nat_to_string(k) ++ "_")
+    var remap_chunks : List[List[Nat]] = []
+    var remap_cur : List[Nat] = []
+    for si in 0 .. nsyms {
+      let eo = st_off + si * 24
+      let name_off = cli_elf_rd_u32(bs, eo)
+      let info = bs[eo + 4]
+      let bind_v = info / 16
+      let type_v = info mod 16
+      let shndx = cli_elf_rd_u16(bs, eo + 6)
+      let sval = cli_elf_rd_u64(bs, eo + 8)
+      let ssz = cli_elf_rd_u64(bs, eo + 16)
+      if si == 0 {
+        remap_cur = remap_cur ++ [0]
+      } else if type_v == 3 {
+        let sec_idx : Nat = if shndx ≥ 1 ∧ shndx ≤ 4 then shndx else 0
+        remap_cur = remap_cur ++ [sec_idx]
+      } else if bind_v == 0 {
+        if shndx == 0 { return none }
+        let base_add =
+          if shndx == 1 then t_base
+          else if shndx == 2 then ro_base
+          else if shndx == 3 then da_base
+          else if shndx == 4 then bs_base
+          else 0
+        let raw_nm = cli_elf_rd_cstr(bs, str_off, str_sz, name_off)
+        let nm_bs = loc_pref_bs ++ String.toBytes(raw_nm)
+        let noff = str_len
+        str_cur = str_cur ++ nm_bs ++ [0]
+        str_len = noff + nm_bs.length + 1
+        if str_cur.length ≥ 4096 {
+          str_chunks = str_chunks ++ [str_cur]
+          str_cur = []
+        }
+        sym_cur = sym_cur ++ cli_elf_enc_sym_raw(noff, info, shndx, sval + base_add, ssz)
+        sym_len = sym_len + 24
+        if sym_cur.length ≥ 4096 {
+          sym_chunks = sym_chunks ++ [sym_cur]
+          sym_cur = []
+        }
+        remap_cur = remap_cur ++ [cur_local_idx]
+        cur_local_idx = cur_local_idx + 1
+      } else {
+        let raw_nm = cli_elf_rd_cstr(bs, str_off, str_sz, name_off)
+        let gid = match Map.lookup(glob_name_to_gid, raw_nm) {
+          some(eg) ⇒ eg
+          none ⇒ {
+            let ng = glob_name_offs.length
+            let nm_bs = String.toBytes(raw_nm)
+            let noff = str_len
+            str_cur = str_cur ++ nm_bs ++ [0]
+            str_len = noff + nm_bs.length + 1
+            if str_cur.length ≥ 4096 {
+              str_chunks = str_chunks ++ [str_cur]
+              str_cur = []
+            }
+            glob_name_offs = glob_name_offs ++ [noff]
+            glob_name_to_gid = Map.insert(glob_name_to_gid, raw_nm, ng)
+            ng
+          }
+        }
+        if shndx ≠ 0 ∧ ¬Map.contains(glob_defs, gid) {
+          let base_add =
+            if shndx == 1 then t_base
+            else if shndx == 2 then ro_base
+            else if shndx == 3 then da_base
+            else if shndx == 4 then bs_base
+            else 0
+          glob_defs = Map.insert(glob_defs, gid, (info, shndx, sval + base_add, ssz))
+        }
+        remap_cur = remap_cur ++ [1000000000 + gid]
+      }
+      if remap_cur.length ≥ 256 {
+        remap_chunks = remap_chunks ++ [remap_cur]
+        remap_cur = []
+      }
+    }
+    if remap_cur.length > 0 { remap_chunks = remap_chunks ++ [remap_cur] }
+    let flat_remap = cli_concat_byte_chunks(remap_chunks)
+    metas = metas ++ [CliShardMeta {
+      t_base := t_base, ro_base := ro_base, da_base := da_base, bs_base := bs_base,
+      rt_off := rt_off, rt_sz := rt_sz, rr_off := rr_off, rr_sz := rr_sz,
+      rd_off := rd_off, rd_sz := rd_sz, remap := flat_remap
+    }]
+  }
+
+  ; Emit global/weak symbols after all locals!
+  let first_global_idx : Nat = cur_local_idx
+  for gid in 0 .. glob_name_offs.length {
+    let noff = glob_name_offs[gid]
+    match Map.lookup(glob_defs, gid) {
+      some((info, shndx, val, sz)) ⇒ {
+        sym_cur = sym_cur ++ cli_elf_enc_sym_raw(noff, info, shndx, val, sz)
+      }
+      none ⇒ {
+        sym_cur = sym_cur ++ cli_elf_enc_sym_raw(noff, 16, 0, 0, 0)
+      }
+    }
+    sym_len = sym_len + 24
+    if sym_cur.length ≥ 4096 {
+      sym_chunks = sym_chunks ++ [sym_cur]
+      sym_cur = []
+    }
+  }
+  if sym_cur.length > 0 { sym_chunks = sym_chunks ++ [sym_cur] }
+  if str_cur.length > 0 { str_chunks = str_chunks ++ [str_cur] }
+
+  ; Pass 2: direct binary relocation remapping (O(1) array lookup per reloc!)
+  var rtext_chunks : List[List[Nat]] = []
+  var rtext_cur : List[Nat] = []
+  var rtext_len : Nat = 0
+  var rro_chunks : List[List[Nat]] = []
+  var rro_cur : List[Nat] = []
+  var rro_len : Nat = 0
+  var rdata_chunks : List[List[Nat]] = []
+  var rdata_cur : List[Nat] = []
+  var rdata_len : Nat = 0
+
+  for k in 0 .. shard_objs.length {
+    let bs = shard_objs[k]
+    let mt = metas[k]
+    cli_elf_remap_rela_sec(bs, mt.rt_off, mt.rt_sz, mt.t_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rtext_chunks, mut rtext_cur, mut rtext_len)
+    cli_elf_remap_rela_sec(bs, mt.rr_off, mt.rr_sz, mt.ro_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rro_chunks, mut rro_cur, mut rro_len)
+    cli_elf_remap_rela_sec(bs, mt.rd_off, mt.rd_sz, mt.da_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rdata_chunks, mut rdata_cur, mut rdata_len)
+  }
+  if rtext_cur.length > 0 { rtext_chunks = rtext_chunks ++ [rtext_cur] }
+  if rro_cur.length > 0 { rro_chunks = rro_chunks ++ [rro_cur] }
+  if rdata_cur.length > 0 { rdata_chunks = rdata_chunks ++ [rdata_cur] }
+
+  ; Assemble final ELF64 file in one flat chunked pass!
+  let text_align : Nat = 16
+  let hdr_len : Nat = 64
+  var body_chunks : List[List[Nat]] = []
+  var body_len : Nat = 0
+
+  let text_off : Nat = ir_round_up(hdr_len + body_len, text_align)
+  if text_off > hdr_len + body_len {
+    let p = text_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in text_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + text_len
+
+  let rodata_off : Nat = ir_round_up(hdr_len + body_len, ro_align)
+  if rodata_off > hdr_len + body_len {
+    let p = rodata_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in rodata_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + rodata_len
+
+  let data_off : Nat = ir_round_up(hdr_len + body_len, da_align)
+  if data_off > hdr_len + body_len {
+    let p = data_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in data_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + data_len
+
+  let bss_off : Nat = ir_round_up(hdr_len + body_len, bs_align)
+
+  let rtext_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rtext_off > hdr_len + body_len {
+    let p = rtext_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in rtext_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + rtext_len
+
+  let rro_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rro_off > hdr_len + body_len {
+    let p = rro_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in rro_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + rro_len
+
+  let rdata_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rdata_off > hdr_len + body_len {
+    let p = rdata_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in rdata_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + rdata_len
+
+  let symtab_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if symtab_off > hdr_len + body_len {
+    let p = symtab_off - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+  for c in sym_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + sym_len
+
+  let strtab_off : Nat = hdr_len + body_len
+  for c in str_chunks { body_chunks = body_chunks ++ [c] }
+  body_len = body_len + str_len
+
+  let shstr_off : Nat = hdr_len + body_len
+  if shstr_bytes.length > 0 {
+    body_chunks = body_chunks ++ [shstr_bytes]
+    body_len = body_len + shstr_bytes.length
+  }
+
+  let note_off : Nat = hdr_len + body_len
+  let shoff : Nat = ir_round_up(hdr_len + body_len, 8)
+  if shoff > hdr_len + body_len {
+    let p = shoff - (hdr_len + body_len)
+    body_chunks = body_chunks ++ [ir_zero_bytes(p)]
+    body_len = body_len + p
+  }
+
+  let ehdr : List[Nat] =
+    [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++
+    ir_u16_le(1) ++
+    ir_u16_le(machine) ++
+    ir_u32_le(1) ++
+    ir_u64_le(0) ++
+    ir_u64_le(0) ++
+    ir_u64_le(shoff) ++
+    ir_u32_le(0) ++
+    ir_u16_le(64) ++
+    ir_u16_le(0) ++
+    ir_u16_le(0) ++
+    ir_u16_le(64) ++
+    ir_u16_le(12) ++
+    ir_u16_le(10)
+
+  let shdrs : List[Nat] =
+    cli_elf_enc_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ++
+    cli_elf_enc_shdr(sh_nm_1,  1, 6,  0, text_off,   text_len,   0, 0, text_align, 0) ++
+    cli_elf_enc_shdr(sh_nm_2,  1, 2,  0, rodata_off, rodata_len, 0, 0, ro_align,   0) ++
+    cli_elf_enc_shdr(sh_nm_3,  1, 3,  0, data_off,   data_len,   0, 0, da_align,   0) ++
+    cli_elf_enc_shdr(sh_nm_4,  8, 3,  0, bss_off,    bss_size,   0, 0, bs_align,   0) ++
+    cli_elf_enc_shdr(sh_nm_5,  4, 64, 0, rtext_off,  rtext_len,  8, 1, 8,          24) ++
+    cli_elf_enc_shdr(sh_nm_6,  4, 64, 0, rro_off,    rro_len,    8, 2, 8,          24) ++
+    cli_elf_enc_shdr(sh_nm_7,  4, 64, 0, rdata_off,  rdata_len,  8, 3, 8,          24) ++
+    cli_elf_enc_shdr(sh_nm_8,  2, 0,  0, symtab_off, sym_len,    9, first_global_idx, 8, 24) ++
+    cli_elf_enc_shdr(sh_nm_9,  3, 0,  0, strtab_off, str_len,    0, 0, 1,          0) ++
+    cli_elf_enc_shdr(sh_nm_10, 3, 0,  0, shstr_off,  shstr_bytes.length, 0, 0, 1,  0) ++
+    cli_elf_enc_shdr(sh_nm_11, 1, 0,  0, note_off,   0,          0, 0, 1,          0)
+
+  some(cli_concat_byte_chunks([ehdr] ++ body_chunks ++ [shdrs]))
+}
+
+; Split-ELF64 fast `String` merger: `.text` arrives as raw 1-byte/byte `String`
+; (zero `List[Nat]` allocation!), `.rela.*` is remapped directly to `String`
+; chunks with 2x-unrolled 3-div fast path, and final `.o` is assembled as `String`
+; and written via `Fs.writeFileText`!
+def cli_write_split_shard_obj(host : CliHostOps, spath : String, sbytes : List[Nat]) → Bool {
+  if sbytes.length ≥ 64 {
+    let shoff = cli_elf_rd_u64(sbytes, 40)
+    let shnum = cli_elf_rd_u16(sbytes, 60)
+    if shnum == 12 ∧ shoff + 12 * 64 ≤ sbytes.length {
+      let t_off  = cli_elf_rd_u64(sbytes, shoff + 1 * 64 + 24)
+      let t_sz   = cli_elf_rd_u64(sbytes, shoff + 1 * 64 + 32)
+      let rt_off = cli_elf_rd_u64(sbytes, shoff + 5 * 64 + 24)
+      let rt_sz  = cli_elf_rd_u64(sbytes, shoff + 5 * 64 + 32)
+      if t_off == 64 ∧ t_sz > 0 ∧ rt_off ≥ t_off + t_sz ∧ rt_off + rt_sz ≤ shoff {
+        let ok_t = cli_h_write_text(host, spath ++ ".t", String.fromBytes(sbytes.slice(t_off, t_off + t_sz)))
+        if ¬ok_t { return false }
+        if rt_sz > 0 {
+          let ok_r = cli_h_write_text(host, spath ++ ".r", String.fromBytes(sbytes.slice(rt_off, rt_off + rt_sz)))
+          if ¬ok_r { return false }
+          let meta_bs = ir_u64_le(t_off) ++ ir_u64_le(t_sz) ++ ir_u64_le(rt_off) ++ ir_u64_le(rt_sz) ++
+                        sbytes.slice(0, t_off) ++ sbytes.slice(t_off + t_sz, rt_off) ++
+                        sbytes.slice(rt_off + rt_sz, sbytes.length)
+          return cli_h_write_bytes(host, spath ++ ".m", meta_bs)
+        } else {
+          let meta_bs = ir_u64_le(t_off) ++ ir_u64_le(t_sz) ++ ir_u64_le(0) ++ ir_u64_le(0) ++
+                        sbytes.slice(0, t_off) ++ sbytes.slice(t_off + t_sz, sbytes.length)
+          return cli_h_write_bytes(host, spath ++ ".m", meta_bs)
+        }
+      }
+    }
+  }
+  let ok_t = cli_h_write_text(host, spath ++ ".t", "")
+  if ¬ok_t { return false }
+  cli_h_write_bytes(host, spath ++ ".m", ir_u64_le(0) ++ ir_u64_le(0) ++ ir_u64_le(0) ++ ir_u64_le(0) ++ sbytes)
+}
+
+def cli_split_off(off : Nat, t_off : Nat, t_sz : Nat, rt_off : Nat, rt_sz : Nat) → Nat {
+  var d : Nat = 0
+  if t_sz > 0 ∧ off ≥ t_off + t_sz { d = d + t_sz }
+  if rt_sz > 0 ∧ off ≥ rt_off + rt_sz { d = d + rt_sz }
+  32 + off - d
+}
+
+def cli_elf_remap_rela_sec_str(
+  bs      : List[Nat],
+  ro      : Nat,
+  rsz     : Nat,
+  rbase   : Nat,
+  t_base  : Nat,
+  ro_base : Nat,
+  da_base : Nat,
+  bs_base : Nat,
+  remap   : List[Nat],
+  first_g : Nat,
+  mut out_s_chunks : List[String],
+  mut out_cur      : List[Nat],
+  mut out_len      : Nat
+) → Unit {
+  if rsz == 0 { return () }
+  let nrel = rsz / 24
+  let rlen = remap.length
+  var ri : Nat = 0
+  for _ in 0 .. nrel {
+    if ri ≥ nrel { return () }
+    let eo = ro + ri * 24
+    ; Fast 2x-unrolled check when two adjacent relocs are standard global/func calls (< 4GB offset, < 65536 syms)
+    if ri + 1 < nrel {
+      let eo2 = eo + 24
+      if bs[eo + 4] == 0 ∧ bs[eo + 14] == 0 ∧ bs[eo + 15] == 0 ∧
+         bs[eo2 + 4] == 0 ∧ bs[eo2 + 14] == 0 ∧ bs[eo2 + 15] == 0 {
+        let os1 = bs[eo + 12] + bs[eo + 13] * 256
+        let os2 = bs[eo2 + 12] + bs[eo2 + 13] * 256
+        let rn1 = if os1 < rlen then remap[os1] else 0
+        let rn2 = if os2 < rlen then remap[os2] else 0
+        let ns1 = if rn1 ≥ 1000000000 then first_g + (rn1 - 1000000000) else rn1
+        let ns2 = if rn2 ≥ 1000000000 then first_g + (rn2 - 1000000000) else rn2
+        if ns1 > 4 ∧ ns1 < 65536 ∧ ns2 > 4 ∧ ns2 < 65536 {
+          let no1 = bs[eo] + bs[eo + 1] * 256 + bs[eo + 2] * 65536 + bs[eo + 3] * 16777216 + rbase
+          let no2 = bs[eo2] + bs[eo2 + 1] * 256 + bs[eo2 + 2] * 65536 + bs[eo2 + 3] * 16777216 + rbase
+          if no1 < 4294967296 ∧ no2 < 4294967296 {
+            let a1 = no1 / 256
+            let a0 = no1 - a1 * 256
+            let a2 = a1 / 256
+            let a1b = a1 - a2 * 256
+            let a3 = a2 / 256
+            let a2b = a2 - a3 * 256
+            let s1h = ns1 / 256
+            let s1l = ns1 - s1h * 256
+            let b1 = no2 / 256
+            let b0 = no2 - b1 * 256
+            let b2 = b1 / 256
+            let b1b = b1 - b2 * 256
+            let b3 = b2 / 256
+            let b2b = b2 - b3 * 256
+            let s2h = ns2 / 256
+            let s2l = ns2 - s2h * 256
+            out_cur = out_cur ++ [
+              a0, a1b, a2b, a3, 0, 0, 0, 0,
+              bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+              s1l, s1h, 0, 0,
+              bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+              bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23],
+              b0, b1b, b2b, b3, 0, 0, 0, 0,
+              bs[eo2 + 8], bs[eo2 + 9], bs[eo2 + 10], bs[eo2 + 11],
+              s2l, s2h, 0, 0,
+              bs[eo2 + 16], bs[eo2 + 17], bs[eo2 + 18], bs[eo2 + 19],
+              bs[eo2 + 20], bs[eo2 + 21], bs[eo2 + 22], bs[eo2 + 23]
+            ]
+            out_len = out_len + 48
+            if out_cur.length ≥ 1536 {
+              out_s_chunks = out_s_chunks ++ [String.fromBytes(out_cur)]
+              out_cur = []
+            }
+            ri = ri + 2
+          } else {
+            ; Single fallback below
+            let old_sidx = bs[eo + 12] + bs[eo + 13] * 256 + bs[eo + 14] * 65536 + bs[eo + 15] * 16777216
+            let raw_new = if old_sidx < rlen then remap[old_sidx] else 0
+            let new_sidx = if raw_new ≥ 1000000000 then first_g + (raw_new - 1000000000) else raw_new
+            let off_lo = bs[eo] + bs[eo + 1] * 256 + bs[eo + 2] * 65536 + bs[eo + 3] * 16777216
+            let off_hi = bs[eo + 4] + bs[eo + 5] * 256 + bs[eo + 6] * 65536 + bs[eo + 7] * 16777216
+            let sec_delta : Nat =
+              if new_sidx == 1 then t_base
+              else if new_sidx == 2 then ro_base
+              else if new_sidx == 3 then da_base
+              else if new_sidx == 4 then bs_base
+              else 0
+            let full_off = (if off_hi == 0 then off_lo else off_lo + off_hi * 4294967296) + rbase
+            let olo = if full_off < 4294967296 then full_off else full_off mod 4294967296
+            let ohi = if full_off < 4294967296 then 0 else (full_off / 4294967296) mod 4294967296
+            let add_bs = if sec_delta == 0 then [
+              bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+              bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+            ] else cli_elf_enc_i64(cli_elf_rd_i64(bs, eo + 16) + Int.ofNat(sec_delta))
+            out_cur = out_cur ++ [
+              olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, olo / 16777216,
+              ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, ohi / 16777216,
+              bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+              new_sidx mod 256, (new_sidx / 256) mod 256, (new_sidx / 65536) mod 256, new_sidx / 16777216
+            ] ++ add_bs
+            out_len = out_len + 24
+            if out_cur.length ≥ 1536 {
+              out_s_chunks = out_s_chunks ++ [String.fromBytes(out_cur)]
+              out_cur = []
+            }
+            ri = ri + 1
+          }
+        } else {
+          let old_sidx = bs[eo + 12] + bs[eo + 13] * 256 + bs[eo + 14] * 65536 + bs[eo + 15] * 16777216
+          let raw_new = if old_sidx < rlen then remap[old_sidx] else 0
+          let new_sidx = if raw_new ≥ 1000000000 then first_g + (raw_new - 1000000000) else raw_new
+          let off_lo = bs[eo] + bs[eo + 1] * 256 + bs[eo + 2] * 65536 + bs[eo + 3] * 16777216
+          let off_hi = bs[eo + 4] + bs[eo + 5] * 256 + bs[eo + 6] * 65536 + bs[eo + 7] * 16777216
+          let new_off = off_lo + rbase
+          let sec_delta : Nat =
+            if new_sidx == 1 then t_base
+            else if new_sidx == 2 then ro_base
+            else if new_sidx == 3 then da_base
+            else if new_sidx == 4 then bs_base
+            else 0
+          if off_hi == 0 ∧ new_off < 4294967296 ∧ new_sidx < 65536 ∧ sec_delta == 0 {
+            let a1 = new_off / 256
+            let a0 = new_off - a1 * 256
+            let a2 = a1 / 256
+            let a1b = a1 - a2 * 256
+            let a3 = a2 / 256
+            let a2b = a2 - a3 * 256
+            let sh = new_sidx / 256
+            let sl = new_sidx - sh * 256
+            out_cur = out_cur ++ [
+              a0, a1b, a2b, a3, 0, 0, 0, 0,
+              bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+              sl, sh, 0, 0,
+              bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+              bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+            ]
+          } else {
+            let full_off = (if off_hi == 0 then off_lo else off_lo + off_hi * 4294967296) + rbase
+            let olo = if full_off < 4294967296 then full_off else full_off mod 4294967296
+            let ohi = if full_off < 4294967296 then 0 else (full_off / 4294967296) mod 4294967296
+            let add_bs = if sec_delta == 0 then [
+              bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+              bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+            ] else cli_elf_enc_i64(cli_elf_rd_i64(bs, eo + 16) + Int.ofNat(sec_delta))
+            out_cur = out_cur ++ [
+              olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, olo / 16777216,
+              ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, ohi / 16777216,
+              bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+              new_sidx mod 256, (new_sidx / 256) mod 256, (new_sidx / 65536) mod 256, new_sidx / 16777216
+            ] ++ add_bs
+          }
+          out_len = out_len + 24
+          if out_cur.length ≥ 1536 {
+            out_s_chunks = out_s_chunks ++ [String.fromBytes(out_cur)]
+            out_cur = []
+          }
+          ri = ri + 1
+        }
+      } else {
+        let old_sidx = bs[eo + 12] + bs[eo + 13] * 256 + bs[eo + 14] * 65536 + bs[eo + 15] * 16777216
+        let raw_new = if old_sidx < rlen then remap[old_sidx] else 0
+        let new_sidx = if raw_new ≥ 1000000000 then first_g + (raw_new - 1000000000) else raw_new
+        let off_lo = bs[eo] + bs[eo + 1] * 256 + bs[eo + 2] * 65536 + bs[eo + 3] * 16777216
+        let off_hi = bs[eo + 4] + bs[eo + 5] * 256 + bs[eo + 6] * 65536 + bs[eo + 7] * 16777216
+        let sec_delta : Nat =
+          if new_sidx == 1 then t_base
+          else if new_sidx == 2 then ro_base
+          else if new_sidx == 3 then da_base
+          else if new_sidx == 4 then bs_base
+          else 0
+        let full_off = (if off_hi == 0 then off_lo else off_lo + off_hi * 4294967296) + rbase
+        let olo = if full_off < 4294967296 then full_off else full_off mod 4294967296
+        let ohi = if full_off < 4294967296 then 0 else (full_off / 4294967296) mod 4294967296
+        let add_bs = if sec_delta == 0 then [
+          bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+          bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+        ] else cli_elf_enc_i64(cli_elf_rd_i64(bs, eo + 16) + Int.ofNat(sec_delta))
+        out_cur = out_cur ++ [
+          olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, olo / 16777216,
+          ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, ohi / 16777216,
+          bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+          new_sidx mod 256, (new_sidx / 256) mod 256, (new_sidx / 65536) mod 256, new_sidx / 16777216
+        ] ++ add_bs
+        out_len = out_len + 24
+        if out_cur.length ≥ 1536 {
+          out_s_chunks = out_s_chunks ++ [String.fromBytes(out_cur)]
+          out_cur = []
+        }
+        ri = ri + 1
+      }
+    } else {
+      let old_sidx = bs[eo + 12] + bs[eo + 13] * 256 + bs[eo + 14] * 65536 + bs[eo + 15] * 16777216
+      let raw_new = if old_sidx < rlen then remap[old_sidx] else 0
+      let new_sidx = if raw_new ≥ 1000000000 then first_g + (raw_new - 1000000000) else raw_new
+      let off_lo = bs[eo] + bs[eo + 1] * 256 + bs[eo + 2] * 65536 + bs[eo + 3] * 16777216
+      let off_hi = bs[eo + 4] + bs[eo + 5] * 256 + bs[eo + 6] * 65536 + bs[eo + 7] * 16777216
+      let sec_delta : Nat =
+        if new_sidx == 1 then t_base
+        else if new_sidx == 2 then ro_base
+        else if new_sidx == 3 then da_base
+        else if new_sidx == 4 then bs_base
+        else 0
+      let full_off = (if off_hi == 0 then off_lo else off_lo + off_hi * 4294967296) + rbase
+      let olo = if full_off < 4294967296 then full_off else full_off mod 4294967296
+      let ohi = if full_off < 4294967296 then 0 else (full_off / 4294967296) mod 4294967296
+      let add_bs = if sec_delta == 0 then [
+        bs[eo + 16], bs[eo + 17], bs[eo + 18], bs[eo + 19],
+        bs[eo + 20], bs[eo + 21], bs[eo + 22], bs[eo + 23]
+      ] else cli_elf_enc_i64(cli_elf_rd_i64(bs, eo + 16) + Int.ofNat(sec_delta))
+      out_cur = out_cur ++ [
+        olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, olo / 16777216,
+        ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, ohi / 16777216,
+        bs[eo + 8], bs[eo + 9], bs[eo + 10], bs[eo + 11],
+        new_sidx mod 256, (new_sidx / 256) mod 256, (new_sidx / 65536) mod 256, new_sidx / 16777216
+      ] ++ add_bs
+      out_len = out_len + 24
+      if out_cur.length ≥ 1536 {
+        out_s_chunks = out_s_chunks ++ [String.fromBytes(out_cur)]
+        out_cur = []
+      }
+      ri = ri + 1
+    }
+  }
+}
+
+def cli_fast_merge_split_elf64_str(
+  host        : CliHostOps,
+  tmp_pfx     : String,
+  shard_paths : List[String],
+  shard_texts : List[String],
+  shard_metas : List[List[Nat]]
+) → Option[String] {
+  if shard_metas.length == 0 ∨ shard_texts.length ≠ shard_metas.length { return none }
+  let m0 = shard_metas[0]
+  if m0.length < 96 { return none }
+  let t0_off  = cli_elf_rd_u64(m0, 0)
+  let t0_sz   = cli_elf_rd_u64(m0, 8)
+  let rt0_off = cli_elf_rd_u64(m0, 16)
+  let rt0_sz  = cli_elf_rd_u64(m0, 24)
+  let machine = cli_elf_rd_u16(m0, 32 + 18)
+  let shoff0_raw = cli_elf_rd_u64(m0, 32 + 40)
+  let shoff0 = cli_split_off(shoff0_raw, t0_off, t0_sz, rt0_off, rt0_sz)
+  let shnum0 = cli_elf_rd_u16(m0, 32 + 60)
+  let shstrndx0 = cli_elf_rd_u16(m0, 32 + 62)
+  if shnum0 ≠ 12 ∨ shstrndx0 ≠ 10 ∨ shoff0 + 12 * 64 > m0.length { return none }
+  let shstr_off0 = cli_split_off(cli_elf_rd_u64(m0, shoff0 + 10 * 64 + 24), t0_off, t0_sz, rt0_off, rt0_sz)
+  let shstr_sz0  = cli_elf_rd_u64(m0, shoff0 + 10 * 64 + 32)
+  if shstr_off0 + shstr_sz0 > m0.length { return none }
+  let shstr_str = String.fromBytes(m0.slice(shstr_off0, shstr_off0 + shstr_sz0))
+  let sh_nm_1  = cli_elf_rd_u32(m0, shoff0 + 1 * 64)
+  let sh_nm_2  = cli_elf_rd_u32(m0, shoff0 + 2 * 64)
+  let sh_nm_3  = cli_elf_rd_u32(m0, shoff0 + 3 * 64)
+  let sh_nm_4  = cli_elf_rd_u32(m0, shoff0 + 4 * 64)
+  let sh_nm_5  = cli_elf_rd_u32(m0, shoff0 + 5 * 64)
+  let sh_nm_6  = cli_elf_rd_u32(m0, shoff0 + 6 * 64)
+  let sh_nm_7  = cli_elf_rd_u32(m0, shoff0 + 7 * 64)
+  let sh_nm_8  = cli_elf_rd_u32(m0, shoff0 + 8 * 64)
+  let sh_nm_9  = cli_elf_rd_u32(m0, shoff0 + 9 * 64)
+  let sh_nm_10 = cli_elf_rd_u32(m0, shoff0 + 10 * 64)
+  let sh_nm_11 = cli_elf_rd_u32(m0, shoff0 + 11 * 64)
+
+  var text_s_chunks : List[String] = []
+  var text_len : Nat = 0
+  var rodata_s_chunks : List[String] = []
+  var rodata_len : Nat = 0
+  var ro_align : Nat = 16
+  var data_s_chunks : List[String] = []
+  var data_len : Nat = 0
+  var da_align : Nat = 16
+  var bss_size : Nat = 0
+  var bs_align : Nat = 16
+
+  var str_s_chunks : List[String] = []
+  var str_cur : List[Nat] = [0]
+  var str_len : Nat = 1
+
+  var sym_s_chunks : List[String] = []
+  var sym_cur : List[Nat] =
+    cli_elf_enc_sym_raw(0, 0, 0, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 1, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 2, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 3, 0, 0) ++
+    cli_elf_enc_sym_raw(0, 3, 4, 0, 0)
+  var sym_len : Nat = 120
+  var cur_local_idx : Nat = 5
+
+  var glob_name_to_gid = Map.empty[String, Nat]
+  var glob_name_offs : List[Nat] = []
+  var glob_defs = Map.empty[Nat, (Nat × Nat × Nat × Nat)]
+  var metas : List[CliShardMeta] = []
+
+  var rt_ext_flags : List[Bool] = []
+  for k in 0 .. shard_metas.length {
+    let mbs = shard_metas[k]
+    if mbs.length < 96 { return none }
+    let t_off_s  = cli_elf_rd_u64(mbs, 0)
+    let t_sz_s   = cli_elf_rd_u64(mbs, 8)
+    let rt_off_s = cli_elf_rd_u64(mbs, 16)
+    let rt_sz_s  = cli_elf_rd_u64(mbs, 24)
+    rt_ext_flags = rt_ext_flags ++ [rt_sz_s > 0]
+    if cli_elf_rd_u16(mbs, 32 + 18) ≠ machine { return none }
+    let shoff = cli_split_off(cli_elf_rd_u64(mbs, 32 + 40), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let shnum = cli_elf_rd_u16(mbs, 32 + 60)
+    if shnum ≠ 12 ∨ shoff + 12 * 64 > mbs.length { return none }
+
+    let t_off  = cli_elf_rd_u64(mbs, shoff + 1 * 64 + 24)
+    let t_sz   = cli_elf_rd_u64(mbs, shoff + 1 * 64 + 32)
+    let ro_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 2 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let ro_sz  = cli_elf_rd_u64(mbs, shoff + 2 * 64 + 32)
+    let ro_al  = ir_max_nat(1, cli_elf_rd_u64(mbs, shoff + 2 * 64 + 48))
+    let da_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 3 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let da_sz  = cli_elf_rd_u64(mbs, shoff + 3 * 64 + 32)
+    let da_al  = ir_max_nat(1, cli_elf_rd_u64(mbs, shoff + 3 * 64 + 48))
+    let bs_sz  = cli_elf_rd_u64(mbs, shoff + 4 * 64 + 32)
+    let bs_al  = ir_max_nat(1, cli_elf_rd_u64(mbs, shoff + 4 * 64 + 48))
+
+    let rt_off_raw = cli_elf_rd_u64(mbs, shoff + 5 * 64 + 24)
+    let rt_off = if rt_sz_s > 0 then 0 else cli_split_off(rt_off_raw, t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let rt_sz  = cli_elf_rd_u64(mbs, shoff + 5 * 64 + 32)
+    let rr_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 6 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let rr_sz  = cli_elf_rd_u64(mbs, shoff + 6 * 64 + 32)
+    let rd_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 7 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let rd_sz  = cli_elf_rd_u64(mbs, shoff + 7 * 64 + 32)
+
+    let st_off  = cli_split_off(cli_elf_rd_u64(mbs, shoff + 8 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let st_sz   = cli_elf_rd_u64(mbs, shoff + 8 * 64 + 32)
+    let str_off = cli_split_off(cli_elf_rd_u64(mbs, shoff + 9 * 64 + 24), t_off_s, t_sz_s, rt_off_s, rt_sz_s)
+    let str_sz  = cli_elf_rd_u64(mbs, shoff + 9 * 64 + 32)
+
+    let t_pad = ir_round_up(text_len, 16) - text_len
+    if t_pad > 0 ∧ t_sz > 0 {
+      var nops : List[Nat] = []
+      for _ in 0 .. t_pad { nops = nops ++ [144] }
+      text_s_chunks = text_s_chunks ++ [String.fromBytes(nops)]
+      text_len = text_len + t_pad
+    }
+    let t_base = text_len
+    if t_sz > 0 {
+      if t_sz_s > 0 {
+        text_s_chunks = text_s_chunks ++ [shard_texts[k]]
+      } else {
+        text_s_chunks = text_s_chunks ++ [String.fromBytes(mbs.slice(32 + t_off, 32 + t_off + t_sz))]
+      }
+      text_len = text_len + t_sz
+    }
+
+    if ro_al > ro_align { ro_align = ro_al }
+    let ro_base = ir_round_up(rodata_len, ro_al)
+    if ro_sz > 0 {
+      if ro_base > rodata_len {
+        rodata_s_chunks = rodata_s_chunks ++ [String.fromBytes(ir_zero_bytes(ro_base - rodata_len))]
+        rodata_len = ro_base
+      }
+      rodata_s_chunks = rodata_s_chunks ++ [String.fromBytes(mbs.slice(ro_off, ro_off + ro_sz))]
+      rodata_len = rodata_len + ro_sz
+    }
+
+    if da_al > da_align { da_align = da_al }
+    let da_base = ir_round_up(data_len, da_al)
+    if da_sz > 0 {
+      if da_base > data_len {
+        data_s_chunks = data_s_chunks ++ [String.fromBytes(ir_zero_bytes(da_base - data_len))]
+        data_len = da_base
+      }
+      data_s_chunks = data_s_chunks ++ [String.fromBytes(mbs.slice(da_off, da_off + da_sz))]
+      data_len = data_len + da_sz
+    }
+
+    if bs_al > bs_align { bs_align = bs_al }
+    let bs_base = ir_round_up(bss_size, bs_al)
+    if bs_sz > 0 { bss_size = bs_base + bs_sz }
+
+    let nsyms = st_sz / 24
+    let loc_pref_bs = String.toBytes(".Ls" ++ ast_nat_to_string(k) ++ "_")
+    var remap_chunks : List[List[Nat]] = []
+    var remap_cur : List[Nat] = []
+    for si in 0 .. nsyms {
+      let eo = st_off + si * 24
+      let name_off = cli_elf_rd_u32(mbs, eo)
+      let info = mbs[eo + 4]
+      let bind_v = info / 16
+      let type_v = info mod 16
+      let shndx = cli_elf_rd_u16(mbs, eo + 6)
+      let sval = cli_elf_rd_u64(mbs, eo + 8)
+      let ssz = cli_elf_rd_u64(mbs, eo + 16)
+      if si == 0 {
+        remap_cur = remap_cur ++ [0]
+      } else if type_v == 3 {
+        let sec_idx : Nat = if shndx ≥ 1 ∧ shndx ≤ 4 then shndx else 0
+        remap_cur = remap_cur ++ [sec_idx]
+      } else if bind_v == 0 {
+        if shndx == 0 { return none }
+        let base_add =
+          if shndx == 1 then t_base
+          else if shndx == 2 then ro_base
+          else if shndx == 3 then da_base
+          else if shndx == 4 then bs_base
+          else 0
+        let raw_nm = cli_elf_rd_cstr(mbs, str_off, str_sz, name_off)
+        let nm_bs = loc_pref_bs ++ String.toBytes(raw_nm)
+        let noff = str_len
+        str_cur = str_cur ++ nm_bs ++ [0]
+        str_len = noff + nm_bs.length + 1
+        if str_cur.length ≥ 1536 {
+          str_s_chunks = str_s_chunks ++ [String.fromBytes(str_cur)]
+          str_cur = []
+        }
+        sym_cur = sym_cur ++ cli_elf_enc_sym_raw(noff, info, shndx, sval + base_add, ssz)
+        sym_len = sym_len + 24
+        if sym_cur.length ≥ 1536 {
+          sym_s_chunks = sym_s_chunks ++ [String.fromBytes(sym_cur)]
+          sym_cur = []
+        }
+        remap_cur = remap_cur ++ [cur_local_idx]
+        cur_local_idx = cur_local_idx + 1
+      } else {
+        let raw_nm = cli_elf_rd_cstr(mbs, str_off, str_sz, name_off)
+        let gid = match Map.lookup(glob_name_to_gid, raw_nm) {
+          some(eg) ⇒ eg
+          none ⇒ {
+            let ng = glob_name_offs.length
+            let nm_bs = String.toBytes(raw_nm)
+            let noff = str_len
+            str_cur = str_cur ++ nm_bs ++ [0]
+            str_len = noff + nm_bs.length + 1
+            if str_cur.length ≥ 1536 {
+              str_s_chunks = str_s_chunks ++ [String.fromBytes(str_cur)]
+              str_cur = []
+            }
+            glob_name_offs = glob_name_offs ++ [noff]
+            glob_name_to_gid = Map.insert(glob_name_to_gid, raw_nm, ng)
+            ng
+          }
+        }
+        if shndx ≠ 0 ∧ ¬Map.contains(glob_defs, gid) {
+          let base_add =
+            if shndx == 1 then t_base
+            else if shndx == 2 then ro_base
+            else if shndx == 3 then da_base
+            else if shndx == 4 then bs_base
+            else 0
+          glob_defs = Map.insert(glob_defs, gid, (info, shndx, sval + base_add, ssz))
+        }
+        remap_cur = remap_cur ++ [1000000000 + gid]
+      }
+      if remap_cur.length ≥ 256 {
+        remap_chunks = remap_chunks ++ [remap_cur]
+        remap_cur = []
+      }
+    }
+    if remap_cur.length > 0 { remap_chunks = remap_chunks ++ [remap_cur] }
+    metas = metas ++ [CliShardMeta {
+      t_base := t_base, ro_base := ro_base, da_base := da_base, bs_base := bs_base,
+      rt_off := rt_off, rt_sz := rt_sz, rr_off := rr_off, rr_sz := rr_sz,
+      rd_off := rd_off, rd_sz := rd_sz, remap := cli_concat_byte_chunks(remap_chunks)
+    }]
+  }
+
+  let first_global_idx : Nat = cur_local_idx
+  for gid in 0 .. glob_name_offs.length {
+    let noff = glob_name_offs[gid]
+    match Map.lookup(glob_defs, gid) {
+      some((info, shndx, val, sz)) ⇒ {
+        sym_cur = sym_cur ++ cli_elf_enc_sym_raw(noff, info, shndx, val, sz)
+      }
+      none ⇒ {
+        sym_cur = sym_cur ++ cli_elf_enc_sym_raw(noff, 16, 0, 0, 0)
+      }
+    }
+    sym_len = sym_len + 24
+    if sym_cur.length ≥ 1536 {
+      sym_s_chunks = sym_s_chunks ++ [String.fromBytes(sym_cur)]
+      sym_cur = []
+    }
+  }
+  if sym_cur.length > 0 { sym_s_chunks = sym_s_chunks ++ [String.fromBytes(sym_cur)] }
+  if str_cur.length > 0 { str_s_chunks = str_s_chunks ++ [String.fromBytes(str_cur)] }
+
+  var rtext_s_chunks : List[String] = []
+  var rtext_len : Nat = 0
+  var rro_s_chunks : List[String] = []
+  var rro_cur : List[Nat] = []
+  var rro_len : Nat = 0
+  var rdata_s_chunks : List[String] = []
+  var rdata_cur : List[Nat] = []
+  var rdata_len : Nat = 0
+
+  ; Remap tiny .rela.rodata & .rela.data inline (< 0.1ms) and compute total .rela.text size
+  for k in 0 .. shard_metas.length {
+    let mbs = shard_metas[k]
+    let mt = metas[k]
+    rtext_len = rtext_len + mt.rt_sz
+    cli_elf_remap_rela_sec_str(mbs, mt.rr_off, mt.rr_sz, mt.ro_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rro_s_chunks, mut rro_cur, mut rro_len)
+    cli_elf_remap_rela_sec_str(mbs, mt.rd_off, mt.rd_sz, mt.da_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rdata_s_chunks, mut rdata_cur, mut rdata_len)
+  }
+  if rro_cur.length > 0 { rro_s_chunks = rro_s_chunks ++ [String.fromBytes(rro_cur)] }
+  if rdata_cur.length > 0 { rdata_s_chunks = rdata_s_chunks ++ [String.fromBytes(rdata_cur)] }
+
+  ; Parallel 12-way .rela.text remapping (cuts Pass 2 by ~10x & eliminates ~150MB parent RSS!)
+  let n_sh = shard_metas.length
+  let n_mw : Nat = if host.can_fork ∧ n_sh ≥ 16 ∧ rtext_len ≥ 65536 then 12 else 1
+  if n_mw > 1 {
+    let per_w = (n_sh + n_mw - 1) / n_mw
+    var mpids : List[Int] = []
+    var mpaths : List[String] = []
+    for w in 0 .. n_mw {
+      let lo = w * per_w
+      if lo < n_sh {
+        let hi_raw = lo + per_w
+        let hi = if hi_raw < n_sh then hi_raw else n_sh
+        let rpath = tmp_pfx ++ "r" ++ ast_nat_to_string(w) ++ ".tmp"
+        let pid = cli_h_fork(host, 0)
+        if pid == 0 {
+          var w_chunks : List[String] = []
+          var w_cur : List[Nat] = []
+          var w_len : Nat = 0
+          for k in lo .. hi {
+            let mt = metas[k]
+            if mt.rt_sz > 0 {
+              if rt_ext_flags[k] {
+                match cli_h_read_bytes(host, shard_paths[k] ++ ".r") {
+                  some(rbs) ⇒ {
+                    cli_elf_remap_rela_sec_str(rbs, 0, mt.rt_sz, mt.t_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut w_chunks, mut w_cur, mut w_len)
+                  }
+                  none ⇒ { let _ = cli_h_exit(host, 42) }
+                }
+              } else {
+                cli_elf_remap_rela_sec_str(shard_metas[k], mt.rt_off, mt.rt_sz, mt.t_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut w_chunks, mut w_cur, mut w_len)
+              }
+            }
+          }
+          if w_cur.length > 0 { w_chunks = w_chunks ++ [String.fromBytes(w_cur)] }
+          let ok = cli_h_write_text(host, rpath, cli_concat_str_chunks(w_chunks))
+          let _ = cli_h_exit(host, if ok then 0 else 42)
+        } else if pid < 0 {
+          for wp in mpids { let _ = cli_h_waitpid(host, wp) }
+          for up in mpaths { let _ = cli_h_unlink(host, up) }
+          return none
+        } else {
+          mpids = mpids ++ [pid]
+          mpaths = mpaths ++ [rpath]
+        }
+      }
+    }
+    var mfail = false
+    for wp in mpids {
+      if cli_h_waitpid(host, wp) ≠ 0 { mfail = true }
+    }
+    for rp in mpaths {
+      if ¬mfail {
+        match cli_h_read_text(host, rp) {
+          some(rs) ⇒ { rtext_s_chunks = rtext_s_chunks ++ [rs] }
+          none     ⇒ { mfail = true }
+        }
+      }
+      let _ = cli_h_unlink(host, rp)
+    }
+    if mfail { return none }
+  } else {
+    var rtext_cur : List[Nat] = []
+    var rt_acc_len : Nat = 0
+    for k in 0 .. n_sh {
+      let mt = metas[k]
+      if mt.rt_sz > 0 {
+        if rt_ext_flags[k] {
+          match cli_h_read_bytes(host, shard_paths[k] ++ ".r") {
+            some(rbs) ⇒ {
+              cli_elf_remap_rela_sec_str(rbs, 0, mt.rt_sz, mt.t_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rtext_s_chunks, mut rtext_cur, mut rt_acc_len)
+            }
+            none ⇒ return none
+          }
+        } else {
+          cli_elf_remap_rela_sec_str(shard_metas[k], mt.rt_off, mt.rt_sz, mt.t_base, mt.t_base, mt.ro_base, mt.da_base, mt.bs_base, mt.remap, first_global_idx, mut rtext_s_chunks, mut rtext_cur, mut rt_acc_len)
+        }
+      }
+    }
+    if rtext_cur.length > 0 { rtext_s_chunks = rtext_s_chunks ++ [String.fromBytes(rtext_cur)] }
+  }
+
+  let text_align : Nat = 16
+  let hdr_len : Nat = 64
+  var body_s_chunks : List[String] = []
+  var body_len : Nat = 0
+
+  let text_off : Nat = ir_round_up(hdr_len + body_len, text_align)
+  if text_off > hdr_len + body_len {
+    let p = text_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in text_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + text_len
+
+  let rodata_off : Nat = ir_round_up(hdr_len + body_len, ro_align)
+  if rodata_off > hdr_len + body_len {
+    let p = rodata_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in rodata_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + rodata_len
+
+  let data_off : Nat = ir_round_up(hdr_len + body_len, da_align)
+  if data_off > hdr_len + body_len {
+    let p = data_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in data_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + data_len
+
+  let bss_off : Nat = ir_round_up(hdr_len + body_len, bs_align)
+
+  let rtext_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rtext_off > hdr_len + body_len {
+    let p = rtext_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in rtext_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + rtext_len
+
+  let rro_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rro_off > hdr_len + body_len {
+    let p = rro_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in rro_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + rro_len
+
+  let rdata_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if rdata_off > hdr_len + body_len {
+    let p = rdata_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in rdata_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + rdata_len
+
+  let symtab_off : Nat = ir_round_up(hdr_len + body_len, 8)
+  if symtab_off > hdr_len + body_len {
+    let p = symtab_off - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+  for c in sym_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + sym_len
+
+  let strtab_off : Nat = hdr_len + body_len
+  for c in str_s_chunks { body_s_chunks = body_s_chunks ++ [c] }
+  body_len = body_len + str_len
+
+  let shstr_off : Nat = hdr_len + body_len
+  if shstr_sz0 > 0 {
+    body_s_chunks = body_s_chunks ++ [shstr_str]
+    body_len = body_len + shstr_sz0
+  }
+
+  let note_off : Nat = hdr_len + body_len
+  let shoff_out : Nat = ir_round_up(hdr_len + body_len, 8)
+  if shoff_out > hdr_len + body_len {
+    let p = shoff_out - (hdr_len + body_len)
+    body_s_chunks = body_s_chunks ++ [String.fromBytes(ir_zero_bytes(p))]
+    body_len = body_len + p
+  }
+
+  let ehdr : List[Nat] =
+    [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++
+    ir_u16_le(1) ++
+    ir_u16_le(machine) ++
+    ir_u32_le(1) ++
+    ir_u64_le(0) ++
+    ir_u64_le(0) ++
+    ir_u64_le(shoff_out) ++
+    ir_u32_le(0) ++
+    ir_u16_le(64) ++
+    ir_u16_le(0) ++
+    ir_u16_le(0) ++
+    ir_u16_le(64) ++
+    ir_u16_le(12) ++
+    ir_u16_le(10)
+
+  let shdrs : List[Nat] =
+    cli_elf_enc_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ++
+    cli_elf_enc_shdr(sh_nm_1,  1, 6,  0, text_off,   text_len,   0, 0, text_align, 0) ++
+    cli_elf_enc_shdr(sh_nm_2,  1, 2,  0, rodata_off, rodata_len, 0, 0, ro_align,   0) ++
+    cli_elf_enc_shdr(sh_nm_3,  1, 3,  0, data_off,   data_len,   0, 0, da_align,   0) ++
+    cli_elf_enc_shdr(sh_nm_4,  8, 3,  0, bss_off,    bss_size,   0, 0, bs_align,   0) ++
+    cli_elf_enc_shdr(sh_nm_5,  4, 64, 0, rtext_off,  rtext_len,  8, 1, 8,          24) ++
+    cli_elf_enc_shdr(sh_nm_6,  4, 64, 0, rro_off,    rro_len,    8, 2, 8,          24) ++
+    cli_elf_enc_shdr(sh_nm_7,  4, 64, 0, rdata_off,  rdata_len,  8, 3, 8,          24) ++
+    cli_elf_enc_shdr(sh_nm_8,  2, 0,  0, symtab_off, sym_len,    9, first_global_idx, 8, 24) ++
+    cli_elf_enc_shdr(sh_nm_9,  3, 0,  0, strtab_off, str_len,    0, 0, 1,          0) ++
+    cli_elf_enc_shdr(sh_nm_10, 3, 0,  0, shstr_off,  shstr_sz0,  0, 0, 1,          0) ++
+    cli_elf_enc_shdr(sh_nm_11, 1, 0,  0, note_off,   0,          0, 0, 1,          0)
+
+  some(cli_concat_str_chunks([String.fromBytes(ehdr)] ++ body_s_chunks ++ [String.fromBytes(shdrs)]))
+}
+
+def cli_merge_shard_objs(host : CliHostOps, shard_objs : List[List[Nat]]) → Result[List[Nat], String] {
+  match cli_fast_merge_elf64(shard_objs) {
+    some(bs) ⇒ Result.Ok(bs)
+    none     ⇒ cli_h_merge_objs(host, shard_objs)
+  }
+}
+
+def cli_compile_sharded_prescan(
+  ps    : LowProgramPrescan,
+  bopts : BuildOpts,
+  opts  : CliOpts,
+  host  : CliHostOps,
+  njobs : Nat
+) → Result[List[Nat], String] {
+  let tmp_pfx = match opts.output_path {
+    some(op) ⇒ op ++ ".s"
+    none     ⇒ "/tmp/lemmyc_sh_" ++ ast_nat_to_string(ps.source_hash mod 1000000000) ++ ".s"
+  }
+  var pids : List[Int] = []
+  var paths : List[String] = []
+  for k in 0 .. njobs {
+    let spath = tmp_pfx ++ ast_nat_to_string(k) ++ ".tmp"
+    let pid = cli_h_fork(host, 0)
+    if pid == 0 {
+      ; Child worker: lower ONLY shard k/njobs -> opt -> codegen -> write temp `.o` -> exit!
+      let sh_mod = low_program_to_core_shard(ps, k, njobs)
+      let sbopts = ir_with_shard(bopts, k, njobs)
+      match cli_h_compile(host, sh_mod, sbopts) {
+        CompileResult.Ok(sbytes, _) ⇒ {
+          let ok = cli_h_write_bytes(host, spath, sbytes)
+          let _ = cli_h_exit(host, if ok then 0 else 2)
+        }
+        CompileResult.Err(_) ⇒ {
+          let _ = cli_h_exit(host, 1)
+        }
+      }
+      let _ = cli_h_exit(host, 1)
+    } else if pid < 0 {
+      if k == 0 {
+        let full_mod = low_program_to_core_shard(ps, 0, 1)
+        return match cli_h_compile(host, full_mod, bopts) {
+          CompileResult.Err(msg)     ⇒ Result.Err(msg)
+          CompileResult.Ok(bytes, _) ⇒ Result.Ok(bytes)
+        }
+      }
+      for wp in pids { let _ = cli_h_waitpid(host, wp) }
+      for up in paths { let _ = cli_h_unlink(host, up) }
+      return Result.Err("fork failed while spawning worker shard " ++ ast_nat_to_string(k))
+    } else {
+      pids = pids ++ [pid]
+      paths = paths ++ [spath]
+    }
+  }
+  var any_fail = false
+  for wp in pids {
+    let st = cli_h_waitpid(host, wp)
+    if st ≠ 0 { any_fail = true }
+  }
+  var shard_objs : List[List[Nat]] = []
+  for spath in paths {
+    if ¬any_fail {
+      match cli_h_read_bytes(host, spath) {
+        some(bs) ⇒ { shard_objs = shard_objs ++ [bs] }
+        none     ⇒ { any_fail = true }
+      }
+    }
+    let _ = cli_h_unlink(host, spath)
+  }
+  if any_fail {
+    return Result.Err("parallel lowering/codegen worker failed")
+  }
+  cli_merge_shard_objs(host, shard_objs)
+}
+
+; ============================================================================
+; Parallel Per-Chunk Frontend + Backend Compilation (`cli_try_parallel_frontend_compile`)
+; ============================================================================
+; Extracts lightweight top-level headers (`type`, `enum`, stubbed `def`/`shell`
+; signatures) in parent (~15ms, ~65MB RSS), splits all `def`/`shell` bodies into
+; N balanced chunks (~100KB each), and forks N+1 workers that run lex + parse +
+; check + prover + lower + opt + x86_64 codegen completely in parallel!
+; Any unsupported construct or diagnostic bails out cleanly to sequential mode.
+
+def cli_is_ident_byte(b : Nat) → Bool {
+  (48 ≤ b ∧ b ≤ 57) ∨ (65 ≤ b ∧ b ≤ 90) ∨ (97 ≤ b ∧ b ≤ 122) ∨ b == 95
+}
+
+def cli_bytes_match_kw(bs : List[Nat], off : Nat, kw : List[Nat]) → Bool {
+  let n = bs.length
+  let m = kw.length
+  if off + m > n { return false }
+  for i in 0 .. m {
+    if bs[off + i] ≠ kw[i] { return false }
+  }
+  if off + m < n ∧ cli_is_ident_byte(bs[off + m]) { return false }
+  true
+}
+
+def cli_skip_single_str_line(bs : List[Nat], start : Nat, lend : Nat) → Nat {
+  var p = start
+  for _ in start .. lend {
+    if p ≥ lend { return lend }
+    let b = bs[p]
+    if b == 92 {
+      p = if p + 2 ≤ lend then p + 2 else lend
+    } else if b == 34 {
+      return p + 1
+    } else {
+      p = p + 1
+    }
+  }
+  lend
+}
+
+def cli_scan_ident_end(bs : List[Nat], start : Nat, lend : Nat) → Nat {
+  var p = start
+  for _ in start .. lend {
+    if p ≥ lend { return lend }
+    if cli_is_ident_byte(bs[p]) { p = p + 1 } else { return p }
+  }
+  lend
+}
+
+def cli_find_def_body_brace(bs : List[Nat], start : Nat) → Option[Nat] {
+  let n = bs.length
+  let lim = if start + 4096 < n then start + 4096 else n
+  var p = start
+  var pdepth : Nat = 0
+  var bdepth : Nat = 0
+  var last_nw : Nat = 0
+  var in_eff = false
+  for _ in start .. lim {
+    if p ≥ lim { return none }
+    let b = bs[p]
+    if b == 59 {
+      p = lex_scan_not_nl(bs, p + 1)
+    } else if b == 34 {
+      let lend = lex_scan_not_nl(bs, p + 1)
+      p = cli_skip_single_str_line(bs, p + 1, lend)
+      last_nw = 34
+    } else if in_eff {
+      if b == 125 {
+        in_eff = false
+        last_nw = 125
+      }
+      p = p + 1
+    } else if b == 40 {
+      pdepth = pdepth + 1
+      last_nw = 40
+      p = p + 1
+    } else if b == 41 {
+      if pdepth > 0 { pdepth = pdepth - 1 }
+      last_nw = 41
+      p = p + 1
+    } else if b == 91 {
+      bdepth = bdepth + 1
+      last_nw = 91
+      p = p + 1
+    } else if b == 93 {
+      if bdepth > 0 { bdepth = bdepth - 1 }
+      last_nw = 93
+      p = p + 1
+    } else if pdepth == 0 ∧ bdepth == 0 ∧ b == 123 {
+      if last_nw == 47 {
+        in_eff = true
+        p = p + 1
+      } else {
+        return some(p)
+      }
+    } else {
+      if b ≠ 32 ∧ b ≠ 9 ∧ b ≠ 13 ∧ b ≠ 10 {
+        ; Bail out if signature contains `requires`, `ensures`, or `meets`
+        if pdepth == 0 ∧ bdepth == 0 {
+          if (b == 114 ∧ cli_bytes_match_kw(bs, p, [114, 101, 113, 117, 105, 114, 101, 115])) ∨
+             (b == 101 ∧ cli_bytes_match_kw(bs, p, [101, 110, 115, 117, 114, 101, 115])) ∨
+             (b == 109 ∧ cli_bytes_match_kw(bs, p, [109, 101, 101, 116, 115])) {
+            return none
+          }
+        }
+        last_nw = b
+      }
+      p = p + 1
+    }
+  }
+  none
+}
+
+def cli_find_type_end(bs : List[Nat], start : Nat) → Option[Nat] {
+  let n = bs.length
+  let lim = if start + 32768 < n then start + 32768 else n
+  var p = start
+  var bd : Nat = 0
+  var saw = false
+  for _ in start .. lim {
+    if p ≥ lim { return none }
+    let b = bs[p]
+    if b == 59 {
+      p = lex_scan_not_nl(bs, p + 1)
+    } else if b == 34 {
+      let lend = lex_scan_not_nl(bs, p + 1)
+      p = cli_skip_single_str_line(bs, p + 1, lend)
+    } else if b == 123 {
+      bd = bd + 1
+      saw = true
+      p = p + 1
+    } else if b == 125 {
+      if bd > 0 { bd = bd - 1 }
+      p = p + 1
+      if saw ∧ bd == 0 {
+        let eol = lex_scan_not_nl(bs, p)
+        return some(if eol < n then eol + 1 else eol)
+      }
+    } else {
+      p = p + 1
+    }
+  }
+  none
+}
+
+def cli_merge_ext_mask(em : Nat, lm : Nat) → Nat {
+  if lm == 0 { return em }
+  var out = em
+  if (lm mod 2) == 1 ∧ (out mod 2) == 0 { out = out + 1 }
+  if ((lm / 2) mod 2) == 1 ∧ ((out / 2) mod 2) == 0 { out = out + 2 }
+  if ((lm / 4) mod 2) == 1 ∧ ((out / 4) mod 2) == 0 { out = out + 4 }
+  if ((lm / 8) mod 2) == 1 ∧ ((out / 8) mod 2) == 0 { out = out + 8 }
+  if ((lm / 16) mod 2) == 1 ∧ ((out / 16) mod 2) == 0 { out = out + 16 }
+  if ((lm / 32) mod 2) == 1 ∧ ((out / 32) mod 2) == 0 { out = out + 32 }
+  if ((lm / 64) mod 2) == 1 ∧ ((out / 64) mod 2) == 0 { out = out + 64 }
+  out
+}
+
+def cli_item_def_name(bs : List[Nat]) → Option[String] {
+  let kw_def : List[Nat] = [100, 101, 102]
+  if ¬cli_bytes_match_kw(bs, 0, kw_def) { return none }
+  let s = lex_scan_hws(bs, 3)
+  let e = cli_scan_ident_end(bs, s, bs.length)
+  if e > s then some(String.fromBytes(bs.slice(s, e))) else none
+}
+
+def cli_scan_call_names(bs : List[Nat], mut out : Set[String]) → Unit {
+  let n = bs.length
+  var p : Nat = 0
+  for _ in 0 .. (n + 1) {
+    if p ≥ n { return () }
+    let b = bs[p]
+    if b == 59 {
+      p = lex_scan_not_nl(bs, p + 1)
+    } else if b == 34 {
+      let lend = lex_scan_not_nl(bs, p + 1)
+      p = cli_skip_single_str_line(bs, p + 1, lend)
+    } else if (65 ≤ b ∧ b ≤ 90) ∨ (97 ≤ b ∧ b ≤ 122) ∨ b == 95 {
+      let e = cli_scan_ident_end(bs, p + 1, n)
+      if e < n ∧ bs[e] == 40 {
+        out = Set.insert(out, String.fromBytes(bs.slice(p, e)))
+      }
+      p = e
+    } else {
+      p = p + 1
+    }
+  }
+}
+
+def cli_compact_hdr_slice(bs : List[Nat], s : Nat, e : Nat, collapse_paren_nl : Bool) → List[Nat] {
+  var out : List[Nat] = []
+  var p = s
+  var at_sol = true
+  var in_str = false
+  var pdepth : Nat = 0
+  var prev_sp = false
+  for _ in s .. e {
+    if p ≥ e { return out }
+    let b = bs[p]
+    if in_str {
+      out = out ++ [b]
+      if b == 92 ∧ p + 1 < e {
+        out = out ++ [bs[p + 1]]
+        p = p + 2
+      } else {
+        if b == 34 { in_str = false }
+        p = p + 1
+      }
+    } else if at_sol {
+      if b == 32 ∨ b == 9 ∨ b == 13 ∨ b == 10 {
+        p = p + 1
+      } else if b == 59 {
+        let nl = lex_scan_not_nl(bs, p + 1)
+        p = if nl < e then nl + 1 else e
+      } else {
+        at_sol = false
+        prev_sp = false
+        if b == 34 { in_str = true }
+        else if b == 40 { pdepth = pdepth + 1 }
+        else if b == 41 ∧ pdepth > 0 { pdepth = pdepth - 1 }
+        out = out ++ [b]
+        p = p + 1
+      }
+    } else if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      if collapse_paren_nl ∧ pdepth > 0 {
+        if ¬prev_sp { out = out ++ [32] }
+        prev_sp = true
+      } else {
+        out = out ++ [10]
+        at_sol = true
+      }
+      p = if nl < e then nl + 1 else e
+    } else if b == 10 {
+      if collapse_paren_nl ∧ pdepth > 0 {
+        if ¬prev_sp { out = out ++ [32] }
+        prev_sp = true
+      } else {
+        out = out ++ [10]
+        at_sol = true
+      }
+      p = p + 1
+    } else if b == 32 ∨ b == 9 ∨ b == 13 {
+      if ¬prev_sp {
+        out = out ++ [32]
+        prev_sp = true
+      }
+      p = p + 1
+    } else if b == 34 {
+      in_str = true
+      prev_sp = false
+      out = out ++ [b]
+      p = p + 1
+    } else {
+      if b == 40 { pdepth = pdepth + 1 }
+      else if b == 41 ∧ pdepth > 0 { pdepth = pdepth - 1 }
+      prev_sp = false
+      out = out ++ [b]
+      p = p + 1
+    }
+  }
+  out
+}
+
+def cli_scan_one_line_compact(
+  bs             : List[Nat],
+  pos            : Nat,
+  in_tq0         : Bool,
+  ext_mask0      : Nat,
+  mut extra_syms : List[String],
+  mut seen_esyms : Set[String]
+) → (Nat × Bool × Nat) {
+  let n = bs.length
+  var p = pos
+  var in_tq = in_tq0
+  var ext_mask = ext_mask0
+  for _ in pos .. (n + 1) {
+    if p ≥ n { return (n, in_tq, ext_mask) }
+    let b = bs[p]
+    if in_tq {
+      if b == 10 {
+        return (p + 1, true, ext_mask)
+      } else if b == 34 ∧ p + 2 < n ∧ bs[p + 1] == 34 ∧ bs[p + 2] == 34 {
+        in_tq = false
+        p = p + 3
+      } else {
+        p = p + 1
+      }
+    } else if b > 59 {
+      if b == 95 {
+        if p ≥ 4 ∧ bs[p - 1] == 99 ∧ bs[p - 2] == 111 ∧ bs[p - 3] == 114 ∧ bs[p - 4] == 112 {
+          if (ext_mask mod 2) == 0 { ext_mask = ext_mask + 1 }
+        } else if p ≥ 2 ∧ p + 1 < n ∧ bs[p - 1] == 115 ∧ bs[p - 2] == 102 {
+          let nb = bs[p + 1]
+          if nb == 108 {
+            if ((ext_mask / 4) mod 2) == 0 { ext_mask = ext_mask + 4 }
+          } else if nb == 109 ∨ nb == 117 {
+            if ((ext_mask / 2) mod 2) == 0 { ext_mask = ext_mask + 2 }
+          }
+        } else if p ≥ 3 ∧ p + 1 < n ∧ bs[p - 1] == 115 ∧ bs[p - 2] == 121 ∧ bs[p - 3] == 115 ∧ bs[p + 1] == 103 {
+          if ((ext_mask / 8) mod 2) == 0 { ext_mask = ext_mask + 8 }
+        } else if p ≥ 3 ∧ bs[p - 1] == 112 ∧ bs[p - 2] == 97 ∧ bs[p - 3] == 109 {
+          if ((ext_mask / 16) mod 2) == 0 { ext_mask = ext_mask + 16 }
+        } else if p ≥ 3 ∧ bs[p - 1] == 109 ∧ bs[p - 2] == 101 ∧ bs[p - 3] == 109 {
+          if ((ext_mask / 32) mod 2) == 0 { ext_mask = ext_mask + 32 }
+        } else if p + 3 < n ∧ bs[p + 1] == 99 ∧ bs[p + 2] == 111 ∧ bs[p + 3] == 118 {
+          if ((ext_mask / 64) mod 2) == 0 { ext_mask = ext_mask + 64 }
+        }
+      }
+      p = p + 1
+    } else if b == 10 {
+      return (p + 1, false, ext_mask)
+    } else if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      return (if nl < n then nl + 1 else n, false, ext_mask)
+    } else if b == 34 {
+      if p + 2 < n ∧ bs[p + 1] == 34 ∧ bs[p + 2] == 34 {
+        in_tq = true
+        p = p + 3
+      } else {
+        let nl = lex_scan_not_nl(bs, p + 1)
+        p = cli_skip_single_str_line(bs, p + 1, nl)
+      }
+    } else if b == 46 {
+      let prev_ok =
+        if p == pos then true
+        else {
+          let pb = bs[p - 1]
+          (¬cli_is_ident_byte(pb)) ∧ pb ≠ 41 ∧ pb ≠ 93 ∧ pb ≠ 46
+        }
+      if prev_ok ∧ p + 1 < n {
+        let nb = bs[p + 1]
+        if (65 ≤ nb ∧ nb ≤ 90) ∨ (97 ≤ nb ∧ nb ≤ 122) ∨ nb == 95 {
+          let j = cli_scan_ident_end(bs, p + 2, n)
+          let sym = String.fromBytes(bs.slice(p + 1, j))
+          if ¬(sym ∈ seen_esyms) {
+            seen_esyms = Set.insert(seen_esyms, sym)
+            extra_syms = extra_syms ++ [sym]
+          }
+          p = j
+        } else {
+          p = p + 1
+        }
+      } else {
+        p = p + 1
+      }
+    } else {
+      p = p + 1
+    }
+  }
+  (n, in_tq, ext_mask)
+}
+
+def cli_skip_ws_cmts_in_sig(bs : List[Nat], start : Nat, lim : Nat) → Nat {
+  var p = start
+  for _ in start .. lim {
+    if p ≥ lim { return lim }
+    let b = bs[p]
+    if b == 32 ∨ b == 9 ∨ b == 13 ∨ b == 10 {
+      p = p + 1
+    } else if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = if nl < lim then nl + 1 else lim
+    } else {
+      return p
+    }
+  }
+  lim
+}
+
+; Fast parser for `def`/`shell` signatures: extracts (is_shell, name, nparams, mut_mask)
+; directly in Phase-1 workers so parent skips lexing/parsing ~215 KB of stubbed defs!
+; Returns `none` for generic/static/complex signatures (seamlessly falling back to hdr_str).
+def cli_parse_def_sig_fast(
+  bs       : List[Nat],
+  pos      : Nat,
+  bpos     : Nat,
+  is_shell : Bool
+) → Option[(Nat × String × Nat × Nat)] {
+  let kw_static : List[Nat] = [115, 116, 97, 116, 105, 99]
+  let kw_mut    : List[Nat] = [109, 117, 116]
+  let p0 = cli_skip_ws_cmts_in_sig(bs, pos + (if is_shell then 5 else 3), bpos)
+  if p0 ≥ bpos { return none }
+  let name_start = p0
+  var p = p0
+  if bs[p] == 64 {
+    p = p + 1
+  }
+  let name_end = cli_scan_ident_end(bs, p, bpos)
+  if name_end ≤ p { return none }
+  let fname = String.fromBytes(bs.slice(name_start, name_end))
+  let lp = cli_skip_ws_cmts_in_sig(bs, name_end, bpos)
+  if lp ≥ bpos ∨ bs[lp] ≠ 40 { return none }
+
+  ; Scan top-level comma-separated parameters inside (...)
+  var q = lp + 1
+  var pdepth : Nat = 1
+  var bdepth : Nat = 0
+  var p_idx : Nat = 0
+  var mut_mask : Nat = 0
+  var any_param = false
+  var at_start = true
+  for _ in (lp + 1) .. bpos {
+    if q ≥ bpos { return none }
+    if at_start {
+      q = cli_skip_ws_cmts_in_sig(bs, q, bpos)
+      if q ≥ bpos { return none }
+      if bs[q] == 41 {
+        let nparams = if any_param then p_idx + 1 else 0
+        return some((if is_shell then 1 else 0, fname, nparams, mut_mask))
+      }
+      any_param = true
+      if cli_bytes_match_kw(bs, q, kw_static) { return none }
+      if cli_bytes_match_kw(bs, q, kw_mut) {
+        if p_idx ≥ 50 { return none }
+        mut_mask = mut_mask + ir_pow2(p_idx)
+        q = q + 3
+      }
+      at_start = false
+    } else {
+      let b = bs[q]
+      if b == 59 {
+        let nl = lex_scan_not_nl(bs, q + 1)
+        q = if nl < bpos then nl + 1 else bpos
+      } else if b == 34 {
+        let nl = lex_scan_not_nl(bs, q + 1)
+        q = cli_skip_single_str_line(bs, q + 1, if nl < bpos then nl else bpos)
+      } else if b == 40 {
+        pdepth = pdepth + 1
+        q = q + 1
+      } else if b == 41 {
+        pdepth = pdepth - 1
+        if pdepth == 0 {
+          let nparams = if any_param then p_idx + 1 else 0
+          return some((if is_shell then 1 else 0, fname, nparams, mut_mask))
+        }
+        q = q + 1
+      } else if b == 91 {
+        bdepth = bdepth + 1
+        q = q + 1
+      } else if b == 93 {
+        if bdepth > 0 { bdepth = bdepth - 1 }
+        q = q + 1
+      } else if pdepth == 1 ∧ bdepth == 0 ∧ b == 44 {
+        p_idx = p_idx + 1
+        at_start = true
+        q = q + 1
+      } else {
+        q = q + 1
+      }
+    }
+  }
+  none
+}
+
+def cli_scan_one_file_compact(
+  bs            : List[Nat],
+  allow_include : Bool
+) → Option[(Nat × List[String] × List[(Nat × Nat)] × List[(Nat × String × Nat × Nat)] × Nat × String)] {
+  let kw_type    : List[Nat] = [116, 121, 112, 101]
+  let kw_enum    : List[Nat] = [101, 110, 117, 109]
+  let kw_def     : List[Nat] = [100, 101, 102]
+  let kw_shell   : List[Nat] = [115, 104, 101, 108, 108]
+  let kw_include : List[Nat] = [105, 110, 99, 108, 117, 100, 101]
+  let kw_demand  : List[Nat] = [100, 101, 109, 97, 110, 100]
+  let stub_tail  : List[Nat] = [32, 123, 32, 40, 41, 32, 125, 10]
+  let n = bs.length
+  var hdr_s_chunks : List[String] = []
+  var ranges : List[(Nat × Nat)] = []
+  var sigs : List[(Nat × String × Nat × Nat)] = []
+  var total_item_bytes : Nat = 0
+  var ext_mask : Nat = 0
+  var extra_syms : List[String] = []
+  var seen_esyms = Set.empty[String]
+  var pos : Nat = 0
+  var in_tq = false
+  var in_def = false
+  var def_start : Nat = 0
+
+  for _ in 0 .. (n + 1) {
+    if pos ≥ n {
+      if in_def ∧ n > def_start {
+        ranges = ranges ++ [(def_start, n)]
+        total_item_bytes = total_item_bytes + (n - def_start)
+      }
+      return some((ext_mask, extra_syms, ranges, sigs, total_item_bytes, cli_concat_str_chunks(hdr_s_chunks)))
+    }
+    let b0 = bs[pos]
+    if (¬in_tq) ∧ b0 ≥ 97 ∧ b0 ≤ 122 {
+      if in_def ∧ pos > def_start {
+        ranges = ranges ++ [(def_start, pos)]
+        total_item_bytes = total_item_bytes + (pos - def_start)
+        in_def = false
+      }
+      if cli_bytes_match_kw(bs, pos, kw_type) ∨ cli_bytes_match_kw(bs, pos, kw_enum) {
+        match cli_find_type_end(bs, pos) {
+          none       ⇒ return none
+          some(tend) ⇒ {
+            hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, tend, false) ++ [10])]
+            pos = tend
+          }
+        }
+      } else if cli_bytes_match_kw(bs, pos, kw_def) ∨ cli_bytes_match_kw(bs, pos, kw_shell) {
+        let is_sh = b0 == 115
+        match cli_find_def_body_brace(bs, pos) {
+          none       ⇒ return none
+          some(bpos) ⇒ {
+            match cli_parse_def_sig_fast(bs, pos, bpos, is_sh) {
+              some(sg) ⇒ { sigs = sigs ++ [sg] }
+              none     ⇒ { hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, bpos, true) ++ stub_tail)] }
+            }
+            in_def = true
+            def_start = pos
+            let (npos, ntq, nem) = cli_scan_one_line_compact(bs, pos, false, ext_mask, mut extra_syms, mut seen_esyms)
+            pos = npos
+            in_tq = ntq
+            ext_mask = nem
+          }
+        }
+      } else if cli_bytes_match_kw(bs, pos, kw_include) {
+        if ¬allow_include { return none }
+        let lend = lex_scan_not_nl(bs, pos)
+        pos = if lend < n then lend + 1 else n
+      } else if cli_bytes_match_kw(bs, pos, kw_demand) {
+        let after_d = lex_scan_hws(bs, pos + 6)
+        if cli_bytes_match_kw(bs, after_d, kw_def) {
+          let lend = lex_scan_not_nl(bs, pos)
+          pos = if lend < n then lend + 1 else n
+        } else {
+          return none
+        }
+      } else {
+        return none
+      }
+    } else {
+      if (¬allow_include) ∧ (¬in_tq) ∧ (b0 == 32 ∨ b0 == 9) {
+        let h = lex_scan_hws(bs, pos + 1)
+        if h < n ∧ bs[h] == 105 ∧ cli_bytes_match_kw(bs, h, kw_include) {
+          return none
+        }
+      }
+      let (npos, ntq, nem) = cli_scan_one_line_compact(bs, pos, in_tq, ext_mask, mut extra_syms, mut seen_esyms)
+      pos = npos
+      in_tq = ntq
+      ext_mask = nem
+    }
+  }
+  some((ext_mask, extra_syms, ranges, sigs, total_item_bytes, cli_concat_str_chunks(hdr_s_chunks)))
+}
+
+def cli_skip_ws_nl(bs : List[Nat], start : Nat) → Nat {
+  let n = bs.length
+  var p = start
+  for _ in start .. n {
+    if p ≥ n { return n }
+    let b = bs[p]
+    if b == 32 ∨ b == 10 ∨ b == 13 { p = p + 1 } else { return p }
+  }
+  n
+}
+
+def cli_rd_nat_ws(bs : List[Nat], start : Nat) → (Nat × Nat) {
+  let n = bs.length
+  var p = cli_skip_ws_nl(bs, start)
+  var v : Nat = 0
+  for _ in p .. n {
+    if p ≥ n { return (v, n) }
+    let b = bs[p]
+    if 48 ≤ b ∧ b ≤ 57 {
+      v = v * 10 + (b - 48)
+      p = p + 1
+    } else {
+      return (v, p)
+    }
+  }
+  (v, p)
+}
+
+def cli_rd_word_ws(bs : List[Nat], start : Nat) → (String × Nat) {
+  let n = bs.length
+  let p0 = cli_skip_ws_nl(bs, start)
+  var p = p0
+  for _ in p0 .. n {
+    if p ≥ n { return (String.fromBytes(bs.slice(p0, n)), n) }
+    let b = bs[p]
+    if b == 32 ∨ b == 10 ∨ b == 13 { return (String.fromBytes(bs.slice(p0, p)), p) }
+    p = p + 1
+  }
+  (String.fromBytes(bs.slice(p0, n)), n)
+}
+
+def cli_serialize_file_scan(
+  ext_mask : Nat,
+  tot_b    : Nat,
+  esyms    : List[String],
+  ranges   : List[(Nat × Nat)],
+  sigs     : List[(Nat × String × Nat × Nat)],
+  hdr_str  : String
+) → String {
+  var parts : List[String] = [
+    ast_nat_to_string(ext_mask) ++ " " ++ ast_nat_to_string(tot_b) ++ " " ++
+    ast_nat_to_string(esyms.length) ++ " " ++ ast_nat_to_string(ranges.length) ++ " " ++
+    ast_nat_to_string(sigs.length) ++ "\n"
+  ]
+  for es in esyms { parts = parts ++ [es ++ "\n"] }
+  var rcur = ""
+  var rcnt : Nat = 0
+  for rg in ranges {
+    rcur = rcur ++ ast_nat_to_string(rg.1) ++ " " ++ ast_nat_to_string(rg.2) ++ "\n"
+    rcnt = rcnt + 1
+    if rcnt ≥ 64 {
+      parts = parts ++ [rcur]
+      rcur = ""
+      rcnt = 0
+    }
+  }
+  if rcnt > 0 { parts = parts ++ [rcur] }
+  var scur = ""
+  var scnt : Nat = 0
+  for sg in sigs {
+    scur = scur ++ ast_nat_to_string(sg.1) ++ " " ++ sg.2 ++ " " ++
+           ast_nat_to_string(sg.3) ++ " " ++ ast_nat_to_string(sg.4) ++ "\n"
+    scnt = scnt + 1
+    if scnt ≥ 64 {
+      parts = parts ++ [scur]
+      scur = ""
+      scnt = 0
+    }
+  }
+  if scnt > 0 { parts = parts ++ [scur] }
+  parts = parts ++ [hdr_str]
+  cli_concat_str_chunks(parts)
+}
+
+def cli_parse_file_scan(
+  raw : String
+) → Option[(Nat × Nat × List[String] × List[(Nat × Nat)] × List[(Nat × String × Nat × Nat)] × String)] {
+  let bs = String.toBytes(raw)
+  let n = bs.length
+  if n == 0 { return none }
+  let (em, p1) = cli_rd_nat_ws(bs, 0)
+  let (tb, p2) = cli_rd_nat_ws(bs, p1)
+  let (nes, p3) = cli_rd_nat_ws(bs, p2)
+  let (nrg, p4) = cli_rd_nat_ws(bs, p3)
+  let (nsg, p5) = cli_rd_nat_ws(bs, p4)
+  var pos = if p5 < n ∧ bs[p5] == 10 then p5 + 1 else p5
+  var esyms : List[String] = []
+  for _ in 0 .. nes {
+    if pos ≥ n { return none }
+    let e = lex_scan_not_nl(bs, pos)
+    esyms = esyms ++ [String.fromBytes(bs.slice(pos, e))]
+    pos = if e < n then e + 1 else n
+  }
+  var ranges : List[(Nat × Nat)] = []
+  for _ in 0 .. nrg {
+    let (a, qa) = cli_rd_nat_ws(bs, pos)
+    let (b, qb) = cli_rd_nat_ws(bs, qa)
+    ranges = ranges ++ [(a, b)]
+    pos = if qb < n ∧ bs[qb] == 10 then qb + 1 else qb
+  }
+  var sigs : List[(Nat × String × Nat × Nat)] = []
+  for _ in 0 .. nsg {
+    let (ish, q1) = cli_rd_nat_ws(bs, pos)
+    let (nm, q2) = cli_rd_word_ws(bs, q1)
+    let (np, q3) = cli_rd_nat_ws(bs, q2)
+    let (mm, q4) = cli_rd_nat_ws(bs, q3)
+    sigs = sigs ++ [(ish, nm, np, mm)]
+    pos = if q4 < n ∧ bs[q4] == 10 then q4 + 1 else q4
+  }
+  let hdr_str = if pos < n then String.fromBytes(bs.slice(pos, n)) else ""
+  some((em, tb, esyms, ranges, sigs, hdr_str))
+}
+
+def cli_build_stub_decls_from_sigs(
+  sigs : List[(Nat × String × Nat × Nat)]
+) → List[AstDecl] {
+  let sp0 = span_zero("<headers>")
+  let unit_ty = AstTerm.Ident("Unit", sp0)
+  let emp_st = ast_empty_statics()
+  let stub_body : List[AstStmt] = [AstStmt.ExprStmt(AstTerm.Tuple([], sp0), sp0)]
+  var p_plain : List[AstParam] = []
+  var p_mut : List[AstParam] = []
+  for i in 0 .. 50 {
+    let pn = "p" ++ ast_nat_to_string(i)
+    p_plain = p_plain ++ [AstParam { mode := AstParamMode.Plain, name := pn, ty := unit_ty, bundle_opt := none, span := sp0 }]
+    p_mut = p_mut ++ [AstParam { mode := AstParamMode.Mut, name := pn, ty := unit_ty, bundle_opt := none, span := sp0 }]
+  }
+  var out : List[AstDecl] = []
+  for sg in sigs {
+    var ps : List[AstParam] = []
+    var mm = sg.4
+    for i in 0 .. sg.3 {
+      let is_m = (mm mod 2) == 1
+      mm = mm / 2
+      let pr = if i < 50 then (if is_m then p_mut[i] else p_plain[i])
+               else AstParam { mode := if is_m then AstParamMode.Mut else AstParamMode.Plain, name := "p" ++ ast_nat_to_string(i), ty := unit_ty, bundle_opt := none, span := sp0 }
+      ps = ps ++ [pr]
+    }
+    if sg.1 == 1 {
+      out = out ++ [AstDecl.ShellDecl(false, sg.2, emp_st, ps, unit_ty, none, none, none, none, stub_body, sp0)]
+    } else {
+      out = out ++ [AstDecl.DefDecl(false, sg.2, emp_st, ps, unit_ty, none, none, none, none, stub_body, sp0)]
+    }
+  }
+  out
+}
+
+def cli_retry_chunk_with_dec_helpers_ranges(
+  file_ranges : List[List[(Nat × Nat)]],
+  file_bs_map : Map[Nat, List[Nat]],
+  chunk_fidxs : List[Nat],
+  base_chk    : ChkCtx,
+  caf         : AstFile,
+  checked0    : CheckedProgram,
+  parse_tabs  : ParseTables,
+  opts        : CliOpts
+) → Option[CheckedProgram] {
+  var owners = Set.empty[String]
+  var has_owner = false
+  for ob in checked0.obligations {
+    if ob.kind == CheckObligationKind.DecreasesObl {
+      owners = Set.insert(owners, ob.owner_sym)
+      has_owner = true
+    }
+  }
+  if ¬has_owner { return none }
+
+  var owned_names = Set.empty[String]
+  for d in caf.decls {
+    match d {
+      AstDecl.DefDecl(_, path, _, _, _, _, _, _, _, _, _) ⇒ { owned_names = Set.insert(owned_names, path) }
+      _ ⇒ { }
+    }
+  }
+
+  ; Collect candidate items ONLY from the 1-2 source files touched by this chunk!
+  var cand_items : List[List[Nat]] = []
+  for fi in chunk_fidxs {
+    match Map.lookup(file_bs_map, fi) {
+      some(fbs) ⇒ {
+        for rg in file_ranges[fi] {
+          cand_items = cand_items ++ [fbs.slice(rg.1, rg.2)]
+        }
+      }
+      none ⇒ { }
+    }
+  }
+
+  var need = Set.empty[String]
+  for it_bs in cand_items {
+    match cli_item_def_name(it_bs) {
+      some(nm) ⇒ {
+        if nm ∈ owners { cli_scan_call_names(it_bs, mut need) }
+      }
+      none ⇒ { }
+    }
+  }
+
+  var loaded = Set.empty[String]
+  var extra_chunks : List[List[Nat]] = []
+  for _ in 0 .. 4 {
+    var next_need = Set.empty[String]
+    var added = false
+    for it_bs in cand_items {
+      if it_bs.length ≤ 2048 {
+        match cli_item_def_name(it_bs) {
+          some(nm) ⇒ {
+            if (nm ∈ need) ∧ ¬(nm ∈ loaded) ∧ ¬(nm ∈ owned_names) {
+              loaded = Set.insert(loaded, nm)
+              extra_chunks = extra_chunks ++ [it_bs, [10]]
+              cli_scan_call_names(it_bs, mut next_need)
+              added = true
+            }
+          }
+          none ⇒ { }
+        }
+      }
+    }
+    if ¬added { need = Set.empty[String] } else { need = next_need }
+  }
+  if extra_chunks.length == 0 { return none }
+
+  let extra_src = String.fromBytes(cli_concat_byte_chunks(extra_chunks))
+  let extra_af = match parse_file_with_tables("<dec_helpers>", extra_src, parse_tabs) {
+    Result.Err(_) ⇒ return none
+    Result.Ok(af) ⇒ af
+  }
+  var helpers : List[AstDecl] = []
+  for d in extra_af.decls {
+    match d {
+      AstDecl.DefDecl(_, _, _, _, _, _, _, _, none, _, _) ⇒ { helpers = helpers ++ [d] }
+      _ ⇒ { }
+    }
+  }
+  if helpers.length == 0 { return none }
+
+  match chk_check_chunk_with_base(base_chk, caf, helpers) {
+    Result.Err(_) ⇒ none
+    Result.Ok(checked2) ⇒ {
+      match prv_verify_program_opts(checked2, opts.deny, false) {
+        Result.Err(_) ⇒ none
+        Result.Ok(_)  ⇒ some(checked2)
+      }
+    }
+  }
+}
+
+def cli_run_one_chunk_worker(
+  k           : Nat,
+  spath       : String,
+  ch          : (String × List[(Nat × Nat × Nat)]),
+  all_paths   : List[String],
+  file_ranges : List[List[(Nat × Nat)]],
+  parse_tabs  : ParseTables,
+  base_chk    : ChkCtx,
+  shared      : LowChunkShared,
+  opts        : CliOpts,
+  bopts       : BuildOpts,
+  sbopts      : BuildOpts,
+  host        : CliHostOps
+) → Int {
+  var file_bs_map = Map.empty[Nat, List[Nat]]
+  var chunk_fidxs : List[Nat] = []
+  var ch_parts : List[List[Nat]] = []
+  for rg in ch.2 {
+    let fi = rg.1
+    let fbs = match Map.lookup(file_bs_map, fi) {
+      some(b) ⇒ b
+      none ⇒ {
+        match cli_h_read_text(host, all_paths[fi]) {
+          none ⇒ return 42
+          some(fsrc) ⇒ {
+            let nb = String.toBytes(fsrc)
+            file_bs_map = Map.insert(file_bs_map, fi, nb)
+            chunk_fidxs = chunk_fidxs ++ [fi]
+            nb
+          }
+        }
+      }
+    }
+    ch_parts = ch_parts ++ [fbs.slice(rg.2, rg.3), [10]]
+  }
+  let ch_src = String.fromBytes(cli_concat_byte_chunks(ch_parts))
+  match parse_file_with_tables(ch.1, ch_src, parse_tabs) {
+    Result.Err(_) ⇒ 42
+    Result.Ok(caf) ⇒ {
+      match chk_check_chunk_with_base(base_chk, caf, []) {
+        Result.Err(_) ⇒ 42
+        Result.Ok(checked0) ⇒ {
+          let checked_opt : Option[CheckedProgram] =
+            if checked0.obligations.length > 0 then {
+              match cli_retry_chunk_with_dec_helpers_ranges(file_ranges, file_bs_map, chunk_fidxs, base_chk, caf, checked0, parse_tabs, opts) {
+                some(c2) ⇒ some(c2)
+                none ⇒ match prv_verify_program_opts(checked0, opts.deny, false) {
+                  Result.Ok(_)  ⇒ some(checked0)
+                  Result.Err(_) ⇒ none
+                }
+              }
+            } else {
+              match prv_verify_program_opts(checked0, opts.deny, false) {
+                Result.Ok(_)  ⇒ some(checked0)
+                Result.Err(_) ⇒ none
+              }
+            }
+          match checked_opt {
+            none ⇒ 42
+            some(checked) ⇒ {
+              if cli_check_verified_codegen_gate(checked, bopts).length > 0 { return 42 }
+              match low_chunk_to_core(shared, k, caf.decls) {
+                none ⇒ 42
+                some(sh_mod) ⇒ {
+                  match cli_h_compile(host, sh_mod, sbopts) {
+                    CompileResult.Ok(sbytes, _) ⇒
+                      if cli_write_split_shard_obj(host, spath, sbytes) then 0 else 2
+                    CompileResult.Err(_) ⇒ 42
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+def cli_try_parallel_project_compile(
+  opts  : CliOpts,
+  bopts : BuildOpts,
+  host  : CliHostOps,
+  out_p : String
+) → Bool {
+  if opts.inputs.length ≠ 1 { return false }
+  let root_canon = io_normalize_path(opts.inputs[0])
+  if root_canon == "" ∨ io_path_has_nul(root_canon) { return false }
+  let root_src = match cli_h_read_text(host, root_canon) {
+    none    ⇒ return false
+    some(s) ⇒ s
+  }
+  let incs = match io_scan_includes(root_canon, root_src) {
+    Result.Err(_) ⇒ return false
+    Result.Ok(xs) ⇒ xs
+  }
+  if incs.length < 4 { return false }
+
+  let base_dir = io_dirname(root_canon)
+  var all_paths : List[String] = []
+  var seen_p = Set.empty[String]
+  for pr in incs {
+    if pr.1 == "" ∨ io_path_has_nul(pr.1) { return false }
+    let cp = io_join_path(base_dir, pr.1)
+    if cp == root_canon { return false }
+    if ¬(cp ∈ seen_p) {
+      seen_p = Set.insert(seen_p, cp)
+      all_paths = all_paths ++ [cp]
+    }
+  }
+  all_paths = all_paths ++ [root_canon]
+  let n_files = all_paths.length
+  let tmp_pfx = out_p ++ ".p"
+
+  ; Phase 1: Parallel multi-file header extraction (parent RSS = ~2.5 MB!)
+  var spids : List[Int] = []
+  var spaths : List[String] = []
+  for fi in 0 .. n_files {
+    let hpath = tmp_pfx ++ "h" ++ ast_nat_to_string(fi) ++ ".tmp"
+    let pid = cli_h_fork(host, 0)
+    if pid == 0 {
+      let src_o = if fi + 1 == n_files then some(root_src) else cli_h_read_text(host, all_paths[fi])
+      match src_o {
+        none ⇒ { let _ = cli_h_exit(host, 42) }
+        some(src) ⇒ {
+          let bs = String.toBytes(src)
+          let allow_inc = (fi + 1 == n_files)
+          match cli_scan_one_file_compact(bs, allow_inc) {
+            none ⇒ { let _ = cli_h_exit(host, 42) }
+            some((em, esyms, rgs, sgs, tb, hstr)) ⇒ {
+              let out_s = cli_serialize_file_scan(em, tb, esyms, rgs, sgs, hstr)
+              let ok = cli_h_write_text(host, hpath, out_s)
+              let _ = cli_h_exit(host, if ok then 0 else 42)
+            }
+          }
+        }
+      }
+      let _ = cli_h_exit(host, 42)
+    } else if pid < 0 {
+      for wp in spids { let _ = cli_h_waitpid(host, wp) }
+      for up in spaths { let _ = cli_h_unlink(host, up) }
+      return false
+    } else {
+      spids = spids ++ [pid]
+      spaths = spaths ++ [hpath]
+    }
+  }
+
+  var scan_fail = false
+  for wp in spids {
+    if cli_h_waitpid(host, wp) ≠ 0 { scan_fail = true }
+  }
+  var ext_mask : Nat = 0
+  var total_item_bytes : Nat = 0
+  var extra_syms : List[String] = []
+  var seen_esyms = Set.empty[String]
+  var hdr_s_chunks : List[String] = []
+  var all_sigs : List[(Nat × String × Nat × Nat)] = []
+  var file_ranges : List[List[(Nat × Nat)]] = []
+  var flat_ranges : List[(Nat × Nat × Nat)] = []
+  for fi in 0 .. n_files {
+    let hp = spaths[fi]
+    if ¬scan_fail {
+      match cli_h_read_text(host, hp) {
+        none ⇒ { scan_fail = true }
+        some(raw) ⇒ {
+          match cli_parse_file_scan(raw) {
+            none ⇒ { scan_fail = true }
+            some((em, tb, esyms, rgs, sgs, hstr)) ⇒ {
+              ext_mask = cli_merge_ext_mask(ext_mask, em)
+              total_item_bytes = total_item_bytes + tb
+              for es in esyms {
+                if ¬(es ∈ seen_esyms) {
+                  seen_esyms = Set.insert(seen_esyms, es)
+                  extra_syms = extra_syms ++ [es]
+                }
+              }
+              hdr_s_chunks = hdr_s_chunks ++ [hstr]
+              all_sigs = all_sigs ++ sgs
+              file_ranges = file_ranges ++ [rgs]
+              for rg in rgs {
+                flat_ranges = flat_ranges ++ [(fi, rg.1, rg.2)]
+              }
+            }
+          }
+        }
+      }
+    }
+    let _ = cli_h_unlink(host, hp)
+  }
+  if scan_fail ∨ flat_ranges.length < 32 ∨ total_item_bytes < 65536 {
+    return false
+  }
+
+  var ext_grps = Set.insert(Set.empty[String], "rec_upd")
+  if (ext_mask mod 2) == 1 { ext_grps = Set.insert(ext_grps, "proc") }
+  if ((ext_mask / 2) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "fs_ext") }
+  if ((ext_mask / 4) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "fs_dir") }
+  if ((ext_mask / 8) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "env") }
+  if ((ext_mask / 16) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "shm") }
+  if ((ext_mask / 32) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "mem") }
+  if ((ext_mask / 64) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "cov") }
+
+  let target_chunks : Nat =
+    if opts.jobs ≥ 2 then (if opts.jobs > 88 then 88 else opts.jobs)
+    else 68
+  let target_sz = ir_max_nat(8192, (total_item_bytes + target_chunks - 1) / target_chunks)
+  let half_sz = target_sz / 2
+  var chunks : List[(String × List[(Nat × Nat × Nat)])] = []
+  var cur_rgs : List[(Nat × Nat × Nat)] = []
+  var cur_bytes : Nat = 0
+  var cur_path = ""
+  for rg in flat_ranges {
+    let rg_sz = (rg.3 - rg.2) + 1
+    if cur_bytes > 0 ∧ cur_bytes + rg_sz > target_sz ∧ (cur_bytes ≥ half_sz ∨ rg_sz ≥ half_sz) {
+      chunks = chunks ++ [(cur_path, cur_rgs)]
+      cur_rgs = []
+      cur_bytes = 0
+    }
+    if cur_bytes == 0 { cur_path = all_paths[rg.1] }
+    cur_rgs = cur_rgs ++ [rg]
+    cur_bytes = cur_bytes + rg_sz
+    if cur_bytes ≥ target_sz {
+      chunks = chunks ++ [(cur_path, cur_rgs)]
+      cur_rgs = []
+      cur_bytes = 0
+    }
+  }
+  if cur_bytes > 0 { chunks = chunks ++ [(cur_path, cur_rgs)] }
+  if chunks.length < 2 { return false }
+
+  ; Phase 2: Parse ONLY types/enums (~50 KB!) + build synthetic def stubs + pre-index ChkCtx ONCE!
+  let header_src = cli_concat_str_chunks(hdr_s_chunks)
+  let parse_tabs = parse_build_tables()
+  let hdr_af = match parse_file_with_tables("<headers>", header_src, parse_tabs) {
+    Result.Err(_) ⇒ return false
+    Result.Ok(af) ⇒ af
+  }
+  let all_hdr_decls = hdr_af.decls ++ cli_build_stub_decls_from_sigs(all_sigs)
+  let base_chk = match chk_build_header_ctx(all_hdr_decls, bopts.ptr_width) {
+    none    ⇒ return false
+    some(c) ⇒ c
+  }
+  let shared = low_chunk_build_shared(all_hdr_decls, extra_syms, ext_grps, bopts.ptr_width)
+  if ¬shared.can_use { return false }
+
+  ; Phase 3: 2-level parallel fork tree (Worker 0 first + 8 group leaders x ~8 chunk workers = ~32ms fork latency!)
+  let n_chunks = chunks.length
+  let n_workers = 1 + n_chunks
+  let sbopts = ir_with_shard(bopts, 0, 2)
+  var paths : List[String] = []
+  for k in 0 .. n_workers {
+    paths = paths ++ [tmp_pfx ++ ast_nat_to_string(k)]
+  }
+  var wait_pids : List[Int] = []
+
+  ; Fork Worker 0 (runtime + hooks + shared enum pool) FIRST so it overlaps with fork tree!
+  let p0 = cli_h_fork(host, 0)
+  if p0 == 0 {
+    match low_chunk_to_core(shared, 0, []) {
+      none ⇒ { let _ = cli_h_exit(host, 42) }
+      some(sh_mod) ⇒ {
+        match cli_h_compile(host, sh_mod, sbopts) {
+          CompileResult.Ok(sbytes, _) ⇒ {
+            let ok = cli_write_split_shard_obj(host, paths[0], sbytes)
+            let _ = cli_h_exit(host, if ok then 0 else 2)
+          }
+          CompileResult.Err(_) ⇒ { let _ = cli_h_exit(host, 42) }
+        }
+      }
+    }
+    let _ = cli_h_exit(host, 42)
+  } else if p0 < 0 {
+    return false
+  } else {
+    wait_pids = wait_pids ++ [p0]
+  }
+
+  let n_groups : Nat = if n_chunks ≥ 16 then 8 else 1
+  let per_g = (n_chunks + n_groups - 1) / n_groups
+  for g in 0 .. n_groups {
+    let lo = g * per_g
+    if lo < n_chunks {
+      let hi_raw = lo + per_g
+      let hi = if hi_raw < n_chunks then hi_raw else n_chunks
+      let gpid = cli_h_fork(host, 0)
+      if gpid == 0 {
+        ; Group leader: fork chunk workers [lo+1 .. hi] in parallel, then wait!
+        var cpids : List[Int] = []
+        for ci in lo .. hi {
+          let k = ci + 1
+          let cpid = cli_h_fork(host, 0)
+          if cpid == 0 {
+            let rc = cli_run_one_chunk_worker(k, paths[k], chunks[ci], all_paths, file_ranges, parse_tabs, base_chk, shared, opts, bopts, sbopts, host)
+            let _ = cli_h_exit(host, rc)
+          } else if cpid < 0 {
+            for wp in cpids { let _ = cli_h_waitpid(host, wp) }
+            let _ = cli_h_exit(host, 42)
+          } else {
+            cpids = cpids ++ [cpid]
+          }
+        }
+        var gfail = false
+        for wp in cpids {
+          if cli_h_waitpid(host, wp) ≠ 0 { gfail = true }
+        }
+        let _ = cli_h_exit(host, if gfail then 42 else 0)
+      } else if gpid < 0 {
+        for wp in wait_pids { let _ = cli_h_waitpid(host, wp) }
+        for up in paths {
+          let _ = cli_h_unlink(host, up ++ ".t")
+          let _ = cli_h_unlink(host, up ++ ".m")
+          let _ = cli_h_unlink(host, up ++ ".r")
+        }
+        return false
+      } else {
+        wait_pids = wait_pids ++ [gpid]
+      }
+    }
+  }
+
+  var any_fail = false
+  for wp in wait_pids {
+    if cli_h_waitpid(host, wp) ≠ 0 { any_fail = true }
+  }
+  var shard_texts : List[String] = []
+  var shard_metas : List[List[Nat]] = []
+  for spath in paths {
+    if ¬any_fail {
+      match cli_h_read_text(host, spath ++ ".t") {
+        some(ts) ⇒ { shard_texts = shard_texts ++ [ts] }
+        none     ⇒ { any_fail = true }
+      }
+      match cli_h_read_bytes(host, spath ++ ".m") {
+        some(mb) ⇒ { shard_metas = shard_metas ++ [mb] }
+        none     ⇒ { any_fail = true }
+      }
+    }
+    let _ = cli_h_unlink(host, spath ++ ".t")
+    let _ = cli_h_unlink(host, spath ++ ".m")
+  }
+  if any_fail {
+    for up in paths { let _ = cli_h_unlink(host, up ++ ".r") }
+    return false
+  }
+  let merged_opt = cli_fast_merge_split_elf64_str(host, tmp_pfx, paths, shard_texts, shard_metas)
+  for up in paths { let _ = cli_h_unlink(host, up ++ ".r") }
+  match merged_opt {
+    none ⇒ false
+    some(merged_str) ⇒ cli_h_write_text(host, out_p, merged_str)
+  }
+}
+
+def cli_compile_parallel(
+  ir_mod : IrModule,
+  bopts  : BuildOpts,
+  opts   : CliOpts,
+  host   : CliHostOps,
+  njobs  : Nat
+) → Result[List[Nat], String] {
+  if njobs ≤ 1 {
+    return match cli_h_compile(host, ir_mod, bopts) {
+      CompileResult.Err(msg)      ⇒ Result.Err(msg)
+      CompileResult.Ok(bytes, _)  ⇒ Result.Ok(bytes)
+    }
+  }
+  let tmp_pfx = match opts.output_path {
+    some(op) ⇒ op ++ ".s"
+    none     ⇒ "/tmp/lemmyc_sh_" ++ ast_nat_to_string(ir_mod.source_hash mod 1000000000) ++ ".s"
+  }
+  var pids : List[Int] = []
+  var paths : List[String] = []
+  for k in 0 .. njobs {
+    let spath = tmp_pfx ++ ast_nat_to_string(k) ++ ".tmp"
+    let pid = cli_h_fork(host, 0)
+    if pid == 0 {
+      ; Child worker: compile exact shard k/njobs, write temp `.o`, and exit immediately
+      let sbopts = ir_with_shard(bopts, k, njobs)
+      match cli_h_compile(host, ir_mod, sbopts) {
+        CompileResult.Ok(sbytes, _) ⇒ {
+          let ok = cli_h_write_bytes(host, spath, sbytes)
+          let _ = cli_h_exit(host, if ok then 0 else 2)
+        }
+        CompileResult.Err(_) ⇒ {
+          let _ = cli_h_exit(host, 1)
+        }
+      }
+      let _ = cli_h_exit(host, 1)
+    } else if pid < 0 {
+      ; Fallback to sequential if the very first fork is unsupported on this host
+      if k == 0 {
+        return match cli_h_compile(host, ir_mod, bopts) {
+          CompileResult.Err(msg)     ⇒ Result.Err(msg)
+          CompileResult.Ok(bytes, _) ⇒ Result.Ok(bytes)
+        }
+      }
+      for wp in pids { let _ = cli_h_waitpid(host, wp) }
+      for up in paths { let _ = cli_h_unlink(host, up) }
+      return Result.Err("fork failed while spawning worker shard " ++ ast_nat_to_string(k))
+    } else {
+      pids = pids ++ [pid]
+      paths = paths ++ [spath]
+    }
+  }
+  var any_fail = false
+  for wp in pids {
+    let st = cli_h_waitpid(host, wp)
+    if st ≠ 0 { any_fail = true }
+  }
+  var shard_objs : List[List[Nat]] = []
+  for spath in paths {
+    if ¬any_fail {
+      match cli_h_read_bytes(host, spath) {
+        some(bs) ⇒ { shard_objs = shard_objs ++ [bs] }
+        none     ⇒ { any_fail = true }
+      }
+    }
+    let _ = cli_h_unlink(host, spath)
+  }
+  if any_fail {
+    return Result.Err("parallel codegen worker failed")
+  }
+  cli_merge_shard_objs(host, shard_objs)
+}
+
+def cli_decode_wait_status(st : Int) → Int {
+  let sig = st mod 128
+  if sig ≠ 0 { return 128 + sig }
+  (st / 256) mod 256
+}
+
+def cli_run_fuzz_driver(
+  obj_bytes : List[Nat],
+  opts      : CliOpts,
+  host      : CliHostOps,
+  src_hash  : Nat
+) → CliRunOutcome {
+  if ¬host.can_fork {
+    return cli_fail(10, "lemmyc: --fuzz execution requires POSIX fork/execve (pass -o <file.o> to emit object only)\n")
+  }
+  let tag = ast_nat_to_string(src_hash mod 1000000000)
+  let obj_p = "/tmp/lemmy_fuzz_" ++ tag ++ ".o"
+  let bin_p = "/tmp/lemmy_fuzz_" ++ tag ++ ".bin"
+  if ¬cli_h_write_bytes(host, obj_p, obj_bytes) {
+    return cli_fail(1, "lemmyc: --fuzz failed to write temp object: " ++ obj_p ++ "\n")
+  }
+  ; Link standalone executable using system linker (`ld.lld` or `ld`)
+  let ld_pid = cli_h_fork(host, 0)
+  if ld_pid == 0 {
+    let _ = cli_h_execve(host, "/usr/bin/ld", ["ld", "-static", "-o", bin_p, obj_p])
+    let _ = cli_h_execve(host, "/bin/ld", ["ld", "-static", "-o", bin_p, obj_p])
+    let _ = cli_h_execve(host, "/usr/bin/ld.lld", ["ld.lld", "-static", "-o", bin_p, obj_p])
+    let _ = cli_h_exit(host, 127)
+  }
+  if ld_pid < 0 {
+    let _ = cli_h_unlink(host, obj_p)
+    return cli_fail(10, "lemmyc: --fuzz failed to fork linker\n")
+  }
+  let ld_st = cli_h_waitpid(host, ld_pid)
+  let _ = cli_h_unlink(host, obj_p)
+  if ld_st ≠ 0 {
+    let _ = cli_h_unlink(host, bin_p)
+    return cli_fail(10, "lemmyc: --fuzz linker exited with status " ++ ast_nat_to_string(Int.natAbs(cli_decode_wait_status(ld_st))) ++ "\n")
+  }
+  ; Execute compiled fuzzer binary with forwarded fuzz flags
+  let run_pid = cli_h_fork(host, 0)
+  if run_pid == 0 {
+    let _ = cli_h_execve(host, bin_p, [bin_p] ++ opts.fuzz_args)
+    let _ = cli_h_exit(host, 127)
+  }
+  if run_pid < 0 {
+    let _ = cli_h_unlink(host, bin_p)
+    return cli_fail(10, "lemmyc: --fuzz failed to fork harness binary\n")
+  }
+  let run_st = cli_h_waitpid(host, run_pid)
+  let _ = cli_h_unlink(host, bin_p)
+  let rc = cli_decode_wait_status(run_st)
+  CliRunOutcome {
+    exit_code   := rc,
+    stdout_text := "",
+    stderr_text := "",
+    out_file    := none
+  }
+}
+
+def cli_run_pipeline_host(
+  args : List[String],
+  host : CliHostOps
 ) → CliRunOutcome {
   let opts = match io_parse_cli_args(args) {
     Result.Err(msg) ⇒ return cli_fail(2, "lemmyc: " ++ msg ++ "\n")
@@ -140,30 +3027,81 @@ def cli_run_pipeline(
 
   ; Standalone `--verify-evidence <artifact>...` mode when inputs are raw evidence files
   if opts.verify_evidence ∧ opts.inputs.length > 0 ∧ opts.inputs.all(fun (p : String) ⇒ ¬cli_is_source_path(p)) {
-    return cli_verify_standalone_evidence(opts.inputs, read_bytes, verify_ev_fn)
+    return cli_verify_standalone_evidence(opts.inputs, host.read_bytes, host.verify_ev_fn)
   }
 
   if opts.inputs.length == 0 {
     return cli_fail(2, "lemmyc: no input files specified\n")
   }
 
+  ; Ultra-fast path: Parallel multi-file project scan + per-chunk frontend/backend + String ELF64 merge!
+  let bopts_proj = cli_to_build_opts(opts)
+  if host.can_fork ∧ opts.target_name == "x86_64" ∧ (¬opts.emit_core) ∧ (¬opts.check_demands) ∧
+     (¬opts.verify_evidence) ∧ (¬opts.audit_tcb) ∧ (¬opts.coverage) ∧ (¬opts.fuzz_mode) ∧
+     opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 ∧ opts.inputs.length == 1 {
+    match opts.output_path {
+      some(out_p) ⇒ {
+        if cli_try_parallel_project_compile(opts, bopts_proj, host, out_p) {
+          return cli_ok("", none)
+        }
+      }
+      none ⇒ { }
+    }
+  }
+
   ; Step 1: Load source files + transitive DAG includes from filesystem
-  let loaded_files = match io_load_dag_with(opts.inputs, read_text) {
+  var loaded_files = match io_load_dag_with(opts.inputs, host.read_text) {
     Result.Err(ds) ⇒ return cli_fail(1, cli_format_diags(ds))
     Result.Ok(fs)  ⇒ fs
   }
 
-  ; Step 2: Lex & parse every file across all strata
+  ; In `--fuzz` mode, if input does not already include `fuzz.lemmy`, prepend `evidence.lemmy` + `fuzz.lemmy`
+  if opts.fuzz_mode ∧ ¬cli_files_have_fuzz(loaded_files) {
+    let base_dir = io_dirname(opts.inputs[0])
+    let ev_opt = cli_probe_file([
+      "lemmyc/evidence.lemmy",
+      io_join_path(base_dir, "evidence.lemmy"),
+      io_join_path(base_dir, "../evidence.lemmy"),
+      "evidence.lemmy"
+    ], host.read_text)
+    let fz_opt = cli_probe_file([
+      "lemmyc/fuzz.lemmy",
+      io_join_path(base_dir, "fuzz.lemmy"),
+      io_join_path(base_dir, "../fuzz.lemmy"),
+      "fuzz.lemmy"
+    ], host.read_text)
+    match (ev_opt, fz_opt) {
+      (some(ev_p), some(fz_p)) ⇒ {
+        loaded_files = match io_load_dag_with([ev_p, fz_p] ++ opts.inputs, host.read_text) {
+          Result.Err(ds) ⇒ return cli_fail(1, cli_format_diags(ds))
+          Result.Ok(fs)  ⇒ fs
+        }
+      }
+      _ ⇒ return cli_fail(1, "lemmyc: --fuzz unable to locate lemmyc/evidence.lemmy and lemmyc/fuzz.lemmy\n")
+    }
+  }
+
+  ; Step 2: Lex & parse every file across all strata (sharing ParseTables across files)
+  let parse_tabs = parse_build_tables()
   var parsed_files : List[AstFile] = []
   var parse_diags : List[Diag] = []
   for lf in loaded_files {
-    match parse_file(lf.path, lf.src) {
+    match parse_file_with_tables(lf.path, lf.src, parse_tabs) {
       Result.Err(ds) ⇒ { parse_diags = parse_diags ++ ds }
       Result.Ok(af)  ⇒ { parsed_files = parsed_files ++ [af] }
     }
   }
   if parse_diags.length > 0 {
     return cli_fail(5, cli_format_diags(parse_diags))
+  }
+
+  ; In `--fuzz` mode, synthesize `shell @main` invoking `fuzz_cli_main(args, fuzz_target)` if not already defined
+  if opts.fuzz_mode ∧ ¬cli_files_have_main(parsed_files) {
+    let synth_src = "shell @main(args : List[String]) → Int / { Alloc } {\n  fuzz_cli_main(args, fuzz_target)\n}\n"
+    match parse_file_with_tables("<fuzz_main>", synth_src, parse_tabs) {
+      Result.Err(ds) ⇒ return cli_fail(5, cli_format_diags(ds))
+      Result.Ok(af)  ⇒ { parsed_files = parsed_files ++ [af] }
+    }
   }
 
   ; Step 3: Hygienic `form` expansion (standard + arbitrary user forms, 2^24 step cap)
@@ -186,7 +3124,8 @@ def cli_run_pipeline(
   }
 
   ; Step 5: Prover (`auto`, tactics, `⚠️`/`🎲`/`⚠️🎲`/`sorry`, recursive `grounded`, `--deny`, `meets`)
-  let prv_rep = match prv_verify_program(checked, opts.deny) {
+  let need_ev = opts.verify_evidence ∨ opts.check_demands
+  let prv_rep = match prv_verify_program_opts(checked, opts.deny, need_ev) {
     Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
     Result.Ok(rep) ⇒ rep
   }
@@ -200,7 +3139,7 @@ def cli_run_pipeline(
           exp_h_opt = some(prv_obl_expected_stmt_hash(checked, obl))
         }
       }
-      match verify_ev_fn(blob.bytes, exp_h_opt) {
+      match cli_h_verify_ev(host, blob.bytes, exp_h_opt) {
         Result.Err(msg) ⇒ {
           return cli_fail(8, "lemmyc: generated evidence failed kernel check (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg ++ "\n")
         }
@@ -228,13 +3167,39 @@ def cli_run_pipeline(
     return cli_ok(stdout_acc, none)
   }
 
-  ; Step 8: Pre-erasure proof metadata extraction + Erased Core IR lowering + in-language `lower`
-  let lowered = match low_program_to_core_opts(checked, prv_rep.obl_states, bopts, compile_fn, opts.emit_core) {
+  ; Step 8+9: Fast sharded parallel lowering + opt + codegen when forkable native ELF!
+  let is_native_elf = opts.target_name == "x86_64" ∨ opts.target_name == "aarch64"
+  if host.can_fork ∧ is_native_elf ∧ (¬opts.emit_core) ∧ opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 {
+    let ps = low_program_prescan(checked, prv_rep.obl_states, bopts)
+    if ps.can_shard {
+      let eff_jobs = cli_choose_eff_jobs(opts, host, ps.total_fns)
+      if eff_jobs > 1 {
+        match cli_compile_sharded_prescan(ps, bopts, opts, host, eff_jobs) {
+          Result.Err(msg) ⇒ return cli_fail(10, "lemmyc: codegen error: " ++ msg ++ "\n")
+          Result.Ok(out_bytes) ⇒ {
+            if opts.fuzz_mode {
+              match opts.output_path {
+                some(out_p) ⇒ return cli_ok(stdout_acc, some((out_p, out_bytes)))
+                none        ⇒ return cli_run_fuzz_driver(out_bytes, opts, host, ps.source_hash)
+              }
+            }
+            match opts.output_path {
+              some(out_p) ⇒ return cli_ok(stdout_acc, some((out_p, out_bytes)))
+              none        ⇒ return cli_ok(stdout_acc, some(("a.o", out_bytes)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ; Sequential fallback (single-job, --emit-core, GPU targets, `lower` globals, or non-forkable host)
+  let lowered = match low_program_to_core_opts(checked, prv_rep.obl_states, bopts, host.compile_fn, opts.emit_core) {
     Result.Err(ds) ⇒ return cli_fail(9, cli_format_diags(ds))
     Result.Ok(lr)  ⇒ lr
   }
 
-  ; Step 9: Emit `.core` text or invoke native/GPU target backend (zero partial output on failure!)
+  ; Step 9: Emit `.core` text or invoke native/GPU target backend (with deterministic `--jobs=N` sharding!)
   if opts.emit_core {
     let core_bytes = String.toBytes(lowered.core_text)
     match opts.output_path {
@@ -243,9 +3208,16 @@ def cli_run_pipeline(
     }
   }
 
-  match compile_fn(lowered.module, bopts) {
-    CompileResult.Err(msg) ⇒ cli_fail(10, "lemmyc: codegen error: " ++ msg ++ "\n")
-    CompileResult.Ok(out_bytes, _) ⇒ {
+  let eff_jobs = cli_choose_eff_jobs(opts, host, lowered.module.prog.fns.length)
+  match cli_compile_parallel(lowered.module, bopts, opts, host, eff_jobs) {
+    Result.Err(msg) ⇒ cli_fail(10, "lemmyc: codegen error: " ++ msg ++ "\n")
+    Result.Ok(out_bytes) ⇒ {
+      if opts.fuzz_mode {
+        match opts.output_path {
+          some(out_p) ⇒ return cli_ok(stdout_acc, some((out_p, out_bytes)))
+          none        ⇒ return cli_run_fuzz_driver(out_bytes, opts, host, lowered.module.source_hash)
+        }
+      }
       match opts.output_path {
         some(out_p) ⇒ cli_ok(stdout_acc, some((out_p, out_bytes)))
         none ⇒ {
@@ -259,4 +3231,31 @@ def cli_run_pipeline(
       }
     }
   }
+}
+
+def cli_run_pipeline(
+  args         : List[String],
+  read_text    : String → Option[String],
+  read_bytes   : String → Option[List[Nat]],
+  compile_fn   : IrModule → BuildOpts → CompileResult,
+  verify_ev_fn : List[Nat] → Option[List[Nat]] → Result[String, String]
+) → CliRunOutcome {
+  let host = CliHostOps {
+    read_text    := read_text,
+    read_bytes   := read_bytes,
+    write_bytes  := fun (p : String, bs : List[Nat]) ⇒ false,
+    write_text   := fun (p : String, s : String) ⇒ false,
+    compile_fn   := compile_fn,
+    verify_ev_fn := verify_ev_fn,
+    merge_objs   := fun (objs : List[List[Nat]]) ⇒
+      if objs.length == 1 then Result.Ok(objs[0])
+      else Result.Err("object merge unavailable in pure mode"),
+    fork_fn      := fun (u : Nat) ⇒ -1,
+    waitpid_fn   := fun (pid : Int) ⇒ -1,
+    unlink_fn    := fun (p : String) ⇒ -1,
+    execve_fn    := fun (p : String, av : List[String]) ⇒ -1,
+    exit_fn      := fun (c : Int) ⇒ 0,
+    can_fork     := false
+  }
+  cli_run_pipeline_host(args, host)
 }

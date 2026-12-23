@@ -1825,8 +1825,8 @@ def frm_validate_syn_cat(cat : AstSynCat, trees : List[SynTree], fb : Span) → 
         }
       } else {
         ; Allow flat `name : type (, name : type)*`
-        let wrapped = [LexTok { kind := LexTokKind.Delim, text := [40], span := sp }] ++ toks ++
-                      [LexTok { kind := LexTokKind.Delim, text := [41], span := sp }]
+        let wrapped = [LexTok { kind := LexTokKind.Delim, text := "(", span := sp }] ++ toks ++
+                      [LexTok { kind := LexTokKind.Delim, text := ")", span := sp }]
         match frm_p_params_in_parens(wrapped, 0, sp) {
           Result.Ok(_)  ⇒ Result.Ok(true)
           Result.Err(d) ⇒ Result.Err(diag_err(d.span, "E_FORM_PAT_MISMATCH", d.msg))
@@ -7503,7 +7503,7 @@ def frm_expand_proof(
 }
 
 def frm_mk_syn_leaf(k : LexTokKind, s : String, sp : Span) → SynTree {
-  SynTree.Leaf(LexTok { kind := k, text := String.toBytes(s), span := sp })
+  SynTree.Leaf(LexTok { kind := k, text := s, span := sp })
 }
 
 def frm_terms_to_comma_syn_trees(ts : List[AstTerm], sp : Span) → List[SynTree] {
@@ -9056,8 +9056,133 @@ def frm_expand_file_with_world(f : AstFile, world0 : FrmWorld) → Result[(AstFi
   Result.Ok((f_out, cur_w))
 }
 
+; Fast zero-allocation read-only check: when a program declares zero forms/fn/handler/thm/proof
+; and contains zero FormCallStmt/FormExpr/Assert(By), form expansion is an exact identity.
+def frm_term_needs_expand_no_forms(t : AstTerm) → Bool {
+  match t {
+    AstTerm.FormExpr(_, _, _, _) ⇒ true
+    AstTerm.Unary(_, x, _) ⇒ frm_term_needs_expand_no_forms(x)
+    AstTerm.Binary(_, l, r, _) ⇒ frm_term_needs_expand_no_forms(l) ∨ frm_term_needs_expand_no_forms(r)
+    AstTerm.Ternary(c, a, b, _) ⇒ frm_term_needs_expand_no_forms(c) ∨ frm_term_needs_expand_no_forms(a) ∨ frm_term_needs_expand_no_forms(b)
+    AstTerm.IfExpr(c, a, b, _) ⇒ frm_term_needs_expand_no_forms(c) ∨ frm_term_needs_expand_no_forms(a) ∨ frm_term_needs_expand_no_forms(b)
+    AstTerm.LetExpr(_, _, v, b, _) ⇒ frm_term_needs_expand_no_forms(v) ∨ frm_term_needs_expand_no_forms(b)
+    AstTerm.Call(c, args, _) ⇒ {
+      if frm_term_needs_expand_no_forms(c) { return true }
+      for a in args { if frm_term_needs_expand_no_forms(a.expr) { return true } }
+      false
+    }
+    AstTerm.Jux(f, a, _) ⇒ frm_term_needs_expand_no_forms(f) ∨ frm_term_needs_expand_no_forms(a)
+    AstTerm.Tuple(es, _) ⇒ {
+      for e in es { if frm_term_needs_expand_no_forms(e) { return true } }
+      false
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      for e in es { if frm_term_needs_expand_no_forms(e) { return true } }
+      false
+    }
+    AstTerm.VecLit(es, _) ⇒ {
+      for e in es { if frm_term_needs_expand_no_forms(e) { return true } }
+      false
+    }
+    AstTerm.FieldProj(b, _, _) ⇒ frm_term_needs_expand_no_forms(b)
+    AstTerm.Index(b, xs, _) ⇒ {
+      if frm_term_needs_expand_no_forms(b) { return true }
+      for x in xs { if frm_term_needs_expand_no_forms(x) { return true } }
+      false
+    }
+    AstTerm.WithExpr(_, bs, _) ⇒ frm_stmts_need_expand_no_forms(bs)
+    AstTerm.MatchExpr(sc, arms, _) ⇒ {
+      if frm_term_needs_expand_no_forms(sc) { return true }
+      for arm in arms {
+        match arm.body_stmts { some(ss) ⇒ if frm_stmts_need_expand_no_forms(ss) { return true }, none ⇒ () }
+        match arm.body_term  { some(bt) ⇒ if frm_term_needs_expand_no_forms(bt) { return true }, none ⇒ () }
+      }
+      false
+    }
+    AstTerm.FunExpr(_, b, _) ⇒ frm_term_needs_expand_no_forms(b)
+    AstTerm.Record(_, fs, _) ⇒ {
+      for pr in fs { if frm_term_needs_expand_no_forms(pr.2) { return true } }
+      false
+    }
+    AstTerm.RecordUpdate(b, fs, _) ⇒ {
+      if frm_term_needs_expand_no_forms(b) { return true }
+      for pr in fs { if frm_term_needs_expand_no_forms(pr.2) { return true } }
+      false
+    }
+    AstTerm.StructType(_, fs, _) ⇒ {
+      for pr in fs { if frm_term_needs_expand_no_forms(pr.1) { return true } }
+      false
+    }
+    _ ⇒ false
+  }
+}
+
+def frm_stmts_need_expand_no_forms(ss : List[AstStmt]) → Bool {
+  for s in ss {
+    match s {
+      AstStmt.FormCallStmt(_, _, _, _) ⇒ return true
+      AstStmt.LetStmt(_, _, rhs, _) ⇒ if frm_term_needs_expand_no_forms(rhs) { return true }
+      AstStmt.VarStmt(_, _, rhs, _) ⇒ if frm_term_needs_expand_no_forms(rhs) { return true }
+      AstStmt.SlotStmt(_, _, rhs, _) ⇒ if frm_term_needs_expand_no_forms(rhs) { return true }
+      AstStmt.Assign(_, _, rhs, _) ⇒ if frm_term_needs_expand_no_forms(rhs) { return true }
+      AstStmt.DerefAssign(_, _, rhs, _) ⇒ if frm_term_needs_expand_no_forms(rhs) { return true }
+      AstStmt.IfStmt(c, ts, fo, _) ⇒ {
+        if frm_term_needs_expand_no_forms(c) ∨ frm_stmts_need_expand_no_forms(ts) { return true }
+        match fo { some(fs) ⇒ if frm_stmts_need_expand_no_forms(fs) { return true }, none ⇒ () }
+      }
+      AstStmt.WhileStmt(c, _, _, b, _) ⇒ if frm_term_needs_expand_no_forms(c) ∨ frm_stmts_need_expand_no_forms(b) { return true }
+      AstStmt.ForStmt(_, it, _, b, _) ⇒ if frm_term_needs_expand_no_forms(it) ∨ frm_stmts_need_expand_no_forms(b) { return true }
+      AstStmt.MatchStmt(sc, arms, _) ⇒ {
+        if frm_term_needs_expand_no_forms(sc) { return true }
+        for arm in arms {
+          match arm.body_stmts { some(ass) ⇒ if frm_stmts_need_expand_no_forms(ass) { return true }, none ⇒ () }
+          match arm.body_term  { some(bt) ⇒ if frm_term_needs_expand_no_forms(bt) { return true }, none ⇒ () }
+        }
+      }
+      AstStmt.ShellWith(_, b, co, _) ⇒ {
+        if frm_stmts_need_expand_no_forms(b) { return true }
+        match co { some(ct) ⇒ if frm_stmts_need_expand_no_forms(ct.body) { return true }, none ⇒ () }
+      }
+      AstStmt.ReturnStmt(vo, _) ⇒ match vo { some(v) ⇒ if frm_term_needs_expand_no_forms(v) { return true }, none ⇒ () }
+      AstStmt.AssertStmt(p, ev, _) ⇒ {
+        match ev { AstEvidence.By(_) ⇒ return true, _ ⇒ () }
+        if frm_term_needs_expand_no_forms(p) { return true }
+      }
+      AstStmt.ExprStmt(e, _) ⇒ if frm_term_needs_expand_no_forms(e) { return true }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
+def frm_files_need_expand(files : List[AstFile]) → Bool {
+  for f in files {
+    for d in f.decls {
+      match d {
+        AstDecl.FormDecl(_, _, _, _, _, _) ⇒ return true
+        AstDecl.FormUseDecl(_, _, _, _) ⇒ return true
+        AstDecl.FnDecl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _) ⇒ return true
+        AstDecl.HandlerDecl(_, _, _, _, _, _, _, _, _, _, _) ⇒ return true
+        AstDecl.ThmDecl(_, _, _, _, _, _) ⇒ return true
+        AstDecl.ProofDecl(_, _, _, _) ⇒ return true
+        AstDecl.DefDecl(_, _, _, _, _, _, _, _, _, body, _) ⇒ if frm_stmts_need_expand_no_forms(body) { return true }
+        AstDecl.ShellDecl(_, _, _, _, _, _, _, _, _, body, _) ⇒ if frm_stmts_need_expand_no_forms(body) { return true }
+        _ ⇒ ()
+      }
+    }
+  }
+  false
+}
+
 ; REQUIRED PUBLIC ENTRYPOINT: expand a single AstFile
 def frm_expand_file(f : AstFile) → Result[FormExpandResult, List[Diag]] {
+  if ¬frm_files_need_expand([f]) {
+    return Result.Ok(FormExpandResult {
+      file       := f,
+      span_links := [],
+      steps_used := 0
+    })
+  }
   let w0 = frm_collect_world_from_files([f])
   match frm_expand_file_with_world(f, w0) {
     Result.Err(ds) ⇒ Result.Err(ds)
@@ -9073,6 +9198,9 @@ def frm_expand_file(f : AstFile) → Result[FormExpandResult, List[Diag]] {
 
 ; REQUIRED PUBLIC ENTRYPOINT: expand multiple AstFiles sharing form/def/theorem/cap definitions
 def frm_expand_files(files : List[AstFile]) → Result[(List[AstFile] × List[FormSpanLink]), List[Diag]] {
+  if ¬frm_files_need_expand(files) {
+    return Result.Ok((files, []))
+  }
   var cur_w = frm_collect_world_from_files(files)
   var out_files : List[AstFile] = []
   for i in 0 .. files.length {

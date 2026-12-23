@@ -7924,38 +7924,76 @@ def prv_compute_grounded(
   obl_results : List[PrvOblResult]
 ) → Set[String] {
   var local_ok = Map.empty[String, Bool]
-  var all_deps = Map.empty[String, List[String]]
+  var all_syms_set = Set.empty[String]
   var all_syms : List[String] = []
+  var any_false = false
 
   for fi in chk.fn_infos {
-    if ¬(fi.sym ∈ all_syms) { all_syms = all_syms ++ [fi.sym] }
+    if ¬(fi.sym ∈ all_syms_set) {
+      all_syms_set = Set.insert(all_syms_set, fi.sym)
+      all_syms = all_syms ++ [fi.sym]
+    }
     let ok0 = (¬fi.has_warn) ∧ (¬fi.has_warn_fuzz) ∧ (¬fi.has_fuzz) ∧ (¬fi.has_sorry) ∧
               (¬(fi.sym ∈ env.unverified_externs))
-    let prev = match Map.lookup(local_ok, fi.sym) { some(b) ⇒ b, none ⇒ true }
-    local_ok = Map.insert(local_ok, fi.sym, prev ∧ ok0)
-    let prev_d = match Map.lookup(all_deps, fi.sym) { some(xs) ⇒ xs, none ⇒ [] }
-    all_deps = Map.insert(all_deps, fi.sym, prv_deps_union(prev_d, fi.callees))
+    if ¬ok0 { any_false = true }
+    match Map.lookup(local_ok, fi.sym) {
+      some(prev) ⇒ {
+        if prev ∧ (¬ok0) { local_ok = Map.insert(local_ok, fi.sym, false) }
+      }
+      none ⇒ { local_ok = Map.insert(local_ok, fi.sym, ok0) }
+    }
   }
   for r in obl_results {
-    if ¬(r.owner_sym ∈ all_syms) { all_syms = all_syms ++ [r.owner_sym] }
+    if ¬(r.owner_sym ∈ all_syms_set) {
+      all_syms_set = Set.insert(all_syms_set, r.owner_sym)
+      all_syms = all_syms ++ [r.owner_sym]
+    }
     let axioms_ok = r.used_axioms.all(prv_axiom_allowed_for_proved)
     let ok_r = (r.tier == PrvTier.Proved) ∧ axioms_ok
-    let prev = match Map.lookup(local_ok, r.owner_sym) { some(b) ⇒ b, none ⇒ true }
-    local_ok = Map.insert(local_ok, r.owner_sym, prev ∧ ok_r)
-    let prev_d = match Map.lookup(all_deps, r.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
-    all_deps = Map.insert(all_deps, r.owner_sym, prv_deps_union(prev_d, r.used_deps))
+    if ¬ok_r { any_false = true }
+    match Map.lookup(local_ok, r.owner_sym) {
+      some(prev) ⇒ {
+        if prev ∧ (¬ok_r) { local_ok = Map.insert(local_ok, r.owner_sym, false) }
+      }
+      none ⇒ { local_ok = Map.insert(local_ok, r.owner_sym, ok_r) }
+    }
   }
 
   ; Mark any unverified foreign `extern` symbol as locally ungrounded
-  for d in chk.decls {
-    match d {
-      AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
-        if ¬prv_is_builtin_host_abi(abi) {
-          if ¬(sym ∈ all_syms) { all_syms = all_syms ++ [sym] }
-          local_ok = Map.insert(local_ok, sym, false)
+  if env.unverified_externs ≠ Set.empty[String] {
+    for d in chk.decls {
+      match d {
+        AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
+          if ¬prv_is_builtin_host_abi(abi) {
+            if ¬(sym ∈ all_syms_set) {
+              all_syms_set = Set.insert(all_syms_set, sym)
+              all_syms = all_syms ++ [sym]
+            }
+            local_ok = Map.insert(local_ok, sym, false)
+            any_false = true
+          }
         }
+        _ ⇒ { }
       }
-      _ ⇒ { }
+    }
+  }
+
+  ; Fast path: if every symbol is locally grounded, no callee/dep can taint any symbol!
+  if ¬any_false {
+    return all_syms_set
+  }
+
+  var all_deps = Map.empty[String, List[String]]
+  for fi in chk.fn_infos {
+    if fi.callees.length > 0 {
+      let prev_d = match Map.lookup(all_deps, fi.sym) { some(xs) ⇒ xs, none ⇒ [] }
+      all_deps = Map.insert(all_deps, fi.sym, prv_deps_union(prev_d, fi.callees))
+    }
+  }
+  for r in obl_results {
+    if r.used_deps.length > 0 {
+      let prev_d = match Map.lookup(all_deps, r.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
+      all_deps = Map.insert(all_deps, r.owner_sym, prv_deps_union(prev_d, r.used_deps))
     }
   }
 
@@ -7967,10 +8005,11 @@ def prv_compute_grounded(
     }
   }
 
-  ; Exact fixed point checking ALL deps per symbol (no multi-obligation re-insertion bug!)
+  ; Exact fixed point checking ALL deps per symbol with early exit on convergence
   let iters = all_syms.length + 2
   for _ in 0 .. iters {
     var next_g = Set.empty[String]
+    var changed = false
     for s in all_syms {
       if s ∈ grounded {
         let ds = match Map.lookup(all_deps, s) { some(xs) ⇒ xs, none ⇒ [] }
@@ -7981,12 +8020,191 @@ def prv_compute_grounded(
           })
         if deps_ok {
           next_g = Set.insert(next_g, s)
+        } else {
+          changed = true
         }
       }
     }
     grounded = next_g
+    if ¬changed {
+      return grounded
+    }
   }
   grounded
+}
+
+def prv_collect_term_names(t : AstTerm, acc : Set[String], fuel : Nat) → Set[String]
+  decreases fuel
+{
+  if fuel == 0 { return acc }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _)    ⇒ Set.insert(acc, n)
+    AstTerm.Path(ps, _)    ⇒ Set.insert(acc, ast_str_join(ps, "."))
+    AstTerm.Unary(_, x, _) ⇒ prv_collect_term_names(x, acc, f1)
+    AstTerm.Binary(_, a, b, _) ⇒
+      prv_collect_term_names(b, prv_collect_term_names(a, acc, f1), f1)
+    AstTerm.Ternary(c, a, b, _) ⇒
+      prv_collect_term_names(b, prv_collect_term_names(a, prv_collect_term_names(c, acc, f1), f1), f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒
+      prv_collect_term_names(b, prv_collect_term_names(a, prv_collect_term_names(c, acc, f1), f1), f1)
+    AstTerm.FieldProj(b, _, _) ⇒ prv_collect_term_names(b, acc, f1)
+    AstTerm.Call(c, args, _) ⇒ {
+      var cur = prv_collect_term_names(c, acc, f1)
+      for a in args { cur = prv_collect_term_names(a.expr, cur, f1) }
+      cur
+    }
+    AstTerm.Index(b, args, _) ⇒ {
+      var cur = prv_collect_term_names(b, acc, f1)
+      for a in args { cur = prv_collect_term_names(a, cur, f1) }
+      cur
+    }
+    AstTerm.Jux(a, b, _) ⇒ prv_collect_term_names(b, prv_collect_term_names(a, acc, f1), f1)
+    AstTerm.Tuple(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = prv_collect_term_names(x, cur, f1) }
+      cur
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = prv_collect_term_names(x, cur, f1) }
+      cur
+    }
+    AstTerm.Quant(_, _, body, _) ⇒ prv_collect_term_names(body, acc, f1)
+    AstTerm.PureRes(p, _) ⇒ prv_collect_term_names(p, acc, f1)
+    _ ⇒ acc
+  }
+}
+
+def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
+  if chk.obligations.length == 0 {
+    return prv_build_uext_env(chk)
+  }
+  var all_auto = true
+  var wanted = Set.insert(Set.singleton("u"), "s")
+  for obl in chk.obligations {
+    match obl.evidence {
+      AstEvidence.Auto ⇒ {
+        wanted = prv_collect_term_names(obl.goal, wanted, 16)
+        for h in obl.hyps { wanted = prv_collect_term_names(h, wanted, 16) }
+        for b in obl.ctx_binders { wanted = prv_collect_term_names(b.2, wanted, 8) }
+      }
+      _ ⇒ { all_auto = false }
+    }
+  }
+  if ¬all_auto {
+    return prv_build_env(chk)
+  }
+  var defs = Map.empty[String, PrvDefInfo]
+  var thms = Map.empty[String, PrvThmInfo]
+  var ens = Map.empty[String, AstTerm]
+  var enums = Map.empty[String, List[PrvVariantInfo]]
+  var uext = Set.empty[String]
+  var extra_wanted = Set.empty[String]
+  for d in chk.decls {
+    match d {
+      AstDecl.DefDecl(is_op, path, _, params, ret_ty, _, _, _, _, body, _) ⇒ {
+        if path ∈ wanted {
+          match prv_extract_def_expr(body) {
+            some(be) ⇒ {
+              let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
+              defs = Map.insert(defs, path, PrvDefInfo {
+                name := path, params := ps, ret_ty := ret_ty, body := be, is_opaque := is_op
+              })
+              extra_wanted = prv_collect_term_names(be, extra_wanted, 12)
+            }
+            none ⇒ { }
+          }
+        }
+      }
+      AstDecl.ThmDecl(path, _, params, prop, _, _) ⇒ {
+        if path ∈ wanted {
+          let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
+          thms = Map.insert(thms, path, PrvThmInfo { name := path, params := ps, prop := prop })
+        }
+      }
+      AstDecl.EnumDecl(ename, _, vs, _) ⇒ {
+        if ename ∈ wanted {
+          enums = Map.insert(enums, ename, prv_variants_from_decls(vs))
+        }
+      }
+      AstDecl.DemandDecl(AstDemandKind.DemandEnum(ename, _, vs, _, _), _, _, _, _, _) ⇒ {
+        if ename ∈ wanted {
+          enums = Map.insert(enums, ename, prv_variants_from_decls(vs))
+        }
+      }
+      AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
+        if ¬prv_is_builtin_host_abi(abi) {
+          uext = Set.insert(uext, sym)
+        }
+      }
+      AstDecl.FnDecl(_, _, _, _, sym, _, _, _, _, _, clauses, _, _, _, _) ⇒ {
+        if sym ∈ wanted {
+          match clauses.ens_opt {
+            some(et) ⇒ { ens = Map.insert(ens, sym, et) }
+            none     ⇒ { }
+          }
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  ; If any matched def body references another def not in `wanted`, pull in a 2nd hop
+  if extra_wanted ≠ Set.empty[String] {
+    var need_full = false
+    for d in chk.decls {
+      match d {
+        AstDecl.DefDecl(is_op, path, _, params, ret_ty, _, _, _, _, body, _) ⇒ {
+          if (path ∈ extra_wanted) ∧ (¬(path ∈ wanted)) {
+            match prv_extract_def_expr(body) {
+              some(be) ⇒ {
+                let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
+                defs = Map.insert(defs, path, PrvDefInfo {
+                  name := path, params := ps, ret_ty := ret_ty, body := be, is_opaque := is_op
+                })
+                need_full = true
+              }
+              none ⇒ { }
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+    }
+    if need_full {
+      return prv_build_env(chk)
+    }
+  }
+  PrvEnv {
+    defs               := defs,
+    thms               := thms,
+    fn_ensures         := ens,
+    enums              := enums,
+    unverified_externs := uext,
+    ptr_width          := chk.ptr_width
+  }
+}
+
+def prv_build_uext_env(chk : CheckedProgram) → PrvEnv {
+  var uext = Set.empty[String]
+  for d in chk.decls {
+    match d {
+      AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
+        if ¬prv_is_builtin_host_abi(abi) {
+          uext = Set.insert(uext, sym)
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  PrvEnv {
+    defs               := Map.empty[String, PrvDefInfo],
+    thms               := Map.empty[String, PrvThmInfo],
+    fn_ensures         := Map.empty[String, AstTerm],
+    enums              := Map.empty[String, List[PrvVariantInfo]],
+    unverified_externs := uext,
+    ptr_width          := chk.ptr_width
+  }
 }
 
 ; ============================================================================
@@ -8086,8 +8304,17 @@ def prv_check_decreases_wf(
       if prv_dec_hyps_imply_lt(hyps, lhs, rhs) {
         return true
       }
-      ; 2. Non-linear Nat division decrease: `x / d < x` for `x : Nat`, `d ≥ 2`, `x > 0`
+      ; 2. Direct Nat subtraction decrease: `x - k < x` for `x : Nat`, `k ≥ 1`, `x > 0`
       match lhs {
+        AstTerm.Binary("-", l, AstTerm.IntLit(raw, _), _) ⇒ {
+          if prv_term_key(l, 12) == prv_term_key(rhs, 12) ∧ prv_dec_is_nat_binder(cbs, rhs) {
+            match ast_parse_nat_raw(raw) {
+              some(k) ⇒ if k ≥ 1 ∧ prv_dec_hyps_imply_pos(hyps, rhs) { return true }
+              none ⇒ ()
+            }
+          }
+        }
+        ; 3. Non-linear Nat division decrease: `x / d < x` for `x : Nat`, `d ≥ 2`, `x > 0`
         AstTerm.Binary("/", l, AstTerm.IntLit(raw, _), _) ⇒ {
           if prv_term_key(l, 12) == prv_term_key(rhs, 12) ∧ prv_dec_is_nat_binder(cbs, rhs) {
             match ast_parse_nat_raw(raw) {
@@ -8140,11 +8367,12 @@ def prv_check_decreases_wf(
   }
 }
 
-def prv_verify_program(
-  chk  : CheckedProgram,
-  deny : CliDenyFlags
+def prv_verify_program_opts(
+  chk           : CheckedProgram,
+  deny          : CliDenyFlags,
+  emit_evidence : Bool
 ) → Result[PrvReport, List[Diag]] {
-  let env = prv_build_env(chk)
+  let env = prv_build_env_selective(chk)
   var results : List[PrvOblResult] = []
   var states = Map.empty[Nat, FactState]
   var bugs : List[PrvBugReport] = []
@@ -8158,111 +8386,97 @@ def prv_verify_program(
   var proved_pending : List[(CheckObligation × CicElabObl × List[String])] = []
 
   for obl in chk.obligations {
-    let stmt_str = prv_term_key(obl.goal, 24)
-    let eo = cic_elaborate_obligation(env, obl)
-    let stmt_h = eo.stmt_hash
-    let stmt_hex = ev_bytes_to_hex(stmt_h)
     let (init_nh, init_extra_hyps) = prv_init_named_hyps(obl.ctx_binders)
     let eff_hyps = obl.hyps ++ init_extra_hyps
 
-    match obl.evidence {
-      AstEvidence.Auto ⇒ {
-        let (ok, meth, b_end, udeps) = prv_auto_solve_deps(
-          env, obl.ctx_binders, eff_hyps, obl.goal, prv_budget_new(prv_auto_step_cap()), 16)
-        steps_total += b_end.used
-        if ok {
-          let prev_dg = match Map.lookup(dep_graph, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
-          dep_graph = Map.insert(dep_graph, obl.owner_sym, prv_deps_union(prev_dg, udeps))
-          proved_pending = proved_pending ++ [(obl, eo, udeps)]
-          results = results ++ [PrvOblResult {
-            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Proved,
-            grounded := true, proof_method := meth, used_axioms := [], used_deps := udeps,
-            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
-          }]
-          states = Map.insert(states, obl.id, FactState.Proved)
-        } else if obl.kind == CheckObligationKind.DecreasesObl ∧
-                  prv_check_decreases_wf(obl.ctx_binders, eff_hyps, obl.goal) {
-          results = results ++ [PrvOblResult {
-            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Proved,
-            grounded := true, proof_method := "decreases_wf", used_axioms := [], used_deps := [],
-            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
-          }]
-          states = Map.insert(states, obl.id, FactState.Proved)
-        } else {
-          diags = diags ++ [diag_err(obl.span, "E_PROVE_AUTO", "auto failed to prove obligation (" ++ meth ++ "): " ++ stmt_str)]
+    ; Fast path for Auto DecreasesObl when evidence blobs are not requested
+    let fast_dec_ok =
+      if (¬emit_evidence) ∧ obl.kind == CheckObligationKind.DecreasesObl then
+        match obl.evidence {
+          AstEvidence.Auto ⇒ prv_check_decreases_wf(obl.ctx_binders, eff_hyps, obl.goal)
+          _ ⇒ false
         }
-      }
-      AstEvidence.By(pf) ⇒ {
-        let (ok, used_sorry, meth, b_end, udeps) = prv_run_proof_full(
-          env, obl.owner_sym, obl.ctx_binders, init_nh, eff_hyps, obl.goal, pf, prv_budget_new(prv_auto_step_cap()), 16)
-        steps_total += b_end.used
-        if ok {
-          let tier = if used_sorry then PrvTier.Sorry else PrvTier.Proved
-          let fstate = if used_sorry then FactState.Sorry else FactState.Proved
-          let prev_dg = match Map.lookup(dep_graph, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
-          dep_graph = Map.insert(dep_graph, obl.owner_sym, prv_deps_union(prev_dg, udeps))
-          if ¬used_sorry {
-            proved_pending = proved_pending ++ [(obl, eo, udeps)]
-          }
-          results = results ++ [PrvOblResult {
-            obl_id := obl.id, owner_sym := obl.owner_sym, tier := tier,
-            grounded := ¬used_sorry, proof_method := meth, used_axioms := [], used_deps := udeps,
-            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
-          }]
-          states = Map.insert(states, obl.id, fstate)
-        } else {
-          diags = diags ++ [diag_err(obl.span, "E_PROVE_BY", "proof script failed (" ++ meth ++ "): " ++ stmt_str)]
-        }
-      }
-      AstEvidence.Warn ⇒ {
-        if obl.kind == CheckObligationKind.TheoremObl ∨ obl.kind == CheckObligationKind.DemandPropObl {
-          diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "runtime check ⚠️ is forbidden on theorems and pure demands")]
-        } else if ¬prv_is_reflectable(obl.goal, Set.empty[String], 16) {
-          diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️ condition is not reflectable over runtime values")]
-        } else {
-          results = results ++ [PrvOblResult {
-            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Checked,
-            grounded := false, proof_method := "warn", used_axioms := [], used_deps := [],
-            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
-          }]
-          states = Map.insert(states, obl.id, FactState.Checked)
-        }
-      }
-      AstEvidence.Fuzz(fopts) ⇒ {
-        match prv_run_fuzz(env, obl, fopts, stmt_h) {
-          Result.Ok(frec) ⇒ {
-            let ev_rec = EvFuzzRecord {
-              stmt_hash  := frec.stmt_hash,
-              gen_hash   := frec.gen_hash,
-              seed       := frec.seed,
-              samples    := frec.samples,
-              draws_used := frec.draws_used
+      else false
+
+    if fast_dec_ok {
+      results = results ++ [PrvOblResult {
+        obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Proved,
+        grounded := true, proof_method := "decreases_wf", used_axioms := [], used_deps := [],
+        stmt_text := "", stmt_hash := [], fuzz_opt := none
+      }]
+      states = Map.insert(states, obl.id, FactState.Proved)
+    } else {
+      let stmt_str = prv_term_key(obl.goal, 24)
+      let eo = cic_elaborate_obligation(env, obl)
+      let stmt_h = eo.stmt_hash
+      let stmt_hex = ev_bytes_to_hex(stmt_h)
+
+      match obl.evidence {
+        AstEvidence.Auto ⇒ {
+          let (ok, meth, b_end, udeps) = prv_auto_solve_deps(
+            env, obl.ctx_binders, eff_hyps, obl.goal, prv_budget_new(prv_auto_step_cap()), 16)
+          steps_total += b_end.used
+          if ok {
+            let prev_dg = match Map.lookup(dep_graph, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
+            dep_graph = Map.insert(dep_graph, obl.owner_sym, prv_deps_union(prev_dg, udeps))
+            if emit_evidence ∨ obl.kind ≠ CheckObligationKind.DecreasesObl {
+              proved_pending = proved_pending ++ [(obl, eo, udeps)]
             }
-            let fbytes = ev_encode_fuzz(ev_rec)
-            let content_hex = ev_bytes_to_hex(ev_content_hash(fbytes))
-            blobs = blobs ++ [PrvEvidenceBlob {
-              obl_id := obl.id, stmt_hash := stmt_h, stmt_hash_hex := stmt_hex,
-              content_hex := content_hex, is_cic := false, bytes := fbytes
-            }]
             results = results ++ [PrvOblResult {
-              obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Fuzzed,
-              grounded := false, proof_method := "fuzz", used_axioms := [], used_deps := [],
-              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := some(frec)
+              obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Proved,
+              grounded := true, proof_method := meth, used_axioms := [], used_deps := udeps,
+              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
             }]
-            states = Map.insert(states, obl.id, FactState.Fuzzed)
-          }
-          Result.Err((d, bug_opt)) ⇒ {
-            diags = diags ++ [d]
-            match bug_opt { some(bg) ⇒ { bugs = bugs ++ [bg] }, none ⇒ { } }
+            states = Map.insert(states, obl.id, FactState.Proved)
+          } else if obl.kind == CheckObligationKind.DecreasesObl ∧
+                    prv_check_decreases_wf(obl.ctx_binders, eff_hyps, obl.goal) {
+            results = results ++ [PrvOblResult {
+              obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Proved,
+              grounded := true, proof_method := "decreases_wf", used_axioms := [], used_deps := [],
+              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+            }]
+            states = Map.insert(states, obl.id, FactState.Proved)
+          } else {
+            diags = diags ++ [diag_err(obl.span, "E_PROVE_AUTO", "auto failed to prove obligation (" ++ meth ++ "): " ++ stmt_str)]
           }
         }
-      }
-      AstEvidence.WarnFuzz(fopts) ⇒ {
-        if obl.kind == CheckObligationKind.TheoremObl {
-          diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "⚠️🎲 is forbidden on theorems")]
-        } else if ¬prv_is_reflectable(obl.goal, Set.empty[String], 16) {
-          diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️🎲 condition is not reflectable over runtime values")]
-        } else {
+        AstEvidence.By(pf) ⇒ {
+          let (ok, used_sorry, meth, b_end, udeps) = prv_run_proof_full(
+            env, obl.owner_sym, obl.ctx_binders, init_nh, eff_hyps, obl.goal, pf, prv_budget_new(prv_auto_step_cap()), 16)
+          steps_total += b_end.used
+          if ok {
+            let tier = if used_sorry then PrvTier.Sorry else PrvTier.Proved
+            let fstate = if used_sorry then FactState.Sorry else FactState.Proved
+            let prev_dg = match Map.lookup(dep_graph, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
+            dep_graph = Map.insert(dep_graph, obl.owner_sym, prv_deps_union(prev_dg, udeps))
+            if ¬used_sorry {
+              proved_pending = proved_pending ++ [(obl, eo, udeps)]
+            }
+            results = results ++ [PrvOblResult {
+              obl_id := obl.id, owner_sym := obl.owner_sym, tier := tier,
+              grounded := ¬used_sorry, proof_method := meth, used_axioms := [], used_deps := udeps,
+              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+            }]
+            states = Map.insert(states, obl.id, fstate)
+          } else {
+            diags = diags ++ [diag_err(obl.span, "E_PROVE_BY", "proof script failed (" ++ meth ++ "): " ++ stmt_str)]
+          }
+        }
+        AstEvidence.Warn ⇒ {
+          if obl.kind == CheckObligationKind.TheoremObl ∨ obl.kind == CheckObligationKind.DemandPropObl {
+            diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "runtime check ⚠️ is forbidden on theorems and pure demands")]
+          } else if ¬prv_is_reflectable(obl.goal, Set.empty[String], 16) {
+            diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️ condition is not reflectable over runtime values")]
+          } else {
+            results = results ++ [PrvOblResult {
+              obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Checked,
+              grounded := false, proof_method := "warn", used_axioms := [], used_deps := [],
+              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+            }]
+            states = Map.insert(states, obl.id, FactState.Checked)
+          }
+        }
+        AstEvidence.Fuzz(fopts) ⇒ {
           match prv_run_fuzz(env, obl, fopts, stmt_h) {
             Result.Ok(frec) ⇒ {
               let ev_rec = EvFuzzRecord {
@@ -8279,11 +8493,11 @@ def prv_verify_program(
                 content_hex := content_hex, is_cic := false, bytes := fbytes
               }]
               results = results ++ [PrvOblResult {
-                obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.CheckedFuzzed,
-                grounded := false, proof_method := "warn_fuzz", used_axioms := [], used_deps := [],
+                obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Fuzzed,
+                grounded := false, proof_method := "fuzz", used_axioms := [], used_deps := [],
                 stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := some(frec)
               }]
-              states = Map.insert(states, obl.id, FactState.CheckedFuzzed)
+              states = Map.insert(states, obl.id, FactState.Fuzzed)
             }
             Result.Err((d, bug_opt)) ⇒ {
               diags = diags ++ [d]
@@ -8291,17 +8505,52 @@ def prv_verify_program(
             }
           }
         }
-      }
-      AstEvidence.Sorry(reason) ⇒ {
-        if reason == "" {
-          diags = diags ++ [diag_err(obl.span, "E_SORRY_REASON", "sorry requires a non-empty prose reason")]
-        } else {
-          results = results ++ [PrvOblResult {
-            obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Sorry,
-            grounded := false, proof_method := "sorry", used_axioms := [], used_deps := [],
-            stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
-          }]
-          states = Map.insert(states, obl.id, FactState.Sorry)
+        AstEvidence.WarnFuzz(fopts) ⇒ {
+          if obl.kind == CheckObligationKind.TheoremObl {
+            diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "⚠️🎲 is forbidden on theorems")]
+          } else if ¬prv_is_reflectable(obl.goal, Set.empty[String], 16) {
+            diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️🎲 condition is not reflectable over runtime values")]
+          } else {
+            match prv_run_fuzz(env, obl, fopts, stmt_h) {
+              Result.Ok(frec) ⇒ {
+                let ev_rec = EvFuzzRecord {
+                  stmt_hash  := frec.stmt_hash,
+                  gen_hash   := frec.gen_hash,
+                  seed       := frec.seed,
+                  samples    := frec.samples,
+                  draws_used := frec.draws_used
+                }
+                let fbytes = ev_encode_fuzz(ev_rec)
+                let content_hex = ev_bytes_to_hex(ev_content_hash(fbytes))
+                blobs = blobs ++ [PrvEvidenceBlob {
+                  obl_id := obl.id, stmt_hash := stmt_h, stmt_hash_hex := stmt_hex,
+                  content_hex := content_hex, is_cic := false, bytes := fbytes
+                }]
+                results = results ++ [PrvOblResult {
+                  obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.CheckedFuzzed,
+                  grounded := false, proof_method := "warn_fuzz", used_axioms := [], used_deps := [],
+                  stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := some(frec)
+                }]
+                states = Map.insert(states, obl.id, FactState.CheckedFuzzed)
+              }
+              Result.Err((d, bug_opt)) ⇒ {
+                diags = diags ++ [d]
+                match bug_opt { some(bg) ⇒ { bugs = bugs ++ [bg] }, none ⇒ { } }
+              }
+            }
+          }
+        }
+        AstEvidence.Sorry(reason) ⇒ {
+          if reason == "" {
+            diags = diags ++ [diag_err(obl.span, "E_SORRY_REASON", "sorry requires a non-empty prose reason")]
+          } else {
+            results = results ++ [PrvOblResult {
+              obl_id := obl.id, owner_sym := obl.owner_sym, tier := PrvTier.Sorry,
+              grounded := false, proof_method := "sorry", used_axioms := [], used_deps := [],
+              stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
+            }]
+            states = Map.insert(states, obl.id, FactState.Sorry)
+          }
         }
       }
     }
@@ -8448,4 +8697,11 @@ def prv_verify_program(
     evidence_blobs := blobs,
     steps_total    := steps_total
   })
+}
+
+def prv_verify_program(
+  chk  : CheckedProgram,
+  deny : CliDenyFlags
+) → Result[PrvReport, List[Diag]] {
+  prv_verify_program_opts(chk, deny, true)
 }
