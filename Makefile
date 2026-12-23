@@ -151,7 +151,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
+.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc lemmyd lemmy check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-daemon check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
 
@@ -165,6 +165,8 @@ lemmyk3: build/lemmyk3
 lemmyc3: build/lemmyc3
 lemmyi3: build/lemmyi3
 lemmyc: build/lemmyc2
+lemmyd: build/lemmyd
+lemmy: build/lemmy
 
 STAGE3_CFLAGS ?= $(BOOTSTRAP_OG)
 STAGE3_COLD_CFLAGS ?= $(BOOTSTRAP_O0) -fomit-frame-pointer
@@ -784,6 +786,49 @@ build/stage5/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc2
 build/lemmyi3: build/stage5/lemmyi.o
 	cd build/stage5 && $(STAGE4_LD) -static lemmyi.o -o ../lemmyi3
 
+LEMMYD_SRCS := \
+	lemmyc/ir.lemmy \
+	lemmyc/evidence.lemmy \
+	lemmyc/kernel.lemmy \
+	lemmyc/ast.lemmy \
+	lemmyc/lex.lemmy \
+	lemmyc/io.lemmy \
+	lemmyc/parse.lemmy \
+	lemmyc/forms.lemmy \
+	lemmyc/check.lemmy \
+	lemmyc/prover.lemmy \
+	lemmyc/store.lemmy \
+	lemmyc/ipc.lemmy \
+	lemmyc/vcs.lemmy \
+	lemmyc/daemon.lemmy \
+	lemmyc/lemmyd_main.lemmy
+
+LEMMY_SRCS := \
+	$(filter-out lemmyc/lemmyd_main.lemmy,$(LEMMYD_SRCS)) \
+	lemmyc/lemmy_cli.lemmy \
+	lemmyc/lemmy_main.lemmy
+
+LEMMYC_JOBS_FLAG := $(if $(JOBS),--jobs=$(JOBS),)
+
+# Native static x86_64 binaries for lemmyd (store daemon) and lemmy (CLI), zero C99 runtime deps.
+build/lemmyd.o: $(LEMMYD_SRCS) build/lemmyc2
+	@mkdir -p build
+	./build/lemmyc2 --target=x86_64 --opt=O2 --standalone $(LEMMYC_JOBS_FLAG) lemmyc/lemmyd_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmyd: build/lemmyd.o
+	$(STAGE4_LD) -static $< -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmy.o: $(LEMMY_SRCS) build/lemmyc2
+	@mkdir -p build
+	./build/lemmyc2 --target=x86_64 --opt=O2 --standalone $(LEMMYC_JOBS_FLAG) lemmyc/lemmy_main.lemmy -o $@.tmp
+	mv $@.tmp $@
+
+build/lemmy: build/lemmy.o
+	$(STAGE4_LD) -static $< -o $@.tmp
+	mv $@.tmp $@
+
 build/budget-probe: bootstrap/check/budget-probe.c bootstrap/check/cpu-budget.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) bootstrap/check/budget-probe.c -o $@
@@ -811,6 +856,9 @@ check-lemmyc-backends: build/lemmy0d
 
 check-lemmyc-frontend: build/lemmy0d
 	CC="$(CC)" sh lemmyc/check/frontend.sh
+
+check-daemon: build/lemmyd build/lemmy
+	LD="$(STAGE4_LD)" LEMMYD_BIN="$(CURDIR)/build/lemmyd" LEMMY_BIN="$(CURDIR)/build/lemmy" sh lemmyc/check/daemon.sh
 
 check-stage3: build/lemmyk1 build/lemmyc1 build/lemmy0-tables
 	CC="$(CC)" sh bootstrap/check/stage3.sh

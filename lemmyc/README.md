@@ -29,6 +29,15 @@ interpreter.
   mutation fuzzer using `MAP_SHARED` bitmaps, fork/alarm isolation, SHA-256
   deduplication, and crash/timeout minimization) and `lemmyc/fuzz/` (targets
   `demo`, `lemmyk`, `frontend`, `pipeline`, drivers, and curated seed corpora).
+- **Content-Addressed Codebase Store, Daemon, & CLI**: `store.lemmy`
+  (§8.1–§8.3 alpha-normalized hashing, presentation sidecars, `.lemmy/manifest`,
+  lossless round-trip checkout, semantic 3-way merge & buildable forks, bijective
+  inline notes, GFM slugs & `⚓` anchor checking/rewriting), `ipc.lemmy` (`LMD1`
+  framed AF_UNIX IPC, PID/lockfile helpers, atomic writes, zero-shell exec),
+  `vcs.lemmy` (working-tree scanner, lossless round-trip verifier, zero-shell
+  Git runner, `0755` hook installer), `daemon.lemmy` & `lemmyd_main.lemmy`
+  (`lemmyd` local daemon with §8.2 `goals [--json]` and `status --evidence`),
+  and `lemmy_cli.lemmy` & `lemmy_main.lemmy` (`lemmy` CLI).
 
 ## CLI Usage
 
@@ -65,5 +74,14 @@ Key flags: `--target=x86_64|aarch64|spirv|wgsl`, `--standalone`,
   `make fuzz-pipeline`: Run standalone native coverage-guided fuzzers (override
   duration/flags via `FUZZ_ARGS="--time 30"`), saving discoveries under
   `build/fuzz/<target>/`.
+- `make lemmyd lemmy`: Native static x86_64 ELF64 binaries (`build/lemmyd` and
+  `build/lemmy`) compiled directly by `build/lemmyc2 --target=x86_64 --opt=O2 --standalone`
+  and statically linked (zero C99 runtime dependencies).
+- `make check-daemon`: Comprehensive E2E verification suite (`lemmyc/check/daemon.sh`)
+  covering static ELF & isolation gates, AF_UNIX daemon lifecycle & hardening,
+  lossless repo round-trip ingest/checkout/fmt, atomic commits & renames &
+  `stale-form` re-expansion, `status --evidence` & tamper detection, `docs ack`
+  & notes/GFM slugs, §8.2 `goals [--json]`, 3-way merge & buildable forks, and
+  Git hook/pipeline integration.
 - Component suites: `make check-lemmyc-kernel`, `make check-lemmyc-backends`,
-  `make check-lemmyc-frontend`.
+  `make check-lemmyc-frontend`, `make check-daemon`.

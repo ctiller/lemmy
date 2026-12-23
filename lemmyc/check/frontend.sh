@@ -10,17 +10,22 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 cd "$ROOT"
 
-echo "[1/5] Checking Bootstrap-Lemmy constraints (zero user form decls in lemmyc/, zero daemon dep)..."
+echo "[1/5] Checking Bootstrap-Lemmy constraints (zero user form decls in lemmyc/, zero daemon dep in core compiler + store)..."
 if grep -rnE '^[[:space:]]*form[[:space:]]+[A-Za-z_]' lemmyc/*.lemmy >/dev/null 2>&1; then
   echo "FAIL: user-defined form declaration found in lemmyc/ (violates §8.4.3 Bootstrap-Lemmy)" >&2
   grep -rnE '^[[:space:]]*form[[:space:]]+[A-Za-z_]' lemmyc/*.lemmy >&2
   exit 1
 fi
-if grep -rn 'lemmyd' lemmyc/*.lemmy >/dev/null 2>&1; then
-  echo "FAIL: store daemon dependency found in lemmyc/" >&2
-  grep -rn 'lemmyd' lemmyc/*.lemmy >&2
-  exit 1
-fi
+for f in lemmyc/*.lemmy; do
+  case "$(basename "$f")" in
+    daemon.lemmy|lemmyd_main.lemmy|lemmy_cli.lemmy|lemmy_main.lemmy|vcs.lemmy|ipc.lemmy) continue ;;
+  esac
+  if grep -n 'lemmyd' "$f" >/dev/null 2>&1; then
+    echo "FAIL: store daemon dependency found in core compiler/store file $f" >&2
+    grep -n 'lemmyd' "$f" >&2
+    exit 1
+  fi
+done
 echo "PASS: Bootstrap-Lemmy static checks"
 
 echo "[2/5] Resolving shared IR and CIC evidence/kernel interfaces..."
