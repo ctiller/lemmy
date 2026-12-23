@@ -13,6 +13,285 @@ demand encode_pad(w, ty, v, pad).length == type_size(w, ty) ∧
   ∀ w, ty, v, pad
   where (w == 32 ∨ w == 64) ∧ check_type(w, ty) ∧ valid_val(w, ty, v)
 
+def layout_check_pad_at(pad : List[Nat], idx : Nat) → Nat {
+  if pad.length == 0 then 0 else pad[idx mod pad.length] mod 256
+}
+
+def layout_check_rot_pad(pad : List[Nat], off : Nat) → List[Nat] {
+  if pad.length == 0 then []
+  else List.range(pad.length).map(fun (k : Nat) ⇒ pad[(off + k) mod pad.length])
+}
+
+def layout_check_norm_bytes(sz : Nat, raw_bs : List[Nat], fill : Nat) → List[Nat] {
+  List.range(sz).map(fun (i : Nat) ⇒
+    (if i < raw_bs.length then raw_bs[i] else fill + i * 73 + 129) mod 256)
+}
+
+def layout_check_struct_meta(w : Nat, fs : List[FieldType]) → (List[Nat] × (Nat × Nat)) {
+  fs.foldl(fun (st : (List[Nat] × (Nat × Nat)), f : FieldType) ⇒
+    let (offs, cur_al) = st
+    let (cur, max_al) = cur_al
+    let fa = max_nat(type_align(w, f.ty), max_nat(1, f.align_override))
+    let off = round_up(cur, fa)
+    (offs ++ [off], (off + type_size(w, f.ty), max_nat(max_al, fa))), ([], (0, 1)))
+}
+
+def layout_check_packed_meta(w : Nat, ts : List[CoreType]) → (List[Nat] × Nat) {
+  ts.foldl(fun (st : (List[Nat] × Nat), t : CoreType) ⇒
+    let (offs, cur) = st
+    (offs ++ [cur], cur + type_size(w, t)), ([], 0))
+}
+
+def layout_check_scalar_size(w : Nat, ty : CoreType) → Nat {
+  match ty {
+    CoreType.I8   ⇒ 1
+    CoreType.I16  ⇒ 2
+    CoreType.I32  ⇒ 4
+    CoreType.I64  ⇒ 8
+    CoreType.I128 ⇒ 16
+    CoreType.F32  ⇒ 4
+    CoreType.F64  ⇒ 8
+    CoreType.Ptr  ⇒ w / 8
+    _             ⇒ 0
+  }
+}
+
+def layout_check_exact(w : Nat, ty : CoreType, v : Val, pad : List[Nat], raw_bs : List[Nat], fill : Nat) → Bool
+  decreases type_rank(ty)
+{
+  if ¬((w == 32 ∨ w == 64) ∧ check_type(w, ty) ∧ valid_val(w, ty, v)) then false
+  else
+    let rty = resolve_type(w, ty)
+    let sz = type_size(w, ty)
+    let al = type_align(w, ty)
+    let st = type_stride(w, ty)
+    let enc = encode_pad(w, ty, v, pad)
+    let bs = layout_check_norm_bytes(sz, raw_bs, fill)
+    al ≥ 1 ∧ sz ≤ st ∧ st < sz + al ∧ st mod al == 0 ∧ enc.length == sz ∧ bs.length == sz ∧
+    encode_zero(w, ty, v) == encode_pad(w, ty, v, [0]) ∧
+    match (ty, v) {
+      (CoreType.I1, Val.Bits(1, uv)) ⇒
+        rty == CoreType.I1 ∧ sz == 1 ∧ al == 1 ∧ bs.length ≥ 1 ∧
+        enc == [uv mod 2] ∧
+        decode_val(w, ty, bs) == Val.Bits(1, bs[0] mod 2)
+      (CoreType.Vec(n, e), Val.Agg(vs)) ⇒
+        let esz = type_size(w, e)
+        let ea = type_align(w, e)
+        let p2 = next_pow2(n)
+        rty == CoreType.Vec(n, resolve_type(w, e)) ∧
+        is_pow2(p2) ∧ n ≤ p2 ∧ (if n ≤ 1 then p2 == 1 else p2 / 2 < n) ∧
+        al == min_nat(max_nat(16, ea), p2 * ea) ∧ sz == n * esz ∧
+        vs.length == n ∧
+        enc == List.range(n).foldl(fun (acc : List[Nat], i : Nat) ⇒
+          acc ++ encode_pad(w, e, vs[i], layout_check_rot_pad(pad, i * esz)), []) ∧
+        decode_val(w, ty, bs) == Val.Agg(List.range(n).map(fun (i : Nat) ⇒
+          decode_val(w, e, bs.slice(i * esz, (i + 1) * esz)))) ∧
+        List.range(n).all(fun (i : Nat) ⇒
+          layout_check_exact(w, e, vs[i], layout_check_rot_pad(pad, i * esz),
+                             bs.slice(i * esz, (i + 1) * esz), fill + i))
+      (CoreType.Array(n, e), Val.Agg(vs)) ⇒
+        let esz = type_size(w, e)
+        let ea = type_align(w, e)
+        let str = type_stride(w, e)
+        let pad_len = if str ≥ esz then str - esz else 0
+        rty == CoreType.Array(n, resolve_type(w, e)) ∧
+        al == ea ∧ sz == n * round_up(esz, ea) ∧
+        vs.length == n ∧
+        List.range(n).all(fun (i : Nat) ⇒
+          enc.slice(i * str, i * str + esz) == encode_pad(w, e, vs[i], layout_check_rot_pad(pad, i * str)) ∧
+          List.range(pad_len).all(fun (k : Nat) ⇒
+            i * str + esz + k < enc.length ∧
+            enc[i * str + esz + k] == layout_check_pad_at(pad, i * str + esz + k)) ∧
+          layout_check_exact(w, e, vs[i], layout_check_rot_pad(pad, i * str),
+                             bs.slice(i * str, i * str + esz), fill + i)) ∧
+        decode_val(w, ty, bs) == Val.Agg(List.range(n).map(fun (i : Nat) ⇒
+          decode_val(w, e, bs.slice(i * str, i * str + esz))))
+      (CoreType.Struct(fs), Val.Agg(vs)) ⇒
+        let (offs, end_al) = layout_check_struct_meta(w, fs)
+        let (end_last, exp_al) = end_al
+        rty == CoreType.Struct(fs.map(fun (f : FieldType) ⇒
+          FieldType { ty := resolve_type(w, f.ty), align_override := f.align_override })) ∧
+        al == exp_al ∧ sz == round_up(end_last, exp_al) ∧
+        vs.length == fs.length ∧ offs.length == fs.length ∧
+        List.range(fs.length).all(fun (i : Nat) ⇒
+          let fsz = type_size(w, fs[i].ty)
+          enc.slice(offs[i], offs[i] + fsz) == encode_pad(w, fs[i].ty, vs[i], layout_check_rot_pad(pad, offs[i])) ∧
+          layout_check_exact(w, fs[i].ty, vs[i], layout_check_rot_pad(pad, offs[i]),
+                             bs.slice(offs[i], offs[i] + fsz), fill + i)) ∧
+        List.range(sz).all(fun (k : Nat) ⇒
+          List.range(fs.length).any(fun (i : Nat) ⇒ offs[i] ≤ k ∧ k < offs[i] + type_size(w, fs[i].ty)) ∨
+          enc[k] == layout_check_pad_at(pad, k)) ∧
+        decode_val(w, ty, bs) == Val.Agg(List.range(fs.length).map(fun (i : Nat) ⇒
+          decode_val(w, fs[i].ty, bs.slice(offs[i], offs[i] + type_size(w, fs[i].ty)))))
+      (CoreType.PackedStruct(ts), Val.Agg(vs)) ⇒
+        let (offs, total) = layout_check_packed_meta(w, ts)
+        rty == CoreType.PackedStruct(ts.map(fun (t : CoreType) ⇒ resolve_type(w, t))) ∧
+        al == 1 ∧ sz == total ∧
+        vs.length == ts.length ∧ offs.length == ts.length ∧
+        enc == List.range(ts.length).foldl(fun (acc : List[Nat], i : Nat) ⇒
+          acc ++ encode_pad(w, ts[i], vs[i], layout_check_rot_pad(pad, offs[i])), []) ∧
+        decode_val(w, ty, bs) == Val.Agg(List.range(ts.length).map(fun (i : Nat) ⇒
+          decode_val(w, ts[i], bs.slice(offs[i], offs[i] + type_size(w, ts[i]))))) ∧
+        List.range(ts.length).all(fun (i : Nat) ⇒
+          let fsz = type_size(w, ts[i])
+          layout_check_exact(w, ts[i], vs[i], layout_check_rot_pad(pad, offs[i]),
+                             bs.slice(offs[i], offs[i] + fsz), fill + i))
+      (CoreType.IPtr, Val.Bits(bw, uval)) ⇒
+        let exp_sz = w / 8
+        rty == (if w == 32 then CoreType.I32 else CoreType.I64) ∧
+        sz == exp_sz ∧ al == exp_sz ∧ bw == w ∧
+        List.range(sz).all(fun (i : Nat) ⇒ enc[i] == (uval / pow2(i * 8)) mod 256) ∧
+        decode_val(w, ty, bs) ==
+          Val.Bits(bw, List.range(sz).foldl(fun (acc : Nat, i : Nat) ⇒ acc + bs[i] * pow2(i * 8), 0))
+      (CoreType.FnPtr(is_c, ps, rs), Val.Bits(bw, uval)) ⇒
+        let exp_sz = w / 8
+        rty == CoreType.FnPtr(is_c, ps.map(fun (t : CoreType) ⇒ resolve_type(w, t)),
+                                    rs.map(fun (t : CoreType) ⇒ resolve_type(w, t))) ∧
+        sz == exp_sz ∧ al == exp_sz ∧ bw == w ∧
+        List.range(sz).all(fun (i : Nat) ⇒ enc[i] == (uval / pow2(i * 8)) mod 256) ∧
+        decode_val(w, ty, bs) ==
+          Val.Bits(bw, List.range(sz).foldl(fun (acc : Nat, i : Nat) ⇒ acc + bs[i] * pow2(i * 8), 0))
+      (_, Val.Bits(bw, uval)) ⇒
+        let exp_sz = layout_check_scalar_size(w, ty)
+        rty == ty ∧ exp_sz > 0 ∧ sz == exp_sz ∧ al == exp_sz ∧ bw == sz * 8 ∧
+        List.range(sz).all(fun (i : Nat) ⇒ enc[i] == (uval / pow2(i * 8)) mod 256) ∧
+        decode_val(w, ty, bs) ==
+          Val.Bits(bw, List.range(sz).foldl(fun (acc : Nat, i : Nat) ⇒ acc + bs[i] * pow2(i * 8), 0))
+      _ ⇒ false
+    }
+}
+
+; Universal little-endian byte order, canonical i1 encoding/masking, and aggregate offsets/padding across all types and byte vectors (§1.2)
+demand layout_check_exact(w, ty, v, pad, raw_bs, fill)
+  ∀ (w : Nat, ty : CoreType, v : Val, pad : List[Nat], raw_bs : List[Nat], fill : Nat)
+  where (w == 32 ∨ w == 64) ∧ check_type(w, ty) ∧ valid_val(w, ty, v)
+
+; Stage-0 coverage across every scalar kind (including high-bit bytes), arbitrary FnPtr signatures, align_override shifts, array stride padding, and nested padded aggregates at w ∈ {32, 64} (§1.2)
+demand [32, 64].all(fun (w : Nat) ⇒
+         let hi_bs = List.range(16).map(fun (i : Nat) ⇒ (0x80 + fill + i * 19) mod 256)
+         let rot_pad = [0, 300, 513, 0xC3, 0xD4, 0xE5]
+         let scalar_tys = [
+           CoreType.I8, CoreType.I16, CoreType.I32, CoreType.I64, CoreType.I128,
+           CoreType.IPtr, CoreType.F32, CoreType.F64, CoreType.Ptr,
+           CoreType.FnPtr(is_c, [], []),
+           CoreType.FnPtr(is_c, [], [r0]),
+           CoreType.FnPtr(is_c, [p0], []),
+           CoreType.FnPtr(is_c, [p0], [r0]),
+           CoreType.FnPtr(is_c, [CoreType.IPtr], [CoreType.IPtr]),
+           CoreType.FnPtr(is_c, [p0, r0], [p0, r0])
+         ]
+         let check_scalar = fun (ty : CoreType, src_bs : List[Nat]) ⇒
+           let sz = type_size(w, ty)
+           let bs = layout_check_norm_bytes(sz, src_bs, fill)
+           let uval = List.range(sz).foldl(fun (acc : Nat, i : Nat) ⇒ acc + bs[i] * pow2(i * 8), 0)
+           layout_check_exact(w, ty, Val.Bits(sz * 8, uval), pad, src_bs, fill)
+         let aligned_struct_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I1, align_override := 0 },
+           FieldType { ty := CoreType.I8, align_override := 4 },
+           FieldType { ty := CoreType.I16, align_override := 0 }
+         ])
+         let aligned_struct_v = Val.Agg([Val.Bits(1, 1), Val.Bits(8, 0x5A), Val.Bits(16, 0x090A)])
+         let strided_arr_ty = CoreType.Array(2, CoreType.Vec(3, CoreType.I32))
+         let strided_arr_v = Val.Agg([
+           Val.Agg([Val.Bits(32, 0x01020304), Val.Bits(32, 0x05060708), Val.Bits(32, 0x090A0B0C)]),
+           Val.Agg([Val.Bits(32, 0x11121314), Val.Bits(32, 0x15161718), Val.Bits(32, 0x191A1B1C)])
+         ])
+         let inner_pad_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I1, align_override := 0 },
+           FieldType { ty := CoreType.I16, align_override := 0 }
+         ])
+         let inner_pad_v = Val.Agg([Val.Bits(1, 1), Val.Bits(16, 0x0C0D)])
+         let nested_struct_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I8, align_override := 0 },
+           FieldType { ty := inner_pad_ty, align_override := 0 }
+         ])
+         let nested_pair_v = Val.Agg([Val.Bits(8, 0x33), inner_pad_v])
+         let trail_pad_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I16, align_override := 0 },
+           FieldType { ty := CoreType.I8, align_override := 0 }
+         ])
+         let trail_pad_v = Val.Agg([Val.Bits(16, 0x0E0F), Val.Bits(8, 0x55)])
+         let align_trail_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I1, align_override := 0 },
+           FieldType { ty := CoreType.I8, align_override := 4 }
+         ])
+         let align_trail_v = Val.Agg([Val.Bits(1, 1), Val.Bits(8, 0x7E)])
+         let field0_align_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I8, align_override := 4 },
+           FieldType { ty := CoreType.I8, align_override := 0 }
+         ])
+         let field0_align_v = Val.Agg([Val.Bits(8, 0x2A), Val.Bits(8, 0x3B)])
+         let wide_vec_ty = CoreType.Vec(4, CoreType.I64)
+         let wide_vec_v = Val.Agg([
+           Val.Bits(64, 0x0102030405060708), Val.Bits(64, 0x1112131415161718),
+           Val.Bits(64, 0x2122232425262728), Val.Bits(64, 0x3132333435363738)
+         ])
+         let iptr_v0 = Val.Bits(w, 0x01020304)
+         let iptr_v1 = Val.Bits(w, 0x11121314)
+         let iptr_struct_ty = CoreType.Struct([
+           FieldType { ty := CoreType.I8, align_override := 0 },
+           FieldType { ty := CoreType.IPtr, align_override := 0 }
+         ])
+         let iptr_pair_v = Val.Agg([Val.Bits(8, 0x61), iptr_v0])
+         let padded_cases = [
+           (strided_arr_ty, strided_arr_v),
+           (aligned_struct_ty, aligned_struct_v),
+           (trail_pad_ty, trail_pad_v),
+           (align_trail_ty, align_trail_v),
+           (field0_align_ty, field0_align_v),
+           (wide_vec_ty, wide_vec_v),
+           (CoreType.Vec(1, CoreType.I8), Val.Agg([Val.Bits(8, 0xA5)])),
+           (CoreType.Vec(2, CoreType.I128), Val.Agg([Val.Bits(128, 0x0102030405060708), Val.Bits(128, 0x1112131415161718)])),
+           (CoreType.Vec(2, CoreType.IPtr), Val.Agg([iptr_v0, iptr_v1])),
+           (CoreType.Array(2, CoreType.IPtr), Val.Agg([iptr_v0, iptr_v1])),
+           (iptr_struct_ty, iptr_pair_v),
+           (CoreType.PackedStruct([CoreType.I8, CoreType.IPtr]), iptr_pair_v),
+           (CoreType.PackedStruct([CoreType.I8, inner_pad_ty]), nested_pair_v),
+           (nested_struct_ty, nested_pair_v),
+           (CoreType.Array(2, inner_pad_ty), Val.Agg([inner_pad_v, inner_pad_v]))
+         ]
+         layout_check_exact(w, CoreType.I1, Val.Bits(1, 0), pad, raw_bs, fill) ∧
+         layout_check_exact(w, CoreType.I1, Val.Bits(1, 1), pad, raw_bs, fill) ∧
+         scalar_tys.all(fun (ty : CoreType) ⇒ check_scalar(ty, raw_bs) ∧ check_scalar(ty, hi_bs)) ∧
+         layout_check_exact(w, CoreType.Vec(2, CoreType.I16),
+           Val.Agg([Val.Bits(16, 0x0102), Val.Bits(16, 0x0304)]), pad, raw_bs, fill) ∧
+         layout_check_exact(w, CoreType.Vec(4, CoreType.I1),
+           Val.Agg([Val.Bits(1, 0), Val.Bits(1, 1), Val.Bits(1, 1), Val.Bits(1, 0)]), pad, raw_bs, fill) ∧
+         layout_check_exact(w, CoreType.Array(2, CoreType.I16),
+           Val.Agg([Val.Bits(16, 0x0506), Val.Bits(16, 0x0708)]), pad, raw_bs, fill) ∧
+         layout_check_exact(w, CoreType.Array(2, CoreType.I1),
+           Val.Agg([Val.Bits(1, 1), Val.Bits(1, 0)]), pad, raw_bs, fill) ∧
+         padded_cases.all(fun (c : (CoreType × Val)) ⇒
+           layout_check_exact(w, c.1, c.2, pad, raw_bs, fill) ∧
+           layout_check_exact(w, c.1, c.2, [0], raw_bs, fill) ∧
+           layout_check_exact(w, c.1, c.2, [], raw_bs, fill) ∧
+           layout_check_exact(w, c.1, c.2, rot_pad, hi_bs, fill)))
+  ∀ (is_c : Bool, p0 : CoreType, r0 : CoreType, pad : List[Nat], raw_bs : List[Nat], fill : Nat)
+  where check_type(32, p0) ∧ check_type(64, p0) ∧ check_type(32, r0) ∧ check_type(64, r0)
+
+; Decoding i1 keeps only bit 0 for every byte 0..255 (standalone and nested in aggregates) at w ∈ {32, 64} (§1.2)
+demand [32, 64].all(fun (w : Nat) ⇒
+         List.range(256).all(fun (b : Nat) ⇒
+           decode_val(w, CoreType.I1, [b]) == Val.Bits(1, b mod 2)) ∧
+         decode_val(w, CoreType.Vec(2, CoreType.I1), [0x42, 0x43]) ==
+           Val.Agg([Val.Bits(1, 0), Val.Bits(1, 1)]) ∧
+         decode_val(w, CoreType.Array(2, CoreType.I1), [0x80, 0x81]) ==
+           Val.Agg([Val.Bits(1, 0), Val.Bits(1, 1)]) ∧
+         decode_val(w, CoreType.Struct([
+           FieldType { ty := CoreType.I1, align_override := 0 },
+           FieldType { ty := CoreType.I16, align_override := 0 }
+         ]), [0x42, 0xFF, 0x34, 0x12]) ==
+           Val.Agg([Val.Bits(1, 0), Val.Bits(16, 0x1234)]) ∧
+         decode_val(w, CoreType.Struct([
+           FieldType { ty := CoreType.I1, align_override := 0 },
+           FieldType { ty := CoreType.I16, align_override := 0 }
+         ]), [0x43, 0xFF, 0x34, 0x12]) ==
+           Val.Agg([Val.Bits(1, 1), Val.Bits(16, 0x1234)]) ∧
+         decode_val(w, CoreType.PackedStruct([CoreType.I1, CoreType.I16]), [0x44, 0x34, 0x12]) ==
+           Val.Agg([Val.Bits(1, 0), Val.Bits(16, 0x1234)]) ∧
+         decode_val(w, CoreType.PackedStruct([CoreType.I1, CoreType.I16]), [0x45, 0x34, 0x12]) ==
+           Val.Agg([Val.Bits(1, 1), Val.Bits(16, 0x1234)]))
+
 demand off + (w / 8) ≤ type_size(w, ty) ∧ ¬is_int_scalar(w, ty) ∧ ¬is_float_scalar(w, ty)
   ∀ w, sym_tys, ty, off, sym
   where (w == 32 ∨ w == 64) ∧ check_type(w, ty) ∧ valid_sym_ref_at_offset(w, sym_tys, ty, 0, off, sym)

@@ -4,7 +4,7 @@
 
 - `lemmyi/lemmyi.demand` (§2, `@parse_core`)
 - `lemmyi/check/grammar.demand` (lines 26, 30, 37, 113)
-- `lemmyi/check/layout_ssa.demand` (lines 32, 180, 193)
+- `lemmyi/check/layout_ssa.demand` (lines 311, 459, 472)
 - `lemmyi/check/ops_float.demand` (lines 45, 250)
 - `lemmyi/check/rc11_concurrency.demand` (lines 29, 146)
 - `docs/spec/03-generics-and-effects.md` (§3.2)

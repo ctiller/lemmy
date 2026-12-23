@@ -19,7 +19,7 @@ disagreements on direct calls:
   change.
 
 `check_fn_dominance_and_ssa`, `check_program`, and
-`lemmyi/check/layout_ssa.demand:20` are unaffected because they reject or guard
+`lemmyi/check/layout_ssa.demand:299` are unaffected because they reject or guard
 against duplicate block labels first, and `compute_doms` currently has no
 callers in the tree.
 
