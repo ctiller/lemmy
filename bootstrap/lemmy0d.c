@@ -1,4 +1,13 @@
 /* Portable ISO C99 seed demand compiler (lemmy0d): compiles lemmyi demand files -> C99. */
+#if defined(__unix__) || defined(__APPLE__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <errno.h>
+#endif
 #include <ctype.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -557,7 +566,7 @@ typedef struct StrList {
   size_t cap;
 } StrList;
 
-#if !defined(LEM0D_PART) || LEM0D_PART == 1
+#if !defined(LEM0D_PART) || LEM0D_PART == 9
 L0D_API void sl_push(StrList *l, const char *s) {
   if (l->len == l->cap) {
     size_t nc = l->cap ? l->cap * 2u : 8u;
@@ -765,7 +774,7 @@ typedef struct SymHashTab {
   size_t cap;
 } SymHashTab;
 
-#if !defined(LEM0D_PART) || LEM0D_PART == 1
+#if !defined(LEM0D_PART) || LEM0D_PART == 9
 L0D_API TypeDefInfo *g_types = NULL;
 L0D_API size_t g_ntypes = 0;
 
@@ -1282,47 +1291,7 @@ L0D_API Stmt *new_stmt(StmtKind k, const Parser *p) {
   return s;
 }
 
-L0D_API Expr *parse_expr(Parser *p);
 L0D_API Pat *parse_pat(Parser *p);
-#ifdef LEM0D_PART
-extern Stmt *parse_stmt(Parser *p);
-extern void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
-#else
-static Stmt *parse_stmt(Parser *p);
-static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
-#endif
-
-static Expr *parse_let_seq_expr(Parser *p) {
-  p_skip_nls(p);
-  if (p_is(p, "let")) {
-    Stmt **stmts = NULL;
-    size_t nstmts = 0;
-    Expr *blk;
-    while (p_is(p, "let")) {
-      Stmt *s = new_stmt(SK_LET, p);
-      p->pos++;
-      s->let_pat = parse_pat(p);
-      if (p_eat(p, ":")) free(parse_type_str(p));
-      p_expect(p, "=");
-      p_skip_nls(p);
-      s->expr = parse_expr(p);
-      stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
-      stmts[nstmts++] = s;
-      p_skip_nls(p);
-    }
-    {
-      Stmt *s = new_stmt(SK_EXPR, p);
-      s->expr = parse_let_seq_expr(p);
-      stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
-      stmts[nstmts++] = s;
-    }
-    blk = new_expr(EK_BLOCK, p);
-    blk->stmts = stmts;
-    blk->nstmts = nstmts;
-    return blk;
-  }
-  return parse_expr(p);
-}
 
 static Pat *parse_pat_atom(Parser *p) {
   Pat *pt = (Pat *)calloc(1u, sizeof(Pat));
@@ -1465,6 +1434,65 @@ L0D_API Pat *parse_pat(Parser *p) {
     return cp;
   }
   return lhs;
+}
+#else
+extern const Tok *p_peek(const Parser *p, size_t off);
+extern const Tok *p_cur(const Parser *p);
+extern void p_skip_nls(Parser *p);
+extern void p_err(const Parser *p, const char *msg);
+extern int p_is(const Parser *p, const char *s);
+extern int p_eat(Parser *p, const char *s);
+extern void p_expect(Parser *p, const char *s);
+extern char *p_ident(Parser *p);
+extern char *p_path(Parser *p);
+extern char *parse_type_str(Parser *p);
+extern void skip_static_params(Parser *p);
+extern void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n);
+extern Expr *new_expr(ExprKind k, const Parser *p);
+extern Stmt *new_stmt(StmtKind k, const Parser *p);
+extern Pat *parse_pat(Parser *p);
+#endif /* !LEM0D_PART || LEM0D_PART == 2 */
+
+#if !defined(LEM0D_PART) || LEM0D_PART == 7
+L0D_API Expr *parse_expr(Parser *p);
+#ifdef LEM0D_PART
+extern Stmt *parse_stmt(Parser *p);
+extern void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
+#else
+static Stmt *parse_stmt(Parser *p);
+static void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
+#endif
+
+static Expr *parse_let_seq_expr(Parser *p) {
+  p_skip_nls(p);
+  if (p_is(p, "let")) {
+    Stmt **stmts = NULL;
+    size_t nstmts = 0;
+    Expr *blk;
+    while (p_is(p, "let")) {
+      Stmt *s = new_stmt(SK_LET, p);
+      p->pos++;
+      s->let_pat = parse_pat(p);
+      if (p_eat(p, ":")) free(parse_type_str(p));
+      p_expect(p, "=");
+      p_skip_nls(p);
+      s->expr = parse_expr(p);
+      stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
+      stmts[nstmts++] = s;
+      p_skip_nls(p);
+    }
+    {
+      Stmt *s = new_stmt(SK_EXPR, p);
+      s->expr = parse_let_seq_expr(p);
+      stmts = (Stmt **)realloc(stmts, (nstmts + 1u) * sizeof(Stmt *));
+      stmts[nstmts++] = s;
+    }
+    blk = new_expr(EK_BLOCK, p);
+    blk->stmts = stmts;
+    blk->nstmts = nstmts;
+    return blk;
+  }
+  return parse_expr(p);
 }
 
 /* Check if '{' after an identifier path is a record literal `Path { f := v }` or `{}` vs an `if`/`match` block `{ ... }`:
@@ -2081,23 +2109,8 @@ L0D_API Expr *parse_expr(Parser *p) {
   return parse_imp(p);
 }
 #else
-extern const Tok *p_peek(const Parser *p, size_t off);
-extern const Tok *p_cur(const Parser *p);
-extern void p_skip_nls(Parser *p);
-extern void p_err(const Parser *p, const char *msg);
-extern int p_is(const Parser *p, const char *s);
-extern int p_eat(Parser *p, const char *s);
-extern void p_expect(Parser *p, const char *s);
-extern char *p_ident(Parser *p);
-extern char *p_path(Parser *p);
-extern char *parse_type_str(Parser *p);
-extern void skip_static_params(Parser *p);
-extern void parse_param_list(Parser *p, FnParamInfo **out_ps, size_t *out_n);
-extern Expr *new_expr(ExprKind k, const Parser *p);
-extern Stmt *new_stmt(StmtKind k, const Parser *p);
-extern Pat *parse_pat(Parser *p);
 extern Expr *parse_expr(Parser *p);
-#endif
+#endif /* !LEM0D_PART || LEM0D_PART == 7 */
 
 #if !defined(LEM0D_PART) || LEM0D_PART == 5
 L0D_API void parse_block_stmts(Parser *p, Stmt ***out_s, size_t *out_n);
@@ -2592,7 +2605,7 @@ typedef struct CodeGen {
   size_t *chunk_seq;
 } CodeGen;
 
-#if !defined(LEM0D_PART) || LEM0D_PART == 3 || LEM0D_PART == 6
+#if !defined(LEM0D_PART) || LEM0D_PART == 3 || LEM0D_PART == 6 || LEM0D_PART == 8
 static inline size_t cg_fresh(CodeGen *cg) {
   return ++cg->tmp_id;
 }
@@ -2984,7 +2997,7 @@ L0D_API int stmts_has_chunkable_match(Stmt *const *ss, size_t n) {
 static int expr_has_chunkable_match(const Expr *e) {
   size_t i;
   if (!e) return 0;
-  if (e->kind == EK_MATCH && e->narms >= 20u && !expr_has_return(e)) return 1;
+  if (e->kind == EK_MATCH && e->narms >= 8u && !expr_has_return(e)) return 1;
   if (expr_has_chunkable_match(e->a) || expr_has_chunkable_match(e->b) || expr_has_chunkable_match(e->c)) return 1;
   for (i = 0; i < e->nargs; i++) if (expr_has_chunkable_match(e->args[i])) return 1;
   for (i = 0; i < e->narms; i++) if (expr_has_chunkable_match(e->arms[i].body)) return 1;
@@ -3007,7 +3020,7 @@ extern size_t expr_weight(const Expr *e);
 #endif
 
 #if !defined(LEM0D_PART) || LEM0D_PART == 6
-static char *qual_expr_name(const Expr *e) {
+L0D_API char *qual_expr_name(const Expr *e) {
   if (e->kind == EK_VAR) return xstrdup(e->op);
   if (e->kind == EK_FIELD && e->a->kind == EK_VAR) {
     Buf b;
@@ -3017,6 +3030,12 @@ static char *qual_expr_name(const Expr *e) {
   }
   return NULL;
 }
+
+#ifdef LEM0D_PART
+extern char *emit_expr_call(CodeGen *cg, Buf *stmts, const Expr *e);
+#else
+static char *emit_expr_call(CodeGen *cg, Buf *stmts, const Expr *e);
+#endif
 
 L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
   Buf res;
@@ -3307,330 +3326,9 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
     }
 
     case EK_METHOD:
-    case EK_CALL: {
-      /* Distinguish:
-         1. Qualified built-ins: Int.ofNat, Int.natAbs, List.range, Map.*, Set.*, Result.Ok, Result.Err, some
-         2. Enum constructor calls: EnumName.VarName(...)
-         3. Capability calls: CapName.method(...)
-         4. Top-level def calls: def_name(...)
-         5. Postfix list methods: expr.map(fn), .foldl(fn, init), .filter(fn), .all(fn), .any(fn), .slice(lo, hi)
-         6. First-class closure call: f_var(...) */
-      size_t tid = cg_fresh(cg);
-      char *qname = NULL;
-      if (e->kind == EK_METHOD && e->a->kind == EK_VAR && !cg_in_scope(cg, e->a->op)) {
-        Buf qb;
-        buf_init(&qb);
-        buf_printf(&qb, "%s.%s", e->a->op, e->op);
-        qname = qb.data;
-      } else if (e->kind == EK_CALL) {
-        qname = qual_expr_name(e->a);
-      }
-
-      if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
-        const DemandFnDecl *df = find_demand_fn(e->a->op);
-        char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
-        for (i = 0; i < e->nargs; i++) {
-          if (df && i < df->nparams && df->params[i].is_mut) {
-            const char *vn = e->args[i]->op;
-            Buf pb;
-            buf_init(&pb);
-            if (cg_is_mut_ptr(cg, vn)) {
-              buf_puts(&pb, "lv_");
-              emit_mangled(&pb, vn);
-            } else {
-              buf_puts(&pb, "&lv_");
-              emit_mangled(&pb, vn);
-            }
-            arg_cs[i] = pb.data;
-          } else {
-            arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
-          }
-        }
-        buf_printf(stmts, "LemVal _mc_%lu = lem_demand_fn_", (unsigned long)tid);
-        emit_mangled(stmts, e->a->op);
-        buf_puts(stmts, "(");
-        for (i = 0; i < e->nargs; i++) {
-          if (i > 0) buf_puts(stmts, ", ");
-          buf_puts(stmts, arg_cs[i]);
-          free(arg_cs[i]);
-        }
-        buf_puts(stmts, ");\n");
-        free(arg_cs);
-        buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-        return res.data;
-      }
-
-      if (e->kind == EK_METHOD && !qname) {
-        char *rec_c = emit_expr(cg, stmts, e->a);
-        char *a0 = (e->nargs > 0) ? emit_expr(cg, stmts, e->args[0]) : NULL;
-        char *a1 = (e->nargs > 1) ? emit_expr(cg, stmts, e->args[1]) : NULL;
-        if (strcmp(e->op, "map") == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_map(%s, %s);\n", (unsigned long)tid, rec_c, a0);
-        } else if (strcmp(e->op, "foldl") == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_foldl(%s, %s, %s);\n", (unsigned long)tid, rec_c, a0, a1);
-        } else if (strcmp(e->op, "filter") == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_filter(%s, %s);\n", (unsigned long)tid, rec_c, a0);
-        } else if (strcmp(e->op, "all") == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_all(%s, %s);\n", (unsigned long)tid, rec_c, a0);
-        } else if (strcmp(e->op, "any") == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_any(%s, %s);\n", (unsigned long)tid, rec_c, a0);
-        } else if (strcmp(e->op, "slice") == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_slice(%s, %s, %s);\n", (unsigned long)tid, rec_c, a0, a1);
-        } else {
-          fprintf(stderr, "%s:%d: unknown postfix method .%s\n", e->file, e->line, e->op);
-          exit(1);
-        }
-        free(rec_c);
-        free(a0);
-        free(a1);
-        buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-        return res.data;
-      }
-
-      if (qname) {
-        /* Built-ins */
-        if (strcmp(qname, "some") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_mk_some(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "String.toBytes") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_str_to_bytes(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "String.fromBytes") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_str_from_bytes(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Symbol.ofString") == 0) {
-          char *a0;
-          if (e->nargs != 1) {
-            fprintf(stderr, "%s:%d: Symbol.ofString expects 1 argument\n", e->file, e->line);
-            exit(1);
-          }
-          a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_sym_of_str(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Int.ofNat") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_int_of_nat(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Int.natAbs") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_int_nat_abs(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "List.range") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_list_range(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Set.singleton") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_set_singleton(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Set.ofList") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_set_of_list(%s);\n", (unsigned long)tid, a0);
-          free(a0);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Set.insert") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_set_insert(%s, %s);\n", (unsigned long)tid, a0, a1);
-          free(a0); free(a1); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Set.union") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_set_union(%s, %s);\n", (unsigned long)tid, a0, a1);
-          free(a0); free(a1); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Set.intersect") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_set_intersect(%s, %s);\n", (unsigned long)tid, a0, a1);
-          free(a0); free(a1); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Map.lookup") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_map_lookup(%s, %s);\n", (unsigned long)tid, a0, a1);
-          free(a0); free(a1); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Map.contains") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_map_contains(%s, %s);\n", (unsigned long)tid, a0, a1);
-          free(a0); free(a1); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Map.insert") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          char *a2 = emit_expr(cg, stmts, e->args[2]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_map_insert(%s, %s, %s);\n", (unsigned long)tid, a0, a1, a2);
-          free(a0); free(a1); free(a2); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        if (strcmp(qname, "Map.remove") == 0) {
-          char *a0 = emit_expr(cg, stmts, e->args[0]);
-          char *a1 = emit_expr(cg, stmts, e->args[1]);
-          buf_printf(stmts, "LemVal _mc_%lu = lem_map_remove(%s, %s);\n", (unsigned long)tid, a0, a1);
-          free(a0); free(a1); free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-
-        /* Enum constructor call (including Result.Ok / Result.Err) */
-        if (find_enum_var(qname)) {
-          if (e->nargs == 0) {
-            buf_printf(stmts, "LemVal _mc_%lu = lem_mk_enum(", (unsigned long)tid);
-            emit_gsym(stmts, qname);
-            buf_puts(stmts, ", 0u, NULL);\n");
-          } else {
-            buf_printf(stmts, "LemVal _ea_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
-            for (i = 0; i < e->nargs; i++) {
-              char *ai = emit_expr(cg, stmts, e->args[i]);
-              buf_printf(stmts, "_ea_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
-              free(ai);
-            }
-            buf_printf(stmts, "LemVal _mc_%lu = lem_mk_enum(", (unsigned long)tid);
-            emit_gsym(stmts, qname);
-            buf_printf(stmts, ", %luu, _ea_%lu);\n", (unsigned long)e->nargs, (unsigned long)tid);
-          }
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-
-        /* Capability call `CapName.method(args)` */
-        if (e->kind == EK_METHOD && find_cap_method(e->a->op, e->op)) {
-          if (e->nargs == 0) {
-            buf_printf(stmts, "LemVal _mc_%lu = lem_cap_call(", (unsigned long)tid);
-            emit_gsym(stmts, e->a->op);
-            buf_puts(stmts, ", ");
-            emit_gsym(stmts, e->op);
-            buf_puts(stmts, ", 0u, NULL);\n");
-          } else {
-            buf_printf(stmts, "LemVal _ca_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
-            for (i = 0; i < e->nargs; i++) {
-              char *ai = emit_expr(cg, stmts, e->args[i]);
-              buf_printf(stmts, "_ca_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
-              free(ai);
-            }
-            buf_printf(stmts, "LemVal _mc_%lu = lem_cap_call(", (unsigned long)tid);
-            emit_gsym(stmts, e->a->op);
-            buf_puts(stmts, ", ");
-            emit_gsym(stmts, e->op);
-            buf_printf(stmts, ", %luu, _ca_%lu);\n", (unsigned long)e->nargs, (unsigned long)tid);
-          }
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-
-        /* Top-level def call */
-        if (!cg_in_scope(cg, qname) && find_def(qname)) {
-          const DefDecl *dd = find_def(qname);
-          char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
-          for (i = 0; i < e->nargs; i++) {
-            if (i < dd->nparams && dd->params[i].is_mut) {
-              /* Pass pointer to mut variable */
-              const char *vn = e->args[i]->op;
-              Buf pb;
-              buf_init(&pb);
-              if (cg_is_mut_ptr(cg, vn)) {
-                buf_puts(&pb, "lv_");
-                emit_mangled(&pb, vn);
-              } else {
-                buf_puts(&pb, "&lv_");
-                emit_mangled(&pb, vn);
-              }
-              arg_cs[i] = pb.data;
-            } else {
-              arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
-            }
-          }
-          buf_printf(stmts, "LemVal _mc_%lu = lem_fn_", (unsigned long)tid);
-          emit_mangled(stmts, qname);
-          buf_puts(stmts, "(");
-          for (i = 0; i < e->nargs; i++) {
-            if (i > 0) buf_puts(stmts, ", ");
-            buf_puts(stmts, arg_cs[i]);
-            free(arg_cs[i]);
-          }
-          buf_puts(stmts, ");\n");
-          free(arg_cs);
-          free(qname);
-          buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-          return res.data;
-        }
-        free(qname);
-      }
-
-      /* Closure call `f_expr(args)` */
-      {
-        char *fn_c = emit_expr(cg, stmts, e->a);
-        if (e->nargs == 0) {
-          buf_printf(stmts, "LemVal _mc_%lu = lem_call_clos(%s, 0u, NULL);\n", (unsigned long)tid, fn_c);
-        } else {
-          buf_printf(stmts, "LemVal _cla_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
-          for (i = 0; i < e->nargs; i++) {
-            char *ai = emit_expr(cg, stmts, e->args[i]);
-            buf_printf(stmts, "_cla_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
-            free(ai);
-          }
-          buf_printf(stmts, "LemVal _mc_%lu = lem_call_clos(%s, %luu, _cla_%lu);\n",
-                     (unsigned long)tid, fn_c, (unsigned long)e->nargs, (unsigned long)tid);
-        }
-        free(fn_c);
-        buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-        return res.data;
-      }
-    }
+    case EK_CALL:
+      free(res.data);
+      return emit_expr_call(cg, stmts, e);
 
     case EK_UNOP: {
       char *ac = emit_expr(cg, stmts, e->a);
@@ -3743,10 +3441,10 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
       snprintf(rvar, sizeof(rvar), "_mr_%lu", (unsigned long)tid);
       buf_printf(stmts, "LemVal %s = %s;\nLemVal %s = lem_mk_unit();\n", svar, sc, rvar);
       free(sc);
-      if (e->narms >= 20u && cg->nshards > 1u &&
+      if (e->narms >= 8u && cg->nshards > 1u &&
           cg->mut_ptr_vars.len == 0u && cg->scope_vars.len <= 12u && !cg->has_with &&
           !expr_has_return(e)) {
-        size_t chunk_sz = 12u;
+        size_t chunk_sz = 3u;
         size_t pos;
         for (pos = 0; pos < e->narms; pos += chunk_sz) {
           size_t end = (pos + chunk_sz < e->narms) ? (pos + chunk_sz) : e->narms;
@@ -3858,29 +3556,54 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
     }
 
     case EK_FUN: {
-      size_t cid = ++cg->clos_id;
+      int shard_clos = (cg->nshards > 1u && cg->hdr_decls && cg->chunk_seq && expr_weight(e->a) >= 4u);
+      size_t best = 0u, cid;
       size_t tid = cg_fresh(cg);
       StrList bound, fvs;
       CodeGen sub_cg;
       Buf fn_body;
       char *body_c;
+      char cname[64];
       memset(&bound, 0, sizeof(bound));
       memset(&fvs, 0, sizeof(fvs));
       for (i = 0; i < e->fun_params.len; i++) sl_push(&bound, e->fun_params.items[i]);
       collect_free_vars_expr(e->a, cg, &bound, &fvs);
 
       memset(&sub_cg, 0, sizeof(sub_cg));
-      sub_cg.tmp_id = cg->tmp_id + 10000u;
-      sub_cg.clos_id = cg->clos_id;
       buf_init(&sub_cg.hoisted);
+      if (shard_clos) {
+        size_t si, w = 2u + expr_weight(e->a);
+        cid = ++(*cg->chunk_seq);
+        snprintf(cname, sizeof(cname), "lem_sclos_fn_%lu", (unsigned long)cid);
+        for (si = 1u; si < cg->nshards; si++) {
+          if (cg->all_loads[si] < cg->all_loads[best]) best = si;
+        }
+        cg->all_loads[best] += w;
+        sub_cg.tmp_id = cg->all_cgs[best].tmp_id + 10000u;
+        sub_cg.clos_id = cg->all_cgs[best].clos_id;
+        sub_cg.hdr_decls = cg->hdr_decls;
+        sub_cg.all_cgs = cg->all_cgs;
+        sub_cg.all_funcs = cg->all_funcs;
+        sub_cg.all_loads = cg->all_loads;
+        sub_cg.nshards = cg->nshards;
+        sub_cg.chunk_seq = cg->chunk_seq;
+        buf_printf(cg->hdr_decls,
+                   "LemVal %s(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args);\n",
+                   cname);
+      } else {
+        cid = ++cg->clos_id;
+        snprintf(cname, sizeof(cname), "lem_clos_fn_%lu", (unsigned long)cid);
+        sub_cg.tmp_id = cg->tmp_id + 10000u;
+        sub_cg.clos_id = cg->clos_id;
+      }
       for (i = 0; i < fvs.len; i++) sl_push(&sub_cg.scope_vars, fvs.items[i]);
       for (i = 0; i < e->fun_params.len; i++) sl_push(&sub_cg.scope_vars, e->fun_params.items[i]);
 
       buf_init(&fn_body);
       buf_printf(&fn_body,
-                 "static LemVal lem_clos_fn_%lu(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
+                 "%sLemVal %s(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
                  "(void)lem_env; (void)lem_nargs; (void)lem_args;\n",
-                 (unsigned long)cid);
+                 shard_clos ? "" : "static ", cname);
       for (i = 0; i < fvs.len; i++) {
         buf_puts(&fn_body, "LemVal lv_");
         emit_mangled(&fn_body, fvs.items[i]);
@@ -3899,18 +3622,25 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
       buf_printf(&fn_body, "return %s;\n}\n\n", body_c);
       free(body_c);
 
-      cg->clos_id = sub_cg.clos_id;
-      cg->tmp_id = sub_cg.tmp_id;
-      if (sub_cg.hoisted.len > 0) buf_put(&cg->hoisted, sub_cg.hoisted.data, sub_cg.hoisted.len);
-      buf_put(&cg->hoisted, fn_body.data, fn_body.len);
+      if (shard_clos) {
+        cg->all_cgs[best].clos_id = sub_cg.clos_id;
+        cg->all_cgs[best].tmp_id = sub_cg.tmp_id;
+        if (sub_cg.hoisted.len > 0) buf_put(&cg->all_cgs[best].hoisted, sub_cg.hoisted.data, sub_cg.hoisted.len);
+        buf_put(&cg->all_cgs[best].hoisted, fn_body.data, fn_body.len);
+      } else {
+        cg->clos_id = sub_cg.clos_id;
+        cg->tmp_id = sub_cg.tmp_id;
+        if (sub_cg.hoisted.len > 0) buf_put(&cg->hoisted, sub_cg.hoisted.data, sub_cg.hoisted.len);
+        buf_put(&cg->hoisted, fn_body.data, fn_body.len);
+      }
       free(sub_cg.hoisted.data);
       free(fn_body.data);
       for (i = 0; i < sub_cg.scope_vars.len; i++) free(sub_cg.scope_vars.items[i]);
       free(sub_cg.scope_vars.items);
 
       if (fvs.len == 0) {
-        buf_printf(stmts, "LemVal _cl_%lu = lem_mk_clos(lem_clos_fn_%lu, 0u, NULL);\n",
-                   (unsigned long)tid, (unsigned long)cid);
+        buf_printf(stmts, "LemVal _cl_%lu = lem_mk_clos(%s, 0u, NULL);\n",
+                   (unsigned long)tid, cname);
       } else {
         buf_printf(stmts, "LemVal _cle_%lu[%luu];\n", (unsigned long)tid, (unsigned long)fvs.len);
         for (i = 0; i < fvs.len; i++) {
@@ -3920,8 +3650,8 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
           emit_mangled(stmts, fvs.items[i]);
           buf_puts(stmts, ";\n");
         }
-        buf_printf(stmts, "LemVal _cl_%lu = lem_mk_clos(lem_clos_fn_%lu, %luu, _cle_%lu);\n",
-                   (unsigned long)tid, (unsigned long)cid, (unsigned long)fvs.len, (unsigned long)tid);
+        buf_printf(stmts, "LemVal _cl_%lu = lem_mk_clos(%s, %luu, _cle_%lu);\n",
+                   (unsigned long)tid, cname, (unsigned long)fvs.len, (unsigned long)tid);
       }
       for (i = 0; i < bound.len; i++) free(bound.items[i]);
       free(bound.items);
@@ -3935,8 +3665,313 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
   return xstrdup("lem_mk_unit()");
 }
 #else
+extern char *qual_expr_name(const Expr *e);
 extern char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e);
 #endif
+
+#if !defined(LEM0D_PART) || LEM0D_PART == 8
+L0D_API char *emit_expr_call(CodeGen *cg, Buf *stmts, const Expr *e) {
+  Buf res;
+  size_t i, tid = cg_fresh(cg);
+  char *qname = NULL;
+  buf_init(&res);
+  if (e->kind == EK_METHOD && e->a->kind == EK_VAR && !cg_in_scope(cg, e->a->op)) {
+    Buf qb;
+    buf_init(&qb);
+    buf_printf(&qb, "%s.%s", e->a->op, e->op);
+    qname = qb.data;
+  } else if (e->kind == EK_CALL) {
+    qname = qual_expr_name(e->a);
+  }
+
+  if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
+    const DemandFnDecl *df = find_demand_fn(e->a->op);
+    char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
+    for (i = 0; i < e->nargs; i++) {
+      if (df && i < df->nparams && df->params[i].is_mut) {
+        const char *vn = e->args[i]->op;
+        Buf pb;
+        buf_init(&pb);
+        if (cg_is_mut_ptr(cg, vn)) {
+          buf_puts(&pb, "lv_");
+          emit_mangled(&pb, vn);
+        } else {
+          buf_puts(&pb, "&lv_");
+          emit_mangled(&pb, vn);
+        }
+        arg_cs[i] = pb.data;
+      } else {
+        arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
+      }
+    }
+    buf_printf(stmts, "LemVal _mc_%lu = lem_demand_fn_", (unsigned long)tid);
+    emit_mangled(stmts, e->a->op);
+    buf_puts(stmts, "(");
+    for (i = 0; i < e->nargs; i++) {
+      if (i > 0) buf_puts(stmts, ", ");
+      buf_puts(stmts, arg_cs[i]);
+      free(arg_cs[i]);
+    }
+    buf_puts(stmts, ");\n");
+    free(arg_cs);
+    buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+    return res.data;
+  }
+
+  if (e->kind == EK_METHOD && !qname) {
+    char *rec_c = emit_expr(cg, stmts, e->a);
+    char *a0 = (e->nargs > 0) ? emit_expr(cg, stmts, e->args[0]) : NULL;
+    char *a1 = (e->nargs > 1) ? emit_expr(cg, stmts, e->args[1]) : NULL;
+    if (strcmp(e->op, "map") == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_map(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+    } else if (strcmp(e->op, "foldl") == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_foldl(%s, %s, %s);\n", (unsigned long)tid, rec_c, a0, a1);
+    } else if (strcmp(e->op, "filter") == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_filter(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+    } else if (strcmp(e->op, "all") == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_all(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+    } else if (strcmp(e->op, "any") == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_any(%s, %s);\n", (unsigned long)tid, rec_c, a0);
+    } else if (strcmp(e->op, "slice") == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_slice(%s, %s, %s);\n", (unsigned long)tid, rec_c, a0, a1);
+    } else {
+      fprintf(stderr, "%s:%d: unknown postfix method .%s\n", e->file, e->line, e->op);
+      exit(1);
+    }
+    free(rec_c);
+    free(a0);
+    free(a1);
+    buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+    return res.data;
+  }
+
+  if (qname) {
+    if (strcmp(qname, "some") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_mk_some(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "String.toBytes") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_str_to_bytes(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "String.fromBytes") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_str_from_bytes(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Symbol.ofString") == 0) {
+      char *a0;
+      if (e->nargs != 1) {
+        fprintf(stderr, "%s:%d: Symbol.ofString expects 1 argument\n", e->file, e->line);
+        exit(1);
+      }
+      a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_sym_of_str(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Int.ofNat") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_int_of_nat(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Int.natAbs") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_int_nat_abs(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "List.range") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_range(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Set.singleton") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_set_singleton(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Set.ofList") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_set_of_list(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Set.insert") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_set_insert(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Set.union") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_set_union(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Set.intersect") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_set_intersect(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Map.lookup") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_map_lookup(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Map.contains") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_map_contains(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Map.insert") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      char *a2 = emit_expr(cg, stmts, e->args[2]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_map_insert(%s, %s, %s);\n", (unsigned long)tid, a0, a1, a2);
+      free(a0); free(a1); free(a2); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "Map.remove") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_map_remove(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (find_enum_var(qname)) {
+      if (e->nargs == 0) {
+        buf_printf(stmts, "LemVal _mc_%lu = lem_mk_enum(", (unsigned long)tid);
+        emit_gsym(stmts, qname);
+        buf_puts(stmts, ", 0u, NULL);\n");
+      } else {
+        buf_printf(stmts, "LemVal _ea_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+        for (i = 0; i < e->nargs; i++) {
+          char *ai = emit_expr(cg, stmts, e->args[i]);
+          buf_printf(stmts, "_ea_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
+          free(ai);
+        }
+        buf_printf(stmts, "LemVal _mc_%lu = lem_mk_enum(", (unsigned long)tid);
+        emit_gsym(stmts, qname);
+        buf_printf(stmts, ", %luu, _ea_%lu);\n", (unsigned long)e->nargs, (unsigned long)tid);
+      }
+      free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (e->kind == EK_METHOD && find_cap_method(e->a->op, e->op)) {
+      if (e->nargs == 0) {
+        buf_printf(stmts, "LemVal _mc_%lu = lem_cap_call(", (unsigned long)tid);
+        emit_gsym(stmts, e->a->op);
+        buf_puts(stmts, ", ");
+        emit_gsym(stmts, e->op);
+        buf_puts(stmts, ", 0u, NULL);\n");
+      } else {
+        buf_printf(stmts, "LemVal _ca_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+        for (i = 0; i < e->nargs; i++) {
+          char *ai = emit_expr(cg, stmts, e->args[i]);
+          buf_printf(stmts, "_ca_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
+          free(ai);
+        }
+        buf_printf(stmts, "LemVal _mc_%lu = lem_cap_call(", (unsigned long)tid);
+        emit_gsym(stmts, e->a->op);
+        buf_puts(stmts, ", ");
+        emit_gsym(stmts, e->op);
+        buf_printf(stmts, ", %luu, _ca_%lu);\n", (unsigned long)e->nargs, (unsigned long)tid);
+      }
+      free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (!cg_in_scope(cg, qname) && find_def(qname)) {
+      const DefDecl *dd = find_def(qname);
+      char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
+      for (i = 0; i < e->nargs; i++) {
+        if (i < dd->nparams && dd->params[i].is_mut) {
+          const char *vn = e->args[i]->op;
+          Buf pb;
+          buf_init(&pb);
+          if (cg_is_mut_ptr(cg, vn)) {
+            buf_puts(&pb, "lv_");
+            emit_mangled(&pb, vn);
+          } else {
+            buf_puts(&pb, "&lv_");
+            emit_mangled(&pb, vn);
+          }
+          arg_cs[i] = pb.data;
+        } else {
+          arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
+        }
+      }
+      buf_printf(stmts, "LemVal _mc_%lu = lem_fn_", (unsigned long)tid);
+      emit_mangled(stmts, qname);
+      buf_puts(stmts, "(");
+      for (i = 0; i < e->nargs; i++) {
+        if (i > 0) buf_puts(stmts, ", ");
+        buf_puts(stmts, arg_cs[i]);
+        free(arg_cs[i]);
+      }
+      buf_puts(stmts, ");\n");
+      free(arg_cs);
+      free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    free(qname);
+  }
+
+  {
+    char *fn_c = emit_expr(cg, stmts, e->a);
+    if (e->nargs == 0) {
+      buf_printf(stmts, "LemVal _mc_%lu = lem_call_clos(%s, 0u, NULL);\n", (unsigned long)tid, fn_c);
+    } else {
+      buf_printf(stmts, "LemVal _cla_%lu[%luu];\n", (unsigned long)tid, (unsigned long)e->nargs);
+      for (i = 0; i < e->nargs; i++) {
+        char *ai = emit_expr(cg, stmts, e->args[i]);
+        buf_printf(stmts, "_cla_%lu[%luu] = %s;\n", (unsigned long)tid, (unsigned long)i, ai);
+        free(ai);
+      }
+      buf_printf(stmts, "LemVal _mc_%lu = lem_call_clos(%s, %luu, _cla_%lu);\n",
+                 (unsigned long)tid, fn_c, (unsigned long)e->nargs, (unsigned long)tid);
+    }
+    free(fn_c);
+    buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+    return res.data;
+  }
+}
+#endif /* !LEM0D_PART || LEM0D_PART == 8 */
 
 #if !defined(LEM0D_PART) || LEM0D_PART == 3
 static void emit_lval_assign(CodeGen *cg, Buf *stmts, const Stmt *s, const char *rhs_c) {
@@ -4124,7 +4159,7 @@ L0D_API size_t expr_weight(const Expr *e) {
 #endif
 
 #if !defined(LEM0D_PART) || LEM0D_PART == 4
-static void emit_header_c99(Buf *hdr) {
+L0D_API void emit_header_c99(Buf *hdr) {
   size_t i, j;
   buf_puts(hdr, "/* Generated by lemmy0d from lemmyi demand files — ISO C99 */\n");
   buf_puts(hdr, "#ifndef LEMMYI_GEN_H\n#define LEMMYI_GEN_H\n\n");
@@ -4177,7 +4212,7 @@ static void emit_header_c99(Buf *hdr) {
   buf_puts(hdr, "extern const size_t lem_ndemand_props;\n\n");
 }
 
-static void emit_one_handler(CodeGen *cg, Buf *funcs, size_t i) {
+L0D_API void emit_one_handler(CodeGen *cg, Buf *funcs, size_t i) {
   const HandlerDecl *hd = &g_handlers[i];
   size_t j;
   buf_puts(funcs, "LemVal lem_handler_");
@@ -4243,7 +4278,7 @@ static int expr_is_pure_nat_self_rec(const Expr *e, const char *fn_name, int *sa
   }
 }
 
-static void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
+L0D_API void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
   const DefDecl *dd = &g_defs[i];
   size_t j, k;
   int memo_nat = 0;
@@ -4307,7 +4342,7 @@ static void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
   for (k = 0; k < cg->mut_ptr_vars.len; k++) free(cg->mut_ptr_vars.items[k]);
 }
 
-static void emit_one_demand_fn(Buf *funcs, size_t i) {
+L0D_API void emit_one_demand_fn(Buf *funcs, size_t i) {
   const DemandFnDecl *df = &g_demand_fns[i];
   size_t j;
   if (!df->target_name) return;
@@ -4334,7 +4369,7 @@ static void emit_one_demand_fn(Buf *funcs, size_t i) {
   buf_puts(funcs, ");\n}\n\n");
 }
 
-static void emit_one_demand_prop(CodeGen *cg, Buf *funcs, size_t i, int exported) {
+L0D_API void emit_one_demand_prop(CodeGen *cg, Buf *funcs, size_t i, int exported) {
   DemandPropDecl *dp = &g_demand_props[i];
   const char *stor = exported ? "" : "static ";
   size_t j, k;
@@ -4428,7 +4463,7 @@ static void emit_one_demand_prop(CodeGen *cg, Buf *funcs, size_t i, int exported
   }
 }
 
-static void emit_gsym_table(Buf *out) {
+L0D_API void emit_gsym_table(Buf *out) {
   size_t i;
   if (g_ngsyms == 0) {
     buf_puts(out, "uint32_t lem_gsym[1] = { 0u };\nint lem_gsym_ready = 1;\nvoid lem_init_gsyms(void) {}\n\n");
@@ -4446,7 +4481,7 @@ static void emit_gsym_table(Buf *out) {
                   "  lem_gsym_ready = 1;\n}\n\n", (unsigned long)g_ngsyms);
 }
 
-static void emit_demand_props_table(Buf *out, int extern_decls) {
+L0D_API void emit_demand_props_table(Buf *out, int extern_decls) {
   size_t i;
   if (extern_decls) {
     for (i = 0; i < g_ndemand_props; i++) {
@@ -4476,7 +4511,7 @@ static void emit_demand_props_table(Buf *out, int extern_decls) {
   buf_printf(out, "const size_t lem_ndemand_props = %luu;\n", (unsigned long)g_ndemand_props);
 }
 
-static void emit_all_c99(Buf *hdr, Buf *src, const char *hdr_inc) {
+L0D_API void emit_all_c99(Buf *hdr, Buf *src, const char *hdr_inc) {
   size_t i;
   CodeGen cg;
   Buf funcs;
@@ -4503,7 +4538,18 @@ static void emit_all_c99(Buf *hdr, Buf *src, const char *hdr_inc) {
   free(cg.scope_vars.items);
   free(cg.mut_ptr_vars.items);
 }
+#elif LEM0D_PART == 10
+extern void emit_header_c99(Buf *hdr);
+extern void emit_one_handler(CodeGen *cg, Buf *funcs, size_t i);
+extern void emit_one_def(CodeGen *cg, Buf *funcs, size_t i);
+extern void emit_one_demand_fn(Buf *funcs, size_t i);
+extern void emit_one_demand_prop(CodeGen *cg, Buf *funcs, size_t i, int exported);
+extern void emit_gsym_table(Buf *src);
+extern void emit_demand_props_table(Buf *out, int sharded);
+extern void emit_all_c99(Buf *hdr, Buf *src, const char *hdr_inc);
+#endif /* !LEM0D_PART || LEM0D_PART == 4 */
 
+#if !defined(LEM0D_PART) || LEM0D_PART == 10
 typedef struct ShardItem {
   int kind; /* 0=handler, 1=def, 2=demand_fn, 3=demand_prop */
   size_t idx;
@@ -4585,17 +4631,77 @@ static uint8_t *compute_reachable_defs(const char *roots_csv) {
   return keep;
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+static void l0d_argv_push(char ***av, size_t *ac, size_t *cap, const char *s) {
+  if (*ac + 2u > *cap) {
+    *cap = *cap ? *cap * 2u : 64u;
+    *av = (char **)realloc(*av, *cap * sizeof(char *));
+    if (!*av) exit(2);
+  }
+  (*av)[(*ac)++] = xstrdup(s);
+  (*av)[*ac] = NULL;
+}
+
+static void l0d_argv_push_words(char ***av, size_t *ac, size_t *cap, const char *str) {
+  const char *p = str;
+  if (!p) return;
+  while (*p) {
+    const char *st;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (!*p) break;
+    st = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    if (*ac + 2u > *cap) {
+      *cap = *cap ? *cap * 2u : 64u;
+      *av = (char **)realloc(*av, *cap * sizeof(char *));
+      if (!*av) exit(2);
+    }
+    (*av)[(*ac)++] = xstrndup(st, (size_t)(p - st));
+    (*av)[*ac] = NULL;
+  }
+}
+
+static pid_t l0d_spawn_cc(const char *cc, const char *cflags, const char *cpath, const char *opath) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    char **av = NULL;
+    size_t ac = 0u, cap = 0u;
+    l0d_argv_push_words(&av, &ac, &cap, (cc && cc[0]) ? cc : "cc");
+    l0d_argv_push_words(&av, &ac, &cap, cflags);
+    l0d_argv_push(&av, &ac, &cap, "-I.");
+    l0d_argv_push(&av, &ac, &cap, "-c");
+    l0d_argv_push(&av, &ac, &cap, cpath);
+    l0d_argv_push(&av, &ac, &cap, "-o");
+    l0d_argv_push(&av, &ac, &cap, opath);
+    execvp(av[0], av);
+    fprintf(stderr, "lemmy0d: execvp %s failed: %s\n", av[0], strerror(errno));
+    _exit(127);
+  }
+  return pid;
+}
+#endif
+
 static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
-                             size_t nshards, const char *roots_csv) {
+                             size_t nshards, const char *roots_csv,
+                             int build_objs, const char *cc, const char *cflags) {
   uint8_t *def_keep = roots_csv ? compute_reachable_defs(roots_csv) : NULL;
   size_t total = g_nhandlers + g_ndefs + g_ndemand_fns + g_ndemand_props;
   ShardItem *items = (ShardItem *)malloc((total ? total : 1u) * sizeof(ShardItem));
   size_t *loads = (size_t *)calloc(nshards, sizeof(size_t));
   CodeGen *cgs = (CodeGen *)calloc(nshards, sizeof(CodeGen));
   Buf *funcs = (Buf *)calloc(nshards, sizeof(Buf));
+#if defined(__unix__) || defined(__APPLE__)
+  pid_t *pids = build_objs ? (pid_t *)calloc(nshards, sizeof(pid_t)) : NULL;
+#endif
+  int compile_fail = 0;
   size_t n = 0, i, s;
 
   if (!items || !loads || !cgs || !funcs) exit(2);
+#if defined(__unix__) || defined(__APPLE__)
+  if (build_objs && !pids) exit(2);
+#else
+  (void)cc; (void)cflags;
+#endif
   emit_header_c99(hdr);
 
   if (!def_keep) {
@@ -4660,44 +4766,96 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
   }
   buf_puts(hdr, "\n#endif /* LEMMYI_GEN_H */\n");
 
-  for (s = 0; s < nshards; s++) {
-    char path[1024];
-    Buf out;
-    FILE *fc;
-    buf_init(&out);
-    buf_printf(&out, "/* Generated by lemmy0d shard %lu/%lu — ISO C99 */\n",
-               (unsigned long)s, (unsigned long)nshards);
-    buf_printf(&out, "#include \"%s\"\n\n", hdr_inc);
-    if (s == 0u) {
-      emit_gsym_table(&out);
-    }
-    if (cgs[s].hoisted.len > 0) buf_put(&out, cgs[s].hoisted.data, cgs[s].hoisted.len);
-    if (funcs[s].len > 0) buf_put(&out, funcs[s].data, funcs[s].len);
-    if (s == 0u && !def_keep) {
-      emit_demand_props_table(&out, 1);
-    } else if (s > 0u && cgs[s].hoisted.len == 0 && funcs[s].len == 0) {
-      buf_puts(&out, "typedef int lem_empty_shard_dummy;\n");
-    }
-    snprintf(path, sizeof(path), "%s/shard_%03lu.c", out_dir, (unsigned long)s);
-    fc = fopen(path, "wb");
-    if (!fc) {
-      fprintf(stderr, "lemmy0d: cannot write %s\n", path);
+  /* Write header before spawning shard compiles so workers see it immediately. */
+  {
+    FILE *fh = fopen(hdr_inc, "wb");
+    if (!fh) {
+      fprintf(stderr, "lemmy0d: cannot write %s\n", hdr_inc);
       exit(1);
     }
-    fwrite(out.data, 1u, out.len, fc);
-    fclose(fc);
-    free(out.data);
-    free(cgs[s].hoisted.data);
-    free(cgs[s].scope_vars.items);
-    free(cgs[s].mut_ptr_vars.items);
-    free(funcs[s].data);
+    fwrite(hdr->data, 1u, hdr->len, fh);
+    fclose(fh);
   }
+  if (build_objs) { fflush(stdout); fflush(stderr); }
+
+  {
+    ShardItem *sord = (ShardItem *)malloc(nshards * sizeof(ShardItem));
+    size_t si;
+    if (!sord) exit(2);
+    for (s = 0; s < nshards; s++) {
+      sord[s].kind = 0;
+      sord[s].idx = s;
+      sord[s].weight = cgs[s].hoisted.len + funcs[s].len + (s == 0u ? 1024u : 0u);
+    }
+    if (build_objs && nshards > 1u) qsort(sord, nshards, sizeof(ShardItem), cmp_shard_item_desc);
+    for (si = 0; si < nshards; si++) {
+      char path[1024], opath[1024];
+      Buf out;
+      FILE *fc;
+      s = sord[si].idx;
+      buf_init(&out);
+      buf_printf(&out, "/* Generated by lemmy0d shard %lu/%lu — ISO C99 */\n",
+                 (unsigned long)s, (unsigned long)nshards);
+      buf_printf(&out, "#include \"%s\"\n\n", hdr_inc);
+      if (s == 0u) {
+        emit_gsym_table(&out);
+      }
+      if (cgs[s].hoisted.len > 0) buf_put(&out, cgs[s].hoisted.data, cgs[s].hoisted.len);
+      if (funcs[s].len > 0) buf_put(&out, funcs[s].data, funcs[s].len);
+      if (s == 0u && !def_keep) {
+        emit_demand_props_table(&out, 1);
+      } else if (s > 0u && cgs[s].hoisted.len == 0 && funcs[s].len == 0) {
+        buf_puts(&out, "typedef int lem_empty_shard_dummy;\n");
+      }
+      snprintf(path, sizeof(path), "%s/shard_%03lu.c", out_dir, (unsigned long)s);
+      fc = fopen(path, "wb");
+      if (!fc) {
+        fprintf(stderr, "lemmy0d: cannot write %s\n", path);
+        exit(1);
+      }
+      fwrite(out.data, 1u, out.len, fc);
+      fclose(fc);
+      free(out.data);
+      free(cgs[s].hoisted.data);
+      free(cgs[s].scope_vars.items);
+      free(cgs[s].mut_ptr_vars.items);
+      free(funcs[s].data);
+      if (build_objs && !compile_fail) {
+        snprintf(opath, sizeof(opath), "%s/shard_%03lu.o", out_dir, (unsigned long)s);
+#if defined(__unix__) || defined(__APPLE__)
+        pids[s] = l0d_spawn_cc(cc, cflags, path, opath);
+        if (pids[s] < 0) compile_fail = 1;
+#else
+        {
+          char cmd[4096];
+          snprintf(cmd, sizeof(cmd), "%s %s -I. -c %s -o %s",
+                   (cc && cc[0]) ? cc : "cc", cflags ? cflags : "", path, opath);
+          if (system(cmd) != 0) compile_fail = 1;
+        }
+#endif
+      }
+    }
+    free(sord);
+  }
+
+#if defined(__unix__) || defined(__APPLE__)
+  if (build_objs) {
+    for (s = 0; s < nshards; s++) {
+      int st = 0;
+      if (pids[s] <= 0) continue;
+      while (waitpid(pids[s], &st, 0) < 0 && errno == EINTR) {}
+      if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) compile_fail = 1;
+    }
+    free(pids);
+  }
+#endif
 
   free(def_keep);
   free(items);
   free(loads);
   free(cgs);
   free(funcs);
+  if (compile_fail) exit(1);
 }
 
 int main(int argc, char **argv) {
@@ -4705,6 +4863,9 @@ int main(int argc, char **argv) {
   const char *out_h = "build/lemmyi_gen.h";
   const char *out_dir = NULL;
   const char *roots_csv = NULL;
+  const char *cc = NULL;
+  const char *cflags = NULL;
+  int build_objs = 0;
   size_t nshards = 0u;
   int i;
   Buf hdr, src;
@@ -4731,8 +4892,14 @@ int main(int argc, char **argv) {
       roots_csv = argv[i] + 8;
     } else if (strcmp(argv[i], "--roots") == 0 && i + 1 < argc) {
       roots_csv = argv[++i];
+    } else if (strcmp(argv[i], "--build-objs") == 0) {
+      build_objs = 1;
+    } else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) {
+      cc = argv[++i];
+    } else if (strcmp(argv[i], "--cflags") == 0 && i + 1 < argc) {
+      cflags = argv[++i];
     } else if (argv[i][0] == '-') {
-      fprintf(stderr, "usage: lemmy0d [-o out.c | -d out_dir --shards=N [--roots=a,b]] [-h out.h] file1.demand ...\n");
+      fprintf(stderr, "usage: lemmy0d [-o out.c | -d out_dir --shards=N [--roots=a,b] [--build-objs --cc CC --cflags F]] [-h out.h] file1.demand ...\n");
       return 1;
     } else {
       TokVec raw, filt;
@@ -4756,20 +4923,16 @@ int main(int argc, char **argv) {
 
   if (out_dir != NULL) {
     if (nshards < 1u) nshards = 16u;
-    emit_sharded_c99(&hdr, out_h, out_dir, nshards, roots_csv);
+    emit_sharded_c99(&hdr, out_h, out_dir, nshards, roots_csv, build_objs, cc, cflags);
   } else {
     emit_all_c99(&hdr, &src, out_h);
-  }
-
-  fh = fopen(out_h, "wb");
-  if (!fh) {
-    fprintf(stderr, "lemmy0d: cannot write %s\n", out_h);
-    return 1;
-  }
-  fwrite(hdr.data, 1u, hdr.len, fh);
-  fclose(fh);
-
-  if (out_dir == NULL) {
+    fh = fopen(out_h, "wb");
+    if (!fh) {
+      fprintf(stderr, "lemmy0d: cannot write %s\n", out_h);
+      return 1;
+    }
+    fwrite(hdr.data, 1u, hdr.len, fh);
+    fclose(fh);
     fc = fopen(out_c, "wb");
     if (!fc) {
       fprintf(stderr, "lemmy0d: cannot write %s\n", out_c);
@@ -4783,4 +4946,4 @@ int main(int argc, char **argv) {
   free(src.data);
   return 0;
 }
-#endif /* !LEM0D_PART || LEM0D_PART == 4 */
+#endif /* !LEM0D_PART || LEM0D_PART == 10 */

@@ -16,14 +16,15 @@ STAGE4_LD := $(if $(_LD_LLD),$(_LD_LLD),$(LD))
 else
 STAGE4_LD := $(LD)
 endif
-LEMMY0D_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0 $(PIPE_FLAG)
-BOOTSTRAP_O1   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1 $(PIPE_FLAG)
+BOOT_LEAN      := -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-ident
+LEMMY0D_CFLAGS ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0 $(BOOT_LEAN) $(PIPE_FLAG)
+BOOTSTRAP_O1   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O1 $(BOOT_LEAN) $(PIPE_FLAG)
 ifeq ($(CC_IS_GCC),1)
-BOOTSTRAP_OG   ?= -std=c99 -pedantic -Wall -Wextra -Werror -Og -fno-guess-branch-probability -fno-reorder-blocks -fno-shrink-wrap -fno-split-wide-types -fno-ipa-profile -fno-ipa-pure-const -fno-ipa-reference -fno-tree-fre -fno-tree-dse -fno-tree-sra -fno-tree-ter -fno-tree-slsr -fno-tree-ch -fno-tree-dominator-opts -fno-tree-bit-ccp -fno-tree-sink -fno-forward-propagate -fno-cprop-registers -fno-combine-stack-adjustments $(PIPE_FLAG)
+BOOTSTRAP_OG   ?= -std=c99 -pedantic -Wall -Wextra -Werror -Og -fno-guess-branch-probability -fno-reorder-blocks -fno-shrink-wrap -fno-split-wide-types -fno-ipa-profile -fno-ipa-pure-const -fno-ipa-reference -fno-tree-fre -fno-tree-dse -fno-tree-sra -fno-tree-ter -fno-tree-slsr -fno-tree-ch -fno-tree-dominator-opts -fno-tree-bit-ccp -fno-tree-sink -fno-forward-propagate -fno-cprop-registers -fno-combine-stack-adjustments $(BOOT_LEAN) $(PIPE_FLAG)
 else
 BOOTSTRAP_OG   ?= $(BOOTSTRAP_O1)
 endif
-BOOTSTRAP_O0   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0 $(PIPE_FLAG)
+BOOTSTRAP_O0   ?= -std=c99 -pedantic -Wall -Wextra -Werror -O0 $(BOOT_LEAN) $(PIPE_FLAG)
 
 MIN_DEMAND_SRCS := \
 	lemmyi/ast.demand \
@@ -32,6 +33,8 @@ MIN_DEMAND_SRCS := \
 
 SHARDS_8  := 000 001 002 003 004 005 006 007
 SHARDS_16 := $(SHARDS_8) 008 009 010 011 012 013 014 015
+SHARDS_32 := $(SHARDS_16) 016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031
+SHARDS_40 := $(SHARDS_32) 032 033 034 035 036 037 038 039
 SHARDS_48 := $(SHARDS_16) \
 	016 017 018 019 020 021 022 023 024 025 026 027 028 029 030 031 \
 	032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047
@@ -164,42 +167,46 @@ lemmyi3: build/lemmyi3
 lemmyc: build/lemmyc2
 
 STAGE3_CFLAGS ?= $(BOOTSTRAP_OG)
-STAGE3_COLD_CFLAGS ?= $(BOOTSTRAP_O0)
-STAGE3_COLD_THRESHOLD ?= 3000
+STAGE3_COLD_CFLAGS ?= $(BOOTSTRAP_O0) -fomit-frame-pointer
+STAGE3_COLD_THRESHOLD ?= 2500
 
 build/lemmy0d: bootstrap/lemmy0d.c
 	@mkdir -p build
-	printf '1\n2\n3\n4\n5\n6\n' | xargs -P $(NJOBS) -I{} $(CC) $(LEMMY0D_CFLAGS) -DLEM0D_PART={} -c bootstrap/lemmy0d.c -o build/lemmy0d_p{}.o
-	$(CC) $(LD_FAST) build/lemmy0d_p1.o build/lemmy0d_p2.o build/lemmy0d_p3.o build/lemmy0d_p4.o build/lemmy0d_p5.o build/lemmy0d_p6.o -o build/lemmy0d
+	@set -e; pids=""; for p in 1 2 3 4 5 6 7 8 9 10; do \
+		$(CC) $(LEMMY0D_CFLAGS) -DLEM0D_PART=$$p -c bootstrap/lemmy0d.c -o build/lemmy0d_p$$p.o & \
+		pids="$$pids $$!"; \
+	done; for pid in $$pids; do wait $$pid; done
+	$(CC) $(LD_FAST) build/lemmy0d_p1.o build/lemmy0d_p2.o build/lemmy0d_p3.o build/lemmy0d_p4.o build/lemmy0d_p5.o build/lemmy0d_p6.o build/lemmy0d_p7.o build/lemmy0d_p8.o build/lemmy0d_p9.o build/lemmy0d_p10.o -o build/lemmy0d
 
 build/lemmy0d_rt.o: bootstrap/lemmy0d_rt.h
 	@mkdir -p build
 	@printf '#define LEMMY0D_RT_IMPL\n#include "bootstrap/lemmy0d_rt.h"\n' > build/lemmy0d_rt.c
 	$(CC) $(BOOTSTRAP_O1) -I. -c build/lemmy0d_rt.c -o $@
 
-build/lemmy0d_rt_fast.o: bootstrap/lemmy0d_rt.h
+LEMMY0D_RT_FAST_PARTS := build/lemmy0d_rt_fast_p1.o build/lemmy0d_rt_fast_p2.o build/lemmy0d_rt_fast_p3.o build/lemmy0d_rt_fast_p4.o build/lemmy0d_rt_fast_p5.o
+
+build/lemmy0d_rt_fast_p%.o: bootstrap/lemmy0d_rt.h
 	@mkdir -p build
-	@printf '#define LEMMY0D_RT_IMPL\n#include "bootstrap/lemmy0d_rt.h"\n' > build/lemmy0d_rt_fast.c
-	$(CC) $(BOOTSTRAP_O0) -I. -c build/lemmy0d_rt_fast.c -o $@
+	@printf '#define LEMMY0D_RT_IMPL\n#define LEMMY0D_RT_PART %s\n#include "bootstrap/lemmy0d_rt.h"\n' $* > build/lemmy0d_rt_fast_p$*.c
+	$(CC) $(BOOTSTRAP_O1) -I. -c build/lemmy0d_rt_fast_p$*.c -o $@
 
 # Minimal compiled lemmyi subset (ast + layout + ops: normative check_program + layout/ops)
 LEMMYI_MIN_ROOTS := agg_elem_type,check_program,decode_val,encode_zero,is_int_scalar,packed_offsets_walk,pow2,resolve_type,scalar_bit_width,s_min,struct_field_offset,struct_layout_walk,type_align,type_size,type_stride,wrap_bits
-LEMMYI_MIN_OBJS := $(foreach s,$(SHARDS_16),build/lemmyi_min_s/shard_$(s).o)
+LEMMYI_MIN_OBJS := $(foreach s,$(SHARDS_40),build/lemmyi_min_s/shard_$(s).o)
 
 build/lemmyi_min_s/.objs: build/lemmy0d $(MIN_DEMAND_SRCS) bootstrap/lemmy0d_rt.h
 	@mkdir -p build/lemmyi_min_s
-	./build/lemmy0d -d build/lemmyi_min_s -h build/lemmyi_min.h --shards=16 --roots=$(LEMMYI_MIN_ROOTS) $(MIN_DEMAND_SRCS)
-	printf '%s\n' $(SHARDS_16) | xargs -P $(NJOBS) -I{} $(CC) $(BOOTSTRAP_O0) -I. -c build/lemmyi_min_s/shard_{}.c -o build/lemmyi_min_s/shard_{}.o
+	./build/lemmy0d -d build/lemmyi_min_s -h build/lemmyi_min.h --shards=40 --roots=$(LEMMYI_MIN_ROOTS) --build-objs --cc "$(CC)" --cflags "$(BOOTSTRAP_O0)" $(MIN_DEMAND_SRCS)
 	@touch $@
 
-LEMMY0_FAST_PARTS := build/lemmy0_driver_fast_p1.o build/lemmy0_driver_fast_p2.o build/lemmy0_driver_fast_p3.o build/lemmy0_driver_fast_p4.o
+LEMMY0_FAST_PARTS := build/lemmy0_driver_fast_p1.o build/lemmy0_driver_fast_p2.o build/lemmy0_driver_fast_p3.o build/lemmy0_driver_fast_p4.o build/lemmy0_driver_fast_p5.o build/lemmy0_driver_fast_p6.o build/lemmy0_driver_fast_p7.o build/lemmy0_driver_fast_p8.o build/lemmy0_driver_fast_p9.o build/lemmy0_driver_fast_p10.o build/lemmy0_driver_fast_p11.o
 
 build/lemmy0_driver_fast_p%.o: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h
 	@mkdir -p build
-	$(CC) $(BOOTSTRAP_O0) -DLEM_FAST_DRIVER -DLEM_FAST_PART=$* -DLEM_EXT_RT -DLEM_FAST_NO_GEN_HDR -I. -c bootstrap/lemmy0_driver.c -o $@
+	$(CC) $(BOOTSTRAP_OG) -DLEM_FAST_DRIVER -DLEM_FAST_PART=$* -DLEM_EXT_RT -DLEM_FAST_NO_GEN_HDR -I. -c bootstrap/lemmy0_driver.c -o $@
 
-build/lemmy0-fast: $(LEMMY0_FAST_PARTS) build/lemmy0d_rt_fast.o build/lemmyi_min_s/.objs
-	$(CC) $(LD_FAST) $(LEMMY0_FAST_PARTS) build/lemmy0d_rt_fast.o $(LEMMYI_MIN_OBJS) -o $@
+build/lemmy0-fast: $(LEMMY0_FAST_PARTS) $(LEMMY0D_RT_FAST_PARTS) build/lemmyi_min_s/.objs
+	$(CC) $(LD_FAST) $(LEMMY0_FAST_PARTS) $(LEMMY0D_RT_FAST_PARTS) $(LEMMYI_MIN_OBJS) -o $@
 
 # Preserve exact single-file generation rules for parallel-generation.sh
 build/lemmyi_gen.c: build/lemmy0d $(DEMAND_SRCS)
@@ -287,7 +294,7 @@ build/lemmy1.c: bootstrap/lemmy1.core build/lemmy0
 
 build/lemmy1: bootstrap/lemmy1.core build/lemmy0-fast bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_stdio.h
 	@mkdir -p build/lemmy1_s
-	./build/lemmy0-fast bootstrap/lemmy1.core -d build/lemmy1_s --shards=16 --build $@ --cc "$(CC)" --cflags "$(BOOTSTRAP_OG) -DLEM_STDIO -DLEM_FAST_MEM -DLEM_EXT_RT" --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "build/lemmy0d_rt_fast.o $(LEMMYI_MIN_OBJS)"
+	./build/lemmy0-fast bootstrap/lemmy1.core -d build/lemmy1_s --shards=16 --build $@ --cc "$(CC)" --cflags "$(BOOTSTRAP_OG) -DLEM_STDIO -DLEM_FAST_MEM -DLEM_EXT_RT" --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "$(LEMMY0D_RT_FAST_PARTS) $(LEMMYI_MIN_OBJS)"
 
 build/lemmy1-quick: bootstrap/check/lowering-budget.c bootstrap/check/cpu-budget.h build/lemmy1.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h build/lemmyi_gen.o
 	$(CC) $(CFLAGS) -DLEM_STDIO -I. bootstrap/check/lowering-budget.c build/lemmyi_gen.o -o $@
@@ -656,9 +663,15 @@ build/lemmy2.core: $(LEMMY2_SRCS) build/lemmy1
 build/lemmy2.c: build/lemmy2.core build/lemmy0-tables
 	./build/lemmy0-tables $< -o $@
 
+ifeq ($(CC_IS_GCC),1)
+STAGE2_TIER_ARGS := --cflags "$(BOOTSTRAP_O1) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-cflags "$(BOOTSTRAP_OG) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-threshold 2500 --hot-weight 160
+else
+STAGE2_TIER_ARGS := --cflags "$(BOOTSTRAP_OG) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT"
+endif
+
 build/lemmy2: build/lemmy2.core build/lemmy0-fast bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h
 	@mkdir -p build/lemmy2_s
-	./build/lemmy0-fast build/lemmy2.core -d build/lemmy2_s --shards=48 --build $@ --cc "$(CC)" --cflags "$(BOOTSTRAP_OG) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "build/lemmy0d_rt_fast.o $(LEMMYI_MIN_OBJS)"
+	./build/lemmy0-fast build/lemmy2.core -d build/lemmy2_s --shards=48 --build $@ --cc "$(CC)" $(STAGE2_TIER_ARGS) --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "$(LEMMY0D_RT_FAST_PARTS) $(LEMMYI_MIN_OBJS)"
 
 LEMMYK_SRCS := \
 	lemmyc/evidence.lemmy \
@@ -707,7 +720,7 @@ build/lemmyk1.c: build/lemmyk1.core build/lemmy0-tables
 
 build/lemmyk1: build/lemmyk1.core build/lemmy0-fast bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h
 	@mkdir -p build/lemmyk1_s
-	./build/lemmy0-fast build/lemmyk1.core -d build/lemmyk1_s --shards=48 --build $@ --cc "$(CC)" --cflags "$(STAGE3_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-cflags "$(STAGE3_COLD_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-threshold $(STAGE3_COLD_THRESHOLD) --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "build/lemmy0d_rt_fast.o $(LEMMYI_MIN_OBJS)"
+	./build/lemmy0-fast build/lemmyk1.core -d build/lemmyk1_s --shards=48 --build $@ --cc "$(CC)" --cflags "$(STAGE3_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-cflags "$(STAGE3_COLD_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-threshold $(STAGE3_COLD_THRESHOLD) --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "$(LEMMY0D_RT_FAST_PARTS) $(LEMMYI_MIN_OBJS)"
 
 build/lemmyc1.core: $(LEMMYC_SRCS) build/lemmy2
 	./build/lemmy2 lemmyc/main.lemmy -o $@.tmp
@@ -718,7 +731,7 @@ build/lemmyc1.c: build/lemmyc1.core build/lemmy0-tables
 
 build/lemmyc1: build/lemmyc1.core build/lemmy0-fast bootstrap/lemmy0_fs.h bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h
 	@mkdir -p build/lemmyc1_s
-	./build/lemmy0-fast build/lemmyc1.core -d build/lemmyc1_s --shards=88 --build $@ --cc "$(CC)" --cflags "$(STAGE3_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-cflags "$(STAGE3_COLD_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-threshold $(STAGE3_COLD_THRESHOLD) --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "build/lemmy0d_rt_fast.o $(LEMMYI_MIN_OBJS)"
+	./build/lemmy0-fast build/lemmyc1.core -d build/lemmyc1_s --shards=88 --build $@ --cc "$(CC)" --cflags "$(STAGE3_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-cflags "$(STAGE3_COLD_CFLAGS) -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT" --cold-threshold $(STAGE3_COLD_THRESHOLD) --hot-weight 165 --ldflags "$(LD_FAST)" --core-hdr build/lemmyi_min.h --extra-objs "$(LEMMY0D_RT_FAST_PARTS) $(LEMMYI_MIN_OBJS)"
 
 # Stage 4: native x86_64 ELF64 compilation via Stage-3 lemmyc1 (zero C99).
 # Identical .o basenames under build/stage4/ and build/stage5/ keep ld STT_FILE deterministic.

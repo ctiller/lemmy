@@ -377,6 +377,8 @@ typedef struct LemDemandProp {
 
 #ifdef LEMMY0D_RT_IMPL
 
+#if !defined(LEMMY0D_RT_PART) || LEMMY0D_RT_PART == 1
+
 LemSlab *lem_arena_head = NULL;
 LemSlab *lem_arena_cur = NULL;
 #ifdef LEM_ARENA_LIMIT
@@ -657,7 +659,9 @@ LemBig *lem_big_from_i64(int64_t v) {
   mag = (uint64_t)(-(v + 1)) + 1u;
   return lem_big_from_u64_fresh(mag, -1);
 }
+#endif /* !LEMMY0D_RT_PART || LEMMY0D_RT_PART == 1 */
 
+#if !defined(LEMMY0D_RT_PART) || LEMMY0D_RT_PART == 5
 int lem_big_ucmp(const LemBig *a, const LemBig *b) {
   size_t i;
   if (a->len != b->len) {
@@ -970,7 +974,9 @@ wide:
   if (neg && acc->sign != 0) acc = lem_big_neg(acc);
   return acc;
 }
+#endif /* !LEMMY0D_RT_PART || LEMMY0D_RT_PART == 5 */
 
+#if !defined(LEMMY0D_RT_PART) || LEMMY0D_RT_PART == 2
 lem_u128 lem_u128_make(uint64_t lo, uint64_t hi) {
   lem_u128 r; r.lo = lo; r.hi = hi; return r;
 }
@@ -1237,7 +1243,9 @@ LemVal lem_call_clos(LemVal c, size_t nargs, const LemVal *args) {
   }
   return c.v.clos->fn(c.v.clos->env, nargs, args);
 }
+#endif /* !LEMMY0D_RT_PART || LEMMY0D_RT_PART == 2 */
 
+#if !defined(LEMMY0D_RT_PART) || LEMMY0D_RT_PART == 4
 static int lem_set_cmp_nodes(const LemSetNode *a, const LemSetNode *b) {
   const LemSetNode *sa[64], *sb[64];
   size_t ta = 0, tb = 0;
@@ -1588,7 +1596,9 @@ LemVal lem_list_any(LemVal xs, LemVal fn) {
   }
   return lem_mk_bool(0);
 }
+#endif /* !LEMMY0D_RT_PART || LEMMY0D_RT_PART == 4 */
 
+#if !defined(LEMMY0D_RT_PART) || LEMMY0D_RT_PART == 3
 int lem_in_bool(LemVal elem, LemVal coll) {
   size_t i;
   if (coll.tag == LEM_SET) {
@@ -1949,6 +1959,7 @@ LemVal lem_cap_call(uint32_t cap_sym, uint32_t method_sym, size_t nargs, const L
           lem_sym_str(cap_sym), lem_sym_str(method_sym));
   exit(2);
 }
+#endif /* !LEMMY0D_RT_PART || LEMMY0D_RT_PART == 3 */
 
 #endif /* LEMMY0D_RT_IMPL */
 

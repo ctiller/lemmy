@@ -64,7 +64,7 @@ LemVal lem_native_frontend(const char *source, size_t length, int *accepted);
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 1
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 5
 static inline LemVal driver_zero_val_of_type(LemVal w, LemVal ty) {
 #ifdef LEM_FAST_DRIVER
   size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(w, ty).v.big), i;
@@ -78,7 +78,7 @@ static inline LemVal driver_zero_val_of_type(LemVal w, LemVal ty) {
 }
 #endif
 
-#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 4
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 8
 static inline LemVal driver_check_program(LemVal tcfg, LemVal prog) {
 #ifdef LEM_FAST_DRIVER
   return lem_fn_check_program(tcfg, prog);
@@ -88,7 +88,7 @@ static inline LemVal driver_check_program(LemVal tcfg, LemVal prog) {
 }
 #endif
 
-#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 1 || LEM_FAST_PART == 2
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 5 || LEM_FAST_PART == 6
 static inline LemVal mk_rec_pairs(const char *tname, size_t n, const char *const *fns, const LemVal *fvs) {
   uint32_t *ids = (uint32_t *)lem_alloc(n * sizeof(uint32_t));
   size_t i;
@@ -875,7 +875,7 @@ static int run_check_demands(size_t target_samples, const char *file) {
 
 /* ---- .core Lexer & Parser (docs/spec/01-core.md §1.1–§1.4) ---- */
 
-#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 1 || LEM_FAST_PART == 2
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 1 || LEM_FAST_PART == 2 || LEM_FAST_PART == 5 || LEM_FAST_PART == 6
 typedef enum CTokKind {
   CT_EOF = 0,
   CT_IDENT,
@@ -1645,7 +1645,15 @@ LDRV_API void lex_core_file(const char *path, CoreLex *cl) {
   lex_core_buf(src, n, path, cl);
   free(src);
 }
+#else
+extern void sig_index_build(SigIndex *idx, const SigEntry *sigs, size_t count);
+extern const SigEntry *sig_index_find(const SigIndex *idx, const SigEntry *sigs, size_t count, const char *name);
+extern void free_core_lex(CoreLex *cl);
+extern void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *cl);
+extern void lex_core_file(const char *path, CoreLex *cl);
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 1 */
 
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 5
 static CTok cl_eof = { .kind = CT_EOF, .text = "" };
 
 LDRV_API const CTok *cl_cur(const CoreLex *cl) {
@@ -2389,11 +2397,6 @@ LDRV_API const char *map_conv_op(const char *op) {
   return NULL;
 }
 #else
-extern void sig_index_build(SigIndex *idx, const SigEntry *sigs, size_t count);
-extern const SigEntry *sig_index_find(const SigIndex *idx, const SigEntry *sigs, size_t count, const char *name);
-extern void free_core_lex(CoreLex *cl);
-extern void lex_core_buf(const char *src, size_t n, const char *label, CoreLex *cl);
-extern void lex_core_file(const char *path, CoreLex *cl);
 extern const CTok *cl_cur(const CoreLex *cl);
 extern void cl_skip_nl(CoreLex *cl);
 extern void cl_err(CoreLex *cl, const char *msg);
@@ -2417,18 +2420,18 @@ extern const char *map_int_un_op(const char *op);
 extern const char *map_ovf_op(const char *op);
 extern const char *map_cmp_pred(const char *p);
 extern const char *map_conv_op(const char *op);
-#endif /* !LEM_FAST_PART || LEM_FAST_PART == 1 */
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 5 */
 
 #if !defined(LEM_FAST_PART) || LEM_FAST_PART == 2
 
 #ifndef LEM_CORE_TABLES
-static int is_term_kw(const char *s) {
+LDRV_API int is_term_kw(const char *s) {
   return strcmp(s, "jmp") == 0 || strcmp(s, "br") == 0 || strcmp(s, "switch") == 0 ||
          strcmp(s, "ret") == 0 || strcmp(s, "become") == 0 ||
          strcmp(s, "trap") == 0 || strcmp(s, "unreachable") == 0;
 }
 
-static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs) {
+LDRV_API LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs) {
   LemVal *dsts = core_grow(NULL, 0, sizeof(LemVal));
   size_t ndsts = 0;
   const char *op;
@@ -3169,7 +3172,16 @@ static LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t 
   cl_err(cl, "unknown .core instruction");
   return lem_mk_unit();
 }
+#endif
+#else
+#ifndef LEM_CORE_TABLES
+extern int is_term_kw(const char *s);
+extern LemVal parse_instr(CoreLex *cl, uint64_t w, const SigEntry *sigs, size_t nsigs);
+#endif
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 2 */
 
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 6
+#ifndef LEM_CORE_TABLES
 static void parse_edge(CoreLex *cl, uint64_t w, const SigEntry *bsigs, size_t nbsigs,
                        LemVal *lbl_out, LemVal *args_out) {
   const char *lbl;
@@ -4712,9 +4724,9 @@ LDRV_API LemVal make_default_tcfg(void) {
 extern LemVal parse_core_buf(const char *src, size_t n, const char *label, uint64_t w);
 extern LemVal parse_core_program(const char *path, uint64_t w);
 extern LemVal make_default_tcfg(void);
-#endif /* !LEM_FAST_PART || LEM_FAST_PART == 2 */
-#endif /* !LEM_FAST_PART || LEM_FAST_PART == 1 || LEM_FAST_PART == 2 */
-#if defined(LEM_FAST_PART) && LEM_FAST_PART >= 3
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 6 */
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 1 || LEM_FAST_PART == 2 || LEM_FAST_PART == 5 || LEM_FAST_PART == 6 */
+#if defined(LEM_FAST_PART) && (LEM_FAST_PART == 3 || LEM_FAST_PART == 4 || LEM_FAST_PART == 7 || LEM_FAST_PART == 8 || LEM_FAST_PART == 9 || LEM_FAST_PART == 10 || LEM_FAST_PART == 11)
 extern LemVal parse_core_buf(const char *src, size_t n, const char *label, uint64_t w);
 extern LemVal parse_core_program(const char *path, uint64_t w);
 extern LemVal make_default_tcfg(void);
@@ -5191,7 +5203,7 @@ LemVal lem_demand_fn_run_host(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
    Emits per-function, per-basic-block ISO C99 functions for CoreProgram. */
 
 #if !defined(LEM_FAST_PART) || LEM_FAST_PART == 3
-static void emit_c_ident(FILE *fp, const char *s) {
+LDRV_API void emit_c_ident(FILE *fp, const char *s) {
   while (*s) {
     unsigned char c = (unsigned char)*s++;
     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) fputc((int)c, fp);
@@ -5199,7 +5211,7 @@ static void emit_c_ident(FILE *fp, const char *s) {
   }
 }
 
-static unsigned c99_scalar_width(LemVal ty, uint64_t pointer_width) {
+LDRV_API unsigned c99_scalar_width(LemVal ty, uint64_t pointer_width) {
   const char *name = lem_sym_str(ty.v.en->var_sym);
   if (strcmp(name, "CoreType.I1") == 0) return 1u;
   if (strcmp(name, "CoreType.I8") == 0) return 8u;
@@ -5211,7 +5223,7 @@ static unsigned c99_scalar_width(LemVal ty, uint64_t pointer_width) {
   return 0u;
 }
 
-static int c99_scalar_bin_op(LemVal op) {
+LDRV_API int c99_scalar_bin_op(LemVal op) {
   static const char *const names[] = { "IntBinOp.Add", "IntBinOp.Sub", "IntBinOp.Mul",
     "IntBinOp.And", "IntBinOp.Or", "IntBinOp.Xor", "IntBinOp.UDiv", "IntBinOp.URem",
     "IntBinOp.Shl", "IntBinOp.LShr" };
@@ -5221,7 +5233,7 @@ static int c99_scalar_bin_op(LemVal op) {
   return -1;
 }
 
-static int c99_scalar_cmp_op(LemVal op) {
+LDRV_API int c99_scalar_cmp_op(LemVal op) {
   static const char *const names[] = { "CmpPred.Eq", "CmpPred.Ne", "CmpPred.Ult",
     "CmpPred.Ule", "CmpPred.Ugt", "CmpPred.Uge", "CmpPred.Slt", "CmpPred.Sle",
     "CmpPred.Sgt", "CmpPred.Sge" };
@@ -5395,7 +5407,7 @@ static void emit_arch_expr_c(FILE *fp, LemVal e) {
 }
 #endif /* !LEM_FAST_DRIVER */
 
-static int find_blk_index(LemVal blks, uint32_t lbl_sym) {
+LDRV_API int find_blk_index(LemVal blks, uint32_t lbl_sym) {
   size_t i;
   for (i = 0; i < blks.v.seq->len; i++) {
     LemVal bl = lem_rec_get(blks.v.seq->items[i], lem_intern_sym("label"));
@@ -5423,8 +5435,17 @@ static void emit_return_collect(FILE *fp, size_t n) {
 #endif /* !LEM_FAST_DRIVER */
 
 #include "bootstrap/lemmy0_native_emit.h"
+#elif LEM_FAST_PART == 9 || LEM_FAST_PART == 11 || LEM_FAST_PART == 7 || LEM_FAST_PART == 10
+extern void emit_c_ident(FILE *fp, const char *s);
+extern unsigned c99_scalar_width(LemVal ty, uint64_t pointer_width);
+extern int c99_scalar_bin_op(LemVal op);
+extern int c99_scalar_cmp_op(LemVal op);
+extern int find_blk_index(LemVal blks, uint32_t lbl_sym);
+#include "bootstrap/lemmy0_native_emit.h"
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 3 */
 
-static LemVal driver_find_main_fn(LemVal fns) {
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 7
+LDRV_API LemVal driver_find_main_fn(LemVal fns) {
 #ifdef LEM_FAST_DRIVER
   size_t i;
   uint32_t sym_exp = lem_intern_sym("export_info");
@@ -5451,7 +5472,7 @@ static LemVal driver_find_main_fn(LemVal fns) {
    initializers emit compact static const arrays + memcpy instead of hundreds of
    thousands of byte-by-byte assignments in c99_init_program(). */
 
-static void fill_global_init_bytes(uint8_t *buf, size_t buf_sz, LemVal w,
+LDRV_API void fill_global_init_bytes(uint8_t *buf, size_t buf_sz, LemVal w,
                                    LemVal ty, LemVal value, uint64_t base) {
   LemVal rty = lem_fn_resolve_type(w, ty);
   const char *kind = lem_sym_str(rty.v.en->var_sym);
@@ -5521,7 +5542,7 @@ static void fill_global_init_bytes(uint8_t *buf, size_t buf_sz, LemVal w,
   }
 }
 
-static void emit_global_init_sparse(FILE *fp, const char *name, LemVal w,
+LDRV_API void emit_global_init_sparse(FILE *fp, const char *name, LemVal w,
                                     LemVal ty, LemVal value, uint64_t base) {
   LemVal rty = lem_fn_resolve_type(w, ty);
   const char *kind = lem_sym_str(rty.v.en->var_sym);
@@ -5775,7 +5796,7 @@ static void emit_demand_stubs(FILE *fp) {
 }
 #endif /* !LEM_FAST_DRIVER */
 
-static void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgIndex *nidx,
+LDRV_API void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgIndex *nidx,
                                  uint64_t pw, const char *sto, int pure_native) {
   size_t i;
   for (i = 0; i < externs.v.seq->len; i++) {
@@ -6876,7 +6897,7 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
 }
 #endif /* !LEM_FAST_DRIVER */
 
-static void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
+LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
                                    const NativeProgIndex *nidx,
                                    const GlobInitPlan *gplans,
                                    int has_call_ind, int sharded, size_t nshards,
@@ -7271,7 +7292,19 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   return 0;
 }
 #endif /* !LEM_FAST_DRIVER */
+#elif LEM_FAST_PART == 10
+typedef struct { size_t off; size_t len; } GlobRun;
+typedef struct { uint8_t *bytes; size_t sz; GlobRun *runs; size_t nruns; int use_sparse; } GlobInitPlan;
+extern LemVal driver_find_main_fn(LemVal fns);
+extern void fill_global_init_bytes(uint8_t *buf, size_t buf_sz, LemVal w, LemVal ty, LemVal value, uint64_t base);
+extern void emit_global_init_sparse(FILE *fp, const char *name, LemVal w, LemVal ty, LemVal value, uint64_t base);
+extern void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgIndex *nidx, uint64_t pw, const char *sto, int pure_native);
+extern void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog, const NativeProgIndex *nidx,
+                                   const GlobInitPlan *gplans, int has_call_ind, int sharded, size_t nshards,
+                                   int pure_native);
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 7 */
 
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 10
 typedef struct {
   size_t idx;
   size_t weight;
@@ -7645,20 +7678,32 @@ LDRV_API void emit_shard_common_h(const char *out_dir, uint64_t pw, int pure_nat
       "#define c99_next_addr c99_next_addr_fn\n"
       "#define c99_reg_alloc c99_reg_alloc_fn\n"
       "#if defined(LEM_FAST_MEM) && !defined(LEM_PTHREADS) && C99_HOST_LE && (C99_PW == 64ULL)\n"
+      "#define C99_LMARK_DECL\n"
+      "#define C99_LRESTORE_STMT\n"
+      "#define C99_LALLOC(arr, sz, al) ((uint64_t)(uintptr_t)(arr))\n"
+      "#define C99_LRET1(v) return (v)\n"
       "static inline C99StackMark c99_stack_mark(void) {\n"
       "  C99StackMark m; m.chunk = c99_stack_current; m.used = m.chunk ? m.chunk->used : 0u; m.entries = 0u; return m;\n"
       "}\n"
       "static inline void c99_stack_restore(C99StackMark m) {\n"
       "  c99_stack_current = m.chunk; if (m.chunk) m.chunk->used = m.used;\n"
       "}\n"
-      "static inline uint64_t c99_ld64(uint64_t a, uint64_t al) { uint64_t v; (void)al; memcpy(&v, (const void *)(uintptr_t)a, 8u); return v; }\n"
-      "static inline uint64_t c99_ld32(uint64_t a, uint64_t al) { uint32_t v; (void)al; memcpy(&v, (const void *)(uintptr_t)a, 4u); return (uint64_t)v; }\n"
-      "static inline uint64_t c99_ld16(uint64_t a, uint64_t al) { uint16_t v; (void)al; memcpy(&v, (const void *)(uintptr_t)a, 2u); return (uint64_t)v; }\n"
-      "static inline uint64_t c99_ld8(uint64_t a, uint64_t al)  { (void)al; return (uint64_t)*(const uint8_t *)(uintptr_t)a; }\n"
-      "static inline void c99_st64(uint64_t a, uint64_t al, uint64_t v) { (void)al; memcpy((void *)(uintptr_t)a, &v, 8u); }\n"
-      "static inline void c99_st32(uint64_t a, uint64_t al, uint64_t v) { uint32_t x = (uint32_t)v; (void)al; memcpy((void *)(uintptr_t)a, &x, 4u); }\n"
-      "static inline void c99_st16(uint64_t a, uint64_t al, uint64_t v) { uint16_t x = (uint16_t)v; (void)al; memcpy((void *)(uintptr_t)a, &x, 2u); }\n"
-      "static inline void c99_st8(uint64_t a, uint64_t al, uint64_t v)  { (void)al; *(uint8_t *)(uintptr_t)a = (uint8_t)v; }\n"
+      "static inline uint64_t c99_ld64_f(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8u); return v; }\n"
+      "static inline uint64_t c99_ld32_f(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4u); return (uint64_t)v; }\n"
+      "static inline uint64_t c99_ld16_f(uint64_t a) { uint16_t v; memcpy(&v, (const void *)(uintptr_t)a, 2u); return (uint64_t)v; }\n"
+      "static inline uint64_t c99_ld8_f(uint64_t a)  { return (uint64_t)*(const uint8_t *)(uintptr_t)a; }\n"
+      "static inline void c99_st64_f(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8u); }\n"
+      "static inline void c99_st32_f(uint64_t a, uint64_t v) { uint32_t x = (uint32_t)v; memcpy((void *)(uintptr_t)a, &x, 4u); }\n"
+      "static inline void c99_st16_f(uint64_t a, uint64_t v) { uint16_t x = (uint16_t)v; memcpy((void *)(uintptr_t)a, &x, 2u); }\n"
+      "static inline void c99_st8_f(uint64_t a, uint64_t v)  { *(uint8_t *)(uintptr_t)a = (uint8_t)v; }\n"
+      "#define c99_ld64(a, al) c99_ld64_f(a)\n"
+      "#define c99_ld32(a, al) c99_ld32_f(a)\n"
+      "#define c99_ld16(a, al) c99_ld16_f(a)\n"
+      "#define c99_ld8(a, al)  c99_ld8_f(a)\n"
+      "#define c99_st64(a, al, v) c99_st64_f((a), (v))\n"
+      "#define c99_st32(a, al, v) c99_st32_f((a), (v))\n"
+      "#define c99_st16(a, al, v) c99_st16_f((a), (v))\n"
+      "#define c99_st8(a, al, v)  c99_st8_f((a), (v))\n"
       "static inline uint64_t c99_native_load(uint64_t a, uint64_t w, uint64_t al) {\n"
       "  uint64_t v = 0; (void)al; memcpy(&v, (const void *)(uintptr_t)a, (size_t)((w + 7u) / 8u));\n"
       "  return w == 64u ? v : (v & ((UINT64_C(1) << w) - 1u));\n"
@@ -7675,6 +7720,10 @@ LDRV_API void emit_shard_common_h(const char *out_dir, uint64_t pw, int pure_nat
       "}\n", fh);
     fputs(
       "#else\n"
+      "#define C99_LMARK_DECL C99StackMark stack_mark = c99_stack_mark();\n"
+      "#define C99_LRESTORE_STMT c99_stack_restore(stack_mark);\n"
+      "#define C99_LALLOC(arr, sz, al) ((void)(arr), c99_stack_alloc((sz), (al)))\n"
+      "#define C99_LRET1(v) do { uint64_t _rv = (v); c99_stack_restore(stack_mark); return _rv; } while (0)\n"
       "extern C99StackMark c99_stack_mark_fn(void);\n"
       "extern void c99_stack_restore_fn(C99StackMark m);\n"
       "extern uint64_t c99_native_load_fn(uint64_t a, uint64_t w, uint64_t al);\n"
@@ -7917,6 +7966,7 @@ LDRV_API int emit_core_sharded_subset(const char *out_dir, size_t nshards,
       uint32_t csym = calls.list[i];
       const NativeDeclSlot *slot = native_index_find(&nidx, csym);
       const char *cnm = lem_sym_str(csym);
+      if (pure_native && slot && slot->inl_kind != 0u) continue;
       if (slot && slot->sig_ok) {
         emit_dfn_proto(fs, "extern ", cnm,
                        lem_rec_get(slot->decl, lem_intern_sym("params")).v.seq->len,
@@ -7974,9 +8024,9 @@ extern int emit_core_sharded_subset(const char *out_dir, size_t nshards,
                                     int has_call_ind,
                                     int pure_native,
                                     int skip_common_h);
-#endif /* !LEM_FAST_PART || LEM_FAST_PART == 3 */
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 10 */
 
-#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 4
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 4 || LEM_FAST_PART == 8
 #if defined(__unix__) || defined(__APPLE__)
 typedef struct {
   const char *out_bin;
@@ -7984,10 +8034,35 @@ typedef struct {
   const char *cflags;
   const char *cold_cflags;
   size_t cold_threshold;
+  size_t hot_weight_pct;
   const char *ldflags;
   const char *extra_objs;
   const char *core_hdr;
 } CoreBuildSpec;
+
+typedef struct {
+  int kind; /* 0=global, 1=extern, 2=arch_def, 3=fn */
+  size_t start;
+  size_t end;
+  size_t open_brace; /* for fn: offset of body '{' */
+  size_t name_start; /* offset of "@name" for global, extern, fn */
+  size_t name_len;
+  size_t fn_idx;
+  size_t glob_idx;
+  int is_main;
+} RawCoreItem;
+
+typedef struct { char *data; size_t len, cap; } RawBuf;
+
+typedef struct {
+  size_t *slots; /* item_idx + 1, or 0 if empty */
+  size_t cap;
+} RawNameTab;
+#endif
+#endif
+
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 4
+#if defined(__unix__) || defined(__APPLE__)
 
 static void argv_push(char ***av, size_t *ac, size_t *cap, const char *s) {
   char *dup;
@@ -8030,7 +8105,7 @@ static void argv_push_words(char ***av, size_t *ac, size_t *cap, const char *str
   }
 }
 
-static void exec_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
+LDRV_API void exec_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
                                const char *c_path, const char *o_path,
                                int pure_native, int is_cold) {
   char **av = NULL;
@@ -8056,7 +8131,7 @@ static void exec_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
   _exit(127);
 }
 
-static pid_t spawn_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
+LDRV_API pid_t spawn_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
                                  const char *c_path, const char *o_path,
                                  int pure_native, int is_cold) {
   pid_t pid = fork();
@@ -8064,7 +8139,7 @@ static pid_t spawn_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
   return pid;
 }
 
-static int link_built_shards(const CoreBuildSpec *bs, const char *out_dir,
+LDRV_API int link_built_shards(const CoreBuildSpec *bs, const char *out_dir,
                              size_t nshards, int pure_native) {
   char **av = NULL;
   size_t ac = 0, cap = 0, s, i;
@@ -8103,7 +8178,7 @@ static int link_built_shards(const CoreBuildSpec *bs, const char *out_dir,
   return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
 }
 
-static int compile_and_link_all_shards(const CoreBuildSpec *bs, const char *out_dir,
+LDRV_API int compile_and_link_all_shards(const CoreBuildSpec *bs, const char *out_dir,
                                        size_t nshards, int pure_native) {
   size_t ntot = nshards + 1u, s;
   pid_t *pids = (pid_t *)calloc(ntot, sizeof(pid_t));
@@ -8132,18 +8207,6 @@ static int compile_and_link_all_shards(const CoreBuildSpec *bs, const char *out_
   if (fail) return 1;
   return link_built_shards(bs, out_dir, nshards, pure_native);
 }
-
-typedef struct {
-  int kind; /* 0=global, 1=extern, 2=arch_def, 3=fn */
-  size_t start;
-  size_t end;
-  size_t open_brace; /* for fn: offset of body '{' */
-  size_t name_start; /* offset of "@name" for global, extern, fn */
-  size_t name_len;
-  size_t fn_idx;
-  size_t glob_idx;
-  int is_main;
-} RawCoreItem;
 
 static int raw_is_sym_char(unsigned char c) {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
@@ -8240,7 +8303,7 @@ static int raw_find_fn_name(const char *s, size_t start, size_t limit,
   return 0;
 }
 
-static int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_items,
+LDRV_API int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_items,
                                 size_t *out_count, size_t *out_nfns, size_t *out_nglobs,
                                 size_t *out_narch) {
   static uint8_t fn_stop[256], glob_stop[256];
@@ -8376,8 +8439,7 @@ static int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_items
   return 1;
 }
 
-typedef struct { char *data; size_t len, cap; } RawBuf;
-static void rawbuf_put(RawBuf *b, const char *p, size_t n) {
+LDRV_API void rawbuf_put(RawBuf *b, const char *p, size_t n) {
   if (b->len + n + 1u > b->cap) {
     size_t nc = b->cap ? b->cap * 2u : 65536u;
     while (nc < b->len + n + 1u) nc *= 2u;
@@ -8400,12 +8462,7 @@ static uint64_t raw_hash_slice(const char *p, size_t len) {
   return h;
 }
 
-typedef struct {
-  size_t *slots; /* item_idx + 1, or 0 if empty */
-  size_t cap;
-} RawNameTab;
-
-static int raw_nametab_build(RawNameTab *nt, const char *src, const RawCoreItem *items, size_t nitems) {
+LDRV_API int raw_nametab_build(RawNameTab *nt, const char *src, const RawCoreItem *items, size_t nitems) {
   size_t cap = 64u, i;
   while (cap < nitems * 2u + 16u) cap *= 2u;
   nt->slots = (size_t *)calloc(cap, sizeof(size_t));
@@ -8428,7 +8485,7 @@ static int raw_nametab_build(RawNameTab *nt, const char *src, const RawCoreItem 
   return 1;
 }
 
-static size_t raw_nametab_find(const RawNameTab *nt, const char *src, const RawCoreItem *items,
+LDRV_API size_t raw_nametab_find(const RawNameTab *nt, const char *src, const RawCoreItem *items,
                                const char *name, size_t len) {
   size_t mask = nt->cap - 1u;
   size_t pos = (size_t)raw_hash_slice(name, len) & mask;
@@ -8442,7 +8499,7 @@ static size_t raw_nametab_find(const RawNameTab *nt, const char *src, const RawC
 }
 
 /* Single-pass worker slice scanner: collects @refs and flags thread/call.ind/fn-addr. */
-static void raw_scan_item_refs(const char *src, size_t start, size_t end, int is_fn,
+LDRV_API void raw_scan_item_refs(const char *src, size_t start, size_t end, int is_fn,
                                const RawNameTab *nt, const RawCoreItem *items,
                                uint8_t *ref_item, int *saw_thread,
                                int *saw_call_ind, int *saw_fn_addr) {
@@ -8486,7 +8543,7 @@ static void raw_scan_item_refs(const char *src, size_t start, size_t end, int is
       if (ne > pos + 1u) {
         idx = raw_nametab_find(nt, src, items, src + pos, ne - pos);
         if (idx != SIZE_MAX) {
-          if (ref_item) ref_item[idx] = 1u;
+          if (ref_item && !ref_item[idx]) ref_item[idx] = 1u;
           if (items[idx].kind == 3) {
             if (!is_fn) {
               *saw_fn_addr = 1;
@@ -8512,6 +8569,71 @@ static void raw_scan_item_refs(const char *src, size_t start, size_t end, int is
     pos++;
   }
 }
+#endif
+#elif LEM_FAST_PART == 8
+#if defined(__unix__) || defined(__APPLE__)
+extern void exec_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
+                               const char *c_path, const char *o_path,
+                               int pure_native, int is_cold);
+extern pid_t spawn_compile_shard(const CoreBuildSpec *bs, const char *out_dir,
+                                 const char *c_path, const char *o_path,
+                                 int pure_native, int is_cold);
+extern int link_built_shards(const CoreBuildSpec *bs, const char *out_dir,
+                             size_t nshards, int pure_native);
+extern int compile_and_link_all_shards(const CoreBuildSpec *bs, const char *out_dir,
+                                       size_t nshards, int pure_native);
+extern int split_raw_core_items(const char *s, size_t n, RawCoreItem **out_items,
+                                size_t *out_count, size_t *out_nfns, size_t *out_nglobs,
+                                size_t *out_narch);
+extern void rawbuf_put(RawBuf *b, const char *p, size_t n);
+extern int raw_nametab_build(RawNameTab *nt, const char *src, const RawCoreItem *items, size_t nitems);
+extern size_t raw_nametab_find(const RawNameTab *nt, const char *src, const RawCoreItem *items,
+                               const char *name, size_t len);
+extern void raw_scan_item_refs(const char *src, size_t start, size_t end, int is_fn,
+                               const RawNameTab *nt, const RawCoreItem *items,
+                               uint8_t *ref_item, int *saw_thread,
+                               int *saw_call_ind, int *saw_fn_addr);
+#endif
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 4 */
+
+#if !defined(LEM_FAST_PART) || LEM_FAST_PART == 8
+#if defined(__unix__) || defined(__APPLE__)
+static int raw_fn_is_one_block_tiny(const char *src, const RawCoreItem *it) {
+  size_t len = it->end - it->open_brace, p = it->open_brace, end = it->end;
+  size_t nl = 0u, colons = 0u;
+  if (len > 160u) return 0;
+  while (p < end) {
+    char c = src[p++];
+    if (c == '\n') { if (++nl > 9u) return 0; }
+    else if (c == ':') { if (++colons > 1u) return 0; }
+    else if (c == ';' || c == '"') return 0;
+  }
+  return colons == 1u;
+}
+
+static int raw_fn_refs_all_in(const char *src, const RawCoreItem *it,
+                              const RawNameTab *nt, const RawCoreItem *items,
+                              const uint8_t *allowed) {
+  size_t p = it->open_brace, end = it->end;
+  while (p < end) {
+    if (src[p] == '@') {
+      size_t ne = p + 1u, idx;
+      while (ne < end) {
+        unsigned char c = (unsigned char)src[ne];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '.' || c == '\'' || c == '$') ne++;
+        else break;
+      }
+      if (ne == p + 1u) return 0;
+      idx = raw_nametab_find(nt, src, items, src + p, ne - p);
+      if (idx == SIZE_MAX || !allowed[idx]) return 0;
+      p = ne;
+    } else {
+      p++;
+    }
+  }
+  return 1;
+}
 
 static int compile_core_sharded_parallel(const char *in_core, const char *out_dir,
                                          size_t nshards, LemVal tcfg,
@@ -8526,7 +8648,7 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
   size_t main_item = SIZE_MAX;
   size_t nworkers;
   size_t *fn_shard = NULL, *glob_shard = NULL;
-  uint8_t *shard_cold = NULL;
+  uint8_t *shard_cold = NULL, *can_unstub = NULL;
   CoreShardItem *sitems = NULL;
   size_t *sloads = NULL;
   pid_t *pids = NULL;
@@ -8559,7 +8681,23 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
   fn_shard = (size_t *)calloc(nfns, sizeof(size_t));
   glob_shard = (size_t *)calloc(nglobs ? nglobs : 1u, sizeof(size_t));
   shard_cold = (uint8_t *)calloc(nshards, 1u);
-  if (!sitems || !sloads || !fn_shard || !glob_shard || !shard_cold) exit(2);
+  can_unstub = (uint8_t *)calloc(nitems ? nitems : 1u, 1u);
+  if (!sitems || !sloads || !fn_shard || !glob_shard || !shard_cold || !can_unstub) exit(2);
+
+  if (pure_native) {
+    size_t pass;
+    for (pass = 0u; pass < 3u; pass++) {
+      int chg = 0;
+      for (i = 0; i < nitems; i++) {
+        if (items[i].kind == 3 && !can_unstub[i] && raw_fn_is_one_block_tiny(src, &items[i]) &&
+            raw_fn_refs_all_in(src, &items[i], &ntab, items, can_unstub)) {
+          can_unstub[i] = 1u;
+          chg = 1;
+        }
+      }
+      if (!chg) break;
+    }
+  }
 
   /* Give shard 0 a small head load for rt.c, give huge globals (>32KB) dedicated shards,
      and optionally separate small hot functions (<= cold_threshold) from large cold functions. */
@@ -8579,7 +8717,7 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
       }
       qsort(gitems, nglobs, sizeof(CoreShardItem), cmp_core_shard_item_desc);
       for (i = 0; i < nglobs; i++) {
-        if (gitems[i].weight > 32768u && dedicated + 4u < nshards) dedicated++;
+        if (gitems[i].weight > 16384u && dedicated + 4u < nshards) dedicated++;
       }
     }
     if (use_tiered) {
@@ -8592,7 +8730,9 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
         }
       }
       if (hot_bytes > 0u && cold_bytes > 0u && avail >= 4u) {
-        size_t hw = hot_bytes + hot_bytes / 3u;
+        size_t pct = (bs->hot_weight_pct > 0u) ? bs->hot_weight_pct : 150u;
+        size_t hw = (hot_bytes * pct) / 100u;
+        if (hw < 1u) hw = 1u;
         nhot = (avail * hw + (hw + cold_bytes) / 2u) / (hw + cold_bytes);
         if (nhot < 1u) nhot = 1u;
         if (nhot >= avail) nhot = avail - 1u;
@@ -8606,7 +8746,7 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
     if (gitems) {
       size_t dpos = 0u;
       for (i = 0; i < nglobs; i++) {
-        if (gitems[i].weight > 32768u && dpos < dedicated) {
+        if (gitems[i].weight > 16384u && dpos < dedicated) {
           size_t ds = use_tiered ? (nhot + dpos) : (1u + dpos);
           dpos++;
           glob_shard[gitems[i].idx] = ds;
@@ -8672,7 +8812,7 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
         if (glob_shard[gitems[i].idx] == SIZE_MAX) {
           size_t best = gstart;
           for (s = gstart + 1u; s < nshards; s++) if (sloads[s] < sloads[best]) best = s;
-          sloads[best] += gitems[i].weight / 4u + 16u;
+          sloads[best] += gitems[i].weight + 64u;
           glob_shard[gitems[i].idx] = best;
         }
       }
@@ -8680,12 +8820,13 @@ static int compile_core_sharded_parallel(const char *in_core, const char *out_di
     }
   }
   free(sitems);
-  free(sloads);
 
 retry_mode:
   {
     uint64_t pw = lem_big_to_u64(lem_rec_get(tcfg, lem_intern_sym("ptr_width")).v.big);
     int retry_non_pure = 0, retry_seq = 0;
+    CoreShardItem *worder = NULL;
+    size_t wi;
     fail = 0;
     emit_shard_common_h(out_dir, pw, pure_native);
 
@@ -8693,12 +8834,20 @@ retry_mode:
     if (nworkers > 96u) nworkers = 96u;
     if (nworkers > nfns) nworkers = nfns;
     pids = (pid_t *)calloc(nworkers, sizeof(pid_t));
-    if (!pids) exit(2);
+    worder = (CoreShardItem *)malloc(nworkers * sizeof(CoreShardItem));
+    if (!pids || !worder) exit(2);
+    for (w = 0; w < nworkers; w++) {
+      worder[w].idx = w;
+      worder[w].weight = (w == 0u) ? SIZE_MAX : sloads[w];
+    }
+    if (nworkers > 2u) qsort(worder + 1u, nworkers - 1u, sizeof(CoreShardItem), cmp_core_shard_item_desc);
 
     fflush(stdout);
     fflush(stderr);
-    for (w = 0; w < nworkers; w++) {
-      pid_t pid = fork();
+    for (wi = 0; wi < nworkers; wi++) {
+      pid_t pid;
+      w = worder[wi].idx;
+      pid = fork();
       if (pid < 0) {
         fail = 1;
         break;
@@ -8732,6 +8881,23 @@ retry_mode:
                                ref_item, &saw_thread, &saw_ci, &saw_fa);
           }
         }
+        /* Transitive ref closure only over pre-verified closed 1-block leaf candidates. */
+        if (pure_native && ref_item) {
+          size_t hop;
+          for (hop = 0u; hop < 3u; hop++) {
+            int any_new = 0;
+            for (i = 0; i < nitems; i++) {
+              const RawCoreItem *it = &items[i];
+              if (can_unstub[i] && ref_item[i] == 1u && !smask[fn_shard[it->fn_idx]]) {
+                ref_item[i] = 2u;
+                any_new = 1;
+                raw_scan_item_refs(src, it->open_brace, it->end, 1, &ntab, items,
+                                   ref_item, &saw_thread, &saw_ci, &saw_fa);
+              }
+            }
+            if (!any_new) break;
+          }
+        }
         if (saw_thread) { free(ref_item); free(smask); _exit(43); }
         if (pure_native && (saw_ci || saw_fa)) { free(ref_item); free(smask); _exit(42); }
         if (!pure_native && saw_ci && !has_call_ind) { free(ref_item); free(smask); _exit(44); }
@@ -8761,8 +8927,13 @@ retry_mode:
               rawbuf_put(&sub, "\n", 1u);
               sub_fn_shard[sub_nf++] = fn_shard[it->fn_idx];
             } else if (!do_filter || ref_item[i]) {
-              rawbuf_put(&sub, src + it->start, it->open_brace - it->start);
-              rawbuf_put(&sub, "{\nentry:\n  trap\n}\n", 18u);
+              if (pure_native && can_unstub[i]) {
+                rawbuf_put(&sub, src + it->start, it->end - it->start);
+                rawbuf_put(&sub, "\n", 1u);
+              } else {
+                rawbuf_put(&sub, src + it->start, it->open_brace - it->start);
+                rawbuf_put(&sub, "{\nentry:\n  trap\n}\n", 18u);
+              }
               sub_fn_shard[sub_nf++] = fn_shard[it->fn_idx];
             }
           }
@@ -8836,9 +9007,10 @@ retry_mode:
       else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) fail = 1;
     }
     free(pids);
+    free(worder);
     pids = NULL;
     if (retry_seq) {
-      free(fn_shard); free(glob_shard); free(shard_cold);
+      free(fn_shard); free(glob_shard); free(shard_cold); free(can_unstub); free(sloads);
       goto seq_fallback;
     }
     if (retry_non_pure) {
@@ -8847,6 +9019,8 @@ retry_mode:
     }
   }
 
+  free(can_unstub);
+  free(sloads);
   free(ntab.slots);
   free(fn_shard);
   free(glob_shard);
@@ -9470,6 +9644,8 @@ int main(int argc, char **argv) {
       bspec.cold_cflags = argv[++i];
     } else if (strcmp(argv[i], "--cold-threshold") == 0 && i + 1 < argc) {
       bspec.cold_threshold = (size_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--hot-weight") == 0 && i + 1 < argc) {
+      bspec.hot_weight_pct = (size_t)strtoul(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--ldflags") == 0 && i + 1 < argc) {
       bspec.ldflags = argv[++i];
     } else if (strcmp(argv[i], "--extra-objs") == 0 && i + 1 < argc) {
@@ -9557,4 +9733,4 @@ int main(int argc, char **argv) {
     }
   }
 }
-#endif /* !LEM_FAST_PART || LEM_FAST_PART == 4 */
+#endif /* !LEM_FAST_PART || LEM_FAST_PART == 8 */
