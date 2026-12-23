@@ -1,0 +1,4248 @@
+; Local content-addressed codebase store daemon (`lemmyd`):
+; - AF_UNIX framed RPC server (.lemmy/lemmyd.sock, --store, --socket, --foreground, --once)
+; - Exact §8.2 `goals <file>:<line>:<col> [--json]` proof-goal & hole inspector
+; - Exact §8.2 / §5.4–§5.5 `status --evidence` transitive evidence & LMEV v1 auditor
+; - Full RPC handlers: ping, init, ingest, sync, commit (atomic, renames, anchors,
+;   notes, evidence, conflicts, buildable forks), checkout (--all, --fork, names -o dir),
+;   resolve (--resolves F), merge (semantic 3-way with CommitView + InstanceEnv),
+;   diff, status, reexpand, fmt, docs ack, goals, forks, log, shutdown.
+; Strictly Bootstrap-Lemmy (zero user-defined form declarations).
+; Expects ir, evidence, kernel, ast, lex, io, parse, forms, check, prover, store, ipc, vcs included prior.
+
+; ============================================================================
+; 1. Daemon Configuration & Argument Parser
+; ============================================================================
+
+type DaemonConfig {
+  root       : String
+  sock_path  : String
+  pid_path   : String
+  lock_path  : String
+  foreground : Bool
+  once       : Bool
+}
+
+def daemon_is_safe_id(s : String) → Bool {
+  let bs = String.toBytes(s)
+  if bs.length == 0 ∨ bs.length > 128 {
+    return false
+  }
+  for b in bs {
+    let ok = lex_is_ascii_alnum(b) ∨ b == 45 ∨ b == 95
+    if ¬ok {
+      return false
+    }
+  }
+  true
+}
+
+; Relocate `/dev/null` onto fds 0, 1, 2 without leaving `FD_CLOEXEC` on any of them,
+; even if the caller launched us with some or all of fds 0, 1, 2 already closed.
+def daemon_redirect_stdio_devnull() → Unit {
+  var fillers : List[Int] = []
+  var fd_in : Int = 0 - 1
+  for _ in 0 .. 4 {
+    if fd_in ≤ 2 {
+      let fd = fd_open_raw("/dev/null", 0, 0)
+      if fd < 0 {
+        return ()
+      }
+      if fd > 2 {
+        fd_in = fd
+      } else {
+        fillers = fillers ++ [fd]
+      }
+    }
+  }
+  if fd_in > 2 {
+    let _ = sys_dup2(fd_in, 0)
+    let _ = fd_close(fd_in)
+  }
+  var fd_out : Int = 0 - 1
+  for _ in 0 .. 4 {
+    if fd_out ≤ 2 {
+      let fd = fd_open_raw("/dev/null", 1, 0)
+      if fd < 0 {
+        return ()
+      }
+      if fd > 2 {
+        fd_out = fd
+      } else {
+        fillers = fillers ++ [fd]
+      }
+    }
+  }
+  if fd_out > 2 {
+    let _ = sys_dup2(fd_out, 1)
+    let _ = sys_dup2(fd_out, 2)
+    let _ = fd_close(fd_out)
+  }
+  ; Note: fillers were all in {0, 1, 2} and have been atomically replaced by dup2 above.
+  ()
+}
+
+def daemon_resolve_store_root(store_arg : String) → String {
+  let norm = io_normalize_path(store_arg)
+  if norm == "" ∨ norm == "." {
+    return "."
+  }
+  if norm == ".lemmy/store" ∨ norm == ".lemmy" {
+    return "."
+  }
+  if vcs_has_suffix(norm, "/.lemmy/store") {
+    let bs = String.toBytes(norm)
+    let cut = bs.length - 13
+    if cut == 0 then "/" else String.fromBytes(bs.slice(0, cut))
+  } else if vcs_has_suffix(norm, "/.lemmy") {
+    let bs = String.toBytes(norm)
+    let cut = bs.length - 7
+    if cut == 0 then "/" else String.fromBytes(bs.slice(0, cut))
+  } else {
+    norm
+  }
+}
+
+def daemon_canon_root(r : String) → String {
+  let resolved = daemon_resolve_store_root(r)
+  let bs = String.toBytes(resolved)
+  if bs.length > 0 ∧ bs[0] == 47 {
+    return resolved
+  }
+  let cw = fs_getcwd()
+  if cw == "" {
+    return resolved
+  }
+  io_join_path(cw, resolved)
+}
+
+def daemon_default_config(root : String) → DaemonConfig {
+  let r = daemon_resolve_store_root(root)
+  let lemmy_dir = io_join_path(r, ".lemmy")
+  DaemonConfig {
+    root       := r,
+    sock_path  := io_join_path(lemmy_dir, "lemmyd.sock"),
+    pid_path   := io_join_path(lemmy_dir, "lemmyd.pid"),
+    lock_path  := io_join_path(lemmy_dir, "lemmyd.lock"),
+    foreground := false,
+    once       := false
+  }
+}
+
+def daemon_with_socket(cfg : DaemonConfig, sp : String) → DaemonConfig {
+  let norm_sp = io_normalize_path(sp)
+  let def_sp = io_join_path(io_join_path(cfg.root, ".lemmy"), "lemmyd.sock")
+  if norm_sp == def_sp {
+    { cfg with sock_path := norm_sp }
+  } else {
+    { cfg with
+      sock_path := norm_sp,
+      pid_path  := norm_sp ++ ".pid",
+      lock_path := norm_sp ++ ".lock"
+    }
+  }
+}
+
+def daemon_parse_args(args : List[String]) → Result[DaemonConfig, String] {
+  var root_arg = "."
+  var sock_opt : Option[String] = none
+  var fg = false
+  var once = false
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if a == "--store" {
+        if i + 1 ≥ args.length {
+          return Result.Err("missing argument after --store")
+        }
+        root_arg = args[i + 1]
+        i = i + 2
+      } else if a == "--socket" {
+        if i + 1 ≥ args.length {
+          return Result.Err("missing argument after --socket")
+        }
+        sock_opt = some(args[i + 1])
+        i = i + 2
+      } else if a == "--foreground" ∨ a == "-f" {
+        fg = true
+        i = i + 1
+      } else if a == "--once" {
+        once = true
+        i = i + 1
+      } else {
+        match io_strip_prefix(a, "--store=") {
+          some(v) ⇒ {
+            root_arg = v
+            i = i + 1
+          }
+          none ⇒ match io_strip_prefix(a, "--socket=") {
+            some(v) ⇒ {
+              sock_opt = some(v)
+              i = i + 1
+            }
+            none ⇒ return Result.Err("unknown lemmyd flag: " ++ a)
+          }
+        }
+      }
+    }
+  }
+  if ¬vcs_is_safe_fs_path(root_arg) {
+    return Result.Err("invalid --store path")
+  }
+  var cfg = daemon_default_config(root_arg)
+  cfg = { cfg with foreground := fg, once := once }
+  match sock_opt {
+    some(sp) ⇒ {
+      cfg = daemon_with_socket(cfg, sp)
+    }
+    none ⇒ ()
+  }
+  match ipc_validate_unix_sock_path(cfg.sock_path) {
+    Result.Err(msg) ⇒ return Result.Err("invalid socket path: " ++ msg)
+    Result.Ok(_)    ⇒ ()
+  }
+  Result.Ok(cfg)
+}
+
+; ============================================================================
+; 2. JSON Escaping & Formatting Helpers
+; ============================================================================
+
+def daemon_json_escape(s : String) → String {
+  let bs = String.toBytes(s)
+  var out : List[Nat] = [34]
+  for b in bs {
+    if b == 34 {
+      out = out ++ [92, 34]
+    } else if b == 92 {
+      out = out ++ [92, 92]
+    } else if b == 8 {
+      out = out ++ [92, 98]
+    } else if b == 12 {
+      out = out ++ [92, 102]
+    } else if b == 10 {
+      out = out ++ [92, 110]
+    } else if b == 13 {
+      out = out ++ [92, 114]
+    } else if b == 9 {
+      out = out ++ [92, 116]
+    } else if b < 32 {
+      let hi = ev_hex_char(b / 16)
+      let lo = ev_hex_char(b mod 16)
+      out = out ++ [92, 117, 48, 48, hi, lo]
+    } else {
+      out = out ++ [b]
+    }
+  }
+  out = out ++ [34]
+  String.fromBytes(out)
+}
+
+def daemon_kind_str(k : DeclKind) → String {
+  match k {
+    DeclKind.Demand     ⇒ "demand"
+    DeclKind.Def        ⇒ "def"
+    DeclKind.Instance   ⇒ "instance"
+    DeclKind.Proof      ⇒ "proof"
+    DeclKind.DemandProp ⇒ "demand_prop"
+    DeclKind.FormUse    ⇒ "form_use"
+  }
+}
+
+def daemon_format_conflict_key(ck : ConflictKey) → String {
+  match ck {
+    ConflictKey.Named(k, s)     ⇒ daemon_kind_str(k) ++ ":" ++ Symbol.toString(s)
+    ConflictKey.Anon(f, ord, k) ⇒ daemon_kind_str(k) ++ ":" ++ f ++ "#" ++ ast_nat_to_string(ord)
+  }
+}
+
+def daemon_format_merge_report(rep : MergeReport, fork_id_opt : Option[String]) → String {
+  var lines : List[String] = []
+  match rep.blocked {
+    some(MergeBlock.BadAncestry) ⇒ {
+      lines = lines ++ ["blocked: BadAncestry (duplicate or unknown instance origin)"]
+    }
+    some(MergeBlock.ImportCycle) ⇒ {
+      lines = lines ++ ["blocked: ImportCycle (combined scope imports form a cycle)"]
+    }
+    some(_) ⇒ {
+      lines = lines ++ ["blocked: BadLocation (duplicate or invalid manifest slot location)"]
+    }
+    none ⇒ ()
+  }
+  if rep.conflicts.written.length > 0 {
+    let ks = rep.conflicts.written.map(daemon_format_conflict_key)
+    lines = lines ++ ["written conflicts (" ++ ast_nat_to_string(ks.length) ++ "): " ++ ast_str_join(ks, ", ")]
+  }
+  if rep.conflicts.read.length > 0 {
+    let ks = rep.conflicts.read.map(daemon_format_conflict_key)
+    lines = lines ++ ["read conflicts (" ++ ast_nat_to_string(ks.length) ++ "): " ++ ast_str_join(ks, ", ")]
+  }
+  if rep.conflicts.affected.length > 0 {
+    let ks = rep.conflicts.affected.map(daemon_format_conflict_key)
+    lines = lines ++ ["affected conflicts (" ++ ast_nat_to_string(ks.length) ++ "): " ++ ast_str_join(ks, ", ")]
+  }
+  if rep.overlaps.length > 0 {
+    lines = lines ++ ["overlapping instances (" ++ ast_nat_to_string(rep.overlaps.length) ++ "):"]
+    for pair in rep.overlaps {
+      let a = pair.1
+      let b = pair.2
+      lines = lines ++ [
+        "  overlap: " ++ daemon_format_conflict_key(a.decl.key) ++ " at " ++ a.file ++ ":" ++ ast_nat_to_string(a.ord) ++
+        " <-> " ++ daemon_format_conflict_key(b.decl.key) ++ " at " ++ b.file ++ ":" ++ ast_nat_to_string(b.ord)
+      ]
+    }
+  }
+  match fork_id_opt {
+    some(fid) ⇒ {
+      lines = lines ++ [
+        "saved buildable fork: " ++ fid,
+        "  inspect: lemmy checkout --fork " ++ fid,
+        "  resolve: lemmy commit --resolves " ++ fid
+      ]
+    }
+    none ⇒ ()
+  }
+  ast_str_join(lines, "\n") ++ (if lines.length > 0 then "\n" else "")
+}
+
+; ============================================================================
+; 3. Exact §8.2 `lemmy goals <file>:<line>:<col> [--json]` Inspector
+; ============================================================================
+
+type GoalCtxItem {
+  name   : String
+  ty_str : String
+}
+
+type GoalHypItem {
+  name     : String
+  prop_str : String
+}
+
+type GoalLinItem {
+  name    : String
+  res_str : String
+}
+
+type GoalEntry {
+  id     : String
+  label  : Option[String]
+  ctx    : List[GoalCtxItem]
+  hyps   : List[GoalHypItem]
+  lin    : List[GoalLinItem]
+  target : String
+}
+
+type GoalLiveState {
+  ctx        : List[GoalCtxItem]
+  hyps       : List[GoalHypItem]
+  named_hyps : List[(String × AstTerm)]
+  raw_hyps   : List[AstTerm]
+  raw_ctx    : List[(String × AstTerm)]
+  lin        : List[GoalLinItem]
+  target     : AstTerm
+}
+
+type GoalHoleRec {
+  start_off : Nat
+  end_off   : Nat
+  entry     : GoalEntry
+}
+
+type GoalScopeRec {
+  start_off   : Nat
+  end_off     : Nat
+  depth       : Nat
+  is_braced   : Bool
+  entry_goals : List[GoalEntry]
+  step_snaps  : List[(Nat × List[GoalEntry])]
+}
+
+type GoalCollector {
+  file_path : String
+  src_bytes : List[Nat]
+  raw_toks  : List[LexTok]
+  env       : PrvEnv
+  holes     : List[GoalHoleRec]
+  scopes    : List[GoalScopeRec]
+  next_id   : Nat
+}
+
+def goals_parse_coord(spec : String) → Option[(String × Nat × Nat)] {
+  let bs = String.toBytes(spec)
+  var last_col : Option[Nat] = none
+  var prev_col : Option[Nat] = none
+  for i in 0 .. bs.length {
+    if bs[i] == 58 {
+      prev_col = last_col
+      last_col = some(i)
+    }
+  }
+  match (prev_col, last_col) {
+    (some(c1), some(c2)) ⇒ {
+      if c1 == 0 ∨ c2 ≤ c1 + 1 ∨ c2 + 1 ≥ bs.length {
+        return none
+      }
+      let f = String.fromBytes(bs.slice(0, c1))
+      let ls = String.fromBytes(bs.slice(c1 + 1, c2))
+      let cs = String.fromBytes(bs.slice(c2 + 1, bs.length))
+      match (ast_parse_nat_raw(ls), ast_parse_nat_raw(cs)) {
+        (some(ln), some(col)) ⇒ some((f, ln, col))
+        _ ⇒ none
+      }
+    }
+    _ ⇒ none
+  }
+}
+
+def goals_build_line_starts(bs : List[Nat]) → List[Nat] {
+  var starts : List[Nat] = [0]
+  for i in 0 .. bs.length {
+    if bs[i] == 10 {
+      starts = starts ++ [i + 1]
+    }
+  }
+  starts
+}
+
+def goals_offset_to_lc(line_starts : List[Nat], off : Nat) → (Nat × Nat) {
+  let n = line_starts.length
+  if n == 0 {
+    return (1, 1)
+  }
+  var lo : Nat = 0
+  var hi : Nat = n - 1
+  for _ in 0 .. 32 {
+    if lo < hi {
+      let mid = (lo + hi + 1) / 2
+      if line_starts[mid] ≤ off {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+  }
+  let s = line_starts[lo]
+  (lo + 1, (if off ≥ s then off - s else 0) + 1)
+}
+
+def goals_lc_lt(a : (Nat × Nat), b : (Nat × Nat)) → Bool {
+  a.1 < b.1 ∨ (a.1 == b.1 ∧ a.2 < b.2)
+}
+
+def goals_lc_le(a : (Nat × Nat), b : (Nat × Nat)) → Bool {
+  a.1 < b.1 ∨ (a.1 == b.1 ∧ a.2 ≤ b.2)
+}
+
+def goals_lc_in_half_open(pos : (Nat × Nat), s : (Nat × Nat), e : (Nat × Nat)) → Bool {
+  goals_lc_le(s, pos) ∧ goals_lc_lt(pos, e)
+}
+
+; Snap 1-based UTF-8 byte column back to codepoint lead byte (if mid-codepoint).
+; Returns (in_range, snapped_col, byte_off).
+def goals_snap_pos(
+  bs          : List[Nat],
+  line_starts : List[Nat],
+  req_line    : Nat,
+  req_col     : Nat
+) → (Bool × Nat × Nat) {
+  let nlines = line_starts.length
+  if req_line == 0 ∨ req_line > nlines ∨ req_col == 0 {
+    return (false, req_col, 0)
+  }
+  let s = line_starts[req_line - 1]
+  let next_s = if req_line < nlines then line_starts[req_line] else bs.length
+  let line_end = if req_line < nlines ∧ next_s > s ∧ bs[next_s - 1] == 10 then next_s - 1 else next_s
+  let line_len = if line_end ≥ s then line_end - s else 0
+  if req_col > line_len + 1 {
+    return (false, req_col, line_end)
+  }
+  if req_col == line_len + 1 {
+    return (true, req_col, line_end)
+  }
+  var off = s + (req_col - 1)
+  for _ in 0 .. 4 {
+    if off > s ∧ off < bs.length ∧ bs[off] ≥ 128 ∧ bs[off] ≤ 191 {
+      off = off - 1
+    }
+  }
+  let snapped_col = (off - s) + 1
+  (true, snapped_col, off)
+}
+
+def goals_fmt_term(t : AstTerm, fuel : Nat) → String
+  decreases fuel
+{
+  if fuel == 0 {
+    return "..."
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _)    ⇒ n
+    AstTerm.Path(ps, _)    ⇒ ast_str_join(ps, ".")
+    AstTerm.Ssa(n, _)      ⇒ n
+    AstTerm.Sym(n, _)      ⇒ n
+    AstTerm.Meta(n, _)     ⇒ n
+    AstTerm.SymLit(n, _)   ⇒ n
+    AstTerm.IntLit(r, _)   ⇒ r
+    AstTerm.FloatLit(r, _) ⇒ r
+    AstTerm.StrLit(s, _)   ⇒ daemon_json_escape(s)
+    AstTerm.BoolLit(b, _)  ⇒ if b then "true" else "false"
+    AstTerm.Null(_)        ⇒ "null"
+    AstTerm.Zero(_)        ⇒ "zero"
+    AstTerm.Emp(_)         ⇒ "emp"
+    AstTerm.Top(_)         ⇒ "⊤"
+    AstTerm.EmptySet(_)    ⇒ "∅"
+    AstTerm.Wild(_)        ⇒ "_"
+    AstTerm.Hole(_)        ⇒ "?"
+    AstTerm.Unary(op, x, _) ⇒ op ++ goals_fmt_term(x, f1)
+    AstTerm.Binary(op, a, b, _) ⇒ goals_fmt_term(a, f1) ++ " " ++ op ++ " " ++ goals_fmt_term(b, f1)
+    AstTerm.Ternary(c, a, b, _) ⇒ goals_fmt_term(c, f1) ++ " ? " ++ goals_fmt_term(a, f1) ++ " : " ++ goals_fmt_term(b, f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒
+      "if " ++ goals_fmt_term(c, f1) ++ " then " ++ goals_fmt_term(a, f1) ++ " else " ++ goals_fmt_term(b, f1)
+    AstTerm.FieldProj(b, fld, _) ⇒ goals_fmt_term(b, f1) ++ "." ++ fld
+    AstTerm.Call(c, args, _) ⇒
+      goals_fmt_term(c, f1) ++ "(" ++ ast_str_join(args.map(fun (a : AstArg) ⇒ goals_fmt_term(a.expr, f1)), ", ") ++ ")"
+    AstTerm.Index(b, args, _) ⇒
+      goals_fmt_term(b, f1) ++ "[" ++ ast_str_join(args.map(fun (x : AstTerm) ⇒ goals_fmt_term(x, f1)), ", ") ++ "]"
+    AstTerm.Jux(a, b, _) ⇒ goals_fmt_term(a, f1) ++ " " ++ goals_fmt_term(b, f1)
+    AstTerm.PureRes(p, _) ⇒ "⌜" ++ goals_fmt_term(p, f1) ++ "⌝"
+    AstTerm.Denote(ty, _) ⇒ "⟦" ++ goals_fmt_term(ty, f1) ++ "⟧"
+    AstTerm.AtView(v, r, _) ⇒ "@" ++ goals_fmt_term(v, f1) ++ " " ++ goals_fmt_term(r, f1)
+    AstTerm.PointsTo(k, p, fracs, ty, v, sl, _) ⇒ {
+      let ks = match k { AstPointsToKind.Plain ⇒ "↦", AstPointsToKind.Atomic ⇒ "↦ₐ", AstPointsToKind.Frozen ⇒ "↦□" }
+      let fs = if fracs.length == 0 then "" else "{" ++ ast_str_join(fracs.map(fun (x : AstTerm) ⇒ goals_fmt_term(x, f1)), ", ") ++ "}"
+      let ts = if sl then "[" ++ goals_fmt_term(ty, f1) ++ "]" else goals_fmt_term(ty, f1)
+      goals_fmt_term(p, f1) ++ " " ++ ks ++ fs ++ " " ++ ts ++ " " ++ goals_fmt_term(v, f1)
+    }
+    AstTerm.Tuple(es, _) ⇒ "(" ++ ast_str_join(es.map(fun (x : AstTerm) ⇒ goals_fmt_term(x, f1)), ", ") ++ ")"
+    AstTerm.ListLit(es, _) ⇒ "[" ++ ast_str_join(es.map(fun (x : AstTerm) ⇒ goals_fmt_term(x, f1)), ", ") ++ "]"
+    AstTerm.Refinement(b, ty, pr, _) ⇒ "{" ++ b ++ " : " ++ goals_fmt_term(ty, f1) ++ " | " ++ goals_fmt_term(pr, f1) ++ "}"
+    AstTerm.Quant(is_fa, bs, body, _) ⇒ {
+      let q = if is_fa then "∀ " else "∃ "
+      var bstrs : List[String] = []
+      for b in bs {
+        match b {
+          AstQuantBinder.Typed(nm, some(ty), _) ⇒ { bstrs = bstrs ++ ["(" ++ nm ++ " : " ++ goals_fmt_term(ty, f1) ++ ")"] }
+          AstQuantBinder.Typed(nm, none, _)     ⇒ { bstrs = bstrs ++ [nm] }
+          AstQuantBinder.Group(ps, _) ⇒ {
+            for p in ps {
+              bstrs = bstrs ++ ["(" ++ p.name ++ " : " ++ goals_fmt_term(p.ty, f1) ++ ")"]
+            }
+          }
+          AstQuantBinder.Mem(_, dom, _) ⇒ { bstrs = bstrs ++ ["∈ " ++ goals_fmt_term(dom, f1)] }
+        }
+      }
+      q ++ ast_str_join(bstrs, " ") ++ ", " ++ goals_fmt_term(body, f1)
+    }
+    AstTerm.FunExpr(ps, body, _) ⇒ {
+      let pss = ps.map(fun (pr : (String × Option[AstTerm])) ⇒
+        match pr.2 { some(ty) ⇒ pr.1 ++ " : " ++ goals_fmt_term(ty, f1), none ⇒ pr.1 })
+      "fun (" ++ ast_str_join(pss, ", ") ++ ") ⇒ " ++ goals_fmt_term(body, f1)
+    }
+    _ ⇒ prv_term_key(t, 12)
+  }
+}
+
+def goals_snapshot_one(g : GoalLiveState, lbl : Option[String], id_str : String) → GoalEntry {
+  GoalEntry {
+    id     := id_str,
+    label  := lbl,
+    ctx    := g.ctx,
+    hyps   := g.hyps,
+    lin    := g.lin,
+    target := goals_fmt_term(g.target, 20)
+  }
+}
+
+def goals_snapshot_list(gs : List[GoalLiveState]) → List[GoalEntry] {
+  var out : List[GoalEntry] = []
+  for i in 0 .. gs.length {
+    out = out ++ [goals_snapshot_one(gs[i], none, "g" ++ ast_nat_to_string(i))]
+  }
+  out
+}
+
+def goals_ast_tactic_span(tac : AstTactic) → Span {
+  match tac {
+    AstTactic.Simp(_, sp)          ⇒ sp
+    AstTactic.Omega(sp)            ⇒ sp
+    AstTactic.BvDecide(sp)         ⇒ sp
+    AstTactic.Frame(sp)            ⇒ sp
+    AstTactic.Intro(_, sp)         ⇒ sp
+    AstTactic.Cases(_, _, sp)      ⇒ sp
+    AstTactic.Induction(_, _, sp)  ⇒ sp
+    AstTactic.Use(_, sp)           ⇒ sp
+    AstTactic.Have(_, _, _, sp)    ⇒ sp
+    AstTactic.Calc(_, sp)          ⇒ sp
+    AstTactic.ApplySpec(_, sp)     ⇒ sp
+    AstTactic.Exact(_, sp)         ⇒ sp
+    AstTactic.SorryTac(_, sp)      ⇒ sp
+    AstTactic.CustomForm(_, _, _, sp) ⇒ sp
+    AstTactic.StmtTac(st)          ⇒ ast_stmt_span(st)
+  }
+}
+
+def goals_meta_label(raw_meta : String) → Option[String] {
+  let stripped = match io_strip_prefix(raw_meta, "?") {
+    some(r) ⇒ r
+    none    ⇒ raw_meta
+  }
+  if stripped == "" ∨ stripped == "_" then none else some(stripped)
+}
+
+def goals_record_hole(
+  mut col : GoalCollector,
+  sp      : Span,
+  lbl     : Option[String],
+  g       : GoalLiveState,
+  target  : AstTerm
+) → GoalLiveState {
+  let h_state = { g with target := target }
+  if sp.file ≠ "" ∧ sp.file ≠ col.file_path {
+    return h_state
+  }
+  let id_s = "g" ++ ast_nat_to_string(col.next_id)
+  col.next_id = col.next_id + 1
+  let ent = GoalEntry {
+    id     := id_s,
+    label  := lbl,
+    ctx    := g.ctx,
+    hyps   := g.hyps,
+    lin    := g.lin,
+    target := goals_fmt_term(target, 20)
+  }
+  col.holes = col.holes ++ [GoalHoleRec {
+    start_off := sp.start,
+    end_off   := sp.end_pos,
+    entry     := ent
+  }]
+  h_state
+}
+
+def goals_unapply_term(tm : AstTerm, fuel : Nat) → (String × AstTerm × List[AstTerm])
+  decreases fuel
+{
+  if fuel == 0 {
+    return (goals_fmt_term(tm, 8), tm, [])
+  }
+  match tm {
+    AstTerm.Jux(f, a, _) ⇒ {
+      let (hn, ht, prev) = goals_unapply_term(f, fuel - 1)
+      (hn, ht, prev ++ [a])
+    }
+    AstTerm.Call(c, args, _) ⇒ {
+      let (hn, ht, prev) = goals_unapply_term(c, fuel - 1)
+      (hn, ht, prev ++ args.map(fun (a : AstArg) ⇒ a.expr))
+    }
+    _ ⇒ (goals_fmt_term(tm, 8), tm, [])
+  }
+}
+
+def goals_peel_quant_or_arrow(g : GoalLiveState, nm : String, sp : Span) → Option[GoalLiveState] {
+  match g.target {
+    AstTerm.Quant(true, bs, body, _) ⇒ {
+      if bs.length == 0 { return none }
+      let (orig_nm, bty, rem_bs) = match bs[0] {
+        AstQuantBinder.Typed(n, some(t), _) ⇒ (n, t, bs.slice(1, bs.length))
+        AstQuantBinder.Typed(n, none, bsp)  ⇒ (n, AstTerm.Ident("Any", bsp), bs.slice(1, bs.length))
+        AstQuantBinder.Group(ps, gsp) ⇒
+          if ps.length > 1 then (ps[0].name, ps[0].ty, [AstQuantBinder.Group(ps.slice(1, ps.length), gsp)] ++ bs.slice(1, bs.length))
+          else if ps.length == 1 then (ps[0].name, ps[0].ty, bs.slice(1, bs.length))
+          else ("_", AstTerm.Ident("Any", sp), bs.slice(1, bs.length))
+        _ ⇒ ("_", AstTerm.Ident("Any", sp), bs.slice(1, bs.length))
+      }
+      let new_raw_ctx = g.raw_ctx ++ [(nm, bty)]
+      let is_p = prv_is_prop_like_term(bty, new_raw_ctx)
+      let new_ctx = if is_p then g.ctx else g.ctx ++ [GoalCtxItem { name := nm, ty_str := goals_fmt_term(bty, 16) }]
+      let new_hyps = if is_p then g.hyps ++ [GoalHypItem { name := nm, prop_str := goals_fmt_term(bty, 16) }] else g.hyps
+      let new_nh = if is_p then prv_nh_insert(g.named_hyps, nm, bty) else g.named_hyps
+      let new_rh = if is_p then g.raw_hyps ++ [bty] else g.raw_hyps
+      let rest_body = if orig_nm ≠ nm then
+        prv_subst_term(body, Map.insert(Map.empty[String, AstTerm], orig_nm, AstTerm.Ident(nm, sp)), 16)
+        else body
+      let next_tgt = if rem_bs.length == 0 then rest_body else AstTerm.Quant(true, rem_bs, rest_body, sp)
+      some(GoalLiveState {
+        ctx := new_ctx, hyps := new_hyps, named_hyps := new_nh,
+        raw_hyps := new_rh, raw_ctx := new_raw_ctx, lin := g.lin, target := next_tgt
+      })
+    }
+    AstTerm.Binary("→", prem, concl, _) ⇒ {
+      some(GoalLiveState {
+        ctx := g.ctx,
+        hyps := g.hyps ++ [GoalHypItem { name := nm, prop_str := goals_fmt_term(prem, 16) }],
+        named_hyps := prv_nh_insert(g.named_hyps, nm, prem),
+        raw_hyps := g.raw_hyps ++ [prem],
+        raw_ctx := g.raw_ctx,
+        lin := g.lin,
+        target := concl
+      })
+    }
+    AstTerm.Unary(op, inner, usp) ⇒ {
+      if op == "¬" ∨ op == "!" {
+        some(GoalLiveState {
+          ctx := g.ctx,
+          hyps := g.hyps ++ [GoalHypItem { name := nm, prop_str := goals_fmt_term(inner, 16) }],
+          named_hyps := prv_nh_insert(g.named_hyps, nm, inner),
+          raw_hyps := g.raw_hyps ++ [inner],
+          raw_ctx := g.raw_ctx,
+          lin := g.lin,
+          target := AstTerm.Ident("False", usp)
+        })
+      } else none
+    }
+    _ ⇒ none
+  }
+}
+
+; Collect every authoring hole inside proof term `tm`, decomposing expected target
+; structurally for And.intro / Or.inl / Or.inr / Iff.intro / Exists.intro / Eq.symm /
+; False.elim / fun / known theorems & defs. Returns the list of collected hole goals.
+def goals_collect_term_holes(
+  mut col : GoalCollector,
+  g       : GoalLiveState,
+  exp_tgt : AstTerm,
+  tm      : AstTerm,
+  fuel    : Nat
+) → List[GoalLiveState]
+  decreases fuel
+{
+  if fuel == 0 {
+    return []
+  }
+  let f1 = fuel - 1
+  match tm {
+    AstTerm.Hole(sp) ⇒ {
+      let hs = goals_record_hole(mut col, sp, none, g, exp_tgt)
+      return [hs]
+    }
+    AstTerm.Meta(nm, sp) ⇒ {
+      let hs = goals_record_hole(mut col, sp, goals_meta_label(nm), g, exp_tgt)
+      return [hs]
+    }
+    AstTerm.FunExpr(params, body, sp) ⇒ {
+      var cur_g = { g with target := exp_tgt }
+      for p in params {
+        match goals_peel_quant_or_arrow(cur_g, p.1, sp) {
+          some(ng) ⇒ { cur_g = ng }
+          none     ⇒ ()
+        }
+      }
+      return goals_collect_term_holes(mut col, cur_g, cur_g.target, body, f1)
+    }
+    AstTerm.Jux(_, _, _) | AstTerm.Call(_, _, _) ⇒ {
+      let (head_nm, head_tm, args) = goals_unapply_term(tm, 24)
+      var found : List[GoalLiveState] = []
+      if head_nm == "And.intro" ∧ args.length == 2 {
+        match exp_tgt {
+          AstTerm.Binary("∧", p, q, _) ⇒ {
+            let ha = goals_collect_term_holes(mut col, g, p, args[0], f1)
+            let hb = goals_collect_term_holes(mut col, g, q, args[1], f1)
+            return ha ++ hb
+          }
+          _ ⇒ ()
+        }
+      }
+      if head_nm == "Iff.intro" ∧ args.length == 2 {
+        match exp_tgt {
+          AstTerm.Binary("↔", p, q, sp) ⇒ {
+            let ha = goals_collect_term_holes(mut col, g, AstTerm.Binary("→", p, q, sp), args[0], f1)
+            let hb = goals_collect_term_holes(mut col, g, AstTerm.Binary("→", q, p, sp), args[1], f1)
+            return ha ++ hb
+          }
+          _ ⇒ ()
+        }
+      }
+      if head_nm == "Or.inl" ∧ args.length == 1 {
+        match exp_tgt {
+          AstTerm.Binary("∨", p, _, _) ⇒ {
+            return goals_collect_term_holes(mut col, g, p, args[0], f1)
+          }
+          _ ⇒ ()
+        }
+      }
+      if head_nm == "Or.inr" ∧ args.length == 1 {
+        match exp_tgt {
+          AstTerm.Binary("∨", _, q, _) ⇒ {
+            return goals_collect_term_holes(mut col, g, q, args[0], f1)
+          }
+          _ ⇒ ()
+        }
+      }
+      if head_nm == "Exists.intro" ∧ args.length == 2 {
+        match exp_tgt {
+          AstTerm.Quant(false, bs, body, sp) ⇒ {
+            if bs.length > 0 {
+              let (bnm, bty, rem_bs) = match bs[0] {
+                AstQuantBinder.Typed(n, some(ty), _) ⇒ (n, ty, bs.slice(1, bs.length))
+                AstQuantBinder.Typed(n, none, bsp)   ⇒ (n, AstTerm.Ident("Any", bsp), bs.slice(1, bs.length))
+                AstQuantBinder.Group(ps, gsp) ⇒
+                  if ps.length > 1 then (ps[0].name, ps[0].ty, [AstQuantBinder.Group(ps.slice(1, ps.length), gsp)] ++ bs.slice(1, bs.length))
+                  else if ps.length == 1 then (ps[0].name, ps[0].ty, bs.slice(1, bs.length))
+                  else ("_", AstTerm.Ident("Any", sp), bs.slice(1, bs.length))
+                _ ⇒ ("_", AstTerm.Ident("Any", sp), bs.slice(1, bs.length))
+              }
+              let hw = goals_collect_term_holes(mut col, g, bty, args[0], f1)
+              let body_sub = prv_subst_term(body, Map.insert(Map.empty[String, AstTerm], bnm, args[0]), 16)
+              let p_tgt = if rem_bs.length == 0 then body_sub else AstTerm.Quant(false, rem_bs, body_sub, sp)
+              let hp = goals_collect_term_holes(mut col, g, p_tgt, args[1], f1)
+              return hw ++ hp
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+      if head_nm == "Eq.symm" ∧ args.length == 1 {
+        match exp_tgt {
+          AstTerm.Binary("==", l, r, sp) ⇒ {
+            return goals_collect_term_holes(mut col, g, AstTerm.Binary("==", r, l, sp), args[0], f1)
+          }
+          _ ⇒ ()
+        }
+      }
+      if head_nm == "False.elim" ∧ args.length == 1 {
+        return goals_collect_term_holes(mut col, g, AstTerm.Ident("False", ast_term_span(exp_tgt)), args[0], f1)
+      }
+      ; Check declared theorems & defs for parameter types
+      match Map.lookup(col.env.thms, head_nm) {
+        some(ti) ⇒ {
+          var subs = Map.empty[String, AstTerm]
+          for i in 0 .. args.length {
+            let arg_tgt = if i < ti.params.length then prv_subst_term(ti.params[i].2, subs, 16) else exp_tgt
+            found = found ++ goals_collect_term_holes(mut col, g, arg_tgt, args[i], f1)
+            if i < ti.params.length {
+              subs = Map.insert(subs, ti.params[i].1, args[i])
+            }
+          }
+          return found
+        }
+        none ⇒ ()
+      }
+      match Map.lookup(col.env.defs, head_nm) {
+        some(di) ⇒ {
+          var subs = Map.empty[String, AstTerm]
+          for i in 0 .. args.length {
+            let arg_tgt = if i < di.params.length then prv_subst_term(di.params[i].2, subs, 16) else exp_tgt
+            found = found ++ goals_collect_term_holes(mut col, g, arg_tgt, args[i], f1)
+            if i < di.params.length {
+              subs = Map.insert(subs, di.params[i].1, args[i])
+            }
+          }
+          return found
+        }
+        none ⇒ ()
+      }
+      ; Generic head + args traversal
+      found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, head_tm, f1)
+      for a in args {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, a, f1)
+      }
+      return found
+    }
+    AstTerm.Unary(_, x, _) ⇒ goals_collect_term_holes(mut col, g, exp_tgt, x, f1)
+    AstTerm.Binary(_, a, b, _) ⇒ {
+      let ha = goals_collect_term_holes(mut col, g, exp_tgt, a, f1)
+      let hb = goals_collect_term_holes(mut col, g, exp_tgt, b, f1)
+      ha ++ hb
+    }
+    AstTerm.Ternary(c, a, b, _) ⇒ {
+      let hc = goals_collect_term_holes(mut col, g, exp_tgt, c, f1)
+      let ha = goals_collect_term_holes(mut col, g, exp_tgt, a, f1)
+      let hb = goals_collect_term_holes(mut col, g, exp_tgt, b, f1)
+      hc ++ ha ++ hb
+    }
+    AstTerm.IfExpr(c, a, b, _) ⇒ {
+      let hc = goals_collect_term_holes(mut col, g, exp_tgt, c, f1)
+      let ha = goals_collect_term_holes(mut col, g, exp_tgt, a, f1)
+      let hb = goals_collect_term_holes(mut col, g, exp_tgt, b, f1)
+      hc ++ ha ++ hb
+    }
+    AstTerm.MatchExpr(sc, arms, _) ⇒ {
+      var found = goals_collect_term_holes(mut col, g, exp_tgt, sc, f1)
+      for arm in arms {
+        match arm.body_term {
+          some(bt) ⇒ { found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, bt, f1) }
+          none     ⇒ ()
+        }
+      }
+      found
+    }
+    AstTerm.Record(_, fields, _) ⇒ {
+      var found : List[GoalLiveState] = []
+      for fld in fields {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, fld.2, f1)
+      }
+      found
+    }
+    AstTerm.RecordUpdate(base, fields, _) ⇒ {
+      var found = goals_collect_term_holes(mut col, g, exp_tgt, base, f1)
+      for fld in fields {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, fld.2, f1)
+      }
+      found
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      var found : List[GoalLiveState] = []
+      for e in es {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, e, f1)
+      }
+      found
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var found : List[GoalLiveState] = []
+      for e in es {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, e, f1)
+      }
+      found
+    }
+    AstTerm.VecLit(es, _) ⇒ {
+      var found : List[GoalLiveState] = []
+      for e in es {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, e, f1)
+      }
+      found
+    }
+    AstTerm.LetExpr(_, _, val_t, body, _) ⇒ {
+      let hv = goals_collect_term_holes(mut col, g, exp_tgt, val_t, f1)
+      let hb = goals_collect_term_holes(mut col, g, exp_tgt, body, f1)
+      hv ++ hb
+    }
+    AstTerm.FieldProj(b, _, _) ⇒ goals_collect_term_holes(mut col, g, exp_tgt, b, f1)
+    AstTerm.Index(b, args, _) ⇒ {
+      var found = goals_collect_term_holes(mut col, g, exp_tgt, b, f1)
+      for a in args {
+        found = found ++ goals_collect_term_holes(mut col, g, exp_tgt, a, f1)
+      }
+      found
+    }
+    AstTerm.PureRes(p, _) ⇒ goals_collect_term_holes(mut col, g, exp_tgt, p, f1)
+    AstTerm.Denote(ty, _) ⇒ goals_collect_term_holes(mut col, g, exp_tgt, ty, f1)
+    AstTerm.AtView(v, r, _) ⇒ {
+      let hv = goals_collect_term_holes(mut col, g, exp_tgt, v, f1)
+      let hr = goals_collect_term_holes(mut col, g, exp_tgt, r, f1)
+      hv ++ hr
+    }
+    AstTerm.HashPin(inner, _, _) ⇒ goals_collect_term_holes(mut col, g, exp_tgt, inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ goals_collect_term_holes(mut col, g, exp_tgt, inner, f1)
+    AstTerm.FormExpr(_, _, syn_args, _) ⇒ {
+      var found : List[GoalLiveState] = []
+      for tr in syn_args {
+        found = found ++ goals_scan_syntree_holes(mut col, g, tr, 16)
+      }
+      found
+    }
+    _ ⇒ []
+  }
+}
+
+def goals_scan_syntree_holes(
+  mut col : GoalCollector,
+  g       : GoalLiveState,
+  tr      : SynTree,
+  fuel    : Nat
+) → List[GoalLiveState]
+  decreases fuel
+{
+  if fuel == 0 { return [] }
+  match tr {
+    SynTree.Leaf(tk) ⇒ {
+      if tk.kind == LexTokKind.MetaName {
+        let hs = goals_record_hole(mut col, tk.span, goals_meta_label(tk.text), g, g.target)
+        return [hs]
+      }
+      if tk.kind == LexTokKind.OpOrPunct ∧ tk.text == "?" {
+        let hs = goals_record_hole(mut col, tk.span, none, g, g.target)
+        return [hs]
+      }
+      []
+    }
+    SynTree.Group(_, _, _, items) ⇒ {
+      var found : List[GoalLiveState] = []
+      for it in items {
+        found = found ++ goals_scan_syntree_holes(mut col, g, it, fuel - 1)
+      }
+      found
+    }
+  }
+}
+
+; Locate the start byte offset of a tactic arm's body right after `⇒` and whether it is braced `{ ... }`.
+def goals_find_arm_body_start(col : GoalCollector, arm : AstTacArm) → (Nat × Bool) {
+  var after_pats : Nat = arm.span.start
+  for pat in arm.pats {
+    let pe = ast_pat_span(pat).end_pos
+    if pe > after_pats {
+      after_pats = pe
+    }
+  }
+  var saw_arrow = false
+  for tk in col.raw_toks {
+    if tk.span.start ≥ arm.span.end_pos {
+      return (arm.span.start, false)
+    }
+    if tk.span.start ≥ after_pats {
+      if ¬saw_arrow {
+        if tk.kind == LexTokKind.OpOrPunct ∧ tk.text == "⇒" {
+          saw_arrow = true
+        }
+      } else {
+        if tk.kind ≠ LexTokKind.Newline ∧ tk.kind ≠ LexTokKind.Anchor {
+          let is_br = tk.kind == LexTokKind.Delim ∧ tk.text == "{"
+          return (tk.span.start, is_br)
+        }
+      }
+    }
+  }
+  if arm.body.length > 0 {
+    let b0 = goals_ast_tactic_span(arm.body[0]).start
+    let is_br = b0 < col.src_bytes.length ∧ col.src_bytes[b0] == 123
+    return (b0, is_br)
+  }
+  (arm.span.start, false)
+}
+
+def goals_build_arm_state(
+  env     : PrvEnv,
+  g       : GoalLiveState,
+  scrut   : AstTerm,
+  ty_head : String,
+  ty_args : List[AstTerm],
+  pat     : AstPat,
+  arm_sp  : Span,
+  is_ind  : Bool,
+  gen_mot : AstTerm,
+  dep_hs  : List[AstTerm],
+  indep_hs: List[AstTerm]
+) → GoalLiveState {
+  let scrut_k = prv_term_key(scrut, 8)
+  if is_ind ∧ prv_pat_is_irrefutable(env, ty_head, pat) {
+    return g
+  }
+  let (p_term_opt, new_bnds) = prv_pat_to_term_and_binders(env, ty_head, ty_args, pat, arm_sp)
+  var new_ctx = g.ctx
+  var new_raw_ctx = g.raw_ctx
+  for b in new_bnds {
+    new_ctx = new_ctx ++ [GoalCtxItem { name := b.1, ty_str := goals_fmt_term(b.2, 16) }]
+    new_raw_ctx = new_raw_ctx ++ [b]
+  }
+  var new_raw_hyps : List[AstTerm] = if is_ind then indep_hs else g.raw_hyps
+  var new_nh = g.named_hyps
+  var new_hyps : List[GoalHypItem] = []
+  var sub_g = g.target
+  match p_term_opt {
+    some(pt) ⇒ {
+      let pt_sub = Map.insert(Map.empty[String, AstTerm], scrut_k, pt)
+      let shadowed = (scrut_k ∈ prv_collect_vars(pt, [], 16)) ∨
+        new_bnds.any(fun (b : (String × AstTerm)) ⇒ b.1 == scrut_k)
+      if is_ind {
+        for dh in dep_hs {
+          new_raw_hyps = new_raw_hyps ++ [prv_subst_term(dh, pt_sub, 16)]
+        }
+      } else {
+        var upd_rh : List[AstTerm] = []
+        for h in g.raw_hyps {
+          upd_rh = upd_rh ++ [prv_subst_term(h, pt_sub, 16)]
+        }
+        new_raw_hyps = upd_rh
+      }
+      new_nh = prv_nh_subst(g.named_hyps, pt_sub)
+      for nhp in new_nh {
+        new_hyps = new_hyps ++ [GoalHypItem { name := nhp.1, prop_str := goals_fmt_term(nhp.2, 16) }]
+      }
+      if ¬shadowed {
+        let eq_h = AstTerm.Binary("==", scrut, pt, arm_sp)
+        new_raw_hyps = new_raw_hyps ++ [eq_h]
+        new_hyps = new_hyps ++ [GoalHypItem { name := "h_case", prop_str := goals_fmt_term(eq_h, 16) }]
+      }
+      sub_g = prv_subst_term(g.target, pt_sub, 16)
+    }
+    none ⇒ {
+      new_raw_hyps = g.raw_hyps
+      new_nh = g.named_hyps
+      new_hyps = g.hyps
+    }
+  }
+  if is_ind {
+    match pat {
+      AstPat.Cons(_, tl, psp) ⇒ {
+        if ty_head == "List" {
+          let tl_nm = match prv_pat_binder_name(tl) { some(n) ⇒ n, none ⇒ "_tl" }
+          let ih_prop = prv_subst_term(gen_mot, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(tl_nm, psp)), 16)
+          new_raw_hyps = new_raw_hyps ++ [ih_prop]
+          new_nh = prv_nh_insert(new_nh, "ih", ih_prop)
+          new_hyps = new_hyps ++ [GoalHypItem { name := "ih", prop_str := goals_fmt_term(ih_prop, 16) }]
+        }
+      }
+      AstPat.Ctor(p, pargs, _, psp) ⇒ {
+        if (p == "succ" ∨ p == "Nat.succ") ∧ ty_head == "Nat" ∧ pargs.length == 1 {
+          let kn = match prv_pat_binder_name(pargs[0]) { some(n) ⇒ n, none ⇒ "_k" }
+          let ih_prop = prv_subst_term(gen_mot, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(kn, psp)), 16)
+          new_raw_hyps = new_raw_hyps ++ [ih_prop]
+          new_nh = prv_nh_insert(new_nh, "ih", ih_prop)
+          new_hyps = new_hyps ++ [GoalHypItem { name := "ih", prop_str := goals_fmt_term(ih_prop, 16) }]
+        } else if p == "List.cons" ∧ ty_head == "List" ∧ pargs.length == 2 {
+          let tl_nm = match prv_pat_binder_name(pargs[1]) { some(n) ⇒ n, none ⇒ "_tl" }
+          let ih_prop = prv_subst_term(gen_mot, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(tl_nm, psp)), 16)
+          new_raw_hyps = new_raw_hyps ++ [ih_prop]
+          new_nh = prv_nh_insert(new_nh, "ih", ih_prop)
+          new_hyps = new_hyps ++ [GoalHypItem { name := "ih", prop_str := goals_fmt_term(ih_prop, 16) }]
+        } else {
+          match Map.lookup(env.enums, ty_head) {
+            some(vs) ⇒ {
+              let spn = prv_strip_enum_qual(ty_head, p)
+              for v in vs {
+                if v.name == spn {
+                  for fi in 0 .. v.field_tys.length {
+                    if fi < pargs.length ∧ prv_type_head_and_args(v.field_tys[fi]).1 == ty_head {
+                      let fnm = match prv_pat_binder_name(pargs[fi]) { some(n) ⇒ n, none ⇒ "_a" ++ ast_nat_to_string(fi) }
+                      let ih_prop = prv_subst_term(gen_mot, Map.insert(Map.empty[String, AstTerm], scrut_k, AstTerm.Ident(fnm, psp)), 16)
+                      new_raw_hyps = new_raw_hyps ++ [ih_prop]
+                      new_nh = prv_nh_insert(new_nh, "ih", ih_prop)
+                      new_hyps = new_hyps ++ [GoalHypItem { name := "ih", prop_str := goals_fmt_term(ih_prop, 16) }]
+                    }
+                  }
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  GoalLiveState {
+    ctx := new_ctx, hyps := new_hyps, named_hyps := new_nh,
+    raw_hyps := new_raw_hyps, raw_ctx := new_raw_ctx, lin := g.lin, target := sub_g
+  }
+}
+
+; Non-aborting tactic-sequence elaborator that records every hole and every scope snapshot.
+; Returns remaining open goals after running `steps`.
+def goals_elab_steps(
+  mut col    : GoalCollector,
+  owner_sym  : String,
+  open_in    : List[GoalLiveState],
+  steps      : List[AstTactic],
+  scope_s    : Nat,
+  scope_e    : Nat,
+  is_braced  : Bool,
+  depth      : Nat,
+  fuel       : Nat
+) → List[GoalLiveState]
+  decreases fuel
+{
+  let entry_snap = goals_snapshot_list(open_in)
+  if fuel == 0 {
+    col.scopes = col.scopes ++ [GoalScopeRec {
+      start_off := scope_s, end_off := scope_e, depth := depth,
+      is_braced := is_braced, entry_goals := entry_snap, step_snaps := []
+    }]
+    return open_in
+  }
+  let f1 = fuel - 1
+  var open_gs = open_in
+  var snaps : List[(Nat × List[GoalEntry])] = []
+
+  for st in steps {
+    let st_sp = goals_ast_tactic_span(st)
+    if open_gs.length > 0 {
+      let g0 = open_gs[0]
+      let rest_gs = open_gs.slice(1, open_gs.length)
+      match st {
+        AstTactic.SorryTac(reason, _) ⇒ {
+          if reason ≠ "" {
+            open_gs = rest_gs
+          }
+        }
+        AstTactic.Intro(names, isp) ⇒ {
+          var cur = g0
+          if names.length == 0 {
+            let def_nm = match cur.target {
+              AstTerm.Quant(true, bs, _, _) ⇒
+                if bs.length > 0 then match bs[0] {
+                  AstQuantBinder.Typed(n, _, _) ⇒ n
+                  AstQuantBinder.Group(ps, _)   ⇒ if ps.length > 0 then ps[0].name else "x"
+                  _                             ⇒ "x"
+                } else "h"
+              _ ⇒ "h"
+            }
+            match goals_peel_quant_or_arrow(cur, def_nm, isp) {
+              some(ng) ⇒ { cur = ng }
+              none     ⇒ ()
+            }
+          } else {
+            for nm in names {
+              match goals_peel_quant_or_arrow(cur, nm, isp) {
+                some(ng) ⇒ { cur = ng }
+                none     ⇒ ()
+              }
+            }
+          }
+          open_gs = [cur] ++ rest_gs
+        }
+        AstTactic.Use(witness, _) ⇒ {
+          match g0.target {
+            AstTerm.Quant(false, bs, body, qsp) ⇒ {
+              if bs.length > 0 {
+                let (bname, bty, rem_bs) = match bs[0] {
+                  AstQuantBinder.Typed(n, some(t), _) ⇒ (n, t, bs.slice(1, bs.length))
+                  AstQuantBinder.Typed(n, none, bsp)  ⇒ (n, AstTerm.Ident("Any", bsp), bs.slice(1, bs.length))
+                  AstQuantBinder.Group(ps, gsp) ⇒
+                    if ps.length > 1 then (ps[0].name, ps[0].ty, [AstQuantBinder.Group(ps.slice(1, ps.length), gsp)] ++ bs.slice(1, bs.length))
+                    else if ps.length == 1 then (ps[0].name, ps[0].ty, bs.slice(1, bs.length))
+                    else ("_", AstTerm.Ident("Any", qsp), bs.slice(1, bs.length))
+                  _ ⇒ ("_", AstTerm.Ident("Any", qsp), bs.slice(1, bs.length))
+                }
+                let _ = goals_collect_term_holes(mut col, g0, bty, witness, 32)
+                let next_b = prv_subst_term(body, Map.insert(Map.empty[String, AstTerm], bname, witness), 16)
+                let next_t = if rem_bs.length == 0 then next_b else AstTerm.Quant(false, rem_bs, next_b, qsp)
+                open_gs = [{ g0 with target := next_t }] ++ rest_gs
+              }
+            }
+            _ ⇒ {
+              let _ = goals_collect_term_holes(mut col, g0, g0.target, witness, 32)
+            }
+          }
+        }
+        AstTactic.Have(hnm, hty, hpf, _) ⇒ {
+          let h_goal = { g0 with target := hty }
+          let _ = goals_elab_proof(mut col, owner_sym, [h_goal], hpf, depth + 1, f1)
+          let g0_upd = GoalLiveState {
+            ctx        := g0.ctx,
+            hyps       := g0.hyps ++ [GoalHypItem { name := hnm, prop_str := goals_fmt_term(hty, 16) }],
+            named_hyps := prv_nh_insert(g0.named_hyps, hnm, hty),
+            raw_hyps   := g0.raw_hyps ++ [hty],
+            raw_ctx    := g0.raw_ctx,
+            lin        := g0.lin,
+            target     := g0.target
+          }
+          open_gs = [g0_upd] ++ rest_gs
+        }
+        AstTactic.Exact(tm, _) ⇒ {
+          let h_gs = goals_collect_term_holes(mut col, g0, g0.target, tm, 32)
+          if h_gs.length > 0 {
+            open_gs = h_gs ++ rest_gs
+          } else {
+            let (ok, _, _, _) = prv_check_proof_term(
+              col.env, owner_sym, g0.raw_ctx, g0.named_hyps, g0.target, tm, prv_budget_new(65536))
+            if ok {
+              open_gs = rest_gs
+            }
+          }
+        }
+        AstTactic.StmtTac(AstStmt.ExprStmt(tm, _)) ⇒ {
+          let h_gs = goals_collect_term_holes(mut col, g0, g0.target, tm, 32)
+          if h_gs.length > 0 {
+            open_gs = h_gs ++ rest_gs
+          } else {
+            let (ok, _, _, _) = prv_check_proof_term(
+              col.env, owner_sym, g0.raw_ctx, g0.named_hyps, g0.target, tm, prv_budget_new(65536))
+            if ok {
+              open_gs = rest_gs
+            }
+          }
+        }
+        AstTactic.Simp(lemmas, _) ⇒ {
+          var unf = Set.empty[String]
+          var extra_hyps = g0.raw_hyps
+          for lm in lemmas {
+            let ln = prv_term_key(lm, 8)
+            unf = Set.insert(unf, ln)
+            match Map.lookup(col.env.thms, ln) {
+              some(ti) ⇒ {
+                if ln ≠ owner_sym ∧ ti.params.length == 0 {
+                  extra_hyps = extra_hyps ++ [ti.prop]
+                }
+              }
+              none ⇒ {
+                match prv_nh_lookup(g0.named_hyps, ln) {
+                  some(hty) ⇒ { extra_hyps = extra_hyps ++ [hty] }
+                  none      ⇒ ()
+                }
+              }
+            }
+          }
+          let (gs, _, _) = prv_simp_term_deps(col.env, unf, g0.target, prv_budget_new(65536), 24)
+          let gsk = prv_term_key(gs, 12)
+          if gsk == "true" ∨ gsk == "True" {
+            open_gs = rest_gs
+          } else {
+            let (ok, _, _, _) = prv_auto_solve_deps(col.env, g0.raw_ctx, extra_hyps, gs, prv_budget_new(65536), 8)
+            if ok {
+              open_gs = rest_gs
+            } else {
+              open_gs = [{ g0 with target := gs }] ++ rest_gs
+            }
+          }
+        }
+        AstTactic.Omega(_) ⇒ {
+          let (ok, _) = prv_stage3_omega(col.env, g0.raw_ctx, g0.raw_hyps, g0.target, prv_budget_new(65536))
+          if ok { open_gs = rest_gs }
+        }
+        AstTactic.BvDecide(_) ⇒ {
+          let (ok, _) = prv_stage4_bv_decide(g0.raw_ctx, g0.raw_hyps, g0.target, col.env.ptr_width, prv_budget_new(65536))
+          if ok { open_gs = rest_gs }
+        }
+        AstTactic.Frame(_) ⇒ {
+          let (ok, _) = prv_stage5_frame(g0.raw_hyps, g0.target, prv_budget_new(65536))
+          if ok { open_gs = rest_gs }
+        }
+        AstTactic.ApplySpec(tm, _) ⇒ {
+          let h_gs = goals_collect_term_holes(mut col, g0, g0.target, tm, 32)
+          if h_gs.length > 0 {
+            open_gs = h_gs ++ rest_gs
+          } else {
+            let (ok, _, _, _, _) = prv_run_tactics_full(
+              col.env, owner_sym, g0.raw_ctx, g0.named_hyps, g0.raw_hyps, g0.target, [st], prv_budget_new(65536), 6)
+            if ok { open_gs = rest_gs }
+          }
+        }
+        AstTactic.Cases(scrut, arms, _) ⇒ {
+          let (ty_head, ty_args) = match prv_scrut_type_info(g0.raw_ctx, scrut) {
+            some(pr) ⇒ pr
+            none     ⇒ ("_unknown", [])
+          }
+          var rem_from_arms : List[GoalLiveState] = []
+          for arm in arms {
+            let (b_start, arm_braced) = goals_find_arm_body_start(col, arm)
+            var arm_subgoals : List[GoalLiveState] = []
+            for pat in arm.pats {
+              let ag = goals_build_arm_state(col.env, g0, scrut, ty_head, ty_args, pat, arm.span, false, g0.target, [], g0.raw_hyps)
+              arm_subgoals = arm_subgoals ++ [ag]
+            }
+            if arm_subgoals.length == 1 {
+              let left = goals_elab_steps(mut col, owner_sym, arm_subgoals, arm.body, b_start, arm.span.end_pos, arm_braced, depth + 1, f1)
+              rem_from_arms = rem_from_arms ++ left
+            } else {
+              ; Multi-pattern arm (`p1 | p2 ⇒ body`): elaborate body across every subgoal in deterministic order!
+              for ag in arm_subgoals {
+                let left = goals_elab_steps(mut col, owner_sym, [ag], arm.body, b_start, arm.span.end_pos, arm_braced, depth + 1, f1)
+                rem_from_arms = rem_from_arms ++ left
+              }
+            }
+          }
+          if rem_from_arms.length == 0 ∧ arms.length > 0 ∧ prv_cases_is_exhaustive(col.env, ty_head, arms) {
+            open_gs = rest_gs
+          } else if rem_from_arms.length > 0 {
+            open_gs = rem_from_arms ++ rest_gs
+          }
+        }
+        AstTactic.Induction(scrut, arms, _) ⇒ {
+          let scrut_k = prv_term_key(scrut, 8)
+          let (ty_head, ty_args) = match prv_scrut_type_info(g0.raw_ctx, scrut) {
+            some(pr) ⇒ pr
+            none     ⇒ ("_unknown", [])
+          }
+          var dep_hyps : List[AstTerm] = []
+          var indep_hyps : List[AstTerm] = []
+          for h in g0.raw_hyps {
+            if scrut_k ∈ prv_collect_vars(h, [], 16) {
+              dep_hyps = dep_hyps ++ [h]
+            } else {
+              indep_hyps = indep_hyps ++ [h]
+            }
+          }
+          var gen_motive = g0.target
+          for hi in 0 .. dep_hyps.length {
+            let rhi = (dep_hyps.length - 1) - hi
+            gen_motive = AstTerm.Binary("→", dep_hyps[rhi], gen_motive, ast_term_span(g0.target))
+          }
+          var rem_from_arms : List[GoalLiveState] = []
+          for arm in arms {
+            let (b_start, arm_braced) = goals_find_arm_body_start(col, arm)
+            var arm_subgoals : List[GoalLiveState] = []
+            for pat in arm.pats {
+              let ag = goals_build_arm_state(col.env, g0, scrut, ty_head, ty_args, pat, arm.span, true, gen_motive, dep_hyps, indep_hyps)
+              arm_subgoals = arm_subgoals ++ [ag]
+            }
+            for ag in arm_subgoals {
+              let left = goals_elab_steps(mut col, owner_sym, [ag], arm.body, b_start, arm.span.end_pos, arm_braced, depth + 1, f1)
+              rem_from_arms = rem_from_arms ++ left
+            }
+          }
+          if rem_from_arms.length == 0 ∧ arms.length > 0 ∧ prv_cases_is_exhaustive(col.env, ty_head, arms) {
+            open_gs = rest_gs
+          } else if rem_from_arms.length > 0 {
+            open_gs = rem_from_arms ++ rest_gs
+          }
+        }
+        AstTactic.Calc(csteps, _) ⇒ {
+          var prev_rhs : Option[AstTerm] = none
+          var all_ok = csteps.length > 0
+          for si in 0 .. csteps.length {
+            let cs = csteps[si]
+            let lhs_opt = if si == 0 then cs.lhs_opt else match cs.lhs_opt { some(l) ⇒ some(l), none ⇒ prev_rhs }
+            match (lhs_opt, cs.rel_opt, cs.pf_opt) {
+              (some(l), some(r), some(pf)) ⇒ {
+                let sg = AstTerm.Binary(r, l, cs.rhs, cs.span)
+                let left = goals_elab_proof(mut col, owner_sym, [{ g0 with target := sg }], pf, depth + 1, f1)
+                if left.length > 0 { all_ok = false }
+              }
+              _ ⇒ { all_ok = false }
+            }
+            prev_rhs = some(cs.rhs)
+          }
+          if all_ok {
+            open_gs = rest_gs
+          }
+        }
+        AstTactic.CustomForm(_, _, syn_args, _) ⇒ {
+          for tr in syn_args {
+            let _ = goals_scan_syntree_holes(mut col, g0, tr, 16)
+          }
+        }
+        _ ⇒ ()
+      }
+    }
+    snaps = snaps ++ [(st_sp.end_pos, goals_snapshot_list(open_gs))]
+  }
+
+  col.scopes = col.scopes ++ [GoalScopeRec {
+    start_off   := scope_s,
+    end_off     := scope_e,
+    depth       := depth,
+    is_braced   := is_braced,
+    entry_goals := entry_snap,
+    step_snaps  := snaps
+  }]
+  open_gs
+}
+
+def goals_elab_proof(
+  mut col   : GoalCollector,
+  owner_sym : String,
+  open_in   : List[GoalLiveState],
+  pf        : AstProof,
+  depth     : Nat,
+  fuel      : Nat
+) → List[GoalLiveState]
+  decreases fuel
+{
+  if fuel == 0 {
+    return open_in
+  }
+  match pf {
+    AstProof.TermProof(tm) ⇒ {
+      let sp = ast_term_span(tm)
+      let entry_snap = goals_snapshot_list(open_in)
+      col.scopes = col.scopes ++ [GoalScopeRec {
+        start_off   := sp.start,
+        end_off     := sp.end_pos,
+        depth       := depth,
+        is_braced   := false,
+        entry_goals := entry_snap,
+        step_snaps  := []
+      }]
+      var rem : List[GoalLiveState] = []
+      for g in open_in {
+        let h_gs = goals_collect_term_holes(mut col, g, g.target, tm, 32)
+        if h_gs.length > 0 {
+          rem = rem ++ h_gs
+        } else {
+          let tk = prv_term_key(tm, 12)
+          if tk == "auto" {
+            let (ok, _, _, _) = prv_auto_solve_deps(col.env, g.raw_ctx, g.raw_hyps, g.target, prv_budget_new(65536), 8)
+            if ¬ok { rem = rem ++ [g] }
+          } else {
+            let (ok, _, _, _) = prv_check_proof_term(col.env, owner_sym, g.raw_ctx, g.named_hyps, g.target, tm, prv_budget_new(65536))
+            if ¬ok { rem = rem ++ [g] }
+          }
+        }
+      }
+      rem
+    }
+    AstProof.TacticBlock(steps, sp) ⇒ {
+      let is_br = sp.start < col.src_bytes.length ∧ col.src_bytes[sp.start] == 123
+      goals_elab_steps(mut col, owner_sym, open_in, steps, sp.start, sp.end_pos, is_br, depth, fuel - 1)
+    }
+  }
+}
+
+def goals_mk_init_state(
+  statics : AstStaticParams,
+  params  : List[AstParam],
+  gl      : AstGhostLin,
+  req_opt : Option[AstTerm],
+  target  : AstTerm
+) → GoalLiveState {
+  var ctx_items : List[GoalCtxItem] = []
+  var hyp_items : List[GoalHypItem] = []
+  var raw_ctx : List[(String × AstTerm)] = []
+  var raw_hyps : List[AstTerm] = []
+  var named_hyps : List[(String × AstTerm)] = []
+  var lin_items : List[GoalLinItem] = []
+
+  for sb in statics.binders {
+    raw_ctx = raw_ctx ++ [(sb.name, sb.ty)]
+  }
+  for p in params {
+    raw_ctx = raw_ctx ++ [(p.name, p.ty)]
+  }
+  for gp in gl.ghost_params {
+    raw_ctx = raw_ctx ++ [(gp.name, gp.ty)]
+  }
+  for pair in raw_ctx {
+    if prv_is_prop_like_term(pair.2, raw_ctx) {
+      hyp_items = hyp_items ++ [GoalHypItem { name := pair.1, prop_str := goals_fmt_term(pair.2, 16) }]
+      raw_hyps = raw_hyps ++ [pair.2]
+      named_hyps = prv_nh_insert(named_hyps, pair.1, pair.2)
+    } else {
+      ctx_items = ctx_items ++ [GoalCtxItem { name := pair.1, ty_str := goals_fmt_term(pair.2, 16) }]
+    }
+  }
+  for cc in statics.constraints {
+    let cnm = match cc.name_opt { some(n) ⇒ n, none ⇒ "inst" }
+    hyp_items = hyp_items ++ [GoalHypItem { name := cnm, prop_str := goals_fmt_term(cc.pred, 16) }]
+    raw_hyps = raw_hyps ++ [cc.pred]
+    named_hyps = prv_nh_insert(named_hyps, cnm, cc.pred)
+  }
+  match req_opt {
+    some(rq) ⇒ {
+      hyp_items = hyp_items ++ [GoalHypItem { name := "requires", prop_str := goals_fmt_term(rq, 16) }]
+      raw_hyps = raw_hyps ++ [rq]
+      named_hyps = prv_nh_insert(named_hyps, "requires", rq)
+    }
+    none ⇒ ()
+  }
+  for lp in gl.lin_params {
+    lin_items = lin_items ++ [GoalLinItem { name := lp.name, res_str := goals_fmt_term(lp.ty, 16) }]
+  }
+  GoalLiveState {
+    ctx := ctx_items, hyps := hyp_items, named_hyps := named_hyps,
+    raw_hyps := raw_hyps, raw_ctx := raw_ctx, lin := lin_items, target := target
+  }
+}
+
+def goals_walk_stmts(
+  mut col   : GoalCollector,
+  owner_sym : String,
+  base_st   : GoalLiveState,
+  stmts     : List[AstStmt],
+  fuel      : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  let f1 = fuel - 1
+  for st in stmts {
+    match st {
+      AstStmt.AssertStmt(prop, AstEvidence.By(pf), _) ⇒ {
+        let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := prop }], pf, 1, 24)
+      }
+      AstStmt.IfStmt(_, t_ss, e_opt, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, t_ss, f1)
+        match e_opt {
+          some(e_ss) ⇒ goals_walk_stmts(mut col, owner_sym, base_st, e_ss, f1)
+          none       ⇒ ()
+        }
+      }
+      AstStmt.WhileStmt(_, _, _, body, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, body, f1)
+      }
+      AstStmt.ForStmt(_, _, _, body, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, body, f1)
+      }
+      AstStmt.MatchStmt(_, arms, _) ⇒ {
+        for arm in arms {
+          match arm.body_stmts {
+            some(bs) ⇒ goals_walk_stmts(mut col, owner_sym, base_st, bs, f1)
+            none     ⇒ ()
+          }
+        }
+      }
+      AstStmt.ShellWith(_, body, catch_opt, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, body, f1)
+        match catch_opt {
+          some(c) ⇒ goals_walk_stmts(mut col, owner_sym, base_st, c.body, f1)
+          none    ⇒ ()
+        }
+      }
+      AstStmt.SsaWith(_, _, _, _, _, _, body, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, body, f1)
+      }
+      AstStmt.OpenStmt(_, _, body, _, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, body, f1)
+      }
+      AstStmt.DeferStmt(body, _) ⇒ {
+        goals_walk_stmts(mut col, owner_sym, base_st, body, f1)
+      }
+      AstStmt.CommitStmt(_, _, _, some(cs), _) ⇒ {
+        let tgt = AstTerm.Ident("commit_shift", cs.span)
+        let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := tgt }], cs.pf, 1, 24)
+      }
+      AstStmt.SsaInstrStmt(ins) ⇒ {
+        match ins {
+          AstSsaInstr.Op(_, mn, _, _, ops, _, _, _, tail, sp) ⇒ {
+            match tail.evidence {
+              AstEvidence.By(pf) ⇒ {
+                let g_t =
+                  if (mn == "udiv" ∨ mn == "sdiv" ∨ mn == "urem" ∨ mn == "srem" ∨ mn == "udiv.exact" ∨ mn == "sdiv.exact") ∧ ops.length > 1 then
+                    AstTerm.Binary("≠", ops[1], AstTerm.IntLit("0", sp), sp)
+                  else
+                    AstTerm.Ident(mn ++ "_obligation", sp)
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := g_t }], pf, 1, 24)
+              }
+              _ ⇒ ()
+            }
+            match tail.commit_shift {
+              some(cs) ⇒ {
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := AstTerm.Ident("commit_shift", cs.span) }], cs.pf, 1, 24)
+              }
+              none ⇒ ()
+            }
+          }
+          AstSsaInstr.Call(_, callee, _, _, _, _, _, tail, sp) ⇒ {
+            match tail.evidence {
+              AstEvidence.By(pf) ⇒ {
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := AstTerm.Ident("call_" ++ callee, sp) }], pf, 1, 24)
+              }
+              _ ⇒ ()
+            }
+          }
+          AstSsaInstr.CallInd(_, _, _, _, _, _, _, _, _, tail, sp) ⇒ {
+            match tail.evidence {
+              AstEvidence.By(pf) ⇒ {
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := AstTerm.Ident("call_ind", sp) }], pf, 1, 24)
+              }
+              _ ⇒ ()
+            }
+          }
+          AstSsaInstr.ArchOp(_, ap, _, _, _, tail, sp) ⇒ {
+            match tail.evidence {
+              AstEvidence.By(pf) ⇒ {
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := AstTerm.Ident("arch_" ++ ap, sp) }], pf, 1, 24)
+              }
+              _ ⇒ ()
+            }
+          }
+          AstSsaInstr.CpuHas(_, ft, tail, sp) ⇒ {
+            match tail.evidence {
+              AstEvidence.By(pf) ⇒ {
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := AstTerm.Ident("cpuhas_" ++ ft, sp) }], pf, 1, 24)
+              }
+              _ ⇒ ()
+            }
+          }
+          AstSsaInstr.Eval(_, expr, tail, _) ⇒ {
+            match tail.evidence {
+              AstEvidence.By(pf) ⇒ {
+                let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := expr }], pf, 1, 24)
+              }
+              _ ⇒ ()
+            }
+          }
+          AstSsaInstr.Shift(_, _, some(pf), sp) ⇒ {
+            let _ = goals_elab_proof(mut col, owner_sym, [{ base_st with target := AstTerm.Ident("shift", sp) }], pf, 1, 24)
+          }
+          _ ⇒ ()
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+}
+
+def goals_format_json(
+  file_str    : String,
+  line        : Nat,
+  snapped_col : Nat,
+  goals       : List[GoalEntry]
+) → String {
+  var g_jsons : List[String] = []
+  for i in 0 .. goals.length {
+    let g = goals[i]
+    let id_s = "g" ++ ast_nat_to_string(i)
+    let lbl_s = match g.label {
+      some(l) ⇒ daemon_json_escape(l)
+      none    ⇒ "null"
+    }
+    let ctx_s = ast_str_join(g.ctx.map(fun (c : GoalCtxItem) ⇒
+      "{\"name\":" ++ daemon_json_escape(c.name) ++ ",\"type\":" ++ daemon_json_escape(c.ty_str) ++ "}"), ",")
+    let hyp_s = ast_str_join(g.hyps.map(fun (h : GoalHypItem) ⇒
+      "{\"name\":" ++ daemon_json_escape(h.name) ++ ",\"prop\":" ++ daemon_json_escape(h.prop_str) ++ "}"), ",")
+    let lin_s = ast_str_join(g.lin.map(fun (l : GoalLinItem) ⇒
+      "{\"name\":" ++ daemon_json_escape(l.name) ++ ",\"res\":" ++ daemon_json_escape(l.res_str) ++ "}"), ",")
+    let gj = "{\"id\":" ++ daemon_json_escape(id_s) ++
+             ",\"label\":" ++ lbl_s ++
+             ",\"ctx\":[" ++ ctx_s ++
+             "],\"hyps\":[" ++ hyp_s ++
+             "],\"lin\":[" ++ lin_s ++
+             "],\"target\":" ++ daemon_json_escape(g.target) ++ "}"
+    g_jsons = g_jsons ++ [gj]
+  }
+  "{\"file\":" ++ daemon_json_escape(file_str) ++
+  ",\"line\":" ++ ast_nat_to_string(line) ++
+  ",\"col\":" ++ ast_nat_to_string(snapped_col) ++
+  ",\"goals\":[" ++ ast_str_join(g_jsons, ",") ++ "]}\n"
+}
+
+def goals_format_human(
+  file_str    : String,
+  line        : Nat,
+  snapped_col : Nat,
+  goals       : List[GoalEntry]
+) → String {
+  if goals.length == 0 {
+    return file_str ++ ":" ++ ast_nat_to_string(line) ++ ":" ++ ast_nat_to_string(snapped_col) ++ ": no open goals\n"
+  }
+  var lines : List[String] = [
+    file_str ++ ":" ++ ast_nat_to_string(line) ++ ":" ++ ast_nat_to_string(snapped_col) ++
+    ": " ++ ast_nat_to_string(goals.length) ++ " goal(s)"
+  ]
+  for i in 0 .. goals.length {
+    let g = goals[i]
+    let hdr = "goal g" ++ ast_nat_to_string(i) ++
+      match g.label { some(l) ⇒ " (?" ++ l ++ ")", none ⇒ "" }
+    lines = lines ++ [hdr]
+    for c in g.ctx {
+      lines = lines ++ ["  " ++ c.name ++ " : " ++ c.ty_str]
+    }
+    for h in g.hyps {
+      lines = lines ++ ["  " ++ h.name ++ " : " ++ h.prop_str]
+    }
+    for l in g.lin {
+      lines = lines ++ ["  lin " ++ l.name ++ " : " ++ l.res_str]
+    }
+    lines = lines ++ ["  ⊢ " ++ g.target]
+  }
+  ast_str_join(lines, "\n") ++ "\n"
+}
+
+def daemon_query_goals(
+  h         : VcsHostOps,
+  root      : String,
+  cwd_opt   : Option[String],
+  coord_str : String,
+  as_json   : Bool
+) → IpcResponse {
+  let (raw_file, req_line, req_col) = match goals_parse_coord(coord_str) {
+    none    ⇒ return ipc_err_response(2, "lemmy goals: expected <file>:<line>:<col>, got: " ++ coord_str ++ "\n")
+    some(v) ⇒ v
+  }
+  if (¬vcs_is_safe_fs_path(raw_file)) ∨ vcs_has_dotdot(raw_file) {
+    return ipc_err_response(2, "lemmy goals: invalid file path\n")
+  }
+  let resolved_file =
+    if vcs_h_is_file(h, raw_file) then raw_file
+    else match cwd_opt {
+      some(cw) ⇒ {
+        let cand_cw = io_join_path(cw, raw_file)
+        if vcs_h_is_file(h, cand_cw) then cand_cw else io_join_path(root, raw_file)
+      }
+      none ⇒ io_join_path(root, raw_file)
+    }
+  let norm_target = io_normalize_path(resolved_file)
+  let read_text = fun (p : String) ⇒
+    match vcs_h_read_bytes(h, p) {
+      some(bs) ⇒ some(String.fromBytes(bs))
+      none     ⇒ none
+    }
+  let target_src = match read_text(norm_target) {
+    none    ⇒ return ipc_err_response(1, "lemmy goals: unable to read file: " ++ raw_file ++ "\n")
+    some(s) ⇒ s
+  }
+  let bs = String.toBytes(target_src)
+  let line_starts = goals_build_line_starts(bs)
+  let (in_range, snapped_col, _) = goals_snap_pos(bs, line_starts, req_line, req_col)
+  let pos_lc = (req_line, snapped_col)
+
+  ; 1. Lex target file + load transitive DAG includes + parse
+  let lex_res = match lex_scan_file(norm_target, bs) {
+    Result.Err(ds) ⇒ return ipc_err_response(5, cli_format_diags_local(ds))
+    Result.Ok(lr)  ⇒ lr
+  }
+  let loaded = match io_load_dag_with([norm_target], read_text) {
+    Result.Err(ds) ⇒ return ipc_err_response(1, cli_format_diags_local(ds))
+    Result.Ok(fs)  ⇒ fs
+  }
+  let parse_tabs = parse_build_tables()
+  var parsed_files : List[AstFile] = []
+  var parse_diags : List[Diag] = []
+  for lf in loaded {
+    match parse_file_with_tables(lf.path, lf.src, parse_tabs) {
+      Result.Err(ds) ⇒ { parse_diags = parse_diags ++ ds }
+      Result.Ok(af)  ⇒ { parsed_files = parsed_files ++ [af] }
+    }
+  }
+  if parse_diags.length > 0 {
+    return ipc_err_response(5, cli_format_diags_local(parse_diags))
+  }
+
+  ; 2. Hygienic form expansion
+  let expanded_files = match frm_expand_files(parsed_files) {
+    Result.Err(ds)     ⇒ return ipc_err_response(6, cli_format_diags_local(ds))
+    Result.Ok((efs, _)) ⇒ efs
+  }
+
+  ; 3. Semantic checking: fail non-zero ONLY on syntax/fatal elaboration errors beforehand
+  var env_opt : Option[PrvEnv] = none
+  match chk_program(expanded_files, 64) {
+    Result.Ok(chk) ⇒ {
+      env_opt = some(prv_build_env(chk))
+    }
+    Result.Err(ds) ⇒ {
+      var fatal_before : List[Diag] = []
+      for d in ds {
+        if d.level == DiagLevel.Error ∧
+           (d.span.file ≠ norm_target ∨ goals_lc_le(goals_offset_to_lc(line_starts, d.span.start), pos_lc)) {
+          fatal_before = fatal_before ++ [d]
+        }
+      }
+      if fatal_before.length > 0 {
+        return ipc_err_response(7, cli_format_diags_local(fatal_before))
+      }
+    }
+  }
+
+  if ¬in_range {
+    let txt = if as_json then goals_format_json(raw_file, req_line, snapped_col, [])
+              else goals_format_human(raw_file, req_line, snapped_col, [])
+    return ipc_ok_response(txt)
+  }
+
+  ; Build PrvEnv fallback directly from expanded_files if chk had errors strictly after pos
+  let prv_env = match env_opt {
+    some(e) ⇒ e
+    none ⇒ {
+      var all_ds : List[AstDecl] = []
+      for ef in expanded_files { all_ds = all_ds ++ ef.decls }
+      prv_build_env(CheckedProgram {
+        files := expanded_files, decls := all_ds, fn_infos := [], specializations := [],
+        obligations := [], pre_facts := [], tcb_manifest := TcbAuditManifest { entries := [] }, ptr_width := 64
+      })
+    }
+  }
+
+  ; Index theorem/demand declarations across all files for out-of-line `proof` & static param lookup
+  var thm_map = Map.empty[String, (AstStaticParams × List[AstParam] × AstTerm)]
+  var fn_req_map = Map.empty[String, (AstStaticParams × List[AstParam] × AstGhostLin × Option[AstTerm] × Option[AstTerm])]
+  for ef in expanded_files {
+    for d in ef.decls {
+      match d {
+        AstDecl.ThmDecl(path, statics, params, prop, _, _) ⇒ {
+          thm_map = Map.insert(thm_map, path, (statics, params, prop))
+        }
+        AstDecl.DemandDecl(AstDemandKind.DemandFn(_, _, sym, statics, params, gl, _, _, clauses, _, _, _, _), _) ⇒ {
+          fn_req_map = Map.insert(fn_req_map, sym, (statics, params, gl, clauses.req_opt, clauses.ens_opt))
+        }
+        AstDecl.FnDecl(_, _, _, _, sym, _, params, gl, _, _, clauses, _, _, _, _) ⇒ {
+          if ¬Map.contains(fn_req_map, sym) {
+            fn_req_map = Map.insert(fn_req_map, sym, (ast_empty_statics(), params, gl, clauses.req_opt, clauses.ens_opt))
+          }
+        }
+        _ ⇒ ()
+      }
+    }
+  }
+
+  var col = GoalCollector {
+    file_path := norm_target,
+    src_bytes := bs,
+    raw_toks  := lex_res.raw_toks,
+    env       := prv_env,
+    holes     := [],
+    scopes    := [],
+    next_id   := 0
+  }
+
+  ; 4. Non-aborting elaboration over every proof body in the target file
+  for ef in expanded_files {
+    if ef.path == norm_target {
+      for d in ef.decls {
+        match d {
+          AstDecl.ThmDecl(path, statics, params, prop, pf, _) ⇒ {
+            let init_g = goals_mk_init_state(statics, params, ast_empty_gl(), none, prop)
+            let _ = goals_elab_proof(mut col, path, [init_g], pf, 1, 32)
+          }
+          AstDecl.ProofDecl(target, _, pf, sp) ⇒ {
+            let init_g = match Map.lookup(thm_map, target) {
+              some((st, ps, prop)) ⇒ goals_mk_init_state(st, ps, ast_empty_gl(), none, prop)
+              none ⇒ match Map.lookup(fn_req_map, target) {
+                some((st, ps, gl, req_o, ens_o)) ⇒ {
+                  let tgt = match ens_o { some(e) ⇒ e, none ⇒ AstTerm.Ident("True", sp) }
+                  goals_mk_init_state(st, ps, gl, req_o, tgt)
+                }
+                none ⇒ goals_mk_init_state(ast_empty_statics(), [], ast_empty_gl(), none, AstTerm.Ident("True", sp))
+              }
+            }
+            let _ = goals_elab_proof(mut col, target, [init_g], pf, 1, 32)
+          }
+          AstDecl.FnDecl(_, _, _, _, sym, _, params, gl, _, _, clauses, _, blocks, stmts, sp) ⇒ {
+            let fn_st = match Map.lookup(fn_req_map, sym) {
+              some((st, _, _, _, _)) ⇒ st
+              none                   ⇒ ast_empty_statics()
+            }
+            let base_g = goals_mk_init_state(fn_st, params, gl, clauses.req_opt, AstTerm.Ident("True", sp))
+            goals_walk_stmts(mut col, sym, base_g, stmts, 24)
+            for blk in blocks {
+              let blk_gl = AstGhostLin {
+                ghost_params := gl.ghost_params ++ blk.gl.ghost_params,
+                lin_borrow   := gl.lin_borrow ∨ blk.gl.lin_borrow,
+                lin_params   := gl.lin_params ++ blk.gl.lin_params
+              }
+              let blk_g = goals_mk_init_state(fn_st, params ++ blk.params, blk_gl, clauses.req_opt, AstTerm.Ident("True", sp))
+              goals_walk_stmts(mut col, sym, blk_g, blk.stmts, 24)
+            }
+          }
+          AstDecl.ShellDecl(_, sym, statics, params, _, _, req_opt, _, _, body, sp) ⇒ {
+            let base_g = goals_mk_init_state(statics, params, ast_empty_gl(), req_opt, AstTerm.Ident("True", sp))
+            goals_walk_stmts(mut col, sym, base_g, body, 24)
+          }
+          AstDecl.DefDecl(_, path, statics, params, _, _, req_opt, _, _, body, sp) ⇒ {
+            let base_g = goals_mk_init_state(statics, params, ast_empty_gl(), req_opt, AstTerm.Ident("True", sp))
+            goals_walk_stmts(mut col, path, base_g, body, 24)
+          }
+          AstDecl.HandlerDecl(_, _, _, sym, statics, params, _, _, _, methods, sp) ⇒ {
+            for m in methods {
+              let m_st = AstStaticParams {
+                binders     := statics.binders ++ m.statics.binders,
+                constraints := statics.constraints ++ m.statics.constraints
+              }
+              let base_g = goals_mk_init_state(m_st, params ++ m.params, m.gl, m.req_opt, AstTerm.Ident("True", sp))
+              goals_walk_stmts(mut col, sym, base_g, m.stmts, 24)
+              for blk in m.blocks {
+                let blk_gl = AstGhostLin {
+                  ghost_params := m.gl.ghost_params ++ blk.gl.ghost_params,
+                  lin_borrow   := m.gl.lin_borrow ∨ blk.gl.lin_borrow,
+                  lin_params   := m.gl.lin_params ++ blk.gl.lin_params
+                }
+                let blk_g = goals_mk_init_state(m_st, params ++ m.params ++ blk.params, blk_gl, m.req_opt, AstTerm.Ident("True", sp))
+                goals_walk_stmts(mut col, sym, blk_g, blk.stmts, 24)
+              }
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+    }
+  }
+
+  ; 5. Resolve pos_lc: first check half-open authoring holes, else innermost enclosing proof scope
+  var matched_holes : List[GoalEntry] = []
+  for hr in col.holes {
+    let s_lc = goals_offset_to_lc(line_starts, hr.start_off)
+    let e_lc = goals_offset_to_lc(line_starts, hr.end_off)
+    if goals_lc_in_half_open(pos_lc, s_lc, e_lc) {
+      matched_holes = matched_holes ++ [hr.entry]
+    }
+  }
+  if matched_holes.length > 0 {
+    let txt = if as_json then goals_format_json(raw_file, req_line, snapped_col, matched_holes)
+              else goals_format_human(raw_file, req_line, snapped_col, matched_holes)
+    return ipc_ok_response(txt)
+  }
+
+  var best_scope : Option[GoalScopeRec] = none
+  for sc in col.scopes {
+    let s_lc = goals_offset_to_lc(line_starts, sc.start_off)
+    let e_lc = goals_offset_to_lc(line_starts, sc.end_off)
+    if goals_lc_in_half_open(pos_lc, s_lc, e_lc) {
+      match best_scope {
+        none ⇒ { best_scope = some(sc) }
+        some(cur) ⇒ {
+          let sc_len = if sc.end_off ≥ sc.start_off then sc.end_off - sc.start_off else 0
+          let cur_len = if cur.end_off ≥ cur.start_off then cur.end_off - cur.start_off else 0
+          if sc.depth > cur.depth ∨ (sc.depth == cur.depth ∧ sc_len < cur_len) {
+            best_scope = some(sc)
+          }
+        }
+      }
+    }
+  }
+
+  var out_goals : List[GoalEntry] = []
+  match best_scope {
+    none ⇒ ()
+    some(best) ⇒ {
+      for sc in col.scopes {
+        if sc.depth == best.depth ∧ sc.start_off == best.start_off ∧ sc.end_off == best.end_off {
+          if ¬sc.is_braced {
+            out_goals = out_goals ++ sc.entry_goals
+          } else {
+            var cur_gs = sc.entry_goals
+            for snap in sc.step_snaps {
+              let step_end_lc = goals_offset_to_lc(line_starts, snap.1)
+              if goals_lc_le(step_end_lc, pos_lc) {
+                cur_gs = snap.2
+              }
+            }
+            out_goals = out_goals ++ cur_gs
+          }
+        }
+      }
+    }
+  }
+
+  let txt = if as_json then goals_format_json(raw_file, req_line, snapped_col, out_goals)
+            else goals_format_human(raw_file, req_line, snapped_col, out_goals)
+  ipc_ok_response(txt)
+}
+
+def cli_format_diags_local(ds : List[Diag]) → String {
+  var lines : List[String] = []
+  for d in ds {
+    lines = lines ++ [ast_diag_format(d)]
+  }
+  ast_str_join(lines, "\n") ++ (if lines.length > 0 then "\n" else "")
+}
+
+; ============================================================================
+; 4. Exact §8.2 & §5.4–§5.5 `status --evidence` Auditor & Evidence Persistence
+; ============================================================================
+
+type EvLeaf {
+  tier   : PrvTier
+  owner  : String
+  loc    : String
+  detail : String
+}
+
+def daemon_tier_label(t : PrvTier) → String {
+  match t {
+    PrvTier.Refuted       ⇒ "refuted"
+    PrvTier.Unimplemented ⇒ "unimplemented"
+    PrvTier.Sorry         ⇒ "sorry"
+    PrvTier.Checked       ⇒ "⚠️"
+    PrvTier.CheckedFuzzed ⇒ "⚠️🎲"
+    PrvTier.Fuzzed        ⇒ "🎲"
+    PrvTier.Proved        ⇒ "proved"
+  }
+}
+
+def daemon_min_tier(a : PrvTier, b : PrvTier) → PrvTier {
+  if prv_tier_rank(a) ≤ prv_tier_rank(b) then a else b
+}
+
+def daemon_verify_stored_evidence(
+  ops : StoreFsOps,
+  root : String,
+  manifest : StoreManifest
+) → Result[Nat, List[String]] {
+  var errs : List[String] = []
+  var ok_cnt : Nat = 0
+  for st in manifest.stmts {
+    match store_load_evidence(ops, root, st.evidence_hash) {
+      Result.Err(msg) ⇒ {
+        errs = errs ++ ["evidence " ++ st.evidence_hash ++ " (stmt " ++ st.stmt_hash ++ "): " ++ msg]
+      }
+      Result.Ok(bs) ⇒ {
+        let exp_stmt_opt = ev_hex_to_bytes(st.stmt_hash)
+        match exp_stmt_opt {
+          none ⇒ {
+            errs = errs ++ ["evidence " ++ st.evidence_hash ++ ": invalid stmt_hash hex " ++ st.stmt_hash]
+          }
+          some(sh_bs) ⇒ {
+            match kernel_verify_bytes(bs, some(sh_bs)) {
+              KernelVerifyResult.KErr(_, msg) ⇒ {
+                errs = errs ++ ["tampered/invalid LMEV v1 evidence " ++ st.evidence_hash ++ ": " ++ msg]
+              }
+              KernelVerifyResult.KOk(kok) ⇒ {
+                let kind_ok = match kok {
+                  KernelVerifyOk.Proved(_, _) ⇒ st.kind == "proved"
+                  KernelVerifyOk.Fuzzed(_)    ⇒ st.kind == "fuzzed"
+                }
+                if ¬kind_ok {
+                  errs = errs ++ ["evidence kind mismatch for " ++ st.evidence_hash ++ " (manifest=" ++ st.kind ++ ")"]
+                } else {
+                  ok_cnt = ok_cnt + 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if errs.length > 0 {
+    return Result.Err(errs)
+  }
+  Result.Ok(ok_cnt)
+}
+
+def daemon_parse_check_code_files(
+  files : List[(String × String)]
+) → Result[(List[AstFile] × CheckedProgram), List[Diag]] {
+  var file_map = Map.empty[String, String]
+  var code_paths : List[String] = []
+  for pair in files {
+    if vcs_has_suffix(pair.1, ".lemmy") ∨ vcs_has_suffix(pair.1, ".demand") {
+      let np = io_normalize_path(pair.1)
+      file_map = Map.insert(file_map, np, pair.2)
+      code_paths = code_paths ++ [np]
+    }
+  }
+  if code_paths.length == 0 {
+    return Result.Ok(([], CheckedProgram {
+      files := [], decls := [], fn_infos := [], specializations := [],
+      obligations := [], pre_facts := [], tcb_manifest := TcbAuditManifest { entries := [] }, ptr_width := 64
+    }))
+  }
+  let fm_val = file_map
+  let mem_read = fun (p : String) ⇒
+    match Map.lookup(fm_val, p) {
+      some(s) ⇒ some(s)
+      none    ⇒ Map.lookup(fm_val, io_normalize_path(p))
+    }
+  let ordered_files : List[(String × String)] = match io_load_dag_with(code_paths, mem_read) {
+    Result.Ok(lfs) ⇒ lfs.map(fun (lf : IoLoadedFile) ⇒ (lf.path, lf.src))
+    Result.Err(_)  ⇒ {
+      var fallback : List[(String × String)] = []
+      for p in code_paths {
+        match Map.lookup(fm_val, p) {
+          some(s) ⇒ { fallback = fallback ++ [(p, s)] }
+          none    ⇒ ()
+        }
+      }
+      fallback
+    }
+  }
+  let parse_tabs = parse_build_tables()
+  var parsed : List[AstFile] = []
+  var pdiags : List[Diag] = []
+  for pair in ordered_files {
+    match parse_file_with_tables(pair.1, pair.2, parse_tabs) {
+      Result.Err(ds) ⇒ { pdiags = pdiags ++ ds }
+      Result.Ok(af)  ⇒ { parsed = parsed ++ [af] }
+    }
+  }
+  if pdiags.length > 0 {
+    return Result.Err(pdiags)
+  }
+  let expanded = match frm_expand_files(parsed) {
+    Result.Err(ds)     ⇒ return Result.Err(ds)
+    Result.Ok((efs, _)) ⇒ efs
+  }
+  match chk_program(expanded, 64) {
+    Result.Err(ds) ⇒ Result.Err(ds)
+    Result.Ok(chk) ⇒ Result.Ok((expanded, chk))
+  }
+}
+
+def daemon_collect_term_warns(
+  owner_sym  : String,
+  tm         : AstTerm,
+  mut leaves : List[EvLeaf],
+  mut has_w  : Bool,
+  fuel       : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  match tm {
+    AstTerm.WithExpr(_, wbody, _) ⇒ {
+      daemon_collect_stmt_warns(owner_sym, wbody, mut leaves, mut has_w, fuel - 1)
+    }
+    AstTerm.LetExpr(_, _, v, b, _) ⇒ {
+      daemon_collect_term_warns(owner_sym, v, mut leaves, mut has_w, fuel - 1)
+      daemon_collect_term_warns(owner_sym, b, mut leaves, mut has_w, fuel - 1)
+    }
+    AstTerm.IfExpr(c, t, e, _) ⇒ {
+      daemon_collect_term_warns(owner_sym, c, mut leaves, mut has_w, fuel - 1)
+      daemon_collect_term_warns(owner_sym, t, mut leaves, mut has_w, fuel - 1)
+      daemon_collect_term_warns(owner_sym, e, mut leaves, mut has_w, fuel - 1)
+    }
+    _ ⇒ ()
+  }
+}
+
+def daemon_collect_stmt_warns(
+  owner_sym  : String,
+  stmts      : List[AstStmt],
+  mut leaves : List[EvLeaf],
+  mut has_w  : Bool,
+  fuel       : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  let f1 = fuel - 1
+  for st in stmts {
+    match st {
+      AstStmt.LetStmt(_, _, rhs, _) ⇒ {
+        daemon_collect_term_warns(owner_sym, rhs, mut leaves, mut has_w, f1)
+      }
+      AstStmt.VarStmt(_, _, rhs, _) ⇒ {
+        daemon_collect_term_warns(owner_sym, rhs, mut leaves, mut has_w, f1)
+      }
+      AstStmt.SlotStmt(_, _, rhs, _) ⇒ {
+        daemon_collect_term_warns(owner_sym, rhs, mut leaves, mut has_w, f1)
+      }
+      AstStmt.Assign(_, _, rhs, _) ⇒ {
+        daemon_collect_term_warns(owner_sym, rhs, mut leaves, mut has_w, f1)
+      }
+      AstStmt.ReturnStmt(some(v), _) ⇒ {
+        daemon_collect_term_warns(owner_sym, v, mut leaves, mut has_w, f1)
+      }
+      AstStmt.ExprStmt(e, _) ⇒ {
+        daemon_collect_term_warns(owner_sym, e, mut leaves, mut has_w, f1)
+      }
+      AstStmt.AssertStmt(prop, AstEvidence.Warn, sp) ⇒ {
+        has_w = true
+        let loc = sp.file ++ ":" ++ ast_nat_to_string(sp.line)
+        leaves = leaves ++ [EvLeaf {
+          tier := PrvTier.Checked, owner := owner_sym, loc := loc,
+          detail := "⚠️ runtime check: " ++ prv_term_key(prop, 16)
+        }]
+      }
+      AstStmt.IfStmt(_, ts, eo, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, ts, mut leaves, mut has_w, f1)
+        match eo {
+          some(es) ⇒ daemon_collect_stmt_warns(owner_sym, es, mut leaves, mut has_w, f1)
+          none     ⇒ ()
+        }
+      }
+      AstStmt.WhileStmt(_, _, _, body, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, body, mut leaves, mut has_w, f1)
+      }
+      AstStmt.ForStmt(_, _, _, body, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, body, mut leaves, mut has_w, f1)
+      }
+      AstStmt.MatchStmt(_, arms, _) ⇒ {
+        for arm in arms {
+          match arm.body_stmts {
+            some(bs) ⇒ daemon_collect_stmt_warns(owner_sym, bs, mut leaves, mut has_w, f1)
+            none     ⇒ ()
+          }
+        }
+      }
+      AstStmt.ShellWith(_, body, co, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, body, mut leaves, mut has_w, f1)
+        match co {
+          some(c) ⇒ daemon_collect_stmt_warns(owner_sym, c.body, mut leaves, mut has_w, f1)
+          none    ⇒ ()
+        }
+      }
+      AstStmt.SsaWith(_, _, _, _, _, _, body, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, body, mut leaves, mut has_w, f1)
+      }
+      AstStmt.OpenStmt(_, _, body, _, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, body, mut leaves, mut has_w, f1)
+      }
+      AstStmt.DeferStmt(body, _) ⇒ {
+        daemon_collect_stmt_warns(owner_sym, body, mut leaves, mut has_w, f1)
+      }
+      AstStmt.SsaInstrStmt(ins) ⇒ {
+        let (is_w, sp, lbl) = match ins {
+          AstSsaInstr.Op(_, mn, _, _, _, _, _, _, tail, isp)     ⇒ (tail.evidence == AstEvidence.Warn, isp, mn)
+          AstSsaInstr.Call(_, cl, _, _, _, _, _, tail, isp)      ⇒ (tail.evidence == AstEvidence.Warn, isp, cl)
+          AstSsaInstr.CallInd(_, _, _, _, _, _, _, _, _, tail, isp) ⇒ (tail.evidence == AstEvidence.Warn, isp, "call.ind")
+          AstSsaInstr.ArchOp(_, ap, _, _, _, tail, isp)          ⇒ (tail.evidence == AstEvidence.Warn, isp, ap)
+          AstSsaInstr.CpuHas(_, ft, tail, isp)                   ⇒ (tail.evidence == AstEvidence.Warn, isp, "cpu.has." ++ ft)
+          AstSsaInstr.Eval(_, _, tail, isp)                      ⇒ (tail.evidence == AstEvidence.Warn, isp, "eval")
+          _                                                      ⇒ (false, span_zero(""), "")
+        }
+        if is_w {
+          has_w = true
+          let loc = sp.file ++ ":" ++ ast_nat_to_string(sp.line)
+          leaves = leaves ++ [EvLeaf {
+            tier := PrvTier.Checked, owner := owner_sym, loc := loc,
+            detail := "⚠️ runtime check on " ++ lbl
+          }]
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+}
+
+def daemon_set_min_tier(m : Map[String, PrvTier], k : String, t : PrvTier) → Map[String, PrvTier] {
+  match Map.lookup(m, k) {
+    some(prev) ⇒ Map.insert(m, k, daemon_min_tier(prev, t))
+    none       ⇒ Map.insert(m, k, t)
+  }
+}
+
+def daemon_handle_status_evidence(
+  h    : VcsHostOps,
+  root : String
+) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var verified_blobs : Nat = 0
+  match store_load_manifest(ops, root) {
+    Result.Ok(m) ⇒ {
+      match daemon_verify_stored_evidence(ops, root, m) {
+        Result.Err(errs) ⇒ {
+          return ipc_err_response(8, "evidence integrity failure:\n" ++ ast_str_join(errs, "\n") ++ "\n")
+        }
+        Result.Ok(cnt) ⇒ { verified_blobs = cnt }
+      }
+    }
+    Result.Err(_) ⇒ ()
+  }
+
+  let files = match vcs_scan_tree(h, root) {
+    Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+    Result.Ok(fs)   ⇒ fs
+  }
+  let (_, chk) = match daemon_parse_check_code_files(files) {
+    Result.Err(ds) ⇒ return ipc_err_response(7, cli_format_diags_local(ds))
+    Result.Ok(v)   ⇒ v
+  }
+  let env = prv_build_env(chk)
+
+  ; 1. Detect unimplemented demands (demand fn / type / enum / bundle / def / place)
+  var impl_types = Set.empty[String]
+  var impl_enums = Set.empty[String]
+  var impl_bundles = Set.empty[String]
+  var impl_defs = Set.empty[String]
+  var impl_fns = Set.empty[String]
+  var impl_places = Set.empty[String]
+  var unverified_externs = Set.empty[String]
+  var targets : List[String] = []
+  var dep_edges = Map.empty[String, List[String]]
+
+  for d in chk.decls {
+    match d {
+      AstDecl.TypeDecl(_, _, nm, _, _, _, _)     ⇒ { impl_types = Set.insert(impl_types, nm) }
+      AstDecl.EnumDecl(nm, _, _, _)              ⇒ { impl_enums = Set.insert(impl_enums, nm) }
+      AstDecl.BundleDecl(nm, _, _, _, _, _)      ⇒ { impl_bundles = Set.insert(impl_bundles, nm) }
+      AstDecl.DefDecl(_, p, _, _, _, _, _, _, _, _, _) ⇒ { impl_defs = Set.insert(impl_defs, p) }
+      AstDecl.FnDecl(_, _, _, _, sym, _, _, _, _, _, _, _, _, _, _) ⇒ { impl_fns = Set.insert(impl_fns, sym) }
+      AstDecl.ShellDecl(_, sym, _, _, _, _, _, _, _, _, _) ⇒ { impl_fns = Set.insert(impl_fns, sym) }
+      AstDecl.ImplPlaceDecl(nm, _, _, _, _, _, _) ⇒ { impl_places = Set.insert(impl_places, nm) }
+      AstDecl.ExternDecl(is_c, ext_sym, sym, _, _, _) ⇒ {
+        if is_c ∨ ¬prv_is_builtin_host_abi(ext_sym) {
+          unverified_externs = Set.insert(unverified_externs, sym)
+        }
+      }
+      AstDecl.ThmDecl(path, _, _, _, _, _) ⇒ {
+        if ¬(path ∈ targets) { targets = targets ++ [path] }
+      }
+      _ ⇒ ()
+    }
+  }
+  for sp_info in chk.specializations {
+    impl_fns = Set.insert(impl_fns, sp_info.demand_sym)
+  }
+
+  var own_tier = Map.empty[String, PrvTier]
+  var leaves : List[EvLeaf] = []
+
+  for d in chk.decls {
+    match d {
+      AstDecl.DemandDecl(dk, sp) ⇒ {
+        let loc = sp.file ++ ":" ++ ast_nat_to_string(sp.line)
+        match dk {
+          AstDemandKind.DemandFn(_, _, sym, _, _, _, _, _, _, _, _, _, _) ⇒ {
+            if ¬(sym ∈ targets) { targets = targets ++ [sym] }
+            if ¬(sym ∈ impl_fns) {
+              own_tier = daemon_set_min_tier(own_tier, sym, PrvTier.Unimplemented)
+              leaves = leaves ++ [EvLeaf { tier := PrvTier.Unimplemented, owner := sym, loc := loc, detail := "demand fn has no implementation or fallback" }]
+            }
+          }
+          AstDemandKind.DemandType(_, nm, _, _, _, _, _) ⇒ {
+            if ¬(nm ∈ impl_types) {
+              if ¬(nm ∈ targets) { targets = targets ++ [nm] }
+              own_tier = daemon_set_min_tier(own_tier, nm, PrvTier.Unimplemented)
+              leaves = leaves ++ [EvLeaf { tier := PrvTier.Unimplemented, owner := nm, loc := loc, detail := "demand type has no implementation" }]
+            }
+          }
+          AstDemandKind.DemandEnum(nm, _, _, _, _) ⇒ {
+            if ¬(nm ∈ impl_enums) {
+              if ¬(nm ∈ targets) { targets = targets ++ [nm] }
+              own_tier = daemon_set_min_tier(own_tier, nm, PrvTier.Unimplemented)
+              leaves = leaves ++ [EvLeaf { tier := PrvTier.Unimplemented, owner := nm, loc := loc, detail := "demand enum has no implementation" }]
+            }
+          }
+          AstDemandKind.DemandBundle(nm, _, _) ⇒ {
+            if ¬(nm ∈ impl_bundles) {
+              if ¬(nm ∈ targets) { targets = targets ++ [nm] }
+              own_tier = daemon_set_min_tier(own_tier, nm, PrvTier.Unimplemented)
+              leaves = leaves ++ [EvLeaf { tier := PrvTier.Unimplemented, owner := nm, loc := loc, detail := "demand bundle has no implementation" }]
+            }
+          }
+          AstDemandKind.DemandDef(p, _, _, _, _, _, _) ⇒ {
+            if ¬(p ∈ impl_defs) {
+              if ¬(p ∈ targets) { targets = targets ++ [p] }
+              own_tier = daemon_set_min_tier(own_tier, p, PrvTier.Unimplemented)
+              leaves = leaves ++ [EvLeaf { tier := PrvTier.Unimplemented, owner := p, loc := loc, detail := "demand def has no implementation" }]
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+      AstDecl.PlaceDecl(nm, _, _, _, _, _, _, _, _, _, sp) ⇒ {
+        if ¬(nm ∈ impl_places) {
+          let loc = sp.file ++ ":" ++ ast_nat_to_string(sp.line)
+          if ¬(nm ∈ targets) { targets = targets ++ [nm] }
+          own_tier = daemon_set_min_tier(own_tier, nm, PrvTier.Unimplemented)
+          leaves = leaves ++ [EvLeaf { tier := PrvTier.Unimplemented, owner := nm, loc := loc, detail := "place has no impl place" }]
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+
+  ; 1b. Collect exact plain `⚠️` (AstEvidence.Warn) sites from fn/shell/handler/def bodies
+  var ast_warn_owners = Set.empty[String]
+  for d in chk.decls {
+    match d {
+      AstDecl.FnDecl(_, _, _, _, sym, spec_args, _, _, _, _, _, _, blocks, stmts, fsp) ⇒ {
+        var eff_sym = sym
+        if spec_args.length > 0 {
+          for sp_i in chk.specializations {
+            if sp_i.impl_sym == sym ∧ sp_i.span.file == fsp.file ∧ sp_i.span.start == fsp.start {
+              eff_sym = sp_i.encoded_sym
+            }
+          }
+        }
+        var hw = false
+        daemon_collect_stmt_warns(eff_sym, stmts, mut leaves, mut hw, 24)
+        for blk in blocks {
+          daemon_collect_stmt_warns(eff_sym, blk.stmts, mut leaves, mut hw, 24)
+        }
+        if hw {
+          if ¬(eff_sym ∈ targets) { targets = targets ++ [eff_sym] }
+          ast_warn_owners = Set.insert(ast_warn_owners, eff_sym)
+          own_tier = daemon_set_min_tier(own_tier, eff_sym, PrvTier.Checked)
+        }
+      }
+      AstDecl.ShellDecl(_, sym, _, _, _, _, _, _, _, body, _) ⇒ {
+        var hw = false
+        daemon_collect_stmt_warns(sym, body, mut leaves, mut hw, 24)
+        if hw {
+          if ¬(sym ∈ targets) { targets = targets ++ [sym] }
+          ast_warn_owners = Set.insert(ast_warn_owners, sym)
+          own_tier = daemon_set_min_tier(own_tier, sym, PrvTier.Checked)
+        }
+      }
+      AstDecl.HandlerDecl(_, _, _, sym, _, _, _, _, _, methods, _) ⇒ {
+        if ¬(sym ∈ targets) { targets = targets ++ [sym] }
+        if ¬Map.contains(own_tier, sym) {
+          own_tier = Map.insert(own_tier, sym, PrvTier.Proved)
+        }
+        var hw = false
+        for m in methods {
+          daemon_collect_stmt_warns(sym, m.stmts, mut leaves, mut hw, 24)
+          for blk in m.blocks {
+            daemon_collect_stmt_warns(sym, blk.stmts, mut leaves, mut hw, 24)
+          }
+        }
+        if hw {
+          ast_warn_owners = Set.insert(ast_warn_owners, sym)
+          own_tier = daemon_set_min_tier(own_tier, sym, PrvTier.Checked)
+        }
+      }
+      AstDecl.DefDecl(_, path, _, _, _, _, _, _, _, body, _) ⇒ {
+        var hw = false
+        daemon_collect_stmt_warns(path, body, mut leaves, mut hw, 24)
+        if hw {
+          if ¬(path ∈ targets) { targets = targets ++ [path] }
+          ast_warn_owners = Set.insert(ast_warn_owners, path)
+          own_tier = daemon_set_min_tier(own_tier, path, PrvTier.Checked)
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+
+  ; 2. Audit every obligation individually (non-aborting so refuted/weak leaves are all reported!)
+  var obl_sorry_owners = Set.empty[String]
+  var obl_warn_owners = Set.empty[String]
+  var obl_wf_owners = Set.empty[String]
+  var obl_fuzz_owners = Set.empty[String]
+
+  for obl in chk.obligations {
+    if ¬(obl.owner_sym ∈ targets) { targets = targets ++ [obl.owner_sym] }
+    if ¬Map.contains(own_tier, obl.owner_sym) {
+      own_tier = Map.insert(own_tier, obl.owner_sym, PrvTier.Proved)
+    }
+    let loc = obl.span.file ++ ":" ++ ast_nat_to_string(obl.span.line)
+    let (init_nh, init_extra) = prv_init_named_hyps(obl.ctx_binders)
+    let eff_hyps = obl.hyps ++ init_extra
+    let goal_str = prv_term_key(obl.goal, 16)
+    match obl.evidence {
+      AstEvidence.Auto ⇒ {
+        let (ok, meth, _, udeps) = prv_auto_solve_deps(env, obl.ctx_binders, eff_hyps, obl.goal, prv_budget_new(65536), 12)
+        let prev_ds = match Map.lookup(dep_edges, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
+        dep_edges = Map.insert(dep_edges, obl.owner_sym, prv_deps_union(prev_ds, udeps))
+        if (¬ok) ∧ ¬(obl.kind == CheckObligationKind.DecreasesObl ∧ prv_check_decreases_wf(obl.ctx_binders, eff_hyps, obl.goal)) {
+          own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Refuted)
+          leaves = leaves ++ [EvLeaf { tier := PrvTier.Refuted, owner := obl.owner_sym, loc := loc, detail := "unproved auto (" ++ meth ++ "): " ++ goal_str }]
+        }
+      }
+      AstEvidence.By(pf) ⇒ {
+        let (ok, used_sorry, meth, _, udeps) = prv_run_proof_full(
+          env, obl.owner_sym, obl.ctx_binders, init_nh, eff_hyps, obl.goal, pf, prv_budget_new(65536), 12)
+        let prev_ds = match Map.lookup(dep_edges, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
+        dep_edges = Map.insert(dep_edges, obl.owner_sym, prv_deps_union(prev_ds, udeps))
+        if ¬ok {
+          own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Refuted)
+          leaves = leaves ++ [EvLeaf { tier := PrvTier.Refuted, owner := obl.owner_sym, loc := loc, detail := "failed proof (" ++ meth ++ "): " ++ goal_str }]
+        } else if used_sorry {
+          obl_sorry_owners = Set.insert(obl_sorry_owners, obl.owner_sym)
+          own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Sorry)
+          leaves = leaves ++ [EvLeaf { tier := PrvTier.Sorry, owner := obl.owner_sym, loc := loc, detail := "sorry in proof: " ++ goal_str }]
+        }
+      }
+      AstEvidence.Warn ⇒ {
+        obl_warn_owners = Set.insert(obl_warn_owners, obl.owner_sym)
+        own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Checked)
+        if ¬(obl.owner_sym ∈ ast_warn_owners) {
+          leaves = leaves ++ [EvLeaf { tier := PrvTier.Checked, owner := obl.owner_sym, loc := loc, detail := "⚠️ runtime check: " ++ goal_str }]
+        }
+      }
+      AstEvidence.WarnFuzz(fopts) ⇒ {
+        obl_wf_owners = Set.insert(obl_wf_owners, obl.owner_sym)
+        let eo = cic_elaborate_obligation(env, obl)
+        match prv_run_fuzz(env, obl, fopts, eo.stmt_hash) {
+          Result.Ok(_) ⇒ {
+            own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.CheckedFuzzed)
+            leaves = leaves ++ [EvLeaf { tier := PrvTier.CheckedFuzzed, owner := obl.owner_sym, loc := loc, detail := "⚠️🎲 checked+fuzzed: " ++ goal_str }]
+          }
+          Result.Err((d, _)) ⇒ {
+            own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Refuted)
+            leaves = leaves ++ [EvLeaf { tier := PrvTier.Refuted, owner := obl.owner_sym, loc := loc, detail := "refuted ⚠️🎲: " ++ d.msg }]
+          }
+        }
+      }
+      AstEvidence.Fuzz(fopts) ⇒ {
+        obl_fuzz_owners = Set.insert(obl_fuzz_owners, obl.owner_sym)
+        let eo = cic_elaborate_obligation(env, obl)
+        match prv_run_fuzz(env, obl, fopts, eo.stmt_hash) {
+          Result.Ok(_) ⇒ {
+            own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Fuzzed)
+            leaves = leaves ++ [EvLeaf { tier := PrvTier.Fuzzed, owner := obl.owner_sym, loc := loc, detail := "🎲 fuzzed: " ++ goal_str }]
+          }
+          Result.Err((d, _)) ⇒ {
+            own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Refuted)
+            leaves = leaves ++ [EvLeaf { tier := PrvTier.Refuted, owner := obl.owner_sym, loc := loc, detail := "refuted 🎲: " ++ d.msg }]
+          }
+        }
+      }
+      AstEvidence.Sorry(reason) ⇒ {
+        obl_sorry_owners = Set.insert(obl_sorry_owners, obl.owner_sym)
+        own_tier = daemon_set_min_tier(own_tier, obl.owner_sym, PrvTier.Sorry)
+        leaves = leaves ++ [EvLeaf { tier := PrvTier.Sorry, owner := obl.owner_sym, loc := loc, detail := "sorry(\"" ++ reason ++ "\"): " ++ goal_str }]
+      }
+    }
+  }
+
+  for fi in chk.fn_infos {
+    if ¬(fi.sym ∈ targets) { targets = targets ++ [fi.sym] }
+    if ¬Map.contains(own_tier, fi.sym) {
+      own_tier = Map.insert(own_tier, fi.sym, PrvTier.Proved)
+    }
+    let prev_ds = match Map.lookup(dep_edges, fi.sym) { some(xs) ⇒ xs, none ⇒ [] }
+    dep_edges = Map.insert(dep_edges, fi.sym, prv_deps_union(prev_ds, fi.callees))
+    let loc = fi.span.file ++ ":" ++ ast_nat_to_string(fi.span.line)
+    if fi.has_sorry ∧ ¬(fi.sym ∈ obl_sorry_owners) {
+      own_tier = daemon_set_min_tier(own_tier, fi.sym, PrvTier.Sorry)
+      leaves = leaves ++ [EvLeaf { tier := PrvTier.Sorry, owner := fi.sym, loc := loc, detail := "sorry in function body" }]
+    }
+    if fi.has_warn ∧ (¬fi.has_warn_fuzz) ∧ ¬(fi.sym ∈ ast_warn_owners) ∧ ¬(fi.sym ∈ obl_warn_owners) {
+      own_tier = daemon_set_min_tier(own_tier, fi.sym, PrvTier.Checked)
+      leaves = leaves ++ [EvLeaf { tier := PrvTier.Checked, owner := fi.sym, loc := loc, detail := "runtime check ⚠️ in function body" }]
+    }
+    if fi.has_warn_fuzz ∧ ¬(fi.sym ∈ obl_wf_owners) {
+      own_tier = daemon_set_min_tier(own_tier, fi.sym, PrvTier.CheckedFuzzed)
+      leaves = leaves ++ [EvLeaf { tier := PrvTier.CheckedFuzzed, owner := fi.sym, loc := loc, detail := "checked+fuzzed ⚠️🎲 in function body" }]
+    }
+    if fi.has_fuzz ∧ (¬fi.has_warn_fuzz) ∧ ¬(fi.sym ∈ obl_fuzz_owners) {
+      own_tier = daemon_set_min_tier(own_tier, fi.sym, PrvTier.Fuzzed)
+      leaves = leaves ++ [EvLeaf { tier := PrvTier.Fuzzed, owner := fi.sym, loc := loc, detail := "fuzzed 🎲 in function body" }]
+    }
+    for callee in fi.callees {
+      if callee ∈ unverified_externs {
+        own_tier = daemon_set_min_tier(own_tier, fi.sym, PrvTier.Sorry)
+        leaves = leaves ++ [EvLeaf { tier := PrvTier.Sorry, owner := fi.sym, loc := loc, detail := "calls unverified extern " ++ callee }]
+      }
+    }
+  }
+
+  ; 3. Transitive closure of evidence tiers over call + proof dependencies
+  var trans_tier = own_tier
+  for _ in 0 .. (targets.length + 1) {
+    for tgt in targets {
+      let cur = match Map.lookup(trans_tier, tgt) { some(t) ⇒ t, none ⇒ PrvTier.Proved }
+      var best = cur
+      let ds = match Map.lookup(dep_edges, tgt) { some(xs) ⇒ xs, none ⇒ [] }
+      for dep in ds {
+        match Map.lookup(trans_tier, dep) {
+          some(dt) ⇒ { best = daemon_min_tier(best, dt) }
+          none     ⇒ ()
+        }
+      }
+      trans_tier = Map.insert(trans_tier, tgt, best)
+    }
+  }
+
+  ; 4. Format report
+  var out_lines : List[String] = [
+    "evidence audit: stored_verified=" ++ ast_nat_to_string(verified_blobs) ++
+    " targets=" ++ ast_nat_to_string(targets.length) ++
+    " blocking_leaves=" ++ ast_nat_to_string(leaves.length)
+  ]
+  for tgt in vcs_sort_strings(targets) {
+    let t = match Map.lookup(trans_tier, tgt) { some(v) ⇒ v, none ⇒ PrvTier.Proved }
+    out_lines = out_lines ++ ["  target " ++ tgt ++ ": " ++ daemon_tier_label(t)]
+  }
+  if leaves.length > 0 {
+    out_lines = out_lines ++ ["blocking leaves:"]
+    for lf in leaves {
+      out_lines = out_lines ++ [
+        "  [" ++ daemon_tier_label(lf.tier) ++ "] " ++ lf.owner ++ " (" ++ lf.loc ++ "): " ++ lf.detail
+      ]
+    }
+  }
+  ipc_ok_response(ast_str_join(out_lines, "\n") ++ "\n")
+}
+
+; Prove code files and persist LMEV v1 artifacts into `.lemmy/evidence/<hash>`.
+def daemon_prove_and_store_evidence(
+  ops   : StoreFsOps,
+  root  : String,
+  files : List[(String × String)],
+  deny  : CliDenyFlags
+) → Result[List[StoreManifestStmt], String] {
+  let (_, chk) = match daemon_parse_check_code_files(files) {
+    Result.Err(ds) ⇒ return Result.Err(cli_format_diags_local(ds))
+    Result.Ok(v)   ⇒ v
+  }
+  if chk.obligations.length == 0 {
+    return Result.Ok([])
+  }
+  let prv_rep = match prv_verify_program_opts(chk, deny, true) {
+    Result.Err(ds) ⇒ return Result.Err(cli_format_diags_local(ds))
+    Result.Ok(r)   ⇒ r
+  }
+  var stmts : List[StoreManifestStmt] = []
+  for blob in prv_rep.evidence_blobs {
+    match kernel_verify_bytes(blob.bytes, some(blob.stmt_hash)) {
+      KernelVerifyResult.KErr(_, msg) ⇒ {
+        return Result.Err("evidence kernel verification failed (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg)
+      }
+      KernelVerifyResult.KOk(_) ⇒ ()
+    }
+    let ev_hex = match store_save_evidence(ops, root, blob.bytes) {
+      Result.Err(msg) ⇒ return Result.Err("failed to save evidence blob: " ++ msg)
+      Result.Ok(hx)   ⇒ hx
+    }
+    stmts = stmts ++ [StoreManifestStmt {
+      stmt_hash     := blob.stmt_hash_hex,
+      evidence_hash := ev_hex,
+      kind          := if blob.is_cic then "proved" else "fuzzed"
+    }]
+  }
+  Result.Ok(stmts)
+}
+
+; ============================================================================
+; 5. Daemon RPC Handlers
+; ============================================================================
+
+def daemon_diff_file_pairs(
+  orig : List[(String × String)],
+  next : List[(String × String)]
+) → List[(String × String)] {
+  var om = Map.empty[String, String]
+  for p in orig {
+    om = Map.insert(om, p.1, p.2)
+  }
+  var changed : List[(String × String)] = []
+  for p in vcs_sort_file_pairs(next) {
+    match Map.lookup(om, p.1) {
+      some(old_s) ⇒ {
+        if old_s ≠ p.2 {
+          changed = changed ++ [p]
+        }
+      }
+      none ⇒ {
+        changed = changed ++ [p]
+      }
+    }
+  }
+  changed
+}
+
+def daemon_overlay_files(
+  base_files    : List[(String × String)],
+  overlay_files : List[(String × String)]
+) → List[(String × String)] {
+  var m = Map.empty[String, String]
+  var keys : List[String] = []
+  for p in base_files {
+    if ¬Map.contains(m, p.1) { keys = keys ++ [p.1] }
+    m = Map.insert(m, p.1, p.2)
+  }
+  for p in overlay_files {
+    if ¬Map.contains(m, p.1) { keys = keys ++ [p.1] }
+    m = Map.insert(m, p.1, p.2)
+  }
+  var out : List[(String × String)] = []
+  for k in vcs_sort_strings(keys) {
+    match Map.lookup(m, k) {
+      some(v) ⇒ { out = out ++ [(k, v)] }
+      none    ⇒ ()
+    }
+  }
+  out
+}
+
+def daemon_handle_init(h : VcsHostOps, root : String) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  match store_init(ops, root) {
+    Result.Err(msg) ⇒ ipc_err_response(1, "lemmy init: " ++ msg ++ "\n")
+    Result.Ok(_)    ⇒ ipc_ok_response("initialized lemmy store in " ++ io_join_path(root, ".lemmy") ++ "\n")
+  }
+}
+
+def daemon_handle_ingest(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  match store_init(ops, root) {
+    Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy ingest: " ++ msg ++ "\n")
+    Result.Ok(_)    ⇒ ()
+  }
+  let files = if args.length == 0 then {
+    match vcs_scan_tree(h, root) {
+      Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+      Result.Ok(fs)   ⇒ fs
+    }
+  } else {
+    match vcs_scan_selected(h, root, args) {
+      Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+      Result.Ok(fs)   ⇒ fs
+    }
+  }
+  let prev_m = match store_load_manifest(ops, root) {
+    Result.Ok(m)  ⇒ some(m)
+    Result.Err(_) ⇒ none
+  }
+  match store_ingest_tree(ops, root, files, prev_m) {
+    Result.Err(ds) ⇒ ipc_err_response(5, cli_format_diags_local(ds))
+    Result.Ok(ing) ⇒ {
+      match store_save_manifest(ops, root, ing.manifest) {
+        Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy ingest: failed to write manifest: " ++ msg ++ "\n")
+        Result.Ok(_)    ⇒ ()
+      }
+      ipc_ok_response(
+        "ingested files=" ++ ast_nat_to_string(files.length) ++
+        " decls=" ++ ast_nat_to_string(ing.manifest.decls.length) ++
+        " docs=" ++ ast_nat_to_string(ing.docs.length) ++
+        " skipped=" ++ ast_nat_to_string(ing.skipped_count) ++ "\n"
+      )
+    }
+  }
+}
+
+def daemon_handle_commit(
+  h          : VcsHostOps,
+  root       : String,
+  args       : List[String],
+  client_git : Bool
+) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var message = "commit"
+  var resolves_opt : Option[String] = none
+  var do_git = false
+  var no_prove = false
+  var deny = cli_deny_none()
+  var path_args : List[String] = []
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if a == "-m" ∨ a == "--message" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy commit: missing argument after " ++ a ++ "\n") }
+        message = args[i + 1]
+        i = i + 2
+      } else if a == "--resolves" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy commit: missing fork id after --resolves\n") }
+        resolves_opt = some(args[i + 1])
+        i = i + 2
+      } else if a == "--git" {
+        do_git = true
+        i = i + 1
+      } else if a == "--no-prove" {
+        no_prove = true
+        i = i + 1
+      } else if a == "--deny" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy commit: missing argument after --deny\n") }
+        match io_apply_deny_list(deny, args[i + 1]) {
+          Result.Err(msg) ⇒ return ipc_err_response(2, "lemmy commit: " ++ msg ++ "\n")
+          Result.Ok(d1)   ⇒ { deny = d1 }
+        }
+        i = i + 2
+      } else {
+        match io_strip_prefix(a, "--message=") {
+          some(v) ⇒ {
+            message = v
+            i = i + 1
+          }
+          none ⇒ match io_strip_prefix(a, "--resolves=") {
+            some(v) ⇒ {
+              resolves_opt = some(v)
+              i = i + 1
+            }
+            none ⇒ match io_strip_prefix(a, "--deny=") {
+              some(v) ⇒ {
+                match io_apply_deny_list(deny, v) {
+                  Result.Err(msg) ⇒ return ipc_err_response(2, "lemmy commit: " ++ msg ++ "\n")
+                  Result.Ok(d1)   ⇒ {
+                    deny = d1
+                    i = i + 1
+                  }
+                }
+              }
+              none ⇒ {
+                if io_has_prefix(a, "-") {
+                  return ipc_err_response(2, "lemmy commit: unknown flag: " ++ a ++ "\n")
+                }
+                path_args = path_args ++ [a]
+                i = i + 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  match resolves_opt {
+    some(fid) ⇒ {
+      if ¬daemon_is_safe_id(fid) {
+        return ipc_err_response(2, "lemmy commit: invalid fork id: " ++ fid ++ "\n")
+      }
+    }
+    none ⇒ ()
+  }
+
+  match store_init(ops, root) {
+    Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy commit: " ++ msg ++ "\n")
+    Result.Ok(_)    ⇒ ()
+  }
+
+  let files = if path_args.length == 0 then {
+    match vcs_scan_tree(h, root) {
+      Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+      Result.Ok(fs)   ⇒ fs
+    }
+  } else {
+    let sel = match vcs_scan_selected(h, root, path_args) {
+      Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+      Result.Ok(fs)   ⇒ fs
+    }
+    let base_fs = match store_load_head(ops, root) {
+      Result.Ok(some(hh)) ⇒ match store_checkout_all(ops, root, hh) { Result.Ok(fs) ⇒ fs, Result.Err(_) ⇒ [] }
+      _ ⇒ []
+    }
+    daemon_overlay_files(base_fs, sel)
+  }
+
+  ; Run prover & LMEV v1 evidence verification unless --no-prove
+  let commit_res = if no_prove then {
+    store_commit_tree(ops, root, files, message, resolves_opt)
+  } else {
+    match daemon_prove_and_store_evidence(ops, root, files, deny) {
+      Result.Err(msg) ⇒ return ipc_err_response(8, msg ++ "\n")
+      Result.Ok(ss)   ⇒ store_commit_tree_with_stmts(ops, root, files, ss, message, resolves_opt)
+    }
+  }
+
+  match commit_res {
+    StoreCommitOutcome.CommitErr(ds) ⇒ {
+      ipc_err_response(5, cli_format_diags_local(ds))
+    }
+    StoreCommitOutcome.CommitForked(fk) ⇒ {
+      let rep_txt = daemon_format_merge_report(fk.report, some(fk.fork_id))
+      ipc_err_response(3, "lemmy commit: conflict detected (head preserved)\n" ++ rep_txt)
+    }
+    StoreCommitOutcome.CommitOk(commit, renames, rebind) ⇒ {
+      ; Synchronize any store-driven rewrites (renames, ⚓ anchors, `;`->`;!` note transitions,
+      ; stale interface pins, or stale-form pins) back to the working tree!
+      var final_files = files
+      match store_checkout_all(ops, root, commit.commit_hash) {
+        Result.Ok(rewritten) ⇒ {
+          final_files = rewritten
+          let changed_back = daemon_diff_file_pairs(files, rewritten)
+          if changed_back.length > 0 {
+            match vcs_write_checked_out_files(h, root, changed_back) {
+              Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+              Result.Ok(_)  ⇒ ()
+            }
+          }
+        }
+        Result.Err(e) ⇒ {
+          if renames.length > 0 {
+            return ipc_err_response(1, "lemmy commit: post-commit checkout failed: " ++ e ++ "\n")
+          }
+        }
+      }
+      var lines : List[String] = [
+        "committed " ++ commit.commit_hash ++ " (" ++ ast_nat_to_string(commit.manifest.decls.length) ++
+        " decls, " ++ ast_nat_to_string(commit.manifest.stmts.length) ++ " evidence)"
+      ]
+      if renames.length > 0 {
+        var rstrs : List[String] = []
+        for r in renames {
+          rstrs = rstrs ++ [Symbol.toString(r.1) ++ " -> " ++ Symbol.toString(r.2)]
+        }
+        lines = lines ++ ["renames: " ++ ast_str_join(rstrs, ", ")]
+      }
+      if rebind.rewritten_syms.length > 0 {
+        lines = lines ++ ["zero-recheck rewritten: " ++ ast_str_join(rebind.rewritten_syms, ", ")]
+      }
+      if rebind.stale_pins.length > 0 {
+        lines = lines ++ ["stale interface pins: " ++ ast_nat_to_string(rebind.stale_pins.length)]
+      }
+      if do_git {
+        var stage_paths : List[String] = [".lemmy/manifest"]
+        for pair in final_files {
+          stage_paths = stage_paths ++ [pair.1]
+        }
+        for st in commit.manifest.stmts {
+          stage_paths = stage_paths ++ [".lemmy/evidence/" ++ st.evidence_hash]
+        }
+        if client_git {
+          ; Defer `git add` + `git commit` to the CLI after RPC returns so hooks never deadlock `lemmyd`!
+          var rkv : List[(String × String)] = []
+          rkv = ipc_kv_set(rkv, "git_msg", message)
+          rkv = ipc_kv_set(rkv, "git_stage_paths", ast_str_join(stage_paths, "\n"))
+          return IpcResponse {
+            ok        := true,
+            exit_code := 0,
+            stdout    := ast_str_join(lines, "\n") ++ "\n",
+            stderr    := "",
+            kv        := rkv,
+            body      := []
+          }
+        }
+        match vcs_git_add_files(h, root, stage_paths) {
+          Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+          Result.Ok(_)    ⇒ ()
+        }
+        match vcs_git_commit(h, root, message) {
+          Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+          Result.Ok(gout) ⇒ {
+            let gtrim = vcs_trim_ascii(gout)
+            if gtrim ≠ "" {
+              lines = lines ++ [gtrim]
+            }
+          }
+        }
+      }
+      ipc_ok_response(ast_str_join(lines, "\n") ++ "\n")
+    }
+  }
+}
+
+def daemon_handle_checkout(
+  h       : VcsHostOps,
+  root    : String,
+  cwd_opt : Option[String],
+  args    : List[String]
+) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var out_dir = root
+  var out_explicit = false
+  var do_all = false
+  var fork_opt : Option[String] = none
+  var commit_opt : Option[String] = none
+  var names : List[String] = []
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if a == "--all" {
+        do_all = true
+        i = i + 1
+      } else if a == "-o" ∨ a == "--out" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy checkout: missing directory after " ++ a ++ "\n") }
+        out_dir = args[i + 1]
+        out_explicit = true
+        i = i + 2
+      } else if a == "--fork" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy checkout: missing fork id after --fork\n") }
+        fork_opt = some(args[i + 1])
+        i = i + 2
+      } else if a == "--commit" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy checkout: missing commit hash after --commit\n") }
+        commit_opt = some(args[i + 1])
+        i = i + 2
+      } else {
+        match io_strip_prefix(a, "--fork=") {
+          some(v) ⇒ {
+            fork_opt = some(v)
+            i = i + 1
+          }
+          none ⇒ match io_strip_prefix(a, "-o=") {
+            some(v) ⇒ {
+              out_dir = v
+              out_explicit = true
+              i = i + 1
+            }
+            none ⇒ match io_strip_prefix(a, "--commit=") {
+              some(v) ⇒ {
+                commit_opt = some(v)
+                i = i + 1
+              }
+              none ⇒ {
+                if io_has_prefix(a, "-") {
+                  return ipc_err_response(2, "lemmy checkout: unknown flag: " ++ a ++ "\n")
+                }
+                names = names ++ [a]
+                i = i + 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (¬vcs_is_safe_fs_path(out_dir)) ∨ vcs_has_dotdot(out_dir) {
+    return ipc_err_response(2, "lemmy checkout: invalid output directory\n")
+  }
+  match fork_opt {
+    some(fid) ⇒ {
+      if ¬daemon_is_safe_id(fid) {
+        return ipc_err_response(2, "lemmy checkout: invalid fork id: " ++ fid ++ "\n")
+      }
+    }
+    none ⇒ ()
+  }
+  match commit_opt {
+    some(ch) ⇒ {
+      if ¬daemon_is_safe_id(ch) {
+        return ipc_err_response(2, "lemmy checkout: invalid commit hash: " ++ ch ++ "\n")
+      }
+    }
+    none ⇒ ()
+  }
+  if out_explicit {
+    let ob = String.toBytes(out_dir)
+    if ob.length > 0 ∧ ob[0] ≠ 47 {
+      match cwd_opt {
+        some(cw) ⇒ { out_dir = io_join_path(cw, out_dir) }
+        none     ⇒ ()
+      }
+    }
+  }
+
+  let (files, manifest_opt) = match fork_opt {
+    some(fid) ⇒ {
+      let fk = match store_load_fork(ops, root, fid) {
+        Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy checkout: " ++ msg ++ "\n")
+        Result.Ok(f)    ⇒ f
+      }
+      let fs = match store_checkout_fork(ops, root, fid) {
+        Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy checkout: " ++ msg ++ "\n")
+        Result.Ok(v)    ⇒ v
+      }
+      let m_opt = match store_load_commit(ops, root, fk.cand_commit) {
+        Result.Ok(c)  ⇒ some(c.manifest)
+        Result.Err(_) ⇒ none
+      }
+      (fs, m_opt)
+    }
+    none ⇒ {
+      let chash = match commit_opt {
+        some(ch) ⇒ ch
+        none ⇒ match store_load_head(ops, root) {
+          Result.Err(msg)      ⇒ return ipc_err_response(1, "lemmy checkout: " ++ msg ++ "\n")
+          Result.Ok(none)      ⇒ return ipc_err_response(1, "lemmy checkout: store has no commits yet\n")
+          Result.Ok(some(hh))  ⇒ hh
+        }
+      }
+      let cm = match store_load_commit(ops, root, chash) {
+        Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy checkout: " ++ msg ++ "\n")
+        Result.Ok(c)    ⇒ c
+      }
+      if do_all ∨ names.length == 0 {
+        let fs = match store_checkout_all(ops, root, chash) {
+          Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy checkout: " ++ msg ++ "\n")
+          Result.Ok(v)    ⇒ v
+        }
+        (fs, some(cm.manifest))
+      } else {
+        let fs = match store_checkout_names(ops, root, chash, names) {
+          Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy checkout: " ++ msg ++ "\n")
+          Result.Ok(v)    ⇒ v
+        }
+        ; Filter manifest to checked-out files so `.lemmy/manifest` matches checked-out subset
+        var fset = Set.empty[String]
+        for pair in fs { fset = Set.insert(fset, pair.1) }
+        let fset_val = fset
+        let sub_m = store_canonicalize_manifest(StoreManifest {
+          decls   := cm.manifest.decls.filter(fun (d : StoreManifestDecl) ⇒ d.file ∈ fset_val),
+          stmts   := cm.manifest.stmts,
+          notes   := cm.manifest.notes.filter(fun (n : StoreManifestNote) ⇒ n.file ∈ fset_val),
+          anchors := cm.manifest.anchors,
+          docs    := cm.manifest.docs.filter(fun (d : StoreManifestDoc) ⇒ d.file ∈ fset_val)
+        })
+        (fs, some(sub_m))
+      }
+    }
+  }
+
+  let n_written = match vcs_write_checked_out_files(h, out_dir, files) {
+    Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+    Result.Ok(n)    ⇒ n
+  }
+  match manifest_opt {
+    some(m) ⇒ {
+      let m_dir = io_join_path(out_dir, ".lemmy")
+      let _ = vcs_h_mkdir_p(h, m_dir)
+      match vcs_h_atomic_write_text(h, io_join_path(m_dir, "manifest"), store_serialize_manifest(m)) {
+        Result.Err(msg) ⇒ return ipc_err_response(1, "lemmy checkout: failed to write manifest: " ++ msg ++ "\n")
+        Result.Ok(_)    ⇒ ()
+      }
+    }
+    none ⇒ ()
+  }
+  ipc_ok_response("checked out " ++ ast_nat_to_string(n_written) ++ " file(s) to " ++ out_dir ++ "\n")
+}
+
+def daemon_handle_resolve(
+  h          : VcsHostOps,
+  root       : String,
+  args       : List[String],
+  client_git : Bool
+) → IpcResponse {
+  if args.length == 0 {
+    return ipc_err_response(2, "lemmy resolve: missing fork id\n")
+  }
+  let fid = args[0]
+  let rest = args.slice(1, args.length)
+  daemon_handle_commit(h, root, ["--resolves", fid] ++ rest, client_git)
+}
+
+def daemon_ingest_temp_commit(
+  ops     : StoreFsOps,
+  root    : String,
+  files   : List[(String × String)],
+  parents : List[String],
+  msg     : String
+) → Result[StoreCommit, String] {
+  let ing = match store_ingest_tree(ops, root, files, none) {
+    Result.Err(ds) ⇒ return Result.Err(cli_format_diags_local(ds))
+    Result.Ok(r)   ⇒ r
+  }
+  let c_hash = store_compute_commit_hash(parents, msg, ing.manifest)
+  let cm = StoreCommit {
+    commit_hash  := c_hash,
+    parents      := parents,
+    message      := msg,
+    manifest     := ing.manifest,
+    iface_map    := ing.iface_map,
+    check_keys   := ing.check_keys,
+    deps         := ing.deps,
+    instance_env := ing.instance_env,
+    lookups      := ing.lookups,
+    stale_pins   := [],
+    file_trails  := ing.file_trails
+  }
+  match store_save_commit(ops, root, cm) {
+    Result.Err(e) ⇒ Result.Err(e)
+    Result.Ok(_)  ⇒ Result.Ok(cm)
+  }
+}
+
+def daemon_handle_merge(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var target_opt : Option[String] = none
+  var msg_opt : Option[String] = none
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if a == "-m" ∨ a == "--message" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy merge: missing message\n") }
+        msg_opt = some(args[i + 1])
+        i = i + 2
+      } else if io_has_prefix(a, "-") {
+        return ipc_err_response(2, "lemmy merge: unknown flag: " ++ a ++ "\n")
+      } else {
+        target_opt = some(a)
+        i = i + 1
+      }
+    }
+  }
+  let target = match target_opt {
+    none    ⇒ return ipc_err_response(2, "lemmy merge: expected <fork-id|commit-hash|git-ref>\n")
+    some(t) ⇒ t
+  }
+  let msg = match msg_opt {
+    some(m) ⇒ m
+    none    ⇒ "merge " ++ target
+  }
+  match store_init(ops, root) {
+    Result.Err(e) ⇒ return ipc_err_response(1, "lemmy merge: " ++ e ++ "\n")
+    Result.Ok(_)  ⇒ ()
+  }
+
+  ; Case 1: Target is an existing fork ID in `.lemmy/store/forks/`
+  if daemon_is_safe_id(target) {
+    match store_load_fork(ops, root, target) {
+      Result.Ok(fk) ⇒ {
+        let head_h = match store_load_head(ops, root) {
+          Result.Ok(some(hh)) ⇒ hh
+          _                   ⇒ fk.head_commit
+        }
+        return daemon_finish_merge(h, ops, root, fk.base_commit, head_h, fk.cand_commit, msg)
+      }
+      Result.Err(_) ⇒ ()
+    }
+
+    ; Case 2: Target is an existing store commit hash
+    match store_load_commit(ops, root, target) {
+      Result.Ok(cand_c) ⇒ {
+        let head_h = match store_load_head(ops, root) {
+          Result.Ok(some(hh)) ⇒ hh
+          _                   ⇒ return ipc_err_response(1, "lemmy merge: no head commit in store\n")
+        }
+        let base_h = if cand_c.parents.length > 0 then cand_c.parents[0] else head_h
+        return daemon_finish_merge(h, ops, root, base_h, head_h, cand_c.commit_hash, msg)
+      }
+      Result.Err(_) ⇒ ()
+    }
+  }
+
+  ; Case 3: Target is a Git ref / branch -> 3-way semantic Git merge via merge-base!
+  if ¬vcs_git_is_repo(h, root) {
+    return ipc_err_response(1, "lemmy merge: unknown fork/commit and not a Git repository: " ++ target ++ "\n")
+  }
+  let base_sha = match vcs_git_merge_base(h, root, "HEAD", target) {
+    Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+    Result.Ok(s)  ⇒ s
+  }
+  let base_files = match vcs_git_read_tree_at_rev(h, root, base_sha) {
+    Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+    Result.Ok(fs) ⇒ fs
+  }
+  let head_files = match vcs_git_read_tree_at_rev(h, root, "HEAD") {
+    Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+    Result.Ok(fs) ⇒ fs
+  }
+  let cand_files = match vcs_git_read_tree_at_rev(h, root, target) {
+    Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+    Result.Ok(fs) ⇒ fs
+  }
+  let base_c = match daemon_ingest_temp_commit(ops, root, base_files, [], "git-base:" ++ base_sha) {
+    Result.Err(e) ⇒ return ipc_err_response(5, e ++ "\n")
+    Result.Ok(c)  ⇒ c
+  }
+  let head_c = match daemon_ingest_temp_commit(ops, root, head_files, [base_c.commit_hash], "git-head") {
+    Result.Err(e) ⇒ return ipc_err_response(5, e ++ "\n")
+    Result.Ok(c)  ⇒ c
+  }
+  let cand_c = match daemon_ingest_temp_commit(ops, root, cand_files, [base_c.commit_hash], "git-cand:" ++ target) {
+    Result.Err(e) ⇒ return ipc_err_response(5, e ++ "\n")
+    Result.Ok(c)  ⇒ c
+  }
+  match store_load_head(ops, root) {
+    Result.Ok(none) ⇒ { let _ = store_save_head(ops, root, head_c.commit_hash) }
+    _               ⇒ ()
+  }
+  daemon_finish_merge(h, ops, root, base_c.commit_hash, head_c.commit_hash, cand_c.commit_hash, msg)
+}
+
+def daemon_finish_merge(
+  h         : VcsHostOps,
+  ops       : StoreFsOps,
+  root      : String,
+  base_hash : String,
+  head_hash : String,
+  cand_hash : String,
+  msg       : String
+) → IpcResponse {
+  match store_merge_commits(ops, root, base_hash, head_hash, cand_hash, msg) {
+    StoreCommitOutcome.CommitErr(ds) ⇒ {
+      ipc_err_response(5, cli_format_diags_local(ds))
+    }
+    StoreCommitOutcome.CommitForked(fk) ⇒ {
+      let rep_txt = daemon_format_merge_report(fk.report, some(fk.fork_id))
+      ipc_err_response(3, "lemmy merge: semantic conflict (head preserved)\n" ++ rep_txt)
+    }
+    StoreCommitOutcome.CommitOk(cm, renames, _) ⇒ {
+      match store_checkout_all(ops, root, cm.commit_hash) {
+        Result.Ok(out_fs) ⇒ {
+          match vcs_write_checked_out_files(h, root, out_fs) {
+            Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+            Result.Ok(_)  ⇒ ()
+          }
+        }
+        Result.Err(e) ⇒ return ipc_err_response(1, "lemmy merge: checkout failed: " ++ e ++ "\n")
+      }
+      var lines : List[String] = [
+        "merged cleanly -> " ++ cm.commit_hash ++ " (" ++ ast_nat_to_string(cm.manifest.decls.length) ++ " decls)"
+      ]
+      if renames.length > 0 {
+        var rstrs : List[String] = []
+        for r in renames {
+          rstrs = rstrs ++ [Symbol.toString(r.1) ++ " -> " ++ Symbol.toString(r.2)]
+        }
+        lines = lines ++ ["renames applied: " ++ ast_str_join(rstrs, ", ")]
+      }
+      ipc_ok_response(ast_str_join(lines, "\n") ++ "\n")
+    }
+  }
+}
+
+def daemon_format_manifest_decl(d : StoreManifestDecl) → String {
+  let k = match d.kind {
+    DeclKind.Demand     ⇒ "demand"
+    DeclKind.Def        ⇒ "def"
+    DeclKind.Instance   ⇒ "instance"
+    DeclKind.Proof      ⇒ "proof"
+    DeclKind.DemandProp ⇒ "demand_prop"
+    DeclKind.FormUse    ⇒ "form_use"
+  }
+  let s = match d.sym_opt { some(v) ⇒ v, none ⇒ "_" }
+  k ++ " " ++ s ++ " (" ++ d.file ++ "#" ++ ast_nat_to_string(d.ord) ++ ")"
+}
+
+def daemon_diff_load_snap(
+  h       : VcsHostOps,
+  ops     : StoreFsOps,
+  root    : String,
+  ref_opt : Option[String]
+) → Result[(StoreManifest × Map[String, String]), String] {
+  match ref_opt {
+    none ⇒ {
+      match vcs_scan_tree(h, root) {
+        Result.Err(e) ⇒ Result.Err(e)
+        Result.Ok(fs) ⇒ match store_ingest_tree(ops, root, fs, none) {
+          Result.Err(ds) ⇒ Result.Err(cli_format_diags_local(ds))
+          Result.Ok(ing) ⇒ Result.Ok((ing.manifest, ing.iface_map))
+        }
+      }
+    }
+    some(ref_s) ⇒ {
+      if daemon_is_safe_id(ref_s) {
+        match store_load_fork(ops, root, ref_s) {
+          Result.Ok(fk) ⇒ return match store_load_commit(ops, root, fk.cand_commit) {
+            Result.Ok(cm) ⇒ Result.Ok((cm.manifest, cm.iface_map))
+            Result.Err(e) ⇒ Result.Err(e)
+          }
+          Result.Err(_) ⇒ ()
+        }
+        match store_load_commit(ops, root, ref_s) {
+          Result.Ok(cm) ⇒ return Result.Ok((cm.manifest, cm.iface_map))
+          Result.Err(_) ⇒ ()
+        }
+      }
+      if vcs_git_is_repo(h, root) {
+        match vcs_git_read_tree_at_rev(h, root, ref_s) {
+          Result.Err(e) ⇒ Result.Err(e)
+          Result.Ok(fs) ⇒ match store_ingest_tree(ops, root, fs, none) {
+            Result.Err(ds) ⇒ Result.Err(cli_format_diags_local(ds))
+            Result.Ok(ing) ⇒ Result.Ok((ing.manifest, ing.iface_map))
+          }
+        }
+      } else {
+        Result.Err("unknown commit/fork/ref: " ++ ref_s)
+      }
+    }
+  }
+}
+
+def daemon_handle_diff(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  let (old_m, old_im, new_m, new_im) =
+    if args.length == 0 then {
+      let (om, oim) = match store_load_head(ops, root) {
+        Result.Ok(some(hh)) ⇒ match store_load_commit(ops, root, hh) {
+          Result.Ok(cm) ⇒ (cm.manifest, cm.iface_map)
+          Result.Err(_) ⇒ (store_empty_manifest(), Map.empty[String, String])
+        }
+        _ ⇒ match store_load_manifest(ops, root) {
+          Result.Ok(m)  ⇒ (m, Map.empty[String, String])
+          Result.Err(_) ⇒ (store_empty_manifest(), Map.empty[String, String])
+        }
+      }
+      match daemon_diff_load_snap(h, ops, root, none) {
+        Result.Err(e)        ⇒ return ipc_err_response(1, "lemmy diff: " ++ e ++ "\n")
+        Result.Ok((nm, nim)) ⇒ (om, oim, nm, nim)
+      }
+    } else if args.length == 1 then {
+      let (om, oim) = match store_load_head(ops, root) {
+        Result.Ok(some(hh)) ⇒ match store_load_commit(ops, root, hh) {
+          Result.Ok(cm) ⇒ (cm.manifest, cm.iface_map)
+          Result.Err(_) ⇒ (store_empty_manifest(), Map.empty[String, String])
+        }
+        _ ⇒ (store_empty_manifest(), Map.empty[String, String])
+      }
+      match daemon_diff_load_snap(h, ops, root, some(args[0])) {
+        Result.Err(e)        ⇒ return ipc_err_response(1, "lemmy diff: " ++ e ++ "\n")
+        Result.Ok((nm, nim)) ⇒ (om, oim, nm, nim)
+      }
+    } else {
+      let (om, oim) = match daemon_diff_load_snap(h, ops, root, some(args[0])) {
+        Result.Err(e) ⇒ return ipc_err_response(1, "lemmy diff: " ++ e ++ "\n")
+        Result.Ok(v)  ⇒ v
+      }
+      let (nm, nim) = match daemon_diff_load_snap(h, ops, root, some(args[1])) {
+        Result.Err(e) ⇒ return ipc_err_response(1, "lemmy diff: " ++ e ++ "\n")
+        Result.Ok(v)  ⇒ v
+      }
+      (om, oim, nm, nim)
+    }
+
+  let diff = store_diff_manifest(old_m, new_m)
+  var lines : List[String] = []
+  for r in diff.renames {
+    lines = lines ++ ["R " ++ Symbol.toString(r.1) ++ " -> " ++ Symbol.toString(r.2)]
+  }
+  for d in diff.added {
+    lines = lines ++ ["+ " ++ daemon_format_manifest_decl(d)]
+  }
+  for d in diff.removed {
+    lines = lines ++ ["- " ++ daemon_format_manifest_decl(d)]
+  }
+  for pair in diff.modified {
+    let old_d = pair.1
+    let new_d = pair.2
+    let oi = Map.lookup(old_im, old_d.id_hash)
+    let ni = Map.lookup(new_im, new_d.id_hash)
+    let tag = if oi == ni then "~ (body only, iface unchanged)" else "! (iface changed)"
+    lines = lines ++ [tag ++ " " ++ daemon_format_manifest_decl(new_d)]
+  }
+  for pair in diff.pres_only {
+    lines = lines ++ ["p (presentation only) " ++ daemon_format_manifest_decl(pair.2)]
+  }
+  if lines.length == 0 {
+    return ipc_ok_response("no semantic or presentation differences\n")
+  }
+  ipc_ok_response(ast_str_join(lines, "\n") ++ "\n")
+}
+
+def daemon_handle_status(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  for a in args {
+    if a == "--evidence" {
+      return daemon_handle_status_evidence(h, root)
+    }
+  }
+  let ops = vcs_store_fs_ops(h)
+  let head_str = match store_load_head(ops, root) {
+    Result.Ok(some(hh)) ⇒ hh
+    Result.Ok(none)     ⇒ "(none)"
+    Result.Err(_)       ⇒ "(uninitialized)"
+  }
+  let forks_cnt = match store_list_forks(ops, root) {
+    Result.Ok(fs) ⇒ fs.length
+    Result.Err(_) ⇒ 0
+  }
+  var lines : List[String] = [
+    "head: " ++ head_str,
+    "forks: " ++ ast_nat_to_string(forks_cnt)
+  ]
+  let files = match vcs_scan_tree(h, root) {
+    Result.Ok(fs) ⇒ fs
+    Result.Err(_) ⇒ []
+  }
+  let old_m = match store_load_manifest(ops, root) {
+    Result.Ok(m)  ⇒ m
+    Result.Err(_) ⇒ store_empty_manifest()
+  }
+  match store_ingest_tree(ops, root, files, some(old_m)) {
+    Result.Err(ds) ⇒ {
+      lines = lines ++ ["parse/ingest diagnostics:"]
+      for d in ds { lines = lines ++ ["  " ++ ast_diag_format(d)] }
+    }
+    Result.Ok(ing) ⇒ {
+      let diff = store_diff_manifest(old_m, ing.manifest)
+      lines = lines ++ [
+        "changes: added=" ++ ast_nat_to_string(diff.added.length) ++
+        " modified=" ++ ast_nat_to_string(diff.modified.length) ++
+        " removed=" ++ ast_nat_to_string(diff.removed.length) ++
+        " pres_only=" ++ ast_nat_to_string(diff.pres_only.length) ++
+        " renames=" ++ ast_nat_to_string(diff.renames.length)
+      ]
+      ; Count Due inline notes & stale-form pins
+      var due_cnt : Nat = 0
+      var stale_form_cnt : Nat = 0
+      for pr in ing.pres_records {
+        for ns in pr.note_sites {
+          if ns.state == NoteState.Due { due_cnt = due_cnt + 1 }
+        }
+        for fl in pr.form_links {
+          if fl.stale { stale_form_cnt = stale_form_cnt + 1 }
+        }
+      }
+      lines = lines ++ [
+        "notes_due: " ++ ast_nat_to_string(due_cnt),
+        "stale_forms: " ++ ast_nat_to_string(stale_form_cnt)
+      ]
+    }
+  }
+  match store_load_head(ops, root) {
+    Result.Ok(some(hh)) ⇒ match store_load_commit(ops, root, hh) {
+      Result.Ok(cm) ⇒ {
+        lines = lines ++ ["stale_iface_pins: " ++ ast_nat_to_string(cm.stale_pins.length)]
+      }
+      Result.Err(_) ⇒ ()
+    }
+    _ ⇒ ()
+  }
+  ipc_ok_response(ast_str_join(lines, "\n") ++ "\n")
+}
+
+; Strip `#<8..64 hex>` stale-form hash pins ONLY for declared `form` names in `allowed_forms`,
+; skipping triple-quoted raw strings (`"""..."""`), single-line strings (`"..."`), and `;` inline notes.
+def daemon_strip_form_hash_pins(src : String, allowed_forms : Set[String]) → (String × Nat) {
+  if allowed_forms == Set.empty[String] {
+    return (src, 0)
+  }
+  let bs = String.toBytes(src)
+  let n = bs.length
+  var out : List[Nat] = []
+  var i : Nat = 0
+  var stripped : Nat = 0
+  var in_str = false
+  var in_raw_str = false
+  var esc = false
+  var in_note = false
+  for _ in 0 .. n {
+    if i < n {
+      let b = bs[i]
+      if in_note {
+        out = out ++ [b]
+        if b == 10 { in_note = false }
+        i = i + 1
+      } else if in_raw_str {
+        if i + 3 ≤ n ∧ b == 34 ∧ bs[i + 1] == 34 ∧ bs[i + 2] == 34 {
+          out = out ++ [34, 34, 34]
+          in_raw_str = false
+          i = i + 3
+        } else {
+          out = out ++ [b]
+          i = i + 1
+        }
+      } else if in_str {
+        out = out ++ [b]
+        if esc {
+          esc = false
+        } else if b == 92 {
+          esc = true
+        } else if b == 34 {
+          in_str = false
+        } else if b == 10 {
+          in_str = false
+        }
+        i = i + 1
+      } else if b == 59 {
+        in_note = true
+        out = out ++ [b]
+        i = i + 1
+      } else if i + 3 ≤ n ∧ b == 34 ∧ bs[i + 1] == 34 ∧ bs[i + 2] == 34 {
+        in_raw_str = true
+        out = out ++ [34, 34, 34]
+        i = i + 3
+      } else if b == 34 {
+        in_str = true
+        out = out ++ [b]
+        i = i + 1
+      } else if b == 35 ∧ i + 8 < n ∧ lex_is_hex_digit(bs[i + 1]) {
+        let j = lex_scan_hex(bs, i + 1)
+        let hlen = j - (i + 1)
+        if hlen ≥ 8 ∧ hlen ≤ 64 ∧ lex_ident_cont_len(bs, j) == 0 {
+          var k = out.length
+          var back_done = false
+          for _ in 0 .. 128 {
+            if (¬back_done) ∧ k > 0 {
+              let c = out[k - 1]
+              if lex_is_ascii_alnum(c) ∨ c == 95 ∨ c == 46 ∨ c == 64 {
+                k = k - 1
+              } else {
+                back_done = true
+              }
+            }
+          }
+          let prev_ident = String.fromBytes(out.slice(k, out.length))
+          ; ONLY strip pins whose identifier is a declared `form` (never `@sym#hex` or pure-def `path#hex`)
+          let is_form_pin = prev_ident ≠ "" ∧ (¬io_has_prefix(prev_ident, "@")) ∧ (prev_ident ∈ allowed_forms)
+          if is_form_pin {
+            stripped = stripped + 1
+            i = j
+          } else {
+            out = out ++ [b]
+            i = i + 1
+          }
+        } else {
+          out = out ++ [b]
+          i = i + 1
+        }
+      } else {
+        out = out ++ [b]
+        i = i + 1
+      }
+    }
+  }
+  (String.fromBytes(out), stripped)
+}
+
+def daemon_collect_declared_forms(files : List[(String × String)]) → Result[Set[String], List[Diag]] {
+  let parse_tabs = parse_build_tables()
+  var declared = Set.empty[String]
+  var pdiags : List[Diag] = []
+  for pair in files {
+    if vcs_has_suffix(pair.1, ".lemmy") ∨ vcs_has_suffix(pair.1, ".demand") {
+      match parse_file_with_tables(pair.1, pair.2, parse_tabs) {
+        Result.Err(ds) ⇒ { pdiags = pdiags ++ ds }
+        Result.Ok(af)  ⇒ {
+          for d in af.decls {
+            match d {
+              AstDecl.FormDecl(nm, _, _, _, _, _) ⇒ {
+                declared = Set.insert(declared, nm)
+              }
+              _ ⇒ ()
+            }
+          }
+        }
+      }
+    }
+  }
+  if pdiags.length > 0 {
+    return Result.Err(pdiags)
+  }
+  Result.Ok(declared)
+}
+
+def daemon_handle_reexpand(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var target_forms = Set.empty[String]
+  var explicit_targets = false
+  for a in args {
+    if a ≠ "--all" ∧ ¬io_has_prefix(a, "-") {
+      target_forms = Set.insert(target_forms, a)
+      explicit_targets = true
+    }
+  }
+  let files = match vcs_scan_tree(h, root) {
+    Result.Err(msg) ⇒ return ipc_err_response(1, msg ++ "\n")
+    Result.Ok(fs)   ⇒ fs
+  }
+  let declared_forms = match daemon_collect_declared_forms(files) {
+    Result.Err(ds) ⇒ return ipc_err_response(5, cli_format_diags_local(ds))
+    Result.Ok(fs)  ⇒ fs
+  }
+  var allowed_forms = Set.empty[String]
+  if ¬explicit_targets {
+    allowed_forms = declared_forms
+  } else {
+    for a in args {
+      if a ≠ "--all" ∧ (¬io_has_prefix(a, "-")) ∧ (a ∈ declared_forms) {
+        allowed_forms = Set.insert(allowed_forms, a)
+      }
+    }
+  }
+  var updated_files : List[(String × String)] = []
+  var total_pins : Nat = 0
+  var changed_files : List[(String × String)] = []
+  for pair in files {
+    if vcs_is_code_file(pair.1) {
+      let (clean_src, n_pins) = daemon_strip_form_hash_pins(pair.2, allowed_forms)
+      total_pins = total_pins + n_pins
+      updated_files = updated_files ++ [(pair.1, clean_src)]
+      if n_pins > 0 {
+        changed_files = changed_files ++ [(pair.1, clean_src)]
+      }
+    } else {
+      updated_files = updated_files ++ [pair]
+    }
+  }
+  ; Re-expand all forms via `frm_expand_files` and re-check!
+  match daemon_parse_check_code_files(updated_files) {
+    Result.Err(ds) ⇒ return ipc_err_response(6, cli_format_diags_local(ds))
+    Result.Ok(_)   ⇒ ()
+  }
+  if changed_files.length > 0 {
+    match vcs_write_checked_out_files(h, root, changed_files) {
+      Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+      Result.Ok(_)  ⇒ ()
+    }
+  }
+  let stmts = match daemon_prove_and_store_evidence(ops, root, updated_files, cli_deny_none()) {
+    Result.Err(e) ⇒ return ipc_err_response(8, e ++ "\n")
+    Result.Ok(ss) ⇒ ss
+  }
+  let _ = store_init(ops, root)
+  match store_commit_tree_with_stmts(ops, root, updated_files, stmts, "reexpand forms", none) {
+    StoreCommitOutcome.CommitErr(ds)   ⇒ ipc_err_response(5, cli_format_diags_local(ds))
+    StoreCommitOutcome.CommitForked(f) ⇒ ipc_err_response(3, daemon_format_merge_report(f.report, some(f.fork_id)))
+    StoreCommitOutcome.CommitOk(cm, _, _) ⇒ {
+      ipc_ok_response(
+        "reexpanded forms: unpinned=" ++ ast_nat_to_string(total_pins) ++
+        " files_updated=" ++ ast_nat_to_string(changed_files.length) ++
+        " commit=" ++ cm.commit_hash ++ "\n"
+      )
+    }
+  }
+}
+
+def daemon_handle_fmt(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  var check_only = false
+  var paths : List[String] = []
+  for a in args {
+    if a == "--check" {
+      check_only = true
+    } else if io_has_prefix(a, "-") {
+      return ipc_err_response(2, "lemmy fmt: unknown flag: " ++ a ++ "\n")
+    } else {
+      paths = paths ++ [a]
+    }
+  }
+  let files = if paths.length == 0 then {
+    match vcs_scan_tree(h, root) {
+      Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+      Result.Ok(fs) ⇒ fs
+    }
+  } else {
+    match vcs_scan_selected(h, root, paths) {
+      Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+      Result.Ok(fs) ⇒ fs
+    }
+  }
+  var changed : List[(String × String)] = []
+  for pair in files {
+    let rel = pair.1
+    let orig = pair.2
+    let formatted = if vcs_is_doc_file(rel) then {
+      store_normalize_lf(orig)
+    } else {
+      match store_format_source(rel, orig) {
+        Result.Err(ds) ⇒ return ipc_err_response(5, cli_format_diags_local(ds))
+        Result.Ok(s)   ⇒ s
+      }
+    }
+    if formatted ≠ orig {
+      changed = changed ++ [(rel, formatted)]
+    }
+  }
+  if check_only {
+    if changed.length > 0 {
+      var names : List[String] = []
+      for p in changed { names = names ++ [p.1] }
+      return ipc_err_response(1, "unformatted files:\n" ++ ast_str_join(names, "\n") ++ "\n")
+    }
+    return ipc_ok_response("all " ++ ast_nat_to_string(files.length) ++ " file(s) canonically formatted\n")
+  }
+  if changed.length > 0 {
+    match vcs_write_checked_out_files(h, root, changed) {
+      Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+      Result.Ok(_)  ⇒ ()
+    }
+  }
+  ipc_ok_response("formatted " ++ ast_nat_to_string(changed.length) ++ " of " ++ ast_nat_to_string(files.length) ++ " file(s)\n")
+}
+
+def daemon_handle_docs_ack(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var file_opt : Option[String] = none
+  var ord_opt : Option[Nat] = none
+  var idx : Nat = 0
+  if args.length > 0 ∧ args[0] == "ack" {
+    idx = 1
+  }
+  var pos_args : List[String] = []
+  for i in idx .. args.length {
+    let a = args[i]
+    if a == "--all" {
+      file_opt = none
+      ord_opt = none
+    } else if io_has_prefix(a, "-") {
+      return ipc_err_response(2, "lemmy docs ack: unknown flag: " ++ a ++ "\n")
+    } else {
+      pos_args = pos_args ++ [a]
+    }
+  }
+  if pos_args.length ≥ 1 {
+    if vcs_has_dotdot(pos_args[0]) {
+      return ipc_err_response(2, "lemmy docs ack: unsafe file path: " ++ pos_args[0] ++ "\n")
+    }
+    let rel = vcs_strip_root_prefix(root, pos_args[0])
+    if ¬vcs_is_safe_rel_path(rel) {
+      return ipc_err_response(2, "lemmy docs ack: unsafe file path: " ++ pos_args[0] ++ "\n")
+    }
+    file_opt = some(rel)
+  }
+  if pos_args.length ≥ 2 {
+    match ast_parse_nat_raw(pos_args[1]) {
+      some(o) ⇒ { ord_opt = some(o) }
+      none    ⇒ return ipc_err_response(2, "lemmy docs ack: invalid ord integer: " ++ pos_args[1] ++ "\n")
+    }
+  }
+  match store_ack_notes(ops, root, file_opt, ord_opt) {
+    Result.Err(msg) ⇒ ipc_err_response(1, "lemmy docs ack: " ++ msg ++ "\n")
+    Result.Ok((new_m, updated_files)) ⇒ {
+      let _ = store_save_manifest(ops, root, new_m)
+      if updated_files.length > 0 {
+        match vcs_write_checked_out_files(h, root, updated_files) {
+          Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+          Result.Ok(_)  ⇒ ()
+        }
+      }
+      ipc_ok_response("acknowledged due notes in " ++ ast_nat_to_string(updated_files.length) ++ " file(s)\n")
+    }
+  }
+}
+
+def daemon_handle_forks(h : VcsHostOps, root : String) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  match store_list_forks(ops, root) {
+    Result.Err(msg) ⇒ ipc_err_response(1, "lemmy forks: " ++ msg ++ "\n")
+    Result.Ok(fks) ⇒ {
+      if fks.length == 0 {
+        return ipc_ok_response("no active forks\n")
+      }
+      var lines : List[String] = []
+      for fk in fks {
+        let st = match fk.resolved_by {
+          some(rh) ⇒ "resolved by " ++ rh
+          none     ⇒ "open"
+        }
+        lines = lines ++ [
+          "fork " ++ fk.fork_id ++ " [" ++ st ++ "] head=" ++ fk.head_commit ++ " cand=" ++ fk.cand_commit ++
+          " written=" ++ ast_nat_to_string(fk.report.conflicts.written.length) ++
+          " read=" ++ ast_nat_to_string(fk.report.conflicts.read.length) ++
+          " affected=" ++ ast_nat_to_string(fk.report.conflicts.affected.length) ++
+          " overlaps=" ++ ast_nat_to_string(fk.report.overlaps.length)
+        ]
+      }
+      ipc_ok_response(ast_str_join(lines, "\n") ++ "\n")
+    }
+  }
+}
+
+def daemon_handle_log(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var max_n : Nat = 20
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if a == "-n" ∨ a == "--max-count" {
+        if i + 1 ≥ args.length { return ipc_err_response(2, "lemmy log: missing count after " ++ a ++ "\n") }
+        match ast_parse_nat_raw(args[i + 1]) {
+          some(n) ⇒ { max_n = n }
+          none    ⇒ return ipc_err_response(2, "lemmy log: invalid count: " ++ args[i + 1] ++ "\n")
+        }
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    }
+  }
+  let head_h = match store_load_head(ops, root) {
+    Result.Err(msg)     ⇒ return ipc_err_response(1, "lemmy log: " ++ msg ++ "\n")
+    Result.Ok(none)     ⇒ return ipc_ok_response("no commits yet\n")
+    Result.Ok(some(hh)) ⇒ hh
+  }
+  match store_commit_log(ops, root, head_h, max_n) {
+    Result.Err(msg) ⇒ ipc_err_response(1, "lemmy log: " ++ msg ++ "\n")
+    Result.Ok(cms) ⇒ {
+      var lines : List[String] = []
+      for cm in cms {
+        let ps = if cm.parents.length == 0 then "(root)" else ast_str_join(cm.parents, ",")
+        lines = lines ++ [
+          "commit " ++ cm.commit_hash ++ " parents=" ++ ps ++
+          " decls=" ++ ast_nat_to_string(cm.manifest.decls.length) ++
+          " | " ++ cm.message
+        ]
+      }
+      ipc_ok_response(ast_str_join(lines, "\n") ++ "\n")
+    }
+  }
+}
+
+def daemon_stage_sync_outputs(
+  h          : VcsHostOps,
+  root       : String,
+  manifest   : StoreManifest,
+  extra_rels : List[String]
+) → Result[Unit, String] {
+  if ¬vcs_git_is_repo(h, root) {
+    return Result.Ok(())
+  }
+  var stage_paths : List[String] = [".lemmy/manifest"]
+  for st in manifest.stmts {
+    stage_paths = stage_paths ++ [".lemmy/evidence/" ++ st.evidence_hash]
+  }
+  for rel in extra_rels {
+    if ¬(rel ∈ stage_paths) {
+      stage_paths = stage_paths ++ [rel]
+    }
+  }
+  vcs_git_add_files(h, root, stage_paths)
+}
+
+def daemon_head_matches_tree(
+  ops   : StoreFsOps,
+  root  : String,
+  files : List[(String × String)]
+) → Option[StoreCommit] {
+  match store_load_head(ops, root) {
+    Result.Ok(some(hh)) ⇒ {
+      match store_load_commit(ops, root, hh) {
+        Result.Ok(cm) ⇒ {
+          match store_checkout_all(ops, root, hh) {
+            Result.Ok(head_fs) ⇒ {
+              if vcs_compare_file_sets(files, head_fs).ok {
+                match store_load_manifest(ops, root) {
+                  Result.Ok(disk_m) ⇒
+                    if store_serialize_manifest(disk_m) == store_serialize_manifest(cm.manifest) then some(cm)
+                    else none
+                  Result.Err(_) ⇒ none
+                }
+              } else none
+            }
+            Result.Err(_) ⇒ none
+          }
+        }
+        Result.Err(_) ⇒ none
+      }
+    }
+    _ ⇒ none
+  }
+}
+
+def daemon_handle_sync(h : VcsHostOps, root : String, args : List[String]) → IpcResponse {
+  let ops = vcs_store_fs_ops(h)
+  var mode = "sync"
+  var verify_rt = false
+  for a in args {
+    if a == "--pre-commit" {
+      mode = "pre-commit"
+      verify_rt = true
+    } else if a == "--post-checkout" {
+      mode = "post-checkout"
+    } else if a == "--post-merge" {
+      mode = "post-merge"
+    } else if a == "--verify" {
+      verify_rt = true
+    }
+  }
+  match store_init(ops, root) {
+    Result.Err(e) ⇒ return ipc_err_response(1, "lemmy sync: " ++ e ++ "\n")
+    Result.Ok(_)  ⇒ ()
+  }
+  let files = match vcs_scan_tree(h, root) {
+    Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+    Result.Ok(fs) ⇒ fs
+  }
+  if verify_rt {
+    match vcs_verify_ingest_roundtrip(h, root, files) {
+      Result.Err(ds) ⇒ return ipc_err_response(5, cli_format_diags_local(ds))
+      Result.Ok(rep) ⇒ {
+        if ¬rep.ok {
+          return ipc_err_response(4, "lemmy sync (" ++ mode ++ "): round-trip mismatch:\n" ++
+                                  ast_str_join(rep.mismatches, "\n") ++ "\n")
+        }
+      }
+    }
+  }
+  ; Fast path: working tree and `.lemmy/manifest` already match store HEAD — skip redundant commit!
+  match daemon_head_matches_tree(ops, root, files) {
+    some(head_cm) ⇒ {
+      if mode == "pre-commit" {
+        match daemon_verify_stored_evidence(ops, root, head_cm.manifest) {
+          Result.Err(errs) ⇒ return ipc_err_response(8, "evidence integrity failure:\n" ++ ast_str_join(errs, "\n") ++ "\n")
+          Result.Ok(_)     ⇒ ()
+        }
+        match daemon_stage_sync_outputs(h, root, head_cm.manifest, []) {
+          Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+          Result.Ok(_)  ⇒ ()
+        }
+        return ipc_ok_response("synced (" ++ mode ++ "): " ++ head_cm.commit_hash ++
+                               " (" ++ ast_nat_to_string(files.length) ++ " files verified lossless)\n")
+      }
+      return ipc_ok_response("synced (" ++ mode ++ "): " ++ head_cm.commit_hash ++
+                             " (" ++ ast_nat_to_string(files.length) ++ " files, up-to-date)\n")
+    }
+    none ⇒ ()
+  }
+  if mode == "pre-commit" {
+    let stmts = match daemon_prove_and_store_evidence(ops, root, files, cli_deny_none()) {
+      Result.Err(e) ⇒ return ipc_err_response(8, e ++ "\n")
+      Result.Ok(ss) ⇒ ss
+    }
+    match store_commit_tree_with_stmts(ops, root, files, stmts, "git pre-commit sync", none) {
+      StoreCommitOutcome.CommitErr(ds)   ⇒ return ipc_err_response(5, cli_format_diags_local(ds))
+      StoreCommitOutcome.CommitForked(f) ⇒ return ipc_err_response(3, daemon_format_merge_report(f.report, some(f.fork_id)))
+      StoreCommitOutcome.CommitOk(cm, _, _) ⇒ {
+        let checked_out = match store_checkout_all(ops, root, cm.commit_hash) {
+          Result.Err(e) ⇒ return ipc_err_response(4, "lemmy sync (pre-commit): checkout failed: " ++ e ++ "\n")
+          Result.Ok(fs) ⇒ fs
+        }
+        let changed_back = daemon_diff_file_pairs(files, checked_out)
+        var extra_stage : List[String] = []
+        if changed_back.length > 0 {
+          ; Sync store-driven rewrites (e.g. `;`->`;!` note transitions or rename rewrites) and verify lossless round-trip
+          match vcs_write_checked_out_files(h, root, changed_back) {
+            Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+            Result.Ok(_)  ⇒ ()
+          }
+          match vcs_verify_commit_roundtrip(h, root, cm.commit_hash, checked_out) {
+            Result.Err(e) ⇒ return ipc_err_response(4, e ++ "\n")
+            Result.Ok(rep) ⇒ {
+              if ¬rep.ok {
+                return ipc_err_response(4, "lemmy sync (pre-commit): post-transition round-trip mismatch:\n" ++
+                                        ast_str_join(rep.mismatches, "\n") ++ "\n")
+              }
+            }
+          }
+          for p in changed_back {
+            extra_stage = extra_stage ++ [p.1]
+          }
+        } else {
+          let rep = vcs_compare_file_sets(files, checked_out)
+          if ¬rep.ok {
+            return ipc_err_response(4, "lemmy sync (pre-commit): checkout_all(ingest(T)) != T:\n" ++
+                                    ast_str_join(rep.mismatches, "\n") ++ "\n")
+          }
+        }
+        match daemon_stage_sync_outputs(h, root, cm.manifest, extra_stage) {
+          Result.Err(e) ⇒ return ipc_err_response(1, e ++ "\n")
+          Result.Ok(_)  ⇒ ()
+        }
+        return ipc_ok_response("synced (" ++ mode ++ "): " ++ cm.commit_hash ++
+                               " (" ++ ast_nat_to_string(checked_out.length) ++ " files verified lossless)\n")
+      }
+    }
+  }
+  ; Default / post-checkout / post-merge sync: ingest working tree & preserve existing evidence stmts
+  match store_commit_tree(ops, root, files, "git " ++ mode ++ " sync", none) {
+    StoreCommitOutcome.CommitErr(ds)   ⇒ ipc_err_response(5, cli_format_diags_local(ds))
+    StoreCommitOutcome.CommitForked(f) ⇒ ipc_err_response(3, daemon_format_merge_report(f.report, some(f.fork_id)))
+    StoreCommitOutcome.CommitOk(cm, _, _) ⇒ {
+      ipc_ok_response("synced (" ++ mode ++ "): " ++ cm.commit_hash ++
+                      " (" ++ ast_nat_to_string(files.length) ++ " files)\n")
+    }
+  }
+}
+
+def daemon_handle_goals_rpc(
+  h       : VcsHostOps,
+  root    : String,
+  cwd_opt : Option[String],
+  args    : List[String]
+) → IpcResponse {
+  var as_json = false
+  var coord_opt : Option[String] = none
+  for a in args {
+    if a == "--json" {
+      as_json = true
+    } else if io_has_prefix(a, "-") {
+      return ipc_err_response(2, "lemmy goals: unknown flag: " ++ a ++ "\n")
+    } else {
+      coord_opt = some(a)
+    }
+  }
+  match coord_opt {
+    none    ⇒ ipc_err_response(2, "lemmy goals: expected <file>:<line>:<col> [--json]\n")
+    some(c) ⇒ daemon_query_goals(h, root, cwd_opt, c, as_json)
+  }
+}
+
+; ============================================================================
+; 6. Central RPC Dispatcher & AF_UNIX Server Loop
+; ============================================================================
+
+; Returns (IpcResponse, should_shutdown)
+def daemon_dispatch_rpc(
+  h   : VcsHostOps,
+  cfg : DaemonConfig,
+  req : IpcRequest
+) → (IpcResponse × Bool) {
+  let cfg_root = daemon_canon_root(cfg.root)
+  match ipc_kv_get(req.kv, "root") {
+    some(r) ⇒ {
+      if r ≠ "" {
+        if (¬vcs_is_safe_fs_path(r)) ∨ vcs_has_dotdot(r) {
+          return (ipc_err_response(2, "lemmyd: unsafe root path in RPC request\n"), false)
+        }
+        let req_root = daemon_canon_root(r)
+        if req_root ≠ cfg_root {
+          return (ipc_err_response(2, "lemmyd: RPC root escapes daemon --store boundary\n"), false)
+        }
+      }
+    }
+    none ⇒ ()
+  }
+  let root = cfg_root
+  let cwd_opt = match ipc_kv_get(req.kv, "cwd") {
+    some(c) ⇒
+      if c ≠ "" ∧ vcs_is_safe_fs_path(c) ∧ (¬vcs_has_dotdot(c)) then {
+        let cn = io_normalize_path(c)
+        if cn == cfg_root ∨ io_has_prefix(cn, cfg_root ++ "/") then some(cn) else none
+      } else none
+    none ⇒ none
+  }
+  let client_git = match ipc_kv_get(req.kv, "client_git") {
+    some("1") ⇒ true
+    _         ⇒ false
+  }
+  let op = req.op
+  if op == "ping" {
+    return (ipc_ok_response("pong\n"), false)
+  }
+  if op == "shutdown" {
+    return (ipc_ok_response("ok: shutting down\n"), true)
+  }
+  if op == "init" {
+    return (daemon_handle_init(h, root), false)
+  }
+  if op == "ingest" {
+    return (daemon_handle_ingest(h, root, req.args), false)
+  }
+  if op == "sync" {
+    return (daemon_handle_sync(h, root, req.args), false)
+  }
+  if op == "commit" {
+    return (daemon_handle_commit(h, root, req.args, client_git), false)
+  }
+  if op == "checkout" {
+    return (daemon_handle_checkout(h, root, cwd_opt, req.args), false)
+  }
+  if op == "resolve" {
+    return (daemon_handle_resolve(h, root, req.args, client_git), false)
+  }
+  if op == "merge" {
+    return (daemon_handle_merge(h, root, req.args), false)
+  }
+  if op == "diff" {
+    return (daemon_handle_diff(h, root, req.args), false)
+  }
+  if op == "status" {
+    return (daemon_handle_status(h, root, req.args), false)
+  }
+  if op == "reexpand" {
+    return (daemon_handle_reexpand(h, root, req.args), false)
+  }
+  if op == "fmt" {
+    return (daemon_handle_fmt(h, root, req.args), false)
+  }
+  if op == "docs_ack" ∨ op == "docs" {
+    return (daemon_handle_docs_ack(h, root, req.args), false)
+  }
+  if op == "goals" {
+    return (daemon_handle_goals_rpc(h, root, cwd_opt, req.args), false)
+  }
+  if op == "forks" {
+    return (daemon_handle_forks(h, root), false)
+  }
+  if op == "log" {
+    return (daemon_handle_log(h, root, req.args), false)
+  }
+  (ipc_err_response(2, "lemmyd: unknown RPC op: " ++ op ++ "\n"), false)
+}
+
+def daemon_serve_foreground(h : VcsHostOps, cfg_in : DaemonConfig) → Int {
+  let cfg = { cfg_in with root := daemon_canon_root(cfg_in.root) }
+  let ops = vcs_store_fs_ops(h)
+  let sock_dir = io_dirname(cfg.sock_path)
+  if sock_dir ≠ "" ∧ sock_dir ≠ "." {
+    if ¬vcs_h_mkdir_p(h, sock_dir) {
+      Fs.eprint("lemmyd: failed to create socket directory: " ++ sock_dir ++ "\n")
+      return 1
+    }
+  }
+  match store_init(ops, cfg.root) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmyd: failed to initialize store: " ++ msg ++ "\n")
+      return 1
+    }
+    Result.Ok(_) ⇒ ()
+  }
+  match ipc_lock_acquire(cfg.lock_path, cfg.pid_path) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmyd: failed to acquire lock/PID file: " ++ msg ++ "\n")
+      return 1
+    }
+    Result.Ok(_) ⇒ ()
+  }
+  let lfd = match ipc_server_listen(cfg.sock_path) {
+    Result.Err(msg) ⇒ {
+      ; NEVER unlink cfg.sock_path when listen fails — a live daemon may own it!
+      ipc_lock_release(cfg.lock_path, cfg.pid_path, "")
+      Fs.eprint("lemmyd: failed to listen on " ++ cfg.sock_path ++ ": " ++ msg ++ "\n")
+      return 1
+    }
+    Result.Ok(fd) ⇒ fd
+  }
+
+  for _ in 0 .. 1000000000 {
+    match ipc_server_accept(lfd) {
+      Result.Err(_) ⇒ {
+        ; Transient accept error or interrupt — keep running
+        let _ = sys_nanosleep_ms(5)
+      }
+      Result.Ok(cfd) ⇒ {
+        var should_stop = false
+        var handled_rpc = false
+        var resp_to_send = ipc_ok_response("")
+        match ipc_read_request(cfd) {
+          Result.Err(emsg) ⇒ {
+            ; Malformed/truncated/oversized frame or readiness probe close: reply error if possible & stay alive
+            resp_to_send = ipc_err_response(2, "lemmyd: bad request: " ++ emsg ++ "\n")
+          }
+          Result.Ok(req) ⇒ {
+            let (resp, stop_now) = daemon_dispatch_rpc(h, cfg, req)
+            resp_to_send = resp
+            should_stop = stop_now
+            handled_rpc = true
+          }
+        }
+        if should_stop ∨ (cfg.once ∧ handled_rpc) {
+          ; Unlink socket, PID, and lock BEFORE replying so client observes clean shutdown immediately
+          ipc_server_close(lfd, cfg.sock_path)
+          ipc_lock_release(cfg.lock_path, cfg.pid_path, cfg.sock_path)
+          let _ = ipc_write_response(cfd, resp_to_send)
+          let _ = ipc_close(cfd)
+          return 0
+        }
+        let _ = ipc_write_response(cfd, resp_to_send)
+        let _ = ipc_close(cfd)
+      }
+    }
+  }
+
+  ipc_server_close(lfd, cfg.sock_path)
+  ipc_lock_release(cfg.lock_path, cfg.pid_path, cfg.sock_path)
+  0
+}
+
+def daemon_run_main(args : List[String]) → Int {
+  for a in args {
+    if a == "-h" ∨ a == "--help" {
+      Fs.print("usage: lemmyd [--store <dir>] [--socket <path>] [--foreground] [--once]\n")
+      return 0
+    }
+  }
+  let cfg = match daemon_parse_args(args) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmyd: " ++ msg ++ "\n")
+      return 2
+    }
+    Result.Ok(c) ⇒ c
+  }
+  let h = vcs_os_host_ops()
+  if cfg.foreground {
+    return daemon_serve_foreground(h, cfg)
+  }
+  ; Daemonize via fork + setsid, parent waits for socket readiness before exiting 0
+  let pid = proc_fork()
+  if pid < 0 {
+    Fs.eprint("lemmyd: fork failed\n")
+    return 1
+  }
+  if pid == 0 {
+    let _ = sys_setsid()
+    daemon_redirect_stdio_devnull()
+    let rc = daemon_serve_foreground(h, cfg)
+    let _ = Host.exit(rc)
+    return rc
+  }
+  match ipc_wait_ready(cfg.sock_path, 5000, 10) {
+    Result.Ok(cfd) ⇒ {
+      let _ = ipc_close(cfd)
+      0
+    }
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmyd: daemon failed to become ready: " ++ msg ++ "\n")
+      1
+    }
+  }
+}

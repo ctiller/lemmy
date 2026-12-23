@@ -1,0 +1,987 @@
+; Source-control / Git integration pipeline for Lemmy:
+; - Deterministic working-tree scanner (.lemmy, .demand, .lemmy1, .core, docs/**/*.md)
+; - Lossless round-trip verification (checkout_all(ingest(T)) == T)
+; - Injection-free Git subcommand execution via fork + execve (zero shell interpolation)
+; - Executable Git hook installer (pre-commit, post-checkout, post-merge)
+; - Safe atomic working-tree file writer
+; Strictly Bootstrap-Lemmy (zero user-defined form declarations).
+; Expects io.lemmy, store.lemmy, and ipc.lemmy included prior.
+
+; ============================================================================
+; 1. Host Operations Abstraction & OS Wiring
+; ============================================================================
+
+type VcsHostOps {
+  read_bytes         : String → Option[List[Nat]]
+  write_bytes        : String → List[Nat] → Bool
+  atomic_write_bytes : String → List[Nat] → Result[Unit, String]
+  atomic_write_text  : String → String → Result[Unit, String]
+  mkdir_p            : String → Bool
+  rename             : String → String → Bool
+  unlink             : String → Bool
+  chmod              : String → Int → Int
+  exists             : String → Bool
+  is_dir             : String → Bool
+  is_file            : String → Bool
+  list_dir           : String → Option[List[String]]
+  exec_capture       : String → List[String] → Option[String] → Bool → Result[IpcExecResult, String]
+  find_executable    : String → Option[String]
+}
+
+def vcs_h_read_bytes(h : VcsHostOps, p : String) → Option[List[Nat]] {
+  let f = h.read_bytes
+  f(p)
+}
+
+def vcs_h_write_bytes(h : VcsHostOps, p : String, bs : List[Nat]) → Bool {
+  let f = h.write_bytes
+  f(p, bs)
+}
+
+def vcs_h_atomic_write_bytes(h : VcsHostOps, p : String, bs : List[Nat]) → Result[Unit, String] {
+  let f = h.atomic_write_bytes
+  f(p, bs)
+}
+
+def vcs_h_atomic_write_text(h : VcsHostOps, p : String, s : String) → Result[Unit, String] {
+  let f = h.atomic_write_text
+  f(p, s)
+}
+
+def vcs_h_mkdir_p(h : VcsHostOps, p : String) → Bool {
+  let f = h.mkdir_p
+  f(p)
+}
+
+def vcs_h_rename(h : VcsHostOps, old_p : String, new_p : String) → Bool {
+  let f = h.rename
+  f(old_p, new_p)
+}
+
+def vcs_h_unlink(h : VcsHostOps, p : String) → Bool {
+  let f = h.unlink
+  f(p)
+}
+
+def vcs_h_chmod(h : VcsHostOps, p : String, mode : Int) → Int {
+  let f = h.chmod
+  f(p, mode)
+}
+
+def vcs_h_exists(h : VcsHostOps, p : String) → Bool {
+  let f = h.exists
+  f(p)
+}
+
+def vcs_h_is_dir(h : VcsHostOps, p : String) → Bool {
+  let f = h.is_dir
+  f(p)
+}
+
+def vcs_h_is_file(h : VcsHostOps, p : String) → Bool {
+  let f = h.is_file
+  f(p)
+}
+
+def vcs_h_list_dir(h : VcsHostOps, p : String) → Option[List[String]] {
+  let f = h.list_dir
+  f(p)
+}
+
+def vcs_h_exec_capture(
+  h            : VcsHostOps,
+  path         : String,
+  argv         : List[String],
+  cwd_opt      : Option[String],
+  merge_stderr : Bool
+) → Result[IpcExecResult, String] {
+  let f = h.exec_capture
+  f(path, argv, cwd_opt, merge_stderr)
+}
+
+def vcs_h_find_executable(h : VcsHostOps, name : String) → Option[String] {
+  let f = h.find_executable
+  f(name)
+}
+
+def vcs_os_mkdir_p(p : String) → Bool {
+  ipc_mkdir_p(p) == 0
+}
+
+def vcs_os_rename(old_p : String, new_p : String) → Bool {
+  fs_rename(old_p, new_p) == 0
+}
+
+def vcs_os_unlink(p : String) → Bool {
+  fs_unlink(p) == 0
+}
+
+def vcs_os_list_dir(p : String) → Option[List[String]] {
+  if ¬fs_is_dir(p) {
+    return none
+  }
+  some(fs_list_dir(p))
+}
+
+def vcs_os_host_ops() → VcsHostOps {
+  VcsHostOps {
+    read_bytes         := Fs.readFile,
+    write_bytes        := Fs.writeFile,
+    atomic_write_bytes := ipc_atomic_write_bytes,
+    atomic_write_text  := ipc_atomic_write_text,
+    mkdir_p            := vcs_os_mkdir_p,
+    rename             := vcs_os_rename,
+    unlink             := vcs_os_unlink,
+    chmod              := fs_chmod,
+    exists             := fs_exists,
+    is_dir             := fs_is_dir,
+    is_file            := fs_is_file,
+    list_dir           := vcs_os_list_dir,
+    exec_capture       := ipc_exec_capture,
+    find_executable    := ipc_find_executable
+  }
+}
+
+def vcs_store_fs_ops(h : VcsHostOps) → StoreFsOps {
+  StoreFsOps {
+    read_bytes  := h.read_bytes,
+    write_bytes := h.write_bytes,
+    mkdir_p     := h.mkdir_p,
+    rename      := h.rename,
+    unlink      := h.unlink,
+    exists      := h.exists,
+    list_dir    := h.list_dir
+  }
+}
+
+; ============================================================================
+; 2. String, Sorting, Path Safety, and Git Ref Validation Helpers
+; ============================================================================
+
+def vcs_has_suffix(s : String, suf : String) → Bool {
+  let sb = String.toBytes(s)
+  let ub = String.toBytes(suf)
+  if sb.length < ub.length {
+    return false
+  }
+  let off = sb.length - ub.length
+  for i in 0 .. ub.length {
+    if sb[off + i] ≠ ub[i] {
+      return false
+    }
+  }
+  true
+}
+
+def vcs_str_contains(hay : String, needle : String) → Bool {
+  let hb = String.toBytes(hay)
+  let nb = String.toBytes(needle)
+  if nb.length == 0 {
+    return true
+  }
+  if hb.length < nb.length {
+    return false
+  }
+  let lim = (hb.length - nb.length) + 1
+  for i in 0 .. lim {
+    var ok = true
+    for j in 0 .. nb.length {
+      if hb[i + j] ≠ nb[j] {
+        ok = false
+      }
+    }
+    if ok {
+      return true
+    }
+  }
+  false
+}
+
+def vcs_trim_ascii(s : String) → String {
+  let bs = String.toBytes(s)
+  let n = bs.length
+  var lo : Nat = 0
+  var lo_done = false
+  for i in 0 .. n {
+    if ¬lo_done {
+      let b = bs[i]
+      if b == 32 ∨ b == 9 ∨ b == 10 ∨ b == 13 {
+        lo = i + 1
+      } else {
+        lo_done = true
+      }
+    }
+  }
+  if lo ≥ n {
+    return ""
+  }
+  var hi : Nat = n
+  var hi_done = false
+  for k in 0 .. (n - lo) {
+    if ¬hi_done {
+      let idx = (n - 1) - k
+      let b = bs[idx]
+      if b == 32 ∨ b == 9 ∨ b == 10 ∨ b == 13 {
+        hi = idx
+      } else {
+        hi_done = true
+      }
+    }
+  }
+  if hi ≤ lo then "" else String.fromBytes(bs.slice(lo, hi))
+}
+
+def vcs_split_lines(s : String) → List[String] {
+  let bs = String.toBytes(s)
+  if bs.length == 0 {
+    return []
+  }
+  var out : List[String] = []
+  var start : Nat = 0
+  for i in 0 .. bs.length {
+    if bs[i] == 10 {
+      var e = i
+      if e > start ∧ bs[e - 1] == 13 {
+        e = e - 1
+      }
+      out = out ++ [String.fromBytes(bs.slice(start, e))]
+      start = i + 1
+    }
+  }
+  if start < bs.length {
+    var e = bs.length
+    if e > start ∧ bs[e - 1] == 13 {
+      e = e - 1
+    }
+    out = out ++ [String.fromBytes(bs.slice(start, e))]
+  }
+  out
+}
+
+def vcs_str_lt(a : String, b : String) → Bool {
+  let ab = String.toBytes(a)
+  let bb = String.toBytes(b)
+  let n = if ab.length ≤ bb.length then ab.length else bb.length
+  for i in 0 .. n {
+    if ab[i] < bb[i] { return true }
+    if ab[i] > bb[i] { return false }
+  }
+  ab.length < bb.length
+}
+
+def vcs_sort_strings(xs : List[String]) → List[String] {
+  var out : List[String] = []
+  for x in xs {
+    var pos : Nat = out.length
+    var found = false
+    for i in 0 .. out.length {
+      if (¬found) ∧ vcs_str_lt(x, out[i]) {
+        pos = i
+        found = true
+      }
+    }
+    out = out.slice(0, pos) ++ [x] ++ out.slice(pos, out.length)
+  }
+  out
+}
+
+def vcs_sort_file_pairs(xs : List[(String × String)]) → List[(String × String)] {
+  var out : List[(String × String)] = []
+  for pair in xs {
+    var pos : Nat = out.length
+    var found = false
+    for i in 0 .. out.length {
+      if (¬found) ∧ vcs_str_lt(pair.1, out[i].1) {
+        pos = i
+        found = true
+      }
+    }
+    out = out.slice(0, pos) ++ [pair] ++ out.slice(pos, out.length)
+  }
+  out
+}
+
+def vcs_is_safe_rel_path(p : String) → Bool {
+  if ¬store_validate_rel_path(p) {
+    return false
+  }
+  match ipc_validate_rel_path(p) {
+    Result.Err(_) ⇒ return false
+    Result.Ok(_)  ⇒ ()
+  }
+  let bs = String.toBytes(p)
+  if bs.length == 0 ∨ bs[0] == 47 {
+    return false
+  }
+  for b in bs {
+    if b == 0 ∨ b == 92 ∨ b < 32 {
+      return false
+    }
+  }
+  let segs = io_split_str(p, 47)
+  for seg in segs {
+    if seg == "" ∨ seg == "." ∨ seg == ".." {
+      return false
+    }
+  }
+  true
+}
+
+def vcs_has_dotdot(p : String) → Bool {
+  let segs = io_split_str(p, 47)
+  for seg in segs {
+    if seg == ".." {
+      return true
+    }
+  }
+  false
+}
+
+def vcs_is_safe_fs_path(p : String) → Bool {
+  let bs = String.toBytes(p)
+  if bs.length == 0 {
+    return false
+  }
+  for b in bs {
+    if b == 0 {
+      return false
+    }
+  }
+  true
+}
+
+def vcs_is_safe_git_ref(r : String) → Bool {
+  let bs = String.toBytes(r)
+  if bs.length == 0 ∨ bs.length > 256 {
+    return false
+  }
+  if bs[0] == 45 {
+    return false
+  }
+  for b in bs {
+    if b ≤ 32 ∨ b == 127 ∨ b == 92 {
+      return false
+    }
+  }
+  true
+}
+
+def vcs_is_code_file(rel : String) → Bool {
+  vcs_has_suffix(rel, ".lemmy") ∨
+  vcs_has_suffix(rel, ".demand") ∨
+  vcs_has_suffix(rel, ".lemmy1") ∨
+  vcs_has_suffix(rel, ".core")
+}
+
+def vcs_is_doc_file(rel : String) → Bool {
+  io_has_prefix(rel, "docs/") ∧ vcs_has_suffix(rel, ".md")
+}
+
+def vcs_is_tracked_source(rel : String) → Bool {
+  vcs_is_code_file(rel) ∨ vcs_is_doc_file(rel)
+}
+
+def vcs_should_skip_dir(name : String) → Bool {
+  if name == "" ∨ name == "." ∨ name == ".." {
+    return true
+  }
+  if io_has_prefix(name, ".") {
+    return true
+  }
+  name == "build" ∨ name == "target" ∨ name == "node_modules"
+}
+
+; ============================================================================
+; 3. Deterministic Working-Tree Scanner
+; ============================================================================
+
+def vcs_scan_dir_rec(
+  h       : VcsHostOps,
+  root    : String,
+  rel_dir : String,
+  depth   : Nat,
+  mut acc : List[(String × String)]
+) → Result[Unit, String]
+  decreases depth
+{
+  if depth == 0 {
+    return Result.Err("vcs: directory nesting depth limit exceeded at " ++ rel_dir)
+  }
+  let abs_dir = if rel_dir == "" then root else io_join_path(root, rel_dir)
+  let entries = match vcs_h_list_dir(h, abs_dir) {
+    none    ⇒ return Result.Err("vcs: unable to list directory: " ++ abs_dir)
+    some(e) ⇒ vcs_sort_strings(e)
+  }
+  for nm in entries {
+    let rel = if rel_dir == "" then nm else rel_dir ++ "/" ++ nm
+    let abs = io_join_path(root, rel)
+    if vcs_h_is_dir(h, abs) {
+      if ¬vcs_should_skip_dir(nm) {
+        match vcs_scan_dir_rec(h, root, rel, depth - 1, mut acc) {
+          Result.Err(msg) ⇒ return Result.Err(msg)
+          Result.Ok(_)    ⇒ ()
+        }
+      }
+    } else if vcs_h_is_file(h, abs) {
+      if vcs_is_tracked_source(rel) ∧ vcs_is_safe_rel_path(rel) {
+        match vcs_h_read_bytes(h, abs) {
+          none     ⇒ return Result.Err("vcs: unable to read source file: " ++ abs)
+          some(bs) ⇒ {
+            acc = acc ++ [(rel, String.fromBytes(bs))]
+          }
+        }
+      }
+    }
+  }
+  Result.Ok(())
+}
+
+def vcs_scan_tree(h : VcsHostOps, root : String) → Result[List[(String × String)], String] {
+  if ¬vcs_is_safe_fs_path(root) {
+    return Result.Err("vcs: invalid root directory path")
+  }
+  if ¬vcs_h_is_dir(h, root) {
+    return Result.Err("vcs: root directory does not exist: " ++ root)
+  }
+  var acc : List[(String × String)] = []
+  match vcs_scan_dir_rec(h, root, "", 32, mut acc) {
+    Result.Err(msg) ⇒ Result.Err(msg)
+    Result.Ok(_)    ⇒ Result.Ok(vcs_sort_file_pairs(acc))
+  }
+}
+
+def vcs_strip_root_prefix(root : String, raw_path : String) → String {
+  let nr = io_normalize_path(root)
+  let np = io_normalize_path(raw_path)
+  if nr == "." ∨ nr == "" {
+    return match io_strip_prefix(np, "./") {
+      some(rest) ⇒ rest
+      none       ⇒ np
+    }
+  }
+  let pref = if vcs_has_suffix(nr, "/") then nr else nr ++ "/"
+  match io_strip_prefix(np, pref) {
+    some(rest) ⇒ rest
+    none       ⇒ np
+  }
+}
+
+def vcs_scan_selected(
+  h         : VcsHostOps,
+  root      : String,
+  raw_paths : List[String]
+) → Result[List[(String × String)], String] {
+  var acc : List[(String × String)] = []
+  var seen = Set.empty[String]
+  for raw in raw_paths {
+    if (¬vcs_is_safe_fs_path(raw)) ∨ vcs_has_dotdot(raw) {
+      return Result.Err("vcs: invalid file path: " ++ raw)
+    }
+    let rel = vcs_strip_root_prefix(root, raw)
+    if ¬vcs_is_safe_rel_path(rel) {
+      return Result.Err("vcs: unsafe or escaping relative path rejected: " ++ raw)
+    }
+    if ¬(rel ∈ seen) {
+      seen = Set.insert(seen, rel)
+      let abs = io_join_path(root, rel)
+      if vcs_h_is_dir(h, abs) {
+        match vcs_scan_dir_rec(h, root, rel, 32, mut acc) {
+          Result.Err(msg) ⇒ return Result.Err(msg)
+          Result.Ok(_)    ⇒ ()
+        }
+      } else {
+        match vcs_h_read_bytes(h, abs) {
+          none     ⇒ return Result.Err("vcs: unable to read file: " ++ abs)
+          some(bs) ⇒ {
+            acc = acc ++ [(rel, String.fromBytes(bs))]
+          }
+        }
+      }
+    }
+  }
+  Result.Ok(vcs_sort_file_pairs(acc))
+}
+
+; ============================================================================
+; 4. Lossless Round-Trip Verification (checkout_all(ingest(T)) == T)
+; ============================================================================
+
+type VcsRoundtripReport {
+  ok            : Bool
+  checked_files : Nat
+  mismatches    : List[String]
+}
+
+def vcs_first_diff_desc(a : String, b : String) → String {
+  let ab = String.toBytes(a)
+  let bb = String.toBytes(b)
+  let n = if ab.length ≤ bb.length then ab.length else bb.length
+  var line : Nat = 1
+  var col : Nat = 1
+  for i in 0 .. n {
+    if ab[i] ≠ bb[i] {
+      return "byte " ++ ast_nat_to_string(i) ++ " (line " ++ ast_nat_to_string(line) ++
+             ", col " ++ ast_nat_to_string(col) ++ "): expected 0x" ++
+             ev_bytes_to_hex([ab[i]]) ++ ", got 0x" ++ ev_bytes_to_hex([bb[i]])
+    }
+    if ab[i] == 10 {
+      line = line + 1
+      col = 1
+    } else {
+      col = col + 1
+    }
+  }
+  "length mismatch: expected " ++ ast_nat_to_string(ab.length) ++
+  " bytes, got " ++ ast_nat_to_string(bb.length) ++ " bytes"
+}
+
+def vcs_compare_file_sets(
+  expected : List[(String × String)],
+  actual   : List[(String × String)]
+) → VcsRoundtripReport {
+  let exp_s = vcs_sort_file_pairs(expected)
+  let act_s = vcs_sort_file_pairs(actual)
+  var act_map = Map.empty[String, String]
+  for pair in act_s {
+    act_map = Map.insert(act_map, pair.1, pair.2)
+  }
+  var exp_set = Set.empty[String]
+  var mismatches : List[String] = []
+  for pair in exp_s {
+    exp_set = Set.insert(exp_set, pair.1)
+    match Map.lookup(act_map, pair.1) {
+      none ⇒ {
+        mismatches = mismatches ++ [pair.1 ++ ": missing from checkout"]
+      }
+      some(got) ⇒ {
+        if got ≠ pair.2 {
+          mismatches = mismatches ++ [pair.1 ++ ": " ++ vcs_first_diff_desc(pair.2, got)]
+        }
+      }
+    }
+  }
+  for pair in act_s {
+    if ¬(pair.1 ∈ exp_set) {
+      mismatches = mismatches ++ [pair.1 ++ ": unexpected extra file in checkout"]
+    }
+  }
+  VcsRoundtripReport {
+    ok            := mismatches.length == 0,
+    checked_files := exp_s.length,
+    mismatches    := mismatches
+  }
+}
+
+def vcs_reconstruct_from_ingest(
+  ing        : StoreIngestResult,
+  orig_files : List[(String × String)]
+) → List[(String × String)] {
+  var out : List[(String × String)] = []
+  for doc in ing.docs {
+    out = out ++ [(doc.file, doc.lf_src)]
+  }
+  var by_file = Map.empty[String, List[PresRecord]]
+  var file_order : List[String] = []
+  for pr in ing.pres_records {
+    if ¬Map.contains(by_file, pr.file) {
+      file_order = file_order ++ [pr.file]
+      by_file = Map.insert(by_file, pr.file, [pr])
+    } else {
+      let prev = match Map.lookup(by_file, pr.file) { some(xs) ⇒ xs, none ⇒ [] }
+      by_file = Map.insert(by_file, pr.file, prev ++ [pr])
+    }
+  }
+  for f in vcs_sort_strings(file_order) {
+    let prs = match Map.lookup(by_file, f) { some(xs) ⇒ xs, none ⇒ [] }
+    ; Sort pres records by ascending ord
+    var sorted_prs : List[PresRecord] = []
+    for pr in prs {
+      var pos : Nat = sorted_prs.length
+      var found = false
+      for i in 0 .. sorted_prs.length {
+        if (¬found) ∧ pr.ord < sorted_prs[i].ord {
+          pos = i
+          found = true
+        }
+      }
+      sorted_prs = sorted_prs.slice(0, pos) ++ [pr] ++ sorted_prs.slice(pos, sorted_prs.length)
+    }
+    var chunks : List[String] = []
+    for pr in sorted_prs {
+      chunks = chunks ++ [store_render_pres(pr)]
+    }
+    match Map.lookup(ing.file_trails, f) {
+      some(tr) ⇒ { chunks = chunks ++ [tr] }
+      none     ⇒ ()
+    }
+    out = out ++ [(f, ast_str_join(chunks, ""))]
+  }
+  ; Also include 0-declaration code files recorded only in file_trails
+  var seen_out = Set.empty[String]
+  for pair in out {
+    seen_out = Set.insert(seen_out, pair.1)
+  }
+  for pair in orig_files {
+    if ¬(pair.1 ∈ seen_out) {
+      match Map.lookup(ing.file_trails, pair.1) {
+        some(tr) ⇒ {
+          out = out ++ [(pair.1, tr)]
+          seen_out = Set.insert(seen_out, pair.1)
+        }
+        none ⇒ ()
+      }
+    }
+  }
+  vcs_sort_file_pairs(out)
+}
+
+def vcs_verify_commit_roundtrip(
+  h           : VcsHostOps,
+  root        : String,
+  commit_hash : String,
+  orig_files  : List[(String × String)]
+) → Result[VcsRoundtripReport, String] {
+  let ops = vcs_store_fs_ops(h)
+  match store_checkout_all(ops, root, commit_hash) {
+    Result.Err(msg) ⇒ Result.Err("vcs round-trip checkout failed: " ++ msg)
+    Result.Ok(out)  ⇒ Result.Ok(vcs_compare_file_sets(orig_files, out))
+  }
+}
+
+def vcs_verify_ingest_roundtrip(
+  h          : VcsHostOps,
+  root       : String,
+  orig_files : List[(String × String)]
+) → Result[VcsRoundtripReport, List[Diag]] {
+  let ops = vcs_store_fs_ops(h)
+  match store_ingest_tree(ops, root, orig_files, none) {
+    Result.Err(ds) ⇒ Result.Err(ds)
+    Result.Ok(ing) ⇒ {
+      let recon = vcs_reconstruct_from_ingest(ing, orig_files)
+      Result.Ok(vcs_compare_file_sets(orig_files, recon))
+    }
+  }
+}
+
+; ============================================================================
+; 5. Safe Atomic Working-Tree File Writer
+; ============================================================================
+
+def vcs_write_checked_out_files(
+  h       : VcsHostOps,
+  out_dir : String,
+  files   : List[(String × String)]
+) → Result[Nat, String] {
+  if ¬vcs_is_safe_fs_path(out_dir) {
+    return Result.Err("vcs: invalid checkout output directory")
+  }
+  if ¬vcs_h_mkdir_p(h, out_dir) {
+    return Result.Err("vcs: failed to create output directory: " ++ out_dir)
+  }
+  var written : Nat = 0
+  for pair in vcs_sort_file_pairs(files) {
+    let rel = pair.1
+    let content = pair.2
+    if ¬vcs_is_safe_rel_path(rel) {
+      return Result.Err("vcs: refusing unsafe relative checkout path: " ++ rel)
+    }
+    let full = io_join_path(out_dir, rel)
+    let parent = io_dirname(full)
+    if parent ≠ "" ∧ parent ≠ "." {
+      if ¬vcs_h_mkdir_p(h, parent) {
+        return Result.Err("vcs: failed to create directory: " ++ parent)
+      }
+    }
+    match vcs_h_atomic_write_text(h, full, content) {
+      Result.Err(msg) ⇒ return Result.Err("vcs: failed to write " ++ full ++ ": " ++ msg)
+      Result.Ok(_)    ⇒ { written = written + 1 }
+    }
+  }
+  Result.Ok(written)
+}
+
+; ============================================================================
+; 6. Injection-Free Git Subcommand Runner (fork + execve, NO shell!)
+; ============================================================================
+
+def vcs_find_git(h : VcsHostOps) → Result[String, String] {
+  match vcs_h_find_executable(h, "git") {
+    some(p) ⇒ return Result.Ok(p)
+    none    ⇒ ()
+  }
+  if vcs_h_is_file(h, "/usr/bin/git") { return Result.Ok("/usr/bin/git") }
+  if vcs_h_is_file(h, "/bin/git") { return Result.Ok("/bin/git") }
+  if vcs_h_is_file(h, "/usr/local/bin/git") { return Result.Ok("/usr/local/bin/git") }
+  Result.Err("vcs: git executable not found")
+}
+
+def vcs_safe_dir_arg(dir : String) → String {
+  if dir == "" then "."
+  else if io_has_prefix(dir, "-") then "./" ++ dir
+  else dir
+}
+
+def vcs_git_run(
+  h        : VcsHostOps,
+  repo_dir : String,
+  git_args : List[String]
+) → Result[IpcExecResult, String] {
+  if ¬vcs_is_safe_fs_path(repo_dir) {
+    return Result.Err("vcs: invalid git repository path")
+  }
+  for a in git_args {
+    if io_path_has_nul(a) {
+      return Result.Err("vcs: NUL byte rejected in git argument")
+    }
+  }
+  let git_bin = match vcs_find_git(h) {
+    Result.Err(msg) ⇒ return Result.Err(msg)
+    Result.Ok(p)    ⇒ p
+  }
+  let argv = ["git", "-C", vcs_safe_dir_arg(repo_dir)] ++ git_args
+  vcs_h_exec_capture(h, git_bin, argv, none, false)
+}
+
+def vcs_git_is_repo(h : VcsHostOps, repo_dir : String) → Bool {
+  match vcs_git_run(h, repo_dir, ["rev-parse", "--is-inside-work-tree"]) {
+    Result.Ok(res) ⇒ res.exit_code == 0 ∧ vcs_trim_ascii(res.stdout) == "true"
+    Result.Err(_)  ⇒ false
+  }
+}
+
+def vcs_git_hooks_dir(h : VcsHostOps, repo_dir : String) → Result[String, String] {
+  match vcs_git_run(h, repo_dir, ["rev-parse", "--git-path", "hooks"]) {
+    Result.Ok(res) ⇒ {
+      if res.exit_code == 0 {
+        let raw = vcs_trim_ascii(res.stdout)
+        if raw ≠ "" {
+          return Result.Ok(io_join_path(repo_dir, raw))
+        }
+      }
+    }
+    Result.Err(_) ⇒ ()
+  }
+  let fallback = io_join_path(repo_dir, ".git/hooks")
+  if vcs_h_is_dir(h, io_join_path(repo_dir, ".git")) {
+    return Result.Ok(fallback)
+  }
+  Result.Err("vcs: not a Git repository (unable to locate hooks directory): " ++ repo_dir)
+}
+
+def vcs_is_safe_git_stage_path(p : String) → Bool {
+  if p == ".lemmy/manifest" {
+    return true
+  }
+  if io_has_prefix(p, ".lemmy/evidence/") {
+    return vcs_is_safe_rel_path(p)
+  }
+  vcs_is_safe_rel_path(p)
+}
+
+def vcs_git_add_files(
+  h         : VcsHostOps,
+  repo_dir  : String,
+  rel_paths : List[String]
+) → Result[Unit, String] {
+  if rel_paths.length == 0 {
+    return Result.Ok(())
+  }
+  for p in rel_paths {
+    if ¬vcs_is_safe_git_stage_path(p) {
+      return Result.Err("vcs: refusing unsafe path for git add: " ++ p)
+    }
+  }
+  ; ALWAYS pass "--" before paths so filenames starting with '-' are never parsed as flags
+  match vcs_git_run(h, repo_dir, ["add", "--"] ++ rel_paths) {
+    Result.Err(msg) ⇒ Result.Err("vcs: git add failed: " ++ msg)
+    Result.Ok(res) ⇒
+      if res.exit_code == 0 then Result.Ok(())
+      else Result.Err("vcs: git add exited " ++ ast_int_to_string(res.exit_code) ++ ": " ++ vcs_trim_ascii(res.stderr))
+  }
+}
+
+def vcs_git_commit(
+  h        : VcsHostOps,
+  repo_dir : String,
+  message  : String
+) → Result[String, String] {
+  if message == "" ∨ io_path_has_nul(message) {
+    return Result.Err("vcs: git commit requires a non-empty NUL-free message")
+  }
+  match vcs_git_run(h, repo_dir, ["commit", "-m", message]) {
+    Result.Err(msg) ⇒ Result.Err("vcs: git commit failed: " ++ msg)
+    Result.Ok(res) ⇒
+      if res.exit_code == 0 then Result.Ok(res.stdout)
+      else Result.Err("vcs: git commit exited " ++ ast_int_to_string(res.exit_code) ++ ": " ++
+                      vcs_trim_ascii(res.stderr ++ " " ++ res.stdout))
+  }
+}
+
+def vcs_git_resolve_rev(h : VcsHostOps, repo_dir : String, ref : String) → Result[String, String] {
+  if ¬vcs_is_safe_git_ref(ref) {
+    return Result.Err("vcs: unsafe git revision reference rejected: " ++ ref)
+  }
+  match vcs_git_run(h, repo_dir, ["rev-parse", "--verify", ref ++ "^{commit}"]) {
+    Result.Err(msg) ⇒ Result.Err("vcs: git rev-parse failed: " ++ msg)
+    Result.Ok(res) ⇒
+      if res.exit_code == 0 then Result.Ok(vcs_trim_ascii(res.stdout))
+      else Result.Err("vcs: unknown git revision: " ++ ref)
+  }
+}
+
+def vcs_git_merge_base(
+  h        : VcsHostOps,
+  repo_dir : String,
+  ref_a    : String,
+  ref_b    : String
+) → Result[String, String] {
+  if (¬vcs_is_safe_git_ref(ref_a)) ∨ (¬vcs_is_safe_git_ref(ref_b)) {
+    return Result.Err("vcs: unsafe git revision reference in merge-base")
+  }
+  match vcs_git_run(h, repo_dir, ["merge-base", ref_a, ref_b]) {
+    Result.Err(msg) ⇒ Result.Err("vcs: git merge-base failed: " ++ msg)
+    Result.Ok(res) ⇒
+      if res.exit_code == 0 then Result.Ok(vcs_trim_ascii(res.stdout))
+      else Result.Err("vcs: no common merge-base between " ++ ref_a ++ " and " ++ ref_b)
+  }
+}
+
+def vcs_git_read_tree_at_rev(
+  h        : VcsHostOps,
+  repo_dir : String,
+  rev      : String
+) → Result[List[(String × String)], String] {
+  let sha = match vcs_git_resolve_rev(h, repo_dir, rev) {
+    Result.Err(msg) ⇒ return Result.Err(msg)
+    Result.Ok(s)    ⇒ s
+  }
+  let ls_res = match vcs_git_run(h, repo_dir, ["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", sha]) {
+    Result.Err(msg) ⇒ return Result.Err("vcs: git ls-tree failed: " ++ msg)
+    Result.Ok(r)    ⇒ r
+  }
+  if ls_res.exit_code ≠ 0 {
+    return Result.Err("vcs: git ls-tree failed: " ++ vcs_trim_ascii(ls_res.stderr))
+  }
+  let all_paths = vcs_sort_strings(vcs_split_lines(ls_res.stdout))
+  var files : List[(String × String)] = []
+  for rel in all_paths {
+    if rel ≠ "" ∧ vcs_is_tracked_source(rel) ∧ vcs_is_safe_rel_path(rel) {
+      let show_res = match vcs_git_run(h, repo_dir, ["show", sha ++ ":" ++ rel]) {
+        Result.Err(msg) ⇒ return Result.Err("vcs: git show failed for " ++ rel ++ ": " ++ msg)
+        Result.Ok(r)    ⇒ r
+      }
+      if show_res.exit_code ≠ 0 {
+        return Result.Err("vcs: git show failed for " ++ sha ++ ":" ++ rel)
+      }
+      files = files ++ [(rel, show_res.stdout)]
+    }
+  }
+  Result.Ok(vcs_sort_file_pairs(files))
+}
+
+; ============================================================================
+; 7. Git Hook Installer (pre-commit, post-checkout, post-merge)
+; ============================================================================
+
+; Strict POSIX single-quote escaping: replaces every `'` with `'\''`
+def vcs_sh_single_quote(s : String) → String {
+  let bs = String.toBytes(s)
+  var out : List[Nat] = [39]
+  for b in bs {
+    if b == 39 {
+      out = out ++ [39, 92, 39, 39]
+    } else if b ≠ 0 {
+      out = out ++ [b]
+    }
+  }
+  out = out ++ [39]
+  String.fromBytes(out)
+}
+
+def vcs_hook_marker() → String {
+  "# Managed by lemmy hooks install"
+}
+
+def vcs_render_hook_script(hook_name : String, lemmy_bin_opt : Option[String]) → String {
+  let default_bin_line = match lemmy_bin_opt {
+    some(bp) ⇒
+      if bp ≠ "" ∧ vcs_is_safe_fs_path(bp) then
+        "LEMMY_DEFAULT=" ++ vcs_sh_single_quote(bp) ++ "\n"
+      else
+        "LEMMY_DEFAULT=\"\"\n"
+    none ⇒ "LEMMY_DEFAULT=\"\"\n"
+  }
+  let sub_flag =
+    if hook_name == "pre-commit" then "--pre-commit"
+    else if hook_name == "post-checkout" then "--post-checkout"
+    else "--post-merge"
+  let extra_guard =
+    if hook_name == "post-checkout" then
+      "if [ \"${3:-1}\" = \"0\" ]; then\n  exit 0\nfi\n"
+    else
+      ""
+  "#!/bin/sh\n" ++
+  "set -eu\n" ++
+  vcs_hook_marker() ++ "\n" ++
+  default_bin_line ++
+  "LEMMY_CMD=\"${LEMMY_BIN:-}\"\n" ++
+  "if [ -z \"$LEMMY_CMD\" ]; then\n" ++
+  "  if [ -n \"$LEMMY_DEFAULT\" ] && [ -x \"$LEMMY_DEFAULT\" ]; then\n" ++
+  "    LEMMY_CMD=\"$LEMMY_DEFAULT\"\n" ++
+  "  elif command -v lemmy >/dev/null 2>&1; then\n" ++
+  "    LEMMY_CMD=\"lemmy\"\n" ++
+  "  elif [ -x \"./build/lemmy\" ]; then\n" ++
+  "    LEMMY_CMD=\"./build/lemmy\"\n" ++
+  "  else\n" ++
+  "    echo \"lemmy hook (" ++ hook_name ++ "): lemmy binary not found\" >&2\n" ++
+  "    exit 1\n" ++
+  "  fi\n" ++
+  "fi\n" ++
+  extra_guard ++
+  "exec \"$LEMMY_CMD\" --direct sync " ++ sub_flag ++ "\n"
+}
+
+def vcs_install_hooks(
+  h             : VcsHostOps,
+  repo_dir      : String,
+  lemmy_bin_opt : Option[String],
+  force         : Bool
+) → Result[List[String], String] {
+  let hooks_dir = match vcs_git_hooks_dir(h, repo_dir) {
+    Result.Err(msg) ⇒ return Result.Err(msg)
+    Result.Ok(d)    ⇒ d
+  }
+  if ¬vcs_h_mkdir_p(h, hooks_dir) {
+    return Result.Err("vcs: unable to create hooks directory: " ++ hooks_dir)
+  }
+  let hook_names = ["pre-commit", "post-checkout", "post-merge"]
+  for hname in hook_names {
+    let hp = io_join_path(hooks_dir, hname)
+    if vcs_h_exists(h, hp) ∧ ¬force {
+      match vcs_h_read_bytes(h, hp) {
+        some(existing_bs) ⇒ {
+          if ¬vcs_str_contains(String.fromBytes(existing_bs), vcs_hook_marker()) {
+            return Result.Err("vcs: existing hook " ++ hp ++ " is not managed by lemmy (pass --force to overwrite)")
+          }
+        }
+        none ⇒ return Result.Err("vcs: unable to inspect existing hook " ++ hp)
+      }
+    }
+  }
+  var installed : List[String] = []
+  for hname in hook_names {
+    let hp = io_join_path(hooks_dir, hname)
+    let script = vcs_render_hook_script(hname, lemmy_bin_opt)
+    match vcs_h_atomic_write_text(h, hp, script) {
+      Result.Err(msg) ⇒ return Result.Err("vcs: failed to write hook " ++ hp ++ ": " ++ msg)
+      Result.Ok(_)    ⇒ ()
+    }
+    ; 0o755 = 493
+    let cm = vcs_h_chmod(h, hp, 493)
+    if cm < 0 {
+      return Result.Err("vcs: failed to chmod +x hook " ++ hp)
+    }
+    installed = installed ++ [hp]
+  }
+  Result.Ok(installed)
+}

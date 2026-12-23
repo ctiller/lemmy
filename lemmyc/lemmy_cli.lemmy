@@ -1,0 +1,531 @@
+; Self-hosted `lemmy` CLI frontend for `lemmyd` and Git/VCS operations:
+; Subcommands: init, daemon start|stop|status, ingest, sync, checkout, commit,
+; resolve, merge, diff, status, fmt, reexpand, docs ack, goals, forks, log,
+; hooks install.
+; Supports AF_UNIX daemon auto-start, --socket <path>, --store <dir>, and --direct fallback.
+; Strictly Bootstrap-Lemmy (zero user-defined form declarations).
+; Expects io, store, ipc, vcs, and daemon included prior.
+
+; ============================================================================
+; 1. CLI Option Parsing & Help
+; ============================================================================
+
+type LemmyCliParsed {
+  cfg         : DaemonConfig
+  direct      : Bool
+  lemmyd_bin  : Option[String]
+  subcmd      : String
+  sub_args    : List[String]
+  want_help   : Bool
+}
+
+def lemmy_cli_usage() → String {
+  "usage: lemmy [--store <dir>] [--socket <path>] [--direct] <command> [args...]\n" ++
+  "commands:\n" ++
+  "  init                                      initialize .lemmy store & manifest\n" ++
+  "  daemon start|stop|status                  manage lemmyd background daemon\n" ++
+  "  ingest [files...]                         ingest source files & docs into store\n" ++
+  "  sync [--pre-commit|--post-checkout|--post-merge|--verify]\n" ++
+  "  checkout [<names>... -o dir | --all | --fork F]\n" ++
+  "  commit [-m msg] [--resolves F] [--git] [--deny list] [files...]\n" ++
+  "  resolve <F> [-m msg]                      resolve buildable fork F\n" ++
+  "  merge <fork|commit|git-ref> [-m msg]      semantic 3-way merge\n" ++
+  "  diff [<a> [<b>]]                          semantic diff\n" ++
+  "  status [--evidence]                       workspace or transitive evidence status\n" ++
+  "  fmt [--check] [files...]                  canonical formatter\n" ++
+  "  reexpand [<names>... | --all]             re-expand stale-form definitions\n" ++
+  "  docs ack [<file> [<ord>] | --all]         acknowledge due inline notes\n" ++
+  "  goals <file>:<line>:<col> [--json]        inspect open proof goals & holes\n" ++
+  "  forks                                     list active buildable forks\n" ++
+  "  log [-n N]                                show store commit log\n" ++
+  "  hooks install [--force]                   install Git hooks (pre-commit/post-checkout/post-merge)\n"
+}
+
+def lemmy_cli_parse_args(args : List[String]) → Result[LemmyCliParsed, String] {
+  var root_arg = "."
+  var sock_opt : Option[String] = none
+  var direct = false
+  var lemmyd_opt : Option[String] = none
+  var subcmd = ""
+  var sub_args : List[String] = []
+  var i : Nat = 0
+  for _ in 0 .. args.length {
+    if i < args.length {
+      let a = args[i]
+      if subcmd ≠ "" {
+        sub_args = sub_args ++ [a]
+        i = i + 1
+      } else if a == "-h" ∨ a == "--help" ∨ a == "help" {
+        return Result.Ok(LemmyCliParsed {
+          cfg        := daemon_default_config(root_arg),
+          direct     := direct,
+          lemmyd_bin := lemmyd_opt,
+          subcmd     := "",
+          sub_args   := [],
+          want_help  := true
+        })
+      } else if a == "--direct" {
+        direct = true
+        i = i + 1
+      } else if a == "--store" {
+        if i + 1 ≥ args.length { return Result.Err("missing argument after --store") }
+        root_arg = args[i + 1]
+        i = i + 2
+      } else if a == "--socket" {
+        if i + 1 ≥ args.length { return Result.Err("missing argument after --socket") }
+        sock_opt = some(args[i + 1])
+        i = i + 2
+      } else if a == "--lemmyd" {
+        if i + 1 ≥ args.length { return Result.Err("missing argument after --lemmyd") }
+        lemmyd_opt = some(args[i + 1])
+        i = i + 2
+      } else {
+        match io_strip_prefix(a, "--store=") {
+          some(v) ⇒ {
+            root_arg = v
+            i = i + 1
+          }
+          none ⇒ match io_strip_prefix(a, "--socket=") {
+            some(v) ⇒ {
+              sock_opt = some(v)
+              i = i + 1
+            }
+            none ⇒ match io_strip_prefix(a, "--lemmyd=") {
+              some(v) ⇒ {
+                lemmyd_opt = some(v)
+                i = i + 1
+              }
+              none ⇒ {
+                if io_has_prefix(a, "-") {
+                  return Result.Err("unknown global flag: " ++ a)
+                }
+                subcmd = a
+                i = i + 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if subcmd == "" {
+    return Result.Ok(LemmyCliParsed {
+      cfg        := daemon_default_config(root_arg),
+      direct     := direct,
+      lemmyd_bin := lemmyd_opt,
+      subcmd     := "",
+      sub_args   := [],
+      want_help  := true
+    })
+  }
+  if ¬vcs_is_safe_fs_path(root_arg) {
+    return Result.Err("invalid --store path")
+  }
+  var cfg = daemon_default_config(root_arg)
+  match sock_opt {
+    some(sp) ⇒ { cfg = daemon_with_socket(cfg, sp) }
+    none     ⇒ ()
+  }
+  if ¬direct {
+    match ipc_validate_unix_sock_path(cfg.sock_path) {
+      Result.Err(msg) ⇒ return Result.Err("invalid socket path: " ++ msg)
+      Result.Ok(_)    ⇒ ()
+    }
+  }
+  Result.Ok(LemmyCliParsed {
+    cfg        := cfg,
+    direct     := direct,
+    lemmyd_bin := lemmyd_opt,
+    subcmd     := subcmd,
+    sub_args   := sub_args,
+    want_help  := false
+  })
+}
+
+; ============================================================================
+; 2. Daemon Discovery, Auto-Start, and `lemmy daemon start|stop|status`
+; ============================================================================
+
+def lemmy_find_lemmyd_bin(
+  h          : VcsHostOps,
+  self_argv0 : Option[String],
+  override_o : Option[String]
+) → Option[String] {
+  match override_o {
+    some(p) ⇒ {
+      if vcs_is_safe_fs_path(p) ∧ vcs_h_is_file(h, p) {
+        return some(p)
+      }
+    }
+    none ⇒ ()
+  }
+  match self_argv0 {
+    some(s0) ⇒ {
+      let dir = io_dirname(s0)
+      let sib1 = io_join_path(dir, "lemmyd")
+      if vcs_h_is_file(h, sib1) { return some(sib1) }
+      let sib2 = io_join_path(dir, "lemmyd2")
+      if vcs_h_is_file(h, sib2) { return some(sib2) }
+    }
+    none ⇒ ()
+  }
+  match vcs_h_find_executable(h, "lemmyd") {
+    some(p) ⇒ return some(p)
+    none    ⇒ ()
+  }
+  if vcs_h_is_file(h, "./build/lemmyd") { return some("./build/lemmyd") }
+  if vcs_h_is_file(h, "./build/lemmyd2") { return some("./build/lemmyd2") }
+  none
+}
+
+def lemmy_spawn_daemon_bg(
+  h          : VcsHostOps,
+  cfg        : DaemonConfig,
+  self_argv0 : Option[String],
+  lemmyd_opt : Option[String]
+) → Result[Unit, String] {
+  match ipc_validate_unix_sock_path(cfg.sock_path) {
+    Result.Err(msg) ⇒ return Result.Err("invalid socket path: " ++ msg)
+    Result.Ok(_)    ⇒ ()
+  }
+  let sock_dir = io_dirname(cfg.sock_path)
+  if sock_dir ≠ "" ∧ sock_dir ≠ "." {
+    if ¬vcs_h_mkdir_p(h, sock_dir) {
+      return Result.Err("failed to create directory for daemon socket: " ++ sock_dir)
+    }
+  }
+  let dbin_opt = lemmy_find_lemmyd_bin(h, self_argv0, lemmyd_opt)
+  let pid = proc_fork()
+  if pid < 0 {
+    return Result.Err("fork failed while starting lemmyd")
+  }
+  if pid == 0 {
+    let _ = sys_setsid()
+    daemon_redirect_stdio_devnull()
+    match dbin_opt {
+      some(dbin) ⇒ {
+        let av = ["lemmyd", "--store", cfg.root, "--socket", cfg.sock_path, "--foreground"]
+        let _ = proc_execve(dbin, av)
+        ; Fallback to in-process server if execve failed
+        let rc = daemon_serve_foreground(h, { cfg with foreground := true })
+        let _ = Host.exit(rc)
+        return Result.Ok(())
+      }
+      none ⇒ {
+        let rc = daemon_serve_foreground(h, { cfg with foreground := true })
+        let _ = Host.exit(rc)
+        return Result.Ok(())
+      }
+    }
+  }
+  match ipc_wait_ready(cfg.sock_path, 5000, 10) {
+    Result.Ok(cfd) ⇒ {
+      let _ = ipc_close(cfd)
+      Result.Ok(())
+    }
+    Result.Err(msg) ⇒ Result.Err("lemmyd did not become ready on " ++ cfg.sock_path ++ ": " ++ msg)
+  }
+}
+
+def lemmy_handle_daemon_subcmd(
+  h          : VcsHostOps,
+  cfg        : DaemonConfig,
+  sub_args   : List[String],
+  self_argv0 : Option[String],
+  lemmyd_opt : Option[String]
+) → Int {
+  if sub_args.length == 0 {
+    Fs.eprint("usage: lemmy daemon start|stop|status\n")
+    return 2
+  }
+  let act = sub_args[0]
+  if act == "start" {
+    var fg = false
+    var once = false
+    for i in 1 .. sub_args.length {
+      if sub_args[i] == "--foreground" ∨ sub_args[i] == "-f" { fg = true }
+      else if sub_args[i] == "--once" { once = true }
+      else {
+        Fs.eprint("lemmy daemon start: unknown flag: " ++ sub_args[i] ++ "\n")
+        return 2
+      }
+    }
+    let ping_req = IpcRequest { op := "ping", args := [], kv := [], body := [] }
+    match ipc_client_call(cfg.sock_path, ping_req) {
+      Result.Ok(r) ⇒ {
+        if r.ok {
+          Fs.print("lemmyd already running on " ++ cfg.sock_path ++ "\n")
+          return 0
+        }
+      }
+      Result.Err(_) ⇒ ()
+    }
+    if fg ∨ once {
+      return daemon_serve_foreground(h, { cfg with foreground := true, once := once })
+    }
+    match lemmy_spawn_daemon_bg(h, cfg, self_argv0, lemmyd_opt) {
+      Result.Ok(_) ⇒ {
+        Fs.print("lemmyd started on " ++ cfg.sock_path ++ "\n")
+        return 0
+      }
+      Result.Err(msg) ⇒ {
+        Fs.eprint("lemmy daemon start: " ++ msg ++ "\n")
+        return 1
+      }
+    }
+  }
+  if act == "stop" {
+    let req = IpcRequest { op := "shutdown", args := [], kv := [], body := [] }
+    match ipc_client_call(cfg.sock_path, req) {
+      Result.Ok(resp) ⇒ {
+        if resp.stdout ≠ "" { Fs.print(resp.stdout) }
+        if resp.stderr ≠ "" { Fs.eprint(resp.stderr) }
+        return resp.exit_code
+      }
+      Result.Err(_) ⇒ {
+        match ipc_pid_file_read(cfg.pid_path) {
+          some(pid) ⇒ {
+            if ipc_pid_is_alive(pid) {
+              let _ = proc_kill(pid, 15)
+              let _ = sys_nanosleep_ms(50)
+              Fs.print("sent SIGTERM to lemmyd pid " ++ ast_int_to_string(pid) ++ "\n")
+              return 0
+            }
+            ipc_lock_release(cfg.lock_path, cfg.pid_path, "")
+          }
+          none ⇒ ()
+        }
+        Fs.print("lemmyd is not running\n")
+        return 0
+      }
+    }
+  }
+  if act == "status" {
+    let req = IpcRequest { op := "ping", args := [], kv := [], body := [] }
+    match ipc_client_call(cfg.sock_path, req) {
+      Result.Ok(resp) ⇒ {
+        if resp.ok {
+          let pid_s = match ipc_pid_file_read(cfg.pid_path) {
+            some(p) ⇒ " pid=" ++ ast_int_to_string(p)
+            none    ⇒ ""
+          }
+          Fs.print("lemmyd running on " ++ cfg.sock_path ++ pid_s ++ "\n")
+          return 0
+        }
+      }
+      Result.Err(_) ⇒ ()
+    }
+    Fs.print("lemmyd stopped (" ++ cfg.sock_path ++ ")\n")
+    return 1
+  }
+  Fs.eprint("lemmy daemon: unknown action '" ++ act ++ "' (expected start|stop|status)\n")
+  2
+}
+
+; ============================================================================
+; 3. `lemmy hooks install` & RPC Dispatch with Auto-Start / `--direct`
+; ============================================================================
+
+def lemmy_handle_hooks_subcmd(
+  h          : VcsHostOps,
+  cfg        : DaemonConfig,
+  sub_args   : List[String],
+  self_argv0 : Option[String]
+) → Int {
+  if sub_args.length == 0 ∨ sub_args[0] ≠ "install" {
+    Fs.eprint("usage: lemmy hooks install [--force]\n")
+    return 2
+  }
+  var force = false
+  for i in 1 .. sub_args.length {
+    if sub_args[i] == "--force" {
+      force = true
+    } else {
+      Fs.eprint("lemmy hooks install: unknown flag: " ++ sub_args[i] ++ "\n")
+      return 2
+    }
+  }
+  let self_abs = match self_argv0 {
+    some(s0) ⇒ {
+      let sb = String.toBytes(s0)
+      if sb.length > 0 ∧ sb[0] == 47 then some(io_normalize_path(s0))
+      else if vcs_str_contains(s0, "/") then some(io_join_path(fs_getcwd(), s0))
+      else none
+    }
+    none ⇒ none
+  }
+  match vcs_install_hooks(h, cfg.root, self_abs, force) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmy hooks install: " ++ msg ++ "\n")
+      1
+    }
+    Result.Ok(paths) ⇒ {
+      Fs.print("installed Git hooks:\n")
+      for p in paths {
+        Fs.print("  " ++ p ++ "\n")
+      }
+      0
+    }
+  }
+}
+
+def lemmy_subcmd_to_rpc_op(subcmd : String, sub_args : List[String]) → Result[(String × List[String]), String] {
+  if subcmd == "docs" {
+    if sub_args.length > 0 ∧ sub_args[0] == "ack" {
+      return Result.Ok(("docs_ack", sub_args.slice(1, sub_args.length)))
+    }
+    return Result.Err("lemmy docs: expected 'ack' subcommand")
+  }
+  if subcmd == "init" ∨ subcmd == "ingest" ∨ subcmd == "sync" ∨ subcmd == "checkout" ∨
+     subcmd == "commit" ∨ subcmd == "resolve" ∨ subcmd == "merge" ∨ subcmd == "diff" ∨
+     subcmd == "status" ∨ subcmd == "fmt" ∨ subcmd == "reexpand" ∨ subcmd == "goals" ∨
+     subcmd == "forks" ∨ subcmd == "log" ∨ subcmd == "ping" ∨ subcmd == "shutdown" {
+    return Result.Ok((subcmd, sub_args))
+  }
+  Result.Err("unknown command: " ++ subcmd)
+}
+
+def lemmy_emit_response(resp : IpcResponse) → Int {
+  if resp.stdout ≠ "" {
+    Fs.print(resp.stdout)
+  }
+  if resp.stderr ≠ "" {
+    Fs.eprint(resp.stderr)
+  }
+  resp.exit_code
+}
+
+def lemmy_resolve_cfg_cwd(cfg : DaemonConfig, cwd_now : String) → DaemonConfig {
+  if cwd_now == "" {
+    return cfg
+  }
+  let def_rel_sp = io_join_path(io_join_path(cfg.root, ".lemmy"), "lemmyd.sock")
+  let using_default_sock = cfg.sock_path == def_rel_sp
+  let rb = String.toBytes(cfg.root)
+  let abs_root = if rb.length > 0 ∧ rb[0] ≠ 47 then io_join_path(cwd_now, cfg.root) else cfg.root
+  var out = daemon_default_config(abs_root)
+  if using_default_sock {
+    match ipc_validate_unix_sock_path(out.sock_path) {
+      Result.Ok(_)  ⇒ ()
+      Result.Err(_) ⇒ { out = { out with sock_path := cfg.sock_path } }
+    }
+    return out
+  }
+  let sb = String.toBytes(cfg.sock_path)
+  let cand_sp = if sb.length > 0 ∧ sb[0] ≠ 47 then io_join_path(cwd_now, cfg.sock_path) else cfg.sock_path
+  match ipc_validate_unix_sock_path(cand_sp) {
+    Result.Ok(_)  ⇒ daemon_with_socket(out, cand_sp)
+    Result.Err(_) ⇒ daemon_with_socket(out, cfg.sock_path)
+  }
+}
+
+def lemmy_finish_client_response(
+  h    : VcsHostOps,
+  root : String,
+  resp : IpcResponse
+) → Int {
+  if resp.stdout ≠ "" {
+    Fs.print(resp.stdout)
+  }
+  if resp.stderr ≠ "" {
+    Fs.eprint(resp.stderr)
+  }
+  if resp.exit_code ≠ 0 {
+    return resp.exit_code
+  }
+  match (ipc_kv_get(resp.kv, "git_msg"), ipc_kv_get(resp.kv, "git_stage_paths")) {
+    (some(gmsg), some(raw_paths)) ⇒ {
+      let stage_paths = vcs_split_lines(raw_paths).filter(fun (s : String) ⇒ s ≠ "")
+      match vcs_git_add_files(h, root, stage_paths) {
+        Result.Err(msg) ⇒ {
+          Fs.eprint(msg ++ "\n")
+          return 1
+        }
+        Result.Ok(_) ⇒ ()
+      }
+      match vcs_git_commit(h, root, gmsg) {
+        Result.Err(msg) ⇒ {
+          Fs.eprint(msg ++ "\n")
+          return 1
+        }
+        Result.Ok(gout) ⇒ {
+          let gtrim = vcs_trim_ascii(gout)
+          if gtrim ≠ "" {
+            Fs.print(gtrim ++ "\n")
+          }
+          return 0
+        }
+      }
+    }
+    _ ⇒ resp.exit_code
+  }
+}
+
+def lemmy_cli_run_main(raw_args : List[String]) → Int {
+  let self_argv0 = if raw_args.length > 0 then some(raw_args[0]) else none
+  let cli_args = if raw_args.length > 0 then raw_args.slice(1, raw_args.length) else []
+  let parsed = match lemmy_cli_parse_args(cli_args) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmy: " ++ msg ++ "\n")
+      return 2
+    }
+    Result.Ok(p) ⇒ p
+  }
+  if parsed.want_help {
+    Fs.print(lemmy_cli_usage())
+    return 0
+  }
+  let h = vcs_os_host_ops()
+  let cwd_now = fs_getcwd()
+  let eff_cfg = lemmy_resolve_cfg_cwd(parsed.cfg, cwd_now)
+  if parsed.subcmd == "daemon" {
+    return lemmy_handle_daemon_subcmd(h, eff_cfg, parsed.sub_args, self_argv0, parsed.lemmyd_bin)
+  }
+  if parsed.subcmd == "hooks" {
+    return lemmy_handle_hooks_subcmd(h, eff_cfg, parsed.sub_args, self_argv0)
+  }
+
+  let (op, op_args) = match lemmy_subcmd_to_rpc_op(parsed.subcmd, parsed.sub_args) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmy: " ++ msg ++ "\n")
+      return 2
+    }
+    Result.Ok(v) ⇒ v
+  }
+
+  var kv : List[(String × String)] = []
+  kv = ipc_kv_set(kv, "root", eff_cfg.root)
+  if cwd_now ≠ "" {
+    kv = ipc_kv_set(kv, "cwd", cwd_now)
+  }
+  if (¬parsed.direct) ∧ (op == "commit" ∨ op == "resolve") {
+    kv = ipc_kv_set(kv, "client_git", "1")
+  }
+  let req = IpcRequest { op := op, args := op_args, kv := kv, body := [] }
+
+  ; `--direct` mode runs in-process without starting or contacting lemmyd
+  if parsed.direct {
+    let (resp, _) = daemon_dispatch_rpc(h, eff_cfg, req)
+    return lemmy_emit_response(resp)
+  }
+
+  ; Try existing lemmyd over AF_UNIX socket; auto-start if not yet running
+  match ipc_client_call(eff_cfg.sock_path, req) {
+    Result.Ok(resp) ⇒ return lemmy_finish_client_response(h, eff_cfg.root, resp)
+    Result.Err(_) ⇒ ()
+  }
+  match lemmy_spawn_daemon_bg(h, eff_cfg, self_argv0, parsed.lemmyd_bin) {
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmy: failed to auto-start lemmyd: " ++ msg ++ "\n")
+      return 1
+    }
+    Result.Ok(_) ⇒ ()
+  }
+  match ipc_client_call(eff_cfg.sock_path, req) {
+    Result.Ok(resp) ⇒ lemmy_finish_client_response(h, eff_cfg.root, resp)
+    Result.Err(msg) ⇒ {
+      Fs.eprint("lemmy: RPC failed after starting lemmyd: " ++ msg ++ "\n")
+      1
+    }
+  }
+}
