@@ -1315,5 +1315,24 @@ def build_imax_bomb(layers):
 
 run_case("r10_imax_dist_bomb_fail_closed", build_imax_bomb(22), False)
 
+# R11: Structure eta MUST NOT apply to String (unit String.mk must not collapse distinct LitStr values, §5.5)
+UNIT_STR_DECLS = [
+    ("Induct", "String", [], TYPE0, 0, 0, ["String.mk"], 0, 0),
+    ("Ctor", "String.mk", [], Const("String"), "String", 0, 0, 0),
+]
+stmt_str_eta_l = Apps(Const("Eq", [L1]), Const("String"), Const("String.mk"), LitStr("a"))
+d_r11a, _ = encode_cic(
+    EQ_DECLS + UNIT_STR_DECLS + [("Thm", "bad_str_eta_l", [], stmt_str_eta_l, Apps(Const("Eq.refl", [L1]), Const("String"), Const("String.mk")))],
+    "bad_str_eta_l", stmt_str_eta_l,
+)
+run_case("r11a_string_no_struct_eta_lhs", d_r11a, False)
+
+stmt_str_eta_r = Apps(Const("Eq", [L1]), Const("String"), LitStr("a"), Const("String.mk"))
+d_r11b, _ = encode_cic(
+    EQ_DECLS + UNIT_STR_DECLS + [("Thm", "bad_str_eta_r", [], stmt_str_eta_r, Apps(Const("Eq.refl", [L1]), Const("String"), LitStr("a")))],
+    "bad_str_eta_r", stmt_str_eta_r,
+)
+run_case("r11b_string_no_struct_eta_rhs", d_r11b, False)
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF
