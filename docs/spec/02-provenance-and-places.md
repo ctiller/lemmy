@@ -68,7 +68,7 @@ R ∗ S                       separating conjunction (disjoint ownership)
 ⌜P⌝                         pure proposition P : Prop (Persistent, Affine, Objective)
 p ↦ T v                     exclusive writable plain ownership of T at p holding v : ⟦T⟧
 p ↦{q} T v                  fractional plain ownership (q : Frac, 0 < q ≤ 1); read-only when q < 1
-p ↦ T ?                     uninitialized / existential slot: ∃ v : ⟦T⟧, p ↦ T v
+p ↦ T ?                     uninitialized form: exclusive writable plain ownership of the size(T) bytes at p, holding anything (implements Writable, never Readable)
 StructPad q S p             padding-byte ownership, alignment, and single-allocation witness for non-packed struct S at p (q : Frac, 0 < q ≤ 1)
 p ↦ [T] xs                  exclusive contiguous slice of xs : List[⟦T⟧] at stride(T)
 p ↦{q} [T] xs               fractional contiguous slice (p ↦{1} [T] xs is p ↦ [T] xs)
@@ -95,11 +95,18 @@ in pure terms, and `%p.f1` elaborates to `fieldptr {T0, T1, …}, %p, 1` in code
 `p ↦{q} T v` asserts `[u(p), u(p)+size(T))` lies in one live `Plain` allocation
 (writable when `q = 1`), `u(p) mod align(T) = 0`, non-padding bytes match
 `encode_zero(T, v)`, and the holding thread's `view` covers all `write_stamp`s
-(and `read_stamps` + `init_readers` when `q = 1`).
+(and `read_stamps` + `init_readers` when `q = 1`). `p ↦ T ?` asserts the same
+at `q = 1` without the `encode_zero` clause, so the `size(T)` bytes at `p` may
+hold anything.
 
 - `p ↦{q1 + q2} T v ⊣⊢ p ↦{q1} T v ∗ p ↦{q2} T v`, `p ↦ T v1 ∗ p ↦{q} T v2 ⊢ ⌜False⌝`,
+  `p ↦ T ? ∗ p ↦{q} T v ⊢ ⌜False⌝`, `p ↦ T ? ∗ p ↦ T ? ⊢ ⌜False⌝`,
   and one-way `freeze_ro : (p ↦ T v) ==∗ (p ↦□ T v)` permanently freezes `[u(p), u(p)+size(T))`
   for `Persistent` read-only sharing (`Readable (p ↦□ T v) p T (align(T)) v`).
+- `alloca` yields `p ↦ T ?` (in `FrameSlot`, below). `p ↦ T v ⊢ p ↦ T ?` is
+  one-way: there is no erased ghost shift `(p ↦ T ?) ==∗ (∃ v : ⟦T⟧, p ↦ T v)`
+  for any `T`; only a physical write (`store`) yields `p ↦ T v`, with
+  `Writable R p T (align(T)) v (p ↦ T v)` for `R = p ↦ T ?` and `R = p ↦ T w`.
 - For any non-packed struct layout `S = {T0, …, T{k-1}}` with fields
   `f0 : T0, …, f{k-1} : T{k-1}` (so `align(Tj)` divides `offset_S(j)` and
   `align(S)` for every `j`; `packed` structs split over `[i8]` via
@@ -112,13 +119,25 @@ in pure terms, and `%p.f1` elaborates to `fieldptr {T0, T1, …}, %p, 1` in code
   padding byte for all `0 < q ≤ 1`, and additionally all `read_stamps` and
   `init_readers` when `q = 1`, matching `p ↦{q}` and `plain_read_range`;
   `StructPad (q1 + q2) S p ⊣⊢ StructPad q1 S p ∗ StructPad q2 S p`).
+  Likewise for uninitialized non-packed structs:
+  `p ↦ S ? ⊣⊢ (∗_{j=0}^{k-1} field_addr(S, p, .fj) ↦ Tj ?) ∗ StructPad 1 S p`.
+- For uninitialized fixed-size arrays (`N ≥ 1`) and `packed` structs
+  (`S = packed {T0, …, T{k-1}}`):
+  `p ↦ [N × E] ? ⊣⊢ ∗_{k=0}^{N-1} (wrap_W(u(p) + k·stride(E)) ↦ E ? ∗ Pad_k)`
+  in one live `Plain` allocation (with `u(p) mod align(E) == 0` and
+  `u(p) + N·stride(E) ≤ 2^W`, where `Pad_k` is `emp` when `stride(E) == size(E)`
+  and `wrap_W(u(p) + k·stride(E) + size(E)) ↦ [(stride(E) - size(E)) × i8] ?`
+  otherwise); `p ↦ [N × i8] ? ⊣⊢ p ↦ [m × i8] ? ∗ wrap_W(u(p) + m) ↦ [(N - m) × i8] ?`
+  in one live `Plain` allocation (with `u(p) + N ≤ 2^W`) for `0 < m < N`; and
+  `p ↦ S ? ⊣⊢ p ↦ [size(S) × i8] ?`.
 - `p ↦{q} [T] xs` is `⌜u(p) mod align(T) == 0⌝` for `xs = []`, and
   `∗_{k=0}^{xs.length-1} wrap_W(u(p) + k·stride(T)) ↦{q} T xs[k]` in one
   allocation for `xs ≠ []`.
 - **Unaligned SWAR/SIMD:** `Readable.from_bytes` and `Writable.to_bytes` permit
   `load T, %q, align 1` and `store T %v, %q, align 1` for any byte-packed integer,
   float, or vector `T` (no `fnptr` or `i1`) over `%p ↦{q} [i8] bs` whenever
-  `u(%q) = u(%p) + k` and `k + size(T) ≤ bs.length`.
+  `u(%q) = u(%p) + k` and `k + size(T) ≤ bs.length`; `Writable.to_bytes` also
+  writes into `%q ↦ [size(T) × i8] ?`, yielding `%q ↦ [i8] encode_zero(T, %v)`.
 
 ### Plain Accesses and `FrameSlot`
 
@@ -206,8 +225,9 @@ Required semantic acceptance cases (beyond grammar recognition):
 - **`Objective R`** (`∀ V1 V2, ⟦R⟧(V1) ↔ ⟦R⟧(V2)`): `emp`, `⌜P⌝`, `own γ a`,
   `code f S`, `p ↦ₐ{q, V_hist} T H`, `@V S`, `inv N R`, `Seen p s`,
   `P.State p s`, and closures under `∗`, `∃`, and `▷`.
-- **`Subjective` resources** (`p ↦{q} T v`, `block p n A`, `AcqReceipt V`, and
-  guarded-field tokens §2.5): depend on the holding thread's `V` (with
+- **`Subjective` resources** (`p ↦{q} T v`, `p ↦ T ?`, `StructPad q S p`,
+  `block p n A`, `AcqReceipt V`, and guarded-field tokens §2.5): depend on the
+  holding thread's `V` (with
   `self_receipt : emp ==∗ AcqReceipt V_cur` for the executing thread's current
   view `V_cur`, and `AcqReceipt V1 ∗ AcqReceipt V2 ⊣⊢ AcqReceipt (V1 ⊔ V2)`).
 
@@ -435,8 +455,8 @@ For `guard f : write while Pw(s) using Wg(%p)` and `: read from Pr(s) using Rg(%
 `impl place` partitions ownership of `p_f = field_addr(Layout, %p, .f)` by state
 so plain `load`/`store`s execute **outside** `open`:
 
-- While `Pw(s)` holds, `Wg(%p)` carries exclusive `p_f ↦ Tf ?` outside `repr`
-  (and `repr` holds `emp` for `.f`).
+- While `Pw(s)` holds, `Wg(%p)` carries exclusive `∃ (v : ⟦Tf⟧), p_f ↦ Tf v`
+  outside `repr` (and `repr` holds `emp` for `.f`).
 - For a **`Persistent` reader guard `Rg(%p)`** (`Guard.Stability` guaranteeing
   `¬Pw(s')` forever once `Pr(s)` holds), entering `Pr(s)` applies `freeze_ro` so
   both `repr` and `Rg(%p)` carry `@V_f (p_f ↦□ Tf v)`; any thread receiving
