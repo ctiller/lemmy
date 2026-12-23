@@ -138,11 +138,14 @@ Sigils partition binding classes across every layer without ambiguity:
    `capability`, `choices`, `trace`, `place`, `resource`, `form`, basic-block
    labels, struct fields, and local variables inside pure definitions, `form`
    bodies, and high-level shells.
-4. **`?ident` (metavariable)** — names an implicitly bound existential witness
-   slot (`?v`) scoped to the enclosing instruction's `using`/`by` clauses and
-   post-state hypotheses (`Readable R %p T A ?v`, binding `%v = ?v` on `load`;
-   any unbound or under-constrained `?ident` after local unification and class
-   synthesis rejects type-checking).
+4. **`?ident` (metavariable / proof hole)** — outside `by`/`proof` bodies,
+   names an implicitly bound existential witness slot in an instruction's
+   `using` clause or resource/signature goal (`Readable R %p T A ?v`, binding
+   `%v = ?v` on `load`; any unbound or under-constrained witness rejects
+   type-checking). Inside `by` and `proof` bodies
+   ([05-proofs-and-evidence.md](spec/05-proofs-and-evidence.md) §5.4), `?_` and
+   every `?name` are unconditionally independent non-aborting authoring holes
+   that report their goal state and fail checking.
 5. **`.ident` (symbol literal)** — names a `Symbol` constant (`.x`, `.O2`).
 6. **`name#hex` (hash pin)** — pins `@path#hex` or `path#hex` to a specific
    content-addressed object hash ([08-codebase-and-bootstrap.md](spec/08-codebase-and-bootstrap.md) §8.1).

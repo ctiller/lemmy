@@ -70,8 +70,9 @@ renames and dependency queries reach inside `form` uses!).
 A `form` body is a total pure-stratum function returning `Elab Out`, where
 `Out ∈ {Unit, Expr, Term, Proof, Decl}` selects statement/block position
 (`Unit`), value/expression position (`Expr`), pure term position (`Term`),
-`by { … }` proof/tactic position (`Proof`), or top-level declaration position
-(`Decl`).
+`by { … }` proof/tactic position (`Proof`, whose runtime value is `Unit`,
+acting by mutating the `Elab` goal/metavariable state), or top-level
+declaration position (`Decl`).
 
 `Elab` provides a purely functional, deterministic interface:
 
@@ -79,15 +80,80 @@ A `form` body is a total pure-stratum function returning `Elab Out`, where
   types, active `ghost` hypotheses, held `lin` resources (`List[SSAName × Res]`),
   invariant mask `ℰ`, high-level `static` parameters or concrete low-level
   specialization arguments, active capability row,
-  expected return telescope, and (in `Elab Proof` positions) the target `Goal`.
+  expected return telescope, and (in `Elab Proof` positions) the active goal
+  `Option[GoalId]` (`some(goals[0])` when `goals` is non-empty, else `none`).
 - `fresh (hint : Symbol) : Elab SSAName` — mints a hygienic binder with an
   invocation-private scope mark preventing capture or collision.
-- `elab_stmt / elab_expr / elab_term / elab_proof` — elaborates a captured
-  syntax subtree in a chosen `Context`.
+- `elab_stmt / elab_expr / elab_term` — elaborates a captured syntax subtree
+  (`Stmt` / `Expr` / `Term`) in a chosen `Context` into checked IR or
+  elaborated CIC `Term`s; `elab_proof (stx : Tree) : Elab List[GoalId]` runs
+  tactic syntax directly against the current active `goals` list (single-goal
+  tactics act on `goals[0]` and `fail` when `goals` is empty) and returns the
+  remaining active `List[GoalId]`.
 - `emit_instr / emit_block / resume_at` — appends typed SSA instructions and
   basic blocks.
 - `unify / resolve_instance / auto_prove (budget : Nat)` — invokes unification,
   class resolution, and `auto` ([05-proofs-and-evidence.md](05-proofs-and-evidence.md) §5.2).
+- `LocalCtx` is an ordered telescope of CIC binders
+  `(id : LocalId, name : Symbol, ty : Term)` with distinct unique `LocalId`
+  identities (preventing name-shadowing capture) paired with held linear
+  resources `lin : List[SSAName × Res]`; `GoalInfo` carries
+  `{ local_ctx : LocalCtx, target : Term }`, exposing `ctx` (non-`Prop`
+  binders) and `hyps` (`ty : Prop` binders) as derived projections of
+  `local_ctx` alongside `lin`. All goal operations (`new_goal`, `goal_info`,
+  `assign_goal`, `intro_goal`, `revert_goal`) operate modulo transitive
+  instantiation of already-assigned metavariables (applying each occurrence's
+  explicit substitution `σ` with capture-avoiding de Bruijn shifting) across
+  `local_ctx`, `target`, and `pf`.
+- `goals : Elab List[GoalId]`, `goal_info (g : GoalId) : Elab GoalInfo`, and
+  `goal_expr (g : GoalId) : Elab Term` — inspect the ordered active open goal
+  list, query an open goal's instantiated `GoalInfo`, or obtain the elaborated
+  CIC metavariable occurrence `?g[σ]` referencing open goal `g` with identity
+  substitution `σ = [id := id, …]` over `g.local_ctx` (both `goal_info` and
+  `goal_expr` fail if `g` is closed or unknown).
+- `new_goal (lctx : LocalCtx) (target : Term) : Elab GoalId`,
+  `assign_goal (g : GoalId) (pf : Term) : Elab Unit`, and
+  `set_goals (gs : List[GoalId]) : Elab Unit` — `new_goal` checks (after
+  transitively instantiating `lctx` and `target`) that `lctx` has distinct
+  `LocalId`s and is well-typed, that `target : Sort u` under `lctx` (supporting
+  both `Prop` proof goals and non-`Prop` witness goals), and that every open
+  metavariable occurrence `?m[σ]` in `lctx` or `target` maps each binder
+  `(id_i, _, ty_i)` of `m.local_ctx` (instantiated) in order to a well-typed
+  term of type `σ(ty_i)` in the local context at `?m[σ]`'s occurrence site
+  (failing otherwise), then creates a fresh open metavariable goal without
+  mutating `goals`; `assign_goal` closes open goal `g` with instantiated `pf` —
+  failing if `g` is closed or unknown, if `g` occurs anywhere in instantiated `pf`,
+  instantiated `g.local_ctx`, instantiated `g.target`, or transitively in the
+  instantiated `local_ctx` (including `lin`) or `target` of any open
+  metavariable reachable from instantiated `pf` (occurs-check), if any remaining
+  open metavariable occurrence `?m[σ]` in instantiated `pf` fails the same `σ`
+  well-typedness check at its occurrence site, or if instantiated `pf` does not
+  check against instantiated `g.local_ctx` and `g.target` — and removes `g`
+  from `goals`; `set_goals` replaces the active focus list with `gs` (failing
+  if any entry is closed, unknown, or duplicated; a proof block still fails
+  checking unless every open metavariable reachable from the root proof term is
+  assigned before the block ends).
+- `intro_goal (g : GoalId) (hint : Symbol) : Elab (LocalId × GoalId)` and
+  `revert_goal (g : GoalId) (id : LocalId) : Elab GoalId` — move binders
+  between an open goal's instantiated target and its ordered `local_ctx`
+  (failing if `g` is closed or unknown). `intro_goal` reduces `g`'s instantiated target to
+  a `∀`/`→` binder (failing otherwise), mints a fresh `LocalId` and
+  non-colliding presentation `name` from `hint`, appends `(id, name, A)` to
+  `g`'s `local_ctx`, creates open subgoal `g'` with body `B[x := id]`, closes
+  `g` with `fun (name : A) ⇒ ?g'[σ_id, id := bvar 0]` (mapping outer `LocalId`s
+  of `g` to themselves and `id` to the lambda's bound variable `bvar 0`), and
+  replaces `g` with `g'` in `goals` if present. `revert_goal` computes the
+  transitive dependency closure `S` of `id` and all subsequent CIC binders in
+  instantiated `local_ctx` depending on any binder in `S`, fails if `id` is
+  absent or if any held `lin` resource in `local_ctx` depends on any binder in
+  `S`, removes `S` from `local_ctx` and abstracts its binders in reverse order
+  into `g`'s target as `g'`, closes `g` by applying `?g'[σ_rem]` (identity
+  substitution over the remaining binders of `g'`) to the reverted locals, and
+  replaces `g` with `g'` in `goals` if present.
+- `try_elab (act : Elab A) : Elab Option[A]` — runs `act` transactionally: if
+  `act` terminates with `fail`, rolls back all goal, metavariable, and emitted
+  IR state and returns `none`, without resetting the `2^24`-step counter (budget
+  exhaustion is uncatchable and aborts elaboration immediately).
 - `fail (span : Span) (msg : String)` — aborts elaboration with a diagnostic.
 
 Every `form` runs within a deterministic limit of `2^24` pure reduction steps
@@ -101,7 +167,9 @@ are checked from scratch by the core type/linearity checker and `lemmyk`.
 ### Structured Control and `defer`
 
 - `if`, `while`, `for` (`for %i in %lo .. %hi` attaches
-  `ghost (%h : u(%lo) ≤ u(%i) ∧ u(%i) ≤ u(%hi))` to its loop header), and
+  `ghost (%h : u(%lo) ≤ u(%i) ∧ u(%i) ≤ u(%hi))` to its loop header and threads
+  unchanged linear frames across iterations; richer slice-split or cursor loop
+  invariants are ordinary library `form`s rather than built into `for`), and
   `match` expand to SSA blocks and `br` / `switch` terminators.
 - `defer { cleanup_stmts }` (`ctl_free`, [03-generics-and-effects.md](03-generics-and-effects.md) §3.2)
   emits its linear cleanup code along normal `ret` exits and inside generated
@@ -132,8 +200,9 @@ into SSA instructions (`%` is never an operator):
    the unique live linear resource matching `Readable` / `Writable` in scope and
    rebinds updated resources along straight-line code (0 or ≥ 2 matches error).
 2. **Linear pass-through and `FrameSlot` exit folding:** Unchanged live linear
-   resources thread automatically across block edges, and split
-   `(%p ↦ T v ∗ SlotAnchor %frame %p T A)` pairs fold back into
+   resources thread automatically across block edges, and both
+   `(%p ↦ T ? ∗ SlotAnchor %frame %p T A)` and
+   `(%p ↦ T v ∗ SlotAnchor %frame %p T A)` fold back into
    `FrameSlot %frame %p T A` at `ret`, `become`, and outer `unwind` exits.
 3. **Ghost unification and branch hypotheses:** Omitted ghost call arguments unify
    against scope, and dominated `br`/`switch` equalities join local hypotheses.

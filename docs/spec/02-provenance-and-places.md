@@ -69,6 +69,7 @@ R ∗ S                       separating conjunction (disjoint ownership)
 p ↦ T v                     exclusive writable plain ownership of T at p holding v : ⟦T⟧
 p ↦{q} T v                  fractional plain ownership (q : Frac, 0 < q ≤ 1); read-only when q < 1
 p ↦ T ?                     uninitialized / existential slot: ∃ v : ⟦T⟧, p ↦ T v
+StructPad q S p             padding-byte ownership, alignment, and single-allocation witness for non-packed struct S at p (q : Frac, 0 < q ≤ 1)
 p ↦ [T] xs                  exclusive contiguous slice of xs : List[⟦T⟧] at stride(T)
 p ↦{q} [T] xs               fractional contiguous slice (p ↦{1} [T] xs is p ↦ [T] xs)
 p ↦□ T v                    permanently frozen read-only points-to (Persistent, Affine; implements Readable, never Writable)
@@ -99,6 +100,18 @@ in pure terms, and `%p.f1` elaborates to `fieldptr {T0, T1, …}, %p, 1` in code
 - `p ↦{q1 + q2} T v ⊣⊢ p ↦{q1} T v ∗ p ↦{q2} T v`, `p ↦ T v1 ∗ p ↦{q} T v2 ⊢ ⌜False⌝`,
   and one-way `freeze_ro : (p ↦ T v) ==∗ (p ↦□ T v)` permanently freezes `[u(p), u(p)+size(T))`
   for `Persistent` read-only sharing (`Readable (p ↦□ T v) p T (align(T)) v`).
+- For any non-packed struct layout `S = {T0, …, T{k-1}}` with fields
+  `f0 : T0, …, f{k-1} : T{k-1}` (so `align(Tj)` divides `offset_S(j)` and
+  `align(S)` for every `j`; `packed` structs split over `[i8]` via
+  `Readable.from_bytes`/`Writable.to_bytes` instead):
+  `p ↦{q} S (v0, …, v{k-1}) ⊣⊢ (∗_{j=0}^{k-1} field_addr(S, p, .fj) ↦{q} Tj vj) ∗ StructPad q S p`,
+  where `StructPad q S p` carries `u(p) mod align(S) = 0`, single-allocation
+  provenance pinning `[u(p), u(p)+size(S))` to one live `Plain` allocation, and
+  `q`-fraction ownership of all non-field padding bytes in `[u(p), u(p)+size(S))`
+  (requiring the holding thread's `view` to cover all `write_stamp`s on every
+  padding byte for all `0 < q ≤ 1`, and additionally all `read_stamps` and
+  `init_readers` when `q = 1`, matching `p ↦{q}` and `plain_read_range`;
+  `StructPad (q1 + q2) S p ⊣⊢ StructPad q1 S p ∗ StructPad q2 S p`).
 - `p ↦{q} [T] xs` is `⌜u(p) mod align(T) == 0⌝` for `xs = []`, and
   `∗_{k=0}^{xs.length-1} wrap_W(u(p) + k·stride(T)) ↦{q} T xs[k]` in one
   allocation for `xs ≠ []`.

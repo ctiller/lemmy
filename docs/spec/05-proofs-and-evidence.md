@@ -81,8 +81,47 @@ field_init   = ident ":=" term
   type is not `Unit`, the final value expression of the block (if not already a
   `return expr` statement) supplies the return value (`{ let x = 1 \n x + 1 }`
   returns `2`); when the return type is `Unit`, statements execute and return `()`.
-- **Termination:** Recursive pure `def`s and `theorem` proofs check via
-  structural decrease or a well-founded `decreases m` clause.
+- **Termination:** Recursive pure `def`s check via structural decrease or a
+  well-founded `decreases m` clause elaborating to `WellFounded.fix` in CIC
+  using the standard erased `WellFounded` class:
+
+  ```text
+  class WellFounded static (T : Type u) {
+    lt : T → T → Prop
+    wf : WellFoundedRel[T](lt)
+  }
+  ```
+
+  Canonical built-in `WellFounded[T]` instances cover `Nat` (`<`), `BitVec[N]`
+  (unsigned `<`), machine integers `i8..i128` and `iptr` (signed `<`), `String`
+  and `Bytes` (byte length `<`), every inductive `enum` `E` (including
+  `List[A]`, `Option[A]`, `Result[T, E]`, and every user-defined `enum`), and
+  tuples `(T1 × … × Tk)` (`k ≥ 2`, using the left-to-right lexicographic
+  product of component `WellFounded[Ti]` instances:
+  `(a1, a2) < (b1, b2) ↔ a1 < b1 ∨ (a1 == b1 ∧ a2 < b2)`). For an inductive
+  `enum` `E`, canonical `WellFounded[E[P_1, …, P_m]]` uses the transitive
+  closure of the immediate structural subterm relation `<₁`, defined over `E`'s
+  declared constructor field types with static parameters `P_1, …, P_m` held
+  abstract: `x <₁ C(a_1 : U_1, …, a_n : U_n)` iff `Occurs(U_i, a_i, x)` holds
+  for some field `i`, where (reducing `U` to WHNF) `Occurs(U, v, x)` is the
+  least relation such that (a) for `U = E[P_1, …, P_m]`, `x == v`; (b) for
+  `U = { z : W | P }` with underlying value `w : W`, `Occurs(W, w, x)`; (c) for `U = (z : A) → B(z)` with `E`
+  not occurring in `A` (directly or through type definitions),
+  `∃ z, Occurs(B(z), v z, x)`; (d) for `U` a tuple, record `type`, or inductive
+  `enum` other than `E`, `v` is a constructor/record value
+  `K(b_1 : W_1, …, b_k : W_k)` and `Occurs(W_j, b_j, x)` holds for some field
+  `j`; and `False` otherwise (covering direct fields, higher-order fields
+  `f z`, and nested occurrences such as `x ∈ elems → x < Val.Agg(elems)` and
+  `f ∈ fs → f.ty < CoreType.Struct(fs)` without inspecting abstract parameters
+  like `A` in `WellFounded[List[A]]`). The canonical parametric tuple instance
+  reserves all `(T1 × … × Tk)` (`k ≥ 2`) heads under
+  [03-generics-and-effects.md](03-generics-and-effects.md) §3.1 global
+  coherence (even when some component `Ti` lacks an instance); any type whose
+  head has no canonical `WellFounded` instance (such as `Int`, `Rat`, `Bool`,
+  `i1`, `Map`, `Set`, or a user-defined record `type`) may be given a single
+  globally coherent `instance WellFounded[T] { lt := …, wf := … }` (custom
+  orders on canonical heads, including tuples, supply component instances or
+  wrap the type in a user `type`).
 - **Permitted kernel axioms vs. foreign `extern "C"` axioms:**
   - A proof counts as `proved` when its CIC kernel term uses no axiom outside
     `{propext, Classical.choice, Quot.sound}`.
@@ -110,14 +149,23 @@ fixed order under a deterministic `2^20`-step budget:
    non-`opaque` `def` unfolding, propositional simplification, and equality
    congruence closure.
 3. **Linear integer arithmetic (`omega`):** certified Presburger decision over
-   `Nat`, `Int`, list/slice lengths (`0 ≤ xs.length`), and bit-vector range
-   bounds (`0 ≤ u(%x) < 2^N`, `-2^(N-1) ≤ s(%x) < 2^(N-1)`).
+   `Nat`, `Int`, list/slice lengths (`0 ≤ xs.length`), bit-vector range bounds
+   (`0 ≤ u(%x) < 2^N`, `-2^(N-1) ≤ s(%x) < 2^(N-1)`), Euclidean `div`/`mod` by
+   a positive integer constant `c > 0`
+   (`a == (a / c) * c + (a mod c) ∧ 0 ≤ a mod c < c`; zero, negative, or
+   non-constant divisors are outside Stage 3), and alignment congruence
+   `(p + i * s) mod A == 0` for positive integer constant `A > 0` and integer
+   constant stride `s` (or an in-scope multiple `s mod A == 0`).
 4. **Certified bit-blasting (`bv_decide`):** SAT/reflection proof certificates
    over concrete-width `BitVec[N]` arithmetic, `.ovf`/`.exact` conditions,
    `bitpack`/`bitunpack`, bitwise ops, shifts, and `icmp`.
 5. **Resource class synthesis (`frame`):** type-class search over `Readable`,
-   `Writable`, `Objective`, `Affine`, and `Persistent` with separating-conjunction
-   framing.
+   `Writable`, `Objective`, `Affine`, and `Persistent` with structural
+   separating-conjunction framing — including slice element split/recombine
+   (`p ↦{q} [T] xs`), non-packed struct field split/recombine via
+   `StructPad q S p` ([02-provenance-and-places.md](02-provenance-and-places.md)
+   §2.2), fractional arithmetic (`q1 + q2`), and `FrameSlot` folding —
+   discharging spawned bounds and address side conditions through stages 1–4.
 
 Every `auto` derivation emits a full CIC kernel proof artifact stored in
 `.lemmy/evidence/` ([08-codebase-and-bootstrap.md](08-codebase-and-bootstrap.md) §8.2)
@@ -167,12 +215,28 @@ shells handling `Abort`; `cont_blk` binds `%ok_true : %ok == 1`). `⚠️` raise
   3. If `16 · N` draws end with `valid_samples < N`, checking **fails
      immediately** with `unreachable-generator`.
 
-### 3. `⚠️🎲` and 4. `sorry("reason")`
+### 3. `⚠️🎲`, 4. `sorry("reason")`, and Proof Holes (`?_` / `?name`)
 
 `⚠️🎲` keeps the runtime `⚠️` branch in executable code (never elided on the
 strength of `🎲` under any `--facts` setting) while raising and fuzzing the
-statement that it never fires. `sorry("reason")` assumes the statement with a
-mandatory non-empty prose reason.
+statement that it never fires. `sorry("reason")` assumes a statement — or closes
+a single subgoal inside a `by { … }` tactic block — with a mandatory non-empty
+prose reason. Inside `by { … }`, `sorry("reason")` leaves sibling branches to
+finish checking normally and marks the enclosing statement `sorry`, recording
+all `sorry` reasons from that proof block.
+
+Inside `by` and `proof` bodies (`by { … }`, single-step `by ?_` / `by ?name`,
+`proof … { … }`, or any tactic subterm position such as `exact ?_` or `use ?_`),
+`?_` (anonymous hole) and every `?name` are unconditionally **independent
+non-aborting authoring holes** (disjoint from `using`/signature `?ident`
+witness slots outside `by`/`proof` bodies, [SPEC.md](../SPEC.md) §2.3 item 4).
+Each occurrence allocates a fresh opaque non-unifying metavariable of its
+expected CIC type `T : Sort u` (supporting both `Prop` proof goals and
+non-`Prop` witness goals like `use ?_`; repeating `?name` in sibling branches
+reports distinct labeled holes rather than unifying them). Checking continues
+across sibling branches, reports every remaining hole's source span, optional
+label, and goal state (`ctx`, `hyps`, `lin`, `target`), and always **fails** —
+holes are never stored as `sorry` evidence.
 
 ### Ordering, Policy Flags, and Recursive `grounded`
 
@@ -196,7 +260,7 @@ refuted  <  unimplemented  <  sorry  <  ⚠️  <  ⚠️🎲  <  🎲  <  prove
 
 ---
 
-## 5.5 Separation-Logic Adequacy Demand and `lemmyk`
+## 5.5 Separation-Logic Adequacy Demand, `LMEV v1`, and `lemmyk`
 
 The standard proof library declares a weakest-precondition logic (`wp`) over
 `lemmyi.step` ([01-core.md](01-core.md) §1.5) together with a required root
@@ -204,8 +268,125 @@ specification demand (`demand wp_adequacy(f, args) ∀ f, args`), requiring
 `lemmyk`-verified proof that any `.core` function satisfying its signature's
 `wp` triple (relativized to hypotheses for any non-`proved` statements at their
 sites) never enters `Stuck` and satisfies its postcondition telescope on `ret`.
-All verified definitions and proofs serialize to a self-contained, DAG-shared
-Lean 4 CIC kernel format (`Level`, `Expr`, `ConstantInfo`) checked by `lemmyk`.
+
+### `LMEV v1` Binary Evidence Format
+
+Every `.lemmy/evidence/<hash>` artifact uses the little-endian `LMEV v1` binary
+format checked by `lemmyk`. It begins with an 8-byte header: ASCII magic
+`"LMEV"` (`4C 4D 45 56`), `version : u8 = 1`, `kind : u8` (`1` = CIC proof DAG,
+`2` = Fuzz Evidence Record), and reserved `flags : u16 = 0`. No trailing bytes
+are permitted.
+
+- **Fuzz Evidence Record (`kind = 2`, exact length 96 bytes):** header (8 B),
+  `stmt_hash` (32 B), `gen_hash` (32 B; default `Arbitrary` hash is
+  `SHA-256("lemmy.gen.Arbitrary.v1")`), `seed : u64`, `samples : u64`
+  (`1 ≤ samples ≤ 2^60 - 1`), and `draws_used : u64`
+  (`samples ≤ draws_used ≤ 16 · samples`).
+- **CIC Proof DAG (`kind = 1`):** four consecutive tables followed by a 40-byte
+  footer, where `str(s) = u32(utf8_len) || utf8_bytes`, `vec(u32) = u32(n) || u32[n]`,
+  boolean flags are `u8 ∈ {0, 1}`, and every level/expression table is strictly
+  topological (every child index `<` its node index):
+  1. **Strings:** `u32 count`, then `count` `str(s)` entries.
+  2. **Levels:** `u32 count`, then tagged nodes: `0` (`Zero`), `1 u32(a)`
+     (`Succ`), `2 u32(a) u32(b)` (`Max`), `3 u32(a) u32(b)` (`IMax`),
+     `4 u32(name_str)` (`Param`, non-empty name).
+  3. **Expressions:** `u32 count`, then tagged nodes: `0 u32(idx)` (`BVar`),
+     `1 u32(id)` (`FVar`), `2 u32(lvl)` (`Sort`), `3 u32(name) vec(lvl)`
+     (`Const`), `4 u32(fn) u32(arg)` (`App`), `5 u32(name) u8(bi) u32(ty) u32(body)`
+     (`Lam`), `6 u32(name) u8(bi) u32(ty) u32(body)` (`ForallE`),
+     `7 u32(name) u32(ty) u32(val) u32(body)` (`LetE`),
+     `8 u32(n) u8[n]` (`LitNat`, canonical base-256 little-endian: `0` uses
+     `n = 0`; `n > 0` requires `u8[n - 1] ≠ 0`), `9 u32(str_idx)` (`LitStr`),
+     `10 u32(type_name) u32(idx) u32(struct_expr)` (`Proj`), with binder info
+     `bi ∈ {0=Default, 1=Implicit, 2=StrictImplicit, 3=InstImplicit}`.
+  4. **Declarations:** `u32 count`, each starting with
+     `u8(tag) u32(name) vec(lparam_str) u32(ty)` (non-empty unique `name`,
+     distinct non-empty `lparams`): `0 … u8(is_unsafe)` (`Axiom`),
+     `1 … u32(val) u8(red) u32(height)` (`Definition`,
+     `red ∈ {0=Opaque, 1=Regular, 2=Abbrev}`), `2 … u32(val)` (`Theorem`,
+     type in `Sort 0`), `3 … u32(np) u32(ni) vec(ctor_str) u8(is_rec) u8(is_unsafe)`
+     (`Inductive`, immediately followed by its `Constructor`s in `ctor_idx`
+     order with no interleaved declarations),
+     `4 … u32(induct_str) u32(ctor_idx) u32(np) u32(nf)` (`Constructor`),
+     `5 … u32(induct_str) u32(np) u32(ni) u32(nm) u32(nmin) u8(k_flag) u8(is_unsafe) u32(nr) (u32(ctor_str) u32(nf) u32(rhs))[nr]`
+     (`Recursor`), `6 … u8(qk)` (`QuotInfo`, `qk ∈ {0=Quot, 1=Quot.mk, 2=Quot.lift, 3=Quot.ind}`).
+  5. **Goal footer:** `u32(target_decl_str)`, `u32(stmt_expr_id)`, and
+     `stmt_hash` (32 B).
+- **Canonical `stmt_hash` (`LMSTMTv1`):** Using `target_decl`'s `lparams`,
+  `stmt_hash = SHA-256("LMSTMTv1" || u32(lparams.length) || H_e(stmt_expr))`.
+  Levels in the DAG table are normalized bottom-up in index order without
+  commuting `Max` operands. Define `nz(Zero) = nz(Param _) = false`,
+  `nz(Succ _) = true`, `nz(Max(a, b)) = nz(a) ∨ nz(b)`, `nz(IMax(_, b)) = nz(b)`.
+  `norm_max(a, b)` peels `k` common outer `Succ` layers while `a ≠ b` and both
+  are `Succ`, picks `base = a` if `a == b`, else `b` if `a = Zero`, else `a` if
+  `b = Zero`, else `Max(a, b)`, and re-wraps `k` `Succ` layers.
+  `norm_imax(a, b)` dispatches on normalized `b` in strict order:
+  1. `b = Zero` → `Zero`;
+  2. `b = Max(b1, b2)` → `norm_max(a, b)` if `nz(b)`, else
+     `norm_max(norm_imax(a, b1), norm_imax(a, b2))`;
+  3. `b = IMax(b1, b2)` → `norm_max(a, b)` if `nz(b)`, else
+     `norm_max(norm_imax(a, b2), norm_imax(b1, b2))`;
+  4. otherwise (`Param` or `Succ`) → `norm_max(a, b)` if `nz(b)`, else `b` if
+     `a = Zero`, else `a` if `a == b`, else `IMax(a, b)`.
+  Normalized levels hash via SHA-256 of:
+  `"LML0"` (`Zero`), `"LML1" || H_l(a)` (`Succ`), `"LML2" || H_l(a) || H_l(b)`
+  (`Max`), `"LML3" || H_l(a) || H_l(b)` (`IMax`), `"LML4" || u32(k)` (`Param` at
+  0-based index `k` in `lparams`), `"LML5" || str(p)` (other `Param`).
+  Expressions hash via SHA-256 of:
+  `"LME0" || u32(idx)` (`BVar`), `"LME1" || u32(id)` (`FVar`),
+  `"LME2" || H_l(l)` (`Sort`), `"LME3" || str(n) || u32(k) || H_l(l_0) || … || H_l(l_{k-1})`
+  (`Const`), `"LME4" || H_e(f) || H_e(a)` (`App`),
+  `"LME5" || H_e(ty) || H_e(body)` (`Lam`, binder name and `bi` omitted),
+  `"LME6" || H_e(ty) || H_e(body)` (`ForallE`, binder name and `bi` omitted),
+  `"LME7" || H_e(ty) || H_e(val) || H_e(body)` (`LetE`, binder name omitted),
+  `"LME8" || u32(n) || le_bytes` (`LitNat`), `"LME9" || str(s)` (`LitStr`),
+  `"LMEA" || str(type_name) || u32(idx) || H_e(struct_expr)` (`Proj`).
+- **`lemmyk` verification:** Rejects malformed/non-DAG/unsafe (`is_unsafe = 1`)
+  entries, non-closed terms, invalid inductives/recursors, any `QuotInfo` not
+  matching its canonical type, and any `Axiom` outside
+  `{propext, Classical.choice, Quot.sound}`; requires `target_decl` to name a
+  `Theorem` or `Definition` (never an `Axiom`) whose type is definitionally
+  equal to `stmt_expr`; and requires the recomputed `LMSTMTv1` hash to equal
+  the footer `stmt_hash` (and any caller-supplied expected hash). In
+  `--proved-only` mode, `kind = 2` fuzz records are rejected. Canonical
+  prerequisite inductives (checked up to definitional equality in `Sort 0`,
+  `is_unsafe = 0`), `QuotInfo` signatures, and allowlisted `Axiom` types are:
+  - `Eq.{u} : ∀ (α : Sort u), α → α → Prop` (`np = 2, ni = 1`, 1 ctor `∀ (α : Sort u) (x : α), Eq.{u} α x x`, `nf = 0`);
+    `Iff : Prop → Prop → Prop` (`np = 2, ni = 0`, 1 ctor `∀ (a b : Prop), (a → b) → (b → a) → Iff a b`, `nf = 2`);
+    `Nonempty.{u} : ∀ (α : Sort u), Prop` (`np = 1, ni = 0`, 1 ctor `∀ (α : Sort u), α → Nonempty.{u} α`, `nf = 1`).
+  - `Quot.{u} : ∀ (α : Sort u), (α → α → Prop) → Sort u` (`qk = 0`);
+    `Quot.mk.{u} : ∀ (α : Sort u) (r : α → α → Prop), α → Quot.{u} α r` (`qk = 1`, requires `Quot`);
+    `Quot.lift.{u, v} : ∀ (α : Sort u) (r : α → α → Prop) (β : Sort v) (f : α → β), (∀ (a b : α), r a b → Eq.{v} β (f a) (f b)) → Quot.{u} α r → β` (`qk = 2`, requires `Eq`, `Quot`);
+    `Quot.ind.{u} : ∀ (α : Sort u) (r : α → α → Prop) (β : Quot.{u} α r → Prop), (∀ (a : α), β (Quot.mk.{u} α r a)) → ∀ (q : Quot.{u} α r), β q` (`qk = 3`, requires `Quot`, `Quot.mk`).
+  - `propext` (`lparams = []`, requires canonical `Eq`): either
+    `∀ (a b : Prop), Iff a b → Eq.{1} Prop a b` (requiring canonical `Iff`) or
+    curried `∀ (a b : Prop), (a → b) → (b → a) → Eq.{1} Prop a b`;
+    `Classical.choice.{u}` (requires canonical `Nonempty`):
+    `∀ (α : Sort u), Nonempty.{u} α → α`;
+    `Quot.sound.{u}` (requires canonical `Eq`, `Quot`, `Quot.mk`):
+    `∀ (α : Sort u) (r : α → α → Prop) (a b : α), r a b → Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b)`.
+  - **Literals and recursors:** `LitNat` requires canonical `Nat : Sort 1`
+    (`lparams = []`, `np = 0`, `ni = 0`, ctors `["Nat.zero", "Nat.succ"]` with
+    `Nat.zero : Nat` [`nf = 0`] and `Nat.succ : Nat → Nat` [`nf = 1`]),
+    unfolding `LitNat(0)` to `Nat.zero` and `LitNat(n + 1)` to
+    `Nat.succ (LitNat n)` in definitional equality. `LitStr` requires
+    `String : Sort 1` (`lparams = []`, `np = 0`, `ni = 0`) with at least one
+    inhabited constructor: either `nf = 0` or `nf = 1` taking
+    `List.{u} Char` where `Char : Sort 1` (`lparams = []`, `np = 0`, `ni = 0`)
+    and `List` (`lparams.length = 1`, `np = 1`, `ni = 0`) has an `nf = 0`
+    constructor; in definitional equality, `LitStr` is opaque (never unfolding
+    to constructors or reducing under `Proj`/`Recursor`, and structure eta does
+    not apply to `String`) and two `LitStr` expressions are definitionally equal
+    iff their UTF-8 byte strings are identical. A `Recursor` must follow all constructors of `induct_str` with
+    matching `np`/`ni`, `nm = 1`, `nmin = nr = ctors.length`, rules in
+    `ctor_idx` order matching each constructor's `(ctor_str, nf)`, `k_flag = 1`
+    only on a `Sort 0` inductive with 1 constructor and `nf = 0`, `lparams`
+    equal to `ilp` (motive in `Sort 0`) or `[u_motive] ++ ilp` (only when large
+    elimination is allowed: `nz(sort_lvl)` holds, or the inductive has 0
+    constructors, or it has 1 constructor whose every field either has
+    sort `≤ sort_lvl` or appears verbatim as one of the constructor's return
+    indices), and `ty` and every rule `rhs` definitionally equal to the
+    canonical dependent or non-dependent eliminator.
 
 ---
 

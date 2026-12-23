@@ -141,7 +141,37 @@ checkout_all(ingest(T)) == T     ; exact byte-for-byte identity
 ### Atomic Commits, Conflicts, and Forks in `lemmyd`
 
 `lemmyd` is the local content-addressed codebase store daemon backing `lemmy`
-CLI commands (`lemmy commit`, `lemmy checkout`, `lemmy status`, `lemmy reexpand`).
+CLI commands (`lemmy commit`, `lemmy checkout`, `lemmy status`, `lemmy reexpand`,
+`lemmy goals`). In addition to commit/checkout status, two proof-inspection
+subcommands form part of the CLI contract:
+
+- `lemmy goals <file>:<line>:<col> [--json]` — reports the open proof goals at
+  1-based coordinate `pos = (<line>, snapped_col)` in `<file>`, where
+  `snapped_col` is the 1-based UTF-8 byte column `<col>` snapped back to the
+  starting byte of its UTF-8 code point if it falls mid-character (an
+  out-of-range coordinate or non-proof position returns an empty goal list;
+  position comparisons use lexicographical `(line, col)` order over half-open
+  source spans `[start, end)`). If `pos` falls inside the half-open span
+  (`start ≤ pos < end`) of one or more authoring holes (whether directly
+  `by ?_`, nested inside `by And.intro ?a ?b`, or elaborated across multiple
+  subgoals inside a tactic block/arm), reports all such hole goals in
+  deterministic elaboration order. Otherwise, descends into the innermost enclosing proof scope
+  containing `pos` (a `{ … }` proof block, a braced or braceless tactic arm
+  body such as an `induction` or `cases` branch, or a single-step `by <proof>`
+  body): inside a `{ … }` proof block, reports the open goals immediately
+  after the last tactic step with `end ≤ pos` (and before any step with
+  `pos < end`); inside a braceless arm or single-step `by <proof>` body,
+  reports that body's entry goal. Earlier non-aborting authoring holes do not
+  fail the query: exits `0` whenever parsing succeeds and elaboration reaches
+  `pos`, and non-zero only on a syntax error or fatal elaboration error
+  beforehand. With `--json`, emits a single JSON object
+  `{"file": string, "line": int, "col": int, "goals": [{"id": string, "label": string | null, "ctx": [{"name": string, "type": string}], "hyps": [{"name": string, "prop": string}], "lin": [{"name": string, "res": string}], "target": string}]}`,
+  where `"col"` is `snapped_col` and `"label"` is `"name"` (without `?`) for a
+  labeled `?name` hole and `null` for `?_` or unnamed tactic subgoals.
+- `lemmy status --evidence` — reports the transitive evidence state of targets
+  and lists every blocking `refuted`, `unimplemented`, `sorry`, `⚠️`, `⚠️🎲`,
+  or `🎲` leaf.
+
 Against `.lemmy/manifest`, `lemmy commit` classifies conflict sets via
 `classify_commit_conflicts` (`lemmyi/store.demand`) over both named declarations
 (`ConflictKey.Named(kind, sym)`) and file-ordered anonymous items
