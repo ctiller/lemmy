@@ -2814,9 +2814,11 @@ def prv_fm_eliminate_var_opt(ineqs : List[PrvLinExpr], v : String, do_gcd : Bool
     seen_k = Set.insert(seen_k, prv_lin_coeffs_key(k_le) ++ "=" ++ ast_int_to_string(k_le.const))
   }
   var added : List[PrvLinExpr] = keep
+  var pairs_tried : Nat = 0
   for p_it in pos {
     for n_it in neg {
-      if added.length < 256 {
+      if added.length < 256 ∧ pairs_tried < 1024 {
+        pairs_tried += 1
         let a_scaled = prv_lin_scale(p_it.2, n_it.1)
         let comb0 = prv_lin_combine(a_scaled, n_it.2, p_it.1)
         let comb = if do_gcd then prv_fm_gcd_tighten(comb0) else comb0
@@ -2994,8 +2996,33 @@ def prv_fm_prune_cc(cur : List[PrvLinExpr], seeds : List[PrvLinExpr]) → List[P
   kept
 }
 
+; Rename long variable-key strings (e.g. serialized CIC atom ASTs) to compact `"x0"`, `"x1"`, ...
+; before Fourier-Motzkin elimination so `prv_lin_coeffs_key` never concatenates huge strings.
+def prv_fm_compact_vars(ineqs : List[PrvLinExpr]) → List[PrvLinExpr] {
+  var vmap = Map.empty[String, String]
+  var next_id : Nat = 0
+  var out : List[PrvLinExpr] = []
+  for le in ineqs {
+    var cs : List[(String × Int)] = []
+    for p in le.coeffs {
+      let sk = match Map.lookup(vmap, p.1) {
+        some(s) ⇒ s
+        none ⇒ {
+          let ns = "x" ++ ast_nat_to_string(next_id)
+          next_id += 1
+          vmap = Map.insert(vmap, p.1, ns)
+          ns
+        }
+      }
+      cs = prv_lin_add_term(cs, sk, p.2)
+    }
+    out = out ++ [PrvLinExpr { coeffs := cs, const := le.const, weights := le.weights }]
+  }
+  out
+}
+
 def prv_fm_unsat_cert(ineqs : List[PrvLinExpr], bud : PrvBudget, max_vars : Nat) → (Option[(Nat × List[(Nat × Nat)])] × PrvBudget) {
-  var cur = prv_fm_drop_dead(ineqs)
+  var cur = prv_fm_drop_dead(prv_fm_compact_vars(ineqs))
   var b = bud
   match prv_ineqs_find_contra(cur) {
     some(cert) ⇒ return (some(cert), b)
@@ -21636,14 +21663,50 @@ def cic_collect_nat_lin_atoms(e : CicExpr, fuel : Nat, mut seen : Set[String], m
   }
 }
 
+; Count `CicExpr` AST nodes up to `cap + 1` (returns `cap + 1` iff size > `cap`).
+def cic_expr_weight_rec(e : CicExpr, mut rem : Nat) → Unit {
+  if rem == 0 { return () }
+  rem = rem - 1
+  match e {
+    CicExpr.App(a, b) ⇒ {
+      cic_expr_weight_rec(a, mut rem)
+      if rem > 0 { cic_expr_weight_rec(b, mut rem) }
+    }
+    CicExpr.Lam(_, ty, body, _) ⇒ {
+      cic_expr_weight_rec(ty, mut rem)
+      if rem > 0 { cic_expr_weight_rec(body, mut rem) }
+    }
+    CicExpr.ForallE(_, ty, body, _) ⇒ {
+      cic_expr_weight_rec(ty, mut rem)
+      if rem > 0 { cic_expr_weight_rec(body, mut rem) }
+    }
+    CicExpr.LetE(_, ty, val, body) ⇒ {
+      cic_expr_weight_rec(ty, mut rem)
+      if rem > 0 { cic_expr_weight_rec(val, mut rem) }
+      if rem > 0 { cic_expr_weight_rec(body, mut rem) }
+    }
+    CicExpr.Proj(_, _, s) ⇒ cic_expr_weight_rec(s, mut rem)
+    _ ⇒ ()
+  }
+}
+
+def cic_expr_size_capped(e : CicExpr, cap : Nat) → Nat {
+  var rem = cap + 1
+  cic_expr_weight_rec(e, mut rem)
+  (cap + 1) - rem
+}
+
 ; Proof-producing Farkas certificate refuter for `Nat` (supports BinNat 64/128-bit constants!)
 def cic_prove_nat_farkas_false(ineq_hyps : List[(CicExpr × CicExpr × CicExpr)]) → Option[CicExpr] {
-  var all_hyps = ineq_hyps
+  var all_hyps : List[(CicExpr × CicExpr × CicExpr)] = []
   var seen_atoms = Set.empty[String]
   var nat_atoms : List[CicExpr] = []
   for h in ineq_hyps {
-    cic_collect_nat_lin_atoms(h.1, 16, mut seen_atoms, mut nat_atoms)
-    cic_collect_nat_lin_atoms(h.2, 16, mut seen_atoms, mut nat_atoms)
+    if cic_expr_size_capped(h.1, 4096) ≤ 4096 ∧ cic_expr_size_capped(h.2, 4096) ≤ 4096 {
+      all_hyps = all_hyps ++ [h]
+      cic_collect_nat_lin_atoms(h.1, 16, mut seen_atoms, mut nat_atoms)
+      cic_collect_nat_lin_atoms(h.2, 16, mut seen_atoms, mut nat_atoms)
+    }
   }
   for at in nat_atoms {
     all_hyps = all_hyps ++ [(cic_mk_nat_lit(0), at, CicExpr.App(CicExpr.Const("Nat.zero_le", []), at))]
@@ -22517,14 +22580,16 @@ def cic_prove_int_farkas_false(ineq_hyps : List[(CicExpr × CicExpr × CicExpr)]
   var valid_idx_map : List[Nat] = []
   for i in 0 .. ineq_hyps.length {
     let (ai, bi, _) = ineq_hyps[i]
-    match (cic_int_to_prv_lin(ai, 16), cic_int_to_prv_lin(bi, 16)) {
-      (some(la), some(lb)) ⇒ {
-        let diff = prv_lin_combine(la, lb, -1)
-        let wi = valid_idx_map.length
-        valid_idx_map = valid_idx_map ++ [i]
-        fm_ineqs = fm_ineqs ++ [PrvLinExpr { coeffs := diff.coeffs, const := diff.const, weights := [(wi, 1)] }]
+    if cic_expr_size_capped(ai, 4096) ≤ 4096 ∧ cic_expr_size_capped(bi, 4096) ≤ 4096 {
+      match (cic_int_to_prv_lin(ai, 16), cic_int_to_prv_lin(bi, 16)) {
+        (some(la), some(lb)) ⇒ {
+          let diff = prv_lin_combine(la, lb, -1)
+          let wi = valid_idx_map.length
+          valid_idx_map = valid_idx_map ++ [i]
+          fm_ineqs = fm_ineqs ++ [PrvLinExpr { coeffs := diff.coeffs, const := diff.const, weights := [(wi, 1)] }]
+        }
+        _ ⇒ ()
       }
-      _ ⇒ ()
     }
   }
   let (cert_opt, _) = prv_fm_unsat_cert(fm_ineqs, prv_budget_new(65536), 24)
@@ -23148,40 +23213,32 @@ def cic_collect_divmod_pairs(
 ) → (List[(CicExpr × CicExpr)] × List[(CicExpr × CicExpr)])
   decreases fuel
 {
-  if fuel == 0 { return (nat_p, int_p) }
+  if fuel == 0 ∨ (nat_p.length ≥ 24 ∧ int_p.length ≥ 24) { return (nat_p, int_p) }
   let f1 = fuel - 1
   match e {
     CicExpr.App(CicExpr.App(CicExpr.Const("Nat.div", _), a), c) ⇒ {
-      let np1 = if (a, c) ∈ nat_p then nat_p else nat_p ++ [(a, c)]
+      let np1 = if nat_p.length < 24 ∧ ¬((a, c) ∈ nat_p) then nat_p ++ [(a, c)] else nat_p
       let (np2, ip2) = cic_collect_divmod_pairs(a, np1, int_p, f1)
       cic_collect_divmod_pairs(c, np2, ip2, f1)
     }
     CicExpr.App(CicExpr.App(CicExpr.Const("Nat.mod", _), a), c) ⇒ {
-      let np1 = if (a, c) ∈ nat_p then nat_p else nat_p ++ [(a, c)]
+      let np1 = if nat_p.length < 24 ∧ ¬((a, c) ∈ nat_p) then nat_p ++ [(a, c)] else nat_p
       let (np2, ip2) = cic_collect_divmod_pairs(a, np1, int_p, f1)
       cic_collect_divmod_pairs(c, np2, ip2, f1)
     }
     CicExpr.App(CicExpr.App(CicExpr.Const("Int.ediv", _), a), c) ⇒ {
-      let ip1 = if (a, c) ∈ int_p then int_p else int_p ++ [(a, c)]
+      let ip1 = if int_p.length < 24 ∧ ¬((a, c) ∈ int_p) then int_p ++ [(a, c)] else int_p
       let (np2, ip2) = cic_collect_divmod_pairs(a, nat_p, ip1, f1)
       cic_collect_divmod_pairs(c, np2, ip2, f1)
     }
     CicExpr.App(CicExpr.App(CicExpr.Const("Int.emod", _), a), c) ⇒ {
-      let ip1 = if (a, c) ∈ int_p then int_p else int_p ++ [(a, c)]
+      let ip1 = if int_p.length < 24 ∧ ¬((a, c) ∈ int_p) then int_p ++ [(a, c)] else int_p
       let (np2, ip2) = cic_collect_divmod_pairs(a, nat_p, ip1, f1)
       cic_collect_divmod_pairs(c, np2, ip2, f1)
     }
     CicExpr.App(a, b) ⇒ {
       let (np1, ip1) = cic_collect_divmod_pairs(a, nat_p, int_p, f1)
       cic_collect_divmod_pairs(b, np1, ip1, f1)
-    }
-    CicExpr.Lam(_, ty, body, _) ⇒ {
-      let (np1, ip1) = cic_collect_divmod_pairs(ty, nat_p, int_p, f1)
-      cic_collect_divmod_pairs(body, np1, ip1, f1)
-    }
-    CicExpr.ForallE(_, ty, body, _) ⇒ {
-      let (np1, ip1) = cic_collect_divmod_pairs(ty, nat_p, int_p, f1)
-      cic_collect_divmod_pairs(body, np1, ip1, f1)
     }
     _ ⇒ (nat_p, int_p)
   }
@@ -23191,13 +23248,19 @@ def cic_inject_divmod_hyps(hyps : List[CicHypEntry], goal : CicExpr) → List[Ci
   var np : List[(CicExpr × CicExpr)] = []
   var ip : List[(CicExpr × CicExpr)] = []
   for h in hyps {
-    let (np1, ip1) = cic_collect_divmod_pairs(h.cic_ty, np, ip, 32)
-    np = np1
-    ip = ip1
+    let skip_h = match h.pf { CicExpr.Const(nm, _) ⇒ io_has_prefix(nm, "lemmy.obl."), _ ⇒ false }
+    let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
+    if ¬skip_h ∧ ¬skip_fa ∧ cic_expr_size_capped(h.cic_ty, 4096) ≤ 4096 {
+      let (np1, ip1) = cic_collect_divmod_pairs(h.cic_ty, np, ip, 32)
+      np = np1
+      ip = ip1
+    }
   }
-  let (np2, ip2) = cic_collect_divmod_pairs(goal, np, ip, 32)
-  np = np2
-  ip = ip2
+  if cic_expr_size_capped(goal, 4096) ≤ 4096 {
+    let (np2, ip2) = cic_collect_divmod_pairs(goal, np, ip, 32)
+    np = np2
+    ip = ip2
+  }
   if np.length == 0 ∧ ip.length == 0 { return hyps }
   var out = hyps
   for pair in np {
@@ -26251,41 +26314,92 @@ def cic_eval_int_lit(e : CicExpr) → Option[Int] {
   cic_eval_int_lit_rec(e, 32)
 }
 
-def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat) → CicExpr {
-  if fuel == 0 { return e }
+def cic_inst_bvar0_bud(e : CicExpr, repl : CicExpr, depth : Nat, fuel : Nat, mut bud : Nat) → CicExpr {
+  if fuel == 0 ∨ bud == 0 { return e }
+  bud = bud - 1
+  let f1 = fuel - 1
+  match e {
+    CicExpr.BVar(idx) ⇒
+      if idx == depth then repl
+      else if idx > depth then CicExpr.BVar(idx - 1)
+      else e
+    CicExpr.App(a, b) ⇒ {
+      let na = cic_inst_bvar0_bud(a, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_inst_bvar0_bud(b, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.App(na, nb)
+    }
+    CicExpr.Lam(nm, ty, body, bi) ⇒ {
+      let nty = cic_inst_bvar0_bud(ty, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_inst_bvar0_bud(body, repl, depth + 1, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.Lam(nm, nty, nb, bi)
+    }
+    CicExpr.ForallE(nm, ty, body, bi) ⇒ {
+      let nty = cic_inst_bvar0_bud(ty, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_inst_bvar0_bud(body, repl, depth + 1, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.ForallE(nm, nty, nb, bi)
+    }
+    CicExpr.LetE(nm, ty, val, body) ⇒ {
+      let nty = cic_inst_bvar0_bud(ty, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      let nv = cic_inst_bvar0_bud(val, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_inst_bvar0_bud(body, repl, depth + 1, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.LetE(nm, nty, nv, nb)
+    }
+    CicExpr.Proj(tn, idx, s) ⇒ {
+      let ns = cic_inst_bvar0_bud(s, repl, depth, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.Proj(tn, idx, ns)
+    }
+    _ ⇒ e
+  }
+}
+
+def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat, mut bud : Nat) → CicExpr {
+  if fuel == 0 ∨ bud == 0 { return e }
+  bud = bud - 1
   let f1 = fuel - 1
   let (hd, args) = cic_unpack_app_expr(e, 32)
   match hd {
     CicExpr.LetE(_, _, val, body) ⇒ {
-      let r = cic_inst_bvar0(body, val, 0, 512)
-      return cic_norm_whnf(env, dmap, unf, cic_apps(r, args), f1)
+      let r = cic_inst_bvar0_bud(body, val, 0, 512, mut bud)
+      if bud == 0 { return e }
+      return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args), f1, mut bud)
     }
     CicExpr.Lam(_, _, body, _) ⇒ {
       if args.length > 0 {
-        let r = cic_inst_bvar0(body, args[0], 0, 512)
-        return cic_norm_whnf(env, dmap, unf, cic_apps(r, args.slice(1, args.length)), f1)
+        let r = cic_inst_bvar0_bud(body, args[0], 0, 512, mut bud)
+        if bud == 0 { return e }
+        return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(1, args.length)), f1, mut bud)
       }
       return e
     }
     CicExpr.Proj(tn, idx, s_e) ⇒ {
-      let sw = cic_norm_whnf(env, dmap, unf, s_e, f1)
+      let sw = cic_norm_whnf_bud(env, dmap, unf, s_e, f1, mut bud)
       let (shd, sargs) = cic_unpack_app_expr(sw, 32)
       match shd {
         CicExpr.Const(cnm, _) ⇒ {
           if tn == "Prod" ∧ cnm == "Prod.mk" ∧ sargs.length == 4 ∧ idx < 2 {
-            return cic_norm_whnf(env, dmap, unf, cic_apps(sargs[2 + idx], args), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(sargs[2 + idx], args), f1, mut bud)
           }
           if tn == "And" ∧ cnm == "And.intro" ∧ sargs.length == 4 ∧ idx < 2 {
-            return cic_norm_whnf(env, dmap, unf, cic_apps(sargs[2 + idx], args), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(sargs[2 + idx], args), f1, mut bud)
           }
           if tn == "Iff" ∧ cnm == "Iff.intro" ∧ sargs.length == 4 ∧ idx < 2 {
-            return cic_norm_whnf(env, dmap, unf, cic_apps(sargs[2 + idx], args), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(sargs[2 + idx], args), f1, mut bud)
           }
           if io_has_prefix(tn, "lemmy.rec.") ∧ cnm == tn ++ ".mk" {
             let rn = prv_str_slice(tn, 10, String.toBytes(tn).length)
             let np = match Map.lookup(env.struct_tparams, rn) { some(xs) ⇒ xs.length, none ⇒ 0 }
             if np + idx < sargs.length {
-              return cic_norm_whnf(env, dmap, unf, cic_apps(sargs[np + idx], args), f1)
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(sargs[np + idx], args), f1, mut bud)
             }
           }
         }
@@ -26298,43 +26412,43 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
       if allow_delta {
         match Map.lookup(dmap, nm) {
           some(val) ⇒ {
-            return cic_norm_whnf(env, dmap, unf, cic_apps(val, args), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(val, args), f1, mut bud)
           }
           none ⇒ ()
         }
       }
       ; Built-in fast definitional reductions matching CIC prelude
       if nm == "Bool.not" ∧ args.length ≥ 1 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        if a0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(1, args.length)), f1) }
-        if a0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), args.slice(1, args.length)), f1) }
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        if a0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(1, args.length)), f1, mut bud) }
+        if a0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), args.slice(1, args.length)), f1, mut bud) }
       }
       if nm == "Bool.and" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        if a0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(2, args.length)), f1) }
-        if a0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[1], args.slice(2, args.length)), f1) }
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        if a0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(2, args.length)), f1, mut bud) }
+        if a0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[1], args.slice(2, args.length)), f1, mut bud) }
       }
       if nm == "Bool.or" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        if a0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), args.slice(2, args.length)), f1) }
-        if a0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[1], args.slice(2, args.length)), f1) }
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        if a0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), args.slice(2, args.length)), f1, mut bud) }
+        if a0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[1], args.slice(2, args.length)), f1, mut bud) }
       }
       if nm == "Bool.beq" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         if (a0 == CicExpr.Const("Bool.true", []) ∨ a0 == CicExpr.Const("Bool.false", [])) ∧
            (a1 == CicExpr.Const("Bool.true", []) ∨ a1 == CicExpr.Const("Bool.false", [])) {
           let r = if a0 == a1 then CicExpr.Const("Bool.true", []) else CicExpr.Const("Bool.false", [])
-          return cic_norm_whnf(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1)
+          return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1, mut bud)
         }
       }
       if nm == "Nat.beq" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_nat_lit_or_zero(a0), cic_eval_nat_lit_or_zero(a1)) {
           (some(x), some(y)) ⇒ {
             let r = if x == y then CicExpr.Const("Bool.true", []) else CicExpr.Const("Bool.false", [])
-            return cic_norm_whnf(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1, mut bud)
           }
           _ ⇒ ()
         }
@@ -26342,39 +26456,39 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
         let z1 = cic_eval_nat_lit_or_zero(a1) == some(0)
         if (z0 ∧ match cic_peel_nat_succ(a1) { some(_) ⇒ true, none ⇒ false }) ∨
            (z1 ∧ match cic_peel_nat_succ(a0) { some(_) ⇒ true, none ⇒ false }) {
-          return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(2, args.length)), f1)
+          return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(2, args.length)), f1, mut bud)
         }
       }
       if nm == "Nat.ble" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_nat_lit_or_zero(a0), cic_eval_nat_lit_or_zero(a1)) {
           (some(x), some(y)) ⇒ {
             let r = if x ≤ y then CicExpr.Const("Bool.true", []) else CicExpr.Const("Bool.false", [])
-            return cic_norm_whnf(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1, mut bud)
           }
           _ ⇒ ()
         }
         if cic_eval_nat_lit_or_zero(a0) == some(0) {
-          return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), args.slice(2, args.length)), f1)
+          return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), args.slice(2, args.length)), f1, mut bud)
         }
         if cic_eval_nat_lit_or_zero(a1) == some(0) ∧ match cic_peel_nat_succ(a0) { some(_) ⇒ true, none ⇒ false } {
-          return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(2, args.length)), f1)
+          return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), args.slice(2, args.length)), f1, mut bud)
         }
       }
       if nm == "Nat.ite" ∧ args.length ≥ 3 {
-        let c0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        if c0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[1], args.slice(3, args.length)), f1) }
-        if c0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[2], args.slice(3, args.length)), f1) }
+        let c0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        if c0 == CicExpr.Const("Bool.true", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[1], args.slice(3, args.length)), f1, mut bud) }
+        if c0 == CicExpr.Const("Bool.false", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[2], args.slice(3, args.length)), f1, mut bud) }
       }
       if nm == "Nat.add" ∧ args.length ≥ 2 {
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match cic_eval_nat_lit_or_zero(a1) {
-          some(0) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(args[0], args.slice(2, args.length)), f1)
+          some(0) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[0], args.slice(2, args.length)), f1, mut bud)
           some(y) ⇒ {
-            let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
+            let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
             match cic_eval_nat_lit_or_zero(a0) {
-              some(x) ⇒ if x + y ≤ 1000000 { return cic_norm_whnf(env, dmap, unf, cic_apps(cic_mk_nat_const(x + y), args.slice(2, args.length)), f1) }
+              some(x) ⇒ if x + y ≤ 1000000 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(x + y), args.slice(2, args.length)), f1, mut bud) }
               none ⇒ ()
             }
           }
@@ -26382,140 +26496,140 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
         }
       }
       if nm == "Nat.sub" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_nat_lit_or_zero(a0), cic_eval_nat_lit_or_zero(a1)) {
-          (some(x), some(y)) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(cic_mk_nat_const(if x ≥ y then x - y else 0), args.slice(2, args.length)), f1)
+          (some(x), some(y)) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(if x ≥ y then x - y else 0), args.slice(2, args.length)), f1, mut bud)
           _ ⇒ ()
         }
         if cic_eval_nat_lit_or_zero(a1) == some(0) {
-          return cic_norm_whnf(env, dmap, unf, cic_apps(a0, args.slice(2, args.length)), f1)
+          return cic_norm_whnf_bud(env, dmap, unf, cic_apps(a0, args.slice(2, args.length)), f1, mut bud)
         }
         if cic_eval_nat_lit_or_zero(a1) == some(1) {
           match cic_peel_nat_succ(a0) {
-            some(k) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(k, args.slice(2, args.length)), f1)
+            some(k) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(k, args.slice(2, args.length)), f1, mut bud)
             none ⇒ ()
           }
         }
       }
       if nm == "Nat.mul" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_nat_lit_or_zero(a0), cic_eval_nat_lit_or_zero(a1)) {
-          (some(x), some(y)) ⇒ if x * y ≤ 1000000 { return cic_norm_whnf(env, dmap, unf, cic_apps(cic_mk_nat_const(x * y), args.slice(2, args.length)), f1) }
+          (some(x), some(y)) ⇒ if x * y ≤ 1000000 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(x * y), args.slice(2, args.length)), f1, mut bud) }
           _ ⇒ ()
         }
       }
       if nm == "Int.beq" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_int_lit(a0), cic_eval_int_lit(a1)) {
-          (some(x), some(y)) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const(if x == y then "Bool.true" else "Bool.false", []), args.slice(2, args.length)), f1)
+          (some(x), some(y)) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const(if x == y then "Bool.true" else "Bool.false", []), args.slice(2, args.length)), f1, mut bud)
           _ ⇒ ()
         }
       }
       if nm == "Int.ble" ∧ args.length ≥ 2 {
-        let a0 = cic_norm_whnf(env, dmap, unf, args[0], f1)
-        let a1 = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_int_lit(a0), cic_eval_int_lit(a1)) {
-          (some(x), some(y)) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const(if x ≤ y then "Bool.true" else "Bool.false", []), args.slice(2, args.length)), f1)
+          (some(x), some(y)) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const(if x ≤ y then "Bool.true" else "Bool.false", []), args.slice(2, args.length)), f1, mut bud)
           _ ⇒ ()
         }
       }
       if nm == "List.append" ∧ args.length ≥ 3 {
-        let xs = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let xs = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         let (xh, xa) = cic_unpack_app_expr(xs, 8)
         match xh {
-          CicExpr.Const("List.nil", _) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(args[2], args.slice(3, args.length)), f1)
+          CicExpr.Const("List.nil", _) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[2], args.slice(3, args.length)), f1, mut bud)
           CicExpr.Const("List.cons", _) ⇒
             if xa.length == 3 {
               let r = cic_apps(CicExpr.Const("List.cons", []), [args[0], xa[1], cic_apps(CicExpr.Const("List.append", []), [args[0], xa[2], args[2]])])
-              return cic_norm_whnf(env, dmap, unf, cic_apps(r, args.slice(3, args.length)), f1)
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(3, args.length)), f1, mut bud)
             }
           _ ⇒ ()
         }
       }
       if nm == "List.length" ∧ args.length ≥ 2 {
-        let xs = cic_norm_whnf(env, dmap, unf, args[1], f1)
+        let xs = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         let (xh, xa) = cic_unpack_app_expr(xs, 8)
         match xh {
-          CicExpr.Const("List.nil", _) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.Const("Nat.zero", []), args.slice(2, args.length)), f1)
+          CicExpr.Const("List.nil", _) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Nat.zero", []), args.slice(2, args.length)), f1, mut bud)
           CicExpr.Const("List.cons", _) ⇒
             if xa.length == 3 {
               let r = cic_mk_nat_succ(cic_apps(CicExpr.Const("List.length", []), [args[0], xa[2]]))
-              return cic_norm_whnf(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1)
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1, mut bud)
             }
           _ ⇒ ()
         }
       }
       ; Recursors (ι-reduction!)
       if nm == "Bool.rec" ∧ args.length ≥ 4 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[3], f1)
-        if maj == CicExpr.Const("Bool.false", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[1], args.slice(4, args.length)), f1) }
-        if maj == CicExpr.Const("Bool.true", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[2], args.slice(4, args.length)), f1) }
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[3], f1, mut bud)
+        if maj == CicExpr.Const("Bool.false", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[1], args.slice(4, args.length)), f1, mut bud) }
+        if maj == CicExpr.Const("Bool.true", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[2], args.slice(4, args.length)), f1, mut bud) }
       }
       if nm == "Unit.rec" ∧ args.length ≥ 3 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[2], f1)
-        if maj == CicExpr.Const("Unit.unit", []) { return cic_norm_whnf(env, dmap, unf, cic_apps(args[1], args.slice(3, args.length)), f1) }
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[2], f1, mut bud)
+        if maj == CicExpr.Const("Unit.unit", []) { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[1], args.slice(3, args.length)), f1, mut bud) }
       }
       if nm == "Option.rec" ∧ args.length ≥ 5 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[4], f1)
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[4], f1, mut bud)
         let (mh, ma) = cic_unpack_app_expr(maj, 8)
         match mh {
-          CicExpr.Const("Option.none", _) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(args[2], args.slice(5, args.length)), f1)
-          CicExpr.Const("Option.some", _) ⇒ if ma.length == 2 { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.App(args[3], ma[1]), args.slice(5, args.length)), f1) }
+          CicExpr.Const("Option.none", _) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[2], args.slice(5, args.length)), f1, mut bud)
+          CicExpr.Const("Option.some", _) ⇒ if ma.length == 2 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.App(args[3], ma[1]), args.slice(5, args.length)), f1, mut bud) }
           _ ⇒ ()
         }
       }
       if nm == "Result.rec" ∧ args.length ≥ 6 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[5], f1)
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[5], f1, mut bud)
         let (mh, ma) = cic_unpack_app_expr(maj, 8)
         match mh {
-          CicExpr.Const("Result.Ok", _) ⇒ if ma.length == 3 { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.App(args[3], ma[2]), args.slice(6, args.length)), f1) }
-          CicExpr.Const("Result.Err", _) ⇒ if ma.length == 3 { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.App(args[4], ma[2]), args.slice(6, args.length)), f1) }
+          CicExpr.Const("Result.Ok", _) ⇒ if ma.length == 3 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.App(args[3], ma[2]), args.slice(6, args.length)), f1, mut bud) }
+          CicExpr.Const("Result.Err", _) ⇒ if ma.length == 3 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.App(args[4], ma[2]), args.slice(6, args.length)), f1, mut bud) }
           _ ⇒ ()
         }
       }
       if nm == "Prod.rec" ∧ args.length ≥ 5 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[4], f1)
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[4], f1, mut bud)
         let (mh, ma) = cic_unpack_app_expr(maj, 8)
         match mh {
-          CicExpr.Const("Prod.mk", _) ⇒ if ma.length == 4 { return cic_norm_whnf(env, dmap, unf, cic_apps(cic_apps(args[3], [ma[2], ma[3]]), args.slice(5, args.length)), f1) }
+          CicExpr.Const("Prod.mk", _) ⇒ if ma.length == 4 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_apps(args[3], [ma[2], ma[3]]), args.slice(5, args.length)), f1, mut bud) }
           _ ⇒ ()
         }
       }
       if nm == "Nat.rec" ∧ args.length ≥ 4 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[3], f1)
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[3], f1, mut bud)
         if maj == CicExpr.Const("Nat.zero", []) ∨ maj == CicExpr.Lit(CicLiteral.NatVal(0)) {
-          return cic_norm_whnf(env, dmap, unf, cic_apps(args[1], args.slice(4, args.length)), f1)
+          return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[1], args.slice(4, args.length)), f1, mut bud)
         }
         match cic_peel_nat_succ(maj) {
           some(k) ⇒ {
             let ih = cic_apps(CicExpr.Const("Nat.rec", lvls), [args[0], args[1], args[2], k])
-            return cic_norm_whnf(env, dmap, unf, cic_apps(args[2], [k, ih] ++ args.slice(4, args.length)), f1)
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[2], [k, ih] ++ args.slice(4, args.length)), f1, mut bud)
           }
           none ⇒ ()
         }
       }
       if nm == "List.rec" ∧ args.length ≥ 5 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[4], f1)
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[4], f1, mut bud)
         let (mh, ma) = cic_unpack_app_expr(maj, 8)
         match mh {
-          CicExpr.Const("List.nil", _) ⇒ return cic_norm_whnf(env, dmap, unf, cic_apps(args[2], args.slice(5, args.length)), f1)
+          CicExpr.Const("List.nil", _) ⇒ return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[2], args.slice(5, args.length)), f1, mut bud)
           CicExpr.Const("List.cons", _) ⇒
             if ma.length == 3 {
               let ih = cic_apps(CicExpr.Const("List.rec", lvls), [args[0], args[1], args[2], args[3], ma[2]])
-              return cic_norm_whnf(env, dmap, unf, cic_apps(args[3], [ma[1], ma[2], ih] ++ args.slice(5, args.length)), f1)
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[3], [ma[1], ma[2], ih] ++ args.slice(5, args.length)), f1, mut bud)
             }
           _ ⇒ ()
         }
       }
       if nm == "Int.rec" ∧ args.length ≥ 4 {
-        let maj = cic_norm_whnf(env, dmap, unf, args[3], f1)
+        let maj = cic_norm_whnf_bud(env, dmap, unf, args[3], f1, mut bud)
         let (mh, ma) = cic_unpack_app_expr(maj, 8)
         match mh {
-          CicExpr.Const("Int.ofNat", _) ⇒ if ma.length == 1 { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.App(args[1], ma[0]), args.slice(4, args.length)), f1) }
-          CicExpr.Const("Int.negSucc", _) ⇒ if ma.length == 1 { return cic_norm_whnf(env, dmap, unf, cic_apps(CicExpr.App(args[2], ma[0]), args.slice(4, args.length)), f1) }
+          CicExpr.Const("Int.ofNat", _) ⇒ if ma.length == 1 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.App(args[1], ma[0]), args.slice(4, args.length)), f1, mut bud) }
+          CicExpr.Const("Int.negSucc", _) ⇒ if ma.length == 1 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.App(args[2], ma[0]), args.slice(4, args.length)), f1, mut bud) }
           _ ⇒ ()
         }
       }
@@ -26527,7 +26641,7 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
             let np = match Map.lookup(env.enum_tparams, en) { some(xs) ⇒ xs.length, none ⇒ 0 }
             let maj_idx = np + 1 + vs.length
             if args.length > maj_idx {
-              let maj = cic_norm_whnf(env, dmap, unf, args[maj_idx], f1)
+              let maj = cic_norm_whnf_bud(env, dmap, unf, args[maj_idx], f1, mut bud)
               let (mh, ma) = cic_unpack_app_expr(maj, 16)
               match mh {
                 CicExpr.Const(cnm, _) ⇒ {
@@ -26545,7 +26659,7 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
                           }
                         }
                         let minor = args[np + 1 + ci]
-                        return cic_norm_whnf(env, dmap, unf, cic_apps(minor, call_a ++ args.slice(maj_idx + 1, args.length)), f1)
+                        return cic_norm_whnf_bud(env, dmap, unf, cic_apps(minor, call_a ++ args.slice(maj_idx + 1, args.length)), f1, mut bud)
                       }
                     }
                   }
@@ -26563,12 +26677,12 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
         let np = match Map.lookup(env.struct_tparams, rn) { some(xs) ⇒ xs.length, none ⇒ 0 }
         let maj_idx = np + 2
         if args.length > maj_idx {
-          let maj = cic_norm_whnf(env, dmap, unf, args[maj_idx], f1)
+          let maj = cic_norm_whnf_bud(env, dmap, unf, args[maj_idx], f1, mut bud)
           let (mh, ma) = cic_unpack_app_expr(maj, 16)
           match mh {
             CicExpr.Const(cnm, _) ⇒
               if cnm == "lemmy.rec." ++ rn ++ ".mk" ∧ ma.length ≥ np {
-                return cic_norm_whnf(env, dmap, unf, cic_apps(args[np + 1], ma.slice(np, ma.length) ++ args.slice(maj_idx + 1, args.length)), f1)
+                return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[np + 1], ma.slice(np, ma.length) ++ args.slice(maj_idx + 1, args.length)), f1, mut bud)
               }
             _ ⇒ ()
           }
@@ -26578,6 +26692,11 @@ def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
     }
     _ ⇒ e
   }
+}
+def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat) → CicExpr {
+  var bud : Nat = 524288
+  let r = cic_norm_whnf_bud(env, dmap, unf, e, fuel, mut bud)
+  if bud == 0 then e else r
 }
 
 def cic_norm_full(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat) → CicExpr {
@@ -26609,12 +26728,149 @@ def cic_norm_full(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], 
   }
 }
 
+; Bounded `cic_norm_full` with a shared node-visit budget `bud` (returns original `e` on exhaustion).
+def cic_norm_full_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat, mut bud : Nat) → CicExpr {
+  if fuel == 0 ∨ bud == 0 { return e }
+  bud = bud - 1
+  let f1 = fuel - 1
+  let w = cic_norm_whnf_bud(env, dmap, unf, e, f1, mut bud)
+  if bud == 0 { return e }
+  match w {
+    CicExpr.Lit(CicLiteral.NatVal(0)) ⇒ CicExpr.Const("Nat.zero", [])
+    CicExpr.App(a, b) ⇒ {
+      let na = cic_norm_full_bud(env, dmap, unf, a, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_norm_full_bud(env, dmap, unf, b, f1, mut bud)
+      if bud == 0 { return e }
+      if na == CicExpr.Const("Nat.succ", []) {
+        match nb {
+          CicExpr.Const("Nat.zero", _) ⇒ return cic_mk_nat_lit(1)
+          CicExpr.Lit(CicLiteral.NatVal(n)) ⇒ if n < 1000000 { return cic_mk_nat_lit(n + 1) }
+          _ ⇒ ()
+        }
+      }
+      let res = CicExpr.App(na, nb)
+      if res ≠ w then {
+        let rw_e = cic_norm_whnf_bud(env, dmap, unf, res, 4, mut bud)
+        if bud == 0 then e else rw_e
+      } else res
+    }
+    CicExpr.Lam(nm, ty, body, bi) ⇒ {
+      let nty = cic_norm_full_bud(env, dmap, unf, ty, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_norm_full_bud(env, dmap, unf, body, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.Lam(nm, nty, nb, bi)
+    }
+    CicExpr.ForallE(nm, ty, body, bi) ⇒ {
+      let nty = cic_norm_full_bud(env, dmap, unf, ty, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_norm_full_bud(env, dmap, unf, body, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.ForallE(nm, nty, nb, bi)
+    }
+    CicExpr.Proj(tn, idx, s_e) ⇒ {
+      let ns = cic_norm_full_bud(env, dmap, unf, s_e, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.Proj(tn, idx, ns)
+    }
+    _ ⇒ w
+  }
+}
+
+def cic_norm_full_cap(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat, limit : Nat) → CicExpr {
+  var bud = limit
+  let r = cic_norm_full_bud(env, dmap, unf, e, fuel, mut bud)
+  if bud == 0 then e else r
+}
+
+; Lazy WHNF-first definitional equality check (matches identical heads before unfolding delta).
+def cic_defeq_lazy(
+  env      : PrvEnv,
+  dmap     : Map[String, CicExpr],
+  no_delta : Set[String],
+  a        : CicExpr,
+  b        : CicExpr,
+  fuel     : Nat,
+  mut bud  : Nat
+) → Bool {
+  if a == b { return true }
+  if fuel == 0 ∨ bud == 0 { return false }
+  bud = bud - 1
+  let f1 = fuel - 1
+  let wa = cic_norm_whnf_bud(env, dmap, no_delta, a, 64, mut bud)
+  if bud == 0 { return false }
+  let wb = cic_norm_whnf_bud(env, dmap, no_delta, b, 64, mut bud)
+  if bud == 0 { return false }
+  if wa == wb { return true }
+  match (cic_eval_nat_lit_or_zero(wa), cic_eval_nat_lit_or_zero(wb)) {
+    (some(x), some(y)) ⇒ return x == y
+    _ ⇒ ()
+  }
+  match (cic_peel_nat_succ(wa), cic_peel_nat_succ(wb)) {
+    (some(ka), some(kb)) ⇒ return cic_defeq_lazy(env, dmap, no_delta, ka, kb, f1, mut bud)
+    _ ⇒ ()
+  }
+  let (ha, aa) = cic_unpack_app_expr(wa, 32)
+  let (hb, ab) = cic_unpack_app_expr(wb, 32)
+  if ha == hb ∧ aa.length == ab.length ∧ aa.length > 0 {
+    var same_args = true
+    var i : Nat = 0
+    for xa in aa {
+      if same_args {
+        if ¬cic_defeq_lazy(env, dmap, no_delta, xa, ab[i], f1, mut bud) {
+          same_args = false
+        }
+      }
+      i += 1
+    }
+    if same_args { return true }
+  }
+  match (wa, wb) {
+    (CicExpr.Lam(_, ta, ba, _), CicExpr.Lam(_, tb, bb, _)) ⇒
+      if cic_defeq_lazy(env, dmap, no_delta, ta, tb, f1, mut bud) ∧ cic_defeq_lazy(env, dmap, no_delta, ba, bb, f1, mut bud) {
+        return true
+      }
+    (CicExpr.ForallE(_, ta, ba, _), CicExpr.ForallE(_, tb, bb, _)) ⇒
+      if cic_defeq_lazy(env, dmap, no_delta, ta, tb, f1, mut bud) ∧ cic_defeq_lazy(env, dmap, no_delta, ba, bb, f1, mut bud) {
+        return true
+      }
+    (CicExpr.Proj(tna, ia, sa), CicExpr.Proj(tnb, ib, sb)) ⇒
+      if tna == tnb ∧ ia == ib ∧ cic_defeq_lazy(env, dmap, no_delta, sa, sb, f1, mut bud) {
+        return true
+      }
+    _ ⇒ ()
+  }
+  let da = match ha { CicExpr.Const(nm, _) ⇒ Map.lookup(dmap, nm), _ ⇒ none }
+  let db = match hb { CicExpr.Const(nm, _) ⇒ Map.lookup(dmap, nm), _ ⇒ none }
+  match (da, db) {
+    (some(va), some(vb)) ⇒
+      if ha == hb then
+        cic_defeq_lazy(env, dmap, no_delta, cic_apps(va, aa), cic_apps(vb, ab), f1, mut bud)
+      else if cic_expr_size_capped(va, 512) ≤ cic_expr_size_capped(vb, 512) then
+        cic_defeq_lazy(env, dmap, no_delta, cic_apps(va, aa), wb, f1, mut bud)
+      else
+        cic_defeq_lazy(env, dmap, no_delta, wa, cic_apps(vb, ab), f1, mut bud)
+    (some(va), none) ⇒
+      cic_defeq_lazy(env, dmap, no_delta, cic_apps(va, aa), wb, f1, mut bud)
+    (none, some(vb)) ⇒
+      cic_defeq_lazy(env, dmap, no_delta, wa, cic_apps(vb, ab), f1, mut bud)
+    (none, none) ⇒ {
+      let empty = Set.empty[String]
+      let wa2 = cic_norm_whnf_bud(env, dmap, empty, wa, 32, mut bud)
+      if bud == 0 { return false }
+      let wb2 = cic_norm_whnf_bud(env, dmap, empty, wb, 32, mut bud)
+      if bud == 0 { return false }
+      if wa2 ≠ wa ∨ wb2 ≠ wb then cic_defeq_lazy(env, dmap, no_delta, wa2, wb2, f1, mut bud) else false
+    }
+  }
+}
+
 def cic_expr_is_defeq_norm(env : PrvEnv, dmap : Map[String, CicExpr], a : CicExpr, b : CicExpr) → Bool {
   if a == b { return true }
-  let empty = Set.empty[String]
-  let na = cic_norm_full(env, dmap, empty, a, 256)
-  let nb = cic_norm_full(env, dmap, empty, b, 256)
-  na == nb
+  let no_delta = Set.insert(Set.empty[String], "__lemmy_no_delta__")
+  var bud : Nat = 65536
+  cic_defeq_lazy(env, dmap, no_delta, a, b, 128, mut bud)
 }
 
 ; Build zero-axiom proof of `False` from `h : Eq ty a b` when `a` and `b` are distinct constructors!
@@ -27280,11 +27536,14 @@ def cic_synth_proof(
   if d1 ≥ 1 {
     var seen_wrap = Set.empty[Nat]
     var le_h = cic_collect_nat_le_hyps(eff_hyps, nat_fvs)
+    var keep_wrap = true
     for _ in 0 .. 4 {
-      var w_prog = false
-      let cur_len = eff_hyps.length
-      for hi in 0 .. cur_len {
-        if ¬(hi ∈ seen_wrap) {
+      if keep_wrap {
+        var w_prog = false
+        let cur_len = eff_hyps.length
+        for hi in 0 .. cur_len {
+          let is_cthm = match eff_hyps[hi].pf { CicExpr.Const(nm, _) ⇒ io_has_prefix(nm, "lemmy.obl."), _ ⇒ false }
+          if ¬is_cthm ∧ ¬(hi ∈ seen_wrap) {
           match eff_hyps[hi].cic_ty {
             CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", _), CicExpr.Const("Nat", _)), lhs_h), rhs_h) ⇒ {
               ; Case A: `lhs_h == Nat.mod inner m` (from `wrap_W` / `ptradd` / `elemptr` / `add`)
@@ -27402,9 +27661,10 @@ def cic_synth_proof(
             }
             _ ⇒ ()
           }
+          }
         }
+        if ¬w_prog { keep_wrap = false }
       }
-      if ¬w_prog { seen_wrap = seen_wrap }
     }
     if derived_lets.length > 0 {
       match cic_synth_proof(eff_hyps, nat_fvs, bool_fvs, witnesses, goal, next_let_fv + 4, d1) {
@@ -28409,16 +28669,17 @@ def cic_hyp_is_cached_thm(h : CicHypEntry) → Bool {
   }
 }
 
-def cic_synth_proof_env(
-  env       : PrvEnv,
-  dmap      : Map[String, CicExpr],
-  hyps      : List[CicHypEntry],
-  nat_fvs   : List[Nat],
-  bool_fvs  : List[Nat],
-  witnesses : List[(CicExpr × CicExpr)],
-  goal      : CicExpr,
-  next_fv   : Nat,
-  depth     : Nat
+def cic_synth_proof_env_core(
+  env        : PrvEnv,
+  dmap       : Map[String, CicExpr],
+  hyps       : List[CicHypEntry],
+  nat_fvs    : List[Nat],
+  bool_fvs   : List[Nat],
+  witnesses  : List[(CicExpr × CicExpr)],
+  goal       : CicExpr,
+  next_fv    : Nat,
+  depth      : Nat,
+  allow_norm : Bool
 ) → Option[CicExpr] {
   ; 1. Fast reflexivity check
   match goal {
@@ -28434,8 +28695,7 @@ def cic_synth_proof_env(
     some(p) ⇒ return some(p)
     none ⇒ ()
   }
-  let empty = Set.empty[String]
-  ; 3. Ex falso via disjoint constructors in local non-theorem hypotheses
+  ; 3. Ex falso via disjoint constructors in raw local non-theorem hypotheses
   for h in hyps {
     if ¬cic_hyp_is_cached_thm(h) {
       let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
@@ -28450,9 +28710,25 @@ def cic_synth_proof_env(
           }
           _ ⇒ ()
         }
-        let hw = cic_norm_full(env, dmap, empty, h.cic_ty, 128)
-        if hw ≠ h.cic_ty {
-          match hw {
+      }
+    }
+  }
+  if ¬allow_norm { return none }
+  let empty = Set.empty[String]
+  ; 4. Bounded delta-normalization of local non-theorem hyps (single pass, shared budget)
+  var nhyps : List[CicHypEntry] = hyps
+  var hbud : Nat = 16384
+  for h in hyps {
+    if hbud > 0 ∧ ¬cic_hyp_is_cached_thm(h) {
+      let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
+      if ¬skip_fa {
+        let per = if hbud < 4096 then hbud else 4096
+        var lb = per
+        let hw0 = cic_norm_full_bud(env, dmap, empty, h.cic_ty, 64, mut lb)
+        let spent = per - lb
+        hbud = if spent < hbud then hbud - spent else 0
+        if lb > 0 ∧ hw0 ≠ h.cic_ty {
+          match hw0 {
             CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ety), ea), eb) ⇒ {
               let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
               match cic_prove_eq_ctor_false(env, lvl, ety, ea, eb, h.pf) {
@@ -28462,12 +28738,13 @@ def cic_synth_proof_env(
             }
             _ ⇒ ()
           }
+          nhyps = cic_add_hyp_expand(nhyps, hw0, h.pf, 3)
         }
       }
     }
   }
-  ; 4. Normalize `goal` and retry (skip normalizing `lemmy.obl.*` / `ForallE` theorem statements!)
-  let ng = cic_norm_full(env, dmap, empty, goal, 256)
+  ; 5. Bounded delta-normalization of `goal` and retry
+  let ng = cic_norm_full_cap(env, dmap, empty, goal, 128, 16384)
   match ng {
     CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs) ⇒ {
       if lhs == rhs {
@@ -28485,18 +28762,6 @@ def cic_synth_proof_env(
     }
     _ ⇒ ()
   }
-  var nhyps : List[CicHypEntry] = hyps
-  for h in hyps {
-    if ¬cic_hyp_is_cached_thm(h) {
-      let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
-      if ¬skip_fa {
-        let nh = cic_norm_full(env, dmap, empty, h.cic_ty, 128)
-        if nh ≠ h.cic_ty {
-          nhyps = cic_add_hyp_expand(nhyps, nh, h.pf, 3)
-        }
-      }
-    }
-  }
   for h in nhyps {
     if h.cic_ty == ng { return some(h.pf) }
   }
@@ -28507,6 +28772,20 @@ def cic_synth_proof_env(
     }
   }
   none
+}
+
+def cic_synth_proof_env(
+  env       : PrvEnv,
+  dmap      : Map[String, CicExpr],
+  hyps      : List[CicHypEntry],
+  nat_fvs   : List[Nat],
+  bool_fvs  : List[Nat],
+  witnesses : List[(CicExpr × CicExpr)],
+  goal      : CicExpr,
+  next_fv   : Nat,
+  depth     : Nat
+) → Option[CicExpr] {
+  cic_synth_proof_env_core(env, dmap, hyps, nat_fvs, bool_fvs, witnesses, goal, next_fv, depth, true)
 }
 
 ; Try matching & instantiating a (possibly quantified) equality hyp/thm against `goal`
@@ -29114,42 +29393,36 @@ def cic_compile_tactics(
     none ⇒ ()
   }
 
-  ; 3. `rewrite` / `rw` tactic
+  ; 3. `rewrite` / `rw` tactic (commit once `r0` matches `g_cand` to avoid exponential backtracking)
   match cic_tac_extract_rewrites(st0) {
     some(rules) ⇒ {
       if rules.length > 0 {
         let r0 = rules[0]
-        let try_on_goal = fun (g_cand : CicExpr) ⇒ {
-          match cic_resolve_rw_rule(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, thm_cache, r0, g_cand, next_fv) {
-            some((lvl, ty_e, ea, eb, epf, is_rev)) ⇒ {
-              let (src_e, dst_e, h_dir) = if is_rev then (eb, ea, cic_mk_symm(lvl, ty_e, ea, eb, epf)) else (ea, eb, epf)
-              let new_goal = cic_subst_subexpr(g_cand, src_e, dst_e, 64)
-              if new_goal ≠ g_cand {
-                let z_id = next_fv
-                let motive = cic_lam("_rw", z_id, ty_e, cic_subst_subexpr(g_cand, src_e, CicExpr.FVar(z_id), 64))
-                let next_steps = if rules.length > 1 then
-                  [AstTactic.StmtTac(AstStmt.ExprStmt(AstTerm.Index(AstTerm.Ident("rewrite", ast_term_span(r0)), rules.slice(1, rules.length), ast_term_span(r0)), ast_term_span(r0)))] ++ rest
-                else rest
-                match cic_compile_tactics(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, witnesses, thm_cache, new_goal, next_steps, next_fv + 1, d1) {
-                  some(p_rest) ⇒
-                    return some(cic_mk_subst(lvl, ty_e, motive, dst_e, src_e, cic_mk_symm(lvl, ty_e, src_e, dst_e, h_dir), p_rest))
-                  none ⇒ ()
+        var g_cand = goal
+        for pass in 0 .. 2 {
+          if pass == 1 {
+            g_cand = cic_norm_full_cap(env, dmap, empty, goal, 64, 8192)
+          }
+          if pass == 0 ∨ g_cand ≠ goal {
+            match cic_resolve_rw_rule(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, thm_cache, r0, g_cand, next_fv) {
+              some((lvl, ty_e, ea, eb, epf, is_rev)) ⇒ {
+                let (src_e, dst_e, h_dir) = if is_rev then (eb, ea, cic_mk_symm(lvl, ty_e, ea, eb, epf)) else (ea, eb, epf)
+                let new_goal = cic_subst_subexpr(g_cand, src_e, dst_e, 64)
+                if new_goal ≠ g_cand {
+                  let z_id = next_fv
+                  let motive = cic_lam("_rw", z_id, ty_e, cic_subst_subexpr(g_cand, src_e, CicExpr.FVar(z_id), 64))
+                  let next_steps = if rules.length > 1 then
+                    [AstTactic.StmtTac(AstStmt.ExprStmt(AstTerm.Index(AstTerm.Ident("rewrite", ast_term_span(r0)), rules.slice(1, rules.length), ast_term_span(r0)), ast_term_span(r0)))] ++ rest
+                  else rest
+                  match cic_compile_tactics(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, witnesses, thm_cache, new_goal, next_steps, next_fv + 1, d1) {
+                    some(p_rest) ⇒
+                      return some(cic_mk_subst(lvl, ty_e, motive, dst_e, src_e, cic_mk_symm(lvl, ty_e, src_e, dst_e, h_dir), p_rest))
+                    none ⇒ return none
+                  }
                 }
               }
+              none ⇒ ()
             }
-            none ⇒ ()
-          }
-          none
-        }
-        match try_on_goal(goal) {
-          some(p) ⇒ return some(p)
-          none ⇒ ()
-        }
-        let g_norm = cic_norm_full(env, dmap, empty, goal, 128)
-        if g_norm ≠ goal {
-          match try_on_goal(g_norm) {
-            some(p) ⇒ return some(p)
-            none ⇒ ()
           }
         }
       }
@@ -29543,7 +29816,10 @@ def cic_compile_tactics(
       for _ in 0 .. 4 {
         if simp_changed {
           simp_changed = false
-          let ug = cic_norm_full(env, dmap, if unf_set == empty then empty else unf_set, cur_g, 192)
+          let ug = if unf_set == empty then
+            cic_norm_full_cap(env, dmap, empty, cur_g, 192, 32768)
+          else
+            cic_norm_full(env, dmap, unf_set, cur_g, 192)
           if ug ≠ cur_g {
             cur_g = ug
             simp_changed = true
@@ -31339,9 +31615,13 @@ def prv_build_real_cic_proof_cached(
       }
 
       ; 1. For `AstEvidence.By(pf)`: compile tactics/proof terms DIRECTLY to kernel-checked CIC terms FIRST!
+      let is_by_ev = match obl.evidence {
+        AstEvidence.By(_) ⇒ true
+        _ ⇒ false
+      }
       var body_pf_opt : Option[CicExpr] = match obl.evidence {
         AstEvidence.By(pf) ⇒
-          cic_compile_proof(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, witnesses, thm_cache, eo.goal_cic, pf, el_st.next_fv + 100, 14)
+          cic_compile_proof(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, witnesses, thm_cache, eo.goal_cic, pf, el_st.next_fv + 100, 512)
         _ ⇒ none
       }
 
@@ -31349,15 +31629,20 @@ def prv_build_real_cic_proof_cached(
       match body_pf_opt {
         some(_) ⇒ ()
         none ⇒ {
-          body_pf_opt = match cic_synth_proof_env(env, dmap, hyps, nat_fvs, bool_fvs, witnesses, eo.goal_cic, el_st.next_fv + 100, 16) {
-            some(p) ⇒ some(p)
-            none ⇒ {
-              match eo.goal_cic {
-                CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs) ⇒ {
-                  let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
-                  if cic_expr_is_defeq_norm(env, dmap, lhs, rhs) then some(cic_mk_refl(lvl, ty, lhs)) else none
+          if is_by_ev {
+            ; Skip unbounded `empty`-delta normalization when explicit `by { ... }` fails so `body_pf_none` reports fast.
+            body_pf_opt = cic_synth_proof_env_core(env, dmap, hyps, nat_fvs, bool_fvs, witnesses, eo.goal_cic, el_st.next_fv + 100, 16, false)
+          } else {
+            body_pf_opt = match cic_synth_proof_env(env, dmap, hyps, nat_fvs, bool_fvs, witnesses, eo.goal_cic, el_st.next_fv + 100, 16) {
+              some(p) ⇒ some(p)
+              none ⇒ {
+                match eo.goal_cic {
+                  CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs) ⇒ {
+                    let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
+                    if cic_expr_is_defeq_norm(env, dmap, lhs, rhs) then some(cic_mk_refl(lvl, ty, lhs)) else none
+                  }
+                  _ ⇒ none
                 }
-                _ ⇒ none
               }
             }
           }
