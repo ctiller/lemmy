@@ -2895,6 +2895,137 @@ def parse_can_start_term_atom(p : ParseState) → Bool {
   false
 }
 
+def parse_sym_to_view_term(s : String, sp : Span) → AstTerm {
+  let bs = String.toBytes(s)
+  let body = if bs.length > 1 ∧ bs[0] == 64 then String.fromBytes(bs.slice(1, bs.length)) else s
+  let bbs = String.toBytes(body)
+  var segs : List[String] = []
+  var start : Nat = 0
+  for i in 0 .. bbs.length {
+    if bbs[i] == 46 {
+      segs = segs ++ [String.fromBytes(bbs.slice(start, i))]
+      start = i + 1
+    }
+  }
+  segs = segs ++ [String.fromBytes(bbs.slice(start, bbs.length))]
+  if segs.length == 0 {
+    return AstTerm.Ident(body, sp)
+  }
+  var acc : AstTerm = AstTerm.Ident(segs[0], sp)
+  for j in 1 .. segs.length {
+    acc = AstTerm.FieldProj(acc, segs[j], sp)
+  }
+  acc
+}
+
+def parse_sym_starts_at_view(p : ParseState, sym_pos : Nat, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let n = p.ctx.tok_kinds.length
+  let nxt = sym_pos + 1
+  if sym_pos ≥ n ∨ nxt ≥ n ∨ p.ctx.tok_kinds[sym_pos] ≠ 2 {
+    return false
+  }
+  let sp0 = p.ctx.toks[sym_pos].span
+  let t1 = p.ctx.toks[nxt]
+  let k1 = p.ctx.tok_kinds[nxt]
+  if k1 == 12 ∨ t1.span.line ≠ sp0.line {
+    return false
+  }
+  ; Require whitespace after `@V` so `@sym(...)` / `@sym[T]` calls are never treated as `@V R`
+  if t1.span.start ≤ sp0.end_pos {
+    return false
+  }
+  let s1 = p.ctx.tok_strs[nxt]
+  if k1 == 9 {
+    if s1 == "⌜" {
+      return true
+    }
+    if s1 == "(" {
+      let k_in = parse_skip_nls_from(p.ctx.toks, nxt + 1)
+      if k_in < n {
+        let si = p.ctx.tok_strs[k_in]
+        return si ≠ ")" ∧ si ≠ "mut" ∧ si ≠ "consume"
+      }
+      return false
+    }
+    return false
+  }
+  if k1 == 0 {
+    if s1 ∈ p.ctx.tabs.jux_excl ∨ parse_is_reserved_expr_kw(s1) {
+      return false
+    }
+    if parse_looks_like_match_arm_start({ p with pos := nxt }) {
+      return false
+    }
+    return true
+  }
+  if k1 == 1 {
+    if parse_looks_like_match_arm_start({ p with pos := nxt }) {
+      return false
+    }
+    if nxt + 1 < n ∧ p.ctx.tok_kinds[nxt + 1] == 10 ∧ p.ctx.tok_strs[nxt + 1] == "=" {
+      return false
+    }
+    return true
+  }
+  if k1 == 2 {
+    return parse_sym_starts_at_view(p, nxt, fuel - 1)
+  }
+  if k1 == 10 {
+    if s1 == "▷" ∨ s1 == "∃" {
+      return true
+    }
+    if s1 == "@" ∧ nxt + 1 < n ∧ p.ctx.tok_strs[nxt + 1] == "(" {
+      return true
+    }
+    return false
+  }
+  false
+}
+
+def parse_at_view_body(mut p : ParseState) → Result[AstTerm, List[Diag]] {
+  var res = match parse_prefix(mut p, false) {
+    Result.Err(ds) ⇒ return Result.Err(ds)
+    Result.Ok(v)   ⇒ v
+  }
+  if ¬parse_at_eof(p) ∧ ¬parse_is_nl(p) ∧ p.ctx.tok_kinds[p.pos] == 10 {
+    let op = p.ctx.tok_strs[p.pos]
+    if op == ("↦") ∨ op == ("↦ₐ") ∨ op == ("↦□") {
+      p.pos = p.pos + 1
+      let pkind =
+        if op == ("↦") then AstPointsToKind.Plain
+        else if op == ("↦ₐ") then AstPointsToKind.Atomic
+        else AstPointsToKind.Frozen
+      var fracs : List[AstTerm] = []
+      if parse_eat_kw(mut p, "{") {
+        match parse_brace_comma_terms(mut p) {
+          Result.Err(ds) ⇒ return Result.Err(ds)
+          Result.Ok(fs)  ⇒ { fracs = fs }
+        }
+      }
+      let ty_raw = match parse_points_to_ty(mut p) {
+        Result.Err(ds) ⇒ return Result.Err(ds)
+        Result.Ok(v)   ⇒ v
+      }
+      let (is_sl, ty) = match ty_raw {
+        AstTerm.ListLit(es, _) ⇒
+          if es.length == 1 then (true, es[0]) else (false, ty_raw)
+        _ ⇒ (false, ty_raw)
+      }
+      let val_t = match parse_term_prec(mut p, 8, false, false) {
+        Result.Err(ds) ⇒ return Result.Err(ds)
+        Result.Ok(v)   ⇒ v
+      }
+      res = AstTerm.PointsTo(pkind, res, fracs, ty, val_t, is_sl, span_join(ast_term_span(res), ast_term_span(val_t)))
+    }
+  }
+  Result.Ok(res)
+}
+
 def parse_atom(mut p : ParseState) → Result[AstTerm, List[Diag]] {
   let n = p.ctx.tok_kinds.length
   if p.pos ≥ n {
@@ -2999,6 +3130,15 @@ def parse_atom(mut p : ParseState) → Result[AstTerm, List[Diag]] {
     return Result.Ok(AstTerm.Ssa(s0, sp0))
   } else if kd == 2 {
     let s0 = p.ctx.tok_strs[p.pos]
+    if parse_sym_starts_at_view(p, p.pos, 8) {
+      p.pos = p.pos + 1
+      let vw = parse_sym_to_view_term(s0, sp0)
+      let res = match parse_at_view_body(mut p) {
+        Result.Err(ds) ⇒ return Result.Err(ds)
+        Result.Ok(v)   ⇒ v
+      }
+      return Result.Ok(AstTerm.AtView(vw, res, span_join(sp0, ast_term_span(res))))
+    }
     p.pos = p.pos + 1
     return Result.Ok(AstTerm.Sym(s0, sp0))
   } else if kd == 7 {
@@ -3400,7 +3540,7 @@ def parse_atom(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Ok(s)   ⇒ s
     }
     if parse_can_start_term_atom(p) ∧ parse_same_line_as_prev(p) {
-      let res = match parse_prefix(mut p, false) {
+      let res = match parse_at_view_body(mut p) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4642,7 +4782,13 @@ def parse_arch_arg(e : AstTerm) → AstArg {
   AstArg { is_mut := false, expr := e, span := ast_term_span(e) }
 }
 
-def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
+def parse_arch_expr_rec(mut p : ParseState, fuel : Nat) → Result[AstTerm, List[Diag]]
+  decreases fuel
+{
+  if fuel == 0 {
+    return Result.Err(parse_err(p, "E_PARSE_ARCH", "arch_def expression nesting limit exceeded"))
+  }
+  let f1 = fuel - 1
   let sp0 = parse_cur_span(p)
   if parse_is_kind(p, LexTokKind.SsaName) {
     let t = p.ctx.toks[p.pos]
@@ -4650,7 +4796,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
     return Result.Ok(AstTerm.Ssa(lex_tok_str(t), t.span))
   }
   if parse_eat_kw(mut p, "(") {
-    let inner = match parse_arch_expr(mut p) {
+    let inner = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
@@ -4663,7 +4809,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
     var es : List[AstTerm] = []
     for _ in 0 .. (p.ctx.toks.length + 1) {
       parse_skip_nls(mut p)
-      let el = match parse_arch_expr(mut p) {
+      let el = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4702,7 +4848,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
-    let a = match parse_arch_expr(mut p) {
+    let a = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
@@ -4710,7 +4856,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(_) ⇒ ()
     }
-    let b = match parse_arch_expr(mut p) {
+    let b = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
@@ -4725,7 +4871,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
-    let c = match parse_arch_expr(mut p) {
+    let c = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
@@ -4737,7 +4883,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
-    let a = match parse_arch_expr(mut p) {
+    let a = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
@@ -4745,7 +4891,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(_) ⇒ ()
     }
-    let b = match parse_arch_expr(mut p) {
+    let b = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
@@ -4760,7 +4906,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(v)   ⇒ v
     }
-    let v = match parse_arch_expr(mut p) {
+    let v = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(x)   ⇒ x
     }
@@ -4768,7 +4914,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(_) ⇒ ()
     }
-    let idx = match parse_arch_expr(mut p) {
+    let idx = match parse_arch_expr_rec(mut p, f1) {
       Result.Err(ds) ⇒ return Result.Err(ds)
       Result.Ok(x)   ⇒ x
     }
@@ -4784,7 +4930,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
-      let a = match parse_arch_expr(mut p) {
+      let a = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4792,7 +4938,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(_) ⇒ ()
       }
-      let b = match parse_arch_expr(mut p) {
+      let b = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4800,7 +4946,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(_) ⇒ ()
       }
-      let c = match parse_arch_expr(mut p) {
+      let c = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4818,7 +4964,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
-      let a = match parse_arch_expr(mut p) {
+      let a = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4826,7 +4972,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(_) ⇒ ()
       }
-      let b = match parse_arch_expr(mut p) {
+      let b = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4844,7 +4990,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
-      let a = match parse_arch_expr(mut p) {
+      let a = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4862,7 +5008,7 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
-      let a = match parse_arch_expr(mut p) {
+      let a = match parse_arch_expr_rec(mut p, f1) {
         Result.Err(ds) ⇒ return Result.Err(ds)
         Result.Ok(v)   ⇒ v
       }
@@ -4883,6 +5029,10 @@ def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
     none ⇒ ()
   }
   Result.Err(parse_err(p, "E_PARSE_ARCH", "expected arch_def expression"))
+}
+
+def parse_arch_expr(mut p : ParseState) → Result[AstTerm, List[Diag]] {
+  parse_arch_expr_rec(mut p, 256)
 }
 
 ; ============================================================================
