@@ -84,4 +84,4 @@ Key flags: `--target=x86_64|aarch64|spirv|wgsl`, `--standalone`,
   & notes/GFM slugs, §8.2 `goals [--json]`, 3-way merge & buildable forks, and
   Git hook/pipeline integration.
 - Component suites: `make check-lemmyc-kernel`, `make check-lemmyc-backends`,
-  `make check-lemmyc-frontend`, `make check-daemon`.
+  `make check-lemmyc-frontend`, `make check-fv`, `make check-daemon`.

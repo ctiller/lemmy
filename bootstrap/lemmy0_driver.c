@@ -5226,7 +5226,7 @@ LDRV_API unsigned c99_scalar_width(LemVal ty, uint64_t pointer_width) {
 LDRV_API int c99_scalar_bin_op(LemVal op) {
   static const char *const names[] = { "IntBinOp.Add", "IntBinOp.Sub", "IntBinOp.Mul",
     "IntBinOp.And", "IntBinOp.Or", "IntBinOp.Xor", "IntBinOp.UDiv", "IntBinOp.URem",
-    "IntBinOp.Shl", "IntBinOp.LShr" };
+    "IntBinOp.Shl", "IntBinOp.LShr", "IntBinOp.ShlMask", "IntBinOp.LShrMask" };
   size_t i;
   for (i = 0; i < sizeof(names) / sizeof(*names); i++)
     if (strcmp(lem_sym_str(op.v.en->var_sym), names[i]) == 0) return (int)i;
@@ -6347,6 +6347,12 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
                   lem_sym_str(ia[1].v.en->var_sym));
           emit_type_c(fp, ia[2]); fprintf(fp, ", "); emit_operand_c(fp, ia[3]);
           fprintf(fp, ", "); emit_operand_c(fp, ia[4]); fprintf(fp, "), \"int_arith_requires\");\n");
+        } else if (strcmp(ivn, "Instr.IntUn") == 0 &&
+                   strcmp(lem_sym_str(ia[1].v.en->var_sym), "IntUnOp.Bswap") == 0 &&
+                   (c99_scalar_width(ia[2], pw) == 16u || c99_scalar_width(ia[2], pw) == 32u || c99_scalar_width(ia[2], pw) == 64u)) {
+          fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
+          fprintf(fp, " = c99_scalar_bswap(%uu, ", c99_scalar_width(ia[2], pw));
+          emit_operand_c(fp, ia[3]); fprintf(fp, ");\n");
         } else if (strcmp(ivn, "Instr.IntUn") == 0) {
           fprintf(fp, "        r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym));
           fprintf(fp, " = c99_unwrap(lem_fn_eval_int_un(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), ",
@@ -7884,6 +7890,7 @@ LDRV_API void emit_shard_common_h(const char *out_dir, uint64_t pw, int pure_nat
       "extern C99StackChunk *c99_stack_current;\n"
       "extern uint64_t c99_stack_alloc(uint64_t size, uint64_t align);\n"
       "extern uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y);\n"
+      "extern uint64_t c99_native_bswap(uint64_t width, uint64_t x);\n"
       "extern void c99_trap(int code);\n"
       "extern uint64_t c99_next_addr_fn(const void *p, size_t sz, size_t al);\n"
       "extern void c99_reg_alloc_fn(uint64_t base, uint8_t *ptr, size_t size, void *raw, int writable, int is_mapped);\n"

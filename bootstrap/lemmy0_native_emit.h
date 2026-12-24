@@ -126,6 +126,10 @@ static int native_function_body_ok(LemVal fn, const NativeProgIndex *idx, uint64
       LemVal *a = instruction.v.en->args;
       if (!strcmp(op, "Instr.IntBin")) {
         if (!c99_scalar_width(a[2], pw) || c99_scalar_bin_op(a[1]) < 0) return 0;
+      } else if (!strcmp(op, "Instr.IntUn")) {
+        unsigned w = c99_scalar_width(a[2], pw);
+        if (strcmp(lem_sym_str(a[1].v.en->var_sym), "IntUnOp.Bswap") != 0 ||
+            (w != 16u && w != 32u && w != 64u)) return 0;
       } else if (!strcmp(op, "Instr.ICmp")) {
         if (!c99_scalar_width(a[2], pw) || c99_scalar_cmp_op(a[1]) < 0) return 0;
       } else if (!strcmp(op, "Instr.Conv")) {
@@ -591,22 +595,30 @@ LDRV_API void emit_native_instr(FILE *fp, LemVal instruction, uint32_t fn_sym,
         fputs(" = (", fp); native_operand(fp, a[3], utab, ucap); fputs(ops[bop], fp); native_operand(fp, a[4], utab, ucap);
         fprintf(fp, ") & 0x%lxULL;\n", (unsigned long)native_mask_u64(w));
       }
-    } else if ((bop == 8 || bop == 9) && native_lit_u64(a[4], &shv) && shv < (uint64_t)w) {
+    } else if (((bop == 8 || bop == 9) && native_lit_u64(a[4], &shv) && shv < (uint64_t)w) ||
+               ((bop == 10 || bop == 11) && native_lit_u64(a[4], &shv))) {
+      uint64_t eff = (bop >= 10) ? (shv % (uint64_t)w) : shv;
       native_reg(fp, a[0], utab, ucap);
-      if (bop == 8) {
+      if (bop == 8 || bop == 10) {
         if (w == 64u) {
-          fputs(" = ", fp); native_operand(fp, a[3], utab, ucap); fprintf(fp, " << %luu;\n", (unsigned long)shv);
+          fputs(" = ", fp); native_operand(fp, a[3], utab, ucap); fprintf(fp, " << %luu;\n", (unsigned long)eff);
         } else {
           fputs(" = (", fp); native_operand(fp, a[3], utab, ucap);
-          fprintf(fp, " << %luu) & 0x%lxULL;\n", (unsigned long)shv, (unsigned long)native_mask_u64(w));
+          fprintf(fp, " << %luu) & 0x%lxULL;\n", (unsigned long)eff, (unsigned long)native_mask_u64(w));
         }
       } else {
-        fputs(" = ", fp); native_operand(fp, a[3], utab, ucap); fprintf(fp, " >> %luu;\n", (unsigned long)shv);
+        fputs(" = ", fp); native_operand(fp, a[3], utab, ucap); fprintf(fp, " >> %luu;\n", (unsigned long)eff);
       }
     } else {
       native_reg(fp, a[0], utab, ucap); fprintf(fp, " = c99_native_bin(%du, %uu, ", bop, w);
       native_operand(fp, a[3], utab, ucap); fputs(", ", fp); native_operand(fp, a[4], utab, ucap); fputs(");\n", fp);
     }
+  } else if (!strcmp(op, "Instr.IntUn")) {
+    unsigned w = c99_scalar_width(a[2], pw);
+    native_reg(fp, a[0], utab, ucap);
+    fprintf(fp, " = c99_native_bswap(%uu, ", w);
+    native_operand(fp, a[3], utab, ucap);
+    fputs(");\n", fp);
   } else if (!strcmp(op, "Instr.ICmp")) {
     native_reg(fp, a[0], utab, ucap);
     fputs(" = (uint64_t)", fp);
@@ -986,6 +998,7 @@ LDRV_API void emit_native_function(FILE *fp, LemVal fn, const NativeProgIndex *i
   size_t rbn = 0;
   uint32_t sym_local = lem_intern_sym("Operand.Local");
   uint32_t sym_intbin = lem_intern_sym("Instr.IntBin");
+  uint32_t sym_intun = lem_intern_sym("Instr.IntUn");
   uint32_t sym_icmp = lem_intern_sym("Instr.ICmp");
   uint32_t sym_conv = lem_intern_sym("Instr.Conv");
   uint32_t sym_select = lem_intern_sym("Instr.Select");
@@ -1041,7 +1054,7 @@ LDRV_API void emit_native_function(FILE *fp, LemVal fn, const NativeProgIndex *i
       } else if (vs == sym_intbin || vs == sym_icmp) {
         native_count_op(utab, ucap, a[3], sym_local, bi);
         native_count_op(utab, ucap, a[4], sym_local, bi);
-      } else if (vs == sym_conv) {
+      } else if (vs == sym_conv || vs == sym_intun) {
         native_count_op(utab, ucap, a[3], sym_local, bi);
       } else if (vs == sym_select) {
         native_count_op(utab, ucap, a[2], sym_local, bi);
@@ -1136,7 +1149,7 @@ LDRV_API void emit_native_function(FILE *fp, LemVal fn, const NativeProgIndex *i
       if (vs == sym_intbin || vs == sym_icmp) {
         native_release_op(utab, ucap, a[3], sym_local, free_slots, &nfree);
         native_release_op(utab, ucap, a[4], sym_local, free_slots, &nfree);
-      } else if (vs == sym_conv) {
+      } else if (vs == sym_conv || vs == sym_intun) {
         native_release_op(utab, ucap, a[3], sym_local, free_slots, &nfree);
       } else if (vs == sym_select) {
         native_release_op(utab, ucap, a[2], sym_local, free_slots, &nfree);

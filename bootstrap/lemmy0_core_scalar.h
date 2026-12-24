@@ -25,6 +25,7 @@ static inline uint64_t c99_scalar_value(LemVal value) {
 
 #if defined(LEM_CORE_SHARDED) && !defined(LEM_CORE_SHARD_IMPL)
 extern uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y);
+extern uint64_t c99_native_bswap(uint64_t width, uint64_t x);
 #else
 C99_SHARD_FN uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, uint64_t y) {
   uint64_t value;
@@ -43,15 +44,46 @@ C99_SHARD_FN uint64_t c99_native_bin(unsigned op, uint64_t width, uint64_t x, ui
     if (y >= width) { fprintf(stderr, "STATUS: Stuck(int_arith_requires)\n"); exit(126); }
     value = op == 8 ? x << y : x >> y;
     break;
+  case 10: case 11: {
+    uint64_t sh = y % width;
+    value = op == 10 ? x << sh : x >> sh;
+    break;
+  }
   default: abort();
   }
   return value & c99_scalar_mask(width);
+}
+
+C99_SHARD_FN uint64_t c99_native_bswap(uint64_t width, uint64_t x) {
+  switch (width) {
+  case 16u:
+    return ((x & UINT64_C(0x00FF)) << 8u) | ((x & UINT64_C(0xFF00)) >> 8u);
+  case 32u:
+    return ((x & UINT64_C(0x000000FF)) << 24u) |
+           ((x & UINT64_C(0x0000FF00)) << 8u) |
+           ((x & UINT64_C(0x00FF0000)) >> 8u) |
+           ((x & UINT64_C(0xFF000000)) >> 24u);
+  case 64u:
+    return ((x & UINT64_C(0x00000000000000FF)) << 56u) |
+           ((x & UINT64_C(0x000000000000FF00)) << 40u) |
+           ((x & UINT64_C(0x0000000000FF0000)) << 24u) |
+           ((x & UINT64_C(0x00000000FF000000)) << 8u) |
+           ((x & UINT64_C(0x000000FF00000000)) >> 8u) |
+           ((x & UINT64_C(0x0000FF0000000000)) >> 24u) |
+           ((x & UINT64_C(0x00FF000000000000)) >> 40u) |
+           ((x & UINT64_C(0xFF00000000000000)) >> 56u);
+  default: abort();
+  }
 }
 #endif
 
 #ifndef LEM_PURE_NATIVE
 static inline LemVal c99_scalar_bin(unsigned op, uint64_t width, LemVal a, LemVal b) {
   return c99_bits(width, c99_native_bin(op, width, c99_scalar_value(a), c99_scalar_value(b)));
+}
+
+static inline LemVal c99_scalar_bswap(uint64_t width, LemVal a) {
+  return c99_bits(width, c99_native_bswap(width, c99_scalar_value(a)));
 }
 #endif
 
