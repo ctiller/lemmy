@@ -1,8 +1,2842 @@
 ; Shared UTF-8 lexer, anchor stripper, §2.1 line continuation filter,
 ; anchored note collector, GFM heading slugifier, and balanced delimiter reader.
-; Authored strictly in Bootstrap-Lemmy (zero user form declarations).
+; Includes formally-verified low-level SWAR byte-slice and raw-list lexing kernels
+; with exact Bootstrap-Lemmy *_spec companions (zero user form declarations).
 
+; ============================================================================
+; 0. Formally-Verified Low-Level SWAR & Raw-Slice Lexing Kernels
+; ============================================================================
+
+; 0a. Pure 62-bit packed token descriptor field unpackers
+fn @lex_low8(%x : i64) → ret(%out : i64) / {} {
+entry:
+  %out = and i64 %x, 255
+  ret(%out)
+}
+
+def lex_low8_spec(x : Nat) → Nat {
+  x mod 256
+}
+
+fn @lex_mid27(%x : i64) → ret(%out : i64) / {} {
+entry:
+  %s = lshr i64 %x, 8
+  %out = and i64 %s, 134217727
+  ret(%out)
+}
+
+def lex_mid27_spec(x : Nat) → Nat {
+  (x / 256) mod 134217728
+}
+
+fn @lex_hi27(%x : i64) → ret(%out : i64) / {} {
+entry:
+  %s = lshr i64 %x, 35
+  %out = and i64 %s, 134217727
+  ret(%out)
+}
+
+def lex_hi27_spec(x : Nat) → Nat {
+  (x / 34359738368) mod 134217728
+}
+
+; 0b. Verified 8-byte SWAR UTF-8 String byte-slice kernels (String.withRawBytes)
+
+; Scan for first '\n' (0x0A) at or after %pos using 8-byte Mycroft SWAR.
+fn @lex_scan_not_nl_raw(%p : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), chk8
+chk8:
+  %has_min8 = icmp uge iptr %n, 8
+  br %has_min8, prep8, tail(%pos)
+prep8:
+  %lim8 = sub iptr %n, 8
+  jmp loop8(%pos)
+loop8(%k : iptr):
+  %ok8 = icmp ule iptr %k, %lim8
+  br %ok8, step8, tail(%k)
+step8:
+  %q = ptradd %p, %k
+  %w = load i64, %q, align 1 using %s by Readable.from_bytes
+  %x = xor i64 %w, 0x0A0A0A0A0A0A0A0A
+  %t1 = sub i64 %x, 0x0101010101010101
+  %nx = xor i64 %x, 0xFFFFFFFFFFFFFFFF
+  %t2 = and i64 %t1, %nx
+  %m = and i64 %t2, 0x8080808080808080
+  %hit = icmp ne i64 %m, 0
+  br %hit, found8(%m), next8
+next8:
+  %k8 = add iptr %k, 8
+  jmp loop8(%k8)
+found8(%fm : i64):
+  %lsb = sub i64 0, %fm
+  %iso = and i64 %fm, %lsb
+  %dm = sub i64 %iso, 128
+  %tm = and i64 %dm, 0x0101010101010101
+  %pm = mul i64 %tm, 0x0101010101010101
+  %off = lshr i64 %pm, 56
+  %res8 = add iptr %k, %off
+  jmp done(%res8)
+tail(%j : iptr):
+  %lt = icmp ult iptr %j, %n
+  br %lt, tstep, done(%j)
+tstep:
+  %qt = ptradd %p, %j
+  %b = load i8, %qt, align 1 using %s by Readable.from_bytes
+  %is_nl = icmp eq i8 %b, 10
+  br %is_nl, done(%j), tnext
+tnext:
+  %j1 = add iptr %j, 1
+  jmp tail(%j1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_not_nl_raw_spec(s : String, pos : Nat) → Nat {
+  let n = String.length(s)
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ s[k] ≠ 10 { k += 1 } else { return k }
+  }
+  k
+}
+
+; Scan horizontal whitespace (' '=32, '\t'=9, '\r'=13) using 8-byte carry-free SWAR.
+fn @lex_scan_hws_raw(%p : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), chk8
+chk8:
+  %has_min8 = icmp uge iptr %n, 8
+  br %has_min8, prep8, tail(%pos)
+prep8:
+  %lim8 = sub iptr %n, 8
+  jmp loop8(%pos)
+loop8(%k : iptr):
+  %ok8 = icmp ule iptr %k, %lim8
+  br %ok8, step8, tail(%k)
+step8:
+  %q = ptradd %p, %k
+  %w = load i64, %q, align 1 using %s by Readable.from_bytes
+  %all_sp = icmp eq i64 %w, 0x2020202020202020
+  br %all_sp, next8, chk_mix
+chk_mix:
+  %x0 = xor i64 %w, 0x2020202020202020
+  %l0 = and i64 %x0, 0x7F7F7F7F7F7F7F7F
+  %a0 = add i64 %l0, 0x7F7F7F7F7F7F7F7F
+  %o0 = or i64 %a0, %x0
+  %e0 = xor i64 %o0, 0xFFFFFFFFFFFFFFFF
+
+  %x1 = xor i64 %w, 0x0909090909090909
+  %l1 = and i64 %x1, 0x7F7F7F7F7F7F7F7F
+  %a1 = add i64 %l1, 0x7F7F7F7F7F7F7F7F
+  %o1 = or i64 %a1, %x1
+  %e1 = xor i64 %o1, 0xFFFFFFFFFFFFFFFF
+
+  %x2 = xor i64 %w, 0x0D0D0D0D0D0D0D0D
+  %l2 = and i64 %x2, 0x7F7F7F7F7F7F7F7F
+  %a2 = add i64 %l2, 0x7F7F7F7F7F7F7F7F
+  %o2 = or i64 %a2, %x2
+  %e2 = xor i64 %o2, 0xFFFFFFFFFFFFFFFF
+
+  %ok01 = or i64 %e0, %e1
+  %ok_all = or i64 %ok01, %e2
+  %bad0 = xor i64 %ok_all, 0xFFFFFFFFFFFFFFFF
+  %bad = and i64 %bad0, 0x8080808080808080
+  %hit = icmp ne i64 %bad, 0
+  br %hit, found8(%bad), next8
+next8:
+  %k8 = add iptr %k, 8
+  jmp loop8(%k8)
+found8(%fm : i64):
+  %lsb = sub i64 0, %fm
+  %iso = and i64 %fm, %lsb
+  %dm = sub i64 %iso, 128
+  %tm = and i64 %dm, 0x0101010101010101
+  %pm = mul i64 %tm, 0x0101010101010101
+  %off = lshr i64 %pm, 56
+  %res8 = add iptr %k, %off
+  jmp done(%res8)
+tail(%j : iptr):
+  %lt = icmp ult iptr %j, %n
+  br %lt, tstep, done(%j)
+tstep:
+  %qt = ptradd %p, %j
+  %b = load i8, %qt, align 1 using %s by Readable.from_bytes
+  %is_sp = icmp eq i8 %b, 32
+  %is_tb = icmp eq i8 %b, 9
+  %is_cr = icmp eq i8 %b, 13
+  %h0 = or i1 %is_sp, %is_tb
+  %h1 = or i1 %h0, %is_cr
+  br %h1, tnext, done(%j)
+tnext:
+  %j1 = add iptr %j, 1
+  jmp tail(%j1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_hws_raw_spec(s : String, pos : Nat) → Nat {
+  let n = String.length(s)
+  var k = pos
+  for _ in pos .. n {
+    if k < n {
+      let c = s[k]
+      if c == 32 ∨ c == 9 ∨ c == 13 { k += 1 } else { return k }
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+; Scan 2-byte Greek UTF-8 identifier char starting at %kg: returns 2 if valid Greek, else 0.
+fn @lex_ident_greek_one_raw(%p : ptr, %n : iptr, %kg : iptr, %gb0 : i8)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%step : iptr) / {}
+{
+entry:
+  %kg1_t = add iptr %kg, 1
+  jmp greek_chk(%kg1_t)
+greek_chk(%kg1 : iptr):
+  %has2 = icmp ult iptr %kg1, %n
+  br %has2, greek_b1, ret_no
+greek_b1:
+  %qg1 = ptradd %p, %kg1
+  %gb1 = load i8, %qg1, align 1 using %s by Readable.from_bytes
+  %is206 = icmp eq i8 %gb0, 206
+  br %is206, grk206, grk207_chk
+grk206:
+  %g1_lo = icmp uge i8 %gb1, 145
+  br %g1_lo, grk206_hi, ret_no
+grk206_hi:
+  %g1_hi = icmp ule i8 %gb1, 191
+  br %g1_hi, ret_yes, ret_no
+grk207_chk:
+  %is207 = icmp eq i8 %gb0, 207
+  br %is207, grk207, ret_no
+grk207:
+  %g2_lo = icmp uge i8 %gb1, 128
+  br %g2_lo, grk207_hi, ret_no
+grk207_hi:
+  %g2_hi = icmp ule i8 %gb1, 137
+  br %g2_hi, ret_yes, ret_no
+ret_yes:
+  ret(2)
+ret_no:
+  ret(0)
+}
+
+; SWAR + tail loop for identifier continuation (separated so fast1/fast2 keep tiny Farkas bounds).
+fn @lex_scan_ident_swar_raw(%p : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : iptr) / {}
+{
+entry:
+  jmp chk_loop8(%pos)
+chk_loop8(%k0 : iptr):
+  %has_min8 = icmp uge iptr %n, 8
+  br %has_min8, prep8(%k0), tail(%k0)
+prep8(%kp : iptr):
+  %lim8 = sub iptr %n, 8
+  jmp loop8(%kp)
+loop8(%k : iptr):
+  %ok8 = icmp ule iptr %k, %lim8
+  br %ok8, step8, tail(%k)
+step8:
+  %q = ptradd %p, %k
+  %w = load i64, %q, align 1 using %s by Readable.from_bytes
+  %a = and i64 %w, 0x7F7F7F7F7F7F7F7F
+  %al = or i64 %a, 0x2020202020202020
+  %al_lo = add i64 %al, 0x1F1F1F1F1F1F1F1F
+  %al_hi0 = add i64 %al, 0x0505050505050505
+  %al_hi = xor i64 %al_hi0, 0xFFFFFFFFFFFFFFFF
+  %is_al = and i64 %al_lo, %al_hi
+  %dg_lo = add i64 %a, 0x5050505050505050
+  %dg_hi0 = add i64 %a, 0x4646464646464646
+  %dg_hi = xor i64 %dg_hi0, 0xFFFFFFFFFFFFFFFF
+  %is_dg = and i64 %dg_lo, %dg_hi
+  %us_lo = add i64 %a, 0x2121212121212121
+  %us_hi0 = add i64 %a, 0x2020202020202020
+  %us_hi = xor i64 %us_hi0, 0xFFFFFFFFFFFFFFFF
+  %is_us = and i64 %us_lo, %us_hi
+  %sq_lo = add i64 %a, 0x5959595959595959
+  %sq_hi0 = add i64 %a, 0x5858585858585858
+  %sq_hi = xor i64 %sq_hi0, 0xFFFFFFFFFFFFFFFF
+  %is_sq = and i64 %sq_lo, %sq_hi
+  %v0 = or i64 %is_al, %is_dg
+  %v1 = or i64 %is_us, %is_sq
+  %v2 = or i64 %v0, %v1
+  %nw = xor i64 %w, 0xFFFFFFFFFFFFFFFF
+  %v3 = and i64 %v2, %nw
+  %bad0 = xor i64 %v3, 0xFFFFFFFFFFFFFFFF
+  %bad = and i64 %bad0, 0x8080808080808080
+  %hit = icmp ne i64 %bad, 0
+  br %hit, found8, next8
+next8:
+  %k8 = add iptr %k, 8
+  jmp loop8(%k8)
+found8:
+  %lsb = sub i64 0, %bad
+  %iso = and i64 %bad, %lsb
+  %dm = sub i64 %iso, 128
+  %tm = and i64 %dm, 0x0101010101010101
+  %pm = mul i64 %tm, 0x0101010101010101
+  %off = lshr i64 %pm, 56
+  %kh = add iptr %k, %off
+  jmp tail(%kh)
+tail(%j : iptr):
+  %lt = icmp ult iptr %j, %n
+  br %lt, tstep, done(%j)
+tstep:
+  %qt = ptradd %p, %j
+  %b = load i8, %qt, align 1 using %s by Readable.from_bytes
+  %bu = zext i8 %b to i64
+  %bl = or i64 %bu, 32
+  %bl_d = sub i64 %bl, 97
+  %is_a = icmp ult i64 %bl_d, 26
+  br %is_a, tnext, t_chk_dg
+t_chk_dg:
+  %dg_d = sub i64 %bu, 48
+  %is_d = icmp ult i64 %dg_d, 10
+  br %is_d, tnext, t_chk_us
+t_chk_us:
+  %is_u = icmp eq i64 %bu, 95
+  br %is_u, tnext, t_chk_sq
+t_chk_sq:
+  %is_q = icmp eq i64 %bu, 39
+  br %is_q, tnext, chk_hi
+tnext:
+  %j1 = add iptr %j, 1
+  jmp tail(%j1)
+chk_hi:
+  %is_hi2 = icmp uge i8 %b, 128
+  br %is_hi2, chk_greek, done(%j)
+chk_greek:
+  %gstep = call @lex_ident_greek_one_raw(%p, %n, %j, %b) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %gok = icmp eq iptr %gstep, 2
+  br %gok, greek_adv, done(%j)
+greek_adv:
+  %kga2 = add iptr %j, 2
+  jmp chk_loop8(%kga2)
+done(%out : iptr):
+  ret(%out)
+}
+
+; Scan identifier continuation ([a-zA-Z0-9_'] + 2-byte Greek UTF-8) via 8-byte carry-free SWAR.
+fn @lex_scan_ident_cont_raw(%p : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), fast1
+fast1:
+  %qf0 = ptradd %p, %pos
+  %bf0 = load i8, %qf0, align 1 using %s by Readable.from_bytes
+  %bfu = zext i8 %bf0 to i64
+  %bfl = or i64 %bfu, 32
+  %bfd = sub i64 %bfl, 97
+  %f_al = icmp ult i64 %bfd, 26
+  br %f_al, fast1_adv(%pos), fast1_chk_dg
+fast1_chk_dg:
+  %f_dd = sub i64 %bfu, 48
+  %f_dg = icmp ult i64 %f_dd, 10
+  br %f_dg, fast1_adv(%pos), fast1_chk_us
+fast1_chk_us:
+  %f_us = icmp eq i64 %bfu, 95
+  br %f_us, fast1_adv(%pos), fast1_chk_sq
+fast1_chk_sq:
+  %f_sq = icmp eq i64 %bfu, 39
+  br %f_sq, fast1_adv(%pos), fast1_hi
+fast1_hi:
+  %f_hi = icmp uge i8 %bf0, 128
+  br %f_hi, fast1_grk, done(%pos)
+fast1_grk:
+  %g1 = call @lex_ident_greek_one_raw(%p, %n, %pos, %bf0) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %g1ok = icmp eq iptr %g1, 2
+  br %g1ok, fast1_grk_go, done(%pos)
+fast1_grk_go:
+  %pos_g1 = add iptr %pos, 2
+  %r_g1 = call @lex_scan_ident_swar_raw(%p, %n, %pos_g1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_g1)
+fast1_adv(%p0 : iptr):
+  %pos1 = add iptr %p0, 1
+  jmp fast2_chk(%pos1)
+fast2_chk(%p1_in : iptr):
+  %lt1 = icmp ult iptr %p1_in, %n
+  br %lt1, fast2, done(%p1_in)
+fast2:
+  %qf1 = ptradd %p, %p1_in
+  %bf1 = load i8, %qf1, align 1 using %s by Readable.from_bytes
+  %bf1u = zext i8 %bf1 to i64
+  %bf1l = or i64 %bf1u, 32
+  %bf1d = sub i64 %bf1l, 97
+  %f2_al = icmp ult i64 %bf1d, 26
+  br %f2_al, fast2_adv(%p1_in), fast2_chk_dg
+fast2_chk_dg:
+  %f2_dd = sub i64 %bf1u, 48
+  %f2_dg = icmp ult i64 %f2_dd, 10
+  br %f2_dg, fast2_adv(%p1_in), fast2_chk_us
+fast2_chk_us:
+  %f2_us = icmp eq i64 %bf1u, 95
+  br %f2_us, fast2_adv(%p1_in), fast2_chk_sq
+fast2_chk_sq:
+  %f2_sq = icmp eq i64 %bf1u, 39
+  br %f2_sq, fast2_adv(%p1_in), fast2_hi
+fast2_hi:
+  %f2_hi = icmp uge i8 %bf1, 128
+  br %f2_hi, fast2_grk, done(%p1_in)
+fast2_grk:
+  %g2 = call @lex_ident_greek_one_raw(%p, %n, %p1_in, %bf1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %g2ok = icmp eq iptr %g2, 2
+  br %g2ok, fast2_grk_go, done(%p1_in)
+fast2_grk_go:
+  %pos_g2 = add iptr %p1_in, 2
+  %r_g2 = call @lex_scan_ident_swar_raw(%p, %n, %pos_g2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_g2)
+fast2_adv(%p1_ok : iptr):
+  %pos2 = add iptr %p1_ok, 1
+  %r_sw = call @lex_scan_ident_swar_raw(%p, %n, %pos2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_sw)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_ident_cont_raw_spec(s : String, pos : Nat) → Nat {
+  let n = String.length(s)
+  var k = pos
+  for _ in pos .. n {
+    if k ≥ n { return k }
+    let c = s[k]
+    if (97 ≤ c ∧ c ≤ 122) ∨ (65 ≤ c ∧ c ≤ 90) ∨ (48 ≤ c ∧ c ≤ 57) ∨ c == 95 ∨ c == 39 {
+      k += 1
+    } else if c ≥ 128 ∧ k + 1 < n ∧
+              ((c == 206 ∧ 145 ≤ s[k + 1] ∧ s[k + 1] ≤ 191) ∨
+               (c == 207 ∧ 128 ≤ s[k + 1] ∧ s[k + 1] ≤ 137)) {
+      k += 2
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+; Scan string literal body via 8-byte SWAR for '"'(34 -> 0), '\'(92 -> 1), '\n'(10)/EOF(-> 2).
+; Returns (stop_pos << 2) | reason.
+fn @lex_scan_str_raw(%p : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, pack_res(%n, 2), chk8
+chk8:
+  %has_min8 = icmp uge iptr %n, 8
+  br %has_min8, prep8, tail(%pos)
+prep8:
+  %lim8 = sub iptr %n, 8
+  jmp loop8(%pos)
+loop8(%k : iptr):
+  %ok8 = icmp ule iptr %k, %lim8
+  br %ok8, step8, tail(%k)
+step8:
+  %q = ptradd %p, %k
+  %w = load i64, %q, align 1 using %s by Readable.from_bytes
+  %x0 = xor i64 %w, 0x2222222222222222
+  %s0 = sub i64 %x0, 0x0101010101010101
+  %n0 = xor i64 %x0, 0xFFFFFFFFFFFFFFFF
+  %m0 = and i64 %s0, %n0
+  %x1 = xor i64 %w, 0x5C5C5C5C5C5C5C5C
+  %s1 = sub i64 %x1, 0x0101010101010101
+  %n1 = xor i64 %x1, 0xFFFFFFFFFFFFFFFF
+  %m1 = and i64 %s1, %n1
+  %x2 = xor i64 %w, 0x0A0A0A0A0A0A0A0A
+  %s2 = sub i64 %x2, 0x0101010101010101
+  %n2 = xor i64 %x2, 0xFFFFFFFFFFFFFFFF
+  %m2 = and i64 %s2, %n2
+  %m01 = or i64 %m0, %m1
+  %m012 = or i64 %m01, %m2
+  %m = and i64 %m012, 0x8080808080808080
+  %hit = icmp ne i64 %m, 0
+  br %hit, found8, next8
+next8:
+  %k8 = add iptr %k, 8
+  jmp loop8(%k8)
+found8:
+  %lsb = sub i64 0, %m
+  %iso = and i64 %m, %lsb
+  %dm = sub i64 %iso, 128
+  %tm = and i64 %dm, 0x0101010101010101
+  %pm = mul i64 %tm, 0x0101010101010101
+  %off = lshr i64 %pm, 56
+  %kh = add iptr %k, %off
+  jmp tail(%kh)
+tail(%j : iptr):
+  %lt = icmp ult iptr %j, %n
+  br %lt, tstep, pack_res(%j, 2)
+tstep:
+  %qt = ptradd %p, %j
+  %b = load i8, %qt, align 1 using %s by Readable.from_bytes
+  %is_q2 = icmp eq i8 %b, 34
+  br %is_q2, pack_res(%j, 0), chk_bs2
+chk_bs2:
+  %is_b2 = icmp eq i8 %b, 92
+  br %is_b2, pack_res(%j, 1), chk_nl
+chk_nl:
+  %is_nl = icmp eq i8 %b, 10
+  br %is_nl, pack_res(%j, 2), tnext
+tnext:
+  %j1 = add iptr %j, 1
+  jmp tail(%j1)
+pack_res(%rp : iptr, %rc : iptr):
+  %sh = shl iptr %rp, 2
+  %out = or iptr %sh, %rc
+  ret(%out)
+}
+
+def lex_scan_str_raw_spec(s : String, pos : Nat) → Nat {
+  let n = String.length(s)
+  if pos ≥ n { return n * 4 + 2 }
+  var k = pos
+  for _ in pos .. n {
+    if k ≥ n { return k * 4 + 2 }
+    let b = s[k]
+    if b == 34 { return k * 4 }
+    if b == 92 { return k * 4 + 1 }
+    if b == 10 { return k * 4 + 2 }
+    k += 1
+  }
+  k * 4 + 2
+}
+
+; Scan optional "\!" escape after ";" / ";!" / " " prefix inside note header.
+fn @lex_note_esc_raw(%p : ptr, %n : iptr, %lim : iptr, %p2 : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%pfin : iptr) / {}
+{
+entry:
+  %lim_ok = icmp ule iptr %lim, %n
+  br %lim_ok, chk0, ret_keep
+chk0:
+  %p2_lt = icmp ult iptr %p2, %lim
+  br %p2_lt, ld0, ret_keep
+ld0:
+  %qe0 = ptradd %p, %p2
+  %be0 = load i8, %qe0, align 1 using %s by Readable.from_bytes
+  %is_bs = icmp eq i8 %be0, 92
+  br %is_bs, adv1, ret_keep
+adv1:
+  %pe1 = add iptr %p2, 1
+  jmp chk1(%pe1)
+chk1(%pe1_c : iptr):
+  %pe1_lt = icmp ult iptr %pe1_c, %lim
+  br %pe1_lt, ld1, ret_keep
+ld1:
+  %qe1 = ptradd %p, %pe1_c
+  %be1 = load i8, %qe1, align 1 using %s by Readable.from_bytes
+  %is_ex = icmp eq i8 %be1, 33
+  br %is_ex, ret_adv, ret_keep
+ret_adv:
+  ret(%pe1_c)
+ret_keep:
+  ret(%p2)
+}
+
+; Note header parser on String slice: returns ((body_start - semi_idx) << 1) | is_due
+fn @lex_note_hdr_raw(%p : ptr, %n : iptr, %semi : iptr, %end_idx : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %lim_c = icmp ugt iptr %end_idx, %n
+  br %lim_c, use_n, use_end
+use_n:
+  jmp body(%n)
+use_end:
+  jmp body(%end_idx)
+body(%lim : iptr):
+  %lim_ok = icmp ule iptr %lim, %n
+  br %lim_ok, body_ok, ret_zero
+ret_zero:
+  ret(0)
+body_ok:
+  %p0 = add iptr %semi, 1
+  %has0 = icmp ult iptr %p0, %lim
+  br %has0, chk_bang, finish(%p0, 0)
+chk_bang:
+  %q0 = ptradd %p, %p0
+  %b0 = load i8, %q0, align 1 using %s by Readable.from_bytes
+  %is_bang = icmp eq i8 %b0, 33
+  br %is_bang, bang_yes, bang_no
+bang_yes:
+  %p1_t = add iptr %p0, 1
+  jmp chk_bang_done(%p1_t, 1)
+bang_no:
+  jmp chk_bang_done(%p0, 0)
+chk_bang_done(%p1 : iptr, %due : i64):
+  %has1 = icmp ult iptr %p1, %lim
+  br %has1, chk_sp, finish(%p1, %due)
+chk_sp:
+  %qs = ptradd %p, %p1
+  %bs = load i8, %qs, align 1 using %s by Readable.from_bytes
+  %is_sp = icmp eq i8 %bs, 32
+  br %is_sp, sp_yes, sp_no
+sp_yes:
+  %ps1_t = add iptr %p1, 1
+  jmp chk_sp_done(%ps1_t)
+sp_no:
+  jmp chk_sp_done(%p1)
+chk_sp_done(%p2 : iptr):
+  %is_cur = icmp eq i64 %due, 0
+  br %is_cur, do_esc, finish(%p2, %due)
+do_esc:
+  %pf = call @lex_note_esc_raw(%p, %n, %lim, %p2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  jmp finish(%pf, %due)
+finish(%pfin : iptr, %dfin : i64):
+  %diff = sub iptr %pfin, %semi
+  %sh = shl i64 %diff, 1
+  %out = or i64 %sh, %dfin
+  ret(%out)
+}
+
+def lex_note_hdr_raw_spec(s : String, semi : Nat, end_idx : Nat) → Nat {
+  let n = String.length(s)
+  let lim = if end_idx > n then n else end_idx
+  var p = semi + 1
+  var due : Nat = 0
+  if p < lim ∧ s[p] == 33 {
+    due = 1
+    p += 1
+  }
+  if p < lim ∧ s[p] == 32 {
+    p += 1
+  }
+  if due == 0 ∧ p + 2 ≤ lim ∧ s[p] == 92 ∧ s[p + 1] == 33 {
+    p += 1
+  }
+  (p - semi) * 2 + due
+}
+
+; Pack variable-length token into 62-bit i64: (tok_len << 35) | ws_sh | tag (inline tags 148..251).
+fn @lex_pack_var_raw(%ws_sh : i64, %vtag : i64, %vlen : iptr)
+  → ret(%out : i64) / {}
+{
+entry:
+  %rv_is14 = icmp eq i64 %vtag, 14
+  br %rv_is14, rv_chk_id, rv_chk_str
+rv_chk_id:
+  %rv_id_hi = icmp uge iptr %vlen, 2
+  br %rv_id_hi, rv_chk_id2, rv_pack_var
+rv_chk_id2:
+  %rv_id_lo = icmp ult iptr %vlen, 66
+  br %rv_id_lo, rv_id_inl, rv_pack_var
+rv_id_inl:
+  %rv_id_t = add i64 %vlen, 146
+  %fr_id = or i64 %ws_sh, %rv_id_t
+  ret(%fr_id)
+rv_chk_str:
+  %rv_is85 = icmp eq i64 %vtag, 85
+  br %rv_is85, rv_chk_st2, rv_chk_int
+rv_chk_st2:
+  %rv_st_hi = icmp uge iptr %vlen, 2
+  br %rv_st_hi, rv_chk_st2b, rv_pack_var
+rv_chk_st2b:
+  %rv_st_lo = icmp ult iptr %vlen, 32
+  br %rv_st_lo, rv_st_inl, rv_pack_var
+rv_st_inl:
+  %rv_st_t = add i64 %vlen, 210
+  %fr_st = or i64 %ws_sh, %rv_st_t
+  ret(%fr_st)
+rv_chk_int:
+  %rv_is83 = icmp eq i64 %vtag, 83
+  br %rv_is83, rv_chk_in2, rv_pack_var
+rv_chk_in2:
+  %rv_in_hi = icmp uge iptr %vlen, 2
+  br %rv_in_hi, rv_chk_in2b, rv_pack_var
+rv_chk_in2b:
+  %rv_in_lo = icmp ult iptr %vlen, 12
+  br %rv_in_lo, rv_in_inl, rv_pack_var
+rv_in_inl:
+  %rv_in_t = add i64 %vlen, 240
+  %fr_in = or i64 %ws_sh, %rv_in_t
+  ret(%fr_in)
+rv_pack_var:
+  %vl_big = icmp uge iptr %vlen, 134217728
+  br %vl_big, ret_fb, ret_var_ok
+ret_var_ok:
+  %vl_sh = shl i64 %vlen, 35
+  %vr0 = or i64 %vl_sh, %ws_sh
+  %vr = or i64 %vr0, %vtag
+  ret(%vr)
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+}
+
+; Keyword classifier for lengths 2..4 (returns keyword tag 33..72 or 14 for generic ident).
+fn @lex_kw_2_4_raw(%p : ptr, %n : iptr, %dts : iptr, %id_len : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%tag : i64) / {}
+{
+entry:
+  %is2 = icmp eq iptr %id_len, 2
+  br %is2, kw_2, chk3
+chk3:
+  %is3 = icmp eq iptr %id_len, 3
+  br %is3, kw_3, kw_4
+kw_2:
+  %hm2 = icmp uge iptr %n, 2
+  br %hm2, prep2, ret_id
+prep2:
+  %lim2 = sub iptr %n, 2
+  %ok2 = icmp ule iptr %dts, %lim2
+  br %ok2, kw_2_ld, ret_id
+kw_2_ld:
+  %qp2_0 = ptradd %p, %dts
+  %w2_raw = load i16, %qp2_0, align 1 using %s by Readable.from_bytes
+  %w2 = zext i16 %w2_raw to i64
+  %kw2_bst_e0 = icmp eq i64 %w2, 28532
+  br %kw2_bst_e0, ret_tag(62), kw2_bst_ne0
+kw2_bst_ne0:
+  %kw2_bst_l0 = icmp ult i64 %w2, 28532
+  br %kw2_bst_l0, kw2_bst_lo0, kw2_bst_hi0
+kw2_bst_lo0:
+  %kw2_bst_e1 = icmp eq i64 %w2, 28265
+  br %kw2_bst_e1, ret_tag(67), kw2_bst_ne1
+kw2_bst_ne1:
+  %kw2_bst_l1 = icmp ult i64 %w2, 28265
+  br %kw2_bst_l1, kw2_bst_lo1, kw2_bst_hi1
+kw2_bst_lo1:
+  %kw2_bst_c2 = icmp eq i64 %w2, 26217
+  br %kw2_bst_c2, ret_tag(33), ret_id
+kw2_bst_hi1:
+  %kw2_bst_c3 = icmp eq i64 %w2, 28271
+  br %kw2_bst_c3, ret_tag(63), ret_id
+kw2_bst_hi0:
+  %kw2_bst_c4a = icmp eq i64 %w2, 29537
+  br %kw2_bst_c4a, ret_tag(60), kw2_bst_n4
+kw2_bst_n4:
+  %kw2_bst_c4b = icmp eq i64 %w2, 31074
+  br %kw2_bst_c4b, ret_tag(61), ret_id
+
+kw_3:
+  %hm3 = icmp uge iptr %n, 3
+  br %hm3, prep3, ret_id
+prep3:
+  %lim3 = sub iptr %n, 3
+  %ok3 = icmp ule iptr %dts, %lim3
+  br %ok3, kw_3_ld, ret_id
+kw_3_ld:
+  %qp3_0 = ptradd %p, %dts
+  %w3_lo0 = load i16, %qp3_0, align 1 using %s by Readable.from_bytes
+  %w3_lo = zext i16 %w3_lo0 to i64
+  %d3_2 = add iptr %dts, 2
+  jmp kw3_hi(%d3_2, %w3_lo)
+kw3_hi(%idx3 : iptr, %lo3 : i64):
+  %lt3 = icmp ult iptr %idx3, %n
+  br %lt3, kw3_ld_hi, ret_id
+kw3_ld_hi:
+  %qp3_2 = ptradd %p, %idx3
+  %w3_hi0 = load i8, %qp3_2, align 1 using %s by Readable.from_bytes
+  %w3_hi1 = zext i8 %w3_hi0 to i64
+  %w3_hi = shl i64 %w3_hi1, 16
+  %w3 = or i64 %lo3, %w3_hi
+  %kw3_bst_e0 = icmp eq i64 %w3, 7496054
+  br %kw3_bst_e0, ret_tag(35), kw3_bst_ne0
+kw3_bst_ne0:
+  %kw3_bst_l0 = icmp ult i64 %w3, 7496054
+  br %kw3_bst_l0, kw3_bst_lo0, kw3_bst_hi0
+kw3_bst_lo0:
+  %kw3_bst_e1 = icmp eq i64 %w3, 7169394
+  br %kw3_bst_e1, ret_tag(69), kw3_bst_ne1
+kw3_bst_ne1:
+  %kw3_bst_l1 = icmp ult i64 %w3, 7169394
+  br %kw3_bst_l1, kw3_bst_lo1, kw3_bst_hi1
+kw3_bst_lo1:
+  %kw3_bst_e2 = icmp eq i64 %w3, 6710628
+  br %kw3_bst_e2, ret_tag(36), kw3_bst_ne2
+kw3_bst_ne2:
+  %kw3_bst_l2 = icmp ult i64 %w3, 6710628
+  br %kw3_bst_l2, kw3_bst_lo2, kw3_bst_hi2
+kw3_bst_lo2:
+  %kw3_bst_c3 = icmp eq i64 %w3, 6582125
+  br %kw3_bst_c3, ret_tag(68), ret_id
+kw3_bst_hi2:
+  %kw3_bst_c4 = icmp eq i64 %w3, 6714722
+  br %kw3_bst_c4, ret_tag(45), ret_id
+kw3_bst_hi1:
+  %kw3_bst_e5 = icmp eq i64 %w3, 7239014
+  br %kw3_bst_e5, ret_tag(39), kw3_bst_ne5
+kw3_bst_ne5:
+  %kw3_bst_l5 = icmp ult i64 %w3, 7239014
+  br %kw3_bst_l5, kw3_bst_lo5, kw3_bst_hi5
+kw3_bst_lo5:
+  %kw3_bst_c6 = icmp eq i64 %w3, 7235948
+  br %kw3_bst_c6, ret_tag(64), ret_id
+kw3_bst_hi5:
+  %kw3_bst_c7 = icmp eq i64 %w3, 7364941
+  br %kw3_bst_c7, ret_tag(42), ret_id
+kw3_bst_hi0:
+  %kw3_bst_e8 = icmp eq i64 %w3, 7628140
+  br %kw3_bst_e8, ret_tag(34), kw3_bst_ne8
+kw3_bst_ne8:
+  %kw3_bst_l8 = icmp ult i64 %w3, 7628140
+  br %kw3_bst_l8, kw3_bst_lo8, kw3_bst_hi8
+kw3_bst_lo8:
+  %kw3_bst_e9 = icmp eq i64 %w3, 7627086
+  br %kw3_bst_e9, ret_tag(40), kw3_bst_ne9
+kw3_bst_ne9:
+  %kw3_bst_l9 = icmp ult i64 %w3, 7627086
+  br %kw3_bst_l9, kw3_bst_lo9, kw3_bst_hi9
+kw3_bst_lo9:
+  %kw3_bst_c10 = icmp eq i64 %w3, 7499622
+  br %kw3_bst_c10, ret_tag(37), ret_id
+kw3_bst_hi9:
+  %kw3_bst_c11 = icmp eq i64 %w3, 7628115
+  br %kw3_bst_c11, ret_tag(43), ret_id
+kw3_bst_hi8:
+  %kw3_bst_e12 = icmp eq i64 %w3, 7632237
+  br %kw3_bst_e12, ret_tag(38), kw3_bst_ne12
+kw3_bst_ne12:
+  %kw3_bst_l12 = icmp ult i64 %w3, 7632237
+  br %kw3_bst_l12, kw3_bst_lo12, kw3_bst_hi12
+kw3_bst_lo12:
+  %kw3_bst_c13 = icmp eq i64 %w3, 7630409
+  br %kw3_bst_c13, ret_tag(41), ret_id
+kw3_bst_hi12:
+  %kw3_bst_c14 = icmp eq i64 %w3, 7894115
+  br %kw3_bst_c14, ret_tag(44), ret_id
+
+kw_4:
+  %hm4 = icmp uge iptr %n, 4
+  br %hm4, prep4, ret_id
+prep4:
+  %lim4 = sub iptr %n, 4
+  %ok4 = icmp ule iptr %dts, %lim4
+  br %ok4, kw_4_ld, ret_id
+kw_4_ld:
+  %qp4_0 = ptradd %p, %dts
+  %w4_raw = load i32, %qp4_0, align 1 using %s by Readable.from_bytes
+  %w4 = zext i32 %w4_raw to i64
+  %kw4_bst_e0 = icmp eq i64 %w4, 1819242306
+  br %kw4_bst_e0, ret_tag(51), kw4_bst_ne0
+kw4_bst_ne0:
+  %kw4_bst_l0 = icmp ult i64 %w4, 1819242306
+  br %kw4_bst_l0, kw4_bst_lo0, kw4_bst_hi0
+kw4_bst_lo0:
+  %kw4_bst_e1 = icmp eq i64 %w4, 1702063205
+  br %kw4_bst_e1, ret_tag(65), kw4_bst_ne1
+kw4_bst_ne1:
+  %kw4_bst_l1 = icmp ult i64 %w4, 1702063205
+  br %kw4_bst_l1, kw4_bst_lo1, kw4_bst_hi1
+kw4_bst_lo1:
+  %kw4_bst_e2 = icmp eq i64 %w4, 1701736302
+  br %kw4_bst_e2, ret_tag(47), kw4_bst_ne2
+kw4_bst_ne2:
+  %kw4_bst_l2 = icmp ult i64 %w4, 1701736302
+  br %kw4_bst_l2, kw4_bst_lo2, kw4_bst_hi2
+kw4_bst_lo2:
+  %kw4_bst_c3 = icmp eq i64 %w4, 1701670771
+  br %kw4_bst_c3, ret_tag(48), ret_id
+kw4_bst_hi2:
+  %kw4_bst_c4 = icmp eq i64 %w4, 1701869940
+  br %kw4_bst_c4, ret_tag(49), ret_id
+kw4_bst_hi1:
+  %kw4_bst_c5a = icmp eq i64 %w4, 1702195828
+  br %kw4_bst_c5a, ret_tag(46), kw4_bst_n5
+kw4_bst_n5:
+  %kw4_bst_c5b = icmp eq i64 %w4, 1752459639
+  br %kw4_bst_c5b, ret_tag(70), ret_id
+kw4_bst_hi0:
+  %kw4_bst_e6 = icmp eq i64 %w4, 1852139636
+  br %kw4_bst_e6, ret_tag(66), kw4_bst_ne6
+kw4_bst_ne6:
+  %kw4_bst_l6 = icmp ult i64 %w4, 1852139636
+  br %kw4_bst_l6, kw4_bst_lo6, kw4_bst_hi6
+kw4_bst_lo6:
+  %kw4_bst_e7 = icmp eq i64 %w4, 1835364981
+  br %kw4_bst_e7, ret_tag(71), kw4_bst_ne7
+kw4_bst_ne7:
+  %kw4_bst_l7 = icmp ult i64 %w4, 1835364981
+  br %kw4_bst_l7, kw4_bst_lo7, kw4_bst_hi7
+kw4_bst_lo7:
+  %kw4_bst_c8 = icmp eq i64 %w4, 1835364979
+  br %kw4_bst_c8, ret_tag(72), ret_id
+kw4_bst_hi7:
+  %kw4_bst_c9 = icmp eq i64 %w4, 1836412517
+  br %kw4_bst_c9, ret_tag(50), ret_id
+kw4_bst_hi6:
+  %kw4_bst_c10a = icmp eq i64 %w4, 1953066581
+  br %kw4_bst_c10a, ret_tag(53), kw4_bst_n10
+kw4_bst_n10:
+  %kw4_bst_c10b = icmp eq i64 %w4, 1953720652
+  br %kw4_bst_c10b, ret_tag(52), ret_id
+
+ret_tag(%out : i64):
+  ret(%out)
+ret_id:
+  ret(14)
+}
+
+; Keyword classifier for lengths 5 and 6 (returns keyword tag 54..59 or 14 for generic ident).
+fn @lex_kw_5_6_raw(%p : ptr, %n : iptr, %dts : iptr, %id_len : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%tag : i64) / {}
+{
+entry:
+  %is5 = icmp eq iptr %id_len, 5
+  br %is5, kw_5, kw_6
+kw_5:
+  %hm5 = icmp uge iptr %n, 5
+  br %hm5, prep5, ret_id
+prep5:
+  %lim5 = sub iptr %n, 5
+  %ok5 = icmp ule iptr %dts, %lim5
+  br %ok5, kw_5_ld, ret_id
+kw_5_ld:
+  %qp5_0 = ptradd %p, %dts
+  %w5_lo0 = load i32, %qp5_0, align 1 using %s by Readable.from_bytes
+  %w5_lo = zext i32 %w5_lo0 to i64
+  %d5_4 = add iptr %dts, 4
+  jmp kw5_hi(%d5_4, %w5_lo)
+kw5_hi(%idx5 : iptr, %lo5 : i64):
+  %lt5 = icmp ult iptr %idx5, %n
+  br %lt5, kw5_ld_hi, ret_id
+kw5_ld_hi:
+  %qp5_4 = ptradd %p, %idx5
+  %w5_b4 = load i8, %qp5_4, align 1 using %s by Readable.from_bytes
+  %m_a = icmp eq i64 %lo5, 1668571501
+  br %m_a, kw5_m_b, kw5_f
+kw5_m_b:
+  %m_b = icmp eq i8 %w5_b4, 104
+  br %m_b, ret_tag(54), kw5_f
+kw5_f:
+  %f_a = icmp eq i64 %lo5, 1936482662
+  br %f_a, kw5_f_b, ret_id
+kw5_f_b:
+  %f_b = icmp eq i8 %w5_b4, 101
+  br %f_b, ret_tag(55), ret_id
+
+kw_6:
+  %hm6 = icmp uge iptr %n, 6
+  br %hm6, prep6, ret_id
+prep6:
+  %lim6 = sub iptr %n, 6
+  %ok6 = icmp ule iptr %dts, %lim6
+  br %ok6, kw_6_ld, ret_id
+kw_6_ld:
+  %qp6_0 = ptradd %p, %dts
+  %w6_lo0 = load i32, %qp6_0, align 1 using %s by Readable.from_bytes
+  %w6_lo = zext i32 %w6_lo0 to i64
+  %d6_4 = add iptr %dts, 4
+  jmp kw6_hi(%d6_4, %w6_lo)
+kw6_hi(%idx6 : iptr, %lo6 : i64):
+  %hm2 = icmp uge iptr %n, 2
+  br %hm2, prep6_2, ret_id
+prep6_2:
+  %lim2 = sub iptr %n, 2
+  %ok2 = icmp ule iptr %idx6, %lim2
+  br %ok2, kw6_ld_hi, ret_id
+kw6_ld_hi:
+  %qp6_4 = ptradd %p, %idx6
+  %w6_hi0 = load i16, %qp6_4, align 1 using %s by Readable.from_bytes
+  %w6_hi = zext i16 %w6_hi0 to i64
+  %r_a = icmp eq i64 %lo6, 1970562418
+  br %r_a, kw6_r_b, kw6_s
+kw6_r_b:
+  %r_b = icmp eq i64 %w6_hi, 28274
+  br %r_b, ret_tag(56), kw6_s
+kw6_s:
+  %s_a = icmp eq i64 %lo6, 1769108563
+  br %s_a, kw6_s_b, kw6_o
+kw6_s_b:
+  %s_b = icmp eq i64 %w6_hi, 26478
+  br %s_b, ret_tag(57), kw6_o
+kw6_o:
+  %o_a = icmp eq i64 %lo6, 1769238607
+  br %o_a, kw6_o_b, kw6_r
+kw6_o_b:
+  %o_b = icmp eq i64 %w6_hi, 28271
+  br %o_b, ret_tag(58), kw6_r
+kw6_r:
+  %rs_a = icmp eq i64 %lo6, 1970496850
+  br %rs_a, kw6_rs_b, ret_id
+kw6_rs_b:
+  %rs_b = icmp eq i64 %w6_hi, 29804
+  br %rs_b, ret_tag(59), ret_id
+
+ret_tag(%out : i64):
+  ret(%out)
+ret_id:
+  ret(14)
+}
+
+; Scan string token starting at '"' (%dts): falls back to 255 on """ or \ escape or newline/EOF.
+fn @lex_str_tok_raw(%p : ptr, %n : iptr, %dts : iptr, %ws_sh : i64)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %d1 = add iptr %dts, 1
+  jmp chk_q1(%d1)
+chk_q1(%p1 : iptr):
+  %h1 = icmp ult iptr %p1, %n
+  br %h1, ld_q1, ret_fb
+ld_q1:
+  %sq1 = ptradd %p, %p1
+  %sb1 = load i8, %sq1, align 1 using %s by Readable.from_bytes
+  %is_q1 = icmp eq i8 %sb1, 34
+  br %is_q1, adv_q2, str_single
+adv_q2:
+  %d2 = add iptr %p1, 1
+  jmp chk_q2(%d2)
+chk_q2(%p2 : iptr):
+  %h2 = icmp ult iptr %p2, %n
+  br %h2, ld_q2, str_single
+ld_q2:
+  %sq2 = ptradd %p, %p2
+  %sb2 = load i8, %sq2, align 1 using %s by Readable.from_bytes
+  %is_q2 = icmp eq i8 %sb2, 34
+  br %is_q2, ret_fb, str_single
+str_single:
+  %st1 = add iptr %dts, 1
+  %sr = call @lex_scan_str_raw(%p, %n, %st1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %sr_kind = and iptr %sr, 3
+  %is_simple = icmp eq iptr %sr_kind, 0
+  br %is_simple, str_ok, ret_fb
+str_ok:
+  %sr_pos = lshr iptr %sr, 2
+  %sr_end = add iptr %sr_pos, 1
+  %sr_len = sub iptr %sr_end, %dts
+  %res = call @lex_pack_var_raw(%ws_sh, 85, %sr_len)
+  ret(%res)
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+}
+
+; Scan integer literal starting at ASCII digit %b0u at %dts; falls back on hex/float/alpha/non-ASCII.
+fn @lex_next_num_raw(%p : ptr, %n : iptr, %dts : iptr, %b0u : i64, %ws_sh : i64)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %is0 = icmp eq i64 %b0u, 48
+  br %is0, chk_pref_prep, dec_next(%dts)
+chk_pref_prep:
+  %d1 = add iptr %dts, 1
+  jmp chk_pref(%d1)
+chk_pref(%p1 : iptr):
+  %h2 = icmp ult iptr %p1, %n
+  br %h2, ld_pref, dec_next(%dts)
+ld_pref:
+  %nq1 = ptradd %p, %p1
+  %nb1 = load i8, %nq1, align 1 using %s by Readable.from_bytes
+  %is_x = icmp eq i8 %nb1, 120
+  br %is_x, ret_fb, chk_X
+chk_X:
+  %is_X = icmp eq i8 %nb1, 88
+  br %is_X, ret_fb, chk_f
+chk_f:
+  %is_f = icmp eq i8 %nb1, 102
+  br %is_f, ret_fb, dec_next(%dts)
+dec_next(%nk : iptr):
+  %nk1_t = add iptr %nk, 1
+  jmp dec_chk(%nk1_t)
+dec_chk(%nk1 : iptr):
+  %n_lt = icmp ult iptr %nk1, %n
+  br %n_lt, dec_step, dec_done(%nk1)
+dec_step:
+  %nqj = ptradd %p, %nk1
+  %nbj = load i8, %nqj, align 1 using %s by Readable.from_bytes
+  %nbu = zext i8 %nbj to i64
+  %nd = sub i64 %nbu, 48
+  %is_dg = icmp ult i64 %nd, 10
+  br %is_dg, dec_next(%nk1), chk_us
+chk_us:
+  %is_nu = icmp eq i64 %nbu, 95
+  br %is_nu, dec_next(%nk1), dec_stop
+dec_stop:
+  %is_dot = icmp eq i64 %nbu, 46
+  br %is_dot, ret_fb, stop_alpha
+stop_alpha:
+  %sl = or i64 %nbu, 32
+  %sd = sub i64 %sl, 97
+  %is_sa = icmp ult i64 %sd, 26
+  br %is_sa, ret_fb, stop_sq
+stop_sq:
+  %is_sq = icmp eq i64 %nbu, 39
+  br %is_sq, ret_fb, stop_hi
+stop_hi:
+  %is_shi = icmp uge i64 %nbu, 128
+  br %is_shi, ret_fb, dec_done(%nk1)
+dec_done(%nend : iptr):
+  %nlen = sub iptr %nend, %dts
+  %is_1d = icmp eq iptr %nlen, 1
+  br %is_1d, num_1d, pack_num
+num_1d:
+  %dtag = add i64 %b0u, 25
+  %r1 = or i64 %ws_sh, %dtag
+  ret(%r1)
+pack_num:
+  %rv = call @lex_pack_var_raw(%ws_sh, 83, %nlen)
+  ret(%rv)
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+}
+
+; Match @align(145), @inline(146), @cold(147); returns 0 otherwise.
+fn @lex_at_pragma_raw(%p : ptr, %n : iptr, %dts : iptr, %at_l0 : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%tag : i64) / {}
+{
+entry:
+  %d1 = add iptr %dts, 1
+  %d5 = add iptr %dts, 5
+  %is6 = icmp eq iptr %at_l0, 6
+  br %is6, chk_align, chk7
+chk_align:
+  %hm6 = icmp uge iptr %n, 6
+  br %hm6, prep6, ret_zero
+prep6:
+  %lim6 = sub iptr %n, 6
+  %ok6 = icmp ule iptr %dts, %lim6
+  br %ok6, al_ld1(%d1, %d5), ret_zero
+al_ld1(%a1 : iptr, %a5 : iptr):
+  %hm4_a = icmp uge iptr %n, 4
+  br %hm4_a, al_prep4(%a1, %a5), ret_zero
+al_prep4(%a1b : iptr, %a5b : iptr):
+  %lim4_a = sub iptr %n, 4
+  %ok4_a = icmp ule iptr %a1b, %lim4_a
+  br %ok4_a, al_ld_w4, ret_zero
+al_ld_w4:
+  %aq1 = ptradd %p, %a1b
+  %aw4 = load i32, %aq1, align 1 using %s by Readable.from_bytes
+  %aw4u = zext i32 %aw4 to i64
+  %al_a = icmp eq i64 %aw4u, 1734962273
+  br %al_a, al_ld_b5(%a5b), ret_zero
+al_ld_b5(%a5d : iptr):
+  %lt5 = icmp ult iptr %a5d, %n
+  br %lt5, al_do_b5, ret_zero
+al_do_b5:
+  %aq5 = ptradd %p, %a5d
+  %ab5 = load i8, %aq5, align 1 using %s by Readable.from_bytes
+  %al_b = icmp eq i8 %ab5, 110
+  br %al_b, ret_p(145), ret_zero
+
+chk7:
+  %is7 = icmp eq iptr %at_l0, 7
+  br %is7, chk_inl, chk5
+chk_inl:
+  %hm7 = icmp uge iptr %n, 7
+  br %hm7, prep7, ret_zero
+prep7:
+  %lim7 = sub iptr %n, 7
+  %ok7 = icmp ule iptr %dts, %lim7
+  br %ok7, in_ld1(%d1, %d5), ret_zero
+in_ld1(%i1 : iptr, %i5 : iptr):
+  %hm4_i = icmp uge iptr %n, 4
+  br %hm4_i, in_prep4(%i1, %i5), ret_zero
+in_prep4(%i1b : iptr, %i5b : iptr):
+  %lim4_i = sub iptr %n, 4
+  %ok4_i = icmp ule iptr %i1b, %lim4_i
+  br %ok4_i, in_ld_w4, ret_zero
+in_ld_w4:
+  %iq1 = ptradd %p, %i1b
+  %iw4 = load i32, %iq1, align 1 using %s by Readable.from_bytes
+  %iw4u = zext i32 %iw4 to i64
+  %in_a = icmp eq i64 %iw4u, 1768713833
+  br %in_a, in_ld_w2(%i5b), ret_zero
+in_ld_w2(%i5d : iptr):
+  %hm2 = icmp uge iptr %n, 2
+  br %hm2, in_prep2(%i5d), ret_zero
+in_prep2(%i5e : iptr):
+  %lim2 = sub iptr %n, 2
+  %ok2 = icmp ule iptr %i5e, %lim2
+  br %ok2, in_do_w2, ret_zero
+in_do_w2:
+  %iq5 = ptradd %p, %i5e
+  %iw2 = load i16, %iq5, align 1 using %s by Readable.from_bytes
+  %iw2u = zext i16 %iw2 to i64
+  %in_b = icmp eq i64 %iw2u, 25966
+  br %in_b, ret_p(146), ret_zero
+
+chk5:
+  %is5 = icmp eq iptr %at_l0, 5
+  br %is5, chk_cold, ret_zero
+chk_cold:
+  %hm5 = icmp uge iptr %n, 5
+  br %hm5, prep5, ret_zero
+prep5:
+  %lim5 = sub iptr %n, 5
+  %ok5 = icmp ule iptr %dts, %lim5
+  br %ok5, co_ld1(%d1), ret_zero
+co_ld1(%c1 : iptr):
+  %hm4_c = icmp uge iptr %n, 4
+  br %hm4_c, co_prep4(%c1), ret_zero
+co_prep4(%c1b : iptr):
+  %lim4_c = sub iptr %n, 4
+  %ok4_c = icmp ule iptr %c1b, %lim4_c
+  br %ok4_c, co_do_w4, ret_zero
+co_do_w4:
+  %cq_c = ptradd %p, %c1b
+  %cw4 = load i32, %cq_c, align 1 using %s by Readable.from_bytes
+  %cw4u = zext i32 %cw4 to i64
+  %is_cold = icmp eq i64 %cw4u, 1684828003
+  br %is_cold, ret_p(147), ret_zero
+
+ret_p(%out : i64):
+  ret(%out)
+ret_zero:
+  ret(0)
+}
+
+; Check 1 byte at %p1 inside @a.b segment scan: returns 2 (ident start), 1 (UTF-8 fallback), or 0 (stop).
+fn @lex_at_seg_chk_b1_raw(%p : ptr, %n : iptr, %p1 : iptr)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%st : i64) / {}
+{
+entry:
+  %lt = icmp ult iptr %p1, %n
+  br %lt, do_ld, ret_zero
+do_ld:
+  %q1 = ptradd %p, %p1
+  %b1 = load i8, %q1, align 1 using %s by Readable.from_bytes
+  %u1 = zext i8 %b1 to i64
+  %l1 = or i64 %u1, 32
+  %d1 = sub i64 %l1, 97
+  %is_al = icmp ult i64 %d1, 26
+  br %is_al, ret_two, chk_us
+chk_us:
+  %is_us = icmp eq i64 %u1, 95
+  br %is_us, ret_two, chk_hi
+chk_hi:
+  %is_hi = icmp uge i64 %u1, 128
+  br %is_hi, ret_one, ret_zero
+ret_two:
+  ret(2)
+ret_one:
+  ret(1)
+ret_zero:
+  ret(0)
+}
+
+; Scan '@' token (@ pragma or dotted @ident.seg); returns packed token.
+fn @lex_at_tok_raw(%p : ptr, %n : iptr, %dts : iptr, %ws_sh : i64)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %d1 = add iptr %dts, 1
+  jmp chk_b1(%d1)
+chk_b1(%p1 : iptr):
+  %h1 = icmp ult iptr %p1, %n
+  br %h1, ld_b1, ret_fix_at
+ld_b1:
+  %atq1 = ptradd %p, %p1
+  %atb1 = load i8, %atq1, align 1 using %s by Readable.from_bytes
+  %atu = zext i8 %atb1 to i64
+  %atl = or i64 %atu, 32
+  %atd = sub i64 %atl, 97
+  %at_al = icmp ult i64 %atd, 26
+  br %at_al, at_scan, chk_us
+chk_us:
+  %at_us = icmp eq i64 %atu, 95
+  br %at_us, at_scan, at_hi
+at_hi:
+  %at_hi = icmp uge i64 %atu, 128
+  br %at_hi, ret_fb, ret_fix_at
+at_scan:
+  %at2 = add iptr %dts, 2
+  %at_e0 = call @lex_scan_ident_cont_raw(%p, %n, %at2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %at_l0 = sub iptr %at_e0, %dts
+  %is_pr_lo = icmp uge iptr %at_l0, 5
+  br %is_pr_lo, chk_pr_hi, at_seg(%at_e0)
+chk_pr_hi:
+  %is_pr_hi = icmp ule iptr %at_l0, 7
+  br %is_pr_hi, call_pr, at_seg(%at_e0)
+call_pr:
+  %ptag = call @lex_at_pragma_raw(%p, %n, %dts, %at_l0) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %p_hit = icmp ne i64 %ptag, 0
+  br %p_hit, ret_pr, at_seg(%at_e0)
+ret_pr:
+  %pr_res = or i64 %ws_sh, %ptag
+  ret(%pr_res)
+at_seg(%ak : iptr):
+  %ak_lt = icmp ult iptr %ak, %n
+  br %ak_lt, at_seg_dot, at_done(%ak)
+at_seg_dot:
+  %aqd = ptradd %p, %ak
+  %abd = load i8, %aqd, align 1 using %s by Readable.from_bytes
+  %is_adot = icmp eq i8 %abd, 46
+  br %is_adot, at_seg_nxt(%ak), at_done(%ak)
+at_seg_nxt(%ak_d : iptr):
+  %ak1_t = add iptr %ak_d, 1
+  %st1 = call @lex_at_seg_chk_b1_raw(%p, %n, %ak1_t) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %is_s2 = icmp eq i64 %st1, 2
+  br %is_s2, at_seg_cont(%ak1_t), at_seg_chk_fb(%ak_d, %st1)
+at_seg_chk_fb(%aks3 : iptr, %st_r : i64):
+  %is_s1 = icmp eq i64 %st_r, 1
+  br %is_s1, ret_fb, at_done(%aks3)
+at_seg_cont(%ak1_ok : iptr):
+  %aksc1 = add iptr %ak1_ok, 1
+  %ak_next = call @lex_scan_ident_cont_raw(%p, %n, %aksc1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  jmp at_seg(%ak_next)
+at_done(%aend : iptr):
+  %alen = sub iptr %aend, %dts
+  %rv = call @lex_pack_var_raw(%ws_sh, 88, %alen)
+  ret(%rv)
+ret_fix_at:
+  %ra = or i64 %ws_sh, 137
+  ret(%ra)
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+}
+
+; Classify 3-byte UTF-8 operators beginning with 0xE2 (226) at %dts.
+fn @lex_u226_tok_raw(%p : ptr, %n : iptr, %dts : iptr, %ws_sh : i64)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %hm3 = icmp uge iptr %n, 3
+  br %hm3, prep3, ret_fb
+prep3:
+  %lim3 = sub iptr %n, 3
+  %ok3 = icmp ule iptr %dts, %lim3
+  br %ok3, adv1, ret_fb
+adv1:
+  %d1 = add iptr %dts, 1
+  jmp chk_ld2(%d1)
+chk_ld2(%p1 : iptr):
+  %hm2 = icmp uge iptr %n, 2
+  br %hm2, prep2, ret_fb
+prep2:
+  %lim2 = sub iptr %n, 2
+  %ok2 = icmp ule iptr %p1, %lim2
+  br %ok2, u226_ld, ret_fb
+u226_ld:
+  %u6q1 = ptradd %p, %p1
+  %u6w0 = load i16, %u6q1, align 1 using %s by Readable.from_bytes
+  %u6w = zext i16 %u6w0 to i64
+  %u6_ar = icmp eq i64 %u6w, 37510
+  br %u6_ar, ret_fix(128), u6_da
+u6_da:
+  %u6_fa = icmp eq i64 %u6w, 37511
+  br %u6_fa, ret_fix(129), u6_bst
+u6_bst:
+  %u6_bst_e0 = icmp eq i64 %u6w, 41610
+  br %u6_bst_e0, ret_fix(118), u6_bst_ne0
+u6_bst_ne0:
+  %u6_bst_l0 = icmp ult i64 %u6w, 41610
+  br %u6_bst_l0, u6_bst_lo0, u6_bst_hi0
+u6_bst_lo0:
+  %u6_bst_e1 = icmp eq i64 %u6w, 37514
+  br %u6_bst_e1, ret_fix(124), u6_bst_ne1
+u6_bst_ne1:
+  %u6_bst_l1 = icmp ult i64 %u6w, 37514
+  br %u6_bst_l1, u6_bst_lo1, u6_bst_hi1
+u6_bst_lo1:
+  %u6_bst_e2 = icmp eq i64 %u6w, 34442
+  br %u6_bst_e2, ret_fix(122), u6_bst_ne2
+u6_bst_ne2:
+  %u6_bst_l2 = icmp ult i64 %u6w, 34442
+  br %u6_bst_l2, u6_bst_lo2, u6_bst_hi2
+u6_bst_lo2:
+  %u6_bst_e3 = icmp eq i64 %u6w, 33672
+  br %u6_bst_e3, ret_fix(132), u6_bst_ne3
+u6_bst_ne3:
+  %u6_bst_l3 = icmp ult i64 %u6w, 33672
+  br %u6_bst_l3, u6_bst_lo3, u6_bst_hi3
+u6_bst_lo3:
+  %u6_bst_c4 = icmp eq i64 %u6w, 32904
+  br %u6_bst_c4, ret_fix(131), ret_fb
+u6_bst_hi3:
+  %u6_bst_c5 = icmp eq i64 %u6w, 34184
+  br %u6_bst_c5, ret_fix(143), ret_fb
+u6_bst_hi2:
+  %u6_bst_e6 = icmp eq i64 %u6w, 35208
+  br %u6_bst_e6, ret_fix(116), u6_bst_ne6
+u6_bst_ne6:
+  %u6_bst_l6 = icmp ult i64 %u6w, 35208
+  br %u6_bst_l6, u6_bst_lo6, u6_bst_hi6
+u6_bst_lo6:
+  %u6_bst_c7 = icmp eq i64 %u6w, 34952
+  br %u6_bst_c7, ret_fix(115), ret_fb
+u6_bst_hi6:
+  %u6_bst_c8 = icmp eq i64 %u6w, 37258
+  br %u6_bst_c8, ret_fix(123), ret_fb
+u6_bst_hi1:
+  %u6_bst_e9 = icmp eq i64 %u6w, 40076
+  br %u6_bst_e9, ret_fix(10), u6_bst_ne9
+u6_bst_ne9:
+  %u6_bst_l9 = icmp ult i64 %u6w, 40076
+  br %u6_bst_l9, u6_bst_lo9, u6_bst_hi9
+u6_bst_lo9:
+  %u6_bst_e10 = icmp eq i64 %u6w, 38026
+  br %u6_bst_e10, ret_fix(125), u6_bst_ne10
+u6_bst_ne10:
+  %u6_bst_l10 = icmp ult i64 %u6w, 38026
+  br %u6_bst_l10, u6_bst_lo10, u6_bst_hi10
+u6_bst_lo10:
+  %u6_bst_c11 = icmp eq i64 %u6w, 38022
+  br %u6_bst_c11, ret_fix(119), ret_fb
+u6_bst_hi10:
+  %u6_bst_c12 = icmp eq i64 %u6w, 38792
+  br %u6_bst_c12, ret_fix(117), ret_fb
+u6_bst_hi9:
+  %u6_bst_c13a = icmp eq i64 %u6w, 40332
+  br %u6_bst_c13a, ret_fix(11), u6_bst_n13
+u6_bst_n13:
+  %u6_bst_c13b = icmp eq i64 %u6w, 41097
+  br %u6_bst_c13b, chk_b3(112, 0), ret_fb
+u6_bst_hi0:
+  %u6_bst_e14 = icmp eq i64 %u6w, 42911
+  br %u6_bst_e14, ret_fix(13), u6_bst_ne14
+u6_bst_ne14:
+  %u6_bst_l14 = icmp ult i64 %u6w, 42911
+  br %u6_bst_l14, u6_bst_lo14, u6_bst_hi14
+u6_bst_lo14:
+  %u6_bst_e15 = icmp eq i64 %u6w, 42630
+  br %u6_bst_e15, chk_b3(141, 2), u6_bst_ne15
+u6_bst_ne15:
+  %u6_bst_l15 = icmp ult i64 %u6w, 42630
+  br %u6_bst_l15, u6_bst_lo15, u6_bst_hi15
+u6_bst_lo15:
+  %u6_bst_e16 = icmp eq i64 %u6w, 42122
+  br %u6_bst_e16, ret_fix(142), u6_bst_ne16
+u6_bst_ne16:
+  %u6_bst_l16 = icmp ult i64 %u6w, 42122
+  br %u6_bst_l16, u6_bst_lo16, u6_bst_hi16
+u6_bst_lo16:
+  %u6_bst_c17 = icmp eq i64 %u6w, 42121
+  br %u6_bst_c17, chk_b3(113, 1), ret_fb
+u6_bst_hi16:
+  %u6_bst_c18 = icmp eq i64 %u6w, 42377
+  br %u6_bst_c18, chk_b3(114, 1), ret_fb
+u6_bst_hi15:
+  %u6_bst_c19a = icmp eq i64 %u6w, 42655
+  br %u6_bst_c19a, ret_fix(12), u6_bst_n19
+u6_bst_n19:
+  %u6_bst_c19b = icmp eq i64 %u6w, 42888
+  br %u6_bst_c19b, ret_fix(110), ret_fb
+u6_bst_hi14:
+  %u6_bst_e20 = icmp eq i64 %u6w, 43423
+  br %u6_bst_e20, ret_fix(9), u6_bst_ne20
+u6_bst_ne20:
+  %u6_bst_l20 = icmp ult i64 %u6w, 43423
+  br %u6_bst_l20, u6_bst_lo20, u6_bst_hi20
+u6_bst_lo20:
+  %u6_bst_e21 = icmp eq i64 %u6w, 43167
+  br %u6_bst_e21, ret_fix(8), u6_bst_ne21
+u6_bst_ne21:
+  %u6_bst_l21 = icmp ult i64 %u6w, 43167
+  br %u6_bst_l21, u6_bst_lo21, u6_bst_hi21
+u6_bst_lo21:
+  %u6_bst_c22 = icmp eq i64 %u6w, 43144
+  br %u6_bst_c22, ret_fix(111), ret_fb
+u6_bst_hi21:
+  %u6_bst_c23 = icmp eq i64 %u6w, 43400
+  br %u6_bst_c23, ret_fix(121), ret_fb
+u6_bst_hi20:
+  %u6_bst_c24a = icmp eq i64 %u6w, 43656
+  br %u6_bst_c24a, ret_fix(120), u6_bst_n24
+u6_bst_n24:
+  %u6_bst_c24b = icmp eq i64 %u6w, 46998
+  br %u6_bst_c24b, ret_fix(144), ret_fb
+
+; Shared 4th-byte check (mode 0: ≠f, mode 1: u/s/f, mode 2: ↦+226)
+chk_b3(%ftag : i64, %mode : i64):
+  %d3 = add iptr %dts, 3
+  jmp chk_b3_in(%d3, %ftag, %mode)
+chk_b3_in(%p3 : iptr, %tag3 : i64, %m3 : i64):
+  %h4 = icmp ult iptr %p3, %n
+  br %h4, ld_b3, ret_fix(%tag3)
+ld_b3:
+  %q3 = ptradd %p, %p3
+  %b3 = load i8, %q3, align 1 using %s by Readable.from_bytes
+  %is_m2 = icmp eq i64 %m3, 2
+  br %is_m2, chk_m2, chk_f
+chk_m2:
+  %is_226 = icmp eq i8 %b3, 226
+  br %is_226, ret_fb, ret_fix(%tag3)
+chk_f:
+  %is_f = icmp eq i8 %b3, 102
+  br %is_f, ret_fb, chk_m1
+chk_m1:
+  %is_m1 = icmp eq i64 %m3, 1
+  br %is_m1, chk_us, ret_fix(%tag3)
+chk_us:
+  %is_u = icmp eq i8 %b3, 117
+  br %is_u, ret_fb, chk_s
+chk_s:
+  %is_s = icmp eq i8 %b3, 115
+  br %is_s, ret_fb, ret_fix(%tag3)
+
+ret_fix(%t : i64):
+  %fr = or i64 %ws_sh, %t
+  ret(%fr)
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+}
+
+; Check 3rd byte for '==' (mode 0) and '<<' (mode 1); returns 1 if fallback needed, 0 otherwise.
+fn @lex_eq_lt_b2_raw(%p : ptr, %n : iptr, %dts : iptr, %is_lt : i1)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%fb : i64) / {}
+{
+entry:
+  %d2 = add iptr %dts, 2
+  jmp chk(%d2)
+chk(%p2 : iptr):
+  %h3 = icmp ult iptr %p2, %n
+  br %h3, ld_b2, ret_ok
+ld_b2:
+  %q2 = ptradd %p, %p2
+  %b2 = load i8, %q2, align 1 using %s by Readable.from_bytes
+  br %is_lt, do_lt, do_eq
+do_lt:
+  %is_m = icmp eq i8 %b2, 109
+  br %is_m, ret_yes, ret_ok
+do_eq:
+  %is_u = icmp eq i8 %b2, 226
+  br %is_u, ret_yes, chk_f
+chk_f:
+  %is_f = icmp eq i8 %b2, 102
+  br %is_f, ret_yes, ret_ok
+ret_yes:
+  ret(1)
+ret_ok:
+  ret(0)
+}
+
+; Classify 2-char ASCII/2-byte-UTF8 operators sharing one bounds-checked load of byte +1.
+fn @lex_punct2_raw(%p : ptr, %n : iptr, %dts : iptr, %b0u : i64, %ws_sh : i64, %prev_ends : i1)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %d1 = add iptr %dts, 1
+  jmp chk1(%d1)
+chk1(%p1 : iptr):
+  %lt1 = icmp ult iptr %p1, %n
+  br %lt1, ld1, eof_b1
+eof_b1:
+  %e_cm = icmp eq i64 %b0u, 44
+  br %e_cm, ret_fix(90), eof_eq
+eof_eq:
+  %e_eq = icmp eq i64 %b0u, 61
+  br %e_eq, ret_fix(91), eof_co
+eof_co:
+  %e_co = icmp eq i64 %b0u, 58
+  br %e_co, ret_fix(130), eof_pl
+eof_pl:
+  %e_pl = icmp eq i64 %b0u, 43
+  br %e_pl, ret_fix(92), eof_mi
+eof_mi:
+  %e_mi = icmp eq i64 %b0u, 45
+  br %e_mi, ret_fix(93), eof_st
+eof_st:
+  %e_st = icmp eq i64 %b0u, 42
+  br %e_st, ret_fix(94), eof_sl
+eof_sl:
+  %e_sl = icmp eq i64 %b0u, 47
+  br %e_sl, ret_fix(127), eof_lt
+eof_lt:
+  %e_lt = icmp eq i64 %b0u, 60
+  br %e_lt, ret_fix(95), eof_gt
+eof_gt:
+  %e_gt = icmp eq i64 %b0u, 62
+  br %e_gt, ret_fix(96), eof_dt
+eof_dt:
+  %e_dt = icmp eq i64 %b0u, 46
+  br %e_dt, ret_fix(133), eof_qm
+eof_qm:
+  %e_qm = icmp eq i64 %b0u, 63
+  br %e_qm, ret_fix(136), ret_fb
+
+ld1:
+  %q1 = ptradd %p, %p1
+  %b1 = load i8, %q1, align 1 using %s by Readable.from_bytes
+  %is_cm = icmp eq i64 %b0u, 44
+  br %is_cm, do_comma, chk_eq
+chk_eq:
+  %is_eq = icmp eq i64 %b0u, 61
+  br %is_eq, do_eq, chk_co
+chk_co:
+  %is_co = icmp eq i64 %b0u, 58
+  br %is_co, do_colon, chk_dt
+chk_dt:
+  %is_dt = icmp eq i64 %b0u, 46
+  br %is_dt, do_dot, chk_pl
+chk_pl:
+  %is_pl = icmp eq i64 %b0u, 43
+  br %is_pl, do_plus, chk_mi
+chk_mi:
+  %is_mi = icmp eq i64 %b0u, 45
+  br %is_mi, do_minus, chk_st
+chk_st:
+  %is_st = icmp eq i64 %b0u, 42
+  br %is_st, do_star, chk_sl
+chk_sl:
+  %is_sl = icmp eq i64 %b0u, 47
+  br %is_sl, do_slash, chk_lt
+chk_lt:
+  %is_lt = icmp eq i64 %b0u, 60
+  br %is_lt, do_lt, chk_gt
+chk_gt:
+  %is_gt = icmp eq i64 %b0u, 62
+  br %is_gt, do_gt, chk_ssa
+chk_ssa:
+  %is_ssa = icmp eq i64 %b0u, 37
+  br %is_ssa, do_ssa, chk_qm
+chk_qm:
+  %is_qm = icmp eq i64 %b0u, 63
+  br %is_qm, do_qm, chk_u194
+chk_u194:
+  %is_u194 = icmp eq i64 %b0u, 194
+  br %is_u194, do_u194, do_u195
+
+do_comma:
+  %c_st = icmp eq i8 %b1, 42
+  br %c_st, ret_fix(138), cm_pl
+cm_pl:
+  %c_pl = icmp eq i8 %b1, 43
+  br %c_pl, ret_fix(139), ret_fix(90)
+
+do_eq:
+  %deq_eq = icmp eq i8 %b1, 61
+  br %deq_eq, eq_b2, ret_fix(91)
+eq_b2:
+  %efb = call @lex_eq_lt_b2_raw(%p, %n, %dts, 0) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %is_efb = icmp ne i64 %efb, 0
+  br %is_efb, ret_fb, ret_fix(99)
+
+do_colon:
+  %co_eq = icmp eq i8 %b1, 61
+  br %co_eq, ret_fix(100), co_co
+co_co:
+  %co_co = icmp eq i8 %b1, 58
+  br %co_co, ret_fix(101), ret_fix(130)
+
+do_plus:
+  %pl_pl = icmp eq i8 %b1, 43
+  br %pl_pl, ret_fix(102), pl_eq
+pl_eq:
+  %pl_eq = icmp eq i8 %b1, 61
+  br %pl_eq, ret_fix(104), pl_f
+pl_f:
+  %pl_f = icmp eq i8 %b1, 102
+  br %pl_f, ret_fb, ret_fix(92)
+
+do_minus:
+  %mi_eq = icmp eq i8 %b1, 61
+  br %mi_eq, ret_fix(105), mi_f
+mi_f:
+  %mi_f = icmp eq i8 %b1, 102
+  br %mi_f, ret_fb, ret_fix(93)
+
+do_star:
+  %st_eq = icmp eq i8 %b1, 61
+  br %st_eq, ret_fix(106), st_f
+st_f:
+  %st_f = icmp eq i8 %b1, 102
+  br %st_f, ret_fb, ret_fix(94)
+
+do_slash:
+  %sl_f = icmp eq i8 %b1, 102
+  br %sl_f, ret_fb, sl_u
+sl_u:
+  %sl_u = icmp eq i8 %b1, 117
+  br %sl_u, ret_fb, sl_s
+sl_s:
+  %sl_s = icmp eq i8 %b1, 115
+  br %sl_s, ret_fb, ret_fix(127)
+
+do_lt:
+  %lt_lt = icmp eq i8 %b1, 60
+  br %lt_lt, lt_b2, lt_u
+lt_b2:
+  %lfb = call @lex_eq_lt_b2_raw(%p, %n, %dts, 1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %is_lfb = icmp ne i64 %lfb, 0
+  br %is_lfb, ret_fb, ret_fix(107)
+lt_u:
+  %lt_u = icmp eq i8 %b1, 117
+  br %lt_u, ret_fb, lt_s
+lt_s:
+  %lt_s = icmp eq i8 %b1, 115
+  br %lt_s, ret_fb, lt_f
+lt_f:
+  %lt_f = icmp eq i8 %b1, 102
+  br %lt_f, ret_fb, ret_fix(95)
+
+do_gt:
+  %gt_g = icmp eq i8 %b1, 62
+  br %gt_g, ret_fb, gt_u
+gt_u:
+  %gt_u = icmp eq i8 %b1, 117
+  br %gt_u, ret_fb, gt_s
+gt_s:
+  %gt_s = icmp eq i8 %b1, 115
+  br %gt_s, ret_fb, gt_f
+gt_f:
+  %gt_f = icmp eq i8 %b1, 102
+  br %gt_f, ret_fb, ret_fix(96)
+
+do_dot:
+  %dt_dot = icmp eq i8 %b1, 46
+  br %dt_dot, ret_fix(103), dt_symchk
+dt_symchk:
+  br %prev_ends, ret_fix(133), dt_sym
+dt_sym:
+  %dtu = zext i8 %b1 to i64
+  %dtl = or i64 %dtu, 32
+  %dtd = sub i64 %dtl, 97
+  %dt_al = icmp ult i64 %dtd, 26
+  br %dt_al, dot_scan, dt_chk_us
+dt_chk_us:
+  %dt_us = icmp eq i64 %dtu, 95
+  br %dt_us, dot_scan, dot_hi
+dot_hi:
+  %dt_hi = icmp uge i64 %dtu, 128
+  br %dt_hi, ret_fb, ret_fix(133)
+dot_scan:
+  %dt2 = add iptr %dts, 2
+  %dt_end = call @lex_scan_ident_cont_raw(%p, %n, %dt2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %dt_len = sub iptr %dt_end, %dts
+  %dt_rv = call @lex_pack_var_raw(%ws_sh, 86, %dt_len)
+  ret(%dt_rv)
+
+do_ssa:
+  %ssu = zext i8 %b1 to i64
+  %ssl = or i64 %ssu, 32
+  %ssd = sub i64 %ssl, 97
+  %ss_al = icmp ult i64 %ssd, 26
+  br %ss_al, ssa_scan, ssa_chk_us
+ssa_chk_us:
+  %ss_us = icmp eq i64 %ssu, 95
+  br %ss_us, ssa_scan, ret_fb
+ssa_scan:
+  %ss2 = add iptr %dts, 2
+  %ss_end = call @lex_scan_ident_cont_raw(%p, %n, %ss2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %ss_len = sub iptr %ss_end, %dts
+  %ss_rv = call @lex_pack_var_raw(%ws_sh, 87, %ss_len)
+  ret(%ss_rv)
+
+do_qm:
+  %qmu = zext i8 %b1 to i64
+  %qml = or i64 %qmu, 32
+  %qmd = sub i64 %qml, 97
+  %qm_al = icmp ult i64 %qmd, 26
+  br %qm_al, qm_scan, qm_chk_us
+qm_chk_us:
+  %qm_us = icmp eq i64 %qmu, 95
+  br %qm_us, qm_scan, qm_hi
+qm_hi:
+  %qm_hi = icmp uge i64 %qmu, 128
+  br %qm_hi, ret_fb, ret_fix(136)
+qm_scan:
+  %qm2 = add iptr %dts, 2
+  %qm_end = call @lex_scan_ident_cont_raw(%p, %n, %qm2) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %qm_len = sub iptr %qm_end, %dts
+  %qm_rv = call @lex_pack_var_raw(%ws_sh, 89, %qm_len)
+  ret(%qm_rv)
+
+do_u194:
+  %is_not = icmp eq i8 %b1, 172
+  br %is_not, ret_fix(140), u194_dot
+u194_dot:
+  %is_mdot = icmp eq i8 %b1, 183
+  br %is_mdot, ret_fix(109), ret_fb
+
+do_u195:
+  %is_mul = icmp eq i8 %b1, 151
+  br %is_mul, ret_fix(108), ret_fb
+
+ret_fix(%t : i64):
+  %fr = or i64 %ws_sh, %t
+  ret(%fr)
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+}
+
+; Unified verified SWAR HWS-skip + token scanner + 58-keyword/UTF-8 classifier.
+; Returns packed 62-bit i64: (tok_len << 35) | (ws_skip << 8) | tag.
+; For fixed-length tags, tok_len == 0 (so ws_skip == 0 => packed == tag < 256).
+fn @lex_next_tok_raw(%p : ptr, %n : iptr, %pos : iptr, %prev_ends : i1)
+  ghost (id : AllocId, q : Frac, bs : List[BitVec[8]], %hlen : bs.length == u(%n))
+  lin borrow (%s : Within id %p (u(%n)) (%p ↦{q} [i8] bs))
+  → ret(%out : i64) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, ret_eof, fast_b0
+ret_eof:
+  ret(0)
+fast_b0:
+  %fq0 = ptradd %p, %pos
+  %fb0 = load i8, %fq0, align 1 using %s by Readable.from_bytes
+  %fgt0 = icmp ugt i8 %fb0, 32
+  br %fgt0, dispatch_fast(%pos, 0, %fb0), fast_chk_sp
+fast_chk_sp:
+  %fis_sp = icmp eq i8 %fb0, 32
+  br %fis_sp, fast_b1, fast_chk_nl
+fast_chk_nl:
+  %fis_nl = icmp eq i8 %fb0, 10
+  br %fis_nl, ret_nl0, hws_chk8
+ret_nl0:
+  ret(1)
+fast_b1:
+  %fp1 = add iptr %pos, 1
+  jmp fast_b1_chk(%fp1)
+fast_b1_chk(%p1_in : iptr):
+  %flt1 = icmp ult iptr %p1_in, %n
+  br %flt1, fast_ld1, ret_eof
+fast_ld1:
+  %fq1 = ptradd %p, %p1_in
+  %fb1 = load i8, %fq1, align 1 using %s by Readable.from_bytes
+  %fgt1 = icmp ugt i8 %fb1, 32
+  br %fgt1, dispatch_fast(%p1_in, 256, %fb1), hws_chk8
+hws_chk8:
+  %hts = call @lex_scan_hws_raw(%p, %n, %pos) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %eof2 = icmp uge iptr %hts, %n
+  br %eof2, ret_eof, check_ws_cap
+check_ws_cap:
+  %ws = sub iptr %hts, %pos
+  %ws_big = icmp uge iptr %ws, 134217728
+  br %ws_big, ret_fallback_0, dispatch_slow_ws(%hts, %ws)
+ret_fallback_0:
+  ret(255)
+dispatch_slow_ws(%hts_p : iptr, %ws_p : iptr):
+  %hts_lt = icmp ult iptr %hts_p, %n
+  br %hts_lt, dispatch_slow_ld, ret_eof
+dispatch_slow_ld:
+  %ws_sh0 = shl i64 %ws_p, 8
+  %qp0 = ptradd %p, %hts_p
+  %b0_0 = load i8, %qp0, align 1 using %s by Readable.from_bytes
+  jmp dispatch_fast(%hts_p, %ws_sh0, %b0_0)
+
+dispatch_fast(%dts : iptr, %ws_sh : i64, %b0 : i8):
+  %b0u = zext i8 %b0 to i64
+  %b0l = or i64 %b0u, 32
+  %b0d = sub i64 %b0l, 97
+  %is_alpha = icmp ult i64 %b0d, 26
+  br %is_alpha, do_ident, disp_chk_us
+disp_chk_us:
+  %is_us = icmp eq i64 %b0u, 95
+  br %is_us, do_ident, disp_switch
+
+disp_switch:
+  %ds_nl = icmp eq i64 %b0u, 10
+  br %ds_nl, ret_fix(1), ds_lp
+ds_lp:
+  %ds_c0 = icmp eq i64 %b0u, 40
+  br %ds_c0, ret_fix(2), ds_rp
+ds_rp:
+  %ds_c1 = icmp eq i64 %b0u, 41
+  br %ds_c1, ret_fix(3), ds_cm
+ds_cm:
+  %ds_c2 = icmp eq i64 %b0u, 44
+  br %ds_c2, call_punct2, ds_co
+ds_co:
+  %ds_c3 = icmp eq i64 %b0u, 58
+  br %ds_c3, call_punct2, ds_eq
+ds_eq:
+  %ds_c4 = icmp eq i64 %b0u, 61
+  br %ds_c4, call_punct2, ds_dt
+ds_dt:
+  %ds_c5 = icmp eq i64 %b0u, 46
+  br %ds_c5, call_punct2, ds_qt
+ds_qt:
+  %ds_c6 = icmp eq i64 %b0u, 34
+  br %ds_c6, do_str, ds_dg
+ds_dg:
+  %ds_dd = sub i64 %b0u, 48
+  %ds_idg = icmp ult i64 %ds_dd, 10
+  br %ds_idg, do_num, ds_u226
+ds_u226:
+  %ds_c7 = icmp eq i64 %b0u, 226
+  br %ds_c7, do_u226, ds_lb
+ds_lb:
+  %ds_c8 = icmp eq i64 %b0u, 123
+  br %ds_c8, ret_fix(6), ds_rb
+ds_rb:
+  %ds_c9 = icmp eq i64 %b0u, 125
+  br %ds_c9, ret_fix(7), ds_rest
+ds_rest:
+  %ds_rest_e0 = icmp eq i64 %b0u, 62
+  br %ds_rest_e0, call_punct2, ds_rest_ne0
+ds_rest_ne0:
+  %ds_rest_l0 = icmp ult i64 %b0u, 62
+  br %ds_rest_l0, ds_rest_lo0, ds_rest_hi0
+ds_rest_lo0:
+  %ds_rest_e1 = icmp eq i64 %b0u, 43
+  br %ds_rest_e1, call_punct2, ds_rest_ne1
+ds_rest_ne1:
+  %ds_rest_l1 = icmp ult i64 %b0u, 43
+  br %ds_rest_l1, ds_rest_lo1, ds_rest_hi1
+ds_rest_lo1:
+  %ds_rest_e2 = icmp eq i64 %b0u, 38
+  br %ds_rest_e2, ret_fix(97), ds_rest_ne2
+ds_rest_ne2:
+  %ds_rest_l2 = icmp ult i64 %b0u, 38
+  br %ds_rest_l2, ds_rest_lo2, ds_rest_hi2
+ds_rest_lo2:
+  %ds_rest_c3a = icmp eq i64 %b0u, 33
+  br %ds_rest_c3a, ret_fix(135), ds_rest_n3
+ds_rest_n3:
+  %ds_rest_c3b = icmp eq i64 %b0u, 37
+  br %ds_rest_c3b, call_punct2, ret_fb
+ds_rest_hi2:
+  %ds_rest_c4 = icmp eq i64 %b0u, 42
+  br %ds_rest_c4, call_punct2, ret_fb
+ds_rest_hi1:
+  %ds_rest_e5 = icmp eq i64 %b0u, 59
+  br %ds_rest_e5, do_note, ds_rest_ne5
+ds_rest_ne5:
+  %ds_rest_l5 = icmp ult i64 %b0u, 59
+  br %ds_rest_l5, ds_rest_lo5, ds_rest_hi5
+ds_rest_lo5:
+  %ds_rest_c6a = icmp eq i64 %b0u, 45
+  br %ds_rest_c6a, call_punct2, ds_rest_n6
+ds_rest_n6:
+  %ds_rest_c6b = icmp eq i64 %b0u, 47
+  br %ds_rest_c6b, call_punct2, ret_fb
+ds_rest_hi5:
+  %ds_rest_c7 = icmp eq i64 %b0u, 60
+  br %ds_rest_c7, call_punct2, ret_fb
+ds_rest_hi0:
+  %ds_rest_e8 = icmp eq i64 %b0u, 94
+  br %ds_rest_e8, ret_fix(98), ds_rest_ne8
+ds_rest_ne8:
+  %ds_rest_l8 = icmp ult i64 %b0u, 94
+  br %ds_rest_l8, ds_rest_lo8, ds_rest_hi8
+ds_rest_lo8:
+  %ds_rest_e9 = icmp eq i64 %b0u, 91
+  br %ds_rest_e9, ret_fix(4), ds_rest_ne9
+ds_rest_ne9:
+  %ds_rest_l9 = icmp ult i64 %b0u, 91
+  br %ds_rest_l9, ds_rest_lo9, ds_rest_hi9
+ds_rest_lo9:
+  %ds_rest_c10a = icmp eq i64 %b0u, 63
+  br %ds_rest_c10a, call_punct2, ds_rest_n10
+ds_rest_n10:
+  %ds_rest_c10b = icmp eq i64 %b0u, 64
+  br %ds_rest_c10b, do_at, ret_fb
+ds_rest_hi9:
+  %ds_rest_c11 = icmp eq i64 %b0u, 93
+  br %ds_rest_c11, ret_fix(5), ret_fb
+ds_rest_hi8:
+  %ds_rest_e12 = icmp eq i64 %b0u, 194
+  br %ds_rest_e12, call_punct2, ds_rest_ne12
+ds_rest_ne12:
+  %ds_rest_l12 = icmp ult i64 %b0u, 194
+  br %ds_rest_l12, ds_rest_lo12, ds_rest_hi12
+ds_rest_lo12:
+  %ds_rest_c13a = icmp eq i64 %b0u, 124
+  br %ds_rest_c13a, ret_fix(126), ds_rest_n13
+ds_rest_n13:
+  %ds_rest_c13b = icmp eq i64 %b0u, 126
+  br %ds_rest_c13b, ret_fix(134), ret_fb
+ds_rest_hi12:
+  %ds_rest_c14 = icmp eq i64 %b0u, 195
+  br %ds_rest_c14, call_punct2, ret_fb
+
+ret_fix(%ftag : i64):
+  %fr = or i64 %ws_sh, %ftag
+  ret(%fr)
+
+ret_fb:
+  %fbr = or i64 %ws_sh, 255
+  ret(%fbr)
+
+do_ident:
+  %dts1 = add iptr %dts, 1
+  %id_end = call @lex_scan_ident_cont_raw(%p, %n, %dts1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %id_len = sub iptr %id_end, %dts
+  %is_l1 = icmp eq iptr %id_len, 1
+  br %is_l1, kw_1, chk_kw24
+chk_kw24:
+  %is_le4 = icmp ule iptr %id_len, 4
+  br %is_le4, call_kw24, chk_kw56
+call_kw24:
+  %ktag24 = call @lex_kw_2_4_raw(%p, %n, %dts, %id_len) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %is_k24 = icmp ne i64 %ktag24, 14
+  br %is_k24, ret_fix(%ktag24), pack_ident
+chk_kw56:
+  %is_le6 = icmp ule iptr %id_len, 6
+  br %is_le6, call_kw56, pack_ident
+call_kw56:
+  %ktag56 = call @lex_kw_5_6_raw(%p, %n, %dts, %id_len) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %is_k56 = icmp ne i64 %ktag56, 14
+  br %is_k56, ret_fix(%ktag56), pack_ident
+pack_ident:
+  %rv_id = call @lex_pack_var_raw(%ws_sh, 14, %id_len)
+  ret(%rv_id)
+
+kw_1:
+  %kw_1_e0 = icmp eq i64 %b0u, 109
+  br %kw_1_e0, ret_fix(28), kw_1_ne0
+kw_1_ne0:
+  %kw_1_l0 = icmp ult i64 %b0u, 109
+  br %kw_1_l0, kw_1_lo0, kw_1_hi0
+kw_1_lo0:
+  %kw_1_e1 = icmp eq i64 %b0u, 100
+  br %kw_1_e1, ret_fix(24), kw_1_ne1
+kw_1_ne1:
+  %kw_1_l1 = icmp ult i64 %b0u, 100
+  br %kw_1_l1, kw_1_lo1, kw_1_hi1
+kw_1_lo1:
+  %kw_1_e2 = icmp eq i64 %b0u, 98
+  br %kw_1_e2, ret_fix(21), kw_1_ne2
+kw_1_ne2:
+  %kw_1_l2 = icmp ult i64 %b0u, 98
+  br %kw_1_l2, kw_1_lo2, kw_1_hi2
+kw_1_lo2:
+  %kw_1_c3a = icmp eq i64 %b0u, 95
+  br %kw_1_c3a, ret_fix(15), kw_1_n3
+kw_1_n3:
+  %kw_1_c3b = icmp eq i64 %b0u, 97
+  br %kw_1_c3b, ret_fix(22), pack_id1
+kw_1_hi2:
+  %kw_1_c4 = icmp eq i64 %b0u, 99
+  br %kw_1_c4, ret_fix(23), pack_id1
+kw_1_hi1:
+  %kw_1_e5 = icmp eq i64 %b0u, 105
+  br %kw_1_e5, ret_fix(16), kw_1_ne5
+kw_1_ne5:
+  %kw_1_l5 = icmp ult i64 %b0u, 105
+  br %kw_1_l5, kw_1_lo5, kw_1_hi5
+kw_1_lo5:
+  %kw_1_c6a = icmp eq i64 %b0u, 101
+  br %kw_1_c6a, ret_fix(25), kw_1_n6
+kw_1_n6:
+  %kw_1_c6b = icmp eq i64 %b0u, 102
+  br %kw_1_c6b, ret_fix(26), pack_id1
+kw_1_hi5:
+  %kw_1_c7 = icmp eq i64 %b0u, 107
+  br %kw_1_c7, ret_fix(27), pack_id1
+kw_1_hi0:
+  %kw_1_e8 = icmp eq i64 %b0u, 116
+  br %kw_1_e8, ret_fix(30), kw_1_ne8
+kw_1_ne8:
+  %kw_1_l8 = icmp ult i64 %b0u, 116
+  br %kw_1_l8, kw_1_lo8, kw_1_hi8
+kw_1_lo8:
+  %kw_1_e9 = icmp eq i64 %b0u, 114
+  br %kw_1_e9, ret_fix(29), kw_1_ne9
+kw_1_ne9:
+  %kw_1_l9 = icmp ult i64 %b0u, 114
+  br %kw_1_l9, kw_1_lo9, kw_1_hi9
+kw_1_lo9:
+  %kw_1_c10a = icmp eq i64 %b0u, 110
+  br %kw_1_c10a, ret_fix(19), kw_1_n10
+kw_1_n10:
+  %kw_1_c10b = icmp eq i64 %b0u, 112
+  br %kw_1_c10b, ret_fix(17), pack_id1
+kw_1_hi9:
+  %kw_1_c11 = icmp eq i64 %b0u, 115
+  br %kw_1_c11, ret_fix(18), pack_id1
+kw_1_hi8:
+  %kw_1_e12 = icmp eq i64 %b0u, 119
+  br %kw_1_e12, ret_fix(32), kw_1_ne12
+kw_1_ne12:
+  %kw_1_l12 = icmp ult i64 %b0u, 119
+  br %kw_1_l12, kw_1_lo12, kw_1_hi12
+kw_1_lo12:
+  %kw_1_c13 = icmp eq i64 %b0u, 118
+  br %kw_1_c13, ret_fix(31), pack_id1
+kw_1_hi12:
+  %kw_1_c14 = icmp eq i64 %b0u, 120
+  br %kw_1_c14, ret_fix(20), pack_id1
+pack_id1:
+  %rv_id1 = call @lex_pack_var_raw(%ws_sh, 14, 1)
+  ret(%rv_id1)
+
+do_note:
+  %nt1 = add iptr %dts, 1
+  %nt_end = call @lex_scan_not_nl_raw(%p, %n, %nt1) ghost (id, q, bs, %hlen) lin borrow (%s)
+  %nt_len = sub iptr %nt_end, %dts
+  %rv_nt = call @lex_pack_var_raw(%ws_sh, 84, %nt_len)
+  ret(%rv_nt)
+
+do_str:
+  %r_st = call @lex_str_tok_raw(%p, %n, %dts, %ws_sh) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_st)
+
+do_num:
+  %r_nm = call @lex_next_num_raw(%p, %n, %dts, %b0u, %ws_sh) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_nm)
+
+do_at:
+  %r_at = call @lex_at_tok_raw(%p, %n, %dts, %ws_sh) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_at)
+
+do_u226:
+  %r_u6 = call @lex_u226_tok_raw(%p, %n, %dts, %ws_sh) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_u6)
+
+call_punct2:
+  %r_p2 = call @lex_punct2_raw(%p, %n, %dts, %b0u, %ws_sh, %prev_ends) ghost (id, q, bs, %hlen) lin borrow (%s)
+  ret(%r_p2)
+}
+
+def lex_kw_tag_spec(s : String, ts : Nat, len : Nat) → Nat {
+  if len == 1 {
+    match s[ts] {
+      95 ⇒ 15, 105 ⇒ 16, 112 ⇒ 17, 115 ⇒ 18, 110 ⇒ 19, 120 ⇒ 20,
+      98 ⇒ 21, 97 ⇒ 22, 99 ⇒ 23, 100 ⇒ 24, 101 ⇒ 25, 102 ⇒ 26,
+      107 ⇒ 27, 109 ⇒ 28, 114 ⇒ 29, 116 ⇒ 30, 118 ⇒ 31, 119 ⇒ 32,
+      _ ⇒ 14
+    }
+  } else if len ≤ 6 {
+    let txt = String.slice(s, ts, ts + len)
+    match txt {
+      "if" ⇒ 33, "in" ⇒ 67, "as" ⇒ 60, "by" ⇒ 61, "to" ⇒ 62, "on" ⇒ 63,
+      "let" ⇒ 34, "var" ⇒ 35, "def" ⇒ 36, "for" ⇒ 37, "mut" ⇒ 38, "fun" ⇒ 39,
+      "Nat" ⇒ 40, "Int" ⇒ 41, "Map" ⇒ 42, "Set" ⇒ 43, "ctx" ⇒ 44, "buf" ⇒ 45,
+      "mod" ⇒ 68, "rem" ⇒ 69, "lin" ⇒ 64,
+      "else" ⇒ 65, "then" ⇒ 66, "true" ⇒ 46, "none" ⇒ 47, "some" ⇒ 48, "type" ⇒ 49,
+      "enum" ⇒ 50, "Bool" ⇒ 51, "List" ⇒ 52, "Unit" ⇒ 53, "with" ⇒ 70, "urem" ⇒ 71, "srem" ⇒ 72,
+      "match" ⇒ 54, "false" ⇒ 55,
+      "return" ⇒ 56, "String" ⇒ 57, "Option" ⇒ 58, "Result" ⇒ 59,
+      _ ⇒ 14
+    }
+  } else {
+    14
+  }
+}
+
+def lex_pack_var_spec(ws : Nat, tag : Nat, vlen : Nat) → Nat {
+  if tag == 14 ∧ 2 ≤ vlen ∧ vlen ≤ 65 { return ws * 256 + (146 + vlen) }
+  if tag == 85 ∧ 2 ≤ vlen ∧ vlen ≤ 31 { return ws * 256 + (210 + vlen) }
+  if tag == 83 ∧ 2 ≤ vlen ∧ vlen ≤ 11 { return ws * 256 + (240 + vlen) }
+  if vlen ≥ 134217728 then ws * 256 + 255
+  else vlen * 34359738368 + ws * 256 + tag
+}
+
+def lex_next_tok_raw_spec(s : String, pos : Nat, prev_ends : Bool) → Nat {
+  let n = String.length(s)
+  if pos ≥ n { return 0 }
+  let ts = lex_scan_hws_raw_spec(s, pos)
+  if ts ≥ n { return 0 }
+  let ws = ts - pos
+  if ws ≥ 134217728 { return 255 }
+  let ws_sh = ws * 256
+  let rem = n - ts
+  let b0 = s[ts]
+  if (97 ≤ b0 ∧ b0 ≤ 122) ∨ (65 ≤ b0 ∧ b0 ≤ 90) ∨ b0 == 95 {
+    let j = lex_scan_ident_cont_raw_spec(s, ts + 1)
+    let len = j - ts
+    let kt = lex_kw_tag_spec(s, ts, len)
+    if kt ≠ 14 { return ws_sh + kt }
+    return lex_pack_var_spec(ws, 14, len)
+  }
+  if b0 == 10 { return ws_sh + 1 }
+  if b0 == 40 { return ws_sh + 2 }
+  if b0 == 41 { return ws_sh + 3 }
+  if b0 == 91 { return ws_sh + 4 }
+  if b0 == 93 { return ws_sh + 5 }
+  if b0 == 123 { return ws_sh + 6 }
+  if b0 == 125 { return ws_sh + 7 }
+  if b0 == 59 {
+    let e = lex_scan_not_nl_raw_spec(s, ts + 1)
+    return lex_pack_var_spec(ws, 84, e - ts)
+  }
+  if b0 == 34 {
+    if rem ≥ 3 ∧ s[ts + 1] == 34 ∧ s[ts + 2] == 34 { return ws_sh + 255 }
+    let sr = lex_scan_str_raw_spec(s, ts + 1)
+    if sr mod 4 == 0 {
+      let se = sr / 4 + 1
+      return lex_pack_var_spec(ws, 85, se - ts)
+    }
+    return ws_sh + 255
+  }
+  if 48 ≤ b0 ∧ b0 ≤ 57 {
+    if b0 == 48 ∧ rem ≥ 2 ∧ (s[ts + 1] == 120 ∨ s[ts + 1] == 88 ∨ s[ts + 1] == 102) {
+      return ws_sh + 255
+    }
+    var k = ts + 1
+    for _ in (ts + 1) .. n {
+      if k < n ∧ ((48 ≤ s[k] ∧ s[k] ≤ 57) ∨ s[k] == 95) { k += 1 }
+      else {
+        if k < n {
+          let c = s[k]
+          if c == 46 ∨ (97 ≤ c ∧ c ≤ 122) ∨ (65 ≤ c ∧ c ≤ 90) ∨ c == 39 ∨ c ≥ 128 {
+            return ws_sh + 255
+          }
+        }
+        let nlen = k - ts
+        if nlen == 1 { return ws_sh + (b0 + 25) }
+        return lex_pack_var_spec(ws, 83, nlen)
+      }
+    }
+    let nlen = k - ts
+    if nlen == 1 { return ws_sh + (b0 + 25) }
+    return lex_pack_var_spec(ws, 83, nlen)
+  }
+  if b0 == 44 {
+    if rem ≥ 2 {
+      if s[ts + 1] == 42 { return ws_sh + 138 }
+      if s[ts + 1] == 43 { return ws_sh + 139 }
+    }
+    return ws_sh + 90
+  }
+  if b0 == 61 {
+    if rem ≥ 2 ∧ s[ts + 1] == 61 {
+      if rem ≥ 3 ∧ (s[ts + 2] == 226 ∨ s[ts + 2] == 102) { return ws_sh + 255 }
+      return ws_sh + 99
+    }
+    return ws_sh + 91
+  }
+  if b0 == 58 {
+    if rem ≥ 2 {
+      if s[ts + 1] == 61 { return ws_sh + 100 }
+      if s[ts + 1] == 58 { return ws_sh + 101 }
+    }
+    return ws_sh + 130
+  }
+  if b0 == 124 { return ws_sh + 126 }
+  if b0 == 43 {
+    if rem ≥ 2 {
+      if s[ts + 1] == 43 { return ws_sh + 102 }
+      if s[ts + 1] == 61 { return ws_sh + 104 }
+      if s[ts + 1] == 102 { return ws_sh + 255 }
+    }
+    return ws_sh + 92
+  }
+  if b0 == 45 {
+    if rem ≥ 2 {
+      if s[ts + 1] == 61 { return ws_sh + 105 }
+      if s[ts + 1] == 102 { return ws_sh + 255 }
+    }
+    return ws_sh + 93
+  }
+  if b0 == 42 {
+    if rem ≥ 2 {
+      if s[ts + 1] == 61 { return ws_sh + 106 }
+      if s[ts + 1] == 102 { return ws_sh + 255 }
+    }
+    return ws_sh + 94
+  }
+  if b0 == 47 {
+    if rem ≥ 2 ∧ (s[ts + 1] == 102 ∨ s[ts + 1] == 117 ∨ s[ts + 1] == 115) { return ws_sh + 255 }
+    return ws_sh + 127
+  }
+  if b0 == 60 {
+    if rem ≥ 2 {
+      let b1 = s[ts + 1]
+      if b1 == 60 {
+        if rem ≥ 3 ∧ s[ts + 2] == 109 { return ws_sh + 255 }
+        return ws_sh + 107
+      }
+      if b1 == 117 ∨ b1 == 115 ∨ b1 == 102 { return ws_sh + 255 }
+    }
+    return ws_sh + 95
+  }
+  if b0 == 62 {
+    if rem ≥ 2 {
+      let b1 = s[ts + 1]
+      if b1 == 62 ∨ b1 == 117 ∨ b1 == 115 ∨ b1 == 102 { return ws_sh + 255 }
+    }
+    return ws_sh + 96
+  }
+  if b0 == 46 {
+    if rem ≥ 2 {
+      let b1 = s[ts + 1]
+      if b1 == 46 { return ws_sh + 103 }
+      if ¬prev_ends {
+        if (97 ≤ b1 ∧ b1 ≤ 122) ∨ (65 ≤ b1 ∧ b1 ≤ 90) ∨ b1 == 95 {
+          let j = lex_scan_ident_cont_raw_spec(s, ts + 2)
+          return lex_pack_var_spec(ws, 86, j - ts)
+        }
+        if b1 ≥ 128 { return ws_sh + 255 }
+      }
+    }
+    return ws_sh + 133
+  }
+  if b0 == 38 { return ws_sh + 97 }
+  if b0 == 94 { return ws_sh + 98 }
+  if b0 == 126 { return ws_sh + 134 }
+  if b0 == 33 { return ws_sh + 135 }
+  if b0 == 37 {
+    if rem ≥ 2 {
+      let b1 = s[ts + 1]
+      if (97 ≤ b1 ∧ b1 ≤ 122) ∨ (65 ≤ b1 ∧ b1 ≤ 90) ∨ b1 == 95 {
+        let j = lex_scan_ident_cont_raw_spec(s, ts + 2)
+        return lex_pack_var_spec(ws, 87, j - ts)
+      }
+    }
+    return ws_sh + 255
+  }
+  if b0 == 63 {
+    if rem ≥ 2 {
+      let b1 = s[ts + 1]
+      if (97 ≤ b1 ∧ b1 ≤ 122) ∨ (65 ≤ b1 ∧ b1 ≤ 90) ∨ b1 == 95 {
+        let j = lex_scan_ident_cont_raw_spec(s, ts + 2)
+        return lex_pack_var_spec(ws, 89, j - ts)
+      }
+      if b1 ≥ 128 { return ws_sh + 255 }
+    }
+    return ws_sh + 136
+  }
+  if b0 == 64 {
+    if rem ≥ 2 {
+      let b1 = s[ts + 1]
+      if (97 ≤ b1 ∧ b1 ≤ 122) ∨ (65 ≤ b1 ∧ b1 ≤ 90) ∨ b1 == 95 {
+        var k = lex_scan_ident_cont_raw_spec(s, ts + 2)
+        let l0 = k - ts
+        if l0 == 6 ∧ String.slice(s, ts, k) == "@align" { return ws_sh + 145 }
+        if l0 == 7 ∧ String.slice(s, ts, k) == "@inline" { return ws_sh + 146 }
+        if l0 == 5 ∧ String.slice(s, ts, k) == "@cold" { return ws_sh + 147 }
+        for _ in k .. n {
+          if k < n ∧ s[k] == 46 ∧ k + 1 < n {
+            let nb = s[k + 1]
+            if (97 ≤ nb ∧ nb ≤ 122) ∨ (65 ≤ nb ∧ nb ≤ 90) ∨ nb == 95 {
+              k = lex_scan_ident_cont_raw_spec(s, k + 2)
+            } else if nb ≥ 128 {
+              return ws_sh + 255
+            } else {
+              return lex_pack_var_spec(ws, 88, k - ts)
+            }
+          } else {
+            return lex_pack_var_spec(ws, 88, k - ts)
+          }
+        }
+        return lex_pack_var_spec(ws, 88, k - ts)
+      }
+      if b1 ≥ 128 { return ws_sh + 255 }
+    }
+    return ws_sh + 137
+  }
+  if b0 == 194 ∧ rem ≥ 2 {
+    if s[ts + 1] == 172 { return ws_sh + 140 }
+    if s[ts + 1] == 183 { return ws_sh + 109 }
+  }
+  if b0 == 195 ∧ rem ≥ 2 ∧ s[ts + 1] == 151 { return ws_sh + 108 }
+  if b0 == 226 ∧ rem ≥ 3 {
+    let b1 = s[ts + 1]
+    let b2 = s[ts + 2]
+    let u = b1 + b2 * 256
+    if u == 37510 { return ws_sh + 128 }
+    if u == 37511 { return ws_sh + 129 }
+    if u == 42888 { return ws_sh + 110 }
+    if u == 43144 { return ws_sh + 111 }
+    if u == 41097 {
+      if rem ≥ 4 ∧ s[ts + 3] == 102 { return ws_sh + 255 }
+      return ws_sh + 112
+    }
+    if u == 42121 {
+      if rem ≥ 4 ∧ (s[ts + 3] == 117 ∨ s[ts + 3] == 115 ∨ s[ts + 3] == 102) { return ws_sh + 255 }
+      return ws_sh + 113
+    }
+    if u == 42377 {
+      if rem ≥ 4 ∧ (s[ts + 3] == 117 ∨ s[ts + 3] == 115 ∨ s[ts + 3] == 102) { return ws_sh + 255 }
+      return ws_sh + 114
+    }
+    if u == 34952 { return ws_sh + 115 }
+    if u == 35208 { return ws_sh + 116 }
+    if u == 32904 { return ws_sh + 131 }
+    if u == 33672 { return ws_sh + 132 }
+    if u == 38792 { return ws_sh + 117 }
+    if u == 42630 {
+      if rem ≥ 4 ∧ s[ts + 3] == 226 { return ws_sh + 255 }
+      return ws_sh + 141
+    }
+    if u == 41610 { return ws_sh + 118 }
+    if u == 38022 { return ws_sh + 119 }
+    if u == 43656 { return ws_sh + 120 }
+    if u == 43400 { return ws_sh + 121 }
+    if u == 34442 { return ws_sh + 122 }
+    if u == 37258 { return ws_sh + 123 }
+    if u == 37514 { return ws_sh + 124 }
+    if u == 38026 { return ws_sh + 125 }
+    if u == 42122 { return ws_sh + 142 }
+    if u == 34184 { return ws_sh + 143 }
+    if u == 46998 { return ws_sh + 144 }
+    if u == 43167 { return ws_sh + 8 }
+    if u == 43423 { return ws_sh + 9 }
+    if u == 40076 { return ws_sh + 10 }
+    if u == 40332 { return ws_sh + 11 }
+    if u == 42655 { return ws_sh + 12 }
+    if u == 42911 { return ws_sh + 13 }
+  }
+  ws_sh + 255
+}
+
+; 0c. Verified raw [i64] List[Nat] kernels (List.withRawI64) — zero @rt.list_idx!
+
+; Validate every element in List[Nat] is a tagged small int in 0..255 (4x unrolled).
+fn @lex_check_bytes_i64(%dp : ptr, %n : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : i64) / {}
+{
+entry:
+  jmp loop(0)
+loop(%i : iptr):
+  %lt = icmp ult iptr %i, %n
+  br %lt, step, ret_ok
+step:
+  %q = ptradd %dp, %i, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %m = and i64 %e, -511
+  %tok = icmp eq i64 %m, 1
+  br %tok, next, ret_bad
+next:
+  %i1 = add iptr %i, 1
+  jmp loop(%i1)
+ret_ok:
+  ret(1)
+ret_bad:
+  ret(0)
+}
+
+def lex_check_bytes_i64_spec(bs : List[Nat]) → Nat {
+  for i in 0 .. bs.length {
+    if bs[i] ≥ 256 { return 0 }
+  }
+  1
+}
+
+; Raw [i64] not-newline scan (tagged 10 == 21)
+fn @lex_scan_not_nl_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %is_nl = icmp eq i64 %e, 21
+  br %is_nl, done(%k), next
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_not_nl_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ bs[k] ≠ 10 { k += 1 } else { return k }
+  }
+  k
+}
+
+; Raw [i64] horizontal whitespace scan (tagged 32=65, 9=19, 13=27)
+fn @lex_scan_hws_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %is_sp = icmp eq i64 %e, 65
+  %is_tb = icmp eq i64 %e, 19
+  %is_cr = icmp eq i64 %e, 27
+  %h0 = or i1 %is_sp, %is_tb
+  %h1 = or i1 %h0, %is_cr
+  br %h1, next, done(%k)
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_hws_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n {
+      let c = bs[k]
+      if c == 32 ∨ c == 9 ∨ c == 13 { k += 1 } else { return k }
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+; Check 2-byte Greek UTF-8 continuation on tagged [i64] slice; returns 2 if valid, else 0.
+fn @lex_ident_greek_one_i64(%dp : ptr, %n : iptr, %kg : iptr, %gb0 : i64)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%step : iptr) / {}
+{
+entry:
+  %kg1 = add iptr %kg, 1
+  %has2 = icmp ult iptr %kg1, %n
+  br %has2, ld_g2, ret_no
+ld_g2:
+  %qg1 = ptradd %dp, %kg1, scale 8
+  %e1 = load i64, %qg1, align 8 using %s by auto
+  %odd1 = and i64 %e1, 1
+  %sm1 = icmp eq i64 %odd1, 1
+  br %sm1, cmp_g2, ret_no
+cmp_g2:
+  %g206 = icmp eq i64 %gb0, 413
+  br %g206, cmp_g206, cmp_g207
+cmp_g206:
+  %g1_d = sub i64 %e1, 291
+  %g1_r = icmp ult i64 %g1_d, 94
+  br %g1_r, ret_yes, ret_no
+cmp_g207:
+  %g2_d = sub i64 %e1, 257
+  %g2_r = icmp ult i64 %g2_d, 20
+  br %g2_r, ret_yes, ret_no
+ret_yes:
+  ret(2)
+ret_no:
+  ret(0)
+}
+
+; Raw [i64] ident continuation scan (zero lshr; directly tests tagged small ints)
+fn @lex_scan_ident_cont_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %odd = and i64 %e, 1
+  %is_sm = icmp eq i64 %odd, 1
+  br %is_sm, chk_ascii, done(%k)
+chk_ascii:
+  %el = or i64 %e, 64
+  %ad = sub i64 %el, 195
+  %is_a = icmp ult i64 %ad, 52
+  br %is_a, next1, chk_dg
+chk_dg:
+  %dd = sub i64 %e, 97
+  %is_d = icmp ult i64 %dd, 20
+  br %is_d, next1, chk_us
+chk_us:
+  %is_u = icmp eq i64 %e, 191
+  br %is_u, next1, chk_sq
+chk_sq:
+  %is_q = icmp eq i64 %e, 79
+  br %is_q, next1, chk_greek
+next1:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+chk_greek:
+  %is206 = icmp eq i64 %e, 413
+  br %is206, do_greek, chk_g207
+chk_g207:
+  %is207 = icmp eq i64 %e, 415
+  br %is207, do_greek, done(%k)
+do_greek:
+  %gstep = call @lex_ident_greek_one_i64(%dp, %n, %k, %e) ghost (id, q, elems, %hlen) lin borrow (%s)
+  %gok = icmp eq iptr %gstep, 2
+  br %gok, next2, done(%k)
+next2:
+  %k2 = add iptr %k, 2
+  jmp loop(%k2)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_ident_cont_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k ≥ n { return k }
+    let c = bs[k]
+    if (97 ≤ c ∧ c ≤ 122) ∨ (65 ≤ c ∧ c ≤ 90) ∨ (48 ≤ c ∧ c ≤ 57) ∨ c == 95 ∨ c == 39 {
+      k += 1
+    } else if c ≥ 128 ∧ k + 1 < n ∧
+              ((c == 206 ∧ 145 ≤ bs[k + 1] ∧ bs[k + 1] ≤ 191) ∨
+               (c == 207 ∧ 128 ≤ bs[k + 1] ∧ bs[k + 1] ≤ 137)) {
+      k += 2
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+; Raw [i64] anchor target scan (alnum | '_'=191 | '-'=91 | '.'=93 | '/'=95 | '#'=71 | '@'=129)
+fn @lex_scan_anchor_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %odd = and i64 %e, 1
+  %sm = icmp eq i64 %odd, 1
+  br %sm, chk, done(%k)
+chk:
+  %el = or i64 %e, 64
+  %ad = sub i64 %el, 195
+  %is_a = icmp ult i64 %ad, 52
+  %dd = sub i64 %e, 97
+  %is_d = icmp ult i64 %dd, 20
+  %p1 = sub i64 %e, 91
+  %is_dsh = icmp ult i64 %p1, 6
+  %is_u = icmp eq i64 %e, 191
+  %is_h = icmp eq i64 %e, 71
+  %is_at = icmp eq i64 %e, 129
+  %o0 = or i1 %is_a, %is_d
+  %o1 = or i1 %is_dsh, %is_u
+  %o2 = or i1 %is_h, %is_at
+  %o01 = or i1 %o0, %o1
+  %ok = or i1 %o01, %o2
+  br %ok, next, done(%k)
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_anchor_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ lex_is_anchor_char(bs[k]) { k += 1 } else { return k }
+  }
+  k
+}
+
+; Raw [i64] hex / hex_us / dec_us / dec scanners
+fn @lex_scan_hex_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %odd = and i64 %e, 1
+  %sm = icmp eq i64 %odd, 1
+  br %sm, chk, done(%k)
+chk:
+  %dd = sub i64 %e, 97
+  %is_d = icmp ult i64 %dd, 20
+  %el = or i64 %e, 64
+  %hd = sub i64 %el, 195
+  %is_h = icmp ult i64 %hd, 12
+  %ok = or i1 %is_d, %is_h
+  br %ok, next, done(%k)
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_hex_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ lex_is_hex_digit(bs[k]) { k += 1 } else { return k }
+  }
+  k
+}
+
+fn @lex_scan_hex_us_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %odd = and i64 %e, 1
+  %sm = icmp eq i64 %odd, 1
+  br %sm, chk, done(%k)
+chk:
+  %dd = sub i64 %e, 97
+  %is_d = icmp ult i64 %dd, 20
+  %el = or i64 %e, 64
+  %hd = sub i64 %el, 195
+  %is_h = icmp ult i64 %hd, 12
+  %is_u = icmp eq i64 %e, 191
+  %o0 = or i1 %is_d, %is_h
+  %ok = or i1 %o0, %is_u
+  br %ok, next, done(%k)
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_hex_us_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n {
+      let c = bs[k]
+      if (48 ≤ c ∧ c ≤ 57) ∨ (65 ≤ c ∧ c ≤ 70) ∨ (97 ≤ c ∧ c ≤ 102) ∨ c == 95 { k += 1 }
+      else { return k }
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+fn @lex_scan_dec_us_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %odd = and i64 %e, 1
+  %sm = icmp eq i64 %odd, 1
+  br %sm, chk, done(%k)
+chk:
+  %dd = sub i64 %e, 97
+  %is_d = icmp ult i64 %dd, 20
+  %is_u = icmp eq i64 %e, 191
+  %ok = or i1 %is_d, %is_u
+  br %ok, next, done(%k)
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_dec_us_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n {
+      let c = bs[k]
+      if (48 ≤ c ∧ c ≤ 57) ∨ c == 95 { k += 1 }
+      else { return k }
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+fn @lex_scan_dec_i64(%dp : ptr, %n : iptr, %pos : iptr)
+  ghost (id : AllocId, q : Frac, elems : List[BitVec[64]], %hlen : elems.length == u(%n))
+  lin borrow (%s : Within id %dp (8 * u(%n)) (%dp ↦{q} [i64] elems))
+  → ret(%out : iptr) / {}
+{
+entry:
+  %ge = icmp uge iptr %pos, %n
+  br %ge, done(%pos), loop(%pos)
+loop(%k : iptr):
+  %lt = icmp ult iptr %k, %n
+  br %lt, step, done(%k)
+step:
+  %q = ptradd %dp, %k, scale 8
+  %e = load i64, %q, align 8 using %s by auto
+  %odd = and i64 %e, 1
+  %sm = icmp eq i64 %odd, 1
+  br %sm, chk, done(%k)
+chk:
+  %dd = sub i64 %e, 97
+  %ok = icmp ult i64 %dd, 20
+  br %ok, next, done(%k)
+next:
+  %k1 = add iptr %k, 1
+  jmp loop(%k1)
+done(%out : iptr):
+  ret(%out)
+}
+
+def lex_scan_dec_i64_spec(bs : List[Nat], pos : Nat) → Nat {
+  let n = bs.length
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ 48 ≤ bs[k] ∧ bs[k] ≤ 57 { k += 1 } else { return k }
+  }
+  k
+}
+
+; ============================================================================
 ; 1. Character classification and GFM heading slugification (§8.3)
+; ============================================================================
+
 def lex_is_ascii_alpha(b : Nat) → Bool {
   (65 ≤ b ∧ b ≤ 90) ∨ (97 ≤ b ∧ b ≤ 122)
 }
@@ -44,6 +2878,21 @@ def lex_ident_cont_len(bs : List[Nat], idx : Nat) → Nat {
   else 0
 }
 
+def lex_ident_start_len_str(s : String, n : Nat, idx : Nat) → Nat {
+  if idx < n ∧ lex_is_ident_start(s[idx]) then 1
+  else if idx + 1 < n ∧
+          ((s[idx] == 206 ∧ 145 ≤ s[idx + 1] ∧ s[idx + 1] ≤ 191) ∨
+           (s[idx] == 207 ∧ 128 ≤ s[idx + 1] ∧ s[idx + 1] ≤ 137)) then 2
+  else 0
+}
+
+def lex_ident_cont_len_str(s : String, n : Nat, idx : Nat) → Nat {
+  let sl = lex_ident_start_len_str(s, n, idx)
+  if sl > 0 then sl
+  else if idx < n ∧ (lex_is_ascii_digit(s[idx]) ∨ s[idx] == 39) then 1
+  else 0
+}
+
 def lex_build_ident_cont_tbl() → List[Bool] {
   var t : List[Bool] = []
   for b in 0 .. 128 {
@@ -78,122 +2927,59 @@ def lex_build_char_cls_tbl() → List[Nat] {
   t
 }
 
+; String-native SWAR scan wrappers
+def lex_scan_not_nl_str(s : String, pos : Nat) → Nat {
+  String.withRawBytes(s, @lex_scan_not_nl_raw, pos)
+}
+
+def lex_scan_hws_str(s : String, pos : Nat) → Nat {
+  String.withRawBytes(s, @lex_scan_hws_raw, pos)
+}
+
+def lex_scan_ident_cont_str(s : String, pos : Nat) → Nat {
+  String.withRawBytes(s, @lex_scan_ident_cont_raw, pos)
+}
+
+def lex_scan_str_fast(s : String, pos : Nat) → Nat {
+  String.withRawBytes(s, @lex_scan_str_raw, pos)
+}
+
+; List[Nat] scan entrypoints backed by verified raw [i64] Core fn kernels
 def lex_scan_ident_cont_tbl(bs : List[Nat], idx : Nat, id_tbl : List[Bool]) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k ≥ n { return k }
-    let c = bs[k]
-    if c < 128 {
-      if id_tbl[c] { k += 1 } else { return k }
-    } else if k + 1 < n ∧
-              ((c == 206 ∧ 145 ≤ bs[k + 1] ∧ bs[k + 1] ≤ 191) ∨
-               (c == 207 ∧ 128 ≤ bs[k + 1] ∧ bs[k + 1] ≤ 137)) {
-      k += 2
-    } else {
-      return k
-    }
-  }
-  k
+  let _ = id_tbl
+  List.withRawI64(bs, @lex_scan_ident_cont_i64, idx)
 }
 
 def lex_scan_ident_cont(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k ≥ n { return k }
-    let c = bs[k]
-    if (97 ≤ c ∧ c ≤ 122) ∨ (65 ≤ c ∧ c ≤ 90) ∨ (48 ≤ c ∧ c ≤ 57) ∨ c == 95 ∨ c == 39 {
-      k += 1
-    } else if c ≥ 128 ∧ k + 1 < n ∧
-              ((c == 206 ∧ 145 ≤ bs[k + 1] ∧ bs[k + 1] ≤ 191) ∨
-               (c == 207 ∧ 128 ≤ bs[k + 1] ∧ bs[k + 1] ≤ 137)) {
-      k += 2
-    } else {
-      return k
-    }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_ident_cont_i64, idx)
 }
 
 def lex_scan_not_nl(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n ∧ bs[k] ≠ 10 { k += 1 } else { return k }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_not_nl_i64, idx)
 }
 
 def lex_scan_anchor(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n ∧ lex_is_anchor_char(bs[k]) { k += 1 } else { return k }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_anchor_i64, idx)
 }
 
 def lex_scan_hex(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n ∧ lex_is_hex_digit(bs[k]) { k += 1 } else { return k }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_hex_i64, idx)
 }
 
 def lex_scan_hex_us(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n {
-      let c = bs[k]
-      if (48 ≤ c ∧ c ≤ 57) ∨ (65 ≤ c ∧ c ≤ 70) ∨ (97 ≤ c ∧ c ≤ 102) ∨ c == 95 { k += 1 }
-      else { return k }
-    } else {
-      return k
-    }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_hex_us_i64, idx)
 }
 
 def lex_scan_dec_us(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n {
-      let c = bs[k]
-      if (48 ≤ c ∧ c ≤ 57) ∨ c == 95 { k += 1 }
-      else { return k }
-    } else {
-      return k
-    }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_dec_us_i64, idx)
 }
 
 def lex_scan_dec(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n ∧ 48 ≤ bs[k] ∧ bs[k] ≤ 57 { k += 1 } else { return k }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_dec_i64, idx)
 }
 
 def lex_scan_hws(bs : List[Nat], idx : Nat) → Nat {
-  let n = bs.length
-  var k = idx
-  for _ in idx .. n {
-    if k < n {
-      let c = bs[k]
-      if c == 32 ∨ c == 9 ∨ c == 13 { k += 1 } else { return k }
-    } else {
-      return k
-    }
-  }
-  k
+  List.withRawI64(bs, @lex_scan_hws_i64, idx)
 }
 
 def lex_fast_ident_str(bs : List[Nat], idx : Nat, j : Nat) → String {
@@ -287,7 +3073,8 @@ def lex_heading_slug_bytes(bs : List[Nat]) → List[Nat] {
     let b = lex_to_ascii_lower(bs[idx])
     if lex_is_ascii_alnum(b) ∨ b == 95 {
       if in_dash ∧ acc.length > 0 {
-        acc = acc ++ [45, b]
+        acc = acc ++ [45]
+        acc = acc ++ [b]
       } else {
         acc = acc ++ [b]
       }
@@ -304,7 +3091,10 @@ def lex_heading_slug_bytes(bs : List[Nat]) → List[Nat] {
   acc
 }
 
+; ============================================================================
 ; 2. Prefix scanning helpers
+; ============================================================================
+
 def lex_has_prefix(bs : List[Nat], idx : Nat, pat : List[Nat]) → Bool {
   if idx + pat.length > bs.length {
     return false
@@ -325,6 +3115,14 @@ def lex_has_prefix4(bs : List[Nat], idx : Nat, b0 : Nat, b1 : Nat, b2 : Nat, b3 
   idx + 4 ≤ bs.length ∧ bs[idx] == b0 ∧ bs[idx + 1] == b1 ∧ bs[idx + 2] == b2 ∧ bs[idx + 3] == b3
 }
 
+def lex_has_prefix3_str(s : String, n : Nat, idx : Nat, b0 : Nat, b1 : Nat, b2 : Nat) → Bool {
+  idx + 3 ≤ n ∧ s[idx] == b0 ∧ s[idx + 1] == b1 ∧ s[idx + 2] == b2
+}
+
+def lex_has_prefix4_str(s : String, n : Nat, idx : Nat, b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat) → Bool {
+  idx + 4 ≤ n ∧ s[idx] == b0 ∧ s[idx + 1] == b1 ∧ s[idx + 2] == b2 ∧ s[idx + 3] == b3
+}
+
 def lex_is_single_punct(b : Nat) → Bool {
   b == 44 ∨ b == 61 ∨ b == 58 ∨ b == 124 ∨ b == 43 ∨ b == 45 ∨ b == 42 ∨
   b == 47 ∨ b == 60 ∨ b == 62 ∨ b == 46 ∨ b == 38 ∨ b == 94 ∨ b == 126 ∨
@@ -332,7 +3130,16 @@ def lex_is_single_punct(b : Nat) → Bool {
 }
 
 def lex_has_prefix_str(bs : List[Nat], idx : Nat, s : String) → Bool {
-  lex_has_prefix(bs, idx, String.toBytes(s))
+  let sl = String.length(s)
+  if idx + sl > bs.length {
+    return false
+  }
+  for i in 0 .. sl {
+    if bs[idx + i] ≠ s[i] {
+      return false
+    }
+  }
+  true
 }
 
 def lex_scan_while(bs : List[Nat], idx : Nat, pred : Nat → Bool) → Nat {
@@ -359,7 +3166,22 @@ def lex_scan_sym_path(bs : List[Nat], idx : Nat) → Nat {
   k
 }
 
+def lex_scan_sym_path_str(s : String, n : Nat, idx : Nat) → Nat {
+  var k = lex_scan_ident_cont_str(s, idx)
+  for _ in idx .. n {
+    if k < n ∧ s[k] == 46 ∧ lex_ident_start_len_str(s, n, k + 1) > 0 {
+      k = lex_scan_ident_cont_str(s, k + 1 + lex_ident_start_len_str(s, n, k + 1))
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+; ============================================================================
 ; 3. Delimiter & expression-ending classification
+; ============================================================================
+
 def lex_is_open_pba(t : LexTok) → Bool {
   match t.kind {
     LexTokKind.Delim ⇒ match t.text {
@@ -395,7 +3217,10 @@ def lex_tok_str(t : LexTok) → String {
   t.text
 }
 
+; ============================================================================
 ; 4. Anchored note parser (; current, ;! due, ; \! escaped literal !)
+; ============================================================================
+
 def lex_parse_note(bs : List[Nat], semi_idx : Nat, ln : Nat, site : Nat) → (NoteAnn × Nat) {
   let end_idx = lex_scan_not_nl(bs, semi_idx + 1)
   var p = semi_idx + 1
@@ -420,7 +3245,22 @@ def lex_parse_note(bs : List[Nat], semi_idx : Nat, ln : Nat, site : Nat) → (No
   (note, end_idx)
 }
 
+def lex_parse_note_str(s : String, semi_idx : Nat, end_idx : Nat, ln : Nat, site : Nat) → NoteAnn {
+  let hdr = String.withRawBytes(s, @lex_note_hdr_raw, semi_idx, end_idx)
+  let is_due = hdr mod 2 == 1
+  let body_start = semi_idx + (hdr / 2)
+  NoteAnn {
+    kind := if is_due then NoteKind.Due else NoteKind.Current,
+    text := String.slice(s, body_start, end_idx),
+    line := ln,
+    site := site
+  }
+}
+
+; ============================================================================
 ; 5. String literal lexers (triple-quoted raw and single-line escaped)
+; ============================================================================
+
 def lex_triple_str(bs : List[Nat], start_idx : Nat, start_ln : Nat, start_col : Nat) → Option[(List[Nat] × Nat × Nat × Nat)] {
   var k = start_idx
   var ln = start_ln
@@ -443,9 +3283,30 @@ def lex_triple_str(bs : List[Nat], start_idx : Nat, start_ln : Nat, start_col : 
   none
 }
 
+def lex_triple_str_str(s : String, n : Nat, start_idx : Nat, start_ln : Nat, start_col : Nat) → Option[(String × Nat × Nat × Nat)] {
+  var k = start_idx
+  var ln = start_ln
+  var col = start_col
+  for _ in start_idx .. n {
+    if k + 3 ≤ n ∧ s[k] == 34 ∧ s[k + 1] == 34 ∧ s[k + 2] == 34 {
+      return some((String.slice(s, start_idx, k), k + 3, ln, col + 3))
+    }
+    if k ≥ n {
+      return none
+    }
+    if s[k] == 10 {
+      ln += 1
+      col = 1
+    } else {
+      col += 1
+    }
+    k += 1
+  }
+  none
+}
+
 def lex_single_str(bs : List[Nat], start_idx : Nat) → Option[(String × Nat)] {
   let n = bs.length
-  ; Fast path: scan for closing `"` without any `\` escape (handles >95% of string literals in one slice!)
   var k = start_idx
   for _ in start_idx .. n {
     if k ≥ n ∨ bs[k] == 10 {
@@ -500,7 +3361,62 @@ def lex_single_str(bs : List[Nat], start_idx : Nat) → Option[(String × Nat)] 
   none
 }
 
+def lex_single_str_str(s : String, n : Nat, start_idx : Nat) → Option[(String × Nat)] {
+  let sr = lex_scan_str_fast(s, start_idx)
+  let rc = sr mod 4
+  let stop = sr / 4
+  if rc == 0 {
+    return some((String.slice(s, start_idx, stop), stop + 1))
+  }
+  if rc ≠ 1 {
+    return none
+  }
+  var k = stop
+  var acc : List[Nat] = String.toBytes(String.slice(s, start_idx, stop))
+  for _ in stop .. n {
+    if k ≥ n ∨ s[k] == 10 {
+      return none
+    }
+    let b = s[k]
+    if b == 34 {
+      return some((String.fromBytes(acc), k + 1))
+    }
+    if b == 92 {
+      if k + 1 ≥ n {
+        return none
+      }
+      let e = s[k + 1]
+      if e == 110 {
+        acc = acc ++ [10]
+        k += 2
+      } else if e == 116 {
+        acc = acc ++ [9]
+        k += 2
+      } else if e == 34 {
+        acc = acc ++ [34]
+        k += 2
+      } else if e == 92 {
+        acc = acc ++ [92]
+        k += 2
+      } else if e == 120 ∧ k + 3 < n ∧ lex_is_hex_digit(s[k + 2]) ∧ lex_is_hex_digit(s[k + 3]) {
+        let hv = lex_hex_val(s[k + 2]) * 16 + lex_hex_val(s[k + 3])
+        acc = acc ++ [hv]
+        k += 4
+      } else {
+        return none
+      }
+    } else {
+      acc = acc ++ [b]
+      k += 1
+    }
+  }
+  none
+}
+
+; ============================================================================
 ; 6. Fast first-byte multi-character & single-character operator matcher
+; ============================================================================
+
 def lex_single_punct_str(b : Nat) → Option[String] {
   match b {
     44  ⇒ some(",")
@@ -729,7 +3645,203 @@ def lex_match_first_op(bs : List[Nat], idx : Nat) → Option[(String × Nat)] {
   }
 }
 
+def lex_match_first_op_str(s : String, n : Nat, idx : Nat) → Option[(String × Nat)] {
+  let b0 = s[idx]
+  match b0 {
+    42 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 61 { return some(("*=", 2)) }
+        if b1 == 102 ∧ lex_ident_cont_len_str(s, n, idx + 2) == 0 { return some(("*f", 2)) }
+      }
+      none
+    }
+    43 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 43 { return some(("++", 2)) }
+        if b1 == 61 { return some(("+=", 2)) }
+        if b1 == 102 ∧ lex_ident_cont_len_str(s, n, idx + 2) == 0 { return some(("+f", 2)) }
+      }
+      none
+    }
+    44 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 42 { return some((",*", 2)) }
+        if b1 == 43 { return some((",+", 2)) }
+      }
+      none
+    }
+    45 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 61 { return some(("-=", 2)) }
+        if b1 == 102 ∧ lex_ident_cont_len_str(s, n, idx + 2) == 0 { return some(("-f", 2)) }
+      }
+      none
+    }
+    46 ⇒ {
+      if idx + 1 < n ∧ s[idx + 1] == 46 { return some(("..", 2)) }
+      none
+    }
+    47 ⇒ {
+      if idx + 1 < n ∧ lex_ident_cont_len_str(s, n, idx + 2) == 0 {
+        let b1 = s[idx + 1]
+        if b1 == 102 { return some(("/f", 2)) }
+        if b1 == 117 { return some(("/u", 2)) }
+        if b1 == 115 { return some(("/s", 2)) }
+      }
+      none
+    }
+    58 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 61 { return some((":=", 2)) }
+        if b1 == 58 { return some(("::", 2)) }
+      }
+      none
+    }
+    60 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 60 {
+          if idx + 2 < n ∧ s[idx + 2] == 109 ∧ lex_ident_cont_len_str(s, n, idx + 3) == 0 { return some(("<<m", 3)) }
+          return some(("<<", 2))
+        }
+        if lex_ident_cont_len_str(s, n, idx + 2) == 0 {
+          if b1 == 117 { return some(("<u", 2)) }
+          if b1 == 115 { return some(("<s", 2)) }
+          if b1 == 102 { return some(("<f", 2)) }
+        }
+      }
+      none
+    }
+    61 ⇒ {
+      if idx + 1 < n ∧ s[idx + 1] == 61 {
+        if idx + 4 < n ∧ s[idx + 2] == 226 ∧ s[idx + 3] == 136 ∧ s[idx + 4] == 151 { return some(("==∗", 5)) }
+        if idx + 2 < n ∧ s[idx + 2] == 102 ∧ lex_ident_cont_len_str(s, n, idx + 3) == 0 { return some(("==f", 3)) }
+        return some(("==", 2))
+      }
+      none
+    }
+    62 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 62 ∧ idx + 2 < n {
+          let b2 = s[idx + 2]
+          if b2 == 117 {
+            if idx + 3 < n ∧ s[idx + 3] == 109 ∧ lex_ident_cont_len_str(s, n, idx + 4) == 0 { return some((">>um", 4)) }
+            if lex_ident_cont_len_str(s, n, idx + 3) == 0 { return some((">>u", 3)) }
+          } else if b2 == 115 {
+            if idx + 3 < n ∧ s[idx + 3] == 109 ∧ lex_ident_cont_len_str(s, n, idx + 4) == 0 { return some((">>sm", 4)) }
+            if lex_ident_cont_len_str(s, n, idx + 3) == 0 { return some((">>s", 3)) }
+          }
+        } else if lex_ident_cont_len_str(s, n, idx + 2) == 0 {
+          if b1 == 117 { return some((">u", 2)) }
+          if b1 == 115 { return some((">s", 2)) }
+          if b1 == 102 { return some((">f", 2)) }
+        }
+      }
+      none
+    }
+    194 ⇒ {
+      if idx + 1 < n {
+        let b1 = s[idx + 1]
+        if b1 == 172 { return some(("¬", 2)) }
+        if b1 == 183 { return some(("·", 2)) }
+      }
+      none
+    }
+    195 ⇒ {
+      if idx + 1 < n ∧ s[idx + 1] == 151 { return some(("×", 2)) }
+      none
+    }
+    226 ⇒ {
+      if idx + 2 < n {
+        let b1 = s[idx + 1]
+        let b2 = s[idx + 2]
+        match b1 {
+          134 ⇒ match b2 {
+            146 ⇒ return some(("→", 3))
+            148 ⇒ return some(("↔", 3))
+            166 ⇒ {
+              if idx + 5 < n ∧ s[idx + 3] == 226 {
+                if s[idx + 4] == 130 ∧ s[idx + 5] == 144 { return some(("↦ₐ", 6)) }
+                if s[idx + 4] == 150 ∧ s[idx + 5] == 161 { return some(("↦□", 6)) }
+              }
+              return some(("↦", 3))
+            }
+            _ ⇒ ()
+          }
+          135 ⇒ if b2 == 146 { return some(("⇒", 3)) }
+          136 ⇒ match b2 {
+            167 ⇒ return some(("∧", 3))
+            168 ⇒ return some(("∨", 3))
+            136 ⇒ return some(("∈", 3))
+            137 ⇒ return some(("∉", 3))
+            170 ⇒ return some(("∪", 3))
+            169 ⇒ return some(("∩", 3))
+            128 ⇒ return some(("∀", 3))
+            131 ⇒ return some(("∃", 3))
+            133 ⇒ return some(("∅", 3))
+            151 ⇒ return some(("∗", 3))
+            _ ⇒ ()
+          }
+          137 ⇒ match b2 {
+            160 ⇒ {
+              if idx + 3 < n ∧ s[idx + 3] == 102 ∧ lex_ident_cont_len_str(s, n, idx + 4) == 0 { return some(("≠f", 4)) }
+              return some(("≠", 3))
+            }
+            164 ⇒ {
+              if idx + 3 < n ∧ lex_ident_cont_len_str(s, n, idx + 4) == 0 {
+                let b3 = s[idx + 3]
+                if b3 == 117 { return some(("≤u", 4)) }
+                if b3 == 115 { return some(("≤s", 4)) }
+                if b3 == 102 { return some(("≤f", 4)) }
+              }
+              return some(("≤", 3))
+            }
+            165 ⇒ {
+              if idx + 3 < n ∧ lex_ident_cont_len_str(s, n, idx + 4) == 0 {
+                let b3 = s[idx + 3]
+                if b3 == 117 { return some(("≥u", 4)) }
+                if b3 == 115 { return some(("≥s", 4)) }
+                if b3 == 102 { return some(("≥f", 4)) }
+              }
+              return some(("≥", 3))
+            }
+            _ ⇒ ()
+          }
+          138 ⇒ match b2 {
+            134 ⇒ return some(("⊆", 3))
+            145 ⇒ return some(("⊑", 3))
+            146 ⇒ return some(("⊒", 3))
+            148 ⇒ return some(("⊔", 3))
+            164 ⇒ return some(("⊤", 3))
+            162 ⇒ return some(("⊢", 3))
+            _ ⇒ ()
+          }
+          150 ⇒ if b2 == 183 { return some(("▷", 3)) }
+          _ ⇒ ()
+        }
+      }
+      none
+    }
+    240 ⇒ {
+      if idx + 3 < n ∧ s[idx + 1] == 159 ∧ s[idx + 2] == 142 ∧ s[idx + 3] == 178 {
+        return some(("🎲", 4))
+      }
+      none
+    }
+    _ ⇒ none
+  }
+}
+
+; ============================================================================
 ; 7. Anchor stripping and §2.1 effective newline filtering
+; ============================================================================
+
 def lex_is_nl_tok(t : LexTok) → Bool {
   match t.kind {
     LexTokKind.Newline ⇒ true
@@ -775,15 +3887,39 @@ def lex_is_r3_op(s : String) → Bool {
   }
 }
 
-def lex_is_r3_kw(s : String) → Bool {
-  match s {
-    "ghost" | "lin" | "mask" | "unwind" | "cleanup" | "catch" |
-    "requires" | "ensures" | "decreases" | "inv" | "commits" | "give" | "take" |
-    "refines" | "fills" | "under" | "meets" | "needs" | "where" | "by" |
-    "handle" | "to" | "then" | "else" | "as" | "sealed" | "ends" | "start" | "on" |
-    "write" | "read" | "close" ⇒ true
-    _ ⇒ false
+def lex_r3_kw_cls(s : String) → Nat {
+  let n = String.length(s)
+  if n == 2 {
+    if s == "as" ∨ s == "by" ∨ s == "to" ∨ s == "on" then 1 else 0
+  } else if n == 3 {
+    if s == "lin" then 1 else if s == "inv" then 2 else 0
+  } else if n == 4 {
+    if s == "read" then 5
+    else if s == "else" ∨ s == "then" ∨ s == "mask" ∨ s == "give" ∨ s == "take" ∨ s == "ends" then 1
+    else 0
+  } else if n == 5 {
+    if s == "ghost" then 2
+    else if s == "write" then 4
+    else if s == "close" then 6
+    else if s == "catch" ∨ s == "fills" ∨ s == "under" ∨ s == "meets" ∨ s == "needs" ∨ s == "where" ∨ s == "start" then 1
+    else 0
+  } else if n == 6 {
+    if s == "unwind" then 3
+    else if s == "handle" ∨ s == "sealed" then 1
+    else 0
+  } else if n == 7 {
+    if s == "cleanup" ∨ s == "ensures" ∨ s == "commits" ∨ s == "refines" then 1 else 0
+  } else if n == 8 {
+    if s == "requires" then 1 else 0
+  } else if n == 9 {
+    if s == "decreases" then 1 else 0
+  } else {
+    0
   }
+}
+
+def lex_is_r3_kw(s : String) → Bool {
+  lex_r3_kw_cls(s) ≠ 0
 }
 
 def lex_is_rule2_trailing(t : LexTok) → Bool {
@@ -824,30 +3960,30 @@ def lex_starts_rule3_at(toks : List[LexTok], k : Nat) → Bool {
     LexTokKind.Ident     ⇒ ()
     _                    ⇒ return false
   }
-  let s = nt.text
-  if ¬lex_is_r3_kw(s) {
+  let cls = lex_r3_kw_cls(nt.text)
+  if cls == 0 {
     return false
   }
-  if s == "ghost" ∨ s == "inv" {
+  if cls == 1 {
+    return true
+  }
+  if cls == 2 {
     return ¬(k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧
              (match toks[k + 1].kind { LexTokKind.OpOrPunct ⇒ true, _ ⇒ false }) ∧
              toks[k + 1].text == ".")
   }
-  if s == "unwind" {
+  if cls == 3 {
     return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧
            (match toks[k + 1].kind { LexTokKind.Ident ⇒ true, _ ⇒ false })
   }
-  if s == "write" {
+  if cls == 4 {
     return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧ toks[k + 1].text == "while"
   }
-  if s == "read" {
+  if cls == 5 {
     return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧ toks[k + 1].text == "from"
   }
-  if s == "close" {
-    return k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧
-           (match toks[k + 1].kind { LexTokKind.SsaName ⇒ true, _ ⇒ false })
-  }
-  true
+  k + 1 < toks.length ∧ toks[k + 1].span.line == nt.span.line ∧
+    (match toks[k + 1].kind { LexTokKind.SsaName ⇒ true, _ ⇒ false })
 }
 
 enum LexDStack {
@@ -855,47 +3991,183 @@ enum LexDStack {
   Push(kind : Nat, rest : LexDStack)
 }
 
+def lex_dstack_top(ds : LexDStack) → Nat {
+  match ds {
+    LexDStack.Push(k, _) ⇒ k
+    LexDStack.Empty      ⇒ 0
+  }
+}
+
+def lex_r3_resolve_next(mode : Nat, r3_tok : LexTok, nxt : LexTok) → Bool {
+  let same_ln = nxt.span.line == r3_tok.span.line
+  if mode == 1 {
+    ¬(same_ln ∧ (match nxt.kind { LexTokKind.OpOrPunct ⇒ true, _ ⇒ false }) ∧ nxt.text == ".")
+  } else if mode == 2 {
+    same_ln ∧ (match nxt.kind { LexTokKind.Ident ⇒ true, _ ⇒ false })
+  } else if mode == 3 {
+    same_ln ∧ nxt.text == "while"
+  } else if mode == 4 {
+    same_ln ∧ nxt.text == "from"
+  } else {
+    same_ln ∧ (match nxt.kind { LexTokKind.SsaName ⇒ true, _ ⇒ false })
+  }
+}
+
 def lex_filter_effective_newlines_opt(toks : List[LexTok], has_anchors : Bool) → List[LexTok] {
-  let clean = if has_anchors then lex_strip_anchors(toks) else toks
+  let n = toks.length
+  if n == 0 {
+    return []
+  }
   var dstack : LexDStack = LexDStack.Empty
-  var prev_t : Option[LexTok] = none
+  var dtop : Nat = 0
+  var prev_kind : Nat = 0
+  var prev_text : String = ""
   var acc : List[LexTok] = []
-  var last_was_nl = true
-  let n = clean.length
+  var has_pend_nl = false
+  var pend_nl = toks[0]
+  var pend_r3_mode : Nat = 0
+  var pend_r3_tok = toks[0]
   for idx in 0 .. n {
-    let cur = clean[idx]
-    if lex_is_nl_tok(cur) {
-      let suppressed =
-        (match dstack { LexDStack.Push(dk, _) ⇒ dk == 1, _ ⇒ false }) ∨
-        (match prev_t { some(pt) ⇒ lex_is_rule2_trailing(pt), none ⇒ true }) ∨
-        (match lex_next_non_nl_idx(clean, idx + 1) { some(nk) ⇒ lex_starts_rule3_at(clean, nk), none ⇒ true })
-      if ¬suppressed {
-        if ¬last_was_nl {
+    let cur = toks[idx]
+    match cur.kind {
+      LexTokKind.Anchor ⇒ {
+        if ¬has_anchors {
+          if pend_r3_mode ≠ 0 {
+            if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, cur) {
+              acc = acc ++ [pend_nl]
+            }
+            acc = acc ++ [pend_r3_tok]
+            pend_r3_mode = 0
+            has_pend_nl = false
+          }
+          prev_kind = 1
+          if has_pend_nl {
+            acc = acc ++ [pend_nl]
+            has_pend_nl = false
+          }
           acc = acc ++ [cur]
-          last_was_nl = true
         }
-        prev_t = none
       }
-    } else {
-      match cur.kind {
-        LexTokKind.Delim ⇒ {
-          let s = cur.text
-          if s == "(" ∨ s == "[" ∨ s == "⟨" ∨ s == "⌜" ∨ s == "⟦" {
-            dstack = LexDStack.Push(1, dstack)
-          } else if s == "{" {
-            dstack = LexDStack.Push(2, dstack)
-          } else if s == ")" ∨ s == "]" ∨ s == "⟩" ∨ s == "⌝" ∨ s == "⟧" {
-            dstack = match dstack { LexDStack.Push(1, r) ⇒ r, _ ⇒ dstack }
-          } else if s == "}" {
-            dstack = match dstack { LexDStack.Push(2, r) ⇒ r, _ ⇒ dstack }
+      LexTokKind.Newline ⇒ {
+        if pend_r3_mode ≠ 0 {
+          if pend_r3_mode ≠ 1 {
+            acc = acc ++ [pend_nl]
+          }
+          acc = acc ++ [pend_r3_tok]
+          pend_r3_mode = 0
+          has_pend_nl = false
+        }
+        if ¬has_pend_nl ∧ dtop ≠ 1 ∧ prev_kind ≠ 0 {
+          let is_r2 =
+            if prev_kind == 1 then false
+            else if prev_kind == 2 then lex_is_r2_kw(prev_text)
+            else lex_is_r2_op(prev_text)
+          if ¬is_r2 {
+            pend_nl = cur
+            has_pend_nl = true
           }
         }
-        _ ⇒ ()
       }
-      prev_t = some(cur)
-      acc = acc ++ [cur]
-      last_was_nl = false
+      LexTokKind.Delim ⇒ {
+        if pend_r3_mode ≠ 0 {
+          if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, cur) {
+            acc = acc ++ [pend_nl]
+          }
+          acc = acc ++ [pend_r3_tok]
+          pend_r3_mode = 0
+          has_pend_nl = false
+        }
+        let s = cur.text
+        if s == "(" ∨ s == "[" ∨ s == "⟨" ∨ s == "⌜" ∨ s == "⟦" {
+          dstack = LexDStack.Push(1, dstack)
+          dtop = 1
+        } else if s == "{" {
+          dstack = LexDStack.Push(2, dstack)
+          dtop = 2
+        } else if s == ")" ∨ s == "]" ∨ s == "⟩" ∨ s == "⌝" ∨ s == "⟧" {
+          dstack = match dstack { LexDStack.Push(1, r) ⇒ r, _ ⇒ dstack }
+          dtop = lex_dstack_top(dstack)
+        } else if s == "}" {
+          dstack = match dstack { LexDStack.Push(2, r) ⇒ r, _ ⇒ dstack }
+          dtop = lex_dstack_top(dstack)
+        }
+        prev_kind = 1
+        if has_pend_nl {
+          acc = acc ++ [pend_nl]
+          has_pend_nl = false
+        }
+        acc = acc ++ [cur]
+      }
+      LexTokKind.Ident ⇒ {
+        if pend_r3_mode ≠ 0 {
+          if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, cur) {
+            acc = acc ++ [pend_nl]
+          }
+          acc = acc ++ [pend_r3_tok]
+          pend_r3_mode = 0
+          has_pend_nl = false
+        }
+        prev_kind = 2
+        prev_text = cur.text
+        if has_pend_nl {
+          let r3c = lex_r3_kw_cls(cur.text)
+          if r3c == 0 {
+            acc = acc ++ [pend_nl]
+            acc = acc ++ [cur]
+            has_pend_nl = false
+          } else if r3c == 1 {
+            acc = acc ++ [cur]
+            has_pend_nl = false
+          } else {
+            pend_r3_mode = r3c - 1
+            pend_r3_tok = cur
+          }
+        } else {
+          acc = acc ++ [cur]
+        }
+      }
+      LexTokKind.OpOrPunct ⇒ {
+        if pend_r3_mode ≠ 0 {
+          if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, cur) {
+            acc = acc ++ [pend_nl]
+          }
+          acc = acc ++ [pend_r3_tok]
+          pend_r3_mode = 0
+          has_pend_nl = false
+        }
+        prev_kind = 3
+        prev_text = cur.text
+        if has_pend_nl {
+          if ¬lex_is_r3_op(cur.text) {
+            acc = acc ++ [pend_nl]
+          }
+          has_pend_nl = false
+        }
+        acc = acc ++ [cur]
+      }
+      _ ⇒ {
+        if pend_r3_mode ≠ 0 {
+          if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, cur) {
+            acc = acc ++ [pend_nl]
+          }
+          acc = acc ++ [pend_r3_tok]
+          pend_r3_mode = 0
+          has_pend_nl = false
+        }
+        prev_kind = 1
+        if has_pend_nl {
+          acc = acc ++ [pend_nl]
+          has_pend_nl = false
+        }
+        acc = acc ++ [cur]
+      }
     }
+  }
+  if pend_r3_mode ≠ 0 {
+    if pend_r3_mode ≠ 1 {
+      acc = acc ++ [pend_nl]
+    }
+    acc = acc ++ [pend_r3_tok]
   }
   acc
 }
@@ -904,10 +4176,774 @@ def lex_filter_effective_newlines(toks : List[LexTok]) → List[LexTok] {
   lex_filter_effective_newlines_opt(toks, true)
 }
 
-; 8. Main UTF-8 lexer entry point
-def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag]] {
+; ============================================================================
+; 8. Main SWAR UTF-8 String Lexer + List[Nat] Entrypoint
+; ============================================================================
+
+def lex_build_tok_texts() → List[String] {
+  [
+    "", "\n", "(", ")", "[", "]", "{", "}", "⟨", "⟩", "⌜", "⌝",
+    "⟦", "⟧", "", "_", "i", "p", "s", "n", "x", "b", "a", "c",
+    "d", "e", "f", "k", "m", "r", "t", "v", "w", "if", "let", "var",
+    "def", "for", "mut", "fun", "Nat", "Int", "Map", "Set", "ctx", "buf", "true", "none",
+    "some", "type", "enum", "Bool", "List", "Unit", "match", "false", "return", "String", "Option", "Result",
+    "as", "by", "to", "on", "lin", "else", "then", "in", "mod", "rem", "with", "urem",
+    "srem", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "",
+    "", "", "", "", "", "", ",", "=", "+", "-", "*", "<",
+    ">", "&", "^", "==", ":=", "::", "++", "..", "+=", "-=", "*=", "<<",
+    "×", "·", "∧", "∨", "≠", "≤", "≥", "∈", "∉", "∗", "⊢", "↔",
+    "∪", "∩", "⊆", "⊑", "⊒", "⊔", "|", "/", "→", "⇒", ":", "∀",
+    "∃", ".", "~", "!", "?", "@", ",*", ",+", "¬", "↦", "⊤", "∅",
+    "▷", "@align", "@inline", "@cold"
+  ]
+}
+
+def lex_scan_hex_str(s : String, n : Nat, pos : Nat) → Nat {
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ lex_is_hex_digit(s[k]) { k += 1 } else { return k }
+  }
+  k
+}
+
+def lex_scan_hex_us_str(s : String, n : Nat, pos : Nat) → Nat {
+  var k = pos
+  for _ in pos .. n {
+    if k < n {
+      let c = s[k]
+      if (48 ≤ c ∧ c ≤ 57) ∨ (65 ≤ c ∧ c ≤ 70) ∨ (97 ≤ c ∧ c ≤ 102) ∨ c == 95 { k += 1 }
+      else { return k }
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+def lex_scan_dec_us_str(s : String, n : Nat, pos : Nat) → Nat {
+  var k = pos
+  for _ in pos .. n {
+    if k < n {
+      let c = s[k]
+      if (48 ≤ c ∧ c ≤ 57) ∨ c == 95 { k += 1 } else { return k }
+    } else {
+      return k
+    }
+  }
+  k
+}
+
+def lex_scan_dec_str(s : String, n : Nat, pos : Nat) → Nat {
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ 48 ≤ s[k] ∧ s[k] ≤ 57 { k += 1 } else { return k }
+  }
+  k
+}
+
+def lex_scan_anchor_str(s : String, n : Nat, pos : Nat) → Nat {
+  var k = pos
+  for _ in pos .. n {
+    if k < n ∧ lex_is_anchor_char(s[k]) { k += 1 } else { return k }
+  }
+  k
+}
+
+
+; Mutable state for cold slow-path fallback (executes on <0.1% of tokens)
+type LexSlowState {
+  idx            : Nat
+  ln             : Nat
+  col            : Nat
+  site           : Nat
+  prev_ends_expr : Bool
+  raw            : List[LexTok]
+  eff            : List[LexTok]
+  notes          : List[NoteAnn]
+  anchors        : List[AnchorAnn]
+  eff_prev_kind  : Nat
+  eff_prev_text  : String
+  has_pend_nl    : Bool
+  pend_nl        : LexTok
+  pend_r3_mode   : Nat
+  pend_r3_tok    : LexTok
+}
+
+def lex_slow_emit_simple(
+  mut st : LexSlowState,
+  tk     : LexTok,
+  r2_k   : Nat,
+  r2_t   : String,
+  is_r3  : Bool,
+  pe     : Bool
+) → Unit {
+  st.raw = st.raw ++ [tk]
+  if st.pend_r3_mode ≠ 0 {
+    if ¬lex_r3_resolve_next(st.pend_r3_mode, st.pend_r3_tok, tk) {
+      st.eff = st.eff ++ [st.pend_nl]
+    }
+    st.eff = st.eff ++ [st.pend_r3_tok]
+    st.pend_r3_mode = 0
+    st.has_pend_nl = false
+  }
+  st.eff_prev_kind = r2_k
+  if r2_k == 3 { st.eff_prev_text = r2_t }
+  if st.has_pend_nl {
+    if ¬is_r3 { st.eff = st.eff ++ [st.pend_nl] }
+    st.has_pend_nl = false
+  }
+  st.eff = st.eff ++ [tk]
+  st.prev_ends_expr = pe
+  ()
+}
+
+; Cold fallback handler for rare tokens (triple/escaped strings, hex/floats, #hash,
+; ⚓anchor, ⚠️/⚠️🎲/🎲, typed ops, Greek-start idents, errors, huge runs).
+def lex_scan_slow_step(
+  file   : String,
+  src    : String,
+  n      : Nat,
+  mut st : LexSlowState
+) → Option[Diag] {
+  let idx = st.idx
+  let ln = st.ln
+  let col = st.col
+  let b = src[idx]
+  if b == 32 ∨ b == 9 ∨ b == 13 {
+    let w = lex_scan_hws_str(src, idx + 1)
+    st.col = col + (w - idx)
+    st.idx = w
+    return none
+  }
+  if 48 ≤ b ∧ b ≤ 57 {
+    if b == 48 ∧ idx + 5 ≤ n ∧ src[idx + 1] == 102 ∧ src[idx + 4] == 58 ∧
+       ((src[idx + 2] == 51 ∧ src[idx + 3] == 50) ∨ (src[idx + 2] == 54 ∧ src[idx + 3] == 52)) {
+      let req_hex = if src[idx + 2] == 51 then 8 else 16
+      let j = lex_scan_hex_str(src, n, idx + 5)
+      if j - (idx + 5) ≠ req_hex ∨ lex_ident_cont_len_str(src, n, j) > 0 {
+        return some(diag_err(Span { file := file, start := idx, end_pos := j, line := ln, col := col }, "E_LEX_FLOAT", "invalid hex float literal"))
+      }
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.FloatLit, text := String.slice(src, idx, j), span := sp }, 1, "", false, true)
+      st.col = col + (j - idx)
+      st.idx = j
+      st.site = st.site + 1
+      return none
+    }
+    if b == 48 ∧ idx + 1 < n ∧ (src[idx + 1] == 120 ∨ src[idx + 1] == 88) {
+      let j = lex_scan_hex_us_str(src, n, idx + 2)
+      if j == idx + 2 ∨ lex_ident_cont_len_str(src, n, j) > 0 {
+        return some(diag_err(Span { file := file, start := idx, end_pos := j, line := ln, col := col }, "E_LEX_INT", "invalid hexadecimal integer literal"))
+      }
+      let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+      lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.IntLit, text := String.slice(src, idx, j), span := sp }, 1, "", false, true)
+      st.col = col + (j - idx)
+      st.idx = j
+      st.site = st.site + 1
+      return none
+    }
+    let j0 = lex_scan_dec_us_str(src, n, idx + 1)
+    if j0 + 1 < n ∧ src[j0] == 46 ∧ lex_is_ascii_digit(src[j0 + 1]) {
+      let j1 = lex_scan_dec_us_str(src, n, j0 + 1)
+      if j1 < n ∧ (src[j1] == 101 ∨ src[j1] == 69) {
+        let k0 = if j1 + 1 < n ∧ (src[j1 + 1] == 43 ∨ src[j1 + 1] == 45) then j1 + 2 else j1 + 1
+        let j2 = lex_scan_dec_str(src, n, k0)
+        if j2 == k0 ∨ lex_ident_cont_len_str(src, n, j2) > 0 {
+          return some(diag_err(Span { file := file, start := idx, end_pos := j2, line := ln, col := col }, "E_LEX_FLOAT", "invalid float exponent"))
+        }
+        let sp = Span { file := file, start := idx, end_pos := j2, line := ln, col := col }
+        lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.FloatLit, text := String.slice(src, idx, j2), span := sp }, 1, "", false, true)
+        st.col = col + (j2 - idx)
+        st.idx = j2
+        st.site = st.site + 1
+        return none
+      }
+      if lex_ident_cont_len_str(src, n, j1) > 0 {
+        return some(diag_err(Span { file := file, start := idx, end_pos := j1, line := ln, col := col }, "E_LEX_FLOAT", "invalid float literal suffix"))
+      }
+      let sp = Span { file := file, start := idx, end_pos := j1, line := ln, col := col }
+      lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.FloatLit, text := String.slice(src, idx, j1), span := sp }, 1, "", false, true)
+      st.col = col + (j1 - idx)
+      st.idx = j1
+      st.site = st.site + 1
+      return none
+    }
+    if lex_ident_cont_len_str(src, n, j0) > 0 {
+      return some(diag_err(Span { file := file, start := idx, end_pos := j0, line := ln, col := col }, "E_LEX_INT", "invalid integer literal suffix"))
+    }
+    let sp = Span { file := file, start := idx, end_pos := j0, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.IntLit, text := String.slice(src, idx, j0), span := sp }, 1, "", false, true)
+    st.col = col + (j0 - idx)
+    st.idx = j0
+    st.site = st.site + 1
+    return none
+  }
+  if b == 34 {
+    if idx + 3 ≤ n ∧ src[idx + 1] == 34 ∧ src[idx + 2] == 34 {
+      let has_nl = idx + 3 < n ∧ src[idx + 3] == 10
+      let st0 = if has_nl then idx + 4 else idx + 3
+      let ln0 = if has_nl then ln + 1 else ln
+      let col0 = if has_nl then 1 else col + 3
+      match lex_triple_str_str(src, n, st0, ln0, col0) {
+        none ⇒ return some(diag_err(Span { file := file, start := idx, end_pos := n, line := ln, col := col }, "E_LEX_STR", "unterminated triple-quoted raw string literal"))
+        some((sstr, nxt, ln1, col1)) ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := nxt, line := ln, col := col }
+          lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.StrLit, text := sstr, span := sp }, 1, "", false, true)
+          st.ln = ln1
+          st.col = col1
+          st.idx = nxt
+          st.site = st.site + 1
+          return none
+        }
+      }
+    }
+    match lex_single_str_str(src, n, idx + 1) {
+      none ⇒ return some(diag_err(Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }, "E_LEX_STR", "unterminated or invalid string literal"))
+      some((sstr, nxt)) ⇒ {
+        let sp = Span { file := file, start := idx, end_pos := nxt, line := ln, col := col }
+        lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.StrLit, text := sstr, span := sp }, 1, "", false, true)
+        st.col = col + (nxt - idx)
+        st.idx = nxt
+        st.site = st.site + 1
+        return none
+      }
+    }
+  }
+  if b == 59 {
+    let end_idx = lex_scan_not_nl_str(src, idx + 1)
+    st.notes = st.notes ++ [lex_parse_note_str(src, idx, end_idx, ln, st.site)]
+    st.col = col + (end_idx - idx)
+    st.idx = end_idx
+    return none
+  }
+  if b == 46 ∧ (¬st.prev_ends_expr) ∧ lex_ident_start_len_str(src, n, idx + 1) > 0 {
+    let j = lex_scan_ident_cont_str(src, idx + 1 + lex_ident_start_len_str(src, n, idx + 1))
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.SymbolLit, text := String.slice(src, idx, j), span := sp }, 1, "", false, true)
+    st.col = col + (j - idx)
+    st.idx = j
+    st.site = st.site + 1
+    return none
+  }
+  if b == 37 ∧ lex_ident_start_len_str(src, n, idx + 1) > 0 {
+    let j = lex_scan_ident_cont_str(src, idx + 1 + lex_ident_start_len_str(src, n, idx + 1))
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.SsaName, text := String.slice(src, idx, j), span := sp }, 1, "", false, true)
+    st.col = col + (j - idx)
+    st.idx = j
+    st.site = st.site + 1
+    return none
+  }
+  if b == 64 ∧ lex_ident_start_len_str(src, n, idx + 1) > 0 {
+    let j = lex_scan_sym_path_str(src, n, idx + 1 + lex_ident_start_len_str(src, n, idx + 1))
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.SymName, text := String.slice(src, idx, j), span := sp }, 1, "", false, true)
+    st.col = col + (j - idx)
+    st.idx = j
+    st.site = st.site + 1
+    return none
+  }
+  if b == 63 ∧ lex_ident_start_len_str(src, n, idx + 1) > 0 {
+    let j = lex_scan_ident_cont_str(src, idx + 1 + lex_ident_start_len_str(src, n, idx + 1))
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.MetaName, text := String.slice(src, idx, j), span := sp }, 1, "", false, true)
+    st.col = col + (j - idx)
+    st.idx = j
+    st.site = st.site + 1
+    return none
+  }
+  if b == 35 ∧ idx + 1 < n ∧ lex_is_hex_digit(src[idx + 1]) {
+    let j = lex_scan_hex_str(src, n, idx + 1)
+    let hlen = j - (idx + 1)
+    if hlen < 8 ∨ hlen > 64 ∨ lex_ident_cont_len_str(src, n, j) > 0 {
+      return some(diag_err(Span { file := file, start := idx, end_pos := j, line := ln, col := col }, "E_LEX_HASH", "invalid hash pin length or suffix"))
+    }
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.HashPin, text := String.slice(src, idx, j), span := sp }, 1, "", false, false)
+    st.col = col + (j - idx)
+    st.idx = j
+    return none
+  }
+  if b == 226 ∧ lex_has_prefix3_str(src, n, idx, 226, 154, 147) {
+    let j = lex_scan_anchor_str(src, n, idx + 3)
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    let astr = String.slice(src, idx + 3, j)
+    st.raw = st.raw ++ [LexTok { kind := LexTokKind.Anchor, text := astr, span := sp }]
+    st.anchors = st.anchors ++ [AnchorAnn { target := astr, line := ln }]
+    st.col = col + (j - idx)
+    st.idx = j
+    return none
+  }
+  if lex_ident_start_len_str(src, n, idx) > 0 {
+    let sl = lex_ident_start_len_str(src, n, idx)
+    let j = lex_scan_ident_cont_str(src, idx + sl)
+    let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
+    let txt = String.slice(src, idx, j)
+    let tk = LexTok { kind := LexTokKind.Ident, text := txt, span := sp }
+    st.raw = st.raw ++ [tk]
+    if st.pend_r3_mode ≠ 0 {
+      if ¬lex_r3_resolve_next(st.pend_r3_mode, st.pend_r3_tok, tk) { st.eff = st.eff ++ [st.pend_nl] }
+      st.eff = st.eff ++ [st.pend_r3_tok]
+      st.pend_r3_mode = 0
+      st.has_pend_nl = false
+    }
+    st.eff_prev_kind = if lex_is_r2_kw(txt) then 4 else 1
+    if st.has_pend_nl {
+      let r3c = lex_r3_kw_cls(txt)
+      if r3c == 0 {
+        st.eff = st.eff ++ [st.pend_nl]
+        st.eff = st.eff ++ [tk]
+        st.has_pend_nl = false
+      } else if r3c == 1 {
+        st.eff = st.eff ++ [tk]
+        st.has_pend_nl = false
+      } else {
+        st.pend_r3_mode = r3c - 1
+        st.pend_r3_tok = tk
+      }
+    } else {
+      st.eff = st.eff ++ [tk]
+    }
+    st.prev_ends_expr = true
+    st.col = col + (j - idx)
+    st.idx = j
+    st.site = st.site + 1
+    return none
+  }
+  if b == 226 ∧ lex_has_prefix3_str(src, n, idx, 226, 154, 160) {
+    let after_warn =
+      if lex_has_prefix3_str(src, n, idx + 3, 239, 184, 143) then idx + 6 else idx + 3
+    if lex_has_prefix4_str(src, n, after_warn, 240, 159, 142, 178) {
+      let sp = Span { file := file, start := idx, end_pos := after_warn + 4, line := ln, col := col }
+      lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.OpOrPunct, text := "⚠️🎲", span := sp }, 1, "", false, false)
+      st.col = col + 2
+      st.idx = after_warn + 4
+      return none
+    }
+    let sp = Span { file := file, start := idx, end_pos := after_warn, line := ln, col := col }
+    lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.OpOrPunct, text := "⚠️", span := sp }, 1, "", false, false)
+    st.col = col + 1
+    st.idx = after_warn
+    return none
+  }
+  match lex_match_first_op_str(src, n, idx) {
+    some((op_s, op_len)) ⇒ {
+      let sp = Span { file := file, start := idx, end_pos := idx + op_len, line := ln, col := col }
+      lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.OpOrPunct, text := op_s, span := sp }, 3, op_s, lex_is_r3_op(op_s), false)
+      st.col = col + op_len
+      st.idx = idx + op_len
+      return none
+    }
+    none ⇒ {
+      match lex_single_punct_str(b) {
+        some(ps) ⇒ {
+          let sp = Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }
+          lex_slow_emit_simple(mut st, LexTok { kind := LexTokKind.OpOrPunct, text := ps, span := sp }, 3, ps, lex_is_r3_op(ps), false)
+          st.col = col + 1
+          st.idx = idx + 1
+          return none
+        }
+        none ⇒ return some(diag_err(Span { file := file, start := idx, end_pos := idx + 1, line := ln, col := col }, "E_LEX_CHAR", "unexpected byte in source"))
+      }
+    }
+  }
+}
+
+; Direct UTF-8 String lexer (zero String.toBytes conversion, 8-byte SWAR hot path,
+; L1-resident single emit tail, O(1) static token table, inline-length tag encoding,
+; single-pass §2.1 newline filter).
+def lex_scan_file_str(file : String, src : String) → Result[LexResult, List[Diag]] {
+  let n = String.length(src)
+  let tok_texts = lex_build_tok_texts()
+  let k_ident = LexTokKind.Ident
+  let k_delim = LexTokKind.Delim
+  let k_op = LexTokKind.OpOrPunct
+  let k_nl = LexTokKind.Newline
+  let k_str = LexTokKind.StrLit
+  let k_int = LexTokKind.IntLit
+  let s_nl = "\n"
+  var idx : Nat = 0
+  var ln : Nat = 1
+  var col : Nat = 1
+  var site : Nat = 0
+  var prev_ends_expr = false
+  var raw : List[LexTok] = []
+  var eff : List[LexTok] = []
+  var notes : List[NoteAnn] = []
+  var anchors : List[AnchorAnn] = []
+  var dstack : LexDStack = LexDStack.Empty
+  var dtop : Nat = 0
+  var eff_prev_kind : Nat = 0
+  var eff_prev_text : String = ""
+  var has_pend_nl = false
+  let dummy_tok = LexTok { kind := k_nl, text := s_nl, span := span_zero(file) }
+  var pend_nl = dummy_tok
+  var pend_r3_mode : Nat = 0
+  var pend_r3_tok = dummy_tok
+
+  for _ in 0 .. n {
+    if idx ≥ n {
+      if pend_r3_mode ≠ 0 {
+        if pend_r3_mode ≠ 1 { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+      }
+      return Result.Ok(LexResult {
+        raw_toks       := raw,
+        effective_toks := eff,
+        notes          := notes,
+        anchors        := anchors
+      })
+    }
+    let pk = String.withRawBytes(src, @lex_next_tok_raw, idx, prev_ends_expr)
+    if pk == 0 {
+      if pend_r3_mode ≠ 0 {
+        if pend_r3_mode ≠ 1 { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+      }
+      return Result.Ok(LexResult {
+        raw_toks       := raw,
+        effective_toks := eff,
+        notes          := notes,
+        anchors        := anchors
+      })
+    }
+    var tag : Nat = pk
+    var ts : Nat = idx
+    var tc : Nat = col
+    if pk ≥ 256 {
+      var ws_skip : Nat = 1
+      if pk < 512 {
+        tag = pk - 256
+      } else if pk < 768 {
+        tag = pk - 512
+        ws_skip = 2
+      } else if pk < 1024 {
+        tag = pk - 768
+        ws_skip = 3
+      } else if pk < 1280 {
+        tag = pk - 1024
+        ws_skip = 4
+      } else {
+        tag = @lex_low8(pk)
+        ws_skip = @lex_mid27(pk)
+      }
+      ts = idx + ws_skip
+      tc = col + ws_skip
+    }
+
+    if tag == 1 {
+      ; Newline '\n'
+      let j = ts + 1
+      let sp = Span { file := file, start := ts, end_pos := j, line := ln, col := tc }
+      let tk = LexTok { kind := k_nl, text := s_nl, span := sp }
+      raw = raw ++ [tk]
+      if pend_r3_mode ≠ 0 {
+        if pend_r3_mode ≠ 1 { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+        pend_r3_mode = 0
+        has_pend_nl = false
+      }
+      if ¬has_pend_nl ∧ dtop ≠ 1 {
+        if eff_prev_kind == 1 {
+          pend_nl = tk
+          has_pend_nl = true
+        } else if eff_prev_kind == 3 {
+          if ¬lex_is_r2_op(eff_prev_text) {
+            pend_nl = tk
+            has_pend_nl = true
+          }
+        }
+      }
+      prev_ends_expr = false
+      ln += 1
+      col = 1
+      idx = j
+    } else if tag == 84 {
+      ; Note / comment ';' (SWAR scanned to '\n'!)
+      let tlen = @lex_hi27(pk)
+      let j = ts + tlen
+      notes = notes ++ [lex_parse_note_str(src, ts, j, ln, site)]
+      col = tc + tlen
+      idx = j
+    } else if tag == 255 {
+      ; Rare slow-path fallback (<0.1% of tokens)
+      var sst = LexSlowState {
+        idx := ts, ln := ln, col := tc, site := site, prev_ends_expr := prev_ends_expr,
+        raw := raw, eff := eff, notes := notes, anchors := anchors,
+        eff_prev_kind := eff_prev_kind, eff_prev_text := eff_prev_text,
+        has_pend_nl := has_pend_nl, pend_nl := pend_nl,
+        pend_r3_mode := pend_r3_mode, pend_r3_tok := pend_r3_tok
+      }
+      match lex_scan_slow_step(file, src, n, mut sst) {
+        some(err_d) ⇒ return Result.Err([err_d])
+        none ⇒ {
+          idx = sst.idx
+          ln = sst.ln
+          col = sst.col
+          site = sst.site
+          prev_ends_expr = sst.prev_ends_expr
+          raw = sst.raw
+          eff = sst.eff
+          notes = sst.notes
+          anchors = sst.anchors
+          eff_prev_kind = sst.eff_prev_kind
+          eff_prev_text = sst.eff_prev_text
+          has_pend_nl = sst.has_pend_nl
+          pend_nl = sst.pend_nl
+          pend_r3_mode = sst.pend_r3_mode
+          pend_r3_tok = sst.pend_r3_tok
+        }
+      }
+    } else if tag ≥ 148 ∧ tag ≤ 211 {
+      ; Inline-length general identifier (len = 2..65, zero extra vars, zero @lex_hi27!)
+      let tlen = tag - 146
+      let j = ts + tlen
+      let txt = String.slice(src, ts, j)
+      let sp = Span { file := file, start := ts, end_pos := j, line := ln, col := tc }
+      let tk = LexTok { kind := k_ident, text := txt, span := sp }
+      raw = raw ++ [tk]
+      if pend_r3_mode ≠ 0 {
+        if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, tk) { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+        pend_r3_mode = 0
+        has_pend_nl = false
+      }
+      eff_prev_kind = 1
+      if has_pend_nl {
+        let r3c = if tlen ≥ 3 ∧ tlen ≤ 9 then lex_r3_kw_cls(txt) else 0
+        if r3c == 0 {
+          eff = eff ++ [pend_nl]
+          eff = eff ++ [tk]
+          has_pend_nl = false
+        } else if r3c == 1 {
+          eff = eff ++ [tk]
+          has_pend_nl = false
+        } else {
+          pend_r3_mode = r3c - 1
+          pend_r3_tok = tk
+        }
+      } else {
+        eff = eff ++ [tk]
+      }
+      prev_ends_expr = true
+      col = tc + tlen
+      idx = j
+      site += 1
+    } else if tag ≥ 90 ∧ tag ≤ 147 {
+      ; Pre-interned ASCII & UTF-8 operators (O(1) tok_texts, inline len, contiguous r2/r3!)
+      let olen =
+        if tag ≤ 98 then 1
+        else if tag ≤ 109 then 2
+        else if tag ≤ 125 then 3
+        else if tag ≤ 129 then (if tag ≤ 127 then 1 else 3)
+        else if tag ≤ 132 then (if tag == 130 then 1 else 3)
+        else if tag ≤ 137 then 1
+        else if tag ≤ 140 then 2
+        else if tag ≤ 144 then 3
+        else if tag == 145 then 6
+        else if tag == 146 then 7
+        else 5
+      let j = ts + olen
+      let sp = Span { file := file, start := ts, end_pos := j, line := ln, col := tc }
+      let tk = LexTok { kind := k_op, text := tok_texts[tag], span := sp }
+      raw = raw ++ [tk]
+      if pend_r3_mode ≠ 0 {
+        if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, tk) { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+        pend_r3_mode = 0
+        has_pend_nl = false
+      }
+      eff_prev_kind = if tag ≤ 129 then 4 else 1
+      if has_pend_nl {
+        if ¬(tag ≥ 126 ∧ tag ≤ 132) { eff = eff ++ [pend_nl] }
+        has_pend_nl = false
+      }
+      eff = eff ++ [tk]
+      prev_ends_expr = false
+      col = tc + olen
+      idx = j
+    } else if tag ≥ 15 ∧ tag ≤ 72 {
+      ; Pre-interned keywords & hot idents (O(1) tok_texts, inline len, contiguous r2/r3!)
+      let klen =
+        if tag ≤ 32 then 1
+        else if tag ≤ 45 then (if tag == 33 then 2 else 3)
+        else if tag ≤ 53 then 4
+        else if tag ≤ 59 then (if tag ≤ 55 then 5 else 6)
+        else if tag ≤ 63 then 2
+        else if tag ≤ 66 then (if tag == 64 then 3 else 4)
+        else if tag == 67 then 2
+        else if tag ≤ 69 then 3
+        else 4
+      let j = ts + klen
+      let sp = Span { file := file, start := ts, end_pos := j, line := ln, col := tc }
+      let tk = LexTok { kind := k_ident, text := tok_texts[tag], span := sp }
+      raw = raw ++ [tk]
+      if pend_r3_mode ≠ 0 {
+        if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, tk) { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+        pend_r3_mode = 0
+        has_pend_nl = false
+      }
+      eff_prev_kind = if tag ≥ 65 then 4 else 1
+      if has_pend_nl {
+        if ¬(tag ≥ 60 ∧ tag ≤ 66) { eff = eff ++ [pend_nl] }
+        has_pend_nl = false
+      }
+      eff = eff ++ [tk]
+      prev_ends_expr = true
+      col = tc + klen
+      idx = j
+      site += 1
+    } else if tag ≥ 2 ∧ tag ≤ 7 {
+      ; ASCII delimiters ( ) [ ] { }
+      let j = ts + 1
+      let sp = Span { file := file, start := ts, end_pos := j, line := ln, col := tc }
+      let tk = LexTok { kind := k_delim, text := tok_texts[tag], span := sp }
+      raw = raw ++ [tk]
+      if pend_r3_mode ≠ 0 {
+        if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, tk) { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+        pend_r3_mode = 0
+        has_pend_nl = false
+      }
+      if tag == 2 ∨ tag == 4 {
+        dstack = LexDStack.Push(1, dstack)
+        dtop = 1
+        prev_ends_expr = false
+      } else if tag == 6 {
+        dstack = LexDStack.Push(2, dstack)
+        dtop = 2
+        prev_ends_expr = false
+      } else if tag == 3 ∨ tag == 5 {
+        dstack = match dstack { LexDStack.Push(1, r) ⇒ r, _ ⇒ dstack }
+        dtop = lex_dstack_top(dstack)
+        prev_ends_expr = true
+      } else {
+        dstack = match dstack { LexDStack.Push(2, r) ⇒ r, _ ⇒ dstack }
+        dtop = lex_dstack_top(dstack)
+        prev_ends_expr = true
+      }
+      eff_prev_kind = 1
+      if has_pend_nl {
+        eff = eff ++ [pend_nl]
+        has_pend_nl = false
+      }
+      eff = eff ++ [tk]
+      col = tc + 1
+      idx = j
+    } else {
+      ; Medium-frequency fast tokens (strings, ints, sigils, long idents, Unicode delims)
+      var tk_kind = k_int
+      var tk_txt = ""
+      var tlen : Nat = 1
+      var c_inc : Nat = 1
+      var is_r3_dyn = false
+      var pe = true
+      var do_site = true
+
+      if tag ≥ 212 {
+        if tag ≤ 241 {
+          tlen = tag - 210
+          tk_kind = k_str
+          tk_txt = String.slice(src, ts + 1, ts + tlen - 1)
+        } else {
+          tlen = tag - 240
+          tk_txt = String.slice(src, ts, ts + tlen)
+        }
+        c_inc = tlen
+      } else if tag ≥ 73 ∧ tag ≤ 82 {
+        tk_txt = tok_texts[tag]
+      } else if tag ≥ 83 ∧ tag ≤ 89 {
+        tlen = @lex_hi27(pk)
+        c_inc = tlen
+        if tag == 85 {
+          tk_kind = k_str
+          tk_txt = String.slice(src, ts + 1, ts + tlen - 1)
+        } else {
+          tk_txt = String.slice(src, ts, ts + tlen)
+          tk_kind =
+            if tag == 83 then k_int
+            else if tag == 86 then LexTokKind.SymbolLit
+            else if tag == 87 then LexTokKind.SsaName
+            else if tag == 88 then LexTokKind.SymName
+            else LexTokKind.MetaName
+        }
+      } else if tag == 14 {
+        tlen = @lex_hi27(pk)
+        c_inc = tlen
+        tk_kind = k_ident
+        tk_txt = String.slice(src, ts, ts + tlen)
+        is_r3_dyn = true
+      } else {
+        ; Unicode delimiters 8..13 (byte len 3, col += 1!)
+        tk_kind = k_delim
+        tk_txt = tok_texts[tag]
+        tlen = 3
+        do_site = false
+        let is_close = (tag == 9 ∨ tag == 11 ∨ tag == 13)
+        if is_close {
+          dstack = match dstack { LexDStack.Push(1, r) ⇒ r, _ ⇒ dstack }
+          dtop = lex_dstack_top(dstack)
+        } else {
+          dstack = LexDStack.Push(1, dstack)
+          dtop = 1
+          pe = false
+        }
+      }
+      let j = ts + tlen
+      let sp = Span { file := file, start := ts, end_pos := j, line := ln, col := tc }
+      let tk = LexTok { kind := tk_kind, text := tk_txt, span := sp }
+      raw = raw ++ [tk]
+      if pend_r3_mode ≠ 0 {
+        if ¬lex_r3_resolve_next(pend_r3_mode, pend_r3_tok, tk) { eff = eff ++ [pend_nl] }
+        eff = eff ++ [pend_r3_tok]
+        pend_r3_mode = 0
+        has_pend_nl = false
+      }
+      eff_prev_kind = 1
+      if has_pend_nl {
+        if is_r3_dyn {
+          let r3c = if tlen ≥ 3 ∧ tlen ≤ 9 then lex_r3_kw_cls(tk_txt) else 0
+          if r3c == 0 {
+            eff = eff ++ [pend_nl]
+            eff = eff ++ [tk]
+            has_pend_nl = false
+          } else if r3c == 1 {
+            eff = eff ++ [tk]
+            has_pend_nl = false
+          } else {
+            pend_r3_mode = r3c - 1
+            pend_r3_tok = tk
+          }
+        } else {
+          eff = eff ++ [pend_nl]
+          eff = eff ++ [tk]
+          has_pend_nl = false
+        }
+      } else {
+        eff = eff ++ [tk]
+      }
+      prev_ends_expr = pe
+      col = tc + c_inc
+      idx = j
+      if do_site { site += 1 }
+    }
+  }
+  if pend_r3_mode ≠ 0 {
+    if pend_r3_mode ≠ 1 { eff = eff ++ [pend_nl] }
+    eff = eff ++ [pend_r3_tok]
+  }
+  Result.Ok(LexResult {
+    raw_toks       := raw,
+    effective_toks := eff,
+    notes          := notes,
+    anchors        := anchors
+  })
+}
+
+; Rare fallback for List[Nat] containing out-of-byte-range Nat >= 256
+def lex_scan_file_list_fallback(file : String, bs : List[Nat]) → Result[LexResult, List[Diag]] {
   let n = bs.length
-  let id_tbl = lex_build_ident_cont_tbl()
   let cls_tbl = lex_build_char_cls_tbl()
   var idx : Nat = 0
   var ln : Nat = 1
@@ -917,13 +4953,11 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
   var raw : List[LexTok] = []
   var notes : List[NoteAnn] = []
   var anchors : List[AnchorAnn] = []
-
   for _ in 0 .. n {
     if idx ≥ n {
-      let eff_done = lex_filter_effective_newlines_opt(raw, anchors.length > 0)
       return Result.Ok(LexResult {
         raw_toks       := raw,
-        effective_toks := eff_done,
+        effective_toks := lex_filter_effective_newlines_opt(raw, anchors.length > 0),
         notes          := notes,
         anchors        := anchors
       })
@@ -935,7 +4969,7 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
       col += (w - idx)
       idx = w
     } else if cls == 2 {
-      let j = lex_scan_ident_cont_tbl(bs, idx + 1, id_tbl)
+      let j = lex_scan_ident_cont(bs, idx + 1)
       let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
       let tk = LexTok { kind := LexTokKind.Ident, text := lex_fast_ident_str(bs, idx, j), span := sp }
       raw = raw ++ [tk]
@@ -1078,7 +5112,7 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
         }
       }
     } else if cls == 8 ∧ (¬prev_ends_expr) ∧ lex_ident_start_len(bs, idx + 1) > 0 {
-      let j = lex_scan_ident_cont_tbl(bs, idx + 1 + lex_ident_start_len(bs, idx + 1), id_tbl)
+      let j = lex_scan_ident_cont(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
       let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
       let tk = LexTok { kind := LexTokKind.SymbolLit, text := String.fromBytes(bs.slice(idx, j)), span := sp }
       raw = raw ++ [tk]
@@ -1087,7 +5121,7 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
       idx = j
       site += 1
     } else if cls == 9 ∧ lex_ident_start_len(bs, idx + 1) > 0 {
-      let j = lex_scan_ident_cont_tbl(bs, idx + 1 + lex_ident_start_len(bs, idx + 1), id_tbl)
+      let j = lex_scan_ident_cont(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
       let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
       let tk = LexTok { kind := LexTokKind.SsaName, text := String.fromBytes(bs.slice(idx, j)), span := sp }
       raw = raw ++ [tk]
@@ -1128,7 +5162,7 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
         site += 1
       }
     } else if cls == 11 ∧ lex_ident_start_len(bs, idx + 1) > 0 {
-      let j = lex_scan_ident_cont_tbl(bs, idx + 1 + lex_ident_start_len(bs, idx + 1), id_tbl)
+      let j = lex_scan_ident_cont(bs, idx + 1 + lex_ident_start_len(bs, idx + 1))
       let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
       let tk = LexTok { kind := LexTokKind.MetaName, text := String.fromBytes(bs.slice(idx, j)), span := sp }
       raw = raw ++ [tk]
@@ -1178,7 +5212,7 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
       col += 1
       idx += 3
     } else if cls == 99 ∧ lex_ident_start_len(bs, idx) > 0 {
-      let j = lex_scan_ident_cont_tbl(bs, idx + 2, id_tbl)
+      let j = lex_scan_ident_cont(bs, idx + 2)
       let sp = Span { file := file, start := idx, end_pos := j, line := ln, col := col }
       let tk = LexTok { kind := LexTokKind.Ident, text := String.fromBytes(bs.slice(idx, j)), span := sp }
       raw = raw ++ [tk]
@@ -1233,17 +5267,27 @@ def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag
       }
     }
   }
-
-  let eff = lex_filter_effective_newlines_opt(raw, anchors.length > 0)
   Result.Ok(LexResult {
     raw_toks       := raw,
-    effective_toks := eff,
+    effective_toks := lex_filter_effective_newlines_opt(raw, anchors.length > 0),
     notes          := notes,
     anchors        := anchors
   })
 }
 
+; Existing public List[Nat] entrypoint: validates byte range via verified raw [i64]
+; kernel, packs once into UTF-8 String, and dispatches to the 8-byte SWAR lexer.
+def lex_scan_file(file : String, bs : List[Nat]) → Result[LexResult, List[Diag]] {
+  if List.withRawI64(bs, @lex_check_bytes_i64) == 1 {
+    return lex_scan_file_str(file, String.fromBytes(bs))
+  }
+  lex_scan_file_list_fallback(file, bs)
+}
+
+; ============================================================================
 ; 9. Balanced delimiter tree reader (§4.1)
+; ============================================================================
+
 def lex_open_delim_kind(t : LexTok) → Option[DelimKind] {
   match t.kind {
     LexTokKind.Delim ⇒ match t.text {
