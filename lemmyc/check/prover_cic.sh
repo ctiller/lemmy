@@ -1,0 +1,610 @@
+#!/bin/sh
+# Regression suite for CIC lifting, prover soundness, and `needs 🎲` fuzz evaluation.
+# Verifies every positive theorem through `lemmyc2 --check-demands --verify-evidence`
+# (which invokes the zero-extra-axiom `lemmyk` kernel with expected `stmt_hash`),
+# and exercises standalone `lemmyk2` (including `--proved-only` rejection of fuzz records).
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+LEMMYC="${LEMMYC_BIN:-$ROOT/build/lemmyc2}"
+LEMMYK="${LEMMYK_BIN:-$ROOT/build/lemmyk2}"
+DENY="--deny=sorry,fuzzed,checked,trap,unimplemented"
+
+[ -x "$LEMMYC" ] || { echo "FAIL: missing $LEMMYC" >&2; exit 1; }
+[ -x "$LEMMYK" ] || { echo "FAIL: missing $LEMMYK" >&2; exit 1; }
+
+TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/lemmyc-prover-cic.XXXXXX")"
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+PASS=0
+FAIL=0
+
+fail_msg() {
+  echo "FAIL: $*" >&2
+  FAIL=$((FAIL + 1))
+}
+
+pass_msg() {
+  PASS=$((PASS + 1))
+}
+
+# expect_cic_ok <name> <expected_artifacts> <code_on_stdin>
+expect_cic_ok() {
+  _name="$1"
+  _n="$2"
+  _f="$TMPDIR/$_name.lemmy"
+  cat > "$_f"
+  set +e
+  _out="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$_f" 2>&1)"
+  _rc=$?
+  set -e
+  if [ "$_rc" -ne 0 ]; then
+    fail_msg "$_name: expected rc=0, got rc=$_rc: $_out"
+    return
+  fi
+  if ! printf '%s\n' "$_out" | grep -q "evidence verified: $_n artifacts ok"; then
+    fail_msg "$_name: expected '$_n artifacts ok', got: $_out"
+    return
+  fi
+  if ! printf '%s\n' "$_out" | grep -q "fuzzed=0 checked=0 sorry=0"; then
+    fail_msg "$_name: unexpected weak/sorry evidence: $_out"
+    return
+  fi
+  pass_msg
+}
+
+# expect_reject <name> <flags> <expected_substr_or_empty> <code_on_stdin>
+expect_reject() {
+  _name="$1"
+  _flags="$2"
+  _sub="$3"
+  _f="$TMPDIR/$_name.lemmy"
+  cat > "$_f"
+  set +e
+  # shellcheck disable=SC2086
+  _out="$("$LEMMYC" $_flags "$_f" 2>&1)"
+  _rc=$?
+  set -e
+  if [ "$_rc" -eq 0 ]; then
+    fail_msg "$_name: unexpectedly succeeded: $_out"
+    return
+  fi
+  if [ -n "$_sub" ] && ! printf '%s\n' "$_out" | grep -q "$_sub"; then
+    fail_msg "$_name: expected substring '$_sub' (rc=$_rc), got: $_out"
+    return
+  fi
+  pass_msg
+}
+
+# expect_fuzz_ok <name> <expected_substr> <code_on_stdin>
+expect_fuzz_ok() {
+  _name="$1"
+  _sub="$2"
+  _f="$TMPDIR/$_name.lemmy"
+  cat > "$_f"
+  set +e
+  _out="$("$LEMMYC" --check-demands --verify-evidence "$_f" 2>&1)"
+  _rc=$?
+  set -e
+  if [ "$_rc" -ne 0 ]; then
+    fail_msg "$_name: expected rc=0, got rc=$_rc: $_out"
+    return
+  fi
+  if ! printf '%s\n' "$_out" | grep -q "$_sub"; then
+    fail_msg "$_name: expected '$_sub', got: $_out"
+    return
+  fi
+  # Confirm `--deny=fuzzed` rejects it
+  set +e
+  "$LEMMYC" --check-demands --deny=fuzzed "$_f" >/dev/null 2>&1
+  _drc=$?
+  set -e
+  if [ "$_drc" -eq 0 ]; then
+    fail_msg "$_name: --deny=fuzzed unexpectedly accepted fuzz demand"
+    return
+  fi
+  pass_msg
+}
+
+echo "[1/5] CIC lifting positive tests (zero extra axioms, kernel-verified)..."
+
+expect_cic_ok "p01_enc_dec" 1 <<'EOF'
+enum Op { Add, Sub, Xor }
+def enc(o : Op) → Nat { match o { Op.Add ⇒ 1, Op.Sub ⇒ 41, Op.Xor ⇒ 49 } }
+def dec(b : Nat) → Option[Op] {
+  if b == 1 then some(Op.Add)
+  else if b == 41 then some(Op.Sub)
+  else if b == 49 then some(Op.Xor)
+  else none
+}
+theorem enc_dec(o : Op) : dec(enc(o)) == some(o) by {
+  cases o {
+    Op.Add ⇒ { simp [enc, dec] }
+    Op.Sub ⇒ { simp [enc, dec] }
+    Op.Xor ⇒ { simp [enc, dec] }
+  }
+}
+EOF
+
+expect_cic_ok "p02_enums_and_noconfusion" 7 <<'EOF'
+enum Perm { Excl, Ro }
+enum Color { Red, Blue }
+def is_excl(p : Perm) → Bool { match p { Perm.Excl ⇒ true, Perm.Ro ⇒ false } }
+def flip(c : Color) → Color { match c { Color.Red ⇒ Color.Blue, Color.Blue ⇒ Color.Red } }
+def is_zero(n : Nat) → Bool { n == 0 }
+theorem t_excl : is_excl(Perm.Excl) == true by { simp [is_excl] }
+theorem t_ro : is_excl(Perm.Ro) == false by { simp [is_excl] }
+theorem flip_inv(c : Color) : flip(flip(c)) == c by {
+  cases c {
+    Color.Red ⇒ { simp [flip] }
+    Color.Blue ⇒ { simp [flip] }
+  }
+}
+theorem t_z0 : is_zero(0) == true by { simp [is_zero] }
+theorem t_z1 : is_zero(1) == false by { simp [is_zero] }
+theorem neq_perm : Perm.Excl == Perm.Ro → False by {
+  intro h
+  simp
+}
+theorem neq_perm2 : Perm.Excl ≠ Perm.Ro by auto
+EOF
+
+expect_cic_ok "p03_transitive_and_prop_defs" 4 <<'EOF'
+def f1(n : Nat) → Nat { n + 1 }
+def f2(n : Nat) → Nat { f1(n) * 2 }
+theorem t_tr : f2(3) == 8 by { simp [f2, f1] }
+theorem t_tr_auto : f2(3) == 8 by auto
+def my_eq(a : Nat, b : Nat) → Prop { a == b }
+theorem t_peq(x : Nat) : my_eq(x, x) by { simp [my_eq] }
+def is_pos(x : Nat) → Prop { x > 0 }
+theorem t_ppos(x : Nat) : x ≥ 1 → is_pos(x) by {
+  intro h
+  unfold [is_pos]
+  omega
+}
+EOF
+
+expect_cic_ok "p04_structural_recursion" 5 <<'EOF'
+def add_n(n : Nat, m : Nat) → Nat {
+  match n {
+    0 ⇒ m
+    succ(k) ⇒ add_n(k, m) + 1
+  }
+}
+theorem add_n_zero(n : Nat) : add_n(n, 0) == n by {
+  induction n {
+    0 ⇒ { simp [add_n] }
+    succ(k) ⇒ { simp [add_n, ih] }
+  }
+}
+def dbl(n : Nat) → Nat {
+  if n == 0 then 0 else dbl(n - 1) + 2
+}
+theorem dbl_eq(n : Nat) : dbl(n) == n + n by {
+  induction n {
+    0 ⇒ { simp [dbl] }
+    succ(k) ⇒ { simp [dbl, ih] omega }
+  }
+}
+enum Tree { Leaf(Nat), Node(Tree, Tree) }
+def tsize(t : Tree) → Nat {
+  match t {
+    Tree.Leaf(_) ⇒ 1
+    Tree.Node(l, r) ⇒ tsize(l) + tsize(r)
+  }
+}
+theorem tsize_pos(t : Tree) : tsize(t) ≥ 1 by {
+  induction t {
+    Tree.Leaf(v) ⇒ { simp [tsize] }
+    Tree.Node(l, r) ⇒ { simp [tsize] omega }
+  }
+}
+enum Reg { Rax, Rcx }
+def emit_all(rs : List[Reg]) → List[Nat] {
+  match rs {
+    [] ⇒ []
+    r :: rest ⇒ 1 :: emit_all(rest)
+  }
+}
+theorem emit_len(rs : List[Reg]) : emit_all(rs).length == rs.length by {
+  induction rs {
+    [] ⇒ { simp [emit_all] }
+    r :: rest ⇒ { simp [emit_all, ih] }
+  }
+}
+def sum_l(xs : List[Nat]) → Nat {
+  match xs {
+    [] ⇒ 0
+    x :: rest ⇒ x + sum_l(rest)
+  }
+}
+theorem sum_app(xs : List[Nat], ys : List[Nat]) : sum_l(xs ++ ys) == sum_l(xs) + sum_l(ys) by {
+  induction xs {
+    [] ⇒ { simp [sum_l] }
+    x :: rest ⇒ { simp [sum_l, ih] omega }
+  }
+}
+EOF
+
+expect_cic_ok "p05_higher_order_and_wp" 3 <<'EOF'
+def apply_f(f : Nat → Nat, x : Nat) → Nat { f(x) }
+theorem t_ho1 : apply_f(fun (x : Nat) ⇒ x + 1, 4) == 5 by { simp [apply_f] }
+def holds(P : Nat → Prop, x : Nat) → Prop { P(x) }
+theorem t_ho2(P : Nat → Prop, x : Nat) : P(x) → holds(P, x) by {
+  intro h
+  unfold [holds]
+  exact h
+}
+enum Stmt { Skip, Inc, Seq(Stmt, Stmt) }
+def wp(s : Stmt, Q : Nat → Prop, st : Nat) → Prop {
+  match s {
+    Stmt.Skip ⇒ Q(st)
+    Stmt.Inc ⇒ Q(st + 1)
+    Stmt.Seq(a, b) ⇒ wp(a, fun (st2 : Nat) ⇒ wp(b, Q, st2), st)
+  }
+}
+def eval(s : Stmt, st : Nat) → Nat {
+  match s {
+    Stmt.Skip ⇒ st
+    Stmt.Inc ⇒ st + 1
+    Stmt.Seq(a, b) ⇒ eval(b, eval(a, st))
+  }
+}
+theorem wp_sound(s : Stmt) : ∀ (Q : Nat → Prop), ∀ (st : Nat), wp(s, Q, st) → Q(eval(s, st)) by {
+  induction s {
+    Stmt.Skip ⇒ {
+      intros Q st h
+      exact h
+    }
+    Stmt.Inc ⇒ {
+      intros Q st h
+      exact h
+    }
+    Stmt.Seq(a, b) ⇒ {
+      intros Q st h
+      exact ih1(Q, eval(a, st), ih0(fun (st2 : Nat) ⇒ wp(b, Q, st2), st, h))
+    }
+  }
+}
+EOF
+
+expect_cic_ok "p06_records_data_param_types" 9 <<'EOF'
+type Pt { x : Nat, y : Nat }
+def move_x(p : Pt, dx : Nat) → Pt { { p with x := p.x + dx } }
+theorem t_rec : move_x(Pt { x := 2, y := 5 }, 3).x == 5 by { simp [move_x] }
+theorem t_rec_y(p : Pt, dx : Nat) : move_x(p, dx).y == p.y by { simp [move_x] }
+
+def unwrap_or(o : Option[Nat], d : Nat) → Nat {
+  match o { some(v) ⇒ v, none ⇒ d }
+}
+theorem t_opt1 : unwrap_or(some(7), 0) == 7 by { simp [unwrap_or] }
+theorem t_opt2 : unwrap_or(none, 9) == 9 by { simp [unwrap_or] }
+
+def is_ok(r : Result[Nat, Bool]) → Bool {
+  match r { Ok(_) ⇒ true, Err(_) ⇒ false }
+}
+theorem t_res1 : is_ok(Ok(1)) == true by { simp [is_ok] }
+
+def swap(p : (Nat × Bool)) → (Bool × Nat) { (p.2, p.1) }
+theorem t_prod : swap((3, true)).1 == true by { simp [swap] }
+
+enum Box[T] { Empty, Full(T) }
+def unbox_nat(b : Box[Nat]) → Nat { match b { Box.Empty ⇒ 0, Box.Full(x) ⇒ x } }
+theorem t_box : unbox_nat(Box.Full(42)) == 42 by { simp [unbox_nat] }
+
+enum Box2 static (T : Type) { Empty2, Full2(T) }
+def unbox2(b : Box2[Nat]) → Nat { match b { Box2.Empty2 ⇒ 0, Box2.Full2(x) ⇒ x } }
+theorem t_box2 : unbox2(Box2.Full2(9)) == 9 by { simp [unbox2] }
+
+type Pair static (A : Type) (B : Type) { fst : A, snd : B }
+def get_fst(p : Pair[Nat, Bool]) → Nat { p.fst }
+theorem t_pair(n : Nat, b : Bool) : get_fst(Pair { fst := n, snd := b }) == n by { simp [get_fst] }
+EOF
+
+expect_cic_ok "p07_let_stmt_int_bv_mod_list_ite" 18 <<'EOF'
+def add3(x : Nat) → Nat {
+  let y = x + 1
+  let z = y + 2
+  z
+}
+def f_stmt(x : Nat) → Nat {
+  if x == 0 {
+    return 10
+  }
+  let y = x + 1
+  y * 2
+}
+theorem t_let(x : Nat) : add3(x) == x + 3 by { simp [add3] omega }
+theorem t_f0 : f_stmt(0) == 10 by { simp [f_stmt] }
+theorem t_f3 : f_stmt(3) == 8 by { simp [f_stmt] }
+
+def is_neg(z : Int) → Bool { z < 0 }
+theorem t_int1 : is_neg(-3) == true by { simp [is_neg] }
+theorem t_int2 : is_neg(5) == false by { simp [is_neg] }
+theorem t_bv1(x : BitVec[8]) : u(x) < 256 by auto
+theorem t_bv2(x : BitVec[8]) : u(x) < 256 by { bv_decide }
+
+theorem mod_lt(r : Nat) : r < 8 → (r mod 8) == r by auto
+theorem mod_lin(a : Nat, b : Nat) : b < 8 → ((192 + a * 8 + b) mod 8) == b by auto
+theorem mod_const : (221 mod 8) == 5 by auto
+
+enum Reg { Rax, Rcx }
+theorem l_nil_app(xs : List[Nat]) : ([] ++ xs) == xs by auto
+theorem l_cons_app(x : Nat, xs : List[Nat], ys : List[Nat]) : ((x :: xs) ++ ys) == (x :: (xs ++ ys)) by auto
+theorem l_app_assoc(xs : List[Nat], ys : List[Nat], zs : List[Nat]) : ((xs ++ ys) ++ zs) == (xs ++ (ys ++ zs)) by auto
+theorem l_len_cons(x : Nat, xs : List[Nat]) : (x :: xs).length == xs.length + 1 by auto
+theorem l_reg_nil(rs : List[Reg]) : ([] ++ rs) == rs by auto
+
+theorem ite_bound(r : Nat) : (if r ≥ 8 then 4 else 0) ≤ 4 by auto
+def rex_bytes(r : Nat) → List[Nat] { if r ≥ 8 then [65] else [] }
+theorem rex_len(r : Nat) : rex_bytes(r).length ≤ 1 by { simp [rex_bytes] }
+
+theorem t_chain(x : Nat) : add3(add3(x)) == x + 6 by {
+  rw [t_let]
+  rw [t_let]
+  omega
+}
+EOF
+
+expect_cic_ok "p08_tactics_and_demand_lookup" 14 <<'EOF'
+theorem t_ex1(n : Nat) : ∃ (m : Nat), m == n + 1 by {
+  use n + 1
+  rfl
+}
+theorem t_ex2(P : Nat → Prop) : (∃ (x : Nat), P(x)) → (∀ (y : Nat), P(y) → y ≥ 0) → ∃ (z : Nat), z ≥ 0 by {
+  intros hex hall
+  cases hex {
+    Exists.intro(w, hw) ⇒ {
+      use w
+      exact hall(w, hw)
+    }
+  }
+}
+theorem t_and(P : Prop, Q : Prop) : (P ∧ Q) → (Q ∧ P) by {
+  intro h
+  cases h {
+    And.intro(hp, hq) ⇒ {
+      split
+      exact hq
+      exact hp
+    }
+  }
+}
+theorem t_or(P : Prop, Q : Prop) : (P ∨ Q) → (Q ∨ P) by {
+  intro h
+  cases h {
+    inl(hp) ⇒ { right exact hp }
+    inr(hq) ⇒ { left exact hq }
+  }
+}
+def f(x : Nat) → Nat { x + 1 }
+theorem t_sym(a : Nat, b : Nat) : a == b → b == a by {
+  intro h
+  exact eq_symm(h)
+}
+theorem t_trans(a : Nat, b : Nat, c : Nat) : a == b → b == c → a == c by {
+  intros h1 h2
+  exact eq_trans(h1, h2)
+}
+theorem t_congr(a : Nat, b : Nat) : a == b → f(a) == f(b) by {
+  intro h
+  exact congrArg(f, h)
+}
+theorem t_apply(P : Nat → Prop, Q : Nat → Prop, h1 : ∀ (x : Nat), P(x) → Q(x), h2 : P(5)) : Q(5) by {
+  apply h1
+  exact h2
+}
+theorem t_have(x : Nat) : x + 2 == 2 + x by {
+  have h : x + 1 == 1 + x by { omega }
+  omega
+}
+theorem t_calc(a : Nat, b : Nat, c : Nat) : a == b → b == c → a + 2 == c + 2 by {
+  intro h1 h2
+  calc {
+    a + 2 == b + 2 by { rw [h1] }
+    _ == c + 2 by { rw [h2] }
+  }
+}
+theorem t_nat_qual(n : Nat) : n + 0 == n by {
+  induction n {
+    Nat.zero ⇒ { rfl }
+    Nat.succ(k) ⇒ { omega }
+  }
+}
+def mux(c : Bool, a : Nat, b : Nat) → Nat { if c then a else b }
+theorem t_mux(c : Bool, a : Nat, b : Nat) : a ≤ 10 → b ≤ 10 → mux(c, a, b) ≤ 10 by {
+  intros ha hb
+  cases c {
+    true ⇒ { simp [mux] omega }
+    false ⇒ { simp [mux] omega }
+  }
+}
+def inc(x : Nat) → Nat { x + 1 }
+theorem inc_gt(x : Nat) : inc(x) > x by { simp [inc] omega }
+demand ∀ (x : Nat), inc(x) > x
+EOF
+
+echo "[2/5] Negative & soundness controls (both emit=F and emit=T)..."
+
+expect_reject "n01_false_enc_dec_F" "--check-demands" "" <<'EOF'
+enum Op { Add, Sub, Xor }
+def enc(o : Op) → Nat { match o { Op.Add ⇒ 1, Op.Sub ⇒ 41, Op.Xor ⇒ 49 } }
+def dec(b : Nat) → Option[Op] { if b == 1 then some(Op.Add) else if b == 41 then some(Op.Sub) else if b == 49 then some(Op.Xor) else none }
+theorem enc_dec(o : Op) : dec(enc(o)) == none by { cases o { Op.Add ⇒ { simp [enc, dec] } Op.Sub ⇒ { simp [enc, dec] } Op.Xor ⇒ { simp [enc, dec] } } }
+EOF
+
+expect_reject "n01_false_enc_dec_T" "--check-demands --verify-evidence" "" <<'EOF'
+enum Op { Add, Sub, Xor }
+def enc(o : Op) → Nat { match o { Op.Add ⇒ 1, Op.Sub ⇒ 41, Op.Xor ⇒ 49 } }
+def dec(b : Nat) → Option[Op] { if b == 1 then some(Op.Add) else if b == 41 then some(Op.Sub) else if b == 49 then some(Op.Xor) else none }
+theorem enc_dec(o : Op) : dec(enc(o)) == none by { cases o { Op.Add ⇒ { simp [enc, dec] } Op.Sub ⇒ { simp [enc, dec] } Op.Xor ⇒ { simp [enc, dec] } } }
+EOF
+
+expect_reject "n02_missing_case" "--check-demands" "non_exhaustive" <<'EOF'
+enum Op { Add, Sub, Xor }
+theorem t(o : Op) : o == o by { cases o { Op.Add ⇒ { rfl } Op.Sub ⇒ { rfl } } }
+EOF
+
+expect_reject "n03_typo_dotted_ctor_F" "--check-demands" "" <<'EOF'
+enum Op { Add, Sub, Xor }
+theorem t(o : Op) : o == o by { cases o { Op.Add ⇒ { rfl } Op.Subd ⇒ { rfl } } }
+EOF
+
+expect_reject "n03_typo_dotted_ctor_T" "--check-demands --verify-evidence" "" <<'EOF'
+enum Op { Add, Sub, Xor }
+theorem t(o : Op) : o == o by { cases o { Op.Add ⇒ { rfl } Op.Subd ⇒ { rfl } } }
+EOF
+
+expect_reject "n04_forge28_quant_ty_F" "--check-demands" "" <<'EOF'
+theorem bad(h : ∀ (x : Nat), x ≥ 0) : ∀ (x : Int), x ≥ 0 by { exact h }
+EOF
+
+expect_reject "n04_forge28_quant_ty_T" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad(h : ∀ (x : Nat), x ≥ 0) : ∀ (x : Int), x ≥ 0 by { exact h }
+EOF
+
+expect_reject "n05_false_exists" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad : ∃ (x : Nat), x + 1 == 0 by { use 0 simp }
+EOF
+
+expect_reject "n06_false_mod" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad(a : Nat, b : Nat) : ((192 + a * 8 + b) mod 8) == b by auto
+EOF
+
+expect_reject "n07_false_trans" "--check-demands" "" <<'EOF'
+theorem bad(a : Nat, b : Nat, c : Nat) : a == b → a == c by { intro h exact h }
+EOF
+
+expect_reject "n08_self_cycle" "--check-demands" "" <<'EOF'
+theorem loop : False by { exact loop }
+EOF
+
+expect_reject "n09_ind_missing_base" "--check-demands" "" <<'EOF'
+theorem bad(n : Nat) : False by { induction n { succ(k) ⇒ { exact ih } } }
+EOF
+
+expect_reject "n10_unguarded_decreases" "--check-demands" "" <<'EOF'
+def bad_rec(n : Nat) → Nat
+  decreases n
+{
+  bad_rec(n + 1)
+}
+EOF
+
+echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
+
+if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
+  fail_msg "stale ir_next_pow2_acc/chk_next_pow2_acc Sorry exemption still present in prover.lemmy"
+else
+  pass_msg
+fi
+
+if grep 'CicConstInfo\.Axiom(' "$ROOT/lemmyc/prover.lemmy" | grep -qv '⇒'; then
+  fail_msg "prover.lemmy must not construct CicConstInfo.Axiom in proofs"
+else
+  pass_msg
+fi
+
+echo "[4/5] Fuzz evaluator (\`needs 🎲\`) and standalone lemmyk2 kind=2 record checks..."
+
+expect_fuzz_ok "z01_sq" "fuzzed=1" <<'EOF'
+def sq(x : Nat) → Nat { x * x }
+demand sq(x) ≥ x ∀ (x : Nat) needs 🎲(samples := 32)
+EOF
+
+expect_reject "z02_refute" "--check-demands --verify-evidence" "E_FUZZ_REFUTED" <<'EOF'
+demand x * x < 100 ∀ (x : Nat) needs 🎲(samples := 32)
+EOF
+
+expect_fuzz_ok "z03_where" "fuzzed=1" <<'EOF'
+demand x * x > 0 ∀ (x : Nat) where x > 0 needs 🎲(samples := 32)
+EOF
+
+expect_fuzz_ok "z04_custom_gen" "fuzzed=" <<'EOF'
+def gen_pos(seed : Nat) → Nat { (seed mod 1000) + 1 }
+demand x ≥ 1 ∧ x ≤ 1000 ∀ (x : Nat) needs 🎲(samples := 32, gen := gen_pos)
+EOF
+
+expect_reject "z05_custom_gen_refute" "--check-demands --verify-evidence" "E_FUZZ_REFUTED" <<'EOF'
+def gen_big(seed : Nat) → Nat { (seed mod 100) + 20 }
+demand x < 10 ∀ (x : Nat) needs 🎲(samples := 32, gen := gen_big)
+EOF
+
+expect_reject "z06_custom_gen_unknown" "--check-demands" "E_FUZZ_GEN_SOUNDNESS" <<'EOF'
+demand x ≥ 0 ∀ (x : Nat) needs 🎲(samples := 8, gen := nonexistent_gen)
+EOF
+
+expect_fuzz_ok "z07_enum_record" "fuzzed=1" <<'EOF'
+enum Dir { L, R }
+type Pos { x : Nat, d : Dir }
+def flip_d(d : Dir) → Dir { match d { Dir.L ⇒ Dir.R, Dir.R ⇒ Dir.L } }
+demand flip_d(flip_d(p.d)) == p.d ∀ (p : Pos) needs 🎲(samples := 32)
+EOF
+
+expect_fuzz_ok "z08_multi_types" "fuzzed=5" <<'EOF'
+demand (match o { some(n) ⇒ n ≥ 0, none ⇒ true }) ∀ (o : Option[Nat]) needs 🎲(samples := 16)
+demand (xs.length ≥ 0) ∀ (xs : List[Nat]) needs 🎲(samples := 16)
+demand (z + 0 == z) ∀ (z : Int) needs 🎲(samples := 16)
+demand ((b == true) ∨ (b == false)) ∀ (b : Bool) needs 🎲(samples := 16)
+demand (u(v) < 256) ∀ (v : BitVec[8]) needs 🎲(samples := 16)
+EOF
+
+# Verify standalone lemmyk2 accepts a valid 96-byte LMEV v1 kind=2 fuzz record and rejects it under --proved-only
+python3 - "$TMPDIR/fuzz.lmev" "$TMPDIR/fuzz_bad.lmev" <<'PY'
+import sys, struct, hashlib
+stmt_h = hashlib.sha256(b"demo_stmt").digest()
+gen_h = hashlib.sha256(b"lemmy.gen.Arbitrary.v1").digest()
+rec = b"LMEV\x01\x02\x00\x00" + stmt_h + gen_h + struct.pack("<QQQ", 42, 32, 32)
+assert len(rec) == 96
+open(sys.argv[1], "wb").write(rec)
+# Tamper draws_used < samples
+bad = b"LMEV\x01\x02\x00\x00" + stmt_h + gen_h + struct.pack("<QQQ", 42, 32, 5)
+open(sys.argv[2], "wb").write(bad)
+PY
+
+if "$LEMMYK" "$TMPDIR/fuzz.lmev" >/dev/null 2>&1; then
+  pass_msg
+else
+  fail_msg "lemmyk2 rejected valid 96-byte LMEV v1 kind=2 fuzz record"
+fi
+if "$LEMMYK" --proved-only "$TMPDIR/fuzz.lmev" >/dev/null 2>&1; then
+  fail_msg "lemmyk2 --proved-only unexpectedly accepted fuzz record"
+else
+  pass_msg
+fi
+if "$LEMMYK" "$TMPDIR/fuzz_bad.lmev" >/dev/null 2>&1; then
+  fail_msg "lemmyk2 unexpectedly accepted invalid fuzz record (draws_used < samples)"
+else
+  pass_msg
+fi
+
+echo "[5/5] Performance check (50 kernel-verified theorems)..."
+
+_p50="$TMPDIR/perf50.lemmy"
+{
+  printf 'enum Op { A, B, C }\n'
+  printf 'def enc(o : Op) → Nat { match o { Op.A ⇒ 1, Op.B ⇒ 2, Op.C ⇒ 3 } }\n'
+  _i=0
+  while [ "$_i" -lt 50 ]; do
+    printf 'theorem lem_%s(x : Nat, o : Op) : enc(o) + x + %s == %s + x + enc(o) by { omega }\n' "$_i" "$_i" "$_i"
+    _i=$((_i + 1))
+  done
+} > "$_p50"
+_t0="$(date +%s)"
+set +e
+_out50="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$_p50" 2>&1)"
+_rc50=$?
+set -e
+_t1="$(date +%s)"
+_dt=$((_t1 - _t0))
+if [ "$_rc50" -ne 0 ] || ! printf '%s\n' "$_out50" | grep -q "evidence verified: 50 artifacts ok"; then
+  fail_msg "perf50 failed (rc=$_rc50, ${_dt}s): $_out50"
+elif [ "$_dt" -gt 30 ]; then
+  fail_msg "perf50 too slow (${_dt}s > 30s)"
+else
+  echo "  perf50: 50 artifacts ok in ${_dt}s"
+  pass_msg
+fi
+
+echo "prover_cic.sh: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
