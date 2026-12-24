@@ -151,7 +151,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc lemmyd lemmy check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-fv check-prover-cic check-safety check-refinement check-daemon check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
+.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc lemmyd lemmy check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-fv check-prover-cic check-proofs check-safety check-refinement check-daemon check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
 
@@ -862,6 +862,9 @@ check-fv: build/lemmyc2 build/lemmyk2
 
 check-prover-cic: build/lemmyc2 build/lemmyk2
 	LEMMYC_BIN="$(CURDIR)/build/lemmyc2" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/prover_cic.sh
+
+check-proofs: build/lemmyc2 build/lemmyk2
+	LEMMYC_BIN="$(CURDIR)/build/lemmyc2" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/proofs.sh
 
 check-safety: build/lemmyc2 build/lemmyk2
 	LD="$(STAGE4_LD)" LEMMYC_BIN="$(CURDIR)/build/lemmyc2" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/safety.sh
