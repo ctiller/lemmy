@@ -151,7 +151,7 @@ DEMAND_SRCS := \
 	lemmyi/check/bootstrap_lemmy2_nested_records.demand \
 	lemmyi/check/bootstrap_lemmy2_path_assignments.demand
 
-.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc lemmyd lemmy check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-fv check-safety check-daemon check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
+.PHONY: all lemmy2 lemmyk1 lemmyc1 lemmyk2 lemmyc2 lemmyi2 lemmyk3 lemmyc3 lemmyi3 lemmyc lemmyd lemmy check check-streams check-lemmy2 check-lemmy2-bl check-lemmy2-kernel check-lemmyc-kernel check-lemmyc-backends check-lemmyc-frontend check-fv check-safety check-refinement check-daemon check-stage3 check-stage45 check-fuzz fuzz-demo fuzz-lemmyk fuzz-frontend fuzz-pipeline clean
 
 all: build/lemmy0d build/lemmy0 build/lemmy1 build/lemmy0-native build/lemmy0-front build/lemmy0-tables
 
@@ -739,7 +739,7 @@ build/lemmyc1: build/lemmyc1.core build/lemmy0-fast bootstrap/lemmy0_fs.h bootst
 # Identical .o basenames under build/stage4/ and build/stage5/ keep ld STT_FILE deterministic.
 build/stage4/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc1
 	@mkdir -p build/stage4
-	./build/lemmyc1 --target=x86_64 --standalone lemmyc/lemmyk_main.lemmy -o $@.tmp
+	./build/lemmyc1 --target=x86_64 --trust=mebro --standalone lemmyc/lemmyk_main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyk2: build/stage4/lemmyk.o
@@ -747,7 +747,7 @@ build/lemmyk2: build/stage4/lemmyk.o
 
 build/stage4/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc1
 	@mkdir -p build/stage4
-	./build/lemmyc1 --target=x86_64 --standalone lemmyc/main.lemmy -o $@.tmp
+	./build/lemmyc1 --target=x86_64 --trust=mebro --standalone lemmyc/main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyc2: build/stage4/lemmyc.o
@@ -755,7 +755,7 @@ build/lemmyc2: build/stage4/lemmyc.o
 
 build/stage4/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc1
 	@mkdir -p build/stage4
-	./build/lemmyc1 --target=x86_64 --standalone lemmyc/lemmyi_main.lemmy -o $@.tmp
+	./build/lemmyc1 --target=x86_64 --trust=mebro --standalone lemmyc/lemmyi_main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyi2: build/stage4/lemmyi.o
@@ -764,7 +764,7 @@ build/lemmyi2: build/stage4/lemmyi.o
 # Stage 5: forced-knot native x86_64 recompilation via Stage-4 lemmyc2 (zero C99).
 build/stage5/lemmyk.o: $(LEMMYK_SRCS) build/lemmyc2
 	@mkdir -p build/stage5
-	./build/lemmyc2 --target=x86_64 --standalone lemmyc/lemmyk_main.lemmy -o $@.tmp
+	./build/lemmyc2 --target=x86_64 --trust=mebro --standalone lemmyc/lemmyk_main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyk3: build/stage5/lemmyk.o
@@ -772,7 +772,7 @@ build/lemmyk3: build/stage5/lemmyk.o
 
 build/stage5/lemmyc.o: $(LEMMYC_SRCS) build/lemmyc2
 	@mkdir -p build/stage5
-	./build/lemmyc2 --target=x86_64 --standalone lemmyc/main.lemmy -o $@.tmp
+	./build/lemmyc2 --target=x86_64 --trust=mebro --standalone lemmyc/main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyc3: build/stage5/lemmyc.o
@@ -780,7 +780,7 @@ build/lemmyc3: build/stage5/lemmyc.o
 
 build/stage5/lemmyi.o: $(LEMMYI_SRCS) build/lemmyc2
 	@mkdir -p build/stage5
-	./build/lemmyc2 --target=x86_64 --standalone lemmyc/lemmyi_main.lemmy -o $@.tmp
+	./build/lemmyc2 --target=x86_64 --trust=mebro --standalone lemmyc/lemmyi_main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyi3: build/stage5/lemmyi.o
@@ -813,7 +813,7 @@ LEMMYC_JOBS_FLAG := $(if $(JOBS),--jobs=$(JOBS),)
 # Native static x86_64 binaries for lemmyd (store daemon) and lemmy (CLI), zero C99 runtime deps.
 build/lemmyd.o: $(LEMMYD_SRCS) build/lemmyc2
 	@mkdir -p build
-	./build/lemmyc2 --target=x86_64 --opt=O2 --standalone $(LEMMYC_JOBS_FLAG) lemmyc/lemmyd_main.lemmy -o $@.tmp
+	./build/lemmyc2 --target=x86_64 --trust=mebro --opt=O2 --standalone $(LEMMYC_JOBS_FLAG) lemmyc/lemmyd_main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmyd: build/lemmyd.o
@@ -822,7 +822,7 @@ build/lemmyd: build/lemmyd.o
 
 build/lemmy.o: $(LEMMY_SRCS) build/lemmyc2
 	@mkdir -p build
-	./build/lemmyc2 --target=x86_64 --opt=O2 --standalone $(LEMMYC_JOBS_FLAG) lemmyc/lemmy_main.lemmy -o $@.tmp
+	./build/lemmyc2 --target=x86_64 --trust=mebro --opt=O2 --standalone $(LEMMYC_JOBS_FLAG) lemmyc/lemmy_main.lemmy -o $@.tmp
 	mv $@.tmp $@
 
 build/lemmy: build/lemmy.o
@@ -863,6 +863,9 @@ check-fv: build/lemmyc2 build/lemmyk2
 check-safety: build/lemmyc2 build/lemmyk2
 	LD="$(STAGE4_LD)" LEMMYC_BIN="$(CURDIR)/build/lemmyc2" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/safety.sh
 
+check-refinement: build/lemmy2 build/lemmy0-fast build/lemmyk2
+	LD="$(STAGE4_LD)" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/refinement.sh
+
 check-daemon: build/lemmyd build/lemmy
 	LD="$(STAGE4_LD)" LEMMYD_BIN="$(CURDIR)/build/lemmyd" LEMMY_BIN="$(CURDIR)/build/lemmy" sh lemmyc/check/daemon.sh
 
@@ -876,7 +879,7 @@ FUZZ_ARGS ?= --time 10
 
 build/fuzz/fuzz_%: lemmyc/fuzz/run_%.lemmy lemmyc/fuzz/target_%.lemmy lemmyc/fuzz.lemmy build/lemmyc2
 	@mkdir -p build/fuzz
-	./build/lemmyc2 --target=x86_64 --standalone --coverage $< -o $@.o.tmp
+	./build/lemmyc2 --target=x86_64 --trust=mebro --standalone --coverage $< -o $@.o.tmp
 	mv $@.o.tmp $@.o
 	$(STAGE4_LD) -static $@.o -o $@
 

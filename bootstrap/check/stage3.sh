@@ -53,7 +53,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC1" --target=x86_64 --standalone "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.o"
+"$LEMMYC1" --target=x86_64 --trust=mebro --standalone "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.o"
 readelf -h "$TMPDIR/ret42.o" | grep -q "Advanced Micro Devices X86-64"
 ld "$TMPDIR/ret42.o" -o "$TMPDIR/ret42"
 set +e
@@ -70,7 +70,7 @@ echo "[3/8] Stage-3 lemmyc1: --emit-core validated by lemmy0-tables..."
 "$LEMMY0" "$TMPDIR/ret42.core"
 
 echo "[4/8] Stage-3 lemmyc1: AArch64 ELF64 target..."
-"$LEMMYC1" --target=aarch64 "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42_a64.o"
+"$LEMMYC1" --target=aarch64 --trust=mebro "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42_a64.o"
 readelf -h "$TMPDIR/ret42_a64.o" | grep -q "AArch64"
 
 echo "[5/8] Stage-3 lemmyc1: SPIR-V 1.3 and WGSL GPU targets..."
@@ -81,7 +81,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC1" --target=spirv "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.spv"
+"$LEMMYC1" --target=spirv --trust=mebro "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.spv"
 python3 - "$TMPDIR/gpu.spv" <<'PY'
 import struct, sys
 data = open(sys.argv[1], "rb").read()
@@ -89,7 +89,7 @@ assert len(data) >= 20 and len(data) % 4 == 0, f"bad spv length {len(data)}"
 magic, ver, _, bound, schema = struct.unpack_from("<5I", data, 0)
 assert magic == 0x07230203 and ver >= 0x00010300 and bound > 1 and schema == 0
 PY
-"$LEMMYC1" --target=wgsl "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.wgsl"
+"$LEMMYC1" --target=wgsl --trust=mebro "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.wgsl"
 grep -q "@compute" "$TMPDIR/gpu.wgsl"
 grep -q "fn main" "$TMPDIR/gpu.wgsl"
 
@@ -109,7 +109,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC1" --target=x86_64 --standalone "$TMPDIR/inc_a.lemmy" -o "$TMPDIR/inc_a.o"
+"$LEMMYC1" --target=x86_64 --trust=mebro --standalone "$TMPDIR/inc_a.lemmy" -o "$TMPDIR/inc_a.o"
 ld "$TMPDIR/inc_a.o" -o "$TMPDIR/inc_a"
 set +e
 "$TMPDIR/inc_a"

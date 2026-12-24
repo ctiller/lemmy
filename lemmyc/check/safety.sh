@@ -91,7 +91,7 @@ expect_accept() {
   cat > "$f"
   out_o="$TMPDIR/${fname}.o"
   rm -f "$out_o"
-  msg="$("$LEMMYC" --target=x86_64 "$f" -o "$out_o" 2>&1)" \
+  msg="$("$LEMMYC" --target=x86_64 --trust=mebro "$f" -o "$out_o" 2>&1)" \
     || fail "[$label] rejected valid program: $msg"
   [ -s "$out_o" ] || fail "[$label] did not produce non-empty $out_o"
   PASS_POS=$((PASS_POS + 1))
@@ -703,14 +703,29 @@ entry:
 }
 EOF
 
-# Explicit opt-in for raw .core via --allow-unchecked-core and --trust=mebro
-"$LEMMYC" --target=x86_64 --allow-unchecked-core "$TMPDIR/neg19_raw_core.core" -o "$TMPDIR/pos_core1.o" \
-  || fail "--allow-unchecked-core rejected valid raw .core"
+# Explicit opt-in for raw .core requires --allow-unchecked-core (--trust=mebro alone must still reject!)
+"$LEMMYC" --target=x86_64 --trust=mebro --allow-unchecked-core "$TMPDIR/neg19_raw_core.core" -o "$TMPDIR/pos_core1.o" \
+  || fail "--trust=mebro --allow-unchecked-core rejected valid raw .core"
 [ -s "$TMPDIR/pos_core1.o" ] || fail "--allow-unchecked-core missing output"
-"$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/neg19_raw_core.core" -o "$TMPDIR/pos_core2.o" \
-  || fail "--trust=mebro rejected valid raw .core"
-[ -s "$TMPDIR/pos_core2.o" ] || fail "--trust=mebro missing output"
-PASS_POS=$((PASS_POS + 2))
+if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/neg19_raw_core.core" -o "$TMPDIR/pos_core2.o" >/dev/null 2>&1; then
+  fail "--trust=mebro alone unexpectedly accepted unchecked raw .core"
+fi
+[ ! -e "$TMPDIR/pos_core2.o" ] || fail "--trust=mebro emitted output for raw .core"
+# --trust=verified must honestly reject unproved backend/pass (rc=10) and emit zero output
+set +e
+v_msg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/unproved_x86.o" 2>&1)"
+v_rc=$?
+set -e
+[ "$v_rc" -eq 10 ] || fail "--trust=verified --opt=O0 expected rc=10 for unproved emit_x86_64, got rc=$v_rc: $v_msg"
+[ ! -e "$TMPDIR/unproved_x86.o" ] || fail "--trust=verified emitted output for unproved backend"
+# --trust=mebro must still run lemmyk kernel verification on user proofs when emitting
+set +e
+m_msg="$("$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/bad_cic_def.lemmy" -o "$TMPDIR/bad_cic_mebro.o" 2>&1)"
+m_rc=$?
+set -e
+[ "$m_rc" -eq 8 ] || fail "--trust=mebro bad_cic expected rc=8, got rc=$m_rc: $m_msg"
+[ ! -e "$TMPDIR/bad_cic_mebro.o" ] || fail "--trust=mebro emitted output for bad_cic"
+PASS_POS=$((PASS_POS + 1))
 
 echo "  PASS: $PASS_POS positive tests accepted"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"

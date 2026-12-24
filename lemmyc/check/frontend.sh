@@ -742,7 +742,7 @@ def fe_check_inputs_fs(paths : List[String], read_text : String → Option[Strin
 def fe_compile_hl_x86(src : String, compile_fn : IrModule → BuildOpts → CompileResult) → Result[List[Nat], String] {
   let rd = fun (p : String) ⇒ if p == "hl_e2e.lemmy" then some(src) else none
   let r = cli_run_pipeline(
-    ["--target=x86_64", "--standalone", "--opt=O1", "-o", "hl_e2e.o", "hl_e2e.lemmy"],
+    ["--target=x86_64", "--trust=mebro", "--standalone", "--opt=O1", "-o", "hl_e2e.o", "hl_e2e.lemmy"],
     rd, fe_test_stub_read_bytes, compile_fn, fe_test_stub_verify_ev)
   if r.exit_code ≠ 0 {
     return Result.Err("exit=" ++ ast_int_to_string(r.exit_code) ++ " " ++ r.stderr_text)

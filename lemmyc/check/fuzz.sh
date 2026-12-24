@@ -53,7 +53,7 @@ compile_harness() {
   src="$2"
   out_o="$TMPDIR/fuzz_${name}.o"
   out_bin="build/fuzz/fuzz_${name}"
-  "$LEMMYC" --target=x86_64 --standalone --coverage "$src" -o "$out_o"
+  "$LEMMYC" --target=x86_64 --trust=mebro --standalone --coverage "$src" -o "$out_o"
   "$LD" -static "$out_o" -o "$out_bin"
 }
 
@@ -175,7 +175,7 @@ EOF
 mkdir -p "$TMPDIR/tmo_seeds"
 printf 'T' > "$TMPDIR/tmo_seeds/hang_seed"
 tmo_log="$TMPDIR/tmo.log"
-"$LEMMYC" --fuzz "$TMPDIR/target_timeout.lemmy" \
+"$LEMMYC" --trust=mebro --fuzz "$TMPDIR/target_timeout.lemmy" \
   --seed-dir "$TMPDIR/tmo_seeds" \
   --corpus "$TMPDIR/tmo_corpus" \
   --crashes "$TMPDIR/tmo_crashes" \
@@ -192,7 +192,7 @@ fi
 echo "  PASS timeout caught & saved: $(basename "$tmo_file") (len=$(wc -c < "$tmo_file" | tr -d ' '))"
 
 cli_fuzz_log="$TMPDIR/cli_fuzz_demo.log"
-"$LEMMYC" --fuzz lemmyc/fuzz/target_demo.lemmy \
+"$LEMMYC" --trust=mebro --fuzz lemmyc/fuzz/target_demo.lemmy \
   --seed-dir lemmyc/fuzz/corpus/demo \
   --corpus "$TMPDIR/cli_demo_corpus" \
   --crashes "$TMPDIR/cli_demo_crashes" \
@@ -226,7 +226,7 @@ def fuzz_target(data : Bytes) → Int {
 }
 EOF
 bytes_log="$TMPDIR/bytes_api.log"
-"$LEMMYC" --fuzz "$TMPDIR/target_bytes_api.lemmy" \
+"$LEMMYC" --trust=mebro --fuzz "$TMPDIR/target_bytes_api.lemmy" \
   --corpus "$TMPDIR/bytes_corpus" \
   --crashes "$TMPDIR/bytes_crashes" \
   --runs 5000 \

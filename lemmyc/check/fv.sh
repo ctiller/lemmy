@@ -488,7 +488,7 @@ for cfg in "O2:" "O1:" "O2:--jobs=1" "O2:--jobs=8"; do
   obj="$TMPDIR/sha_${tag}.o"
   bin="$TMPDIR/sha_${tag}"
   # shellcheck disable=SC2086
-  "$LEMMYC" --target=x86_64 "--opt=$opt" --standalone $jflag "$TMPDIR/sha_main.lemmy" -o "$obj" \
+  "$LEMMYC" --target=x86_64 --trust=mebro "--opt=$opt" --standalone $jflag "$TMPDIR/sha_main.lemmy" -o "$obj" \
     || fail "parallel SHA-256 compile failed ($opt $jflag)"
   "$LD" -static "$obj" -o "$bin" || fail "parallel SHA-256 link failed ($opt $jflag)"
   "$bin" || fail "parallel SHA-256 runtime mismatch/crash ($opt $jflag)"

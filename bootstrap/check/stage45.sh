@@ -159,7 +159,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.o"
+"$LEMMYC3" --target=x86_64 --trust=mebro --standalone "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.o"
 readelf -h "$TMPDIR/ret42.o" | grep -q "Advanced Micro Devices X86-64"
 "$LD" -static "$TMPDIR/ret42.o" -o "$TMPDIR/ret42"
 set +e
@@ -192,12 +192,12 @@ shell @main(args : List[String]) → Int / { Alloc } {
   return 1
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone --opt=O1 "$TMPDIR/hl_app.lemmy" -o "$TMPDIR/hl_app.o"
+"$LEMMYC3" --target=x86_64 --trust=mebro --standalone --opt=O1 "$TMPDIR/hl_app.lemmy" -o "$TMPDIR/hl_app.o"
 "$LD" -static "$TMPDIR/hl_app.o" -o "$TMPDIR/hl_app"
 OUT_HL="$("$TMPDIR/hl_app" knot)"
 if [ "$OUT_HL" != "STAGE5_OK:knot" ]; then echo "FAIL: hl_app x86_64 output=[$OUT_HL]" >&2; exit 1; fi
 
-"$LEMMYC3" --target=aarch64 --standalone --opt=O1 "$TMPDIR/hl_app.lemmy" -o "$TMPDIR/hl_app_a64.o"
+"$LEMMYC3" --target=aarch64 --trust=mebro --standalone --opt=O1 "$TMPDIR/hl_app.lemmy" -o "$TMPDIR/hl_app_a64.o"
 readelf -h "$TMPDIR/hl_app_a64.o" | grep -q "AArch64"
 LLD_BIN=""
 for cand in ld.lld-21 ld.lld; do
@@ -216,7 +216,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC3" --target=spirv "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.spv"
+"$LEMMYC3" --target=spirv --trust=mebro "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.spv"
 python3 - "$TMPDIR/gpu.spv" <<'PY'
 import struct, sys
 data = open(sys.argv[1], "rb").read()
@@ -234,7 +234,7 @@ while i < len(words):
 for req in (17, 14, 15, 16, 54):
     assert req in ops, f"missing SPIR-V op {req}"
 PY
-"$LEMMYC3" --target=wgsl "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.wgsl"
+"$LEMMYC3" --target=wgsl --trust=mebro "$TMPDIR/gpu.lemmy" -o "$TMPDIR/gpu.wgsl"
 grep -q "@compute" "$TMPDIR/gpu.wgsl"
 grep -q "fn main" "$TMPDIR/gpu.wgsl"
 
@@ -261,7 +261,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone "$TMPDIR/inc_a.lemmy" -o "$TMPDIR/inc_a.o"
+"$LEMMYC3" --target=x86_64 --trust=mebro --standalone "$TMPDIR/inc_a.lemmy" -o "$TMPDIR/inc_a.o"
 "$LD" -static "$TMPDIR/inc_a.o" -o "$TMPDIR/inc_a"
 set +e
 "$TMPDIR/inc_a"
@@ -290,7 +290,7 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone "$TMPDIR/uform.lemmy" -o "$TMPDIR/uform.o"
+"$LEMMYC3" --target=x86_64 --trust=mebro --standalone "$TMPDIR/uform.lemmy" -o "$TMPDIR/uform.o"
 "$LD" -static "$TMPDIR/uform.o" -o "$TMPDIR/uform"
 set +e
 "$TMPDIR/uform"
@@ -308,7 +308,7 @@ entry:
 global @shader_spv : ByteSlice const =
   lower @k_inc
     handle Gpu.Workgroup by @workgroup(64, 1, 1)
-    to SpirV { int64 := false, float64 := false, opt := .O1 }
+    to SpirV { int64 := false, float64 := false, opt := .O1, trust := .mebro }
 export "main" fn @main() → (i32) {
 entry:
   %p = addr @shader_spv
@@ -323,7 +323,7 @@ entry:
   ret(%res)
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone --allow-unchecked-core "$TMPDIR/lower_spv.lemmy" -o "$TMPDIR/lower_spv.o"
+"$LEMMYC3" --target=x86_64 --trust=mebro --standalone --allow-unchecked-core "$TMPDIR/lower_spv.lemmy" -o "$TMPDIR/lower_spv.o"
 "$LD" -static "$TMPDIR/lower_spv.o" -o "$TMPDIR/lower_spv"
 set +e
 "$TMPDIR/lower_spv"
@@ -346,13 +346,12 @@ entry:
   ret(%r)
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_prog.o"
-"$LD" -static "$TMPDIR/safe_prog.o" -o "$TMPDIR/safe_prog"
-set +e
-"$TMPDIR/safe_prog"
-RC_SF=$?
-set -e
-if [ "$RC_SF" -ne 42 ]; then echo "FAIL: meets safe binary exit=$RC_SF" >&2; exit 1; fi
+"$LEMMYC3" --check-demands --verify-evidence --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" >/dev/null
+# Honest trust gate: until emit_x86_64 is Proved, --trust=verified must refuse emitting object code (rc=10)
+if "$LEMMYC3" --target=x86_64 --opt=O0 --standalone --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_prog.o" >/dev/null 2>&1; then
+  echo "FAIL: --trust=verified unexpectedly accepted unproved emit_x86_64" >&2; exit 1
+fi
+test ! -e "$TMPDIR/safe_prog.o"
 
 if "$LEMMYC3" --target=x86_64 --trust=mebro "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_bad1.o" >/dev/null 2>&1; then
   echo "FAIL: meets safe accepted under --trust=mebro" >&2; exit 1
