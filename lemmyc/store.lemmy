@@ -1252,6 +1252,36 @@ def store_merge_added_users(a : MergeUsers, b : MergeUsers) → List[ConflictKey
   a.deps.filter(fun (e : DepEdge) ⇒ ¬(e ∈ b.deps)).map(fun (e : DepEdge) ⇒ e.user_key)
 }
 
+def store_merge_replaced_vs_deleted(
+  base         : CommitView,
+  merged       : InstanceEnv,
+  orig_b       : MergeUsers,
+  base_origins : List[Nat],
+  del          : CommitView,
+  rep          : CommitView,
+  rep_u        : MergeUsers
+) → List[ConflictKey] {
+  let rep_edge_changed = store_merge_added_users(rep_u, orig_b) ++ store_merge_added_users(orig_b, rep_u)
+  var out : List[ConflictKey] = []
+  for b in base.env.instances {
+    let survives = merged.instances.any(fun (m : InstanceDecl) ⇒ m.origin == b.origin)
+    let in_del = del.env.instances.any(fun (d : InstanceDecl) ⇒ d.origin == b.origin)
+    if ¬survives ∧ ¬in_del {
+      let kept_edge_changed =
+        rep.env.instances.any(fun (r : InstanceDecl) ⇒ r.origin == b.origin) ∧
+        (b.decl.key ∈ rep_edge_changed)
+      let fresh_in_place_modified = rep.env.instances.any(fun (r : InstanceDecl) ⇒
+        ¬(r.origin ∈ base_origins) ∧ r.decl.key == b.decl.key ∧
+        (r.decl ≠ b.decl ∨ r.scope ≠ b.scope ∨ r.is_private ≠ b.is_private ∨ r.head ≠ b.head ∨
+         (b.decl.key ∈ rep_edge_changed)))
+      if kept_edge_changed ∨ fresh_in_place_modified {
+        out = List.push(out, b.decl.key)
+      }
+    }
+  }
+  out
+}
+
 def classify_merge_conflicts(base : CommitView, head : CommitView, cand : CommitView) → MergeReport {
   let ancestry = valid_merge_origins(base, head, cand)
   let locs_ok = view_items(base).all(valid_location) ∧
@@ -1274,38 +1304,45 @@ def classify_merge_conflicts(base : CommitView, head : CommitView, cand : Commit
   let merged_imps = store_merged_imports(base.env.imports, head.env.imports, cand.env.imports)
   let merged = InstanceEnv { instances := merged_insts, imports := merged_imps }
   let cycle = merged.imports.any(fun (e : ScopeImport) ⇒ e.importer ∈ reachable_scopes(merged.imports, e.imported))
+  ; Project surviving instance users to their resulting manifest keys before merging
+  ; edges and classifying identity, scope, and edge conflicts (§8.2).
   let bu = merge_users(base, merged)
   let hu = merge_users(head, merged)
   let cu = merge_users(cand, merged)
   let calls = store_merged_lookups(bu.lookups, hu.lookups, cu.lookups)
   let named = store_merged_deps(bu.deps, hu.deps, cu.deps)
-  let b_orig = MergeUsers { items := view_items(base), deps := base.deps, lookups := base.lookups }
-  let h_orig = MergeUsers { items := view_items(head), deps := head.deps, lookups := head.lookups }
-  let c_orig = MergeUsers { items := view_items(cand), deps := cand.deps, lookups := cand.lookups }
-  let bs = b_orig.items.map(fun (it : ScopedDecl) ⇒ it.decl)
-  let hs = h_orig.items.map(fun (it : ScopedDecl) ⇒ it.decl)
-  let cs = c_orig.items.map(fun (it : ScopedDecl) ⇒ it.decl)
-  let ce = store_merge_added_users(c_orig, b_orig) ++ store_merge_added_users(b_orig, c_orig)
-  let he = store_merge_added_users(h_orig, b_orig) ++ store_merge_added_users(b_orig, h_orig)
-  let disagree = store_merge_added_users(h_orig, c_orig) ++ store_merge_added_users(c_orig, h_orig)
+  let bs = bu.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let hs = hu.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let cs = cu.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let ce = store_merge_added_users(cu, bu) ++ store_merge_added_users(bu, cu)
+  let he = store_merge_added_users(hu, bu) ++ store_merge_added_users(bu, hu)
+  let disagree = store_merge_added_users(hu, cu) ++ store_merge_added_users(cu, hu)
   let competing = declaration_keys(bs, hs, cs).filter(fun (k : ConflictKey) ⇒
-    (user_scope(c_orig, k) ≠ user_scope(b_orig, k) ∧ user_scope(h_orig, k) ≠ user_scope(b_orig, k) ∧ user_scope(h_orig, k) ≠ user_scope(c_orig, k)) ∨
+    (user_scope(cu, k) ≠ user_scope(bu, k) ∧ user_scope(hu, k) ≠ user_scope(bu, k) ∧ user_scope(hu, k) ≠ user_scope(cu, k)) ∨
     (k ∈ disagree ∧ (k ∈ ce ∨ decl_key_id_changed(bs, cs, k)) ∧ (k ∈ he ∨ decl_key_id_changed(bs, hs, k))))
+  ; Targets keep original bindings; non-surviving base instances check deletion against
+  ; kept edge edits or modified fresh in-place replacements (including is_private toggles).
+  let orig_b = MergeUsers { items := view_items(base), deps := base.deps, lookups := base.lookups }
+  let orig_h = MergeUsers { items := view_items(head), deps := head.deps, lookups := head.lookups }
+  let orig_c = MergeUsers { items := view_items(cand), deps := cand.deps, lookups := cand.lookups }
+  let orig_bs = orig_b.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let orig_hs = orig_h.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let orig_cs = orig_c.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let base_origins = base.env.instances.map(fun (it : InstanceDecl) ⇒ it.origin)
+  let external_writes =
+    store_merge_replaced_vs_deleted(base, merged, orig_b, base_origins, head, cand, orig_c) ++
+    store_merge_replaced_vs_deleted(base, merged, orig_b, base_origins, cand, head, orig_h)
   let moved = cu.items.map(fun (it : ScopedDecl) ⇒ it.decl.key).filter(fun (k : ConflictKey) ⇒
     user_scope(bu, k) ≠ user_scope(cu, k))
-  let cu_changes = store_merge_added_users(cu, bu) ++ store_merge_added_users(bu, cu)
-  let bu_objs = bu.items.map(fun (it : ScopedDecl) ⇒ it.decl)
-  let hu_objs = hu.items.map(fun (it : ScopedDecl) ⇒ it.decl)
-  let cu_objs = cu.items.map(fun (it : ScopedDecl) ⇒ it.decl)
-  let edges = classify_edges(bu_objs, hu_objs, cu_objs, identity_writes(bs, hs, cs), LookupChanges {
-    edited  := cu_changes ++ moved,
+  let edges = classify_edges(bs, hs, cs, identity_writes(bs, hs, cs), LookupChanges {
+    edited  := ce ++ moved,
     in_head := store_merge_invalid_users(hu, head.env, bu, hu, cu, merged, calls) ++
-               invalid_named(bs, cs, store_merge_direct_deps(hu, named, calls)),
+               invalid_named(orig_bs, orig_cs, store_merge_direct_deps(hu, named, calls)),
     in_cand := store_merge_invalid_users(cu, cand.env, bu, hu, cu, merged, calls) ++
-               invalid_named(bs, hs, store_merge_direct_deps(cu, named, calls))
+               invalid_named(orig_bs, orig_hs, store_merge_direct_deps(cu, named, calls))
   })
   let writes = dedup_keys(
-    edges.written ++ competing ++
+    edges.written ++ competing ++ external_writes ++
     divergent.map(fun (b : InstanceDecl) ⇒ b.decl.key) ++
     slot_writes(base, head, cand, merged))
   let head_edits = head.env.instances.filter(fun (it : InstanceDecl) ⇒ ¬(it ∈ base.env.instances))
@@ -3642,14 +3679,15 @@ def store_parse_note_line(raw : String) → Option[(NoteState × String)] {
   some((st, String.fromBytes(body)))
 }
 
-; Find byte index of `;` starting a note on a single code line (outside string literals)
-def store_find_note_semi_in_line(bs : List[Nat]) → Option[Nat] {
+; Find byte index of `;` starting a note on a single code line (outside string literals),
+; carrying multiline triple-quote state cleanly across line boundaries.
+def store_find_note_semi_in_line_state(bs : List[Nat], init_triple : Bool) → (Option[Nat] × Bool) {
   let n = bs.length
   var in_str = false
-  var in_triple = false
+  var in_triple = init_triple
   var i : Nat = 0
   for _ in 0 .. n {
-    if i ≥ n { return none }
+    if i ≥ n { return (none, in_triple) }
     let b = bs[i]
     if in_triple {
       if b == 34 ∧ i + 2 < n ∧ bs[i + 1] == 34 ∧ bs[i + 2] == 34 {
@@ -3677,13 +3715,17 @@ def store_find_note_semi_in_line(bs : List[Nat]) → Option[Nat] {
           i += 1
         }
       } else if b == 59 {
-        return some(i)
+        return (some(i), in_triple)
       } else {
         i += 1
       }
     }
   }
-  none
+  (none, in_triple)
+}
+
+def store_find_note_semi_in_line(bs : List[Nat]) → Option[Nat] {
+  store_find_note_semi_in_line_state(bs, false).1
 }
 
 ; Markdown heading & anchor parser (§8.3):
@@ -5875,12 +5917,15 @@ def store_render_pres(pres : PresRecord) → String {
   }
   var out_lines : List[String] = []
   var changed = false
+  var in_triple = false
   for idx in 0 .. lines.length {
     let lbs = lines[idx]
+    let (spos_opt, next_triple) = store_find_note_semi_in_line_state(lbs, in_triple)
+    in_triple = next_triple
     match Map.lookup(note_by_line, idx) {
       none ⇒ { out_lines = out_lines ++ [String.fromBytes(lbs)] }
       some(ns) ⇒ {
-        match store_find_note_semi_in_line(lbs) {
+        match spos_opt {
           some(spos) ⇒ {
             let prefix = String.fromBytes(lbs.slice(0, spos))
             let orig_note = String.fromBytes(lbs.slice(spos, lbs.length))
@@ -5925,12 +5970,15 @@ def store_sync_pres_note_text(pr : PresRecord) → PresRecord {
   }
   var out_lines : List[String] = []
   var changed = false
+  var in_triple = false
   for idx in 0 .. lines.length {
     let lbs = lines[idx]
+    let (spos_opt, next_triple) = store_find_note_semi_in_line_state(lbs, in_triple)
+    in_triple = next_triple
     match Map.lookup(note_by_line, idx) {
       none ⇒ { out_lines = List.push(out_lines, String.fromBytes(lbs)) }
       some(ns) ⇒ {
-        match store_find_note_semi_in_line(lbs) {
+        match spos_opt {
           some(spos) ⇒ {
             let prefix = String.fromBytes(lbs.slice(0, spos))
             let orig_note = String.fromBytes(lbs.slice(spos, lbs.length))
@@ -8678,54 +8726,1621 @@ def store_hash_lemmy1_slice(
   (hr, [], ssa_names, block_labels)
 }
 
-; Extract InstanceKey from an AstDecl.InstanceDecl head term
-def store_term_to_inst_arg(t : AstTerm, param_map : Map[String, Nat], fuel : Nat) → InstanceArg
+; §3.1/§8.1 Instance head normalization:
+; - Evaluates ONLY closed subterms (zero declaration binders) via InstanceTerm.Compute
+; - Rejects open def calls / open operators, refinement-typed binders, and refinement args
+; - Excludes class constraints ([Eq[T]]) from canonical keys
+; - Wraps universe embeddings structurally across MType ⊂ VType ⊂ Type u
+;   (`MType_in_VType` and `VType_in_Type`)
+enum StoreInstSort {
+  SortMType
+  SortVType
+  SortTypeU
+  SortNat
+  SortOther(tag : String)
+  SortUnknown
+}
+
+type StoreInstDefInfo {
+  statics : AstStaticParams
+  params  : List[AstParam]
+  ret_ty  : AstTerm
+  body    : List[AstStmt]
+}
+
+type StoreInstHeadEnv {
+  classes     : Map[String, AstStaticParams]
+  types       : Map[String, (AstStaticParams × List[AstFieldDecl] × Bool)]
+  enums       : Map[String, AstStaticParams]
+  enum_ctors  : Map[String, String]
+  defs        : Map[String, StoreInstDefInfo]
+  opaque_defs : Set[String]
+  known_cons  : Set[String]
+  res_places  : Set[String]
+}
+
+def store_empty_inst_head_env() → StoreInstHeadEnv {
+  StoreInstHeadEnv {
+    classes     := Map.empty[String, AstStaticParams],
+    types       := Map.empty[String, (AstStaticParams × List[AstFieldDecl] × Bool)],
+    enums       := Map.empty[String, AstStaticParams],
+    enum_ctors  := Map.empty[String, String],
+    defs        := Map.empty[String, StoreInstDefInfo],
+    opaque_defs := Set.empty[String],
+    known_cons  := Set.empty[String],
+    res_places  := Set.empty[String]
+  }
+}
+
+def store_term_has_refinement(t : AstTerm, fuel : Nat) → Bool
   decreases fuel
 {
-  if fuel == 0 { return InstanceArg.Con(Symbol.ofString("_"), []) }
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Refinement(_, _, _, _) ⇒ true
+    AstTerm.Index(b, args, _) ⇒
+      store_term_has_refinement(b, f1) ∨ args.any(fun (a : AstTerm) ⇒ store_term_has_refinement(a, f1))
+    AstTerm.Call(c, args, _) ⇒
+      store_term_has_refinement(c, f1) ∨ args.any(fun (a : AstArg) ⇒ store_term_has_refinement(a.expr, f1))
+    AstTerm.Jux(f, a, _) ⇒ store_term_has_refinement(f, f1) ∨ store_term_has_refinement(a, f1)
+    AstTerm.Unary(_, inner, _) ⇒ store_term_has_refinement(inner, f1)
+    AstTerm.Binary(_, l, r, _) ⇒ store_term_has_refinement(l, f1) ∨ store_term_has_refinement(r, f1)
+    AstTerm.Ternary(c, tb, fb, _) ⇒
+      store_term_has_refinement(c, f1) ∨ store_term_has_refinement(tb, f1) ∨ store_term_has_refinement(fb, f1)
+    AstTerm.IfExpr(c, tb, fb, _) ⇒
+      store_term_has_refinement(c, f1) ∨ store_term_has_refinement(tb, f1) ∨ store_term_has_refinement(fb, f1)
+    AstTerm.LetExpr(_, ty_o, v, b, _) ⇒ {
+      let th = match ty_o { some(ty) ⇒ store_term_has_refinement(ty, f1), none ⇒ false }
+      th ∨ store_term_has_refinement(v, f1) ∨ store_term_has_refinement(b, f1)
+    }
+    AstTerm.Tuple(es, _)   ⇒ es.any(fun (e : AstTerm) ⇒ store_term_has_refinement(e, f1))
+    AstTerm.ListLit(es, _) ⇒ es.any(fun (e : AstTerm) ⇒ store_term_has_refinement(e, f1))
+    AstTerm.VecLit(es, _)  ⇒ es.any(fun (e : AstTerm) ⇒ store_term_has_refinement(e, f1))
+    AstTerm.VecType(l, e, _) ⇒ store_term_has_refinement(l, f1) ∨ store_term_has_refinement(e, f1)
+    AstTerm.ArrType(l, e, _) ⇒ store_term_has_refinement(l, f1) ∨ store_term_has_refinement(e, f1)
+    AstTerm.StructType(_, fs, _) ⇒ fs.any(fun (p : (AstTerm × Nat)) ⇒ store_term_has_refinement(p.1, f1))
+    AstTerm.FnPtrType(_, ps, rs, _) ⇒
+      ps.any(fun (e : AstTerm) ⇒ store_term_has_refinement(e, f1)) ∨
+      rs.any(fun (e : AstTerm) ⇒ store_term_has_refinement(e, f1))
+    AstTerm.FnSigType(ps, _, ret, _, _) ⇒ {
+      let ph = ps.any(fun (p : AstParam) ⇒ store_term_has_refinement(p.ty, f1))
+      let rh = match ret {
+        AstDemandRet.Single(ty, _) ⇒ store_term_has_refinement(ty, f1)
+        AstDemandRet.Tuple(rps)    ⇒ rps.any(fun (p : AstParam) ⇒ store_term_has_refinement(p.ty, f1))
+        AstDemandRet.SsaRet(rps, _) ⇒ rps.any(fun (p : AstParam) ⇒ store_term_has_refinement(p.ty, f1))
+        AstDemandRet.Never         ⇒ false
+      }
+      ph ∨ rh
+    }
+    AstTerm.Record(_, fs, _) ⇒ fs.any(fun (p : (String × AstTerm)) ⇒ store_term_has_refinement(p.2, f1))
+    AstTerm.RecordUpdate(b, fs, _) ⇒
+      store_term_has_refinement(b, f1) ∨ fs.any(fun (p : (String × AstTerm)) ⇒ store_term_has_refinement(p.2, f1))
+    AstTerm.AlignWrap(inner, _, _) ⇒ store_term_has_refinement(inner, f1)
+    AstTerm.HashPin(inner, _, _)   ⇒ store_term_has_refinement(inner, f1)
+    AstTerm.Denote(inner, _)       ⇒ store_term_has_refinement(inner, f1)
+    AstTerm.FieldProj(base, _, _)  ⇒ store_term_has_refinement(base, f1)
+    _ ⇒ false
+  }
+}
+
+def store_inst_is_builtin_mtype(nm : String) → Bool {
+  nm == "i1" ∨ nm == "i8" ∨ nm == "i16" ∨ nm == "i32" ∨ nm == "i64" ∨ nm == "i128" ∨
+  nm == "iptr" ∨ nm == "f32" ∨ nm == "f64" ∨ nm == "ptr" ∨ nm == "ByteSlice"
+}
+
+def store_inst_is_builtin_vtype(nm : String) → Bool {
+  nm == "Unit" ∨ nm == "Bool" ∨ nm == "Nat" ∨ nm == "Int" ∨ nm == "Rat" ∨
+  nm == "Symbol" ∨ nm == "Bytes" ∨ nm == "String"
+}
+
+def store_inst_is_builtin_vtype_ctor(nm : String) → Bool {
+  nm == "List" ∨ nm == "Map" ∨ nm == "Set" ∨ nm == "Option" ∨ nm == "Result" ∨
+  nm == "BitVec" ∨ nm == "Vector"
+}
+
+def store_inst_is_builtin_typeu(nm : String) → Bool {
+  nm == "Prop" ∨ nm == "Res" ∨ nm == "Frac" ∨ nm == "View" ∨ nm == "Mask" ∨
+  nm == "Namespace" ∨ nm == "GhostName" ∨ nm == "Type" ∨ nm == "MType" ∨ nm == "VType"
+}
+
+def store_inst_is_builtin_val_ctor(nm : String) → Bool {
+  nm == "some" ∨ nm == "Option.some" ∨ nm == "none" ∨ nm == "Option.none" ∨
+  nm == "Result.Ok" ∨ nm == "Result.Err" ∨ nm == "Ok" ∨ nm == "Err"
+}
+
+def store_inst_val_ctor_sort(env : StoreInstHeadEnv, nm : String) → Option[StoreInstSort] {
+  if nm == "some" ∨ nm == "Option.some" ∨ nm == "none" ∨ nm == "Option.none" {
+    return some(StoreInstSort.SortOther("Option"))
+  }
+  if nm == "Ok" ∨ nm == "Err" ∨ nm == "Result.Ok" ∨ nm == "Result.Err" {
+    return some(StoreInstSort.SortOther("Result"))
+  }
+  match Map.lookup(env.enum_ctors, nm) {
+    some(enum_nm) ⇒ some(StoreInstSort.SortOther(enum_nm))
+    none          ⇒ none
+  }
+}
+
+def store_sort_of_binder_ty(ty : AstTerm) → Option[StoreInstSort] {
+  if store_term_has_refinement(ty, 64) { return none }
+  match ty {
+    AstTerm.Ident(nm, _) ⇒ {
+      if nm == "MType" then some(StoreInstSort.SortMType)
+      else if nm == "VType" then some(StoreInstSort.SortVType)
+      else if nm == "Type" then some(StoreInstSort.SortTypeU)
+      else if nm == "Nat" then some(StoreInstSort.SortNat)
+      else some(StoreInstSort.SortOther(nm))
+    }
+    AstTerm.Jux(AstTerm.Ident(nm, _), _, _) ⇒
+      if nm == "Type" then some(StoreInstSort.SortTypeU) else some(StoreInstSort.SortUnknown)
+    AstTerm.Call(AstTerm.Ident(nm, _), _, _) ⇒
+      if nm == "Type" then some(StoreInstSort.SortTypeU) else some(StoreInstSort.SortUnknown)
+    AstTerm.Path(ps, _) ⇒ some(StoreInstSort.SortOther(ast_str_join(ps, ".")))
+    AstTerm.FieldProj(_, _, _) ⇒ match store_inst_head_name(ty) {
+      some(full) ⇒ some(StoreInstSort.SortOther(full))
+      none       ⇒ some(StoreInstSort.SortUnknown)
+    }
+    AstTerm.Index(base, _, _) ⇒ match store_inst_head_name(base) {
+      some(hd) ⇒ some(StoreInstSort.SortOther(hd))
+      none     ⇒ some(StoreInstSort.SortUnknown)
+    }
+    AstTerm.Tuple(_, _)          ⇒ some(StoreInstSort.SortOther("Tuple"))
+    AstTerm.Binary("×", _, _, _) ⇒ some(StoreInstSort.SortOther("Tuple"))
+    _ ⇒ some(StoreInstSort.SortUnknown)
+  }
+}
+
+def store_inst_head_name_rec(t : AstTerm, fuel : Nat) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  match t {
+    AstTerm.Ident(nm, _) ⇒ some(nm)
+    AstTerm.Path(ps, _)  ⇒ some(ast_str_join(ps, "."))
+    AstTerm.FieldProj(base, fld, _) ⇒ match store_inst_head_name_rec(base, fuel - 1) {
+      some(pre) ⇒ some(pre ++ "." ++ fld)
+      none      ⇒ none
+    }
+    _ ⇒ none
+  }
+}
+
+def store_inst_head_name(t : AstTerm) → Option[String] {
+  store_inst_head_name_rec(t, 32)
+}
+
+def store_inst_root_ident_rec(t : AstTerm, fuel : Nat) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  match t {
+    AstTerm.Ident(nm, _)        ⇒ some(nm)
+    AstTerm.Path(ps, _)         ⇒ if ps.length > 0 then some(ps[0]) else none
+    AstTerm.FieldProj(base, _, _) ⇒ store_inst_root_ident_rec(base, fuel - 1)
+    _ ⇒ none
+  }
+}
+
+def store_inst_root_ident(t : AstTerm) → Option[String] {
+  store_inst_root_ident_rec(t, 32)
+}
+
+def store_infer_type_decl_sort(
+  env   : StoreInstHeadEnv,
+  st    : AstStaticParams,
+  fs    : List[AstFieldDecl],
+  has_w : Bool,
+  fuel  : Nat
+) → StoreInstSort
+  decreases fuel
+{
+  if fuel == 0 ∨ has_w ∨ fs.length == 0 { return StoreInstSort.SortVType }
+  var bmap = Map.empty[String, StoreInstSort]
+  for b in st.binders {
+    match store_sort_of_binder_ty(b.ty) {
+      some(s) ⇒ { bmap = Map.insert(bmap, b.name, s) }
+      none    ⇒ return StoreInstSort.SortVType
+    }
+  }
+  for f in fs {
+    let fsort = store_infer_term_sort(env, f.ty, bmap, fuel - 1)
+    if fsort ≠ StoreInstSort.SortMType {
+      return StoreInstSort.SortVType
+    }
+  }
+  StoreInstSort.SortMType
+}
+
+def store_infer_term_sort(
+  env          : StoreInstHeadEnv,
+  t            : AstTerm,
+  binder_sorts : Map[String, StoreInstSort],
+  fuel         : Nat
+) → StoreInstSort
+  decreases fuel
+{
+  if fuel == 0 { return StoreInstSort.SortUnknown }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, _) ⇒ {
+      match Map.lookup(binder_sorts, nm) {
+        some(s) ⇒ return s
+        none    ⇒ ()
+      }
+      if store_inst_is_builtin_mtype(nm) { return StoreInstSort.SortMType }
+      if store_inst_is_builtin_vtype(nm) { return StoreInstSort.SortVType }
+      if store_inst_is_builtin_typeu(nm) { return StoreInstSort.SortTypeU }
+      if nm == "true" ∨ nm == "false" { return StoreInstSort.SortOther("Bool") }
+      match store_inst_val_ctor_sort(env, nm) {
+        some(vs) ⇒ return vs
+        none     ⇒ ()
+      }
+      match Map.lookup(env.defs, nm) {
+        some(di) ⇒
+          return if di.statics.binders.length == 0 ∧ di.params.length == 0 then
+            match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+          else StoreInstSort.SortUnknown
+        none ⇒ ()
+      }
+      if Map.contains(env.enums, nm) { return StoreInstSort.SortVType }
+      match Map.lookup(env.types, nm) {
+        some(ti) ⇒ return store_infer_type_decl_sort(env, ti.1, ti.2, ti.3, f1)
+        none     ⇒ ()
+      }
+      if nm ∈ env.res_places { return StoreInstSort.SortTypeU }
+      StoreInstSort.SortUnknown
+    }
+    AstTerm.Path(ps, _) ⇒ {
+      let full = ast_str_join(ps, ".")
+      if full == "Nat.zero" { return StoreInstSort.SortNat }
+      match store_inst_val_ctor_sort(env, full) {
+        some(vs) ⇒ return vs
+        none     ⇒ ()
+      }
+      match Map.lookup(env.defs, full) {
+        some(di) ⇒
+          return if di.statics.binders.length == 0 ∧ di.params.length == 0 then
+            match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+          else StoreInstSort.SortUnknown
+        none ⇒ ()
+      }
+      if Map.contains(env.enums, full) { return StoreInstSort.SortVType }
+      match Map.lookup(env.types, full) {
+        some(ti) ⇒ return store_infer_type_decl_sort(env, ti.1, ti.2, ti.3, f1)
+        none     ⇒ ()
+      }
+      if full ∈ env.res_places { return StoreInstSort.SortTypeU }
+      StoreInstSort.SortUnknown
+    }
+    AstTerm.FieldProj(_, _, _) ⇒ match store_inst_head_name(t) {
+      none ⇒ StoreInstSort.SortUnknown
+      some(full) ⇒ {
+        if full == "Nat.zero" { return StoreInstSort.SortNat }
+        match store_inst_val_ctor_sort(env, full) {
+          some(vs) ⇒ return vs
+          none     ⇒ ()
+        }
+        match Map.lookup(env.defs, full) {
+          some(di) ⇒
+            return if di.statics.binders.length == 0 ∧ di.params.length == 0 then
+              match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+            else StoreInstSort.SortUnknown
+          none ⇒ ()
+        }
+        if Map.contains(env.enums, full) { return StoreInstSort.SortVType }
+        match Map.lookup(env.types, full) {
+          some(ti) ⇒ return store_infer_type_decl_sort(env, ti.1, ti.2, ti.3, f1)
+          none     ⇒ ()
+        }
+        if full ∈ env.res_places { return StoreInstSort.SortTypeU }
+        StoreInstSort.SortUnknown
+      }
+    }
+    AstTerm.IntLit(_, _)  ⇒ StoreInstSort.SortNat
+    AstTerm.BoolLit(_, _) ⇒ StoreInstSort.SortOther("Bool")
+    AstTerm.StrLit(_, _)  ⇒ StoreInstSort.SortOther("String")
+    AstTerm.SymLit(_, _)  ⇒ StoreInstSort.SortOther("Symbol")
+    AstTerm.Tuple(_, _)   ⇒ StoreInstSort.SortOther("Tuple")
+    AstTerm.ListLit(_, _) ⇒ StoreInstSort.SortOther("List")
+    AstTerm.IfExpr(_, tb, fb, _) ⇒ {
+      let ts = store_infer_term_sort(env, tb, binder_sorts, f1)
+      let fs = store_infer_term_sort(env, fb, binder_sorts, f1)
+      if ts == fs then ts
+      else if (ts == StoreInstSort.SortMType ∧ fs == StoreInstSort.SortVType) ∨
+              (ts == StoreInstSort.SortVType ∧ fs == StoreInstSort.SortMType) then StoreInstSort.SortVType
+      else StoreInstSort.SortUnknown
+    }
+    AstTerm.Ternary(_, tb, fb, _) ⇒ {
+      let ts = store_infer_term_sort(env, tb, binder_sorts, f1)
+      let fs = store_infer_term_sort(env, fb, binder_sorts, f1)
+      if ts == fs then ts
+      else if (ts == StoreInstSort.SortMType ∧ fs == StoreInstSort.SortVType) ∨
+              (ts == StoreInstSort.SortVType ∧ fs == StoreInstSort.SortMType) then StoreInstSort.SortVType
+      else StoreInstSort.SortUnknown
+    }
+    AstTerm.LetExpr(AstPat.Ctor(nm, [], false, _), ty_opt, rhs, body, _) ⇒ {
+      let lsort = match ty_opt {
+        some(ty) ⇒ match store_sort_of_binder_ty(ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+        none     ⇒ store_infer_term_sort(env, rhs, binder_sorts, f1)
+      }
+      store_infer_term_sort(env, body, Map.insert(binder_sorts, nm, lsort), f1)
+    }
+    AstTerm.FnPtrType(_, _, _, _) ⇒ StoreInstSort.SortMType
+    AstTerm.VecType(_, _, _) ⇒ StoreInstSort.SortMType
+    AstTerm.ArrType(_, elem, _) ⇒
+      if store_infer_term_sort(env, elem, binder_sorts, f1) == StoreInstSort.SortMType
+      then StoreInstSort.SortMType else StoreInstSort.SortVType
+    AstTerm.StructType(_, fs, _) ⇒
+      if fs.length > 0 ∧ fs.all(fun (p : (AstTerm × Nat)) ⇒
+           store_infer_term_sort(env, p.1, binder_sorts, f1) == StoreInstSort.SortMType)
+      then StoreInstSort.SortMType else StoreInstSort.SortVType
+    AstTerm.Binary(op, l, r, _) ⇒ {
+      if op == "→" { return StoreInstSort.SortTypeU }
+      if op == "×" {
+        let ls = store_infer_term_sort(env, l, binder_sorts, f1)
+        let rs = store_infer_term_sort(env, r, binder_sorts, f1)
+        return if ls == StoreInstSort.SortTypeU ∨ rs == StoreInstSort.SortTypeU
+               then StoreInstSort.SortTypeU else StoreInstSort.SortVType
+      }
+      if op == "+" ∨ op == "-" ∨ op == "*" ∨ op == "/" ∨ op == "mod" ∨
+         op == "&" ∨ op == "|" ∨ op == "^" ∨ op == "<<" ∨ op == ">>" {
+        return StoreInstSort.SortNat
+      }
+      if op == "==" ∨ op == "≠" ∨ op == "!=" ∨ op == "<" ∨ op == "≤" ∨ op == "<=" ∨
+         op == ">" ∨ op == "≥" ∨ op == ">=" ∨ op == "∧" ∨ op == "∨" ∨ op == "&&" ∨ op == "||" {
+        return StoreInstSort.SortOther("Bool")
+      }
+      StoreInstSort.SortUnknown
+    }
+    AstTerm.Unary(op, _, _) ⇒ {
+      if op == "¬" ∨ op == "!" { return StoreInstSort.SortOther("Bool") }
+      if op == "+" { return StoreInstSort.SortNat }
+      StoreInstSort.SortUnknown
+    }
+    AstTerm.Index(base, _, _) ⇒ match store_inst_head_name(base) {
+      none ⇒ StoreInstSort.SortUnknown
+      some(hd) ⇒ {
+        if hd == "MType_in_VType" { return StoreInstSort.SortVType }
+        if hd == "VType_in_Type" { return StoreInstSort.SortTypeU }
+        match Map.lookup(env.defs, hd) {
+          some(di) ⇒
+            return match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+          none ⇒ ()
+        }
+        if store_inst_is_builtin_vtype_ctor(hd) ∨ Map.contains(env.enums, hd) {
+          return StoreInstSort.SortVType
+        }
+        match Map.lookup(env.types, hd) {
+          some(ti) ⇒ return store_infer_type_decl_sort(env, ti.1, ti.2, ti.3, f1)
+          none     ⇒ ()
+        }
+        if hd ∈ env.res_places { return StoreInstSort.SortTypeU }
+        StoreInstSort.SortUnknown
+      }
+    }
+    AstTerm.Call(callee, _, _) ⇒ {
+      let hd_opt = match callee {
+        AstTerm.Index(b, _, _) ⇒ store_inst_head_name(b)
+        _ ⇒ store_inst_head_name(callee)
+      }
+      match hd_opt {
+        none ⇒ StoreInstSort.SortUnknown
+        some(hd) ⇒ {
+          if hd == "Nat.succ" ∨ hd == "succ" { return StoreInstSort.SortNat }
+          match store_inst_val_ctor_sort(env, hd) {
+            some(vs) ⇒ return vs
+            none     ⇒ ()
+          }
+          match Map.lookup(env.defs, hd) {
+            some(di) ⇒
+              match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+            none ⇒ StoreInstSort.SortUnknown
+          }
+        }
+      }
+    }
+    _ ⇒ StoreInstSort.SortUnknown
+  }
+}
+
+def store_wrap_inst_term(
+  it       : InstanceTerm,
+  actual   : StoreInstSort,
+  expected : StoreInstSort
+) → Option[InstanceTerm] {
+  match expected {
+    StoreInstSort.SortMType ⇒ match actual {
+      StoreInstSort.SortMType   ⇒ some(it)
+      StoreInstSort.SortUnknown ⇒ some(it)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortVType ⇒ match actual {
+      StoreInstSort.SortMType   ⇒ some(InstanceTerm.Construct(Symbol.ofString("MType_in_VType"), [it]))
+      StoreInstSort.SortVType   ⇒ some(it)
+      StoreInstSort.SortUnknown ⇒ some(it)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortTypeU ⇒ match actual {
+      StoreInstSort.SortMType   ⇒
+        some(InstanceTerm.Construct(Symbol.ofString("VType_in_Type"), [
+          InstanceTerm.Construct(Symbol.ofString("MType_in_VType"), [it])
+        ]))
+      StoreInstSort.SortVType   ⇒
+        some(InstanceTerm.Construct(Symbol.ofString("VType_in_Type"), [it]))
+      StoreInstSort.SortTypeU   ⇒ some(it)
+      StoreInstSort.SortUnknown ⇒ some(it)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortNat ⇒ match actual {
+      StoreInstSort.SortNat     ⇒ some(it)
+      StoreInstSort.SortUnknown ⇒ some(it)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortOther(et) ⇒ match actual {
+      StoreInstSort.SortOther(at) ⇒ if et == at then some(it) else none
+      StoreInstSort.SortNat       ⇒ if et == "Int" then some(it) else none
+      StoreInstSort.SortUnknown   ⇒ some(it)
+      _                           ⇒ none
+    }
+    StoreInstSort.SortUnknown ⇒ some(it)
+  }
+}
+
+def store_wrap_inst_arg(
+  arg      : InstanceArg,
+  actual   : StoreInstSort,
+  expected : StoreInstSort
+) → Option[InstanceArg] {
+  match expected {
+    StoreInstSort.SortMType ⇒ match actual {
+      StoreInstSort.SortMType   ⇒ some(arg)
+      StoreInstSort.SortUnknown ⇒ some(arg)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortVType ⇒ match actual {
+      StoreInstSort.SortMType   ⇒ some(InstanceArg.Con(Symbol.ofString("MType_in_VType"), [arg]))
+      StoreInstSort.SortVType   ⇒ some(arg)
+      StoreInstSort.SortUnknown ⇒ some(arg)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortTypeU ⇒ match actual {
+      StoreInstSort.SortMType   ⇒
+        some(InstanceArg.Con(Symbol.ofString("VType_in_Type"), [
+          InstanceArg.Con(Symbol.ofString("MType_in_VType"), [arg])
+        ]))
+      StoreInstSort.SortVType   ⇒
+        some(InstanceArg.Con(Symbol.ofString("VType_in_Type"), [arg]))
+      StoreInstSort.SortTypeU   ⇒ some(arg)
+      StoreInstSort.SortUnknown ⇒ some(arg)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortNat ⇒ match actual {
+      StoreInstSort.SortNat     ⇒ some(arg)
+      StoreInstSort.SortUnknown ⇒ some(arg)
+      _                         ⇒ none
+    }
+    StoreInstSort.SortOther(et) ⇒ match actual {
+      StoreInstSort.SortOther(at) ⇒ if et == at then some(arg) else none
+      StoreInstSort.SortNat       ⇒ if et == "Int" then some(arg) else none
+      StoreInstSort.SortUnknown   ⇒ some(arg)
+      _                           ⇒ none
+    }
+    StoreInstSort.SortUnknown ⇒ some(arg)
+  }
+}
+
+def store_ctor_param_sorts(env : StoreInstHeadEnv, hd : String, arity : Nat) → List[StoreInstSort] {
+  if hd == "List" ∨ hd == "Set" ∨ hd == "Option" {
+    return [StoreInstSort.SortVType]
+  }
+  if hd == "Map" ∨ hd == "Result" {
+    return [StoreInstSort.SortVType, StoreInstSort.SortVType]
+  }
+  if hd == "BitVec" {
+    return [StoreInstSort.SortNat]
+  }
+  if hd == "Vector" {
+    return [StoreInstSort.SortNat, StoreInstSort.SortVType]
+  }
+  if hd == "MType_in_VType" {
+    return [StoreInstSort.SortMType]
+  }
+  if hd == "VType_in_Type" {
+    return [StoreInstSort.SortVType]
+  }
+  match Map.lookup(env.types, hd) {
+    some(ti) ⇒ {
+      var out : List[StoreInstSort] = []
+      for b in ti.1.binders {
+        let s = match store_sort_of_binder_ty(b.ty) { some(x) ⇒ x, none ⇒ StoreInstSort.SortUnknown }
+        out = List.push(out, s)
+      }
+      return out
+    }
+    none ⇒ ()
+  }
+  match Map.lookup(env.enums, hd) {
+    some(st) ⇒ {
+      var out : List[StoreInstSort] = []
+      for b in st.binders {
+        let s = match store_sort_of_binder_ty(b.ty) { some(x) ⇒ x, none ⇒ StoreInstSort.SortUnknown }
+        out = List.push(out, s)
+      }
+      return out
+    }
+    none ⇒ ()
+  }
+  var unk : List[StoreInstSort] = []
+  for _ in 0 .. arity { unk = List.push(unk, StoreInstSort.SortUnknown) }
+  unk
+}
+
+def store_inst_arg_bool(a : InstanceArg) → Option[Bool] {
+  match a {
+    InstanceArg.Con(tag, []) ⇒ {
+      let s = Symbol.toString(tag)
+      if s == "true" then some(true)
+      else if s == "false" then some(false)
+      else none
+    }
+    _ ⇒ none
+  }
+}
+
+def store_inst_bool_arg(b : Bool) → InstanceArg {
+  InstanceArg.Con(Symbol.ofString(if b then "true" else "false"), [])
+}
+
+def store_eval_inst_binop(op : String, args : List[InstanceArg]) → Option[InstanceArg] {
+  if args.length ≠ 2 { return none }
+  match (args[0], args[1]) {
+    (InstanceArg.Number(a), InstanceArg.Number(b)) ⇒ {
+      if op == "+" then some(InstanceArg.Number(a + b))
+      else if op == "-" then (if a ≥ b then some(InstanceArg.Number(a - b)) else none)
+      else if op == "*" then some(InstanceArg.Number(a * b))
+      else if op == "/" then (if b > 0 then some(InstanceArg.Number(a / b)) else none)
+      else if op == "mod" then (if b > 0 then some(InstanceArg.Number(a mod b)) else none)
+      else if op == "==" then some(store_inst_bool_arg(a == b))
+      else if op == "≠" ∨ op == "!=" then some(store_inst_bool_arg(a ≠ b))
+      else if op == "<" then some(store_inst_bool_arg(a < b))
+      else if op == "≤" ∨ op == "<=" then some(store_inst_bool_arg(a ≤ b))
+      else if op == ">" then some(store_inst_bool_arg(a > b))
+      else if op == "≥" ∨ op == ">=" then some(store_inst_bool_arg(a ≥ b))
+      else none
+    }
+    _ ⇒ match (store_inst_arg_bool(args[0]), store_inst_arg_bool(args[1])) {
+      (some(a), some(b)) ⇒ {
+        if op == "∧" ∨ op == "&&" then some(store_inst_bool_arg(a ∧ b))
+        else if op == "∨" ∨ op == "||" then some(store_inst_bool_arg(a ∨ b))
+        else if op == "==" then some(store_inst_bool_arg(a == b))
+        else if op == "≠" ∨ op == "!=" then some(store_inst_bool_arg(a ≠ b))
+        else none
+      }
+      _ ⇒ none
+    }
+  }
+}
+
+def store_eval_inst_unop(op : String, args : List[InstanceArg]) → Option[InstanceArg] {
+  if args.length ≠ 1 { return none }
+  if op == "¬" ∨ op == "!" {
+    match store_inst_arg_bool(args[0]) {
+      some(b) ⇒ return some(store_inst_bool_arg(¬b))
+      none    ⇒ return none
+    }
+  }
+  if op == "+" {
+    match args[0] {
+      InstanceArg.Number(v) ⇒ return some(InstanceArg.Number(v))
+      _                     ⇒ return none
+    }
+  }
+  none
+}
+
+def store_eval_inst_nat_succ(args : List[InstanceArg]) → Option[InstanceArg] {
+  if args.length ≠ 1 { return none }
+  match args[0] {
+    InstanceArg.Number(v) ⇒ some(InstanceArg.Number(v + 1))
+    _                     ⇒ none
+  }
+}
+
+; Evaluate a closed AstTerm / statement block (with already-evaluated ground value bindings)
+; to a canonical InstanceArg, supporting guard-style `if` without `else`.
+enum StoreEvalStmtRes {
+  EvalReturned(val : InstanceArg)
+  EvalContinue(val_env : Map[String, (InstanceArg × StoreInstSort)])
+  EvalError
+}
+
+def store_val_env_sorts(val_env : Map[String, (InstanceArg × StoreInstSort)]) → Map[String, StoreInstSort] {
+  var out = Map.empty[String, StoreInstSort]
+  for k in Map.keys(val_env) {
+    match Map.lookup(val_env, k) {
+      some(p) ⇒ { out = Map.insert(out, k, p.2) }
+      none    ⇒ ()
+    }
+  }
+  out
+}
+
+def store_eval_closed_stmts_res(
+  env             : StoreInstHeadEnv,
+  stmts           : List[AstStmt],
+  val_env         : Map[String, (InstanceArg × StoreInstSort)],
+  expected        : StoreInstSort,
+  allow_tail_expr : Bool,
+  fuel            : Nat
+) → StoreEvalStmtRes
+  decreases fuel
+{
+  if fuel == 0 { return StoreEvalStmtRes.EvalError }
+  let f1 = fuel - 1
+  var cur_env = val_env
+  for i in 0 .. stmts.length {
+    let st = stmts[i]
+    let is_last = i + 1 == stmts.length
+    match st {
+      AstStmt.LetStmt(AstPat.Ctor(nm, [], false, _), ty_opt, rhs, _) ⇒ {
+        let lsort = match ty_opt {
+          some(ty) ⇒ match store_sort_of_binder_ty(ty) {
+            some(s) ⇒ s
+            none    ⇒ return StoreEvalStmtRes.EvalError
+          }
+          none ⇒ store_infer_term_sort(env, rhs, store_val_env_sorts(cur_env), 32)
+        }
+        match store_eval_closed_ast_term(env, rhs, cur_env, lsort, f1) {
+          some(v) ⇒ { cur_env = Map.insert(cur_env, nm, (v, lsort)) }
+          none    ⇒ return StoreEvalStmtRes.EvalError
+        }
+      }
+      AstStmt.ReturnStmt(some(e), _) ⇒
+        match store_eval_closed_ast_term(env, e, cur_env, expected, f1) {
+          some(v) ⇒ return StoreEvalStmtRes.EvalReturned(v)
+          none    ⇒ return StoreEvalStmtRes.EvalError
+        }
+      AstStmt.IfStmt(cond, ts, es_opt, _) ⇒ {
+        match store_eval_closed_ast_term(env, cond, cur_env, StoreInstSort.SortOther("Bool"), f1) {
+          some(cv) ⇒ match store_inst_arg_bool(cv) {
+            some(true) ⇒ match store_eval_closed_stmts_res(env, ts, cur_env, expected, allow_tail_expr ∧ is_last, f1) {
+              StoreEvalStmtRes.EvalReturned(v) ⇒ return StoreEvalStmtRes.EvalReturned(v)
+              StoreEvalStmtRes.EvalContinue(_) ⇒ ()
+              StoreEvalStmtRes.EvalError       ⇒ return StoreEvalStmtRes.EvalError
+            }
+            some(false) ⇒ match es_opt {
+              some(es) ⇒ match store_eval_closed_stmts_res(env, es, cur_env, expected, allow_tail_expr ∧ is_last, f1) {
+                StoreEvalStmtRes.EvalReturned(v) ⇒ return StoreEvalStmtRes.EvalReturned(v)
+                StoreEvalStmtRes.EvalContinue(_) ⇒ ()
+                StoreEvalStmtRes.EvalError       ⇒ return StoreEvalStmtRes.EvalError
+              }
+              none ⇒ ()
+            }
+            none ⇒ return StoreEvalStmtRes.EvalError
+          }
+          none ⇒ return StoreEvalStmtRes.EvalError
+        }
+      }
+      AstStmt.ExprStmt(e, _) ⇒ {
+        if allow_tail_expr ∧ is_last {
+          match store_eval_closed_ast_term(env, e, cur_env, expected, f1) {
+            some(v) ⇒ return StoreEvalStmtRes.EvalReturned(v)
+            none    ⇒ return StoreEvalStmtRes.EvalError
+          }
+        }
+      }
+      _ ⇒ return StoreEvalStmtRes.EvalError
+    }
+  }
+  StoreEvalStmtRes.EvalContinue(cur_env)
+}
+
+def store_eval_closed_stmts(
+  env      : StoreInstHeadEnv,
+  stmts    : List[AstStmt],
+  val_env  : Map[String, (InstanceArg × StoreInstSort)],
+  expected : StoreInstSort,
+  fuel     : Nat
+) → Option[InstanceArg] {
+  if stmts.length == 0 { return none }
+  match store_eval_closed_stmts_res(env, stmts, val_env, expected, true, fuel) {
+    StoreEvalStmtRes.EvalReturned(v) ⇒ some(v)
+    _                                ⇒ none
+  }
+}
+
+def store_eval_inst_def_call(
+  env        : StoreInstHeadEnv,
+  def_name   : String,
+  svals      : List[InstanceArg],
+  pvals      : List[InstanceArg],
+  expected   : StoreInstSort,
+  fuel       : Nat
+) → Option[InstanceArg]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let di = match Map.lookup(env.defs, def_name) {
+    some(d) ⇒ d
+    none    ⇒ return none
+  }
+  let ret_sort = match store_sort_of_binder_ty(di.ret_ty) {
+    some(s) ⇒ s
+    none    ⇒ return none
+  }
+  var val_env = Map.empty[String, (InstanceArg × StoreInstSort)]
+  if svals.length == di.statics.binders.length ∧ pvals.length == di.params.length {
+    for i in 0 .. di.statics.binders.length {
+      let bs = match store_sort_of_binder_ty(di.statics.binders[i].ty) {
+        some(s) ⇒ s
+        none    ⇒ return none
+      }
+      val_env = Map.insert(val_env, di.statics.binders[i].name, (svals[i], bs))
+    }
+    for i in 0 .. di.params.length {
+      let ps = match store_sort_of_binder_ty(di.params[i].ty) {
+        some(s) ⇒ s
+        none    ⇒ return none
+      }
+      val_env = Map.insert(val_env, di.params[i].name, (pvals[i], ps))
+    }
+  } else if di.statics.binders.length == 0 ∧ pvals.length == 0 ∧ svals.length == di.params.length {
+    for i in 0 .. di.params.length {
+      let ps = match store_sort_of_binder_ty(di.params[i].ty) {
+        some(s) ⇒ s
+        none    ⇒ return none
+      }
+      val_env = Map.insert(val_env, di.params[i].name, (svals[i], ps))
+    }
+  } else {
+    return none
+  }
+  match store_eval_closed_stmts(env, di.body, val_env, ret_sort, fuel - 1) {
+    none    ⇒ none
+    some(v) ⇒ {
+      if instance_vars(v) ≠ [] { return none }
+      store_wrap_inst_arg(v, ret_sort, expected)
+    }
+  }
+}
+
+def store_eval_closed_ast_term(
+  env      : StoreInstHeadEnv,
+  t        : AstTerm,
+  val_env  : Map[String, (InstanceArg × StoreInstSort)],
+  expected : StoreInstSort,
+  fuel     : Nat
+) → Option[InstanceArg]
+  decreases fuel
+{
+  if fuel == 0 ∨ store_term_has_refinement(t, 64) { return none }
+  let f1 = fuel - 1
+  let empty_bs = Map.empty[String, StoreInstSort]
+  match t {
+    AstTerm.Ident(nm, _) ⇒ {
+      match Map.lookup(val_env, nm) {
+        some((arg, asort)) ⇒ return store_wrap_inst_arg(arg, asort, expected)
+        none ⇒ ()
+      }
+      match Map.lookup(env.defs, nm) {
+        some(_) ⇒ return store_eval_inst_def_call(env, nm, [], [], expected, f1)
+        none    ⇒ ()
+      }
+      if nm ∈ env.opaque_defs { return none }
+      let asort = store_infer_term_sort(env, t, empty_bs, 32)
+      store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString(nm), []), asort, expected)
+    }
+    AstTerm.Path(ps, _) ⇒ {
+      let full = ast_str_join(ps, ".")
+      if full == "Nat.zero" {
+        return store_wrap_inst_arg(InstanceArg.Number(0), StoreInstSort.SortNat, expected)
+      }
+      match Map.lookup(env.defs, full) {
+        some(_) ⇒ return store_eval_inst_def_call(env, full, [], [], expected, f1)
+        none    ⇒ ()
+      }
+      if full ∈ env.opaque_defs { return none }
+      let asort = store_infer_term_sort(env, t, empty_bs, 32)
+      store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString(full), []), asort, expected)
+    }
+    AstTerm.FieldProj(_, _, _) ⇒ match store_inst_head_name(t) {
+      none ⇒ none
+      some(full) ⇒ {
+        if full == "Nat.zero" {
+          return store_wrap_inst_arg(InstanceArg.Number(0), StoreInstSort.SortNat, expected)
+        }
+        match Map.lookup(env.defs, full) {
+          some(_) ⇒ return store_eval_inst_def_call(env, full, [], [], expected, f1)
+          none    ⇒ ()
+        }
+        if full ∈ env.opaque_defs { return none }
+        let asort = store_infer_term_sort(env, t, empty_bs, 32)
+        store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString(full), []), asort, expected)
+      }
+    }
+    AstTerm.IntLit(raw, _) ⇒ match ast_parse_nat_raw(raw) {
+      some(v) ⇒ store_wrap_inst_arg(InstanceArg.Number(v), StoreInstSort.SortNat, expected)
+      none    ⇒ none
+    }
+    AstTerm.BoolLit(b, _) ⇒
+      store_wrap_inst_arg(store_inst_bool_arg(b), StoreInstSort.SortOther("Bool"), expected)
+    AstTerm.StrLit(s, _) ⇒
+      store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString("Str:" ++ s), []), StoreInstSort.SortOther("String"), expected)
+    AstTerm.SymLit(s, _) ⇒
+      store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString("." ++ s), []), StoreInstSort.SortOther("Symbol"), expected)
+    AstTerm.Zero(_) ⇒
+      if expected == StoreInstSort.SortNat
+      then some(InstanceArg.Number(0))
+      else store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString("zero"), []), StoreInstSort.SortOther("Zero"), expected)
+    AstTerm.Unary(op, inner, _) ⇒ {
+      match store_eval_closed_ast_term(env, inner, val_env, StoreInstSort.SortUnknown, f1) {
+        some(iv) ⇒ match store_eval_inst_unop(op, [iv]) {
+          some(res) ⇒ {
+            let asort = store_infer_term_sort(env, t, empty_bs, 32)
+            store_wrap_inst_arg(res, asort, expected)
+          }
+          none ⇒ none
+        }
+        none ⇒ none
+      }
+    }
+    AstTerm.Binary(op, l, r, _) ⇒ {
+      if op == "×" ∨ op == "→" {
+        let es = if op == "→" then StoreInstSort.SortTypeU else StoreInstSort.SortVType
+        match (store_eval_closed_ast_term(env, l, val_env, es, f1),
+               store_eval_closed_ast_term(env, r, val_env, es, f1)) {
+          (some(lv), some(rv)) ⇒ {
+            let asort = if op == "→" then StoreInstSort.SortTypeU else StoreInstSort.SortVType
+            store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString(op), [lv, rv]), asort, expected)
+          }
+          _ ⇒ none
+        }
+      } else {
+        match (store_eval_closed_ast_term(env, l, val_env, StoreInstSort.SortUnknown, f1),
+               store_eval_closed_ast_term(env, r, val_env, StoreInstSort.SortUnknown, f1)) {
+          (some(lv), some(rv)) ⇒ match store_eval_inst_binop(op, [lv, rv]) {
+            some(res) ⇒ {
+              let asort = store_infer_term_sort(env, t, empty_bs, 32)
+              store_wrap_inst_arg(res, asort, expected)
+            }
+            none ⇒ none
+          }
+          _ ⇒ none
+        }
+      }
+    }
+    AstTerm.IfExpr(cond, tb, fb, _) ⇒ {
+      match store_eval_closed_ast_term(env, cond, val_env, StoreInstSort.SortOther("Bool"), f1) {
+        some(cv) ⇒ match store_inst_arg_bool(cv) {
+          some(true)  ⇒ store_eval_closed_ast_term(env, tb, val_env, expected, f1)
+          some(false) ⇒ store_eval_closed_ast_term(env, fb, val_env, expected, f1)
+          none        ⇒ none
+        }
+        none ⇒ none
+      }
+    }
+    AstTerm.Ternary(cond, tb, fb, _) ⇒ {
+      match store_eval_closed_ast_term(env, cond, val_env, StoreInstSort.SortOther("Bool"), f1) {
+        some(cv) ⇒ match store_inst_arg_bool(cv) {
+          some(true)  ⇒ store_eval_closed_ast_term(env, tb, val_env, expected, f1)
+          some(false) ⇒ store_eval_closed_ast_term(env, fb, val_env, expected, f1)
+          none        ⇒ none
+        }
+        none ⇒ none
+      }
+    }
+    AstTerm.LetExpr(AstPat.Ctor(nm, [], false, _), ty_opt, rhs, body, _) ⇒ {
+      let lsort = match ty_opt {
+        some(ty) ⇒ match store_sort_of_binder_ty(ty) { some(s) ⇒ s, none ⇒ return none }
+        none     ⇒ store_infer_term_sort(env, rhs, store_val_env_sorts(val_env), 32)
+      }
+      match store_eval_closed_ast_term(env, rhs, val_env, lsort, f1) {
+        some(rv) ⇒ store_eval_closed_ast_term(env, body, Map.insert(val_env, nm, (rv, lsort)), expected, f1)
+        none     ⇒ none
+      }
+    }
+    AstTerm.Index(base, args, _) ⇒ match store_inst_head_name(base) {
+      none ⇒ none
+      some(hd) ⇒ match Map.lookup(env.defs, hd) {
+        some(di) ⇒ {
+          var svals : List[InstanceArg] = []
+          let psorts =
+            if di.statics.binders.length == args.length then
+              di.statics.binders.map(fun (b : AstStaticBinder) ⇒
+                match store_sort_of_binder_ty(b.ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown })
+            else if di.statics.binders.length == 0 ∧ di.params.length == args.length then
+              di.params.map(fun (p : AstParam) ⇒
+                match store_sort_of_binder_ty(p.ty) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown })
+            else return none
+          for i in 0 .. args.length {
+            match store_eval_closed_ast_term(env, args[i], val_env, psorts[i], f1) {
+              some(v) ⇒ { svals = List.push(svals, v) }
+              none    ⇒ return none
+            }
+          }
+          store_eval_inst_def_call(env, hd, svals, [], expected, f1)
+        }
+        none ⇒ {
+          if hd ∈ env.opaque_defs { return none }
+          let psorts = store_ctor_param_sorts(env, hd, args.length)
+          var cargs : List[InstanceArg] = []
+          for i in 0 .. args.length {
+            let es = if i < psorts.length then psorts[i] else StoreInstSort.SortUnknown
+            match store_eval_closed_ast_term(env, args[i], val_env, es, f1) {
+              some(v) ⇒ { cargs = List.push(cargs, v) }
+              none    ⇒ return none
+            }
+          }
+          let asort = store_infer_term_sort(env, t, empty_bs, 32)
+          store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString(hd), cargs), asort, expected)
+        }
+      }
+    }
+    AstTerm.Call(callee, cargs, _) ⇒ {
+      let (hd_opt, sargs) = match callee {
+        AstTerm.Index(b, sa, _) ⇒ (store_inst_head_name(b), sa)
+        _ ⇒ (store_inst_head_name(callee), [])
+      }
+      match hd_opt {
+        none ⇒ none
+        some(hd) ⇒ {
+          if (hd == "Nat.succ" ∨ hd == "succ") ∧ sargs.length == 0 ∧ cargs.length == 1 {
+            match store_eval_closed_ast_term(env, cargs[0].expr, val_env, StoreInstSort.SortNat, f1) {
+              some(v) ⇒ match store_eval_inst_nat_succ([v]) {
+                some(r) ⇒ store_wrap_inst_arg(r, StoreInstSort.SortNat, expected)
+                none    ⇒ none
+              }
+              none ⇒ none
+            }
+          } else match store_inst_val_ctor_sort(env, hd) {
+            some(vsort) ⇒ {
+              if sargs.length ≠ 0 { return none }
+              var vals : List[InstanceArg] = []
+              for a in cargs {
+                match store_eval_closed_ast_term(env, a.expr, val_env, StoreInstSort.SortUnknown, f1) {
+                  some(v) ⇒ { vals = List.push(vals, v) }
+                  none    ⇒ return none
+                }
+              }
+              store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString(hd), vals), vsort, expected)
+            }
+            none ⇒ match Map.lookup(env.defs, hd) {
+              some(di) ⇒ {
+                if sargs.length ≠ di.statics.binders.length ∨ cargs.length ≠ di.params.length { return none }
+                var svs : List[InstanceArg] = []
+                for i in 0 .. sargs.length {
+                  let bs = match store_sort_of_binder_ty(di.statics.binders[i].ty) { some(s) ⇒ s, none ⇒ return none }
+                  match store_eval_closed_ast_term(env, sargs[i], val_env, bs, f1) {
+                    some(v) ⇒ { svs = List.push(svs, v) }
+                    none    ⇒ return none
+                  }
+                }
+                var pvs : List[InstanceArg] = []
+                for i in 0 .. cargs.length {
+                  let ps = match store_sort_of_binder_ty(di.params[i].ty) { some(s) ⇒ s, none ⇒ return none }
+                  match store_eval_closed_ast_term(env, cargs[i].expr, val_env, ps, f1) {
+                    some(v) ⇒ { pvs = List.push(pvs, v) }
+                    none    ⇒ return none
+                  }
+                }
+                store_eval_inst_def_call(env, hd, svs, pvs, expected, f1)
+              }
+              none ⇒ none
+            }
+          }
+        }
+      }
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      var vals : List[InstanceArg] = []
+      for e in es {
+        match store_eval_closed_ast_term(env, e, val_env, StoreInstSort.SortUnknown, f1) {
+          some(v) ⇒ { vals = List.push(vals, v) }
+          none    ⇒ return none
+        }
+      }
+      store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString("Tuple"), vals), StoreInstSort.SortOther("Tuple"), expected)
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var vals : List[InstanceArg] = []
+      for e in es {
+        match store_eval_closed_ast_term(env, e, val_env, StoreInstSort.SortUnknown, f1) {
+          some(v) ⇒ { vals = List.push(vals, v) }
+          none    ⇒ return none
+        }
+      }
+      store_wrap_inst_arg(InstanceArg.Con(Symbol.ofString("ListLit"), vals), StoreInstSort.SortOther("List"), expected)
+    }
+    _ ⇒ none
+  }
+}
+
+; Check whether an AstTerm references any free declaration binder or constraint name.
+def store_term_has_free_param(
+  t                : AstTerm,
+  local_bound      : Set[String],
+  param_map        : Map[String, Nat],
+  constraint_names : Set[String],
+  fuel             : Nat
+) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return true }
+  let f1 = fuel - 1
   match t {
     AstTerm.Ident(nm, _) ⇒
-      match Map.lookup(param_map, nm) {
-        some(i) ⇒ InstanceArg.Param(i)
-        none    ⇒ InstanceArg.Con(Symbol.ofString(nm), [])
+      ¬(nm ∈ local_bound) ∧ (Map.contains(param_map, nm) ∨ (nm ∈ constraint_names))
+    AstTerm.Path(ps, _) ⇒
+      ps.length > 0 ∧ ¬(ps[0] ∈ local_bound) ∧ (Map.contains(param_map, ps[0]) ∨ (ps[0] ∈ constraint_names))
+    AstTerm.FieldProj(b, _, _) ⇒ store_term_has_free_param(b, local_bound, param_map, constraint_names, f1)
+    AstTerm.Unary(_, inner, _) ⇒ store_term_has_free_param(inner, local_bound, param_map, constraint_names, f1)
+    AstTerm.Binary(_, l, r, _) ⇒
+      store_term_has_free_param(l, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(r, local_bound, param_map, constraint_names, f1)
+    AstTerm.Ternary(c, tb, fb, _) ⇒
+      store_term_has_free_param(c, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(tb, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(fb, local_bound, param_map, constraint_names, f1)
+    AstTerm.IfExpr(c, tb, fb, _) ⇒
+      store_term_has_free_param(c, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(tb, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(fb, local_bound, param_map, constraint_names, f1)
+    AstTerm.LetExpr(pat, ty_o, rhs, body, _) ⇒ {
+      let th = match ty_o {
+        some(ty) ⇒ store_term_has_free_param(ty, local_bound, param_map, constraint_names, f1)
+        none     ⇒ false
       }
-    AstTerm.Path(ps, _) ⇒ InstanceArg.Con(Symbol.ofString(ast_str_join(ps, ".")), [])
-    AstTerm.IntLit(raw, _) ⇒
-      match ast_parse_nat_raw(raw) {
-        some(v) ⇒ InstanceArg.Number(v)
-        none    ⇒ InstanceArg.Con(Symbol.ofString(raw), [])
+      let rh = store_term_has_free_param(rhs, local_bound, param_map, constraint_names, f1)
+      let lb2 = match pat {
+        AstPat.Ctor(nm, [], false, _) ⇒ Set.insert(local_bound, nm)
+        _ ⇒ local_bound
       }
-    AstTerm.Index(base, args, _) ⇒ {
-      let tag = match base {
-        AstTerm.Ident(nm, _) ⇒ nm
-        AstTerm.Path(ps, _)  ⇒ ast_str_join(ps, ".")
-        _                    ⇒ "App"
-      }
-      let xs = args.map(fun (a : AstTerm) ⇒ store_term_to_inst_arg(a, param_map, fuel - 1))
-      InstanceArg.Con(Symbol.ofString(tag), xs)
+      th ∨ rh ∨ store_term_has_free_param(body, lb2, param_map, constraint_names, f1)
     }
-    _ ⇒ InstanceArg.Con(Symbol.ofString("Term"), [])
+    AstTerm.Index(b, args, _) ⇒
+      store_term_has_free_param(b, local_bound, param_map, constraint_names, f1) ∨
+      args.any(fun (a : AstTerm) ⇒ store_term_has_free_param(a, local_bound, param_map, constraint_names, f1))
+    AstTerm.Call(c, args, _) ⇒
+      store_term_has_free_param(c, local_bound, param_map, constraint_names, f1) ∨
+      args.any(fun (a : AstArg) ⇒ store_term_has_free_param(a.expr, local_bound, param_map, constraint_names, f1))
+    AstTerm.Jux(f, a, _) ⇒
+      store_term_has_free_param(f, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(a, local_bound, param_map, constraint_names, f1)
+    AstTerm.Tuple(es, _)   ⇒ es.any(fun (e : AstTerm) ⇒ store_term_has_free_param(e, local_bound, param_map, constraint_names, f1))
+    AstTerm.ListLit(es, _) ⇒ es.any(fun (e : AstTerm) ⇒ store_term_has_free_param(e, local_bound, param_map, constraint_names, f1))
+    AstTerm.VecLit(es, _)  ⇒ es.any(fun (e : AstTerm) ⇒ store_term_has_free_param(e, local_bound, param_map, constraint_names, f1))
+    AstTerm.VecType(l, e, _) ⇒
+      store_term_has_free_param(l, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(e, local_bound, param_map, constraint_names, f1)
+    AstTerm.ArrType(l, e, _) ⇒
+      store_term_has_free_param(l, local_bound, param_map, constraint_names, f1) ∨
+      store_term_has_free_param(e, local_bound, param_map, constraint_names, f1)
+    AstTerm.StructType(_, fs, _) ⇒
+      fs.any(fun (p : (AstTerm × Nat)) ⇒ store_term_has_free_param(p.1, local_bound, param_map, constraint_names, f1))
+    AstTerm.FnPtrType(_, ps, rs, _) ⇒
+      ps.any(fun (e : AstTerm) ⇒ store_term_has_free_param(e, local_bound, param_map, constraint_names, f1)) ∨
+      rs.any(fun (e : AstTerm) ⇒ store_term_has_free_param(e, local_bound, param_map, constraint_names, f1))
+    AstTerm.Record(_, fs, _) ⇒
+      fs.any(fun (p : (String × AstTerm)) ⇒ store_term_has_free_param(p.2, local_bound, param_map, constraint_names, f1))
+    AstTerm.RecordUpdate(b, fs, _) ⇒
+      store_term_has_free_param(b, local_bound, param_map, constraint_names, f1) ∨
+      fs.any(fun (p : (String × AstTerm)) ⇒ store_term_has_free_param(p.2, local_bound, param_map, constraint_names, f1))
+    AstTerm.AlignWrap(inner, _, _) ⇒ store_term_has_free_param(inner, local_bound, param_map, constraint_names, f1)
+    AstTerm.HashPin(inner, _, _)   ⇒ store_term_has_free_param(inner, local_bound, param_map, constraint_names, f1)
+    AstTerm.Denote(inner, _)       ⇒ store_term_has_free_param(inner, local_bound, param_map, constraint_names, f1)
+    _ ⇒ false
+  }
+}
+
+; Lower an elaborated surface AstTerm head argument to an InstanceTerm using
+; Ready (declaration binders / canonical ground values), Construct (free constructors
+; + structural universe wrappers), and Compute (closed-subterm-only static evaluators).
+def store_ast_to_inst_term(
+  env              : StoreInstHeadEnv,
+  t                : AstTerm,
+  param_map        : Map[String, Nat],
+  binder_sorts     : Map[String, StoreInstSort],
+  constraint_names : Set[String],
+  expected         : StoreInstSort,
+  fuel             : Nat
+) → Option[InstanceTerm]
+  decreases fuel
+{
+  if fuel == 0 ∨ store_term_has_refinement(t, 64) { return none }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, _) ⇒ {
+      match Map.lookup(param_map, nm) {
+        some(idx) ⇒ {
+          let bsort = match Map.lookup(binder_sorts, nm) { some(s) ⇒ s, none ⇒ StoreInstSort.SortUnknown }
+          return store_wrap_inst_term(InstanceTerm.Ready(InstanceArg.Param(idx)), bsort, expected)
+        }
+        none ⇒ ()
+      }
+      if nm ∈ constraint_names { return none }
+      match Map.lookup(env.defs, nm) {
+        some(di) ⇒ {
+          if di.statics.binders.length ≠ 0 ∨ di.params.length ≠ 0 { return none }
+          let ret_sort = match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ return none }
+          let comp = InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒
+            store_eval_inst_def_call(env, nm, [], [], ret_sort, 64))
+          return store_wrap_inst_term(comp, ret_sort, expected)
+        }
+        none ⇒ ()
+      }
+      if nm ∈ env.opaque_defs {
+        return some(InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒ none))
+      }
+      let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+      store_wrap_inst_term(InstanceTerm.Ready(InstanceArg.Con(Symbol.ofString(nm), [])), asort, expected)
+    }
+    AstTerm.Path(ps, _) ⇒ {
+      let full = ast_str_join(ps, ".")
+      if full == "Nat.zero" {
+        let comp = InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒ some(InstanceArg.Number(0)))
+        return store_wrap_inst_term(comp, StoreInstSort.SortNat, expected)
+      }
+      match Map.lookup(env.defs, full) {
+        some(di) ⇒ {
+          if di.statics.binders.length ≠ 0 ∨ di.params.length ≠ 0 { return none }
+          let ret_sort = match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ return none }
+          let comp = InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒
+            store_eval_inst_def_call(env, full, [], [], ret_sort, 64))
+          return store_wrap_inst_term(comp, ret_sort, expected)
+        }
+        none ⇒ ()
+      }
+      if full ∈ env.opaque_defs {
+        return some(InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒ none))
+      }
+      let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+      store_wrap_inst_term(InstanceTerm.Ready(InstanceArg.Con(Symbol.ofString(full), [])), asort, expected)
+    }
+    AstTerm.FieldProj(_, _, _) ⇒ {
+      ; Field projection on a declaration binder or constraint name is open residual computation -> reject
+      match store_inst_root_ident(t) {
+        some(root_nm) ⇒ if Map.contains(param_map, root_nm) ∨ (root_nm ∈ constraint_names) { return none }
+        none ⇒ return none
+      }
+      match store_inst_head_name(t) {
+        none ⇒ none
+        some(full) ⇒ {
+          if full == "Nat.zero" {
+            let comp = InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒ some(InstanceArg.Number(0)))
+            return store_wrap_inst_term(comp, StoreInstSort.SortNat, expected)
+          }
+          match Map.lookup(env.defs, full) {
+            some(di) ⇒ {
+              if di.statics.binders.length ≠ 0 ∨ di.params.length ≠ 0 { return none }
+              let ret_sort = match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ return none }
+              let comp = InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒
+                store_eval_inst_def_call(env, full, [], [], ret_sort, 64))
+              return store_wrap_inst_term(comp, ret_sort, expected)
+            }
+            none ⇒ ()
+          }
+          if full ∈ env.opaque_defs {
+            return some(InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒ none))
+          }
+          let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+          store_wrap_inst_term(InstanceTerm.Ready(InstanceArg.Con(Symbol.ofString(full), [])), asort, expected)
+        }
+      }
+    }
+    AstTerm.IntLit(raw, _) ⇒ match ast_parse_nat_raw(raw) {
+      some(v) ⇒ store_wrap_inst_term(InstanceTerm.Ready(InstanceArg.Number(v)), StoreInstSort.SortNat, expected)
+      none    ⇒ none
+    }
+    AstTerm.BoolLit(b, _) ⇒
+      store_wrap_inst_term(InstanceTerm.Ready(store_inst_bool_arg(b)), StoreInstSort.SortOther("Bool"), expected)
+    AstTerm.StrLit(s, _) ⇒
+      store_wrap_inst_term(
+        InstanceTerm.Ready(InstanceArg.Con(Symbol.ofString("Str:" ++ s), [])),
+        StoreInstSort.SortOther("String"),
+        expected)
+    AstTerm.SymLit(s, _) ⇒
+      store_wrap_inst_term(
+        InstanceTerm.Ready(InstanceArg.Con(Symbol.ofString("." ++ s), [])),
+        StoreInstSort.SortOther("Symbol"),
+        expected)
+    AstTerm.Zero(_) ⇒
+      if expected == StoreInstSort.SortNat
+      then some(InstanceTerm.Ready(InstanceArg.Number(0)))
+      else store_wrap_inst_term(
+        InstanceTerm.Ready(InstanceArg.Con(Symbol.ofString("zero"), [])),
+        StoreInstSort.SortOther("Zero"),
+        expected)
+    AstTerm.IfExpr(_, _, _, _) ⇒ {
+      if store_term_has_free_param(t, Set.empty[String], param_map, constraint_names, 64) {
+        return some(InstanceTerm.Compute([InstanceTerm.Ready(InstanceArg.Param(0))], fun (_ : List[InstanceArg]) ⇒ none))
+      }
+      some(InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒
+        store_eval_closed_ast_term(env, t, Map.empty[String, (InstanceArg × StoreInstSort)], expected, 64)))
+    }
+    AstTerm.Ternary(_, _, _, _) ⇒ {
+      if store_term_has_free_param(t, Set.empty[String], param_map, constraint_names, 64) {
+        return some(InstanceTerm.Compute([InstanceTerm.Ready(InstanceArg.Param(0))], fun (_ : List[InstanceArg]) ⇒ none))
+      }
+      some(InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒
+        store_eval_closed_ast_term(env, t, Map.empty[String, (InstanceArg × StoreInstSort)], expected, 64)))
+    }
+    AstTerm.LetExpr(_, _, _, _, _) ⇒ {
+      if store_term_has_free_param(t, Set.empty[String], param_map, constraint_names, 64) {
+        return some(InstanceTerm.Compute([InstanceTerm.Ready(InstanceArg.Param(0))], fun (_ : List[InstanceArg]) ⇒ none))
+      }
+      some(InstanceTerm.Compute([], fun (_ : List[InstanceArg]) ⇒
+        store_eval_closed_ast_term(env, t, Map.empty[String, (InstanceArg × StoreInstSort)], expected, 64)))
+    }
+    AstTerm.Unary(op, inner, _) ⇒ {
+      match store_ast_to_inst_term(env, inner, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1) {
+        none ⇒ none
+        some(it) ⇒ {
+          let comp = InstanceTerm.Compute([it], fun (vals : List[InstanceArg]) ⇒ store_eval_inst_unop(op, vals))
+          let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+          store_wrap_inst_term(comp, asort, expected)
+        }
+      }
+    }
+    AstTerm.Binary(op, l, r, _) ⇒ {
+      if op == "×" ∨ op == "→" {
+        let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+        let es = if op == "→" ∨ asort == StoreInstSort.SortTypeU
+                 then StoreInstSort.SortTypeU else StoreInstSort.SortVType
+        match (store_ast_to_inst_term(env, l, param_map, binder_sorts, constraint_names, es, f1),
+               store_ast_to_inst_term(env, r, param_map, binder_sorts, constraint_names, es, f1)) {
+          (some(lt), some(rt)) ⇒
+            store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString(op), [lt, rt]), asort, expected)
+          _ ⇒ none
+        }
+      } else {
+        match (store_ast_to_inst_term(env, l, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1),
+               store_ast_to_inst_term(env, r, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1)) {
+          (some(lt), some(rt)) ⇒ {
+            let comp = InstanceTerm.Compute([lt, rt], fun (vals : List[InstanceArg]) ⇒ store_eval_inst_binop(op, vals))
+            let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+            store_wrap_inst_term(comp, asort, expected)
+          }
+          _ ⇒ none
+        }
+      }
+    }
+    AstTerm.Index(base, args, _) ⇒ match store_inst_head_name(base) {
+      none ⇒ none
+      some(hd) ⇒ {
+        ; Higher-order binder application (F[T], x.Sub[T]) is rejected (first-order patterns only)
+        let root_nm = match store_inst_root_ident(base) { some(r) ⇒ r, none ⇒ hd }
+        if Map.contains(param_map, hd) ∨ (hd ∈ constraint_names) ∨
+           Map.contains(param_map, root_nm) ∨ (root_nm ∈ constraint_names) { return none }
+        match Map.lookup(env.defs, hd) {
+          some(di) ⇒ {
+            let ret_sort = match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ return none }
+            var psorts : List[StoreInstSort] = []
+            if di.statics.binders.length == args.length ∧ di.params.length == 0 {
+              for b in di.statics.binders {
+                match store_sort_of_binder_ty(b.ty) {
+                  some(s) ⇒ { psorts = List.push(psorts, s) }
+                  none    ⇒ return none
+                }
+              }
+            } else if di.statics.binders.length == 0 ∧ di.params.length == args.length {
+              for p in di.params {
+                match store_sort_of_binder_ty(p.ty) {
+                  some(s) ⇒ { psorts = List.push(psorts, s) }
+                  none    ⇒ return none
+                }
+              }
+            } else {
+              return none
+            }
+            var aterms : List[InstanceTerm] = []
+            for i in 0 .. args.length {
+              match store_ast_to_inst_term(env, args[i], param_map, binder_sorts, constraint_names, psorts[i], f1) {
+                some(it) ⇒ { aterms = List.push(aterms, it) }
+                none     ⇒ return none
+              }
+            }
+            let comp = InstanceTerm.Compute(aterms, fun (vals : List[InstanceArg]) ⇒
+              store_eval_inst_def_call(env, hd, vals, [], ret_sort, 64))
+            store_wrap_inst_term(comp, ret_sort, expected)
+          }
+          none ⇒ {
+            if hd ∈ env.opaque_defs {
+              var aterms : List[InstanceTerm] = []
+              for a in args {
+                match store_ast_to_inst_term(env, a, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1) {
+                  some(it) ⇒ { aterms = List.push(aterms, it) }
+                  none     ⇒ return none
+                }
+              }
+              return some(InstanceTerm.Compute(aterms, fun (_ : List[InstanceArg]) ⇒ none))
+            }
+            let psorts = store_ctor_param_sorts(env, hd, args.length)
+            var aterms : List[InstanceTerm] = []
+            for i in 0 .. args.length {
+              let es = if i < psorts.length then psorts[i] else StoreInstSort.SortUnknown
+              match store_ast_to_inst_term(env, args[i], param_map, binder_sorts, constraint_names, es, f1) {
+                some(it) ⇒ { aterms = List.push(aterms, it) }
+                none     ⇒ return none
+              }
+            }
+            let asort = store_infer_term_sort(env, t, binder_sorts, 32)
+            store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString(hd), aterms), asort, expected)
+          }
+        }
+      }
+    }
+    AstTerm.Call(callee, cargs, _) ⇒ {
+      let (hd_opt, root_base, sargs) = match callee {
+        AstTerm.Index(b, sa, _) ⇒ (store_inst_head_name(b), b, sa)
+        _ ⇒ (store_inst_head_name(callee), callee, [])
+      }
+      match hd_opt {
+        none ⇒ none
+        some(hd) ⇒ {
+          let root_nm = match store_inst_root_ident(root_base) { some(r) ⇒ r, none ⇒ hd }
+          if Map.contains(param_map, hd) ∨ (hd ∈ constraint_names) ∨
+             Map.contains(param_map, root_nm) ∨ (root_nm ∈ constraint_names) { return none }
+          if (hd == "Nat.succ" ∨ hd == "succ") ∧ sargs.length == 0 ∧ cargs.length == 1 {
+            match store_ast_to_inst_term(env, cargs[0].expr, param_map, binder_sorts, constraint_names, StoreInstSort.SortNat, f1) {
+              some(it) ⇒ {
+                let comp = InstanceTerm.Compute([it], store_eval_inst_nat_succ)
+                store_wrap_inst_term(comp, StoreInstSort.SortNat, expected)
+              }
+              none ⇒ none
+            }
+          } else match store_inst_val_ctor_sort(env, hd) {
+            some(vsort) ⇒ {
+              if sargs.length ≠ 0 { return none }
+              var aterms : List[InstanceTerm] = []
+              for a in cargs {
+                match store_ast_to_inst_term(env, a.expr, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1) {
+                  some(it) ⇒ { aterms = List.push(aterms, it) }
+                  none     ⇒ return none
+                }
+              }
+              store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString(hd), aterms), vsort, expected)
+            }
+            none ⇒ match Map.lookup(env.defs, hd) {
+              some(di) ⇒ {
+                if sargs.length ≠ di.statics.binders.length ∨ cargs.length ≠ di.params.length { return none }
+                let ret_sort = match store_sort_of_binder_ty(di.ret_ty) { some(s) ⇒ s, none ⇒ return none }
+                var all_terms : List[InstanceTerm] = []
+                for i in 0 .. sargs.length {
+                  let bs = match store_sort_of_binder_ty(di.statics.binders[i].ty) { some(s) ⇒ s, none ⇒ return none }
+                  match store_ast_to_inst_term(env, sargs[i], param_map, binder_sorts, constraint_names, bs, f1) {
+                    some(it) ⇒ { all_terms = List.push(all_terms, it) }
+                    none     ⇒ return none
+                  }
+                }
+                for i in 0 .. cargs.length {
+                  let ps = match store_sort_of_binder_ty(di.params[i].ty) { some(s) ⇒ s, none ⇒ return none }
+                  match store_ast_to_inst_term(env, cargs[i].expr, param_map, binder_sorts, constraint_names, ps, f1) {
+                    some(it) ⇒ { all_terms = List.push(all_terms, it) }
+                    none     ⇒ return none
+                  }
+                }
+                let n_s = sargs.length
+                let comp = InstanceTerm.Compute(all_terms, fun (vals : List[InstanceArg]) ⇒
+                  store_eval_inst_def_call(env, hd, vals.slice(0, n_s), vals.slice(n_s, vals.length), ret_sort, 64))
+                store_wrap_inst_term(comp, ret_sort, expected)
+              }
+              none ⇒ {
+                ; Unknown or opaque non-constructor application is a non-reducible Compute -> rejects
+                var all_terms : List[InstanceTerm] = []
+                for a in cargs {
+                  match store_ast_to_inst_term(env, a.expr, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1) {
+                    some(it) ⇒ { all_terms = List.push(all_terms, it) }
+                    none     ⇒ return none
+                  }
+                }
+                some(InstanceTerm.Compute(all_terms, fun (_ : List[InstanceArg]) ⇒ none))
+              }
+            }
+          }
+        }
+      }
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      var aterms : List[InstanceTerm] = []
+      for e in es {
+        match store_ast_to_inst_term(env, e, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1) {
+          some(it) ⇒ { aterms = List.push(aterms, it) }
+          none     ⇒ return none
+        }
+      }
+      store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString("Tuple"), aterms), StoreInstSort.SortOther("Tuple"), expected)
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var aterms : List[InstanceTerm] = []
+      for e in es {
+        match store_ast_to_inst_term(env, e, param_map, binder_sorts, constraint_names, StoreInstSort.SortUnknown, f1) {
+          some(it) ⇒ { aterms = List.push(aterms, it) }
+          none     ⇒ return none
+        }
+      }
+      store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString("ListLit"), aterms), StoreInstSort.SortOther("List"), expected)
+    }
+    AstTerm.VecType(len, elem, _) ⇒ {
+      match (store_ast_to_inst_term(env, len, param_map, binder_sorts, constraint_names, StoreInstSort.SortNat, f1),
+             store_ast_to_inst_term(env, elem, param_map, binder_sorts, constraint_names, StoreInstSort.SortMType, f1)) {
+        (some(lt), some(et)) ⇒
+          store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString("VecType"), [lt, et]), StoreInstSort.SortMType, expected)
+        _ ⇒ none
+      }
+    }
+    AstTerm.ArrType(len, elem, _) ⇒ {
+      let elem_sort = store_infer_term_sort(env, elem, binder_sorts, 32)
+      let arr_sort = if elem_sort == StoreInstSort.SortMType then StoreInstSort.SortMType else StoreInstSort.SortVType
+      let elem_exp = if elem_sort == StoreInstSort.SortMType then StoreInstSort.SortMType else StoreInstSort.SortVType
+      match (store_ast_to_inst_term(env, len, param_map, binder_sorts, constraint_names, StoreInstSort.SortNat, f1),
+             store_ast_to_inst_term(env, elem, param_map, binder_sorts, constraint_names, elem_exp, f1)) {
+        (some(lt), some(et)) ⇒
+          store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString("ArrType"), [lt, et]), arr_sort, expected)
+        _ ⇒ none
+      }
+    }
+    AstTerm.StructType(pk, fs, _) ⇒ {
+      var aterms : List[InstanceTerm] = []
+      var all_m = fs.length > 0
+      for p in fs {
+        let fsort = store_infer_term_sort(env, p.1, binder_sorts, 32)
+        if fsort ≠ StoreInstSort.SortMType { all_m = false }
+      }
+      let st_sort = if all_m then StoreInstSort.SortMType else StoreInstSort.SortVType
+      let f_exp = if all_m then StoreInstSort.SortMType else StoreInstSort.SortVType
+      for p in fs {
+        match store_ast_to_inst_term(env, p.1, param_map, binder_sorts, constraint_names, f_exp, f1) {
+          some(it) ⇒ { aterms = List.push(aterms, it) }
+          none     ⇒ return none
+        }
+      }
+      let tag = if pk then "PackedStruct" else "Struct"
+      store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString(tag), aterms), st_sort, expected)
+    }
+    AstTerm.FnPtrType(is_c, ps, rs, _) ⇒ {
+      var pterms : List[InstanceTerm] = []
+      for p in ps {
+        match store_ast_to_inst_term(env, p, param_map, binder_sorts, constraint_names, StoreInstSort.SortMType, f1) {
+          some(it) ⇒ { pterms = List.push(pterms, it) }
+          none     ⇒ return none
+        }
+      }
+      var rterms : List[InstanceTerm] = []
+      for r in rs {
+        match store_ast_to_inst_term(env, r, param_map, binder_sorts, constraint_names, StoreInstSort.SortMType, f1) {
+          some(it) ⇒ { rterms = List.push(rterms, it) }
+          none     ⇒ return none
+        }
+      }
+      let tag = if is_c then "CFnPtr" else "FnPtr"
+      let pt = InstanceTerm.Construct(Symbol.ofString("Params"), pterms)
+      let rt = InstanceTerm.Construct(Symbol.ofString("Rets"), rterms)
+      store_wrap_inst_term(InstanceTerm.Construct(Symbol.ofString(tag), [pt, rt]), StoreInstSort.SortMType, expected)
+    }
+    _ ⇒ none
+  }
+}
+
+def store_extract_instance_key_checked(
+  env     : StoreInstHeadEnv,
+  head    : AstTerm,
+  statics : AstStaticParams
+) → Result[InstanceKey, String] {
+  ; Reject refinement-typed binders and refinement-type arguments (§3.1/§8.1)
+  var pmap = Map.empty[String, Nat]
+  var binder_sorts = Map.empty[String, StoreInstSort]
+  for i in 0 .. statics.binders.length {
+    let b = statics.binders[i]
+    match store_sort_of_binder_ty(b.ty) {
+      none ⇒ return Result.Err("refinement-typed binder in instance head: " ++ b.name)
+      some(bsort) ⇒ {
+        pmap = Map.insert(pmap, b.name, i)
+        binder_sorts = Map.insert(binder_sorts, b.name, bsort)
+      }
+    }
+  }
+  if store_term_has_refinement(head, 64) {
+    return Result.Err("refinement-type argument rejected in instance head")
+  }
+  ; Class constraints ([Eq[T]]) are excluded from the key; their names are never flexible binders
+  var constraint_names = Set.empty[String]
+  for c in statics.constraints {
+    match c.name_opt {
+      some(nm) ⇒ { constraint_names = Set.insert(constraint_names, nm) }
+      none     ⇒ ()
+    }
+  }
+  let (cls_name, raw_args0) = match head {
+    AstTerm.Index(base, args, _) ⇒ match store_inst_head_name(base) {
+      some(nm) ⇒ (nm, args)
+      none     ⇒ return Result.Err("invalid class head in instance declaration")
+    }
+    AstTerm.Ident(nm, _) ⇒ (nm, [])
+    AstTerm.Path(ps, _)  ⇒ (ast_str_join(ps, "."), [])
+    _ ⇒ return Result.Err("invalid class head in instance declaration")
+  }
+  var raw_args = raw_args0
+  var expected_sorts : List[StoreInstSort] = []
+  match Map.lookup(env.classes, cls_name) {
+    some(cls_st) ⇒ {
+      ; Exclude trailing bracketed class constraints absorbed into head for 0-param classes
+      if cls_st.binders.length == 0 ∧ raw_args.length > 0 {
+        let all_class_preds = raw_args.all(fun (a : AstTerm) ⇒
+          match a {
+            AstTerm.Index(b, _, _) ⇒ match store_inst_head_name(b) {
+              some(cn) ⇒ Map.contains(env.classes, cn)
+              none     ⇒ false
+            }
+            _ ⇒ match store_inst_head_name(a) {
+              some(cn) ⇒ Map.contains(env.classes, cn)
+              none     ⇒ false
+            }
+          })
+        if all_class_preds {
+          raw_args = []
+        }
+      }
+      let ng_binders = cls_st.binders.filter(fun (b : AstStaticBinder) ⇒ ¬b.is_ghost)
+      let chosen_binders =
+        if raw_args.length == cls_st.binders.length then cls_st.binders
+        else if raw_args.length == ng_binders.length then ng_binders
+        else return Result.Err("instance head arity mismatch for class " ++ cls_name)
+      for cb in chosen_binders {
+        match store_sort_of_binder_ty(cb.ty) {
+          none ⇒ return Result.Err("refinement-typed class parameter on " ++ cls_name)
+          some(cs) ⇒ { expected_sorts = List.push(expected_sorts, cs) }
+        }
+      }
+    }
+    none ⇒ {
+      for _ in 0 .. raw_args.length {
+        expected_sorts = List.push(expected_sorts, StoreInstSort.SortUnknown)
+      }
+    }
+  }
+  var iterms : List[InstanceTerm] = []
+  for i in 0 .. raw_args.length {
+    match store_ast_to_inst_term(env, raw_args[i], pmap, binder_sorts, constraint_names, expected_sorts[i], 64) {
+      none ⇒ return Result.Err("non-normalizable or ill-sorted argument in instance head for " ++ cls_name)
+      some(it) ⇒ { iterms = List.push(iterms, it) }
+    }
+  }
+  match canonical_instance_key(Symbol.ofString(cls_name), iterms) {
+    none ⇒ Result.Err("open or non-reducing computation rejected in instance head for " ++ cls_name)
+    some(ikey) ⇒ Result.Ok(ikey)
+  }
+}
+
+def store_extract_instance_key_opt(
+  env     : StoreInstHeadEnv,
+  head    : AstTerm,
+  statics : AstStaticParams
+) → Option[InstanceKey] {
+  match store_extract_instance_key_checked(env, head, statics) {
+    Result.Ok(k)  ⇒ some(k)
+    Result.Err(_) ⇒ none
+  }
+}
+
+def store_term_to_inst_arg(t : AstTerm, param_map : Map[String, Nat], fuel : Nat) → InstanceArg {
+  let _ = fuel
+  let empty_env = store_empty_inst_head_env()
+  let empty_bs = Map.empty[String, StoreInstSort]
+  let empty_cs = Set.empty[String]
+  match store_ast_to_inst_term(empty_env, t, param_map, empty_bs, empty_cs, StoreInstSort.SortUnknown, 64) {
+    some(it) ⇒ match normalize_instance_arg(it) {
+      some(a) ⇒ a
+      none    ⇒ InstanceArg.Con(Symbol.ofString("_"), [])
+    }
+    none ⇒ InstanceArg.Con(Symbol.ofString("_"), [])
   }
 }
 
 def store_extract_instance_key(head : AstTerm, statics : AstStaticParams) → InstanceKey {
-  var pmap = Map.empty[String, Nat]
-  for i in 0 .. statics.binders.length {
-    pmap = Map.insert(pmap, statics.binders[i].name, i)
-  }
-  match head {
-    AstTerm.Index(base, args, _) ⇒ {
-      let cls = match base {
-        AstTerm.Ident(nm, _) ⇒ nm
-        AstTerm.Path(ps, _)  ⇒ ast_str_join(ps, ".")
-        _                    ⇒ "Class"
-      }
-      let iargs = args.map(fun (a : AstTerm) ⇒ store_term_to_inst_arg(a, pmap, 64))
-      InstanceKey { cls := Symbol.ofString(cls), args := iargs }
-    }
-    AstTerm.Ident(nm, _) ⇒ InstanceKey { cls := Symbol.ofString(nm), args := [] }
-    AstTerm.Path(ps, _)  ⇒ InstanceKey { cls := Symbol.ofString(ast_str_join(ps, ".")), args := [] }
-    _                    ⇒ InstanceKey { cls := Symbol.ofString("Class"), args := [] }
+  match store_extract_instance_key_checked(store_empty_inst_head_env(), head, statics) {
+    Result.Ok(k)  ⇒ k
+    Result.Err(_) ⇒ InstanceKey { cls := Symbol.ofString("Class"), args := [] }
   }
 }
 
@@ -8739,6 +10354,103 @@ enum StoreParsedFileKind {
 type StoreParsedFile {
   file : String
   kind : StoreParsedFileKind
+}
+
+def store_build_inst_head_env(parsed : List[StoreParsedFile]) → StoreInstHeadEnv {
+  var env = store_empty_inst_head_env()
+  for pf in parsed {
+    match pf.kind {
+      StoreParsedFileKind.ParsedAst(af, _) ⇒ {
+        for d in af.decls {
+          match d {
+            AstDecl.ClassDecl(nm, st, _, _) ⇒ {
+              env = { env with classes := Map.insert(env.classes, nm, st) }
+            }
+            AstDecl.TypeDecl(_, _, nm, st, fs, wo, _) ⇒ {
+              env = {
+                env with
+                types      := Map.insert(env.types, nm, (st, fs, wo ≠ none)),
+                known_cons := Set.insert(env.known_cons, nm)
+              }
+            }
+            AstDecl.EnumDecl(nm, st, vs, _) ⇒ {
+              var ec = env.enum_ctors
+              for v in vs {
+                ec = Map.insert(ec, nm ++ "." ++ v.name, nm)
+                ec = Map.insert(ec, v.name, nm)
+              }
+              env = {
+                env with
+                enums      := Map.insert(env.enums, nm, st),
+                enum_ctors := ec,
+                known_cons := Set.insert(env.known_cons, nm)
+              }
+            }
+            AstDecl.DemandDecl(AstDemandKind.DemandType(_, nm, st, fs, _, wo, _), _) ⇒ {
+              env = {
+                env with
+                types      := Map.insert(env.types, nm, (st, fs, wo ≠ none)),
+                known_cons := Set.insert(env.known_cons, nm)
+              }
+            }
+            AstDecl.DemandDecl(AstDemandKind.DemandEnum(nm, st, vs, _, _), _) ⇒ {
+              var ec = env.enum_ctors
+              for v in vs {
+                ec = Map.insert(ec, nm ++ "." ++ v.name, nm)
+                ec = Map.insert(ec, v.name, nm)
+              }
+              env = {
+                env with
+                enums      := Map.insert(env.enums, nm, st),
+                enum_ctors := ec,
+                known_cons := Set.insert(env.known_cons, nm)
+              }
+            }
+            AstDecl.DemandDecl(AstDemandKind.DemandDef(path, _, _, _, _, _, _), _) ⇒ {
+              env = { env with opaque_defs := Set.insert(env.opaque_defs, path) }
+            }
+            AstDecl.DemandDecl(AstDemandKind.DemandFn(_, _, sym, _, _, _, _, _, _, _, _, _, _), _) ⇒ {
+              env = { env with opaque_defs := Set.insert(env.opaque_defs, sym) }
+            }
+            AstDecl.FnDecl(_, _, _, _, sym, _, _, _, _, _, _, _, _, _, _) ⇒ {
+              env = { env with opaque_defs := Set.insert(env.opaque_defs, sym) }
+            }
+            AstDecl.ShellDecl(_, sym, _, _, _, _, _, _, _, _, _) ⇒ {
+              env = { env with opaque_defs := Set.insert(env.opaque_defs, sym) }
+            }
+            AstDecl.DefDecl(_, path, st, ps, ret_ty, _, _, _, _, body, _) ⇒ {
+              env = {
+                env with
+                defs := Map.insert(env.defs, path, StoreInstDefInfo {
+                  statics := st,
+                  params  := ps,
+                  ret_ty  := ret_ty,
+                  body    := body
+                })
+              }
+            }
+            AstDecl.ResourceDecl(nm, _, _, _, _, _, _, _) ⇒ {
+              env = {
+                env with
+                known_cons := Set.insert(env.known_cons, nm),
+                res_places := Set.insert(env.res_places, nm)
+              }
+            }
+            AstDecl.PlaceDecl(nm, _, _, _, _, _, _, _, _, _, _) ⇒ {
+              env = {
+                env with
+                known_cons := Set.insert(env.known_cons, nm),
+                res_places := Set.insert(env.res_places, nm)
+              }
+            }
+            _ ⇒ ()
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  env
 }
 
 def store_parse_tree_files(files : List[(String × String)]) → Result[List[StoreParsedFile], List[Diag]] {
@@ -9269,6 +10981,7 @@ def store_ingest_tree_with_env(
       }
 
       ; Step 5: Assemble presentation records, manifest rows, objects, deps, and tracked instances
+      let inst_head_env = store_build_inst_head_env(parsed)
       var m_decls : List[StoreManifestDecl] = []
       var m_notes : List[StoreManifestNote] = []
       var pres_records : List[PresRecord] = []
@@ -9400,8 +11113,11 @@ def store_ingest_tree_with_env(
                   imported := Symbol.ofString(target_file)
                 })
               }
-              AstDecl.InstanceDecl(_, head, statics, _, _) ⇒ {
-                let ikey = store_extract_instance_key(head, statics)
+              AstDecl.InstanceDecl(_, head, statics, _, sp) ⇒ {
+                let ikey = match store_extract_instance_key_checked(inst_head_env, head, statics) {
+                  Result.Ok(k)    ⇒ k
+                  Result.Err(msg) ⇒ return Result.Err([diag_err(sp, "E_STORE_INST_HEAD", msg)])
+                }
                 let id_n = store_hex_to_nat(hr.id_hash)
                 let ih_n = if ih_str == "" then 0 else store_hex_to_nat(ih_str)
                 let orig_seed = store_sha256_str(
