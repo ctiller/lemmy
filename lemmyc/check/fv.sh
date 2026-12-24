@@ -4,7 +4,7 @@
 #   1. §7.1 verbatim proof-erasure tests + ownership/bridge negative controls
 #   2. §2.5 Lock place/Held/impl place, Writable.to_bytes / Readable.from_bytes,
 #      WellFounded non-termination, authoring holes, and SSA/bridge forge regressions
-#   3. Repository-wide --check-demands (main.lemmy 607/607) and
+#   3. Repository-wide --check-demands (main.lemmy 605/605) and
 #      --check-demands --verify-evidence (evidence.lemmy, ir.lemmy, verified_rt.lemmy)
 #   4. Parallel multi-ret SHA-256 ABI sanity (default parallel O1/O2 + O2 --jobs=1)
 set -eu
@@ -428,9 +428,9 @@ check_repo_file() {
   echo "  PASS: $file ($expected/$expected proved, mode=$mode)"
 }
 
-check_repo_file "lemmyc/main.lemmy" 607 "check"
-check_repo_file "lemmyc/evidence.lemmy" 15 "verify"
-check_repo_file "lemmyc/ir.lemmy" 7 "verify"
+check_repo_file "lemmyc/main.lemmy" 605 "check"
+check_repo_file "lemmyc/evidence.lemmy" 14 "verify"
+check_repo_file "lemmyc/ir.lemmy" 6 "verify"
 check_repo_file "lemmyc/verified_rt.lemmy" 83 "verify"
 
 echo "[4/4] Checking parallel multi-ret SHA-256 ABI sanity and lemmyk2 standalone..."

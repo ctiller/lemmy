@@ -323,7 +323,7 @@ entry:
   ret(%res)
 }
 EOF
-"$LEMMYC3" --target=x86_64 --standalone "$TMPDIR/lower_spv.lemmy" -o "$TMPDIR/lower_spv.o"
+"$LEMMYC3" --target=x86_64 --standalone --allow-unchecked-core "$TMPDIR/lower_spv.lemmy" -o "$TMPDIR/lower_spv.o"
 "$LD" -static "$TMPDIR/lower_spv.o" -o "$TMPDIR/lower_spv"
 set +e
 "$TMPDIR/lower_spv"

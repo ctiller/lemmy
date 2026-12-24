@@ -532,9 +532,10 @@ type ChkArchInfo {
 }
 
 type ChkCtx {
-  ptr_width       : Nat
-  is_gpu          : Bool
-  diags           : List[Diag]
+  ptr_width            : Nat
+  is_gpu               : Bool
+  allow_unchecked_core : Bool
+  diags                : List[Diag]
   obligations     : List[CheckObligation]
   next_obl_id     : Nat
   pre_facts       : List[PreErasureFact]
@@ -581,9 +582,10 @@ type ChkCtx {
 
 def chk_empty_ctx(ptr_width : Nat) → ChkCtx {
   ChkCtx {
-    ptr_width       := ptr_width,
-    is_gpu          := false,
-    diags           := [],
+    ptr_width            := ptr_width,
+    is_gpu               := false,
+    allow_unchecked_core := false,
+    diags                := [],
     obligations     := [],
     next_obl_id     := 0,
     pre_facts       := [],
@@ -4952,6 +4954,7 @@ type ChkFnCheckState {
   callees            : List[String]
   tcb_uses           : List[String]
   block_params       : Map[String, Bool]
+  ghost_vars         : Set[String]
   local_tys          : Map[String, AstTerm]
   ctx_binders        : List[(String × AstTerm)]
   ret_tys            : List[AstTerm]
@@ -5774,6 +5777,118 @@ def chk_lin_has_mmio_reg_live(pst : ChkPathState) → Bool {
   false
 }
 
+def chk_ev_is_warn(ev : AstEvidence) → Bool {
+  match ev {
+    AstEvidence.Warn        ⇒ true
+    AstEvidence.WarnFuzz(_) ⇒ true
+    _                       ⇒ false
+  }
+}
+
+def chk_is_res_pred_head(nm : String) → Bool {
+  nm ∈ [
+    "Readable", "Writable", "GatherReadable", "ScatterWritable",
+    "MemsetWritable", "MemcpySafe", "AtomicSlot", "AtomicValue",
+    "FrameSlot", "SlotAnchor", "Within", "PlainOnly", "Unread",
+    "StructPad", "AcqReceipt", "mmio_reg", "inv", "own", "block", "code"
+  ]
+}
+
+def chk_term_is_reflectable_rec(
+  t          : AstTerm,
+  ghost_vars : Set[String],
+  lin_env    : Map[String, ChkLinEntry],
+  fuel       : Nat
+) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Quant(_, _, _, _)             ⇒ false
+    AstTerm.PointsTo(_, _, _, _, _, _, _) ⇒ false
+    AstTerm.Emp(_)                        ⇒ false
+    AstTerm.PureRes(_, _)                 ⇒ false
+    AstTerm.AtView(_, _, _)               ⇒ false
+    AstTerm.Hole(_)                       ⇒ false
+    AstTerm.Meta(_, _)                    ⇒ false
+    AstTerm.Wild(_)                       ⇒ false
+    AstTerm.Ident(n, _) ⇒ ¬(n ∈ ghost_vars) ∧ ¬Map.contains(lin_env, n) ∧ ¬chk_is_res_pred_head(n)
+    AstTerm.Ssa(n, _)   ⇒ ¬(n ∈ ghost_vars) ∧ ¬Map.contains(lin_env, n)
+    AstTerm.Unary(op, x, _) ⇒ (op ≠ "▷") ∧ chk_term_is_reflectable_rec(x, ghost_vars, lin_env, f1)
+    AstTerm.Binary(op, a, b, _) ⇒
+      (op ≠ "∗" ∧ op ≠ "==∗" ∧ op ≠ "⊢") ∧
+      chk_term_is_reflectable_rec(a, ghost_vars, lin_env, f1) ∧
+      chk_term_is_reflectable_rec(b, ghost_vars, lin_env, f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒
+      chk_term_is_reflectable_rec(c, ghost_vars, lin_env, f1) ∧
+      chk_term_is_reflectable_rec(a, ghost_vars, lin_env, f1) ∧
+      chk_term_is_reflectable_rec(b, ghost_vars, lin_env, f1)
+    AstTerm.Ternary(c, a, b, _) ⇒
+      chk_term_is_reflectable_rec(c, ghost_vars, lin_env, f1) ∧
+      chk_term_is_reflectable_rec(a, ghost_vars, lin_env, f1) ∧
+      chk_term_is_reflectable_rec(b, ghost_vars, lin_env, f1)
+    AstTerm.Call(callee, args, _) ⇒ {
+      let bad_hd = match chk_term_head_name(callee) {
+        some(hd) ⇒ chk_is_res_pred_head(hd)
+        none     ⇒ false
+      }
+      (¬bad_hd) ∧ args.all(fun (a : AstArg) ⇒ chk_term_is_reflectable_rec(a.expr, ghost_vars, lin_env, f1))
+    }
+    AstTerm.Jux(f, a, _) ⇒ {
+      let bad_hd = match chk_term_head_name(f) {
+        some(hd) ⇒ chk_is_res_pred_head(hd)
+        none     ⇒ false
+      }
+      (¬bad_hd) ∧ chk_term_is_reflectable_rec(f, ghost_vars, lin_env, f1) ∧
+      chk_term_is_reflectable_rec(a, ghost_vars, lin_env, f1)
+    }
+    AstTerm.FieldProj(b, _, _) ⇒ chk_term_is_reflectable_rec(b, ghost_vars, lin_env, f1)
+    AstTerm.Tuple(es, _) ⇒ es.all(fun (e : AstTerm) ⇒ chk_term_is_reflectable_rec(e, ghost_vars, lin_env, f1))
+    AstTerm.IntLit(_, _)  ⇒ true
+    AstTerm.BoolLit(_, _) ⇒ true
+    AstTerm.Null(_)       ⇒ true
+    AstTerm.StrLit(_, _)  ⇒ true
+    _ ⇒ false
+  }
+}
+
+def chk_check_no_frame_slot_escape(
+  mut ctx   : ChkCtx,
+  pst       : ChkPathState,
+  lin_args  : List[String],
+  site_desc : String,
+  sp        : Span
+) → Unit {
+  for la in lin_args {
+    match Map.lookup(pst.lin_env, la) {
+      some(le) ⇒ {
+        if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+          chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
+            site_desc ++ " cannot return or escape stack-local FrameSlot/SlotAnchor resource " ++ la)
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  ()
+}
+
+def chk_res_matches_mmio_reg(r : AstTerm, ptr_str : String, ty_str : String) → Bool {
+  for c in chk_res_split_sep(r) {
+    let w = chk_res_unwrap_wrappers(c)
+    let (hd_o, args) = chk_term_head_and_args(w.inner)
+    if hd_o == some("mmio_reg") ∧ args.length ≥ 2 {
+      if chk_term_str(args[0]) == ptr_str ∧ chk_term_str(args[1]) == ty_str {
+        return true
+      }
+    }
+  }
+  false
+}
+
 def chk_record_evidence(mut fst : ChkFnCheckState, ev : AstEvidence) → Unit {
   match ev {
     AstEvidence.Warn        ⇒ fst.has_warn = true
@@ -6393,8 +6508,8 @@ def chk_check_ssa_instr(
       ; Strict TCB primitive boundary check (§3.4)
       if chk_is_tcb_mnemonic(mn) {
         fst.tcb_uses = chk_list_add_uniq(fst.tcb_uses, mn)
-        let mmio_authorized = (mn == "load.io" ∨ mn == "store.io") ∧ chk_lin_has_mmio_reg_live(pst)
-        if ¬fst.is_core ∧ ¬fst.in_tcb_handler ∧ ¬mmio_authorized {
+        let is_io_op = mn == "load.io" ∨ mn == "store.io"
+        if ¬fst.is_core ∧ ¬fst.in_tcb_handler ∧ ¬is_io_op {
           chk_err(mut ctx, sp, "E_TCB_OUTSIDE_HANDLER",
             "TCB primitive '" ++ mn ++ "' is forbidden outside tcb handler declarations")
         }
@@ -6485,7 +6600,12 @@ def chk_check_ssa_instr(
           }
 
           ; §2.4 Ownership, Shape (PlainOnly/AtomicSlot/AtomicValue/Unread/Within), B-receipt & Positional `as`
-          if ¬fst.is_core ∧ tail.evidence ≠ AstEvidence.Warn {
+          if ¬fst.is_core {
+            if chk_ev_is_warn(tail.evidence) {
+              chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+                "runtime check ⚠️ is forbidden on atomic ownership/resource instruction " ++ mn ++ " (§5.4(1))")
+            }
+            let at_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
             if tail.using_res.length == 0 {
               chk_err(mut ctx, sp, "E_ATOMIC_MISSING_USING",
                 mn ++ " requires explicit linear ownership via 'using %r' (§2.4)")
@@ -6500,21 +6620,25 @@ def chk_check_ssa_instr(
 
             var primary_opt : Option[(String × ChkLinEntry)] = none
             var cov_view_opt : Option[AstTerm] = chk_lin_find_acq_receipt_view(pst)
+            var seen_at_u : Set[String] = Set.empty[String]
             for u in tail.using_res {
               let uname = chk_term_str(u)
-              match Map.lookup(pst.lin_env, uname) {
-                none ⇒ {
-                  if chk_str_starts_with(uname, "%") {
-                    chk_err(mut ctx, sp, "E_LIN_UNBOUND", mn ++ " using unknown or consumed linear resource " ++ uname)
+              if uname ∈ seen_at_u {
+                chk_err(mut ctx, sp, "E_LIN_DUP_ARG", mn ++ " passes duplicate using resource " ++ uname)
+              } else {
+                seen_at_u = Set.insert(seen_at_u, uname)
+                match Map.lookup(pst.lin_env, uname) {
+                  none ⇒ {
+                    chk_err(mut ctx, sp, "E_LIN_UNBOUND", mn ++ " using unknown, invalid, or consumed linear resource " ++ uname)
                   }
-                }
-                some(le) ⇒ {
-                  match chk_res_extract_acq_receipt_view(le.res_ty) {
-                    some(vw) ⇒ { cov_view_opt = some(vw) }
-                    none     ⇒ {
-                      match primary_opt {
-                        none ⇒ { primary_opt = some((uname, le)) }
-                        some(_) ⇒ ()
+                  some(le) ⇒ {
+                    match chk_res_extract_acq_receipt_view(le.res_ty) {
+                      some(vw) ⇒ { cov_view_opt = some(vw) }
+                      none     ⇒ {
+                        match primary_opt {
+                          none ⇒ { primary_opt = some((uname, le)) }
+                          some(_) ⇒ ()
+                        }
                       }
                     }
                   }
@@ -6583,7 +6707,7 @@ def chk_check_ssa_instr(
                               some(vc) ⇒ {
                                 let g_b = AstTerm.Binary("⊒", vc, b_t, sp)
                                 let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
-                                  fst.ctx_binders, pst.hyps, g_b, tail.evidence, sp, false, blk_label, instr_idx)
+                                  fst.ctx_binders, pst.hyps, g_b, at_ev, sp, false, blk_label, instr_idx)
                               }
                             }
                           }
@@ -6599,7 +6723,7 @@ def chk_check_ssa_instr(
                                 some(v_old) ⇒ {
                                   let g_b = AstTerm.Binary("⊒", vc, v_old, sp)
                                   let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
-                                    fst.ctx_binders, pst.hyps, g_b, tail.evidence, sp, false, blk_label, instr_idx)
+                                    fst.ctx_binders, pst.hyps, g_b, at_ev, sp, false, blk_label, instr_idx)
                                 }
                                 none ⇒ ()
                               }
@@ -6798,20 +6922,35 @@ def chk_check_ssa_instr(
         if ¬fst.is_core {
           var using_tys : List[AstTerm] = []
           var read_ok = true
+          if chk_ev_is_warn(tail.evidence) {
+            chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+              "runtime check ⚠️ is forbidden on separation-logic Readable obligation for load (§5.4(1))")
+            read_ok = false
+          }
+          if tail.using_res.length == 0 {
+            chk_err(mut ctx, sp, "E_LOAD_MISSING_USING",
+              "load requires explicit linear ownership via 'using %r'")
+            read_ok = false
+          }
+          var seen_lu : Set[String] = Set.empty[String]
           for u in tail.using_res {
             let un = chk_term_str(u)
-            match Map.lookup(pst.lin_env, un) {
-              none ⇒ {
-                if chk_str_starts_with(un, "%") {
-                  chk_err(mut ctx, sp, "E_LIN_UNBOUND", "load using unknown or consumed linear resource " ++ un)
+            if un ∈ seen_lu {
+              chk_err(mut ctx, sp, "E_LIN_DUP_ARG", "load passes duplicate using resource " ++ un)
+              read_ok = false
+            } else {
+              seen_lu = Set.insert(seen_lu, un)
+              match Map.lookup(pst.lin_env, un) {
+                none ⇒ {
+                  chk_err(mut ctx, sp, "E_LIN_UNBOUND", "load using unknown, invalid, or consumed linear resource " ++ un)
                   read_ok = false
                 }
-              }
-              some(le) ⇒ {
-                if ¬chk_check_readable_res(mut ctx, le.res_ty, pnm, lty, align_val, sp) {
-                  read_ok = false
+                some(le) ⇒ {
+                  if ¬chk_check_readable_res(mut ctx, le.res_ty, pnm, lty, align_val, sp) {
+                    read_ok = false
+                  }
+                  using_tys = using_tys ++ [le.res_ty]
                 }
-                using_tys = using_tys ++ [le.res_ty]
               }
             }
           }
@@ -6821,17 +6960,18 @@ def chk_check_ssa_instr(
             some(v) ⇒ v
             none    ⇒ AstTerm.Hole(sp)
           }
-          if tail.evidence ≠ AstEvidence.Warn {
+          let ld_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
+          if read_ok ∨ tail.using_res.length > 0 {
             let g = chk_mk_call("Readable", [res_r, ptr_op, lty, AstTerm.IntLit(ast_nat_to_string(eff_a), sp), v_out], sp)
             let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.ReadableObl,
-              fst.ctx_binders, pst.hyps, g, tail.evidence, sp, false, blk_label, instr_idx)
-            if read_ok {
-              match v_out {
-                AstTerm.Hole(_) ⇒ ()
-                _ ⇒ {
-                  if dsts.length > 0 {
-                    pst.hyps = pst.hyps ++ [AstTerm.Binary("==", AstTerm.Ssa(dsts[0], sp), v_out, sp)]
-                  }
+              fst.ctx_binders, pst.hyps, g, ld_ev, sp, false, blk_label, instr_idx)
+          }
+          if read_ok {
+            match v_out {
+              AstTerm.Hole(_) ⇒ ()
+              _ ⇒ {
+                if dsts.length > 0 {
+                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", AstTerm.Ssa(dsts[0], sp), v_out, sp)]
                 }
               }
             }
@@ -6847,29 +6987,44 @@ def chk_check_ssa_instr(
           var slot_flag = false
           var writable_ok = true
           var using_tys : List[AstTerm] = []
+          if chk_ev_is_warn(tail.evidence) {
+            chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+              "runtime check ⚠️ is forbidden on separation-logic Writable obligation for store (§5.4(1))")
+            writable_ok = false
+          }
+          if tail.using_res.length == 0 {
+            chk_err(mut ctx, sp, "E_STORE_MISSING_USING",
+              "store requires explicit linear ownership via 'using %r'")
+            writable_ok = false
+          }
+          var seen_su : Set[String] = Set.empty[String]
           for u in tail.using_res {
             let un = chk_term_str(u)
-            match Map.lookup(pst.lin_env, un) {
-              none ⇒ {
-                if chk_str_starts_with(un, "%") {
-                  chk_err(mut ctx, sp, "E_LIN_UNBOUND", "store using unknown or consumed linear resource " ++ un)
+            if un ∈ seen_su {
+              chk_err(mut ctx, sp, "E_LIN_DUP_ARG", "store passes duplicate using resource " ++ un)
+              writable_ok = false
+            } else {
+              seen_su = Set.insert(seen_su, un)
+              match Map.lookup(pst.lin_env, un) {
+                none ⇒ {
+                  chk_err(mut ctx, sp, "E_LIN_UNBOUND", "store using unknown, invalid, or consumed linear resource " ++ un)
                   writable_ok = false
                 }
-              }
-              some(le) ⇒ {
-                if le.is_borrowed {
-                  chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
-                    "cannot consume lin borrow resource " ++ un ++ " in store")
-                  writable_ok = false
-                }
-                if ¬chk_check_writable_res(mut ctx, le.res_ty, pnm, sty, align_val, sp) {
-                  writable_ok = false
-                }
-                if le.is_frame_slot { slot_flag = true }
-                using_tys = using_tys ++ [le.res_ty]
-                ; ALWAYS consume non-borrowed `using` resource on store so stale value cannot survive without `as`!
-                if ¬le.is_borrowed {
-                  chk_lin_remove(mut pst, un)
+                some(le) ⇒ {
+                  if le.is_borrowed {
+                    chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
+                      "cannot consume lin borrow resource " ++ un ++ " in store")
+                    writable_ok = false
+                  }
+                  if ¬chk_check_writable_res(mut ctx, le.res_ty, pnm, sty, align_val, sp) {
+                    writable_ok = false
+                  }
+                  if le.is_frame_slot { slot_flag = true }
+                  using_tys = using_tys ++ [le.res_ty]
+                  ; ALWAYS consume non-borrowed `using` resource on store so stale value cannot survive without `as`!
+                  if ¬le.is_borrowed {
+                    chk_lin_remove(mut pst, un)
+                  }
                 }
               }
             }
@@ -6887,19 +7042,188 @@ def chk_check_ssa_instr(
             chk_err(mut ctx, sp, "E_LIN_LEAK",
               "store consumed non-Affine resource without binding post-state via 'as %out'")
           }
-          if tail.evidence ≠ AstEvidence.Warn {
+          let st_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
+          if writable_ok ∨ tail.using_res.length > 0 {
             let g = chk_mk_call("Writable", [res_r, ptr_op, sty, AstTerm.IntLit(ast_nat_to_string(eff_a), sp), val_op, r_post], sp)
             let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.WritableObl,
-              fst.ctx_binders, pst.hyps, g, tail.evidence, sp, false, blk_label, instr_idx)
-            if writable_ok ∧ post_hyps.length > 0 {
-              pst.hyps = pst.hyps ++ post_hyps
+              fst.ctx_binders, pst.hyps, g, st_ev, sp, false, blk_label, instr_idx)
+          }
+          if writable_ok ∧ post_hyps.length > 0 {
+            pst.hyps = pst.hyps ++ post_hyps
+          }
+        }
+      }
+      if (mn == "load.mask" ∨ mn == "gather") ∧ ¬fst.is_core {
+        let lty = if tys.length > 0 then tys[0] else AstTerm.Ident("i8", sp)
+        let ptr_op = if ops.length > 0 then ops[0] else AstTerm.Ssa("%p", sp)
+        if chk_ev_is_warn(tail.evidence) {
+          chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+            "runtime check ⚠️ is forbidden on separation-logic obligation for " ++ mn ++ " (§5.4(1))")
+        }
+        if tail.using_res.length == 0 {
+          chk_err(mut ctx, sp, "E_LOAD_MISSING_USING",
+            mn ++ " requires explicit linear ownership via 'using %r'")
+        }
+        var using_tys : List[AstTerm] = []
+        var seen_mu : Set[String] = Set.empty[String]
+        for u in tail.using_res {
+          let un = chk_term_str(u)
+          if un ∈ seen_mu {
+            chk_err(mut ctx, sp, "E_LIN_DUP_ARG", mn ++ " passes duplicate using resource " ++ un)
+          } else {
+            seen_mu = Set.insert(seen_mu, un)
+            match Map.lookup(pst.lin_env, un) {
+              none ⇒ chk_err(mut ctx, sp, "E_LIN_UNBOUND", mn ++ " using unknown, invalid, or consumed linear resource " ++ un)
+              some(le) ⇒ { using_tys = using_tys ++ [le.res_ty] }
             }
           }
         }
+        let res_r = chk_mk_sep(using_tys, sp)
+        let eff_a = if align_val > 0 then align_val else (match chk_compute_layout(mut ctx, lty, [], sp) { some(ly) ⇒ ly.align, none ⇒ 1 })
+        let pred_nm = if mn == "gather" then "GatherReadable" else "Readable"
+        let g = chk_mk_call(pred_nm, [res_r, ptr_op, lty, AstTerm.IntLit(ast_nat_to_string(eff_a), sp), AstTerm.Hole(sp)], sp)
+        let m_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
+        let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.ReadableObl,
+          fst.ctx_binders, pst.hyps, g, m_ev, sp, false, blk_label, instr_idx)
+      }
+      if (mn == "store.mask" ∨ mn == "scatter") ∧ ¬fst.is_core {
+        let sty = if tys.length > 0 then tys[0] else AstTerm.Ident("i8", sp)
+        let val_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
+        let ptr_op = if ops.length > 1 then ops[1] else AstTerm.Ssa("%p", sp)
+        if chk_ev_is_warn(tail.evidence) {
+          chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+            "runtime check ⚠️ is forbidden on separation-logic obligation for " ++ mn ++ " (§5.4(1))")
+        }
+        if tail.using_res.length == 0 {
+          chk_err(mut ctx, sp, "E_STORE_MISSING_USING",
+            mn ++ " requires explicit linear ownership via 'using %r'")
+        }
+        var using_tys : List[AstTerm] = []
+        var slot_flag = false
+        var seen_smu : Set[String] = Set.empty[String]
+        for u in tail.using_res {
+          let un = chk_term_str(u)
+          if un ∈ seen_smu {
+            chk_err(mut ctx, sp, "E_LIN_DUP_ARG", mn ++ " passes duplicate using resource " ++ un)
+          } else {
+            seen_smu = Set.insert(seen_smu, un)
+            match Map.lookup(pst.lin_env, un) {
+              none ⇒ chk_err(mut ctx, sp, "E_LIN_UNBOUND", mn ++ " using unknown, invalid, or consumed linear resource " ++ un)
+              some(le) ⇒ {
+                if le.is_borrowed {
+                  chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot consume lin borrow resource " ++ un ++ " in " ++ mn)
+                } else {
+                  chk_lin_remove(mut pst, un)
+                }
+                if le.is_frame_slot { slot_flag = true }
+                using_tys = using_tys ++ [le.res_ty]
+              }
+            }
+          }
+        }
+        let res_r = chk_mk_sep(using_tys, sp)
+        let eff_a = if align_val > 0 then align_val else (match chk_compute_layout(mut ctx, sty, [], sp) { some(ly) ⇒ ly.align, none ⇒ 1 })
+        let (r_post, _) = chk_res_compute_post_store_type(mut ctx, res_r, ptr_op, sty, val_op, eff_a, chk_all_prop_hyps(fst, pst), sp)
+        for ai in 0 .. tail.as_names.length {
+          let nr = if ai == 0 then r_post else AstTerm.Emp(sp)
+          chk_lin_put(mut pst, tail.as_names[ai], ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := slot_flag, span := sp })
+        }
+        if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬slot_flag ∧ ¬chk_res_is_affine(ctx, r_post) {
+          chk_err(mut ctx, sp, "E_LIN_LEAK", mn ++ " consumed non-Affine resource without binding post-state via 'as %out'")
+        }
+        let pred_nm = if mn == "scatter" then "ScatterWritable" else "Writable"
+        let g = chk_mk_call(pred_nm, [res_r, ptr_op, sty, AstTerm.IntLit(ast_nat_to_string(eff_a), sp), val_op, r_post], sp)
+        let m_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
+        let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.WritableObl,
+          fst.ctx_binders, pst.hyps, g, m_ev, sp, false, blk_label, instr_idx)
+      }
+      if (mn == "memset" ∨ mn == "memcpy") ∧ ¬fst.is_core {
+        if chk_ev_is_warn(tail.evidence) {
+          chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+            "runtime check ⚠️ is forbidden on separation-logic obligation for " ++ mn ++ " (§5.4(1))")
+        }
+        let need_u : Nat = if mn == "memcpy" then 2 else 1
+        if tail.using_res.length < need_u {
+          chk_err(mut ctx, sp, "E_STORE_MISSING_USING",
+            mn ++ " requires explicit linear ownership via 'using ...' (§1.4.3)")
+        }
+        var using_tys : List[AstTerm] = []
+        var slot_flag = false
+        var seen_bu : Set[String] = Set.empty[String]
+        for ui in 0 .. tail.using_res.length {
+          let un = chk_term_str(tail.using_res[ui])
+          if un ∈ seen_bu {
+            chk_err(mut ctx, sp, "E_LIN_DUP_ARG", mn ++ " passes duplicate using resource " ++ un)
+          } else {
+            seen_bu = Set.insert(seen_bu, un)
+            match Map.lookup(pst.lin_env, un) {
+              none ⇒ chk_err(mut ctx, sp, "E_LIN_UNBOUND", mn ++ " using unknown, invalid, or consumed linear resource " ++ un)
+              some(le) ⇒ {
+                if ui == 0 ∧ le.is_borrowed {
+                  chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot consume lin borrow destination resource " ++ un ++ " in " ++ mn)
+                }
+                if ui == 0 ∧ ¬le.is_borrowed {
+                  chk_lin_remove(mut pst, un)
+                  if le.is_frame_slot { slot_flag = true }
+                }
+                using_tys = using_tys ++ [le.res_ty]
+              }
+            }
+          }
+        }
+        let res_r = chk_mk_sep(using_tys, sp)
+        let dst_op = if ops.length > 0 then ops[0] else AstTerm.Ssa("%dst", sp)
+        let op1 = if ops.length > 1 then ops[1] else AstTerm.IntLit("0", sp)
+        let n_op = if ops.length > 2 then ops[2] else AstTerm.IntLit("0", sp)
+        let r_post = AstTerm.PointsTo(AstPointsToKind.Plain, dst_op, [], AstTerm.Ident("i8", sp), AstTerm.Hole(sp), true, sp)
+        for ai in 0 .. tail.as_names.length {
+          let nr = if ai == 0 then r_post else AstTerm.Emp(sp)
+          chk_lin_put(mut pst, tail.as_names[ai], ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := slot_flag, span := sp })
+        }
+        let pred_nm = if mn == "memcpy" then "MemcpySafe" else "MemsetWritable"
+        let g = chk_mk_call(pred_nm, [res_r, dst_op, op1, n_op, r_post], sp)
+        let b_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
+        let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.WritableObl,
+          fst.ctx_binders, pst.hyps, g, b_ev, sp, false, blk_label, instr_idx)
       }
       if mn == "load.io" ∨ mn == "store.io" {
         if tys.length > 0 ∧ ¬chk_is_io_scalar(tys[0]) {
           chk_err(mut ctx, sp, "E_IO_TYPE", "load.io/store.io requires non-fnptr non-i1 scalar type")
+        }
+        if ¬fst.is_core {
+          if chk_ev_is_warn(tail.evidence) {
+            chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+              "runtime check ⚠️ is forbidden on MMIO instruction " ++ mn ++ " (§5.4(1))")
+          }
+          if ¬fst.in_tcb_handler {
+            if tail.using_res.length == 0 {
+              chk_err(mut ctx, sp, "E_TCB_OUTSIDE_HANDLER",
+                "TCB primitive '" ++ mn ++ "' outside tcb handler requires explicit 'using %m' matching mmio_reg ptr T")
+            } else {
+              let io_ty = if tys.length > 0 then tys[0] else AstTerm.Ident("i32", sp)
+              let io_ptr =
+                if mn == "store.io" then (if ops.length > 1 then ops[1] else AstTerm.Ssa("%p", sp))
+                else (if ops.length > 0 then ops[0] else AstTerm.Ssa("%p", sp))
+              let io_p_str = chk_term_str(io_ptr)
+              let io_t_str = chk_term_str(io_ty)
+              var matched_mmio = false
+              for u in tail.using_res {
+                let un = chk_term_str(u)
+                match Map.lookup(pst.lin_env, un) {
+                  none ⇒ chk_err(mut ctx, sp, "E_LIN_UNBOUND", mn ++ " using unknown, invalid, or consumed linear resource " ++ un)
+                  some(le) ⇒ {
+                    if chk_res_matches_mmio_reg(le.res_ty, io_p_str, io_t_str) {
+                      matched_mmio = true
+                    }
+                  }
+                }
+              }
+              if ¬matched_mmio {
+                chk_err(mut ctx, sp, "E_IO_MMIO_MISMATCH",
+                  mn ++ " requires live mmio_reg " ++ io_p_str ++ " " ++ io_t_str ++ " in 'using' clause")
+              }
+            }
+          }
         }
       }
       ; Bitcast check (§1.4.2 & §7.3 NonNanBitcastObl)
@@ -6921,10 +7245,15 @@ def chk_check_ssa_instr(
           }
         }
         if chk_contains_float_leaf(ctx, src_ty, []) ∧ chk_term_str(src_ty) ≠ chk_term_str(dst_ty) {
+          if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) {
+            chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+              "runtime check ⚠️ is not supported for non-NaN bitcast (no runtime NaN trap guard)")
+          }
           let src_op = if ops.length > 0 then ops[0] else AstTerm.Ident("x", sp)
           let g = AstTerm.Unary("¬", AstTerm.Call(AstTerm.Ident("is_nan", sp), [AstArg { is_mut := false, expr := src_op, span := sp }], sp), sp)
+          let bc_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
           let oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.NonNanBitcastObl,
-            fst.ctx_binders, pst.hyps, g, tail.evidence, sp, false, blk_label, instr_idx)
+            fst.ctx_binders, pst.hyps, g, bc_ev, sp, false, blk_label, instr_idx)
           chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.NonNan(chk_term_str(src_op)), oid, sp)
         }
       }
@@ -7087,7 +7416,11 @@ def chk_check_ssa_instr(
       }
       ; Real mathematical propositions for overflow / division / shift / fp-to-int + PreFactKind.Exact
       if (mn ∈ ["add", "sub", "mul", "add.nuw", "sub.nuw", "mul.nuw", "add.nsw", "sub.nsw", "mul.nsw"]) ∧ (is_nuw ∨ is_nsw) {
-        if tail.evidence ≠ AstEvidence.Warn {
+        if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) {
+          chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+            "runtime check ⚠️ is not supported for " ++ mn ++ " overflow (no runtime overflow trap guard; prove or use wrapping op)")
+        }
+        if ¬chk_ev_is_warn(tail.evidence) {
           let bw = if tys.length > 0 then (match chk_scalar_bits(ctx.ptr_width, chk_term_str(tys[0])) { some(b) ⇒ b, none ⇒ 64 }) else 64
           let a_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
           let b_op = if ops.length > 1 then ops[1] else AstTerm.IntLit("0", sp)
@@ -7166,7 +7499,12 @@ def chk_check_ssa_instr(
         }
       }
       if mn ∈ ["udiv", "udiv.exact", "urem", "sdiv", "sdiv.exact", "srem"] {
-        if tail.evidence ≠ AstEvidence.Warn {
+        let is_signed_div_top = mn ∈ ["sdiv", "sdiv.exact", "srem"]
+        if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) ∧ (is_signed_div_top ∨ is_exact) {
+          chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+            "runtime check ⚠️ is not supported for " ++ mn ++ " (missing runtime INT_MIN/-1 or exact-remainder trap guard)")
+        }
+        if tail.evidence ≠ AstEvidence.Warn ∨ is_signed_div_top ∨ is_exact {
           let bw = if tys.length > 0 then (match chk_scalar_bits(ctx.ptr_width, chk_term_str(tys[0])) { some(b) ⇒ b, none ⇒ 64 }) else 64
           let a_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
           let b_op = if ops.length > 1 then ops[1] else AstTerm.IntLit("1", sp)
@@ -7201,7 +7539,11 @@ def chk_check_ssa_instr(
         }
       }
       if mn ∈ ["shl", "lshr", "lshr.exact", "ashr", "ashr.exact"] {
-        if tail.evidence ≠ AstEvidence.Warn {
+        if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) ∧ is_exact {
+          chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+            "runtime check ⚠️ is not supported for " ++ mn ++ " (missing runtime exact-shift trap guard)")
+        }
+        if tail.evidence ≠ AstEvidence.Warn ∨ is_exact {
           let a_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
           let sh_op = if ops.length > 1 then ops[1] else AstTerm.IntLit("0", sp)
           let bw = if tys.length > 0 then (match chk_scalar_bits(ctx.ptr_width, chk_term_str(tys[0])) { some(b) ⇒ b, none ⇒ 64 }) else 64
@@ -7248,7 +7590,11 @@ def chk_check_ssa_instr(
         }
       }
       if mn ∈ ["fhw.fptoui", "fhw.fptosi"] {
-        if tail.evidence ≠ AstEvidence.Warn {
+        if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) {
+          chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+            "runtime check ⚠️ is not supported for " ++ mn ++ " (missing runtime float-range trap guard)")
+        }
+        if ¬chk_ev_is_warn(tail.evidence) {
           let x_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
           let dst_ty = if tys.length ≥ 2 then tys[1] else if tys.length == 1 then tys[0] else AstTerm.Ident("i64", sp)
           let bw = match chk_scalar_bits(ctx.ptr_width, chk_term_str(dst_ty)) { some(b) ⇒ b, none ⇒ 64 }
@@ -7268,6 +7614,10 @@ def chk_check_ssa_instr(
         }
       }
       ; Vector lane bounds for extractelement / insertelement: u(idx) < K (§1.4.2)
+      if (mn == "extractelement" ∨ mn == "insertelement") ∧ ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) {
+        chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+          "runtime check ⚠️ is not supported for " ++ mn ++ " (missing runtime lane-bounds trap guard)")
+      }
       if (mn == "extractelement" ∨ mn == "insertelement") ∧ tail.evidence ≠ AstEvidence.Warn ∧ tys.length > 0 {
         let idx_pos = if mn == "extractelement" then 1 else 2
         if ops.length > idx_pos {
@@ -7555,7 +7905,6 @@ def chk_check_ssa_instr(
           }
         }
       }
-      let emit_call_obls = tail.evidence ≠ AstEvidence.Warn
       let arg_exprs = args.map(fun (a : AstArg) ⇒ a.expr)
       let has_contract = (match csig_opt { some(_) ⇒ true, none ⇒ false }) ∨ (match df_opt { some(_) ⇒ true, none ⇒ false })
       if has_contract {
@@ -7578,6 +7927,15 @@ def chk_check_ssa_instr(
             }, [], [], false)
           }
         }
+        let has_req_or_gl =
+          c_gl.lin_params.length > 0 ∨ c_gl.ghost_params.length > 0 ∨
+          (match c_clauses.req_opt { some(_) ⇒ true, none ⇒ false })
+        if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) ∧ has_req_or_gl {
+          chk_err(mut ctx, sp, "E_WARN_FORBIDDEN",
+            "runtime check ⚠️ is forbidden on call to " ++ callee ++ " carrying linear/ghost parameters or requires precondition")
+        }
+        let call_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
+        let emit_call_obls = true
         var call_subs : Map[String, AstTerm] = Map.empty[String, AstTerm]
         var call_fv : Set[String] = Set.empty[String]
         var call_ok = true
@@ -7588,7 +7946,7 @@ def chk_check_ssa_instr(
             ¬c_is_core, c_pnames, c_ptys, arg_exprs,
             c_gl, ghost_args, lin_borrow, lin_args,
             "E_LIN_ARG_ARITY", true, emit_call_obls,
-            CheckObligationKind.RequiresObl, tail.evidence,
+            CheckObligationKind.RequiresObl, call_ev,
             blk_label, instr_idx, sp
           )
           call_subs = cs
@@ -7601,7 +7959,7 @@ def chk_check_ssa_instr(
               let sub_req = chk_subst_term_ca(req_t, call_subs, call_fv, 128)
               if ¬chk_hyps_contain_exact(ctx, fst, pst, sub_req) {
                 let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.RequiresObl,
-                  fst.ctx_binders, pst.hyps, sub_req, tail.evidence, sp, false, blk_label, instr_idx)
+                  fst.ctx_binders, pst.hyps, sub_req, call_ev, sp, false, blk_label, instr_idx)
               }
             }
           }
@@ -7644,6 +8002,7 @@ def chk_check_ssa_instr(
               let gnm = "_ret_g_" ++ ast_nat_to_string(gid)
               fst.ctx_binders = fst.ctx_binders ++ [(gnm, sub_rgp_ty)]
               fst.local_tys = Map.insert(fst.local_tys, gnm, sub_rgp_ty)
+              fst.ghost_vars = Set.insert(fst.ghost_vars, gnm)
               ret_subs = Map.insert(ret_subs, rgp.name, AstTerm.Ident(gnm, sp))
               ret_fv = Set.insert(ret_fv, gnm)
             }
@@ -7688,6 +8047,9 @@ def chk_check_ssa_instr(
                   if le.is_borrowed {
                     chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
                       "cannot pass lin borrow resource " ++ la ++ " as consumed linear argument")
+                  } else if (¬Map.contains(ctx.externs, callee)) ∧ (chk_is_cap_method_call(ctx, callee) == none) ∧ (¬chk_res_is_affine(ctx, le.res_ty)) {
+                    chk_err(mut ctx, sp, "E_CALL_UNKNOWN_LIN",
+                      "call to unknown function " ++ callee ++ " cannot consume non-Affine linear resource " ++ la)
                   }
                   chk_lin_remove(mut pst, la)
                 }
@@ -7737,9 +8099,28 @@ def chk_check_ssa_instr(
             }
           }
         }
+        var fnptr_sig_ok = false
+        match fn_op {
+          AstTerm.Ssa(fnm, _) ⇒ {
+            match Map.lookup(fst.local_tys, fnm) {
+              some(AstTerm.FnPtrType(fc, fptys, frtys, _)) ⇒ {
+                if fc == is_c ∧ fptys.map(chk_term_str) == ptys.map(chk_term_str) ∧ frtys.map(chk_term_str) == rtys.map(chk_term_str) {
+                  fnptr_sig_ok = true
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+          _ ⇒ ()
+        }
+        if ¬fnptr_sig_ok {
+          let sig_ty = AstTerm.FnPtrType(is_c, ptys, rtys, sp)
+          let g_fp = chk_mk_call("code", [fn_op, sig_ty], sp)
+          let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
+            fst.ctx_binders, pst.hyps, g_fp, tail.evidence, sp, false, blk_label, instr_idx)
+        }
       }
       let _ = dsts
-      let _ = fn_op
     }
     AstSsaInstr.ArchOp(_, arch_path, ptys, rty, _, tail, sp) ⇒ {
       chk_record_evidence(mut fst, tail.evidence)
@@ -7770,7 +8151,11 @@ def chk_check_ssa_instr(
       if chk_eval_uses_float(expr) ∧ ¬fst.row_open ∧ ¬("Float" ∈ fst.caps) {
         chk_err(mut ctx, sp, "E_CAP_MISSING", "floating-point eval operator requires Float capability in row")
       }
-      if tail.evidence ≠ AstEvidence.Warn {
+      if ¬fst.is_core ∧ chk_ev_is_warn(tail.evidence) {
+        chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+          "runtime check ⚠️ is not supported on eval instruction (no runtime trap guard)")
+      }
+      if ¬chk_ev_is_warn(tail.evidence) {
         chk_eval_emit_obls(mut ctx, fst, pst, expr, tail.evidence, blk_label, instr_idx, sp)
       }
     }
@@ -7782,10 +8167,8 @@ def chk_check_ssa_instr(
         for nm in ins_s {
           match Map.lookup(pst.lin_env, nm) {
             none ⇒ {
-              if chk_str_starts_with(nm, "%") {
-                chk_err(mut ctx, sp, "E_LIN_UNBOUND", "shift consumes unknown or already-moved resource " ++ nm)
-                in_ok = false
-              }
+              chk_err(mut ctx, sp, "E_LIN_UNBOUND", "shift consumes unknown, invalid, or already-moved resource " ++ nm)
+              in_ok = false
             }
             some(le) ⇒ {
               if le.is_borrowed {
@@ -8180,6 +8563,7 @@ def chk_check_ssa_instr(
                         pst.hyps = pst.hyps ++ [sub_qty]
                       } else {
                         chk_fst_bind_ssa(mut fst, bnm, sub_qty)
+                        fst.ghost_vars = Set.insert(fst.ghost_vars, bnm)
                       }
                       u_ltys = Map.insert(u_ltys, qnm, qty)
                     }
@@ -8208,11 +8592,15 @@ def chk_check_ssa_instr(
             }
             let final_res = if res_only.length > 0 then chk_mk_sep(res_only, sp) else AstTerm.Emp(sp)
             chk_lin_remove(mut pst, src)
-            if binders.length > 0 {
+            if binders.length == 0 {
+              chk_err(mut ctx, sp, "E_UNPACK_ARITY", "unpack must bind at least one linear resource name")
+            } else {
               let last_b = binders[binders.length - 1]
               if chk_str_starts_with(last_b, "%") {
                 chk_lin_put(mut pst, last_b, ChkLinEntry { res_ty := final_res, is_borrowed := false, is_frame_slot := le.is_frame_slot, span := sp })
                 pst.hyps = pst.hyps ++ chk_extract_res_pure_facts(mut ctx, final_res, chk_all_prop_hyps(fst, pst), sp)
+              } else {
+                chk_err(mut ctx, sp, "E_UNPACK_BINDER", "unpack output resource binder '" ++ last_b ++ "' must be an SSA name starting with '%'")
               }
             }
           }
@@ -8221,15 +8609,39 @@ def chk_check_ssa_instr(
     }
     AstSsaInstr.Pack(vals, dst, ty_opt, sp) ⇒ {
       if ¬fst.is_core {
+        var in_res_tys : List[AstTerm] = []
+        var wit_vals : List[AstTerm] = []
+        var seen_pk : Set[String] = Set.empty[String]
+        var pk_ok = true
         for v in vals {
           chk_check_block_param_escape_in_term(mut ctx, fst, v, sp)
           match v {
             AstTerm.Ssa(nm, _) ⇒ {
-              if Map.contains(pst.lin_env, nm) {
-                chk_lin_remove(mut pst, nm)
+              if nm ∈ seen_pk {
+                chk_err(mut ctx, sp, "E_LIN_DUP_ARG", "pack passes duplicate linear resource " ++ nm)
+                pk_ok = false
+              } else {
+                match Map.lookup(pst.lin_env, nm) {
+                  some(le) ⇒ {
+                    seen_pk = Set.insert(seen_pk, nm)
+                    if le.is_borrowed {
+                      chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot pack lin borrow resource " ++ nm)
+                      pk_ok = false
+                    }
+                    if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+                      chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "cannot pack stack-local FrameSlot/SlotAnchor resource " ++ nm)
+                      pk_ok = false
+                    }
+                    in_res_tys = in_res_tys ++ [le.res_ty]
+                    if ¬le.is_borrowed {
+                      chk_lin_remove(mut pst, nm)
+                    }
+                  }
+                  none ⇒ { wit_vals = wit_vals ++ [v] }
+                }
               }
             }
-            _ ⇒ ()
+            _ ⇒ { wit_vals = wit_vals ++ [v] }
           }
         }
         let packed_ty = match ty_opt {
@@ -8244,6 +8656,37 @@ def chk_check_ssa_instr(
               AstTerm.Emp(sp)
             }
           }
+        }
+        let lhs_res = chk_mk_sep(in_res_tys, sp)
+        var rhs_check = packed_ty
+        match packed_ty {
+          AstTerm.Quant(false, qbs, body, _) ⇒ {
+            var qnames : List[String] = []
+            for qb in qbs {
+              match qb {
+                AstQuantBinder.Typed(qnm, _, _) ⇒ { qnames = qnames ++ [qnm] }
+                AstQuantBinder.Group(qps, _) ⇒ {
+                  for qp in qps { qnames = qnames ++ [qp.name] }
+                }
+                AstQuantBinder.Mem(_, _, _) ⇒ ()
+              }
+            }
+            if qnames.length > 0 ∧ qnames.length == wit_vals.length {
+              var psubs : Map[String, AstTerm] = Map.empty[String, AstTerm]
+              var pfv : Set[String] = Set.empty[String]
+              for qi in 0 .. qnames.length {
+                psubs = Map.insert(psubs, qnames[qi], wit_vals[qi])
+                chk_collect_free_names_rec(wit_vals[qi], Set.empty[String], mut pfv, 64)
+              }
+              rhs_check = chk_subst_term_ca(body, psubs, pfv, 128)
+            }
+          }
+          _ ⇒ ()
+        }
+        if pk_ok ∧ ¬chk_res_struct_eq(lhs_res, rhs_check, 64) {
+          let g_pk = AstTerm.Binary("⊢", lhs_res, rhs_check, sp)
+          let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
+            fst.ctx_binders, pst.hyps, g_pk, AstEvidence.Auto, sp, false, blk_label, instr_idx)
         }
         chk_lin_put(mut pst, dst, ChkLinEntry { res_ty := packed_ty, is_borrowed := false, is_frame_slot := false, span := sp })
       }
@@ -8310,6 +8753,9 @@ def chk_check_ssa_instr(
             if le.is_borrowed {
               chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot consume lin borrow resource " ++ src ++ " in inv.alloc")
             }
+            if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+              chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "cannot place stack-local FrameSlot/SlotAnchor resource " ++ src ++ " into invariant")
+            }
             if ¬chk_res_is_objective(ctx, le.res_ty) {
               chk_err(mut ctx, sp, "E_INV_NOT_OBJECTIVE",
                 "inv.alloc requires Objective resource; " ++ chk_term_str(le.res_ty) ++ " is Subjective")
@@ -8355,6 +8801,9 @@ def chk_check_exit_lin_state(
         some(le) ⇒ {
           if le.is_borrowed {
             chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot return lin borrow resource " ++ la ++ " as owned")
+          }
+          if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+            chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "exit cannot return stack-local FrameSlot/SlotAnchor resource " ++ la)
           }
           chk_lin_remove(mut pst, la)
         }
@@ -8486,6 +8935,7 @@ def chk_check_ssa_term(
       var ret_subs : Map[String, AstTerm] = Map.empty[String, AstTerm]
       var ret_fv : Set[String] = Set.empty[String]
       if ¬fst.is_core {
+        chk_check_no_frame_slot_escape(mut ctx, pst, lin_args, "ret", sp)
         if lin_borrow ∧ lin_args.length > 0 {
           chk_err(mut ctx, sp, "E_LIN_RET_BORROW", "ret cannot return linear resources as 'lin borrow'")
         }
@@ -8578,6 +9028,7 @@ def chk_check_ssa_term(
       }
       var rem_lin = lin_args
       if ¬fst.is_core {
+        chk_check_no_frame_slot_escape(mut ctx, pst, lin_args, "become " ++ callee, sp)
         let has_b_contract = (match b_csig_opt { some(_) ⇒ true, none ⇒ false }) ∨ (match b_df_opt { some(_) ⇒ true, none ⇒ false })
         if has_b_contract {
           let (bpn, bpt, bgl, brgl, bcl, brnames, brtys) = match b_csig_opt {
@@ -8808,7 +9259,13 @@ def chk_check_ssa_term(
     AstSsaTerm.Trap(_) ⇒ {
       fst.has_trap = true
     }
-    AstSsaTerm.Unreachable(_) ⇒ ()
+    AstSsaTerm.Unreachable(sp) ⇒ {
+      if ¬fst.is_core {
+        let g_false = AstTerm.Binary("==", AstTerm.IntLit("0", sp), AstTerm.IntLit("1", sp), sp)
+        let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
+          fst.ctx_binders, pst.hyps, g_false, AstEvidence.Auto, sp, false, blk_label, instr_idx)
+      }
+    }
   }
   ()
 }
@@ -8897,12 +9354,26 @@ def chk_check_ssa_stmt_rec(
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, bs, blk_label, sub_i, f1)
         sub_i += 1
       }
-      ; Verify close_ssa is live and consume it
-      if ¬Map.contains(pst.lin_env, close_ssa) {
-        chk_err(mut ctx, sp, "E_OPEN_CLOSE_MISSING",
-          "close " ++ close_ssa ++ " references missing or already-consumed invariant resource")
-      } else {
-        chk_lin_remove(mut pst, close_ssa)
+      ; Verify close_ssa is live, non-borrowed, entails inv_body, and consume it
+      match Map.lookup(pst.lin_env, close_ssa) {
+        none ⇒ {
+          chk_err(mut ctx, sp, "E_OPEN_CLOSE_MISSING",
+            "close " ++ close_ssa ++ " references missing or already-consumed invariant resource")
+        }
+        some(ce) ⇒ {
+          if ce.is_borrowed {
+            chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
+              "cannot close invariant with lin borrow resource " ++ close_ssa)
+          }
+          if ¬fst.is_core ∧ ¬chk_res_struct_eq(ce.res_ty, inv_body, 64) {
+            let g_cl = AstTerm.Binary("⊢", ce.res_ty, inv_body, sp)
+            let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
+              fst.ctx_binders, pst.hyps, g_cl, AstEvidence.Auto, sp, false, blk_label, instr_idx)
+          }
+          if ¬ce.is_borrowed {
+            chk_lin_remove(mut pst, close_ssa)
+          }
+        }
       }
       pst.mask = saved_mask
       pst.in_open = saved_in_open
@@ -8921,10 +9392,17 @@ def chk_check_ssa_stmt_rec(
           "duplicate commit: place operation already transitioned Uncommitted -> Committed")
       }
       for g in give_ssas {
-        if Map.contains(pst.lin_env, g) {
-          chk_lin_remove(mut pst, g)
-        } else if chk_str_starts_with(g, "%") {
-          chk_err(mut ctx, sp, "E_LIN_UNBOUND", "commit give resource " ++ g ++ " is not live")
+        match Map.lookup(pst.lin_env, g) {
+          some(ge) ⇒ {
+            if ge.is_borrowed {
+              chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "commit give cannot consume lin borrow resource " ++ g)
+            } else {
+              chk_lin_remove(mut pst, g)
+            }
+          }
+          none ⇒ {
+            chk_err(mut ctx, sp, "E_LIN_UNBOUND", "commit give resource " ++ g ++ " is not live")
+          }
         }
       }
       for tk in take_ssas {
@@ -8964,10 +9442,17 @@ def chk_check_ssa_stmt_rec(
       }
       ; Consume lin_in
       for li in lin_in {
-        if Map.contains(pst.lin_env, li) {
-          chk_lin_remove(mut pst, li)
-        } else if chk_str_starts_with(li, "%") {
-          chk_err(mut ctx, sp, "E_LIN_UNBOUND", "with lin input " ++ li ++ " is not live")
+        match Map.lookup(pst.lin_env, li) {
+          some(le) ⇒ {
+            if le.is_borrowed {
+              chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "with lin input cannot consume lin borrow resource " ++ li)
+            } else {
+              chk_lin_remove(mut pst, li)
+            }
+          }
+          none ⇒ {
+            chk_err(mut ctx, sp, "E_LIN_UNBOUND", "with lin input " ++ li ++ " is not live")
+          }
         }
       }
       ; 3-edge linear soundness: check if outer ctl unwind is possible with non-Affine live resources or non-Affine inv
@@ -9056,6 +9541,24 @@ def chk_check_ssa_stmt_rec(
         _ ⇒ ()
       }
       var assert_oid : Nat = 0
+      if ¬fst.is_core ∧ chk_ev_is_warn(ev) {
+        if ¬chk_term_is_reflectable_rec(prop, fst.ghost_vars, pst.lin_env, 32) {
+          chk_err(mut ctx, sp, "E_WARN_NOT_REFLECTABLE",
+            "⚠️ assert condition is not reflectable over runtime values (forbids quantifiers, ghost vars, and Res, §5.4(1))")
+        } else {
+          let is_simple_op = match prop {
+            AstTerm.Ssa(_, _)     ⇒ true
+            AstTerm.BoolLit(_, _) ⇒ true
+            AstTerm.IntLit(_, _)  ⇒ true
+            AstTerm.Ident(_, _)   ⇒ true
+            _                     ⇒ false
+          }
+          if ¬is_simple_op {
+            chk_err(mut ctx, sp, "E_WARN_UNSUPPORTED",
+              "⚠️ assert in SSA fn requires a reflected runtime i1 operand (compute with icmp first)")
+          }
+        }
+      }
       if ev ≠ AstEvidence.Warn {
         assert_oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
           fst.ctx_binders, pst.hyps, prop, ev, sp, false, blk_label, instr_idx)
@@ -9241,6 +9744,7 @@ def chk_run_ssa_body_check(
     } else {
       fst.ctx_binders = fst.ctx_binders ++ [(gp.name, gp.ty)]
       fst.local_tys = Map.insert(fst.local_tys, gp.name, gp.ty)
+      if gp.name ≠ "" { fst.ghost_vars = Set.insert(fst.ghost_vars, gp.name) }
     }
   }
   for gpp in ghost_prop_params {
@@ -9382,6 +9886,7 @@ def chk_run_ssa_body_check(
       } else {
         fst.ctx_binders = fst.ctx_binders ++ [(bgp.name, bgp.ty)]
         fst.local_tys = Map.insert(fst.local_tys, bgp.name, bgp.ty)
+        if bgp.name ≠ "" { fst.ghost_vars = Set.insert(fst.ghost_vars, bgp.name) }
       }
     }
     ; Add block's declared lin_params to pst
@@ -9733,6 +10238,10 @@ def chk_check_bridge_intrinsic_call(
         "bridge intrinsic " ++ cnm ++ " references unknown fn " ++ k_sym)
     }
     some(csig) ⇒ {
+      if csig.is_core {
+        chk_err(mut ctx, sp, "E_BRIDGE_CORE_KERNEL",
+          "bridge kernel " ++ k_sym ++ " cannot be an unchecked .core function")
+      }
       if ¬chk_row_subset(ctx, csig.caps, mst.row_open, mst.caps) {
         chk_err(mut ctx, sp, "E_CAP_MISSING",
           "bridge call to " ++ k_sym ++ " requires capabilities not in caller row")
@@ -10252,6 +10761,10 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
                   chk_err(mut ctx, sp, "E_DEF_CALL_LIN_FN",
                     "cannot directly call low-level fn " ++ cnm ++ " requiring linear ownership from def/shell (use a slice-borrow bridge intrinsic)")
                 }
+                if ¬csig.is_shell ∧ csig.is_core {
+                  chk_err(mut ctx, sp, "E_DEF_CALL_CORE_FN",
+                    "cannot directly call unchecked .core fn " ++ cnm ++ " from def/shell")
+                }
                 if ¬chk_row_subset(ctx, csig.caps, mst.row_open, mst.caps) {
                   chk_err(mut ctx, sp, "E_CAP_MISSING",
                     "call to " ++ cnm ++ " requires capabilities not in caller row")
@@ -10392,7 +10905,11 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
     AstStmt.WhileStmt(cond, inv_opt, dec_opt, body, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, cond)
       match inv_opt {
-        some(it) ⇒ mst.hyps = mst.hyps ++ [it]
+        some(it) ⇒ {
+          let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.AssertObl,
+            mst.ctx_binders, mst.hyps, it, AstEvidence.Auto, sp, mst.is_def, "", 0)
+          mst.hyps = mst.hyps ++ [it]
+        }
         none     ⇒ ()
       }
       match dec_opt {
@@ -10415,10 +10932,14 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
         chk_mvs_check_stmt(mut ctx, mut mst, st)
       }
     }
-    AstStmt.ForStmt(_, iter, inv_opt, body, _) ⇒ {
+    AstStmt.ForStmt(_, iter, inv_opt, body, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, iter)
       match inv_opt {
-        some(it) ⇒ mst.hyps = mst.hyps ++ [it]
+        some(it) ⇒ {
+          let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.AssertObl,
+            mst.ctx_binders, mst.hyps, it, AstEvidence.Auto, sp, mst.is_def, "", 0)
+          mst.hyps = mst.hyps ++ [it]
+        }
         none     ⇒ ()
       }
       for st in body {
@@ -10499,6 +11020,9 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
           if mst.is_def {
             chk_err(mut ctx, sp, "E_DEF_WARN_FORBIDDEN",
               "runtime check ⚠️ is forbidden in pure def " ++ mst.owner_sym)
+          } else if ¬chk_term_is_reflectable_rec(prop, Set.empty[String], Map.empty[String, ChkLinEntry], 32) {
+            chk_err(mut ctx, sp, "E_WARN_NOT_REFLECTABLE",
+              "⚠️ assert condition is not reflectable over runtime values (§5.4(1))")
           }
         }
         AstEvidence.WarnFuzz(opts) ⇒ {
@@ -10508,6 +11032,9 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
           if mst.is_def {
             chk_err(mut ctx, sp, "E_DEF_WARN_FORBIDDEN",
               "runtime check ⚠️🎲 is forbidden in pure def " ++ mst.owner_sym)
+          } else if ¬chk_term_is_reflectable_rec(prop, Set.empty[String], Map.empty[String, ChkLinEntry], 32) {
+            chk_err(mut ctx, sp, "E_WARN_NOT_REFLECTABLE",
+              "⚠️🎲 assert condition is not reflectable over runtime values (§5.4(1))")
           }
           chk_check_fuzz_custom_gen(mut ctx, mst.owner_sym, opts, sp)
         }
@@ -10546,9 +11073,37 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
             chk_err(mut ctx, sp, "E_TCB_OUTSIDE_HANDLER",
               "TCB primitive '" ++ mn ++ "' is forbidden outside tcb handler declarations")
           }
+          if mn ∈ ["load", "store", "load.mask", "store.mask", "gather", "scatter", "load.io", "store.io", "memcpy", "memset", "alloca", "inttoptr", "ptrtoint", "udiv", "udiv.exact", "urem", "sdiv", "sdiv.exact", "srem", "shl", "lshr", "lshr.exact", "ashr", "ashr.exact", "add.nuw", "add.nsw", "sub.nuw", "sub.nsw", "mul.nuw", "mul.nsw"] ∨ chk_is_atomic_mnemonic(mn) {
+            chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA",
+              "raw SSA instruction '" ++ mn ++ "' is forbidden inside def/shell " ++ mst.owner_sym ++ " (use a verified fn and bridge intrinsic)")
+          }
           if mst.is_def ∧ (tail.evidence == AstEvidence.Warn ∨ match tail.evidence { AstEvidence.WarnFuzz(_) ⇒ true, _ ⇒ false }) {
             chk_err(mut ctx, sp, "E_DEF_WARN_FORBIDDEN", "⚠️ is forbidden in pure def " ++ mst.owner_sym)
           }
+        }
+        AstSsaInstr.CallInd(_, _, _, _, _, _, _, _, _, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw call.ind is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.Pack(_, _, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.Unpack(_, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.Shift(_, _, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.Dup(_, _, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.Drop(_, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.GhostAlloc(_, _, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
+        }
+        AstSsaInstr.InvAlloc(_, _, _, sp) ⇒ {
+          chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw linear resource instruction is forbidden inside def/shell " ++ mst.owner_sym)
         }
         AstSsaInstr.ArchOp(_, arch_path, _, _, _, _, sp) ⇒ {
           if ¬mst.in_tcb_handler {
@@ -13867,6 +14422,7 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         callees            := [],
         tcb_uses           := [],
         block_params       := bparams,
+        ghost_vars         := Set.empty[String],
         local_tys          := ltys,
         ctx_binders        := cbs,
         ret_tys            := chk_ret_tys_of_demand_ret(m.ret),
@@ -15000,7 +15556,7 @@ def chk_pass2_coherence_and_specs(mut ctx : ChkCtx, decls : List[AstDecl]) → U
           sym          := encoded_sym,
           base_sym     := sym,
           canon_args   := canon_args,
-          is_core      := is_core,
+          is_core      := is_core ∧ ctx.allow_unchecked_core,
           is_shell     := false,
           is_extern    := false,
           is_c         := is_c,
@@ -15275,11 +15831,12 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
           }
           none ⇒ ()
         }
+        let eff_is_core = is_core ∧ ctx.allow_unchecked_core
         var fst = ChkFnCheckState {
           owner_sym          := encoded_sym,
           base_sym           := sym,
           canon_args         := canon_args,
-          is_core            := is_core,
+          is_core            := eff_is_core,
           in_tcb_handler     := false,
           in_handler         := false,
           handler_inv_opt    := none,
@@ -15299,6 +15856,7 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
           callees            := [],
           tcb_uses           := [],
           block_params       := bparams,
+          ghost_vars         := Set.empty[String],
           local_tys          := ltys,
           ctx_binders        := cbs,
           ret_tys            := rtys,
@@ -15322,7 +15880,7 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
         let fi = CheckedFnInfo {
           sym           := encoded_sym,
           is_shell      := false,
-          is_core       := is_core,
+          is_core       := eff_is_core,
           is_total      := is_total,
           has_ctl       := fst.has_ctl,
           has_trap      := fst.has_trap,
@@ -15350,9 +15908,14 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
   ()
 }
 
-def chk_program_for_target(files : List[AstFile], ptr_width : Nat, is_gpu : Bool) → Result[CheckedProgram, List[Diag]] {
+def chk_program_for_target_opts(
+  files                : List[AstFile],
+  ptr_width            : Nat,
+  is_gpu               : Bool,
+  allow_unchecked_core : Bool
+) → Result[CheckedProgram, List[Diag]] {
   let eff_w = if ptr_width == 32 then 32 else 64
-  var ctx = { chk_empty_ctx(eff_w) with is_gpu := is_gpu }
+  var ctx = { chk_empty_ctx(eff_w) with is_gpu := is_gpu, allow_unchecked_core := allow_unchecked_core }
   var all_decls : List[AstDecl] = []
   for f in files {
     all_decls = all_decls ++ f.decls
@@ -15377,6 +15940,10 @@ def chk_program_for_target(files : List[AstFile], ptr_width : Nat, is_gpu : Bool
     tcb_manifest    := tcb_manifest,
     ptr_width       := eff_w
   })
+}
+
+def chk_program_for_target(files : List[AstFile], ptr_width : Nat, is_gpu : Bool) → Result[CheckedProgram, List[Diag]] {
+  chk_program_for_target_opts(files, ptr_width, is_gpu, false)
 }
 
 def chk_program(files : List[AstFile], ptr_width : Nat) → Result[CheckedProgram, List[Diag]] {

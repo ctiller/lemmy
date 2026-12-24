@@ -161,6 +161,108 @@ def cli_is_source_path(p : String) → Bool {
   cli_has_suffix(p, ".core") ∨ cli_has_suffix(p, ".lemmy1")
 }
 
+def cli_is_raw_core_path(p : String) → Bool {
+  cli_has_suffix(p, ".core") ∨ cli_has_suffix(p, ".lemmy1")
+}
+
+def cli_strip_is_core_files(files : List[AstFile]) → List[AstFile] {
+  var out : List[AstFile] = []
+  for f in files {
+    var changed = false
+    var decls : List[AstDecl] = []
+    for d in f.decls {
+      match d {
+        AstDecl.FnDecl(is_c, exp, inl, is_tot, sym, sargs, ps, gl, ret, row, cl, fills, blks, stmts, sp) ⇒ {
+          if is_c {
+            changed = true
+            decls = decls ++ [AstDecl.FnDecl(false, exp, inl, is_tot, sym, sargs, ps, gl, ret, row, cl, fills, blks, stmts, sp)]
+          } else {
+            decls = decls ++ [d]
+          }
+        }
+        AstDecl.GlobalDecl(is_c, sym, ty, wr, al, init_e, sp) ⇒ {
+          if is_c {
+            changed = true
+            decls = decls ++ [AstDecl.GlobalDecl(false, sym, ty, wr, al, init_e, sp)]
+          } else {
+            decls = decls ++ [d]
+          }
+        }
+        _ ⇒ { decls = decls ++ [d] }
+      }
+    }
+    if changed {
+      out = out ++ [AstFile { path := f.path, decls := decls, notes := f.notes, anchors := f.anchors }]
+    } else {
+      out = out ++ [f]
+    }
+  }
+  out
+}
+
+def cli_verify_checked_evidence(
+  chk     : CheckedProgram,
+  prv_rep : PrvReport,
+  host    : CliHostOps
+) → Result[Nat, String] {
+  if prv_rep.evidence_blobs.length == 0 {
+    for r in prv_rep.obl_results {
+      if r.tier == PrvTier.Proved ∧ r.grounded {
+        return Result.Err("obligation " ++ ast_nat_to_string(r.obl_id) ++ " claimed Proved/grounded without a verified CIC proof artifact (" ++ r.owner_sym ++ ")")
+      }
+    }
+    return Result.Ok(0)
+  }
+  var obl_map = Map.empty[Nat, CheckObligation]
+  for obl in chk.obligations {
+    obl_map = Map.insert(obl_map, obl.id, obl)
+  }
+  let env = prv_build_env(chk)
+  var verified_cic_ids = Set.empty[Nat]
+  for blob in prv_rep.evidence_blobs {
+    if blob.is_cic ∧ (blob.bytes.length < 6 ∨ blob.bytes[5] ≠ 1) {
+      return Result.Err("generated CIC evidence missing LMEV v1 kind=1 header (obl " ++ ast_nat_to_string(blob.obl_id) ++ ")")
+    }
+    let exp_h_opt : Option[List[Nat]] = match Map.lookup(obl_map, blob.obl_id) {
+      some(obl) ⇒ some(cic_elaborate_obligation(env, obl).stmt_hash)
+      none      ⇒ some(blob.stmt_hash)
+    }
+    match cli_h_verify_ev(host, blob.bytes, exp_h_opt) {
+      Result.Err(msg) ⇒ {
+        return Result.Err("generated evidence failed kernel check (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg)
+      }
+      Result.Ok(_) ⇒ {
+        if blob.is_cic {
+          verified_cic_ids = Set.insert(verified_cic_ids, blob.obl_id)
+        }
+      }
+    }
+  }
+  for r in prv_rep.obl_results {
+    if r.tier == PrvTier.Proved ∧ r.grounded {
+      if ¬(r.obl_id ∈ verified_cic_ids) {
+        return Result.Err("obligation " ++ ast_nat_to_string(r.obl_id) ++ " claimed Proved/grounded without a verified CIC proof artifact (" ++ r.owner_sym ++ ")")
+      }
+    }
+  }
+  Result.Ok(prv_rep.evidence_blobs.length)
+}
+
+def cli_check_unguarded_callind_warn(chk : CheckedProgram) → Option[String] {
+  for obl in chk.obligations {
+    let is_w = match obl.evidence {
+      AstEvidence.Warn        ⇒ true
+      AstEvidence.WarnFuzz(_) ⇒ true
+      _                       ⇒ false
+    }
+    if is_w ∧ chk_term_head_name(obl.goal) == some("code") {
+      return some(ast_diag_format(diag_err(obl.span, "E_WARN_UNSUPPORTED",
+        "runtime check ⚠️ is not supported for call.ind target validity without a runtime fnptr guard")))
+    }
+  }
+  none
+}
+
 def cli_verify_standalone_evidence(
   paths        : List[String],
   read_bytes   : String → Option[List[Nat]],
@@ -6800,9 +6902,15 @@ def cli_retry_chunk_with_file_helpers(
   match chk_check_chunk_with_base(base_chk, caf, helpers) {
     Result.Err(_) ⇒ none
     Result.Ok(checked2) ⇒ {
-      match prv_verify_program_opts(checked2, opts.deny, false) {
-        Result.Err(_) ⇒ none
-        Result.Ok(_)  ⇒ some(checked2)
+      match cli_check_unguarded_callind_warn(checked2) {
+        some(_) ⇒ none
+        none ⇒ match prv_verify_program_opts(checked2, opts.deny, true) {
+          Result.Err(_)   ⇒ none
+          Result.Ok(rep2) ⇒ match cli_verify_checked_evidence(checked2, rep2, host) {
+            Result.Ok(_)  ⇒ some(checked2)
+            Result.Err(_) ⇒ none
+          }
+        }
       }
     }
   }
@@ -6984,18 +7092,29 @@ def cli_run_one_chunk_worker(
             } else none
           }
           Result.Ok(checked0) ⇒ {
-            if checked0.obligations.length > 0 then {
-              match cli_retry_chunk_with_dec_helpers_ranges(file_ranges, file_src_map, chunk_fidxs, base_chk, caf, checked0, parse_tabs, opts, host) {
-                some(c2) ⇒ some(c2)
-                none ⇒ match prv_verify_program_opts(checked0, opts.deny, false) {
-                  Result.Ok(_)  ⇒ some(checked0)
-                  Result.Err(_) ⇒ none
+            match cli_check_unguarded_callind_warn(checked0) {
+              some(_) ⇒ none
+              none ⇒ {
+                if checked0.obligations.length > 0 then {
+                  match cli_retry_chunk_with_dec_helpers_ranges(file_ranges, file_src_map, chunk_fidxs, base_chk, caf, checked0, parse_tabs, opts, host) {
+                    some(c2) ⇒ some(c2)
+                    none ⇒ match prv_verify_program_opts(checked0, opts.deny, true) {
+                      Result.Ok(rep0) ⇒ match cli_verify_checked_evidence(checked0, rep0, host) {
+                        Result.Ok(_)  ⇒ some(checked0)
+                        Result.Err(_) ⇒ none
+                      }
+                      Result.Err(_) ⇒ none
+                    }
+                  }
+                } else {
+                  match prv_verify_program_opts(checked0, opts.deny, true) {
+                    Result.Ok(rep0) ⇒ match cli_verify_checked_evidence(checked0, rep0, host) {
+                      Result.Ok(_)  ⇒ some(checked0)
+                      Result.Err(_) ⇒ none
+                    }
+                    Result.Err(_) ⇒ none
+                  }
                 }
-              }
-            } else {
-              match prv_verify_program_opts(checked0, opts.deny, false) {
-                Result.Ok(_)  ⇒ some(checked0)
-                Result.Err(_) ⇒ none
               }
             }
           }
@@ -7104,7 +7223,7 @@ def cli_try_parallel_project_compile(
 ) → Bool {
   if opts.inputs.length ≠ 1 { return false }
   let root_canon = io_normalize_path(opts.inputs[0])
-  if root_canon == "" ∨ io_path_has_nul(root_canon) { return false }
+  if root_canon == "" ∨ io_path_has_nul(root_canon) ∨ cli_is_raw_core_path(root_canon) { return false }
   let root_src = match cli_h_read_text(host, root_canon) {
     none    ⇒ return false
     some(s) ⇒ s
@@ -7121,7 +7240,7 @@ def cli_try_parallel_project_compile(
   for pr in incs {
     if pr.1 == "" ∨ io_path_has_nul(pr.1) { return false }
     let cp = io_join_path(base_dir, pr.1)
-    if cp == root_canon { return false }
+    if cp == root_canon ∨ cli_is_raw_core_path(cp) { return false }
     if ¬(cp ∈ seen_p) {
       seen_p = Set.insert(seen_p, cp)
       all_paths = all_paths ++ [cp]
@@ -7681,7 +7800,7 @@ def cli_run_pipeline_host(
   ; Ultra-fast path: Parallel multi-file project scan + per-chunk frontend/backend + String ELF64 merge!
   let bopts_proj = cli_to_build_opts(opts)
   if host.can_fork ∧ opts.target_name == "x86_64" ∧ (¬opts.emit_core) ∧ (¬opts.check_demands) ∧
-     (¬opts.verify_evidence) ∧ (¬opts.audit_tcb) ∧ (¬opts.coverage) ∧ (¬opts.fuzz_mode) ∧
+     (¬opts.verify_evidence) ∧ (¬opts.allow_unchecked_core) ∧ (¬opts.audit_tcb) ∧ (¬opts.coverage) ∧ (¬opts.fuzz_mode) ∧
      bopts_proj.trust == TrustMode.Verified ∧ bopts_proj.facts == FactsMode.Proved ∧
      opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 ∧ opts.inputs.length == 1 {
     match opts.output_path {
@@ -7698,6 +7817,14 @@ def cli_run_pipeline_host(
   var loaded_files = match io_load_dag_with(opts.inputs, host.read_text) {
     Result.Err(ds) ⇒ return cli_fail(1, cli_format_diags(ds))
     Result.Ok(fs)  ⇒ fs
+  }
+  let allow_core = opts.allow_unchecked_core ∨ opts.trust_mode == "mebro"
+  if ¬allow_core {
+    for lf in loaded_files {
+      if cli_is_raw_core_path(lf.path) {
+        return cli_fail(7, "lemmyc: unchecked core input '" ++ lf.path ++ "' is rejected under --trust=verified (pass --allow-unchecked-core or --trust=mebro)\n")
+      }
+    }
   }
 
   ; In `--fuzz` mode, if input does not already include `fuzz.lemmy`, prepend `evidence.lemmy` + `fuzz.lemmy`
@@ -7750,7 +7877,8 @@ def cli_run_pipeline_host(
   }
 
   ; Step 3: Hygienic `form` expansion (standard + arbitrary user forms, 2^24 step cap)
-  let expanded_files = match frm_expand_files(parsed_files) {
+  let eff_parsed = if allow_core then parsed_files else cli_strip_is_core_files(parsed_files)
+  let expanded_files = match frm_expand_files(eff_parsed) {
     Result.Err(ds)     ⇒ return cli_fail(6, cli_format_diags(ds))
     Result.Ok((efs, _)) ⇒ efs
   }
@@ -7758,7 +7886,7 @@ def cli_run_pipeline_host(
   ; Step 4: Multi-stratum type, generics, capability, TCB, provenance, place, shell & demand checker
   let bopts = cli_to_build_opts(opts)
   let is_gpu_tgt = opts.target_name == "spirv" ∨ opts.target_name == "wgsl"
-  let checked = match chk_program_for_target(expanded_files, bopts.ptr_width, is_gpu_tgt) {
+  let checked = match chk_program_for_target_opts(expanded_files, bopts.ptr_width, is_gpu_tgt, allow_core) {
     Result.Err(ds) ⇒ return cli_fail(7, cli_format_diags(ds))
     Result.Ok(cp)  ⇒ cp
   }
@@ -7769,30 +7897,33 @@ def cli_run_pipeline_host(
   }
 
   ; Step 5: Prover (`auto`, tactics, `⚠️`/`🎲`/`⚠️🎲`/`sorry`, recursive `grounded`, `--deny`, `meets`)
-  ; Only synthesize full CIC/Fuzz evidence blobs when `--verify-evidence` is requested so `--check-demands` scales across 600+ obligations.
-  let need_ev = opts.verify_evidence
-  let prv_rep = match prv_verify_program_opts(checked, opts.deny, need_ev) {
+  ; Always synthesize and `lemmyk`-verify CIC/Fuzz evidence when emitting output under `--trust=verified`
+  ; or whenever `--verify-evidence` is explicitly requested.
+  let has_out = match opts.output_path { some(_) ⇒ true, none ⇒ false }
+  let is_emitting = opts.emit_core ∨ has_out ∨ (¬opts.check_demands ∧ ¬opts.audit_tcb)
+  if is_emitting ∧ bopts.trust == TrustMode.Verified {
+    match cli_check_unguarded_callind_warn(checked) {
+      some(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
+      none      ⇒ { }
+    }
+  }
+  let must_verify_ev = opts.verify_evidence ∨ (is_emitting ∧ bopts.trust == TrustMode.Verified)
+  let prv_rep = match prv_verify_program_opts(checked, opts.deny, must_verify_ev) {
     Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
     Result.Ok(rep) ⇒ rep
   }
 
-  ; Step 6: Verify every generated CIC / Fuzz evidence artifact via `lemmyk` with expected stmt_hash!
-  if opts.verify_evidence {
-    for blob in prv_rep.evidence_blobs {
-      var exp_h_opt : Option[List[Nat]] = some(blob.stmt_hash)
-      for obl in checked.obligations {
-        if obl.id == blob.obl_id {
-          exp_h_opt = some(prv_obl_expected_stmt_hash(checked, obl))
+  ; Step 6: Verify every generated CIC / Fuzz evidence artifact via `lemmyk` with expected stmt_hash,
+  ; and assert every `Proved ∧ grounded` obligation emitted a verified `LMEV v1 kind=1` CIC blob!
+  if must_verify_ev {
+    match cli_verify_checked_evidence(checked, prv_rep, host) {
+      Result.Err(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
+      Result.Ok(n_ev) ⇒ {
+        if opts.verify_evidence {
+          stdout_acc = stdout_acc ++ "evidence verified: " ++ ast_nat_to_string(n_ev) ++ " artifacts ok\n"
         }
-      }
-      match cli_h_verify_ev(host, blob.bytes, exp_h_opt) {
-        Result.Err(msg) ⇒ {
-          return cli_fail(8, "lemmyc: generated evidence failed kernel check (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg ++ "\n")
-        }
-        Result.Ok(_) ⇒ { }
       }
     }
-    stdout_acc = stdout_acc ++ "evidence verified: " ++ ast_nat_to_string(prv_rep.evidence_blobs.length) ++ " artifacts ok\n"
   }
 
   if opts.check_demands {
