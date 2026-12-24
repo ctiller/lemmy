@@ -684,6 +684,7 @@ LEMMYC_SRCS := \
 	lemmyc/ir.lemmy \
 	lemmyc/opt.lemmy \
 	lemmyc/elf64.lemmy \
+	lemmyc/backend_x86_64_o0.lemmy \
 	lemmyc/backend_x86_64.lemmy \
 	lemmyc/backend_aarch64.lemmy \
 	lemmyc/backend_spirv.lemmy \

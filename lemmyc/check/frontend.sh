@@ -789,9 +789,9 @@ fi
 
 EXTRA_BE=""
 HAS_X86=0
-if [ -f "lemmyc/opt.lemmy" ] && [ -f "lemmyc/elf64.lemmy" ] && [ -f "lemmyc/backend_x86_64.lemmy" ] && \
+if [ -f "lemmyc/opt.lemmy" ] && [ -f "lemmyc/elf64.lemmy" ] && [ -f "lemmyc/backend_x86_64_o0.lemmy" ] && [ -f "lemmyc/backend_x86_64.lemmy" ] && \
    [ -f "lemmyc/backend_aarch64.lemmy" ] && [ -f "lemmyc/backend_spirv.lemmy" ] && [ -f "lemmyc/backend_wgsl.lemmy" ]; then
-  EXTRA_BE="lemmyc/opt.lemmy lemmyc/elf64.lemmy lemmyc/backend_x86_64.lemmy lemmyc/backend_aarch64.lemmy lemmyc/backend_spirv.lemmy lemmyc/backend_wgsl.lemmy"
+  EXTRA_BE="lemmyc/opt.lemmy lemmyc/elf64.lemmy lemmyc/backend_x86_64_o0.lemmy lemmyc/backend_x86_64.lemmy lemmyc/backend_aarch64.lemmy lemmyc/backend_spirv.lemmy lemmyc/backend_wgsl.lemmy"
   HAS_X86=1
 fi
 

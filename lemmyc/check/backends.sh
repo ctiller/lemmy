@@ -14,6 +14,7 @@ BACKEND_SRCS="
 $ROOT/lemmyc/ir.lemmy
 $ROOT/lemmyc/elf64.lemmy
 $ROOT/lemmyc/opt.lemmy
+$ROOT/lemmyc/backend_x86_64_o0.lemmy
 $ROOT/lemmyc/backend_x86_64.lemmy
 $ROOT/lemmyc/backend_aarch64.lemmy
 $ROOT/lemmyc/backend_spirv.lemmy

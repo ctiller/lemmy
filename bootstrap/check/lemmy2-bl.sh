@@ -1160,7 +1160,7 @@ if ls lemmyc/*.lemmy > /dev/null 2>&1; then
   if test -f lemmyc/main.lemmy; then
     echo "[lemmy2-bl] Compiling combined 19-module lemmyc/main.lemmy..."
     : > "$tmp/lemmyc_combined.lemmy"
-    for mod in ir opt elf64 backend_x86_64 backend_aarch64 backend_spirv backend_wgsl \
+    for mod in ir opt elf64 backend_x86_64_o0 backend_x86_64 backend_aarch64 backend_spirv backend_wgsl \
                evidence kernel ast lex io parse forms check prover lower_core cli main; do
       sed '/^[[:space:]]*include[[:space:]]*"/d' "lemmyc/$mod.lemmy" >> "$tmp/lemmyc_combined.lemmy"
       printf '\n' >> "$tmp/lemmyc_combined.lemmy"
