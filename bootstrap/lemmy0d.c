@@ -155,7 +155,7 @@ static int is_ident_start_ch(unsigned char c) {
 }
 
 static int is_ident_cont_ch(unsigned char c) {
-  return is_ident_start_ch(c) || (c >= '0' && c <= '9');
+  return is_ident_start_ch(c) || (c >= '0' && c <= '9') || c == '\'';
 }
 
 static int is_anchor_target_ch(unsigned char c) {
@@ -213,9 +213,9 @@ L0D_API void lex_file(const char *path, TokVec *raw) {
       continue;
     }
     /* UTF-8 multi-byte tokens */
-    if (c == 0xC2 && (unsigned char)src[i + 1] == 0xAC) { /* ¬ */
+    if (c == 0xC2 && ((unsigned char)src[i + 1] == 0xAC || (unsigned char)src[i + 1] == 0xB7)) { /* ¬ · */
       tk.kind = TK_OP;
-      tk.text = xstrdup("¬");
+      tk.text = xstrndup(src + i, 2u);
       tv_push(raw, tk);
       i += 2u;
       continue;
@@ -225,6 +225,16 @@ L0D_API void lex_file(const char *path, TokVec *raw) {
       tk.text = xstrdup("×");
       tv_push(raw, tk);
       i += 2u;
+      continue;
+    }
+    if ((c == 0xCE && (unsigned char)src[i + 1] >= 0x91 && (unsigned char)src[i + 1] <= 0xBF) ||
+        (c == 0xCF && (unsigned char)src[i + 1] >= 0x80 && (unsigned char)src[i + 1] <= 0x89)) {
+      size_t st = i;
+      i += 2u;
+      while (i < n && is_ident_cont_ch((unsigned char)src[i])) i++;
+      tk.kind = TK_IDENT;
+      tk.text = xstrndup(src + st, i - st);
+      tv_push(raw, tk);
       continue;
     }
     if (c == 0xE2) {
@@ -242,19 +252,36 @@ L0D_API void lex_file(const char *path, TokVec *raw) {
         tv_push(raw, tk);
         continue;
       }
-      if (c1 == 0x9F && (c2 == 0xA8 || c2 == 0xA9)) { /* ⟨ ⟩ */
+      if ((c1 == 0x9F && (c2 == 0xA6 || c2 == 0xA7 || c2 == 0xA8 || c2 == 0xA9)) || /* ⟦ ⟧ ⟨ ⟩ */
+          (c1 == 0x8C && (c2 == 0x9C || c2 == 0x9D))) {                             /* ⌜ ⌝ */
         tk.kind = TK_DELIM;
         tk.text = xstrndup(src + i, 3u);
         tv_push(raw, tk);
         i += 3u;
         continue;
       }
+      if (c1 == 0x86 && c2 == 0xA6) { /* ↦, ↦ₐ, ↦□ */
+        size_t tok_len = 3u;
+        if (i + 5u < n && (unsigned char)src[i + 3] == 0xE2 &&
+            (((unsigned char)src[i + 4] == 0x82 && (unsigned char)src[i + 5] == 0x90) ||
+             ((unsigned char)src[i + 4] == 0x96 && (unsigned char)src[i + 5] == 0xA1))) {
+          tok_len = 6u;
+        }
+        tk.kind = TK_OP;
+        tk.text = xstrndup(src + i, tok_len);
+        tv_push(raw, tk);
+        i += tok_len;
+        continue;
+      }
       if ((c1 == 0x86 && (c2 == 0x92 || c2 == 0x94)) || /* → ↔ */
           (c1 == 0x87 && c2 == 0x92) ||                 /* ⇒ */
-          (c1 == 0x88 && (c2 == 0x80 || c2 == 0x83 || c2 == 0x88 ||
-                          c2 == 0x97 || c2 == 0xA7 || c2 == 0xA8)) || /* ∀ ∃ ∈ ∗ ∧ ∨ */
+          (c1 == 0x88 && (c2 == 0x80 || c2 == 0x83 || c2 == 0x85 || c2 == 0x88 ||
+                          c2 == 0x89 || c2 == 0x97 || c2 == 0xA7 || c2 == 0xA8 ||
+                          c2 == 0xA9 || c2 == 0xAA)) || /* ∀ ∃ ∅ ∈ ∉ ∗ ∧ ∨ ∩ ∪ */
           (c1 == 0x89 && (c2 == 0xA0 || c2 == 0xA4 || c2 == 0xA5)) || /* ≠ ≤ ≥ */
-          (c1 == 0x96 && c2 == 0xB7)) {                               /* ▷ */
+          (c1 == 0x8A && (c2 == 0x86 || c2 == 0x91 || c2 == 0x92 || c2 == 0x94 ||
+                          c2 == 0xA2 || c2 == 0xA4)) || /* ⊆ ⊑ ⊒ ⊔ ⊢ ⊤ */
+          (c1 == 0x96 && c2 == 0xB7)) {                 /* ▷ */
         tk.kind = TK_OP;
         tk.text = xstrndup(src + i, 3u);
         tv_push(raw, tk);
@@ -449,7 +476,7 @@ L0D_API void lex_file(const char *path, TokVec *raw) {
       continue;
     }
 
-    if (strchr(",=:|+-*/<>._?", (int)c) != NULL) {
+    if (strchr(",=:|+-*/<>._?&^~!#%@", (int)c) != NULL) {
       tk.kind = TK_OP;
       tk.text = xstrndup(src + i, 1u);
       tv_push(raw, tk);
@@ -502,12 +529,14 @@ static int is_rule3_tok(const Tok *t) {
 
 L0D_API int is_open_pba_tok(const Tok *t) {
   return t->kind == TK_DELIM &&
-         (strcmp(t->text, "(") == 0 || strcmp(t->text, "[") == 0 || strcmp(t->text, "⟨") == 0);
+         (strcmp(t->text, "(") == 0 || strcmp(t->text, "[") == 0 || strcmp(t->text, "⟨") == 0 ||
+          strcmp(t->text, "⌜") == 0 || strcmp(t->text, "⟦") == 0);
 }
 
 L0D_API int is_close_pba_tok(const Tok *t) {
   return t->kind == TK_DELIM &&
-         (strcmp(t->text, ")") == 0 || strcmp(t->text, "]") == 0 || strcmp(t->text, "⟩") == 0);
+         (strcmp(t->text, ")") == 0 || strcmp(t->text, "]") == 0 || strcmp(t->text, "⟩") == 0 ||
+          strcmp(t->text, "⌝") == 0 || strcmp(t->text, "⟧") == 0);
 }
 
 L0D_API void filter_tokens(const TokVec *raw, TokVec *out) {
@@ -522,31 +551,38 @@ L0D_API void filter_tokens(const TokVec *raw, TokVec *out) {
       tv_push(&no_anc, raw->items[i]);
     }
   }
-  for (i = 0; i < no_anc.len; i++) {
-    const Tok *cur = &no_anc.items[i];
-    if (cur->kind == TK_NL) {
-      int r1 = (dtop > 0 && dstack[dtop - 1] == 1);
-      int r2 = (prev == NULL) ? 1 : is_rule2_tok(prev);
-      int r3 = 1;
-      size_t j = i + 1u;
-      while (j < no_anc.len && no_anc.items[j].kind == TK_NL) j++;
-      if (j < no_anc.len) {
-        r3 = is_rule3_tok(&no_anc.items[j]);
-      }
-      if (r1 || r2 || r3) {
-        continue;
-      }
-      if (out->len == 0 || out->items[out->len - 1u].kind != TK_NL) {
+  {
+    size_t next_non_nl = 0u;
+    for (i = 0; i < no_anc.len; i++) {
+      const Tok *cur = &no_anc.items[i];
+      if (cur->kind == TK_NL) {
+        int r1 = (dtop > 0 && dstack[dtop - 1] == 1);
+        int r2 = (prev == NULL) ? 1 : is_rule2_tok(prev);
+        int r3 = 1;
+        if (!r1 && !r2) {
+          if (next_non_nl <= i) {
+            next_non_nl = i + 1u;
+            while (next_non_nl < no_anc.len && no_anc.items[next_non_nl].kind == TK_NL) next_non_nl++;
+          }
+          if (next_non_nl < no_anc.len) {
+            r3 = is_rule3_tok(&no_anc.items[next_non_nl]);
+          }
+        }
+        if (r1 || r2 || r3) {
+          continue;
+        }
+        if (out->len == 0 || out->items[out->len - 1u].kind != TK_NL) {
+          tv_push(out, *cur);
+        }
+        prev = NULL;
+      } else {
+        if (is_open_pba_tok(cur) && dtop < 512) dstack[dtop++] = 1;
+        else if (cur->kind == TK_DELIM && strcmp(cur->text, "{") == 0 && dtop < 512) dstack[dtop++] = 2;
+        else if (is_close_pba_tok(cur) && dtop > 0 && dstack[dtop - 1] == 1) dtop--;
+        else if (cur->kind == TK_DELIM && strcmp(cur->text, "}") == 0 && dtop > 0 && dstack[dtop - 1] == 2) dtop--;
         tv_push(out, *cur);
+        prev = cur;
       }
-      prev = NULL;
-    } else {
-      if (is_open_pba_tok(cur) && dtop < 512) dstack[dtop++] = 1;
-      else if (cur->kind == TK_DELIM && strcmp(cur->text, "{") == 0 && dtop < 512) dstack[dtop++] = 2;
-      else if (is_close_pba_tok(cur) && dtop > 0 && dstack[dtop - 1] == 1) dtop--;
-      else if (cur->kind == TK_DELIM && strcmp(cur->text, "}") == 0 && dtop > 0 && dstack[dtop - 1] == 2) dtop--;
-      tv_push(out, *cur);
-      prev = cur;
     }
   }
   free(no_anc.items);
@@ -814,6 +850,528 @@ L0D_API SymHashTab g_ht_defs = { NULL, 0 };
 static SymHashTab g_ht_handlers = { NULL, 0 };
 static SymHashTab g_ht_demand_fns = { NULL, 0 };
 
+L0D_API uint8_t *g_def_pure = NULL;
+L0D_API uint8_t *g_def_memo2 = NULL;
+L0D_API uint8_t *g_def_scan_kind = NULL;
+
+L0D_API uint64_t str_hash64(const char *s);
+L0D_API const EnumVarInfo *find_enum_var(const char *qname);
+L0D_API const CapMethodInfo *find_cap_method(const char *cap, const char *meth);
+
+static int find_def_idx(const char *name) {
+  if (!name || !g_ht_defs.slots) return -1;
+  {
+    size_t pos = (size_t)str_hash64(name) & (g_ht_defs.cap - 1u);
+    while (g_ht_defs.slots[pos]) {
+      size_t idx = g_ht_defs.slots[pos] - 1u;
+      if (strcmp(g_defs[idx].name, name) == 0) return (int)idx;
+      pos = (pos + 1u) & (g_ht_defs.cap - 1u);
+    }
+  }
+  return -1;
+}
+
+static int is_enum_type_name(const char *tname) {
+  size_t i;
+  if (!tname || !tname[0]) return 0;
+  for (i = 0; i < g_nevars; i++) {
+    if (strcmp(g_evars[i].enum_name, tname) == 0) return 1;
+  }
+  return 0;
+}
+
+static int is_pure_builtin_qname(const char *q) {
+  static const char *const builtins[] = {
+    "some", "String.toBytes", "String.fromBytes", "String.length", "String.slice", "String.byteAt",
+    "Symbol.ofString", "Int.ofNat", "Int.natAbs", "List.range",
+    "Set.singleton", "Set.ofList", "Set.insert", "Set.union", "Set.intersect",
+    "Map.lookup", "Map.contains", "Map.insert", "Map.remove", NULL
+  };
+  int i;
+  for (i = 0; builtins[i]; i++) {
+    if (strcmp(q, builtins[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+L0D_API int is_bridge_intrinsic(const char *q) {
+  static const char *const bridges[] = {
+    "String.withRawBytes", "String.withRawBytes2",
+    "String.buildRaw", "String.buildRawFrom",
+    "List.withRawI64", "RawBuf.withScratch", "RawBuf.withScratchBuildStr", NULL
+  };
+  int i;
+  if (!q) return 0;
+  for (i = 0; bridges[i]; i++) {
+    if (strcmp(q, bridges[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+L0D_API char *make_spec_name(const char *sym) {
+  size_t n = strlen(sym);
+  char *r = (char *)malloc(n + 6u);
+  if (!r) exit(2);
+  memcpy(r, sym, n);
+  memcpy(r + n, "_spec", 6u);
+  return r;
+}
+
+static void pat_push_names(const Pat *pt, StrList *bound) {
+  size_t i;
+  if (!pt) return;
+  if (pt->kind == PK_VAR && !sl_contains(bound, pt->text)) sl_push(bound, pt->text);
+  for (i = 0; i < pt->nsubs; i++) pat_push_names(pt->subs[i], bound);
+}
+
+static void sl_truncate(StrList *l, size_t n) {
+  while (l->len > n) free(l->items[--l->len]);
+}
+
+static int check_expr_purity(const Expr *e, StrList *bound, int allow_local_mut,
+                             uint8_t *callee_edges, int use_def_pure);
+
+static int check_stmts_purity(Stmt *const *ss, size_t n, StrList *bound, int allow_local_mut,
+                              uint8_t *callee_edges, int use_def_pure) {
+  size_t i, saved = bound->len;
+  for (i = 0; i < n; i++) {
+    const Stmt *s = ss[i];
+    if (s->kind == SK_WITH) { sl_truncate(bound, saved); return 0; }
+    if (!allow_local_mut && (s->kind == SK_ASSIGN || s->kind == SK_RETURN || s->kind == SK_VAR)) {
+      sl_truncate(bound, saved);
+      return 0;
+    }
+    if (!check_expr_purity(s->expr, bound, allow_local_mut, callee_edges, use_def_pure) ||
+        !check_expr_purity(s->expr2, bound, allow_local_mut, callee_edges, use_def_pure)) {
+      sl_truncate(bound, saved);
+      return 0;
+    }
+    if (s->kind == SK_LET) {
+      pat_push_names(s->let_pat, bound);
+    } else if (s->kind == SK_VAR) {
+      if (!sl_contains(bound, s->var_name)) sl_push(bound, s->var_name);
+    } else if (s->kind == SK_FOR) {
+      size_t fsave = bound->len;
+      if (!sl_contains(bound, s->var_name)) sl_push(bound, s->var_name);
+      if (!check_stmts_purity(s->body, s->nbody, bound, allow_local_mut, callee_edges, use_def_pure)) {
+        sl_truncate(bound, saved);
+        return 0;
+      }
+      sl_truncate(bound, fsave);
+    } else if (s->nbody > 0 || s->nelse > 0) {
+      if (!check_stmts_purity(s->body, s->nbody, bound, allow_local_mut, callee_edges, use_def_pure) ||
+          !check_stmts_purity(s->else_body, s->nelse, bound, allow_local_mut, callee_edges, use_def_pure)) {
+        sl_truncate(bound, saved);
+        return 0;
+      }
+    }
+  }
+  sl_truncate(bound, saved);
+  return 1;
+}
+
+static int check_closure_arg_pure(const Expr *fn, StrList *bound, int allow_local_mut,
+                                  uint8_t *callee_edges, int use_def_pure) {
+  if (!fn) return 0;
+  if (fn->kind == EK_FUN) {
+    size_t saved = bound->len, i;
+    int ok;
+    for (i = 0; i < fn->fun_params.len; i++) sl_push(bound, fn->fun_params.items[i]);
+    ok = check_expr_purity(fn->a, bound, allow_local_mut, callee_edges, use_def_pure);
+    sl_truncate(bound, saved);
+    return ok;
+  }
+  if (fn->kind == EK_FIELD && fn->a && fn->a->kind == EK_VAR &&
+      !sl_contains(bound, fn->a->op) &&
+      strcmp(fn->a->op, "Symbol") == 0 && strcmp(fn->op, "ofString") == 0) {
+    return 1;
+  }
+  if (fn->kind == EK_VAR && !sl_contains(bound, fn->op)) {
+    int di = find_def_idx(fn->op);
+    if (di >= 0) {
+      if (callee_edges) callee_edges[di] = 1u;
+      if (use_def_pure && (!g_def_pure || !g_def_pure[di])) return 0;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int check_expr_purity(const Expr *e, StrList *bound, int allow_local_mut,
+                             uint8_t *callee_edges, int use_def_pure) {
+  size_t i;
+  if (!e) return 1;
+  switch (e->kind) {
+    case EK_UNIT:
+    case EK_BOOL:
+    case EK_INT:
+    case EK_STR:
+    case EK_SYMLIT:
+      return 1;
+    case EK_SYM_VAR:
+      return 0;
+    case EK_VAR:
+      if (!sl_contains(bound, e->op)) {
+        int di = find_def_idx(e->op);
+        if (di >= 0) {
+          if (callee_edges) callee_edges[di] = 1u;
+          if (use_def_pure && (!g_def_pure || !g_def_pure[di])) return 0;
+        }
+      }
+      return 1;
+    case EK_TUPLE:
+    case EK_LIST:
+    case EK_REC:
+      for (i = 0; i < e->nargs; i++) {
+        if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+      }
+      return 1;
+    case EK_REC_WITH:
+      if (!check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+      for (i = 0; i < e->nargs; i++) {
+        if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+      }
+      return 1;
+    case EK_FIELD:
+    case EK_TUPLE_PROJ:
+    case EK_UNOP:
+      return check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure);
+    case EK_INDEX:
+    case EK_BINOP:
+      return check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure) &&
+             check_expr_purity(e->b, bound, allow_local_mut, callee_edges, use_def_pure);
+    case EK_IF:
+      return check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure) &&
+             check_expr_purity(e->b, bound, allow_local_mut, callee_edges, use_def_pure) &&
+             check_expr_purity(e->c, bound, allow_local_mut, callee_edges, use_def_pure);
+    case EK_MATCH:
+      if (!check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+      for (i = 0; i < e->narms; i++) {
+        size_t saved = bound->len, pi;
+        for (pi = 0; pi < e->arms[i].npats; pi++) pat_push_names(e->arms[i].pats[pi], bound);
+        if (!check_expr_purity(e->arms[i].body, bound, allow_local_mut, callee_edges, use_def_pure)) {
+          sl_truncate(bound, saved);
+          return 0;
+        }
+        sl_truncate(bound, saved);
+      }
+      return 1;
+    case EK_FUN: {
+      size_t saved = bound->len;
+      int ok;
+      for (i = 0; i < e->fun_params.len; i++) sl_push(bound, e->fun_params.items[i]);
+      ok = check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure);
+      sl_truncate(bound, saved);
+      return ok;
+    }
+    case EK_BLOCK:
+      return check_stmts_purity(e->stmts, e->nstmts, bound, allow_local_mut, callee_edges, use_def_pure);
+    case EK_METHOD:
+    case EK_CALL: {
+      char qbuf[256];
+      const char *qname = NULL;
+      for (i = 0; i < e->nargs; i++) {
+        if (e->arg_mut && e->arg_mut[i]) return 0;
+      }
+      if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
+        char *sn = make_spec_name(e->a->op);
+        int di = find_def_idx(sn);
+        free(sn);
+        if (di < 0) return 0;
+        if (callee_edges) callee_edges[di] = 1u;
+        if (use_def_pure && (!g_def_pure || !g_def_pure[di])) return 0;
+        for (i = 0; i < e->nargs; i++) {
+          if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+        }
+        return 1;
+      }
+      if (e->kind == EK_METHOD && e->a->kind == EK_VAR && !sl_contains(bound, e->a->op)) {
+        snprintf(qbuf, sizeof(qbuf), "%s.%s", e->a->op, e->op);
+        qname = qbuf;
+      } else if (e->kind == EK_CALL) {
+        if (e->a->kind == EK_VAR && !sl_contains(bound, e->a->op)) {
+          qname = e->a->op;
+        } else if (e->a->kind == EK_FIELD && e->a->a->kind == EK_VAR && !sl_contains(bound, e->a->a->op)) {
+          snprintf(qbuf, sizeof(qbuf), "%s.%s", e->a->a->op, e->a->op);
+          qname = qbuf;
+        }
+      }
+      if (qname) {
+        if (is_bridge_intrinsic(qname)) {
+          int kidx = -1, di;
+          char *sn;
+          for (i = 0; i < e->nargs; i++) {
+            if (e->args[i]->kind == EK_SYM_VAR) { kidx = (int)i; break; }
+          }
+          if (kidx < 0) return 0;
+          sn = make_spec_name(e->args[kidx]->op);
+          di = find_def_idx(sn);
+          free(sn);
+          if (di < 0) return 0;
+          if (callee_edges) callee_edges[di] = 1u;
+          if (use_def_pure && (!g_def_pure || !g_def_pure[di])) return 0;
+          for (i = 0; i < e->nargs; i++) {
+            if ((int)i == kidx) continue;
+            if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+          }
+          return 1;
+        }
+        if (e->kind == EK_METHOD && find_cap_method(e->a->op, e->op)) return 0;
+        if (is_pure_builtin_qname(qname) || find_enum_var(qname)) {
+          for (i = 0; i < e->nargs; i++) {
+            if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+          }
+          return 1;
+        }
+        {
+          int di = find_def_idx(qname);
+          if (di >= 0) {
+            if (callee_edges) callee_edges[di] = 1u;
+            if (use_def_pure && (!g_def_pure || !g_def_pure[di])) return 0;
+            for (i = 0; i < e->nargs; i++) {
+              if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+            }
+            return 1;
+          }
+        }
+        return 0;
+      }
+      if (e->kind == EK_METHOD) {
+        if (!check_expr_purity(e->a, bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+        if (strcmp(e->op, "slice") == 0) {
+          for (i = 0; i < e->nargs; i++) {
+            if (!check_expr_purity(e->args[i], bound, allow_local_mut, callee_edges, use_def_pure)) return 0;
+          }
+          return 1;
+        }
+        if (strcmp(e->op, "map") == 0 || strcmp(e->op, "filter") == 0 ||
+            strcmp(e->op, "all") == 0 || strcmp(e->op, "any") == 0) {
+          if (e->nargs != 1u) return 0;
+          return check_closure_arg_pure(e->args[0], bound, allow_local_mut, callee_edges, use_def_pure);
+        }
+        if (strcmp(e->op, "foldl") == 0) {
+          if (e->nargs != 2u) return 0;
+          return check_closure_arg_pure(e->args[0], bound, allow_local_mut, callee_edges, use_def_pure) &&
+                 check_expr_purity(e->args[1], bound, allow_local_mut, callee_edges, use_def_pure);
+        }
+        return 0;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+L0D_API int expr_is_pure(const Expr *e) {
+  StrList bound;
+  int ok;
+  memset(&bound, 0, sizeof(bound));
+  ok = check_expr_purity(e, &bound, 0, NULL, 1);
+  sl_truncate(&bound, 0u);
+  free(bound.items);
+  return ok;
+}
+
+static int expr_is_var_name(const Expr *e, const char *nm) {
+  return e && e->kind == EK_VAR && strcmp(e->op, nm) == 0;
+}
+
+static int expr_is_len_of(const Expr *e, const char *xs) {
+  return e && e->kind == EK_FIELD && strcmp(e->op, "length") == 0 && expr_is_var_name(e->a, xs);
+}
+
+static int expr_uses_only_elem(const Expr *e, const char *xs, const char *iv,
+                               const char *forb1, const char *forb2) {
+  size_t i;
+  if (!e) return 1;
+  if (e->kind == EK_INDEX) {
+    if (expr_is_var_name(e->a, xs) && expr_is_var_name(e->b, iv)) return 1;
+    return expr_uses_only_elem(e->a, xs, iv, forb1, forb2) &&
+           expr_uses_only_elem(e->b, xs, iv, forb1, forb2);
+  }
+  if (e->kind == EK_VAR) {
+    if (strcmp(e->op, xs) == 0 || strcmp(e->op, iv) == 0) return 0;
+    if (forb1 && strcmp(e->op, forb1) == 0) return 0;
+    if (forb2 && strcmp(e->op, forb2) == 0) return 0;
+    return 1;
+  }
+  if (e->kind == EK_FUN || e->kind == EK_BLOCK || e->kind == EK_MATCH) return 0;
+  if (!expr_uses_only_elem(e->a, xs, iv, forb1, forb2) ||
+      !expr_uses_only_elem(e->b, xs, iv, forb1, forb2) ||
+      !expr_uses_only_elem(e->c, xs, iv, forb1, forb2)) return 0;
+  for (i = 0; i < e->nargs; i++) {
+    if (!expr_uses_only_elem(e->args[i], xs, iv, forb1, forb2)) return 0;
+  }
+  return 1;
+}
+
+static uint8_t classify_scan_def(const DefDecl *dd) {
+  const char *xs, *idx;
+  if (dd->nparams != 2u || dd->params[0].is_mut || dd->params[1].is_mut) return 0u;
+  if (!dd->params[0].type_str || strncmp(dd->params[0].type_str, "List[", 5) != 0) return 0u;
+  if (!dd->params[1].type_str || strcmp(dd->params[1].type_str, "Nat") != 0) return 0u;
+  xs = dd->params[0].name;
+  idx = dd->params[1].name;
+
+  /* Pattern 1: forward-find returning Option[Nat]
+     var k = idx; for _ in idx .. xs.length { if k < xs.length && pred(xs[k]) { return some(k) }; k += 1 }; return none */
+  if (dd->nbody == 3u && dd->body[0]->kind == SK_VAR &&
+      expr_is_var_name(dd->body[0]->expr, idx) &&
+      dd->body[1]->kind == SK_FOR &&
+      dd->body[1]->expr->kind == EK_BINOP && strcmp(dd->body[1]->expr->op, "..") == 0 &&
+      expr_is_var_name(dd->body[1]->expr->a, idx) &&
+      expr_is_len_of(dd->body[1]->expr->b, xs) &&
+      dd->body[1]->nbody == 2u &&
+      dd->body[2]->kind == SK_RETURN && expr_is_var_name(dd->body[2]->expr, "none")) {
+    const char *kv = dd->body[0]->var_name;
+    const char *fv = dd->body[1]->var_name;
+    const Stmt *s_if = dd->body[1]->body[0];
+    const Stmt *s_inc = dd->body[1]->body[1];
+    if (s_if->kind == SK_EXPR && s_if->expr->kind == EK_IF &&
+        s_if->expr->c && s_if->expr->c->kind == EK_UNIT &&
+        s_if->expr->a->kind == EK_BINOP && strcmp(s_if->expr->a->op, "∧") == 0 &&
+        s_if->expr->a->a->kind == EK_BINOP && strcmp(s_if->expr->a->a->op, "<") == 0 &&
+        expr_is_var_name(s_if->expr->a->a->a, kv) &&
+        expr_is_len_of(s_if->expr->a->a->b, xs) &&
+        s_if->expr->b->kind == EK_BLOCK && s_if->expr->b->nstmts == 1u &&
+        s_if->expr->b->stmts[0]->kind == SK_RETURN &&
+        s_if->expr->b->stmts[0]->expr->kind == EK_CALL &&
+        expr_is_var_name(s_if->expr->b->stmts[0]->expr->a, "some") &&
+        s_if->expr->b->stmts[0]->expr->nargs == 1u &&
+        expr_is_var_name(s_if->expr->b->stmts[0]->expr->args[0], kv) &&
+        s_inc->kind == SK_ASSIGN && strcmp(s_inc->var_name, kv) == 0 &&
+        s_inc->lval_fields.len == 0u &&
+        ((strcmp(s_inc->assign_op, "+=") == 0 && s_inc->expr->kind == EK_INT && strcmp(s_inc->expr->op, "1") == 0) ||
+         (strcmp(s_inc->assign_op, "=") == 0 && s_inc->expr->kind == EK_BINOP &&
+          strcmp(s_inc->expr->op, "+") == 0 && expr_is_var_name(s_inc->expr->a, kv) &&
+          s_inc->expr->b->kind == EK_INT && strcmp(s_inc->expr->b->op, "1") == 0)) &&
+        expr_uses_only_elem(s_if->expr->a->b, xs, kv, idx, fv) &&
+        expr_is_pure(s_if->expr->a->b)) {
+      return 1u;
+    }
+  }
+
+  /* Pattern 2: tail-recursive forward-skip returning Nat
+     if pos < xs.length && pred(xs[pos]) then self(xs, pos + 1) else pos */
+  if (dd->nbody == 1u && dd->body[0]->kind == SK_EXPR && dd->body[0]->expr->kind == EK_IF) {
+    const Expr *e = dd->body[0]->expr;
+    if (e->a->kind == EK_BINOP && strcmp(e->a->op, "∧") == 0 &&
+        e->a->a->kind == EK_BINOP && strcmp(e->a->a->op, "<") == 0 &&
+        expr_is_var_name(e->a->a->a, idx) && expr_is_len_of(e->a->a->b, xs) &&
+        e->b && e->b->kind == EK_CALL && expr_is_var_name(e->b->a, dd->name) &&
+        e->b->nargs == 2u && expr_is_var_name(e->b->args[0], xs) &&
+        e->b->args[1]->kind == EK_BINOP && strcmp(e->b->args[1]->op, "+") == 0 &&
+        expr_is_var_name(e->b->args[1]->a, idx) &&
+        e->b->args[1]->b->kind == EK_INT && strcmp(e->b->args[1]->b->op, "1") == 0 &&
+        expr_is_var_name(e->c, idx) &&
+        expr_uses_only_elem(e->a->b, xs, idx, NULL, NULL) &&
+        expr_is_pure(e->a->b)) {
+      return 2u;
+    }
+  }
+
+  return 0u;
+}
+
+static void analyze_defs(void) {
+  size_t i, j, n = g_ndefs;
+  uint8_t *edges;
+  uint8_t *rec;
+  free(g_def_pure);
+  free(g_def_memo2);
+  free(g_def_scan_kind);
+  g_def_pure = NULL;
+  g_def_memo2 = NULL;
+  g_def_scan_kind = NULL;
+  if (n == 0u) return;
+
+  g_def_pure = (uint8_t *)calloc(n, 1u);
+  g_def_memo2 = (uint8_t *)calloc(n, 1u);
+  g_def_scan_kind = (uint8_t *)calloc(n, 1u);
+  edges = (uint8_t *)calloc(n * n, 1u);
+  rec = (uint8_t *)calloc(n, 1u);
+  if (!g_def_pure || !g_def_memo2 || !g_def_scan_kind || !edges || !rec) exit(2);
+
+  /* Pass 1: local purity + direct call graph */
+  for (i = 0; i < n; i++) {
+    const DefDecl *dd = &g_defs[i];
+    int has_mut = 0;
+    StrList bound;
+    memset(&bound, 0, sizeof(bound));
+    for (j = 0; j < dd->nparams; j++) {
+      if (dd->params[j].is_mut) has_mut = 1;
+      sl_push(&bound, dd->params[j].name);
+    }
+    if (!has_mut && check_stmts_purity(dd->body, dd->nbody, &bound, 1, &edges[i * n], 0)) {
+      g_def_pure[i] = 1u;
+    }
+    sl_truncate(&bound, 0u);
+    free(bound.items);
+  }
+
+  /* Pass 2: transitive purity fixed point */
+  {
+    int changed = 1;
+    while (changed) {
+      changed = 0;
+      for (i = 0; i < n; i++) {
+        if (!g_def_pure[i]) continue;
+        for (j = 0; j < n; j++) {
+          if (edges[i * n + j] && !g_def_pure[j]) {
+            g_def_pure[i] = 0u;
+            changed = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  /* Pass 3: detect self- and mutual-recursion cycles via BFS per def */
+  {
+    uint8_t *vis = (uint8_t *)malloc(n);
+    size_t *q = (size_t *)malloc(n * sizeof(size_t));
+    if (!vis || !q) exit(2);
+    for (i = 0; i < n; i++) {
+      size_t qh = 0u, qt = 0u;
+      memset(vis, 0, n);
+      for (j = 0; j < n; j++) {
+        if (edges[i * n + j]) {
+          if (j == i) { rec[i] = 1u; break; }
+          vis[j] = 1u;
+          q[qt++] = j;
+        }
+      }
+      while (!rec[i] && qh < qt) {
+        size_t u = q[qh++];
+        for (j = 0; j < n; j++) {
+          if (edges[u * n + j]) {
+            if (j == i) { rec[i] = 1u; break; }
+            if (!vis[j]) { vis[j] = 1u; q[qt++] = j; }
+          }
+        }
+      }
+    }
+    free(vis);
+    free(q);
+  }
+
+  /* Pass 4: classify memoizable pure recursive 2-arg enum defs & forward-scan defs */
+  for (i = 0; i < n; i++) {
+    const DefDecl *dd = &g_defs[i];
+    if (!g_def_pure[i]) continue;
+    g_def_scan_kind[i] = classify_scan_def(dd);
+    if (g_def_scan_kind[i] == 0u && rec[i] && dd->nparams == 2u &&
+        !dd->params[0].is_mut && !dd->params[1].is_mut &&
+        is_enum_type_name(dd->params[1].type_str)) {
+      g_def_memo2[i] = 1u;
+    }
+  }
+
+  free(edges);
+  free(rec);
+}
+
 L0D_API uint64_t str_hash64(const char *s) {
   uint64_t h = UINT64_C(14695981039346656037);
   while (*s) {
@@ -864,6 +1422,7 @@ L0D_API void build_sym_indices(void) {
     while (g_ht_demand_fns.slots[pos]) pos = (pos + 1u) & (g_ht_demand_fns.cap - 1u);
     g_ht_demand_fns.slots[pos] = i + 1u;
   }
+  analyze_defs();
 }
 
 L0D_API const EnumVarInfo *find_enum_var(const char *qname) {
@@ -1054,11 +1613,17 @@ extern size_t g_ndemand_fns;
 extern DemandPropDecl *g_demand_props;
 extern size_t g_ndemand_props;
 extern SymHashTab g_ht_defs;
+extern uint8_t *g_def_pure;
+extern uint8_t *g_def_memo2;
+extern uint8_t *g_def_scan_kind;
 extern char **g_gsyms;
 extern size_t g_ngsyms;
 extern void add_enum_var(const char *ename, const char *vname, const char *qname, size_t arity);
 extern uint64_t str_hash64(const char *s);
 extern void build_sym_indices(void);
+extern int expr_is_pure(const Expr *e);
+extern int is_bridge_intrinsic(const char *q);
+extern char *make_spec_name(const char *sym);
 extern const EnumVarInfo *find_enum_var(const char *qname);
 extern const TypeDefInfo *find_type_def(const char *name);
 extern const CapMethodInfo *find_cap_method(const char *cap, const char *meth);
@@ -2247,11 +2812,108 @@ static void p_data_separators(Parser *p, int record) {
     p_err(p, "expected data member after separator");
 }
 
+static void skip_balanced_group(Parser *p, const char *open_s, const char *close_s) {
+  int d = 1;
+  p->pos++;
+  while (p->pos < p->len && d > 0) {
+    if (p_is(p, open_s)) d++;
+    else if (p_is(p, close_s)) d--;
+    p->pos++;
+  }
+}
+
+static int is_decl_cont_tok(const Tok *t) {
+  static const char *const kws[] = {
+    "static", "ghost", "lin", "mask", "unwind", "cleanup", "catch", "requires", "ensures",
+    "decreases", "inv", "commits", "give", "take", "refines", "fills", "under", "with",
+    "meets", "needs", "where", "by", "→", "/", "{", "(", "[", "⟨", NULL
+  };
+  int i;
+  if (t->kind == TK_EOF || t->kind == TK_STR || t->kind == TK_SYMBOL_LIT ||
+      t->kind == TK_SSA || t->kind == TK_SYM_NAME) return 0;
+  for (i = 0; kws[i]; i++) {
+    if (strcmp(t->text, kws[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+static void skip_top_decl(Parser *p) {
+  while (p_cur(p)->kind != TK_EOF) {
+    if (p_is(p, "(")) { skip_balanced_group(p, "(", ")"); continue; }
+    if (p_is(p, "[")) { skip_balanced_group(p, "[", "]"); continue; }
+    if (p_is(p, "⟨")) { skip_balanced_group(p, "⟨", "⟩"); continue; }
+    if (p_is(p, "⌜")) { skip_balanced_group(p, "⌜", "⌝"); continue; }
+    if (p_is(p, "⟦")) { skip_balanced_group(p, "⟦", "⟧"); continue; }
+    if (p_is(p, "{")) { skip_balanced_group(p, "{", "}"); continue; }
+    if (p_cur(p)->kind == TK_NL) {
+      size_t k = p->pos;
+      while (k < p->len && p->toks[k].kind == TK_NL) k++;
+      if (k < p->len && is_decl_cont_tok(&p->toks[k])) {
+        p->pos = k;
+        continue;
+      }
+      break;
+    }
+    p->pos++;
+  }
+}
+
+static int demand_fn_is_low_level(const Parser *p) {
+  size_t k = p->pos;
+  int d = 0;
+  while (k < p->len) {
+    const Tok *t = &p->toks[k];
+    if (d == 0 && t->kind == TK_NL) {
+      size_t k2 = k;
+      while (k2 < p->len && p->toks[k2].kind == TK_NL) k2++;
+      if (k2 < p->len && is_decl_cont_tok(&p->toks[k2])) {
+        k = k2;
+        continue;
+      }
+      break;
+    }
+    if (t->kind == TK_SSA) return 1;
+    if (t->kind == TK_OP &&
+        (strcmp(t->text, "↦") == 0 || strcmp(t->text, "↦ₐ") == 0 || strcmp(t->text, "↦□") == 0 ||
+         strcmp(t->text, "⊢") == 0 || strcmp(t->text, "∗") == 0)) return 1;
+    if (t->kind == TK_DELIM && strcmp(t->text, "⌜") == 0) return 1;
+    if (t->kind == TK_DELIM &&
+        (strcmp(t->text, "(") == 0 || strcmp(t->text, "[") == 0 || strcmp(t->text, "{") == 0)) d++;
+    else if (t->kind == TK_DELIM &&
+             (strcmp(t->text, ")") == 0 || strcmp(t->text, "]") == 0 || strcmp(t->text, "}") == 0)) {
+      if (d > 0) d--;
+    } else if (d == 0 && t->kind == TK_IDENT &&
+               (strcmp(t->text, "ghost") == 0 || strcmp(t->text, "lin") == 0)) {
+      return 1;
+    } else if (d == 0 && t->kind == TK_OP && strcmp(t->text, "→") == 0 &&
+               k + 1u < p->len && p->toks[k + 1u].kind == TK_IDENT &&
+               strcmp(p->toks[k + 1u].text, "ret") == 0) {
+      return 1;
+    }
+    k++;
+  }
+  return 0;
+}
+
 L0D_API void parse_file_decls(Parser *p) {
   p_skip_nls(p);
   while (p_cur(p)->kind != TK_EOF) {
     p_skip_nls(p);
     if (p_cur(p)->kind == TK_EOF) break;
+
+    if (p_cur(p)->kind == TK_SYM_NAME &&
+        (strcmp(p_cur(p)->text, "inline") == 0 || strcmp(p_cur(p)->text, "cold") == 0)) {
+      p->pos++;
+      if (p_is(p, "(")) skip_balanced_group(p, "(", ")");
+      continue;
+    }
+
+    if (p_is(p, "fn") || p_is(p, "proof") || p_is(p, "theorem") ||
+        ((p_is(p, "tcb") || p_is(p, "total")) && strcmp(p_peek(p, 1u)->text, "fn") == 0) ||
+        ((p_is(p, "export") || p_is(p, "extern")) && p_peek(p, 1u)->kind == TK_STR)) {
+      skip_top_decl(p);
+      continue;
+    }
 
     if (p_eat(p, "packed") || p_is(p, "type")) {
       TypeDefInfo td;
@@ -2455,11 +3117,17 @@ L0D_API void parse_file_decls(Parser *p) {
       }
       if (p_eat(p, "fn")) {
         DemandFnDecl df;
+        if (demand_fn_is_low_level(p)) {
+          skip_top_decl(p);
+          continue;
+        }
         memset(&df, 0, sizeof(df));
         if (p_cur(p)->kind != TK_SYM_NAME) p_err(p, "expected @name after 'demand fn'");
         df.sym_name = xstrdup(p_cur(p)->text);
         p->pos++;
+        p_skip_nls(p);
         skip_static_params(p);
+        p_skip_nls(p);
         p_expect(p, "(");
         parse_param_list(p, &df.params, &df.nparams);
         p_expect(p, ")");
@@ -2596,6 +3264,9 @@ typedef struct CodeGen {
   int has_with;
   StrList scope_vars;
   StrList mut_ptr_vars; /* variables represented as `LemVal *lv_foo` */
+  const char **lazy_names;
+  const Expr **lazy_exprs;
+  size_t nlazy;
   /* Optional sharded chunking context (used for large EK_LIST / EK_MATCH) */
   Buf *hdr_decls;
   struct CodeGen *all_cgs;
@@ -2717,6 +3388,7 @@ L0D_API void infer_expr_types(DemandPropDecl *dp, const Expr *e) {
 L0D_API void emit_mangled(Buf *b, const char *s) {
   while (*s) {
     if (*s == '.') buf_puts(b, "__");
+    else if (*s == '\'') buf_puts(b, "_p_");
     else buf_put(b, s, 1u);
     s++;
   }
@@ -3087,6 +3759,20 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
       fprintf(stderr, "%s:%d: bare @%s value reference unsupported without call\n", e->file, e->line, e->op);
       exit(1);
     case EK_VAR:
+      if (cg->nlazy > 0u) {
+        size_t li;
+        for (li = cg->nlazy; li > 0u; li--) {
+          if (strcmp(cg->lazy_names[li - 1u], e->op) == 0) {
+            size_t saved_nlazy = cg->nlazy;
+            char *lc;
+            cg->nlazy = 0u;
+            lc = emit_expr(cg, stmts, cg->lazy_exprs[li - 1u]);
+            cg->nlazy = saved_nlazy;
+            free(res.data);
+            return lc;
+          }
+        }
+      }
       if (cg_is_mut_ptr(cg, e->op)) {
         buf_puts(&res, "(*lv_");
         emit_mangled(&res, e->op);
@@ -3685,37 +4371,75 @@ L0D_API char *emit_expr_call(CodeGen *cg, Buf *stmts, const Expr *e) {
   }
 
   if (e->kind == EK_CALL && e->a->kind == EK_SYM_VAR) {
-    const DemandFnDecl *df = find_demand_fn(e->a->op);
-    char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
-    for (i = 0; i < e->nargs; i++) {
-      if (df && i < df->nparams && df->params[i].is_mut) {
-        const char *vn = e->args[i]->op;
-        Buf pb;
-        buf_init(&pb);
-        if (cg_is_mut_ptr(cg, vn)) {
-          buf_puts(&pb, "lv_");
-          emit_mangled(&pb, vn);
+    char *spec_name = make_spec_name(e->a->op);
+    const DefDecl *sdd = find_def(spec_name);
+    if (sdd) {
+      char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
+      for (i = 0; i < e->nargs; i++) {
+        if (i < sdd->nparams && sdd->params[i].is_mut) {
+          const char *vn = e->args[i]->op;
+          Buf pb;
+          buf_init(&pb);
+          if (cg_is_mut_ptr(cg, vn)) {
+            buf_puts(&pb, "lv_");
+            emit_mangled(&pb, vn);
+          } else {
+            buf_puts(&pb, "&lv_");
+            emit_mangled(&pb, vn);
+          }
+          arg_cs[i] = pb.data;
         } else {
-          buf_puts(&pb, "&lv_");
-          emit_mangled(&pb, vn);
+          arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
         }
-        arg_cs[i] = pb.data;
-      } else {
-        arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
       }
+      buf_printf(stmts, "LemVal _mc_%lu = lem_fn_", (unsigned long)tid);
+      emit_mangled(stmts, spec_name);
+      buf_puts(stmts, "(");
+      for (i = 0; i < e->nargs; i++) {
+        if (i > 0) buf_puts(stmts, ", ");
+        buf_puts(stmts, arg_cs[i]);
+        free(arg_cs[i]);
+      }
+      buf_puts(stmts, ");\n");
+      free(arg_cs);
+      free(spec_name);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
     }
-    buf_printf(stmts, "LemVal _mc_%lu = lem_demand_fn_", (unsigned long)tid);
-    emit_mangled(stmts, e->a->op);
-    buf_puts(stmts, "(");
-    for (i = 0; i < e->nargs; i++) {
-      if (i > 0) buf_puts(stmts, ", ");
-      buf_puts(stmts, arg_cs[i]);
-      free(arg_cs[i]);
+    free(spec_name);
+    {
+      const DemandFnDecl *df = find_demand_fn(e->a->op);
+      char **arg_cs = (e->nargs > 0) ? (char **)malloc(e->nargs * sizeof(char *)) : NULL;
+      for (i = 0; i < e->nargs; i++) {
+        if (df && i < df->nparams && df->params[i].is_mut) {
+          const char *vn = e->args[i]->op;
+          Buf pb;
+          buf_init(&pb);
+          if (cg_is_mut_ptr(cg, vn)) {
+            buf_puts(&pb, "lv_");
+            emit_mangled(&pb, vn);
+          } else {
+            buf_puts(&pb, "&lv_");
+            emit_mangled(&pb, vn);
+          }
+          arg_cs[i] = pb.data;
+        } else {
+          arg_cs[i] = emit_expr(cg, stmts, e->args[i]);
+        }
+      }
+      buf_printf(stmts, "LemVal _mc_%lu = lem_demand_fn_", (unsigned long)tid);
+      emit_mangled(stmts, e->a->op);
+      buf_puts(stmts, "(");
+      for (i = 0; i < e->nargs; i++) {
+        if (i > 0) buf_puts(stmts, ", ");
+        buf_puts(stmts, arg_cs[i]);
+        free(arg_cs[i]);
+      }
+      buf_puts(stmts, ");\n");
+      free(arg_cs);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
     }
-    buf_puts(stmts, ");\n");
-    free(arg_cs);
-    buf_printf(&res, "_mc_%lu", (unsigned long)tid);
-    return res.data;
   }
 
   if (e->kind == EK_METHOD && !qname) {
@@ -3753,6 +4477,46 @@ L0D_API char *emit_expr_call(CodeGen *cg, Buf *stmts, const Expr *e) {
       buf_printf(&res, "_mc_%lu", (unsigned long)tid);
       return res.data;
     }
+    if (is_bridge_intrinsic(qname)) {
+      int kidx = -1;
+      char *spec_name;
+      const DefDecl *sdd;
+      char **arg_cs;
+      size_t out_n = 0u;
+      for (i = 0; i < e->nargs; i++) {
+        if (e->args[i]->kind == EK_SYM_VAR) { kidx = (int)i; break; }
+      }
+      if (kidx < 0) {
+        fprintf(stderr, "%s:%d: %s requires an @kernel argument\n", e->file, e->line, qname);
+        exit(1);
+      }
+      spec_name = make_spec_name(e->args[kidx]->op);
+      sdd = find_def(spec_name);
+      if (!sdd) {
+        fprintf(stderr, "%s:%d: missing Stage-0 spec fallback def '%s' for %s(..., @%s, ...)\n",
+                e->file, e->line, spec_name, qname, e->args[kidx]->op);
+        exit(1);
+      }
+      arg_cs = (e->nargs > 1u) ? (char **)malloc((e->nargs - 1u) * sizeof(char *)) : NULL;
+      for (i = 0; i < e->nargs; i++) {
+        if ((int)i == kidx) continue;
+        arg_cs[out_n++] = emit_expr(cg, stmts, e->args[i]);
+      }
+      buf_printf(stmts, "LemVal _mc_%lu = lem_fn_", (unsigned long)tid);
+      emit_mangled(stmts, spec_name);
+      buf_puts(stmts, "(");
+      for (i = 0; i < out_n; i++) {
+        if (i > 0) buf_puts(stmts, ", ");
+        buf_puts(stmts, arg_cs[i]);
+        free(arg_cs[i]);
+      }
+      buf_puts(stmts, ");\n");
+      free(arg_cs);
+      free(spec_name);
+      free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
     if (strcmp(qname, "String.toBytes") == 0) {
       char *a0 = emit_expr(cg, stmts, e->args[0]);
       buf_printf(stmts, "LemVal _mc_%lu = lem_str_to_bytes(%s);\n", (unsigned long)tid, a0);
@@ -3764,6 +4528,30 @@ L0D_API char *emit_expr_call(CodeGen *cg, Buf *stmts, const Expr *e) {
       char *a0 = emit_expr(cg, stmts, e->args[0]);
       buf_printf(stmts, "LemVal _mc_%lu = lem_str_from_bytes(%s);\n", (unsigned long)tid, a0);
       free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "String.length") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_list_len(%s);\n", (unsigned long)tid, a0);
+      free(a0); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "String.slice") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      char *a2 = emit_expr(cg, stmts, e->args[2]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_str_slice(%s, %s, %s);\n", (unsigned long)tid, a0, a1, a2);
+      free(a0); free(a1); free(a2); free(qname);
+      buf_printf(&res, "_mc_%lu", (unsigned long)tid);
+      return res.data;
+    }
+    if (strcmp(qname, "String.byteAt") == 0) {
+      char *a0 = emit_expr(cg, stmts, e->args[0]);
+      char *a1 = emit_expr(cg, stmts, e->args[1]);
+      buf_printf(stmts, "LemVal _mc_%lu = lem_str_byte_at(%s, %s);\n", (unsigned long)tid, a0, a1);
+      free(a0); free(a1); free(qname);
       buf_printf(&res, "_mc_%lu", (unsigned long)tid);
       return res.data;
     }
@@ -4000,11 +4788,224 @@ static void emit_lval_assign(CodeGen *cg, Buf *stmts, const Stmt *s, const char 
   }
 }
 
+static int pat_mentions_var(const Pat *pt, const char *v) {
+  size_t i;
+  if (!pt) return 0;
+  if (pt->kind == PK_VAR && strcmp(pt->text, v) == 0) return 1;
+  for (i = 0; i < pt->nsubs; i++) {
+    if (pat_mentions_var(pt->subs[i], v)) return 1;
+  }
+  return 0;
+}
+
+static int expr_mentions_var_any(const Expr *e, const char *v);
+static int stmts_mentions_var_any(Stmt *const *ss, size_t n, const char *v) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    const Stmt *s = ss[i];
+    if (s->var_name && strcmp(s->var_name, v) == 0) return 1;
+    if (s->handler_state_var && strcmp(s->handler_state_var, v) == 0) return 1;
+    if (s->let_pat && pat_mentions_var(s->let_pat, v)) return 1;
+    if (expr_mentions_var_any(s->expr, v) || expr_mentions_var_any(s->expr2, v)) return 1;
+    if (stmts_mentions_var_any(s->body, s->nbody, v) ||
+        stmts_mentions_var_any(s->else_body, s->nelse, v)) return 1;
+  }
+  return 0;
+}
+
+static int expr_mentions_var_any(const Expr *e, const char *v) {
+  size_t i;
+  if (!e) return 0;
+  if (e->kind == EK_VAR && strcmp(e->op, v) == 0) return 1;
+  if (e->kind == EK_FUN && sl_contains(&e->fun_params, v)) return 1;
+  if (expr_mentions_var_any(e->a, v) || expr_mentions_var_any(e->b, v) || expr_mentions_var_any(e->c, v)) return 1;
+  for (i = 0; i < e->nargs; i++) {
+    if (expr_mentions_var_any(e->args[i], v)) return 1;
+  }
+  for (i = 0; i < e->narms; i++) {
+    size_t pi;
+    for (pi = 0; pi < e->arms[i].npats; pi++) {
+      if (pat_mentions_var(e->arms[i].pats[pi], v)) return 1;
+    }
+    if (expr_mentions_var_any(e->arms[i].body, v)) return 1;
+  }
+  return stmts_mentions_var_any(e->stmts, e->nstmts, v);
+}
+
+static int pat_shadows_expr(const Pat *pt, const Expr *rhs) {
+  size_t i;
+  if (!pt) return 0;
+  if (pt->kind == PK_VAR && expr_mentions_var_any(rhs, pt->text)) return 1;
+  for (i = 0; i < pt->nsubs; i++) {
+    if (pat_shadows_expr(pt->subs[i], rhs)) return 1;
+  }
+  return 0;
+}
+
+/* Count uses of `v` inside pure condition `e`. Reject if used inside a loop/closure/block/shadowing,
+   or if any enclosing pattern captures a variable mentioned in `rhs`,
+   and record whether every use is inside a short-circuit/conditional branch. */
+static void count_cond_uses(const Expr *e, const char *v, const Expr *rhs, int in_cond,
+                            int *total, int *cond_uses, int *unsafe) {
+  size_t i;
+  if (!e || *unsafe) return;
+  if (e->kind == EK_VAR) {
+    if (strcmp(e->op, v) == 0) {
+      (*total)++;
+      if (in_cond) (*cond_uses)++;
+    }
+    return;
+  }
+  if (e->kind == EK_FUN || e->kind == EK_BLOCK) {
+    if (expr_mentions_var_any(e, v)) *unsafe = 1;
+    return;
+  }
+  if (e->kind == EK_BINOP &&
+      (strcmp(e->op, "∧") == 0 || strcmp(e->op, "∨") == 0 || strcmp(e->op, "→") == 0)) {
+    count_cond_uses(e->a, v, rhs, in_cond, total, cond_uses, unsafe);
+    count_cond_uses(e->b, v, rhs, 1, total, cond_uses, unsafe);
+    return;
+  }
+  if (e->kind == EK_IF) {
+    count_cond_uses(e->a, v, rhs, in_cond, total, cond_uses, unsafe);
+    count_cond_uses(e->b, v, rhs, 1, total, cond_uses, unsafe);
+    count_cond_uses(e->c, v, rhs, 1, total, cond_uses, unsafe);
+    return;
+  }
+  if (e->kind == EK_MATCH) {
+    count_cond_uses(e->a, v, rhs, in_cond, total, cond_uses, unsafe);
+    for (i = 0; i < e->narms; i++) {
+      size_t pi;
+      if (expr_mentions_var_any(e->arms[i].body, v)) {
+        for (pi = 0; pi < e->arms[i].npats; pi++) {
+          if (pat_mentions_var(e->arms[i].pats[pi], v) ||
+              pat_shadows_expr(e->arms[i].pats[pi], rhs)) {
+            *unsafe = 1;
+            return;
+          }
+        }
+      }
+      count_cond_uses(e->arms[i].body, v, rhs, 1, total, cond_uses, unsafe);
+    }
+    return;
+  }
+  count_cond_uses(e->a, v, rhs, in_cond, total, cond_uses, unsafe);
+  count_cond_uses(e->b, v, rhs, in_cond, total, cond_uses, unsafe);
+  count_cond_uses(e->c, v, rhs, in_cond, total, cond_uses, unsafe);
+  for (i = 0; i < e->nargs; i++) {
+    count_cond_uses(e->args[i], v, rhs, in_cond, total, cond_uses, unsafe);
+  }
+}
+
 L0D_API void emit_block_into(CodeGen *cg, Buf *stmts, Stmt *const *ss, size_t n, const char *res_var) {
   size_t i;
   for (i = 0; i < n; i++) {
     const Stmt *s = ss[i];
     int is_last = (i + 1u == n);
+    /* Sink pure single-use `let` bindings into the immediately following `if` condition
+       when their single use lies on a short-circuit/conditional branch. */
+    if (s->kind == SK_LET && s->let_pat && s->let_pat->kind == PK_VAR && cg->nlazy == 0u) {
+      size_t j = i;
+      while (j < n && ss[j]->kind == SK_LET && ss[j]->let_pat && ss[j]->let_pat->kind == PK_VAR) {
+        j++;
+      }
+      if (j < n && ss[j]->kind == SK_EXPR && ss[j]->expr && ss[j]->expr->kind == EK_IF &&
+          expr_is_pure(ss[j]->expr->a)) {
+        const Expr *ife = ss[j]->expr;
+        const char *l_names[16];
+        const Expr *l_exprs[16];
+        size_t nl = 0u, k;
+        int is_sunk[16];
+        if (j - i <= 16u) {
+          for (k = i; k < j; k++) {
+            const char *vn = ss[k]->let_pat->text;
+            const Expr *rhs = ss[k]->expr;
+            int tot = 0, cu = 0, uns = 0;
+            size_t m;
+            is_sunk[k - i] = 0;
+            if (!expr_is_pure(rhs) || expr_has_return(rhs)) continue;
+            /* Must not depend on any earlier sunk variable, be shadowed by later lets,
+               or move past any impure/returning intervening let in [k+1..j-1]. */
+            for (m = 0; m < nl; m++) {
+              if (expr_mentions_var_any(rhs, l_names[m])) { uns = 1; break; }
+            }
+            for (m = k + 1u; m < j && !uns; m++) {
+              const char *mn = ss[m]->let_pat->text;
+              if (strcmp(mn, vn) == 0 || expr_mentions_var_any(rhs, mn) ||
+                  expr_mentions_var_any(ss[m]->expr, vn) ||
+                  !expr_is_pure(ss[m]->expr) || expr_has_return(ss[m]->expr)) {
+                uns = 1;
+              }
+            }
+            if (uns) continue;
+            /* Must not appear in then/else branches or any statement after ss[j] */
+            if (expr_mentions_var_any(ife->b, vn) || expr_mentions_var_any(ife->c, vn) ||
+                stmts_mentions_var_any(ss + j + 1u, n - (j + 1u), vn)) {
+              continue;
+            }
+            count_cond_uses(ife->a, vn, rhs, 0, &tot, &cu, &uns);
+            if (!uns && tot == 1 && cu == 1) {
+              is_sunk[k - i] = 1;
+              l_names[nl] = vn;
+              l_exprs[nl] = rhs;
+              nl++;
+            }
+          }
+          if (nl > 0u) {
+            for (k = i; k < j; k++) {
+              if (!is_sunk[k - i]) {
+                size_t tid = cg_fresh(cg);
+                char *rc = emit_expr(cg, stmts, ss[k]->expr);
+                char tmpv[64];
+                snprintf(tmpv, sizeof(tmpv), "_let_%lu", (unsigned long)tid);
+                buf_printf(stmts, "LemVal %s = %s;\n(void)%s;\n", tmpv, rc, tmpv);
+                free(rc);
+                emit_pat_binds(cg, stmts, ss[k]->let_pat, tmpv);
+              }
+            }
+            {
+              size_t tid = cg_fresh(cg);
+              char rvar[64];
+              char *cc;
+              cg->lazy_names = l_names;
+              cg->lazy_exprs = l_exprs;
+              cg->nlazy = nl;
+              cc = emit_expr(cg, stmts, ife->a);
+              cg->lazy_names = NULL;
+              cg->lazy_exprs = NULL;
+              cg->nlazy = 0u;
+              snprintf(rvar, sizeof(rvar), "_if_%lu", (unsigned long)tid);
+              buf_printf(stmts, "LemVal %s = lem_mk_unit();\nif ((%s).v.b) {\n", rvar, cc);
+              free(cc);
+              {
+                size_t old_sc = cg->scope_vars.len;
+                char *tc = emit_expr(cg, stmts, ife->b);
+                buf_printf(stmts, "%s = %s;\n}\n", rvar, tc);
+                free(tc);
+                while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+              }
+              if (ife->c) {
+                size_t old_sc = cg->scope_vars.len;
+                buf_puts(stmts, "else {\n");
+                {
+                  char *ec = emit_expr(cg, stmts, ife->c);
+                  buf_printf(stmts, "%s = %s;\n}\n", rvar, ec);
+                  free(ec);
+                }
+                while (cg->scope_vars.len > old_sc) free(cg->scope_vars.items[--cg->scope_vars.len]);
+              }
+              if (j + 1u == n && res_var) {
+                buf_printf(stmts, "%s = %s;\n", res_var, rvar);
+              } else {
+                buf_printf(stmts, "(void)%s;\n", rvar);
+              }
+            }
+            i = j;
+            continue;
+          }
+        }
+      }
+    }
     switch (s->kind) {
       case SK_LET: {
         size_t tid = cg_fresh(cg);
@@ -4282,11 +5283,14 @@ L0D_API void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
   const DefDecl *dd = &g_defs[i];
   size_t j, k;
   int memo_nat = 0;
+  int memo2 = (g_def_memo2 && g_def_memo2[i]) ? 1 : 0;
+  uint8_t scan_kind = g_def_scan_kind ? g_def_scan_kind[i] : 0u;
+  int use_wrapper = memo2 || (scan_kind != 0u);
   cg->scope_vars.len = 0;
   cg->mut_ptr_vars.len = 0;
   cg->has_with = stmts_use_with(dd->body, dd->nbody);
 
-  if (dd->nparams == 1u && !dd->params[0].is_mut && dd->params[0].type_str &&
+  if (!use_wrapper && dd->nparams == 1u && !dd->params[0].is_mut && dd->params[0].type_str &&
       strcmp(dd->params[0].type_str, "Nat") == 0 && !cg->has_with &&
       dd->nbody == 1u && dd->body[0]->kind == SK_EXPR) {
     int saw_rec = 0;
@@ -4295,7 +5299,7 @@ L0D_API void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
     }
   }
 
-  buf_puts(funcs, "LemVal lem_fn_");
+  buf_puts(funcs, use_wrapper ? "static LemVal lem_fn_impl_" : "LemVal lem_fn_");
   emit_mangled(funcs, dd->name);
   buf_puts(funcs, "(");
   if (dd->nparams == 0) {
@@ -4338,6 +5342,123 @@ L0D_API void emit_one_def(CodeGen *cg, Buf *funcs, size_t i) {
     buf_puts(funcs, "if (_mk <= 256u && _fn_ret.tag == LEM_INT && !_memo[_mk]) _memo[_mk] = lem_big_persist(_fn_ret.v.big);\n");
   }
   buf_puts(funcs, "return _fn_ret;\n}\n\n");
+
+  if (memo2) {
+    buf_puts(funcs, "LemVal lem_fn_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(LemVal lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", LemVal lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ") {\nstatic LemMemo2 _memo2;\nLemVal _cached;\n");
+    buf_puts(funcs, "if (!lem_gsym_ready) lem_init_gsyms();\n");
+    buf_puts(funcs, "if (lem_memo2_get(&_memo2, lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ", &_cached)) return _cached;\n{\nLemVal _res = lem_fn_impl_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ");\nlem_memo2_put(&_memo2, lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ", _res);\nreturn _res;\n}\n}\n\n");
+  } else if (scan_kind == 1u) {
+    buf_puts(funcs, "LemVal lem_fn_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(LemVal lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", LemVal lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ") {\nstatic LemScanCache _sc;\n");
+    buf_puts(funcs, "if (!lem_gsym_ready) lem_init_gsyms();\n");
+    buf_puts(funcs, "if (lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".tag == LEM_LIST && lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".tag == LEM_INT && lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".v.big->sign >= 0 && lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".v.big->len <= 2u) {\n  uint64_t _q = lem_big_to_u64(lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".v.big);\n  if (_sc.epoch == lem_arena_epoch && _sc.seq == lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.seq && _q >= _sc.lo && _q <= _sc.hi) return _sc.res;\n  {\n    LemVal _r = lem_fn_impl_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ");\n    if (_r.tag == LEM_ENUM && _r.v.en->nargs == 0u) {\n"
+                    "      _sc.epoch = lem_arena_epoch; _sc.seq = lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.seq;\n      _sc.lo = _q; _sc.hi = UINT64_MAX; _sc.res = _r;\n"
+                    "    } else if (_r.tag == LEM_ENUM && _r.v.en->nargs == 1u && "
+                    "_r.v.en->args[0].tag == LEM_INT && _r.v.en->args[0].v.big->sign >= 0 && "
+                    "_r.v.en->args[0].v.big->len <= 2u) {\n"
+                    "      uint64_t _ans = lem_big_to_u64(_r.v.en->args[0].v.big);\n"
+                    "      if (_ans >= _q) {\n"
+                    "        _sc.epoch = lem_arena_epoch; _sc.seq = lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.seq;\n        _sc.lo = _q; _sc.hi = _ans; _sc.res = _r;\n"
+                    "      }\n    }\n    return _r;\n  }\n}\nreturn lem_fn_impl_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ");\n}\n\n");
+  } else if (scan_kind == 2u) {
+    const Expr *pred = dd->body[0]->expr->a->b;
+    buf_puts(funcs, "LemVal lem_fn_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(LemVal lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", LemVal lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ") {\nstatic LemScanCache _sc;\n");
+    buf_puts(funcs, "if (!lem_gsym_ready) lem_init_gsyms();\n");
+    buf_puts(funcs, "if (lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".tag == LEM_LIST && lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".tag == LEM_INT && lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".v.big->sign >= 0 && lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".v.big->len <= 2u) {\n  uint64_t _q = lem_big_to_u64(lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ".v.big);\n  if (_sc.epoch == lem_arena_epoch && _sc.seq == lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.seq && _q >= _sc.lo && _q <= _sc.hi) return _sc.res;\n"
+                    "  {\n    uint64_t _cur = _q;\n    uint64_t _len = (uint64_t)lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.seq->len;\n    while (_cur < _len) {\n      lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, " = lem_mk_u64(_cur);\n");
+    {
+      char *pc = emit_expr(cg, funcs, pred);
+      buf_printf(funcs, "      if (!(%s).v.b) break;\n", pc);
+      free(pc);
+    }
+    buf_puts(funcs, "      _cur++;\n    }\n    {\n      LemVal _res = lem_mk_u64(_cur);\n"
+                    "      _sc.epoch = lem_arena_epoch; _sc.seq = lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ".v.seq;\n      _sc.lo = _q; _sc.hi = _cur; _sc.res = _res;\n"
+                    "      return _res;\n    }\n  }\n}\nreturn lem_fn_impl_");
+    emit_mangled(funcs, dd->name);
+    buf_puts(funcs, "(lv_");
+    emit_mangled(funcs, dd->params[0].name);
+    buf_puts(funcs, ", lv_");
+    emit_mangled(funcs, dd->params[1].name);
+    buf_puts(funcs, ");\n}\n\n");
+  }
+
   for (k = 0; k < cg->scope_vars.len; k++) free(cg->scope_vars.items[k]);
   for (k = 0; k < cg->mut_ptr_vars.len; k++) free(cg->mut_ptr_vars.items[k]);
 }
@@ -4598,6 +5719,11 @@ static void collect_expr_def_refs(const Expr *e, uint8_t *keep, size_t *queue, s
   size_t i;
   if (!e) return;
   if (e->kind == EK_VAR) mark_def_name(e->op, keep, queue, qtail);
+  if (e->kind == EK_SYM_VAR) {
+    char *sn = make_spec_name(e->op);
+    mark_def_name(sn, keep, queue, qtail);
+    free(sn);
+  }
   collect_expr_def_refs(e->a, keep, queue, qtail);
   collect_expr_def_refs(e->b, keep, queue, qtail);
   collect_expr_def_refs(e->c, keep, queue, qtail);
