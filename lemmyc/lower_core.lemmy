@@ -603,10 +603,10 @@ def low_extract_proof_meta(
   }
 }
 
-; 5. Build lowering environment from CheckedProgram declarations
-def low_build_env(chk : CheckedProgram, w : Nat) → LowEnv {
+; 5. Build lowering environment from declarations or CheckedProgram
+def low_build_env_from_decls(decls : List[AstDecl], w : Nat) → LowEnv {
   var has_low = false
-  for d in chk.decls {
+  for d in decls {
     match d {
       AstDecl.FnDecl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _) ⇒ { has_low = true }
       AstDecl.ExternDecl(_, _, _, _, _, _)                       ⇒ { has_low = true }
@@ -632,32 +632,20 @@ def low_build_env(chk : CheckedProgram, w : Nat) → LowEnv {
   var enums = Map.empty[String, List[(String × List[CoreType])]]
   var bundles = Map.empty[String, LowBundleInfo]
   var fn_ret_tys = Map.empty[String, List[CoreType]]
-  var fn_has_ctl = Map.empty[String, Bool]
   var shell_syms = Set.empty[String]
   var global_tys = Map.empty[String, CoreType]
-  var spec_map = Map.empty[String, String]
-  ; Pass 1: structs, bundles, specializations
-  for sp in chk.specializations {
-    spec_map = Map.insert(spec_map, sp.encoded_sym, sp.impl_sym)
-  }
-  for fi in chk.fn_infos {
-    fn_has_ctl = Map.insert(fn_has_ctl, fi.sym, fi.has_ctl)
-    if fi.is_shell {
-      shell_syms = Set.insert(shell_syms, fi.sym)
-    }
-  }
   var env = LowEnv {
     ptr_width  := w,
     structs    := structs,
     enums      := enums,
     bundles    := bundles,
     fn_ret_tys := fn_ret_tys,
-    fn_has_ctl := fn_has_ctl,
+    fn_has_ctl := Map.empty[String, Bool],
     shell_syms := shell_syms,
     global_tys := global_tys,
-    spec_map   := spec_map
+    spec_map   := Map.empty[String, String]
   }
-  for d in chk.decls {
+  for d in decls {
     match d {
       AstDecl.TypeDecl(packed, _, name, _, fields, _, _) ⇒ {
         let flds = fields.map(fun (fd : AstFieldDecl) ⇒
@@ -675,8 +663,7 @@ def low_build_env(chk : CheckedProgram, w : Nat) → LowEnv {
       _ ⇒ { }
     }
   }
-  ; Pass 2: enum payloads, globals, function return types
-  for d in chk.decls {
+  for d in decls {
     match d {
       AstDecl.EnumDecl(name, _, variants, _) ⇒ {
         let vs = variants.map(fun (vd : AstVariantDecl) ⇒
@@ -716,11 +703,28 @@ def low_build_env(chk : CheckedProgram, w : Nat) → LowEnv {
     enums      := enums,
     bundles    := bundles,
     fn_ret_tys := fn_ret_tys,
-    fn_has_ctl := fn_has_ctl,
+    fn_has_ctl := Map.empty[String, Bool],
     shell_syms := shell_syms,
     global_tys := global_tys,
-    spec_map   := spec_map
+    spec_map   := Map.empty[String, String]
   }
+}
+
+def low_build_env(chk : CheckedProgram, w : Nat) → LowEnv {
+  let base = low_build_env_from_decls(chk.decls, w)
+  var fn_has_ctl = base.fn_has_ctl
+  var shell_syms = base.shell_syms
+  var spec_map = base.spec_map
+  for sp in chk.specializations {
+    spec_map = Map.insert(spec_map, sp.encoded_sym, sp.impl_sym)
+  }
+  for fi in chk.fn_infos {
+    fn_has_ctl = Map.insert(fn_has_ctl, fi.sym, fi.has_ctl)
+    if fi.is_shell {
+      shell_syms = Set.insert(shell_syms, fi.sym)
+    }
+  }
+  { base with fn_has_ctl := fn_has_ctl, shell_syms := shell_syms, spec_map := spec_map }
 }
 
 ; 6. Core / Typed SSA instruction and terminator lowering
@@ -1719,7 +1723,8 @@ def low_lower_fn_decl(
 ; - Heap cell ptr = LSB 0 (BigInt=1, String=2, List=3, Tuple=4, Record=5, Enum=6, Set=7, Map=8, Closure=9).
 
 def low_tag_small_int(z : Int) → Nat {
-  ir_wrap_bits(64, z * 2 + 1)
+  if z ≥ 0 then Int.natAbs(z) * 2 + 1
+  else 18446744073709551616 - (Int.natAbs(z) * 2 - 1)
 }
 
 def low_sym_handle(id : Nat) → Nat {
@@ -1730,6 +1735,9 @@ type LowHlFnSig {
   sym          : String
   param_is_mut : List[Bool]
   arity        : Nat
+  is_low_fn    : Bool
+  param_tys    : List[CoreType]
+  ret_ty       : Option[CoreType]
 }
 
 ; kind: 0=lambda, 1=def_ref, 2=rt_fn_ref, 3=fd_write_ref, 4=ctor_ref
@@ -1891,7 +1899,7 @@ def low_hl_flush_ro_pool(mut m : LowHlMod) → Unit {
   let gd = GlobalDecl {
     name      := gsym,
     ty        := CoreType.Array(m.ro_pool_len, CoreType.I8),
-    writable  := false,
+    writable  := true,
     align_opt := 16,
     init_val  := Val.Agg(flat),
     sym_refs  := []
@@ -1958,7 +1966,7 @@ def low_hl_intern_str_cell_loc(mut m : LowHlMod, s : String) → (String × Nat)
       let slen = bs.length
       let w1 = (slen + 33) * 256 + 2
       var cell : List[Val] =
-        [Val.Bits(8, 0), Val.Bits(8, 0), Val.Bits(8, 0), Val.Bits(8, 0),
+        [Val.Bits(8, 1), Val.Bits(8, 0), Val.Bits(8, 0), Val.Bits(8, 0),
          Val.Bits(8, 0), Val.Bits(8, 0), Val.Bits(8, 0), Val.Bits(8, 0)] ++
         low_hl_u64_val_bytes(w1) ++
         low_hl_u64_val_bytes(slen) ++
@@ -2013,6 +2021,7 @@ def low_hl_build_builtins_map() → Map[String, (Nat × String × Nat × Nat × 
   bm = Map.insert(bm, "String.fromBytes", (2, "@rt.str_from_bytes", 1, 0, ""))
   bm = Map.insert(bm, "String.length", (2, "@rt.str_len", 1, 0, ""))
   bm = Map.insert(bm, "String.slice", (2, "@rt.str_slice", 3, 0, ""))
+  bm = Map.insert(bm, "String.byteAt", (2, "@rt.str_idx", 2, 0, ""))
   bm = Map.insert(bm, "Symbol.ofString", (2, "@rt.sym_of_str", 1, 0, ""))
   bm = Map.insert(bm, "Symbol.toString", (2, "@rt.sym_to_str", 1, 0, ""))
   bm = Map.insert(bm, "List.empty", (2, "@rt.list_empty", 0, 0, ""))
@@ -2175,7 +2184,8 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
     }
   }
 
-  ; Pass 2: index enums, defs, shells, capabilities, and handlers
+  ; Pass 2: index enums, defs, shells, low-level verified fns, capabilities, and handlers
+  let low_env = low_build_env_from_decls(decls, w)
   var next_cap_id : Nat = 1
   var next_disp_id : Nat = 1
   for d in decls {
@@ -2232,7 +2242,10 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
         for p in params {
           muts = muts ++ [p.mode == AstParamMode.Mut]
         }
-        let sig = LowHlFnSig { sym := csym, param_is_mut := muts, arity := params.length }
+        let sig = LowHlFnSig {
+          sym := csym, param_is_mut := muts, arity := params.length,
+          is_low_fn := false, param_tys := [], ret_ty := none
+        }
         fn_infos = Map.insert(fn_infos, path, sig)
         if path == "main" {
           fn_infos = Map.insert(fn_infos, "@main", sig)
@@ -2243,9 +2256,29 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
         let bare = low_strip_sigil(sym, 64)
         let csym = "@u__" ++ bare
         let muts = params.map(fun (p : AstParam) ⇒ p.mode == AstParamMode.Mut)
-        let sig = LowHlFnSig { sym := csym, param_is_mut := muts, arity := params.length }
+        let sig = LowHlFnSig {
+          sym := csym, param_is_mut := muts, arity := params.length,
+          is_low_fn := false, param_tys := [], ret_ty := none
+        }
         fn_infos = Map.insert(fn_infos, sym, sig)
         fn_infos = Map.insert(fn_infos, bare, sig)
+      }
+      AstDecl.FnDecl(_, _, _, _, sym, spec_args, params, _, ret, _, _, _, _, _, _) ⇒ {
+        if spec_args.length == 0 {
+          let (c_ps, _) = low_expand_fn_params(low_env, params)
+          let ptys = c_ps.map(fun (p : Param) ⇒ p.ty)
+          let rty : Option[CoreType] = match ret {
+            AstDemandRet.Single(rt, _) ⇒ some(low_lower_type(low_env, rt, 16))
+            AstDemandRet.SsaRet(ps, _) ⇒ if ps.length == 1 then some(low_lower_type(low_env, ps[0].ty, 16)) else none
+            AstDemandRet.Tuple(ps)     ⇒ if ps.length == 1 then some(low_lower_type(low_env, ps[0].ty, 16)) else none
+            AstDemandRet.Never         ⇒ none
+          }
+          let sig = LowHlFnSig {
+            sym := sym, param_is_mut := [], arity := ptys.length,
+            is_low_fn := true, param_tys := ptys, ret_ty := rty
+          }
+          fn_infos = Map.insert(fn_infos, sym, sig)
+        }
       }
       AstDecl.CapDecl(is_ssa, path, _, _, members, _) ⇒ {
         if ¬is_ssa {
@@ -2567,6 +2600,8 @@ def low_hl_collect_fvs(
   match e {
     AstTerm.Ident(nm, _) ⇒
       if (¬(nm ∈ bound)) ∧ Map.contains(scope, nm) ∧ (¬(nm ∈ acc)) then acc ++ [nm] else acc
+    AstTerm.Emp(_) ⇒
+      if (¬("emp" ∈ bound)) ∧ Map.contains(scope, "emp") ∧ (¬("emp" ∈ acc)) then acc ++ ["emp"] else acc
     AstTerm.Unary(_, x, _) ⇒ low_hl_collect_fvs(x, bound, scope, acc, f1)
     AstTerm.Binary(op, a, b, _) ⇒
       if op == ":" ∨ op == "as" then low_hl_collect_fvs(a, bound, scope, acc, f1)
@@ -2758,6 +2793,7 @@ def low_hl_builtin_rt_fn(nm : String) → Option[(Nat × String × Nat × Nat ×
   else if nm == "String.fromBytes" then some((2, "@rt.str_from_bytes", 1, 0, ""))
   else if nm == "String.length" then some((2, "@rt.str_len", 1, 0, ""))
   else if nm == "String.slice" then some((2, "@rt.str_slice", 3, 0, ""))
+  else if nm == "String.byteAt" then some((2, "@rt.str_idx", 2, 0, ""))
   else if nm == "Symbol.ofString" then some((2, "@rt.sym_of_str", 1, 0, ""))
   else if nm == "Symbol.toString" then some((2, "@rt.sym_to_str", 1, 0, ""))
   else if nm == "List.empty" then some((2, "@rt.list_empty", 0, 0, ""))
@@ -2962,6 +2998,419 @@ def low_hl_emit_apply_closure(mut ctx : LowHlCtx, clos_op : Operand, arg_ops : L
   }
   low_hl_emit(mut ctx, Instr.Call([res], "@rt.apply_n", [clos_op, Operand.Lit(CoreType.I64, Val.Bits(64, n)), Operand.Local(av)]))
   Operand.Local(res)
+}
+
+; Unbox a Bootstrap-Lemmy tagged i64 value to a Core scalar type for verified low-level fn calls.
+def low_hl_unbox_arg(m : LowHlMod, mut ctx : LowHlCtx, val_op : Operand, ty : CoreType) → Operand {
+  match ty {
+    CoreType.I1 ⇒ {
+      let b = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.ICmp(b, CmpPred.Eq, CoreType.I64, val_op, Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+      Operand.Local(b)
+    }
+    CoreType.I64 ⇒ {
+      let u = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([u], "@rt.to_i64", [val_op]))
+      Operand.Local(u)
+    }
+    CoreType.IPtr ⇒ {
+      let u = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([u], "@rt.to_i64", [val_op]))
+      if m.tabs.w == 64 {
+        Operand.Local(u)
+      } else {
+        let t = low_hl_tmp_fast(m.tabs, mut ctx)
+        low_hl_emit(mut ctx, Instr.Conv(t, ConvOp.Trunc, CoreType.I64, Operand.Local(u), CoreType.IPtr))
+        Operand.Local(t)
+      }
+    }
+    CoreType.Ptr ⇒ {
+      let u = low_hl_tmp_fast(m.tabs, mut ctx)
+      let p = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([u], "@rt.to_i64", [val_op]))
+      if m.tabs.w == 64 {
+        low_hl_emit(mut ctx, Instr.Conv(p, ConvOp.IntToPtr, CoreType.IPtr, Operand.Local(u), CoreType.Ptr))
+      } else {
+        low_hl_emit(mut ctx, Instr.Call([p], "@rt.i64_to_ptr", [Operand.Local(u)]))
+      }
+      Operand.Local(p)
+    }
+    CoreType.I32 | CoreType.I16 | CoreType.I8 ⇒ {
+      let u = low_hl_tmp_fast(m.tabs, mut ctx)
+      let t = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([u], "@rt.to_i64", [val_op]))
+      low_hl_emit(mut ctx, Instr.Conv(t, ConvOp.Trunc, CoreType.I64, Operand.Local(u), ty))
+      Operand.Local(t)
+    }
+    _ ⇒ val_op
+  }
+}
+
+; Box a verified low-level fn Core scalar return value back to a Bootstrap-Lemmy tagged i64 handle.
+def low_hl_box_ret(m : LowHlMod, mut ctx : LowHlCtx, ret_op : Operand, ty_opt : Option[CoreType]) → Operand {
+  match ty_opt {
+    none ⇒ m.tabs.op_unit
+    some(CoreType.I1) ⇒ {
+      let r = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Select(r, CoreType.I1, ret_op, CoreType.I64, m.tabs.op_true, m.tabs.op_false))
+      Operand.Local(r)
+    }
+    some(CoreType.I8) | some(CoreType.I16) | some(CoreType.I32) ⇒ {
+      let rty = match ty_opt { some(t) ⇒ t, none ⇒ CoreType.I32 }
+      let z = low_hl_tmp_fast(m.tabs, mut ctx)
+      let s = low_hl_tmp_fast(m.tabs, mut ctx)
+      let r = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Conv(z, ConvOp.ZExt, rty, ret_op, CoreType.I64))
+      low_hl_emit(mut ctx, Instr.IntBin(s, IntBinOp.Shl, CoreType.I64, Operand.Local(z), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
+      low_hl_emit(mut ctx, Instr.IntBin(r, IntBinOp.Or, CoreType.I64, Operand.Local(s), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
+      Operand.Local(r)
+    }
+    some(CoreType.I64) ⇒ {
+      let r = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([r], "@rt.mk_u64", [ret_op]))
+      Operand.Local(r)
+    }
+    some(CoreType.IPtr) ⇒ {
+      let u64 = if m.tabs.w == 64 then ret_op else {
+        let z = low_hl_tmp_fast(m.tabs, mut ctx)
+        low_hl_emit(mut ctx, Instr.Conv(z, ConvOp.ZExt, CoreType.IPtr, ret_op, CoreType.I64))
+        Operand.Local(z)
+      }
+      let r = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([r], "@rt.mk_u64", [u64]))
+      Operand.Local(r)
+    }
+    some(CoreType.Ptr) ⇒ {
+      let i64v = low_hl_tmp_fast(m.tabs, mut ctx)
+      if m.tabs.w == 64 {
+        low_hl_emit(mut ctx, Instr.Conv(i64v, ConvOp.PtrToInt, CoreType.Ptr, ret_op, CoreType.IPtr))
+      } else {
+        low_hl_emit(mut ctx, Instr.Call([i64v], "@rt.ptr_to_i64", [ret_op]))
+      }
+      let r = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([r], "@rt.mk_u64", [Operand.Local(i64v)]))
+      Operand.Local(r)
+    }
+    _ ⇒ ret_op
+  }
+}
+
+; Emit direct unboxed call to a verified low-level fn with optional pre-unboxed prefix args (e.g. borrowed slice ptr/len).
+def low_hl_emit_low_fn_call(
+  m             : LowHlMod,
+  mut ctx       : LowHlCtx,
+  sig           : LowHlFnSig,
+  prefix_ops    : List[Operand],
+  extra_arg_ops : List[Operand]
+) → Operand {
+  var call_ops = prefix_ops
+  let pbase = prefix_ops.length
+  for i in 0 .. extra_arg_ops.length {
+    let pi = pbase + i
+    let pty = if pi < sig.param_tys.length then sig.param_tys[pi] else CoreType.I64
+    call_ops = call_ops ++ [low_hl_unbox_arg(m, mut ctx, extra_arg_ops[i], pty)]
+  }
+  match sig.ret_ty {
+    none ⇒ {
+      low_hl_emit(mut ctx, Instr.Call([], sig.sym, call_ops))
+      m.tabs.op_unit
+    }
+    some(_) ⇒ {
+      let raw_r = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([raw_r], sig.sym, call_ops))
+      low_hl_box_ret(m, mut ctx, Operand.Local(raw_r), sig.ret_ty)
+    }
+  }
+}
+
+def low_hl_emit_str_slice_parts(m : LowHlMod, mut ctx : LowHlCtx, sh_op : Operand) → (Operand × Operand) {
+  let sp = low_hl_tmp_fast(m.tabs, mut ctx)
+  let dp = low_hl_tmp_fast(m.tabs, mut ctx)
+  let n64 = low_hl_tmp_fast(m.tabs, mut ctx)
+  if m.tabs.w == 64 {
+    let lp = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_emit(mut ctx, Instr.Conv(sp, ConvOp.IntToPtr, CoreType.IPtr, sh_op, CoreType.Ptr))
+    low_hl_emit(mut ctx, Instr.PtrAdd(lp, Operand.Local(sp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 16)), 1))
+    low_hl_emit(mut ctx, Instr.Load(n64, CoreType.I64, Operand.Local(lp), 0))
+    low_hl_emit(mut ctx, Instr.PtrAdd(dp, Operand.Local(sp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 32)), 1))
+    (Operand.Local(dp), Operand.Local(n64))
+  } else {
+    let ni = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_emit(mut ctx, Instr.Call([sp], "@rt.i64_to_ptr", [sh_op]))
+    low_hl_emit(mut ctx, Instr.Call([n64], "@rt.ld64", [Operand.Local(sp), Operand.Lit(CoreType.I64, Val.Bits(64, 16))]))
+    low_hl_emit(mut ctx, Instr.Call([dp], "@rt.ptr_off", [Operand.Local(sp), Operand.Lit(CoreType.I64, Val.Bits(64, 32))]))
+    low_hl_emit(mut ctx, Instr.Conv(ni, ConvOp.Trunc, CoreType.I64, Operand.Local(n64), CoreType.IPtr))
+    (Operand.Local(dp), Operand.Local(ni))
+  }
+}
+
+def low_hl_emit_alloc_str_buf(m : LowHlMod, mut ctx : LowHlCtx, cap_op : Operand) → (String × String × Operand × Operand × String) {
+  let cap_raw = low_hl_tmp_fast(m.tabs, mut ctx)
+  let neg = low_hl_tmp_fast(m.tabs, mut ctx)
+  let cap64 = low_hl_tmp_fast(m.tabs, mut ctx)
+  let asz = low_hl_tmp_fast(m.tabs, mut ctx)
+  let cp = low_hl_tmp_fast(m.tabs, mut ctx)
+  let sh = low_hl_tmp_fast(m.tabs, mut ctx)
+  let dst = low_hl_tmp_fast(m.tabs, mut ctx)
+  low_hl_emit(mut ctx, Instr.Call([cap_raw], "@rt.to_i64", [cap_op]))
+  low_hl_emit(mut ctx, Instr.ICmp(neg, CmpPred.Slt, CoreType.I64, Operand.Local(cap_raw), Operand.Lit(CoreType.I64, Val.Bits(64, 0))))
+  low_hl_emit(mut ctx, Instr.Select(cap64, CoreType.I1, Operand.Local(neg), CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 0)), Operand.Local(cap_raw)))
+  low_hl_emit(mut ctx, Instr.IntBin(asz, IntBinOp.Add, CoreType.I64, Operand.Local(cap64), Operand.Lit(CoreType.I64, Val.Bits(64, 33))))
+  low_hl_emit(mut ctx, Instr.Call([cp, sh], "@rt.cell_new", [
+    Operand.Lit(CoreType.I64, Val.Bits(64, 2)),
+    Operand.Local(asz),
+    Operand.Local(cap64),
+    Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+  ]))
+  if m.tabs.w == 64 {
+    low_hl_emit(mut ctx, Instr.PtrAdd(dst, Operand.Local(cp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 32)), 1))
+    (cp, sh, Operand.Local(dst), Operand.Local(cap64), cap64)
+  } else {
+    let cap_i = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_emit(mut ctx, Instr.Call([dst], "@rt.ptr_off", [Operand.Local(cp), Operand.Lit(CoreType.I64, Val.Bits(64, 32))]))
+    low_hl_emit(mut ctx, Instr.Conv(cap_i, ConvOp.Trunc, CoreType.I64, Operand.Local(cap64), CoreType.IPtr))
+    (cp, sh, Operand.Local(dst), Operand.Local(cap_i), cap64)
+  }
+}
+
+def low_hl_emit_finish_str_buf(
+  m       : LowHlMod,
+  mut ctx : LowHlCtx,
+  sig     : LowHlFnSig,
+  cp      : String,
+  sh      : String,
+  dst_op  : Operand,
+  cap64   : String,
+  act_opt : Option[String]
+) → Operand {
+  let final_len = match act_opt {
+    none ⇒ Operand.Local(cap64)
+    some(act_r) ⇒ {
+      let act64 = match sig.ret_ty {
+        some(CoreType.IPtr) ⇒
+          if m.tabs.w == 64 then Operand.Local(act_r) else {
+            let z = low_hl_tmp_fast(m.tabs, mut ctx)
+            low_hl_emit(mut ctx, Instr.Conv(z, ConvOp.ZExt, CoreType.IPtr, Operand.Local(act_r), CoreType.I64))
+            Operand.Local(z)
+          }
+        some(CoreType.I32) | some(CoreType.I16) | some(CoreType.I8) ⇒ {
+          let rty = match sig.ret_ty { some(t) ⇒ t, none ⇒ CoreType.I32 }
+          let z = low_hl_tmp_fast(m.tabs, mut ctx)
+          low_hl_emit(mut ctx, Instr.Conv(z, ConvOp.ZExt, rty, Operand.Local(act_r), CoreType.I64))
+          Operand.Local(z)
+        }
+        _ ⇒ Operand.Local(act_r)
+      }
+      let gt = low_hl_tmp_fast(m.tabs, mut ctx)
+      let cl = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.ICmp(gt, CmpPred.Ugt, CoreType.I64, act64, Operand.Local(cap64)))
+      low_hl_emit(mut ctx, Instr.Select(cl, CoreType.I1, Operand.Local(gt), CoreType.I64, Operand.Local(cap64), act64))
+      Operand.Local(cl)
+    }
+  }
+  if m.tabs.w == 64 {
+    let lp = low_hl_tmp_fast(m.tabs, mut ctx)
+    let np = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_emit(mut ctx, Instr.PtrAdd(lp, Operand.Local(cp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 16)), 1))
+    low_hl_emit(mut ctx, Instr.Store(CoreType.I64, final_len, Operand.Local(lp), 0))
+    low_hl_emit(mut ctx, Instr.PtrAdd(np, dst_op, final_len, 1))
+    low_hl_emit(mut ctx, Instr.Store(CoreType.I8, Operand.Lit(CoreType.I8, Val.Bits(8, 0)), Operand.Local(np), 0))
+  } else {
+    let np = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_emit(mut ctx, Instr.Call([], "@rt.st64", [Operand.Local(cp), Operand.Lit(CoreType.I64, Val.Bits(64, 16)), final_len]))
+    low_hl_emit(mut ctx, Instr.Call([np], "@rt.ptr_off", [dst_op, final_len]))
+    low_hl_emit(mut ctx, Instr.Store(CoreType.I8, Operand.Lit(CoreType.I8, Val.Bits(8, 0)), Operand.Local(np), 0))
+  }
+  Operand.Local(sh)
+}
+
+def low_hl_emit_alloc_scratch(m : LowHlMod, mut ctx : LowHlCtx, nb_op : Operand) → (String × String × Operand × Operand) {
+  let raw = low_hl_tmp_fast(m.tabs, mut ctx)
+  let neg = low_hl_tmp_fast(m.tabs, mut ctx)
+  let nb64 = low_hl_tmp_fast(m.tabs, mut ctx)
+  let isz = low_hl_tmp_fast(m.tabs, mut ctx)
+  let asz = low_hl_tmp_fast(m.tabs, mut ctx)
+  let buf = low_hl_tmp_fast(m.tabs, mut ctx)
+  low_hl_emit(mut ctx, Instr.Call([raw], "@rt.to_i64", [nb_op]))
+  low_hl_emit(mut ctx, Instr.ICmp(neg, CmpPred.Slt, CoreType.I64, Operand.Local(raw), Operand.Lit(CoreType.I64, Val.Bits(64, 0))))
+  low_hl_emit(mut ctx, Instr.Select(nb64, CoreType.I1, Operand.Local(neg), CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 0)), Operand.Local(raw)))
+  low_hl_emit(mut ctx, Instr.ICmp(isz, CmpPred.Eq, CoreType.I64, Operand.Local(nb64), Operand.Lit(CoreType.I64, Val.Bits(64, 0))))
+  low_hl_emit(mut ctx, Instr.Select(asz, CoreType.I1, Operand.Local(isz), CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 16)), Operand.Local(nb64)))
+  low_hl_emit(mut ctx, Instr.Call([buf], "@rt.alloc", [Operand.Local(asz)]))
+  if m.tabs.w == 64 {
+    (buf, asz, Operand.Local(buf), Operand.Local(nb64))
+  } else {
+    let nbi = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_emit(mut ctx, Instr.Conv(nbi, ConvOp.Trunc, CoreType.I64, Operand.Local(nb64), CoreType.IPtr))
+    (buf, asz, Operand.Local(buf), Operand.Local(nbi))
+  }
+}
+
+def low_hl_is_bridge_intrinsic(cname : String) → Bool {
+  cname == "String.withRawBytes" ∨ cname == "String.withRawBytes2" ∨
+  cname == "String.buildRaw" ∨ cname == "String.buildRawFrom" ∨
+  cname == "List.withRawI64" ∨ cname == "RawBuf.withScratch" ∨
+  cname == "RawBuf.withScratchBuildStr"
+}
+
+def low_hl_bridge_kernel_arg_idx(cname : String) → Nat {
+  if cname == "String.withRawBytes2" ∨ cname == "String.buildRawFrom" ∨ cname == "RawBuf.withScratchBuildStr" then 2
+  else 1
+}
+
+def low_hl_lookup_bridge_kernel(m : LowHlMod, arg : AstArg) → Option[LowHlFnSig] {
+  match arg.expr {
+    AstTerm.Sym(knm, _) ⇒
+      match Map.lookup(m.tabs.fn_infos, knm) {
+        some(sig) ⇒ if sig.is_low_fn then some(sig) else none
+        none      ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def low_hl_try_bridge_call(
+  mut m   : LowHlMod,
+  mut ctx : LowHlCtx,
+  cname   : String,
+  args    : List[AstArg],
+  fuel    : Nat
+) → Option[Operand]
+  decreases fuel
+{
+  if fuel == 0 ∨ ¬low_hl_is_bridge_intrinsic(cname) { return none }
+  let f1 = fuel - 1
+  let kidx = low_hl_bridge_kernel_arg_idx(cname)
+  if args.length ≤ kidx { return none }
+  let sig = match low_hl_lookup_bridge_kernel(m, args[kidx]) {
+    some(s) ⇒ s
+    none    ⇒ return none
+  }
+  if cname == "String.withRawBytes" {
+    let s_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let (sp, sn) = low_hl_emit_str_slice_parts(m, mut ctx, s_op)
+    var extras : List[Operand] = []
+    for i in 2 .. args.length { extras = extras ++ [low_hl_expr(mut m, mut ctx, args[i].expr, f1)] }
+    return some(low_hl_emit_low_fn_call(m, mut ctx, sig, [sp, sn], extras))
+  }
+  if cname == "String.withRawBytes2" {
+    let s1_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let s2_op = low_hl_expr(mut m, mut ctx, args[1].expr, f1)
+    let (sp1, sn1) = low_hl_emit_str_slice_parts(m, mut ctx, s1_op)
+    let (sp2, sn2) = low_hl_emit_str_slice_parts(m, mut ctx, s2_op)
+    var extras : List[Operand] = []
+    for i in 3 .. args.length { extras = extras ++ [low_hl_expr(mut m, mut ctx, args[i].expr, f1)] }
+    return some(low_hl_emit_low_fn_call(m, mut ctx, sig, [sp1, sn1, sp2, sn2], extras))
+  }
+  if cname == "String.buildRaw" {
+    let cap_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let (cp, sh, dst_op, cap_i_op, cap64) = low_hl_emit_alloc_str_buf(m, mut ctx, cap_op)
+    var call_ops : List[Operand] = [dst_op, cap_i_op]
+    for i in 2 .. args.length {
+      let ev = low_hl_expr(mut m, mut ctx, args[i].expr, f1)
+      let pty = if i < sig.param_tys.length then sig.param_tys[i] else CoreType.I64
+      call_ops = call_ops ++ [low_hl_unbox_arg(m, mut ctx, ev, pty)]
+    }
+    let act_opt : Option[String] = match sig.ret_ty {
+      none ⇒ {
+        low_hl_emit(mut ctx, Instr.Call([], sig.sym, call_ops))
+        none
+      }
+      some(_) ⇒ {
+        let ar = low_hl_tmp_fast(m.tabs, mut ctx)
+        low_hl_emit(mut ctx, Instr.Call([ar], sig.sym, call_ops))
+        some(ar)
+      }
+    }
+    return some(low_hl_emit_finish_str_buf(m, mut ctx, sig, cp, sh, dst_op, cap64, act_opt))
+  }
+  if cname == "String.buildRawFrom" {
+    let src_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let cap_op = low_hl_expr(mut m, mut ctx, args[1].expr, f1)
+    let (sp, sn) = low_hl_emit_str_slice_parts(m, mut ctx, src_op)
+    let (cp, sh, dst_op, cap_i_op, cap64) = low_hl_emit_alloc_str_buf(m, mut ctx, cap_op)
+    var call_ops : List[Operand] = [sp, sn, dst_op, cap_i_op]
+    for i in 3 .. args.length {
+      let ev = low_hl_expr(mut m, mut ctx, args[i].expr, f1)
+      let pi = i + 1
+      let pty = if pi < sig.param_tys.length then sig.param_tys[pi] else CoreType.I64
+      call_ops = call_ops ++ [low_hl_unbox_arg(m, mut ctx, ev, pty)]
+    }
+    let act_opt : Option[String] = match sig.ret_ty {
+      none ⇒ {
+        low_hl_emit(mut ctx, Instr.Call([], sig.sym, call_ops))
+        none
+      }
+      some(_) ⇒ {
+        let ar = low_hl_tmp_fast(m.tabs, mut ctx)
+        low_hl_emit(mut ctx, Instr.Call([ar], sig.sym, call_ops))
+        some(ar)
+      }
+    }
+    return some(low_hl_emit_finish_str_buf(m, mut ctx, sig, cp, sh, dst_op, cap64, act_opt))
+  }
+  if cname == "List.withRawI64" {
+    let lh_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let lp = low_hl_tmp_fast(m.tabs, mut ctx)
+    let n64 = low_hl_tmp_fast(m.tabs, mut ctx)
+    let dp = low_hl_tmp_fast(m.tabs, mut ctx)
+    let n_op = if m.tabs.w == 64 then {
+      let np = low_hl_tmp_fast(m.tabs, mut ctx)
+      let dpp = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Conv(lp, ConvOp.IntToPtr, CoreType.IPtr, lh_op, CoreType.Ptr))
+      low_hl_emit(mut ctx, Instr.PtrAdd(np, Operand.Local(lp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 16)), 1))
+      low_hl_emit(mut ctx, Instr.Load(n64, CoreType.I64, Operand.Local(np), 0))
+      low_hl_emit(mut ctx, Instr.PtrAdd(dpp, Operand.Local(lp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 40)), 1))
+      low_hl_emit(mut ctx, Instr.Load(dp, CoreType.Ptr, Operand.Local(dpp), 0))
+      Operand.Local(n64)
+    } else {
+      let ni = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.Call([lp], "@rt.i64_to_ptr", [lh_op]))
+      low_hl_emit(mut ctx, Instr.Call([n64], "@rt.ld64", [Operand.Local(lp), Operand.Lit(CoreType.I64, Val.Bits(64, 16))]))
+      low_hl_emit(mut ctx, Instr.Call([dp], "@rt.ldptr", [Operand.Local(lp), Operand.Lit(CoreType.I64, Val.Bits(64, 40))]))
+      low_hl_emit(mut ctx, Instr.Conv(ni, ConvOp.Trunc, CoreType.I64, Operand.Local(n64), CoreType.IPtr))
+      Operand.Local(ni)
+    }
+    var extras : List[Operand] = []
+    for i in 2 .. args.length { extras = extras ++ [low_hl_expr(mut m, mut ctx, args[i].expr, f1)] }
+    return some(low_hl_emit_low_fn_call(m, mut ctx, sig, [Operand.Local(dp), n_op], extras))
+  }
+  if cname == "RawBuf.withScratch" {
+    let nb_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let (buf, asz, buf_op, nb_i_op) = low_hl_emit_alloc_scratch(m, mut ctx, nb_op)
+    var extras : List[Operand] = []
+    for i in 2 .. args.length { extras = extras ++ [low_hl_expr(mut m, mut ctx, args[i].expr, f1)] }
+    let res = low_hl_emit_low_fn_call(m, mut ctx, sig, [buf_op, nb_i_op], extras)
+    low_hl_emit(mut ctx, Instr.Call([], "@rt.free", [Operand.Local(buf), Operand.Local(asz)]))
+    return some(res)
+  }
+  if cname == "RawBuf.withScratchBuildStr" {
+    let nb_op = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+    let cap_op = low_hl_expr(mut m, mut ctx, args[1].expr, f1)
+    let (buf, asz, buf_op, nb_i_op) = low_hl_emit_alloc_scratch(m, mut ctx, nb_op)
+    let (cp, sh, dst_op, cap_i_op, cap64) = low_hl_emit_alloc_str_buf(m, mut ctx, cap_op)
+    var call_ops : List[Operand] = [buf_op, nb_i_op, dst_op, cap_i_op]
+    for i in 3 .. args.length {
+      let ev = low_hl_expr(mut m, mut ctx, args[i].expr, f1)
+      let pi = i + 1
+      let pty = if pi < sig.param_tys.length then sig.param_tys[pi] else CoreType.I64
+      call_ops = call_ops ++ [low_hl_unbox_arg(m, mut ctx, ev, pty)]
+    }
+    let act_opt : Option[String] = match sig.ret_ty {
+      none ⇒ {
+        low_hl_emit(mut ctx, Instr.Call([], sig.sym, call_ops))
+        none
+      }
+      some(_) ⇒ {
+        let ar = low_hl_tmp_fast(m.tabs, mut ctx)
+        low_hl_emit(mut ctx, Instr.Call([ar], sig.sym, call_ops))
+        some(ar)
+      }
+    }
+    low_hl_emit(mut ctx, Instr.Call([], "@rt.free", [Operand.Local(buf), Operand.Local(asz)]))
+    return some(low_hl_emit_finish_str_buf(m, mut ctx, sig, cp, sh, dst_op, cap64, act_opt))
+  }
+  none
 }
 
 def low_hl_emit_pool_ptr(m : LowHlMod, mut ctx : LowHlCtx, gsym : String, off : Nat) → String {
@@ -3917,6 +4366,12 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       low_hl_emit(mut ctx, Instr.Call([r], "@rt.set_empty", []))
       Operand.Local(r)
     }
+    AstTerm.Emp(_) ⇒ {
+      match low_hl_load_var(mut ctx, "emp") {
+        some(op) ⇒ return op
+        none     ⇒ Operand.Lit(CoreType.I64, Val.Bits(64, 0))
+      }
+    }
     AstTerm.HashPin(inner, _, _) ⇒ low_hl_expr(mut m, mut ctx, inner, f1)
     AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_expr(mut m, mut ctx, inner, f1)
     AstTerm.Ident(nm, _) ⇒ {
@@ -4582,9 +5037,14 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         _ ⇒ { }
       }
 
-      ; 2. Built-in stdlib / Enum ctor / User def or shell / Capability method call
+      ; 2. Built-in stdlib / Bridge / Enum ctor / User def, shell or verified low-level fn / Capability method call
       match low_hl_dotted_name(callee, ctx.st.vars, 8) {
         some(cname) ⇒ {
+          ; 2a0. Zero-copy slice-borrow / scratch bridge intrinsics to verified low-level fns
+          match low_hl_try_bridge_call(mut m, mut ctx, cname, args, f1) {
+            some(br_res) ⇒ return br_res
+            none         ⇒ { }
+          }
           ; 2a. Built-in stdlib / OS / coverage module call (O(log N) Map lookup!)
           match Map.lookup(m.tabs.builtins, cname) {
             some((kind, rfn, _, fdn, grp)) ⇒ {
@@ -4649,9 +5109,16 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
             }
             none ⇒ { }
           }
-          ; 2c. User `def` or `shell` direct call (supporting `mut` pointer params!)
+          ; 2c. User `def`, `shell`, or verified low-level `fn @...` direct call
           match Map.lookup(m.tabs.fn_infos, cname) {
             some(sig) ⇒ {
+              if sig.is_low_fn {
+                var aops : List[Operand] = []
+                for a in args {
+                  aops = aops ++ [low_hl_expr(mut m, mut ctx, a.expr, f1)]
+                }
+                return low_hl_emit_low_fn_call(m, mut ctx, sig, [], aops)
+              }
               var aops : List[Operand] = []
               var writebacks : List[(AstTerm × String)] = []
               for i in 0 .. args.length {
@@ -6967,6 +7434,15 @@ def low_hl_prescan_expr(mut m : LowHlMod, e : AstTerm, vars : Set[String], fuel 
       }
       match low_hl_dotted_name_set(callee, vars, 8) {
         some(cname) ⇒ {
+          if low_hl_is_bridge_intrinsic(cname) {
+            let kidx = low_hl_bridge_kernel_arg_idx(cname)
+            for i in 0 .. args.length {
+              if i ≠ kidx {
+                low_hl_prescan_expr(mut m, args[i].expr, vars, f1)
+              }
+            }
+            return ()
+          }
           match Map.lookup(m.tabs.builtins, cname) {
             some((_, _, _, _, grp)) ⇒ {
               low_hl_mark_ext_group(mut m, grp)
@@ -7479,11 +7955,22 @@ def low_program_to_core_shard(
         } else {
           let (c_ps, _) = low_expand_fn_params(ps.env, params)
           let c_rs = match ret {
-            AstTerm.Tuple(es, _) ⇒ es.map(fun (rt : AstTerm) ⇒ low_lower_type(ps.env, rt, 16))
-            _                    ⇒ [low_lower_type(ps.env, ret, 16)]
+            AstDemandRet.SsaRet(ps_r, _) ⇒ ps_r.map(fun (p : AstParam) ⇒ low_lower_type(ps.env, p.ty, 16))
+            AstDemandRet.Tuple(ps_r)     ⇒ ps_r.map(fun (p : AstParam) ⇒ low_lower_type(ps.env, p.ty, 16))
+            AstDemandRet.Single(rt, _)   ⇒ [low_lower_type(ps.env, rt, 16)]
+            AstDemandRet.Never           ⇒ []
+          }
+          let exp_c = match exp {
+            some(e) ⇒ some(ExportSpec { is_c := e.is_c, export_sym := e.export_sym })
+            none    ⇒ none
+          }
+          let ih_c = match ih {
+            AstInlineHint.Default ⇒ InlineHint.Default
+            AstInlineHint.Always  ⇒ InlineHint.Always
+            AstInlineHint.Never   ⇒ InlineHint.Never
           }
           fns = fns ++ [FnDecl {
-            name := sym, export_info := exp, inline_hint := ih,
+            name := sym, export_info := exp_c, inline_hint := ih_c,
             params := c_ps, results := c_rs, blocks := []
           }]
         }
@@ -7611,6 +8098,7 @@ type LowChunkShared {
   can_use           : Bool
   w                 : Nat
   header_decls      : List[AstDecl]
+  low_env           : LowEnv
   hl_base           : LowHlMod
   enum_cell_loc_ext : Map[Nat, (String × Nat)]
   ep_global         : Option[GlobalDecl]
@@ -7681,6 +8169,21 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     low_chunk_mk_rt_ext("@rt.hash_bytes", [ptr, i64], [i64]),
     low_chunk_mk_rt_ext("@rt.arr_cmp", [ptr, i64, ptr, i64], [i64]),
     low_chunk_mk_rt_ext("@rt.bytes_to_list", [ptr, i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.pack_list_to_bytes", [ptr, ptr, i64], []),
+    low_chunk_mk_rt_ext("@rt.val_hash", [i64], [i64]),
+    low_chunk_mk_rt_ext("@rt.key_eq_fast", [i64, i64], [i1]),
+    low_chunk_mk_rt_ext("@rt.sort_kv", [ptr, ptr, i64], []),
+    low_chunk_mk_rt_ext("@rt.set_tbl_new", [i64], [ptr]),
+    low_chunk_mk_rt_ext("@rt.set_tbl_put", [ptr, i64, i64, i1], [i1]),
+    low_chunk_mk_rt_ext("@rt.set_tbl_del", [ptr, i64, i64, i1], [i1, i64]),
+    low_chunk_mk_rt_ext("@rt.set_reroot", [i64], [ptr]),
+    low_chunk_mk_rt_ext("@rt.set_extract", [i64], [ptr, i64]),
+    low_chunk_mk_rt_ext("@rt.map_tbl_new", [i64], [ptr]),
+    low_chunk_mk_rt_ext("@rt.map_tbl_put", [ptr, i64, i64, i64, i1], [i1, i64, i64]),
+    low_chunk_mk_rt_ext("@rt.map_tbl_del", [ptr, i64, i64, i1], [i1, i64, i64]),
+    low_chunk_mk_rt_ext("@rt.map_reroot", [i64], [ptr]),
+    low_chunk_mk_rt_ext("@rt.map_extract", [i64], [ptr, ptr, i64]),
+    low_chunk_mk_rt_ext("@rt.map_find_node", [i64, i64], [i1, i64]),
     low_chunk_mk_rt_ext("@rt.cstr_len", [ptr], [i64]),
     low_chunk_mk_rt_ext("@rt.sym_idx_grow", [], []),
     low_chunk_mk_rt_ext("@rt.init_user_syms", [], []),
@@ -7693,12 +8196,6 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     low_chunk_mk_rt_ext("@rt.usub", [ptr, i64, ptr, i64, i64], [i64]),
     low_chunk_mk_rt_ext("@rt.big_add_s", [i64, ptr, i64, i64, ptr, i64], [i64]),
     low_chunk_mk_rt_ext("@rt.udivrem", [ptr, i64, ptr, i64, i1, i64], [i64]),
-    low_chunk_mk_rt_ext("@rt.set_from_sorted", [ptr, i64, i64], [i64]),
-    low_chunk_mk_rt_ext("@rt.set_node_ins", [i64, i64], [i1, i64]),
-    low_chunk_mk_rt_ext("@rt.set_node_rm", [i64, i64], [i1, i64]),
-    low_chunk_mk_rt_ext("@rt.set_node_rm_min", [i64], [i64, i64]),
-    low_chunk_mk_rt_ext("@rt.map_node_rm", [i64, i64], [i1, i64]),
-    low_chunk_mk_rt_ext("@rt.map_node_rm_min", [i64], [i64, i64, i64]),
     low_chunk_mk_rt_ext("@rt.to_i32_exact", [i64], [i1, i32]),
     low_chunk_mk_rt_ext("@rt.to_i64_exact", [i64], [i1, i64]),
     low_chunk_mk_rt_ext("@rt.unpack_bytes", [i64], [ptr, i64, i1]),
@@ -7712,8 +8209,7 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     low_chunk_mk_rt_ext("@rt.size_class", [i64], [i64, i64]),
     low_chunk_mk_rt_ext("@rt.mk_bool", [i1], [i64]),
     low_chunk_mk_rt_ext("@rt.to_bool", [i64], [i1]),
-    low_chunk_mk_rt_ext("@rt.retain_range", [ptr, i64], []),
-    low_chunk_mk_rt_ext("@rt.list_buf_release", [ptr], [])
+    low_chunk_mk_rt_ext("@rt.retain_range", [ptr, i64], [])
   ]
   for nm in [
     "@rt.cov_get_map", "@rt.cov_map_size", "@rt.cov_reset", "@rt.fs_getcwd",
@@ -7725,7 +8221,7 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [], [i64])]
   }
   for nm in [
-    "@rt.apply0", "@rt.avl_h", "@rt.avl_root", "@rt.avl_sz", "@rt.bnot",
+    "@rt.apply0", "@rt.bnot",
     "@rt.cell_tag", "@rt.cov_set_map", "@rt.enum_nargs", "@rt.enum_tag",
     "@rt.fd_close", "@rt.fs_close", "@rt.fs_exists", "@rt.fs_is_dir",
     "@rt.fs_is_file", "@rt.fs_list_dir", "@rt.fs_lstat_mode", "@rt.fs_mkdir",
@@ -7766,13 +8262,13 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
   for nm in [
     "@rt.apply2", "@rt.big_bitop", "@rt.fd_open_raw", "@rt.fs_open",
     "@rt.list_foldl", "@rt.list_set", "@rt.list_slice", "@rt.map_insert",
-    "@rt.map_node_ins", "@rt.proc_execve_capture", "@rt.rec_set",
-    "@rt.set_node_bal", "@rt.set_node_mk", "@rt.str_slice"
+    "@rt.proc_execve_capture", "@rt.rec_set",
+    "@rt.str_slice"
   ] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [i64, i64, i64], [i64])]
   }
   for nm in [
-    "@rt.apply3", "@rt.map_node_bal", "@rt.map_node_mk"
+    "@rt.apply3"
   ] {
     out = out ++ [low_chunk_mk_rt_ext(nm, [i64, i64, i64, i64], [i64])]
   }
@@ -7788,6 +8284,7 @@ def low_chunk_build_shared(
   ext_groups   : Set[String],
   w            : Nat
 ) → LowChunkShared {
+  let low_env = low_build_env_from_decls(header_decls, w)
   var hl = low_hl_init_mod_from_decls(header_decls, w)
   ; Pre-seed every TypeDecl name, field name, and scanned `.sym` literal into `syms`
   for d in header_decls {
@@ -7829,7 +8326,7 @@ def low_chunk_build_shared(
     low_hl_flush_ro_pool(mut hl)
     if hl.str_globs.length > 1 {
       return LowChunkShared {
-        can_use := false, w := w, header_decls := header_decls, hl_base := hl,
+        can_use := false, w := w, header_decls := header_decls, low_env := low_env, hl_base := hl,
         enum_cell_loc_ext := enum_cell_loc_ext, ep_global := none,
         rt_ext_map := Map.empty[String, ExternDecl],
         ext_groups := ext_groups, source_hash := 0
@@ -7860,6 +8357,7 @@ def low_chunk_build_shared(
     can_use           := hl.has_hl_code ∧ (hl.tabs.handler_list.length == 0),
     w                 := w,
     header_decls      := header_decls,
+    low_env           := low_env,
     hl_base           := hl,
     enum_cell_loc_ext := enum_cell_loc_ext,
     ep_global         := ep_glob,
@@ -7984,6 +8482,24 @@ def low_chunk_resolve_externs(
               }
               none ⇒ { }
             }
+          } else {
+            match Map.lookup(fn_infos, nm) {
+              some(sig) ⇒ {
+                if sig.is_low_fn {
+                  var ps : List[Param] = []
+                  for i in 0 .. sig.param_tys.length {
+                    ps = ps ++ [Param { name := "%p_" ++ ast_nat_to_string(i), ty := sig.param_tys[i] }]
+                  }
+                  let rs : List[CoreType] = match sig.ret_ty { some(rt) ⇒ [rt], none ⇒ [] }
+                  out = out ++ [ExternDecl {
+                    name := nm, is_c := false,
+                    extern_sym := "lemmy_fn_" ++ low_x86_sanitize_ident(nm),
+                    params := ps, results := rs
+                  }]
+                }
+              }
+              none ⇒ { }
+            }
           }
         }
       }
@@ -8072,10 +8588,17 @@ def low_chunk_to_core(
         chunk_fns = chunk_fns ++ [low_hl_lower_fn(mut hl, csym, params, body)]
         owned_names = Set.insert(owned_names, csym)
       }
+      AstDecl.FnDecl(_, exp, ih, _, sym, spec_args, params, _, ret, _, _, _, blocks, stmts, _) ⇒ {
+        if spec_args.length ≠ 0 { return none }
+        chunk_fns = chunk_fns ++ [low_lower_fn_decl(shared.low_env, exp, ih, sym, params, ret, blocks, stmts)]
+        owned_names = Set.insert(owned_names, sym)
+      }
       AstDecl.TypeDecl(_, _, _, _, _, _, _) |
       AstDecl.EnumDecl(_, _, _, _) |
       AstDecl.IncludeDecl(_, _) |
-      AstDecl.DemandDecl(_, _) ⇒ { }
+      AstDecl.DemandDecl(_, _) |
+      AstDecl.ProofDecl(_, _, _, _) |
+      AstDecl.ThmDecl(_, _, _, _, _, _) ⇒ { }
       _ ⇒ { return none }
     }
   }

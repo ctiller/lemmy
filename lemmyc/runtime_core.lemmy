@@ -772,6 +772,15 @@ def rt_parse_icmp_pred(p : String) → Option[CmpPred] {
   else none
 }
 
+def rt_parse_unop(op : String) → Option[IntUnOp] {
+  if op == "bswap" then some(IntUnOp.Bswap)
+  else if op == "not" then some(IntUnOp.Not)
+  else if op == "ctz" then some(IntUnOp.Ctz)
+  else if op == "clz" then some(IntUnOp.Clz)
+  else if op == "ctpop" then some(IntUnOp.Ctpop)
+  else none
+}
+
 def rt_parse_conv_op(op : String) → Option[ConvOp] {
   if op == "trunc" then some(ConvOp.Trunc)
   else if op == "zext" then some(ConvOp.ZExt)
@@ -943,6 +952,21 @@ def rt_parse_instr_line(w : Nat, bs : List[Nat]) → Option[Instr] {
               match (rt_parse_operand_at(w, ty, parts[0]), rt_parse_operand_at(w, ty, parts[1])) {
                 (some(a), some(b)) ⇒ return some(Instr.IntBin(d0, bop, ty, a, b))
                 _                  ⇒ return none
+              }
+            }
+            none ⇒ return none
+          }
+        }
+        none ⇒ {}
+      }
+      match rt_parse_unop(op) {
+        some(uop) ⇒ {
+          let (ty_bs, op_bs) = rt_split_ws_first(rest)
+          match rt_parse_type(ty_bs) {
+            some(ty) ⇒ {
+              match rt_parse_operand_at(w, ty, op_bs) {
+                some(a) ⇒ return some(Instr.IntUn(d0, uop, ty, a))
+                none    ⇒ return none
               }
             }
             none ⇒ return none
@@ -1309,6 +1333,12 @@ def rt_inline_64_helpers(fns : List[FnDecl]) → List[FnDecl] {
                 Instr.PtrAdd(q, args[0], Operand.Lit(CoreType.IPtr, Val.Bits(64, 40)), 1),
                 Instr.Load(ds[0], CoreType.Ptr, Operand.Local(q), 0)
               ]
+            } else if cal == "@rt.mk_bool" ∧ ds.length == 1 ∧ args.length == 1 {
+              nins = nins ++ [
+                Instr.Select(ds[0], CoreType.I1, args[0], CoreType.I64,
+                  Operand.Lit(CoreType.I64, Val.Bits(64, 4)),
+                  Operand.Lit(CoreType.I64, Val.Bits(64, 2)))
+              ]
             } else {
               nins = nins ++ [ins]
             }
@@ -1643,7 +1673,27 @@ ret()
 }
 fn @rt.cell_new(%tag : i64, %asz : i64, %aux1 : i64, %aux2 : i64) -> (ptr, i64) {
 e:
-%p = call @rt.alloc(%asz)
+%med = icmp ule i64 %asz, 65536
+br %med, try_bump, slow
+try_bump:
+%ma = add i64 %asz, 15
+%mcsz = and i64 %ma, 0xFFFFFFFFFFFFFFF0
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %mcsz
+br %ok, fast_bump, slow
+fast_bump:
+%cp = addr @rt.slab_cur
+%p0 = load ptr, %cp
+%np = call @rt.ptr_off(%p0, %mcsz)
+%nr = sub i64 %rem, %mcsz
+store ptr %np, %cp
+store i64 %nr, %rp
+jmp init(%p0)
+slow:
+%p1 = call @rt.alloc(%asz)
+jmp init(%p1)
+init(%p : ptr):
 store i64 1, %p
 %sh = shl i64 %asz, 8
 %w1 = or i64 %sh, %tag
@@ -1672,12 +1722,23 @@ jmp wlp(0)
 wlp(%wi : i64):
 %wlim = add i64 %wi, 8
 %wok = icmp ule i64 %wlim, %n
-br %wok, wstep, lp(%wi)
+br %wok, wstep, tail4(%wi)
 wstep:
 %wa = call @rt.ld64(%a, %wi)
 %wb = call @rt.ld64(%b, %wi)
 %weq = icmp eq i64 %wa, %wb
 br %weq, wlp(%wlim), no
+tail4(%ti : i64):
+%tlim = add i64 %ti, 4
+%tok = icmp ule i64 %tlim, %n
+br %tok, step4, lp(%ti)
+step4:
+%pa4 = call @rt.ptr_off(%a, %ti)
+%pb4 = call @rt.ptr_off(%b, %ti)
+%w4a = load i32, %pa4
+%w4b = load i32, %pb4
+%eq4 = icmp eq i32 %w4a, %w4b
+br %eq4, lp(%tlim), no
 lp(%i : i64):
 %done = icmp uge i64 %i, %n
 br %done, yes, step
@@ -1702,12 +1763,35 @@ jmp wlp(0)
 wlp(%wi : i64):
 %wlim = add i64 %wi, 8
 %wok = icmp ule i64 %wlim, %mn
-br %wok, wstep, lp(%wi)
+br %wok, wstep, tail4(%wi)
 wstep:
 %wa = call @rt.ld64(%a, %wi)
 %wb = call @rt.ld64(%b, %wi)
 %weq = icmp eq i64 %wa, %wb
-br %weq, wlp(%wlim), lp(%wi)
+br %weq, wlp(%wlim), wdiff
+wdiff:
+%ba_be = bswap i64 %wa
+%bb_be = bswap i64 %wb
+%wlt = icmp ult i64 %ba_be, %bb_be
+%wr = select i1 %wlt, i64 -1, 1
+ret(%wr)
+tail4(%ti : i64):
+%tlim = add i64 %ti, 4
+%tok = icmp ule i64 %tlim, %mn
+br %tok, step4, lp(%ti)
+step4:
+%pa4 = call @rt.ptr_off(%a, %ti)
+%pb4 = call @rt.ptr_off(%b, %ti)
+%w4a = load i32, %pa4
+%w4b = load i32, %pb4
+%eq4 = icmp eq i32 %w4a, %w4b
+br %eq4, lp(%tlim), w4diff
+w4diff:
+%b4a = bswap i32 %w4a
+%b4b = bswap i32 %w4b
+%w4lt = icmp ult i32 %b4a, %b4b
+%w4r = select i1 %w4lt, i64 -1, 1
+ret(%w4r)
 lp(%i : i64):
 %done = icmp uge i64 %i, %mn
 br %done, len_cmp, step
@@ -1734,10 +1818,35 @@ ret(%r2)
 }
 fn @rt.hash_bytes(%p : ptr, %n : i64) -> (i64) {
 e:
-jmp lp(0, 0xCBF29CE484222325)
+%h0 = xor i64 0xCBF29CE484222325, %n
+jmp wlp(0, %h0)
+wlp(%wi : i64, %wh : i64):
+%wlim = add i64 %wi, 8
+%wok = icmp ule i64 %wlim, %n
+br %wok, wstep, t4(%wi, %wh)
+wstep:
+%w = call @rt.ld64(%p, %wi)
+%wx = xor i64 %wh, %w
+%wm = mul i64 %wx, 0x9E3779B97F4A7C15
+%ws = lshr i64 %wm, 31
+%wh1 = xor i64 %wm, %ws
+jmp wlp(%wlim, %wh1)
+t4(%ti : i64, %th : i64):
+%tlim = add i64 %ti, 4
+%tok = icmp ule i64 %tlim, %n
+br %tok, s4, lp(%ti, %th)
+s4:
+%p4 = call @rt.ptr_off(%p, %ti)
+%w4 = load i32, %p4
+%w4e = zext i32 %w4 to i64
+%x4 = xor i64 %th, %w4e
+%m4 = mul i64 %x4, 0x9E3779B97F4A7C15
+%s4 = lshr i64 %m4, 31
+%h4 = xor i64 %m4, %s4
+jmp lp(%tlim, %h4)
 lp(%i : i64, %h : i64):
 %done = icmp uge i64 %i, %n
-br %done, ret_h, step
+br %done, fin, step
 step:
 %q = call @rt.ptr_off(%p, %i)
 %b = load i8, %q
@@ -1746,8 +1855,14 @@ step:
 %nh = mul i64 %x, 0x100000001B3
 %i1 = add i64 %i, 1
 jmp lp(%i1, %nh)
-ret_h:
-ret(%h)
+fin:
+%f1 = lshr i64 %h, 33
+%f2 = xor i64 %h, %f1
+%f3 = mul i64 %f2, 0xFF51AFD7ED558CCD
+%f4 = lshr i64 %f3, 33
+%f5 = xor i64 %f3, %f4
+%res = or i64 %f5, 1
+ret(%res)
 }
 """
 }
@@ -1986,7 +2101,34 @@ ret(0)
 fn @rt.mk_str(%p : ptr, %len : i64) -> (i64) {
 e:
 %asz = add i64 %len, 33
-%cp, %h = call @rt.cell_new(2, %asz, %len, 0)
+%med = icmp ule i64 %asz, 65536
+br %med, try_b, slow_b
+try_b:
+%ma = add i64 %asz, 15
+%mcsz = and i64 %ma, 0xFFFFFFFFFFFFFFF0
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %mcsz
+br %ok, fast_b, slow_b
+fast_b:
+%cp0 = addr @rt.slab_cur
+%p0 = load ptr, %cp0
+%np0 = call @rt.ptr_off(%p0, %mcsz)
+%nr0 = sub i64 %rem, %mcsz
+store ptr %np0, %cp0
+store i64 %nr0, %rp
+store i64 1, %p0
+%shw = shl i64 %asz, 8
+%w1 = or i64 %shw, 2
+call @rt.st64(%p0, 8, %w1)
+call @rt.st64(%p0, 16, %len)
+call @rt.st64(%p0, 24, 0)
+%h0 = call @rt.ptr_to_i64(%p0)
+jmp fill(%p0, %h0)
+slow_b:
+%p1, %h1 = call @rt.cell_new(2, %asz, %len, 0)
+jmp fill(%p1, %h1)
+fill(%cp : ptr, %h : i64):
 %pos = icmp sgt i64 %len, 0
 br %pos, copy, nul
 copy:
@@ -2021,45 +2163,109 @@ e:
 %dp = call @rt.list_data(%lp)
 %asz = add i64 %n, 33
 %cp, %h = call @rt.cell_new(2, %asz, %n, 0)
-jmp lp(0)
-lp(%i : i64):
-%done = icmp uge i64 %i, %n
-br %done, finish, step
-step:
-%o = shl i64 %i, 3
-%v = call @rt.ld64(%dp, %o)
-%sm = and i64 %v, 1
-%ism = icmp ne i64 %sm, 0
-br %ism, fast_u, slow_u
-fast_u:
-%u0 = lshr i64 %v, 1
-jmp put_b(%u0)
-slow_u:
-%u1 = call @rt.to_u64(%v)
-jmp put_b(%u1)
-put_b(%u : i64):
-%b = trunc i64 %u to i8
-%do = add i64 %i, 32
-%q = call @rt.ptr_off(%cp, %do)
-store i8 %b, %q
-%i1 = add i64 %i, 1
-jmp lp(%i1)
-finish:
-%no = add i64 %n, 32
-%np = call @rt.ptr_off(%cp, %no)
+%dst = call @rt.ptr_off(%cp, 32)
+call @rt.pack_list_to_bytes(%dp, %dst, %n)
+%np = call @rt.ptr_off(%dst, %n)
 store i8 0, %np
 ret(%h)
 }
 fn @rt.str_slice(%s : i64, %lo : i64, %hi : i64) -> (i64) {
 e:
-%p = call @rt.i64_to_ptr(%s)
+""" ++
+  """%p = call @rt.i64_to_ptr(%s)
 %n = call @rt.ld64(%p, 16)
-%ulo0 = call @rt.to_u64(%lo)
-%uhi0 = call @rt.to_u64(%hi)
-%cl1 = icmp ugt i64 %ulo0, %n
-%ulo = select i1 %cl1, i64 %n, %ulo0
-%cl2 = icmp ugt i64 %uhi0, %n
-%uhi = select i1 %cl2, i64 %n, %uhi0
+%lb = and i64 %lo, 1
+%lsm = icmp eq i64 %lb, 1
+br %lsm, lo_sm, lo_big
+lo_sm:
+%lsv = call @rt.untag_small(%lo)
+%lneg = icmp sle i64 %lsv, 0
+%l0 = select i1 %lneg, i64 0, %lsv
+%lgt = icmp ugt i64 %l0, %n
+%ul1 = select i1 %lgt, i64 %n, %l0
+jmp do_hi(%ul1)
+lo_big:
+%ll4 = and i64 %lo, 15
+%llz = icmp eq i64 %ll4, 0
+%lnz = icmp ne i64 %lo, 0
+%lish = and i1 %llz, %lnz
+br %lish, lo_bt, do_hi(0)
+lo_bt:
+%lp = call @rt.i64_to_ptr(%lo)
+%lw1 = call @rt.ld64(%lp, 8)
+%ltg = and i64 %lw1, 255
+%li1 = icmp eq i64 %ltg, 1
+br %li1, lo_bv, do_hi(0)
+lo_bv:
+%lsgn = call @rt.ld64(%lp, 16)
+%lnl = call @rt.ld64(%lp, 24)
+%lbad = icmp sle i64 %lsgn, 0
+%lz = icmp eq i64 %lnl, 0
+%lze = or i1 %lbad, %lz
+br %lze, do_hi(0), lo_bgt
+lo_bgt:
+%lbig = icmp ugt i64 %lnl, 2
+br %lbig, do_hi(%n), lo_bld
+lo_bld:
+%ll0 = call @rt.ld64(%lp, 32)
+%lh2 = icmp eq i64 %lnl, 2
+br %lh2, lo_bld2, lo_bfin(%ll0)
+lo_bld2:
+%ll1 = call @rt.ld64(%lp, 40)
+%lhsh = shl i64 %ll1, 32
+%lmag = or i64 %ll0, %lhsh
+jmp lo_bfin(%lmag)
+lo_bfin(%lu : i64):
+%lgt2 = icmp ugt i64 %lu, %n
+%ul2 = select i1 %lgt2, i64 %n, %lu
+jmp do_hi(%ul2)
+do_hi(%ulo : i64):
+%hb = and i64 %hi, 1
+%hsm = icmp eq i64 %hb, 1
+br %hsm, hi_sm, hi_big
+hi_sm:
+%hsv = call @rt.untag_small(%hi)
+%hneg = icmp sle i64 %hsv, 0
+%h0 = select i1 %hneg, i64 0, %hsv
+%hgt = icmp ugt i64 %h0, %n
+%uh1 = select i1 %hgt, i64 %n, %h0
+jmp do_cmp(%uh1)
+hi_big:
+%hl4 = and i64 %hi, 15
+%hlz = icmp eq i64 %hl4, 0
+%hnz = icmp ne i64 %hi, 0
+%hish = and i1 %hlz, %hnz
+br %hish, hi_bt, do_cmp(0)
+hi_bt:
+%hp = call @rt.i64_to_ptr(%hi)
+%hw1 = call @rt.ld64(%hp, 8)
+%htg = and i64 %hw1, 255
+%hi1 = icmp eq i64 %htg, 1
+br %hi1, hi_bv, do_cmp(0)
+hi_bv:
+%hsgn = call @rt.ld64(%hp, 16)
+%hnl = call @rt.ld64(%hp, 24)
+%hbad = icmp sle i64 %hsgn, 0
+%hz = icmp eq i64 %hnl, 0
+%hze = or i1 %hbad, %hz
+br %hze, do_cmp(0), hi_bgt
+hi_bgt:
+%hbig = icmp ugt i64 %hnl, 2
+br %hbig, do_cmp(%n), hi_bld
+hi_bld:
+%hl0 = call @rt.ld64(%hp, 32)
+%hh2 = icmp eq i64 %hnl, 2
+br %hh2, hi_bld2, hi_bfin(%hl0)
+hi_bld2:
+%hl1 = call @rt.ld64(%hp, 40)
+%hhsh = shl i64 %hl1, 32
+%hmag = or i64 %hl0, %hhsh
+jmp hi_bfin(%hmag)
+hi_bfin(%hu : i64):
+%hgt2 = icmp ugt i64 %hu, %n
+%uh2 = select i1 %hgt2, i64 %n, %hu
+jmp do_cmp(%uh2)
+do_cmp(%uhi : i64):
 %emp = icmp ule i64 %uhi, %ulo
 br %emp, mk_emp, mk_sub
 mk_emp:
@@ -2081,11 +2287,50 @@ fn @rt.str_idx(%s : i64, %idx : i64) -> (i64) {
 e:
 %p = call @rt.i64_to_ptr(%s)
 %n = call @rt.ld64(%p, 16)
-%ui = call @rt.to_u64(%idx)
+%ib = and i64 %idx, 1
+%is_sm = icmp eq i64 %ib, 1
+br %is_sm, sm_chk, big_chk
+sm_chk:
+%si = call @rt.untag_small(%idx)
+%neg = icmp slt i64 %si, 0
+%ge = icmp uge i64 %si, %n
+%bad = or i1 %neg, %ge
+br %bad, fail, ok(%si)
+big_chk:
+%lo4 = and i64 %idx, 15
+%lz = icmp eq i64 %lo4, 0
+%nz = icmp ne i64 %idx, 0
+%ish = and i1 %lz, %nz
+br %ish, big_tag, fail
+big_tag:
+%ip = call @rt.i64_to_ptr(%idx)
+%iw1 = call @rt.ld64(%ip, 8)
+%itg = and i64 %iw1, 255
+%is_i = icmp eq i64 %itg, 1
+br %is_i, big_val, fail
+big_val:
+%sgn = call @rt.ld64(%ip, 16)
+%nl = call @rt.ld64(%ip, 24)
+%sp = icmp sgt i64 %sgn, 0
+%nl1 = icmp uge i64 %nl, 1
+%nl2 = icmp ule i64 %nl, 2
+%ok1 = and i1 %sp, %nl1
+%ok2 = and i1 %ok1, %nl2
+br %ok2, big_ld, fail
+big_ld:
+%l0 = call @rt.ld64(%ip, 32)
+%has2 = icmp eq i64 %nl, 2
+br %has2, big_ld2, big_fin(%l0)
+big_ld2:
+%l1 = call @rt.ld64(%ip, 40)
+%hsh = shl i64 %l1, 32
+%mag = or i64 %l0, %hsh
+jmp big_fin(%mag)
+big_fin(%ui : i64):
 %oob = icmp uge i64 %ui, %n
-br %oob, fail, ok
-ok:
-%o = add i64 %ui, 32
+br %oob, fail, ok(%ui)
+ok(%ofi : i64):
+%o = add i64 %ofi, 32
 %q = call @rt.ptr_off(%p, %o)
 %b = load i8, %q
 %b64 = zext i8 %b to i64
@@ -2096,6 +2341,8 @@ fail:
 call @rt.sys_exit(2)
 trap
 }
+""" ++
+  """
 fn @rt.mk_int(%n : i64) -> (i64) {
 e:
 %sh = add i64 %n, 4611686018427387904
@@ -2237,7 +2484,8 @@ chk_neg:
 br %fn, ret_neg, alloc_big
 ret_neg:
 %sv = sub i64 0, %mag
-%ns = shl i64 %sv, 1
+""" ++
+  """%ns = shl i64 %sv, 1
 %nh = or i64 %ns, 1
 ret(%nh)
 alloc_big:
@@ -2487,19 +2735,15 @@ e:
 %fast = icmp eq i64 %mb, 1
 br %fast, fpath, spath
 fpath:
-%xa = call @rt.untag_small(%a)
-%xb = call @rt.untag_small(%b)
-%s = add i64 %xa, %xb
-%sh = add i64 %s, 4611686018427387904
-%fits = icmp ult i64 %sh, 0x8000000000000000
-br %fits, fsmall, fbig
-fsmall:
-%ss = shl i64 %s, 1
-%fr = or i64 %ss, 1
-ret(%fr)
-fbig:
-%fb = call @rt.mk_int(%s)
-ret(%fb)
+%am1 = sub i64 %a, 1
+%s = add i64 %am1, %b
+%xa = xor i64 %a, %s
+%xb = xor i64 %b, %s
+%ov = and i64 %xa, %xb
+%no_ov = icmp sge i64 %ov, 0
+br %no_ov, ret_ok, spath
+ret_ok:
+ret(%s)
 spath:
 %ba = alloca [2 * i64]
 %bb = alloca [2 * i64]
@@ -2515,19 +2759,15 @@ e:
 %fast = icmp eq i64 %mb, 1
 br %fast, fpath, spath
 fpath:
-%xa = call @rt.untag_small(%a)
-%xb = call @rt.untag_small(%b)
-%d = sub i64 %xa, %xb
-%sh = add i64 %d, 4611686018427387904
-%fits = icmp ult i64 %sh, 0x8000000000000000
-br %fits, fsmall, fbig
-fsmall:
-%ds = shl i64 %d, 1
-%fr = or i64 %ds, 1
-ret(%fr)
-fbig:
-%fb = call @rt.mk_int(%d)
-ret(%fb)
+%bm1 = sub i64 %b, 1
+%d = sub i64 %a, %bm1
+%x1 = xor i64 %a, %b
+%x2 = xor i64 %a, %d
+%ov = and i64 %x1, %x2
+%no_ov = icmp sge i64 %ov, 0
+br %no_ov, ret_ok, spath
+ret_ok:
+ret(%d)
 spath:
 %ba = alloca [2 * i64]
 %bb = alloca [2 * i64]
@@ -2572,7 +2812,8 @@ ret(%r)
 big:
 %p = call @rt.i64_to_ptr(%a)
 %sgn = call @rt.ld64(%p, 16)
-%pos = icmp sgt i64 %sgn, 0
+""" ++
+  """%pos = icmp sgt i64 %sgn, 0
 br %pos, ret_a, flip
 flip:
 %n = call @rt.ld64(%p, 24)
@@ -2674,13 +2915,96 @@ def rt_core_chunk_09() → String {
   """
 fn @rt.udivrem(%a : ptr, %na : i64, %b : ptr, %nb : i64, %want_q : i1, %sign : i64) -> (i64) {
 e:
-%rslot = alloca [1 * i64]
+%rslot = alloca [2 * i64]
 %zb = icmp eq i64 %nb, 0
 %za = icmp eq i64 %na, 0
 %either_z = or i1 %zb, %za
-br %either_z, ret_z, chk_lt
+br %either_z, ret_z, chk_pow64
 ret_z:
 ret(1)
+chk_pow64:
+%is3 = icmp eq i64 %nb, 3
+br %is3, chk_p64_v, chk_u64
+chk_p64_v:
+%pb0 = call @rt.ld64(%b, 0)
+%pb1 = call @rt.ld64(%b, 8)
+%pb2 = call @rt.ld64(%b, 16)
+%po0 = or i64 %pb0, %pb1
+%pz0 = icmp eq i64 %po0, 0
+%p21 = icmp eq i64 %pb2, 1
+%isp64 = and i1 %pz0, %p21
+br %isp64, do_p64, chk_u64
+do_p64:
+br %want_q, p64_q, p64_r
+p64_q:
+%qle2 = icmp ule i64 %na, 2
+br %qle2, ret_z, p64_q2
+p64_q2:
+%qa = call @rt.ptr_off(%a, 16)
+%qna = sub i64 %na, 2
+%qr = call @rt.big_norm(%sign, %qa, %qna)
+ret(%qr)
+p64_r:
+%rgt2 = icmp ugt i64 %na, 2
+%rna = select i1 %rgt2, i64 2, %na
+%rr64 = call @rt.big_norm(%sign, %a, %rna)
+ret(%rr64)
+chk_u64:
+%ale2 = icmp ule i64 %na, 2
+%ble2 = icmp ule i64 %nb, 2
+%bu64 = and i1 %ale2, %ble2
+br %bu64, do_u64, chk_lt
+do_u64:
+%ua0 = call @rt.ld64(%a, 0)
+%ha2 = icmp eq i64 %na, 2
+br %ha2, u64_a2, u64_b(%ua0)
+u64_a2:
+%ua1 = call @rt.ld64(%a, 8)
+%ua1s = shl i64 %ua1, 32
+%uaf = or i64 %ua0, %ua1s
+jmp u64_b(%uaf)
+u64_b(%ua : i64):
+%ub0 = call @rt.ld64(%b, 0)
+%hb2 = icmp eq i64 %nb, 2
+br %hb2, u64_b2, u64_go(%ub0)
+u64_b2:
+%ub1 = call @rt.ld64(%b, 8)
+%ub1s = shl i64 %ub1, 32
+%ubf = or i64 %ub0, %ub1s
+jmp u64_go(%ubf)
+u64_go(%ub : i64):
+br %want_q, u64_q, u64_r
+u64_q:
+%uq = udiv i64 %ua, %ub
+jmp u64_box(%uq)
+u64_r:
+%ur = urem i64 %ua, %ub
+jmp u64_box(%ur)
+u64_box(%uv : i64):
+%uvz = icmp eq i64 %uv, 0
+br %uvz, ret_z, u64_sgn
+u64_sgn:
+%ispos = icmp sge i64 %sign, 0
+br %ispos, u64_pos, u64_neg
+u64_pos:
+%pr = call @rt.mk_u64(%uv)
+ret(%pr)
+u64_neg:
+%fitsn = icmp ule i64 %uv, 4611686018427387904
+br %fitsn, u64_nsm, u64_nbg
+u64_nsm:
+%nv = sub i64 0, %uv
+%nr64 = call @rt.mk_int(%nv)
+ret(%nr64)
+u64_nbg:
+%ulo = and i64 %uv, 0xFFFFFFFF
+%uhi = lshr i64 %uv, 32
+call @rt.st64(%rslot, 0, %ulo)
+call @rt.st64(%rslot, 8, %uhi)
+""" ++
+  """
+%nbr = call @rt.big_norm(%sign, %rslot, 2)
+ret(%nbr)
 chk_lt:
 %c = call @rt.ucmp(%a, %na, %b, %nb)
 %lt = icmp slt i64 %c, 0
@@ -2695,6 +3019,23 @@ chk_one:
 br %one, div1, divn
 div1:
 %b0 = call @rt.ld64(%b, 0)
+br %want_q, div1_q, d1r_lp(%na, 0)
+d1r_lp(%ri1 : i64, %rrem : i64):
+%rd1 = icmp eq i64 %ri1, 0
+br %rd1, d1r_fin, d1r_st
+d1r_st:
+%rim1 = sub i64 %ri1, 1
+%ro1 = shl i64 %rim1, 3
+%rai = call @rt.ld64(%a, %ro1)
+%rrsh = shl i64 %rrem, 32
+%rcur = or i64 %rrsh, %rai
+%rnr = urem i64 %rcur, %b0
+jmp d1r_lp(%rim1, %rnr)
+d1r_fin:
+store i64 %rrem, %rslot
+%rr1b = call @rt.big_norm(%sign, %rslot, 1)
+ret(%rr1b)
+div1_q:
 %qby1 = shl i64 %na, 3
 %qp1 = call @rt.alloc(%qby1)
 jmp d1lp(%na, 0)
@@ -2801,7 +3142,8 @@ sub_j(%bv : i64):
 %nbw = icmp ult i64 %rv, %sv
 br %nbw, sub_bor, sub_nob
 sub_bor:
-%rv2 = add i64 %rv, 0x100000000
+""" ++
+  """%rv2 = add i64 %rv, 0x100000000
 %df1 = sub i64 %rv2, %sv
 call @rt.st64(%rp, %do, %df1)
 %di1a = add i64 %di, 1
@@ -2973,10 +3315,8 @@ do_bin:
 %p2b = add i64 %pos, 2
 jmp beg_p(2, %p2b)
 beg_p(%base : i64, %idx0 : i64):
-%cap0 = const i64 16
-%by0 = shl i64 %cap0, 3
-%lp0 = call @rt.alloc(%by0)
-jmp lp(%idx0, %lp0, 0, %cap0)
+%sbuf = alloca [16 * i64]
+jmp lp(%idx0, %sbuf, 0, 16)
 lp(%i : i64, %lp : ptr, %n : i64, %cap : i64):
 %done = icmp uge i64 %i, %len
 br %done, finish, step
@@ -3039,6 +3379,9 @@ grow:
 %nlp = call @rt.alloc(%nby)
 %oby = shl i64 %cap, 3
 call @rt.copy_bytes(%nlp, %lp, %oby)
+%was_h = icmp ugt i64 %cap, 16
+br %was_h, grow_fr, store_cy(%nlp, %ncap)
+grow_fr:
 call @rt.free(%lp, %oby)
 jmp store_cy(%nlp, %ncap)
 store_cy(%flp : ptr, %fcap : i64):
@@ -3049,8 +3392,13 @@ jmp lp(%i1, %flp, %n1, %fcap)
 finish:
 %sgn = select i1 %neg, i64 -1, 1
 %res = call @rt.big_norm(%sgn, %lp, %n)
+%is_h = icmp ugt i64 %cap, 16
+br %is_h, fin_fr, fin_ret
+fin_fr:
 %fby = shl i64 %cap, 3
 call @rt.free(%lp, %fby)
+jmp fin_ret
+fin_ret:
 ret(%res)
 }
 """
@@ -3586,21 +3934,49 @@ chk_s:
 %m = and i64 %a, %b
 %mb = and i64 %m, 1
 %bs = icmp eq i64 %mb, 1
-br %bs, small_cmp, tags
+br %bs, small_cmp, chk_hh
 small_cmp:
 %slt = icmp slt i64 %a, %b
 %sr = select i1 %slt, i64 -1, 1
 ret(%sr)
-tags:
-%ta = call @rt.cell_tag(%a)
-%tb = call @rt.cell_tag(%b)
-%tneq = icmp ne i64 %ta, %tb
-br %tneq, tdiff, same_t
-tdiff:
-%tlt = icmp slt i64 %ta, %tb
+chk_hh:
+%ob = or i64 %a, %b
+%olo = and i64 %ob, 15
+%loz = icmp eq i64 %olo, 0
+%anz = icmp ne i64 %a, 0
+%bnz = icmp ne i64 %b, 0
+%abnz = and i1 %anz, %bnz
+%both_h = and i1 %loz, %abnz
+br %both_h, fast_tags, slow_tags
+fast_tags:
+%fpa = call @rt.i64_to_ptr(%a)
+%fpb = call @rt.i64_to_ptr(%b)
+%fw1a = call @rt.ld64(%fpa, 8)
+%fw1b = call @rt.ld64(%fpb, 8)
+%fta = and i64 %fw1a, 255
+%ftb = and i64 %fw1b, 255
+%fteq = icmp eq i64 %fta, %ftb
+br %fteq, fast_same_t, tdiff(%fta, %ftb)
+fast_same_t:
+%fis2 = icmp eq i64 %fta, 2
+br %fis2, do_str_fast, same_t(%fta)
+do_str_fast:
+%sna = call @rt.ld64(%fpa, 16)
+%snb = call @rt.ld64(%fpb, 16)
+%sda = call @rt.ptr_off(%fpa, 32)
+%sdb = call @rt.ptr_off(%fpb, 32)
+%rsf = call @rt.bytes_cmp(%sda, %sna, %sdb, %snb)
+ret(%rsf)
+slow_tags:
+%ta0 = call @rt.cell_tag(%a)
+%tb0 = call @rt.cell_tag(%b)
+%tneq = icmp ne i64 %ta0, %tb0
+br %tneq, tdiff(%ta0, %tb0), same_t(%ta0)
+tdiff(%td_a : i64, %td_b : i64):
+%tlt = icmp slt i64 %td_a, %td_b
 %tr = select i1 %tlt, i64 -1, 1
 ret(%tr)
-same_t:
+same_t(%ta : i64):
 %c1 = icmp eq i64 %ta, 1
 br %c1, do_int, chk_2
 do_int:
@@ -3687,7 +4063,8 @@ do_rec:
 %pra = call @rt.i64_to_ptr(%a)
 %prb = call @rt.i64_to_ptr(%b)
 %tra = call @rt.ld64(%pra, 24)
-%trb = call @rt.ld64(%prb, 24)
+""" ++
+  """%trb = call @rt.ld64(%prb, 24)
 %trneq = icmp ne i64 %tra, %trb
 br %trneq, rec_tdiff, rec_flds
 rec_tdiff:
@@ -3757,10 +4134,15 @@ ret(4)
 no:
 ret(2)
 chk_h:
-%ha = call @rt.is_heap(%a)
-%hb = call @rt.is_heap(%b)
-%both_h = and i1 %ha, %hb
-br %both_h, heap_eq, no
+%ob = or i64 %a, %b
+%olo = and i64 %ob, 15
+%loz = icmp eq i64 %olo, 0
+br %loz, chk_nz, no
+chk_nz:
+%anz = icmp ne i64 %a, 0
+%bnz = icmp ne i64 %b, 0
+%abnz = and i1 %anz, %bnz
+br %abnz, heap_eq, no
 heap_eq:
 %pa = call @rt.i64_to_ptr(%a)
 %pb = call @rt.i64_to_ptr(%b)
@@ -3772,18 +4154,55 @@ heap_eq:
 br %teq, chk_str, no
 chk_str:
 %is2 = icmp eq i64 %ta, 2
-br %is2, do_str_eq, chk_len
+br %is2, do_str_eq, chk_en
 do_str_eq:
 %sna = call @rt.ld64(%pa, 16)
 %snb = call @rt.ld64(%pb, 16)
 %sleq = icmp eq i64 %sna, %snb
-br %sleq, str_bytes, no
+br %sleq, str_zchk, no
+str_zchk:
+%snz = icmp eq i64 %sna, 0
+br %snz, yes, str_hchk
+str_hchk:
+%ha = call @rt.ld64(%pa, 24)
+%hb = call @rt.ld64(%pb, 24)
+%haz = icmp ne i64 %ha, 0
+%hbz = icmp ne i64 %hb, 0
+%bh = and i1 %haz, %hbz
+br %bh, str_hcmp, str_bytes
+str_hcmp:
+%heq = icmp eq i64 %ha, %hb
+br %heq, str_bytes, no
 str_bytes:
 %da = call @rt.ptr_off(%pa, 32)
 %db = call @rt.ptr_off(%pb, 32)
+%b0a = load i8, %da
+%b0b = load i8, %db
+%b0eq = icmp eq i8 %b0a, %b0b
+br %b0eq, str_b1, no
+str_b1:
+%is_len1 = icmp eq i64 %sna, 1
+br %is_len1, yes, str_bgo
+str_bgo:
 %beq = call @rt.bytes_eq(%da, %db, %sna)
 %sr = select i1 %beq, i64 4, 2
 ret(%sr)
+chk_en:
+%is6 = icmp eq i64 %ta, 6
+br %is6, do_en_q, chk_len
+do_en_q:
+%va = call @rt.ld64(%pa, 24)
+%vb = call @rt.ld64(%pb, 24)
+%veq = icmp eq i64 %va, %vb
+br %veq, en_len, no
+en_len:
+%ena = call @rt.ld64(%pa, 16)
+%enb = call @rt.ld64(%pb, 16)
+%eleq = icmp eq i64 %ena, %enb
+br %eleq, en_zchk, no
+en_zchk:
+%enz = icmp eq i64 %ena, 0
+br %enz, yes, do_cmp
 chk_len:
 %is1 = icmp eq i64 %ta, 1
 br %is1, do_cmp, len_q
@@ -3882,44 +4301,6 @@ fn @rt.retain_range(%arr : ptr, %n : i64) -> () {
 e:
 ret()
 }
-fn @rt.list_buf_release(%buf : ptr) -> () {
-e:
-%nil = icmp eq ptr %buf, null
-br %nil, done, dec
-dec:
-%rc = load i64, %buf
-%pos = icmp sgt i64 %rc, 0
-br %pos, do_dec, done
-do_dec:
-%rc1 = sub i64 %rc, 1
-%keep = icmp sgt i64 %rc1, 0
-br %keep, st_rc, destroy
-st_rc:
-store i64 %rc1, %buf
-ret()
-destroy:
-store i64 0, %buf
-%used = call @rt.ld64(%buf, 8)
-%cap = call @rt.ld64(%buf, 16)
-jmp lp(0)
-lp(%i : i64):
-%d = icmp uge i64 %i, %used
-br %d, do_free, step
-step:
-%o0 = shl i64 %i, 3
-%o = add i64 %o0, 24
-%el = call @rt.ld64(%buf, %o)
-call @rt.release(%el)
-%i1 = add i64 %i, 1
-jmp lp(%i1)
-do_free:
-%eb = shl i64 %cap, 3
-%bsz = add i64 %eb, 24
-call @rt.free(%buf, %bsz)
-ret()
-done:
-ret()
-}
 fn @rt.list_data(%p : ptr) -> (ptr) {
 e:
 %dp = call @rt.ldptr(%p, 40)
@@ -3942,15 +4323,49 @@ e:
 %zlen = icmp eq i64 %len, 0
 %zcap = icmp eq i64 %cap, 0
 %both_z = and i1 %zlen, %zcap
-br %both_z, ret_e, mk
+br %both_z, ret_e, chk_comb
 ret_e:
 %eh = call @rt.list_empty()
 ret(%eh)
-mk:
-%p, %h = call @rt.cell_new(3, 48, %len, 0)
+chk_comb:
 %pos = icmp sgt i64 %cap, 0
-br %pos, alloc_d, done
-alloc_d:
+br %pos, try_comb, mk_only
+try_comb:
+%le_c = icmp ule i64 %cap, 8180
+br %le_c, comb_bump, mk_sep
+comb_bump:
+%eb0 = shl i64 %cap, 3
+%tot0 = add i64 %eb0, 87
+%tot = and i64 %tot0, 0xFFFFFFFFFFFFFFF0
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %tot
+br %ok, do_comb, mk_sep
+do_comb:
+%cp = addr @rt.slab_cur
+%p0 = load ptr, %cp
+%np = call @rt.ptr_off(%p0, %tot)
+%nr = sub i64 %rem, %tot
+store ptr %np, %cp
+store i64 %nr, %rp
+store i64 1, %p0
+call @rt.st64(%p0, 8, 12291)
+call @rt.st64(%p0, 16, %len)
+call @rt.st64(%p0, 24, 0)
+%buf0 = call @rt.ptr_off(%p0, 48)
+%dp0 = call @rt.ptr_off(%p0, 72)
+call @rt.stptr(%p0, 32, %buf0)
+call @rt.stptr(%p0, 40, %dp0)
+store i64 1, %buf0
+call @rt.st64(%buf0, 8, %len)
+call @rt.st64(%buf0, 16, %cap)
+%h0 = call @rt.ptr_to_i64(%p0)
+ret(%h0)
+mk_only:
+%po, %ho = call @rt.cell_new(3, 48, %len, 0)
+ret(%ho)
+mk_sep:
+%p, %h = call @rt.cell_new(3, 48, %len, 0)
 %eb = shl i64 %cap, 3
 %bsz = add i64 %eb, 24
 %buf = call @rt.alloc(%bsz)
@@ -3958,10 +4373,8 @@ store i64 1, %buf
 call @rt.st64(%buf, 8, %len)
 call @rt.st64(%buf, 16, %cap)
 call @rt.stptr(%p, 32, %buf)
-%dp0 = call @rt.ptr_off(%buf, 24)
-call @rt.stptr(%p, 40, %dp0)
-ret(%h)
-done:
+%dp1 = call @rt.ptr_off(%buf, 24)
+call @rt.stptr(%p, 40, %dp1)
 ret(%h)
 }
 """
@@ -3994,39 +4407,48 @@ fill:
 %l = call @rt.list_new(%n)
 %lp = call @rt.i64_to_ptr(%l)
 %dp = call @rt.list_data(%lp)
-jmp lp4(0)
-lp4(%i : i64):
-%i4 = add i64 %i, 4
-%ok4 = icmp ule i64 %i4, %n
-br %ok4, step4, lp(%i)
-step4:
-%q0 = call @rt.ptr_off(%src, %i)
-%b0 = load i8, %q0
-%b0u = zext i8 %b0 to i64
-%s0 = shl i64 %b0u, 1
-%e0 = or i64 %s0, 1
-%q1 = call @rt.ptr_off(%q0, 1)
-%b1 = load i8, %q1
-%b1u = zext i8 %b1 to i64
-%s1 = shl i64 %b1u, 1
-%e1 = or i64 %s1, 1
-%q2 = call @rt.ptr_off(%q0, 2)
-%b2 = load i8, %q2
-%b2u = zext i8 %b2 to i64
-%s2 = shl i64 %b2u, 1
-%e2 = or i64 %s2, 1
-%q3 = call @rt.ptr_off(%q0, 3)
-%b3 = load i8, %q3
-%b3u = zext i8 %b3 to i64
-%s3 = shl i64 %b3u, 1
-%e3 = or i64 %s3, 1
+jmp lp8(0)
+lp8(%i : i64):
+%i8 = add i64 %i, 8
+%ok8 = icmp ule i64 %i8, %n
+br %ok8, step8, lp(%i)
+step8:
+%w = call @rt.ld64(%src, %i)
+%s0 = shl i64 %w, 1
+%m0 = and i64 %s0, 510
+%e0 = or i64 %m0, 1
+%s1 = lshr i64 %w, 7
+%m1 = and i64 %s1, 510
+%e1 = or i64 %m1, 1
+%s2 = lshr i64 %w, 15
+%m2 = and i64 %s2, 510
+%e2 = or i64 %m2, 1
+%s3 = lshr i64 %w, 23
+%m3 = and i64 %s3, 510
+%e3 = or i64 %m3, 1
+%s4 = lshr i64 %w, 31
+%m4 = and i64 %s4, 510
+%e4 = or i64 %m4, 1
+%s5 = lshr i64 %w, 39
+%m5 = and i64 %s5, 510
+%e5 = or i64 %m5, 1
+%s6 = lshr i64 %w, 47
+%m6 = and i64 %s6, 510
+%e6 = or i64 %m6, 1
+%s7 = lshr i64 %w, 55
+%m7 = and i64 %s7, 510
+%e7 = or i64 %m7, 1
 %o0 = shl i64 %i, 3
 %dp0 = call @rt.ptr_off(%dp, %o0)
 store i64 %e0, %dp0
 call @rt.st64(%dp0, 8, %e1)
 call @rt.st64(%dp0, 16, %e2)
 call @rt.st64(%dp0, 24, %e3)
-jmp lp4(%i4)
+call @rt.st64(%dp0, 32, %e4)
+call @rt.st64(%dp0, 40, %e5)
+call @rt.st64(%dp0, 48, %e6)
+call @rt.st64(%dp0, 56, %e7)
+jmp lp8(%i8)
 lp(%j : i64):
 %d = icmp uge i64 %j, %n
 br %d, done, step
@@ -4054,37 +4476,71 @@ ret(%r)
 fn @rt.list_idx(%xs : i64, %idx : i64) -> (i64) {
 e:
 %p = call @rt.i64_to_ptr(%xs)
-%w1 = call @rt.ld64(%p, 8)
-%tag = and i64 %w1, 255
-%is_s = icmp eq i64 %tag, 2
-br %is_s, do_str, do_ls
-do_str:
-%rs = call @rt.str_idx(%xs, %idx)
-ret(%rs)
+%tp = call @rt.ptr_off(%p, 8)
+%tb = load i8, %tp
+%is_ls = icmp eq i8 %tb, 3
+br %is_ls, do_ls, chk_str
 do_ls:
 %n = call @rt.ld64(%p, 16)
 %ib = and i64 %idx, 1
+%u = lshr i64 %idx, 1
 %is_sm = icmp eq i64 %ib, 1
-br %is_sm, sm_idx, bg_idx
-sm_idx:
+%inb = icmp ult i64 %u, %n
+%fast = and i1 %is_sm, %inb
+br %fast, hit, slow
+hit:
+%dp = call @rt.ldptr(%p, 40)
+%o = shl i64 %u, 3
+%v = call @rt.ld64(%dp, %o)
+ret(%v)
+slow:
+br %is_sm, sm_slow, bg_idx
+sm_slow:
 %su = call @rt.untag_small(%idx)
-%inb = icmp ult i64 %su, %n
-br %inb, ok(%su), sm_slow(%su)
-sm_slow(%ss : i64):
-%neg = icmp slt i64 %ss, 0
+%neg = icmp slt i64 %su, 0
 br %neg, chk_zero, fail
 chk_zero:
 %has0 = icmp ugt i64 %n, 0
-br %has0, ok(0), fail
+br %has0, hit_z, fail
+hit_z:
+%dpz = call @rt.ldptr(%p, 40)
+%vz = load i64, %dpz
+ret(%vz)
 bg_idx:
+%bl4 = and i64 %idx, 15
+%blz = icmp eq i64 %bl4, 0
+%bnz = icmp ne i64 %idx, 0
+%bish = and i1 %blz, %bnz
+br %bish, bg_tag, fail
+bg_tag:
+%bip = call @rt.i64_to_ptr(%idx)
+%bw1 = call @rt.ld64(%bip, 8)
+%btg = and i64 %bw1, 255
+%bis_i = icmp eq i64 %btg, 1
+br %bis_i, bg_val, fail
+bg_val:
+%bsgn = call @rt.ld64(%bip, 16)
+%bnl = call @rt.ld64(%bip, 24)
+%bneg = icmp sle i64 %bsgn, 0
+br %bneg, chk_zero, bg_pos
+bg_pos:
+%bgt2 = icmp ugt i64 %bnl, 2
+br %bgt2, fail, bg_u64
+bg_u64:
 %ui1 = call @rt.to_u64(%idx)
 %oob = icmp uge i64 %ui1, %n
-br %oob, fail, ok(%ui1)
-ok(%ui2 : i64):
-%dp = call @rt.ldptr(%p, 40)
-%o = shl i64 %ui2, 3
-%v = call @rt.ld64(%dp, %o)
-ret(%v)
+br %oob, fail, hit_bg
+hit_bg:
+%dpb = call @rt.ldptr(%p, 40)
+%ob = shl i64 %ui1, 3
+%vb = call @rt.ld64(%dpb, %ob)
+ret(%vb)
+chk_str:
+%is_s = icmp eq i8 %tb, 2
+br %is_s, do_str, fail
+do_str:
+%rs = call @rt.str_idx(%xs, %idx)
+ret(%rs)
 fail:
 call @rt.sys_exit(2)
 trap
@@ -4100,7 +4556,8 @@ ok:
 %dp = call @rt.list_data(%p)
 %nl = call @rt.list_new(%n)
 %np = call @rt.i64_to_ptr(%nl)
-%ndp = call @rt.list_data(%np)
+""" ++
+  """%ndp = call @rt.list_data(%np)
 %by = shl i64 %n, 3
 call @rt.copy_bytes(%ndp, %dp, %by)
 %rv = call @rt.retain(%v)
@@ -4142,6 +4599,113 @@ ret(%nl)
 """
 }
 
+def rt_core_chunk_19b() → String {
+  """
+fn @rt.pack_list_to_bytes(%dp : ptr, %dst : ptr, %n : i64) -> () {
+e:
+jmp lp8(0)
+lp8(%i : i64):
+%i8 = add i64 %i, 8
+%ok8 = icmp ule i64 %i8, %n
+br %ok8, step8, lp(%i)
+step8:
+%io = shl i64 %i, 3
+%sp0 = call @rt.ptr_off(%dp, %io)
+%v0 = load i64, %sp0
+%v1 = call @rt.ld64(%sp0, 8)
+%v2 = call @rt.ld64(%sp0, 16)
+%v3 = call @rt.ld64(%sp0, 24)
+%v4 = call @rt.ld64(%sp0, 32)
+%v5 = call @rt.ld64(%sp0, 40)
+%v6 = call @rt.ld64(%sp0, 48)
+%v7 = call @rt.ld64(%sp0, 56)
+%a01 = and i64 %v0, %v1
+%a23 = and i64 %v2, %v3
+%a45 = and i64 %v4, %v5
+%a67 = and i64 %v6, %v7
+%a03 = and i64 %a01, %a23
+%a47 = and i64 %a45, %a67
+%aall = and i64 %a03, %a47
+%o01 = or i64 %v0, %v1
+%o23 = or i64 %v2, %v3
+%o45 = or i64 %v4, %v5
+%o67 = or i64 %v6, %v7
+%o03 = or i64 %o01, %o23
+%o47 = or i64 %o45, %o67
+%oall = or i64 %o03, %o47
+%tbit = and i64 %aall, 1
+%ok_t = icmp eq i64 %tbit, 1
+%hbit = and i64 %oall, 0xFFFFFFFFFFFFFE00
+%ok_b = icmp eq i64 %hbit, 0
+%all_ok = and i1 %ok_t, %ok_b
+br %all_ok, pack8, slow8(%i, %i8)
+pack8:
+%b0 = lshr i64 %v0, 1
+%b1 = lshr i64 %v1, 1
+%b2 = lshr i64 %v2, 1
+%b3 = lshr i64 %v3, 1
+%b4 = lshr i64 %v4, 1
+%b5 = lshr i64 %v5, 1
+%b6 = lshr i64 %v6, 1
+%b7 = lshr i64 %v7, 1
+%p1 = shl i64 %b1, 8
+%w1 = or i64 %b0, %p1
+%p2 = shl i64 %b2, 16
+%w2 = or i64 %w1, %p2
+%p3 = shl i64 %b3, 24
+%w3 = or i64 %w2, %p3
+%p4 = shl i64 %b4, 32
+%w4 = or i64 %w3, %p4
+%p5 = shl i64 %b5, 40
+%w5 = or i64 %w4, %p5
+%p6 = shl i64 %b6, 48
+%w6 = or i64 %w5, %p6
+%p7 = shl i64 %b7, 56
+%w7 = or i64 %w6, %p7
+call @rt.st64(%dst, %i, %w7)
+jmp lp8(%i8)
+slow8(%si : i64, %slim : i64):
+%sdone = icmp uge i64 %si, %slim
+br %sdone, lp8(%slim), sstep
+sstep:
+%so = shl i64 %si, 3
+%sv = call @rt.ld64(%dp, %so)
+%su = call @rt.to_u64(%sv)
+%sb = trunc i64 %su to i8
+%sq = call @rt.ptr_off(%dst, %si)
+store i8 %sb, %sq
+%si1 = add i64 %si, 1
+jmp slow8(%si1, %slim)
+lp(%j : i64):
+%done = icmp uge i64 %j, %n
+br %done, fin, step
+step:
+%jo = shl i64 %j, 3
+%jv = call @rt.ld64(%dp, %jo)
+%jt = and i64 %jv, 1
+%jok = icmp eq i64 %jt, 1
+%jh = and i64 %jv, 0xFFFFFFFFFFFFFE00
+%jbh = icmp eq i64 %jh, 0
+%jf = and i1 %jok, %jbh
+br %jf, jfast, jslow
+jfast:
+%ju0 = lshr i64 %jv, 1
+jmp jput(%ju0)
+jslow:
+%ju1 = call @rt.to_u64(%jv)
+jmp jput(%ju1)
+jput(%ju : i64):
+%jb = trunc i64 %ju to i8
+%jq = call @rt.ptr_off(%dst, %j)
+store i8 %jb, %jq
+%j1 = add i64 %j, 1
+jmp lp(%j1)
+fin:
+ret()
+}
+"""
+}
+
 def rt_core_chunk_20() → String {
   """
 fn @rt.concat(%a : i64, %b : i64) -> (i64) {
@@ -4169,7 +4733,34 @@ br %is_s, do_str, do_list
 do_str:
 %tot = add i64 %na, %nb
 %asz = add i64 %tot, 33
-%cp, %sh = call @rt.cell_new(2, %asz, %tot, 0)
+%med = icmp ule i64 %asz, 65536
+br %med, s_tryb, s_slow
+s_tryb:
+%sma = add i64 %asz, 15
+%smcsz = and i64 %sma, 0xFFFFFFFFFFFFFFF0
+%srp = addr @rt.slab_rem
+%srem = load i64, %srp
+%sok = icmp uge i64 %srem, %smcsz
+br %sok, s_fast, s_slow
+s_fast:
+%scp = addr @rt.slab_cur
+%cp0 = load ptr, %scp
+%snp = call @rt.ptr_off(%cp0, %smcsz)
+%snr = sub i64 %srem, %smcsz
+store ptr %snp, %scp
+store i64 %snr, %srp
+store i64 1, %cp0
+%sshw = shl i64 %asz, 8
+%sw1 = or i64 %sshw, 2
+call @rt.st64(%cp0, 8, %sw1)
+call @rt.st64(%cp0, 16, %tot)
+call @rt.st64(%cp0, 24, 0)
+%sh0 = call @rt.ptr_to_i64(%cp0)
+jmp s_copy(%cp0, %sh0)
+s_slow:
+%cp1, %sh1 = call @rt.cell_new(2, %asz, %tot, 0)
+jmp s_copy(%cp1, %sh1)
+s_copy(%cp : ptr, %sh : i64):
 %da = call @rt.ptr_off(%pa, 32)
 %db = call @rt.ptr_off(%pb, 32)
 %dst0 = call @rt.ptr_off(%cp, 32)
@@ -4192,11 +4783,28 @@ do_list:
 %can_share = and i1 %at_end, %fits
 br %can_share, share_tail, alloc_new
 share_tail:
-%brc = load i64, %bufa
-%brc1 = add i64 %brc, 1
-store i64 %brc1, %bufa
 call @rt.st64(%bufa, 8, %nused)
-%np1, %nh1 = call @rt.cell_new(3, 48, %totl, %offa)
+%rp_c = addr @rt.slab_rem
+%rem_c = load i64, %rp_c
+%ok_c = icmp uge i64 %rem_c, 48
+br %ok_c, st_fast, st_slow
+st_fast:
+%cp_c = addr @rt.slab_cur
+%np1a = load ptr, %cp_c
+%nxp_c = call @rt.ptr_off(%np1a, 48)
+%nrm_c = sub i64 %rem_c, 48
+store ptr %nxp_c, %cp_c
+store i64 %nrm_c, %rp_c
+store i64 1, %np1a
+call @rt.st64(%np1a, 8, 12291)
+call @rt.st64(%np1a, 16, %totl)
+call @rt.st64(%np1a, 24, %offa)
+%nh1a = call @rt.ptr_to_i64(%np1a)
+jmp st_fin(%np1a, %nh1a)
+st_slow:
+%np1b, %nh1b = call @rt.cell_new(3, 48, %totl, %offa)
+jmp st_fin(%np1b, %nh1b)
+st_fin(%np1 : ptr, %nh1 : i64):
 call @rt.stptr(%np1, 32, %bufa)
 %dpa0 = call @rt.ldptr(%pa, 40)
 call @rt.stptr(%np1, 40, %dpa0)
@@ -4206,7 +4814,6 @@ call @rt.stptr(%np1, 40, %dpa0)
 %dpb = call @rt.list_data(%pb)
 %bby = shl i64 %nb, 3
 call @rt.copy_bytes(%tail, %dpb, %bby)
-call @rt.retain_range(%tail, %nb)
 ret(%nh1)
 alloc_new:
 %d2 = shl i64 %totl, 1
@@ -4223,7 +4830,8 @@ call @rt.retain_range(%ndp, %na)
 %dst2 = call @rt.ptr_off(%ndp, %aby)
 %bby2 = shl i64 %nb, 3
 call @rt.copy_bytes(%dst2, %dpb2, %bby2)
-call @rt.retain_range(%dst2, %nb)
+""" ++
+  """call @rt.retain_range(%dst2, %nb)
 ret(%nh2)
 }
 fn @rt.list_push(%xs : i64, %x : i64) -> (i64) {
@@ -4245,11 +4853,28 @@ chk_share:
 %can_share = and i1 %at_end, %fits
 br %can_share, share, grow
 share:
-%brc = load i64, %buf
-%brc1 = add i64 %brc, 1
-store i64 %brc1, %buf
 call @rt.st64(%buf, 8, %nused)
-%np1, %nh1 = call @rt.cell_new(3, 48, %n1, %off)
+%rp_s = addr @rt.slab_rem
+%rem_s = load i64, %rp_s
+%ok_s = icmp uge i64 %rem_s, 48
+br %ok_s, share_fast, share_slow
+share_fast:
+%cp_s = addr @rt.slab_cur
+%np1a = load ptr, %cp_s
+%nxp_s = call @rt.ptr_off(%np1a, 48)
+%nrm_s = sub i64 %rem_s, 48
+store ptr %nxp_s, %cp_s
+store i64 %nrm_s, %rp_s
+store i64 1, %np1a
+call @rt.st64(%np1a, 8, 12291)
+call @rt.st64(%np1a, 16, %n1)
+call @rt.st64(%np1a, 24, %off)
+%nh1a = call @rt.ptr_to_i64(%np1a)
+jmp share_fin(%np1a, %nh1a)
+share_slow:
+%np1b, %nh1b = call @rt.cell_new(3, 48, %n1, %off)
+jmp share_fin(%np1b, %nh1b)
+share_fin(%np1 : ptr, %nh1 : i64):
 call @rt.stptr(%np1, 32, %buf)
 %dp0 = call @rt.ldptr(%p, 40)
 call @rt.stptr(%np1, 40, %dp0)
@@ -4296,12 +4921,100 @@ do_str:
 ret(%rs)
 do_ls:
 %n = call @rt.ld64(%p, 16)
-%ulo0 = call @rt.to_u64(%lo)
-%uhi0 = call @rt.to_u64(%hi)
-%c1 = icmp ugt i64 %ulo0, %n
-%ulo = select i1 %c1, i64 %n, %ulo0
-%c2 = icmp ugt i64 %uhi0, %n
-%uhi = select i1 %c2, i64 %n, %uhi0
+%lb = and i64 %lo, 1
+%lsm = icmp eq i64 %lb, 1
+br %lsm, lo_sm, lo_big
+lo_sm:
+%lsv = call @rt.untag_small(%lo)
+%lneg = icmp sle i64 %lsv, 0
+%l0 = select i1 %lneg, i64 0, %lsv
+%lgt = icmp ugt i64 %l0, %n
+%ul1 = select i1 %lgt, i64 %n, %l0
+jmp do_hi(%ul1)
+lo_big:
+%ll4 = and i64 %lo, 15
+%llz = icmp eq i64 %ll4, 0
+%lnz = icmp ne i64 %lo, 0
+%lish = and i1 %llz, %lnz
+br %lish, lo_bt, do_hi(0)
+lo_bt:
+%lp = call @rt.i64_to_ptr(%lo)
+%lw1 = call @rt.ld64(%lp, 8)
+%ltg = and i64 %lw1, 255
+%li1 = icmp eq i64 %ltg, 1
+br %li1, lo_bv, do_hi(0)
+lo_bv:
+%lsgn = call @rt.ld64(%lp, 16)
+%lnl = call @rt.ld64(%lp, 24)
+%lbad = icmp sle i64 %lsgn, 0
+%lz = icmp eq i64 %lnl, 0
+%lze = or i1 %lbad, %lz
+br %lze, do_hi(0), lo_bgt
+lo_bgt:
+%lbig = icmp ugt i64 %lnl, 2
+br %lbig, do_hi(%n), lo_bld
+lo_bld:
+%ll0 = call @rt.ld64(%lp, 32)
+%lh2 = icmp eq i64 %lnl, 2
+br %lh2, lo_bld2, lo_bfin(%ll0)
+lo_bld2:
+%ll1 = call @rt.ld64(%lp, 40)
+%lhsh = shl i64 %ll1, 32
+%lmag = or i64 %ll0, %lhsh
+jmp lo_bfin(%lmag)
+lo_bfin(%lu : i64):
+%lgt2 = icmp ugt i64 %lu, %n
+%ul2 = select i1 %lgt2, i64 %n, %lu
+jmp do_hi(%ul2)
+do_hi(%ulo : i64):
+%hb = and i64 %hi, 1
+%hsm = icmp eq i64 %hb, 1
+br %hsm, hi_sm, hi_big
+hi_sm:
+%hsv = call @rt.untag_small(%hi)
+%hneg = icmp sle i64 %hsv, 0
+%h0 = select i1 %hneg, i64 0, %hsv
+%hgt = icmp ugt i64 %h0, %n
+%uh1 = select i1 %hgt, i64 %n, %h0
+jmp do_cmp(%uh1)
+hi_big:
+%hl4 = and i64 %hi, 15
+%hlz = icmp eq i64 %hl4, 0
+%hnz = icmp ne i64 %hi, 0
+%hish = and i1 %hlz, %hnz
+br %hish, hi_bt, do_cmp(0)
+hi_bt:
+%hp = call @rt.i64_to_ptr(%hi)
+%hw1 = call @rt.ld64(%hp, 8)
+%htg = and i64 %hw1, 255
+%hi1 = icmp eq i64 %htg, 1
+br %hi1, hi_bv, do_cmp(0)
+hi_bv:
+%hsgn = call @rt.ld64(%hp, 16)
+%hnl = call @rt.ld64(%hp, 24)
+%hbad = icmp sle i64 %hsgn, 0
+%hz = icmp eq i64 %hnl, 0
+%hze = or i1 %hbad, %hz
+br %hze, do_cmp(0), hi_bgt
+hi_bgt:
+%hbig = icmp ugt i64 %hnl, 2
+br %hbig, do_cmp(%n), hi_bld
+hi_bld:
+%hl0 = call @rt.ld64(%hp, 32)
+%hh2 = icmp eq i64 %hnl, 2
+br %hh2, hi_bld2, hi_bfin(%hl0)
+hi_bld2:
+%hl1 = call @rt.ld64(%hp, 40)
+%hhsh = shl i64 %hl1, 32
+%hmag = or i64 %hl0, %hhsh
+jmp hi_bfin(%hmag)
+hi_bfin(%hu : i64):
+%hgt2 = icmp ugt i64 %hu, %n
+%uh2 = select i1 %hgt2, i64 %n, %hu
+jmp do_cmp(%uh2)
+""" ++
+  """
+do_cmp(%uhi : i64):
 %emp = icmp ule i64 %uhi, %ulo
 br %emp, ret_e, mk
 ret_e:
@@ -4312,9 +5025,6 @@ mk:
 %old_off = call @rt.ld64(%p, 24)
 %new_off = add i64 %old_off, %ulo
 %buf = call @rt.ldptr(%p, 32)
-%brc = load i64, %buf
-%brc1 = add i64 %brc, 1
-store i64 %brc1, %buf
 %np, %nl = call @rt.cell_new(3, 48, %sl, %new_off)
 call @rt.stptr(%np, 32, %buf)
 %dp0 = call @rt.ldptr(%p, 40)
@@ -4585,6 +5295,32 @@ fn @rt.tuple_new(%len : i64) -> (i64) {
 e:
 %by = shl i64 %len, 3
 %asz = add i64 %by, 32
+%med = icmp ule i64 %asz, 65536
+br %med, try_b, slow_b
+try_b:
+%ma = add i64 %asz, 15
+%mcsz = and i64 %ma, 0xFFFFFFFFFFFFFFF0
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %mcsz
+br %ok, fast_b, slow_b
+fast_b:
+%cp = addr @rt.slab_cur
+%p0 = load ptr, %cp
+%np = call @rt.ptr_off(%p0, %mcsz)
+%nr = sub i64 %rem, %mcsz
+""" ++
+  """store ptr %np, %cp
+store i64 %nr, %rp
+store i64 1, %p0
+%sh = shl i64 %asz, 8
+%w1 = or i64 %sh, 4
+call @rt.st64(%p0, 8, %w1)
+call @rt.st64(%p0, 16, %len)
+call @rt.st64(%p0, 24, 0)
+%h0 = call @rt.ptr_to_i64(%p0)
+ret(%h0)
+slow_b:
 %p, %h = call @rt.cell_new(4, %asz, %len, 0)
 ret(%h)
 }
@@ -4624,6 +5360,29 @@ fn @rt.rec_new(%type_sym : i64, %nfields : i64) -> (i64) {
 e:
 %by = shl i64 %nfields, 4
 %asz = add i64 %by, 32
+%med = icmp ule i64 %asz, 65536
+br %med, try_b, slow_b
+try_b:
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %asz
+br %ok, fast_b, slow_b
+fast_b:
+%cp = addr @rt.slab_cur
+%p0 = load ptr, %cp
+%np = call @rt.ptr_off(%p0, %asz)
+%nr = sub i64 %rem, %asz
+store ptr %np, %cp
+store i64 %nr, %rp
+store i64 1, %p0
+%sh = shl i64 %asz, 8
+%w1 = or i64 %sh, 5
+call @rt.st64(%p0, 8, %w1)
+call @rt.st64(%p0, 16, %nfields)
+call @rt.st64(%p0, 24, %type_sym)
+%h0 = call @rt.ptr_to_i64(%p0)
+ret(%h0)
+slow_b:
 %p, %h = call @rt.cell_new(5, %asz, %nfields, %type_sym)
 ret(%h)
 }
@@ -4657,10 +5416,30 @@ br %h1, c1, fail
 c1:
 %f1 = call @rt.ld64(%p, 48)
 %m1 = icmp eq i64 %f1, %fsym
-br %m1, r1, lp(2)
+br %m1, r1, c2k
 r1:
 %v1 = call @rt.ld64(%p, 56)
 ret(%v1)
+c2k:
+%h2 = icmp ugt i64 %n, 2
+br %h2, c2, fail
+c2:
+%f2 = call @rt.ld64(%p, 64)
+%m2 = icmp eq i64 %f2, %fsym
+br %m2, r2, c3k
+r2:
+%v2 = call @rt.ld64(%p, 72)
+ret(%v2)
+c3k:
+%h3 = icmp ugt i64 %n, 3
+br %h3, c3, fail
+c3:
+%f3 = call @rt.ld64(%p, 80)
+%m3 = icmp eq i64 %f3, %fsym
+br %m3, r3, lp(4)
+r3:
+%v3 = call @rt.ld64(%p, 88)
+ret(%v3)
 lp(%i : i64):
 %done = icmp uge i64 %i, %n
 br %done, fail, step
@@ -4684,8 +5463,38 @@ e:
 %p = call @rt.i64_to_ptr(%r)
 %n = call @rt.ld64(%p, 16)
 %ts = call @rt.ld64(%p, 24)
-%nr = call @rt.rec_new(%ts, %n)
-%np = call @rt.i64_to_ptr(%nr)
+%by = shl i64 %n, 4
+%asz = add i64 %by, 32
+%med = icmp ule i64 %asz, 65536
+br %med, try_b, slow_b
+try_b:
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %asz
+br %ok, fast_b, slow_b
+fast_b:
+%cp = addr @rt.slab_cur
+%np0 = load ptr, %cp
+%nxp = call @rt.ptr_off(%np0, %asz)
+%nrm = sub i64 %rem, %asz
+store ptr %nxp, %cp
+store i64 %nrm, %rp
+store i64 1, %np0
+%shw = shl i64 %asz, 8
+%w1 = or i64 %shw, 5
+call @rt.st64(%np0, 8, %w1)
+call @rt.st64(%np0, 16, %n)
+call @rt.st64(%np0, 24, %ts)
+%nr0 = call @rt.ptr_to_i64(%np0)
+jmp copy_rec(%np0, %nr0)
+slow_b:
+%np1, %nr1 = call @rt.cell_new(5, %asz, %n, %ts)
+jmp copy_rec(%np1, %nr1)
+copy_rec(%np : ptr, %nr : i64):
+""" ++
+  """%src = call @rt.ptr_off(%p, 32)
+%dst = call @rt.ptr_off(%np, 32)
+call @rt.copy_bytes(%dst, %src, %by)
 jmp lp(0)
 lp(%i : i64):
 %done = icmp uge i64 %i, %n
@@ -4693,16 +5502,14 @@ br %done, fin, step
 step:
 %o0 = shl i64 %i, 4
 %fo = add i64 %o0, 32
-%vo = add i64 %o0, 40
-%f = call @rt.ld64(%p, %fo)
-%ov = call @rt.ld64(%p, %vo)
+%f = call @rt.ld64(%np, %fo)
 %hit = icmp eq i64 %f, %fsym
-%nv = select i1 %hit, i64 %v, %ov
-%rnv = call @rt.retain(%nv)
-call @rt.st64(%np, %fo, %f)
-call @rt.st64(%np, %vo, %rnv)
 %i1 = add i64 %i, 1
-jmp lp(%i1)
+br %hit, upd, lp(%i1)
+upd:
+%vo = add i64 %o0, 40
+call @rt.st64(%np, %vo, %v)
+ret(%nr)
 fin:
 ret(%nr)
 }
@@ -4710,6 +5517,31 @@ fn @rt.enum_new(%vsym : i64, %nargs : i64) -> (i64) {
 e:
 %by = shl i64 %nargs, 3
 %asz = add i64 %by, 32
+%med = icmp ule i64 %asz, 65536
+br %med, try_b, slow_b
+try_b:
+%ma = add i64 %asz, 15
+%mcsz = and i64 %ma, 0xFFFFFFFFFFFFFFF0
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %mcsz
+br %ok, fast_b, slow_b
+fast_b:
+%cp = addr @rt.slab_cur
+%p0 = load ptr, %cp
+%np = call @rt.ptr_off(%p0, %mcsz)
+%nr = sub i64 %rem, %mcsz
+store ptr %np, %cp
+store i64 %nr, %rp
+store i64 1, %p0
+%sh = shl i64 %asz, 8
+%w1 = or i64 %sh, 6
+call @rt.st64(%p0, 8, %w1)
+call @rt.st64(%p0, 16, %nargs)
+call @rt.st64(%p0, 24, %vsym)
+%h0 = call @rt.ptr_to_i64(%p0)
+ret(%h0)
+slow_b:
 %p, %h = call @rt.cell_new(6, %asz, %nargs, %vsym)
 ret(%h)
 }
@@ -4766,45 +5598,441 @@ ret(%h)
 }
 fn @rt.mk_some(%v : i64) -> (i64) {
 e:
-%h = call @rt.enum_new(24, 1)
-call @rt.enum_init_arg(%h, 0, %v)
-ret(%h)
-}
-fn @rt.avl_root(%h : i64) -> (i64) {
-e:
-%p = call @rt.i64_to_ptr(%h)
-%sz = call @rt.ld64(%p, 16)
-%z = icmp eq i64 %sz, 0
-%r = select i1 %z, i64 0, %h
-ret(%r)
-}
-fn @rt.avl_h(%n : i64) -> (i64) {
-e:
-%z = icmp eq i64 %n, 0
-br %z, rz, ld
-rz:
-ret(0)
-ld:
-%p = call @rt.i64_to_ptr(%n)
-%h = call @rt.ld64(%p, 24)
-ret(%h)
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, 48
+br %ok, fast, slow
+fast:
+%cp = addr @rt.slab_cur
+%p = load ptr, %cp
+%np = call @rt.ptr_off(%p, 48)
+%nr = sub i64 %rem, 48
+store ptr %np, %cp
+store i64 %nr, %rp
+store i64 1, %p
+call @rt.st64(%p, 8, 10246)
+call @rt.st64(%p, 16, 1)
+call @rt.st64(%p, 24, 24)
+call @rt.st64(%p, 32, %v)
+%h0 = call @rt.ptr_to_i64(%p)
+ret(%h0)
+slow:
+%ps, %hs = call @rt.cell_new(6, 40, 1, 24)
+call @rt.st64(%ps, 32, %v)
+ret(%hs)
 }
 """
 }
 
 def rt_core_chunk_24() → String {
   """
-fn @rt.avl_sz(%n : i64) -> (i64) {
+fn @rt.val_hash(%v : i64) -> (i64) {
 e:
-%z = icmp eq i64 %n, 0
-br %z, rz, ld
-rz:
-ret(0)
-ld:
-%p = call @rt.i64_to_ptr(%n)
-%s = call @rt.ld64(%p, 16)
-ret(%s)
+%lo = and i64 %v, 15
+%nz = icmp ne i64 %v, 0
+%lz = icmp eq i64 %lo, 0
+%ish = and i1 %lz, %nz
+br %ish, heap, imm
+imm:
+%x0 = xor i64 %v, 0x9E3779B97F4A7C15
+%x1 = lshr i64 %x0, 30
+%x2 = xor i64 %x0, %x1
+%x3 = mul i64 %x2, 0xBF58476D1CE4E5B9
+%x4 = lshr i64 %x3, 27
+%x5 = xor i64 %x3, %x4
+%hi = or i64 %x5, 1
+ret(%hi)
+heap:
+%p = call @rt.i64_to_ptr(%v)
+%w1 = call @rt.ld64(%p, 8)
+%tag = and i64 %w1, 255
+%is2 = icmp eq i64 %tag, 2
+br %is2, h_str, chk_t1
+h_str:
+%ch = call @rt.ld64(%p, 24)
+%hc = icmp ne i64 %ch, 0
+br %hc, ret_ch, comp_s
+ret_ch:
+ret(%ch)
+comp_s:
+%sl = call @rt.ld64(%p, 16)
+%sd = call @rt.ptr_off(%p, 32)
+%sh = call @rt.hash_bytes(%sd, %sl)
+%src = load i64, %p
+%smut = icmp sgt i64 %src, 0
+br %smut, cache_s, ret_sh
+cache_s:
+call @rt.st64(%p, 24, %sh)
+jmp ret_sh
+ret_sh:
+ret(%sh)
+chk_t1:
+%is1 = icmp eq i64 %tag, 1
+br %is1, h_big, chk_t3
+h_big:
+%sgn = call @rt.ld64(%p, 16)
+%bn = call @rt.ld64(%p, 24)
+%bs0 = xor i64 %sgn, 0x517CC1B727220A95
+%bs1 = mul i64 %bs0, 0x9E3779B97F4A7C15
+%bs2 = xor i64 %bs1, %bn
+jmp big_lp(0, %bs2)
+big_lp(%bi : i64, %bh : i64):
+%bd = icmp uge i64 %bi, %bn
+br %bd, mix_ret(%bh), big_st
+big_st:
+%bo0 = shl i64 %bi, 3
+%bo = add i64 %bo0, 32
+%bl = call @rt.ld64(%p, %bo)
+%bx = xor i64 %bh, %bl
+%bm = mul i64 %bx, 0x9E3779B97F4A7C15
+%bi1 = add i64 %bi, 1
+jmp big_lp(%bi1, %bm)
+chk_t3:
+%is3 = icmp eq i64 %tag, 3
+br %is3, h_ls, chk_t4
+h_ls:
+%ln = call @rt.ld64(%p, 16)
+%ldp = call @rt.ldptr(%p, 40)
+%lh0 = xor i64 %ln, 0x3333333333333333
+jmp arr_lp(0, %ln, %ldp, %lh0)
+chk_t4:
+%is4 = icmp eq i64 %tag, 4
+br %is4, h_tup, chk_t6
+h_tup:
+%tn = call @rt.ld64(%p, 16)
+%tdp = call @rt.ptr_off(%p, 32)
+%th0 = xor i64 %tn, 0x4444444444444444
+jmp arr_lp(0, %tn, %tdp, %th0)
+chk_t6:
+%is6 = icmp eq i64 %tag, 6
+br %is6, h_en, chk_t5
+h_en:
+%en = call @rt.ld64(%p, 16)
+%evs = call @rt.ld64(%p, 24)
+%edp = call @rt.ptr_off(%p, 32)
+%eh0 = mul i64 %evs, 0x9E3779B97F4A7C15
+%eh1 = xor i64 %eh0, %en
+jmp arr_lp(0, %en, %edp, %eh1)
+arr_lp(%ai : i64, %an : i64, %adp : ptr, %ah : i64):
+%ad = icmp uge i64 %ai, %an
+br %ad, mix_ret(%ah), arr_st
+arr_st:
+%ao = shl i64 %ai, 3
+%av = call @rt.ld64(%adp, %ao)
+%avh = call @rt.val_hash(%av)
+%ax = xor i64 %ah, %avh
+%am = mul i64 %ax, 0x9E3779B97F4A7C15
+%as = lshr i64 %am, 29
+%ah1 = xor i64 %am, %as
+%ai1 = add i64 %ai, 1
+jmp arr_lp(%ai1, %an, %adp, %ah1)
+chk_t5:
+%is5 = icmp eq i64 %tag, 5
+br %is5, h_rec, chk_t7
+h_rec:
+%rn = call @rt.ld64(%p, 16)
+%rts = call @rt.ld64(%p, 24)
+%rh0 = mul i64 %rts, 0x9E3779B97F4A7C15
+%rh1 = xor i64 %rh0, %rn
+jmp rec_lp(0, %rh1)
+rec_lp(%ri : i64, %rh : i64):
+%rd = icmp uge i64 %ri, %rn
+br %rd, mix_ret(%rh), rec_st
+rec_st:
+%ro0 = shl i64 %ri, 4
+%rfo = add i64 %ro0, 32
+%rvo = add i64 %ro0, 40
+%rf = call @rt.ld64(%p, %rfo)
+%rv = call @rt.ld64(%p, %rvo)
+%rvh = call @rt.val_hash(%rv)
+%rfm = mul i64 %rf, 0xBF58476D1CE4E5B9
+%rtm = xor i64 %rfm, %rvh
+%rh2 = add i64 %rh, %rtm
+%ri1 = add i64 %ri, 1
+jmp rec_lp(%ri1, %rh2)
+chk_t7:
+%is7 = icmp eq i64 %tag, 7
+br %is7, h_set, chk_t8
+h_set:
+%sarr, %scnt = call @rt.set_extract(%v)
+%sh0 = xor i64 %scnt, 0x7777777777777777
+jmp set_lp(0, %sh0)
+set_lp(%si : i64, %sh2 : i64):
+%sd2 = icmp uge i64 %si, %scnt
+br %sd2, set_fin(%sh2), set_st
+set_st:
+%so = shl i64 %si, 3
+%sv = call @rt.ld64(%sarr, %so)
+%svh = call @rt.val_hash(%sv)
+%sh3 = add i64 %sh2, %svh
+%si1 = add i64 %si, 1
+""" ++
+  """
+jmp set_lp(%si1, %sh3)
+set_fin(%shf : i64):
+%sby = shl i64 %scnt, 3
+call @rt.free(%sarr, %sby)
+jmp mix_ret(%shf)
+chk_t8:
+%is8 = icmp eq i64 %tag, 8
+br %is8, h_map, h_cl
+h_map:
+%mka, %mva, %mcnt = call @rt.map_extract(%v)
+%mh0 = xor i64 %mcnt, 0x8888888888888888
+jmp map_lp(0, %mh0)
+map_lp(%mi : i64, %mh2 : i64):
+%md = icmp uge i64 %mi, %mcnt
+br %md, map_fin(%mh2), map_st
+map_st:
+%mo = shl i64 %mi, 3
+%mk = call @rt.ld64(%mka, %mo)
+%mv = call @rt.ld64(%mva, %mo)
+%mkh = call @rt.val_hash(%mk)
+%mvh = call @rt.val_hash(%mv)
+%mkm = mul i64 %mkh, 0xBF58476D1CE4E5B9
+%mpr = xor i64 %mkm, %mvh
+%mh3 = add i64 %mh2, %mpr
+%mi1 = add i64 %mi, 1
+jmp map_lp(%mi1, %mh3)
+map_fin(%mhf : i64):
+%mby = shl i64 %mcnt, 3
+call @rt.free(%mka, %mby)
+call @rt.free(%mva, %mby)
+jmp mix_ret(%mhf)
+h_cl:
+%cn = call @rt.ld64(%p, 16)
+%cfid = call @rt.ld64(%p, 24)
+%ch0 = mul i64 %cfid, 0x9E3779B97F4A7C15
+%ch1 = xor i64 %ch0, %cn
+%cdp = call @rt.ptr_off(%p, 32)
+jmp arr_lp(0, %cn, %cdp, %ch1)
+mix_ret(%mh : i64):
+%f1 = lshr i64 %mh, 33
+%f2 = xor i64 %mh, %f1
+%f3 = mul i64 %f2, 0xFF51AFD7ED558CCD
+%f4 = lshr i64 %f3, 33
+%f5 = xor i64 %f3, %f4
+%res = or i64 %f5, 1
+ret(%res)
 }
+"""
+}
+
+def rt_core_chunk_24b() → String {
+  """
+fn @rt.key_eq_fast(%a : i64, %b : i64) -> (i1) {
+e:
+%same = icmp eq i64 %a, %b
+br %same, yes, chk_h
+yes:
+ret(true)
+no:
+ret(false)
+chk_h:
+%ob = or i64 %a, %b
+%olo = and i64 %ob, 15
+%loz = icmp eq i64 %olo, 0
+%anz = icmp ne i64 %a, 0
+%bnz = icmp ne i64 %b, 0
+%abnz = and i1 %anz, %bnz
+%bh = and i1 %loz, %abnz
+br %bh, heap, no
+heap:
+%pa = call @rt.i64_to_ptr(%a)
+%pb = call @rt.i64_to_ptr(%b)
+%w1a = call @rt.ld64(%pa, 8)
+%w1b = call @rt.ld64(%pb, 8)
+%ta = and i64 %w1a, 255
+%tb = and i64 %w1b, 255
+%teq = icmp eq i64 %ta, %tb
+br %teq, chk_s, no
+chk_s:
+%is2 = icmp eq i64 %ta, 2
+br %is2, do_s, gen
+do_s:
+%na = call @rt.ld64(%pa, 16)
+%nb = call @rt.ld64(%pb, 16)
+%leq = icmp eq i64 %na, %nb
+br %leq, s_eq, no
+s_eq:
+%da = call @rt.ptr_off(%pa, 32)
+%db = call @rt.ptr_off(%pb, 32)
+%be = call @rt.bytes_eq(%da, %db, %na)
+ret(%be)
+gen:
+%flp = addr @rt.fl
+%rd = load i64, %flp
+%rd1 = add i64 %rd, 1
+store i64 %rd1, %flp
+%eqr = call @rt.eq(%a, %b)
+store i64 %rd, %flp
+%ok = icmp eq i64 %eqr, 4
+ret(%ok)
+}
+"""
+}
+
+def rt_core_chunk_24b_1() → String {
+  """
+fn @rt.sort_kv(%karr : ptr, %varr : ptr, %n : i64) -> () {
+e:
+%le1 = icmp ule i64 %n, 1
+br %le1, done, chk_sm
+done:
+ret()
+chk_sm:
+%has_v = icmp ne ptr %varr, null
+%le16 = icmp ule i64 %n, 16
+br %le16, ins_outer(1), mrg_init
+ins_outer(%ii : i64):
+%id = icmp uge i64 %ii, %n
+br %id, done, ins_pick
+ins_pick:
+%iio = shl i64 %ii, 3
+%ik = call @rt.ld64(%karr, %iio)
+br %has_v, ins_ldv, ins_inner(%ii, %ik, 0)
+ins_ldv:
+%iv = call @rt.ld64(%varr, %iio)
+jmp ins_inner(%ii, %ik, %iv)
+ins_inner(%j : i64, %kk : i64, %kv : i64):
+%jz = icmp eq i64 %j, 0
+br %jz, ins_put(%j, %kk, %kv), ins_cmp
+ins_cmp:
+%jm1 = sub i64 %j, 1
+%jmo = shl i64 %jm1, 3
+%pk = call @rt.ld64(%karr, %jmo)
+%ic = call @rt.cmp(%pk, %kk)
+%igt = icmp sgt i64 %ic, 0
+br %igt, ins_sh, ins_put(%j, %kk, %kv)
+ins_sh:
+%jo = shl i64 %j, 3
+call @rt.st64(%karr, %jo, %pk)
+br %has_v, ins_shv, ins_inner(%jm1, %kk, %kv)
+ins_shv:
+%pv = call @rt.ld64(%varr, %jmo)
+call @rt.st64(%varr, %jo, %pv)
+jmp ins_inner(%jm1, %kk, %kv)
+ins_put(%pj : i64, %pkk : i64, %pkv : i64):
+%pjo = shl i64 %pj, 3
+call @rt.st64(%karr, %pjo, %pkk)
+%ii1 = add i64 %ii, 1
+br %has_v, ins_putv, ins_outer(%ii1)
+ins_putv:
+call @rt.st64(%varr, %pjo, %pkv)
+jmp ins_outer(%ii1)
+mrg_init:
+%by = shl i64 %n, 3
+%tk = call @rt.alloc(%by)
+br %has_v, mrg_av, mrg_pass(1, %karr, %varr, %tk, null)
+mrg_av:
+%tv = call @rt.alloc(%by)
+jmp mrg_pass(1, %karr, %varr, %tk, %tv)
+mrg_pass(%w : i64, %sk : ptr, %sv : ptr, %dk : ptr, %dv : ptr):
+%pd = icmp uge i64 %w, %n
+br %pd, mrg_fin(%sk, %sv, %dk, %dv), mrg_run(0)
+mrg_run(%lo : i64):
+%rd = icmp uge i64 %lo, %n
+br %rd, mrg_next, mrg_bounds
+mrg_next:
+%w2 = shl i64 %w, 1
+jmp mrg_pass(%w2, %dk, %dv, %sk, %sv)
+mrg_bounds:
+%m0 = add i64 %lo, %w
+%mgt = icmp ugt i64 %m0, %n
+%mid = select i1 %mgt, i64 %n, %m0
+%h0 = add i64 %m0, %w
+%hgt = icmp ugt i64 %h0, %n
+%hi = select i1 %hgt, i64 %n, %h0
+jmp mrg_lp(%lo, %mid, %lo)
+mrg_lp(%li : i64, %ri : i64, %oi : i64):
+%hl = icmp ult i64 %li, %mid
+%hr = icmp ult i64 %ri, %hi
+%both = and i1 %hl, %hr
+br %both, mrg_cmp, mrg_tail
+mrg_cmp:
+%lio = shl i64 %li, 3
+%rio = shl i64 %ri, 3
+%lk = call @rt.ld64(%sk, %lio)
+%rk = call @rt.ld64(%sk, %rio)
+%mc = call @rt.cmp(%lk, %rk)
+%tle = icmp sle i64 %mc, 0
+%oio = shl i64 %oi, 3
+%oi1 = add i64 %oi, 1
+br %tle, take_l, take_r
+take_l:
+call @rt.st64(%dk, %oio, %lk)
+%li1 = add i64 %li, 1
+br %has_v, take_lv, mrg_lp(%li1, %ri, %oi1)
+take_lv:
+%lv = call @rt.ld64(%sv, %lio)
+call @rt.st64(%dv, %oio, %lv)
+jmp mrg_lp(%li1, %ri, %oi1)
+take_r:
+call @rt.st64(%dk, %oio, %rk)
+%ri1 = add i64 %ri, 1
+br %has_v, take_rv, mrg_lp(%li, %ri1, %oi1)
+take_rv:
+%rv = call @rt.ld64(%sv, %rio)
+call @rt.st64(%dv, %oio, %rv)
+jmp mrg_lp(%li, %ri1, %oi1)
+mrg_tail:
+br %hl, cp_l, chk_r
+cp_l:
+%lrem = sub i64 %mid, %li
+%lby = shl i64 %lrem, 3
+%lso = shl i64 %li, 3
+%ldo = shl i64 %oi, 3
+%lsk = call @rt.ptr_off(%sk, %lso)
+%ldk = call @rt.ptr_off(%dk, %ldo)
+call @rt.copy_bytes(%ldk, %lsk, %lby)
+br %has_v, cp_lv, mrg_run(%hi)
+cp_lv:
+%lsv = call @rt.ptr_off(%sv, %lso)
+%ldv = call @rt.ptr_off(%dv, %ldo)
+call @rt.copy_bytes(%ldv, %lsv, %lby)
+jmp mrg_run(%hi)
+chk_r:
+br %hr, cp_r, mrg_run(%hi)
+cp_r:
+%rrem = sub i64 %hi, %ri
+%rby = shl i64 %rrem, 3
+%rso = shl i64 %ri, 3
+%rdo = shl i64 %oi, 3
+%rsk = call @rt.ptr_off(%sk, %rso)
+%rdk = call @rt.ptr_off(%dk, %rdo)
+""" ++
+  """
+call @rt.copy_bytes(%rdk, %rsk, %rby)
+br %has_v, cp_rv, mrg_run(%hi)
+cp_rv:
+%rsv = call @rt.ptr_off(%sv, %rso)
+%rdv = call @rt.ptr_off(%dv, %rdo)
+call @rt.copy_bytes(%rdv, %rsv, %rby)
+jmp mrg_run(%hi)
+mrg_fin(%fsk : ptr, %fsv : ptr, %fdk : ptr, %fdv : ptr):
+%fski = call @rt.ptr_to_i64(%fsk)
+%kai = call @rt.ptr_to_i64(%karr)
+%need_cp = icmp ne i64 %fski, %kai
+br %need_cp, cp_back, do_free
+cp_back:
+call @rt.copy_bytes(%karr, %fsk, %by)
+br %has_v, cp_back_v, do_free
+cp_back_v:
+call @rt.copy_bytes(%varr, %fsv, %by)
+jmp do_free
+do_free:
+call @rt.free(%tk, %by)
+br %has_v, free_tv, done
+free_tv:
+%ftv = select i1 %need_cp, ptr %fsv, %fdv
+call @rt.free(%ftv, %by)
+ret()
+}
+"""
+}
+
+def rt_core_chunk_25() → String {
+  """
 fn @rt.set_empty() -> (i64) {
 e:
 %gp = addr @rt.g_empty_set
@@ -4815,637 +6043,1072 @@ fast:
 ret(%g)
 slow:
 %p, %h = call @rt.cell_new(7, 64, 0, 0)
+call @rt.st64(%p, 32, 0)
 ret(%h)
 }
-fn @rt.set_node_mk(%k : i64, %l : i64, %r : i64) -> (i64) {
+fn @rt.set_tbl_new(%cap : i64) -> (ptr) {
 e:
-%hl = call @rt.avl_h(%l)
-%hr = call @rt.avl_h(%r)
-%gt = icmp sgt i64 %hl, %hr
-%mh = select i1 %gt, i64 %hl, %hr
-%h = add i64 %mh, 1
-%sl = call @rt.avl_sz(%l)
-%sr = call @rt.avl_sz(%r)
-%s0 = add i64 %sl, %sr
-%sz = add i64 %s0, 1
-%p, %nh = call @rt.cell_new(7, 64, %sz, %h)
-%rk = call @rt.retain(%k)
-%rl = call @rt.retain(%l)
-%rr = call @rt.retain(%r)
-call @rt.st64(%p, 32, %rk)
-call @rt.st64(%p, 40, %rl)
-call @rt.st64(%p, 48, %rr)
-ret(%nh)
-}
-fn @rt.set_node_bal(%k : i64, %l : i64, %r : i64) -> (i64) {
-e:
-%hl = call @rt.avl_h(%l)
-%hr = call @rt.avl_h(%r)
-%hr1 = add i64 %hr, 1
-%lh = icmp sgt i64 %hl, %hr1
-br %lh, left_heavy, chk_right
-left_heavy:
-%lp = call @rt.i64_to_ptr(%l)
-%lk = call @rt.ld64(%lp, 32)
-%ll = call @rt.ld64(%lp, 40)
-%lr = call @rt.ld64(%lp, 48)
-%hll = call @rt.avl_h(%ll)
-%hlr = call @rt.avl_h(%lr)
-%ll_ok = icmp sge i64 %hll, %hlr
-br %ll_ok, rot_ll, rot_lr
-rot_ll:
-%nr1 = call @rt.set_node_mk(%k, %lr, %r)
-%res1 = call @rt.set_node_mk(%lk, %ll, %nr1)
-call @rt.release(%nr1)
-ret(%res1)
-rot_lr:
-%lrp = call @rt.i64_to_ptr(%lr)
-%lrk = call @rt.ld64(%lrp, 32)
-%lrl = call @rt.ld64(%lrp, 40)
-%lrr = call @rt.ld64(%lrp, 48)
-%nl2 = call @rt.set_node_mk(%lk, %ll, %lrl)
-%nr2 = call @rt.set_node_mk(%k, %lrr, %r)
-%res2 = call @rt.set_node_mk(%lrk, %nl2, %nr2)
-call @rt.release(%nl2)
-call @rt.release(%nr2)
-ret(%res2)
-chk_right:
-%hl1 = add i64 %hl, 1
-%rh = icmp sgt i64 %hr, %hl1
-br %rh, right_heavy, balanced
-right_heavy:
-%rp = call @rt.i64_to_ptr(%r)
-%rk = call @rt.ld64(%rp, 32)
-%rl = call @rt.ld64(%rp, 40)
-%rr = call @rt.ld64(%rp, 48)
-%hrr = call @rt.avl_h(%rr)
-%hrl = call @rt.avl_h(%rl)
-%rr_ok = icmp sge i64 %hrr, %hrl
-br %rr_ok, rot_rr, rot_rl
-rot_rr:
-%nl3 = call @rt.set_node_mk(%k, %l, %rl)
-%res3 = call @rt.set_node_mk(%rk, %nl3, %rr)
-call @rt.release(%nl3)
-ret(%res3)
-rot_rl:
-%rlp = call @rt.i64_to_ptr(%rl)
-%rlk = call @rt.ld64(%rlp, 32)
-%rll = call @rt.ld64(%rlp, 40)
-%rlr = call @rt.ld64(%rlp, 48)
-%nl4 = call @rt.set_node_mk(%k, %l, %rll)
-%nr4 = call @rt.set_node_mk(%rk, %rlr, %rr)
-%res4 = call @rt.set_node_mk(%rlk, %nl4, %nr4)
-call @rt.release(%nl4)
-call @rt.release(%nr4)
-ret(%res4)
-balanced:
-%res0 = call @rt.set_node_mk(%k, %l, %r)
-ret(%res0)
-}
-fn @rt.set_node_ins(%n : i64, %k : i64) -> (i1, i64) {
-e:
-%z = icmp eq i64 %n, 0
-br %z, mk_leaf, step
-mk_leaf:
-%lf = call @rt.set_node_mk(%k, 0, 0)
-ret(true, %lf)
-step:
-%p = call @rt.i64_to_ptr(%n)
-%nk = call @rt.ld64(%p, 32)
-%nl = call @rt.ld64(%p, 40)
-%nr = call @rt.ld64(%p, 48)
-%c = call @rt.cmp(%k, %nk)
-%eq = icmp eq i64 %c, 0
-br %eq, dup, chk_lt
-dup:
-ret(false, %n)
-chk_lt:
-%lt = icmp slt i64 %c, 0
-br %lt, go_l, go_r
-go_l:
-%ins1, %nnl = call @rt.set_node_ins(%nl, %k)
-br %ins1, bal_l, dup
-bal_l:
-%res1 = call @rt.set_node_bal(%nk, %nnl, %nr)
-call @rt.release(%nnl)
-ret(true, %res1)
-go_r:
-%ins2, %nnr = call @rt.set_node_ins(%nr, %k)
-br %ins2, bal_r, dup
-bal_r:
-%res2 = call @rt.set_node_bal(%nk, %nl, %nnr)
-call @rt.release(%nnr)
-ret(true, %res2)
+%sby = shl i64 %cap, 4
+%le = icmp ule i64 %cap, 256
+br %le, comb, sep
+comb:
+%tot = add i64 %sby, 48
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %tot
+br %ok, cb_fast, cb_slow
+cb_fast:
+%cp = addr @rt.slab_cur
+%t0 = load ptr, %cp
+%nt = call @rt.ptr_off(%t0, %tot)
+%nr = sub i64 %rem, %tot
+store ptr %nt, %cp
+store i64 %nr, %rp
+jmp cb_init(%t0)
+cb_slow:
+%t1 = call @rt.alloc(%tot)
+jmp cb_init(%t1)
+cb_init(%tbl : ptr):
+%sl = call @rt.ptr_off(%tbl, 48)
+call @rt.st64(%tbl, 0, %cap)
+call @rt.st64(%tbl, 8, 0)
+call @rt.st64(%tbl, 16, 0)
+call @rt.st64(%tbl, 24, 0)
+call @rt.stptr(%tbl, 32, %sl)
+%is8 = icmp eq i64 %cap, 8
+br %is8, z8, zgen
+z8:
+call @rt.st64(%sl, 0, 0)
+call @rt.st64(%sl, 16, 0)
+call @rt.st64(%sl, 32, 0)
+call @rt.st64(%sl, 48, 0)
+call @rt.st64(%sl, 64, 0)
+call @rt.st64(%sl, 80, 0)
+call @rt.st64(%sl, 96, 0)
+call @rt.st64(%sl, 112, 0)
+ret(%tbl)
+zgen:
+call @rt.fill_bytes(%sl, 0, %sby)
+ret(%tbl)
+sep:
+%tb2 = call @rt.alloc(48)
+%sl2 = call @rt.alloc(%sby)
+call @rt.fill_bytes(%sl2, 0, %sby)
+call @rt.st64(%tb2, 0, %cap)
+call @rt.st64(%tb2, 8, 0)
+call @rt.st64(%tb2, 16, 0)
+call @rt.st64(%tb2, 24, 0)
+call @rt.stptr(%tb2, 32, %sl2)
+ret(%tb2)
 }
 """
 }
 
-def rt_core_chunk_25() → String {
+def rt_core_chunk_25_1() → String {
   """
-fn @rt.set_node_rm_min(%n : i64) -> (i64, i64) {
+fn @rt.set_tbl_put(%tbl : ptr, %kh : i64, %k : i64, %exact : i1) -> (i1) {
 e:
-%p = call @rt.i64_to_ptr(%n)
-%nk = call @rt.ld64(%p, 32)
-%nl = call @rt.ld64(%p, 40)
-%nr = call @rt.ld64(%p, 48)
-%z = icmp eq i64 %nl, 0
-br %z, found, go_l
+%cap0 = call @rt.ld64(%tbl, 0)
+%used0 = call @rt.ld64(%tbl, 8)
+%c1 = lshr i64 %cap0, 1
+%c3 = lshr i64 %cap0, 3
+%lim = add i64 %c1, %c3
+%full = icmp uge i64 %used0, %lim
+br %full, grow, probe(%cap0)
+grow:
+%cnt0 = call @rt.ld64(%tbl, 16)
+%cnt4 = shl i64 %cnt0, 2
+%dbl = icmp uge i64 %cnt4, %cap0
+%c2 = shl i64 %cap0, 1
+%ncap = select i1 %dbl, i64 %c2, %cap0
+%nby = shl i64 %ncap, 4
+%nsl = call @rt.alloc(%nby)
+call @rt.fill_bytes(%nsl, 0, %nby)
+%osl = call @rt.ldptr(%tbl, 32)
+%nmsk = sub i64 %ncap, 1
+jmp reh_lp(0)
+reh_lp(%ri : i64):
+%rd = icmp uge i64 %ri, %cap0
+br %rd, reh_fin, reh_st
+reh_st:
+%ro = shl i64 %ri, 4
+%rsh = call @rt.ld64(%osl, %ro)
+%rlive = and i64 %rsh, 1
+%isl = icmp eq i64 %rlive, 1
+%ri1 = add i64 %ri, 1
+br %isl, reh_ins, reh_lp(%ri1)
+reh_ins:
+%rko = add i64 %ro, 8
+%rsk = call @rt.ld64(%osl, %rko)
+%p0 = and i64 %rsh, %nmsk
+jmp reh_pr(%p0)
+reh_pr(%pi : i64):
+%po = shl i64 %pi, 4
+%ph = call @rt.ld64(%nsl, %po)
+%pe = icmp eq i64 %ph, 0
+br %pe, reh_wr, reh_nxt
+reh_nxt:
+%pi1 = add i64 %pi, 1
+%pi2 = and i64 %pi1, %nmsk
+jmp reh_pr(%pi2)
+reh_wr:
+call @rt.st64(%nsl, %po, %rsh)
+%pko = add i64 %po, 8
+call @rt.st64(%nsl, %pko, %rsk)
+jmp reh_lp(%ri1)
+reh_fin:
+call @rt.st64(%tbl, 0, %ncap)
+call @rt.st64(%tbl, 8, %cnt0)
+call @rt.stptr(%tbl, 32, %nsl)
+%oby = shl i64 %cap0, 4
+%obig = icmp ugt i64 %oby, 65536
+br %obig, reh_fr, probe(%ncap)
+reh_fr:
+call @rt.free(%osl, %oby)
+jmp probe(%ncap)
+probe(%cap : i64):
+%sl = call @rt.ldptr(%tbl, 32)
+%msk = sub i64 %cap, 1
+%i0 = and i64 %kh, %msk
+jmp lp(%i0, -1)
+lp(%idx : i64, %ft : i64):
+%o = shl i64 %idx, 4
+%sh = call @rt.ld64(%sl, %o)
+%is_e = icmp eq i64 %sh, 0
+br %is_e, ins_new, chk_h
+chk_h:
+%heq = icmp eq i64 %sh, %kh
+br %heq, chk_k, chk_t
+chk_k:
+%ko = add i64 %o, 8
+%sk = call @rt.ld64(%sl, %ko)
+%ks = icmp eq i64 %sk, %k
+br %ks, found, chk_ex
+chk_ex:
+br %exact, step(%ft), chk_keq
+chk_keq:
+%keq = call @rt.key_eq_fast(%sk, %k)
+br %keq, found, step(%ft)
 found:
-%rr = call @rt.retain(%nr)
-ret(%nk, %rr)
-go_l:
-%mk, %nnl = call @rt.set_node_rm_min(%nl)
-%res = call @rt.set_node_bal(%nk, %nnl, %nr)
-call @rt.release(%nnl)
-ret(%mk, %res)
+ret(true)
+chk_t:
+%ist = icmp eq i64 %sh, 2
+%noft = icmp slt i64 %ft, 0
+%sav = and i1 %ist, %noft
+%nft = select i1 %sav, i64 %idx, %ft
+jmp step(%nft)
+step(%sft : i64):
+%ni = add i64 %idx, 1
+%ni2 = and i64 %ni, %msk
+jmp lp(%ni2, %sft)
+ins_new:
+%use_t = icmp sge i64 %ft, 0
+%ti = select i1 %use_t, i64 %ft, %idx
+%to = shl i64 %ti, 4
+call @rt.st64(%sl, %to, %kh)
+%tko = add i64 %to, 8
+call @rt.st64(%sl, %tko, %k)
+%cc = call @rt.ld64(%tbl, 16)
+%cc1 = add i64 %cc, 1
+call @rt.st64(%tbl, 16, %cc1)
+br %use_t, ret_ins, inc_u
+inc_u:
+%uu = call @rt.ld64(%tbl, 8)
+%uu1 = add i64 %uu, 1
+call @rt.st64(%tbl, 8, %uu1)
+jmp ret_ins
+ret_ins:
+ret(false)
 }
-fn @rt.set_node_rm(%n : i64, %k : i64) -> (i1, i64) {
+"""
+}
+
+def rt_core_chunk_25b() → String {
+  """
+fn @rt.set_tbl_del(%tbl : ptr, %kh : i64, %k : i64, %exact : i1) -> (i1, i64) {
 e:
-%z = icmp eq i64 %n, 0
-br %z, miss, step
+%cap = call @rt.ld64(%tbl, 0)
+%sl = call @rt.ldptr(%tbl, 32)
+%msk = sub i64 %cap, 1
+%i0 = and i64 %kh, %msk
+jmp lp(%i0)
+lp(%idx : i64):
+%o = shl i64 %idx, 4
+%sh = call @rt.ld64(%sl, %o)
+%is_e = icmp eq i64 %sh, 0
+br %is_e, miss, chk_h
 miss:
-ret(false, %n)
-step:
-%p = call @rt.i64_to_ptr(%n)
-%nk = call @rt.ld64(%p, 32)
-%nl = call @rt.ld64(%p, 40)
-%nr = call @rt.ld64(%p, 48)
-%c = call @rt.cmp(%k, %nk)
-%lt = icmp slt i64 %c, 0
-br %lt, go_l, chk_gt
-go_l:
-%rm1, %nnl = call @rt.set_node_rm(%nl, %k)
-br %rm1, bal_l, miss
-bal_l:
-%res1 = call @rt.set_node_bal(%nk, %nnl, %nr)
-call @rt.release(%nnl)
-ret(true, %res1)
-chk_gt:
-%gt = icmp sgt i64 %c, 0
-br %gt, go_r, hit
-go_r:
-%rm2, %nnr = call @rt.set_node_rm(%nr, %k)
-br %rm2, bal_r, miss
-bal_r:
-%res2 = call @rt.set_node_bal(%nk, %nl, %nnr)
-call @rt.release(%nnr)
-ret(true, %res2)
+ret(false, 0)
+chk_h:
+%heq = icmp eq i64 %sh, %kh
+br %heq, chk_k, nxt
+chk_k:
+%ko = add i64 %o, 8
+%sk = call @rt.ld64(%sl, %ko)
+%ks = icmp eq i64 %sk, %k
+br %ks, hit, chk_ex
+chk_ex:
+br %exact, nxt, chk_keq
+chk_keq:
+%keq = call @rt.key_eq_fast(%sk, %k)
+br %keq, hit, nxt
 hit:
-%lz = icmp eq i64 %nl, 0
-br %lz, ret_r, chk_rz
-ret_r:
-%rr = call @rt.retain(%nr)
-ret(true, %rr)
-chk_rz:
-%rz = icmp eq i64 %nr, 0
-br %rz, ret_l, both
-ret_l:
-%rl = call @rt.retain(%nl)
-ret(true, %rl)
-both:
-%mk, %nnr3 = call @rt.set_node_rm_min(%nr)
-%res3 = call @rt.set_node_bal(%mk, %nl, %nnr3)
-call @rt.release(%nnr3)
-ret(true, %res3)
+call @rt.st64(%sl, %o, 2)
+call @rt.st64(%sl, %ko, 0)
+%cc = call @rt.ld64(%tbl, 16)
+%cc1 = sub i64 %cc, 1
+call @rt.st64(%tbl, 16, %cc1)
+ret(true, %sk)
+nxt:
+%ni = add i64 %idx, 1
+%ni2 = and i64 %ni, %msk
+jmp lp(%ni2)
 }
-fn @rt.set_from_sorted(%arr : ptr, %lo : i64, %hi : i64) -> (i64) {
+"""
+}
+
+def rt_core_chunk_25b_1() → String {
+  """
+fn @rt.set_reroot(%s : i64) -> (ptr) {
 e:
-%emp = icmp uge i64 %lo, %hi
-br %emp, rz, go
-rz:
-ret(0)
+%sp = call @rt.i64_to_ptr(%s)
+%n0 = call @rt.ld64(%sp, 24)
+%isl = icmp eq i64 %n0, 0
+br %isl, ret_live, cnt_lp(%s, 0)
+ret_live:
+%tl = call @rt.ld64(%sp, 32)
+%tlp = call @rt.i64_to_ptr(%tl)
+ret(%tlp)
+cnt_lp(%cur : i64, %dep : i64):
+%cp = call @rt.i64_to_ptr(%cur)
+%nx = call @rt.ld64(%cp, 24)
+%ez = icmp eq i64 %nx, 0
+br %ez, got_root(%cp, %dep), cnt_nxt
+cnt_nxt:
+%d1 = add i64 %dep, 1
+jmp cnt_lp(%nx, %d1)
+got_root(%rp : ptr, %depth : i64):
+%tbi = call @rt.ld64(%rp, 32)
+%tbl = call @rt.i64_to_ptr(%tbi)
+%stk0 = alloca [64 * i64]
+%sby = shl i64 %depth, 3
+%use_h = icmp ugt i64 %depth, 64
+br %use_h, alloc_s, fill_s(%stk0)
+alloc_s:
+%stk1 = call @rt.alloc(%sby)
+jmp fill_s(%stk1)
+fill_s(%stk : ptr):
+jmp flp(%s, 0)
+flp(%fc : i64, %fi : i64):
+%fd = icmp uge i64 %fi, %depth
+br %fd, decide, fst
+fst:
+%fo = shl i64 %fi, 3
+call @rt.st64(%stk, %fo, %fc)
+%fcp = call @rt.i64_to_ptr(%fc)
+%fnx = call @rt.ld64(%fcp, 24)
+%fi1 = add i64 %fi, 1
+jmp flp(%fnx, %fi1)
+decide:
+%cap = call @rt.ld64(%tbl, 0)
+%rops = call @rt.ld64(%tbl, 24)
+%nrops = add i64 %rops, %depth
+%cap2 = shl i64 %cap, 1
+%c1 = icmp ugt i64 %nrops, %cap2
+%c2 = icmp ugt i64 %depth, %cap
+%flp = addr @rt.fl
+%re = load i64, %flp
+%c3 = icmp ne i64 %re, 0
+%dc0 = or i1 %c1, %c2
+%do_cl = or i1 %dc0, %c3
+br %do_cl, clone_path, mut_path
+clone_path:
+%tbl2 = call @rt.set_tbl_new(%cap)
+%cu = call @rt.ld64(%tbl, 8)
+%cc = call @rt.ld64(%tbl, 16)
+call @rt.st64(%tbl2, 8, %cu)
+call @rt.st64(%tbl2, 16, %cc)
+%osl = call @rt.ldptr(%tbl, 32)
+%nsl = call @rt.ldptr(%tbl2, 32)
+%slb = shl i64 %cap, 4
+call @rt.copy_bytes(%nsl, %osl, %slb)
+jmp cl_lp(%depth)
+cl_lp(%ci : i64):
+%cz = icmp eq i64 %ci, 0
+br %cz, cl_done, cl_st
+cl_st:
+%ci1 = sub i64 %ci, 1
+%co = shl i64 %ci1, 3
+%ch = call @rt.ld64(%stk, %co)
+%chp = call @rt.i64_to_ptr(%ch)
+%cdk = call @rt.ld64(%chp, 32)
+%cfl = call @rt.ld64(%chp, 40)
+%cdh = call @rt.ld64(%chp, 48)
+%cp_f = icmp eq i64 %cfl, 1
+br %cp_f, cl_put, cl_del
+cl_put:
+%ig1 = call @rt.set_tbl_put(%tbl2, %cdh, %cdk, true)
+jmp cl_lp(%ci1)
+cl_del:
+%ig2, %igk2 = call @rt.set_tbl_del(%tbl2, %cdh, %cdk, true)
+jmp cl_lp(%ci1)
+cl_done:
+call @rt.st64(%sp, 24, 0)
+%t2i = call @rt.ptr_to_i64(%tbl2)
+call @rt.st64(%sp, 32, %t2i)
+jmp fin_ret(%tbl2)
+mut_path:
+call @rt.st64(%tbl, 24, %nrops)
+jmp mp_lp(%depth)
+mp_lp(%mi : i64):
+%mz = icmp eq i64 %mi, 0
+br %mz, fin_ret(%tbl), mp_st
+mp_st:
+%mi1 = sub i64 %mi, 1
+%mo = shl i64 %mi1, 3
+%mh = call @rt.ld64(%stk, %mo)
+%mhp = call @rt.i64_to_ptr(%mh)
+%mp = call @rt.ld64(%mhp, 24)
+%mpp = call @rt.i64_to_ptr(%mp)
+%mdk = call @rt.ld64(%mhp, 32)
+%mfl = call @rt.ld64(%mhp, 40)
+%mdh = call @rt.ld64(%mhp, 48)
+%mp_f = icmp eq i64 %mfl, 1
+br %mp_f, mp_put, mp_del
+mp_put:
+%had1 = call @rt.set_tbl_put(%tbl, %mdh, %mdk, true)
+jmp mp_flip(%had1)
+mp_del:
+%had2, %igk3 = call @rt.set_tbl_del(%tbl, %mdh, %mdk, true)
+jmp mp_flip(%had2)
+mp_flip(%had : i1):
+%hfl = select i1 %had, i64 1, 0
+call @rt.st64(%mpp, 24, %mh)
+call @rt.st64(%mpp, 32, %mdk)
+call @rt.st64(%mpp, 40, %hfl)
+call @rt.st64(%mpp, 48, %mdh)
+call @rt.st64(%mhp, 24, 0)
+call @rt.st64(%mhp, 32, %tbi)
+jmp mp_lp(%mi1)
+fin_ret(%rtbl : ptr):
+br %use_h, fr_stk, ret_t
+fr_stk:
+call @rt.free(%stk, %sby)
+jmp ret_t
+ret_t:
+ret(%rtbl)
+}
+"""
+}
+
+def rt_core_chunk_25b_2() → String {
+  """
+fn @rt.set_extract(%s : i64) -> (ptr, i64) {
+e:
+%sp = call @rt.i64_to_ptr(%s)
+%n = call @rt.ld64(%sp, 16)
+%z = icmp eq i64 %n, 0
+br %z, ret_z, go
+ret_z:
+ret(null, 0)
 go:
-%diff = sub i64 %hi, %lo
-%half = lshr i64 %diff, 1
-%mid = add i64 %lo, %half
-%l = call @rt.set_from_sorted(%arr, %lo, %mid)
-%mid1 = add i64 %mid, 1
-%r = call @rt.set_from_sorted(%arr, %mid1, %hi)
-%mo = shl i64 %mid, 3
-%k = call @rt.ld64(%arr, %mo)
-%res = call @rt.set_node_mk(%k, %l, %r)
-call @rt.release(%l)
-call @rt.release(%r)
-ret(%res)
-}
-fn @rt.set_singleton(%x : i64) -> (i64) {
-e:
-%h = call @rt.set_node_mk(%x, 0, 0)
-ret(%h)
-}
-fn @rt.set_contains(%s : i64, %x : i64) -> (i64) {
-e:
-%r0 = call @rt.avl_root(%s)
-jmp lp(%r0)
-lp(%cur : i64):
-%z = icmp eq i64 %cur, 0
-br %z, no, step
-step:
-%p = call @rt.i64_to_ptr(%cur)
-%k = call @rt.ld64(%p, 32)
-%c = call @rt.cmp(%x, %k)
-%eq = icmp eq i64 %c, 0
-br %eq, yes, go
-go:
-%lt = icmp slt i64 %c, 0
-%off = select i1 %lt, i64 40, 48
-%nxt = call @rt.ld64(%p, %off)
-jmp lp(%nxt)
-yes:
-ret(4)
-no:
-ret(2)
-}
-fn @rt.set_insert(%s : i64, %x : i64) -> (i64) {
-e:
-%r0 = call @rt.avl_root(%s)
-%ins, %nr = call @rt.set_node_ins(%r0, %x)
-br %ins, ret_new, ret_old
-ret_new:
-ret(%nr)
-ret_old:
-%rs = call @rt.retain(%s)
-ret(%rs)
-}
-fn @rt.set_remove(%s : i64, %x : i64) -> (i64) {
-e:
-%r0 = call @rt.avl_root(%s)
-%rem, %nr = call @rt.set_node_rm(%r0, %x)
-br %rem, chk_z, ret_old
-chk_z:
-%z = icmp eq i64 %nr, 0
-br %z, ret_e, ret_new
-ret_e:
-%eh = call @rt.set_empty()
-ret(%eh)
-ret_new:
-ret(%nr)
-ret_old:
-%rs = call @rt.retain(%s)
-ret(%rs)
-}
-fn @rt.set_of_list(%xs : i64) -> (i64) {
-e:
-%p = call @rt.i64_to_ptr(%xs)
-%n = call @rt.ld64(%p, 16)
-%dp = call @rt.list_data(%p)
+%nx = call @rt.ld64(%sp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live, chk_re
+live:
+%ti = call @rt.ld64(%sp, 32)
+%t0 = call @rt.i64_to_ptr(%ti)
+jmp ext(%t0, false)
+chk_re:
+%flp = addr @rt.fl
+%re = load i64, %flp
+%is_re = icmp ne i64 %re, 0
+br %is_re, ro_cnt(%s, 0), rr
+rr:
+%t1 = call @rt.set_reroot(%s)
+jmp ext(%t1, false)
+ro_cnt(%cur : i64, %dep : i64):
+%cp = call @rt.i64_to_ptr(%cur)
+%cnx = call @rt.ld64(%cp, 24)
+%cez = icmp eq i64 %cnx, 0
+br %cez, ro_root(%cp, %dep), ro_nxt
+ro_nxt:
+%d1 = add i64 %dep, 1
+jmp ro_cnt(%cnx, %d1)
+ro_root(%rp : ptr, %depth : i64):
+%rtbi = call @rt.ld64(%rp, 32)
+%rtbl = call @rt.i64_to_ptr(%rtbi)
+%stk0 = alloca [64 * i64]
+%sby = shl i64 %depth, 3
+%use_h = icmp ugt i64 %depth, 64
+br %use_h, ro_as, ro_fs(%stk0)
+ro_as:
+%stk1 = call @rt.alloc(%sby)
+jmp ro_fs(%stk1)
+ro_fs(%stk : ptr):
+jmp ro_flp(%s, 0)
+ro_flp(%fc : i64, %fi : i64):
+%fd = icmp uge i64 %fi, %depth
+br %fd, ro_cl, ro_fst
+ro_fst:
+%fo = shl i64 %fi, 3
+call @rt.st64(%stk, %fo, %fc)
+%fcp = call @rt.i64_to_ptr(%fc)
+%fnx = call @rt.ld64(%fcp, 24)
+%fi1 = add i64 %fi, 1
+jmp ro_flp(%fnx, %fi1)
+ro_cl:
+%rcap = call @rt.ld64(%rtbl, 0)
+%tbl2 = call @rt.set_tbl_new(%rcap)
+%rcu = call @rt.ld64(%rtbl, 8)
+%rcc = call @rt.ld64(%rtbl, 16)
+call @rt.st64(%tbl2, 8, %rcu)
+call @rt.st64(%tbl2, 16, %rcc)
+%osl = call @rt.ldptr(%rtbl, 32)
+%nsl = call @rt.ldptr(%tbl2, 32)
+%slb = shl i64 %rcap, 4
+call @rt.copy_bytes(%nsl, %osl, %slb)
+jmp ro_lp(%depth)
+ro_lp(%ci : i64):
+%cz = icmp eq i64 %ci, 0
+br %cz, ro_done, ro_st
+ro_st:
+%ci1 = sub i64 %ci, 1
+%co = shl i64 %ci1, 3
+%ch = call @rt.ld64(%stk, %co)
+%chp = call @rt.i64_to_ptr(%ch)
+%cdk = call @rt.ld64(%chp, 32)
+%cfl = call @rt.ld64(%chp, 40)
+%cdh = call @rt.ld64(%chp, 48)
+%cp_f = icmp eq i64 %cfl, 1
+br %cp_f, ro_put, ro_del
+ro_put:
+%ig1 = call @rt.set_tbl_put(%tbl2, %cdh, %cdk, true)
+jmp ro_lp(%ci1)
+ro_del:
+%ig2, %igk2 = call @rt.set_tbl_del(%tbl2, %cdh, %cdk, true)
+jmp ro_lp(%ci1)
+ro_done:
+br %use_h, ro_fr, ext(%tbl2, true)
+ro_fr:
+call @rt.free(%stk, %sby)
+jmp ext(%tbl2, true)
+ext(%tbl : ptr, %tmp : i1):
+%cap = call @rt.ld64(%tbl, 0)
+%sl = call @rt.ldptr(%tbl, 32)
+%by = shl i64 %n, 3
+%out = call @rt.alloc(%by)
 jmp lp(0, 0)
-lp(%i : i64, %cur : i64):
-%done = icmp uge i64 %i, %n
-br %done, fin, step
+lp(%i : i64, %o : i64):
+%d = icmp uge i64 %i, %cap
+br %d, fin, step
 step:
-%o = shl i64 %i, 3
-%v = call @rt.ld64(%dp, %o)
-%ins, %nxt = call @rt.set_node_ins(%cur, %v)
+%so = shl i64 %i, 4
+%sh = call @rt.ld64(%sl, %so)
+%lv = and i64 %sh, 1
+%ok = icmp eq i64 %lv, 1
 %i1 = add i64 %i, 1
-br %ins, swap, lp(%i1, %cur)
-swap:
-call @rt.release(%cur)
-jmp lp(%i1, %nxt)
+br %ok, emit, lp(%i1, %o)
+emit:
+%ko = add i64 %so, 8
+%sk = call @rt.ld64(%sl, %ko)
+%oo = shl i64 %o, 3
+call @rt.st64(%out, %oo, %sk)
+%o1 = add i64 %o, 1
+jmp lp(%i1, %o1)
 fin:
-%z = icmp eq i64 %cur, 0
-br %z, ret_e, ret_c
-ret_e:
-%eh = call @rt.set_empty()
-ret(%eh)
-ret_c:
-ret(%cur)
+br %tmp, chk_ft, ret_out
+chk_ft:
+%tby = shl i64 %cap, 4
+%tbig = icmp ugt i64 %tby, 65536
+br %tbig, fr_tsl, ret_out
+fr_tsl:
+call @rt.free(%sl, %tby)
+jmp ret_out
+ret_out:
+ret(%out, %o)
 }
 """
 }
 
 def rt_core_chunk_26() → String {
   """
-fn @rt.set_to_list(%s : i64) -> (i64) {
+fn @rt.set_singleton(%x : i64) -> (i64) {
 e:
-%stk = alloca [64 * i64]
-%r0 = call @rt.avl_root(%s)
-%z = icmp eq i64 %r0, 0
-br %z, ret_e, go
-ret_e:
-%er = call @rt.list_empty()
-ret(%er)
-go:
-%n = call @rt.avl_sz(%r0)
-%l = call @rt.list_new(%n)
-%lp = call @rt.i64_to_ptr(%l)
-%ldp = call @rt.list_data(%lp)
-jmp push_l(%r0, 0, 0)
-push_l(%cur : i64, %top : i64, %idx : i64):
-%cz = icmp eq i64 %cur, 0
-br %cz, pop(%top, %idx), push_s
-push_s:
-%so = shl i64 %top, 3
-call @rt.st64(%stk, %so, %cur)
-%top1 = add i64 %top, 1
-%cp = call @rt.i64_to_ptr(%cur)
-%cl = call @rt.ld64(%cp, 40)
-jmp push_l(%cl, %top1, %idx)
-pop(%ptop : i64, %pidx : i64):
-%done = icmp eq i64 %ptop, 0
-br %done, fin, pop_s
-pop_s:
-%ntop = sub i64 %ptop, 1
-%po = shl i64 %ntop, 3
-%nd = call @rt.ld64(%stk, %po)
-%np = call @rt.i64_to_ptr(%nd)
-%nk = call @rt.ld64(%np, 32)
-%rnk = call @rt.retain(%nk)
-%do = shl i64 %pidx, 3
-call @rt.st64(%ldp, %do, %rnk)
-%pidx1 = add i64 %pidx, 1
-%nr = call @rt.ld64(%np, 48)
-jmp push_l(%nr, %ntop, %pidx1)
-fin:
-ret(%l)
+%kh = call @rt.val_hash(%x)
+%tbl = call @rt.set_tbl_new(8)
+%sl = call @rt.ldptr(%tbl, 32)
+%idx = and i64 %kh, 7
+%o = shl i64 %idx, 4
+call @rt.st64(%sl, %o, %kh)
+%ko = add i64 %o, 8
+call @rt.st64(%sl, %ko, %x)
+call @rt.st64(%tbl, 8, 1)
+call @rt.st64(%tbl, 16, 1)
+%p, %h = call @rt.cell_new(7, 64, 1, 0)
+%ti = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%p, 32, %ti)
+ret(%h)
 }
-fn @rt.set_union(%a : i64, %b : i64) -> (i64) {
+fn @rt.set_contains(%s : i64, %x : i64) -> (i64) {
 e:
-%stk = alloca [64 * i64]
-%same = icmp eq i64 %a, %b
-br %same, ret_a, chk_emp
-ret_a:
-%ra0 = call @rt.retain(%a)
-ret(%ra0)
-chk_emp:
-%ra = call @rt.avl_root(%a)
-%rb = call @rt.avl_root(%b)
-%za = icmp eq i64 %ra, 0
-br %za, ret_b, chk_zb
-ret_b:
-%rb0 = call @rt.retain(%b)
-ret(%rb0)
-chk_zb:
-%zb = icmp eq i64 %rb, 0
-br %zb, ret_a, go
-go:
-%na = call @rt.avl_sz(%ra)
-%nb = call @rt.avl_sz(%rb)
-%ge = icmp uge i64 %na, %nb
-%dst0 = select i1 %ge, i64 %ra, %rb
-%src0 = select i1 %ge, i64 %rb, %ra
-%dst1 = call @rt.retain(%dst0)
-call @rt.st64(%stk, 0, %src0)
-jmp lp(1, %dst1)
-lp(%top : i64, %dst : i64):
-%done = icmp eq i64 %top, 0
-br %done, fin, step
-step:
-%t1 = sub i64 %top, 1
-%so = shl i64 %t1, 3
-%nd = call @rt.ld64(%stk, %so)
-%np = call @rt.i64_to_ptr(%nd)
-%nk = call @rt.ld64(%np, 32)
-%nl = call @rt.ld64(%np, 40)
-%nr = call @rt.ld64(%np, 48)
-%ins, %ndst0 = call @rt.set_node_ins(%dst, %nk)
-br %ins, upd, push_r(%t1, %dst)
-upd:
-call @rt.release(%dst)
-jmp push_r(%t1, %ndst0)
-push_r(%tr : i64, %d1 : i64):
-%hr = icmp ne i64 %nr, 0
-br %hr, do_pr, push_l(%tr, %d1)
-do_pr:
-%ro = shl i64 %tr, 3
-call @rt.st64(%stk, %ro, %nr)
-%tr1 = add i64 %tr, 1
-jmp push_l(%tr1, %d1)
-push_l(%tl : i64, %d2 : i64):
-%hl = icmp ne i64 %nl, 0
-br %hl, do_pl, lp(%tl, %d2)
-do_pl:
-%lo = shl i64 %tl, 3
-call @rt.st64(%stk, %lo, %nl)
-%tl1 = add i64 %tl, 1
-jmp lp(%tl1, %d2)
-fin:
-ret(%dst)
+%sp = call @rt.i64_to_ptr(%s)
+%n = call @rt.ld64(%sp, 16)
+%z = icmp eq i64 %n, 0
+br %z, ret_f, get_kh
+ret_f:
+ret(2)
+ret_t:
+ret(4)
+get_kh:
+%kl = and i64 %x, 15
+%knz = icmp ne i64 %x, 0
+%klz = icmp eq i64 %kl, 0
+%kish = and i1 %klz, %knz
+br %kish, kh_hp, kh_im
+kh_im:
+%x0 = xor i64 %x, 0x9E3779B97F4A7C15
+%x1 = lshr i64 %x0, 30
+%x2 = xor i64 %x0, %x1
+%x3 = mul i64 %x2, 0xBF58476D1CE4E5B9
+%x4 = lshr i64 %x3, 27
+%x5 = xor i64 %x3, %x4
+%khi = or i64 %x5, 1
+jmp walk(%s, 0, %khi)
+kh_hp:
+%xp = call @rt.i64_to_ptr(%x)
+%xw1 = call @rt.ld64(%xp, 8)
+%xt = and i64 %xw1, 255
+%xis2 = icmp eq i64 %xt, 2
+br %xis2, kh_s, kh_g
+kh_s:
+%ch = call @rt.ld64(%xp, 24)
+%hc = icmp ne i64 %ch, 0
+br %hc, walk(%s, 0, %ch), kh_sc
+kh_sc:
+%sl = call @rt.ld64(%xp, 16)
+%sd = call @rt.ptr_off(%xp, 32)
+%sh = call @rt.hash_bytes(%sd, %sl)
+%xrc = load i64, %xp
+%xmut = icmp sgt i64 %xrc, 0
+br %xmut, kh_st, walk(%s, 0, %sh)
+kh_st:
+call @rt.st64(%xp, 24, %sh)
+jmp walk(%s, 0, %sh)
+kh_g:
+%gh = call @rt.val_hash(%x)
+jmp walk(%s, 0, %gh)
+walk(%cur : i64, %st : i64, %kh : i64):
+%cp = call @rt.i64_to_ptr(%cur)
+%nx = call @rt.ld64(%cp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live_p, diff_p
+live_p:
+%ti = call @rt.ld64(%cp, 32)
+%tbl0 = call @rt.i64_to_ptr(%ti)
+jmp probe(%tbl0)
+diff_p:
+%deep = icmp uge i64 %st, 8
+br %deep, do_rr, chk_d
+do_rr:
+%tbl1 = call @rt.set_reroot(%s)
+jmp probe(%tbl1)
+chk_d:
+%dh = call @rt.ld64(%cp, 48)
+%heq = icmp eq i64 %dh, %kh
+%st1 = add i64 %st, 1
+br %heq, chk_dk, walk(%nx, %st1, %kh)
+chk_dk:
+%dk = call @rt.ld64(%cp, 32)
+%ks = icmp eq i64 %dk, %x
+br %ks, diff_hit, chk_dke
+chk_dke:
+%keq = call @rt.key_eq_fast(%dk, %x)
+br %keq, diff_hit, walk(%nx, %st1, %kh)
+diff_hit:
+%dfl = call @rt.ld64(%cp, 40)
+%pres = icmp eq i64 %dfl, 1
+%dr = select i1 %pres, i64 4, 2
+ret(%dr)
+probe(%tbl : ptr):
+%cap = call @rt.ld64(%tbl, 0)
+%slp = call @rt.ldptr(%tbl, 32)
+%msk = sub i64 %cap, 1
+%i0 = and i64 %kh, %msk
+jmp plp(%i0)
+plp(%idx : i64):
+%po = shl i64 %idx, 4
+%psh = call @rt.ld64(%slp, %po)
+%pe = icmp eq i64 %psh, 0
+br %pe, ret_f, pchk
+pchk:
+%phe = icmp eq i64 %psh, %kh
+br %phe, pck, pnxt
+pck:
+%pko = add i64 %po, 8
+%psk = call @rt.ld64(%slp, %pko)
+%pks = icmp eq i64 %psk, %x
+br %pks, ret_t, pcke
+pcke:
+%pke = call @rt.key_eq_fast(%psk, %x)
+br %pke, ret_t, pnxt
+pnxt:
+%ni = add i64 %idx, 1
+%ni2 = and i64 %ni, %msk
+jmp plp(%ni2)
+}
+"""
+}
+
+def rt_core_chunk_26_1() → String {
+  """
+fn @rt.set_insert(%s : i64, %x : i64) -> (i64) {
+e:
+%sp = call @rt.i64_to_ptr(%s)
+%n = call @rt.ld64(%sp, 16)
+%kl = and i64 %x, 15
+%knz = icmp ne i64 %x, 0
+%klz = icmp eq i64 %kl, 0
+%kish = and i1 %klz, %knz
+br %kish, kh_hp, kh_im
+kh_im:
+%x0 = xor i64 %x, 0x9E3779B97F4A7C15
+%x1 = lshr i64 %x0, 30
+%x2 = xor i64 %x0, %x1
+%x3 = mul i64 %x2, 0xBF58476D1CE4E5B9
+%x4 = lshr i64 %x3, 27
+%x5 = xor i64 %x3, %x4
+%khi = or i64 %x5, 1
+jmp got_kh(%khi)
+kh_hp:
+%xp = call @rt.i64_to_ptr(%x)
+%xw1 = call @rt.ld64(%xp, 8)
+%xt = and i64 %xw1, 255
+%xis2 = icmp eq i64 %xt, 2
+br %xis2, kh_s, kh_g
+kh_s:
+%ch = call @rt.ld64(%xp, 24)
+%hc = icmp ne i64 %ch, 0
+br %hc, got_kh(%ch), kh_sc
+kh_sc:
+%sl = call @rt.ld64(%xp, 16)
+%sd = call @rt.ptr_off(%xp, 32)
+%sh = call @rt.hash_bytes(%sd, %sl)
+%xrc = load i64, %xp
+%xmut = icmp sgt i64 %xrc, 0
+br %xmut, kh_st, got_kh(%sh)
+kh_st:
+call @rt.st64(%xp, 24, %sh)
+jmp got_kh(%sh)
+kh_g:
+%gh = call @rt.val_hash(%x)
+jmp got_kh(%gh)
+got_kh(%kh : i64):
+%ez = icmp eq i64 %n, 0
+br %ez, mk_first, non_emp
+mk_first:
+%ftbl = call @rt.set_tbl_new(8)
+%fsl = call @rt.ldptr(%ftbl, 32)
+%fidx = and i64 %kh, 7
+%fo = shl i64 %fidx, 4
+call @rt.st64(%fsl, %fo, %kh)
+%fko = add i64 %fo, 8
+call @rt.st64(%fsl, %fko, %x)
+call @rt.st64(%ftbl, 8, 1)
+call @rt.st64(%ftbl, 16, 1)
+%fp, %fh = call @rt.cell_new(7, 64, 1, 0)
+%fti = call @rt.ptr_to_i64(%ftbl)
+call @rt.st64(%fp, 32, %fti)
+ret(%fh)
+non_emp:
+%nx = call @rt.ld64(%sp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live, rr
+live:
+%ti0 = call @rt.ld64(%sp, 32)
+%tbl0 = call @rt.i64_to_ptr(%ti0)
+jmp do_put(%tbl0)
+rr:
+%tbl1 = call @rt.set_reroot(%s)
+jmp do_put(%tbl1)
+do_put(%tbl : ptr):
+%had = call @rt.set_tbl_put(%tbl, %kh, %x, false)
+br %had, ret_same, alloc_h
+ret_same:
+ret(%s)
+alloc_h:
+%n1 = add i64 %n, 1
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, 64
+br %ok, afast, aslow
+afast:
+%cp = addr @rt.slab_cur
+%np0 = load ptr, %cp
+%nxp = call @rt.ptr_off(%np0, 64)
+%nrm = sub i64 %rem, 64
+store ptr %nxp, %cp
+store i64 %nrm, %rp
+store i64 1, %np0
+call @rt.st64(%np0, 8, 16391)
+call @rt.st64(%np0, 16, %n1)
+call @rt.st64(%np0, 24, 0)
+%nh0 = call @rt.ptr_to_i64(%np0)
+jmp afin(%np0, %nh0)
+aslow:
+%np1, %nh1 = call @rt.cell_new(7, 64, %n1, 0)
+jmp afin(%np1, %nh1)
+afin(%np : ptr, %nh : i64):
+%tbi = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%np, 32, %tbi)
+call @rt.st64(%sp, 24, %nh)
+call @rt.st64(%sp, 32, %x)
+call @rt.st64(%sp, 40, 0)
+call @rt.st64(%sp, 48, %kh)
+ret(%nh)
 }
 """
 }
 
 def rt_core_chunk_27() → String {
   """
-fn @rt.set_intersect(%a : i64, %b : i64) -> (i64) {
+fn @rt.set_remove(%s : i64, %x : i64) -> (i64) {
 e:
-%sa = alloca [64 * i64]
-%sb = alloca [64 * i64]
-%same = icmp eq i64 %a, %b
-br %same, ret_a, chk_emp
-ret_a:
-%ra0 = call @rt.retain(%a)
-ret(%ra0)
-chk_emp:
-%ra = call @rt.avl_root(%a)
-%rb = call @rt.avl_root(%b)
-%za = icmp eq i64 %ra, 0
-%zb = icmp eq i64 %rb, 0
-%ez = or i1 %za, %zb
-br %ez, ret_e, go
-ret_e:
-%er = call @rt.set_empty()
-ret(%er)
-go:
-%na = call @rt.avl_sz(%ra)
-%nb = call @rt.avl_sz(%rb)
-%lt = icmp ult i64 %na, %nb
-%mn = select i1 %lt, i64 %na, %nb
-%tby = shl i64 %mn, 3
-%tmp = call @rt.alloc(%tby)
-jmp push_a(%ra, 0, %rb, 0, 0)
-push_a(%ca : i64, %ta : i64, %cb0 : i64, %tb0 : i64, %k0 : i64):
-%az = icmp eq i64 %ca, 0
-br %az, push_b(%ta, %cb0, %tb0, %k0), pa_s
-pa_s:
-%sao = shl i64 %ta, 3
-call @rt.st64(%sa, %sao, %ca)
-%ta1 = add i64 %ta, 1
-%cap = call @rt.i64_to_ptr(%ca)
-%cal = call @rt.ld64(%cap, 40)
-jmp push_a(%cal, %ta1, %cb0, %tb0, %k0)
-push_b(%ta2 : i64, %cb : i64, %tb : i64, %k1 : i64):
-%bz = icmp eq i64 %cb, 0
-br %bz, step(%ta2, %tb, %k1), pb_s
-pb_s:
-%sbo = shl i64 %tb, 3
-call @rt.st64(%sb, %sbo, %cb)
-%tb1 = add i64 %tb, 1
-%cbp = call @rt.i64_to_ptr(%cb)
-%cbl = call @rt.ld64(%cbp, 40)
-jmp push_b(%ta2, %cbl, %tb1, %k1)
-step(%sta : i64, %stb : i64, %cnt : i64):
-%ea = icmp eq i64 %sta, 0
-%eb = icmp eq i64 %stb, 0
-%done = or i1 %ea, %eb
-br %done, fin(%cnt), cmp_top
-cmp_top:
-%nta = sub i64 %sta, 1
-%ntb = sub i64 %stb, 1
-%ao = shl i64 %nta, 3
-%bo = shl i64 %ntb, 3
-%nda = call @rt.ld64(%sa, %ao)
-%ndb = call @rt.ld64(%sb, %bo)
-%nap = call @rt.i64_to_ptr(%nda)
-%nbp = call @rt.i64_to_ptr(%ndb)
-%ka = call @rt.ld64(%nap, 32)
-%kb = call @rt.ld64(%nbp, 32)
-%c = call @rt.cmp(%ka, %kb)
-%eq = icmp eq i64 %c, 0
-br %eq, hit, adv
-hit:
-%ko = shl i64 %cnt, 3
-call @rt.st64(%tmp, %ko, %ka)
-%cnt1 = add i64 %cnt, 1
-%nar1 = call @rt.ld64(%nap, 48)
-%nbr1 = call @rt.ld64(%nbp, 48)
-jmp push_a(%nar1, %nta, %nbr1, %ntb, %cnt1)
-adv:
-%clt = icmp slt i64 %c, 0
-br %clt, adv_a, adv_b
-adv_a:
-%nar2 = call @rt.ld64(%nap, 48)
-jmp push_a(%nar2, %nta, 0, %stb, %cnt)
-adv_b:
-%nbr2 = call @rt.ld64(%nbp, 48)
-jmp push_a(0, %sta, %nbr2, %ntb, %cnt)
-fin(%fcnt : i64):
-%fz = icmp eq i64 %fcnt, 0
-br %fz, fin_emp, fin_mk
-fin_emp:
-call @rt.free(%tmp, %tby)
+%sp = call @rt.i64_to_ptr(%s)
+%n = call @rt.ld64(%sp, 16)
+%z = icmp eq i64 %n, 0
+br %z, ret_same, chk1
+ret_same:
+ret(%s)
+chk1:
+%is1 = icmp eq i64 %n, 1
+br %is1, rm1, rm_gen
+rm1:
+%has1 = call @rt.set_contains(%s, %x)
+%fnd1 = icmp eq i64 %has1, 4
+br %fnd1, ret_emp, ret_same
+ret_emp:
 %eh = call @rt.set_empty()
 ret(%eh)
-fin_mk:
-%res = call @rt.set_from_sorted(%tmp, 0, %fcnt)
-call @rt.free(%tmp, %tby)
-ret(%res)
+rm_gen:
+%kh = call @rt.val_hash(%x)
+%nx = call @rt.ld64(%sp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live, rr
+live:
+%ti0 = call @rt.ld64(%sp, 32)
+%tbl0 = call @rt.i64_to_ptr(%ti0)
+jmp do_del(%tbl0)
+rr:
+%tbl1 = call @rt.set_reroot(%s)
+jmp do_del(%tbl1)
+do_del(%tbl : ptr):
+%had, %dsk = call @rt.set_tbl_del(%tbl, %kh, %x, false)
+br %had, mk_h, ret_same
+mk_h:
+%n1 = sub i64 %n, 1
+%np, %nh = call @rt.cell_new(7, 64, %n1, 0)
+%tbi = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%np, 32, %tbi)
+call @rt.st64(%sp, 24, %nh)
+call @rt.st64(%sp, 32, %dsk)
+call @rt.st64(%sp, 40, 1)
+call @rt.st64(%sp, 48, %kh)
+ret(%nh)
 }
-fn @rt.set_subset(%a : i64, %b : i64) -> (i64) {
+fn @rt.set_of_list(%xs : i64) -> (i64) {
 e:
-%stk = alloca [64 * i64]
-%same = icmp eq i64 %a, %b
-br %same, yes, chk
-chk:
-%ra = call @rt.avl_root(%a)
-%rb = call @rt.avl_root(%b)
-%za = icmp eq i64 %ra, 0
-br %za, yes, chk_zb
-chk_zb:
-%zb = icmp eq i64 %rb, 0
-br %zb, no, chk_sz
-chk_sz:
-%na = call @rt.avl_sz(%ra)
-%nb = call @rt.avl_sz(%rb)
-%gt = icmp ugt i64 %na, %nb
-br %gt, no, go
-go:
-call @rt.st64(%stk, 0, %ra)
-jmp lp(1)
-lp(%top : i64):
-%done = icmp eq i64 %top, 0
-br %done, yes, step
+%p = call @rt.i64_to_ptr(%xs)
+%n = call @rt.ld64(%p, 16)
+%z = icmp eq i64 %n, 0
+br %z, ret_e, sz_lp(8)
+ret_e:
+%eh = call @rt.set_empty()
+ret(%eh)
+sz_lp(%cap : i64):
+%c1 = lshr i64 %cap, 1
+%c3 = lshr i64 %cap, 3
+%lim = add i64 %c1, %c3
+%ok = icmp ugt i64 %lim, %n
+br %ok, go(%cap), dbl
+dbl:
+%nc = shl i64 %cap, 1
+jmp sz_lp(%nc)
+go(%fcap : i64):
+%tbl = call @rt.set_tbl_new(%fcap)
+%dp = call @rt.list_data(%p)
+jmp lp(0)
+lp(%i : i64):
+%d = icmp uge i64 %i, %n
+br %d, fin, step
 step:
-%t1 = sub i64 %top, 1
-%so = shl i64 %t1, 3
-%nd = call @rt.ld64(%stk, %so)
-%np = call @rt.i64_to_ptr(%nd)
-%nk = call @rt.ld64(%np, 32)
-%has = call @rt.set_contains(%b, %nk)
-%ok = icmp eq i64 %has, 4
-br %ok, push_ch, no
-push_ch:
-%nl = call @rt.ld64(%np, 40)
-%nr = call @rt.ld64(%np, 48)
-%hr = icmp ne i64 %nr, 0
-br %hr, do_pr, push_l(%t1)
-do_pr:
-%ro = shl i64 %t1, 3
-call @rt.st64(%stk, %ro, %nr)
-%tr1 = add i64 %t1, 1
-jmp push_l(%tr1)
-push_l(%tl : i64):
-%hl = icmp ne i64 %nl, 0
-br %hl, do_pl, lp(%tl)
-do_pl:
-%lo = shl i64 %tl, 3
-call @rt.st64(%stk, %lo, %nl)
-%tl1 = add i64 %tl, 1
-jmp lp(%tl1)
-yes:
-ret(4)
-no:
-ret(2)
+%o = shl i64 %i, 3
+%v = call @rt.ld64(%dp, %o)
+%vh = call @rt.val_hash(%v)
+%ig = call @rt.set_tbl_put(%tbl, %vh, %v, false)
+%i1 = add i64 %i, 1
+jmp lp(%i1)
+fin:
+%cnt = call @rt.ld64(%tbl, 16)
+%hp, %h = call @rt.cell_new(7, 64, %cnt, 0)
+%ti = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%hp, 32, %ti)
+ret(%h)
+}
+fn @rt.set_to_list(%s : i64) -> (i64) {
+e:
+%arr, %n = call @rt.set_extract(%s)
+%z = icmp eq i64 %n, 0
+br %z, ret_e, go
+ret_e:
+%er = call @rt.list_empty()
+ret(%er)
+go:
+call @rt.sort_kv(%arr, null, %n)
+%l = call @rt.list_new(%n)
+%lp = call @rt.i64_to_ptr(%l)
+%ldp = call @rt.list_data(%lp)
+%by = shl i64 %n, 3
+call @rt.copy_bytes(%ldp, %arr, %by)
+call @rt.free(%arr, %by)
+ret(%l)
 }
 """
 }
 
 def rt_core_chunk_28() → String {
   """
+fn @rt.set_union(%a : i64, %b : i64) -> (i64) {
+e:
+%eq0 = icmp eq i64 %a, %b
+br %eq0, ret_a, chk_e
+ret_a:
+ret(%a)
+ret_b:
+ret(%b)
+chk_e:
+%pa = call @rt.i64_to_ptr(%a)
+%pb = call @rt.i64_to_ptr(%b)
+%na0 = call @rt.ld64(%pa, 16)
+%nb0 = call @rt.ld64(%pb, 16)
+%za = icmp eq i64 %na0, 0
+br %za, ret_b, chk_zb
+chk_zb:
+%zb = icmp eq i64 %nb0, 0
+br %zb, ret_a, go
+go:
+%ka, %na = call @rt.set_extract(%a)
+%kb, %nb = call @rt.set_extract(%b)
+%tot = add i64 %na, %nb
+jmp sz_lp(8)
+sz_lp(%cap : i64):
+%c1 = lshr i64 %cap, 1
+%c3 = lshr i64 %cap, 3
+%lim = add i64 %c1, %c3
+%ok = icmp ugt i64 %lim, %tot
+br %ok, build(%cap), dbl
+dbl:
+%nc = shl i64 %cap, 1
+jmp sz_lp(%nc)
+build(%fcap : i64):
+%tbl = call @rt.set_tbl_new(%fcap)
+jmp lpa(0)
+lpa(%ia : i64):
+%da = icmp uge i64 %ia, %na
+br %da, lpb(0), sta
+sta:
+%oa = shl i64 %ia, 3
+%va = call @rt.ld64(%ka, %oa)
+%ha = call @rt.val_hash(%va)
+%iga = call @rt.set_tbl_put(%tbl, %ha, %va, false)
+%ia1 = add i64 %ia, 1
+jmp lpa(%ia1)
+lpb(%ib : i64):
+%db = icmp uge i64 %ib, %nb
+br %db, fin, stb
+stb:
+%ob = shl i64 %ib, 3
+%vb = call @rt.ld64(%kb, %ob)
+%hb = call @rt.val_hash(%vb)
+%igb = call @rt.set_tbl_put(%tbl, %hb, %vb, false)
+%ib1 = add i64 %ib, 1
+jmp lpb(%ib1)
+fin:
+%bya = shl i64 %na, 3
+%byb = shl i64 %nb, 3
+call @rt.free(%ka, %bya)
+call @rt.free(%kb, %byb)
+%cnt = call @rt.ld64(%tbl, 16)
+%hp, %h = call @rt.cell_new(7, 64, %cnt, 0)
+%ti = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%hp, 32, %ti)
+ret(%h)
+}
+fn @rt.set_intersect(%a : i64, %b : i64) -> (i64) {
+e:
+%eq0 = icmp eq i64 %a, %b
+br %eq0, ret_a, chk_e
+ret_a:
+ret(%a)
+ret_e:
+%eh = call @rt.set_empty()
+ret(%eh)
+chk_e:
+%pa = call @rt.i64_to_ptr(%a)
+%pb = call @rt.i64_to_ptr(%b)
+%na0 = call @rt.ld64(%pa, 16)
+%nb0 = call @rt.ld64(%pb, 16)
+%za = icmp eq i64 %na0, 0
+%zb = icmp eq i64 %nb0, 0
+%ez = or i1 %za, %zb
+br %ez, ret_e, pick
+pick:
+%alt = icmp ule i64 %na0, %nb0
+%sm = select i1 %alt, i64 %a, %b
+%lg = select i1 %alt, i64 %b, %a
+%ks, %ns = call @rt.set_extract(%sm)
+%by = shl i64 %ns, 3
+%out = call @rt.alloc(%by)
+jmp lp(0, 0)
+lp(%i : i64, %m : i64):
+%d = icmp uge i64 %i, %ns
+br %d, fin(%m), step
+step:
+%o = shl i64 %i, 3
+%v = call @rt.ld64(%ks, %o)
+%has = call @rt.set_contains(%lg, %v)
+%ok = icmp eq i64 %has, 4
+%i1 = add i64 %i, 1
+br %ok, keep, lp(%i1, %m)
+keep:
+%mo = shl i64 %m, 3
+call @rt.st64(%out, %mo, %v)
+%m1 = add i64 %m, 1
+jmp lp(%i1, %m1)
+fin(%cnt : i64):
+call @rt.free(%ks, %by)
+%mz = icmp eq i64 %cnt, 0
+br %mz, fin_e, sz_lp(8)
+fin_e:
+call @rt.free(%out, %by)
+%eh2 = call @rt.set_empty()
+ret(%eh2)
+sz_lp(%cap : i64):
+%c1 = lshr i64 %cap, 1
+%c3 = lshr i64 %cap, 3
+%lim = add i64 %c1, %c3
+%sok = icmp ugt i64 %lim, %cnt
+br %sok, build(%cap), dbl
+dbl:
+%nc = shl i64 %cap, 1
+jmp sz_lp(%nc)
+build(%fcap : i64):
+%tbl = call @rt.set_tbl_new(%fcap)
+jmp blp(0)
+blp(%bi : i64):
+%bd = icmp uge i64 %bi, %cnt
+br %bd, done, bst
+bst:
+%bo = shl i64 %bi, 3
+%bv = call @rt.ld64(%out, %bo)
+%bh = call @rt.val_hash(%bv)
+%ig = call @rt.set_tbl_put(%tbl, %bh, %bv, false)
+%bi1 = add i64 %bi, 1
+jmp blp(%bi1)
+done:
+call @rt.free(%out, %by)
+%hp, %h = call @rt.cell_new(7, 64, %cnt, 0)
+%ti = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%hp, 32, %ti)
+ret(%h)
+}
+"""
+}
+
+def rt_core_chunk_28_1() → String {
+  """
+fn @rt.set_subset(%a : i64, %b : i64) -> (i64) {
+e:
+%eq0 = icmp eq i64 %a, %b
+br %eq0, ret_t, chk
+ret_t:
+ret(4)
+ret_f:
+ret(2)
+chk:
+%pa = call @rt.i64_to_ptr(%a)
+%pb = call @rt.i64_to_ptr(%b)
+%na0 = call @rt.ld64(%pa, 16)
+%nb0 = call @rt.ld64(%pb, 16)
+%za = icmp eq i64 %na0, 0
+br %za, ret_t, chk_sz
+chk_sz:
+%gt = icmp ugt i64 %na0, %nb0
+br %gt, ret_f, go
+go:
+%ka, %na = call @rt.set_extract(%a)
+%by = shl i64 %na, 3
+jmp lp(0)
+lp(%i : i64):
+%d = icmp uge i64 %i, %na
+br %d, fin_t, step
+step:
+%o = shl i64 %i, 3
+%v = call @rt.ld64(%ka, %o)
+%has = call @rt.set_contains(%b, %v)
+%ok = icmp eq i64 %has, 4
+%i1 = add i64 %i, 1
+br %ok, lp(%i1), fin_f
+fin_t:
+call @rt.free(%ka, %by)
+ret(4)
+fin_f:
+call @rt.free(%ka, %by)
+ret(2)
+}
 fn @rt.set_cmp(%a : i64, %b : i64) -> (i64) {
 e:
-%sa = alloca [64 * i64]
-%sb = alloca [64 * i64]
-%ra = call @rt.avl_root(%a)
-%rb = call @rt.avl_root(%b)
-%eq0 = icmp eq i64 %ra, %rb
-br %eq0, rz, push_a(%ra, 0, %rb, 0)
+%eq0 = icmp eq i64 %a, %b
+br %eq0, rz, go
 rz:
 ret(0)
-push_a(%ca : i64, %ta : i64, %cb0 : i64, %tb0 : i64):
-%az = icmp eq i64 %ca, 0
-br %az, push_b(%ta, %cb0, %tb0), pa_s
-pa_s:
-%sao = shl i64 %ta, 3
-call @rt.st64(%sa, %sao, %ca)
-%ta1 = add i64 %ta, 1
-%cap = call @rt.i64_to_ptr(%ca)
-%cal = call @rt.ld64(%cap, 40)
-jmp push_a(%cal, %ta1, %cb0, %tb0)
-push_b(%ta2 : i64, %cb : i64, %tb : i64):
-%bz = icmp eq i64 %cb, 0
-br %bz, step(%ta2, %tb), pb_s
-pb_s:
-%sbo = shl i64 %tb, 3
-call @rt.st64(%sb, %sbo, %cb)
-%tb1 = add i64 %tb, 1
-%cbp = call @rt.i64_to_ptr(%cb)
-%cbl = call @rt.ld64(%cbp, 40)
-jmp push_b(%ta2, %cbl, %tb1)
-step(%sta : i64, %stb : i64):
-%ea = icmp eq i64 %sta, 0
-%eb = icmp eq i64 %stb, 0
-%both_e = and i1 %ea, %eb
-br %both_e, rz, chk_ea
-chk_ea:
-br %ea, ret_lt, chk_eb
-ret_lt:
-ret(-1)
-chk_eb:
-br %eb, ret_gt, cmp_top
-ret_gt:
-ret(1)
-cmp_top:
-%nta = sub i64 %sta, 1
-%ntb = sub i64 %stb, 1
-%ao = shl i64 %nta, 3
-%bo = shl i64 %ntb, 3
-%na = call @rt.ld64(%sa, %ao)
-%nb = call @rt.ld64(%sb, %bo)
-%nap = call @rt.i64_to_ptr(%na)
-%nbp = call @rt.i64_to_ptr(%nb)
-%ka = call @rt.ld64(%nap, 32)
-%kb = call @rt.ld64(%nbp, 32)
-%c = call @rt.cmp(%ka, %kb)
+go:
+%ka, %na = call @rt.set_extract(%a)
+%kb, %nb = call @rt.set_extract(%b)
+call @rt.sort_kv(%ka, null, %na)
+call @rt.sort_kv(%kb, null, %nb)
+%lt = icmp ult i64 %na, %nb
+%mn = select i1 %lt, i64 %na, %nb
+jmp lp(0)
+lp(%i : i64):
+%d = icmp uge i64 %i, %mn
+br %d, tail, step
+step:
+%o = shl i64 %i, 3
+%va = call @rt.ld64(%ka, %o)
+%vb = call @rt.ld64(%kb, %o)
+%c = call @rt.cmp(%va, %vb)
 %nz = icmp ne i64 %c, 0
-br %nz, ret_c, adv
-ret_c:
-ret(%c)
-adv:
-%nar = call @rt.ld64(%nap, 48)
-%nbr = call @rt.ld64(%nbp, 48)
-jmp push_a(%nar, %nta, %nbr, %ntb)
+%i1 = add i64 %i, 1
+br %nz, fin(%c), lp(%i1)
+tail:
+%eq = icmp eq i64 %na, %nb
+br %eq, fin(0), tdiff
+tdiff:
+%r = select i1 %lt, i64 -1, 1
+jmp fin(%r)
+fin(%res : i64):
+%bya = shl i64 %na, 3
+%byb = shl i64 %nb, 3
+call @rt.free(%ka, %bya)
+call @rt.free(%kb, %byb)
+ret(%res)
 }
+"""
+}
+
+def rt_core_chunk_29() → String {
+  """
 fn @rt.map_empty() -> (i64) {
 e:
 %gp = addr @rt.g_empty_map
@@ -5456,448 +7119,975 @@ fast:
 ret(%g)
 slow:
 %p, %h = call @rt.cell_new(8, 64, 0, 0)
+call @rt.st64(%p, 32, 0)
 ret(%h)
 }
-fn @rt.map_node_mk(%k : i64, %v : i64, %l : i64, %r : i64) -> (i64) {
+fn @rt.map_tbl_new(%cap : i64) -> (ptr) {
 e:
-%hl = call @rt.avl_h(%l)
-%hr = call @rt.avl_h(%r)
-%gt = icmp sgt i64 %hl, %hr
-%mh = select i1 %gt, i64 %hl, %hr
-%h = add i64 %mh, 1
-%sl = call @rt.avl_sz(%l)
-%sr = call @rt.avl_sz(%r)
-%s0 = add i64 %sl, %sr
-%sz = add i64 %s0, 1
-%p, %nh = call @rt.cell_new(8, 64, %sz, %h)
-%rk = call @rt.retain(%k)
-%rv = call @rt.retain(%v)
-%rl = call @rt.retain(%l)
-%rr = call @rt.retain(%r)
-call @rt.st64(%p, 32, %rk)
-call @rt.st64(%p, 40, %rv)
-call @rt.st64(%p, 48, %rl)
-call @rt.st64(%p, 56, %rr)
-ret(%nh)
+%s16 = shl i64 %cap, 4
+%s8 = shl i64 %cap, 3
+%sby = add i64 %s16, %s8
+%le = icmp ule i64 %cap, 256
+br %le, comb, sep
+comb:
+%tot = add i64 %sby, 48
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, %tot
+br %ok, cb_fast, cb_slow
+cb_fast:
+%cp = addr @rt.slab_cur
+%t0 = load ptr, %cp
+%nt = call @rt.ptr_off(%t0, %tot)
+%nr = sub i64 %rem, %tot
+store ptr %nt, %cp
+store i64 %nr, %rp
+jmp cb_init(%t0)
+cb_slow:
+%t1 = call @rt.alloc(%tot)
+jmp cb_init(%t1)
+cb_init(%tbl : ptr):
+%sl = call @rt.ptr_off(%tbl, 48)
+call @rt.st64(%tbl, 0, %cap)
+call @rt.st64(%tbl, 8, 0)
+call @rt.st64(%tbl, 16, 0)
+call @rt.st64(%tbl, 24, 0)
+call @rt.stptr(%tbl, 32, %sl)
+%is8 = icmp eq i64 %cap, 8
+br %is8, z8, zgen
+z8:
+call @rt.st64(%sl, 0, 0)
+call @rt.st64(%sl, 24, 0)
+call @rt.st64(%sl, 48, 0)
+call @rt.st64(%sl, 72, 0)
+call @rt.st64(%sl, 96, 0)
+call @rt.st64(%sl, 120, 0)
+call @rt.st64(%sl, 144, 0)
+call @rt.st64(%sl, 168, 0)
+ret(%tbl)
+zgen:
+call @rt.fill_bytes(%sl, 0, %sby)
+ret(%tbl)
+sep:
+%tb2 = call @rt.alloc(48)
+%sl2 = call @rt.alloc(%sby)
+call @rt.fill_bytes(%sl2, 0, %sby)
+call @rt.st64(%tb2, 0, %cap)
+call @rt.st64(%tb2, 8, 0)
+call @rt.st64(%tb2, 16, 0)
+call @rt.st64(%tb2, 24, 0)
+call @rt.stptr(%tb2, 32, %sl2)
+ret(%tb2)
 }
 """
 }
 
-def rt_core_chunk_29() → String {
+def rt_core_chunk_29_1() → String {
   """
-fn @rt.map_node_bal(%k : i64, %v : i64, %l : i64, %r : i64) -> (i64) {
+fn @rt.map_tbl_put(%tbl : ptr, %kh : i64, %k : i64, %v : i64, %exact : i1) -> (i1, i64, i64) {
 e:
-%hl = call @rt.avl_h(%l)
-%hr = call @rt.avl_h(%r)
-%hr1 = add i64 %hr, 1
-%lh = icmp sgt i64 %hl, %hr1
-br %lh, left_heavy, chk_right
-left_heavy:
-%lp = call @rt.i64_to_ptr(%l)
-%lk = call @rt.ld64(%lp, 32)
-%lv = call @rt.ld64(%lp, 40)
-%ll = call @rt.ld64(%lp, 48)
-%lr = call @rt.ld64(%lp, 56)
-%hll = call @rt.avl_h(%ll)
-%hlr = call @rt.avl_h(%lr)
-%ll_ok = icmp sge i64 %hll, %hlr
-br %ll_ok, rot_ll, rot_lr
-rot_ll:
-%nr1 = call @rt.map_node_mk(%k, %v, %lr, %r)
-%res1 = call @rt.map_node_mk(%lk, %lv, %ll, %nr1)
-call @rt.release(%nr1)
-ret(%res1)
-rot_lr:
-%lrp = call @rt.i64_to_ptr(%lr)
-%lrk = call @rt.ld64(%lrp, 32)
-%lrv = call @rt.ld64(%lrp, 40)
-%lrl = call @rt.ld64(%lrp, 48)
-%lrr = call @rt.ld64(%lrp, 56)
-%nl2 = call @rt.map_node_mk(%lk, %lv, %ll, %lrl)
-%nr2 = call @rt.map_node_mk(%k, %v, %lrr, %r)
-%res2 = call @rt.map_node_mk(%lrk, %lrv, %nl2, %nr2)
-call @rt.release(%nl2)
-call @rt.release(%nr2)
-ret(%res2)
-chk_right:
-%hl1 = add i64 %hl, 1
-%rh = icmp sgt i64 %hr, %hl1
-br %rh, right_heavy, balanced
-right_heavy:
-%rp = call @rt.i64_to_ptr(%r)
-%rk = call @rt.ld64(%rp, 32)
-%rv = call @rt.ld64(%rp, 40)
-%rl = call @rt.ld64(%rp, 48)
-%rr = call @rt.ld64(%rp, 56)
-%hrr = call @rt.avl_h(%rr)
-%hrl = call @rt.avl_h(%rl)
-%rr_ok = icmp sge i64 %hrr, %hrl
-br %rr_ok, rot_rr, rot_rl
-rot_rr:
-%nl3 = call @rt.map_node_mk(%k, %v, %l, %rl)
-%res3 = call @rt.map_node_mk(%rk, %rv, %nl3, %rr)
-call @rt.release(%nl3)
-ret(%res3)
-rot_rl:
-%rlp = call @rt.i64_to_ptr(%rl)
-%rlk = call @rt.ld64(%rlp, 32)
-%rlv = call @rt.ld64(%rlp, 40)
-%rll = call @rt.ld64(%rlp, 48)
-%rlr = call @rt.ld64(%rlp, 56)
-%nl4 = call @rt.map_node_mk(%k, %v, %l, %rll)
-%nr4 = call @rt.map_node_mk(%rk, %rv, %rlr, %rr)
-%res4 = call @rt.map_node_mk(%rlk, %rlv, %nl4, %nr4)
-call @rt.release(%nl4)
-call @rt.release(%nr4)
-ret(%res4)
-balanced:
-%res0 = call @rt.map_node_mk(%k, %v, %l, %r)
-ret(%res0)
-}
-fn @rt.map_node_ins(%n : i64, %k : i64, %v : i64) -> (i64) {
-e:
-%z = icmp eq i64 %n, 0
-br %z, mk_leaf, step
-mk_leaf:
-%lf = call @rt.map_node_mk(%k, %v, 0, 0)
-ret(%lf)
-step:
-%p = call @rt.i64_to_ptr(%n)
-%nk = call @rt.ld64(%p, 32)
-%nv = call @rt.ld64(%p, 40)
-%nl = call @rt.ld64(%p, 48)
-%nr = call @rt.ld64(%p, 56)
-%c = call @rt.cmp(%k, %nk)
-%eq = icmp eq i64 %c, 0
-br %eq, replace, chk_lt
-replace:
-%rep = call @rt.map_node_mk(%k, %v, %nl, %nr)
-ret(%rep)
-chk_lt:
-%lt = icmp slt i64 %c, 0
-br %lt, go_l, go_r
-go_l:
-%nnl = call @rt.map_node_ins(%nl, %k, %v)
-%res1 = call @rt.map_node_bal(%nk, %nv, %nnl, %nr)
-call @rt.release(%nnl)
-ret(%res1)
-go_r:
-%nnr = call @rt.map_node_ins(%nr, %k, %v)
-%res2 = call @rt.map_node_bal(%nk, %nv, %nl, %nnr)
-call @rt.release(%nnr)
-ret(%res2)
-}
-fn @rt.map_node_rm_min(%n : i64) -> (i64, i64, i64) {
-e:
-%p = call @rt.i64_to_ptr(%n)
-%nk = call @rt.ld64(%p, 32)
-%nv = call @rt.ld64(%p, 40)
-%nl = call @rt.ld64(%p, 48)
-%nr = call @rt.ld64(%p, 56)
-%z = icmp eq i64 %nl, 0
-br %z, found, go_l
+%cap0 = call @rt.ld64(%tbl, 0)
+%used0 = call @rt.ld64(%tbl, 8)
+%c1 = lshr i64 %cap0, 1
+%c3 = lshr i64 %cap0, 3
+%lim = add i64 %c1, %c3
+%full = icmp uge i64 %used0, %lim
+br %full, grow, probe(%cap0)
+grow:
+%cnt0 = call @rt.ld64(%tbl, 16)
+%cnt4 = shl i64 %cnt0, 2
+%dbl = icmp uge i64 %cnt4, %cap0
+%c2 = shl i64 %cap0, 1
+%ncap = select i1 %dbl, i64 %c2, %cap0
+%ns16 = shl i64 %ncap, 4
+%ns8 = shl i64 %ncap, 3
+%nby = add i64 %ns16, %ns8
+%nsl = call @rt.alloc(%nby)
+call @rt.fill_bytes(%nsl, 0, %nby)
+%osl = call @rt.ldptr(%tbl, 32)
+%nmsk = sub i64 %ncap, 1
+jmp reh_lp(0)
+reh_lp(%ri : i64):
+%rd = icmp uge i64 %ri, %cap0
+br %rd, reh_fin, reh_st
+reh_st:
+%ro16 = shl i64 %ri, 4
+%ro8 = shl i64 %ri, 3
+%ro = add i64 %ro16, %ro8
+%rsh = call @rt.ld64(%osl, %ro)
+%rlive = and i64 %rsh, 1
+%isl = icmp eq i64 %rlive, 1
+%ri1 = add i64 %ri, 1
+br %isl, reh_ins, reh_lp(%ri1)
+reh_ins:
+%rko = add i64 %ro, 8
+%rvo = add i64 %ro, 16
+%rsk = call @rt.ld64(%osl, %rko)
+%rsv = call @rt.ld64(%osl, %rvo)
+%p0 = and i64 %rsh, %nmsk
+jmp reh_pr(%p0)
+reh_pr(%pi : i64):
+%po16 = shl i64 %pi, 4
+%po8 = shl i64 %pi, 3
+%po = add i64 %po16, %po8
+%ph = call @rt.ld64(%nsl, %po)
+%pe = icmp eq i64 %ph, 0
+br %pe, reh_wr, reh_nxt
+reh_nxt:
+%pi1 = add i64 %pi, 1
+%pi2 = and i64 %pi1, %nmsk
+jmp reh_pr(%pi2)
+reh_wr:
+call @rt.st64(%nsl, %po, %rsh)
+%pko = add i64 %po, 8
+%pvo = add i64 %po, 16
+call @rt.st64(%nsl, %pko, %rsk)
+call @rt.st64(%nsl, %pvo, %rsv)
+jmp reh_lp(%ri1)
+reh_fin:
+call @rt.st64(%tbl, 0, %ncap)
+call @rt.st64(%tbl, 8, %cnt0)
+call @rt.stptr(%tbl, 32, %nsl)
+%os16 = shl i64 %cap0, 4
+%os8 = shl i64 %cap0, 3
+%oby = add i64 %os16, %os8
+%obig = icmp ugt i64 %oby, 65536
+br %obig, reh_fr, probe(%ncap)
+reh_fr:
+call @rt.free(%osl, %oby)
+jmp probe(%ncap)
+probe(%cap : i64):
+%sl = call @rt.ldptr(%tbl, 32)
+%msk = sub i64 %cap, 1
+%i0 = and i64 %kh, %msk
+jmp lp(%i0, -1)
+lp(%idx : i64, %ft : i64):
+%o16 = shl i64 %idx, 4
+%o8 = shl i64 %idx, 3
+%o = add i64 %o16, %o8
+%sh = call @rt.ld64(%sl, %o)
+%is_e = icmp eq i64 %sh, 0
+br %is_e, ins_new, chk_h
+chk_h:
+%heq = icmp eq i64 %sh, %kh
+br %heq, chk_k, chk_t
+chk_k:
+%ko = add i64 %o, 8
+%sk = call @rt.ld64(%sl, %ko)
+%ks = icmp eq i64 %sk, %k
+br %ks, found, chk_ex
+chk_ex:
+br %exact, step(%ft), chk_keq
+chk_keq:
+%keq = call @rt.key_eq_fast(%sk, %k)
+br %keq, found, step(%ft)
 found:
-%rr = call @rt.retain(%nr)
-ret(%nk, %nv, %rr)
-go_l:
-%mk, %mv, %nnl = call @rt.map_node_rm_min(%nl)
-%res = call @rt.map_node_bal(%nk, %nv, %nnl, %nr)
-call @rt.release(%nnl)
-ret(%mk, %mv, %res)
+%vo = add i64 %o, 16
+%ov = call @rt.ld64(%sl, %vo)
+call @rt.st64(%sl, %vo, %v)
+ret(true, %ov, %sk)
+chk_t:
+%ist = icmp eq i64 %sh, 2
+%noft = icmp slt i64 %ft, 0
+%sav = and i1 %ist, %noft
+%nft = select i1 %sav, i64 %idx, %ft
+jmp step(%nft)
+step(%sft : i64):
+%ni = add i64 %idx, 1
+%ni2 = and i64 %ni, %msk
+jmp lp(%ni2, %sft)
+ins_new:
+%use_t = icmp sge i64 %ft, 0
+%ti = select i1 %use_t, i64 %ft, %idx
+%to16 = shl i64 %ti, 4
+%to8 = shl i64 %ti, 3
+%to = add i64 %to16, %to8
+call @rt.st64(%sl, %to, %kh)
+%tko = add i64 %to, 8
+%tvo = add i64 %to, 16
+call @rt.st64(%sl, %tko, %k)
+call @rt.st64(%sl, %tvo, %v)
+%cc = call @rt.ld64(%tbl, 16)
+%cc1 = add i64 %cc, 1
+call @rt.st64(%tbl, 16, %cc1)
+br %use_t, ret_ins, inc_u
+inc_u:
+%uu = call @rt.ld64(%tbl, 8)
+%uu1 = add i64 %uu, 1
+call @rt.st64(%tbl, 8, %uu1)
+jmp ret_ins
+ret_ins:
+ret(false, 0, %k)
+}
+"""
+}
+
+def rt_core_chunk_29b() → String {
+  """
+fn @rt.map_tbl_del(%tbl : ptr, %kh : i64, %k : i64, %exact : i1) -> (i1, i64, i64) {
+e:
+%cap = call @rt.ld64(%tbl, 0)
+%sl = call @rt.ldptr(%tbl, 32)
+%msk = sub i64 %cap, 1
+%i0 = and i64 %kh, %msk
+jmp lp(%i0)
+lp(%idx : i64):
+%o16 = shl i64 %idx, 4
+%o8 = shl i64 %idx, 3
+%o = add i64 %o16, %o8
+%sh = call @rt.ld64(%sl, %o)
+%is_e = icmp eq i64 %sh, 0
+br %is_e, miss, chk_h
+miss:
+ret(false, 0, 0)
+chk_h:
+%heq = icmp eq i64 %sh, %kh
+br %heq, chk_k, nxt
+chk_k:
+%ko = add i64 %o, 8
+%sk = call @rt.ld64(%sl, %ko)
+%ks = icmp eq i64 %sk, %k
+br %ks, hit, chk_ex
+chk_ex:
+br %exact, nxt, chk_keq
+chk_keq:
+%keq = call @rt.key_eq_fast(%sk, %k)
+br %keq, hit, nxt
+hit:
+%vo = add i64 %o, 16
+%ov = call @rt.ld64(%sl, %vo)
+call @rt.st64(%sl, %o, 2)
+call @rt.st64(%sl, %ko, 0)
+call @rt.st64(%sl, %vo, 0)
+%cc = call @rt.ld64(%tbl, 16)
+%cc1 = sub i64 %cc, 1
+call @rt.st64(%tbl, 16, %cc1)
+ret(true, %ov, %sk)
+nxt:
+%ni = add i64 %idx, 1
+%ni2 = and i64 %ni, %msk
+jmp lp(%ni2)
+}
+"""
+}
+
+def rt_core_chunk_29b_1() → String {
+  """
+fn @rt.map_reroot(%m : i64) -> (ptr) {
+e:
+%mp = call @rt.i64_to_ptr(%m)
+%n0 = call @rt.ld64(%mp, 24)
+%isl = icmp eq i64 %n0, 0
+br %isl, ret_live, cnt_lp(%m, 0)
+ret_live:
+%tl = call @rt.ld64(%mp, 32)
+%tlp = call @rt.i64_to_ptr(%tl)
+ret(%tlp)
+cnt_lp(%cur : i64, %dep : i64):
+%cp = call @rt.i64_to_ptr(%cur)
+%nx = call @rt.ld64(%cp, 24)
+%ez = icmp eq i64 %nx, 0
+br %ez, got_root(%cp, %dep), cnt_nxt
+cnt_nxt:
+%d1 = add i64 %dep, 1
+jmp cnt_lp(%nx, %d1)
+got_root(%rp : ptr, %depth : i64):
+%tbi = call @rt.ld64(%rp, 32)
+%tbl = call @rt.i64_to_ptr(%tbi)
+%stk0 = alloca [64 * i64]
+%sby = shl i64 %depth, 3
+%use_h = icmp ugt i64 %depth, 64
+br %use_h, alloc_s, fill_s(%stk0)
+alloc_s:
+%stk1 = call @rt.alloc(%sby)
+jmp fill_s(%stk1)
+fill_s(%stk : ptr):
+jmp flp(%m, 0)
+flp(%fc : i64, %fi : i64):
+%fd = icmp uge i64 %fi, %depth
+br %fd, decide, fst
+fst:
+%fo = shl i64 %fi, 3
+call @rt.st64(%stk, %fo, %fc)
+%fcp = call @rt.i64_to_ptr(%fc)
+%fnx = call @rt.ld64(%fcp, 24)
+%fi1 = add i64 %fi, 1
+jmp flp(%fnx, %fi1)
+decide:
+%cap = call @rt.ld64(%tbl, 0)
+%rops = call @rt.ld64(%tbl, 24)
+%nrops = add i64 %rops, %depth
+%cap2 = shl i64 %cap, 1
+%c1 = icmp ugt i64 %nrops, %cap2
+%c2 = icmp ugt i64 %depth, %cap
+%flp = addr @rt.fl
+%re = load i64, %flp
+%c3 = icmp ne i64 %re, 0
+%dc0 = or i1 %c1, %c2
+%do_cl = or i1 %dc0, %c3
+br %do_cl, clone_path, mut_path
+clone_path:
+%tbl2 = call @rt.map_tbl_new(%cap)
+%cu = call @rt.ld64(%tbl, 8)
+%cc = call @rt.ld64(%tbl, 16)
+call @rt.st64(%tbl2, 8, %cu)
+call @rt.st64(%tbl2, 16, %cc)
+%osl = call @rt.ldptr(%tbl, 32)
+%nsl = call @rt.ldptr(%tbl2, 32)
+%sb16 = shl i64 %cap, 4
+%sb8 = shl i64 %cap, 3
+%slb = add i64 %sb16, %sb8
+call @rt.copy_bytes(%nsl, %osl, %slb)
+jmp cl_lp(%depth)
+cl_lp(%ci : i64):
+%cz = icmp eq i64 %ci, 0
+br %cz, cl_done, cl_st
+cl_st:
+%ci1 = sub i64 %ci, 1
+%co = shl i64 %ci1, 3
+%ch = call @rt.ld64(%stk, %co)
+%chp = call @rt.i64_to_ptr(%ch)
+%cdk = call @rt.ld64(%chp, 32)
+%cdv = call @rt.ld64(%chp, 40)
+%cfl = call @rt.ld64(%chp, 48)
+%cdh = call @rt.ld64(%chp, 56)
+%cp_f = icmp eq i64 %cfl, 1
+br %cp_f, cl_put, cl_del
+cl_put:
+%ig1, %iv1, %igk1 = call @rt.map_tbl_put(%tbl2, %cdh, %cdk, %cdv, true)
+jmp cl_lp(%ci1)
+cl_del:
+%ig2, %iv2, %igk2 = call @rt.map_tbl_del(%tbl2, %cdh, %cdk, true)
+jmp cl_lp(%ci1)
+cl_done:
+call @rt.st64(%mp, 24, 0)
+%t2i = call @rt.ptr_to_i64(%tbl2)
+call @rt.st64(%mp, 32, %t2i)
+jmp fin_ret(%tbl2)
+mut_path:
+call @rt.st64(%tbl, 24, %nrops)
+jmp mp_lp(%depth)
+mp_lp(%mi : i64):
+%mz = icmp eq i64 %mi, 0
+br %mz, fin_ret(%tbl), mp_st
+mp_st:
+%mi1 = sub i64 %mi, 1
+%mo = shl i64 %mi1, 3
+%mh = call @rt.ld64(%stk, %mo)
+%mhp = call @rt.i64_to_ptr(%mh)
+%mp2 = call @rt.ld64(%mhp, 24)
+%mpp = call @rt.i64_to_ptr(%mp2)
+%mdk = call @rt.ld64(%mhp, 32)
+%mdv = call @rt.ld64(%mhp, 40)
+%mfl = call @rt.ld64(%mhp, 48)
+%mdh = call @rt.ld64(%mhp, 56)
+%mp_f = icmp eq i64 %mfl, 1
+br %mp_f, mp_put, mp_del
+mp_put:
+%had1, %cv1, %igk3 = call @rt.map_tbl_put(%tbl, %mdh, %mdk, %mdv, true)
+jmp mp_flip(%had1, %cv1)
+mp_del:
+%had2, %cv2, %igk4 = call @rt.map_tbl_del(%tbl, %mdh, %mdk, true)
+jmp mp_flip(%had2, %cv2)
+mp_flip(%had : i1, %cv : i64):
+%hfl = select i1 %had, i64 1, 0
+call @rt.st64(%mpp, 24, %mh)
+call @rt.st64(%mpp, 32, %mdk)
+call @rt.st64(%mpp, 40, %cv)
+call @rt.st64(%mpp, 48, %hfl)
+call @rt.st64(%mpp, 56, %mdh)
+call @rt.st64(%mhp, 24, 0)
+call @rt.st64(%mhp, 32, %tbi)
+jmp mp_lp(%mi1)
+fin_ret(%rtbl : ptr):
+br %use_h, fr_stk, ret_t
+fr_stk:
+call @rt.free(%stk, %sby)
+jmp ret_t
+ret_t:
+""" ++
+  """
+ret(%rtbl)
+}
+"""
+}
+
+def rt_core_chunk_29b_2() → String {
+  """
+fn @rt.map_extract(%m : i64) -> (ptr, ptr, i64) {
+e:
+%mp = call @rt.i64_to_ptr(%m)
+%n = call @rt.ld64(%mp, 16)
+%z = icmp eq i64 %n, 0
+br %z, ret_z, go
+ret_z:
+ret(null, null, 0)
+go:
+%nx = call @rt.ld64(%mp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live, chk_re
+live:
+%ti = call @rt.ld64(%mp, 32)
+%t0 = call @rt.i64_to_ptr(%ti)
+jmp ext(%t0, false)
+chk_re:
+%flp = addr @rt.fl
+%re = load i64, %flp
+%is_re = icmp ne i64 %re, 0
+br %is_re, ro_cnt(%m, 0), rr
+rr:
+%t1 = call @rt.map_reroot(%m)
+jmp ext(%t1, false)
+ro_cnt(%cur : i64, %dep : i64):
+%cp = call @rt.i64_to_ptr(%cur)
+%cnx = call @rt.ld64(%cp, 24)
+%cez = icmp eq i64 %cnx, 0
+br %cez, ro_root(%cp, %dep), ro_nxt
+ro_nxt:
+%d1 = add i64 %dep, 1
+jmp ro_cnt(%cnx, %d1)
+ro_root(%rp : ptr, %depth : i64):
+%rtbi = call @rt.ld64(%rp, 32)
+%rtbl = call @rt.i64_to_ptr(%rtbi)
+%stk0 = alloca [64 * i64]
+%sby = shl i64 %depth, 3
+%use_h = icmp ugt i64 %depth, 64
+br %use_h, ro_as, ro_fs(%stk0)
+ro_as:
+%stk1 = call @rt.alloc(%sby)
+jmp ro_fs(%stk1)
+ro_fs(%stk : ptr):
+jmp ro_flp(%m, 0)
+ro_flp(%fc : i64, %fi : i64):
+%fd = icmp uge i64 %fi, %depth
+br %fd, ro_cl, ro_fst
+ro_fst:
+%fo = shl i64 %fi, 3
+call @rt.st64(%stk, %fo, %fc)
+%fcp = call @rt.i64_to_ptr(%fc)
+%fnx = call @rt.ld64(%fcp, 24)
+%fi1 = add i64 %fi, 1
+jmp ro_flp(%fnx, %fi1)
+ro_cl:
+%rcap = call @rt.ld64(%rtbl, 0)
+%tbl2 = call @rt.map_tbl_new(%rcap)
+%rcu = call @rt.ld64(%rtbl, 8)
+%rcc = call @rt.ld64(%rtbl, 16)
+call @rt.st64(%tbl2, 8, %rcu)
+call @rt.st64(%tbl2, 16, %rcc)
+%osl = call @rt.ldptr(%rtbl, 32)
+%nsl = call @rt.ldptr(%tbl2, 32)
+%sb16 = shl i64 %rcap, 4
+%sb8 = shl i64 %rcap, 3
+%slb = add i64 %sb16, %sb8
+call @rt.copy_bytes(%nsl, %osl, %slb)
+jmp ro_lp(%depth)
+ro_lp(%ci : i64):
+%cz = icmp eq i64 %ci, 0
+br %cz, ro_done, ro_st
+ro_st:
+%ci1 = sub i64 %ci, 1
+%co = shl i64 %ci1, 3
+%ch = call @rt.ld64(%stk, %co)
+%chp = call @rt.i64_to_ptr(%ch)
+%cdk = call @rt.ld64(%chp, 32)
+%cdv = call @rt.ld64(%chp, 40)
+%cfl = call @rt.ld64(%chp, 48)
+%cdh = call @rt.ld64(%chp, 56)
+%cp_f = icmp eq i64 %cfl, 1
+br %cp_f, ro_put, ro_del
+ro_put:
+%ig1, %iv1, %igk1 = call @rt.map_tbl_put(%tbl2, %cdh, %cdk, %cdv, true)
+jmp ro_lp(%ci1)
+ro_del:
+%ig2, %iv2, %igk2 = call @rt.map_tbl_del(%tbl2, %cdh, %cdk, true)
+jmp ro_lp(%ci1)
+ro_done:
+br %use_h, ro_fr, ext(%tbl2, true)
+ro_fr:
+call @rt.free(%stk, %sby)
+jmp ext(%tbl2, true)
+ext(%tbl : ptr, %tmp : i1):
+%cap = call @rt.ld64(%tbl, 0)
+%sl = call @rt.ldptr(%tbl, 32)
+%by = shl i64 %n, 3
+%kout = call @rt.alloc(%by)
+%vout = call @rt.alloc(%by)
+jmp lp(0, 0)
+lp(%i : i64, %o : i64):
+%d = icmp uge i64 %i, %cap
+br %d, fin, step
+step:
+%so16 = shl i64 %i, 4
+%so8 = shl i64 %i, 3
+%so = add i64 %so16, %so8
+%sh = call @rt.ld64(%sl, %so)
+%lv = and i64 %sh, 1
+%ok = icmp eq i64 %lv, 1
+%i1 = add i64 %i, 1
+br %ok, emit, lp(%i1, %o)
+emit:
+%ko = add i64 %so, 8
+%vo = add i64 %so, 16
+%sk = call @rt.ld64(%sl, %ko)
+%sv = call @rt.ld64(%sl, %vo)
+%oo = shl i64 %o, 3
+call @rt.st64(%kout, %oo, %sk)
+call @rt.st64(%vout, %oo, %sv)
+%o1 = add i64 %o, 1
+jmp lp(%i1, %o1)
+fin:
+br %tmp, chk_ft, ret_out
+chk_ft:
+%tb16 = shl i64 %cap, 4
+%tb8 = shl i64 %cap, 3
+%tby = add i64 %tb16, %tb8
+%tbig = icmp ugt i64 %tby, 65536
+br %tbig, fr_tsl, ret_out
+fr_tsl:
+call @rt.free(%sl, %tby)
+jmp ret_out
+ret_out:
+ret(%kout, %vout, %o)
 }
 """
 }
 
 def rt_core_chunk_30() → String {
   """
-fn @rt.map_node_rm(%n : i64, %k : i64) -> (i1, i64) {
+fn @rt.map_find_node(%m : i64, %k : i64) -> (i1, i64) {
 e:
+%mp = call @rt.i64_to_ptr(%m)
+%n = call @rt.ld64(%mp, 16)
 %z = icmp eq i64 %n, 0
-br %z, miss, step
+br %z, miss, get_kh
 miss:
-ret(false, %n)
-step:
-%p = call @rt.i64_to_ptr(%n)
-%nk = call @rt.ld64(%p, 32)
-%nv = call @rt.ld64(%p, 40)
-%nl = call @rt.ld64(%p, 48)
-%nr = call @rt.ld64(%p, 56)
-%c = call @rt.cmp(%k, %nk)
-%lt = icmp slt i64 %c, 0
-br %lt, go_l, chk_gt
-go_l:
-%rm1, %nnl = call @rt.map_node_rm(%nl, %k)
-br %rm1, bal_l, miss
-bal_l:
-%res1 = call @rt.map_node_bal(%nk, %nv, %nnl, %nr)
-call @rt.release(%nnl)
-ret(true, %res1)
-chk_gt:
-%gt = icmp sgt i64 %c, 0
-br %gt, go_r, hit
-go_r:
-%rm2, %nnr = call @rt.map_node_rm(%nr, %k)
-br %rm2, bal_r, miss
-bal_r:
-%res2 = call @rt.map_node_bal(%nk, %nv, %nl, %nnr)
-call @rt.release(%nnr)
-ret(true, %res2)
+ret(false, 0)
+get_kh:
+%kl = and i64 %k, 15
+%knz = icmp ne i64 %k, 0
+%klz = icmp eq i64 %kl, 0
+%kish = and i1 %klz, %knz
+br %kish, kh_hp, kh_im
+kh_im:
+%x0 = xor i64 %k, 0x9E3779B97F4A7C15
+%x1 = lshr i64 %x0, 30
+%x2 = xor i64 %x0, %x1
+%x3 = mul i64 %x2, 0xBF58476D1CE4E5B9
+%x4 = lshr i64 %x3, 27
+%x5 = xor i64 %x3, %x4
+%khi = or i64 %x5, 1
+jmp walk(%m, 0, %khi)
+kh_hp:
+%kp = call @rt.i64_to_ptr(%k)
+%kw1 = call @rt.ld64(%kp, 8)
+%kt = and i64 %kw1, 255
+%kis2 = icmp eq i64 %kt, 2
+br %kis2, kh_s, kh_g
+kh_s:
+%ch = call @rt.ld64(%kp, 24)
+%hc = icmp ne i64 %ch, 0
+br %hc, walk(%m, 0, %ch), kh_sc
+kh_sc:
+%sl = call @rt.ld64(%kp, 16)
+%sd = call @rt.ptr_off(%kp, 32)
+%sh = call @rt.hash_bytes(%sd, %sl)
+%krc = load i64, %kp
+%kmut = icmp sgt i64 %krc, 0
+br %kmut, kh_st, walk(%m, 0, %sh)
+kh_st:
+call @rt.st64(%kp, 24, %sh)
+jmp walk(%m, 0, %sh)
+kh_g:
+%gh = call @rt.val_hash(%k)
+jmp walk(%m, 0, %gh)
+walk(%cur : i64, %st : i64, %kh : i64):
+%cp = call @rt.i64_to_ptr(%cur)
+%nx = call @rt.ld64(%cp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live_p, diff_p
+live_p:
+%ti = call @rt.ld64(%cp, 32)
+%tbl0 = call @rt.i64_to_ptr(%ti)
+jmp probe(%tbl0)
+diff_p:
+%deep = icmp uge i64 %st, 8
+br %deep, do_rr, chk_d
+do_rr:
+%tbl1 = call @rt.map_reroot(%m)
+jmp probe(%tbl1)
+chk_d:
+%dh = call @rt.ld64(%cp, 56)
+%heq = icmp eq i64 %dh, %kh
+%st1 = add i64 %st, 1
+br %heq, chk_dk, walk(%nx, %st1, %kh)
+chk_dk:
+%dk = call @rt.ld64(%cp, 32)
+%ks = icmp eq i64 %dk, %k
+br %ks, diff_hit, chk_dke
+chk_dke:
+%keq = call @rt.key_eq_fast(%dk, %k)
+br %keq, diff_hit, walk(%nx, %st1, %kh)
+diff_hit:
+%dfl = call @rt.ld64(%cp, 48)
+%pres = icmp eq i64 %dfl, 1
+br %pres, diff_val, miss
+diff_val:
+%dv = call @rt.ld64(%cp, 40)
+ret(true, %dv)
+probe(%tbl : ptr):
+%cap = call @rt.ld64(%tbl, 0)
+%slp = call @rt.ldptr(%tbl, 32)
+%msk = sub i64 %cap, 1
+%i0 = and i64 %kh, %msk
+jmp plp(%i0)
+plp(%idx : i64):
+%po16 = shl i64 %idx, 4
+%po8 = shl i64 %idx, 3
+%po = add i64 %po16, %po8
+%psh = call @rt.ld64(%slp, %po)
+%pe = icmp eq i64 %psh, 0
+br %pe, miss, pchk
+pchk:
+%phe = icmp eq i64 %psh, %kh
+br %phe, pck, pnxt
+pck:
+%pko = add i64 %po, 8
+%psk = call @rt.ld64(%slp, %pko)
+%pks = icmp eq i64 %psk, %k
+br %pks, hit, pcke
+pcke:
+%pke = call @rt.key_eq_fast(%psk, %k)
+br %pke, hit, pnxt
 hit:
-%lz = icmp eq i64 %nl, 0
-br %lz, ret_r, chk_rz
-ret_r:
-%rr = call @rt.retain(%nr)
-ret(true, %rr)
-chk_rz:
-%rz = icmp eq i64 %nr, 0
-br %rz, ret_l, both
-ret_l:
-%rl = call @rt.retain(%nl)
-ret(true, %rl)
-both:
-%mk, %mv, %nnr3 = call @rt.map_node_rm_min(%nr)
-%res3 = call @rt.map_node_bal(%mk, %mv, %nl, %nnr3)
-call @rt.release(%nnr3)
-ret(true, %res3)
+%pvo = add i64 %po, 16
+%pv = call @rt.ld64(%slp, %pvo)
+ret(true, %pv)
+pnxt:
+%ni = add i64 %idx, 1
+%ni2 = and i64 %ni, %msk
+jmp plp(%ni2)
 }
 fn @rt.map_contains(%m : i64, %k : i64) -> (i64) {
 e:
-%r0 = call @rt.avl_root(%m)
-jmp lp(%r0)
-lp(%cur : i64):
-%z = icmp eq i64 %cur, 0
-br %z, no, step
-step:
-%p = call @rt.i64_to_ptr(%cur)
-%ck = call @rt.ld64(%p, 32)
-%c = call @rt.cmp(%k, %ck)
-%eq = icmp eq i64 %c, 0
-br %eq, yes, go
-go:
-%lt = icmp slt i64 %c, 0
-%off = select i1 %lt, i64 48, 56
-%nxt = call @rt.ld64(%p, %off)
-jmp lp(%nxt)
-yes:
-ret(4)
-no:
-ret(2)
+%fnd, %v = call @rt.map_find_node(%m, %k)
+%r = select i1 %fnd, i64 4, 2
+ret(%r)
 }
 fn @rt.map_lookup(%m : i64, %k : i64) -> (i64) {
 e:
-%r0 = call @rt.avl_root(%m)
-jmp lp(%r0)
-lp(%cur : i64):
-%z = icmp eq i64 %cur, 0
-br %z, miss, step
-step:
-%p = call @rt.i64_to_ptr(%cur)
-%ck = call @rt.ld64(%p, 32)
-%c = call @rt.cmp(%k, %ck)
-%eq = icmp eq i64 %c, 0
-br %eq, hit, go
+%fnd, %v = call @rt.map_find_node(%m, %k)
+br %fnd, hit, miss
 hit:
-%v = call @rt.ld64(%p, 40)
-%s = call @rt.mk_some(%v)
-ret(%s)
-go:
-%lt = icmp slt i64 %c, 0
-%off = select i1 %lt, i64 48, 56
-%nxt = call @rt.ld64(%p, %off)
-jmp lp(%nxt)
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, 48
+br %ok, h_fast, h_slow
+h_fast:
+%cp = addr @rt.slab_cur
+%p = load ptr, %cp
+%np = call @rt.ptr_off(%p, 48)
+%nr = sub i64 %rem, 48
+store ptr %np, %cp
+store i64 %nr, %rp
+store i64 1, %p
+call @rt.st64(%p, 8, 10246)
+call @rt.st64(%p, 16, 1)
+call @rt.st64(%p, 24, 24)
+call @rt.st64(%p, 32, %v)
+%h0 = call @rt.ptr_to_i64(%p)
+ret(%h0)
+h_slow:
+%sm = call @rt.mk_some(%v)
+ret(%sm)
 miss:
-%e = call @rt.mk_none()
-ret(%e)
+%gp = addr @rt.g_none
+%g = load i64, %gp
+%has = icmp ne i64 %g, 0
+br %has, m_fast, m_slow
+m_fast:
+ret(%g)
+m_slow:
+%no = call @rt.mk_none()
+ret(%no)
 }
+"""
+}
+
+def rt_core_chunk_30b() → String {
+  """
 fn @rt.map_insert(%m : i64, %k : i64, %v : i64) -> (i64) {
 e:
-%r0 = call @rt.avl_root(%m)
-%nr = call @rt.map_node_ins(%r0, %k, %v)
-ret(%nr)
+%mp = call @rt.i64_to_ptr(%m)
+%n = call @rt.ld64(%mp, 16)
+%kl = and i64 %k, 15
+%knz = icmp ne i64 %k, 0
+%klz = icmp eq i64 %kl, 0
+%kish = and i1 %klz, %knz
+br %kish, kh_hp, kh_im
+kh_im:
+%x0 = xor i64 %k, 0x9E3779B97F4A7C15
+%x1 = lshr i64 %x0, 30
+%x2 = xor i64 %x0, %x1
+%x3 = mul i64 %x2, 0xBF58476D1CE4E5B9
+%x4 = lshr i64 %x3, 27
+%x5 = xor i64 %x3, %x4
+%khi = or i64 %x5, 1
+jmp got_kh(%khi)
+kh_hp:
+%kp = call @rt.i64_to_ptr(%k)
+%kw1 = call @rt.ld64(%kp, 8)
+%kt = and i64 %kw1, 255
+%kis2 = icmp eq i64 %kt, 2
+br %kis2, kh_s, kh_g
+kh_s:
+%ch = call @rt.ld64(%kp, 24)
+%hc = icmp ne i64 %ch, 0
+br %hc, got_kh(%ch), kh_sc
+kh_sc:
+%sl = call @rt.ld64(%kp, 16)
+%sd = call @rt.ptr_off(%kp, 32)
+%sh = call @rt.hash_bytes(%sd, %sl)
+%krc = load i64, %kp
+%kmut = icmp sgt i64 %krc, 0
+br %kmut, kh_st, got_kh(%sh)
+kh_st:
+call @rt.st64(%kp, 24, %sh)
+jmp got_kh(%sh)
+kh_g:
+%gh = call @rt.val_hash(%k)
+jmp got_kh(%gh)
+got_kh(%kh : i64):
+%ez = icmp eq i64 %n, 0
+br %ez, mk_first, non_emp
+mk_first:
+%ftbl = call @rt.map_tbl_new(8)
+%fsl = call @rt.ldptr(%ftbl, 32)
+%fidx = and i64 %kh, 7
+%fo16 = shl i64 %fidx, 4
+%fo8 = shl i64 %fidx, 3
+%fo = add i64 %fo16, %fo8
+call @rt.st64(%fsl, %fo, %kh)
+%fko = add i64 %fo, 8
+%fvo = add i64 %fo, 16
+call @rt.st64(%fsl, %fko, %k)
+call @rt.st64(%fsl, %fvo, %v)
+call @rt.st64(%ftbl, 8, 1)
+call @rt.st64(%ftbl, 16, 1)
+%fp, %fh = call @rt.cell_new(8, 64, 1, 0)
+%fti = call @rt.ptr_to_i64(%ftbl)
+call @rt.st64(%fp, 32, %fti)
+ret(%fh)
+non_emp:
+%nx = call @rt.ld64(%mp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live, rr
+live:
+%ti0 = call @rt.ld64(%mp, 32)
+%tbl0 = call @rt.i64_to_ptr(%ti0)
+jmp do_put(%tbl0)
+rr:
+%tbl1 = call @rt.map_reroot(%m)
+jmp do_put(%tbl1)
+do_put(%tbl : ptr):
+%had, %ov, %dsk = call @rt.map_tbl_put(%tbl, %kh, %k, %v, false)
+br %had, chk_sv, alloc_new
+chk_sv:
+%sv_eq = icmp eq i64 %ov, %v
+br %sv_eq, ret_same, alloc_h(%n, 1, %ov)
+ret_same:
+ret(%m)
+alloc_new:
+%n1 = add i64 %n, 1
+jmp alloc_h(%n1, 0, 0)
+alloc_h(%nlen : i64, %dfl : i64, %dov : i64):
+%rp = addr @rt.slab_rem
+%rem = load i64, %rp
+%ok = icmp uge i64 %rem, 64
+br %ok, afast, aslow
+afast:
+%cp = addr @rt.slab_cur
+%np0 = load ptr, %cp
+%nxp = call @rt.ptr_off(%np0, 64)
+%nrm = sub i64 %rem, 64
+store ptr %nxp, %cp
+store i64 %nrm, %rp
+store i64 1, %np0
+call @rt.st64(%np0, 8, 16392)
+call @rt.st64(%np0, 16, %nlen)
+call @rt.st64(%np0, 24, 0)
+%nh0 = call @rt.ptr_to_i64(%np0)
+jmp afin(%np0, %nh0)
+aslow:
+%np1, %nh1 = call @rt.cell_new(8, 64, %nlen, 0)
+jmp afin(%np1, %nh1)
+afin(%np : ptr, %nh : i64):
+%tbi = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%np, 32, %tbi)
+call @rt.st64(%mp, 24, %nh)
+call @rt.st64(%mp, 32, %dsk)
+call @rt.st64(%mp, 40, %dov)
+call @rt.st64(%mp, 48, %dfl)
+call @rt.st64(%mp, 56, %kh)
+ret(%nh)
 }
+"""
+}
+
+def rt_core_chunk_30b_1() → String {
+  """
 fn @rt.map_remove(%m : i64, %k : i64) -> (i64) {
 e:
-%r0 = call @rt.avl_root(%m)
-%rem, %nr = call @rt.map_node_rm(%r0, %k)
-br %rem, chk_z, ret_old
-chk_z:
-%z = icmp eq i64 %nr, 0
-br %z, ret_e, ret_new
-ret_e:
+%mp = call @rt.i64_to_ptr(%m)
+%n = call @rt.ld64(%mp, 16)
+%z = icmp eq i64 %n, 0
+br %z, ret_same, chk1
+ret_same:
+ret(%m)
+chk1:
+%is1 = icmp eq i64 %n, 1
+br %is1, rm1, rm_gen
+rm1:
+%fnd1, %ig1 = call @rt.map_find_node(%m, %k)
+br %fnd1, ret_emp, ret_same
+ret_emp:
 %eh = call @rt.map_empty()
 ret(%eh)
-ret_new:
-ret(%nr)
-ret_old:
-%rm = call @rt.retain(%m)
-ret(%rm)
+rm_gen:
+%kh = call @rt.val_hash(%k)
+%nx = call @rt.ld64(%mp, 24)
+%isl = icmp eq i64 %nx, 0
+br %isl, live, rr
+live:
+%ti0 = call @rt.ld64(%mp, 32)
+%tbl0 = call @rt.i64_to_ptr(%ti0)
+jmp do_del(%tbl0)
+rr:
+%tbl1 = call @rt.map_reroot(%m)
+jmp do_del(%tbl1)
+do_del(%tbl : ptr):
+%had, %ov, %dsk = call @rt.map_tbl_del(%tbl, %kh, %k, false)
+br %had, mk_h, ret_same
+mk_h:
+%n1 = sub i64 %n, 1
+%np, %nh = call @rt.cell_new(8, 64, %n1, 0)
+%tbi = call @rt.ptr_to_i64(%tbl)
+call @rt.st64(%np, 32, %tbi)
+call @rt.st64(%mp, 24, %nh)
+call @rt.st64(%mp, 32, %dsk)
+call @rt.st64(%mp, 40, %ov)
+call @rt.st64(%mp, 48, 1)
+call @rt.st64(%mp, 56, %kh)
+ret(%nh)
 }
+"""
+}
+
+def rt_core_chunk_30c() → String {
+  """
 fn @rt.map_keys(%m : i64) -> (i64) {
 e:
-%stk = alloca [64 * i64]
-%r0 = call @rt.avl_root(%m)
-%z = icmp eq i64 %r0, 0
+%ka, %va, %n = call @rt.map_extract(%m)
+%z = icmp eq i64 %n, 0
 br %z, ret_e, go
 ret_e:
 %er = call @rt.list_empty()
 ret(%er)
 go:
-%n = call @rt.avl_sz(%r0)
+%by = shl i64 %n, 3
+call @rt.free(%va, %by)
+call @rt.sort_kv(%ka, null, %n)
 %l = call @rt.list_new(%n)
 %lp = call @rt.i64_to_ptr(%l)
 %ldp = call @rt.list_data(%lp)
-jmp push_l(%r0, 0, 0)
-push_l(%cur : i64, %top : i64, %idx : i64):
-%cz = icmp eq i64 %cur, 0
-br %cz, pop(%top, %idx), push_s
-push_s:
-%so = shl i64 %top, 3
-call @rt.st64(%stk, %so, %cur)
-%top1 = add i64 %top, 1
-%cp = call @rt.i64_to_ptr(%cur)
-%cl = call @rt.ld64(%cp, 48)
-jmp push_l(%cl, %top1, %idx)
-pop(%ptop : i64, %pidx : i64):
-%done = icmp eq i64 %ptop, 0
-br %done, fin, pop_s
-pop_s:
-%ntop = sub i64 %ptop, 1
-%po = shl i64 %ntop, 3
-%nd = call @rt.ld64(%stk, %po)
-%np = call @rt.i64_to_ptr(%nd)
-%nk = call @rt.ld64(%np, 32)
-%rnk = call @rt.retain(%nk)
-%do = shl i64 %pidx, 3
-call @rt.st64(%ldp, %do, %rnk)
-%pidx1 = add i64 %pidx, 1
-%nr = call @rt.ld64(%np, 56)
-jmp push_l(%nr, %ntop, %pidx1)
-fin:
+call @rt.copy_bytes(%ldp, %ka, %by)
+call @rt.free(%ka, %by)
 ret(%l)
+}
+fn @rt.map_entries(%m : i64) -> (i64) {
+e:
+%ka, %va, %n = call @rt.map_extract(%m)
+%z = icmp eq i64 %n, 0
+br %z, ret_e, go
+ret_e:
+%er = call @rt.list_empty()
+ret(%er)
+go:
+call @rt.sort_kv(%ka, %va, %n)
+%l = call @rt.list_new(%n)
+%lp = call @rt.i64_to_ptr(%l)
+%ldp = call @rt.list_data(%lp)
+jmp lp(0)
+lp(%i : i64):
+%d = icmp uge i64 %i, %n
+br %d, fin, step
+step:
+%o = shl i64 %i, 3
+%nk = call @rt.ld64(%ka, %o)
+%nv = call @rt.ld64(%va, %o)
+%t = call @rt.tuple_new(2)
+call @rt.tuple_init_set(%t, 0, %nk)
+call @rt.tuple_init_set(%t, 1, %nv)
+call @rt.st64(%ldp, %o, %t)
+%i1 = add i64 %i, 1
+jmp lp(%i1)
+fin:
+%by = shl i64 %n, 3
+call @rt.free(%ka, %by)
+call @rt.free(%va, %by)
+ret(%l)
+}
+fn @rt.map_cmp(%a : i64, %b : i64) -> (i64) {
+e:
+%eq0 = icmp eq i64 %a, %b
+br %eq0, rz, go
+rz:
+ret(0)
+go:
+%ka, %va, %na = call @rt.map_extract(%a)
+%kb, %vb, %nb = call @rt.map_extract(%b)
+call @rt.sort_kv(%ka, %va, %na)
+call @rt.sort_kv(%kb, %vb, %nb)
+%lt = icmp ult i64 %na, %nb
+%mn = select i1 %lt, i64 %na, %nb
+jmp lp(0)
+lp(%i : i64):
+%d = icmp uge i64 %i, %mn
+br %d, tail, step
+step:
+%o = shl i64 %i, 3
+%k1 = call @rt.ld64(%ka, %o)
+%k2 = call @rt.ld64(%kb, %o)
+%kc = call @rt.cmp(%k1, %k2)
+%knz = icmp ne i64 %kc, 0
+br %knz, fin(%kc), cmp_v
+cmp_v:
+%v1 = call @rt.ld64(%va, %o)
+%v2 = call @rt.ld64(%vb, %o)
+%vc = call @rt.cmp(%v1, %v2)
+%vnz = icmp ne i64 %vc, 0
+%i1 = add i64 %i, 1
+br %vnz, fin(%vc), lp(%i1)
+tail:
+%eq = icmp eq i64 %na, %nb
+br %eq, fin(0), tdiff
+tdiff:
+%r = select i1 %lt, i64 -1, 1
+jmp fin(%r)
+fin(%res : i64):
+%bya = shl i64 %na, 3
+%byb = shl i64 %nb, 3
+call @rt.free(%ka, %bya)
+call @rt.free(%va, %bya)
+call @rt.free(%kb, %byb)
+call @rt.free(%vb, %byb)
+ret(%res)
 }
 """
 }
 
 def rt_core_chunk_31() → String {
   """
-fn @rt.map_entries(%m : i64) -> (i64) {
-e:
-%stk = alloca [64 * i64]
-%r0 = call @rt.avl_root(%m)
-%z = icmp eq i64 %r0, 0
-br %z, ret_e, go
-ret_e:
-%er = call @rt.list_empty()
-ret(%er)
-go:
-%n = call @rt.avl_sz(%r0)
-%l = call @rt.list_new(%n)
-%lp = call @rt.i64_to_ptr(%l)
-%ldp = call @rt.list_data(%lp)
-jmp push_l(%r0, 0, 0)
-push_l(%cur : i64, %top : i64, %idx : i64):
-%cz = icmp eq i64 %cur, 0
-br %cz, pop(%top, %idx), push_s
-push_s:
-%so = shl i64 %top, 3
-call @rt.st64(%stk, %so, %cur)
-%top1 = add i64 %top, 1
-%cp = call @rt.i64_to_ptr(%cur)
-%cl = call @rt.ld64(%cp, 48)
-jmp push_l(%cl, %top1, %idx)
-pop(%ptop : i64, %pidx : i64):
-%done = icmp eq i64 %ptop, 0
-br %done, fin, pop_s
-pop_s:
-%ntop = sub i64 %ptop, 1
-%po = shl i64 %ntop, 3
-%nd = call @rt.ld64(%stk, %po)
-%np = call @rt.i64_to_ptr(%nd)
-%nk = call @rt.ld64(%np, 32)
-%nv = call @rt.ld64(%np, 40)
-%t = call @rt.tuple_new(2)
-call @rt.tuple_init_set(%t, 0, %nk)
-call @rt.tuple_init_set(%t, 1, %nv)
-%do = shl i64 %pidx, 3
-call @rt.st64(%ldp, %do, %t)
-%pidx1 = add i64 %pidx, 1
-%nr = call @rt.ld64(%np, 56)
-jmp push_l(%nr, %ntop, %pidx1)
-fin:
-ret(%l)
-}
-fn @rt.map_cmp(%a : i64, %b : i64) -> (i64) {
-e:
-%sa = alloca [64 * i64]
-%sb = alloca [64 * i64]
-%ra = call @rt.avl_root(%a)
-%rb = call @rt.avl_root(%b)
-%eq0 = icmp eq i64 %ra, %rb
-br %eq0, rz, push_a(%ra, 0, %rb, 0)
-rz:
-ret(0)
-push_a(%ca : i64, %ta : i64, %cb0 : i64, %tb0 : i64):
-%az = icmp eq i64 %ca, 0
-br %az, push_b(%ta, %cb0, %tb0), pa_s
-pa_s:
-%sao = shl i64 %ta, 3
-call @rt.st64(%sa, %sao, %ca)
-%ta1 = add i64 %ta, 1
-%cap = call @rt.i64_to_ptr(%ca)
-%cal = call @rt.ld64(%cap, 48)
-jmp push_a(%cal, %ta1, %cb0, %tb0)
-push_b(%ta2 : i64, %cb : i64, %tb : i64):
-%bz = icmp eq i64 %cb, 0
-br %bz, step(%ta2, %tb), pb_s
-pb_s:
-%sbo = shl i64 %tb, 3
-call @rt.st64(%sb, %sbo, %cb)
-%tb1 = add i64 %tb, 1
-%cbp = call @rt.i64_to_ptr(%cb)
-%cbl = call @rt.ld64(%cbp, 48)
-jmp push_b(%ta2, %cbl, %tb1)
-step(%sta : i64, %stb : i64):
-%ea = icmp eq i64 %sta, 0
-%eb = icmp eq i64 %stb, 0
-%both_e = and i1 %ea, %eb
-br %both_e, rz, chk_ea
-chk_ea:
-br %ea, ret_lt, chk_eb
-ret_lt:
-ret(-1)
-chk_eb:
-br %eb, ret_gt, cmp_top
-ret_gt:
-ret(1)
-cmp_top:
-%nta = sub i64 %sta, 1
-%ntb = sub i64 %stb, 1
-%ao = shl i64 %nta, 3
-%bo = shl i64 %ntb, 3
-%na = call @rt.ld64(%sa, %ao)
-%nb = call @rt.ld64(%sb, %bo)
-%nap = call @rt.i64_to_ptr(%na)
-%nbp = call @rt.i64_to_ptr(%nb)
-%ka = call @rt.ld64(%nap, 32)
-%kb = call @rt.ld64(%nbp, 32)
-%kc = call @rt.cmp(%ka, %kb)
-%knz = icmp ne i64 %kc, 0
-br %knz, ret_kc, cmp_v
-ret_kc:
-ret(%kc)
-cmp_v:
-%va = call @rt.ld64(%nap, 40)
-%vb = call @rt.ld64(%nbp, 40)
-%vc = call @rt.cmp(%va, %vb)
-%vnz = icmp ne i64 %vc, 0
-br %vnz, ret_vc, adv
-ret_vc:
-ret(%vc)
-adv:
-%nar = call @rt.ld64(%nap, 56)
-%nbr = call @rt.ld64(%nbp, 56)
-jmp push_a(%nar, %nta, %nbr, %ntb)
-}
 fn @rt.clos_new(%fn_id : i64, %nenv : i64) -> (i64) {
 e:
 %by = shl i64 %nenv, 3
@@ -6281,29 +8471,7 @@ ret(null, 0, false)
 alloc_b:
 %dp = call @rt.list_data(%p)
 %buf = call @rt.alloc(%n)
-jmp lp(0)
-lp(%i : i64):
-%d = icmp uge i64 %i, %n
-br %d, fin, step
-step:
-%o = shl i64 %i, 3
-%v = call @rt.ld64(%dp, %o)
-%sm = and i64 %v, 1
-%ism = icmp ne i64 %sm, 0
-br %ism, fast_u, slow_u
-fast_u:
-%u0 = lshr i64 %v, 1
-jmp put_b(%u0)
-slow_u:
-%u1 = call @rt.to_u64(%v)
-jmp put_b(%u1)
-put_b(%u : i64):
-%b = trunc i64 %u to i8
-%q = call @rt.ptr_off(%buf, %i)
-store i8 %b, %q
-%i1 = add i64 %i, 1
-jmp lp(%i1)
-fin:
+call @rt.pack_list_to_bytes(%dp, %buf, %n)
 ret(%buf, %n, true)
 }
 fn @rt.fs_write(%fd : i64, %bs : i64) -> (i64) {
@@ -6513,17 +8681,33 @@ def rt_core_chunks(ptr_width : Nat) → List[String] {
     rt_core_chunk_18(),
     rt_core_chunk_18b(),
     rt_core_chunk_19(),
+    rt_core_chunk_19b(),
     rt_core_chunk_20(),
     rt_core_chunk_21(),
     rt_core_chunk_22(),
     rt_core_chunk_23(),
     rt_core_chunk_24(),
+    rt_core_chunk_24b(),
+    rt_core_chunk_24b_1(),
     rt_core_chunk_25(),
+    rt_core_chunk_25_1(),
+    rt_core_chunk_25b(),
+    rt_core_chunk_25b_1(),
+    rt_core_chunk_25b_2(),
     rt_core_chunk_26(),
+    rt_core_chunk_26_1(),
     rt_core_chunk_27(),
     rt_core_chunk_28(),
+    rt_core_chunk_28_1(),
     rt_core_chunk_29(),
+    rt_core_chunk_29_1(),
+    rt_core_chunk_29b(),
+    rt_core_chunk_29b_1(),
+    rt_core_chunk_29b_2(),
     rt_core_chunk_30(),
+    rt_core_chunk_30b(),
+    rt_core_chunk_30b_1(),
+    rt_core_chunk_30c(),
     rt_core_chunk_31(),
     rt_core_chunk_32(),
     rt_core_chunk_33(),
