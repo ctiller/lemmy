@@ -200,10 +200,31 @@ def cli_strip_is_core_files(files : List[AstFile]) → List[AstFile] {
   out
 }
 
-def cli_verify_checked_evidence(
-  chk     : CheckedProgram,
-  prv_rep : PrvReport,
+def cli_verify_one_blob(
+  obl_map : Map[Nat, CheckObligation],
+  env     : PrvEnv,
+  blob    : PrvEvidenceBlob,
   host    : CliHostOps
+) → Option[String] {
+  if blob.is_cic ∧ (blob.bytes.length < 6 ∨ blob.bytes[5] ≠ 1) {
+    return some("generated CIC evidence missing LMEV v1 kind=1 header (obl " ++ ast_nat_to_string(blob.obl_id) ++ ")")
+  }
+  let exp_h_opt : Option[List[Nat]] = match Map.lookup(obl_map, blob.obl_id) {
+    some(obl) ⇒ some(cic_elaborate_obligation(env, obl).stmt_hash)
+    none      ⇒ some(blob.stmt_hash)
+  }
+  match cli_h_verify_ev(host, blob.bytes, exp_h_opt) {
+    Result.Err(msg) ⇒
+      some("generated evidence failed kernel check (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg)
+    Result.Ok(_) ⇒ none
+  }
+}
+
+def cli_verify_checked_evidence_opts(
+  chk        : CheckedProgram,
+  prv_rep    : PrvReport,
+  host       : CliHostOps,
+  allow_fork : Bool
 ) → Result[Nat, String] {
   if prv_rep.evidence_blobs.length == 0 {
     for r in prv_rep.obl_results {
@@ -213,27 +234,95 @@ def cli_verify_checked_evidence(
     }
     return Result.Ok(0)
   }
+  let blobs = prv_rep.evidence_blobs
   var obl_map = Map.empty[Nat, CheckObligation]
   for obl in chk.obligations {
     obl_map = Map.insert(obl_map, obl.id, obl)
   }
   let env = prv_build_env(chk)
   var verified_cic_ids = Set.empty[Nat]
-  for blob in prv_rep.evidence_blobs {
-    if blob.is_cic ∧ (blob.bytes.length < 6 ∨ blob.bytes[5] ≠ 1) {
-      return Result.Err("generated CIC evidence missing LMEV v1 kind=1 header (obl " ++ ast_nat_to_string(blob.obl_id) ++ ")")
-    }
-    let exp_h_opt : Option[List[Nat]] = match Map.lookup(obl_map, blob.obl_id) {
-      some(obl) ⇒ some(cic_elaborate_obligation(env, obl).stmt_hash)
-      none      ⇒ some(blob.stmt_hash)
-    }
-    match cli_h_verify_ev(host, blob.bytes, exp_h_opt) {
-      Result.Err(msg) ⇒ {
-        return Result.Err("generated evidence failed kernel check (obl " ++ ast_nat_to_string(blob.obl_id) ++ "): " ++ msg)
+  if allow_fork ∧ host.can_fork ∧ blobs.length > 4 {
+    let n = blobs.length
+    let batch : Nat = 2
+    let max_conc : Nat = 16
+    let n_batches = (n + batch - 1) / batch
+    var next_b : Nat = 0
+    var active : List[(Int × Nat × Nat)] = []
+    var has_fail = false
+    var fail_range : Option[(Nat × Nat)] = none
+    for _ in 0 .. (n_batches * 2 + 1) {
+      if (next_b < n_batches ∧ ¬has_fail) ∨ active.length > 0 {
+        for _ in 0 .. max_conc {
+          if next_b < n_batches ∧ active.length < max_conc ∧ ¬has_fail {
+            let lo = next_b * batch
+            let hi = if lo + batch < n then lo + batch else n
+            next_b += 1
+            let pid = cli_h_fork(host, 0)
+            if pid == 0 {
+              var rc : Int = 0
+              for bi in lo .. hi {
+                if rc == 0 {
+                  match cli_verify_one_blob(obl_map, env, blobs[bi], host) {
+                    some(_) ⇒ { rc = 1 }
+                    none    ⇒ { }
+                  }
+                }
+              }
+              let _ = cli_h_exit(host, rc)
+            } else if pid > 0 {
+              active = active ++ [(pid, lo, hi)]
+            } else {
+              for bi in lo .. hi {
+                match cli_verify_one_blob(obl_map, env, blobs[bi], host) {
+                  some(err_msg) ⇒ {
+                    for a in active { let _ = cli_h_waitpid(host, a.1) }
+                    return Result.Err(err_msg)
+                  }
+                  none ⇒ { }
+                }
+              }
+            }
+          }
+        }
+        if active.length > 0 {
+          let head = active[0]
+          active = active.slice(1, active.length)
+          let st = cli_h_waitpid(host, head.1)
+          if st ≠ 0 {
+            if ¬has_fail {
+              has_fail = true
+              fail_range = some((head.2, head.3))
+            }
+          }
+        }
       }
-      Result.Ok(_) ⇒ {
-        if blob.is_cic {
-          verified_cic_ids = Set.insert(verified_cic_ids, blob.obl_id)
+    }
+    match fail_range {
+      some((flo, fhi)) ⇒ {
+        for bi in flo .. fhi {
+          match cli_verify_one_blob(obl_map, env, blobs[bi], host) {
+            some(err_msg) ⇒ return Result.Err(err_msg)
+            none          ⇒ { }
+          }
+        }
+        return Result.Err("generated evidence failed kernel check (child process exited non-zero)")
+      }
+      none ⇒ {
+        for blob in blobs {
+          if blob.is_cic {
+            verified_cic_ids = Set.insert(verified_cic_ids, blob.obl_id)
+          }
+        }
+      }
+    }
+  } else {
+    for blob in blobs {
+      match cli_verify_one_blob(obl_map, env, blob, host) {
+        some(err_msg) ⇒ return Result.Err(err_msg)
+        none ⇒ {
+          if blob.is_cic {
+            verified_cic_ids = Set.insert(verified_cic_ids, blob.obl_id)
+          }
         }
       }
     }
@@ -245,7 +334,15 @@ def cli_verify_checked_evidence(
       }
     }
   }
-  Result.Ok(prv_rep.evidence_blobs.length)
+  Result.Ok(blobs.length)
+}
+
+def cli_verify_checked_evidence(
+  chk     : CheckedProgram,
+  prv_rep : PrvReport,
+  host    : CliHostOps
+) → Result[Nat, String] {
+  cli_verify_checked_evidence_opts(chk, prv_rep, host, false)
 }
 
 def cli_check_unguarded_callind_warn(chk : CheckedProgram) → Option[String] {
@@ -7917,7 +8014,7 @@ def cli_run_pipeline_host(
   ; Step 6: Verify every generated CIC / Fuzz evidence artifact via `lemmyk` with expected stmt_hash,
   ; and assert every `Proved ∧ grounded` obligation emitted a verified `LMEV v1 kind=1` CIC blob!
   if must_verify_ev {
-    match cli_verify_checked_evidence(checked, prv_rep, host) {
+    match cli_verify_checked_evidence_opts(checked, prv_rep, host, opts.jobs ≠ 1) {
       Result.Err(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
       Result.Ok(n_ev) ⇒ {
         if opts.verify_evidence {
