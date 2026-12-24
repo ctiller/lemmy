@@ -37,6 +37,14 @@ in and emit C99.
 
 ### Proof-Directed Backend Optimization
 
+**No runtime cost solely for proof.** If the algorithm already meets its
+contract, proving it must not require changing the executable algorithm to
+add work or strengthen memory ordering. Proofs, witnesses and bookkeeping
+erase: no extra ABI fields, pointer tags, loads, stores, copies, allocations,
+checks or fences. This does not waive synchronization required for correctness
+or erase requested runtime checks (§5.4). Proofs may enable better code;
+identical optimized instructions or cycle counts are not required.
+
 Prior to erasing `ghost` and `lin` binders, `lemmyc` lowers permitted facts
 (governed by `facts`, §7.2) into explicit backend metadata preserved through
 instruction selection, addressing-mode fusion, register allocation, and post-RA
@@ -53,6 +61,74 @@ load/store scheduling:
    non-zeroed `encode_pad` aggregate stores, and opt-in `fhw.fast.*` envelopes
    ([01-core.md](01-core.md) §1.4.5(2)) eliminate redundant extensions, bias
    fixups, and aliasing stalls.
+
+### Required erasure tests
+
+Compile these typed functions with `lemmyc --emit-core --opt=O0` and
+inspect the actual output before proof-directed optimization. The first
+isolates initialization of the lock state ([§2.5](02-provenance-and-places.md));
+the second splits and rejoins a two-element slice (where `Slice.split(1)`
+opens a shared ghost `id : AllocId` across `%left` and `%right`, `Slice.join`
+rejoins them under `Within id`, and `frame` drops `Within id` and rewrites the
+concatenation back into `%out`); the third exchanges a
+plain value without a prefill. The atomic `shift`s pack each operation's
+post-view and history.
+
+```lemmy
+fn @init_lock(%p : ptr)
+  lin (%cell : AtomicSlot %p i32)
+  → ret() lin (%out : (∃ (v : View, h : List[AtomicEntry[BitVec[32]]]), (%p ↦ₐ{v} i32 h) ∗ AcqReceipt v)) / {}
+{
+entry:
+  atomic.store relaxed i32 0, %p using %cell as (%at, %acq)
+  shift %at, %acq ⇒ %out by frame
+  ret() lin (%out)
+}
+
+fn @split_rejoin(%p : ptr, %n : iptr)
+  ghost (xs : List[BitVec[32]], %len : xs.length == u(%n), %two : u(%n) == 2)
+  lin (%s : %p ↦ [i32] xs)
+  → ret() lin (%out : %p ↦ [i32] xs) / {}
+{
+entry:
+  shift %s ⇒ %left, %right by Slice.split(1)
+  shift %left, %right ⇒ %joined by Slice.join
+  shift %joined ⇒ %out by frame
+  ret() lin (%out)
+}
+
+fn @first_exchange(%p : ptr)
+  lin (%cell : AtomicValue %p i32 19)
+  → ret(%old : i32) lin (%out : (∃ (v : View, h : List[AtomicEntry[BitVec[32]]]), (%p ↦ₐ{v} i32 h) ∗ AcqReceipt v)) / {}
+{
+entry:
+  %old = atomic.rmw relaxed xchg i32, %p, 7 using %cell as (%at, %acq)
+  shift %at, %acq ⇒ %out by frame
+  ret(%old) lin (%out)
+}
+```
+
+Require the following machine signatures and single-block bodies, up to
+local renaming and formatting. A prefill, fence, stronger store ordering,
+extra parameter, instruction or block fails the test. This observation tests
+erasure, not the validity of a proof or the behavior of a substitute graph.
+
+```text
+fn @init_lock(%p : ptr) → () {
+entry:
+  atomic.store relaxed i32 0, %p
+  ret()
+}
+fn @split_rejoin(%p : ptr, %n : iptr) → () {
+entry:
+  ret()
+}
+fn @first_exchange(%p : ptr) → (i32) {
+entry:
+  %old = atomic.rmw relaxed xchg i32, %p, 7
+  ret(%old)
+}
+```
 
 ---
 

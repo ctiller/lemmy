@@ -161,11 +161,18 @@ fixed order under a deterministic `2^20`-step budget:
    `bitpack`/`bitunpack`, bitwise ops, shifts, and `icmp`.
 5. **Resource class synthesis (`frame`):** type-class search over `Readable`,
    `Writable`, `Objective`, `Affine`, and `Persistent` with structural
-   separating-conjunction framing — including slice element split/recombine
-   (`p ↦{q} [T] xs`), non-packed struct field split/recombine via
+   separating-conjunction framing — including array and slice split/recombine
+   with the erased `Within id p n R` (`id : AllocId`) witness,
+   `List.slice` concatenation and full-range simplification
+   (`xs.slice(i, m) ++ xs.slice(m, j) == xs.slice(i, j)` for
+   `i ≤ m ≤ j ≤ xs.length` and `xs.slice(0, xs.length) == xs`),
+   `PlainOnly`/`Unread` distribution and weakening, `AtomicSlot`/`AtomicValue` introduction,
+   non-packed struct field split/recombine via
    `StructPad q S p` ([02-provenance-and-places.md](02-provenance-and-places.md)
-   §2.2), fractional arithmetic (`q1 + q2`), and `FrameSlot` folding —
-   discharging spawned bounds and address side conditions through stages 1–4.
+   §2.2), opening LHS existential binders (dropping unused `Affine` conjuncts
+   under them), packing RHS existential indices determined by the matched
+   resources, fractional arithmetic (`q1 + q2`), and `FrameSlot` folding. Stages 1–4
+   discharge bounds and address side conditions, not allocation identity.
 
 Every `auto` derivation emits a full CIC kernel proof artifact stored in
 `.lemmy/evidence/` ([08-codebase-and-bootstrap.md](08-codebase-and-bootstrap.md) §8.2)
@@ -479,7 +486,10 @@ derivation is:
    is list reduction. The resource has length `u(n)` throughout.
 2. On the true branch, `u(i) < u(n)`. Expand the slice's separating conjunction
    (§2.2) at index `u(i)` to obtain exclusive ownership of that cell and the
-   other cells as a frame. `elemptr` computes `u(p) + u(i)*s` without wrapping:
+   other cells as a frame, retaining their common allocation witness.
+   Each element owns every retained atomic cell it touches in full; the
+   allocation witness alone would not guarantee a writable boundary.
+   `elemptr` computes `u(p) + u(i)*s` without wrapping:
    its entire cell ends at most at `u(p) + u(n)*s ≤ 2^W`. Alignment follows
    from the slice's aligned base and `s mod align(T) = 0`.
 3. The §2.2 `Writable` rule for that points-to cell authorizes the exact

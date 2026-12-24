@@ -169,6 +169,8 @@ enum MemEntry {
   PlainByte(byte_val : Nat, write_stamp : Stamp, read_stamps : List[Stamp])
   AtomicHead(cell : AtomicCellData)
   AtomicTail(head_a : Nat)
+  ; Unwritten suffix of a fully authorized cell retired by a short read.
+  RetiredByte(byte_val : Nat, prior : View, read_stamps : List[Stamp])
 }
 
 def atomic_cell_atomic_view(cell : AtomicCellData) → View {
@@ -268,6 +270,11 @@ def plain_read_range(
                     let nxt_m = Map.insert(cur_m, a, MemEntry.PlainByte(b, wst, cur_stamp :: rsts))
                     Result.Ok((bs ++ [b], nxt_m))
                   else Result.Err("data_race")
+                some(MemEntry.RetiredByte(b, prior, rsts)) ⇒
+                  if view_covers_view(thr_view, prior) then
+                    let nxt_m = Map.insert(cur_m, a, MemEntry.RetiredByte(b, prior, cur_stamp :: rsts))
+                    Result.Ok((bs ++ [b], nxt_m))
+                  else Result.Err("data_race")
                 some(MemEntry.AtomicHead(cell)) ⇒
                   if cell.history.length ≥ 1 ∧ cell.history[cell.history.length - 1].bytes.length ≥ 1 ∧
                      view_covers_view(thr_view, atomic_cell_atomic_view(cell)) then
@@ -316,6 +323,9 @@ def check_plain_write_range(
                   some(MemEntry.PlainByte(_, wst, rsts)) ⇒
                     if view_covers_stamp(thr_view, wst) ∧ view_covers_stamps(thr_view, rsts) then none
                     else some("data_race")
+                  some(MemEntry.RetiredByte(_, prior, rsts)) ⇒
+                    if view_covers_view(thr_view, prior) ∧ view_covers_stamps(thr_view, rsts) then none
+                    else some("data_race")
                   some(MemEntry.AtomicHead(cell)) ⇒
                     if ¬(addr ≤ cell.base_a ∧ cell.base_a + cell.width ≤ addr + sz) then
                       some("partial_atomic_overwrite")
@@ -357,6 +367,8 @@ def check_unmap_race_free(mem : Map[Nat, MemEntry], thr_view : View, base : Nat,
     match Map.lookup(mem, base + i) {
       some(MemEntry.PlainByte(_, wst, rsts)) ⇒
         view_covers_stamp(thr_view, wst) ∧ view_covers_stamps(thr_view, rsts)
+      some(MemEntry.RetiredByte(_, prior, rsts)) ⇒
+        view_covers_view(thr_view, prior) ∧ view_covers_stamps(thr_view, rsts)
       some(MemEntry.AtomicHead(cell)) ⇒
         view_covers_view(thr_view, atomic_cell_hist_view(cell))
       some(MemEntry.AtomicTail(ha)) ⇒
@@ -368,6 +380,32 @@ def check_unmap_race_free(mem : Map[Nat, MemEntry], thr_view : View, base : Nat,
     })
 }
 
+; Only after check_plain_write_range approved the entire requested buffer.
+; A short read can end inside its last touched cell. Materialize the rest
+; from the latest message without stamping those bytes as new writes.
+def commit_plain_prefix(mem : Map[Nat, MemEntry], addr : Nat, bs : List[Nat], stamp : Stamp) → Map[Nat, MemEntry] {
+  if bs.length == 0 { return mem }
+  let written = init_plain_bytes(mem, addr, bs, stamp)
+  let stop = addr + bs.length
+  match Map.lookup(mem, stop) {
+    some(MemEntry.AtomicTail(base)) ⇒
+      match Map.lookup(mem, base) {
+        some(MemEntry.AtomicHead(c)) ⇒ {
+          if base < addr ∨ base ≥ stop ∨ c.history.length == 0 { return written }
+          let last = c.history[c.history.length - 1].bytes
+          ; A synthetic Config can pass the range check without a full
+          ; message. Preserve the simple prefix update in that case.
+          if c.base_a ≠ base ∨ last.length ≠ c.width ∨ stop - base ≥ c.width { return written }
+          let prior = atomic_cell_atomic_view(c)
+          return List.range(c.width - (stop - base)).foldl(fun (m : Map[Nat, MemEntry], i : Nat) ⇒
+            Map.insert(m, stop + i, MemEntry.RetiredByte(last[stop + i - base], prior, c.init_readers)), written)
+        }
+        _ ⇒ return written
+      }
+    _ ⇒ return written
+  }
+}
+
 ; Atomic cell conversion (preserving Plain init_readers!) and RC11 message/view transitions
 def install_atomic_cell(mem : Map[Nat, MemEntry], cell : AtomicCellData) → Map[Nat, MemEntry] {
   let m0 = Map.insert(mem, cell.base_a, MemEntry.AtomicHead(cell))
@@ -377,7 +415,12 @@ def install_atomic_cell(mem : Map[Nat, MemEntry], cell : AtomicCellData) → Map
       Map.insert(m, cell.base_a + k + 1, MemEntry.AtomicTail(cell.base_a)), m0)
 }
 
+def append_unique_stamps(acc : List[Stamp], xs : List[Stamp]) → List[Stamp] {
+  xs.foldl(fun (out : List[Stamp], st : Stamp) ⇒ if st ∈ out then out else out ++ [st], acc)
+}
+
 def ensure_atomic_cell(
+  clocks   : Map[Nat, QTs],
   allocs   : List[Alloc],
   mem      : Map[Nat, MemEntry],
   thr_view : View,
@@ -403,25 +446,28 @@ def ensure_atomic_cell(
               if cell.width ≠ width ∨ cell.base_a ≠ addr ∨ ¬tails_ok then Result.Err("data_race")
               else if is_write ∧ ¬view_covers_stamps(thr_view, cell.init_readers) then Result.Err("data_race")
               else Result.Ok((cell, mem))
-            some(MemEntry.PlainByte(_, _, _)) ⇒
-              let gathered = List.range(width).foldl(fun (acc : Option[(List[Nat] × List[Stamp] × List[Stamp])], i : Nat) ⇒
+            some(MemEntry.PlainByte(_, _, _)) | some(MemEntry.RetiredByte(_, _, _)) ⇒
+              let gathered = List.range(width).foldl(fun (acc : Option[(List[Nat] × View × List[Stamp])], i : Nat) ⇒
                 match (acc, Map.lookup(mem, addr + i)) {
-                  (some((bs, wsts, rsts)), some(MemEntry.PlainByte(b, wst, rs))) ⇒
-                    some((bs ++ [b], wsts ++ [wst], rsts ++ rs))
+                  (some((bs, prior, rsts)), some(MemEntry.PlainByte(b, wst, rs))) ⇒
+                    some((bs ++ [b], view_bump_step(prior, wst), append_unique_stamps(rsts, rs)))
+                  (some((bs, prior, rsts)), some(MemEntry.RetiredByte(b, v, rs))) ⇒
+                    some((bs ++ [b], view_join(prior, v), append_unique_stamps(rsts, rs)))
                   _ ⇒ none
-                }, some(([], [], [])))
+                }, some(([], empty_view(), [])))
               match gathered {
                 none ⇒ Result.Err("data_race")
-                some((bs, wsts, rsts)) ⇒
-                  if ¬view_covers_stamps(thr_view, wsts) then Result.Err("data_race")
+                some((bs, prior, rsts)) ⇒
+                  if ¬view_covers_view(thr_view, prior) then Result.Err("data_race")
                   else if is_write ∧ ¬view_covers_stamps(thr_view, rsts) then Result.Err("data_race")
                   else
-                    let rel0 = view_bump_ts(
-                      wsts.foldl(fun (v : View, st : Stamp) ⇒ view_bump_step(v, st), empty_view()),
-                      addr,
-                      QTs { num := 1, den := 1 })
+                    let t0 = match Map.lookup(clocks, addr) {
+                      some(t) ⇒ qts_add_one(t)
+                      none    ⇒ mk_qts(1, 1)
+                    }
+                    let rel0 = view_bump_ts(prior, addr, t0)
                     let msg0 = AtomicMsg {
-                      ts             := QTs { num := 1, den := 1 },
+                      ts             := t0,
                       bytes          := bs,
                       rel_view       := rel0,
                       write_stamp    := Stamp { tid := 0, step_no := 0 },
@@ -516,6 +562,7 @@ def compute_write_views_and_rel(
 }
 
 def atomic_load_mem(
+  clocks    : Map[Nat, QTs],
   allocs    : List[Alloc],
   mem       : Map[Nat, MemEntry],
   tvs       : ThreadViews,
@@ -526,7 +573,7 @@ def atomic_load_mem(
   width     : Nat,
   read_back : Nat
 ) → Result[(List[Nat] × Map[Nat, MemEntry] × ThreadViews × View), String] {
-  match ensure_atomic_cell(allocs, mem, tvs.view, addr, width, false) {
+  match ensure_atomic_cell(clocks, allocs, mem, tvs.view, addr, width, false) {
     Result.Err(e) ⇒ Result.Err(e)
     Result.Ok((cell, mem1)) ⇒
       match select_read_msg_idx(cell, tvs.view, sc_view, ord, false, read_back) {
@@ -541,6 +588,7 @@ def atomic_load_mem(
 }
 
 def atomic_store_mem(
+  clocks     : Map[Nat, QTs],
   allocs     : List[Alloc],
   mem        : Map[Nat, MemEntry],
   tvs        : ThreadViews,
@@ -552,7 +600,7 @@ def atomic_store_mem(
   store_back : Nat
 ) → Result[(Map[Nat, MemEntry] × ThreadViews × View), String] {
   let width = bs.length
-  match ensure_atomic_cell(allocs, mem, tvs.view, addr, width, true) {
+  match ensure_atomic_cell(clocks, allocs, mem, tvs.view, addr, width, true) {
     Result.Err(e) ⇒ Result.Err(e)
     Result.Ok((cell, mem1)) ⇒
       let hist = cell.history
@@ -620,6 +668,7 @@ def append_rmw_after(
 }
 
 def atomic_rmw_mem(
+  clocks    : Map[Nat, QTs],
   w         : Nat,
   allocs    : List[Alloc],
   mem       : Map[Nat, MemEntry],
@@ -634,7 +683,7 @@ def atomic_rmw_mem(
   read_back : Nat
 ) → Result[(Val × Map[Nat, MemEntry] × ThreadViews × View), String] {
   let width = type_size(w, ty)
-  match ensure_atomic_cell(allocs, mem, tvs.view, addr, width, true) {
+  match ensure_atomic_cell(clocks, allocs, mem, tvs.view, addr, width, true) {
     Result.Err(e) ⇒ Result.Err(e)
     Result.Ok((cell, mem1)) ⇒
       match select_read_msg_idx(cell, tvs.view, sc_view, ord, true, read_back) {
@@ -655,6 +704,7 @@ def atomic_rmw_mem(
 }
 
 def atomic_cmpxchg_mem(
+  clocks    : Map[Nat, QTs],
   w         : Nat,
   allocs    : List[Alloc],
   mem       : Map[Nat, MemEntry],
@@ -676,7 +726,7 @@ def atomic_cmpxchg_mem(
     some(al) ⇒
       if ¬al.writable then Result.Err("readonly_atomic")
       else
-        match ensure_atomic_cell(allocs, mem, tvs.view, addr, width, false) {
+        match ensure_atomic_cell(clocks, allocs, mem, tvs.view, addr, width, false) {
           Result.Err(e) ⇒ Result.Err(e)
           Result.Ok((cell, mem1)) ⇒
             let exp_bs = encode_zero(w, ty, exp_v)
@@ -789,6 +839,7 @@ type Rc11Mem {
   mem           : Map[Nat, MemEntry]
   sc_view       : View
   thread_views  : Map[Nat, ThreadViews]
+  atomic_max    : Map[Nat, QTs]
   cur_tid       : Nat
   cur_step      : Nat
 }
@@ -800,6 +851,7 @@ def empty_rc11_mem() → Rc11Mem {
     mem           := Map.empty[Nat, MemEntry],
     sc_view       := empty_view(),
     thread_views  := Map.empty[Nat, ThreadViews],
+    atomic_max    := Map.empty[Nat, QTs],
     cur_tid       := 0,
     cur_step      := 0
   }
@@ -809,6 +861,16 @@ def get_thread_views(m : Map[Nat, ThreadViews], tid : Nat) → ThreadViews {
   match Map.lookup(m, tid) {
     some(tvs) ⇒ tvs
     none      ⇒ ThreadViews { view := empty_view(), acq_view := empty_view(), rel_fence_view := empty_view() }
+  }
+}
+
+; Remember issued timestamps, not messages or synchronization, across plain
+; overwrites and deallocation. A read-back or interior insertion cannot lower it.
+def remember_atomic(clocks : Map[Nat, QTs], addr : Nat, v : View) → Map[Nat, QTs] {
+  let t = view_ts_of(v, addr)
+  match Map.lookup(clocks, addr) {
+    some(prev) ⇒ if qts_le(t, prev) then clocks else Map.insert(clocks, addr, t)
+    none       ⇒ Map.insert(clocks, addr, t)
   }
 }
 
@@ -937,7 +999,7 @@ total handler @CoreMem.Rc11(mut st : Rc11Mem) for CoreMem {
 
   fn commit_write_plain(addr : Nat, bs : List[Nat]) → Unit {
     let stamp = Stamp { tid := st.cur_tid, step_no := st.cur_step }
-    st.mem = init_plain_bytes(st.mem, addr, bs, stamp)
+    st.mem = commit_plain_prefix(st.mem, addr, bs, stamp)
     return ()
   }
 
@@ -956,10 +1018,11 @@ total handler @CoreMem.Rc11(mut st : Rc11Mem) for CoreMem {
   fn atomic_load(ord : MemOrd, addr : Nat, width : Nat, read_back : Nat) → Result[List[Nat], String] {
     let tvs = get_thread_views(st.thread_views, st.cur_tid)
     let stamp = Stamp { tid := st.cur_tid, step_no := st.cur_step }
-    match atomic_load_mem(st.allocs, st.mem, tvs, st.sc_view, stamp, ord, addr, width, read_back) {
+    match atomic_load_mem(st.atomic_max, st.allocs, st.mem, tvs, st.sc_view, stamp, ord, addr, width, read_back) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok((bs, m2, tvs2, sc2)) ⇒ {
         st.mem = m2
+        st.atomic_max = remember_atomic(st.atomic_max, addr, tvs2.view)
         st.thread_views = Map.insert(st.thread_views, st.cur_tid, tvs2)
         st.sc_view = sc2
         return Result.Ok(bs)
@@ -970,10 +1033,11 @@ total handler @CoreMem.Rc11(mut st : Rc11Mem) for CoreMem {
   fn atomic_store(ord : MemOrd, addr : Nat, bs : List[Nat], store_back : Nat) → Result[Unit, String] {
     let tvs = get_thread_views(st.thread_views, st.cur_tid)
     let stamp = Stamp { tid := st.cur_tid, step_no := st.cur_step }
-    match atomic_store_mem(st.allocs, st.mem, tvs, st.sc_view, stamp, ord, addr, bs, store_back) {
+    match atomic_store_mem(st.atomic_max, st.allocs, st.mem, tvs, st.sc_view, stamp, ord, addr, bs, store_back) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok((m2, tvs2, sc2)) ⇒ {
         st.mem = m2
+        st.atomic_max = remember_atomic(st.atomic_max, addr, tvs2.view)
         st.thread_views = Map.insert(st.thread_views, st.cur_tid, tvs2)
         st.sc_view = sc2
         return Result.Ok(())
@@ -992,10 +1056,11 @@ total handler @CoreMem.Rc11(mut st : Rc11Mem) for CoreMem {
   ) → Result[Val, String] {
     let tvs = get_thread_views(st.thread_views, st.cur_tid)
     let stamp = Stamp { tid := st.cur_tid, step_no := st.cur_step }
-    match atomic_rmw_mem(w, st.allocs, st.mem, tvs, st.sc_view, stamp, ord, op, ty, addr, arg_v, read_back) {
+    match atomic_rmw_mem(st.atomic_max, w, st.allocs, st.mem, tvs, st.sc_view, stamp, ord, op, ty, addr, arg_v, read_back) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok((old_v, m2, tvs2, sc2)) ⇒ {
         st.mem = m2
+        st.atomic_max = remember_atomic(st.atomic_max, addr, tvs2.view)
         st.thread_views = Map.insert(st.thread_views, st.cur_tid, tvs2)
         st.sc_view = sc2
         return Result.Ok(old_v)
@@ -1015,10 +1080,11 @@ total handler @CoreMem.Rc11(mut st : Rc11Mem) for CoreMem {
   ) → Result[(Val × Val), String] {
     let tvs = get_thread_views(st.thread_views, st.cur_tid)
     let stamp = Stamp { tid := st.cur_tid, step_no := st.cur_step }
-    match atomic_cmpxchg_mem(w, st.allocs, st.mem, tvs, st.sc_view, stamp, ord_s, ord_f, ty, addr, exp_v, new_v, read_back) {
+    match atomic_cmpxchg_mem(st.atomic_max, w, st.allocs, st.mem, tvs, st.sc_view, stamp, ord_s, ord_f, ty, addr, exp_v, new_v, read_back) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok((res_pair, m2, tvs2, sc2)) ⇒ {
         st.mem = m2
+        st.atomic_max = remember_atomic(st.atomic_max, addr, tvs2.view)
         st.thread_views = Map.insert(st.thread_views, st.cur_tid, tvs2)
         st.sc_view = sc2
         return Result.Ok(res_pair)

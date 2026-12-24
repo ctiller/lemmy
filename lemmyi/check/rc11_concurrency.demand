@@ -323,3 +323,871 @@ demand (match @parse_core(64, """
       none ⇒ false
     }
 })
+
+; Physical witnesses for §2.4. A plain reader touches only the final byte.
+def rc_views(v : View) → ThreadViews {
+  ThreadViews { view := v, acq_view := v, rel_fence_view := empty_view() }
+}
+
+def rc_stamp(tid : Nat, n : Nat) → Stamp {
+  Stamp { tid := tid, step_no := n }
+}
+
+def rc_history(mem : Map[Nat, MemEntry], addr : Nat) → List[AtomicMsg] {
+  match Map.lookup(mem, addr) {
+    some(MemEntry.AtomicHead(c)) ⇒ c.history
+    _ ⇒ []
+  }
+}
+
+def rc_check_init(a : Alloc, ord : MemOrd, mem : Map[Nat, MemEntry], tv : ThreadViews, sc : View) → Bool {
+  let old = [66, 66, 66, 66]
+  let seven = [7, 0, 0, 0]
+  let prior = view_bump_step(empty_view(), rc_stamp(0, 1))
+  let rd = rc_stamp(1, 1)
+  let wr = rc_stamp(0, 2)
+  let owner = rc_views(view_bump_step(view_bump_step(prior, wr), rd))
+  let h = rc_history(mem, 64)
+  let ts = mk_qts(2, 1)
+  let clocks = Map.insert(Map.empty[Nat, QTs], 64, ts)
+  let post = view_bump_ts(owner.view, 64, ts)
+  let rel = if ord == MemOrd.Relaxed then view_bump_ts(empty_view(), 64, ts) else post
+  let stamp = rc_stamp(2, 1)
+  let stale = rc_views(view_bump_step(prior, stamp))
+  let ready = rc_views(view_bump_step(stale.view, rd))
+  let observe = fun (v : ThreadViews) ⇒
+    match atomic_load_mem(clocks, [a], mem, v, sc, stamp, MemOrd.Relaxed, 64, 4, 1) {
+      Result.Ok((out, _, _, _)) ⇒ out
+      _ ⇒ []
+    }
+  let put = fun (v : ThreadViews) ⇒
+    atomic_store_mem(clocks, [a], mem, v, sc, stamp, MemOrd.Relaxed, 64, seven, 1)
+  let rmw = fun (v : ThreadViews) ⇒
+    atomic_rmw_mem(clocks, 64, [a], mem, v, sc, stamp, MemOrd.Relaxed, RmwOp.Add,
+                   CoreType.I32, 64, Val.Bits(32, 1), 0)
+  let cas = fun (v : ThreadViews, expected : Nat) ⇒
+    atomic_cmpxchg_mem(clocks, 64, [a], mem, v, sc, stamp, MemOrd.Acquire, MemOrd.Relaxed,
+                       CoreType.I32, 64, Val.Bits(32, expected), Val.Bits(32, 8), 0)
+  let client = rc_stamp(3, 1)
+  let seen7 = view_bump_ts(view_bump_step(prior, client), 64, ts)
+  let retry = fun (m : Map[Nat, MemEntry], v : View, expect : Nat, back : Nat) ⇒
+    atomic_cmpxchg_mem(Map.insert(clocks, 64, mk_qts(3, 1)), 64, [a], m, rc_views(v), sc,
+                       client, MemOrd.Acquire, MemOrd.Relaxed, CoreType.I32, 64,
+                       Val.Bits(32, expect), Val.Bits(32, 9), back)
+  h.length == 2 ∧ valid_atomic_history(h) ∧ h[0].bytes == old ∧ h[0].ts == mk_qts(1, 1) ∧
+  h[0].rel_view == view_bump_ts(prior, 64, h[0].ts) ∧ ¬h[0].updated_by_rmw ∧
+  h[1].bytes == seven ∧ h[1].ts == ts ∧ h[1].rel_view == rel ∧ h[1].write_stamp == wr ∧
+  tv == rc_views(post) ∧ sc == (if ord == MemOrd.SeqCst then post else empty_view()) ∧
+  remember_atomic(clocks, 64, h[0].rel_view) == clocks ∧
+  (match Map.lookup(mem, 64) {
+    some(MemEntry.AtomicHead(c)) ⇒ c.init_readers == [rd] ∧ view_covers_view(post, atomic_cell_hist_view(c))
+    _ ⇒ false
+  }) ∧
+  observe(stale) == old ∧ observe(rc_views(view_join(stale.view, post))) == seven ∧
+  put(stale) == Result.Err("data_race") ∧ rmw(stale) == Result.Err("data_race") ∧
+  cas(stale, 7) == Result.Err("data_race") ∧
+  (match cas(stale, 9) { Result.Ok(((Val.Bits(32, 7), Val.Bits(1, 0)), _, _, _)) ⇒ true, _ ⇒ false }) ∧
+  (match put(ready) {
+    Result.Ok((inserted, _, _)) ⇒
+      let h2 = rc_history(inserted, 64)
+      h2.length == 3 ∧ h2[0] == h[0] ∧ h2[1].write_stamp == stamp ∧ h2[2] == h[1] ∧ valid_atomic_history(h2)
+    _ ⇒ false
+  }) ∧
+  ; An RMW consumes 7. A CAS that first selects it must cover the reader
+  ; before reselecting, even though the only exclusive choice now holds 8.
+  (match rmw(ready) {
+    Result.Ok((Val.Bits(32, 7), changed, after, sc2)) ⇒
+      let h2 = rc_history(changed, 64)
+      sc2 == sc ∧ view_ts_of(after.view, 64) == mk_qts(3, 1) ∧
+      h2.length == 3 ∧ h2[1].updated_by_rmw ∧ h2[2].from_rmw ∧ h2[2].bytes == [8, 0, 0, 0] ∧
+      retry(changed, seen7, 7, 1) == Result.Err("data_race") ∧
+      (match retry(changed, view_bump_step(seen7, rd), 7, 1) {
+        Result.Ok(((Val.Bits(32, 8), Val.Bits(1, 0)), m, _, _)) ⇒ rc_history(m, 64) == h2
+        _ ⇒ false
+      }) ∧
+      (match retry(changed, seen7, 7, 0) {
+        Result.Ok(((Val.Bits(32, 8), Val.Bits(1, 0)), m, _, _)) ⇒ rc_history(m, 64) == h2
+        _ ⇒ false
+      }) ∧
+      (match retry(changed, seen7, 8, 1) {
+        Result.Ok(((Val.Bits(32, 7), Val.Bits(1, 0)), m, _, _)) ⇒ rc_history(m, 64) == h2
+        _ ⇒ false
+      })
+    _ ⇒ false
+  }) ∧
+  (match cas(ready, 7) { Result.Ok(((Val.Bits(32, 7), Val.Bits(1, 1)), _, _, _)) ⇒ true, _ ⇒ false }) ∧
+  (match put(rc_views(view_join(stale.view, post))) {
+    Result.Ok((again, _, _)) ⇒
+      let h2 = rc_history(again, 64)
+      h2.length == 3 ∧ h2.slice(0, 2) == h ∧ h2[2].bytes == seven ∧
+      h2[2].write_stamp == stamp ∧ valid_atomic_history(h2)
+    _ ⇒ false
+  })
+}
+
+demand (let a = Alloc { id := 1, base := 64, size := 8, align := 4, writable := true, kind := AllocKind.Stack(0, 0) }
+        let old = [66, 66, 66, 66]
+        let seven = [7, 0, 0, 0]
+        let rd = rc_stamp(1, 1)
+        let wr = rc_stamp(0, 2)
+        let prior = view_bump_step(empty_view(), rc_stamp(0, 1))
+        let before = view_bump_step(prior, wr)
+        let owner = rc_views(view_bump_step(before, rd))
+        let base = init_plain_bytes(Map.empty[Nat, MemEntry], 64, old ++ old, rc_stamp(0, 1))
+        let store7 = fun (al : Alloc, m : Map[Nat, MemEntry], tv : ThreadViews, p : Nat) ⇒
+          atomic_store_mem(Map.empty[Nat, QTs], [al], m, tv, empty_view(), wr, ord, p, seven, 0)
+        store7(a, base, owner, 65) == Result.Err("misaligned_atomic") ∧
+        store7({ a with writable := false }, base, owner, 64) == Result.Err("readonly_atomic") ∧
+        store7(a, Map.insert(base, 67, MemEntry.PlainByte(66, rc_stamp(3, 1), [])), owner, 64) == Result.Err("data_race") ∧
+        match plain_read_range([a], base, prior, rd, 67, 1) {
+          Result.Ok((bs, m)) ⇒ bs == [66] ∧ store7(a, m, rc_views(before), 64) == Result.Err("data_race") ∧
+            match store7(a, m, owner, 64) {
+              Result.Ok((mem, tv, sc)) ⇒ rc_check_init(a, ord, mem, tv, sc)
+              _ ⇒ false
+            }
+          _ ⇒ false
+        })
+  ∀ ord ∈ [MemOrd.Relaxed, MemOrd.Release, MemOrd.SeqCst]
+
+; A relaxed RMW propagates its predecessor and the earlier release fence,
+; without acquiring the former or publishing the adder's current step.
+demand (let a = [Alloc { id := 1, base := 80, size := 8, align := 8, writable := true, kind := AllocKind.Global }]
+        let mem = init_plain_bytes(Map.empty[Nat, MemEntry], 80, [0, 0, 0, 0, 0, 0, 0, 0], rc_stamp(0, 0))
+        let wr = rc_stamp(1, 3)
+        let fence = rc_stamp(2, 3)
+        let add = rc_stamp(2, 4)
+        let rd = rc_stamp(3, 1)
+        let views = fun (s : Stamp) ⇒ rc_views(view_bump_step(empty_view(), s))
+        let clocks = Map.empty[Nat, QTs]
+        match atomic_store_mem(clocks, a, mem, views(wr), empty_view(), wr, MemOrd.Release, 80, [11, 0, 0, 0, 0, 0, 0, 0], 0) {
+          Result.Ok((m, owner, sc)) ⇒
+            let (f, sc1) = atomic_fence_mem(views(fence), sc, MemOrd.Release)
+            let adder = { views(add) with rel_fence_view := f.rel_fence_view }
+            let c = remember_atomic(clocks, 80, owner.view)
+            match atomic_rmw_mem(c, 64, a, m, adder, sc1, add, MemOrd.Relaxed, RmwOp.Add, CoreType.I64, 80, Val.Bits(64, 2), 0) {
+              Result.Ok((Val.Bits(64, 11), m2, after, sc2)) ⇒
+                ¬view_covers_stamp(after.view, wr) ∧
+                match rc_history(m2, 80) {
+                  [_, prev, msg] ⇒ prev.updated_by_rmw ∧ msg.from_rmw ∧
+                    view_covers_stamps(msg.rel_view, [wr, fence]) ∧ ¬view_covers_stamp(msg.rel_view, add) ∧
+                    view_ts_of(msg.rel_view, 80) == mk_qts(3, 1) ∧
+                    match atomic_load_mem(remember_atomic(c, 80, after.view), a, m2, views(rd), sc2, rd, MemOrd.Acquire, 80, 8, 0) {
+                      Result.Ok(([13, 0, 0, 0, 0, 0, 0, 0], _, reader, _)) ⇒
+                        view_covers_stamps(reader.view, [wr, fence]) ∧ ¬view_covers_stamp(reader.view, add)
+                      _ ⇒ false
+                    }
+                  _ ⇒ false
+                }
+              _ ⇒ false
+            }
+          _ ⇒ false
+        })
+
+; Store buffering at two i32 addresses: each relaxed load can read the old zero.
+demand (let kind = if stack then AllocKind.Stack(0, 0) else AllocKind.Global
+        let a = [Alloc { id := 1, base := 64, size := 8, align := 4, writable := true, kind := kind }]
+        let zeros = [0, 0, 0, 0]
+        let one = [1, 0, 0, 0]
+        let initial = if stack then [1, 2, 3, 4, 5, 6, 7, 8] else zeros ++ zeros
+        let base = init_plain_bytes(Map.empty[Nat, MemEntry], 64, initial, rc_stamp(0, 1))
+        let prior = view_bump_step(empty_view(), rc_stamp(0, 2))
+        let init = if stack then plain_write_bytes(a, base, prior, rc_stamp(0, 2), 64, zeros ++ zeros) else Result.Ok(base)
+        let views = fun (t : Nat, n : Nat) ⇒ rc_views(view_bump_step(prior, rc_stamp(t, n)))
+        match init {
+          Result.Err(_) ⇒ false
+          Result.Ok(m) ⇒
+            match atomic_store_mem(Map.empty[Nat, QTs], a, m, views(0, 3), empty_view(), rc_stamp(0, 3), MemOrd.Relaxed, 64, one, 0) {
+              Result.Err(_) ⇒ false
+              Result.Ok((m1, x, sc1)) ⇒
+                let cx = remember_atomic(Map.empty[Nat, QTs], 64, x.view)
+                match atomic_store_mem(cx, a, m1, views(1, 1), sc1, rc_stamp(1, 1), MemOrd.Relaxed, 68, one, 0) {
+                  Result.Err(_) ⇒ false
+                  Result.Ok((m2, y, sc2)) ⇒
+                    let next = fun (v : ThreadViews, st : Stamp, p : Nat, mem : Map[Nat, MemEntry], sc : View) ⇒
+                      let bumped = view_bump_step(v.view, st)
+                      let tv = { v with view := bumped, acq_view := view_join(bumped, v.acq_view) }
+                      atomic_load_mem(remember_atomic(cx, 68, y.view), a, mem, tv, sc, st, MemOrd.Relaxed, p, 4, 1)
+                    match next(x, rc_stamp(0, 4), 68, m2, sc2) {
+                      Result.Err(_) ⇒ false
+                      Result.Ok((r0, m3, _, sc3)) ⇒
+                        match next(y, rc_stamp(1, 2), 64, m3, sc3) {
+                          Result.Ok((r1, _, _, _)) ⇒
+                            rc_history(m2, 64).map(fun (msg : AtomicMsg) ⇒ msg.bytes) == [zeros, one] ∧
+                            rc_history(m2, 68).map(fun (msg : AtomicMsg) ⇒ msg.bytes) == [zeros, one] ∧
+                            r0 == zeros ∧ r1 == zeros
+                          _ ⇒ false
+                        }
+                    }
+                }
+            }
+        })
+  ∀ stack ∈ [false, true]
+
+; In [0, 0 (consumed), 1], back-picks 1 and 4 both select the consumed
+; zero first. Reselecting exclusively would produce success and failure.
+def rc_reselect(clocks : Map[Nat, QTs], a : List[Alloc], mem : Map[Nat, MemEntry], sc : View) → Bool {
+  let client = rc_stamp(3, 1)
+  let stale = view_bump_step(empty_view(), client)
+  let ready = view_bump_step(stale, rc_stamp(2, 1))
+  let cas = fun (v : View, back : Nat) ⇒
+    atomic_cmpxchg_mem(clocks, 64, a, mem, rc_views(v), sc, client, MemOrd.Acquire, MemOrd.Relaxed,
+                       CoreType.I32, 4096, Val.Bits(32, 0), Val.Bits(32, 1), back)
+  cas(stale, 1) == Result.Err("data_race") ∧ cas(stale, 4) == Result.Err("data_race") ∧
+  (match cas(ready, 1) {
+    Result.Ok(((Val.Bits(32, 0), Val.Bits(1, 1)), m, _, _)) ⇒
+      let h = rc_history(m, 4096)
+      h.length == 4 ∧ valid_atomic_history(h) ∧ h[0].updated_by_rmw ∧ h[2].updated_by_rmw
+    _ ⇒ false
+  }) ∧
+  (match cas(ready, 4) {
+    Result.Ok(((Val.Bits(32, 1), Val.Bits(1, 0)), m, _, _)) ⇒ rc_history(m, 4096) == rc_history(mem, 4096)
+    _ ⇒ false
+  })
+}
+
+; Physical CAS can consume the earlier zero without publication. With the
+; initialization receipt it consumes only the new zero, even on address reuse.
+def rc_consumed_zero(clocks : Map[Nat, QTs], a : List[Alloc], mem : Map[Nat, MemEntry], v : View,
+                     sc : View, client : Stamp, idx : Nat) → Bool {
+  if idx ≥ 2 { return false }
+  match atomic_cmpxchg_mem(clocks, 64, a, mem, rc_views(v), sc, client, MemOrd.Acquire, MemOrd.Relaxed,
+                            CoreType.I32, 4096, Val.Bits(32, 0), Val.Bits(32, 1), 1) {
+    Result.Ok(((Val.Bits(32, 0), Val.Bits(1, 1)), changed, tv, sc2)) ⇒
+      let h = rc_history(changed, 4096)
+      h.length == 3 ∧ valid_atomic_history(h) ∧ h[idx].updated_by_rmw ∧ h[idx + 1].from_rmw ∧
+      h[idx + 1].bytes == [1, 0, 0, 0] ∧ ¬h[if idx == 0 then 2 else 0].updated_by_rmw ∧
+      (idx == 0 ∨ rc_reselect(remember_atomic(clocks, 4096, tv.view), a, changed, sc2))
+    _ ⇒ false
+  }
+}
+
+demand (let a = [Alloc { id := 2, base := 4096, size := 4096, align := 4096, writable := true, kind := AllocKind.Mapped }]
+        let zero4 = [0, 0, 0, 0]
+        let stamp = rc_stamp(1, 2)
+        let rd = rc_stamp(2, 1)
+        let raw = init_plain_bytes(Map.empty[Nat, MemEntry], 4096, make_pad_buf(4096, [0], 0), rc_stamp(1, 1))
+        let first = Map.insert(raw, 4099, MemEntry.PlainByte(0, rc_stamp(1, 1), [rd]))
+        let v = rc_views(view_bump_step(view_bump_step(empty_view(), stamp), rd))
+        let retired = if prev == 0 then Map.empty[Nat, QTs] else Map.insert(Map.empty[Nat, QTs], 4096, mk_qts(prev, 1))
+        match atomic_store_mem(retired, a, first, v, empty_view(), stamp, MemOrd.Relaxed, 4096, zero4, 0) {
+          Result.Ok((mem, owner, sc)) ⇒
+            let client = rc_stamp(0, 5)
+            let old = view_bump_ts(view_bump_step(view_bump_step(empty_view(), client), rd), 4096, mk_qts(t, 1))
+            let joined = view_join(old, owner.view)
+            let h = rc_history(mem, 4096)
+            let clocks = remember_atomic(retired, 4096, owner.view)
+            h.length == 2 ∧ h[0].bytes == zero4 ∧ h[1].bytes == zero4 ∧
+            h[0].ts == mk_qts(prev + 1, 1) ∧ h[1].ts == mk_qts(prev + 2, 1) ∧
+            ¬view_covers_view(old, owner.view) ∧ view_covers_view(joined, owner.view) ∧
+            rc_consumed_zero(clocks, a, mem, old, sc, client, 0) ∧
+            rc_consumed_zero(clocks, a, mem, joined, sc, client, 1) ∧
+            ¬rc_consumed_zero(clocks, a, mem, old, sc, client, 2) ∧
+            ¬rc_consumed_zero(clocks, a, mem, old, sc, client, 3)
+          _ ⇒ false
+        })
+  ∀ (prev, t) ∈ [(0, 0), (3, 0), (3, 2), (3, 3)]
+
+; De-atomizing is erased: an installed byte cell blocks a wider atomic
+; initialization, not an ordinary write covering the entire cell.
+demand (let a = [Alloc { id := 1, base := 64, size := 4, align := 4, writable := true, kind := AllocKind.Stack(0, 0) }]
+        let bs = [0, 0, 0, 0]
+        let mem = init_plain_bytes(Map.empty[Nat, MemEntry], 64, bs, rc_stamp(0, 1))
+        let tv = rc_views(view_bump_step(empty_view(), rc_stamp(0, 2)))
+        match atomic_store_mem(Map.empty[Nat, QTs], a, mem, tv, empty_view(), rc_stamp(0, 2), MemOrd.Relaxed, 64 + i, [9], 0) {
+          Result.Ok((m, owner, sc)) ⇒
+            let wr = rc_stamp(0, 3)
+            let v = rc_views(view_bump_step(owner.view, wr))
+            let clocks = remember_atomic(Map.empty[Nat, QTs], 64 + i, owner.view)
+            atomic_store_mem(clocks, a, m, v, sc, wr, MemOrd.Relaxed, 64, bs, 0) == Result.Err("data_race") ∧
+            (match atomic_store_mem(clocks, a, m, v, sc, wr, MemOrd.Relaxed, 64 + i, [0], 0) {
+              Result.Ok((same, _, _)) ⇒ rc_history(same, 64 + i).length == 3
+              _ ⇒ false
+            }) ∧
+            plain_write_bytes(a, m, v.view, wr, 64, bs) == Result.Ok(init_plain_bytes(m, 64, bs, wr))
+          _ ⇒ false
+        })
+  ∀ i ∈ [0, 1, 2, 3]
+
+; Pure CoreProgram AST helpers for RC11 operational demands
+def rc_loc(s : Symbol) → Operand { Operand.Local(s) }
+def rc_i16(n : Nat) → Operand { Operand.Lit(CoreType.I16, Val.Bits(16, n)) }
+def rc_i32(n : Nat) → Operand { Operand.Lit(CoreType.I32, Val.Bits(32, n)) }
+def rc_i64(n : Nat) → Operand { Operand.Lit(CoreType.I64, Val.Bits(64, n)) }
+def rc_iptr(w : Nat, n : Nat) → Operand { Operand.Lit(CoreType.IPtr, Val.Bits(w, n)) }
+def rc_null(w : Nat) → Operand { Operand.Lit(CoreType.Ptr, Val.Bits(w, 0)) }
+def rc_param(nm : Symbol, ty : CoreType) → Param { Param { name := nm, ty := ty } }
+def rc_blk(lbl : Symbol, instrs : List[Instr], term : Term) → Block {
+  Block { label := lbl, params := [], cold := false, instrs := instrs, term := term }
+}
+def rc_fn(name : Symbol, exp : Option[ExportSpec], params : List[Param], results : List[CoreType], blocks : List[Block]) → FnDecl {
+  FnDecl { name := name, export_info := exp, inline_hint := InlineHint.Default, params := params, results := results, blocks := blocks }
+}
+def rc_main_fn(instrs : List[Instr], ret_op : Operand) → FnDecl {
+  rc_fn(.main, some(ExportSpec { is_c := false, export_sym := "main" }), [], [CoreType.I32], [rc_blk(.entry, instrs, Term.Ret([ret_op]))])
+}
+def rc_ext(name : Symbol, sym : String, params : List[Param], results : List[CoreType]) → ExternDecl {
+  ExternDecl { name := name, is_c := false, extern_sym := sym, params := params, results := results }
+}
+def rc_glob(name : Symbol, ty : CoreType, val : Val) → GlobalDecl {
+  GlobalDecl { name := name, ty := ty, writable := true, align_opt := 0, init_val := val, sym_refs := [] }
+}
+def rc_prog(globals : List[GlobalDecl], fns : List[FnDecl], externs : List[ExternDecl]) → CoreProgram {
+  CoreProgram { globals := globals, fns := fns, externs := externs, arch_defs := [] }
+}
+
+; Each kind of conversion advances the clock. A whole plain overwrite
+; retires only the messages. The following steps recreate the same cell.
+demand (let p = rc_prog([], [rc_main_fn([
+          Instr.Alloca(.p, CoreType.I32, 0),
+          Instr.Store(CoreType.I32, rc_i32(1), rc_loc(.p), 0),
+          Instr.AtomicLoad(.v, MemOrd.Relaxed, CoreType.I32, rc_loc(.p)),
+          Instr.Store(CoreType.I32, rc_i32(2), rc_loc(.p), 0),
+          Instr.AtomicRmw(.a, MemOrd.Relaxed, RmwOp.Add, CoreType.I32, rc_loc(.p), rc_i32(1)),
+          Instr.Store(CoreType.I32, rc_i32(3), rc_loc(.p), 0),
+          Instr.AtomicCmpxchg(.b, .no, MemOrd.Relaxed, MemOrd.Relaxed, CoreType.I32, rc_loc(.p), rc_i32(8), rc_i32(9)),
+          Instr.Store(CoreType.I32, rc_i32(4), rc_loc(.p), 0),
+          Instr.AtomicCmpxchg(.c, .yes, MemOrd.Relaxed, MemOrd.Relaxed, CoreType.I32, rc_loc(.p), rc_i32(4), rc_i32(9)),
+          Instr.Store(CoreType.I32, rc_i32(5), rc_loc(.p), 0),
+          Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(6), rc_loc(.p))
+        ], rc_i32(0))], [])
+        let target = default_x86_64_tcfg()
+        let ch = default_sc_oracle()
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(start_cfg) ⇒
+            let (_, last) = run_fuel(11, start_cfg, [{ ch with alloc_addr_hint := 4096 }])
+            let h = rc_history(last.mem.mem, 4096)
+            let (_, done) = step(last, ch)
+            h.length == 2 ∧ h[0].ts == mk_qts(7, 1) ∧ h[1].ts == mk_qts(8, 1) ∧
+            h[0].bytes == [5, 0, 0, 0] ∧ h[1].bytes == [6, 0, 0, 0] ∧
+            done.status == Status.Exited(0)
+        })
+
+; Reuse the stack address over both zero and distinguishable old bytes.
+; The SC timestamp survives frame exit, not the old allocation identity.
+demand (let retire_fn = rc_fn(.retire, none, [], [], [rc_blk(.entry, [
+          Instr.Alloca(.p, CoreType.I32, 0),
+          Instr.AtomicStore(MemOrd.SeqCst, CoreType.I32, rc_i32(128), rc_loc(.p)),
+          Instr.AtomicStore(MemOrd.SeqCst, CoreType.I32, rc_i32(129), rc_loc(.p))
+        ], Term.Ret([]))])
+        let worker_fn = rc_fn(.worker, none, [rc_param(.arg, CoreType.Ptr)], [CoreType.Ptr], [
+          rc_blk(.entry, [
+            Instr.Alloca(.p, CoreType.I32, 0),
+            Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(0), rc_loc(.p)),
+            Instr.AtomicLoad(.v, MemOrd.SeqCst, CoreType.I32, rc_loc(.p)),
+            Instr.ICmp(.ok, CmpPred.Eq, CoreType.I32, rc_loc(.v), rc_i32(0))
+          ], Term.Br(rc_loc(.ok), .done, [], .bad, [])),
+          rc_blk(.done, [], Term.Ret([rc_null(w)])),
+          rc_blk(.bad, [], Term.Trap)
+        ])
+        let main_fn = rc_main_fn([
+          Instr.Addr(.f, .worker),
+          Instr.ThreadSpawn(.t, rc_loc(.f), rc_null(w)),
+          Instr.Call([], .retire, []),
+          Instr.ThreadJoin(.r, rc_loc(.t))
+        ], rc_i32(0))
+        let p = rc_prog([], [retire_fn, worker_fn, main_fn], [])
+        let target = { default_x86_64_tcfg() with ptr_width := w }
+        let ch = default_sc_oracle()
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(initial) ⇒
+            let hint = { ch with alloc_addr_hint := 4096 }
+            let (_, live) = run_fuel(6, initial, List.range(6).map(fun (i : Nat) ⇒ hint))
+            let (_, released) = step(live, hint)
+            let pad = [byte, 0, 0, 0]
+            let (_, recycled) = run_fuel(3, released, [hint, { hint with pad_bytes := pad }, hint])
+            let h = rc_history(recycled.mem.mem, 4096)
+            let (_, final) = run_fuel(16, recycled, [{ ch with atomic_read_back := back }])
+            (match (find_data_alloc(live.mem.allocs, 4096, 4), find_data_alloc(recycled.mem.allocs, 4096, 4)) {
+              (some(old), some(fresh)) ⇒ old.base == 4096 ∧ fresh.base == 4096 ∧ old.id ≠ fresh.id ∧
+                old.kind == AllocKind.Stack(0, 1) ∧ fresh.kind == AllocKind.Stack(1, 0) ∧ old.size == 4 ∧ fresh.size == 4
+              _ ⇒ false
+            }) ∧
+            find_data_alloc(released.mem.allocs, 4096, 4) == none ∧ Map.lookup(released.mem.mem, 4096) == none ∧
+            view_ts_of(released.mem.sc_view, 4096) == mk_qts(3, 1) ∧
+            h.length == 2 ∧ h[0].ts == mk_qts(4, 1) ∧ h[1].ts == mk_qts(5, 1) ∧
+            h[0].bytes == pad ∧ h[1].bytes == [0, 0, 0, 0] ∧
+            view_ts_of(final.mem.sc_view, 4096) == mk_qts(5, 1) ∧ final.status == Status.Exited(0)
+        }) ∀ (w, byte, back) ∈ [(32, 0, 0), (64, 0, 0), (32, 19, 1), (64, 19, 1)]
+
+; Identical bytes and addresses, one allocation versus two adjacent ones.
+demand (let alloc_ins = if split then [
+          Instr.Alloca(.p, CoreType.I32, 0),
+          Instr.Alloca(.q, CoreType.I32, 0)
+        ] else [
+          Instr.Alloca(.p, CoreType.Array(2, CoreType.I32), 0),
+          Instr.PtrAdd(.q, rc_loc(.p), rc_iptr(w, 4), 1)
+        ]
+        let p = rc_prog([], [rc_main_fn(alloc_ins ++ [
+          Instr.Store(CoreType.I32, rc_i32(1), rc_loc(.p), 0),
+          Instr.Store(CoreType.I32, rc_i32(2), rc_loc(.q), 0),
+          Instr.Store(CoreType.I64, rc_i64(3), rc_loc(.p), 4)
+        ], rc_i32(0))], [])
+        let target = { default_x86_64_tcfg() with ptr_width := w }
+        let ch = default_sc_oracle()
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(initial) ⇒
+            let (_, ready) = run_fuel(4, initial, [{ ch with alloc_addr_hint := 4096 }, { ch with alloc_addr_hint := 4100 }])
+            let a = ready.mem.allocs
+            let (_, final) = run_fuel(2, ready, [])
+            (match (find_data_alloc(a, 4096, 4), find_data_alloc(a, 4100, 4)) {
+              (some(lo), some(hi)) ⇒ (lo.id ≠ hi.id) == split ∧
+                find_data_alloc(a, 4096, 8) == (if split then none else some(lo))
+              _ ⇒ false
+            }) ∧ final.status == (if split then Status.Stuck("oob_write") else Status.Exited(0))
+        }) ∀ (w, split) ∈ [(32, false), (32, true), (64, false), (64, true)]
+
+; A short read writes only its prefix. No dangling tail, suffix zeroing,
+; or spurious write stamp; the full requested range is still checked first.
+def rc_short_read(ready : Config, whole : Bool) → Bool {
+  let ch = default_sc_oracle()
+  let payload = [3, 9, 7, 6, 11, 12, 13, 14]
+  let run = fun (rc : Int, n : Nat) ⇒ step(ready, { ch with sys_ret := rc, sys_bytes := payload.slice(0, n) })
+  let fails = fun (rc : Int, n : Nat) ⇒
+    let (ev, cfg) = run(rc, n)
+    ev == Event.Silent ∧ cfg.status == Status.Stuck("partial_atomic_overwrite") ∧ cfg.mem.mem == ready.mem.mem
+  if ¬whole { return fails(-1, 8) ∧ fails(0, 8) ∧ fails(4, 8) }
+  let previous = [5, 34, 51, 68, 6, 102, 119, 136]
+  let succeeds = fun (rc : Int, count : Int, n : Nat) ⇒
+    let (ev, cfg) = run(rc, n)
+    let (_, end_cfg) = run_fuel(2, cfg, [])
+    let k = if count < 0 then 0 else Int.natAbs(count)
+    let written = payload.slice(0, k)
+    let seen = get_thread_views(cfg.mem.thread_views, 0)
+    ev == Event.SysRead(0, count, written) ∧
+    end_cfg.status == Status.Exited(if k ≤ 4 then 6 else 11) ∧
+    (match plain_read_range(cfg.mem.allocs, cfg.mem.mem, seen.view, rc_stamp(0, 6), 4096, 8) {
+      Result.Ok((bytes, _)) ⇒ bytes == written ++ previous.slice(k, 8)
+      _ ⇒ false
+    }) ∧
+    List.range(8).all(fun (i : Nat) ⇒
+      let loc = 4096 + i
+      let cur = Map.lookup(cfg.mem.mem, loc)
+      if i < k then cur == some(MemEntry.PlainByte(payload[i], rc_stamp(0, 5), []))
+      else if i / 4 * 4 ≥ k then cur == Map.lookup(ready.mem.mem, loc)
+      else match Map.lookup(ready.mem.mem, 4096 + i / 4 * 4) {
+        some(MemEntry.AtomicHead(c)) ⇒ cur == some(MemEntry.RetiredByte(previous[i], atomic_cell_atomic_view(c), []))
+        _ ⇒ false
+      })
+  succeeds(-1, -1, 8) ∧ List.range(9).all(fun (k : Nat) ⇒
+    succeeds(Int.ofNat(k), Int.ofNat(k), 8) ∧ succeeds(8, Int.ofNat(k), k)) ∧
+  ; The history relation constrains order, not byte lengths. A synthetic
+  ; short message must not make step index beyond the available bytes.
+  match Map.lookup(ready.mem.mem, 4096) {
+    some(MemEntry.AtomicHead(c)) ⇒
+      match c.history {
+        [old, last] ⇒
+          let h = [old, { last with bytes := [5] }]
+          let m = install_atomic_cell(ready.mem.mem, { c with history := h })
+          let altered = { ready with mem := { ready.mem with mem := m } }
+          let v = get_thread_views(ready.mem.thread_views, 0).view
+          let (ev, after) = step(altered, { ch with sys_ret := 1, sys_bytes := [37] })
+          valid_atomic_history(h) ∧ check_plain_write_range(ready.mem.allocs, m, v, 4096, 8) == none ∧
+          ev == Event.SysRead(0, 1, [37]) ∧ after.status == Status.Running ∧
+          after.mem.mem == init_plain_bytes(m, 4096, [37], rc_stamp(0, 5))
+        _ ⇒ false
+      }
+    _ ⇒ false
+  }
+}
+
+demand (let p = rc_prog([], [rc_main_fn([
+          Instr.Alloca(.p, CoreType.Array(2, CoreType.I32), 0),
+          Instr.PtrAdd(.q, rc_loc(.p), rc_iptr(64, 4), 1),
+          Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(0x44332205), rc_loc(.p)),
+          Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(0x88776606), rc_loc(.q)),
+          Instr.Call([.k], .read, [rc_i32(0), rc_loc(.p), rc_i64(if whole then 8 else 5)]),
+          Instr.Load(.v, CoreType.I32, rc_loc(.q), 0)
+        ], rc_loc(.v))], [
+          rc_ext(.read, "read", [rc_param(.fd, CoreType.I32), rc_param(.p, CoreType.Ptr), rc_param(.n, CoreType.I64)], [CoreType.I64])
+        ])
+        let tcfg = default_x86_64_tcfg()
+        let ch = default_sc_oracle()
+        check_program(tcfg, p) ∧
+        match init_config(tcfg, p, [], ch) {
+          none ⇒ false
+          some(initial) ⇒
+            let (_, ready) = run_fuel(4, initial, [{ ch with alloc_addr_hint := 4096 }])
+            rc_short_read(ready, whole)
+        }) ∀ whole ∈ [false, true]
+
+; Preserving a suffix neither forgets prior plain readers nor requires
+; visibility of a later write to the prefix. A new plain read adds a reader.
+demand (let a = [Alloc { id := 1, base := 64, size := 4, align := 4, writable := true, kind := AllocKind.Global }]
+        let rd = rc_stamp(1, 1)
+        let wr = rc_stamp(0, 2)
+        let v = view_bump_step(empty_view(), wr)
+        let all_v = view_bump_step(v, rd)
+        let initial = init_plain_bytes(Map.empty[Nat, MemEntry], 64, [1, 2, 3, 4], rc_stamp(0, 1))
+        let m = Map.insert(initial, 66, MemEntry.PlainByte(3, rc_stamp(0, 1), [rd]))
+        let clocks = Map.empty[Nat, QTs]
+        match atomic_store_mem(clocks, a, m, rc_views(all_v), empty_view(), wr, MemOrd.Relaxed, 64, [5, 6, 7, 8], 0) {
+          Result.Err(_) ⇒ false
+          Result.Ok((cell_mem, owner, _)) ⇒
+            let bytes = commit_plain_prefix(cell_mem, 64, [9], rc_stamp(0, 3))
+            let partial = view_bump_ts(v, 64, mk_qts(2, 1))
+            let seen = owner.view
+            let mark = rc_stamp(2, 1)
+            check_plain_write_range(a, bytes, partial, 65, 3) == some("data_race") ∧
+            check_plain_write_range(a, bytes, seen, 65, 3) == none ∧
+            ¬check_unmap_race_free(bytes, partial, 65, 3) ∧ check_unmap_race_free(bytes, seen, 65, 3) ∧
+            plain_read_range(a, bytes, empty_view(), mark, 65, 1) == Result.Err("data_race") ∧
+            ensure_atomic_cell(clocks, a, bytes, partial, 65, 1, true) == Result.Err("data_race") ∧
+            ensure_atomic_cell(clocks, a, bytes, empty_view(), 65, 1, false) == Result.Err("data_race") ∧
+            match plain_read_range(a, bytes, partial, mark, 65, 1) {
+              Result.Ok(([6], read_mem)) ⇒
+                check_plain_write_range(a, read_mem, seen, 65, 1) == some("data_race") ∧
+                match ensure_atomic_cell(clocks, a, read_mem, view_bump_step(seen, mark), 65, 1, true) {
+                  Result.Ok((c, _)) ⇒ c.init_readers == [mark, rd] ∧ c.history[0].bytes == [6] ∧
+                                      view_covers_view(c.history[0].rel_view, partial)
+                  _ ⇒ false
+                }
+              _ ⇒ false
+            }
+        })
+
+; The retired suffix needs the atomic reader, but not the prefix write.
+; Converting the whole range needs both and carries both into its message.
+demand (let a = [Alloc { id := 1, base := 32, size := 4, align := 4, writable := true, kind := AllocKind.Global }]
+        let mem = init_plain_bytes(Map.empty[Nat, MemEntry], 32, [0, 0, 0, 0], rc_stamp(0, 0))
+        let wr = rc_stamp(1, 1)
+        let rd = rc_stamp(2, 1)
+        let prefix = rc_stamp(3, 1)
+        let clocks = Map.empty[Nat, QTs]
+        let owner = rc_views(view_bump_step(empty_view(), wr))
+        let reader = rc_views(view_bump_step(empty_view(), rd))
+        match atomic_store_mem(clocks, a, mem, owner, empty_view(), wr, MemOrd.Release, 32, [1, 2, 3, 4], 0) {
+          Result.Ok((m, writer, sc)) ⇒
+            let c = remember_atomic(clocks, 32, writer.view)
+            match atomic_load_mem(c, a, m, reader, sc, rd, MemOrd.Relaxed, 32, 4, 0) {
+              Result.Ok(([1, 2, 3, 4], m2, seen, _)) ⇒
+                let both = view_join(writer.view, seen.view)
+                let all_v = view_bump_step(both, prefix)
+                let bytes = commit_plain_prefix(m2, 32, [9], prefix)
+                let mark = rc_stamp(4, 1)
+                check_plain_write_range(a, m2, all_v, 32, 4) == none ∧
+                check_plain_write_range(a, bytes, writer.view, 33, 3) == some("data_race") ∧
+                ¬check_unmap_race_free(bytes, writer.view, 33, 3) ∧
+                check_unmap_race_free(bytes, both, 33, 3) ∧
+                plain_read_range(a, bytes, writer.view, mark, 33, 3) == Result.Err("data_race") ∧
+                (match plain_read_range(a, bytes, both, mark, 33, 3) { Result.Ok(([2, 3, 4], _)) ⇒ true, _ ⇒ false }) ∧
+                plain_write_bytes(a, bytes, both, mark, 33, [5, 6, 7]) == Result.Ok(init_plain_bytes(bytes, 33, [5, 6, 7], mark)) ∧
+                ensure_atomic_cell(c, a, bytes, view_bump_step(writer.view, prefix), 32, 4, true) == Result.Err("data_race") ∧
+                ensure_atomic_cell(c, a, bytes, both, 32, 4, true) == Result.Err("data_race") ∧
+                match ensure_atomic_cell(c, a, bytes, all_v, 32, 4, true) {
+                  Result.Ok((cell, _)) ⇒ match cell.history {
+                    [msg] ⇒ msg.bytes == [9, 2, 3, 4] ∧ view_covers_stamps(msg.rel_view, [wr, rd, prefix])
+                    _ ⇒ false
+                  }
+                  _ ⇒ false
+                }
+              _ ⇒ false
+            }
+          _ ⇒ false
+        })
+
+def rc_instructions(p : CoreProgram) → List[Instr] {
+  match p.fns {
+    f :: _ ⇒ match f.blocks { b :: _ ⇒ b.instrs, [] ⇒ [] }
+    [] ⇒ []
+  }
+}
+
+; In these programs the first function is the worker. Observe its load
+; result before return, independently of the timestamp in its view.
+def rc_child_load(cfg : Config, i : Nat, expected : Val) → Bool {
+  let ins = rc_instructions(cfg.exec.prog)
+  match Map.lookup(cfg.exec.threads, 1) {
+    some(thr) ⇒ match thr.frames {
+      [fr] ⇒ fr.pc == i + 1 ∧ i < ins.length ∧ match ins[i] {
+        Instr.AtomicLoad(dst, _, _, _) ⇒ Map.lookup(fr.locals, dst) == some(expected)
+        _ ⇒ false
+      }
+      _ ⇒ false
+    }
+    _ ⇒ false
+  }
+}
+
+; Spawn before init. Only releasing the pointer carries the i16 timestamp
+; to the child before its back-pick; the i16 release alone does not.
+demand (let worker_fn = rc_fn(.worker, none, [rc_param(.h, CoreType.Ptr)], [CoreType.Ptr], [rc_blk(.entry, [
+          Instr.AtomicLoad(.p, MemOrd.Acquire, CoreType.Ptr, rc_loc(.h)),
+          Instr.AtomicLoad(.v, MemOrd.Acquire, CoreType.I16, rc_loc(.p))
+        ], Term.Ret([rc_null(w)]))])
+        let main_fn = rc_main_fn([
+          Instr.Addr(.h, .handle),
+          Instr.Addr(.f, .worker),
+          Instr.ThreadSpawn(.t, rc_loc(.f), rc_loc(.h)),
+          Instr.Alloca(.p, CoreType.I16, 0),
+          Instr.AtomicStore(MemOrd.Release, CoreType.I16, rc_i16(173), rc_loc(.p)),
+          Instr.AtomicStore(ord, CoreType.Ptr, rc_loc(.p), rc_loc(.h)),
+          Instr.ThreadJoin(.r, rc_loc(.t))
+        ], rc_i32(0))
+        let p = rc_prog([rc_glob(.handle, CoreType.Ptr, Val.Bits(w, 0))], [worker_fn, main_fn], [])
+        let ch = default_sc_oracle()
+        let target = { default_x86_64_tcfg() with ptr_width := w }
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(start) ⇒
+            let hint = { ch with alloc_addr_hint := 4096, pad_bytes := [161, 184] }
+            let (_, ready) = run_fuel(8, start, [ch, ch, ch, hint])
+            let (_, read) = run_fuel(1, ready, [{ ch with atomic_read_back := 3 }])
+            let (_, done) = run_fuel(2, read, [])
+            rc_child_load(ready, 0, Val.Bits(w, 4096)) ∧
+            view_ts_of(get_thread_views(ready.mem.thread_views, 1).view, 4096) == mk_qts(bound, 1) ∧
+            rc_child_load(read, 1, Val.Bits(16, value)) ∧ done.status == Status.Exited(0)
+        }) ∀ (w, ord, bound, value) ∈ [
+  (32, MemOrd.Relaxed, 0, 0xb8a1), (64, MemOrd.Relaxed, 0, 0xb8a1),
+  (32, MemOrd.Release, 2, 173), (64, MemOrd.Release, 2, 173)]
+
+; With no thread-local bound, only the SC load must skip the old zero.
+demand (let worker_fn = rc_fn(.worker, none, [rc_param(.p, CoreType.Ptr)], [CoreType.Ptr], [rc_blk(.entry, [
+          Instr.AtomicLoad(.v, ord, CoreType.I32, rc_loc(.p))
+        ], Term.Ret([rc_null(w)]))])
+        let main_fn = rc_main_fn([
+          Instr.Addr(.p, .cell),
+          Instr.Addr(.f, .worker),
+          Instr.ThreadSpawn(.t, rc_loc(.f), rc_loc(.p)),
+          Instr.AtomicStore(MemOrd.SeqCst, CoreType.I32, rc_i32(11), rc_loc(.p)),
+          Instr.ThreadJoin(.r, rc_loc(.t))
+        ], rc_i32(0))
+        let p = rc_prog([rc_glob(.cell, CoreType.I32, Val.Bits(32, 0))], [worker_fn, main_fn], [])
+        let ch = { default_sc_oracle() with addr_hints := [32, 64, 4096] }
+        let target = { default_x86_64_tcfg() with ptr_width := w }
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(start) ⇒
+            let (_, ready) = run_fuel(5, start, [])
+            let (_, read) = run_fuel(1, ready, [{ ch with atomic_read_back := 1 }])
+            view_ts_of(get_thread_views(ready.mem.thread_views, 1).view, 4096) == qts_zero() ∧
+            view_ts_of(ready.mem.sc_view, 4096) == mk_qts(2, 1) ∧ rc_child_load(read, 0, Val.Bits(32, value))
+        }) ∀ (w, ord, value) ∈ [
+  (32, MemOrd.Relaxed, 0), (64, MemOrd.Relaxed, 0),
+  (32, MemOrd.SeqCst, 11), (64, MemOrd.SeqCst, 11)]
+
+; A back-read and an interior insertion must not lower the handler clock.
+demand (let worker_fn = rc_fn(.worker, none, [rc_param(.p, CoreType.Ptr)], [CoreType.Ptr], [rc_blk(.entry, [
+          Instr.AtomicLoad(.old, MemOrd.Relaxed, CoreType.I32, rc_loc(.p)),
+          op
+        ], Term.Ret([rc_null(64)]))])
+        let main_fn = rc_main_fn([
+          Instr.Addr(.p, .cell),
+          Instr.Addr(.f, .worker),
+          Instr.ThreadSpawn(.t, rc_loc(.f), rc_loc(.p)),
+          Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(7), rc_loc(.p)),
+          Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(8), rc_loc(.p)),
+          Instr.ThreadJoin(.r, rc_loc(.t)),
+          Instr.Store(CoreType.I32, rc_i32(9), rc_loc(.p), 0),
+          Instr.AtomicLoad(.v, MemOrd.Relaxed, CoreType.I32, rc_loc(.p))
+        ], rc_loc(.v))
+        let p = rc_prog([rc_glob(.cell, CoreType.I32, Val.Bits(32, 0))], [worker_fn, main_fn], [])
+        let ch = { default_sc_oracle() with addr_hints := [32, 64, 4096] }
+        let target = default_x86_64_tcfg()
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(start) ⇒
+            let (_, ready) = run_fuel(6, start, [])
+            let (_, read) = run_fuel(1, ready, [{ ch with atomic_read_back := 2 }])
+            let (_, inserted) = run_fuel(1, read, [{ ch with atomic_store_back := 2, atomic_read_back := 2 }])
+            let (_, done) = run_fuel(4, inserted, [])
+            rc_child_load(read, 0, Val.Bits(32, 0)) ∧
+            view_ts_of(get_thread_views(read.mem.thread_views, 1).view, 4096) == mk_qts(1, 1) ∧
+            view_ts_of(get_thread_views(inserted.mem.thread_views, 1).view, 4096) == mk_qts(3, 2) ∧
+            Map.lookup(read.mem.atomic_max, 4096) == some(mk_qts(3, 1)) ∧
+            Map.lookup(inserted.mem.atomic_max, 4096) == some(mk_qts(3, 1)) ∧
+            done.status == Status.Exited(9) ∧ Map.lookup(done.mem.atomic_max, 4096) == some(mk_qts(4, 1)) ∧
+            match (rc_history(inserted.mem.mem, 4096), rc_history(done.mem.mem, 4096)) {
+              ([first, mid, a, b], [last]) ⇒
+                first.ts == mk_qts(1, 1) ∧ mid.ts == mk_qts(3, 2) ∧ a.ts == mk_qts(2, 1) ∧ b.ts == mk_qts(3, 1) ∧
+                first.updated_by_rmw == rmw ∧ mid.from_rmw == rmw ∧ mid.bytes == [4, 0, 0, 0] ∧
+                last.ts == mk_qts(4, 1) ∧ last.bytes == [9, 0, 0, 0]
+              _ ⇒ false
+            }
+        }) ∀ (op, rmw) ∈ [
+  (Instr.AtomicStore(MemOrd.Relaxed, CoreType.I32, rc_i32(4), rc_loc(.p)), false),
+  (Instr.AtomicRmw(.x, MemOrd.Relaxed, RmwOp.Xchg, CoreType.I32, rc_loc(.p), rc_i32(4)), true),
+  (Instr.AtomicCmpxchg(.x, .ok, MemOrd.Relaxed, MemOrd.Relaxed, CoreType.I32, rc_loc(.p), rc_i32(0), rc_i32(4)), true)]
+
+; Unmapping retires the messages, not the maximum at that address.
+demand (let p = rc_prog([], [rc_main_fn([
+          Instr.Call([.p], .map, [rc_i64(1)]),
+          Instr.AtomicStore(MemOrd.SeqCst, CoreType.I32, rc_i32(20), rc_loc(.p)),
+          Instr.Call([.u], .unmap, [rc_loc(.p), rc_i64(1)]),
+          Instr.Call([.q], .map, [rc_i64(1)]),
+          Instr.AtomicLoad(.v, MemOrd.SeqCst, CoreType.I32, rc_loc(.q))
+        ], rc_loc(.v))], [
+          rc_ext(.map, "map", [rc_param(.n, CoreType.I64)], [CoreType.Ptr]),
+          rc_ext(.unmap, "unmap", [rc_param(.p, CoreType.Ptr), rc_param(.n, CoreType.I64)], [CoreType.I32])
+        ])
+        let ch = { default_sc_oracle() with alloc_addr_hint := 16384 }
+        let target = default_x86_64_tcfg()
+        check_program(target, p) ∧
+        match init_config(target, p, [], default_sc_oracle()) {
+          none ⇒ false
+          some(start) ⇒
+            let (_, freed) = run_fuel(3, start, [ch])
+            let (_, done) = run_fuel(3, freed, [ch])
+            Map.lookup(freed.mem.mem, 16384) == none ∧ Map.lookup(freed.mem.atomic_max, 16384) == some(mk_qts(2, 1)) ∧
+            Map.lookup(done.mem.atomic_max, 16384) == some(mk_qts(3, 1)) ∧ done.status == Status.Exited(0) ∧
+            match rc_history(done.mem.mem, 16384) {
+              [msg] ⇒ msg.ts == mk_qts(3, 1) ∧ msg.bytes == [0, 0, 0, 0]
+              _ ⇒ false
+            }
+        })
+
+; Check signed event codes against the actual SSA results and the read buffer.
+def rc_answer(fr : Frame, ins : Instr, width : Nat, expected : Int) → Bool {
+  match ins {
+    Instr.Call([dst], _, _) ⇒
+      match Map.lookup(fr.locals, dst) {
+        some(Val.Bits(w, bits)) ⇒ w == width ∧ s_val(w, bits) == expected
+        _ ⇒ false
+      }
+    _ ⇒ false
+  }
+}
+
+demand (let p = rc_prog([], [rc_main_fn([
+          Instr.Alloca(.p, CoreType.I16, 0),
+          Instr.AtomicStore(MemOrd.Relaxed, CoreType.I16, rc_i16(57), rc_loc(.p)),
+          Instr.Call([.r], .read, [rc_i32(0), rc_loc(.p), rc_i64(2)]),
+          Instr.Call([.s], .write, [rc_i32(1), rc_loc(.p), rc_i64(2)]),
+          Instr.Call([.o], .open, [rc_loc(.p), rc_i64(1), rc_i32(0), rc_i32(0)]),
+          Instr.Call([.c], .close, [rc_i32(1)]),
+          Instr.Load(.b, CoreType.I8, rc_loc(.p), 0),
+          Instr.Conv(.v, ConvOp.ZExt, CoreType.I8, rc_loc(.b), CoreType.I32)
+        ], rc_loc(.v))], [
+          rc_ext(.read, "read", [rc_param(.fd, CoreType.I32), rc_param(.p, CoreType.Ptr), rc_param(.n, CoreType.I64)], [CoreType.I64]),
+          rc_ext(.write, "write", [rc_param(.fd, CoreType.I32), rc_param(.p, CoreType.Ptr), rc_param(.n, CoreType.I64)], [CoreType.I64]),
+          rc_ext(.open, "open", [rc_param(.p, CoreType.Ptr), rc_param(.n, CoreType.I64), rc_param(.fl, CoreType.I32), rc_param(.md, CoreType.I32)], [CoreType.I32]),
+          rc_ext(.close, "close", [rc_param(.fd, CoreType.I32)], [CoreType.I32])
+        ])
+        let target = default_x86_64_tcfg()
+        let ch = { default_sc_oracle() with sys_ret := raw, sys_bytes := [41] }
+        let ins = rc_instructions(p)
+        let payload = if raw == 1 then [41] else []
+        let byte = if raw == 1 then 41 else 57
+        let closed = if small < 0 then small else 0
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(start) ⇒
+            let (evs, ready) = run_fuel(6, start, [ch, ch, ch, ch, ch, ch])
+            let (_, done) = run_fuel(3, ready, [])
+            evs == [Event.SysRead(0, large, payload), Event.SysWrite(1, payload, large),
+                    Event.SysOpen([byte], 0, 0, small), Event.SysClose(1, closed)] ∧
+            done.status == Status.Exited(byte) ∧
+            match Map.lookup(ready.exec.threads, 0) {
+              some(thr) ⇒
+                match thr.frames {
+                  fr :: _ ⇒ ins.length ≥ 6 ∧
+                    rc_answer(fr, ins[2], 64, large) ∧ rc_answer(fr, ins[3], 64, large) ∧
+                    rc_answer(fr, ins[4], 32, small) ∧ rc_answer(fr, ins[5], 32, closed)
+                  [] ⇒ false
+                }
+              _ ⇒ false
+            }
+        }) ∀ (raw, large, small) ∈ [
+  (-18446744073709551615, -1, -1), (-9223372036854775809, -1, -1),
+  (-9223372036854775808, -9223372036854775808, -1), (-4294967295, -4294967295, -1),
+  (-2147483649, -2147483649, -1), (-2147483648, -2147483648, -2147483648),
+  (-5, -5, -5), (-1, -1, -1), (0, 0, 0), (1, 1, 1)]
+
+; Four independent first touches. A failed CAS records a reader, not a write.
+def rc_first_access(cfg : Config, addr : Nat, n : Nat, writes : Bool) → Bool {
+  match Map.lookup(cfg.mem.mem, addr) {
+    some(MemEntry.AtomicHead(cell)) ⇒
+      let h = cell.history
+      let v = get_thread_views(cfg.mem.thread_views, 0).view
+      cell.atomic_readers == [rc_stamp(0, n)] ∧ cell.init_readers == [] ∧
+      h.length == (if writes then 2 else 1) ∧ valid_atomic_history(h) ∧
+      h[0].ts == mk_qts(1, 1) ∧ h[0].bytes == [19, 0, 0, 0] ∧ h[0].updated_by_rmw == writes ∧
+      view_covers_view(v, atomic_cell_hist_view(cell)) ∧
+      (¬writes ∨ (h[1].ts == mk_qts(2, 1) ∧ h[1].from_rmw ∧ h[1].bytes == [7, 0, 0, 0] ∧
+                   view_covers_view(h[1].rel_view, h[0].rel_view)))
+    _ ⇒ false
+  }
+}
+
+demand (let p = rc_prog([], [rc_main_fn([
+          Instr.Alloca(.p, CoreType.Array(4, CoreType.I32), 0),
+          Instr.PtrAdd(.q, rc_loc(.p), rc_iptr(64, 4), 1),
+          Instr.PtrAdd(.r, rc_loc(.p), rc_iptr(64, 8), 1),
+          Instr.PtrAdd(.s, rc_loc(.p), rc_iptr(64, 12), 1),
+          Instr.Store(CoreType.I32, rc_i32(19), rc_loc(.p), 0),
+          Instr.AtomicLoad(.a, MemOrd.Relaxed, CoreType.I32, rc_loc(.p)),
+          Instr.Store(CoreType.I32, rc_i32(19), rc_loc(.q), 0),
+          Instr.AtomicCmpxchg(.b, .no, MemOrd.Relaxed, MemOrd.Relaxed, CoreType.I32, rc_loc(.q), rc_i32(20), rc_i32(7)),
+          Instr.Store(CoreType.I32, rc_i32(19), rc_loc(.r), 0),
+          Instr.AtomicCmpxchg(.c, .yes, MemOrd.Relaxed, MemOrd.Relaxed, CoreType.I32, rc_loc(.r), rc_i32(19), rc_i32(7)),
+          Instr.Store(CoreType.I32, rc_i32(19), rc_loc(.s), 0),
+          Instr.AtomicRmw(.d, MemOrd.Relaxed, RmwOp.Xchg, CoreType.I32, rc_loc(.s), rc_i32(7)),
+          Instr.Load(.v, CoreType.I32, rc_loc(.s), 0),
+          Instr.IntBin(.sum, IntBinOp.Add, CoreType.I32, rc_loc(.d), rc_loc(.v))
+        ], rc_loc(.sum))], [])
+        let target = default_x86_64_tcfg()
+        let ch = default_sc_oracle()
+        let ins = rc_instructions(p)
+        check_program(target, p) ∧
+        match init_config(target, p, [], ch) {
+          none ⇒ false
+          some(start) ⇒
+            let (_, ready) = run_fuel(12, start, [{ ch with alloc_addr_hint := 4096 }])
+            let (_, done) = run_fuel(3, ready, [])
+            rc_first_access(ready, 4096, 6, false) ∧ rc_first_access(ready, 4100, 8, false) ∧
+            rc_first_access(ready, 4104, 10, true) ∧ rc_first_access(ready, 4108, 12, true) ∧
+            done.status == Status.Exited(26) ∧
+            match Map.lookup(ready.exec.threads, 0) {
+              some(thr) ⇒
+                thr.frames.length > 0 ∧ ins.length ≥ 12 ∧ List.range(4).all(fun (i : Nat) ⇒
+                  let loc = thr.frames[0].locals
+                  match ins[5 + 2 * i] {
+                    Instr.AtomicLoad(d, _, _, _) ⇒ i == 0 ∧ Map.lookup(loc, d) == some(Val.Bits(32, 19))
+                    Instr.AtomicRmw(d, _, RmwOp.Xchg, _, _, _) ⇒ i == 3 ∧ Map.lookup(loc, d) == some(Val.Bits(32, 19))
+                    Instr.AtomicCmpxchg(d, ok, _, _, _, _, _, _) ⇒
+                      Map.lookup(loc, d) == some(Val.Bits(32, 19)) ∧ Map.lookup(loc, ok) == some(Val.Bits(1, if i == 2 then 1 else 0))
+                    _ ⇒ false
+                  })
+              _ ⇒ false
+            }
+        })
+
+; Repeated short reads and reconversions must deduplicate init_readers rather
+; than multiplying reader stamps across retired suffix bytes.
+demand (let p = rc_prog([rc_glob(.cell, CoreType.I64, Val.Bits(64, 0))], [rc_main_fn([
+          Instr.Addr(.p, .cell),
+          Instr.Load(.b, CoreType.I64, rc_loc(.p), 0),
+          Instr.AtomicLoad(.v0, MemOrd.Relaxed, CoreType.I64, rc_loc(.p)),
+          Instr.Call([.k0], .read, [rc_i32(0), rc_loc(.p), rc_i64(8)]),
+          Instr.AtomicLoad(.v1, MemOrd.Relaxed, CoreType.I64, rc_loc(.p)),
+          Instr.Call([.k1], .read, [rc_i32(0), rc_loc(.p), rc_i64(8)]),
+          Instr.AtomicLoad(.v2, MemOrd.Relaxed, CoreType.I64, rc_loc(.p)),
+          Instr.Call([.k2], .read, [rc_i32(0), rc_loc(.p), rc_i64(8)]),
+          Instr.AtomicLoad(.v3, MemOrd.Relaxed, CoreType.I64, rc_loc(.p))
+        ], rc_i32(0))], [
+          rc_ext(.read, "read", [rc_param(.fd, CoreType.I32), rc_param(.p, CoreType.Ptr), rc_param(.n, CoreType.I64)], [CoreType.I64])
+        ])
+        let target = default_x86_64_tcfg()
+        let base_ch = { default_sc_oracle() with addr_hints := [32, 64, 4096], sys_ret := 1, sys_bytes := [42] }
+        check_program(target, p) ∧
+        match init_config(target, p, [], base_ch) {
+          none ⇒ false
+          some(start) ⇒
+            let (_, done) = run_fuel(16, start, List.range(12).map(fun (_ : Nat) ⇒ base_ch))
+            done.status == Status.Exited(0) ∧
+            match Map.lookup(done.mem.mem, 4096) {
+              some(MemEntry.AtomicHead(cell)) ⇒
+                cell.init_readers == [rc_stamp(0, 2)] ∧
+                cell.history.length == 1 ∧ cell.history[0].bytes == [42, 0, 0, 0, 0, 0, 0, 0]
+              _ ⇒ false
+            }
+        })

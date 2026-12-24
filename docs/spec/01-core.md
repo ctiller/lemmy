@@ -338,7 +338,13 @@ executable specification of Erased Core IR:
   with RMW exclusivity, pre-conversion `init_readers`, `atomic_readers`, and
   cumulative `atomic_cell_hist_view` for whole-cell de-atomizing plain reads,
   writes, and `unmap`), thread views (`view`, `acq_view`, `rel_fence_view`), and
-  global `sc_view`.
+  global `sc_view`. The reference state also remembers the largest timestamp
+  issued at each atomic base address (`atomic_max`, initially empty). Removing
+  a cell by plain overwrite or deallocation retires its history but not that
+  number. Converting plain bytes creates the first message at one plus the
+  previous maximum (one on first use), so even a propagated or SC timestamp
+  from a prior lifetime cannot outrun the new history. This assigns no new
+  happens-before edge and adds no metadata to machine pointers or storage.
 - **Explicit `OracleChoice` inputs (`lemmyi/step.demand`):**
   1. Scheduler choice among `Runnable` threads (`Exited` when all `Finished`,
      else `Deadlocked` when none `Runnable`);
@@ -348,7 +354,7 @@ executable specification of Erased Core IR:
      timestamp placement (`store_back`);
   5. Optional subnormal flush, quiet-NaN payload, and `fhw.fast.*` `Val(F)` result;
   6. Environment answers for `load.io`, `"read"` (validating the full buffer
-     `[u(p), u(p)+u(n))` while writing only `0 ≤ k ≤ s(n)` bytes when `k > 0`),
+     `[u(p), u(p)+u(n))` but writing only the returned prefix, §1.6),
      `"write"`, `"open"`, `"close"`, `"clock_ns"`, and `ForeignCall` (result
      values and the callee's memory writes, §1.6).
 
@@ -377,7 +383,7 @@ contract:
 
 | `extern` name | Signature | Behaviour and *Requires* |
 |---|---|---|
-| `"read"` | `(fd : i32, p : ptr, n : i64) → (i64)` | *Requires* `s(n) ≥ 0` and (when `n > 0`) `[u(p), u(p)+u(n))` writable, whole-cell & race-free; writes `0 ≤ k ≤ s(n)` bytes to `[u(p), u(p)+k)` and returns `k`, or `< 0` |
+| `"read"` | `(fd : i32, p : ptr, n : i64) → (i64)` | *Requires* `s(n) ≥ 0` and (when `n > 0`) `[u(p), u(p)+u(n))` writable, whole-cell & race-free even on error; writes `0 ≤ k ≤ s(n)` bytes to `[u(p), u(p)+k)` and returns `k`, or `< 0` |
 | `"write"` | `(fd : i32, p : ptr, n : i64) → (i64)` | *Requires* `s(n) ≥ 0` and (when `n > 0`) `[u(p), u(p)+u(n))` readable & race-free; emits `0 ≤ k ≤ s(n)` bytes and returns `k`, or `< 0` |
 | `"open"` | `(path : ptr, n : i64, flags : i32, mode : i32) → (i32)` | *Requires* `s(n) ≥ 0`, `flags ∈ {0, 1, 2}`, `mode = 0`, and (when `n > 0`) `[u(path), u(path)+u(n))` readable & race-free; opens the file named by the `n` path bytes as ISO C `fopen` mode `"rb"` (`flags = 0`, read), `"wb"` (`1`, create or truncate for writing), or `"ab"` (`2`, append) does; returns `fd ≥ 0` or `< 0` |
 | `"close"` | `(fd : i32) → (i32)` | emits close event on `fd`; returns `0` or `< 0` |
@@ -385,6 +391,22 @@ contract:
 | `"unmap"` | `(p : ptr, n : i64) → (i32)` | *Requires* `p` and `round_up(u(n), 4096)` match a live `Mapped` allocation and `thread.view` covers all accesses to it; unmaps and returns `0` |
 | `"clock_ns"` | `() → (i64)` | returns environment monotonic timestamp |
 | `"exit"` | `(code : i32) → ()` | terminates all threads immediately with `Exited(u(code) mod 256)` |
+
+For `"read"`, `"write"`, `"open"` and `"close"`, a negative `OracleChoice.sys_ret`
+outside the signed result range denotes `-1`, both in the event and in the
+returned bits. Representable errors are unchanged. This totalizes the raw
+oracle, not the external interface: environment replies must fit the signature.
+
+On a short `"read"`, retire each atomic cell touched by the prefix as a whole.
+Only returned bytes get the new write stamp. Materialize an unwritten suffix
+of the last touched cell as plain bytes (`RetiredByte`) from its last message,
+retaining `atomic_cell_atomic_view` as their read prerequisite and
+`init_readers` as their reader stamps. Other cells are unchanged; zero and
+negative returns change no bytes or histories. This is bookkeeping in the
+model, not extra machine stores. Reachable cells have a last message of
+their exact width. On a synthetic state lacking that message or a matching
+head at the cut, `commit_plain_prefix` only writes the prefix, leaving the
+other entries unchanged rather than inventing suffix bytes.
 
 An `extern "C"` call takes its result values and the callee's memory writes, a
 list of `(addr, bytes)`, from the oracle. In list order each write is checked
