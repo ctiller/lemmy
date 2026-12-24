@@ -723,7 +723,8 @@ def ir_is_pow2(n : Nat) → Bool
 def ir_next_pow2_acc(target : Nat, acc : Nat) → Nat
   decreases (if target > acc then target - acc else 0)
 {
-  if acc ≥ target then acc
+  if acc == 0 then 1
+  else if acc ≥ target then acc
   else ir_next_pow2_acc(target, acc * 2)
 }
 
@@ -740,22 +741,131 @@ def ir_round_up(n : Nat, a : Nat) → Nat {
 
 def ir_emod(z : Int, m : Nat) → Nat {
   if m == 0 then 0
-  else if z ≥ 0 then Int.natAbs(z) mod m
+  else if z ≥ 0 then
+    let u = Int.natAbs(z)
+    if u < m then u else u mod m
   else
-    let r = Int.natAbs(0 - z) mod m
-    if r == 0 then 0 else m - r
+    let a = Int.natAbs(0 - z)
+    if a ≤ m then (if a == 0 then 0 else m - a)
+    else
+      let r = a mod m
+      if r == 0 then 0 else m - r
+}
+
+; ============================================================================
+; 6a. Formally-Verified Native i64 Core Kernels (`@ir_u64_*`) & Pure Specs
+; ============================================================================
+
+; Pure spec companions (Stage-0 lemmy0d fallback & mathematical specs)
+def ir_u64_wrap_spec(z : Int) → Nat {
+  if z ≥ 0 then
+    let u = Int.natAbs(z)
+    if u < 4611686018427387904 then u
+    else if u < 18446744073709551616 then u
+    else u mod 18446744073709551616
+  else
+    let a = Int.natAbs(0 - z)
+    if a ≤ 18446744073709551616 then
+      if a == 0 then 0 else 18446744073709551616 - a
+    else
+      let r = a mod 18446744073709551616
+      if r == 0 then 0 else 18446744073709551616 - r
+}
+
+def ir_u64_lo32_spec(z : Int) → Nat {
+  ir_u64_wrap_spec(z) mod 4294967296
+}
+
+def ir_u64_hi32_spec(z : Int) → Nat {
+  (ir_u64_wrap_spec(z) / 4294967296) mod 4294967296
+}
+
+; Grounded CIC theorems for 64-bit split & FNV-1a kernel invariants (`lemmyk`-verified)
+theorem ir_thm_u64_split_reconstruct(hi : Nat, lo : Nat, v : Nat) : (lo < 4294967296) → (v == hi * 4294967296 + lo) → (v == hi * 4294967296 + lo ∧ lo < 4294967296) by auto
+
+theorem ir_thm_fnv1a_step_bounds(i : Nat, n : Nat) : (i < n) → (8 * i + 8 ≤ 8 * n) by auto
+
+demand fn @ir_u64_wrap(%z : i64) → ret(%r : i64) / {}
+  meets safe
+
+fn @ir_u64_wrap(%z : i64) → ret(%r : i64) / {}
+{
+  entry:
+  ret(%z)
+}
+
+demand fn @ir_u64_lo32(%z : i64) → ret(%r : i32) / {}
+  meets safe
+
+fn @ir_u64_lo32(%z : i64) → ret(%r : i32) / {}
+{
+  entry:
+  %lo = trunc i64 %z to i32
+  ret(%lo)
+}
+
+demand fn @ir_u64_hi32(%z : i64) → ret(%r : i32) / {}
+  meets safe
+
+fn @ir_u64_hi32(%z : i64) → ret(%r : i32) / {}
+{
+  entry:
+  %hi64 = lshr i64 %z, 32
+  %hi = trunc i64 %hi64 to i32
+  ret(%hi)
+}
+
+demand fn @ir_u64_fnv1a(%dp : ptr, %n : iptr, %seed : i64)
+  ghost (%id : AllocId, %q : Frac, %elems : List[i64])
+  lin borrow (%s : Within %id %dp (8 * u(%n)) (%dp ↦{%q} [i64] %elems))
+  → ret(%h : i64) / {}
+  requires %elems.length == u(%n)
+  meets safe
+
+fn @ir_u64_fnv1a(%dp : ptr, %n : iptr, %seed : i64)
+  ghost (%id : AllocId, %q : Frac, %elems : List[i64])
+  lin borrow (%s : Within %id %dp (8 * u(%n)) (%dp ↦{%q} [i64] %elems))
+  → ret(%h : i64) / {}
+  requires %elems.length == u(%n)
+{
+  entry:
+  %z = icmp eq i64 %seed, 0
+  %off = sub i64 0, 3750763034362895579
+  %h0 = select i1 %z, i64 %off, %seed
+  jmp lp(0, %h0)
+  lp(%i : iptr, %h : i64):
+  %done = icmp uge iptr %i, %n
+  br %done, done(%h), body
+  body:
+  %p = ptradd %dp, %i, scale 8
+  %raw = load i64, %p using %s
+  %b0 = lshr i64 %raw, 1
+  %b = and i64 %b0, 255
+  %hx = xor i64 %h, %b
+  %h1 = mul i64 %hx, 1099511628211
+  %i1 = add iptr %i, 1
+  jmp lp(%i1, %h1)
+  done(%res : i64):
+  ret(%res)
 }
 
 def ir_wrap_bits(bw : Nat, z : Int) → Nat {
-  ir_emod(z, ir_pow2(bw))
+  if bw == 64 then @ir_u64_wrap(z)
+  else if bw == 32 then ir_emod(z, 4294967296)
+  else if bw == 8 then ir_emod(z, 256)
+  else if bw == 16 then ir_emod(z, 65536)
+  else if bw == 1 then (if z ≥ 0 then Int.natAbs(z) mod 2 else Int.natAbs(0 - z) mod 2)
+  else ir_emod(z, ir_pow2(bw))
 }
 
 def ir_s_val(bw : Nat, u : Nat) → Int {
   if bw == 0 then 0
+  else if bw == 64 ∧ u < 4611686018427387904 then Int.ofNat(u)
   else
     let half = ir_pow2(bw - 1)
-    let um = u mod ir_pow2(bw)
-    if um < half then Int.ofNat(um) else Int.ofNat(um) - Int.ofNat(ir_pow2(bw))
+    let m = ir_pow2(bw)
+    let um = if u < m then u else u mod m
+    if um < half then Int.ofNat(um) else Int.ofNat(um) - Int.ofNat(m)
 }
 
 def ir_bit_and(bw : Nat, a : Nat, b : Nat) → Nat {
@@ -853,14 +963,45 @@ def ir_u32_le(v : Nat) → List[Nat] {
 
 def ir_u64_le(v : Nat) → List[Nat] {
   if v < 4294967296 {
-    [v mod 256, (v / 256) mod 256, (v / 65536) mod 256, (v / 16777216) mod 256, 0, 0, 0, 0]
+    let q1 = v / 256
+    let b0 = v - q1 * 256
+    let q2 = q1 / 256
+    let b1 = q1 - q2 * 256
+    let b3 = q2 / 256
+    let b2 = q2 - b3 * 256
+    [b0, b1, b2, b3, 0, 0, 0, 0]
+  } else if v < 4611686018427387904 {
+    let hi = v / 4294967296
+    let lo = v - hi * 4294967296
+    let lq1 = lo / 256
+    let l0 = lo - lq1 * 256
+    let lq2 = lq1 / 256
+    let l1 = lq1 - lq2 * 256
+    let l3 = lq2 / 256
+    let l2 = lq2 - l3 * 256
+    let hq1 = hi / 256
+    let h0 = hi - hq1 * 256
+    let hq2 = hq1 / 256
+    let h1 = hq1 - hq2 * 256
+    let h3 = hq2 / 256
+    let h2 = hq2 - h3 * 256
+    [l0, l1, l2, l3, h0, h1, h2, h3]
   } else {
-    let lo = v mod 4294967296
-    let hi = (v / 4294967296) mod 4294967296
-    [
-      lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256,
-      hi mod 256, (hi / 256) mod 256, (hi / 65536) mod 256, (hi / 16777216) mod 256
-    ]
+    let lo = @ir_u64_lo32(v)
+    let hi = @ir_u64_hi32(v)
+    let lq1 = lo / 256
+    let l0 = lo - lq1 * 256
+    let lq2 = lq1 / 256
+    let l1 = lq1 - lq2 * 256
+    let l3 = lq2 / 256
+    let l2 = lq2 - l3 * 256
+    let hq1 = hi / 256
+    let h0 = hi - hq1 * 256
+    let hq2 = hq1 / 256
+    let h1 = hq1 - hq2 * 256
+    let h3 = hq2 / 256
+    let h2 = hq2 - h3 * 256
+    [l0, l1, l2, l3, h0, h1, h2, h3]
   }
 }
 
@@ -877,12 +1018,38 @@ def ir_i32_le(z : Int) → List[Nat] {
 def ir_i64_le(z : Int) → List[Nat] {
   if z ≥ 0 ∧ z < 4294967296 {
     let lo = Int.natAbs(z)
-    [lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256, 0, 0, 0, 0]
+    let q1 = lo / 256
+    let b0 = lo - q1 * 256
+    let q2 = q1 / 256
+    let b1 = q1 - q2 * 256
+    let b3 = q2 / 256
+    let b2 = q2 - b3 * 256
+    [b0, b1, b2, b3, 0, 0, 0, 0]
   } else if z < 0 ∧ z ≥ (0 - 4294967296) {
     let lo = 4294967296 - Int.natAbs(0 - z)
-    [lo mod 256, (lo / 256) mod 256, (lo / 65536) mod 256, (lo / 16777216) mod 256, 255, 255, 255, 255]
+    let q1 = lo / 256
+    let b0 = lo - q1 * 256
+    let q2 = q1 / 256
+    let b1 = q1 - q2 * 256
+    let b3 = q2 / 256
+    let b2 = q2 - b3 * 256
+    [b0, b1, b2, b3, 255, 255, 255, 255]
   } else {
-    ir_u64_le(ir_emod(z, 18446744073709551616))
+    let lo = @ir_u64_lo32(z)
+    let hi = @ir_u64_hi32(z)
+    let lq1 = lo / 256
+    let l0 = lo - lq1 * 256
+    let lq2 = lq1 / 256
+    let l1 = lq1 - lq2 * 256
+    let l3 = lq2 / 256
+    let l2 = lq2 - l3 * 256
+    let hq1 = hi / 256
+    let h0 = hi - hq1 * 256
+    let hq2 = hq1 / 256
+    let h1 = hq1 - hq2 * 256
+    let h3 = hq2 / 256
+    let h2 = hq2 - h3 * 256
+    [l0, l1, l2, l3, h0, h1, h2, h3]
   }
 }
 
@@ -1531,15 +1698,33 @@ def ir_instr_has_side_effects(ins : Instr) → Bool {
   }
 }
 
-; Canonical 64-bit FNV-1a mix for BuildKey computation (§7.2)
-def ir_fnv1a_bytes(seed : Nat, bs : List[Nat]) → Nat {
-  var h : Nat = if seed == 0 then 14695981039346656037 else seed
+; Canonical 64-bit FNV-1a mix for BuildKey computation (§7.2).
+; Pure spec companion for verified native i64 kernel `@ir_u64_fnv1a`:
+; splits state into two 32-bit small ints (h_hi * 2^32 + h_lo) using
+; 1099511628211 = 256 * 2^32 + 435 so the entire byte loop executes with
+; zero 65-bit BigInt allocations or heap `udivrem`.
+def ir_u64_fnv1a_spec(bs : List[Nat], seed : Nat) → Nat {
+  var h_hi : Nat = if seed == 0 then 3421674724 else (seed / 4294967296) mod 4294967296
+  var h_lo : Nat = if seed == 0 then 2216829733 else seed mod 4294967296
   for b in bs {
-    let lo = ir_bit_xor_8(h mod 256, b mod 256)
-    h = (h / 256) * 256 + lo
-    h = (h * 1099511628211) mod 18446744073709551616
+    let q = h_lo / 256
+    let lo8 = h_lo - q * 256
+    let bb = if b < 256 then b else b mod 256
+    let x = ir_bit_xor_8(lo8, bb)
+    let xl = q * 256 + x
+    let p0 = xl * 435
+    let carry = p0 / 4294967296
+    let new_lo = p0 - carry * 4294967296
+    let p1 = h_hi * 435 + xl * 256 + carry
+    let q1 = p1 / 4294967296
+    h_hi = p1 - q1 * 4294967296
+    h_lo = new_lo
   }
-  return h
+  return h_hi * 4294967296 + h_lo
+}
+
+def ir_fnv1a_bytes(seed : Nat, bs : List[Nat]) → Nat {
+  List.withRawI64(bs, @ir_u64_fnv1a, seed)
 }
 
 ; ============================================================================

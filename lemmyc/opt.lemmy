@@ -811,6 +811,58 @@ def opt_has_exact(facts : FactsMode, proofs : ProofMeta, fn_name : String, blk :
   return found
 }
 
+; Intersect all usable RangeFacts for `ssa` in `fn_ranges` at bit-width `bw` and signedness `is_signed`.
+def opt_intersect_range_list(
+  rfs       : List[RangeFact],
+  bw        : Nat,
+  is_signed : Bool
+) → Option[(Int × Int × List[FactState])] {
+  var has_iv : Bool = false
+  var lo : Int = 0
+  var hi : Int = 0
+  var sts : List[FactState] = []
+  let half_s : Int = if bw > 0 then Int.ofNat(ir_pow2(bw - 1)) else 0
+  for rf in rfs {
+    let ok =
+      if rf.is_signed == is_signed then true
+      else if ¬rf.is_signed ∧ is_signed ∧ rf.min_val ≥ 0 ∧ rf.max_val < half_s then true
+      else if rf.is_signed ∧ ¬is_signed ∧ rf.min_val ≥ 0 then true
+      else false
+    if ok {
+      if ¬has_iv {
+        has_iv = true
+        lo = rf.min_val
+        hi = rf.max_val
+        sts = [rf.state]
+      } else {
+        if rf.min_val > lo { lo = rf.min_val }
+        if rf.max_val < hi { hi = rf.max_val }
+        sts = sts ++ [rf.state]
+      }
+    }
+  }
+  if has_iv ∧ lo ≤ hi then some((lo, hi, sts)) else none
+}
+
+def opt_op_interval_map(
+  fn_ranges : Map[String, List[RangeFact]],
+  bw        : Nat,
+  is_signed : Bool,
+  op        : Operand
+) → Option[(Int × Int × List[FactState])] {
+  match op {
+    Operand.Lit(_, Val.Bits(_, u)) ⇒
+      let v = if is_signed then ir_s_val(bw, u) else Int.ofNat(u mod ir_pow2(bw))
+      some((v, v, []))
+    Operand.Local(nm) ⇒
+      match Map.lookup(fn_ranges, nm) {
+        some(rfs) ⇒ opt_intersect_range_list(rfs, bw, is_signed)
+        none      ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
 def opt_op_interval(facts : FactsMode, proofs : ProofMeta, fn_name : String, bw : Nat, is_signed : Bool, op : Operand) → Option[(Int × Int × FactState)] {
   match op {
     Operand.Lit(_, Val.Bits(_, u)) ⇒
@@ -886,107 +938,209 @@ def opt_proof_range_align_exact_fn(
   if proofs.ranges.length == 0 ∧ proofs.aligns.length == 0 ∧ proofs.exacts.length == 0 {
     return f
   }
+  ; Pre-index usable facts for this function in O(|proofs|) so instruction walk is O(log K)
+  var fn_ranges = Map.empty[String, List[RangeFact]]
+  var has_ranges : Bool = false
+  for rf in proofs.ranges {
+    if rf.fn_name == f.name ∧ fact_usable(facts, rf.state) {
+      has_ranges = true
+      let cur_rfs = match Map.lookup(fn_ranges, rf.ssa_name) {
+        some(xs) ⇒ xs ++ [rf]
+        none     ⇒ [rf]
+      }
+      fn_ranges = Map.insert(fn_ranges, rf.ssa_name, cur_rfs)
+    }
+  }
+  var fn_aligns = Map.empty[String, (Nat × FactState)]
+  var has_aligns : Bool = false
+  for af in proofs.aligns {
+    if af.fn_name == f.name ∧ fact_usable(facts, af.state) {
+      has_aligns = true
+      let keep_new = match Map.lookup(fn_aligns, af.ptr_name) {
+        some((prev_a, _)) ⇒ af.align_bytes > prev_a
+        none              ⇒ true
+      }
+      if keep_new {
+        fn_aligns = Map.insert(fn_aligns, af.ptr_name, (af.align_bytes, af.state))
+      }
+    }
+  }
+  var fn_exacts = Map.empty[String, Map[Nat, FactState]]
+  var has_exacts : Bool = false
+  for ef in proofs.exacts {
+    if ef.fn_name == f.name ∧ fact_usable(facts, ef.state) {
+      has_exacts = true
+      let bm = match Map.lookup(fn_exacts, ef.block_label) {
+        some(m0) ⇒ Map.insert(m0, ef.instr_idx, ef.state)
+        none     ⇒ Map.insert(Map.empty[Nat, FactState], ef.instr_idx, ef.state)
+      }
+      fn_exacts = Map.insert(fn_exacts, ef.block_label, bm)
+    }
+  }
+  if (¬has_ranges) ∧ (¬has_aligns) ∧ (¬has_exacts) {
+    return f
+  }
+
   var new_blocks : List[Block] = []
+  var any_changed : Bool = false
   for b in f.blocks {
+    let blk_exacts : Option[Map[Nat, FactState]] =
+      if has_exacts then Map.lookup(fn_exacts, b.label) else none
     var new_ins : List[Instr] = []
     var idx : Nat = 0
     for ins in b.instrs {
       var cur : Instr = ins
-      ; 1. Single-point range fact folds SSA def directly to constant
-      let dsts = ir_instr_dsts(cur)
-      if dsts.length == 1 {
-        let d0 = dsts[0]
-        match opt_lookup_range(facts, proofs, f.name, d0) {
-          some(rf) ⇒ {
-            if rf.min_val == rf.max_val ∧ ¬ir_instr_has_side_effects(cur) {
-              match opt_instr_foldable_ty(cur) {
-                some(ty) ⇒ {
-                  match ir_scalar_bit_width(w, ty) {
-                    some(bw) ⇒ {
-                      used_states = used_states ++ [rf.state]
-                      cur = Instr.Const(d0, ty, Val.Bits(bw, ir_wrap_bits(bw, rf.min_val)))
+      ; 1. Single-point range fact folds pure SSA def directly to constant
+      if has_ranges {
+        let dsts = ir_instr_dsts(cur)
+        if dsts.length == 1 {
+          let d0 = dsts[0]
+          match Map.lookup(fn_ranges, d0) {
+            some(rfs) ⇒ {
+              if ¬ir_instr_has_side_effects(cur) {
+                match opt_instr_foldable_ty(cur) {
+                  some(ty) ⇒ {
+                    match ir_scalar_bit_width(w, ty) {
+                      some(bw) ⇒ {
+                        let iv_opt = match opt_intersect_range_list(rfs, bw, false) {
+                          some((lo, hi, sts)) ⇒ if lo == hi then some((lo, sts)) else none
+                          none                ⇒ none
+                        }
+                        let iv_opt2 = match iv_opt {
+                          some(p) ⇒ some(p)
+                          none    ⇒ match opt_intersect_range_list(rfs, bw, true) {
+                            some((lo, hi, sts)) ⇒ if lo == hi then some((lo, sts)) else none
+                            none                ⇒ none
+                          }
+                        }
+                        match iv_opt2 {
+                          some((v, sts)) ⇒ {
+                            used_states = used_states ++ sts
+                            cur = Instr.Const(d0, ty, Val.Bits(bw, ir_wrap_bits(bw, v)))
+                            any_changed = true
+                          }
+                          none ⇒ {}
+                        }
+                      }
+                      none ⇒ {}
                     }
-                    none ⇒ {}
                   }
+                  none ⇒ {}
                 }
-                none ⇒ {}
-              }
-            }
-          }
-          none ⇒ {}
-        }
-      }
-
-      ; 2. Range-proved ICmp folding
-      match cur {
-        Instr.ICmp(d, pred, ty, a, b_op) ⇒ {
-          match ir_scalar_bit_width(w, ty) {
-            some(bw) ⇒ {
-              let is_s = opt_pred_is_signed(pred)
-              match (opt_op_interval(facts, proofs, f.name, bw, is_s, a),
-                     opt_op_interval(facts, proofs, f.name, bw, is_s, b_op)) {
-                (some((alo, ahi, sa)), some((blo, bhi, sb))) ⇒ {
-                  match opt_decide_icmp_from_intervals(pred, alo, ahi, blo, bhi) {
-                    some(bit) ⇒ {
-                      used_states = used_states ++ [sa, sb]
-                      cur = Instr.Const(d, CoreType.I1, Val.Bits(1, bit))
-                    }
-                    none ⇒ {}
-                  }
-                }
-                _ ⇒ {}
               }
             }
             none ⇒ {}
+          }
+        }
+      }
+
+      ; 2. Range-proved ICmp folding, Align strengthening, Exact upgrades
+      match cur {
+        Instr.ICmp(d, pred, ty, a, b_op) ⇒ {
+          if has_ranges {
+            match ir_scalar_bit_width(w, ty) {
+              some(bw) ⇒ {
+                let is_s = opt_pred_is_signed(pred)
+                var decided : Option[(Nat × List[FactState])] = none
+                match (opt_op_interval_map(fn_ranges, bw, is_s, a),
+                       opt_op_interval_map(fn_ranges, bw, is_s, b_op)) {
+                  (some((alo, ahi, sa)), some((blo, bhi, sb))) ⇒ {
+                    match opt_decide_icmp_from_intervals(pred, alo, ahi, blo, bhi) {
+                      some(bit) ⇒ { decided = some((bit, sa ++ sb)) }
+                      none      ⇒ {}
+                    }
+                  }
+                  _ ⇒ {}
+                }
+                ; Eq/Ne are sign-agnostic: also try signed ranges when unsigned was inconclusive
+                let is_eq_ne = pred == CmpPred.Eq ∨ pred == CmpPred.Ne
+                if is_eq_ne ∧ (match decided { none ⇒ true, some(_) ⇒ false }) {
+                  match (opt_op_interval_map(fn_ranges, bw, true, a),
+                         opt_op_interval_map(fn_ranges, bw, true, b_op)) {
+                    (some((alo, ahi, sa)), some((blo, bhi, sb))) ⇒ {
+                      match opt_decide_icmp_from_intervals(pred, alo, ahi, blo, bhi) {
+                        some(bit) ⇒ { decided = some((bit, sa ++ sb)) }
+                        none      ⇒ {}
+                      }
+                    }
+                    _ ⇒ {}
+                  }
+                }
+                match decided {
+                  some((bit, sts)) ⇒ {
+                    used_states = used_states ++ sts
+                    cur = Instr.Const(d, CoreType.I1, Val.Bits(1, bit))
+                    any_changed = true
+                  }
+                  none ⇒ {}
+                }
+              }
+              none ⇒ {}
+            }
           }
         }
         ; 3. Pointer alignment strengthening on Load / Store
         Instr.Load(d, ty, Operand.Local(pnm), al) ⇒ {
-          match opt_lookup_align(facts, proofs, f.name, pnm) {
-            some((pa, pst)) ⇒ {
-              let base_al = if al == 0 then ir_type_align(w, ty) else al
-              if pa > base_al {
-                used_states = used_states ++ [pst]
-                cur = Instr.Load(d, ty, Operand.Local(pnm), pa)
+          if has_aligns {
+            match Map.lookup(fn_aligns, pnm) {
+              some((pa, pst)) ⇒ {
+                let base_al = if al == 0 then ir_type_align(w, ty) else al
+                if pa > base_al {
+                  used_states = used_states ++ [pst]
+                  cur = Instr.Load(d, ty, Operand.Local(pnm), pa)
+                  any_changed = true
+                }
               }
+              none ⇒ {}
             }
-            none ⇒ {}
           }
         }
         Instr.Store(ty, v, Operand.Local(pnm), al) ⇒ {
-          match opt_lookup_align(facts, proofs, f.name, pnm) {
-            some((pa, pst)) ⇒ {
-              let base_al = if al == 0 then ir_type_align(w, ty) else al
-              if pa > base_al {
-                used_states = used_states ++ [pst]
-                cur = Instr.Store(ty, v, Operand.Local(pnm), pa)
+          if has_aligns {
+            match Map.lookup(fn_aligns, pnm) {
+              some((pa, pst)) ⇒ {
+                let base_al = if al == 0 then ir_type_align(w, ty) else al
+                if pa > base_al {
+                  used_states = used_states ++ [pst]
+                  cur = Instr.Store(ty, v, Operand.Local(pnm), pa)
+                  any_changed = true
+                }
               }
+              none ⇒ {}
             }
-            none ⇒ {}
           }
         }
         ; 4. Exactness upgrades (UDiv -> UDivExact, SDiv -> SDivExact, LShr -> LShrExact, AShr -> AShrExact)
         Instr.IntBin(d, op, ty, a, b_op) ⇒ {
-          match opt_has_exact(facts, proofs, f.name, b.label, idx) {
-            some(est) ⇒ {
-              match op {
-                IntBinOp.UDiv ⇒ {
-                  used_states = used_states ++ [est]
-                  cur = Instr.IntBin(d, IntBinOp.UDivExact, ty, a, b_op)
+          match blk_exacts {
+            some(bm) ⇒ {
+              match Map.lookup(bm, idx) {
+                some(est) ⇒ {
+                  match op {
+                    IntBinOp.UDiv ⇒ {
+                      used_states = used_states ++ [est]
+                      cur = Instr.IntBin(d, IntBinOp.UDivExact, ty, a, b_op)
+                      any_changed = true
+                    }
+                    IntBinOp.SDiv ⇒ {
+                      used_states = used_states ++ [est]
+                      cur = Instr.IntBin(d, IntBinOp.SDivExact, ty, a, b_op)
+                      any_changed = true
+                    }
+                    IntBinOp.LShr ⇒ {
+                      used_states = used_states ++ [est]
+                      cur = Instr.IntBin(d, IntBinOp.LShrExact, ty, a, b_op)
+                      any_changed = true
+                    }
+                    IntBinOp.AShr ⇒ {
+                      used_states = used_states ++ [est]
+                      cur = Instr.IntBin(d, IntBinOp.AShrExact, ty, a, b_op)
+                      any_changed = true
+                    }
+                    _ ⇒ {}
+                  }
                 }
-                IntBinOp.SDiv ⇒ {
-                  used_states = used_states ++ [est]
-                  cur = Instr.IntBin(d, IntBinOp.SDivExact, ty, a, b_op)
-                }
-                IntBinOp.LShr ⇒ {
-                  used_states = used_states ++ [est]
-                  cur = Instr.IntBin(d, IntBinOp.LShrExact, ty, a, b_op)
-                }
-                IntBinOp.AShr ⇒ {
-                  used_states = used_states ++ [est]
-                  cur = Instr.IntBin(d, IntBinOp.AShrExact, ty, a, b_op)
-                }
-                _ ⇒ {}
+                none ⇒ {}
               }
             }
             none ⇒ {}
@@ -998,14 +1152,122 @@ def opt_proof_range_align_exact_fn(
       new_ins = new_ins ++ [cur]
       idx += 1
     }
-    new_blocks = new_blocks ++ [{ b with instrs := new_ins }]
+
+    ; 5. Range-proved terminator simplification (Br on single-point I1, Switch case pruning)
+    var nterm : Term = b.term
+    if has_ranges {
+      match b.term {
+        Term.Br(Operand.Local(cnm), tl, ta, fl, fa) ⇒ {
+          match opt_op_interval_map(fn_ranges, 1, false, Operand.Local(cnm)) {
+            some((lo, hi, sts)) ⇒ {
+              if lo == hi {
+                used_states = used_states ++ sts
+                let bit = ir_wrap_bits(1, lo)
+                nterm = if bit == 1 then Term.Jmp(tl, ta) else Term.Jmp(fl, fa)
+                any_changed = true
+              }
+            }
+            none ⇒ {}
+          }
+        }
+        Term.Switch(sty, Operand.Local(snm), dl, da, cases) ⇒ {
+          match ir_scalar_bit_width(w, sty) {
+            some(bw) ⇒ {
+              let iv_u = opt_op_interval_map(fn_ranges, bw, false, Operand.Local(snm))
+              let iv_pair : Option[(Bool × Int × Int × List[FactState])] = match iv_u {
+                some((lo, hi, sts)) ⇒ some((false, lo, hi, sts))
+                none ⇒ match opt_op_interval_map(fn_ranges, bw, true, Operand.Local(snm)) {
+                  some((lo, hi, sts)) ⇒ some((true, lo, hi, sts))
+                  none                ⇒ none
+                }
+              }
+              match iv_pair {
+                some((is_s, lo, hi, sts)) ⇒ {
+                  let max_u = ir_pow2(bw)
+                  if lo == hi {
+                    let target_u = ir_wrap_bits(bw, lo)
+                    var matched : Option[Term] = none
+                    for cs in cases {
+                      if (cs.lit_val mod max_u) == target_u {
+                        matched = some(Term.Jmp(cs.target, cs.args))
+                      }
+                    }
+                    used_states = used_states ++ sts
+                    nterm = match matched {
+                      some(t) ⇒ t
+                      none    ⇒ Term.Jmp(dl, da)
+                    }
+                    any_changed = true
+                  } else {
+                    var kept_cases : List[SwitchCase] = []
+                    for cs in cases {
+                      let cv : Int = if is_s then ir_s_val(bw, cs.lit_val) else Int.ofNat(cs.lit_val mod max_u)
+                      if lo ≤ cv ∧ cv ≤ hi {
+                        kept_cases = kept_cases ++ [cs]
+                      }
+                    }
+                    if kept_cases.length < cases.length {
+                      used_states = used_states ++ sts
+                      nterm = if kept_cases.length == 0 then Term.Jmp(dl, da)
+                              else Term.Switch(sty, Operand.Local(snm), dl, da, kept_cases)
+                      any_changed = true
+                    }
+                  }
+                }
+                none ⇒ {}
+              }
+            }
+            none ⇒ {}
+          }
+        }
+        _ ⇒ {}
+      }
+    }
+
+    new_blocks = new_blocks ++ [{ b with instrs := new_ins, term := nterm }]
   }
-  return { f with blocks := new_blocks }
+  return if any_changed then { f with blocks := new_blocks } else f
 }
 
 ; ============================================================================
 ; 7. Pass 4: Proof-Directed Alias & Readonly Load Forwarding ("proof_alias_readonly")
 ; ============================================================================
+
+def opt_ptrs_noalias_list(
+  noalias : List[NoAliasFact],
+  p1      : String,
+  sz1     : Nat,
+  p2      : String,
+  sz2     : Nat
+) → Option[FactState] {
+  if p1 == p2 { return none }
+  var found : Option[FactState] = none
+  for nf in noalias {
+    if (nf.ptr_a == p1 ∧ nf.ptr_b == p2 ∧ sz1 ≤ nf.size_a ∧ sz2 ≤ nf.size_b) ∨
+       (nf.ptr_a == p2 ∧ nf.ptr_b == p1 ∧ sz1 ≤ nf.size_b ∧ sz2 ≤ nf.size_a) {
+      found = some(nf.state)
+    }
+  }
+  return found
+}
+
+def opt_ptr_readonly_list(
+  readonly : List[ReadOnlyFact],
+  p        : String,
+  sz       : Nat,
+  blk      : String,
+  idx      : Nat
+) → Option[FactState] {
+  var found : Option[FactState] = none
+  for ro in readonly {
+    if ro.ptr_name == p ∧ sz ≤ ro.size_bytes {
+      if ro.call_block == "" ∨ (ro.call_block == blk ∧ ro.call_idx == idx) {
+        found = some(ro.state)
+      }
+    }
+  }
+  return found
+}
 
 def opt_ptrs_noalias(
   facts   : FactsMode,
@@ -1083,6 +1345,26 @@ def opt_proof_alias_readonly_fn(
   f      : FnDecl,
   mut used_states : List[FactState]
 ) → FnDecl {
+  ; Immediate early-exit when no alias/readonly proof facts exist
+  if proofs.noalias.length == 0 ∧ proofs.readonly.length == 0 {
+    return f
+  }
+  var fn_noalias : List[NoAliasFact] = []
+  for nf in proofs.noalias {
+    if nf.fn_name == f.name ∧ fact_usable(facts, nf.state) {
+      fn_noalias = fn_noalias ++ [nf]
+    }
+  }
+  var fn_readonly : List[ReadOnlyFact] = []
+  for ro in proofs.readonly {
+    if ro.fn_name == f.name ∧ fact_usable(facts, ro.state) {
+      fn_readonly = fn_readonly ++ [ro]
+    }
+  }
+  if fn_noalias.length == 0 ∧ fn_readonly.length == 0 {
+    return f
+  }
+
   ; Track forwarded Load substitutions function-wide so cross-block uses are rewritten too.
   var global_subst = Map.empty[String, Operand]
   var global_keys : List[String] = []
@@ -1093,7 +1375,7 @@ def opt_proof_alias_readonly_fn(
     var idx : Nat = 0
 
     for raw_ins in b.instrs {
-      let ins = opt_subst_instr(global_subst, raw_ins)
+      let ins = if global_keys.length > 0 then opt_subst_instr(global_subst, raw_ins) else raw_ins
       match ins {
         Instr.Load(d, ty, Operand.Local(pnm), _) ⇒ {
           let lsz = ir_type_size(w, ty)
@@ -1114,7 +1396,7 @@ def opt_proof_alias_readonly_fn(
           var next_cache : List[CachedMemVal] = []
           for c in cache {
             if c.ptr_name ≠ pnm {
-              match opt_ptrs_noalias(facts, proofs, f.name, c.ptr_name, c.size, pnm, ssz) {
+              match opt_ptrs_noalias_list(fn_noalias, c.ptr_name, c.size, pnm, ssz) {
                 some(st) ⇒ {
                   used_states = used_states ++ [st]
                   next_cache = next_cache ++ [c]
@@ -1130,7 +1412,7 @@ def opt_proof_alias_readonly_fn(
           ; Retain cached entries proved readonly (covering full cached byte size) across this call
           var next_cache : List[CachedMemVal] = []
           for c in cache {
-            match opt_ptr_readonly_across_call(facts, proofs, f.name, c.ptr_name, c.size, b.label, idx) {
+            match opt_ptr_readonly_list(fn_readonly, c.ptr_name, c.size, b.label, idx) {
               some(st) ⇒ {
                 used_states = used_states ++ [st]
                 next_cache = next_cache ++ [c]
@@ -1161,16 +1443,20 @@ def opt_proof_alias_readonly_fn(
       params := b.params,
       cold   := b.cold,
       instrs := new_ins,
-      term   := opt_subst_term(global_subst, b.term)
+      term   := if global_keys.length > 0 then opt_subst_term(global_subst, b.term) else b.term
     }]
+  }
+
+  if global_keys.length == 0 {
+    return f
   }
 
   ; Second pass: apply path-compressed function-wide global_subst across ALL blocks
   let norm_subst = opt_normalize_env(global_subst, global_keys)
   var final_blocks : List[Block] = []
   for b in pass1_blocks {
-    let rewritten_ins = b.instrs.map(fun (ins : Instr) ⇒ opt_subst_instr(norm_subst, ins))
-    let rewritten_term = opt_subst_term(norm_subst, b.term)
+    let rewritten_ins = b.instrs.map(fun (ins : Instr) ⇒ opt_subst_instr_norm(norm_subst, ins))
+    let rewritten_term = opt_subst_term_norm(norm_subst, b.term)
     final_blocks = final_blocks ++ [Block {
       label  := b.label,
       params := b.params,
@@ -1186,280 +1472,566 @@ def opt_proof_alias_readonly_fn(
 ; 8. Pass 5: Dead Code and Unreachable Block Elimination ("dce")
 ; ============================================================================
 
-def opt_reachable_labels(blocks : List[Block]) → Set[String] {
-  if blocks.length == 0 { return Set.empty[String] }
-  var block_map = Map.empty[String, Block]
-  for b in blocks {
-    block_map = Map.insert(block_map, b.label, b)
+enum OptNatStack {
+  Nil
+  Cons(v : Nat, next : OptNatStack)
+}
+
+def opt_pow2_small(k : Nat) → Nat {
+  var r : Nat = 1
+  var e : Nat = k
+  if e ≥ 32 {
+    r = r * 4294967296
+    e = e - 32
   }
-  var visited = Set.singleton(blocks[0].label)
-  var worklist : List[String] = [blocks[0].label]
-  for wi in 0..blocks.length {
-    if wi ≥ worklist.length { return visited }
-    let cur = worklist[wi]
-    match Map.lookup(block_map, cur) {
-      some(blk) ⇒ {
-        for tgt in ir_term_targets(blk.term) {
-          if ¬(tgt ∈ visited) {
-            visited = Set.insert(visited, tgt)
-            worklist = worklist ++ [tgt]
+  if e ≥ 16 {
+    r = r * 65536
+    e = e - 16
+  }
+  if e ≥ 8 {
+    r = r * 256
+    e = e - 8
+  }
+  if e ≥ 4 {
+    r = r * 16
+    e = e - 4
+  }
+  if e ≥ 2 {
+    r = r * 4
+    e = e - 2
+  }
+  if e == 1 {
+    r = r * 2
+  }
+  return r
+}
+
+def opt_find_blk_idx(
+  blocks  : List[Block],
+  lbl_map : Map[String, Nat],
+  use_map : Bool,
+  cur_bi  : Nat,
+  tgt     : String
+) → Option[Nat] {
+  let nb = blocks.length
+  if cur_bi + 1 < nb ∧ blocks[cur_bi + 1].label == tgt {
+    return some(cur_bi + 1)
+  }
+  if cur_bi + 2 < nb ∧ blocks[cur_bi + 2].label == tgt {
+    return some(cur_bi + 2)
+  }
+  if use_map {
+    return Map.lookup(lbl_map, tgt)
+  }
+  for j in 0..nb {
+    if blocks[j].label == tgt {
+      return some(j)
+    }
+  }
+  none
+}
+
+; Compute reachable block indices in DFS Post-Order (every use in a dominated
+; block appears BEFORE its defining block, even in cyclic CFGs!).
+; Uses a zero-alloc 60-bit bitmask when nb <= 60 and lazily skips Set[Nat] build.
+def opt_dfs_postorder(blocks : List[Block]) → List[Nat] {
+  let nb = blocks.length
+  if nb == 0 { return [] }
+  if nb == 1 { return [0] }
+  let use_map = nb > 8
+  var lbl_map = Map.empty[String, Nat]
+  if use_map {
+    for i in 0..nb {
+      lbl_map = Map.insert(lbl_map, blocks[i].label, i)
+    }
+  }
+  let use_mask = nb ≤ 60
+  var vis_mask : Nat = 1
+  var vis_set = if use_mask then Set.empty[Nat] else Set.singleton(0)
+  var post : List[Nat] = []
+  var stk : OptNatStack = OptNatStack.Cons(0, OptNatStack.Nil)
+  let lim = 2 * nb + 2
+  for _ in 0..lim {
+    match stk {
+      OptNatStack.Nil ⇒ { return post }
+      OptNatStack.Cons(code, rest) ⇒ {
+        stk = rest
+        let bi = code / 2
+        if (code mod 2) == 1 {
+          post = post ++ [bi]
+        } else {
+          stk = OptNatStack.Cons(bi * 2 + 1, stk)
+          match blocks[bi].term {
+            Term.Jmp(t, _) ⇒ {
+              match opt_find_blk_idx(blocks, lbl_map, use_map, bi, t) {
+                some(ti) ⇒ {
+                  if use_mask {
+                    let bit = opt_pow2_small(ti)
+                    if ((vis_mask / bit) mod 2) == 0 {
+                      vis_mask = vis_mask + bit
+                      stk = OptNatStack.Cons(ti * 2, stk)
+                    }
+                  } else if ¬(ti ∈ vis_set) {
+                    vis_set = Set.insert(vis_set, ti)
+                    stk = OptNatStack.Cons(ti * 2, stk)
+                  }
+                }
+                none ⇒ {}
+              }
+            }
+            Term.Br(_, tl, _, fl, _) ⇒ {
+              match opt_find_blk_idx(blocks, lbl_map, use_map, bi, tl) {
+                some(ti) ⇒ {
+                  if use_mask {
+                    let bit = opt_pow2_small(ti)
+                    if ((vis_mask / bit) mod 2) == 0 {
+                      vis_mask = vis_mask + bit
+                      stk = OptNatStack.Cons(ti * 2, stk)
+                    }
+                  } else if ¬(ti ∈ vis_set) {
+                    vis_set = Set.insert(vis_set, ti)
+                    stk = OptNatStack.Cons(ti * 2, stk)
+                  }
+                }
+                none ⇒ {}
+              }
+              match opt_find_blk_idx(blocks, lbl_map, use_map, bi, fl) {
+                some(fi) ⇒ {
+                  if use_mask {
+                    let bit = opt_pow2_small(fi)
+                    if ((vis_mask / bit) mod 2) == 0 {
+                      vis_mask = vis_mask + bit
+                      stk = OptNatStack.Cons(fi * 2, stk)
+                    }
+                  } else if ¬(fi ∈ vis_set) {
+                    vis_set = Set.insert(vis_set, fi)
+                    stk = OptNatStack.Cons(fi * 2, stk)
+                  }
+                }
+                none ⇒ {}
+              }
+            }
+            Term.Switch(_, _, dl, _, cases) ⇒ {
+              match opt_find_blk_idx(blocks, lbl_map, use_map, bi, dl) {
+                some(di) ⇒ {
+                  if use_mask {
+                    let bit = opt_pow2_small(di)
+                    if ((vis_mask / bit) mod 2) == 0 {
+                      vis_mask = vis_mask + bit
+                      stk = OptNatStack.Cons(di * 2, stk)
+                    }
+                  } else if ¬(di ∈ vis_set) {
+                    vis_set = Set.insert(vis_set, di)
+                    stk = OptNatStack.Cons(di * 2, stk)
+                  }
+                }
+                none ⇒ {}
+              }
+              for cs in cases {
+                match opt_find_blk_idx(blocks, lbl_map, use_map, bi, cs.target) {
+                  some(ci) ⇒ {
+                    if use_mask {
+                      let bit = opt_pow2_small(ci)
+                      if ((vis_mask / bit) mod 2) == 0 {
+                        vis_mask = vis_mask + bit
+                        stk = OptNatStack.Cons(ci * 2, stk)
+                      }
+                    } else if ¬(ci ∈ vis_set) {
+                      vis_set = Set.insert(vis_set, ci)
+                      stk = OptNatStack.Cons(ci * 2, stk)
+                    }
+                  }
+                  none ⇒ {}
+                }
+              }
+            }
+            _ ⇒ {}
           }
         }
       }
-      none ⇒ {}
     }
   }
-  return visited
+  return post
 }
 
-def opt_mark_op(mut used : Set[String], op : Operand) → Unit {
-  match op {
-    Operand.Local(nm) ⇒ { used = Set.insert(used, nm) }
-    _ ⇒ {}
+def opt_reachable_labels(blocks : List[Block]) → Set[String] {
+  let post = opt_dfs_postorder(blocks)
+  var out = Set.empty[String]
+  for bi in post {
+    out = Set.insert(out, blocks[bi].label)
   }
+  return out
+}
+
+; Packed 4-slot MRU live-local cache + persistent Set[String] spill:
+; `hn` tracks occupied slots [0..4] so empty slots never call string equality;
+; newest uses enter h0 so backwards instruction scans hit h0 on the first check.
+def opt_dce_mark_nm(
+  mut hn          : Nat,
+  mut h0          : String,
+  mut h1          : String,
+  mut h2          : String,
+  mut h3          : String,
+  mut spilled     : Set[String],
+  mut has_spilled : Bool,
+  nm              : String
+) → Unit {
+  if hn == 0 {
+    h0 = nm
+    hn = 1
+    return ()
+  }
+  if nm == h0 { return () }
+  if hn == 1 {
+    h1 = h0
+    h0 = nm
+    hn = 2
+    return ()
+  }
+  if nm == h1 { return () }
+  if hn == 2 {
+    h2 = h1
+    h1 = h0
+    h0 = nm
+    hn = 3
+    return ()
+  }
+  if nm == h2 { return () }
+  if hn == 3 {
+    h3 = h2
+    h2 = h1
+    h1 = h0
+    h0 = nm
+    hn = 4
+    return ()
+  }
+  if nm == h3 { return () }
+  spilled = Set.insert(spilled, h3)
+  has_spilled = true
+  h3 = h2
+  h2 = h1
+  h1 = h0
+  h0 = nm
   ()
 }
 
-def opt_mark_ops(mut used : Set[String], ops : List[Operand]) → Unit {
+def opt_dce_mark_ops(
+  mut hn          : Nat,
+  mut h0          : String,
+  mut h1          : String,
+  mut h2          : String,
+  mut h3          : String,
+  mut spilled     : Set[String],
+  mut has_spilled : Bool,
+  ops             : List[Operand]
+) → Unit {
   for op in ops {
     match op {
-      Operand.Local(nm) ⇒ { used = Set.insert(used, nm) }
+      Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm)
       _ ⇒ {}
     }
   }
   ()
 }
 
-def opt_mark_instr_uses(mut used : Set[String], ins : Instr) → Unit {
-  match ins {
-    Instr.Call(_, _, args) ⇒ opt_mark_ops(mut used, args)
-    Instr.Load(_, _, p, _) ⇒ opt_mark_op(mut used, p)
-    Instr.Store(_, v, p, _) ⇒ { opt_mark_op(mut used, v)
-      opt_mark_op(mut used, p) }
-    Instr.Alloca(_, _, _) | Instr.Const(_, _, _) | Instr.Addr(_, _) | Instr.AtomicFence(_) ⇒ ()
-    Instr.IntBin(_, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.IntOvf(_, _, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.ICmp(_, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.PtrAdd(_, a, b, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.ElemPtr(_, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.ExtractElement(_, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.Shuffle(_, _, a, b, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.FhwBin(_, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.FhwCmp(_, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.FhwFastBin(_, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.FhwReduceSeq(_, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.InsertValue(_, _, a, b, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.StoreIo(_, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.AtomicStore(_, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.AtomicRmw(_, _, _, _, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.ThreadSpawn(_, a, b) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.IntUn(_, _, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.Conv(_, _, _, a, _) ⇒ opt_mark_op(mut used, a)
-    Instr.Bitpack(_, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.Bitunpack(_, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.FieldPtr(_, _, a, _) ⇒ opt_mark_op(mut used, a)
-    Instr.ExtractValue(_, _, a, _) ⇒ opt_mark_op(mut used, a)
-    Instr.Splat(_, _, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.Reduce(_, _, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.Prefetch(_, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.LoadIo(_, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.AtomicLoad(_, _, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.FhwUn(_, _, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.FhwCvt(_, _, _, a, _) ⇒ opt_mark_op(mut used, a)
-    Instr.FhwReduceTree(_, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.FhwFastUn(_, _, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.FhwFastReduceAdd(_, _, a) ⇒ opt_mark_op(mut used, a)
-    Instr.ThreadJoin(_, a) ⇒ opt_mark_op(mut used, a)
-    Instr.Select(_, _, c, _, a, b) ⇒ { opt_mark_op(mut used, c)
-      opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.InsertElement(_, _, c, a, b) ⇒ { opt_mark_op(mut used, c)
-      opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.Memcpy(c, a, b) ⇒ { opt_mark_op(mut used, c)
-      opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.Memset(c, a, b) ⇒ { opt_mark_op(mut used, c)
-      opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.FhwFma(_, _, c, a, b) ⇒ { opt_mark_op(mut used, c)
-      opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b) }
-    Instr.LoadMask(_, _, a, b, c, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b)
-      opt_mark_op(mut used, c) }
-    Instr.StoreMask(_, a, b, c, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b)
-      opt_mark_op(mut used, c) }
-    Instr.Gather(_, _, a, b, c, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b)
-      opt_mark_op(mut used, c) }
-    Instr.Scatter(_, a, b, c, _) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b)
-      opt_mark_op(mut used, c) }
-    Instr.AtomicCmpxchg(_, _, _, _, _, a, b, c) ⇒ { opt_mark_op(mut used, a)
-      opt_mark_op(mut used, b)
-      opt_mark_op(mut used, c) }
-    Instr.ArchOp(_, _, _, _, _, _, args) ⇒ opt_mark_ops(mut used, args)
-    Instr.CallInd(_, _, _, _, f, args) ⇒ {
-      opt_mark_op(mut used, f)
-      opt_mark_ops(mut used, args)
-    }
-  }
-  ()
-}
-
-def opt_mark_term_uses(mut used : Set[String], term : Term) → Unit {
+def opt_dce_mark_term_uses(
+  mut hn          : Nat,
+  mut h0          : String,
+  mut h1          : String,
+  mut h2          : String,
+  mut h3          : String,
+  mut spilled     : Set[String],
+  mut has_spilled : Bool,
+  term            : Term
+) → Unit {
   match term {
-    Term.Jmp(_, args) ⇒ opt_mark_ops(mut used, args)
+    Term.Jmp(_, args) ⇒ {
+      if args.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, args) }
+    }
     Term.Br(c, _, ta, _, fa) ⇒ {
-      opt_mark_op(mut used, c)
-      opt_mark_ops(mut used, ta)
-      opt_mark_ops(mut used, fa)
+      if fa.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, fa) }
+      if ta.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, ta) }
+      match c {
+        Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm)
+        _ ⇒ ()
+      }
     }
     Term.Switch(_, sc, _, da, cases) ⇒ {
-      opt_mark_op(mut used, sc)
-      opt_mark_ops(mut used, da)
-      for cs in cases { opt_mark_ops(mut used, cs.args) }
+      for cs in cases {
+        if cs.args.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, cs.args) }
+      }
+      if da.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, da) }
+      match sc {
+        Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm)
+        _ ⇒ ()
+      }
     }
-    Term.Ret(vs) ⇒ opt_mark_ops(mut used, vs)
-    Term.Become(_, vs) ⇒ opt_mark_ops(mut used, vs)
+    Term.Ret(vs) ⇒ {
+      if vs.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, vs) }
+    }
+    Term.Become(_, vs) ⇒ {
+      if vs.length > 0 { opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, vs) }
+    }
     Term.Trap | Term.Unreachable ⇒ ()
   }
   ()
 }
 
-def opt_collect_used_locals(blocks : List[Block]) → Set[String] {
-  var used = Set.empty[String]
-  for b in blocks {
-    for ins in b.instrs {
-      opt_mark_instr_uses(mut used, ins)
+def opt_dce_consume_def(
+  mut hn      : Nat,
+  mut h0      : String,
+  mut h1      : String,
+  mut h2      : String,
+  mut h3      : String,
+  spilled     : Set[String],
+  has_spilled : Bool,
+  d           : String
+) → Bool {
+  if hn > 0 {
+    if d == h0 {
+      h0 = h1
+      h1 = h2
+      h2 = h3
+      hn = hn - 1
+      return true
     }
-    opt_mark_term_uses(mut used, b.term)
+    if hn > 1 {
+      if d == h1 {
+        h1 = h2
+        h2 = h3
+        hn = hn - 1
+        return true
+      }
+      if hn > 2 {
+        if d == h2 {
+          h2 = h3
+          hn = hn - 1
+          return true
+        }
+        if hn > 3 ∧ d == h3 {
+          hn = hn - 1
+          return true
+        }
+      }
+    }
   }
-  return used
+  if has_spilled {
+    return d ∈ spilled
+  }
+  return false
 }
 
-def opt_instr_is_dead_pure(used : Set[String], ins : Instr) → Bool {
-  match ins {
-    Instr.Store(_, _, _, _) | Instr.StoreIo(_, _, _) | Instr.LoadIo(_, _, _) |
-    Instr.StoreMask(_, _, _, _, _) | Instr.Scatter(_, _, _, _, _) |
-    Instr.Memcpy(_, _, _) | Instr.Memset(_, _, _) | Instr.Prefetch(_, _, _) |
-    Instr.AtomicLoad(_, _, _, _) | Instr.AtomicStore(_, _, _, _) |
-    Instr.AtomicRmw(_, _, _, _, _, _) | Instr.AtomicCmpxchg(_, _, _, _, _, _, _, _) |
-    Instr.AtomicFence(_) | Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) |
-    Instr.Call(_, _, _) | Instr.CallInd(_, _, _, _, _, _) ⇒ false
-    Instr.IntBin(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.IntUn(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.ICmp(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Conv(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Bitpack(d, _, _) ⇒ ¬(d ∈ used)
-    Instr.Bitunpack(d, _, _) ⇒ ¬(d ∈ used)
-    Instr.Select(d, _, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Const(d, _, _) ⇒ ¬(d ∈ used)
-    Instr.Addr(d, _) ⇒ ¬(d ∈ used)
-    Instr.PtrAdd(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FieldPtr(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.ElemPtr(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.ExtractValue(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.InsertValue(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Splat(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.ExtractElement(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.InsertElement(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Shuffle(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Reduce(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Alloca(d, _, _) ⇒ ¬(d ∈ used)
-    Instr.Load(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.LoadMask(d, _, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.Gather(d, _, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwBin(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwUn(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwFma(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwCmp(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwCvt(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwReduceSeq(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwReduceTree(d, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwFastBin(d, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwFastUn(d, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.FhwFastReduceAdd(d, _, _) ⇒ ¬(d ∈ used)
-    Instr.ArchOp(d, _, _, _, _, _, _) ⇒ ¬(d ∈ used)
-    Instr.IntOvf(d1, d2, _, _, _, _) ⇒ (¬(d1 ∈ used)) ∧ (¬(d2 ∈ used))
+def opt_dce_clear_hot(
+  mut hn : Nat,
+  mut h0 : String,
+  mut h1 : String,
+  mut h2 : String,
+  mut h3 : String,
+  d      : String
+) → Unit {
+  if hn > 0 {
+    if d == h0 {
+      h0 = h1
+      h1 = h2
+      h2 = h3
+      hn = hn - 1
+    } else if hn > 1 ∧ d == h1 {
+      h1 = h2
+      h2 = h3
+      hn = hn - 1
+    } else if hn > 2 ∧ d == h2 {
+      h2 = h3
+      hn = hn - 1
+    } else if hn > 3 ∧ d == h3 {
+      hn = hn - 1
+    }
   }
+  ()
+}
+
+def opt_dce_scan_block(
+  mut hn          : Nat,
+  mut h0          : String,
+  mut h1          : String,
+  mut h2          : String,
+  mut h3          : String,
+  mut spilled     : Set[String],
+  mut has_spilled : Bool,
+  b               : Block
+) → Option[Block] {
+  opt_dce_mark_term_uses(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, b.term)
+  let ni = b.instrs.length
+  if ni == 0 { return none }
+  var dropped_desc : List[Nat] = []
+  for k in 0..ni {
+    let ii = ni - 1 - k
+    let ins = b.instrs[ii]
+    match ins {
+      Instr.Call(ds, _, args) ⇒ {
+        for d in ds { opt_dce_clear_hot(mut hn, mut h0, mut h1, mut h2, mut h3, d) }
+        opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, args)
+      }
+      Instr.PtrAdd(d, a, b_op, _) ⇒ {
+        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          match b_op { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+          match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.Load(d, _, p, _) ⇒ {
+        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          match p { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.Store(_, v, p, _) ⇒ {
+        match p { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        match v { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+      }
+      Instr.Conv(d, _, _, a, _) ⇒ {
+        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.ICmp(d, _, _, a, b_op) ⇒ {
+        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          match b_op { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+          match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.IntBin(d, _, _, a, b_op) ⇒ {
+        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          match b_op { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+          match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.Const(d, _, _) ⇒ {
+        if ¬opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.Addr(d, _) ⇒ {
+        if ¬opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.Alloca(d, _, _) ⇒ {
+        if ¬opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      Instr.StoreIo(_, _, _) | Instr.LoadIo(_, _, _) |
+      Instr.StoreMask(_, _, _, _, _) | Instr.Scatter(_, _, _, _, _) |
+      Instr.Memcpy(_, _, _) | Instr.Memset(_, _, _) | Instr.Prefetch(_, _, _) |
+      Instr.AtomicLoad(_, _, _, _) | Instr.AtomicStore(_, _, _, _) |
+      Instr.AtomicRmw(_, _, _, _, _, _) | Instr.AtomicCmpxchg(_, _, _, _, _, _, _, _) |
+      Instr.AtomicFence(_) | Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) |
+      Instr.CallInd(_, _, _, _, _, _) ⇒ {
+        for d in ir_instr_dsts(ins) { opt_dce_clear_hot(mut hn, mut h0, mut h1, mut h2, mut h3, d) }
+        opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, ir_instr_operands(ins))
+      }
+      Instr.IntOvf(d1, d2, _, _, a, b_op) ⇒ {
+        let l1 = opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d1)
+        let l2 = opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d2)
+        if l1 ∨ l2 {
+          match b_op { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+          match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+      _ ⇒ {
+        let dsts = ir_instr_dsts(ins)
+        var live : Bool = dsts.length == 0
+        for d in dsts {
+          if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+            live = true
+          }
+        }
+        if live {
+          opt_dce_mark_ops(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, ir_instr_operands(ins))
+        } else {
+          dropped_desc = dropped_desc ++ [ii]
+        }
+      }
+    }
+  }
+  let nd = dropped_desc.length
+  if nd == 0 { return none }
+  var kept : List[Instr] = []
+  var di : Nat = nd
+  for i in 0..ni {
+    if di > 0 ∧ dropped_desc[di - 1] == i {
+      di = di - 1
+    } else {
+      kept = kept ++ [b.instrs[i]]
+    }
+  }
+  return some({ b with instrs := kept })
 }
 
 def opt_dce_fn(f : FnDecl) → FnDecl {
-  var live_blocks = f.blocks
-  var dropped_blocks = false
-  if f.blocks.length > 1 {
-    let reach = opt_reachable_labels(f.blocks)
-    if reach.length < f.blocks.length {
-      var lb : List[Block] = []
-      for b in f.blocks {
-        if b.label ∈ reach {
-          lb = lb ++ [b]
-        }
-      }
-      live_blocks = lb
-      dropped_blocks = true
+  let nb = f.blocks.length
+  if nb == 0 { return f }
+  var hn : Nat = 0
+  var h0 : String = ""
+  var h1 : String = ""
+  var h2 : String = ""
+  var h3 : String = ""
+  var spilled = Set.empty[String]
+  var has_spilled : Bool = false
+
+  if nb == 1 {
+    match opt_dce_scan_block(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, f.blocks[0]) {
+      none     ⇒ return f
+      some(b0) ⇒ return { f with blocks := [b0] }
     }
   }
-  ; Up to 3 rounds of dead pure instruction pruning (single Set lookup per instr per round!)
-  var cur_blocks = live_blocks
-  var modified = dropped_blocks
-  for _ in 0..3 {
-    let used = opt_collect_used_locals(cur_blocks)
-    var dropped_any : Bool = false
-    var next_blocks : List[Block] = []
-    let nb = cur_blocks.length
-    for bi in 0 .. nb {
-      let b = cur_blocks[bi]
-      let ni = b.instrs.length
-      var blk_drop = false
-      var kept : List[Instr] = []
-      for ii in 0 .. ni {
-        let ins = b.instrs[ii]
-        if opt_instr_is_dead_pure(used, ins) {
-          if ¬blk_drop {
-            blk_drop = true
-            if ii > 0 { kept = b.instrs.slice(0, ii) }
+
+  let post = opt_dfs_postorder(f.blocks)
+  let dropped_blocks = post.length < nb
+  var updated = Map.empty[Nat, Block]
+  var any_instr_drop : Bool = false
+  for bi in post {
+    match opt_dce_scan_block(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, f.blocks[bi]) {
+      some(nb_blk) ⇒ {
+        updated = Map.insert(updated, bi, nb_blk)
+        any_instr_drop = true
+      }
+      none ⇒ {}
+    }
+  }
+  if (¬dropped_blocks) ∧ (¬any_instr_drop) {
+    return f
+  }
+  var reach_set = Set.empty[Nat]
+  if dropped_blocks {
+    for bi in post {
+      reach_set = Set.insert(reach_set, bi)
+    }
+  }
+  var final_blocks : List[Block] = []
+  for i in 0..nb {
+    if (¬dropped_blocks) ∨ (i ∈ reach_set) {
+      let blk =
+        if any_instr_drop then
+          match Map.lookup(updated, i) {
+            some(ub) ⇒ ub
+            none     ⇒ f.blocks[i]
           }
-        } else if blk_drop {
-          kept = kept ++ [ins]
-        }
-      }
-      if blk_drop {
-        if ¬dropped_any {
-          dropped_any = true
-          for j in 0 .. bi { next_blocks = next_blocks ++ [cur_blocks[j]] }
-        }
-        next_blocks = next_blocks ++ [{ b with instrs := kept }]
-      } else if dropped_any {
-        next_blocks = next_blocks ++ [b]
-      }
+        else f.blocks[i]
+      final_blocks = final_blocks ++ [blk]
     }
-    if ¬dropped_any {
-      return if modified then { f with blocks := cur_blocks } else f
-    }
-    modified = true
-    cur_blocks = next_blocks
   }
-  return { f with blocks := cur_blocks }
+  return { f with blocks := final_blocks }
 }
 
 ; ============================================================================
@@ -1498,12 +2070,63 @@ def opt_run_pass_on_fns(
   m         : IrModule,
   mut used_states : List[FactState]
 ) → IrModule {
+  ; Module-level immediate early-exits when proof metadata for a proof pass is empty
+  if pass_name == "proof_alias_readonly" {
+    if m.proofs.noalias.length == 0 ∧ m.proofs.readonly.length == 0 {
+      return m
+    }
+  } else if pass_name == "proof_range_align_exact" {
+    if m.proofs.ranges.length == 0 ∧ m.proofs.aligns.length == 0 ∧ m.proofs.exacts.length == 0 {
+      return m
+    }
+  }
+  ; Pre-compute active function set for proof passes so non-annotated functions skip in O(log F)
+  var active_fns = Set.empty[String]
+  var has_active : Bool = false
+  var filter_active : Bool = false
+  if pass_name == "proof_alias_readonly" {
+    filter_active = true
+    for nf in m.proofs.noalias {
+      if fact_usable(opts.facts, nf.state) {
+        active_fns = Set.insert(active_fns, nf.fn_name)
+        has_active = true
+      }
+    }
+    for ro in m.proofs.readonly {
+      if fact_usable(opts.facts, ro.state) {
+        active_fns = Set.insert(active_fns, ro.fn_name)
+        has_active = true
+      }
+    }
+    if ¬has_active { return m }
+  } else if pass_name == "proof_range_align_exact" {
+    filter_active = true
+    for rf in m.proofs.ranges {
+      if fact_usable(opts.facts, rf.state) {
+        active_fns = Set.insert(active_fns, rf.fn_name)
+        has_active = true
+      }
+    }
+    for af in m.proofs.aligns {
+      if fact_usable(opts.facts, af.state) {
+        active_fns = Set.insert(active_fns, af.fn_name)
+        has_active = true
+      }
+    }
+    for ef in m.proofs.exacts {
+      if fact_usable(opts.facts, ef.state) {
+        active_fns = Set.insert(active_fns, ef.fn_name)
+        has_active = true
+      }
+    }
+    if ¬has_active { return m }
+  }
   let (sharded, sn, si) = opt_decode_shard(opts.features)
   var nfns : List[FnDecl] = []
   let n = m.prog.fns.length
   for fi in 0..n {
     let f = m.prog.fns[fi]
-    if sharded ∧ (fi mod sn) ≠ si {
+    if (sharded ∧ (fi mod sn) ≠ si) ∨ (filter_active ∧ ¬(f.name ∈ active_fns)) {
       nfns = nfns ++ [f]
     } else {
       let nf =
