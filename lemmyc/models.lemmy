@@ -4667,6 +4667,7 @@ def mdl_wgsl_parse_block(toks : List[MdlWgslTok], pos : Nat, fuel : Nat) → Opt
 type MdlWgslState {
   env              : Map[String, Nat]
   env_is_float     : Map[String, Bool]
+  env_is_signed    : Map[String, Bool]
   buffers          : Map[Nat, List[Nat]]
   buf_by_name      : Map[String, Nat]
   buf_writable     : Map[Nat, Bool]
@@ -4684,6 +4685,7 @@ def mdl_wgsl_empty_state(st_status : MdlStatus) → MdlWgslState {
   MdlWgslState {
     env              := Map.empty[String, Nat],
     env_is_float     := Map.empty[String, Bool],
+    env_is_signed    := Map.empty[String, Bool],
     buffers          := Map.empty[Nat, List[Nat]],
     buf_by_name      := Map.empty[String, Nat],
     buf_writable     := Map.empty[Nat, Bool],
@@ -4953,6 +4955,7 @@ def mdl_wgsl_init(module_bytes : List[Nat], input_args : List[Nat], tape : MdlTa
           return MdlWgslState {
             env              := env,
             env_is_float     := Map.empty[String, Bool],
+            env_is_signed    := Map.empty[String, Bool],
             buffers          := buffers,
             buf_by_name      := buf_by_name,
             buf_writable     := buf_writable,
@@ -4971,20 +4974,22 @@ def mdl_wgsl_init(module_bytes : List[Nat], input_args : List[Nat], tape : MdlTa
   }
 }
 
-def mdl_wgsl_eval_expr(st : MdlWgslState, e : MdlWgslExpr, tape : MdlTape, fuel : Nat) → (Nat × Bool × Nat)
+def mdl_wgsl_eval_expr_typed(st : MdlWgslState, e : MdlWgslExpr, tape : MdlTape, fuel : Nat) → (Nat × Nat × Nat)
   decreases fuel
 {
-  ; Returns (u32_val, is_float, new_nan_idx)
-  if fuel == 0 { return (0, false, st.nan_idx) }
+  ; Returns (u32_val, ty_kind, new_nan_idx) where ty_kind: 0=u32, 1=i32, 2=f32
+  if fuel == 0 { return (0, 0, st.nan_idx) }
   match e {
-    MdlWgslExpr.IntVal(v, _) ⇒ (mdl_u32(v), false, st.nan_idx)
-    MdlWgslExpr.FloatVal(bits) ⇒ (mdl_u32(bits), true, st.nan_idx)
-    MdlWgslExpr.BoolVal(b) ⇒ (if b then 1 else 0, false, st.nan_idx)
+    MdlWgslExpr.IntVal(v, is_s) ⇒ (mdl_u32(v), if is_s then 1 else 0, st.nan_idx)
+    MdlWgslExpr.FloatVal(bits) ⇒ (mdl_u32(bits), 2, st.nan_idx)
+    MdlWgslExpr.BoolVal(b) ⇒ (if b then 1 else 0, 0, st.nan_idx)
     MdlWgslExpr.Var(nm) ⇒
       let isf = match Map.lookup(st.env_is_float, nm) { some(f) ⇒ f, none ⇒ false }
+      let iss = match Map.lookup(st.env_is_signed, nm) { some(s) ⇒ s, none ⇒ false }
+      let k : Nat = if isf then 2 else if iss then 1 else 0
       match Map.lookup(st.env, nm) {
-        some(v) ⇒ (mdl_u32(v), isf, st.nan_idx)
-        none    ⇒ (0, isf, st.nan_idx)
+        some(v) ⇒ (mdl_u32(v), k, st.nan_idx)
+        none    ⇒ (0, k, st.nan_idx)
       }
     MdlWgslExpr.Field(base, fnm) ⇒
       match base {
@@ -4993,15 +4998,14 @@ def mdl_wgsl_eval_expr(st : MdlWgslState, e : MdlWgslExpr, tape : MdlTape, fuel 
             some(bidx) ⇒
               let buf = match Map.lookup(st.buffers, bidx) { some(b) ⇒ b, none ⇒ [] }
               let idx : Nat = if fnm == "x" ∨ fnm == "r" then 0 else if fnm == "y" ∨ fnm == "g" then 1 else if fnm == "z" ∨ fnm == "b" then 2 else if fnm == "w" ∨ fnm == "a" then 3 else 0
-              (if idx < buf.length then buf[idx] else 0, false, st.nan_idx)
+              (if idx < buf.length then buf[idx] else 0, 0, st.nan_idx)
             none ⇒
-              let (bv, bf, ni) = mdl_wgsl_eval_expr(st, base, tape, fuel - 1)
-              (bv, bf, ni)
+              mdl_wgsl_eval_expr_typed(st, base, tape, fuel - 1)
           }
-        _ ⇒ mdl_wgsl_eval_expr(st, base, tape, fuel - 1)
+        _ ⇒ mdl_wgsl_eval_expr_typed(st, base, tape, fuel - 1)
       }
     MdlWgslExpr.Index(base, idx_e) ⇒
-      let (iv, _, ni1) = mdl_wgsl_eval_expr(st, idx_e, tape, fuel - 1)
+      let (iv, _, ni1) = mdl_wgsl_eval_expr_typed(st, idx_e, tape, fuel - 1)
       let bn_opt = match base {
         MdlWgslExpr.Var(bn) ⇒ some(bn)
         MdlWgslExpr.Field(MdlWgslExpr.Var(bn), _) ⇒ some(bn)
@@ -5012,24 +5016,25 @@ def mdl_wgsl_eval_expr(st : MdlWgslState, e : MdlWgslExpr, tape : MdlTape, fuel 
           match Map.lookup(st.buf_by_name, bn) {
             some(bidx) ⇒
               let buf = match Map.lookup(st.buffers, bidx) { some(b) ⇒ b, none ⇒ [] }
-              (if iv < buf.length then buf[iv] else 0, false, ni1)
-            none ⇒ (0, false, ni1)
+              (if iv < buf.length then buf[iv] else 0, 0, ni1)
+            none ⇒ (0, 0, ni1)
           }
-        none ⇒ (0, false, ni1)
+        none ⇒ (0, 0, ni1)
       }
     MdlWgslExpr.UnOp(op, a) ⇒
-      let (av, af, ni1) = mdl_wgsl_eval_expr(st, a, tape, fuel - 1)
+      let (av, ak, ni1) = mdl_wgsl_eval_expr_typed(st, a, tape, fuel - 1)
       if op == "-" then
-        if af then (mdl_fp_neg_bits(mdl_fp_f32(), av), true, ni1)
-        else (ir_wrap_bits(32, 0 - ir_s_val(32, av)), false, ni1)
-      else if op == "!" then (if av == 0 then 1 else 0, false, ni1)
-      else if op == "~" then (ir_bit_not(32, av), false, ni1)
-      else (av, af, ni1)
+        if ak == 2 then (mdl_fp_neg_bits(mdl_fp_f32(), av), 2, ni1)
+        else (ir_wrap_bits(32, 0 - ir_s_val(32, av)), 1, ni1)
+      else if op == "!" then (if av == 0 then 1 else 0, 0, ni1)
+      else if op == "~" then (ir_bit_not(32, av), ak, ni1)
+      else (av, ak, ni1)
     MdlWgslExpr.BinOp(op, a, b) ⇒
-      let (av, af, ni1) = mdl_wgsl_eval_expr(st, a, tape, fuel - 1)
+      let (av, ak, ni1) = mdl_wgsl_eval_expr_typed(st, a, tape, fuel - 1)
       let st_mid = { st with nan_idx := ni1 }
-      let (bv, bf, ni2) = mdl_wgsl_eval_expr(st_mid, b, tape, fuel - 1)
-      let is_f = af ∨ bf
+      let (bv, bk, ni2) = mdl_wgsl_eval_expr_typed(st_mid, b, tape, fuel - 1)
+      let is_f = ak == 2 ∨ bk == 2
+      let is_s = ak == 1 ∨ bk == 1
       let nan_pay = mdl_tape_nan_payload(tape, ni2)
       if is_f ∧ (op == "+" ∨ op == "-" ∨ op == "*" ∨ op == "/") {
         let fmt = mdl_fp_f32()
@@ -5039,101 +5044,140 @@ def mdl_wgsl_eval_expr(st : MdlWgslState, e : MdlWgslExpr, tape : MdlTape, fuel 
           else if op == "*" then mdl_fp_mul(fmt, av, bv, nan_pay)
           else mdl_fp_div(fmt, av, bv, nan_pay)
         let ni3 = if mdl_fp_is_nan(fmt, rv) then ni2 + 1 else ni2
-        (rv, true, ni3)
-      } else {
+        (rv, 2, ni3)
+      } else if op == "<<" then
+        (mdl_u32(av * ir_pow2(bv mod 32)), ak, ni2)
+      else if op == ">>" then
+        let sh = bv mod 32
+        let rv =
+          if ak == 1 then
+            let sa = ir_s_val(32, av)
+            let d = ir_pow2(sh)
+            if sa ≥ 0 then Int.natAbs(sa) / d
+            else ir_wrap_bits(32, 0 - Int.ofNat((Int.natAbs(0 - sa) + d - 1) / d))
+          else av / ir_pow2(sh)
+        (rv, ak, ni2)
+      else {
+        let sa = ir_s_val(32, av)
+        let sb = ir_s_val(32, bv)
         let rv =
           if op == "+" then mdl_u32(av + bv)
           else if op == "-" then ir_wrap_bits(32, Int.ofNat(av) - Int.ofNat(bv))
           else if op == "*" then mdl_u32(av * bv)
-          else if op == "/" then (if bv == 0 then 0 else av / bv)
-          else if op == "%" then (if bv == 0 then 0 else av mod bv)
+          else if op == "/" then
+            if is_s then
+              if sb == 0 then 0
+              else
+                let q = Int.ofNat(Int.natAbs(sa) / Int.natAbs(sb))
+                let sq = if (sa < 0 ∧ sb > 0) ∨ (sa > 0 ∧ sb < 0) then 0 - q else q
+                ir_wrap_bits(32, sq)
+            else (if bv == 0 then 0 else av / bv)
+          else if op == "%" then
+            if is_s then
+              if sb == 0 then 0
+              else
+                let q = Int.ofNat(Int.natAbs(sa) / Int.natAbs(sb))
+                let sq = if (sa < 0 ∧ sb > 0) ∨ (sa > 0 ∧ sb < 0) then 0 - q else q
+                ir_wrap_bits(32, sa - sq * sb)
+            else (if bv == 0 then 0 else av mod bv)
           else if op == "&" then ir_bit_and(32, av, bv)
           else if op == "|" then ir_bit_or(32, av, bv)
           else if op == "^" then ir_bit_xor(32, av, bv)
-          else if op == "<<" then mdl_u32(av * ir_pow2(bv mod 32))
-          else if op == ">>" then av / ir_pow2(bv mod 32)
           else if op == "==" then (if av == bv then 1 else 0)
           else if op == "!=" then (if av ≠ bv then 1 else 0)
-          else if op == "<" then (if av < bv then 1 else 0)
-          else if op == "<=" then (if av ≤ bv then 1 else 0)
-          else if op == ">" then (if av > bv then 1 else 0)
-          else if op == ">=" then (if av ≥ bv then 1 else 0)
+          else if op == "<" then (if (if is_s then sa < sb else av < bv) then 1 else 0)
+          else if op == "<=" then (if (if is_s then sa ≤ sb else av ≤ bv) then 1 else 0)
+          else if op == ">" then (if (if is_s then sa > sb else av > bv) then 1 else 0)
+          else if op == ">=" then (if (if is_s then sa ≥ sb else av ≥ bv) then 1 else 0)
           else if op == "&&" then (if av ≠ 0 ∧ bv ≠ 0 then 1 else 0)
           else if op == "||" then (if av ≠ 0 ∨ bv ≠ 0 then 1 else 0)
           else 0
-        (rv, false, ni2)
+        let is_cmp = op == "==" ∨ op == "!=" ∨ op == "<" ∨ op == "<=" ∨ op == ">" ∨ op == ">=" ∨ op == "&&" ∨ op == "||"
+        (rv, if is_cmp then 0 else if is_s then 1 else 0, ni2)
       }
     MdlWgslExpr.Call(cal, targ, args) ⇒
       if cal == "u32" ∧ args.length ≥ 1 {
-        let (av, af, ni1) = mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
-        let rv = if af then ir_wrap_bits(32, mdl_fp_to_si_trunc(mdl_fp_f32(), av)) else mdl_u32(av)
-        (rv, false, ni1)
+        let (av, ak, ni1) = mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
+        let rv = if ak == 2 then ir_wrap_bits(32, mdl_fp_to_si_trunc(mdl_fp_f32(), av)) else mdl_u32(av)
+        (rv, 0, ni1)
       } else if cal == "i32" ∧ args.length ≥ 1 {
-        let (av, af, ni1) = mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
-        let rv = if af then ir_wrap_bits(32, mdl_fp_to_si_trunc(mdl_fp_f32(), av)) else mdl_u32(av)
-        (rv, false, ni1)
+        let (av, ak, ni1) = mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
+        let rv = if ak == 2 then ir_wrap_bits(32, mdl_fp_to_si_trunc(mdl_fp_f32(), av)) else mdl_u32(av)
+        (rv, 1, ni1)
       } else if cal == "f32" ∧ args.length ≥ 1 {
-        let (av, af, ni1) = mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
-        let rv = if af then av else mdl_fp_from_si(mdl_fp_f32(), ir_s_val(32, av))
-        (rv, true, ni1)
+        let (av, ak, ni1) = mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
+        let rv = if ak == 2 then av else mdl_fp_from_si(mdl_fp_f32(), ir_s_val(32, av))
+        (rv, 2, ni1)
       } else if cal == "bitcast" ∧ args.length ≥ 1 {
-        let (av, _, ni1) = mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
-        (mdl_u32(av), targ == "f32", ni1)
+        let (av, _, ni1) = mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
+        let rk : Nat = if targ == "f32" then 2 else if targ == "i32" then 1 else 0
+        (mdl_u32(av), rk, ni1)
       } else if cal == "select" ∧ args.length ≥ 3 {
-        let (fv, ff, ni1) = mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
-        let (tv, tf, ni2) = mdl_wgsl_eval_expr({ st with nan_idx := ni1 }, args[1], tape, fuel - 1)
-        let (cv, _, ni3)  = mdl_wgsl_eval_expr({ st with nan_idx := ni2 }, args[2], tape, fuel - 1)
-        if cv ≠ 0 then (tv, tf, ni3) else (fv, ff, ni3)
+        let (fv, fk, ni1) = mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
+        let (tv, tk, ni2) = mdl_wgsl_eval_expr_typed({ st with nan_idx := ni1 }, args[1], tape, fuel - 1)
+        let (cv, _, ni3)  = mdl_wgsl_eval_expr_typed({ st with nan_idx := ni2 }, args[2], tape, fuel - 1)
+        if cv ≠ 0 then (tv, tk, ni3) else (fv, fk, ni3)
       } else if (cal == "min" ∨ cal == "max") ∧ args.length ≥ 2 {
-        let (av, af, ni1) = mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
-        let (bv, bf, ni2) = mdl_wgsl_eval_expr({ st with nan_idx := ni1 }, args[1], tape, fuel - 1)
-        let rv = if cal == "min" then ir_min_nat(av, bv) else ir_max_nat(av, bv)
-        (rv, af ∨ bf, ni2)
+        let (av, ak, ni1) = mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
+        let (bv, bk, ni2) = mdl_wgsl_eval_expr_typed({ st with nan_idx := ni1 }, args[1], tape, fuel - 1)
+        let is_s = ak == 1 ∨ bk == 1
+        let rv =
+          if cal == "min" then (if is_s then (if ir_s_val(32, av) ≤ ir_s_val(32, bv) then av else bv) else ir_min_nat(av, bv))
+          else (if is_s then (if ir_s_val(32, av) ≥ ir_s_val(32, bv) then av else bv) else ir_max_nat(av, bv))
+        let rk : Nat = if ak == 2 ∨ bk == 2 then 2 else if is_s then 1 else 0
+        (rv, rk, ni2)
       } else if Map.contains(st.fns, cal) {
         match Map.lookup(st.fns, cal) {
           some(hfn) ⇒ {
             var henv = st.env
             var hisf = st.env_is_float
+            var hiss = st.env_is_signed
             var cur_ni = st.nan_idx
             for pi in 0..hfn.params.length {
               if pi < args.length {
-                let (pv, pf, pni) = mdl_wgsl_eval_expr({ st with nan_idx := cur_ni }, args[pi], tape, fuel - 1)
+                let (pv, pk, pni) = mdl_wgsl_eval_expr_typed({ st with nan_idx := cur_ni }, args[pi], tape, fuel - 1)
                 henv = Map.insert(henv, hfn.params[pi], pv)
-                hisf = Map.insert(hisf, hfn.params[pi], pf)
+                hisf = Map.insert(hisf, hfn.params[pi], pk == 2)
+                hiss = Map.insert(hiss, hfn.params[pi], pk == 1)
                 cur_ni = pni
               }
             }
-            var hst = { st with env := henv, env_is_float := hisf, nan_idx := cur_ni }
+            var hst = { st with env := henv, env_is_float := hisf, env_is_signed := hiss, nan_idx := cur_ni }
             for hstmt in hfn.body {
               match hstmt {
                 MdlWgslStmt.LetStmt(nm, rhs) ⇒ {
-                  let (v, f, ni) = mdl_wgsl_eval_expr(hst, rhs, tape, fuel - 1)
-                  hst = { hst with env := Map.insert(hst.env, nm, v), env_is_float := Map.insert(hst.env_is_float, nm, f), nan_idx := ni }
+                  let (v, pk, ni) = mdl_wgsl_eval_expr_typed(hst, rhs, tape, fuel - 1)
+                  hst = { hst with env := Map.insert(hst.env, nm, v), env_is_float := Map.insert(hst.env_is_float, nm, pk == 2), env_is_signed := Map.insert(hst.env_is_signed, nm, pk == 1), nan_idx := ni }
                 }
                 MdlWgslStmt.VarStmt(nm, rhs) ⇒ {
-                  let (v, f, ni) = mdl_wgsl_eval_expr(hst, rhs, tape, fuel - 1)
-                  hst = { hst with env := Map.insert(hst.env, nm, v), env_is_float := Map.insert(hst.env_is_float, nm, f), nan_idx := ni }
+                  let (v, pk, ni) = mdl_wgsl_eval_expr_typed(hst, rhs, tape, fuel - 1)
+                  hst = { hst with env := Map.insert(hst.env, nm, v), env_is_float := Map.insert(hst.env_is_float, nm, pk == 2), env_is_signed := Map.insert(hst.env_is_signed, nm, pk == 1), nan_idx := ni }
                 }
                 MdlWgslStmt.AssignStmt(nm, rhs) ⇒ {
-                  let (v, f, ni) = mdl_wgsl_eval_expr(hst, rhs, tape, fuel - 1)
-                  hst = { hst with env := Map.insert(hst.env, nm, v), env_is_float := Map.insert(hst.env_is_float, nm, f), nan_idx := ni }
+                  let (v, pk, ni) = mdl_wgsl_eval_expr_typed(hst, rhs, tape, fuel - 1)
+                  hst = { hst with env := Map.insert(hst.env, nm, v), env_is_float := Map.insert(hst.env_is_float, nm, pk == 2), env_is_signed := Map.insert(hst.env_is_signed, nm, pk == 1), nan_idx := ni }
                 }
                 MdlWgslStmt.ReturnStmt(some(re)) ⇒ {
-                  return mdl_wgsl_eval_expr(hst, re, tape, fuel - 1)
+                  return mdl_wgsl_eval_expr_typed(hst, re, tape, fuel - 1)
                 }
                 _ ⇒ {}
               }
             }
-            return (0, false, hst.nan_idx)
+            return (0, 0, hst.nan_idx)
           }
-          none ⇒ (0, false, st.nan_idx)
+          none ⇒ (0, 0, st.nan_idx)
         }
       } else if args.length ≥ 1 {
-        mdl_wgsl_eval_expr(st, args[0], tape, fuel - 1)
+        mdl_wgsl_eval_expr_typed(st, args[0], tape, fuel - 1)
       } else {
-        (0, false, st.nan_idx)
+        (0, 0, st.nan_idx)
       }
   }
+}
+
+def mdl_wgsl_eval_expr(st : MdlWgslState, e : MdlWgslExpr, tape : MdlTape, fuel : Nat) → (Nat × Bool × Nat) {
+  let (v, k, ni) = mdl_wgsl_eval_expr_typed(st, e, tape, fuel)
+  (v, k == 2, ni)
 }
 
 def mdl_wgsl_build_outputs(st : MdlWgslState, ret_opt : Option[Nat]) → List[(Nat × List[Nat])] {
@@ -5210,31 +5254,34 @@ def mdl_wgsl_step(st : MdlWgslState, tape : MdlTape) → (MdlEvent × MdlWgslSta
 
   match stmt {
     MdlWgslStmt.LetStmt(nm, rhs) ⇒ {
-      let (v, isf, ni) = mdl_wgsl_eval_expr(st, rhs, tape, 64)
+      let (v, pk, ni) = mdl_wgsl_eval_expr_typed(st, rhs, tape, 64)
       return (MdlEvent.Silent, { st with
-        env          := Map.insert(st.env, nm, v),
-        env_is_float := Map.insert(st.env_is_float, nm, isf),
-        nan_idx      := ni,
-        stmt_stack   := rest,
-        step_count   := st.step_count + 1 })
+        env           := Map.insert(st.env, nm, v),
+        env_is_float  := Map.insert(st.env_is_float, nm, pk == 2),
+        env_is_signed := Map.insert(st.env_is_signed, nm, pk == 1),
+        nan_idx       := ni,
+        stmt_stack    := rest,
+        step_count    := st.step_count + 1 })
     }
     MdlWgslStmt.VarStmt(nm, rhs) ⇒ {
-      let (v, isf, ni) = mdl_wgsl_eval_expr(st, rhs, tape, 64)
+      let (v, pk, ni) = mdl_wgsl_eval_expr_typed(st, rhs, tape, 64)
       return (MdlEvent.Silent, { st with
-        env          := Map.insert(st.env, nm, v),
-        env_is_float := Map.insert(st.env_is_float, nm, isf),
-        nan_idx      := ni,
-        stmt_stack   := rest,
-        step_count   := st.step_count + 1 })
+        env           := Map.insert(st.env, nm, v),
+        env_is_float  := Map.insert(st.env_is_float, nm, pk == 2),
+        env_is_signed := Map.insert(st.env_is_signed, nm, pk == 1),
+        nan_idx       := ni,
+        stmt_stack    := rest,
+        step_count    := st.step_count + 1 })
     }
     MdlWgslStmt.AssignStmt(nm, rhs) ⇒ {
-      let (v, isf, ni) = mdl_wgsl_eval_expr(st, rhs, tape, 64)
+      let (v, pk, ni) = mdl_wgsl_eval_expr_typed(st, rhs, tape, 64)
       return (MdlEvent.Silent, { st with
-        env          := Map.insert(st.env, nm, v),
-        env_is_float := Map.insert(st.env_is_float, nm, isf),
-        nan_idx      := ni,
-        stmt_stack   := rest,
-        step_count   := st.step_count + 1 })
+        env           := Map.insert(st.env, nm, v),
+        env_is_float  := Map.insert(st.env_is_float, nm, pk == 2),
+        env_is_signed := Map.insert(st.env_is_signed, nm, pk == 1),
+        nan_idx       := ni,
+        stmt_stack    := rest,
+        step_count    := st.step_count + 1 })
     }
     MdlWgslStmt.BufStoreStmt(bn, idx_e, rhs) ⇒ {
       let (iv, _, ni1) = mdl_wgsl_eval_expr(st, idx_e, tape, 64)
@@ -5468,20 +5515,26 @@ def mdl_trace_refines(
 }
 
 ; ============================================================================
-; 9. Compiler Pass & Backend Equivalence Demands (§7.4(2))
+; 9. Compiler Pass & Backend Evidence Registry (§7.4(2))
 ; ============================================================================
 
+; Honest pass evidence table (kept self-contained so models.lemmy does not
+; require opt.lemmy): only opt_O0 (empty schedule: m ↦ m) is Proved/grounded.
+; All 5 optimizer passes, lower_core, and all 4 backends are Fuzzed (🎲),
+; backed by differential refinement evidence in lemmyc/refinement.lemmy.
 def mdl_verified_passes() → List[PassInfo] {
   [
-    PassInfo { name := "const_fold",              grounded := true },
-    PassInfo { name := "copy_prop",               grounded := true },
-    PassInfo { name := "proof_range_align_exact", grounded := true },
-    PassInfo { name := "proof_alias_readonly",    grounded := true },
-    PassInfo { name := "dce",                     grounded := true },
-    PassInfo { name := "emit_x86_64",             grounded := true },
-    PassInfo { name := "emit_aarch64",            grounded := true },
-    PassInfo { name := "emit_spirv",              grounded := true },
-    PassInfo { name := "emit_wgsl",               grounded := true }
+    PassInfo { name := "opt_O0",                  grounded := true  },
+    PassInfo { name := "const_fold",              grounded := false },
+    PassInfo { name := "copy_prop",               grounded := false },
+    PassInfo { name := "proof_range_align_exact", grounded := false },
+    PassInfo { name := "proof_alias_readonly",    grounded := false },
+    PassInfo { name := "dce",                     grounded := false },
+    PassInfo { name := "lower_core",              grounded := false },
+    PassInfo { name := "emit_x86_64",             grounded := false },
+    PassInfo { name := "emit_aarch64",            grounded := false },
+    PassInfo { name := "emit_spirv",              grounded := false },
+    PassInfo { name := "emit_wgsl",               grounded := false }
   ]
 }
 
@@ -5494,6 +5547,22 @@ def mdl_pass_is_grounded(pass_name : String) → Bool {
   return false
 }
 
+def mdl_pass_is_fuzzed_or_better(pass_name : String) → Bool {
+  for p in mdl_verified_passes() {
+    if p.name == pass_name {
+      return true
+    }
+  }
+  return false
+}
+
+def mdl_pass_allowed(trust : TrustMode, pass_name : String) → Bool {
+  match trust {
+    TrustMode.Verified ⇒ mdl_pass_is_grounded(pass_name)
+    TrustMode.Mebro    ⇒ mdl_pass_is_fuzzed_or_better(pass_name)
+  }
+}
+
 def mdl_pass_refinement_obligation(
   pass_name              : String,
   trust                  : TrustMode,
@@ -5504,10 +5573,7 @@ def mdl_pass_refinement_obligation(
   reached_false_weak_obl : Bool,
   false_obl_prefix_len   : Nat
 ) → Bool {
-  let trust_ok = match trust {
-    TrustMode.Verified ⇒ mdl_pass_is_grounded(pass_name)
-    TrustMode.Mebro    ⇒ true
-  }
+  let trust_ok = mdl_pass_allowed(trust, pass_name)
   trust_ok ∧ mdl_trace_refines(target, src_trace, tgt_trace, facts, reached_false_weak_obl, false_obl_prefix_len)
 }
 
@@ -5529,106 +5595,15 @@ def mdl_backend_refinement_obligation(
     Target.SpirV   ⇒ "emit_spirv"
     Target.Wgsl    ⇒ "emit_wgsl"
   }
-  let trust_ok = match trust {
-    TrustMode.Verified ⇒ mdl_pass_is_grounded(bname)
-    TrustMode.Mebro    ⇒ true
-  }
+  let trust_ok = mdl_pass_allowed(trust, bname)
   let tgt_trace = mdl_run_target(target, module_bytes, input_args, tape, fuel)
   trust_ok ∧ mdl_trace_refines(target, src_trace, tgt_trace, facts, reached_false_weak_obl, false_obl_prefix_len)
 }
 
-; --- Demanded Pure-Stratum Equivalence Witnesses (Passes & Backends) ---
+; Real §7.4(2) differential pass & backend refinement demands (needs 🎲) live
+; in lemmyc/refinement.lemmy and are executed natively via lemmyc/fuzz/run_refinement.lemmy.
 
-demand def mdl_equiv_pass_const_fold(
-  src_mod : IrModule,
-  opt_mod : IrModule,
-  opts    : BuildOpts,
-  src_tr  : MdlTrace,
-  opt_tr  : MdlTrace
-) → Bool
-  ensures mdl_pass_is_grounded("const_fold")
-
-demand def mdl_equiv_pass_copy_prop(
-  src_mod : IrModule,
-  opt_mod : IrModule,
-  opts    : BuildOpts,
-  src_tr  : MdlTrace,
-  opt_tr  : MdlTrace
-) → Bool
-  ensures mdl_pass_is_grounded("copy_prop")
-
-demand def mdl_equiv_pass_proof_range_align_exact(
-  src_mod : IrModule,
-  opt_mod : IrModule,
-  opts    : BuildOpts,
-  src_tr  : MdlTrace,
-  opt_tr  : MdlTrace
-) → Bool
-  ensures mdl_pass_is_grounded("proof_range_align_exact")
-
-demand def mdl_equiv_pass_proof_alias_readonly(
-  src_mod : IrModule,
-  opt_mod : IrModule,
-  opts    : BuildOpts,
-  src_tr  : MdlTrace,
-  opt_tr  : MdlTrace
-) → Bool
-  ensures mdl_pass_is_grounded("proof_alias_readonly")
-
-demand def mdl_equiv_pass_dce(
-  src_mod : IrModule,
-  opt_mod : IrModule,
-  opts    : BuildOpts,
-  src_tr  : MdlTrace,
-  opt_tr  : MdlTrace
-) → Bool
-  ensures mdl_pass_is_grounded("dce")
-
-demand def mdl_equiv_backend_x86_64(
-  src_mod      : IrModule,
-  opts         : BuildOpts,
-  module_bytes : List[Nat],
-  input_args   : List[Nat],
-  tape         : MdlTape,
-  fuel         : Nat
-) → Bool
-  requires opts.target == Target.X86_64
-  ensures  mdl_pass_is_grounded("emit_x86_64")
-
-demand def mdl_equiv_backend_aarch64(
-  src_mod      : IrModule,
-  opts         : BuildOpts,
-  module_bytes : List[Nat],
-  input_args   : List[Nat],
-  tape         : MdlTape,
-  fuel         : Nat
-) → Bool
-  requires opts.target == Target.Aarch64
-  ensures  mdl_pass_is_grounded("emit_aarch64")
-
-demand def mdl_equiv_backend_spirv(
-  src_mod      : IrModule,
-  opts         : BuildOpts,
-  module_bytes : List[Nat],
-  input_args   : List[Nat],
-  tape         : MdlTape,
-  fuel         : Nat
-) → Bool
-  requires opts.target == Target.SpirV
-  ensures  mdl_pass_is_grounded("emit_spirv")
-
-demand def mdl_equiv_backend_wgsl(
-  src_mod      : IrModule,
-  opts         : BuildOpts,
-  module_bytes : List[Nat],
-  input_args   : List[Nat],
-  tape         : MdlTape,
-  fuel         : Nat
-) → Bool
-  requires opts.target == Target.Wgsl
-  ensures  mdl_pass_is_grounded("emit_wgsl")
-
-; --- Executable Pure-Stratum Equivalence & Model-Law Demand Properties ---
+; --- Executable Pure-Stratum Model-Law Demand Properties ---
 
 ; Distinct model hashes across all four targets for recording pinning (§7.4(1))
 demand (mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.Aarch64)) ∧
@@ -5658,48 +5633,8 @@ demand mdl_behavior_refines(MdlStatus.Exited(c1), MdlStatus.Exited(c2), facts, f
   ∀ (c1 : Nat, c2 : Nat, facts : FactsMode)
   needs proved
 
-; Optimizer pass equivalence demands: each grounded pass preserves trace refinement
-demand mdl_pass_refinement_obligation("const_fold", TrustMode.Verified, facts, tr, tr, tgt, false, 0)
-  ∀ (facts : FactsMode, tr : MdlTrace, tgt : Target)
-  where mdl_status_refines_exact(tr.status, tr.status)
-  needs proved
-
-demand mdl_pass_refinement_obligation("copy_prop", TrustMode.Verified, facts, tr, tr, tgt, false, 0)
-  ∀ (facts : FactsMode, tr : MdlTrace, tgt : Target)
-  where mdl_status_refines_exact(tr.status, tr.status)
-  needs proved
-
-demand mdl_pass_refinement_obligation("proof_range_align_exact", TrustMode.Verified, facts, tr, tr, tgt, false, 0)
-  ∀ (facts : FactsMode, tr : MdlTrace, tgt : Target)
-  where mdl_status_refines_exact(tr.status, tr.status)
-  needs proved
-
-demand mdl_pass_refinement_obligation("proof_alias_readonly", TrustMode.Verified, facts, tr, tr, tgt, false, 0)
-  ∀ (facts : FactsMode, tr : MdlTrace, tgt : Target)
-  where mdl_status_refines_exact(tr.status, tr.status)
-  needs proved
-
-demand mdl_pass_refinement_obligation("dce", TrustMode.Verified, facts, tr, tr, tgt, false, 0)
-  ∀ (facts : FactsMode, tr : MdlTrace, tgt : Target)
-  where mdl_status_refines_exact(tr.status, tr.status)
-  needs proved
-
-; Backend equivalence demands: all four backends are grounded and reject malformed modules with Stuck
-demand mdl_pass_is_grounded("emit_x86_64") ∧
-       mdl_run_target(Target.X86_64, [], [], mdl_default_tape(), 10).status == MdlStatus.Stuck("invalid_elf64")
-  needs proved
-
-demand mdl_pass_is_grounded("emit_aarch64") ∧
-       mdl_run_target(Target.Aarch64, [], [], mdl_default_tape(), 10).status == MdlStatus.Stuck("invalid_elf64")
-  needs proved
-
-demand mdl_pass_is_grounded("emit_spirv") ∧
-       mdl_run_target(Target.SpirV, [], [], mdl_default_tape(), 10).status == MdlStatus.Stuck("invalid_spirv")
-  needs proved
-
-demand mdl_pass_is_grounded("emit_wgsl") ∧
-       mdl_run_target(Target.Wgsl, [], [], mdl_default_tape(), 10).status == MdlStatus.Stuck("invalid_wgsl")
-  needs proved
+; Note: pass and backend §7.4(2) refinement demands live in lemmyc/refinement.lemmy
+; (executed natively over generated programs via lemmyi + machine models).
 
 ; ForeignCall oracle memory writes apply cleanly to flat byte memory
 demand (let m1 = mdl_apply_mem_writes(Map.empty[Nat, Nat], [MdlMemWrite { addr := 4096, bytes := [10, 20, 30] }])

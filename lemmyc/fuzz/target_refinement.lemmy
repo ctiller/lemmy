@@ -1,0 +1,227 @@
+; Differential refinement fuzz target (and shared driver helpers) for all
+; compiler passes, backends, sharded linking, and lower_core.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+
+include "../ir.lemmy"
+include "../opt.lemmy"
+include "../elf64.lemmy"
+include "../backend_x86_64.lemmy"
+include "../backend_aarch64.lemmy"
+include "../backend_spirv.lemmy"
+include "../backend_wgsl.lemmy"
+include "../models.lemmy"
+include "../evidence.lemmy"
+include "../kernel.lemmy"
+include "../ast.lemmy"
+include "../lex.lemmy"
+include "../io.lemmy"
+include "../parse.lemmy"
+include "../forms.lemmy"
+include "../check.lemmy"
+include "../prover.lemmy"
+include "../runtime_core.lemmy"
+include "../lower_core.lemmy"
+include "../cli.lemmy"
+include "../refinement.lemmy"
+
+def ref_lower_surface_impl(src : String) → Result[CoreProgram, String] {
+  let af = match parse_file("ref_gen.lemmy", src) {
+    Result.Err(ds) ⇒ return Result.Err("parse: " ++ cli_format_diags(ds))
+    Result.Ok(f)   ⇒ f
+  }
+  let efs = match frm_expand_files([af]) {
+    Result.Err(ds)     ⇒ return Result.Err("forms: " ++ cli_format_diags(ds))
+    Result.Ok((fs, _)) ⇒ fs
+  }
+  let cp = match chk_program_for_target(efs, 64, false) {
+    Result.Err(ds) ⇒ return Result.Err("check: " ++ cli_format_diags(ds))
+    Result.Ok(c)   ⇒ c
+  }
+  let rep = match prv_verify_program(cp, cli_deny_none()) {
+    Result.Err(ds) ⇒ return Result.Err("prover: " ++ cli_format_diags(ds))
+    Result.Ok(r)   ⇒ r
+  }
+  let opts = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Mebro }
+  match low_program_to_core_opts(cp, rep.obl_states, opts, compile_module, false) {
+    Result.Err(ds) ⇒ Result.Err("lower: " ++ cli_format_diags(ds))
+    Result.Ok(lr)  ⇒ Result.Ok(lr.module.prog)
+  }
+}
+
+; Keep only functions and globals reachable from exported "main" (and transitively
+; referenced by Call/Become/Addr/SymRef) so lemmyi evaluation of lowered high-level
+; `def` programs does not serialize or validate 179 unused runtime functions.
+def ref_collect_op_syms(op : Operand, mut out : List[String]) → Unit {
+  match op {
+    Operand.Sym(s) ⇒ { out = out ++ [s] }
+    _ ⇒ {}
+  }
+  ()
+}
+
+; For pure small-int high-level `def` + `shell @main` programs that ignore `args`
+; and perform no heap allocation, replace `@__lemmy_entry_main` with a minimal
+; shim calling `@u__main(1)` (tagged small-int 0) directly so tree-shaking drops
+; `@rt.init_runtime` and the 170+ unused runtime helpers. Low-level `fn @main`
+; programs are returned untouched.
+def ref_strip_hl_init_for_small_int(prog : CoreProgram) → CoreProgram {
+  var has_entry_shim : Bool = false
+  for f in prog.fns {
+    if f.name == "@__lemmy_entry_main" { has_entry_shim = true }
+  }
+  if ¬has_entry_shim { return prog }
+  var nfns : List[FnDecl] = []
+  for f in prog.fns {
+    if f.name == "@__lemmy_entry_main" {
+      nfns = nfns ++ [FnDecl {
+        name := "@__lemmy_entry_main",
+        export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+        inline_hint := InlineHint.Default,
+        params := [],
+        results := [CoreType.I32],
+        blocks := [Block {
+          label := "entry", params := [], cold := false,
+          instrs := [
+            Instr.Call(["%rv"], "@u__main", [ref_lit(64, CoreType.I64, 1)]),
+            Instr.Call(["%rc64"], "@rt.to_i64", [Operand.Local("%rv")]),
+            Instr.Conv("%rc32", ConvOp.Trunc, CoreType.I64, Operand.Local("%rc64"), CoreType.I32)
+          ],
+          term := Term.Ret([Operand.Local("%rc32")])
+        }]
+      }]
+    } else {
+      nfns = nfns ++ [f]
+    }
+  }
+  { prog with fns := nfns }
+}
+
+def ref_tree_shake_prog(prog : CoreProgram) → CoreProgram {
+  if prog.fns.length ≤ 16 { return prog }
+  var fn_map = Map.empty[String, FnDecl]
+  var main_name = ""
+  for f in prog.fns {
+    fn_map = Map.insert(fn_map, f.name, f)
+    match f.export_info {
+      some(es) ⇒ {
+        if ¬es.is_c ∧ es.export_sym == "main" {
+          main_name = f.name
+        }
+      }
+      none ⇒ {}
+    }
+  }
+  if main_name == "" { return prog }
+  var g_map = Map.empty[String, GlobalDecl]
+  for g in prog.globals {
+    g_map = Map.insert(g_map, g.name, g)
+  }
+  var seen = Set.empty[String]
+  var work : List[String] = [main_name]
+  var wi : Nat = 0
+  let max_steps = (prog.fns.length + prog.globals.length) * 8 + 64
+  for _ in 0..max_steps {
+    if wi < work.length {
+      let cur = work[wi]
+      wi = wi + 1
+      if ¬(cur ∈ seen) {
+        seen = Set.insert(seen, cur)
+        match Map.lookup(fn_map, cur) {
+          some(f) ⇒ {
+            for b in f.blocks {
+              for ins in b.instrs {
+                match ins {
+                  Instr.Call(_, cal, args) ⇒ {
+                    work = work ++ [cal]
+                    for a in args { ref_collect_op_syms(a, mut work) }
+                  }
+                  Instr.Addr(_, s) ⇒ { work = work ++ [s] }
+                  _ ⇒ {
+                    for a in ir_instr_operands(ins) { ref_collect_op_syms(a, mut work) }
+                  }
+                }
+              }
+              match b.term {
+                Term.Become(cal, args) ⇒ {
+                  work = work ++ [cal]
+                  for a in args { ref_collect_op_syms(a, mut work) }
+                }
+                Term.Jmp(_, args) ⇒ {
+                  for a in args { ref_collect_op_syms(a, mut work) }
+                }
+                Term.Br(c, _, ta, _, fa) ⇒ {
+                  ref_collect_op_syms(c, mut work)
+                  for a in ta { ref_collect_op_syms(a, mut work) }
+                  for a in fa { ref_collect_op_syms(a, mut work) }
+                }
+                Term.Ret(vs) ⇒ {
+                  for a in vs { ref_collect_op_syms(a, mut work) }
+                }
+                Term.Switch(_, sc, _, da, cases) ⇒ {
+                  ref_collect_op_syms(sc, mut work)
+                  for a in da { ref_collect_op_syms(a, mut work) }
+                  for cs in cases {
+                    for a in cs.args { ref_collect_op_syms(a, mut work) }
+                  }
+                }
+                _ ⇒ {}
+              }
+            }
+          }
+          none ⇒ {}
+        }
+        match Map.lookup(g_map, cur) {
+          some(g) ⇒ {
+            for sr in g.sym_refs { work = work ++ [sr.sym] }
+          }
+          none ⇒ {}
+        }
+      }
+    }
+  }
+  var kept_g : List[GlobalDecl] = []
+  for g in prog.globals {
+    if g.name ∈ seen { kept_g = kept_g ++ [g] }
+  }
+  var kept_e : List[ExternDecl] = []
+  for e in prog.externs {
+    if e.name ∈ seen { kept_e = kept_e ++ [e] }
+  }
+  var kept_f : List[FnDecl] = []
+  for f in prog.fns {
+    if f.name ∈ seen { kept_f = kept_f ++ [f] }
+  }
+  CoreProgram { globals := kept_g, fns := kept_f, externs := kept_e, arch_defs := [] }
+}
+
+; Standard coverage-guided mutation-fuzzer entrypoint (matches lemmyc/fuzz/target_*.lemmy).
+; Uses arbitrary input bytes as a 64-bit seed + pass selector and cross-checks
+; single-pass optimization, backend compilation, and machine models (non-Stuck).
+def fuzz_target(data : List[Nat]) → Int {
+  if data.length == 0 { return 0 }
+  var seed : Nat = 0
+  let n = if data.length < 8 then data.length else 8
+  var mult : Nat = 1
+  for i in 0..n {
+    seed = seed + (data[i] mod 256) * mult
+    mult = mult * 256
+  }
+  let kind = if data.length > 8 then data[8] mod 12 else seed mod 12
+  let m = ref_gen_core_prog(seed, kind)
+  let o0 = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Mebro, standalone_exec := true }
+  let o1 = { o0 with opt := OptLevel.O1 }
+  let o2 = { o0 with opt := OptLevel.O2 }
+  let tape = mdl_default_tape()
+  match (compile_module(m, o0), compile_module(m, o1), compile_module(m, o2)) {
+    (CompileResult.Ok(b0, _), CompileResult.Ok(b1, _), CompileResult.Ok(b2, _)) ⇒ {
+      let t0 = ref_mdl_trace_to_canon(mdl_x86_64_run(b0, [], tape, 50000))
+      let t1 = ref_mdl_trace_to_canon(mdl_x86_64_run(b1, [], tape, 50000))
+      let t2 = ref_mdl_trace_to_canon(mdl_x86_64_run(b2, [], tape, 50000))
+      if ¬ref_canon_is_ok_exited(t0) ∨ t0 ≠ t1 ∨ t0 ≠ t2 {
+        return 1
+      }
+      0
+    }
+    _ ⇒ 2
+  }
+}

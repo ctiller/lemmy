@@ -1,0 +1,982 @@
+; Standalone batch evaluator wrapping the unmodified normative lemmyi semantics
+; (ast, layout, ops, mem, step). Kept in its own translation unit because
+; lemmyi/ast.demand and lemmyc/ir.lemmy define the same Core IR AST type names.
+;
+; Usage: lemmyi_eval <batch_in.lmc1> <batch_out.txt>
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+
+include "../lemmyi/ast.demand"
+include "../lemmyi/layout.demand"
+include "../lemmyi/ops.demand"
+include "../lemmyi/mem.demand"
+include "../lemmyi/step.demand"
+
+def le_take_u8(bs : List[Nat], mut pos : Nat) → Option[Nat] {
+  if pos ≥ bs.length { return none }
+  let v = bs[pos] mod 256
+  pos = pos + 1
+  some(v)
+}
+
+def le_take_u16(bs : List[Nat], mut pos : Nat) → Option[Nat] {
+  if pos + 2 > bs.length { return none }
+  let v = (bs[pos] mod 256) + (bs[pos + 1] mod 256) * 256
+  pos = pos + 2
+  some(v)
+}
+
+def le_take_u32(bs : List[Nat], mut pos : Nat) → Option[Nat] {
+  if pos + 4 > bs.length { return none }
+  let b0 = bs[pos] mod 256
+  let b1 = bs[pos + 1] mod 256
+  let b2 = bs[pos + 2] mod 256
+  let b3 = bs[pos + 3] mod 256
+  pos = pos + 4
+  some(b0 + b1 * 256 + b2 * 65536 + b3 * 16777216)
+}
+
+def le_take_u64(bs : List[Nat], mut pos : Nat) → Option[Nat] {
+  let lo = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  let hi = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  some(lo + hi * 4294967296)
+}
+
+def le_take_str(bs : List[Nat], mut pos : Nat) → Option[String] {
+  let n = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  if pos + n > bs.length { return none }
+  let sl = bs.slice(pos, pos + n)
+  pos = pos + n
+  some(String.fromBytes(sl))
+}
+
+def le_take_sym(bs : List[Nat], mut pos : Nat) → Option[Symbol] {
+  match le_take_str(bs, mut pos) {
+    some(s) ⇒ some(Symbol.ofString(s))
+    none    ⇒ none
+  }
+}
+
+def le_dec_type(bs : List[Nat], mut pos : Nat, depth : Nat) → Option[CoreType]
+  decreases depth
+{
+  if depth == 0 { return none }
+  let tag = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  if tag == 0 { return some(CoreType.I1) }
+  if tag == 1 { return some(CoreType.I8) }
+  if tag == 2 { return some(CoreType.I16) }
+  if tag == 3 { return some(CoreType.I32) }
+  if tag == 4 { return some(CoreType.I64) }
+  if tag == 5 { return some(CoreType.I128) }
+  if tag == 6 { return some(CoreType.IPtr) }
+  if tag == 7 { return some(CoreType.F32) }
+  if tag == 8 { return some(CoreType.F64) }
+  if tag == 9 { return some(CoreType.Ptr) }
+  if tag == 10 {
+    let is_c_u = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let np = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var ps : List[CoreType] = []
+    for _ in 0..np {
+      match le_dec_type(bs, mut pos, depth - 1) {
+        some(t) ⇒ { ps = ps ++ [t] }
+        none    ⇒ return none
+      }
+    }
+    let nr = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var rs : List[CoreType] = []
+    for _ in 0..nr {
+      match le_dec_type(bs, mut pos, depth - 1) {
+        some(t) ⇒ { rs = rs ++ [t] }
+        none    ⇒ return none
+      }
+    }
+    return some(CoreType.FnPtr(is_c_u ≠ 0, ps, rs))
+  }
+  if tag == 11 {
+    let lanes = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let elem = match le_dec_type(bs, mut pos, depth - 1) { some(t) ⇒ t, none ⇒ return none }
+    return some(CoreType.Vec(lanes, elem))
+  }
+  if tag == 12 {
+    let nf = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var fs : List[FieldType] = []
+    for _ in 0..nf {
+      let ft = match le_dec_type(bs, mut pos, depth - 1) { some(t) ⇒ t, none ⇒ return none }
+      let al = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      fs = fs ++ [FieldType { ty := ft, align_override := al }]
+    }
+    return some(CoreType.Struct(fs))
+  }
+  if tag == 13 {
+    let nf = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var fs : List[CoreType] = []
+    for _ in 0..nf {
+      let ft = match le_dec_type(bs, mut pos, depth - 1) { some(t) ⇒ t, none ⇒ return none }
+      fs = fs ++ [ft]
+    }
+    return some(CoreType.PackedStruct(fs))
+  }
+  if tag == 14 {
+    let len = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let elem = match le_dec_type(bs, mut pos, depth - 1) { some(t) ⇒ t, none ⇒ return none }
+    return some(CoreType.Array(len, elem))
+  }
+  none
+}
+
+def le_dec_val(bs : List[Nat], mut pos : Nat, depth : Nat) → Option[Val]
+  decreases depth
+{
+  if depth == 0 { return none }
+  let tag = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  if tag == 0 {
+    let w = match le_take_u16(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let nb = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    if pos + nb > bs.length { return none }
+    var acc : Nat = 0
+    var mult : Nat = 1
+    for i in 0..nb {
+      acc = acc + (bs[pos + i] mod 256) * mult
+      mult = mult * 256
+    }
+    pos = pos + nb
+    return some(Val.Bits(w, acc))
+  }
+  if tag == 1 {
+    let n = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var elems : List[Val] = []
+    for _ in 0..n {
+      let v = match le_dec_val(bs, mut pos, depth - 1) { some(x) ⇒ x, none ⇒ return none }
+      elems = elems ++ [v]
+    }
+    return some(Val.Agg(elems))
+  }
+  none
+}
+
+def le_dec_operand(bs : List[Nat], mut pos : Nat) → Option[Operand] {
+  let tag = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  if tag == 0 {
+    let nm = match le_take_sym(bs, mut pos) { some(s) ⇒ s, none ⇒ return none }
+    return some(Operand.Local(nm))
+  }
+  if tag == 1 {
+    let ty = match le_dec_type(bs, mut pos, 32) { some(t) ⇒ t, none ⇒ return none }
+    let v = match le_dec_val(bs, mut pos, 32) { some(x) ⇒ x, none ⇒ return none }
+    return some(Operand.Lit(ty, v))
+  }
+  if tag == 2 {
+    let nm = match le_take_sym(bs, mut pos) { some(s) ⇒ s, none ⇒ return none }
+    return some(Operand.Sym(nm))
+  }
+  none
+}
+
+def le_dec_operands(bs : List[Nat], mut pos : Nat) → Option[List[Operand]] {
+  let n = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var out : List[Operand] = []
+  for _ in 0..n {
+    let o = match le_dec_operand(bs, mut pos) { some(x) ⇒ x, none ⇒ return none }
+    out = out ++ [o]
+  }
+  some(out)
+}
+
+def le_dec_syms(bs : List[Nat], mut pos : Nat) → Option[List[Symbol]] {
+  let n = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var out : List[Symbol] = []
+  for _ in 0..n {
+    let s = match le_take_sym(bs, mut pos) { some(x) ⇒ x, none ⇒ return none }
+    out = out ++ [s]
+  }
+  some(out)
+}
+
+def le_dec_types(bs : List[Nat], mut pos : Nat) → Option[List[CoreType]] {
+  let n = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var out : List[CoreType] = []
+  for _ in 0..n {
+    let t = match le_dec_type(bs, mut pos, 32) { some(x) ⇒ x, none ⇒ return none }
+    out = out ++ [t]
+  }
+  some(out)
+}
+
+def le_dec_params(bs : List[Nat], mut pos : Nat) → Option[List[Param]] {
+  let n = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var out : List[Param] = []
+  for _ in 0..n {
+    let nm = match le_take_sym(bs, mut pos) { some(x) ⇒ x, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(x) ⇒ x, none ⇒ return none }
+    out = out ++ [Param { name := nm, ty := ty }]
+  }
+  some(out)
+}
+
+def le_dec_int_bin(t : Nat) → Option[IntBinOp] {
+  if t == 0 then some(IntBinOp.Add)
+  else if t == 1 then some(IntBinOp.Sub)
+  else if t == 2 then some(IntBinOp.Mul)
+  else if t == 3 then some(IntBinOp.AddNuw)
+  else if t == 4 then some(IntBinOp.SubNuw)
+  else if t == 5 then some(IntBinOp.MulNuw)
+  else if t == 6 then some(IntBinOp.AddNsw)
+  else if t == 7 then some(IntBinOp.SubNsw)
+  else if t == 8 then some(IntBinOp.MulNsw)
+  else if t == 9 then some(IntBinOp.UAddSat)
+  else if t == 10 then some(IntBinOp.USubSat)
+  else if t == 11 then some(IntBinOp.SAddSat)
+  else if t == 12 then some(IntBinOp.SSubSat)
+  else if t == 13 then some(IntBinOp.UDiv)
+  else if t == 14 then some(IntBinOp.UDivExact)
+  else if t == 15 then some(IntBinOp.URem)
+  else if t == 16 then some(IntBinOp.SDiv)
+  else if t == 17 then some(IntBinOp.SDivExact)
+  else if t == 18 then some(IntBinOp.SRem)
+  else if t == 19 then some(IntBinOp.UMin)
+  else if t == 20 then some(IntBinOp.UMax)
+  else if t == 21 then some(IntBinOp.SMin)
+  else if t == 22 then some(IntBinOp.SMax)
+  else if t == 23 then some(IntBinOp.And)
+  else if t == 24 then some(IntBinOp.Or)
+  else if t == 25 then some(IntBinOp.Xor)
+  else if t == 26 then some(IntBinOp.Shl)
+  else if t == 27 then some(IntBinOp.LShr)
+  else if t == 28 then some(IntBinOp.LShrExact)
+  else if t == 29 then some(IntBinOp.AShr)
+  else if t == 30 then some(IntBinOp.AShrExact)
+  else if t == 31 then some(IntBinOp.ShlMask)
+  else if t == 32 then some(IntBinOp.LShrMask)
+  else if t == 33 then some(IntBinOp.AShrMask)
+  else none
+}
+
+def le_dec_int_un(t : Nat) → Option[IntUnOp] {
+  if t == 0 then some(IntUnOp.Not)
+  else if t == 1 then some(IntUnOp.Ctpop)
+  else if t == 2 then some(IntUnOp.Clz)
+  else if t == 3 then some(IntUnOp.Ctz)
+  else if t == 4 then some(IntUnOp.Bswap)
+  else if t == 5 then some(IntUnOp.Bitreverse)
+  else none
+}
+
+def le_dec_ovf(t : Nat) → Option[OvfOp] {
+  if t == 0 then some(OvfOp.UAddOvf)
+  else if t == 1 then some(OvfOp.USubOvf)
+  else if t == 2 then some(OvfOp.UMulOvf)
+  else if t == 3 then some(OvfOp.SAddOvf)
+  else if t == 4 then some(OvfOp.SSubOvf)
+  else if t == 5 then some(OvfOp.SMulOvf)
+  else none
+}
+
+def le_dec_cmp(t : Nat) → Option[CmpPred] {
+  if t == 0 then some(CmpPred.Eq)
+  else if t == 1 then some(CmpPred.Ne)
+  else if t == 2 then some(CmpPred.Ult)
+  else if t == 3 then some(CmpPred.Ule)
+  else if t == 4 then some(CmpPred.Ugt)
+  else if t == 5 then some(CmpPred.Uge)
+  else if t == 6 then some(CmpPred.Slt)
+  else if t == 7 then some(CmpPred.Sle)
+  else if t == 8 then some(CmpPred.Sgt)
+  else if t == 9 then some(CmpPred.Sge)
+  else none
+}
+
+def le_dec_conv(t : Nat) → Option[ConvOp] {
+  if t == 0 then some(ConvOp.Trunc)
+  else if t == 1 then some(ConvOp.ZExt)
+  else if t == 2 then some(ConvOp.SExt)
+  else if t == 3 then some(ConvOp.Bitcast)
+  else if t == 4 then some(ConvOp.PtrToInt)
+  else if t == 5 then some(ConvOp.IntToPtr)
+  else none
+}
+
+def le_dec_memord(t : Nat) → Option[MemOrd] {
+  if t == 0 then some(MemOrd.Relaxed)
+  else if t == 1 then some(MemOrd.Acquire)
+  else if t == 2 then some(MemOrd.Release)
+  else if t == 3 then some(MemOrd.AcqRel)
+  else if t == 4 then some(MemOrd.SeqCst)
+  else none
+}
+
+def le_dec_rmw(t : Nat) → Option[RmwOp] {
+  if t == 0 then some(RmwOp.Xchg)
+  else if t == 1 then some(RmwOp.Add)
+  else if t == 2 then some(RmwOp.Sub)
+  else if t == 3 then some(RmwOp.And)
+  else if t == 4 then some(RmwOp.Nand)
+  else if t == 5 then some(RmwOp.Or)
+  else if t == 6 then some(RmwOp.Xor)
+  else if t == 7 then some(RmwOp.UMin)
+  else if t == 8 then some(RmwOp.UMax)
+  else if t == 9 then some(RmwOp.SMin)
+  else if t == 10 then some(RmwOp.SMax)
+  else none
+}
+
+def le_dec_fhw_bin(t : Nat) → Option[FhwBinOp] {
+  if t == 0 then some(FhwBinOp.Add)
+  else if t == 1 then some(FhwBinOp.Sub)
+  else if t == 2 then some(FhwBinOp.Mul)
+  else if t == 3 then some(FhwBinOp.Div)
+  else if t == 4 then some(FhwBinOp.Rem)
+  else if t == 5 then some(FhwBinOp.Min)
+  else if t == 6 then some(FhwBinOp.Max)
+  else none
+}
+
+def le_dec_fhw_un(t : Nat) → Option[FhwUnOp] {
+  if t == 0 then some(FhwUnOp.Neg)
+  else if t == 1 then some(FhwUnOp.Abs)
+  else if t == 2 then some(FhwUnOp.Sqrt)
+  else none
+}
+
+def le_dec_fcmp(t : Nat) → Option[FCmpPred] {
+  if t == 0 then some(FCmpPred.Oeq)
+  else if t == 1 then some(FCmpPred.One)
+  else if t == 2 then some(FCmpPred.Olt)
+  else if t == 3 then some(FCmpPred.Ole)
+  else if t == 4 then some(FCmpPred.Ogt)
+  else if t == 5 then some(FCmpPred.Oge)
+  else if t == 6 then some(FCmpPred.Ord)
+  else if t == 7 then some(FCmpPred.Uno)
+  else if t == 8 then some(FCmpPred.Ueq)
+  else if t == 9 then some(FCmpPred.Une)
+  else if t == 10 then some(FCmpPred.Ult)
+  else if t == 11 then some(FCmpPred.Ule)
+  else if t == 12 then some(FCmpPred.Ugt)
+  else if t == 13 then some(FCmpPred.Uge)
+  else none
+}
+
+def le_dec_fhw_cvt(t : Nat) → Option[FhwCvtOp] {
+  if t == 0 then some(FhwCvtOp.FpTrunc)
+  else if t == 1 then some(FhwCvtOp.FpExt)
+  else if t == 2 then some(FhwCvtOp.UiToFp)
+  else if t == 3 then some(FhwCvtOp.SiToFp)
+  else if t == 4 then some(FhwCvtOp.FpToUi)
+  else if t == 5 then some(FhwCvtOp.FpToSi)
+  else if t == 6 then some(FhwCvtOp.FpToUiSat)
+  else if t == 7 then some(FhwCvtOp.FpToSiSat)
+  else none
+}
+
+def le_dec_reduce(t : Nat) → Option[ReduceOp] {
+  if t == 0 then some(ReduceOp.Add)
+  else if t == 1 then some(ReduceOp.And)
+  else if t == 2 then some(ReduceOp.Or)
+  else if t == 3 then some(ReduceOp.Xor)
+  else if t == 4 then some(ReduceOp.UMin)
+  else if t == 5 then some(ReduceOp.UMax)
+  else if t == 6 then some(ReduceOp.SMin)
+  else if t == 7 then some(ReduceOp.SMax)
+  else none
+}
+
+def le_dec_instr(bs : List[Nat], mut pos : Nat) → Option[Instr] {
+  let tag = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  if tag == 0 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_int_bin(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.IntBin(d, op, ty, a, b))
+  }
+  if tag == 1 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_int_un(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.IntUn(d, op, ty, a))
+  }
+  if tag == 2 {
+    let dv = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let do = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_ovf(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.IntOvf(dv, do, op, ty, a, b))
+  }
+  if tag == 3 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let pt = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let pr = match le_dec_cmp(pt) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.ICmp(d, pr, ty, a, b))
+  }
+  if tag == 4 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_conv(ot) { some(v) ⇒ v, none ⇒ return none }
+    let st = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let dt = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Conv(d, op, st, a, dt))
+  }
+  if tag == 5 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ct = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let c = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let vt = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Select(d, ct, c, vt, a, b))
+  }
+  if tag == 6 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_val(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Const(d, ty, v))
+  }
+  if tag == 7 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let s = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Addr(d, s))
+  }
+  if tag == 8 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let o = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let sc = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.PtrAdd(d, b, o, sc))
+  }
+  if tag == 9 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let st = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let i = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.FieldPtr(d, st, b, i))
+  }
+  if tag == 10 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let at = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let i = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.ElemPtr(d, at, b, i))
+  }
+  if tag == 11 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let at = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let i = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.ExtractValue(d, at, a, i))
+  }
+  if tag == 12 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let at = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let i = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.InsertValue(d, at, a, v, i))
+  }
+  if tag == 13 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let al = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Alloca(d, ty, al))
+  }
+  if tag == 14 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let al = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Load(d, ty, p, al))
+  }
+  if tag == 15 {
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let al = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Store(ty, v, p, al))
+  }
+  if tag == 16 {
+    let d = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let s = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let n = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Memcpy(d, s, n))
+  }
+  if tag == 17 {
+    let d = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let n = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Memset(d, b, n))
+  }
+  if tag == 18 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ord = match le_dec_memord(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.AtomicLoad(d, ord, ty, p))
+  }
+  if tag == 19 {
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ord = match le_dec_memord(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.AtomicStore(ord, ty, v, p))
+  }
+  if tag == 20 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ord = match le_dec_memord(ot) { some(v) ⇒ v, none ⇒ return none }
+    let rt = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let rop = match le_dec_rmw(rt) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.AtomicRmw(d, ord, rop, ty, p, v))
+  }
+  if tag == 21 {
+    let do = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let dok = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ost = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let os = match le_dec_memord(ost) { some(v) ⇒ v, none ⇒ return none }
+    let oft = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let of = match le_dec_memord(oft) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let e = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let n = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.AtomicCmpxchg(do, dok, os, of, ty, p, e, n))
+  }
+  if tag == 22 {
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ord = match le_dec_memord(ot) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.AtomicFence(ord))
+  }
+  if tag == 23 {
+    let ds = match le_dec_syms(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let cal = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let args = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Call(ds, cal, args))
+  }
+  if tag == 24 {
+    let ds = match le_dec_syms(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let is_c_u = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ptys = match le_dec_types(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let rtys = match le_dec_types(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let f = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let args = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.CallInd(ds, is_c_u ≠ 0, ptys, rtys, f, args))
+  }
+  if tag == 25 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_fhw_bin(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.FhwBin(d, op, ty, a, b))
+  }
+  if tag == 26 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_fhw_un(ot) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.FhwUn(d, op, ty, a))
+  }
+  if tag == 27 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let pt = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let pr = match le_dec_fcmp(pt) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.FhwCmp(d, pr, ty, a, b))
+  }
+  if tag == 28 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_fhw_cvt(ot) { some(v) ⇒ v, none ⇒ return none }
+    let st = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let dt = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.FhwCvt(d, op, st, a, dt))
+  }
+  if tag == 29 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let k = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let et = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Splat(d, k, et, v))
+  }
+  if tag == 30 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let vt = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let vec = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let idx = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.ExtractElement(d, vt, vec, idx))
+  }
+  if tag == 31 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let vt = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let vec = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let idx = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.InsertElement(d, vt, vec, v, idx))
+  }
+  if tag == 32 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ot = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let op = match le_dec_reduce(ot) { some(v) ⇒ v, none ⇒ return none }
+    let vt = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let vec = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Reduce(d, op, vt, vec))
+  }
+  if tag == 33 {
+    let rwt = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let lvt = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let rw = if rwt == 0 then PrefetchRw.Read else PrefetchRw.Write
+    let lv = if lvt == 0 then PrefetchLvl.L1 else if lvt == 1 then PrefetchLvl.L2 else if lvt == 2 then PrefetchLvl.L3 else PrefetchLvl.Stream
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Prefetch(rw, lv, p))
+  }
+  if tag == 34 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.LoadIo(d, ty, p))
+  }
+  if tag == 35 {
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let v = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let p = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.StoreIo(ty, v, p))
+  }
+  if tag == 36 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let f = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.ThreadSpawn(d, f, a))
+  }
+  if tag == 37 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let t = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.ThreadJoin(d, t))
+  }
+  if tag == 38 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let b = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let c = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.FhwFma(d, ty, a, b, c))
+  }
+  if tag == 39 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let k = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Bitpack(d, k, a))
+  }
+  if tag == 40 {
+    let d = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let k = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let a = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Instr.Bitunpack(d, k, a))
+  }
+  none
+}
+
+def le_dec_term(bs : List[Nat], mut pos : Nat) → Option[Term] {
+  let tag = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  if tag == 0 {
+    let t = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let args = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Term.Jmp(t, args))
+  }
+  if tag == 1 {
+    let c = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let tl = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ta = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let fl = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let fa = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Term.Br(c, tl, ta, fl, fa))
+  }
+  if tag == 2 {
+    let st = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let sc = match le_dec_operand(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let dl = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let da = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let nc = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var cases : List[SwitchCase] = []
+    for _ in 0..nc {
+      let lv = match le_take_u64(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      let tgt = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      let ca = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      cases = cases ++ [SwitchCase { lit_val := lv, target := tgt, args := ca }]
+    }
+    return some(Term.Switch(st, sc, dl, da, cases))
+  }
+  if tag == 3 {
+    let vs = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Term.Ret(vs))
+  }
+  if tag == 4 {
+    let cal = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let args = match le_dec_operands(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    return some(Term.Become(cal, args))
+  }
+  if tag == 5 { return some(Term.Trap) }
+  if tag == 6 { return some(Term.Unreachable) }
+  none
+}
+
+def le_dec_prog(bs : List[Nat], mut pos : Nat) → Option[CoreProgram] {
+  let ng = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var globals : List[GlobalDecl] = []
+  for _ in 0..ng {
+    let nm = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ty = match le_dec_type(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let wr = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let al = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let iv = match le_dec_val(bs, mut pos, 32) { some(v) ⇒ v, none ⇒ return none }
+    let nsr = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var srs : List[(Nat × Symbol)] = []
+    for _ in 0..nsr {
+      let off = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      let sym = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      srs = srs ++ [(off, sym)]
+    }
+    globals = globals ++ [GlobalDecl {
+      name := nm, ty := ty, writable := wr ≠ 0, align_opt := al, init_val := iv, sym_refs := srs
+    }]
+  }
+
+  let ne = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var externs : List[ExternDecl] = []
+  for _ in 0..ne {
+    let nm = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let is_c = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let esym = match le_take_str(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ps = match le_dec_params(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let rs = match le_dec_types(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    externs = externs ++ [ExternDecl {
+      name := nm, is_c := is_c ≠ 0, extern_sym := esym, params := ps, results := rs
+    }]
+  }
+
+  let nf = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+  var fns : List[FnDecl] = []
+  for _ in 0..nf {
+    let nm = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let has_exp = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let exp_info : Option[ExportSpec] =
+      if has_exp == 0 then none
+      else {
+        let is_c = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+        let esym = match le_take_str(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+        some(ExportSpec { is_c := is_c ≠ 0, export_sym := esym })
+      }
+    let ih_t = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let ih = if ih_t == 1 then InlineHint.Always else if ih_t == 2 then InlineHint.Never else InlineHint.Default
+    let ps = match le_dec_params(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let rs = match le_dec_types(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    let nb = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+    var blocks : List[Block] = []
+    for _ in 0..nb {
+      let lbl = match le_take_sym(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      let bps = match le_dec_params(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      let cold = match le_take_u8(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      let ni = match le_take_u32(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      var instrs : List[Instr] = []
+      for _ in 0..ni {
+        let ins = match le_dec_instr(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+        instrs = instrs ++ [ins]
+      }
+      let term = match le_dec_term(bs, mut pos) { some(v) ⇒ v, none ⇒ return none }
+      blocks = blocks ++ [Block { label := lbl, params := bps, cold := cold ≠ 0, instrs := instrs, term := term }]
+    }
+    fns = fns ++ [FnDecl {
+      name := nm, export_info := exp_info, inline_hint := ih, params := ps, results := rs, blocks := blocks
+    }]
+  }
+  some(CoreProgram { globals := globals, fns := fns, externs := externs, arch_defs := [] })
+}
+
+def le_nat_to_str(n : Nat) → String {
+  if n == 0 { return "0" }
+  var cur = n
+  var digs : List[Nat] = []
+  for _ in 0..64 {
+    if cur > 0 {
+      digs = [48 + (cur mod 10)] ++ digs
+      cur = cur / 10
+    }
+  }
+  String.fromBytes(digs)
+}
+
+def le_int_to_str(z : Int) → String {
+  if z < 0 then "-" ++ le_nat_to_str(Int.natAbs(z))
+  else le_nat_to_str(Int.natAbs(z))
+}
+
+def le_hex_nib(n : Nat) → Nat {
+  if n < 10 then 48 + n else 87 + n
+}
+
+def le_bytes_to_hex(bs : List[Nat]) → String {
+  var out : List[Nat] = []
+  for b in bs {
+    let u = b mod 256
+    out = out ++ [le_hex_nib(u / 16), le_hex_nib(u mod 16)]
+  }
+  String.fromBytes(out)
+}
+
+def le_format_status(st : Status) → String {
+  match st {
+    Status.Exited(c)  ⇒ "E" ++ le_nat_to_str(c)
+    Status.Trapped    ⇒ "T"
+    Status.Running    ⇒ "R"
+    Status.Deadlocked ⇒ "D"
+    Status.Stuck(r)   ⇒ "S:" ++ r
+  }
+}
+
+def le_run_loop(fuel : Nat, ch : OracleChoice, cfg0 : Config) → (List[Event] × Status) {
+  var cfg = cfg0
+  var evs : List[Event] = []
+  for _ in 0..fuel {
+    if ¬is_terminal(cfg.status) {
+      let (ev, cfg1) = step(cfg, ch)
+      if ev ≠ Event.Silent {
+        evs = evs ++ [ev]
+      }
+      cfg = cfg1
+    }
+  }
+  (evs, cfg.status)
+}
+
+def le_eval_one(fuel : Nat, pw : Nat, skip_chk : Bool, prog : CoreProgram) → String {
+  let base_tcfg = default_x86_64_tcfg()
+  let tcfg = { base_tcfg with ptr_width := pw }
+  if ¬skip_chk ∧ ¬check_program(tcfg, prog) {
+    return "INVALID"
+  }
+  let ch = { default_sc_oracle() with sys_ret := 1048576 }
+  match init_config(tcfg, prog, [], ch) {
+    none ⇒ "INIT_NONE"
+    some(cfg0) ⇒ {
+      let (evs, st) = le_run_loop(fuel, ch, cfg0)
+      var writes : List[String] = []
+      for ev in evs {
+        match ev {
+          Event.SysWrite(fd, wbs, _) ⇒ {
+            writes = writes ++ [le_int_to_str(fd) ++ ":" ++ le_bytes_to_hex(wbs)]
+          }
+          _ ⇒ {}
+        }
+      }
+      var line = "OK " ++ le_format_status(st) ++ " " ++ le_nat_to_str(writes.length)
+      for w in writes {
+        line = line ++ " " ++ w
+      }
+      line
+    }
+  }
+}
+
+def le_join_lines(lines : List[String]) → String {
+  var chunks : List[String] = []
+  var cur = ""
+  var cnt : Nat = 0
+  for ln in lines {
+    cur = cur ++ ln ++ "\n"
+    cnt = cnt + 1
+    if cnt ≥ 32 {
+      chunks = chunks ++ [cur]
+      cur = ""
+      cnt = 0
+    }
+  }
+  if cnt > 0 { chunks = chunks ++ [cur] }
+  var out = ""
+  for c in chunks {
+    out = out ++ c
+  }
+  out
+}
+
+shell @main(args : List[String]) → Int / { Alloc } {
+  if args.length < 3 {
+    Fs.eprint("usage: lemmyi_eval <in.lmc1> <out.txt>\n")
+    return 2
+  }
+  let in_path = args[1]
+  let out_path = args[2]
+  let bs = match Fs.readFile(in_path) {
+    none    ⇒ {
+      Fs.eprint("lemmyi_eval: failed to read " ++ in_path ++ "\n")
+      return 2
+    }
+    some(b) ⇒ b
+  }
+  if bs.length < 8 ∨ bs[0] ≠ 76 ∨ bs[1] ≠ 77 ∨ bs[2] ≠ 67 ∨ bs[3] ≠ 49 {
+    Fs.eprint("lemmyi_eval: bad magic\n")
+    return 3
+  }
+  var pos : Nat = 4
+  let count = match le_take_u32(bs, mut pos) {
+    some(v) ⇒ v
+    none    ⇒ {
+      Fs.eprint("lemmyi_eval: bad count\n")
+      return 3
+    }
+  }
+  var lines : List[String] = []
+  for _ in 0..count {
+    let fuel = match le_take_u32(bs, mut pos) {
+      some(v) ⇒ v
+      none    ⇒ {
+        lines = lines ++ ["DECODE_ERR:fuel"]
+        let _ = Fs.writeFileText(out_path, le_join_lines(lines))
+        return 4
+      }
+    }
+    let flags = match le_take_u8(bs, mut pos) {
+      some(v) ⇒ v
+      none    ⇒ {
+        lines = lines ++ ["DECODE_ERR:flags"]
+        let _ = Fs.writeFileText(out_path, le_join_lines(lines))
+        return 4
+      }
+    }
+    let pw = if (flags mod 128) == 32 then 32 else 64
+    let skip_chk = (flags / 128) ≥ 1
+    match le_dec_prog(bs, mut pos) {
+      none ⇒ {
+        lines = lines ++ ["DECODE_ERR:prog"]
+        if ¬Fs.writeFileText(out_path, le_join_lines(lines)) {
+          Fs.eprint("lemmyi_eval: failed to write " ++ out_path ++ "\n")
+        }
+        return 4
+      }
+      some(prog) ⇒ {
+        lines = lines ++ [le_eval_one(fuel, pw, skip_chk, prog)]
+      }
+    }
+  }
+  lines = lines ++ ["DONE " ++ le_nat_to_str(count)]
+  if ¬Fs.writeFileText(out_path, le_join_lines(lines)) {
+    Fs.eprint("lemmyi_eval: failed to write " ++ out_path ++ "\n")
+    return 5
+  }
+  return 0
+}

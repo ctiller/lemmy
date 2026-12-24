@@ -39,6 +39,10 @@ fi
 
 cat > "$TMPDIR/suite.lemmy" <<'EOF'
 ; ---- Optimizer verification suite ----
+def chk_mebro_opts(tgt : Target) → BuildOpts {
+  { default_build_opts(tgt) with trust := TrustMode.Mebro }
+}
+
 def chk_count_loads(f : FnDecl) → Nat {
   var c : Nat = 0
   for b in f.blocks {
@@ -124,10 +128,12 @@ def chk_run_opt_tests() → Nat {
   let m_fuzzed = IrModule { prog := prog, proofs := mk_meta(FactState.Fuzzed), gpu_meta := none, source_hash := 2 }
 
   var mask : Nat = 0
-  let o2_p = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Proved, trust := TrustMode.Verified }
-  let o2_a = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Any,    trust := TrustMode.Verified }
+  let o2_p = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Proved, trust := TrustMode.Mebro }
+  let o2_a = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Any,    trust := TrustMode.Mebro }
   let o2_m = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, facts := FactsMode.Proved, trust := TrustMode.Mebro }
-  let o0_p = { default_build_opts(Target.X86_64) with opt := OptLevel.O0 }
+  let o0_v = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Verified }
+  let o1_v = { default_build_opts(Target.X86_64) with opt := OptLevel.O1, trust := TrustMode.Verified }
+  let o2_v = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, trust := TrustMode.Verified }
 
   match optimize_module(m_proved, o2_p) {
     OptOutcome.Ok(r) ⇒ {
@@ -135,7 +141,7 @@ def chk_run_opt_tests() → Nat {
       if chk_count_loads(f1) == 1 { mask += 1 }
       if chk_first_load_align(f1) == 32 { mask += 2 }
       if chk_has_udiv_exact(f1) { mask += 4 }
-      if r.executed_passes.all(opt_pass_is_grounded) { mask += 8 }
+      if r.executed_passes.all(fun (p : String) ⇒ opt_pass_allowed(TrustMode.Mebro, p)) { mask += 8 }
     }
     _ ⇒ {}
   }
@@ -157,12 +163,17 @@ def chk_run_opt_tests() → Nat {
     }
     _ ⇒ {}
   }
-  match optimize_module(m_proved, o0_p) {
-    OptOutcome.Ok(r) ⇒ { if r.executed_passes.length == 0 { mask += 1024 } }
+  match optimize_module(m_proved, o0_v) {
+    OptOutcome.Ok(r) ⇒ { if r.executed_passes.length == 0 ∧ r.module.prog == m_proved.prog { mask += 1024 } }
     _ ⇒ {}
   }
   match optimize_module(m_proved, o2_m) {
-    OptOutcome.Ok(r) ⇒ { if ¬r.executed_passes.all(opt_pass_is_grounded) { mask += 2048 } }
+    OptOutcome.Ok(r) ⇒ {
+      if ¬r.executed_passes.all(opt_pass_is_grounded) ∧
+         ¬(r.executed_passes.any(fun (p : String) ⇒ p == "speculative_fuzzed_sink")) {
+        mask += 2048
+      }
+    }
     _ ⇒ {}
   }
 
@@ -222,7 +233,7 @@ def chk_run_opt_tests() → Nat {
     fns := [FnDecl { name := "@lc280", export_info := none, inline_hint := InlineHint.Default, params := [], results := [CoreType.I64], blocks := lc_blks }],
     externs := [], arch_defs := []
   })
-  match optimize_module(m_lc, { default_build_opts(Target.X86_64) with opt := OptLevel.O1 }) {
+  match optimize_module(m_lc, { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1 }) {
     OptOutcome.Ok(r) ⇒ {
       var ret_ok : Bool = false
       for b in r.module.prog.fns[0].blocks {
@@ -237,6 +248,39 @@ def chk_run_opt_tests() → Nat {
     }
     _ ⇒ {}
   }
+
+  ; 14: Honest TrustMode.Verified rejects O1 and O2 (Fuzzed, not Proved)
+  let o1_rej = match optimize_module(m_proved, o1_v) { OptOutcome.Err(_) ⇒ true, _ ⇒ false }
+  let o2_rej = match optimize_module(m_proved, o2_v) { OptOutcome.Err(_) ⇒ true, _ ⇒ false }
+  if o1_rej ∧ o2_rej { mask += 16384 }
+
+  ; 15: Honest PassEvidence tiers & opt_backend_allowed / opt_pass_allowed
+  let ev_ok =
+    pass_is_grounded(opt_pass_evidence("opt_O0")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("const_fold")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("copy_prop")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("proof_range_align_exact")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("proof_alias_readonly")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("dce")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("lower_core")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("emit_x86_64")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("emit_aarch64")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("emit_spirv")) ∧
+    ¬pass_is_grounded(opt_pass_evidence("emit_wgsl")) ∧
+    pass_is_fuzzed_or_better(opt_pass_evidence("const_fold")) ∧
+    pass_is_fuzzed_or_better(opt_pass_evidence("emit_x86_64")) ∧
+    ¬pass_is_fuzzed_or_better(opt_pass_evidence("unproved_pass")) ∧
+    ¬opt_backend_allowed(TrustMode.Verified, "emit_x86_64") ∧
+    ¬opt_backend_allowed(TrustMode.Verified, "emit_aarch64") ∧
+    ¬opt_backend_allowed(TrustMode.Verified, "emit_spirv") ∧
+    ¬opt_backend_allowed(TrustMode.Verified, "emit_wgsl") ∧
+    opt_backend_allowed(TrustMode.Mebro, "emit_x86_64") ∧
+    opt_backend_allowed(TrustMode.Mebro, "emit_aarch64") ∧
+    opt_backend_allowed(TrustMode.Mebro, "emit_spirv") ∧
+    opt_backend_allowed(TrustMode.Mebro, "emit_wgsl") ∧
+    ¬opt_backend_allowed(TrustMode.Mebro, "unproved_backend") ∧
+    ¬opt_pass_allowed(TrustMode.Mebro, "unproved_pass")
+  if ev_ok { mask += 32768 }
 
   return mask
 }
@@ -618,8 +662,8 @@ def chk_is_ok(r : CompileResult) → Bool {
 
 def chk_gpu_reject_suite() → Nat {
   let base = chk_gpu_saxpy_module()
-  let spv_opts = default_build_opts(Target.SpirV)
-  let wgsl_opts = default_build_opts(Target.Wgsl)
+  let spv_opts = chk_mebro_opts(Target.SpirV)
+  let wgsl_opts = chk_mebro_opts(Target.Wgsl)
   var mask : Nat = 0
 
   ; 0: Valid Compute SAXPY succeeds on both SpirV and Wgsl
@@ -752,8 +796,8 @@ def chk_gpu_reject_suite() → Nat {
       term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 1)), Operand.Lit(CoreType.I32, Val.Bits(32, 2))]) }]
   }
   let m_bad_c = make_ir_module(CoreProgram { globals := [], fns := [f_bad_c], externs := [], arch_defs := [] })
-  if chk_is_err(compile_module(m_bad_c, default_build_opts(Target.X86_64))) ∧
-     chk_is_err(compile_module(m_bad_c, default_build_opts(Target.Aarch64))) { mask += 1024 }
+  if chk_is_err(compile_module(m_bad_c, chk_mebro_opts(Target.X86_64))) ∧
+     chk_is_err(compile_module(m_bad_c, chk_mebro_opts(Target.Aarch64))) { mask += 1024 }
 
   return mask
 }
@@ -780,7 +824,7 @@ def chk_models_suite() → Nat {
   let tape = mdl_default_tape()
 
   ; 0: X86_64 emitted ELF64 executed on pure X86_64 machine model == Exited(42) + recording validation!
-  match compile_module(m, { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }) {
+  match compile_module(m, { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }) {
     CompileResult.Ok(bs, _) ⇒ {
       let tr = mdl_run_target(Target.X86_64, bs, [], tape, 2000)
       if tr.status == MdlStatus.Exited(42) { mask += 1 }
@@ -797,7 +841,7 @@ def chk_models_suite() → Nat {
   }
 
   ; 1: Aarch64 emitted ELF64 executed on pure Aarch64 machine model == Exited(42)
-  match compile_module(m, { default_build_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true }) {
+  match compile_module(m, { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true }) {
     CompileResult.Ok(bs, _) ⇒ {
       let tr = mdl_run_target(Target.Aarch64, bs, [], tape, 2000)
       if tr.status == MdlStatus.Exited(42) { mask += 8 }
@@ -807,7 +851,7 @@ def chk_models_suite() → Nat {
 
   ; 2: SPIR-V emitted binary validated & executed on pure SPIR-V machine model (not Stuck!)
   let gpu_m = chk_gpu_saxpy_module()
-  match compile_module(gpu_m, default_build_opts(Target.SpirV)) {
+  match compile_module(gpu_m, chk_mebro_opts(Target.SpirV)) {
     CompileResult.Ok(bs, _) ⇒ {
       let tr = mdl_run_target(Target.SpirV, bs, [], tape, 2000)
       match tr.status {
@@ -819,7 +863,7 @@ def chk_models_suite() → Nat {
   }
 
   ; 3: WGSL emitted UTF-8 source validated & executed on pure WGSL machine model (not Stuck!)
-  match compile_module(gpu_m, default_build_opts(Target.Wgsl)) {
+  match compile_module(gpu_m, chk_mebro_opts(Target.Wgsl)) {
     CompileResult.Ok(bs, _) ⇒ {
       let tr = mdl_run_target(Target.Wgsl, bs, [], tape, 2000)
       match tr.status {
@@ -844,6 +888,43 @@ def chk_models_suite() → Nat {
      ¬mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Proved, true) ∧
      mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Any, true) {
     mask += 128
+  }
+
+  ; 6: compile_module enforces opt_backend_allowed under TrustMode.Verified (even at O0!) & honest mdl_pass_is_grounded
+  let x86_v_rej = chk_is_err(compile_module(m, { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }))
+  let a64_v_rej = chk_is_err(compile_module(m, { default_build_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true }))
+  let mdl_honest =
+    mdl_pass_is_grounded("opt_O0") ∧
+    ¬mdl_pass_is_grounded("const_fold") ∧
+    ¬mdl_pass_is_grounded("emit_x86_64") ∧
+    mdl_pass_is_fuzzed_or_better("emit_x86_64") ∧
+    ¬mdl_pass_is_fuzzed_or_better("unproved_pass") ∧
+    ¬mdl_pass_refinement_obligation("const_fold", TrustMode.Verified, FactsMode.Proved, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [], status := MdlStatus.Exited(0) }, Target.X86_64, false, 0) ∧
+    mdl_pass_refinement_obligation("const_fold", TrustMode.Mebro, FactsMode.Proved, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [], status := MdlStatus.Exited(0) }, Target.X86_64, false, 0) ∧
+    ¬mdl_pass_refinement_obligation("unproved_pass", TrustMode.Mebro, FactsMode.Proved, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [], status := MdlStatus.Exited(0) }, Target.X86_64, false, 0)
+  if x86_v_rej ∧ a64_v_rej ∧ mdl_honest { mask += 256 }
+
+  ; 7: Regression: mdl_wgsl_eval_expr preserves i32 signedness across bitcast<i32> for cmp, >>, and /
+  let wg_src =
+    "@group(0) @binding(0) var<storage, read_write> b: array<u32, 4>;\n" ++
+    "@compute @workgroup_size(1, 1, 1) fn main() {\n" ++
+    "  let lt: bool = (bitcast<i32>(0u) < bitcast<i32>(0xffffffffu));\n" ++
+    "  let ash: u32 = bitcast<u32>(bitcast<i32>(0xffffffffu) >> 1u);\n" ++
+    "  let sd: u32 = bitcast<u32>(bitcast<i32>(0xfffffff7u) / bitcast<i32>(3u));\n" ++
+    "  b[0] = select(7u, 9u, lt);\n" ++
+    "  b[1] = ash;\n" ++
+    "  b[2] = sd;\n" ++
+    "}\n"
+  let wg_tr = mdl_wgsl_run(String.toBytes(wg_src), [0, 0, 0, 0], tape, 200)
+  if wg_tr.status == MdlStatus.Exited(0) ∧ wg_tr.events.length == 1 {
+    match wg_tr.events[0] {
+      MdlEvent.ShaderOutput(0, ws) ⇒ {
+        if ws.length ≥ 3 ∧ ws[0] == 7 ∧ ws[1] == 4294967295 ∧ ws[2] == 4294967293 {
+          mask += 512
+        }
+      }
+      _ ⇒ {}
+    }
   }
 
   return mask
@@ -1204,10 +1285,10 @@ def chk_large_fn_stress_prog() → IrModule {
 }
 
 def chk_emit_x86_large() → CompileResult {
-  compile_module(chk_large_fn_stress_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_large_fn_stress_prog(), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_a64_large() → CompileResult {
-  compile_module(chk_large_fn_stress_prog(), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_large_fn_stress_prog(), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
 }
 
 ; ---- §1.6 extern "open" precondition trap probes (bad_open_len / bad_open_flags / bad_open_mode) ----
@@ -1240,55 +1321,55 @@ def chk_open_trap_prog(n_bits : Nat, fl_bits : Nat, md_bits : Nat) → IrModule 
 
 ; ---- Artifact emitters for external tool checks ----
 def chk_emit_x86_open_trap_len() → CompileResult {
-  compile_module(chk_open_trap_prog(18446744073709551615, 0, 0), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(18446744073709551615, 0, 0), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_x86_open_trap_fl3() → CompileResult {
-  compile_module(chk_open_trap_prog(4, 3, 0), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(4, 3, 0), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_x86_open_trap_flneg() → CompileResult {
-  compile_module(chk_open_trap_prog(4, 4294967295, 0), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(4, 4294967295, 0), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_x86_open_trap_mode() → CompileResult {
-  compile_module(chk_open_trap_prog(4, 0, 420), { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(4, 0, 420), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_a64_open_trap_len() → CompileResult {
-  compile_module(chk_open_trap_prog(18446744073709551615, 0, 0), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(18446744073709551615, 0, 0), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_a64_open_trap_fl3() → CompileResult {
-  compile_module(chk_open_trap_prog(4, 3, 0), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(4, 3, 0), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_a64_open_trap_flneg() → CompileResult {
-  compile_module(chk_open_trap_prog(4, 4294967295, 0), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(4, 4294967295, 0), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_a64_open_trap_mode() → CompileResult {
-  compile_module(chk_open_trap_prog(4, 0, 420), { default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+  compile_module(chk_open_trap_prog(4, 0, 420), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
 }
 def chk_emit_x86_cc() → CompileResult {
-  compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
+  compile_module(chk_cpu_prog("HELLO_X86_64\n"), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
 }
 def chk_emit_x86_ld() → CompileResult {
-  compile_module(chk_cpu_prog("HELLO_X86_64\n"), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
+  compile_module(chk_cpu_prog("HELLO_X86_64\n"), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
 }
 def chk_emit_x86_nocov() → CompileResult {
-  compile_module(chk_cpu_prog("HELLO_X86_64\n"), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true }, false))
+  compile_module(chk_cpu_prog("HELLO_X86_64\n"), ir_with_coverage({ chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true }, false))
 }
 def chk_emit_x86_adv() → CompileResult {
-  compile_module(chk_adv_regression_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
+  compile_module(chk_adv_regression_prog(), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := false })
 }
 def chk_emit_a64_adv() → CompileResult {
-  compile_module(chk_adv_regression_prog(), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
+  compile_module(chk_adv_regression_prog(), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
 }
 def chk_emit_x86_interop(tmp_path : String) → CompileResult {
-  compile_module(chk_x86_interop_prog(tmp_path), { default_build_opts(Target.X86_64) with opt := OptLevel.O1 })
+  compile_module(chk_x86_interop_prog(tmp_path), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1 })
 }
 def chk_emit_a64_cc() → CompileResult {
-  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := false })
+  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := false })
 }
 def chk_emit_a64_ld() → CompileResult {
-  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
+  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
 }
 def chk_emit_a64_nocov() → CompileResult {
-  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), ir_with_coverage({ default_build_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true }, false))
+  compile_module(chk_cpu_prog("HELLO_AARCH64\n"), ir_with_coverage({ chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true }, false))
 }
 
 ; ---- Native Edge-Coverage (--coverage) + Extended Linux OS Syscalls Suite ----
@@ -1721,13 +1802,13 @@ def chk_cov_sys_prog(tmp_dir : String) → IrModule {
 }
 
 def chk_emit_x86_cov_ld(tmp_dir : String) → CompileResult {
-  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }, true))
+  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }, true))
 }
 def chk_emit_x86_cov_cc(tmp_dir : String) → CompileResult {
-  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := false }, true))
+  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := false }, true))
 }
 def chk_emit_a64_cov_ld(tmp_dir : String) → CompileResult {
-  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true }, true))
+  compile_module(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true }, true))
 }
 
 ; ---- 4-Shard Object Emission & Pure-Lemmy elf64_merge_objs Suite ----
@@ -1872,7 +1953,7 @@ def chk_sharded_prog() → IrModule {
 }
 
 def chk_emit_shard(tgt : Target, k : Nat) → CompileResult {
-  let base_opts = { default_build_opts(tgt) with opt := OptLevel.O0, standalone_exec := true }
+  let base_opts = { chk_mebro_opts(tgt) with opt := OptLevel.O0, standalone_exec := true }
   compile_module(chk_sharded_prog(), ir_with_shard(base_opts, k, 4))
 }
 
@@ -1906,23 +1987,23 @@ def chk_merge_4_shards(m : IrModule, base_opts : BuildOpts) → CompileResult {
 }
 
 def chk_emit_x86_merged() → CompileResult {
-  chk_merge_4_shards(chk_sharded_prog(), { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true })
+  chk_merge_4_shards(chk_sharded_prog(), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true })
 }
 def chk_emit_a64_merged() → CompileResult {
-  chk_merge_4_shards(chk_sharded_prog(), { default_build_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true })
+  chk_merge_4_shards(chk_sharded_prog(), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true })
 }
 def chk_emit_x86_cov_merged(tmp_dir : String) → CompileResult {
-  chk_merge_4_shards(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }, true))
+  chk_merge_4_shards(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }, true))
 }
 def chk_emit_a64_cov_merged(tmp_dir : String) → CompileResult {
-  chk_merge_4_shards(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ default_build_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true }, true))
+  chk_merge_4_shards(chk_cov_sys_prog(tmp_dir), ir_with_coverage({ chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true }, true))
 }
 
 def chk_emit_spv() → CompileResult {
-  compile_module(chk_gpu_saxpy_module(), { default_build_opts(Target.SpirV) with opt := OptLevel.O1 })
+  compile_module(chk_gpu_saxpy_module(), { chk_mebro_opts(Target.SpirV) with opt := OptLevel.O1 })
 }
 def chk_emit_wgsl() → CompileResult {
-  compile_module(chk_gpu_saxpy_module(), { default_build_opts(Target.Wgsl) with opt := OptLevel.O1 })
+  compile_module(chk_gpu_saxpy_module(), { chk_mebro_opts(Target.Wgsl) with opt := OptLevel.O1 })
 }
 EOF
 
@@ -1957,16 +2038,16 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
 
   m_opt = lem_big_to_u64(lem_fn_chk_run_opt_tests().v.big);
-  printf("  opt suite mask    = 0x%lx (expected 0x3fff)\n", (unsigned long)m_opt);
-  if (m_opt != 0x3fffu) return 10;
+  printf("  opt suite mask    = 0x%lx (expected 0xffff)\n", (unsigned long)m_opt);
+  if (m_opt != 0xffffu) return 10;
 
   m_gpu = lem_big_to_u64(lem_fn_chk_gpu_reject_suite().v.big);
   printf("  gpu/cabi mask     = 0x%lx (expected 0x7ff)\n", (unsigned long)m_gpu);
   if (m_gpu != 0x7ffu) return 11;
 
   m_mdl = lem_big_to_u64(lem_fn_chk_models_suite().v.big);
-  printf("  models suite mask = 0x%lx (expected 0xff)\n", (unsigned long)m_mdl);
-  if (m_mdl != 0xffu) return 12;
+  printf("  models suite mask = 0x%lx (expected 0x3ff)\n", (unsigned long)m_mdl);
+  if (m_mdl != 0x3ffu) return 12;
 
   snprintf(p, sizeof(p), "%s/x86_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_cc());
   snprintf(p, sizeof(p), "%s/x86_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_ld());

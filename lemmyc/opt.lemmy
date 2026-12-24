@@ -9,31 +9,87 @@
 ; 1. Pass Trust Registry (07-targets-and-models.md §7.2 & §7.4)
 ; ============================================================================
 
+enum PassEvidence {
+  Unproved
+  Fuzzed
+  Proved
+}
+
+def pass_is_grounded(ev : PassEvidence) → Bool {
+  match ev {
+    PassEvidence.Proved ⇒ true
+    _                   ⇒ false
+  }
+}
+
+def pass_is_fuzzed_or_better(ev : PassEvidence) → Bool {
+  match ev {
+    PassEvidence.Fuzzed   ⇒ true
+    PassEvidence.Proved   ⇒ true
+    PassEvidence.Unproved ⇒ false
+  }
+}
+
+def opt_pass_evidence(pass_name : String) → PassEvidence {
+  ; Only opt_O0 (empty schedule: literally m ↦ m) is Proved.
+  ; All 5 optimizer passes, lower_core, and all 4 backends are Fuzzed (🎲),
+  ; backed by differential refinement evidence records (build/evidence/passes/).
+  if pass_name == "opt_O0" then PassEvidence.Proved
+  else if pass_name == "const_fold" then PassEvidence.Fuzzed
+  else if pass_name == "copy_prop" then PassEvidence.Fuzzed
+  else if pass_name == "proof_range_align_exact" then PassEvidence.Fuzzed
+  else if pass_name == "proof_alias_readonly" then PassEvidence.Fuzzed
+  else if pass_name == "dce" then PassEvidence.Fuzzed
+  else if pass_name == "lower_core" then PassEvidence.Fuzzed
+  else if pass_name == "emit_x86_64" then PassEvidence.Fuzzed
+  else if pass_name == "emit_aarch64" then PassEvidence.Fuzzed
+  else if pass_name == "emit_spirv" then PassEvidence.Fuzzed
+  else if pass_name == "emit_wgsl" then PassEvidence.Fuzzed
+  else PassEvidence.Unproved
+}
+
 def opt_pass_catalog() → List[PassInfo] {
   [
-    PassInfo { name := "const_fold",              grounded := true },
-    PassInfo { name := "copy_prop",               grounded := true },
-    PassInfo { name := "proof_range_align_exact", grounded := true },
-    PassInfo { name := "proof_alias_readonly",    grounded := true },
-    PassInfo { name := "dce",                     grounded := true },
-    PassInfo { name := "speculative_fuzzed_sink", grounded := false }
+    PassInfo { name := "opt_O0",                  grounded := pass_is_grounded(opt_pass_evidence("opt_O0")) },
+    PassInfo { name := "const_fold",              grounded := pass_is_grounded(opt_pass_evidence("const_fold")) },
+    PassInfo { name := "copy_prop",               grounded := pass_is_grounded(opt_pass_evidence("copy_prop")) },
+    PassInfo { name := "proof_range_align_exact", grounded := pass_is_grounded(opt_pass_evidence("proof_range_align_exact")) },
+    PassInfo { name := "proof_alias_readonly",    grounded := pass_is_grounded(opt_pass_evidence("proof_alias_readonly")) },
+    PassInfo { name := "dce",                     grounded := pass_is_grounded(opt_pass_evidence("dce")) },
+    PassInfo { name := "lower_core",              grounded := pass_is_grounded(opt_pass_evidence("lower_core")) },
+    PassInfo { name := "emit_x86_64",             grounded := pass_is_grounded(opt_pass_evidence("emit_x86_64")) },
+    PassInfo { name := "emit_aarch64",            grounded := pass_is_grounded(opt_pass_evidence("emit_aarch64")) },
+    PassInfo { name := "emit_spirv",              grounded := pass_is_grounded(opt_pass_evidence("emit_spirv")) },
+    PassInfo { name := "emit_wgsl",               grounded := pass_is_grounded(opt_pass_evidence("emit_wgsl")) }
   ]
 }
 
 def opt_pass_is_grounded(pass_name : String) → Bool {
-  var ok : Bool = false
-  for p in opt_pass_catalog() {
-    if p.name == pass_name {
-      ok = p.grounded
-    }
-  }
-  return ok
+  pass_is_grounded(opt_pass_evidence(pass_name))
 }
 
 def opt_pass_allowed(trust : TrustMode, pass_name : String) → Bool {
+  let ev = opt_pass_evidence(pass_name)
   match trust {
-    TrustMode.Verified ⇒ opt_pass_is_grounded(pass_name)
-    TrustMode.Mebro    ⇒ true
+    TrustMode.Verified ⇒ pass_is_grounded(ev)
+    TrustMode.Mebro    ⇒ pass_is_fuzzed_or_better(ev)
+  }
+}
+
+def opt_backend_name(target : Target) → String {
+  match target {
+    Target.X86_64  ⇒ "emit_x86_64"
+    Target.Aarch64 ⇒ "emit_aarch64"
+    Target.SpirV   ⇒ "emit_spirv"
+    Target.Wgsl    ⇒ "emit_wgsl"
+  }
+}
+
+def opt_backend_allowed(trust : TrustMode, backend : String) → Bool {
+  let ev = opt_pass_evidence(backend)
+  match trust {
+    TrustMode.Verified ⇒ pass_is_grounded(ev)
+    TrustMode.Mebro    ⇒ pass_is_fuzzed_or_better(ev)
   }
 }
 
@@ -2144,19 +2200,22 @@ def opt_run_pass_on_fns(
 
 def optimize_module(m : IrModule, opts : BuildOpts) → OptOutcome {
   let w = opts.ptr_width
-  var schedule : List[String] = match opts.opt {
+  let schedule : List[String] = match opts.opt {
+    ; opt_O0 is the empty schedule (literally m ↦ m), the only Proved optimizer tier.
     OptLevel.O0 ⇒ []
     OptLevel.O1 ⇒ ["const_fold", "copy_prop", "dce"]
     ; Run index-preserving const_fold + proof_range_align_exact + proof_alias_readonly
     ; BEFORE instruction-deleting copy_prop/dce so ExactFact.instr_idx & ReadOnlyFact.call_idx stay exact.
     OptLevel.O2 ⇒ ["const_fold", "proof_range_align_exact", "proof_alias_readonly", "copy_prop", "const_fold", "dce"]
   }
-  ; Under TrustMode.Mebro + O2, also allow non-grounded pass in manifest
-  match (opts.trust, opts.opt) {
-    (TrustMode.Mebro, OptLevel.O2) ⇒ {
-      schedule = schedule ++ ["speculative_fuzzed_sink"]
-    }
-    _ ⇒ {}
+
+  ; Identity short-circuit: opt_O0 is Proved strictly when schedule == [].
+  if schedule.length == 0 {
+    return OptOutcome.Ok(OptResult {
+      module           := m,
+      executed_passes  := [],
+      used_fact_states := []
+    })
   }
 
   var cur = m
@@ -2164,8 +2223,12 @@ def optimize_module(m : IrModule, opts : BuildOpts) → OptOutcome {
   var used_states : List[FactState] = []
 
   for pname in schedule {
-    if ¬opt_pass_allowed(opts.trust, pname) {
-      return OptOutcome.Err("trust=verified refused ungrounded pass: " ++ pname)
+    if pname == "opt_O0" ∨ ¬opt_pass_allowed(opts.trust, pname) {
+      let tstr = match opts.trust {
+        TrustMode.Verified ⇒ "verified"
+        TrustMode.Mebro    ⇒ "mebro"
+      }
+      return OptOutcome.Err("trust=" ++ tstr ++ " refused pass: " ++ pname)
     }
     cur = opt_run_pass_on_fns(pname, w, opts, cur, mut used_states)
     executed = executed ++ [pname]
@@ -2200,6 +2263,14 @@ def compile_module(m : IrModule, opts : BuildOpts) → CompileResult {
   match optimize_module(m, opts) {
     OptOutcome.Err(msg) ⇒ return CompileResult.Err(msg)
     OptOutcome.Ok(ores) ⇒ {
+      let bname = opt_backend_name(opts.target)
+      if ¬opt_backend_allowed(opts.trust, bname) {
+        let tstr = match opts.trust {
+          TrustMode.Verified ⇒ "verified"
+          TrustMode.Mebro    ⇒ "mebro"
+        }
+        return CompileResult.Err("trust=" ++ tstr ++ " refused backend: " ++ bname)
+      }
       let backend_res = match opts.target {
         Target.X86_64  ⇒ emit_x86_64(ores.module, opts)
         Target.Aarch64 ⇒ emit_aarch64(ores.module, opts)

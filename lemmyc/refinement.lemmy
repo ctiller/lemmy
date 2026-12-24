@@ -1,0 +1,2070 @@
+; Differential refinement program generators, LMC1 Core IR wire serializer,
+; trace comparison helpers, mutation helpers, and §7.4(2) `needs 🎲` demands
+; covering all optimizer passes, backends, sharded linking, and lower_core.
+;
+; Expects in scope: ir.lemmy, opt.lemmy, elf64.lemmy, backend_x86_64.lemmy,
+; backend_aarch64.lemmy, backend_spirv.lemmy, backend_wgsl.lemmy, models.lemmy,
+; evidence.lemmy.
+; Strictly Bootstrap-Lemmy: zero user-defined form declarations.
+⚓docs/spec/05-proofs-and-evidence.md#2--deterministic-checked-in-property-testing
+⚓docs/spec/07-targets-and-models.md#74-compiler-equivalence-lemmyc-and-machine-models
+
+; ============================================================================
+; 1. Canonical Batch Core IR Wire Serializer (LMC1, decoded by lemmyi_eval)
+; ============================================================================
+
+def ref_push_u16(mut out : List[Nat], v : Nat) → Unit {
+  out = out ++ [v mod 256, (v / 256) mod 256]
+  ()
+}
+
+def ref_push_u32(mut out : List[Nat], v : Nat) → Unit {
+  out = out ++ [
+    v mod 256,
+    (v / 256) mod 256,
+    (v / 65536) mod 256,
+    (v / 16777216) mod 256
+  ]
+  ()
+}
+
+def ref_push_u64(mut out : List[Nat], v : Nat) → Unit {
+  ref_push_u32(mut out, v mod 4294967296)
+  ref_push_u32(mut out, (v / 4294967296) mod 4294967296)
+}
+
+def ref_push_str(mut out : List[Nat], s : String) → Unit {
+  let bs = String.toBytes(s)
+  ref_push_u32(mut out, bs.length)
+  out = out ++ bs
+  ()
+}
+
+def ref_enc_type(mut out : List[Nat], ty : CoreType, depth : Nat) → Unit
+  decreases depth
+{
+  if depth == 0 {
+    out = out ++ [255]
+    return ()
+  }
+  match ty {
+    CoreType.I1   ⇒ { out = out ++ [0] }
+    CoreType.I8   ⇒ { out = out ++ [1] }
+    CoreType.I16  ⇒ { out = out ++ [2] }
+    CoreType.I32  ⇒ { out = out ++ [3] }
+    CoreType.I64  ⇒ { out = out ++ [4] }
+    CoreType.I128 ⇒ { out = out ++ [5] }
+    CoreType.IPtr ⇒ { out = out ++ [6] }
+    CoreType.F32  ⇒ { out = out ++ [7] }
+    CoreType.F64  ⇒ { out = out ++ [8] }
+    CoreType.Ptr  ⇒ { out = out ++ [9] }
+    CoreType.FnPtr(is_c, ps, rs) ⇒ {
+      out = out ++ [10, if is_c then 1 else 0]
+      ref_push_u32(mut out, ps.length)
+      for p in ps { ref_enc_type(mut out, p, depth - 1) }
+      ref_push_u32(mut out, rs.length)
+      for r in rs { ref_enc_type(mut out, r, depth - 1) }
+    }
+    CoreType.Vec(lanes, elem) ⇒ {
+      out = out ++ [11]
+      ref_push_u32(mut out, lanes)
+      ref_enc_type(mut out, elem, depth - 1)
+    }
+    CoreType.Struct(fs) ⇒ {
+      out = out ++ [12]
+      ref_push_u32(mut out, fs.length)
+      for f in fs {
+        ref_enc_type(mut out, f.ty, depth - 1)
+        ref_push_u32(mut out, f.align_override)
+      }
+    }
+    CoreType.PackedStruct(fs) ⇒ {
+      out = out ++ [13]
+      ref_push_u32(mut out, fs.length)
+      for f in fs { ref_enc_type(mut out, f, depth - 1) }
+    }
+    CoreType.Array(len, elem) ⇒ {
+      out = out ++ [14]
+      ref_push_u32(mut out, len)
+      ref_enc_type(mut out, elem, depth - 1)
+    }
+  }
+  ()
+}
+
+def ref_enc_val(mut out : List[Nat], v : Val, depth : Nat) → Unit
+  decreases depth
+{
+  if depth == 0 {
+    out = out ++ [255]
+    return ()
+  }
+  match v {
+    Val.Bits(w, uval) ⇒ {
+      out = out ++ [0]
+      ref_push_u16(mut out, w)
+      let nb = if w == 0 then 0 else (w + 7) / 8
+      out = out ++ [nb]
+      var cur = uval
+      for _ in 0..nb {
+        out = out ++ [cur mod 256]
+        cur = cur / 256
+      }
+    }
+    Val.Agg(elems) ⇒ {
+      out = out ++ [1]
+      ref_push_u32(mut out, elems.length)
+      for e in elems { ref_enc_val(mut out, e, depth - 1) }
+    }
+  }
+  ()
+}
+
+def ref_enc_operand(mut out : List[Nat], op : Operand) → Unit {
+  match op {
+    Operand.Local(nm) ⇒ {
+      out = out ++ [0]
+      ref_push_str(mut out, nm)
+    }
+    Operand.Lit(ty, v) ⇒ {
+      out = out ++ [1]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_val(mut out, v, 32)
+    }
+    Operand.Sym(nm) ⇒ {
+      out = out ++ [2]
+      ref_push_str(mut out, nm)
+    }
+  }
+  ()
+}
+
+def ref_enc_operands(mut out : List[Nat], ops : List[Operand]) → Unit {
+  ref_push_u32(mut out, ops.length)
+  for o in ops { ref_enc_operand(mut out, o) }
+  ()
+}
+
+def ref_enc_strs(mut out : List[Nat], ss : List[String]) → Unit {
+  ref_push_u32(mut out, ss.length)
+  for s in ss { ref_push_str(mut out, s) }
+  ()
+}
+
+def ref_enc_types(mut out : List[Nat], ts : List[CoreType]) → Unit {
+  ref_push_u32(mut out, ts.length)
+  for t in ts { ref_enc_type(mut out, t, 32) }
+  ()
+}
+
+def ref_enc_params(mut out : List[Nat], ps : List[Param]) → Unit {
+  ref_push_u32(mut out, ps.length)
+  for p in ps {
+    ref_push_str(mut out, p.name)
+    ref_enc_type(mut out, p.ty, 32)
+  }
+  ()
+}
+
+def ref_int_bin_tag(op : IntBinOp) → Nat {
+  match op {
+    IntBinOp.Add ⇒ 0
+    IntBinOp.Sub ⇒ 1
+    IntBinOp.Mul ⇒ 2
+    IntBinOp.AddNuw ⇒ 3
+    IntBinOp.SubNuw ⇒ 4
+    IntBinOp.MulNuw ⇒ 5
+    IntBinOp.AddNsw ⇒ 6
+    IntBinOp.SubNsw ⇒ 7
+    IntBinOp.MulNsw ⇒ 8
+    IntBinOp.UAddSat ⇒ 9
+    IntBinOp.USubSat ⇒ 10
+    IntBinOp.SAddSat ⇒ 11
+    IntBinOp.SSubSat ⇒ 12
+    IntBinOp.UDiv ⇒ 13
+    IntBinOp.UDivExact ⇒ 14
+    IntBinOp.URem ⇒ 15
+    IntBinOp.SDiv ⇒ 16
+    IntBinOp.SDivExact ⇒ 17
+    IntBinOp.SRem ⇒ 18
+    IntBinOp.UMin ⇒ 19
+    IntBinOp.UMax ⇒ 20
+    IntBinOp.SMin ⇒ 21
+    IntBinOp.SMax ⇒ 22
+    IntBinOp.And ⇒ 23
+    IntBinOp.Or ⇒ 24
+    IntBinOp.Xor ⇒ 25
+    IntBinOp.Shl ⇒ 26
+    IntBinOp.LShr ⇒ 27
+    IntBinOp.LShrExact ⇒ 28
+    IntBinOp.AShr ⇒ 29
+    IntBinOp.AShrExact ⇒ 30
+    IntBinOp.ShlMask ⇒ 31
+    IntBinOp.LShrMask ⇒ 32
+    IntBinOp.AShrMask ⇒ 33
+  }
+}
+
+def ref_int_un_tag(op : IntUnOp) → Nat {
+  match op {
+    IntUnOp.Not ⇒ 0
+    IntUnOp.Ctpop ⇒ 1
+    IntUnOp.Clz ⇒ 2
+    IntUnOp.Ctz ⇒ 3
+    IntUnOp.Bswap ⇒ 4
+    IntUnOp.Bitreverse ⇒ 5
+  }
+}
+
+def ref_ovf_tag(op : OvfOp) → Nat {
+  match op {
+    OvfOp.UAddOvf ⇒ 0
+    OvfOp.USubOvf ⇒ 1
+    OvfOp.UMulOvf ⇒ 2
+    OvfOp.SAddOvf ⇒ 3
+    OvfOp.SSubOvf ⇒ 4
+    OvfOp.SMulOvf ⇒ 5
+  }
+}
+
+def ref_cmp_tag(p : CmpPred) → Nat {
+  match p {
+    CmpPred.Eq ⇒ 0
+    CmpPred.Ne ⇒ 1
+    CmpPred.Ult ⇒ 2
+    CmpPred.Ule ⇒ 3
+    CmpPred.Ugt ⇒ 4
+    CmpPred.Uge ⇒ 5
+    CmpPred.Slt ⇒ 6
+    CmpPred.Sle ⇒ 7
+    CmpPred.Sgt ⇒ 8
+    CmpPred.Sge ⇒ 9
+  }
+}
+
+def ref_conv_tag(op : ConvOp) → Nat {
+  match op {
+    ConvOp.Trunc ⇒ 0
+    ConvOp.ZExt ⇒ 1
+    ConvOp.SExt ⇒ 2
+    ConvOp.Bitcast ⇒ 3
+    ConvOp.PtrToInt ⇒ 4
+    ConvOp.IntToPtr ⇒ 5
+  }
+}
+
+def ref_memord_tag(o : MemOrd) → Nat {
+  match o {
+    MemOrd.Relaxed ⇒ 0
+    MemOrd.Acquire ⇒ 1
+    MemOrd.Release ⇒ 2
+    MemOrd.AcqRel ⇒ 3
+    MemOrd.SeqCst ⇒ 4
+  }
+}
+
+def ref_rmw_tag(o : RmwOp) → Nat {
+  match o {
+    RmwOp.Xchg ⇒ 0
+    RmwOp.Add ⇒ 1
+    RmwOp.Sub ⇒ 2
+    RmwOp.And ⇒ 3
+    RmwOp.Nand ⇒ 4
+    RmwOp.Or ⇒ 5
+    RmwOp.Xor ⇒ 6
+    RmwOp.UMin ⇒ 7
+    RmwOp.UMax ⇒ 8
+    RmwOp.SMin ⇒ 9
+    RmwOp.SMax ⇒ 10
+  }
+}
+
+def ref_fhw_bin_tag(o : FhwBinOp) → Nat {
+  match o {
+    FhwBinOp.Add ⇒ 0
+    FhwBinOp.Sub ⇒ 1
+    FhwBinOp.Mul ⇒ 2
+    FhwBinOp.Div ⇒ 3
+    FhwBinOp.Rem ⇒ 4
+    FhwBinOp.Min ⇒ 5
+    FhwBinOp.Max ⇒ 6
+  }
+}
+
+def ref_fhw_un_tag(o : FhwUnOp) → Nat {
+  match o {
+    FhwUnOp.Neg ⇒ 0
+    FhwUnOp.Abs ⇒ 1
+    FhwUnOp.Sqrt ⇒ 2
+  }
+}
+
+def ref_fcmp_tag(p : FCmpPred) → Nat {
+  match p {
+    FCmpPred.Oeq ⇒ 0
+    FCmpPred.One ⇒ 1
+    FCmpPred.Olt ⇒ 2
+    FCmpPred.Ole ⇒ 3
+    FCmpPred.Ogt ⇒ 4
+    FCmpPred.Oge ⇒ 5
+    FCmpPred.Ord ⇒ 6
+    FCmpPred.Uno ⇒ 7
+    FCmpPred.Ueq ⇒ 8
+    FCmpPred.Une ⇒ 9
+    FCmpPred.Ult ⇒ 10
+    FCmpPred.Ule ⇒ 11
+    FCmpPred.Ugt ⇒ 12
+    FCmpPred.Uge ⇒ 13
+  }
+}
+
+def ref_fhw_cvt_tag(o : FhwCvtOp) → Nat {
+  match o {
+    FhwCvtOp.FpTrunc ⇒ 0
+    FhwCvtOp.FpExt ⇒ 1
+    FhwCvtOp.UiToFp ⇒ 2
+    FhwCvtOp.SiToFp ⇒ 3
+    FhwCvtOp.FpToUi ⇒ 4
+    FhwCvtOp.FpToSi ⇒ 5
+    FhwCvtOp.FpToUiSat ⇒ 6
+    FhwCvtOp.FpToSiSat ⇒ 7
+  }
+}
+
+def ref_reduce_tag(o : ReduceOp) → Nat {
+  match o {
+    ReduceOp.Add ⇒ 0
+    ReduceOp.And ⇒ 1
+    ReduceOp.Or ⇒ 2
+    ReduceOp.Xor ⇒ 3
+    ReduceOp.UMin ⇒ 4
+    ReduceOp.UMax ⇒ 5
+    ReduceOp.SMin ⇒ 6
+    ReduceOp.SMax ⇒ 7
+  }
+}
+
+def ref_enc_instr(mut out : List[Nat], ins : Instr) → Unit {
+  match ins {
+    Instr.IntBin(d, op, ty, a, b) ⇒ {
+      out = out ++ [0]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_int_bin_tag(op)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+    }
+    Instr.IntUn(d, op, ty, a) ⇒ {
+      out = out ++ [1]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_int_un_tag(op)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+    }
+    Instr.IntOvf(dv, do, op, ty, a, b) ⇒ {
+      out = out ++ [2]
+      ref_push_str(mut out, dv)
+      ref_push_str(mut out, do)
+      out = out ++ [ref_ovf_tag(op)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+    }
+    Instr.ICmp(d, pr, ty, a, b) ⇒ {
+      out = out ++ [3]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_cmp_tag(pr)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+    }
+    Instr.Conv(d, op, st, a, dt) ⇒ {
+      out = out ++ [4]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_conv_tag(op)]
+      ref_enc_type(mut out, st, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_type(mut out, dt, 32)
+    }
+    Instr.Select(d, ct, c, vt, a, b) ⇒ {
+      out = out ++ [5]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, ct, 32)
+      ref_enc_operand(mut out, c)
+      ref_enc_type(mut out, vt, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+    }
+    Instr.Const(d, ty, v) ⇒ {
+      out = out ++ [6]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_val(mut out, v, 32)
+    }
+    Instr.Addr(d, s) ⇒ {
+      out = out ++ [7]
+      ref_push_str(mut out, d)
+      ref_push_str(mut out, s)
+    }
+    Instr.PtrAdd(d, b, o, sc) ⇒ {
+      out = out ++ [8]
+      ref_push_str(mut out, d)
+      ref_enc_operand(mut out, b)
+      ref_enc_operand(mut out, o)
+      ref_push_u32(mut out, sc)
+    }
+    Instr.FieldPtr(d, st, b, i) ⇒ {
+      out = out ++ [9]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, st, 32)
+      ref_enc_operand(mut out, b)
+      ref_push_u32(mut out, i)
+    }
+    Instr.ElemPtr(d, at, b, i) ⇒ {
+      out = out ++ [10]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, at, 32)
+      ref_enc_operand(mut out, b)
+      ref_enc_operand(mut out, i)
+    }
+    Instr.ExtractValue(d, at, a, i) ⇒ {
+      out = out ++ [11]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, at, 32)
+      ref_enc_operand(mut out, a)
+      ref_push_u32(mut out, i)
+    }
+    Instr.InsertValue(d, at, a, v, i) ⇒ {
+      out = out ++ [12]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, at, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, v)
+      ref_push_u32(mut out, i)
+    }
+    Instr.Alloca(d, ty, al) ⇒ {
+      out = out ++ [13]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, ty, 32)
+      ref_push_u32(mut out, al)
+    }
+    Instr.Load(d, ty, p, al) ⇒ {
+      out = out ++ [14]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, p)
+      ref_push_u32(mut out, al)
+    }
+    Instr.Store(ty, v, p, al) ⇒ {
+      out = out ++ [15]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, v)
+      ref_enc_operand(mut out, p)
+      ref_push_u32(mut out, al)
+    }
+    Instr.Memcpy(d, s, n) ⇒ {
+      out = out ++ [16]
+      ref_enc_operand(mut out, d)
+      ref_enc_operand(mut out, s)
+      ref_enc_operand(mut out, n)
+    }
+    Instr.Memset(d, b, n) ⇒ {
+      out = out ++ [17]
+      ref_enc_operand(mut out, d)
+      ref_enc_operand(mut out, b)
+      ref_enc_operand(mut out, n)
+    }
+    Instr.AtomicLoad(d, ord, ty, p) ⇒ {
+      out = out ++ [18]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_memord_tag(ord)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, p)
+    }
+    Instr.AtomicStore(ord, ty, v, p) ⇒ {
+      out = out ++ [19, ref_memord_tag(ord)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, v)
+      ref_enc_operand(mut out, p)
+    }
+    Instr.AtomicRmw(d, ord, rop, ty, p, v) ⇒ {
+      out = out ++ [20]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_memord_tag(ord), ref_rmw_tag(rop)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, p)
+      ref_enc_operand(mut out, v)
+    }
+    Instr.AtomicCmpxchg(do, dok, os, of, ty, p, e, n) ⇒ {
+      out = out ++ [21]
+      ref_push_str(mut out, do)
+      ref_push_str(mut out, dok)
+      out = out ++ [ref_memord_tag(os), ref_memord_tag(of)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, p)
+      ref_enc_operand(mut out, e)
+      ref_enc_operand(mut out, n)
+    }
+    Instr.AtomicFence(ord) ⇒ {
+      out = out ++ [22, ref_memord_tag(ord)]
+    }
+    Instr.Call(ds, cal, args) ⇒ {
+      out = out ++ [23]
+      ref_enc_strs(mut out, ds)
+      ref_push_str(mut out, cal)
+      ref_enc_operands(mut out, args)
+    }
+    Instr.CallInd(ds, is_c, ptys, rtys, f, args) ⇒ {
+      out = out ++ [24]
+      ref_enc_strs(mut out, ds)
+      out = out ++ [if is_c then 1 else 0]
+      ref_enc_types(mut out, ptys)
+      ref_enc_types(mut out, rtys)
+      ref_enc_operand(mut out, f)
+      ref_enc_operands(mut out, args)
+    }
+    Instr.FhwBin(d, op, ty, a, b) ⇒ {
+      out = out ++ [25]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_fhw_bin_tag(op)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+    }
+    Instr.FhwUn(d, op, ty, a) ⇒ {
+      out = out ++ [26]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_fhw_un_tag(op)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+    }
+    Instr.FhwCmp(d, pr, ty, a, b) ⇒ {
+      out = out ++ [27]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_fcmp_tag(pr)]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+    }
+    Instr.FhwCvt(d, op, st, a, dt) ⇒ {
+      out = out ++ [28]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_fhw_cvt_tag(op)]
+      ref_enc_type(mut out, st, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_type(mut out, dt, 32)
+    }
+    Instr.Splat(d, k, et, v) ⇒ {
+      out = out ++ [29]
+      ref_push_str(mut out, d)
+      ref_push_u32(mut out, k)
+      ref_enc_type(mut out, et, 32)
+      ref_enc_operand(mut out, v)
+    }
+    Instr.ExtractElement(d, vt, vec, idx) ⇒ {
+      out = out ++ [30]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, vt, 32)
+      ref_enc_operand(mut out, vec)
+      ref_enc_operand(mut out, idx)
+    }
+    Instr.InsertElement(d, vt, vec, v, idx) ⇒ {
+      out = out ++ [31]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, vt, 32)
+      ref_enc_operand(mut out, vec)
+      ref_enc_operand(mut out, v)
+      ref_enc_operand(mut out, idx)
+    }
+    Instr.Reduce(d, op, vt, vec) ⇒ {
+      out = out ++ [32]
+      ref_push_str(mut out, d)
+      out = out ++ [ref_reduce_tag(op)]
+      ref_enc_type(mut out, vt, 32)
+      ref_enc_operand(mut out, vec)
+    }
+    Instr.Prefetch(rw, lv, p) ⇒ {
+      let rwt = match rw { PrefetchRw.Read ⇒ 0, PrefetchRw.Write ⇒ 1 }
+      let lvt = match lv { PrefetchLvl.L1 ⇒ 0, PrefetchLvl.L2 ⇒ 1, PrefetchLvl.L3 ⇒ 2, PrefetchLvl.Stream ⇒ 3 }
+      out = out ++ [33, rwt, lvt]
+      ref_enc_operand(mut out, p)
+    }
+    Instr.LoadIo(d, ty, p) ⇒ {
+      out = out ++ [34]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, p)
+    }
+    Instr.StoreIo(ty, v, p) ⇒ {
+      out = out ++ [35]
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, v)
+      ref_enc_operand(mut out, p)
+    }
+    Instr.ThreadSpawn(d, f, a) ⇒ {
+      out = out ++ [36]
+      ref_push_str(mut out, d)
+      ref_enc_operand(mut out, f)
+      ref_enc_operand(mut out, a)
+    }
+    Instr.ThreadJoin(d, t) ⇒ {
+      out = out ++ [37]
+      ref_push_str(mut out, d)
+      ref_enc_operand(mut out, t)
+    }
+    Instr.FhwFma(d, ty, a, b, c) ⇒ {
+      out = out ++ [38]
+      ref_push_str(mut out, d)
+      ref_enc_type(mut out, ty, 32)
+      ref_enc_operand(mut out, a)
+      ref_enc_operand(mut out, b)
+      ref_enc_operand(mut out, c)
+    }
+    Instr.Bitpack(d, k, a) ⇒ {
+      out = out ++ [39]
+      ref_push_str(mut out, d)
+      ref_push_u32(mut out, k)
+      ref_enc_operand(mut out, a)
+    }
+    Instr.Bitunpack(d, k, a) ⇒ {
+      out = out ++ [40]
+      ref_push_str(mut out, d)
+      ref_push_u32(mut out, k)
+      ref_enc_operand(mut out, a)
+    }
+    _ ⇒ {
+      out = out ++ [255]
+    }
+  }
+  ()
+}
+
+def ref_enc_term(mut out : List[Nat], t : Term) → Unit {
+  match t {
+    Term.Jmp(tgt, args) ⇒ {
+      out = out ++ [0]
+      ref_push_str(mut out, tgt)
+      ref_enc_operands(mut out, args)
+    }
+    Term.Br(c, tl, ta, fl, fa) ⇒ {
+      out = out ++ [1]
+      ref_enc_operand(mut out, c)
+      ref_push_str(mut out, tl)
+      ref_enc_operands(mut out, ta)
+      ref_push_str(mut out, fl)
+      ref_enc_operands(mut out, fa)
+    }
+    Term.Switch(st, sc, dl, da, cases) ⇒ {
+      out = out ++ [2]
+      ref_enc_type(mut out, st, 32)
+      ref_enc_operand(mut out, sc)
+      ref_push_str(mut out, dl)
+      ref_enc_operands(mut out, da)
+      ref_push_u32(mut out, cases.length)
+      for cs in cases {
+        ref_push_u64(mut out, cs.lit_val)
+        ref_push_str(mut out, cs.target)
+        ref_enc_operands(mut out, cs.args)
+      }
+    }
+    Term.Ret(vs) ⇒ {
+      out = out ++ [3]
+      ref_enc_operands(mut out, vs)
+    }
+    Term.Become(cal, args) ⇒ {
+      out = out ++ [4]
+      ref_push_str(mut out, cal)
+      ref_enc_operands(mut out, args)
+    }
+    Term.Trap ⇒ { out = out ++ [5] }
+    Term.Unreachable ⇒ { out = out ++ [6] }
+  }
+  ()
+}
+
+def ref_enc_prog_entry(mut out : List[Nat], fuel : Nat, pw : Nat, skip_chk : Bool, prog : CoreProgram) → Unit {
+  ref_push_u32(mut out, fuel)
+  let base_pw = if pw == 32 then 32 else 64
+  out = out ++ [if skip_chk then base_pw + 128 else base_pw]
+  ref_push_u32(mut out, prog.globals.length)
+  for g in prog.globals {
+    ref_push_str(mut out, g.name)
+    ref_enc_type(mut out, g.ty, 32)
+    out = out ++ [if g.writable then 1 else 0]
+    ref_push_u32(mut out, g.align_opt)
+    ref_enc_val(mut out, g.init_val, 32)
+    ref_push_u32(mut out, g.sym_refs.length)
+    for sr in g.sym_refs {
+      ref_push_u32(mut out, sr.offset)
+      ref_push_str(mut out, sr.sym)
+    }
+  }
+  ref_push_u32(mut out, prog.externs.length)
+  for e in prog.externs {
+    ref_push_str(mut out, e.name)
+    out = out ++ [if e.is_c then 1 else 0]
+    ref_push_str(mut out, e.extern_sym)
+    ref_enc_params(mut out, e.params)
+    ref_enc_types(mut out, e.results)
+  }
+  ref_push_u32(mut out, prog.fns.length)
+  for f in prog.fns {
+    ref_push_str(mut out, f.name)
+    match f.export_info {
+      none ⇒ { out = out ++ [0] }
+      some(es) ⇒ {
+        out = out ++ [1, if es.is_c then 1 else 0]
+        ref_push_str(mut out, es.export_sym)
+      }
+    }
+    let ih = match f.inline_hint { InlineHint.Default ⇒ 0, InlineHint.Always ⇒ 1, InlineHint.Never ⇒ 2 }
+    out = out ++ [ih]
+    ref_enc_params(mut out, f.params)
+    ref_enc_types(mut out, f.results)
+    ref_push_u32(mut out, f.blocks.length)
+    for b in f.blocks {
+      ref_push_str(mut out, b.label)
+      ref_enc_params(mut out, b.params)
+      out = out ++ [if b.cold then 1 else 0]
+      ref_push_u32(mut out, b.instrs.length)
+      for ins in b.instrs { ref_enc_instr(mut out, ins) }
+      ref_enc_term(mut out, b.term)
+    }
+  }
+  ()
+}
+
+def ref_encode_batch(progs : List[CoreProgram], fuel : Nat, pw : Nat) → List[Nat] {
+  var out : List[Nat] = [76, 77, 67, 49]
+  ref_push_u32(mut out, progs.length)
+  for p in progs {
+    ref_enc_prog_entry(mut out, fuel, pw, false, p)
+  }
+  out
+}
+
+; ============================================================================
+; 2. Canonical Trace Formatting & Comparison
+; ============================================================================
+
+def ref_hex_nib(n : Nat) → Nat {
+  if n < 10 then 48 + n else 87 + n
+}
+
+def ref_bytes_to_hex(bs : List[Nat]) → String {
+  var out : List[Nat] = []
+  for b in bs {
+    let u = b mod 256
+    out = out ++ [ref_hex_nib(u / 16), ref_hex_nib(u mod 16)]
+  }
+  String.fromBytes(out)
+}
+
+def ref_int_to_str(z : Int) → String {
+  if z < 0 then "-" ++ ir_nat_to_string(Int.natAbs(z))
+  else ir_nat_to_string(Int.natAbs(z))
+}
+
+; Canonical CPU trace line matching lemmyi_eval_main.lemmy (status + SyscallWrite events).
+; SyscallExit is omitted because lemmyi emits Silent when @main returns whereas
+; standalone _start exits via exit_group(code); the exit code is already in `E<n>`.
+def ref_mdl_trace_to_canon(tr : MdlTrace) → String {
+  let st_s = match tr.status {
+    MdlStatus.Exited(c) ⇒ "E" ++ ir_nat_to_string(c mod 256)
+    MdlStatus.Trapped   ⇒ "T"
+    MdlStatus.Running   ⇒ "R"
+    MdlStatus.Stuck(r)  ⇒ "S:" ++ r
+  }
+  var writes : List[String] = []
+  for ev in tr.events {
+    match ev {
+      MdlEvent.SyscallWrite(fd, wbs) ⇒ {
+        writes = writes ++ [ref_int_to_str(fd) ++ ":" ++ ref_bytes_to_hex(wbs)]
+      }
+      _ ⇒ {}
+    }
+  }
+  var line = "OK " ++ st_s ++ " " ++ ir_nat_to_string(writes.length)
+  for w in writes {
+    line = line ++ " " ++ w
+  }
+  line
+}
+
+def ref_canon_is_ok_exited(s : String) → Bool {
+  let bs = String.toBytes(s)
+  bs.length ≥ 5 ∧ bs[0] == 79 ∧ bs[1] == 75 ∧ bs[2] == 32 ∧ bs[3] == 69
+}
+
+def ref_canon_is_trapped(s : String) → Bool {
+  let bs = String.toBytes(s)
+  bs.length ≥ 4 ∧ bs[0] == 79 ∧ bs[1] == 75 ∧ bs[2] == 32 ∧ bs[3] == 84
+}
+
+def ref_canon_is_stuck(s : String) → Bool {
+  let bs = String.toBytes(s)
+  bs.length ≥ 4 ∧ bs[0] == 79 ∧ bs[1] == 75 ∧ bs[2] == 32 ∧ bs[3] == 83
+}
+
+def ref_split_lines(s : String) → List[String] {
+  let bs = String.toBytes(s)
+  var lines : List[String] = []
+  var start : Nat = 0
+  for i in 0..bs.length {
+    if bs[i] == 10 {
+      lines = lines ++ [String.fromBytes(bs.slice(start, i))]
+      start = i + 1
+    }
+  }
+  if start < bs.length {
+    lines = lines ++ [String.fromBytes(bs.slice(start, bs.length))]
+  }
+  lines
+}
+
+def ref_words_to_hex(ws : List[Nat]) → String {
+  var bs : List[Nat] = []
+  for w in ws {
+    let u = w mod 4294967296
+    bs = bs ++ [u mod 256, (u / 256) mod 256, (u / 65536) mod 256, (u / 16777216) mod 256]
+  }
+  ref_bytes_to_hex(bs)
+}
+
+def ref_mdl_gpu_to_canon(tr : MdlTrace) → String {
+  match tr.status {
+    MdlStatus.Exited(0) ⇒ {
+      for ev in tr.events {
+        match ev {
+          MdlEvent.ShaderOutput(0, ws) ⇒ return "OK E0 1 1:" ++ ref_words_to_hex(ws)
+          _ ⇒ {}
+        }
+      }
+      "NO_SHADER_OUT"
+    }
+    MdlStatus.Stuck(r) ⇒ "STUCK:" ++ r
+    MdlStatus.Trapped  ⇒ "TRAPPED"
+    MdlStatus.Running  ⇒ "RUNNING"
+    MdlStatus.Exited(c) ⇒ "EXIT:" ++ ir_nat_to_string(c)
+  }
+}
+
+; ============================================================================
+; 3. Deterministic Valid Terminating Core IR Generator
+; ============================================================================
+
+def ref_ext_write() → ExternDecl {
+  ExternDecl {
+    name := "@sys_write", is_c := false, extern_sym := "write",
+    params := [
+      Param { name := "%fd", ty := CoreType.I32 },
+      Param { name := "%buf", ty := CoreType.Ptr },
+      Param { name := "%len", ty := CoreType.I64 }
+    ],
+    results := [CoreType.I64]
+  }
+}
+
+def ref_ext_exit() → ExternDecl {
+  ExternDecl {
+    name := "@sys_exit", is_c := false, extern_sym := "exit",
+    params := [Param { name := "%code", ty := CoreType.I32 }],
+    results := []
+  }
+}
+
+def ref_pick_bw_ty(idx : Nat) → (Nat × CoreType) {
+  let m = idx mod 5
+  if m == 0 then (1, CoreType.I1)
+  else if m == 1 then (8, CoreType.I8)
+  else if m == 2 then (16, CoreType.I16)
+  else if m == 3 then (32, CoreType.I32)
+  else (64, CoreType.I64)
+}
+
+def ref_pick_wide_ty(idx : Nat) → (Nat × CoreType) {
+  let m = idx mod 4
+  if m == 0 then (8, CoreType.I8)
+  else if m == 1 then (16, CoreType.I16)
+  else if m == 2 then (32, CoreType.I32)
+  else (64, CoreType.I64)
+}
+
+def ref_pick_cmp(idx : Nat) → CmpPred {
+  let m = idx mod 10
+  if m == 0 then CmpPred.Eq
+  else if m == 1 then CmpPred.Ne
+  else if m == 2 then CmpPred.Ult
+  else if m == 3 then CmpPred.Ule
+  else if m == 4 then CmpPred.Ugt
+  else if m == 5 then CmpPred.Uge
+  else if m == 6 then CmpPred.Slt
+  else if m == 7 then CmpPred.Sle
+  else if m == 8 then CmpPred.Sgt
+  else CmpPred.Sge
+}
+
+def ref_pick_alu(idx : Nat) → IntBinOp {
+  let m = idx mod 6
+  if m == 0 then IntBinOp.Add
+  else if m == 1 then IntBinOp.Sub
+  else if m == 2 then IntBinOp.Mul
+  else if m == 3 then IntBinOp.And
+  else if m == 4 then IntBinOp.Or
+  else IntBinOp.Xor
+}
+
+def ref_lit(bw : Nat, ty : CoreType, raw : Nat) → Operand {
+  Operand.Lit(ty, Val.Bits(bw, raw mod ir_pow2(bw)))
+}
+
+def ref_edge_val(bw : Nat, r : Nat) → Nat {
+  let m = ir_pow2(bw)
+  let sel = r mod 8
+  if sel == 0 then 0
+  else if sel == 1 then 1
+  else if sel == 2 then m - 1
+  else if sel == 3 then ir_pow2(bw - 1)
+  else if sel == 4 then ir_pow2(bw - 1) - 1
+  else (r / 8) mod m
+}
+
+def ref_main_fn(blks : List[Block]) → FnDecl {
+  FnDecl {
+    name := "@main",
+    export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default,
+    params := [],
+    results := [CoreType.I32],
+    blocks := blks
+  }
+}
+
+def ref_write_i64_instrs(val_nm : String, tag : String) → List[Instr] {
+  let p = "%_wp" ++ tag
+  let w = "%_wr" ++ tag
+  [
+    Instr.Alloca(p, CoreType.I64, 8),
+    Instr.Store(CoreType.I64, Operand.Local(val_nm), Operand.Local(p), 8),
+    Instr.Call([w], "@sys_write", [
+      ref_lit(32, CoreType.I32, 1),
+      Operand.Local(p),
+      ref_lit(64, CoreType.I64, 8)
+    ])
+  ]
+}
+
+; Kind 0: i32/i64 arithmetic + bitwise + foldable constants + identity chains + dead code
+def ref_gen_k0(seed : Nat) → IrModule {
+  let is64 = (ev_splitmix64(seed, 0) mod 2) == 1
+  let bw : Nat = if is64 then 64 else 32
+  let ty = if is64 then CoreType.I64 else CoreType.I32
+  let al : Nat = if is64 then 8 else 4
+  let v0 = ref_edge_val(bw, ev_splitmix64(seed, 1))
+  let v1 = ref_edge_val(bw, ev_splitmix64(seed, 2))
+  let v2 = ref_edge_val(bw, ev_splitmix64(seed, 3))
+  let v3 = ref_edge_val(bw, ev_splitmix64(seed, 4))
+  var ins : List[Instr] = [
+    Instr.Alloca("%pa", ty, al),
+    Instr.Alloca("%pb", ty, al),
+    Instr.Store(ty, ref_lit(bw, ty, v0), Operand.Local("%pa"), al),
+    Instr.Store(ty, ref_lit(bw, ty, v1), Operand.Local("%pb"), al),
+    Instr.Load("%a", ty, Operand.Local("%pa"), al),
+    Instr.Load("%b", ty, Operand.Local("%pb"), al),
+    Instr.IntBin("%cf1", ref_pick_alu(ev_splitmix64(seed, 5)), ty, ref_lit(bw, ty, v2), ref_lit(bw, ty, v3)),
+    Instr.IntUn("%cf2", IntUnOp.Not, ty, Operand.Local("%cf1")),
+    Instr.IntBin("%id1", IntBinOp.Add, ty, Operand.Local("%a"), ref_lit(bw, ty, 0)),
+    Instr.IntBin("%id2", IntBinOp.Mul, ty, Operand.Local("%id1"), ref_lit(bw, ty, 1)),
+    Instr.IntBin("%id3", IntBinOp.Xor, ty, Operand.Local("%id2"), ref_lit(bw, ty, 0)),
+    Instr.IntBin("%id4", IntBinOp.Or, ty, Operand.Local("%id3"), ref_lit(bw, ty, 0)),
+    Instr.IntBin("%id5", IntBinOp.Sub, ty, Operand.Local("%id4"), ref_lit(bw, ty, 0)),
+    Instr.IntBin("%z0", IntBinOp.Mul, ty, Operand.Local("%b"), ref_lit(bw, ty, 0)),
+    Instr.IntBin("%r0", ref_pick_alu(ev_splitmix64(seed, 6)), ty, Operand.Local("%id5"), Operand.Local("%b")),
+    Instr.IntBin("%r1", ref_pick_alu(ev_splitmix64(seed, 7)), ty, Operand.Local("%r0"), Operand.Local("%cf2")),
+    Instr.IntUn("%r2", IntUnOp.Not, ty, Operand.Local("%r1")),
+    Instr.IntBin("%r3", IntBinOp.Add, ty, Operand.Local("%r2"), Operand.Local("%z0")),
+    Instr.IntBin("%dead1", IntBinOp.Add, ty, Operand.Local("%a"), ref_lit(bw, ty, 777)),
+    Instr.IntBin("%dead2", IntBinOp.Mul, ty, Operand.Local("%dead1"), Operand.Local("%b"))
+  ]
+  if is64 {
+    ins = ins ++ ref_write_i64_instrs("%r3", "0") ++ [
+      Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%r3"), CoreType.I32)
+    ]
+  } else {
+    ins = ins ++ [
+      Instr.Conv("%r3w", ConvOp.ZExt, CoreType.I32, Operand.Local("%r3"), CoreType.I64)
+    ] ++ ref_write_i64_instrs("%r3w", "0") ++ [
+      Instr.IntBin("%rc", IntBinOp.Xor, CoreType.I32, Operand.Local("%r3"), ref_lit(32, CoreType.I32, 0))
+    ]
+  }
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 1: Narrow integer widths (i1/i8/i16/i32/i64) + trunc/zext/sext
+def ref_gen_k1(seed : Nat) → IrModule {
+  let (bw1, ty1) = ref_pick_bw_ty(ev_splitmix64(seed, 0))
+  let (bw2, ty2) = ref_pick_bw_ty(ev_splitmix64(seed, 1))
+  let v1 = ref_edge_val(bw1, ev_splitmix64(seed, 2))
+  let v2 = ref_edge_val(bw1, ev_splitmix64(seed, 3))
+  let v3 = ref_edge_val(64, ev_splitmix64(seed, 4))
+  let al1 : Nat = if bw1 ≤ 8 then 1 else if bw1 == 16 then 2 else if bw1 == 32 then 4 else 8
+  var ins : List[Instr] = [
+    Instr.Alloca("%p1", ty1, al1),
+    Instr.Store(ty1, ref_lit(bw1, ty1, v1), Operand.Local("%p1"), al1),
+    Instr.Load("%x", ty1, Operand.Local("%p1"), al1),
+    Instr.IntBin("%y", ref_pick_alu(ev_splitmix64(seed, 6)), ty1, Operand.Local("%x"), ref_lit(bw1, ty1, v2))
+  ]
+  if bw2 < bw1 {
+    ins = ins ++ [Instr.Conv("%z", ConvOp.Trunc, ty1, Operand.Local("%y"), ty2)]
+  } else if bw2 > bw1 {
+    let op12 = if (ev_splitmix64(seed, 5) mod 2) == 0 then ConvOp.ZExt else ConvOp.SExt
+    ins = ins ++ [Instr.Conv("%z", op12, ty1, Operand.Local("%y"), ty2)]
+  } else {
+    ins = ins ++ [Instr.IntBin("%z", IntBinOp.Add, ty1, Operand.Local("%y"), ref_lit(bw1, ty1, 0))]
+  }
+  if bw2 < 64 {
+    let opw = if (ev_splitmix64(seed, 7) mod 2) == 0 then ConvOp.ZExt else ConvOp.SExt
+    ins = ins ++ [Instr.Conv("%w1", opw, ty2, Operand.Local("%z"), CoreType.I64)]
+  } else {
+    ins = ins ++ [Instr.IntBin("%w1", IntBinOp.Add, CoreType.I64, Operand.Local("%z"), ref_lit(64, CoreType.I64, 0))]
+  }
+  ins = ins ++ [
+    Instr.Const("%c64", CoreType.I64, Val.Bits(64, v3)),
+    Instr.Conv("%t8", ConvOp.Trunc, CoreType.I64, Operand.Local("%c64"), CoreType.I8),
+    Instr.Conv("%t16", ConvOp.Trunc, CoreType.I64, Operand.Local("%w1"), CoreType.I16),
+    Instr.Conv("%e1", ConvOp.SExt, CoreType.I8, Operand.Local("%t8"), CoreType.I64),
+    Instr.Conv("%e2", ConvOp.ZExt, CoreType.I16, Operand.Local("%t16"), CoreType.I64),
+    Instr.Conv("%t1", ConvOp.Trunc, CoreType.I64, Operand.Local("%w1"), CoreType.I1),
+    Instr.Conv("%e3", ConvOp.ZExt, CoreType.I1, Operand.Local("%t1"), CoreType.I64),
+    Instr.IntBin("%s1", IntBinOp.Xor, CoreType.I64, Operand.Local("%w1"), Operand.Local("%e1")),
+    Instr.IntBin("%s2", IntBinOp.Add, CoreType.I64, Operand.Local("%s1"), Operand.Local("%e2")),
+    Instr.IntBin("%s3", IntBinOp.Add, CoreType.I64, Operand.Local("%s2"), Operand.Local("%e3"))
+  ] ++ ref_write_i64_instrs("%s3", "1") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%s3"), CoreType.I32)
+  ]
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 2: Guarded udiv/sdiv/urem/srem across i8/i16/i32/i64 (no div-by-0, no INT_MIN/-1)
+def ref_gen_k2(seed : Nat) → IrModule {
+  let (bw, ty) = ref_pick_wide_ty(ev_splitmix64(seed, 0))
+  let al : Nat = bw / 8
+  let max_u = ir_pow2(bw)
+  let raw_a = ref_edge_val(bw, ev_splitmix64(seed, 1))
+  let raw_b = ref_edge_val(bw, ev_splitmix64(seed, 2))
+  let a = if raw_a == ir_pow2(bw - 1) then raw_a + 1 else raw_a
+  let b = if raw_b == 0 then 1 else raw_b
+  let op_sel = ev_splitmix64(seed, 3) mod 4
+  let dop =
+    if op_sel == 0 then IntBinOp.UDiv
+    else if op_sel == 1 then IntBinOp.URem
+    else if op_sel == 2 then IntBinOp.SDiv
+    else IntBinOp.SRem
+  let use_const = (ev_splitmix64(seed, 4) mod 3) == 0
+  let ca = ref_edge_val(bw, ev_splitmix64(seed, 5))
+  let ca_safe = if ca == ir_pow2(bw - 1) then ca + 3 else ca
+  let cb0 = ev_splitmix64(seed, 6) mod max_u
+  let cb = if cb0 == 0 then 2 else cb0
+  var ins : List[Instr] = [
+    Instr.Alloca("%pa", ty, al),
+    Instr.Alloca("%pb", ty, al),
+    Instr.Store(ty, ref_lit(bw, ty, a), Operand.Local("%pa"), al),
+    Instr.Store(ty, ref_lit(bw, ty, b), Operand.Local("%pb"), al),
+    Instr.Load("%a", ty, Operand.Local("%pa"), al),
+    Instr.Load("%b", ty, Operand.Local("%pb"), al),
+    Instr.IntBin("%q1", dop, ty, Operand.Local("%a"), if use_const then ref_lit(bw, ty, cb) else Operand.Local("%b")),
+    Instr.IntBin("%q2", dop, ty, ref_lit(bw, ty, ca_safe), ref_lit(bw, ty, cb)),
+    Instr.IntBin("%q3", IntBinOp.Xor, ty, Operand.Local("%q1"), Operand.Local("%q2"))
+  ]
+  if bw < 64 {
+    ins = ins ++ [Instr.Conv("%qw", ConvOp.ZExt, ty, Operand.Local("%q3"), CoreType.I64)]
+  } else {
+    ins = ins ++ [Instr.IntBin("%qw", IntBinOp.Add, CoreType.I64, Operand.Local("%q3"), ref_lit(64, CoreType.I64, 0))]
+  }
+  ins = ins ++ ref_write_i64_instrs("%qw", "2") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%qw"), CoreType.I32)
+  ]
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 3: Guarded shl/lshr/ashr across i8/i16/i32/i64 (shift count strictly < bw)
+def ref_gen_k3(seed : Nat) → IrModule {
+  let (bw, ty) = ref_pick_wide_ty(ev_splitmix64(seed, 0))
+  let al : Nat = bw / 8
+  let a = ref_edge_val(bw, ev_splitmix64(seed, 1))
+  let s1 = ev_splitmix64(seed, 2) mod bw
+  let s2 = ev_splitmix64(seed, 3) mod bw
+  let ca = ref_edge_val(bw, ev_splitmix64(seed, 4))
+  let cs = ev_splitmix64(seed, 5) mod bw
+  let sop1_sel = ev_splitmix64(seed, 6) mod 3
+  let sop2_sel = ev_splitmix64(seed, 7) mod 3
+  let sop1 = if sop1_sel == 0 then IntBinOp.Shl else if sop1_sel == 1 then IntBinOp.LShr else IntBinOp.AShr
+  let sop2 = if sop2_sel == 0 then IntBinOp.Shl else if sop2_sel == 1 then IntBinOp.LShr else IntBinOp.AShr
+  var ins : List[Instr] = [
+    Instr.Alloca("%pa", ty, al),
+    Instr.Alloca("%ps", ty, al),
+    Instr.Store(ty, ref_lit(bw, ty, a), Operand.Local("%pa"), al),
+    Instr.Store(ty, ref_lit(bw, ty, s1), Operand.Local("%ps"), al),
+    Instr.Load("%a", ty, Operand.Local("%pa"), al),
+    Instr.Load("%s", ty, Operand.Local("%ps"), al),
+    Instr.IntBin("%r1", sop1, ty, Operand.Local("%a"), Operand.Local("%s")),
+    Instr.IntBin("%r2", sop2, ty, Operand.Local("%r1"), ref_lit(bw, ty, s2)),
+    Instr.IntBin("%r3", sop1, ty, ref_lit(bw, ty, ca), ref_lit(bw, ty, cs)),
+    Instr.IntBin("%r4", IntBinOp.Xor, ty, Operand.Local("%r2"), Operand.Local("%r3"))
+  ]
+  if bw < 64 {
+    ins = ins ++ [Instr.Conv("%rw", ConvOp.ZExt, ty, Operand.Local("%r4"), CoreType.I64)]
+  } else {
+    ins = ins ++ [Instr.IntBin("%rw", IntBinOp.Add, CoreType.I64, Operand.Local("%r4"), ref_lit(64, CoreType.I64, 0))]
+  }
+  ins = ins ++ ref_write_i64_instrs("%rw", "3") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%rw"), CoreType.I32)
+  ]
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 4: All 10 icmp predicates across i1/i8/i16/i32/i64 + select
+def ref_gen_k4(seed : Nat) → IrModule {
+  let (bw, ty) = ref_pick_bw_ty(ev_splitmix64(seed, 0))
+  let al : Nat = if bw ≤ 8 then 1 else bw / 8
+  let a = ref_edge_val(bw, ev_splitmix64(seed, 1))
+  let b = ref_edge_val(bw, ev_splitmix64(seed, 2))
+  let p0 = ref_pick_cmp(ev_splitmix64(seed, 3))
+  let p1 = ref_pick_cmp(ev_splitmix64(seed, 4))
+  let p2 = ref_pick_cmp(ev_splitmix64(seed, 5))
+  let p3 = ref_pick_cmp(ev_splitmix64(seed, 6))
+  let k0 = ref_edge_val(64, ev_splitmix64(seed, 7))
+  let k1 = ref_edge_val(64, ev_splitmix64(seed, 8))
+  let ins : List[Instr] = [
+    Instr.Alloca("%pa", ty, al),
+    Instr.Alloca("%pb", ty, al),
+    Instr.Store(ty, ref_lit(bw, ty, a), Operand.Local("%pa"), al),
+    Instr.Store(ty, ref_lit(bw, ty, b), Operand.Local("%pb"), al),
+    Instr.Load("%a", ty, Operand.Local("%pa"), al),
+    Instr.Load("%b", ty, Operand.Local("%pb"), al),
+    Instr.ICmp("%c0", p0, ty, Operand.Local("%a"), Operand.Local("%b")),
+    Instr.ICmp("%c1", p1, ty, Operand.Local("%a"), ref_lit(bw, ty, b)),
+    Instr.ICmp("%c2", p2, ty, ref_lit(bw, ty, a), ref_lit(bw, ty, b)),
+    Instr.ICmp("%c3", p3, ty, Operand.Local("%b"), Operand.Local("%a")),
+    Instr.Select("%s0", CoreType.I1, Operand.Local("%c0"), CoreType.I64, ref_lit(64, CoreType.I64, k0), ref_lit(64, CoreType.I64, k1)),
+    Instr.Select("%s1", CoreType.I1, Operand.Local("%c1"), CoreType.I64, Operand.Local("%s0"), ref_lit(64, CoreType.I64, k0)),
+    Instr.Select("%s2", CoreType.I1, Operand.Local("%c2"), CoreType.I64, ref_lit(64, CoreType.I64, 17), ref_lit(64, CoreType.I64, 29)),
+    Instr.Conv("%z0", ConvOp.ZExt, CoreType.I1, Operand.Local("%c0"), CoreType.I64),
+    Instr.Conv("%z1", ConvOp.ZExt, CoreType.I1, Operand.Local("%c1"), CoreType.I64),
+    Instr.Conv("%z2", ConvOp.ZExt, CoreType.I1, Operand.Local("%c2"), CoreType.I64),
+    Instr.Conv("%z3", ConvOp.ZExt, CoreType.I1, Operand.Local("%c3"), CoreType.I64),
+    Instr.IntBin("%m1", IntBinOp.Add, CoreType.I64, Operand.Local("%z0"), Operand.Local("%z1")),
+    Instr.IntBin("%m2", IntBinOp.Add, CoreType.I64, Operand.Local("%z2"), Operand.Local("%z3")),
+    Instr.IntBin("%m3", IntBinOp.Add, CoreType.I64, Operand.Local("%m1"), Operand.Local("%m2")),
+    Instr.IntBin("%r1", IntBinOp.Xor, CoreType.I64, Operand.Local("%s1"), Operand.Local("%s2")),
+    Instr.IntBin("%r2", IntBinOp.Add, CoreType.I64, Operand.Local("%r1"), Operand.Local("%m3"))
+  ] ++ ref_write_i64_instrs("%r2", "4") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%r2"), CoreType.I32)
+  ]
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 5: CFG diamond + parallel block-param swap + foldable branch + unreachable block (DCE)
+def ref_gen_k5(seed : Nat) → IrModule {
+  let x = ref_edge_val(64, ev_splitmix64(seed, 0))
+  let y = ref_edge_val(64, ev_splitmix64(seed, 1))
+  let cbit = ev_splitmix64(seed, 2) mod 2
+  let pred = ref_pick_cmp(ev_splitmix64(seed, 3))
+  let b_entry = Block {
+    label := "entry", params := [], cold := false,
+    instrs := [
+      Instr.Alloca("%px", CoreType.I64, 8),
+      Instr.Alloca("%py", CoreType.I64, 8),
+      Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, x), Operand.Local("%px"), 8),
+      Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, y), Operand.Local("%py"), 8),
+      Instr.Load("%x", CoreType.I64, Operand.Local("%px"), 8),
+      Instr.Load("%y", CoreType.I64, Operand.Local("%py"), 8),
+      Instr.ICmp("%cond", pred, CoreType.I64, Operand.Local("%x"), Operand.Local("%y"))
+    ],
+    term := Term.Br(Operand.Local("%cond"), "left", [], "right", [])
+  }
+  let b_left = Block {
+    label := "left", params := [], cold := false,
+    instrs := [Instr.IntBin("%lx", IntBinOp.Add, CoreType.I64, Operand.Local("%x"), ref_lit(64, CoreType.I64, 13))],
+    term := Term.Jmp("merge", [Operand.Local("%y"), Operand.Local("%lx")])
+  }
+  let b_right = Block {
+    label := "right", params := [], cold := false,
+    instrs := [Instr.IntBin("%ry", IntBinOp.Sub, CoreType.I64, Operand.Local("%y"), ref_lit(64, CoreType.I64, 7))],
+    term := Term.Jmp("merge", [Operand.Local("%x"), Operand.Local("%ry")])
+  }
+  let b_merge = Block {
+    label := "merge",
+    params := [Param { name := "%a", ty := CoreType.I64 }, Param { name := "%b", ty := CoreType.I64 }],
+    cold := false,
+    instrs := [],
+    term := Term.Jmp("swap", [Operand.Local("%b"), Operand.Local("%a")])
+  }
+  let b_swap = Block {
+    label := "swap",
+    params := [Param { name := "%u", ty := CoreType.I64 }, Param { name := "%v", ty := CoreType.I64 }],
+    cold := false,
+    instrs := [
+      Instr.IntBin("%u2", IntBinOp.Mul, CoreType.I64, Operand.Local("%u"), ref_lit(64, CoreType.I64, 3)),
+      Instr.IntBin("%res", IntBinOp.Sub, CoreType.I64, Operand.Local("%u2"), Operand.Local("%v"))
+    ],
+    term := Term.Br(ref_lit(1, CoreType.I1, cbit), "fin", [Operand.Local("%res")], "fin2", [Operand.Local("%res")])
+  }
+  let b_fin = Block {
+    label := "fin", params := [Param { name := "%f", ty := CoreType.I64 }], cold := false,
+    instrs := [Instr.IntBin("%fo", IntBinOp.Add, CoreType.I64, Operand.Local("%f"), ref_lit(64, CoreType.I64, 5))] ++
+              ref_write_i64_instrs("%fo", "5a") ++
+              [Instr.Conv("%rc1", ConvOp.Trunc, CoreType.I64, Operand.Local("%fo"), CoreType.I32)],
+    term := Term.Ret([Operand.Local("%rc1")])
+  }
+  let b_fin2 = Block {
+    label := "fin2", params := [Param { name := "%g", ty := CoreType.I64 }], cold := false,
+    instrs := [Instr.IntBin("%go", IntBinOp.Xor, CoreType.I64, Operand.Local("%g"), ref_lit(64, CoreType.I64, 91))] ++
+              ref_write_i64_instrs("%go", "5b") ++
+              [Instr.Conv("%rc2", ConvOp.Trunc, CoreType.I64, Operand.Local("%go"), CoreType.I32)],
+    term := Term.Ret([Operand.Local("%rc2")])
+  }
+  let b_dead = Block {
+    label := "dead_blk", params := [], cold := true,
+    instrs := [Instr.Const("%dv", CoreType.I32, Val.Bits(32, 255))],
+    term := Term.Ret([Operand.Local("%dv")])
+  }
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([b_entry, b_left, b_right, b_merge, b_swap, b_fin, b_fin2, b_dead])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 6: Bounded countdown loop (1..12 iterations) with block params
+def ref_gen_k6(seed : Nat) → IrModule {
+  let n = 1 + (ev_splitmix64(seed, 0) mod 12)
+  let init_acc = ref_edge_val(64, ev_splitmix64(seed, 1))
+  let mult_k = 1 + (ev_splitmix64(seed, 2) mod 19)
+  let b_entry = Block {
+    label := "entry", params := [], cold := false,
+    instrs := [],
+    term := Term.Jmp("loop", [ref_lit(64, CoreType.I64, n), ref_lit(64, CoreType.I64, init_acc)])
+  }
+  let b_loop = Block {
+    label := "loop",
+    params := [Param { name := "%i", ty := CoreType.I64 }, Param { name := "%acc", ty := CoreType.I64 }],
+    cold := false,
+    instrs := [Instr.ICmp("%done_c", CmpPred.Eq, CoreType.I64, Operand.Local("%i"), ref_lit(64, CoreType.I64, 0))],
+    term := Term.Br(Operand.Local("%done_c"), "done", [Operand.Local("%acc")], "body", [])
+  }
+  let b_body = Block {
+    label := "body", params := [], cold := false,
+    instrs := [
+      Instr.IntBin("%i1", IntBinOp.Sub, CoreType.I64, Operand.Local("%i"), ref_lit(64, CoreType.I64, 1)),
+      Instr.IntBin("%p", IntBinOp.Mul, CoreType.I64, Operand.Local("%i"), ref_lit(64, CoreType.I64, mult_k)),
+      Instr.IntBin("%a1", IntBinOp.Add, CoreType.I64, Operand.Local("%acc"), Operand.Local("%p")),
+      Instr.IntBin("%a2", IntBinOp.Xor, CoreType.I64, Operand.Local("%a1"), Operand.Local("%i"))
+    ],
+    term := Term.Jmp("loop", [Operand.Local("%i1"), Operand.Local("%a2")])
+  }
+  let b_done = Block {
+    label := "done", params := [Param { name := "%out", ty := CoreType.I64 }], cold := false,
+    instrs := ref_write_i64_instrs("%out", "6") ++ [
+      Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%out"), CoreType.I32)
+    ],
+    term := Term.Ret([Operand.Local("%rc")])
+  }
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([b_entry, b_loop, b_body, b_done])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 7: Multi-function calls + multi-return values (great for shard tests too)
+def ref_gen_k7(seed : Nat) → IrModule {
+  let a = ref_edge_val(64, ev_splitmix64(seed, 0))
+  let b = ref_edge_val(64, ev_splitmix64(seed, 1))
+  let c = ref_edge_val(64, ev_splitmix64(seed, 2))
+  let k1 = 1 + (ev_splitmix64(seed, 3) mod 15)
+  let fn_h1 = FnDecl {
+    name := "@h1", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%x", ty := CoreType.I64 }, Param { name := "%y", ty := CoreType.I64 }],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.IntBin("%t", IntBinOp.Mul, CoreType.I64, Operand.Local("%x"), ref_lit(64, CoreType.I64, k1)),
+        Instr.IntBin("%r", IntBinOp.Add, CoreType.I64, Operand.Local("%t"), Operand.Local("%y"))
+      ],
+      term := Term.Ret([Operand.Local("%r")])
+    }]
+  }
+  let fn_h2 = FnDecl {
+    name := "@h2", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%x", ty := CoreType.I64 }, Param { name := "%y", ty := CoreType.I64 }, Param { name := "%z", ty := CoreType.I64 }],
+    results := [CoreType.I64, CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Call(["%u"], "@h1", [Operand.Local("%x"), Operand.Local("%y")]),
+        Instr.IntBin("%r0", IntBinOp.Xor, CoreType.I64, Operand.Local("%u"), Operand.Local("%z")),
+        Instr.IntBin("%r1", IntBinOp.Sub, CoreType.I64, Operand.Local("%u"), Operand.Local("%z"))
+      ],
+      term := Term.Ret([Operand.Local("%r0"), Operand.Local("%r1")])
+    }]
+  }
+  let fn_h3 = FnDecl {
+    name := "@h3", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%p", ty := CoreType.I64 }],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [Instr.IntBin("%r", IntBinOp.Xor, CoreType.I64, Operand.Local("%p"), ref_lit(64, CoreType.I64, 0x5A5A))],
+      term := Term.Ret([Operand.Local("%r")])
+    }]
+  }
+  let ins : List[Instr] = [
+    Instr.Call(["%p0", "%p1"], "@h2", [ref_lit(64, CoreType.I64, a), ref_lit(64, CoreType.I64, b), ref_lit(64, CoreType.I64, c)]),
+    Instr.Call(["%q"], "@h3", [Operand.Local("%p1")]),
+    Instr.IntBin("%tot", IntBinOp.Add, CoreType.I64, Operand.Local("%p0"), Operand.Local("%q"))
+  ] ++ ref_write_i64_instrs("%tot", "7") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%tot"), CoreType.I32)
+  ]
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [fn_h1, fn_h2, fn_h3, ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 8: Memory (alloca, aligned store/load, elemptr, ptradd)
+def ref_gen_k8(seed : Nat) → IrModule {
+  let v0 = ref_edge_val(64, ev_splitmix64(seed, 0))
+  let v1 = ref_edge_val(64, ev_splitmix64(seed, 1))
+  let v2 = ref_edge_val(64, ev_splitmix64(seed, 2))
+  let v3 = ref_edge_val(64, ev_splitmix64(seed, 3))
+  let i1 = ev_splitmix64(seed, 4) mod 4
+  let i2 = ev_splitmix64(seed, 5) mod 4
+  let arr_ty = CoreType.Array(4, CoreType.I64)
+  let ins : List[Instr] = [
+    Instr.Alloca("%arr", arr_ty, 16),
+    Instr.ElemPtr("%e0", arr_ty, Operand.Local("%arr"), ref_lit(64, CoreType.I64, 0)),
+    Instr.ElemPtr("%e1", arr_ty, Operand.Local("%arr"), ref_lit(64, CoreType.I64, 1)),
+    Instr.PtrAdd("%e2", Operand.Local("%arr"), ref_lit(64, CoreType.I64, 2), 8),
+    Instr.PtrAdd("%e3", Operand.Local("%arr"), ref_lit(64, CoreType.I64, 3), 8),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v0), Operand.Local("%e0"), 8),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v1), Operand.Local("%e1"), 8),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v2), Operand.Local("%e2"), 8),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v3), Operand.Local("%e3"), 8),
+    Instr.ElemPtr("%r_p1", arr_ty, Operand.Local("%arr"), ref_lit(64, CoreType.I64, i1)),
+    Instr.PtrAdd("%r_p2", Operand.Local("%arr"), ref_lit(64, CoreType.I64, i2), 8),
+    Instr.Load("%l1", CoreType.I64, Operand.Local("%r_p1"), 8),
+    Instr.Load("%l2", CoreType.I64, Operand.Local("%r_p2"), 8),
+    Instr.IntBin("%l12", IntBinOp.Add, CoreType.I64, Operand.Local("%l1"), Operand.Local("%l2")),
+    Instr.Store(CoreType.I64, Operand.Local("%l12"), Operand.Local("%r_p1"), 8),
+    Instr.Load("%l3", CoreType.I64, Operand.Local("%e0"), 8),
+    Instr.IntBin("%res", IntBinOp.Xor, CoreType.I64, Operand.Local("%l12"), Operand.Local("%l3"))
+  ] ++ ref_write_i64_instrs("%res", "8") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%res"), CoreType.I32)
+  ]
+  make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 9: Read-only global + Sys write event + exit code (or @sys_exit)
+def ref_gen_k9(seed : Nat) → IrModule {
+  let b0 = 65 + (ev_splitmix64(seed, 0) mod 26)
+  let b1 = 65 + (ev_splitmix64(seed, 1) mod 26)
+  let b2 = 48 + (ev_splitmix64(seed, 2) mod 10)
+  let b3 = 48 + (ev_splitmix64(seed, 3) mod 10)
+  let gval = ref_edge_val(64, ev_splitmix64(seed, 4))
+  let use_exit = (ev_splitmix64(seed, 5) mod 2) == 1
+  let g_msg = GlobalDecl {
+    name := "@g_msg", ty := CoreType.Array(4, CoreType.I8),
+    writable := false, align_opt := 4,
+    init_val := Val.Agg([Val.Bits(8, b0), Val.Bits(8, b1), Val.Bits(8, b2), Val.Bits(8, b3)]),
+    sym_refs := []
+  }
+  let g_num = GlobalDecl {
+    name := "@g_num", ty := CoreType.I64,
+    writable := false, align_opt := 8,
+    init_val := Val.Bits(64, gval),
+    sym_refs := []
+  }
+  var ins : List[Instr] = [
+    Instr.Addr("%mp", "@g_msg"),
+    Instr.Call(["%w0"], "@sys_write", [ref_lit(32, CoreType.I32, 1), Operand.Local("%mp"), ref_lit(64, CoreType.I64, 4)]),
+    Instr.Addr("%np", "@g_num"),
+    Instr.Load("%nv", CoreType.I64, Operand.Local("%np"), 8),
+    Instr.IntBin("%res", IntBinOp.Add, CoreType.I64, Operand.Local("%nv"), Operand.Local("%w0"))
+  ] ++ ref_write_i64_instrs("%res", "9") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%res"), CoreType.I32)
+  ]
+  if use_exit {
+    ins = ins ++ [Instr.Call([], "@sys_exit", [Operand.Local("%rc")])]
+  }
+  make_ir_module(CoreProgram {
+    globals := [g_msg, g_num],
+    fns := [ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+    externs := if use_exit then [ref_ext_write(), ref_ext_exit()] else [ref_ext_write()],
+    arch_defs := []
+  })
+}
+
+; Kind 10: Sound ProofMeta (RangeFact, AlignFact, ExactFact) for proof_range_align_exact
+def ref_gen_k10(seed : Nat) → IrModule {
+  let raw = ev_splitmix64(seed, 0)
+  let bound_k = 16 + (ev_splitmix64(seed, 1) mod 20)
+  let div_k = 1 + (ev_splitmix64(seed, 2) mod 8)
+  let fn_h = FnDecl {
+    name := "@pr_fn", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%p", ty := CoreType.Ptr }, Param { name := "%raw", ty := CoreType.I64 }],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Load("%lv", CoreType.I64, Operand.Local("%p"), 8),
+        Instr.IntBin("%x", IntBinOp.And, CoreType.I64, Operand.Local("%raw"), ref_lit(64, CoreType.I64, 15)),
+        Instr.ICmp("%c_lt", CmpPred.Ult, CoreType.I64, Operand.Local("%x"), ref_lit(64, CoreType.I64, bound_k)),
+        Instr.ICmp("%c_gt", CmpPred.Ugt, CoreType.I64, Operand.Local("%x"), ref_lit(64, CoreType.I64, bound_k)),
+        Instr.IntBin("%mul4", IntBinOp.Mul, CoreType.I64, Operand.Local("%x"), ref_lit(64, CoreType.I64, div_k)),
+        Instr.IntBin("%q_ex", IntBinOp.UDiv, CoreType.I64, Operand.Local("%mul4"), ref_lit(64, CoreType.I64, div_k)),
+        Instr.Select("%s1", CoreType.I1, Operand.Local("%c_lt"), CoreType.I64, Operand.Local("%lv"), ref_lit(64, CoreType.I64, 999)),
+        Instr.Select("%s2", CoreType.I1, Operand.Local("%c_gt"), CoreType.I64, ref_lit(64, CoreType.I64, 888), Operand.Local("%q_ex")),
+        Instr.IntBin("%out", IntBinOp.Add, CoreType.I64, Operand.Local("%s1"), Operand.Local("%s2"))
+      ],
+      term := Term.Ret([Operand.Local("%out")])
+    }]
+  }
+  let ins : List[Instr] = [
+    Instr.Alloca("%slot", CoreType.I64, 32),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, raw), Operand.Local("%slot"), 32),
+    Instr.Call(["%r"], "@pr_fn", [Operand.Local("%slot"), ref_lit(64, CoreType.I64, raw)])
+  ] ++ ref_write_i64_instrs("%r", "10") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%r"), CoreType.I32)
+  ]
+  IrModule {
+    prog := CoreProgram {
+      globals := [],
+      fns := [fn_h, ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+      externs := [ref_ext_write()],
+      arch_defs := []
+    },
+    proofs := ProofMeta {
+      noalias := [],
+      readonly := [],
+      ranges := [RangeFact { fn_name := "@pr_fn", ssa_name := "%x", is_signed := false, min_val := 0, max_val := 15, state := FactState.Proved }],
+      aligns := [AlignFact { fn_name := "@pr_fn", ptr_name := "%p", align_bytes := 32, state := FactState.Proved }],
+      exacts := [ExactFact { fn_name := "@pr_fn", block_label := "entry", instr_idx := 5, state := FactState.Proved }],
+      non_nans := [],
+      obligations := []
+    },
+    gpu_meta := none,
+    source_hash := seed mod 4294967296
+  }
+}
+
+; Kind 11: Sound ProofMeta (NoAliasFact, ReadOnlyFact) for proof_alias_readonly
+def ref_gen_k11(seed : Nat) → IrModule {
+  let v1 = ref_edge_val(64, ev_splitmix64(seed, 0))
+  let v2 = ref_edge_val(64, ev_splitmix64(seed, 1))
+  let v3 = ref_edge_val(64, ev_splitmix64(seed, 2))
+  let fn_ro = FnDecl {
+    name := "@ro_rd", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%p", ty := CoreType.Ptr }],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Load("%v", CoreType.I64, Operand.Local("%p"), 8),
+        Instr.IntBin("%r", IntBinOp.Xor, CoreType.I64, Operand.Local("%v"), ref_lit(64, CoreType.I64, 3))
+      ],
+      term := Term.Ret([Operand.Local("%r")])
+    }]
+  }
+  let fn_h = FnDecl {
+    name := "@pa_fn", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%p1", ty := CoreType.Ptr }, Param { name := "%p2", ty := CoreType.Ptr }],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Load("%a1", CoreType.I64, Operand.Local("%p1"), 8),
+        Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v3), Operand.Local("%p2"), 8),
+        Instr.Load("%a2", CoreType.I64, Operand.Local("%p1"), 8),
+        Instr.Call(["%cr"], "@ro_rd", [Operand.Local("%p1")]),
+        Instr.Load("%a3", CoreType.I64, Operand.Local("%p1"), 8),
+        Instr.Load("%b1", CoreType.I64, Operand.Local("%p2"), 8),
+        Instr.IntBin("%s1", IntBinOp.Add, CoreType.I64, Operand.Local("%a1"), Operand.Local("%a2")),
+        Instr.IntBin("%s2", IntBinOp.Add, CoreType.I64, Operand.Local("%a3"), Operand.Local("%cr")),
+        Instr.IntBin("%s3", IntBinOp.Add, CoreType.I64, Operand.Local("%s1"), Operand.Local("%s2")),
+        Instr.IntBin("%s4", IntBinOp.Xor, CoreType.I64, Operand.Local("%s3"), Operand.Local("%b1"))
+      ],
+      term := Term.Ret([Operand.Local("%s4")])
+    }]
+  }
+  let ins : List[Instr] = [
+    Instr.Alloca("%s1", CoreType.I64, 8),
+    Instr.Alloca("%s2", CoreType.I64, 8),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v1), Operand.Local("%s1"), 8),
+    Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v2), Operand.Local("%s2"), 8),
+    Instr.Call(["%r"], "@pa_fn", [Operand.Local("%s1"), Operand.Local("%s2")])
+  ] ++ ref_write_i64_instrs("%r", "11") ++ [
+    Instr.Conv("%rc", ConvOp.Trunc, CoreType.I64, Operand.Local("%r"), CoreType.I32)
+  ]
+  IrModule {
+    prog := CoreProgram {
+      globals := [],
+      fns := [fn_ro, fn_h, ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := ins, term := Term.Ret([Operand.Local("%rc")]) }])],
+      externs := [ref_ext_write()],
+      arch_defs := []
+    },
+    proofs := ProofMeta {
+      noalias := [NoAliasFact { fn_name := "@pa_fn", ptr_a := "%p1", size_a := 8, ptr_b := "%p2", size_b := 8, state := FactState.Proved }],
+      readonly := [ReadOnlyFact { fn_name := "@pa_fn", ptr_name := "%p1", size_bytes := 8, call_block := "entry", call_idx := 3, state := FactState.Proved }],
+      ranges := [],
+      aligns := [],
+      exacts := [],
+      non_nans := [],
+      obligations := []
+    },
+    gpu_meta := none,
+    source_hash := seed mod 4294967296
+  }
+}
+
+def ref_gen_core_prog(seed : Nat, kind : Nat) → IrModule {
+  let k = kind mod 12
+  if k == 0 then ref_gen_k0(seed)
+  else if k == 1 then ref_gen_k1(seed)
+  else if k == 2 then ref_gen_k2(seed)
+  else if k == 3 then ref_gen_k3(seed)
+  else if k == 4 then ref_gen_k4(seed)
+  else if k == 5 then ref_gen_k5(seed)
+  else if k == 6 then ref_gen_k6(seed)
+  else if k == 7 then ref_gen_k7(seed)
+  else if k == 8 then ref_gen_k8(seed)
+  else if k == 9 then ref_gen_k9(seed)
+  else if k == 10 then ref_gen_k10(seed)
+  else ref_gen_k11(seed)
+}
+
+; Attach 2 extra helper functions for multi-shard testing when the program only has 1 fn
+def ref_ensure_multi_fn(m : IrModule, seed : Nat) → IrModule {
+  if m.prog.fns.length ≥ 3 { return m }
+  let k = 1 + (ev_splitmix64(seed, 99) mod 31)
+  let fn_extra1 = FnDecl {
+    name := "@sh_aux1", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%x", ty := CoreType.I32 }],
+    results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [Instr.IntBin("%y", IntBinOp.Xor, CoreType.I32, Operand.Local("%x"), ref_lit(32, CoreType.I32, k))],
+      term := Term.Ret([Operand.Local("%y")])
+    }]
+  }
+  let fn_extra2 = FnDecl {
+    name := "@sh_aux2", export_info := none, inline_hint := InlineHint.Never,
+    params := [Param { name := "%x", ty := CoreType.I32 }],
+    results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [Instr.Call(["%z"], "@sh_aux1", [Operand.Local("%x")]),
+                 Instr.IntBin("%y", IntBinOp.Xor, CoreType.I32, Operand.Local("%z"), ref_lit(32, CoreType.I32, k))],
+      term := Term.Ret([Operand.Local("%y")])
+    }]
+  }
+  var nfns : List[FnDecl] = [fn_extra1, fn_extra2]
+  for f in m.prog.fns {
+    let is_main = match f.export_info { some(es) ⇒ ¬es.is_c ∧ es.export_sym == "main", none ⇒ false }
+    if is_main {
+      var nbs : List[Block] = []
+      var ri : Nat = 0
+      for b in f.blocks {
+        match b.term {
+          Term.Ret([op]) ⇒ {
+            let nm = "%_shc" ++ ir_nat_to_string(ri)
+            ri = ri + 1
+            nbs = nbs ++ [{ b with instrs := b.instrs ++ [Instr.Call([nm], "@sh_aux2", [op])], term := Term.Ret([Operand.Local(nm)]) }]
+          }
+          _ ⇒ { nbs = nbs ++ [b] }
+        }
+      }
+      nfns = nfns ++ [{ f with blocks := nbs }]
+    } else {
+      nfns = nfns ++ [f]
+    }
+  }
+  { m with prog := { m.prog with fns := nfns } }
+}
+
+; ============================================================================
+; 4. GPU-Subset Generator (SpirV & Wgsl) + CPU Equivalent Wrapper for lemmyi
+; ============================================================================
+
+def ref_gen_gpu_prog(seed : Nat) → (IrModule × CoreProgram × List[Nat]) {
+  let w0 = ref_edge_val(32, ev_splitmix64(seed, 0))
+  let w1 = ref_edge_val(32, ev_splitmix64(seed, 1))
+  let w2 = ref_edge_val(32, ev_splitmix64(seed, 2))
+  let w3 = ref_edge_val(32, ev_splitmix64(seed, 3))
+  let k0 = ref_edge_val(32, ev_splitmix64(seed, 4))
+  let op1 = ref_pick_alu(ev_splitmix64(seed, 5))
+  let op2 = ref_pick_alu(ev_splitmix64(seed, 6))
+  let pred = ref_pick_cmp(ev_splitmix64(seed, 7))
+  let sh = ev_splitmix64(seed, 8) mod 32
+  let sop_sel = ev_splitmix64(seed, 9) mod 3
+  let sop = if sop_sel == 0 then IntBinOp.Shl else if sop_sel == 1 then IntBinOp.LShr else IntBinOp.AShr
+  let dop_sel = ev_splitmix64(seed, 10) mod 4
+  let dop =
+    if dop_sel == 0 then IntBinOp.UDiv
+    else if dop_sel == 1 then IntBinOp.URem
+    else if dop_sel == 2 then IntBinOp.SDiv
+    else IntBinOp.SRem
+  let raw_div = ref_edge_val(32, ev_splitmix64(seed, 11))
+  let safe_div = if raw_div == 0 ∨ raw_div == 4294967295 then 3 else raw_div
+  let arr_ty = CoreType.Array(4, CoreType.I32)
+  let body : List[Instr] = [
+    Instr.Alloca("%tmp", CoreType.I32, 4),
+    Instr.ElemPtr("%p0", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 0)),
+    Instr.ElemPtr("%p1", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 1)),
+    Instr.ElemPtr("%p2", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 2)),
+    Instr.ElemPtr("%p3", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 3)),
+    Instr.Load("%v0", CoreType.I32, Operand.Local("%p0"), 4),
+    Instr.Load("%v1", CoreType.I32, Operand.Local("%p1"), 4),
+    Instr.Load("%v2", CoreType.I32, Operand.Local("%p2"), 4),
+    Instr.IntBin("%t0", op1, CoreType.I32, Operand.Local("%v0"), Operand.Local("%v1")),
+    Instr.IntBin("%t1", op2, CoreType.I32, Operand.Local("%t0"), ref_lit(32, CoreType.I32, k0)),
+    Instr.IntBin("%t2", sop, CoreType.I32, Operand.Local("%v2"), ref_lit(32, CoreType.I32, sh)),
+    Instr.IntBin("%td", dop, CoreType.I32, Operand.Local("%v0"), ref_lit(32, CoreType.I32, safe_div)),
+    Instr.Store(CoreType.I32, Operand.Local("%td"), Operand.Local("%tmp"), 4),
+    Instr.Load("%td_l", CoreType.I32, Operand.Local("%tmp"), 4),
+    Instr.IntBin("%t3a", IntBinOp.Xor, CoreType.I32, Operand.Local("%t1"), Operand.Local("%t2")),
+    Instr.IntBin("%t3", IntBinOp.Add, CoreType.I32, Operand.Local("%t3a"), Operand.Local("%td_l")),
+    Instr.ICmp("%cmp", pred, CoreType.I32, Operand.Local("%v0"), Operand.Local("%v1")),
+    Instr.Select("%sel", CoreType.I1, Operand.Local("%cmp"), CoreType.I32, Operand.Local("%t3"), Operand.Local("%t0")),
+    Instr.Store(CoreType.I32, Operand.Local("%sel"), Operand.Local("%p3"), 4)
+  ]
+  let shader_fn = FnDecl {
+    name := "@shader",
+    export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default,
+    params := [Param { name := "%buf", ty := CoreType.Ptr }],
+    results := [],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := body, term := Term.Ret([]) }]
+  }
+  let gmeta = GpuShaderMeta {
+    stage := ShaderStage.Compute,
+    workgroup_x := 1, workgroup_y := 1, workgroup_z := 1,
+    bindings := [GpuBinding { param_name := "%buf", kind := GpuBindingKind.Storage, set_idx := 0, binding := 0, val_ty := arr_ty }],
+    inputs := [],
+    outputs := [],
+    has_host_caps := false,
+    has_mem_retype := false
+  }
+  let gpu_mod = IrModule {
+    prog := CoreProgram { globals := [], fns := [shader_fn], externs := [], arch_defs := [] },
+    proofs := empty_proof_meta(),
+    gpu_meta := some(gmeta),
+    source_hash := seed mod 4294967296
+  }
+  let shader_cpu = { shader_fn with export_info := none }
+  let drv_ins : List[Instr] = [
+    Instr.Alloca("%buf", arr_ty, 4),
+    Instr.ElemPtr("%d0", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 0)),
+    Instr.ElemPtr("%d1", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 1)),
+    Instr.ElemPtr("%d2", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 2)),
+    Instr.ElemPtr("%d3", arr_ty, Operand.Local("%buf"), ref_lit(32, CoreType.I32, 3)),
+    Instr.Store(CoreType.I32, ref_lit(32, CoreType.I32, w0), Operand.Local("%d0"), 4),
+    Instr.Store(CoreType.I32, ref_lit(32, CoreType.I32, w1), Operand.Local("%d1"), 4),
+    Instr.Store(CoreType.I32, ref_lit(32, CoreType.I32, w2), Operand.Local("%d2"), 4),
+    Instr.Store(CoreType.I32, ref_lit(32, CoreType.I32, w3), Operand.Local("%d3"), 4),
+    Instr.Call([], "@shader", [Operand.Local("%buf")]),
+    Instr.Call(["%nw"], "@sys_write", [ref_lit(32, CoreType.I32, 1), Operand.Local("%buf"), ref_lit(64, CoreType.I64, 16)])
+  ]
+  let cpu_prog = CoreProgram {
+    globals := [],
+    fns := [shader_cpu, ref_main_fn([Block { label := "entry", params := [], cold := false, instrs := drv_ins, term := Term.Ret([ref_lit(32, CoreType.I32, 0)]) }])],
+    externs := [ref_ext_write()],
+    arch_defs := []
+  }
+  (gpu_mod, cpu_prog, [w0, w1, w2, w3])
+}
+
+; ============================================================================
+; 5. Surface `def` Generator for `lower_core` (returns source + expected mod 256)
+; ============================================================================
+
+def ref_gen_surface_prog(seed : Nat) → (String × Nat) {
+  let a = 1 + (ev_splitmix64(seed, 0) mod 500)
+  let b = 1 + (ev_splitmix64(seed, 1) mod 500)
+  let c = 1 + (ev_splitmix64(seed, 2) mod 25)
+  let n = ev_splitmix64(seed, 3) mod 10
+  let mode = ev_splitmix64(seed, 4) mod 3
+  let sa = ir_nat_to_string(a)
+  let sb = ir_nat_to_string(b)
+  let sc = ir_nat_to_string(c)
+  let sn = ir_nat_to_string(n)
+  if mode == 0 {
+    ; Branch + let + helper def
+    let exp_nat = (if a < b then (a * c + b) else (a + b * c)) mod 256
+    let src =
+      "def ref_h(x : Nat, y : Nat, k : Nat) → Nat {\n" ++
+      "  if x < y then x * k + y else x + y * k\n" ++
+      "}\n" ++
+      "shell @main(args : List[String]) → Int {\n" ++
+      "  let _ = args\n" ++
+      "  let r = ref_h(" ++ sa ++ ", " ++ sb ++ ", " ++ sc ++ ")\n" ++
+      "  Int.ofNat(r mod 256)\n" ++
+      "}\n"
+    return (src, exp_nat)
+  } else if mode == 1 {
+    ; var + for loop + mod
+    var acc : Nat = a
+    for i in 0..n {
+      acc = acc + i * c + (b mod 7)
+    }
+    let exp_nat = acc mod 256
+    let src =
+      "def ref_sum(a : Nat, b : Nat, c : Nat, n : Nat) → Nat {\n" ++
+      "  var acc : Nat = a\n" ++
+      "  for i in 0..n {\n" ++
+      "    acc = acc + i * c + (b mod 7)\n" ++
+      "  }\n" ++
+      "  acc\n" ++
+      "}\n" ++
+      "shell @main(args : List[String]) → Int {\n" ++
+      "  let _ = args\n" ++
+      "  Int.ofNat(ref_sum(" ++ sa ++ ", " ++ sb ++ ", " ++ sc ++ ", " ++ sn ++ ") mod 256)\n" ++
+      "}\n"
+    return (src, exp_nat)
+  } else {
+    ; Low-level surface fn (zero runtime) with arithmetic + branch + block params
+    let exp_nat = (if (a mod 2) == 0 then (a + b + c) else (a + b * 2 + c)) mod 256
+    let src =
+      "fn @helper(%x : i32, %y : i32) → ret(%r : i32) / {} {\n" ++
+      "entry:\n" ++
+      "  %s = add i32 %x, %y\n" ++
+      "  ret(%s)\n" ++
+      "}\n" ++
+      "export \"main\" fn @main() → ret(%rc : i32) / {} {\n" ++
+      "entry:\n" ++
+      "  %a = add i32 " ++ sa ++ ", 0\n" ++
+      "  %b = add i32 " ++ sb ++ ", 0\n" ++
+      "  %p = and i32 %a, 1\n" ++
+      "  %is0 = icmp eq i32 %p, 0\n" ++
+      "  br %is0, ev, od\n" ++
+      "ev:\n" ++
+      "  %e = call @helper(%a, %b)\n" ++
+      "  jmp done(%e)\n" ++
+      "od:\n" ++
+      "  %b2 = add i32 %b, %b\n" ++
+      "  %o = call @helper(%a, %b2)\n" ++
+      "  jmp done(%o)\n" ++
+      "done(%v : i32):\n" ++
+      "  %r = add i32 %v, " ++ sc ++ "\n" ++
+      "  ret(%r)\n" ++
+      "}\n"
+    return (src, exp_nat)
+  }
+}
+
+; ============================================================================
+; 6. Single-Pass Runner & Bug-Injection Mutators (for mutation self-test)
+; ============================================================================
+
+def ref_run_single_pass(m : IrModule, pass_name : String) → IrModule {
+  let opts = { default_build_opts(Target.X86_64) with trust := TrustMode.Mebro, facts := FactsMode.Proved, opt := OptLevel.O2 }
+  var used : List[FactState] = []
+  opt_run_pass_on_fns(pass_name, 64, opts, m, mut used)
+}
+
+def ref_mutate_prog_exit(p : CoreProgram) → CoreProgram {
+  var nfns : List[FnDecl] = []
+  var done : Bool = false
+  for f in p.fns {
+    let is_main = match f.export_info { some(es) ⇒ ¬es.is_c ∧ es.export_sym == "main", none ⇒ false }
+    if is_main ∧ ¬done {
+      var nbs : List[Block] = []
+      var ri : Nat = 0
+      for b in f.blocks {
+        var nins : List[Instr] = []
+        for ins in b.instrs {
+          match ins {
+            Instr.Call([], cal, [arg]) ⇒ {
+              if cal == "@sys_exit" {
+                let nm = "%__bug_ex" ++ ir_nat_to_string(ri)
+                ri = ri + 1
+                nins = nins ++ [
+                  Instr.IntBin(nm, IntBinOp.Xor, CoreType.I32, arg, ref_lit(32, CoreType.I32, 1)),
+                  Instr.Call([], cal, [Operand.Local(nm)])
+                ]
+                done = true
+              } else {
+                nins = nins ++ [ins]
+              }
+            }
+            _ ⇒ { nins = nins ++ [ins] }
+          }
+        }
+        match b.term {
+          Term.Ret([op]) ⇒ {
+            let nm = "%__bug_ret" ++ ir_nat_to_string(ri)
+            ri = ri + 1
+            nins = nins ++ [Instr.IntBin(nm, IntBinOp.Xor, CoreType.I32, op, ref_lit(32, CoreType.I32, 1))]
+            nbs = nbs ++ [{ b with instrs := nins, term := Term.Ret([Operand.Local(nm)]) }]
+            done = true
+          }
+          _ ⇒ { nbs = nbs ++ [{ b with instrs := nins }] }
+        }
+      }
+      nfns = nfns ++ [{ f with blocks := nbs }]
+    } else {
+      nfns = nfns ++ [f]
+    }
+  }
+  { p with fns := nfns }
+}
+
+def ref_mutate_gpu_mod(m : IrModule) → IrModule {
+  var nfns : List[FnDecl] = []
+  var done : Bool = false
+  for f in m.prog.fns {
+    if ¬done {
+      var nbs : List[Block] = []
+      for b in f.blocks {
+        var nins : List[Instr] = []
+        for ins in b.instrs {
+          match ins {
+            Instr.Store(CoreType.I32, v, p, al) ⇒ {
+              let is_out = match p { Operand.Local(nm) ⇒ nm == "%p3", _ ⇒ false }
+              if ¬done ∧ is_out {
+                nins = nins ++ [
+                  Instr.IntBin("%__bug_gpu", IntBinOp.Xor, CoreType.I32, v, ref_lit(32, CoreType.I32, 1)),
+                  Instr.Store(CoreType.I32, Operand.Local("%__bug_gpu"), p, al)
+                ]
+                done = true
+              } else {
+                nins = nins ++ [ins]
+              }
+            }
+            _ ⇒ { nins = nins ++ [ins] }
+          }
+        }
+        nbs = nbs ++ [{ b with instrs := nins }]
+      }
+      nfns = nfns ++ [{ f with blocks := nbs }]
+    } else {
+      nfns = nfns ++ [f]
+    }
+  }
+  { m with prog := { m.prog with fns := nfns } }
+}
+
+; ============================================================================
+; 7. LMEV v1 kind=2 Fuzz Evidence Record Encoding (§5.4(2))
+; ============================================================================
+
+def ref_make_fuzz_evidence(
+  pass_name  : String,
+  stmt_desc  : String,
+  gen_desc   : String,
+  seed       : Nat,
+  samples    : Nat,
+  draws_used : Nat
+) → List[Nat] {
+  let sh = ev_sha256(String.toBytes("lemmyc.refinement.v1:" ++ pass_name ++ ":" ++ stmt_desc))
+  let gh = ev_sha256(String.toBytes("lemmyc.refinement.gen.v1:" ++ gen_desc))
+  ev_encode_fuzz(EvFuzzRecord {
+    stmt_hash  := sh,
+    gen_hash   := gh,
+    seed       := seed,
+    samples    := samples,
+    draws_used := draws_used
+  })
+}
+
+; ============================================================================
+; 8. Real §7.4(2) Pass & Backend Refinement Demands (needs 🎲)
+;    Discharged natively by lemmyc/fuzz/run_refinement.lemmy using unmodified
+;    lemmyi (lemmyc/lemmyi_eval_main.lemmy) and exact SplitMix64 (§5.4(2)).
+; ============================================================================
+
+; Abstract interface to unmodified lemmyi semantics (separate TU to avoid
+; CoreProgram AST name collision with lemmyc/ir.lemmy).
+demand def ref_lemmyi_eval_core(pw : Nat, fuel : Nat, prog : CoreProgram) → MdlTrace
+
+; Abstract interface to surface frontend + lower_core pipeline.
+demand def ref_lower_surface_core(src : String) → Option[IrModule]
+
+def ref_pass_preserves_lemmyi(pass_name : String, seed : Nat, kind : Nat) → Bool {
+  let m = ref_gen_core_prog(seed, kind)
+  let m2 = ref_run_single_pass(m, pass_name)
+  let t1 = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, m.prog))
+  let t2 = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, m2.prog))
+  ref_canon_is_ok_exited(t1) ∧ t1 == t2
+}
+
+def ref_opt_level_preserves_lemmyi(lvl : OptLevel, seed : Nat) → Bool {
+  let m = ref_gen_core_prog(seed, seed mod 12)
+  let opts = { default_build_opts(Target.X86_64) with opt := lvl, trust := TrustMode.Mebro, facts := FactsMode.Proved }
+  match optimize_module(m, opts) {
+    OptOutcome.Err(_) ⇒ false
+    OptOutcome.Ok(r) ⇒ {
+      let id_ok = match lvl { OptLevel.O0 ⇒ r.executed_passes.length == 0 ∧ r.module.prog == m.prog, _ ⇒ true }
+      let t1 = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, m.prog))
+      let t2 = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, r.module.prog))
+      id_ok ∧ ref_canon_is_ok_exited(t1) ∧ t1 == t2
+    }
+  }
+}
+
+def ref_cpu_backend_refines(tgt : Target, lvl : OptLevel, seed : Nat) → Bool {
+  let m = ref_gen_core_prog(seed, seed mod 12)
+  let opts = { default_build_opts(tgt) with opt := lvl, trust := TrustMode.Mebro, standalone_exec := true }
+  match compile_module(m, opts) {
+    CompileResult.Err(_) ⇒ false
+    CompileResult.Ok(bs, _) ⇒ {
+      let t_src = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, m.prog))
+      let t_tgt = ref_mdl_trace_to_canon(mdl_run_target(tgt, bs, [], mdl_default_tape(), 50000))
+      ref_canon_is_ok_exited(t_src) ∧ t_src == t_tgt
+    }
+  }
+}
+
+def ref_x86_shard_refines(seed : Nat) → Bool {
+  let m = ref_ensure_multi_fn(ref_gen_core_prog(seed, seed mod 12), seed)
+  let nshards = 2 + (ev_splitmix64(seed, 101) mod 3)
+  let opts = { default_build_opts(Target.X86_64) with opt := OptLevel.O1, trust := TrustMode.Mebro, standalone_exec := true }
+  var objs : List[List[Nat]] = []
+  for k in 0..nshards {
+    match emit_x86_64_shard(m, ir_with_shard(opts, k, nshards), k, nshards) {
+      CompileResult.Err(_) ⇒ return false
+      CompileResult.Ok(bs, _) ⇒ { objs = objs ++ [bs] }
+    }
+  }
+  match elf64_merge_objs(objs) {
+    Result.Err(_) ⇒ false
+    Result.Ok(merged) ⇒ {
+      let t_src = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, m.prog))
+      let t_mg = ref_mdl_trace_to_canon(mdl_x86_64_run(merged, [], mdl_default_tape(), 50000))
+      ref_canon_is_ok_exited(t_src) ∧ t_src == t_mg
+    }
+  }
+}
+
+def ref_gpu_backend_refines(tgt : Target, seed : Nat) → Bool {
+  let (gmod, cprog, inputs) = ref_gen_gpu_prog(seed)
+  let opts = { default_build_opts(tgt) with opt := OptLevel.O1, trust := TrustMode.Mebro }
+  match compile_module(gmod, opts) {
+    CompileResult.Err(_) ⇒ false
+    CompileResult.Ok(bs, _) ⇒ {
+      let t_src = ref_mdl_trace_to_canon(ref_lemmyi_eval_core(64, 20000, cprog))
+      let t_tgt = ref_mdl_gpu_to_canon(mdl_run_target(tgt, bs, inputs, mdl_default_tape(), 20000))
+      ref_canon_is_ok_exited(t_src) ∧ t_src == t_tgt
+    }
+  }
+}
+
+def ref_lower_core_refines(seed : Nat) → Bool {
+  let (src, exp_rc) = ref_gen_surface_prog(seed)
+  match ref_lower_surface_core(src) {
+    none ⇒ false
+    some(m) ⇒ {
+      let t = ref_lemmyi_eval_core(64, 20000, m.prog)
+      t.status == MdlStatus.Exited(exp_rc mod 256)
+    }
+  }
+}
+
+demand ref_pass_preserves_lemmyi("const_fold", seed, seed mod 12)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454601)
+
+demand ref_pass_preserves_lemmyi("copy_prop", seed, seed mod 12)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454602)
+
+demand ref_pass_preserves_lemmyi("proof_range_align_exact", seed, if (seed mod 10) < 7 then 10 else seed mod 12)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454603)
+
+demand ref_pass_preserves_lemmyi("proof_alias_readonly", seed, if (seed mod 10) < 7 then 11 else seed mod 12)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454604)
+
+demand ref_pass_preserves_lemmyi("dce", seed, seed mod 12)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454605)
+
+demand ref_opt_level_preserves_lemmyi(OptLevel.O0, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454606)
+
+demand ref_opt_level_preserves_lemmyi(OptLevel.O1, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454607)
+
+demand ref_opt_level_preserves_lemmyi(OptLevel.O2, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 1024, seed := 0x52454608)
+
+demand ref_cpu_backend_refines(Target.X86_64, OptLevel.O0, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x52454609)
+
+demand ref_cpu_backend_refines(Target.X86_64, OptLevel.O1, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x5245460A)
+
+demand ref_cpu_backend_refines(Target.X86_64, OptLevel.O2, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x5245460B)
+
+demand ref_x86_shard_refines(seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x5245460C)
+
+demand ref_cpu_backend_refines(Target.Aarch64, OptLevel.O1, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x5245460D)
+
+demand ref_gpu_backend_refines(Target.SpirV, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x5245460E)
+
+demand ref_gpu_backend_refines(Target.Wgsl, seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 512, seed := 0x5245460F)
+
+demand ref_lower_core_refines(seed)
+  ∀ (seed : Nat)
+  needs 🎲(samples := 256, seed := 0x52454610)
