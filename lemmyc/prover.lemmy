@@ -20006,6 +20006,68 @@ def cic_elab_one_ind_decls(
   decls ++ [CicConstInfo.Recursor(ind_nm ++ ".rec", ["u"], rec_ty, ind_nm, np, 0, 1, ctors.length, rules, false, false)]
 }
 
+type PrvCachedType {
+  decls     : List[CicConstInfo]
+  need_bool : Bool
+  need_data : Bool
+  need_nat  : Bool
+  need_int  : Bool
+  need_list : Bool
+  need_bv   : Bool
+  opaque_ts : List[String]
+  dep_types : List[String]
+}
+
+def cic_elab_single_type_key(env : PrvEnv, key : String) → PrvCachedType {
+  var mst = cic_elab_init_ctx([])
+  var decls : List[CicConstInfo] = []
+  var deps : List[String] = []
+  if io_has_prefix(key, "E:") {
+    let en = prv_str_slice(key, 2, String.toBytes(key).length)
+    match Map.lookup(env.enums, en) {
+      some(vs) ⇒ {
+        let tps = match Map.lookup(env.enum_tparams, en) { some(xs) ⇒ xs, none ⇒ [] }
+        let ctors = vs.map(fun (v : PrvVariantInfo) ⇒ (v.name, v.field_tys))
+        decls = cic_elab_one_ind_decls(env, "lemmy.enum." ++ en, en, tps, ctors, mut mst)
+        for de in mst.used_enums {
+          if de ≠ en { deps = deps ++ ["E:" ++ de] }
+        }
+        for dr in mst.used_records {
+          deps = deps ++ ["R:" ++ dr]
+        }
+      }
+      none ⇒ ()
+    }
+  } else if io_has_prefix(key, "R:") {
+    let rn = prv_str_slice(key, 2, String.toBytes(key).length)
+    match Map.lookup(env.structs, rn) {
+      some(si) ⇒ {
+        let tps = match Map.lookup(env.struct_tparams, rn) { some(xs) ⇒ xs, none ⇒ [] }
+        let ftys = si.fields.map(fun (f : (String × AstTerm)) ⇒ f.2)
+        decls = cic_elab_one_ind_decls(env, "lemmy.rec." ++ rn, rn, tps, [("mk", ftys)], mut mst)
+        for de in mst.used_enums {
+          deps = deps ++ ["E:" ++ de]
+        }
+        for dr in mst.used_records {
+          if dr ≠ rn { deps = deps ++ ["R:" ++ dr] }
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  PrvCachedType {
+    decls     := decls,
+    need_bool := mst.need_bool,
+    need_data := mst.need_data,
+    need_nat  := mst.need_nat,
+    need_int  := mst.need_int,
+    need_list := mst.need_list,
+    need_bv   := mst.need_bv,
+    opaque_ts := mst.opaque_tys,
+    dep_types := deps
+  }
+}
+
 def cic_dfs_type_visit(
   env      : PrvEnv,
   key      : String,
@@ -20517,6 +20579,106 @@ def cic_dfs_def_visit(env : PrvEnv, nm : String, mut vis : Set[String], mut ord 
       }
     }
     none ⇒ ()
+  }
+}
+
+type PrvCachedDef {
+  decl         : Option[CicConstInfo]
+  val_opt      : Option[CicExpr]
+  failed       : Bool
+  need_bool    : Bool
+  need_data    : Bool
+  need_nat     : Bool
+  need_int     : Bool
+  need_list    : Bool
+  need_res     : Bool
+  need_bv      : Bool
+  used_enums   : List[String]
+  used_records : List[String]
+  opaque_tys   : List[String]
+}
+
+def cic_elab_single_def(env : PrvEnv, nm : String) → PrvCachedDef {
+  match Map.lookup(env.defs, nm) {
+    none ⇒ PrvCachedDef {
+      decl := none, val_opt := none, failed := false,
+      need_bool := false, need_data := false, need_nat := false,
+      need_int := false, need_list := false, need_res := false, need_bv := false,
+      used_enums := [], used_records := [], opaque_tys := []
+    }
+    some(di) ⇒ {
+      if di.is_opaque {
+        return PrvCachedDef {
+          decl := none, val_opt := none, failed := false,
+          need_bool := false, need_data := false, need_nat := false,
+          need_int := false, need_list := false, need_res := false, need_bv := false,
+          used_enums := [], used_records := [], opaque_tys := []
+        }
+      }
+      var dst = cic_elab_init_ctx(di.params)
+      let bv_vars_d = cic_collect_bv_used_vars(di.body, Set.empty[String], 16)
+      var pinfo : List[(String × Nat × CicValSort × CicExpr)] = []
+      for p in di.params {
+        let ps = cic_classify_ast_ty_env(env, p.2, bv_vars_d, p.1)
+        let fid = cic_elab_add_var(mut dst, p.1, p.1, ps, p.2)
+        pinfo = pinfo ++ [(p.1, fid, ps, cic_sort_to_ty(ps))]
+      }
+      let rsort = cic_classify_ast_ty_env(env, di.ret_ty, Set.empty[String], "")
+      cic_elab_mark_sort(mut dst, rsort)
+      let is_rec = cic_term_mentions_name(di.body, nm, 64)
+      let ebody_opt : Option[CicExpr] =
+        if is_rec then {
+          cic_try_elab_rec_def(env, di, mut dst, pinfo, rsort)
+        } else if rsort == CicValSort.SProp then {
+          some(cic_elab_prop(mut dst, env, di.body, 32))
+        } else {
+          let (eb, sb) = cic_elab_val(mut dst, env, di.body, rsort, 32)
+          some(cic_coerce_sort(mut dst, eb, sb, rsort))
+        }
+      match ebody_opt {
+        none ⇒ PrvCachedDef {
+          decl := none, val_opt := none, failed := true,
+          need_bool := false, need_data := false, need_nat := false,
+          need_int := false, need_list := false, need_res := false, need_bv := false,
+          used_enums := [], used_records := [], opaque_tys := []
+        }
+        some(ebody_final) ⇒ {
+          var def_ty = cic_sort_to_ty(rsort)
+          var def_val = ebody_final
+          for i in 0 .. pinfo.length {
+            let ri = (pinfo.length - 1) - i
+            let (pnm, pfv, _, pty) = pinfo[ri]
+            def_ty = cic_forall(pnm, pfv, pty, def_ty)
+            def_val = cic_lam(pnm, pfv, pty, def_val)
+          }
+          var seen_sc = Set.empty[String]
+          var out_sc : List[String] = []
+          var has_fv_d = false
+          prv_scan_expr_consts_and_fv(def_val, mut seen_sc, mut out_sc, mut has_fv_d, 4096)
+          if ¬has_fv_d {
+            prv_scan_expr_consts_and_fv(def_ty, mut seen_sc, mut out_sc, mut has_fv_d, 4096)
+          }
+          let full_nm = "lemmy.def." ++ nm
+          if dst.binders.length ≠ pinfo.length ∨ has_fv_d ∨ (full_nm ∈ seen_sc) {
+            PrvCachedDef {
+              decl := none, val_opt := none, failed := true,
+              need_bool := false, need_data := false, need_nat := false,
+              need_int := false, need_list := false, need_res := false, need_bv := false,
+              used_enums := [], used_records := [], opaque_tys := []
+            }
+          } else {
+            let d = CicConstInfo.Definition(full_nm, [], def_ty, def_val, CicReducibility.Regular, 3)
+            PrvCachedDef {
+              decl := some(d), val_opt := some(def_val), failed := false,
+              need_bool := dst.need_bool, need_data := dst.need_data, need_nat := dst.need_nat,
+              need_int := dst.need_int, need_list := dst.need_list, need_res := dst.need_res,
+              need_bv := dst.need_bv, used_enums := dst.used_enums,
+              used_records := dst.used_records, opaque_tys := dst.opaque_tys
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -28240,6 +28402,13 @@ def cic_inst_forall_with_args(
 }
 
 ; Environment-aware wrapper around `cic_synth_proof` adding δ/ι/β/ζ normalization & disjoint constructor `noConfusion`!
+def cic_hyp_is_cached_thm(h : CicHypEntry) → Bool {
+  match h.pf {
+    CicExpr.Const(cn, _) ⇒ io_has_prefix(cn, "lemmy.obl.")
+    _ ⇒ false
+  }
+}
+
 def cic_synth_proof_env(
   env       : PrvEnv,
   dmap      : Map[String, CicExpr],
@@ -28251,27 +28420,53 @@ def cic_synth_proof_env(
   next_fv   : Nat,
   depth     : Nat
 ) → Option[CicExpr] {
-  let empty = Set.empty[String]
-  ; 1. Ex falso via disjoint constructors in hyps (modulo normalization!)
-  for h in hyps {
-    let hw = cic_norm_full(env, dmap, empty, h.cic_ty, 128)
-    match hw {
-      CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ety), ea), eb) ⇒ {
-        let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
-        match cic_prove_eq_ctor_false(env, lvl, ety, ea, eb, h.pf) {
-          some(f_pf) ⇒ return some(if goal == cic_false_c() then f_pf else cic_apps(CicExpr.Const("False.rec", [cic_l0()]), [goal, f_pf]))
-          none ⇒ ()
-        }
+  ; 1. Fast reflexivity check
+  match goal {
+    CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs) ⇒ {
+      if lhs == rhs {
+        return some(cic_mk_refl(if lvls.length > 0 then lvls[0] else cic_l1(), ty, lhs))
       }
-      _ ⇒ ()
     }
+    _ ⇒ ()
   }
-  ; 2. Direct `cic_synth_proof`
+  ; 2. Direct `cic_synth_proof` (avoid normalizing hypotheses or defs on the fast path!)
   match cic_synth_proof(hyps, nat_fvs, bool_fvs, witnesses, goal, next_fv, depth) {
     some(p) ⇒ return some(p)
     none ⇒ ()
   }
-  ; 3. Normalize `goal` (and `hyps`) and retry!
+  let empty = Set.empty[String]
+  ; 3. Ex falso via disjoint constructors in local non-theorem hypotheses
+  for h in hyps {
+    if ¬cic_hyp_is_cached_thm(h) {
+      let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
+      if ¬skip_fa {
+        match h.cic_ty {
+          CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ety), ea), eb) ⇒ {
+            let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
+            match cic_prove_eq_ctor_false(env, lvl, ety, ea, eb, h.pf) {
+              some(f_pf) ⇒ return some(if goal == cic_false_c() then f_pf else cic_apps(CicExpr.Const("False.rec", [cic_l0()]), [goal, f_pf]))
+              none ⇒ ()
+            }
+          }
+          _ ⇒ ()
+        }
+        let hw = cic_norm_full(env, dmap, empty, h.cic_ty, 128)
+        if hw ≠ h.cic_ty {
+          match hw {
+            CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ety), ea), eb) ⇒ {
+              let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
+              match cic_prove_eq_ctor_false(env, lvl, ety, ea, eb, h.pf) {
+                some(f_pf) ⇒ return some(if goal == cic_false_c() then f_pf else cic_apps(CicExpr.Const("False.rec", [cic_l0()]), [goal, f_pf]))
+                none ⇒ ()
+              }
+            }
+            _ ⇒ ()
+          }
+        }
+      }
+    }
+  }
+  ; 4. Normalize `goal` and retry (skip normalizing `lemmy.obl.*` / `ForallE` theorem statements!)
   let ng = cic_norm_full(env, dmap, empty, goal, 256)
   match ng {
     CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs) ⇒ {
@@ -28292,9 +28487,14 @@ def cic_synth_proof_env(
   }
   var nhyps : List[CicHypEntry] = hyps
   for h in hyps {
-    let nh = cic_norm_full(env, dmap, empty, h.cic_ty, 128)
-    if nh ≠ h.cic_ty {
-      nhyps = cic_add_hyp_expand(nhyps, nh, h.pf, 3)
+    if ¬cic_hyp_is_cached_thm(h) {
+      let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
+      if ¬skip_fa {
+        let nh = cic_norm_full(env, dmap, empty, h.cic_ty, 128)
+        if nh ≠ h.cic_ty {
+          nhyps = cic_add_hyp_expand(nhyps, nh, h.pf, 3)
+        }
+      }
     }
   }
   for h in nhyps {
@@ -29339,22 +29539,30 @@ def cic_compile_tactics(
       ; Also include `ih`, `ih0`, `ih1` from `named_hyps` if not already listed
       var cur_g = goal
       var wraps : List[(CicLevel × CicExpr × CicExpr × CicExpr × CicExpr × CicExpr)] = []
+      var simp_changed = true
       for _ in 0 .. 4 {
-        let ug = cic_norm_full(env, dmap, if unf_set == empty then empty else unf_set, cur_g, 192)
-        if ug ≠ cur_g { cur_g = ug }
-        for lt in rw_terms {
-          match cic_resolve_rw_rule(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, thm_cache, lt, cur_g, next_fv + 100 + wraps.length * 4) {
-            some((lvl, ty_e, ea, eb, epf, is_rev)) ⇒ {
-              let (src_e, dst_e, h_dir) = if is_rev then (eb, ea, cic_mk_symm(lvl, ty_e, ea, eb, epf)) else (ea, eb, epf)
-              let ng = cic_subst_subexpr(cur_g, src_e, dst_e, 64)
-              if ng ≠ cur_g {
-                let zid = next_fv + wraps.length
-                let mot = cic_lam("_s", zid, ty_e, cic_subst_subexpr(cur_g, src_e, CicExpr.FVar(zid), 64))
-                wraps = wraps ++ [(lvl, ty_e, mot, dst_e, src_e, cic_mk_symm(lvl, ty_e, src_e, dst_e, h_dir))]
-                cur_g = ng
+        if simp_changed {
+          simp_changed = false
+          let ug = cic_norm_full(env, dmap, if unf_set == empty then empty else unf_set, cur_g, 192)
+          if ug ≠ cur_g {
+            cur_g = ug
+            simp_changed = true
+          }
+          for lt in rw_terms {
+            match cic_resolve_rw_rule(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, thm_cache, lt, cur_g, next_fv + 100 + wraps.length * 4) {
+              some((lvl, ty_e, ea, eb, epf, is_rev)) ⇒ {
+                let (src_e, dst_e, h_dir) = if is_rev then (eb, ea, cic_mk_symm(lvl, ty_e, ea, eb, epf)) else (ea, eb, epf)
+                let ng = cic_subst_subexpr(cur_g, src_e, dst_e, 64)
+                if ng ≠ cur_g {
+                  let zid = next_fv + wraps.length
+                  let mot = cic_lam("_s", zid, ty_e, cic_subst_subexpr(cur_g, src_e, CicExpr.FVar(zid), 64))
+                  wraps = wraps ++ [(lvl, ty_e, mot, dst_e, src_e, cic_mk_symm(lvl, ty_e, src_e, dst_e, h_dir))]
+                  cur_g = ng
+                  simp_changed = true
+                }
               }
+              none ⇒ ()
             }
-            none ⇒ ()
           }
         }
       }
@@ -30171,22 +30379,325 @@ def prv_encode_cic_fast(proof : CicProof) → List[Nat] {
   })
 }
 
-; Lazy per-verification cache of CIC prelude modules (avoids rebuilding huge AST lists per obligation!)
+; Single-pass collector of unique constant names and free-variable presence in `CicExpr` (`lemmy0d`-safe)
+def prv_scan_expr_consts_and_fv(
+  e           : CicExpr,
+  mut seen    : Set[String],
+  mut out     : List[String],
+  mut has_fv  : Bool,
+  fuel        : Nat
+) → Unit {
+  if fuel == 0 {
+    has_fv = true
+    return ()
+  }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.FVar(_) ⇒ { has_fv = true }
+    CicExpr.Const(nm, _) ⇒ {
+      if ¬(nm ∈ seen) {
+        seen = Set.insert(seen, nm)
+        out = out ++ [nm]
+      }
+    }
+    CicExpr.App(a, b) ⇒ {
+      prv_scan_expr_consts_and_fv(a, mut seen, mut out, mut has_fv, f1)
+      prv_scan_expr_consts_and_fv(b, mut seen, mut out, mut has_fv, f1)
+    }
+    CicExpr.Lam(_, ty, body, _) ⇒ {
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut has_fv, f1)
+      prv_scan_expr_consts_and_fv(body, mut seen, mut out, mut has_fv, f1)
+    }
+    CicExpr.ForallE(_, ty, body, _) ⇒ {
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut has_fv, f1)
+      prv_scan_expr_consts_and_fv(body, mut seen, mut out, mut has_fv, f1)
+    }
+    CicExpr.LetE(_, ty, val, body) ⇒ {
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut has_fv, f1)
+      prv_scan_expr_consts_and_fv(val, mut seen, mut out, mut has_fv, f1)
+      prv_scan_expr_consts_and_fv(body, mut seen, mut out, mut has_fv, f1)
+    }
+    CicExpr.Proj(_, _, s_e) ⇒ prv_scan_expr_consts_and_fv(s_e, mut seen, mut out, mut has_fv, f1)
+    _ ⇒ ()
+  }
+}
+
+; Direct constant dependencies of a single `CicConstInfo` (includes all `ctors` for `Inductive`)
+def prv_decl_deps_list(d : CicConstInfo) → List[String] {
+  var seen = Set.empty[String]
+  var out : List[String] = []
+  var dummy_fv = false
+  match d {
+    CicConstInfo.Axiom(_, _, ty, _) ⇒
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+    CicConstInfo.Definition(_, _, ty, val, _, _) ⇒ {
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+      prv_scan_expr_consts_and_fv(val, mut seen, mut out, mut dummy_fv, 4096)
+    }
+    CicConstInfo.Theorem(_, _, ty, val) ⇒ {
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+      prv_scan_expr_consts_and_fv(val, mut seen, mut out, mut dummy_fv, 4096)
+    }
+    CicConstInfo.Inductive(_, _, ty, _, _, ctors, _, _) ⇒ {
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+      for c in ctors {
+        if ¬(c ∈ seen) {
+          seen = Set.insert(seen, c)
+          out = out ++ [c]
+        }
+      }
+    }
+    CicConstInfo.Constructor(_, _, ty, ind, _, _, _) ⇒ {
+      seen = Set.insert(seen, ind)
+      out = out ++ [ind]
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+    }
+    CicConstInfo.Recursor(_, _, ty, ind, _, _, _, _, rules, _, _) ⇒ {
+      seen = Set.insert(seen, ind)
+      out = out ++ [ind]
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+      for r in rules {
+        if ¬(r.ctor_name ∈ seen) {
+          seen = Set.insert(seen, r.ctor_name)
+          out = out ++ [r.ctor_name]
+        }
+        prv_scan_expr_consts_and_fv(r.rhs, mut seen, mut out, mut dummy_fv, 4096)
+      }
+    }
+    CicConstInfo.QuotInfo(_, _, ty, _) ⇒
+      prv_scan_expr_consts_and_fv(ty, mut seen, mut out, mut dummy_fv, 4096)
+  }
+  out
+}
+
+; Per-declaration deduplicated mini-DAG so cached prelude/def/type/theorem declarations
+; are interned from `CicExpr` into `EvDagExpr` at most once across all obligations!
+type PrvCachedMiniDag {
+  strings : List[String]
+  levels  : List[EvDagLevel]
+  exprs   : List[EvDagExpr]
+  decl    : EvDagDecl
+  deps    : List[String]
+}
+
+def prv_intern_one_cic_decl(mut b : EvDagBuilder, d : CicConstInfo) → EvDagDecl {
+  match d {
+    CicConstInfo.Axiom(n, lp, ty, iu) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      EvDagDecl.DagAxiom(nid, lpids, tid, iu)
+    }
+    CicConstInfo.Definition(n, lp, ty, val, red, h) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      let vid = ev_intern_expr(mut b, val)
+      EvDagDecl.DagDef(nid, lpids, tid, vid, ev_red_to_u8(red), h)
+    }
+    CicConstInfo.Theorem(n, lp, ty, val) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      let vid = ev_intern_expr(mut b, val)
+      EvDagDecl.DagThm(nid, lpids, tid, vid)
+    }
+    CicConstInfo.Inductive(n, lp, ty, np, ni, ctors, irec, iu) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      let cids = ev_intern_strs(mut b, ctors)
+      EvDagDecl.DagInduct(nid, lpids, tid, np, ni, cids, irec, iu)
+    }
+    CicConstInfo.Constructor(n, lp, ty, ind, cidx, np, nf) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      let iid = ev_intern_str(mut b, ind)
+      EvDagDecl.DagCtor(nid, lpids, tid, iid, cidx, np, nf)
+    }
+    CicConstInfo.Recursor(n, lp, ty, ind, np, ni, nm, nmin, rules, kf, iu) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      let iid = ev_intern_str(mut b, ind)
+      var drules : List[EvDagRecRule] = []
+      for r in rules {
+        let cid = ev_intern_str(mut b, r.ctor_name)
+        let rid = ev_intern_expr(mut b, r.rhs)
+        drules = drules ++ [EvDagRecRule { ctor_str := cid, num_fields := r.num_fields, rhs_id := rid }]
+      }
+      EvDagDecl.DagRec(nid, lpids, tid, iid, np, ni, nm, nmin, kf, iu, drules)
+    }
+    CicConstInfo.QuotInfo(n, lp, ty, qk) ⇒ {
+      let nid = ev_intern_str(mut b, n)
+      let lpids = ev_intern_strs(mut b, lp)
+      let tid = ev_intern_expr(mut b, ty)
+      EvDagDecl.DagQuot(nid, lpids, tid, ev_quot_to_u8(qk))
+    }
+  }
+}
+
+def prv_build_mini_dag(d : CicConstInfo) → PrvCachedMiniDag {
+  var mb = ev_builder_empty()
+  let dd = prv_intern_one_cic_decl(mut mb, d)
+  var seen = Set.empty[String]
+  var deps : List[String] = []
+  for de in mb.exprs {
+    match de {
+      EvDagExpr.DagConst(sid, _) ⇒ {
+        let cn = mb.strings[sid]
+        if ¬(cn ∈ seen) {
+          seen = Set.insert(seen, cn)
+          deps = deps ++ [cn]
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  match d {
+    CicConstInfo.Inductive(_, _, _, _, _, ctors, _, _) ⇒ {
+      for c in ctors {
+        if ¬(c ∈ seen) {
+          seen = Set.insert(seen, c)
+          deps = deps ++ [c]
+        }
+      }
+    }
+    CicConstInfo.Constructor(_, _, _, ind, _, _, _) ⇒ {
+      if ¬(ind ∈ seen) {
+        seen = Set.insert(seen, ind)
+        deps = deps ++ [ind]
+      }
+    }
+    CicConstInfo.Recursor(_, _, _, ind, _, _, _, _, rules, _, _) ⇒ {
+      if ¬(ind ∈ seen) {
+        seen = Set.insert(seen, ind)
+        deps = deps ++ [ind]
+      }
+      for r in rules {
+        if ¬(r.ctor_name ∈ seen) {
+          seen = Set.insert(seen, r.ctor_name)
+          deps = deps ++ [r.ctor_name]
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+  PrvCachedMiniDag {
+    strings := mb.strings,
+    levels  := mb.levels,
+    exprs   := mb.exprs,
+    decl    := dd,
+    deps    := deps
+  }
+}
+
+def prv_remap_ids(ids : List[Nat], tbl : List[Nat]) → List[Nat] {
+  var out : List[Nat] = []
+  for i in ids { out = out ++ [tbl[i]] }
+  out
+}
+
+def prv_merge_mini_dag(mut b : EvDagBuilder, mini : PrvCachedMiniDag) → EvDagDecl {
+  var smap : List[Nat] = []
+  for s in mini.strings {
+    smap = smap ++ [ev_intern_str(mut b, s)]
+  }
+  var lmap : List[Nat] = []
+  for l in mini.levels {
+    let nl = match l {
+      EvDagLevel.DagZero      ⇒ EvDagLevel.DagZero
+      EvDagLevel.DagSucc(a)   ⇒ EvDagLevel.DagSucc(lmap[a])
+      EvDagLevel.DagMax(x, y) ⇒ EvDagLevel.DagMax(lmap[x], lmap[y])
+      EvDagLevel.DagIMax(x, y) ⇒ EvDagLevel.DagIMax(lmap[x], lmap[y])
+      EvDagLevel.DagParam(ns) ⇒ EvDagLevel.DagParam(smap[ns])
+    }
+    lmap = lmap ++ [ev_intern_dag_level(mut b, nl)]
+  }
+  var emap : List[Nat] = []
+  for e in mini.exprs {
+    let ne = match e {
+      EvDagExpr.DagBVar(idx)              ⇒ EvDagExpr.DagBVar(idx)
+      EvDagExpr.DagFVar(id)               ⇒ EvDagExpr.DagFVar(id)
+      EvDagExpr.DagSort(li)               ⇒ EvDagExpr.DagSort(lmap[li])
+      EvDagExpr.DagConst(ns, ls)          ⇒ EvDagExpr.DagConst(smap[ns], prv_remap_ids(ls, lmap))
+      EvDagExpr.DagApp(fi, ai)            ⇒ EvDagExpr.DagApp(emap[fi], emap[ai])
+      EvDagExpr.DagLam(ns, bi, ti, bd)    ⇒ EvDagExpr.DagLam(smap[ns], bi, emap[ti], emap[bd])
+      EvDagExpr.DagForallE(ns, bi, ti, bd) ⇒ EvDagExpr.DagForallE(smap[ns], bi, emap[ti], emap[bd])
+      EvDagExpr.DagLetE(ns, ti, vi, bd)   ⇒ EvDagExpr.DagLetE(smap[ns], emap[ti], emap[vi], emap[bd])
+      EvDagExpr.DagLitNat(bs)             ⇒ EvDagExpr.DagLitNat(bs)
+      EvDagExpr.DagLitStr(si)             ⇒ EvDagExpr.DagLitStr(smap[si])
+      EvDagExpr.DagProj(ts, idx, si)      ⇒ EvDagExpr.DagProj(smap[ts], idx, emap[si])
+    }
+    emap = emap ++ [ev_intern_dag_expr(mut b, ne)]
+  }
+  match mini.decl {
+    EvDagDecl.DagAxiom(ns, lps, ti, iu) ⇒
+      EvDagDecl.DagAxiom(smap[ns], prv_remap_ids(lps, smap), emap[ti], iu)
+    EvDagDecl.DagDef(ns, lps, ti, vi, red, h) ⇒
+      EvDagDecl.DagDef(smap[ns], prv_remap_ids(lps, smap), emap[ti], emap[vi], red, h)
+    EvDagDecl.DagThm(ns, lps, ti, vi) ⇒
+      EvDagDecl.DagThm(smap[ns], prv_remap_ids(lps, smap), emap[ti], emap[vi])
+    EvDagDecl.DagInduct(ns, lps, ti, np, ni, cs, irec, iu) ⇒
+      EvDagDecl.DagInduct(smap[ns], prv_remap_ids(lps, smap), emap[ti], np, ni, prv_remap_ids(cs, smap), irec, iu)
+    EvDagDecl.DagCtor(ns, lps, ti, ins, cidx, np, nf) ⇒
+      EvDagDecl.DagCtor(smap[ns], prv_remap_ids(lps, smap), emap[ti], smap[ins], cidx, np, nf)
+    EvDagDecl.DagRec(ns, lps, ti, ins, np, ni, nm, nmin, kf, iu, rs) ⇒ {
+      var nrs : List[EvDagRecRule] = []
+      for r in rs {
+        nrs = nrs ++ [EvDagRecRule { ctor_str := smap[r.ctor_str], num_fields := r.num_fields, rhs_id := emap[r.rhs_id] }]
+      }
+      EvDagDecl.DagRec(smap[ns], prv_remap_ids(lps, smap), emap[ti], smap[ins], np, ni, nm, nmin, kf, iu, nrs)
+    }
+    EvDagDecl.DagQuot(ns, lps, ti, qk) ⇒
+      EvDagDecl.DagQuot(smap[ns], prv_remap_ids(lps, smap), emap[ti], qk)
+  }
+}
+
+; Lazy per-verification cache of CIC prelude modules, elaborated user defs/types,
+; direct dependency adjacency lists, and deduplicated per-declaration mini-DAGs!
 type PrvPreludeCache {
-  core : Option[List[CicConstInfo]]
-  bool : Option[List[CicConstInfo]]
-  data : Option[List[CicConstInfo]]
-  nat  : Option[List[CicConstInfo]]
-  int  : Option[List[CicConstInfo]]
-  list : Option[List[CicConstInfo]]
-  bv   : Option[List[CicConstInfo]]
-  res  : Option[List[CicConstInfo]]
+  core        : Option[List[CicConstInfo]]
+  bool        : Option[List[CicConstInfo]]
+  data        : Option[List[CicConstInfo]]
+  nat         : Option[List[CicConstInfo]]
+  int         : Option[List[CicConstInfo]]
+  list        : Option[List[CicConstInfo]]
+  bv          : Option[List[CicConstInfo]]
+  res         : Option[List[CicConstInfo]]
+  def_cache   : Map[String, PrvCachedDef]
+  def_callees : Map[String, List[String]]
+  def_map     : Map[String, CicExpr]
+  type_cache  : Map[String, PrvCachedType]
+  decl_map    : Map[String, CicConstInfo]
+  decl_deps   : Map[String, List[String]]
+  mini_cache  : Map[String, PrvCachedMiniDag]
 }
 
 def prv_prelude_cache_empty() → PrvPreludeCache {
   PrvPreludeCache {
-    core := none, bool := none, data := none, nat := none,
-    int := none, list := none, bv := none, res := none
+    core        := none,
+    bool        := none,
+    data        := none,
+    nat         := none,
+    int         := none,
+    list        := none,
+    bv          := none,
+    res         := none,
+    def_cache   := Map.empty[String, PrvCachedDef],
+    def_callees := Map.empty[String, List[String]],
+    def_map     := Map.empty[String, CicExpr],
+    type_cache  := Map.empty[String, PrvCachedType],
+    decl_map    := Map.empty[String, CicConstInfo],
+    decl_deps   := Map.empty[String, List[String]],
+    mini_cache  := Map.empty[String, PrvCachedMiniDag]
+  }
+}
+
+def prv_pcache_register_decls(mut pc : PrvPreludeCache, xs : List[CicConstInfo]) → Unit {
+  for d in xs {
+    pc.decl_map = Map.insert(pc.decl_map, ev_const_name(d), d)
   }
 }
 
@@ -30196,6 +30707,7 @@ def prv_pcache_core(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_core()
       pc.core = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30206,6 +30718,7 @@ def prv_pcache_bool(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_bool()
       pc.bool = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30216,6 +30729,7 @@ def prv_pcache_data(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_data()
       pc.data = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30226,6 +30740,7 @@ def prv_pcache_nat(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_nat()
       pc.nat = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30236,6 +30751,7 @@ def prv_pcache_int(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_int()
       pc.int = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30246,6 +30762,7 @@ def prv_pcache_list(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_list()
       pc.list = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30256,6 +30773,7 @@ def prv_pcache_bv(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_bv()
       pc.bv = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
@@ -30266,9 +30784,299 @@ def prv_pcache_res(mut pc : PrvPreludeCache) → List[CicConstInfo] {
     none ⇒ {
       let xs = cic_prelude_res()
       pc.res = some(xs)
+      prv_pcache_register_decls(mut pc, xs)
       xs
     }
   }
+}
+
+def prv_pcache_get_def(env : PrvEnv, nm : String, mut pc : PrvPreludeCache) → PrvCachedDef {
+  match Map.lookup(pc.def_cache, nm) {
+    some(cd) ⇒ cd
+    none ⇒ {
+      let cd = cic_elab_single_def(env, nm)
+      pc.def_cache = Map.insert(pc.def_cache, nm, cd)
+      match cd.decl {
+        some(d) ⇒ { pc.decl_map = Map.insert(pc.decl_map, ev_const_name(d), d) }
+        none ⇒ ()
+      }
+      match cd.val_opt {
+        some(v) ⇒ { pc.def_map = Map.insert(pc.def_map, "lemmy.def." ++ nm, v) }
+        none ⇒ ()
+      }
+      cd
+    }
+  }
+}
+
+def prv_pcache_dfs_def_visit(
+  env      : PrvEnv,
+  nm       : String,
+  mut vis  : Set[String],
+  mut ord  : List[String],
+  mut pc   : PrvPreludeCache,
+  fuel     : Nat
+) → Unit {
+  if fuel == 0 ∨ (nm ∈ vis) { return () }
+  vis = Set.insert(vis, nm)
+  let callees = match Map.lookup(pc.def_callees, nm) {
+    some(cs) ⇒ cs
+    none ⇒ {
+      let cs = match Map.lookup(env.defs, nm) {
+        some(di) ⇒ if di.is_opaque then [] else cic_collect_def_callees(env, di.body, [], 64)
+        none ⇒ []
+      }
+      pc.def_callees = Map.insert(pc.def_callees, nm, cs)
+      cs
+    }
+  }
+  for c in callees {
+    if c ≠ nm { prv_pcache_dfs_def_visit(env, c, mut vis, mut ord, mut pc, fuel - 1) }
+  }
+  match Map.lookup(env.defs, nm) {
+    some(di) ⇒ if ¬di.is_opaque { ord = ord ++ [nm] }
+    none ⇒ ()
+  }
+}
+
+def prv_elab_user_defs_cached(
+  env    : PrvEnv,
+  names  : List[String],
+  mut pc : PrvPreludeCache
+) → CicElabDefsOut {
+  var vis = Set.empty[String]
+  var ord : List[String] = []
+  for nm in names {
+    prv_pcache_dfs_def_visit(env, nm, mut vis, mut ord, mut pc, 256)
+  }
+  var decls : List[CicConstInfo] = []
+  var nb = false
+  var nd = false
+  var nn = false
+  var ni = false
+  var nl = false
+  var nr = false
+  var nbv = false
+  var seen_e = Set.empty[String]
+  var ues : List[String] = []
+  var seen_r = Set.empty[String]
+  var urs : List[String] = []
+  var seen_o = Set.empty[String]
+  var oqs : List[String] = []
+  var failed : List[String] = []
+  for nm in ord {
+    let cd = prv_pcache_get_def(env, nm, mut pc)
+    if cd.failed {
+      failed = failed ++ [nm]
+    } else {
+      match cd.decl {
+        some(d) ⇒ {
+          decls = decls ++ [d]
+          if cd.need_bool { nb = true }
+          if cd.need_data { nd = true }
+          if cd.need_nat { nn = true }
+          if cd.need_int { ni = true }
+          if cd.need_list { nl = true }
+          if cd.need_res { nr = true }
+          if cd.need_bv { nbv = true }
+          for e in cd.used_enums {
+            if ¬(e ∈ seen_e) {
+              seen_e = Set.insert(seen_e, e)
+              ues = ues ++ [e]
+            }
+          }
+          for r in cd.used_records {
+            if ¬(r ∈ seen_r) {
+              seen_r = Set.insert(seen_r, r)
+              urs = urs ++ [r]
+            }
+          }
+          for o in cd.opaque_tys {
+            if ¬(o ∈ seen_o) {
+              seen_o = Set.insert(seen_o, o)
+              oqs = oqs ++ [o]
+            }
+          }
+        }
+        none ⇒ ()
+      }
+    }
+  }
+  CicElabDefsOut {
+    decls        := decls,
+    need_bool    := nb,
+    need_data    := nd,
+    need_nat     := nn,
+    need_int     := ni,
+    need_list    := nl,
+    need_res     := nr,
+    need_bv      := nbv,
+    used_enums   := ues,
+    used_records := urs,
+    opaque_tys   := oqs,
+    failed_defs  := failed
+  }
+}
+
+def prv_pcache_get_type(env : PrvEnv, key : String, mut pc : PrvPreludeCache) → PrvCachedType {
+  match Map.lookup(pc.type_cache, key) {
+    some(ct) ⇒ ct
+    none ⇒ {
+      let ct = cic_elab_single_type_key(env, key)
+      pc.type_cache = Map.insert(pc.type_cache, key, ct)
+      prv_pcache_register_decls(mut pc, ct.decls)
+      ct
+    }
+  }
+}
+
+def prv_pcache_dfs_type_visit(
+  env     : PrvEnv,
+  key     : String,
+  mut vis : Set[String],
+  mut ord : List[String],
+  mut pc  : PrvPreludeCache,
+  fuel    : Nat
+) → Unit {
+  if fuel == 0 ∨ (key ∈ vis) { return () }
+  vis = Set.insert(vis, key)
+  let ct = prv_pcache_get_type(env, key, mut pc)
+  for dt in ct.dep_types {
+    prv_pcache_dfs_type_visit(env, dt, mut vis, mut ord, mut pc, fuel - 1)
+  }
+  ord = ord ++ [key]
+}
+
+def prv_elab_enums_and_records_cached(
+  env        : PrvEnv,
+  enum_names : List[String],
+  rec_names  : List[String],
+  mut pc     : PrvPreludeCache
+) → CicElabTypesOut {
+  var vis = Set.empty[String]
+  var ord : List[String] = []
+  for en in enum_names { prv_pcache_dfs_type_visit(env, "E:" ++ en, mut vis, mut ord, mut pc, 256) }
+  for rn in rec_names { prv_pcache_dfs_type_visit(env, "R:" ++ rn, mut vis, mut ord, mut pc, 256) }
+  var decls : List[CicConstInfo] = []
+  var nb = false
+  var nd = false
+  var nn = false
+  var ni = false
+  var nl = false
+  var nbv = false
+  var seen_o = Set.empty[String]
+  var oqs : List[String] = []
+  for key in ord {
+    let ct = prv_pcache_get_type(env, key, mut pc)
+    for d in ct.decls { decls = decls ++ [d] }
+    if ct.need_bool { nb = true }
+    if ct.need_data { nd = true }
+    if ct.need_nat { nn = true }
+    if ct.need_int { ni = true }
+    if ct.need_list { nl = true }
+    if ct.need_bv { nbv = true }
+    for o in ct.opaque_ts {
+      if ¬(o ∈ seen_o) {
+        seen_o = Set.insert(seen_o, o)
+        oqs = oqs ++ [o]
+      }
+    }
+  }
+  CicElabTypesOut {
+    decls     := decls,
+    need_bool := nb,
+    need_data := nd,
+    need_nat  := nn,
+    need_int  := ni,
+    need_list := nl,
+    need_bv   := nbv,
+    opaque_ts := oqs
+  }
+}
+
+; O(|needed|) BFS tree-shaker over lazily-cached `pc.decl_deps` (no prelude concat, no 64-pass scan!)
+def prv_pcache_get_decl_deps(
+  nm        : String,
+  extra_map : Map[String, CicConstInfo],
+  mut pc    : PrvPreludeCache
+) → List[String] {
+  match Map.lookup(pc.decl_deps, nm) {
+    some(ds) ⇒ ds
+    none ⇒ {
+      let d_opt = match Map.lookup(pc.decl_map, nm) {
+        some(d) ⇒ some(d)
+        none ⇒ Map.lookup(extra_map, nm)
+      }
+      let ds = match d_opt {
+        some(d) ⇒ prv_decl_deps_list(d)
+        none ⇒ []
+      }
+      pc.decl_deps = Map.insert(pc.decl_deps, nm, ds)
+      ds
+    }
+  }
+}
+
+def prv_append_needed(xs : List[CicConstInfo], needed : Set[String], mut out : List[CicConstInfo]) → Unit {
+  for d in xs {
+    if ev_const_name(d) ∈ needed {
+      out = out ++ [d]
+    }
+  }
+}
+
+def prv_encode_cic_cached(
+  proof          : CicProof,
+  expected_hash  : List[Nat],
+  cache_target   : Bool,
+  mut pc         : PrvPreludeCache
+) → List[Nat] {
+  var b : EvDagBuilder = ev_builder_empty()
+  let sid = ev_intern_expr(mut b, proof.stmt_expr)
+  var ddecls : List[EvDagDecl] = []
+  var target_lparams : List[String] = []
+  for d in proof.decls {
+    let nm = ev_const_name(d)
+    let is_tgt = nm == proof.target_decl
+    if is_tgt { target_lparams = ev_const_lparams(d) }
+    let dd = match Map.lookup(pc.mini_cache, nm) {
+      some(mini) ⇒ prv_merge_mini_dag(mut b, mini)
+      none ⇒ {
+        if (¬is_tgt) ∨ cache_target {
+          let mini = prv_build_mini_dag(d)
+          pc.mini_cache = Map.insert(pc.mini_cache, nm, mini)
+          if ¬Map.contains(pc.decl_deps, nm) {
+            pc.decl_deps = Map.insert(pc.decl_deps, nm, mini.deps)
+          }
+          prv_merge_mini_dag(mut b, mini)
+        } else {
+          prv_intern_one_cic_decl(mut b, d)
+        }
+      }
+    }
+    ddecls = ddecls ++ [dd]
+  }
+  let tstr = ev_intern_str(mut b, proof.target_decl)
+  let draft = EvDagCicArtifact {
+    strings    := b.strings,
+    levels     := b.levels,
+    exprs      := b.exprs,
+    decls      := ddecls,
+    target_str := tstr,
+    stmt_id    := sid,
+    stmt_hash  := []
+  }
+  let sh = if expected_hash.length == 32 ∧ target_lparams.length == 0 then expected_hash
+           else ev_dag_stmt_hash(draft, target_lparams, sid)
+  ev_encode_dag(EvDagCicArtifact {
+    strings    := draft.strings,
+    levels     := draft.levels,
+    exprs      := draft.exprs,
+    decls      := draft.decls,
+    target_str := draft.target_str,
+    stmt_id    := draft.stmt_id,
+    stmt_hash  := sh
+  })
 }
 
 ; DFS post-order topological sort of cached theorem dependencies (no cap, diamond-safe)
@@ -30341,39 +31149,6 @@ def prv_collect_tac_defs_proof(env : PrvEnv, pf : AstProof, acc : List[String], 
   }
 }
 
-; Collect constant names referenced in `e` into a deduplicated list (lemmy0d-safe: no `Set.toList`)
-def prv_collect_consts_list(e : CicExpr, mut seen : Set[String], mut out : List[String], fuel : Nat) → Unit {
-  if fuel == 0 { return () }
-  let f1 = fuel - 1
-  match e {
-    CicExpr.Const(nm, _) ⇒ {
-      if ¬(nm ∈ seen) {
-        seen = Set.insert(seen, nm)
-        out = out ++ [nm]
-      }
-    }
-    CicExpr.App(a, b) ⇒ {
-      prv_collect_consts_list(a, mut seen, mut out, f1)
-      prv_collect_consts_list(b, mut seen, mut out, f1)
-    }
-    CicExpr.Lam(_, ty, body, _) ⇒ {
-      prv_collect_consts_list(ty, mut seen, mut out, f1)
-      prv_collect_consts_list(body, mut seen, mut out, f1)
-    }
-    CicExpr.ForallE(_, ty, body, _) ⇒ {
-      prv_collect_consts_list(ty, mut seen, mut out, f1)
-      prv_collect_consts_list(body, mut seen, mut out, f1)
-    }
-    CicExpr.LetE(_, ty, val, body) ⇒ {
-      prv_collect_consts_list(ty, mut seen, mut out, f1)
-      prv_collect_consts_list(val, mut seen, mut out, f1)
-      prv_collect_consts_list(body, mut seen, mut out, f1)
-    }
-    CicExpr.Proj(_, _, s_e) ⇒ prv_collect_consts_list(s_e, mut seen, mut out, f1)
-    _ ⇒ ()
-  }
-}
-
 ; Strip `.Ctor` or `.rec` suffix from `lemmy.enum.<E>.<...>` / `lemmy.rec.<R>.<...>`
 def prv_cic_const_base_type(rest : String) → String {
   let bs = String.toBytes(rest)
@@ -30405,10 +31180,31 @@ def prv_build_real_cic_proof_cached(
   var need_l = eo.state.need_list
   var need_r = eo.state.need_res
   var need_bv = eo.state.need_bv
-  var all_enums = eo.state.used_enums
-  var all_recs = eo.state.used_records
-  var all_oqs = eo.state.opaque_tys
-  var all_defs = eo.state.used_defs
+
+  var seen_enums = Set.empty[String]
+  var all_enums : List[String] = []
+  for en in eo.state.used_enums {
+    if ¬(en ∈ seen_enums) {
+      seen_enums = Set.insert(seen_enums, en)
+      all_enums = all_enums ++ [en]
+    }
+  }
+  var seen_recs = Set.empty[String]
+  var all_recs : List[String] = []
+  for rn in eo.state.used_records {
+    if ¬(rn ∈ seen_recs) {
+      seen_recs = Set.insert(seen_recs, rn)
+      all_recs = all_recs ++ [rn]
+    }
+  }
+  var seen_oqs = Set.empty[String]
+  var all_oqs : List[String] = []
+  for oq in eo.state.opaque_tys {
+    if ¬(oq ∈ seen_oqs) {
+      seen_oqs = Set.insert(seen_oqs, oq)
+      all_oqs = all_oqs ++ [oq]
+    }
+  }
 
   for b in eo.state.binders {
     if b.is_hyp {
@@ -30448,44 +31244,50 @@ def prv_build_real_cic_proof_cached(
     }
   }
 
-  ; Collect initial transitive theorem dependencies in DFS post-order
-  var thm_vis = Set.empty[String]
-  var thm_order : List[String] = []
+  ; Add ONLY direct `used_deps` theorems to `hyps` (avoids bloating `hyps` with transitive theorem statements!)
+  var direct_thms : List[String] = []
+  var seen_dt = Set.empty[String]
   for ud in used_deps {
-    prv_dfs_thm_visit(thm_cache, ud, mut thm_vis, mut thm_order, 256)
-  }
-  for tnm in thm_order {
-    match Map.lookup(thm_cache, tnm) {
-      some(tc) ⇒ {
-        all_defs = prv_deps_union(all_defs, tc.used_defs)
-        hyps = cic_add_hyp_expand(hyps, tc.stmt_expr, CicExpr.Const(tc.cic_name, []), 4)
+    if ¬(ud ∈ seen_dt) {
+      match Map.lookup(thm_cache, ud) {
+        some(tc) ⇒ {
+          seen_dt = Set.insert(seen_dt, ud)
+          direct_thms = direct_thms ++ [ud]
+          hyps = cic_add_hyp_expand(hyps, tc.stmt_expr, CicExpr.Const(tc.cic_name, []), 4)
+        }
+        none ⇒ ()
       }
-      none ⇒ { }
     }
   }
 
-  ; Collect any `def`s referenced in `obl.evidence` and pre-elaborate `def_bodies` for tactic δ/ι reduction!
+  ; Collect `def`s referenced in `eo` or `obl.evidence` and ensure they are memoized in `pcache`!
   var el_st = eo.state
   for b in eo.state.binders {
     if b.is_hyp ∧ b.name ≠ "" { el_st.hyp_names = el_st.hyp_names ++ [b.name] }
   }
-  var tac_defs = all_defs
+  var tac_defs = eo.state.used_defs
   match obl.evidence {
     AstEvidence.By(pf) ⇒ { tac_defs = prv_collect_tac_defs_proof(env, pf, tac_defs, 12) }
     _ ⇒ ()
   }
-  var dmap = Map.empty[String, CicExpr]
   if tac_defs.length > 0 {
-    let pre_defs = cic_elab_user_defs(env, tac_defs)
-    dmap = cic_defs_to_map(pre_defs.decls)
-    el_st.def_bodies = dmap
+    var dvis = Set.empty[String]
+    var dord : List[String] = []
+    for dn in tac_defs {
+      prv_pcache_dfs_def_visit(env, dn, mut dvis, mut dord, mut pcache, 256)
+    }
+    for dn in dord {
+      let _ = prv_pcache_get_def(env, dn, mut pcache)
+    }
   }
+  let dmap = pcache.def_map
+  el_st.def_bodies = dmap
 
   ; Fast exact-theorem match for `DemandPropObl` / `Auto` matching a cached theorem verbatim!
   var direct_proof_opt : Option[CicExpr] = none
   match obl.evidence {
     AstEvidence.Auto ⇒ {
-      for tnm in thm_order {
+      for tnm in direct_thms {
         match Map.lookup(thm_cache, tnm) {
           some(tc) ⇒ {
             if tc.stmt_expr == eo.stmt_expr {
@@ -30577,51 +31379,69 @@ def prv_build_real_cic_proof_cached(
     }
   }
 
-  ; Reject any leaked free variable in the closed proof term!
-  if cic_expr_has_any_fv(proof_val, 8192) {
+  ; Single-pass scan of `eo.stmt_expr` + `proof_val` for free variables AND referenced constants!
+  var seen_consts = Set.empty[String]
+  var used_consts_list : List[String] = []
+  var stmt_fv = false
+  var proof_fv = false
+  prv_scan_expr_consts_and_fv(eo.stmt_expr, mut seen_consts, mut used_consts_list, mut stmt_fv, 8192)
+  prv_scan_expr_consts_and_fv(proof_val, mut seen_consts, mut used_consts_list, mut proof_fv, 8192)
+  if proof_fv {
     return Result.Err("unclosed_fv_in_proof")
   }
 
-  ; Scan `proof_val` + `eo.stmt_expr` for referenced constants (defs, enums, records, cached thms, preludes)
-  var seen_consts = Set.empty[String]
-  var used_consts_list : List[String] = []
-  prv_collect_consts_list(eo.stmt_expr, mut seen_consts, mut used_consts_list, 8192)
-  prv_collect_consts_list(proof_val, mut seen_consts, mut used_consts_list, 8192)
+  var seen_fdefs = Set.empty[String]
   var final_defs : List[String] = []
-  var extra_thm_names : List[String] = used_deps
+  var seen_ethms = Set.empty[String]
+  var extra_thm_names : List[String] = []
 
   for c in used_consts_list {
     match io_strip_prefix(c, "lemmy.def.") {
-      some(dn) ⇒ { final_defs = prv_deps_add(final_defs, dn) }
+      some(dn) ⇒ {
+        if ¬(dn ∈ seen_fdefs) {
+          seen_fdefs = Set.insert(seen_fdefs, dn)
+          final_defs = final_defs ++ [dn]
+        }
+      }
       none ⇒ ()
     }
     match io_strip_prefix(c, "lemmy.enum.") {
       some(rest) ⇒ {
-        if Map.contains(env.enums, rest) { all_enums = prv_deps_add(all_enums, rest) }
-        else {
-          let base = prv_cic_const_base_type(rest)
-          if Map.contains(env.enums, base) { all_enums = prv_deps_add(all_enums, base) }
+        let en = if Map.contains(env.enums, rest) then rest else prv_cic_const_base_type(rest)
+        if Map.contains(env.enums, en) ∧ ¬(en ∈ seen_enums) {
+          seen_enums = Set.insert(seen_enums, en)
+          all_enums = all_enums ++ [en]
         }
       }
       none ⇒ ()
     }
     match io_strip_prefix(c, "lemmy.rec.") {
       some(rest) ⇒ {
-        if Map.contains(env.structs, rest) { all_recs = prv_deps_add(all_recs, rest) }
-        else {
-          let base = prv_cic_const_base_type(rest)
-          if Map.contains(env.structs, base) { all_recs = prv_deps_add(all_recs, base) }
+        let rn = if Map.contains(env.structs, rest) then rest else prv_cic_const_base_type(rest)
+        if Map.contains(env.structs, rn) ∧ ¬(rn ∈ seen_recs) {
+          seen_recs = Set.insert(seen_recs, rn)
+          all_recs = all_recs ++ [rn]
         }
       }
       none ⇒ ()
     }
     match io_strip_prefix(c, "lemmy.ty.") {
-      some(tn) ⇒ { all_oqs = prv_deps_add(all_oqs, tn) }
+      some(tn) ⇒ {
+        if ¬(tn ∈ seen_oqs) {
+          seen_oqs = Set.insert(seen_oqs, tn)
+          all_oqs = all_oqs ++ [tn]
+        }
+      }
       none ⇒ ()
     }
     if io_has_prefix(c, "lemmy.obl.") {
       match Map.lookup(cic_to_thm_map, c) {
-        some(tnm) ⇒ { extra_thm_names = prv_deps_add(extra_thm_names, tnm) }
+        some(tnm) ⇒ {
+          if ¬(tnm ∈ seen_ethms) {
+            seen_ethms = Set.insert(seen_ethms, tnm)
+            extra_thm_names = extra_thm_names ++ [tnm]
+          }
+        }
         none ⇒ ()
       }
     }
@@ -30636,7 +31456,7 @@ def prv_build_real_cic_proof_cached(
     if c == "Res" ∨ io_has_prefix(c, "Res.") { need_r = true }
   }
 
-  ; Final DFS post-order topological sort of all theorem deps
+  ; Final DFS post-order topological sort of ONLY actually-referenced theorem deps
   var f_vis = Set.empty[String]
   var f_order : List[String] = []
   for ud in extra_thm_names {
@@ -30644,6 +31464,7 @@ def prv_build_real_cic_proof_cached(
   }
   var included_thms : List[String] = []
   var thm_decls : List[CicConstInfo] = []
+  var extra_decl_map = Map.empty[String, CicConstInfo]
   for tnm in f_order {
     match Map.lookup(thm_cache, tnm) {
       some(tc) ⇒ {
@@ -30654,21 +31475,49 @@ def prv_build_real_cic_proof_cached(
         if tc.need_list { need_l = true }
         if tc.need_res { need_r = true }
         if tc.need_bv { need_bv = true }
-        all_enums = prv_deps_union(all_enums, tc.used_enums)
-        all_recs = prv_deps_union(all_recs, tc.used_records)
-        all_oqs = prv_deps_union(all_oqs, tc.opaque_tys)
-        final_defs = prv_deps_union(final_defs, tc.used_defs)
+        for e in tc.used_enums {
+          if ¬(e ∈ seen_enums) {
+            seen_enums = Set.insert(seen_enums, e)
+            all_enums = all_enums ++ [e]
+          }
+        }
+        for r in tc.used_records {
+          if ¬(r ∈ seen_recs) {
+            seen_recs = Set.insert(seen_recs, r)
+            all_recs = all_recs ++ [r]
+          }
+        }
+        for o in tc.opaque_tys {
+          if ¬(o ∈ seen_oqs) {
+            seen_oqs = Set.insert(seen_oqs, o)
+            all_oqs = all_oqs ++ [o]
+          }
+        }
+        for d in tc.used_defs {
+          if ¬(d ∈ seen_fdefs) {
+            seen_fdefs = Set.insert(seen_fdefs, d)
+            final_defs = final_defs ++ [d]
+          }
+        }
         included_thms = included_thms ++ [tnm]
-        thm_decls = thm_decls ++ [CicConstInfo.Theorem(tc.cic_name, [], tc.stmt_expr, tc.proof_val)]
+        let td = match Map.lookup(pcache.decl_map, tc.cic_name) {
+          some(existing) ⇒ existing
+          none ⇒ {
+            let nd = CicConstInfo.Theorem(tc.cic_name, [], tc.stmt_expr, tc.proof_val)
+            extra_decl_map = Map.insert(extra_decl_map, tc.cic_name, nd)
+            nd
+          }
+        }
+        thm_decls = thm_decls ++ [td]
       }
       none ⇒ ()
     }
   }
 
-  ; Elaborate required user defs (transitive topo order) — fail cleanly if any used def failed!
+  ; Collect cached user defs (transitive topo order) — fail cleanly if any used def failed!
   var udefs : List[CicConstInfo] = []
   if final_defs.length > 0 {
-    let defs_out = cic_elab_user_defs(env, final_defs)
+    let defs_out = prv_elab_user_defs_cached(env, final_defs, mut pcache)
     if defs_out.failed_defs.length > 0 {
       return Result.Err("failed_defs=" ++ ast_str_join(defs_out.failed_defs, ","))
     }
@@ -30680,15 +31529,30 @@ def prv_build_real_cic_proof_cached(
     if defs_out.need_list { need_l = true }
     if defs_out.need_res { need_r = true }
     if defs_out.need_bv { need_bv = true }
-    all_enums = prv_deps_union(all_enums, defs_out.used_enums)
-    all_recs = prv_deps_union(all_recs, defs_out.used_records)
-    all_oqs = prv_deps_union(all_oqs, defs_out.opaque_tys)
+    for e in defs_out.used_enums {
+      if ¬(e ∈ seen_enums) {
+        seen_enums = Set.insert(seen_enums, e)
+        all_enums = all_enums ++ [e]
+      }
+    }
+    for r in defs_out.used_records {
+      if ¬(r ∈ seen_recs) {
+        seen_recs = Set.insert(seen_recs, r)
+        all_recs = all_recs ++ [r]
+      }
+    }
+    for o in defs_out.opaque_tys {
+      if ¬(o ∈ seen_oqs) {
+        seen_oqs = Set.insert(seen_oqs, o)
+        all_oqs = all_oqs ++ [o]
+      }
+    }
   }
 
-  ; Elaborate required user enums & record types (interleaved transitive closure, DFS post-order)
+  ; Collect cached user enums & record types (interleaved transitive closure, DFS post-order)
   var utypes : List[CicConstInfo] = []
   if all_enums.length > 0 ∨ all_recs.length > 0 {
-    let types_out = cic_elab_enums_and_records(env, all_enums, all_recs)
+    let types_out = prv_elab_enums_and_records_cached(env, all_enums, all_recs, mut pcache)
     utypes = types_out.decls
     if types_out.need_bool { need_b = true }
     if types_out.need_data { need_d = true }
@@ -30696,7 +31560,12 @@ def prv_build_real_cic_proof_cached(
     if types_out.need_int { need_i = true }
     if types_out.need_list { need_l = true }
     if types_out.need_bv { need_bv = true }
-    all_oqs = prv_deps_union(all_oqs, types_out.opaque_ts)
+    for o in types_out.opaque_ts {
+      if ¬(o ∈ seen_oqs) {
+        seen_oqs = Set.insert(seen_oqs, o)
+        all_oqs = all_oqs ++ [o]
+      }
+    }
   }
 
   if need_bv {
@@ -30719,22 +31588,62 @@ def prv_build_real_cic_proof_cached(
   if need_n { need_b = true }
   if need_d { need_b = true }
 
-  var decls = prv_pcache_core(mut pcache)
-  if need_b { decls = decls ++ prv_pcache_bool(mut pcache) }
-  if need_d { decls = decls ++ prv_pcache_data(mut pcache) }
-  if need_n { decls = decls ++ prv_pcache_nat(mut pcache) }
-  if need_i { decls = decls ++ prv_pcache_int(mut pcache) }
-  if need_l { decls = decls ++ prv_pcache_list(mut pcache) }
-  if need_bv { decls = decls ++ prv_pcache_bv(mut pcache) }
-  if need_r { decls = decls ++ prv_pcache_res(mut pcache) }
-  for oq in all_oqs {
-    decls = decls ++ [CicConstInfo.Inductive("lemmy.ty." ++ oq, [], cic_type0(), 0, 0, [], false, false)]
+  ; Load needed prelude slices lazily (registers into `pcache.decl_map` once, no concatenation!)
+  let p_core = prv_pcache_core(mut pcache)
+  let p_bool = if need_b then prv_pcache_bool(mut pcache) else []
+  let p_data = if need_d then prv_pcache_data(mut pcache) else []
+  let p_nat  = if need_n then prv_pcache_nat(mut pcache) else []
+  let p_int  = if need_i then prv_pcache_int(mut pcache) else []
+  let p_list = if need_l then prv_pcache_list(mut pcache) else []
+  let p_bv   = if need_bv then prv_pcache_bv(mut pcache) else []
+  let p_res  = if need_r then prv_pcache_res(mut pcache) else []
+
+  ; O(|needed|) BFS tree-shake using lazily-cached `pcache.decl_deps`!
+  var needed = seen_consts
+  var bfs_q = used_consts_list
+  var bfs_hd : Nat = 0
+  for _ in 0 .. 16384 {
+    if bfs_hd < bfs_q.length {
+      let cur = bfs_q[bfs_hd]
+      bfs_hd += 1
+      let ds = prv_pcache_get_decl_deps(cur, extra_decl_map, mut pcache)
+      for nxt in ds {
+        if ¬(nxt ∈ needed) {
+          needed = Set.insert(needed, nxt)
+          bfs_q = bfs_q ++ [nxt]
+        }
+      }
+    }
   }
-  decls = decls ++ utypes ++ udefs ++ thm_decls
+
+  var minimal_decls : List[CicConstInfo] = []
+  prv_append_needed(p_core, needed, mut minimal_decls)
+  if need_b { prv_append_needed(p_bool, needed, mut minimal_decls) }
+  if need_d { prv_append_needed(p_data, needed, mut minimal_decls) }
+  if need_n { prv_append_needed(p_nat, needed, mut minimal_decls) }
+  if need_i { prv_append_needed(p_int, needed, mut minimal_decls) }
+  if need_l { prv_append_needed(p_list, needed, mut minimal_decls) }
+  if need_bv { prv_append_needed(p_bv, needed, mut minimal_decls) }
+  if need_r { prv_append_needed(p_res, needed, mut minimal_decls) }
+  for oq in all_oqs {
+    let oq_nm = "lemmy.ty." ++ oq
+    if oq_nm ∈ needed {
+      minimal_decls = minimal_decls ++ [CicConstInfo.Inductive(oq_nm, [], cic_type0(), 0, 0, [], false, false)]
+    }
+  }
+  prv_append_needed(utypes, needed, mut minimal_decls)
+  prv_append_needed(udefs, needed, mut minimal_decls)
+  prv_append_needed(thm_decls, needed, mut minimal_decls)
 
   let thm_name = "lemmy.obl." ++ ast_nat_to_string(obl.id)
   let target_decl = CicConstInfo.Theorem(thm_name, [], eo.stmt_expr, proof_val)
-  let minimal_decls = prv_tree_shake_cic_decls(decls, target_decl)
+  minimal_decls = minimal_decls ++ [target_decl]
+
+  if obl.kind == CheckObligationKind.TheoremObl {
+    pcache.decl_map = Map.insert(pcache.decl_map, thm_name, target_decl)
+    pcache.decl_deps = Map.insert(pcache.decl_deps, thm_name, used_consts_list)
+  }
+
   let pf = CicProof {
     decls       := minimal_decls,
     target_decl := thm_name,
@@ -31911,7 +32820,7 @@ def prv_verify_program_opts(
     if obl.owner_sym ∈ grounded_syms {
       match prv_build_real_cic_proof_cached(env, obl, eo, udeps, thm_cic_cache, cic_name_to_thm, mut pcache) {
         Result.Ok((cic_pf, c_entry)) ⇒ {
-          let cic_bytes = prv_encode_cic_fast(cic_pf)
+          let cic_bytes = prv_encode_cic_cached(cic_pf, eo.stmt_hash, obl.kind == CheckObligationKind.TheoremObl, mut pcache)
           let content_hex = ev_bytes_to_hex(ev_content_hash(cic_bytes))
           let stmt_hex = ev_bytes_to_hex(eo.stmt_hash)
           blobs = blobs ++ [PrvEvidenceBlob {
