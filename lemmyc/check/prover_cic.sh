@@ -796,6 +796,53 @@ else
   pass_msg
 fi
 
+# A `⚠️` obligation on `fn @f` must NOT skip CIC verification of a sibling `Proved` obligation on `@f`
+cat > "$TMPDIR/n34_fn_warn_sibling_proved.lemmy" <<'EOF'
+fn @f(%a : i32, %b : i32) → ret(%r : i32) / {} {
+entry:
+  %q = udiv i32 %a, %b ⚠️
+  %r = udiv i32 %q, 2
+  ret(%r)
+}
+EOF
+set +e
+_n34_out="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/n34_fn_warn_sibling_proved.lemmy" 2>&1)"
+_n34_rc=$?
+set -e
+if [ "$_n34_rc" -ne 0 ] || ! printf '%s\n' "$_n34_out" | grep -q "evidence verified: 1 artifacts ok" || ! printf '%s\n' "$_n34_out" | grep -q "total=1 proved=1 fuzzed=0 checked=0 sorry=0 artifacts=1"; then
+  fail_msg "n34_fn_warn_sibling_proved expected 1 verified CIC artifact (rc=$_n34_rc): $_n34_out"
+else
+  pass_msg
+fi
+
+# And `fn @f` with `⚠️` MUST remain ungrounded for `meets proved` / `meets safe`
+expect_reject "n35_fn_warn_meets_proved" "--check-demands --verify-evidence" "E_GATE_NOT_PROVED" <<'EOF'
+demand fn @f(%a : i32, %b : i32) → ret(%r : i32) / {}
+  meets proved
+fn @f(%a : i32, %b : i32) → ret(%r : i32) / {} {
+entry:
+  %q = udiv i32 %a, %b ⚠️
+  %r = udiv i32 %q, 2
+  ret(%r)
+}
+EOF
+
+# `sorry`-tainted theorem chain still emits 0 CIC artifacts (mirrors frontend.sh:538)
+cat > "$TMPDIR/n36_sorry_chain.lemmy" <<'EOF'
+theorem bad_ax() : 1 == 2 by sorry("assumed")
+theorem derived() : 1 == 2 by { apply_spec bad_ax }
+theorem derived2() : 1 == 2 by { exact derived }
+EOF
+set +e
+_n36_out="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/n36_sorry_chain.lemmy" 2>&1)"
+_n36_rc=$?
+set -e
+if [ "$_n36_rc" -ne 0 ] || ! printf '%s\n' "$_n36_out" | grep -q "evidence verified: 0 artifacts ok" || ! printf '%s\n' "$_n36_out" | grep -q "total=3 proved=2 fuzzed=0 checked=0 sorry=1 artifacts=0"; then
+  fail_msg "n36_sorry_chain expected 0 artifacts (rc=$_n36_rc): $_n36_out"
+else
+  pass_msg
+fi
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then

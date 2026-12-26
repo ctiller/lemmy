@@ -34181,6 +34181,40 @@ def prv_grounded_obl_key(anon_dp_ids : Set[Nat], owner_sym : String, obl_id : Na
   if obl_id ∈ anon_dp_ids then "_demand_prop#" ++ ast_nat_to_string(obl_id) else owner_sym
 }
 
+def prv_tainted_syms(
+  env         : PrvEnv,
+  chk         : CheckedProgram,
+  obl_results : List[PrvOblResult],
+  anon_dp_ids : Set[Nat],
+  grounded    : Set[String]
+) → Set[String] {
+  var tainted = Set.empty[String]
+  for fi in chk.fn_infos {
+    if ¬(fi.sym ∈ grounded) {
+      tainted = Set.insert(tainted, fi.sym)
+    }
+  }
+  for r in obl_results {
+    let gkey = prv_grounded_obl_key(anon_dp_ids, r.owner_sym, r.obl_id)
+    if ¬(gkey ∈ grounded) {
+      tainted = Set.insert(tainted, gkey)
+    }
+  }
+  if env.unverified_externs ≠ Set.empty[String] {
+    for d in chk.decls {
+      match d {
+        AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
+          if (¬prv_is_builtin_host_abi(abi)) ∧ (¬(sym ∈ grounded)) {
+            tainted = Set.insert(tainted, sym)
+          }
+        }
+        _ ⇒ { }
+      }
+    }
+  }
+  tainted
+}
+
 def prv_compute_grounded(
   env         : PrvEnv,
   chk         : CheckedProgram,
@@ -35261,13 +35295,26 @@ def prv_verify_program_with_io(
     }]
   }
 
-  ; Emit REAL, ZERO-AXIOM Lean-4 CIC proof artifacts for all grounded proved obligations!
-  ; (Obligations tainted by `sorry`/`fuzzed` dependencies are NOT grounded and do not emit fake axiom-free CIC proofs.)
+  ; Emit REAL, ZERO-AXIOM Lean-4 CIC proof artifacts for every `Proved` obligation whose own proof
+  ; dependencies are all grounded (so a sibling `⚠️`/`🎲` on the same `fn` or `demand` cannot skip
+  ; kernel verification of a `Proved` obligation, while `sorry`/fuzzed-dep tainted theorems still do
+  ; not emit fake axiom-free CIC proofs).
+  let tainted_syms = prv_tainted_syms(env, chk, results, anon_dp_ids, grounded_syms)
+  var obl_axioms_bad = Set.empty[Nat]
+  for r in results {
+    if ¬r.used_axioms.all(prv_axiom_allowed_for_proved) {
+      obl_axioms_bad = Set.insert(obl_axioms_bad, r.obl_id)
+    }
+  }
+  var must_cic_ids = Set.empty[Nat]
   var cic_failed_ids = Set.empty[Nat]
   for item in proved_pending {
     let (obl, eo, udeps) = item
-    let must_cic = (prv_grounded_obl_key(anon_dp_ids, obl.owner_sym, obl.id) ∈ grounded_syms) ∨ (obl.kind == CheckObligationKind.CustomGenSoundObl)
+    let is_g_sym = prv_grounded_obl_key(anon_dp_ids, obl.owner_sym, obl.id) ∈ grounded_syms
+    let deps_clean = (¬(obl.id ∈ obl_axioms_bad)) ∧ udeps.all(fun (d : String) ⇒ ¬(d ∈ tainted_syms))
+    let must_cic = is_g_sym ∨ (obl.kind == CheckObligationKind.CustomGenSoundObl) ∨ deps_clean
     if must_cic {
+      must_cic_ids = Set.insert(must_cic_ids, obl.id)
       match prv_build_real_cic_proof_cached(env, obl, eo, udeps, thm_cic_cache, cic_name_to_thm, mut pcache) {
         Result.Ok((cic_pf, c_entry)) ⇒ {
           let cic_bytes = prv_encode_cic_cached(cic_pf, eo.stmt_hash, obl.kind == CheckObligationKind.TheoremObl, mut pcache)
@@ -35280,7 +35327,7 @@ def prv_verify_program_with_io(
             is_cic        := true,
             bytes         := cic_bytes
           }]
-          if obl.kind == CheckObligationKind.TheoremObl {
+          if obl.kind == CheckObligationKind.TheoremObl ∧ is_g_sym {
             thm_cic_cache = Map.insert(thm_cic_cache, obl.owner_sym, c_entry)
             cic_name_to_thm = Map.insert(cic_name_to_thm, c_entry.cic_name, obl.owner_sym)
           }
@@ -35317,7 +35364,7 @@ def prv_verify_program_with_io(
       }
     }
     for r in final_results {
-      if r.tier == PrvTier.Proved ∧ (r.grounded ∨ (r.obl_id ∈ cg_ids)) {
+      if r.tier == PrvTier.Proved ∧ (r.grounded ∨ (r.obl_id ∈ cg_ids) ∨ (r.obl_id ∈ must_cic_ids)) {
         let has_cic = match Map.lookup(blob_by_id, r.obl_id) {
           some(bl) ⇒ bl.is_cic
           none     ⇒ false
