@@ -607,6 +607,163 @@ else
   pass_msg
 fi
 
+# Round-2 soundness regressions: deep fuel truncation, prv_term_eq truncation, >2^140 BigInt literal, opaque key collision, non-positive TypeDecl, exact-line spoofed layout.demand
+python3 - "$TMPDIR" <<'PY'
+import sys, os
+td = sys.argv[1]
+def nest_add0(atom, d):
+    s = atom
+    for _ in range(d):
+        s = f"({s} + 0)"
+    return s
+for d in (24, 32, 300):
+    open(os.path.join(td, f"n17_zero_eq_one_{d}.lemmy"), "w").write(
+        f"theorem bad() : {nest_add0('0', d)} == {nest_add0('1', d)} by {{ rfl }}\n"
+    )
+    open(os.path.join(td, f"n18_all_nats_eq_{d}.lemmy"), "w").write(
+        f"theorem bad(x : Nat, y : Nat) : {nest_add0('x', d)} == {nest_add0('y', d)} by {{ rfl }}\n"
+    )
+def nest_fn(fn, atom, d):
+    s = atom
+    for _ in range(d):
+        s = f"{fn}({s})"
+    return s
+open(os.path.join(td, "n19_opaque_key_collide.lemmy"), "w").write(
+    "demand def unk(x : Nat) → Nat\n"
+    f"theorem bad() : {nest_fn('unk', '0', 18)} == {nest_fn('unk', '1', 18)} by {{ rfl }}\n"
+)
+open(os.path.join(td, "n20_bigint_2p140.lemmy"), "w").write(
+    f"theorem bad() : {(1 << 140) + 1} == 1 by {{ rfl }}\n"
+)
+# Exact line 17 copy of next_pow2_acc with a single extra comment line (wrong SHA-256)
+sp2 = os.path.join(td, "spoof2", "lemmyi")
+os.makedirs(sp2, exist_ok=True)
+lines = ["; spoof\n"] * 12 + [
+    "def next_pow2_acc(target : Nat, acc : Nat) → Nat\n",
+    "  decreases (if target > acc then target - acc else 0)\n",
+    "{\n",
+    "  if acc ≥ target then acc\n",
+    "  else next_pow2_acc(target, acc * 2)\n",
+    "}\n",
+]
+open(os.path.join(sp2, "layout.demand"), "w").writelines(lines)
+PY
+
+for _d in 24 32 300; do
+  expect_reject "n17_zero_eq_one_${_d}_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n17_zero_eq_one_${_d}.lemmy"
+  expect_reject "n17_zero_eq_one_${_d}_F" "--check-demands" "" < "$TMPDIR/n17_zero_eq_one_${_d}.lemmy"
+  expect_reject "n18_all_nats_eq_${_d}_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n18_all_nats_eq_${_d}.lemmy"
+  expect_reject "n18_all_nats_eq_${_d}_F" "--check-demands" "" < "$TMPDIR/n18_all_nats_eq_${_d}.lemmy"
+done
+expect_reject "n19_opaque_key_collide_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n19_opaque_key_collide.lemmy"
+expect_reject "n19_opaque_key_collide_F" "--check-demands" "" < "$TMPDIR/n19_opaque_key_collide.lemmy"
+expect_reject "n20_bigint_2p140_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n20_bigint_2p140.lemmy"
+expect_reject "n20_bigint_2p140_F" "--check-demands" "" < "$TMPDIR/n20_bigint_2p140.lemmy"
+expect_reject "n21_nonpos_type" "--check-demands" "E_NON_POSITIVE" <<'EOF'
+type BadRec { f : BadRec → False }
+EOF
+set +e
+_sp2_out="$("$LEMMYC" --check-demands "$TMPDIR/spoof2/lemmyi/layout.demand" 2>&1)"
+_sp2_rc=$?
+set -e
+if [ "$_sp2_rc" -eq 0 ]; then
+  fail_msg "n22_spoof2_layout_sha unexpectedly accepted: $_sp2_out"
+else
+  pass_msg
+fi
+
+# Additional Round-2 regressions: prv_subst_term depth-20 capture, ctx_lookup depth-20, prop depth-32/600 (unlimited stack)
+python3 - "$TMPDIR" <<'PY'
+import sys, os
+td = sys.argv[1]
+def nest_add0(a, d):
+    for _ in range(d): a = f"({a} + 0)"
+    return a
+def nest_unk(a, d):
+    for _ in range(d): a = f"unk({a})"
+    return a
+def nest_and(a, d):
+    for _ in range(d): a = f"(True ∧ {a})"
+    return a
+def nest_not(a, d):
+    for _ in range(d): a = f"(¬{a})"
+    return a
+open(os.path.join(td, "n23_subst_capture.lemmy"), "w").write(
+    f"def f_deep(x : Nat) → Nat {{ {nest_add0('x', 20)} }}\n"
+    f"theorem bad(x : Nat) : f_deep(0) == {nest_add0('x', 20)} by {{ simp [f_deep] }}\n"
+)
+open(os.path.join(td, "n24_ctx_lookup_d20.lemmy"), "w").write(
+    "demand def unk(x : Nat) → Nat\n"
+    f"theorem bad(h : {nest_unk('0', 20)} == 0) : {nest_unk('1', 20)} == 0 by {{ auto }}\n"
+)
+open(os.path.join(td, "n25_prop_d32.lemmy"), "w").write(
+    f"theorem bad() : {nest_and('True', 32)} → False by {{ intro h\n exact h }}\n"
+)
+open(os.path.join(td, "n26_not_d32.lemmy"), "w").write(
+    f"theorem bad() : {nest_not('True', 32)} → False by {{ intro h\n exact h }}\n"
+)
+open(os.path.join(td, "n27_d600_val.lemmy"), "w").write(
+    f"theorem bad() : {nest_add0('0', 600)} == {nest_add0('1', 600)} by {{ rfl }}\n"
+)
+open(os.path.join(td, "n28_d600_prop.lemmy"), "w").write(
+    f"theorem bad() : {nest_and('True', 600)} → False by {{ intro h\n exact h }}\n"
+)
+open(os.path.join(td, "n29_d520_ctx.lemmy"), "w").write(
+    "demand def unk(x : Nat) → Nat\n"
+    f"theorem bad(h : {nest_unk('0', 520)} == 0) : {nest_unk('1', 520)} == 0 by {{ auto }}\n"
+)
+PY
+for _nm in n23_subst_capture n24_ctx_lookup_d20 n25_prop_d32 n26_not_d32; do
+  expect_reject "${_nm}_V" "--check-demands --verify-evidence" "" < "$TMPDIR/${_nm}.lemmy"
+  expect_reject "${_nm}_F" "--check-demands" "" < "$TMPDIR/${_nm}.lemmy"
+done
+# Depth > 512 hits fuel == 0 directly (run with enlarged stack so parser completes and prover fails closed with E_PROVE_CIC_ELAB)
+for _pair in "n27_d600_val:elab_val_depth_limit" "n28_d600_prop:elab_prop_depth_limit" "n29_d520_ctx:elab_term_key_depth_limit"; do
+  _nm="${_pair%%:*}"
+  _want="${_pair#*:}"
+  set +e
+  _out_v="$(ulimit -s unlimited 2>/dev/null; "$LEMMYC" --check-demands --verify-evidence "$TMPDIR/${_nm}.lemmy" 2>&1)"
+  _rc_v=$?
+  _out_f="$(ulimit -s unlimited 2>/dev/null; "$LEMMYC" --check-demands "$TMPDIR/${_nm}.lemmy" 2>&1)"
+  _rc_f=$?
+  set -e
+  if [ "$_rc_v" -eq 0 ] || ! printf '%s\n' "$_out_v" | grep -q "$_want"; then
+    fail_msg "${_nm}_V expected $_want reject (rc=$_rc_v): $_out_v"
+  else
+    pass_msg
+  fi
+  if [ "$_rc_f" -eq 0 ]; then
+    fail_msg "${_nm}_F unexpectedly accepted: $_out_f"
+  else
+    pass_msg
+  fi
+done
+
+expect_reject "n30_match_rw_shadow_src_V" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad(o : Option[Nat], x : Nat, h : x == 0) : (match o { none ⇒ 0, some(x) ⇒ x }) == 0 by {
+  rw [h]
+  auto
+}
+EOF
+expect_reject "n30_match_rw_shadow_src_F" "--check-demands" "" <<'EOF'
+theorem bad(o : Option[Nat], x : Nat, h : x == 0) : (match o { none ⇒ 0, some(x) ⇒ x }) == 0 by {
+  rw [h]
+  auto
+}
+EOF
+expect_reject "n31_match_rw_shadow_dst_V" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad(o : Option[Nat], x : Nat, y : Nat, h : y == x) : (match o { none ⇒ 0, some(x) ⇒ y }) == (match o { none ⇒ 0, some(x) ⇒ x }) by {
+  rw [h]
+  rfl
+}
+EOF
+expect_reject "n31_match_rw_shadow_dst_F" "--check-demands" "" <<'EOF'
+theorem bad(o : Option[Nat], x : Nat, y : Nat, h : y == x) : (match o { none ⇒ 0, some(x) ⇒ y }) == (match o { none ⇒ 0, some(x) ⇒ x }) by {
+  rw [h]
+  rfl
+}
+EOF
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
