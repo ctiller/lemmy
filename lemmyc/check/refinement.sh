@@ -8,12 +8,16 @@
 #      semantic-bridge runner (build/run_o0_bridge, compiling verbatim-extracted
 #      `ref_x86_step` and `ref_core_*` from `lemmyc/proofs/x86_o0_refinement.lemmy`)
 #   3. Run all 17 pass/backend demands (including `emit_x86_64_O0_proved` asserting
-#      100% `x86_o0_in_proved_subset`) + all 4 -O0 semantic-bridge harnesses
+#      100% `x86_o0_in_proved_subset`) + all 6 -O0 semantic-bridge harnesses
 #      (`x86_o0_enc_vs_mdl` 2048, `x86_o0_ref_x86_vs_mdl` 2048,
-#       `x86_o0_ref_core_vs_lemmyi` 5120, `x86_o0_translate_vs_lemmyi` 2048)
-#      and emit 21 96-byte LMEV v1 kind=2 records to build/evidence/passes/<name>.lmev
-#   4. Verify all 21 LMEV records with lemmyk2 (accept) and lemmyk2 --proved-only (reject)
-#   5. Output-level mutation self-test (--inject-bug): assert EVERY oracle (21/21) refutes
+#       `x86_o0_ref_core_vs_lemmyi` 5120, `x86_o0_translate_vs_lemmyi` 2048,
+#       `x86_o0_tr_vs_shipped` 2048: verbatim proof translator `tr_translate_fn`
+#       (lemmyc/proofs/x86_o0_translate.lemmy) vs shipped `x86_o0_translate_fn`,
+#       `x86_o0_tr_src_vs_lemmyi` 2048: the proof's source semantics `tr_run_src`
+#       vs unmodified lemmyi) and emit 23 96-byte LMEV v1 kind=2 records to
+#      build/evidence/passes/<name>.lmev
+#   4. Verify all 23 LMEV records with lemmyk2 (accept) and lemmyk2 --proved-only (reject)
+#   5. Output-level mutation self-test (--inject-bug): assert EVERY oracle check (27/27) refutes
 #   6. Real-CPU MdlRecording validation (§7.4(1)): link & execute 64 diverse x86_64
 #      programs (24 O1 + 20 proved-subset O0 + 20 full-ISA O0) on the host CPU,
 #      assert 3-way agreement (host CPU == mdl_x86_64 == lemmyi), and validate
@@ -44,6 +48,12 @@ SAMPLES_ENC="${REF_SAMPLES_ENC:-2048}"
 SAMPLES_STEP="${REF_SAMPLES_STEP:-2048}"
 SAMPLES_CORE="${REF_SAMPLES_CORE:-5120}"
 SAMPLES_TR="${REF_SAMPLES_TR:-2048}"
+SAMPLES_TRV="${REF_SAMPLES_TRV:-2048}"
+SAMPLES_TRS="${REF_SAMPLES_TRS:-2048}"
+# REF_TR_STRICT=1 also fails x86_o0_tr_vs_shipped when the shipped translator
+# accepts functions the proved translator rejects (coverage gap).
+TR_STRICT_FLAG=""
+if [ "${REF_TR_STRICT:-0}" = "1" ]; then TR_STRICT_FLAG="--strict"; fi
 
 LEMMYK="${LEMMYK_BIN:-}"
 if [ -z "$LEMMYK" ]; then
@@ -90,7 +100,17 @@ x86_o0_enc_vs_mdl
 x86_o0_ref_x86_vs_mdl
 x86_o0_ref_core_vs_lemmyi
 x86_o0_translate_vs_lemmyi
+x86_o0_tr_vs_shipped
+x86_o0_tr_src_vs_lemmyi
 "
+
+# Bridge harnesses that finish in the emit phase (no lemmyi batch).
+bridge_emit_only() {
+  case "$1" in
+    x86_o0_enc_vs_mdl|x86_o0_ref_x86_vs_mdl|x86_o0_tr_vs_shipped) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 OPT_MUTATING_PASSES="
 const_fold
@@ -225,6 +245,79 @@ hdr = "; AUTO-EXTRACTED verbatim from lemmyc/proofs/x86_o0_refinement.lemmy — 
 open(out_path, "w", encoding="utf-8").write(hdr + chunk)
 PY
 
+# Extract verbatim the executable (non-Prop, non-theorem) dependency closure of
+# tr_translate_fn / tr_build_sigs / tr_check_subset / tr_step_out_src /
+# tr_step_out_tgt from lemmyc/proofs/x86_o0_translate.lemmy (zero hand copies).
+# Decls already defined by the shipped includes are taken from the shipped code.
+# tr_run_src / tr_run_tgt are deliberately not roots: they recurse via a
+# succ(k) Nat pattern that lower_core / lemmy2 currently miscompile, so the
+# harness iterates their one-step bodies tr_step_out_src / tr_step_out_tgt,
+# which is exactly their definition (x86_o0_translate.lemmy tr_run_src).
+python3 - "$ROOT/lemmyc/proofs/x86_o0_translate.lemmy" "$ROOT/build/tr_o0_extracted.lemmy" \
+  "$ROOT/lemmyc/ir.lemmy" "$ROOT/lemmyc/backend_x86_64_o0.lemmy" "$ROOT/lemmyc/models.lemmy" \
+  "$ROOT/lemmyc/refinement.lemmy" "$ROOT/build/ref_o0_extracted.lemmy" <<'PY'
+import re, sys
+src_path, out_path, shipped = sys.argv[1], sys.argv[2], sys.argv[3:]
+start_re = re.compile(r"^(def|type|enum|theorem|demand|include)\s+([A-Za-z_][A-Za-z0-9_]*)?")
+def top_names(path):
+    names = set()
+    for ln in open(path, "r", encoding="utf-8"):
+        m = start_re.match(ln)
+        if m and m.group(1) in ("def", "type", "enum") and m.group(2):
+            names.add(m.group(2))
+    return names
+shipped_names = set()
+for p in shipped:
+    shipped_names |= top_names(p)
+lines = open(src_path, "r", encoding="utf-8").read().splitlines(True)
+chunks, cur = [], None
+for ln in lines:
+    m = start_re.match(ln)
+    if m:
+        if cur is not None:
+            chunks.append(cur)
+        cur = {"kind": m.group(1), "name": m.group(2) or "", "text": [ln]}
+    elif cur is not None and not ln.startswith(";"):
+        cur["text"].append(ln)
+if cur is not None:
+    chunks.append(cur)
+decls, order = {}, []
+for c in chunks:
+    if c["kind"] not in ("def", "type", "enum"):
+        continue
+    text = "".join(c["text"]).rstrip() + "\n"
+    if c["kind"] == "def":
+        rm = re.search(r"→\s*([^\n{]+)", text.split("{", 1)[0])
+        if rm and rm.group(1).strip().startswith("Prop"):
+            continue
+    if c["name"] in decls:
+        raise SystemExit(f"FAIL: duplicate decl {c['name']} in {src_path}")
+    decls[c["name"]] = text
+    order.append(c["name"])
+roots = ["TrFn", "TrBlock", "TrInstr", "TrTerm", "TrOpnd", "TrVal", "TrTy", "TrParam",
+         "TrTransOut", "tr_translate_fn_ex", "tr_translate_fn", "tr_build_sigs",
+         "tr_check_subset", "tr_sig_lookup", "tr_res_ty_opt", "tr_alloca_lookup", "tr_sub64",
+         "tr_u64", "tr_step_out_src", "tr_step_out_tgt", "tr_src_bind_params", "tr_tgt_bind_params"]
+tok_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+need, stack = set(), list(roots)
+while stack:
+    n = stack.pop()
+    if n in need or n in shipped_names:
+        continue
+    if n not in decls:
+        raise SystemExit(f"FAIL: tr harness root/dependency {n} not found in {src_path} or shipped includes")
+    need.add(n)
+    for t in set(tok_re.findall(decls[n])):
+        if t in decls and t not in need:
+            stack.append(t)
+body = "".join("\n" + decls[n] for n in order if n in need)
+if re.search(r"\bsucc\s*\(", body):
+    raise SystemExit("FAIL: extracted tr_* closure uses a succ(k) pattern (miscompiled by lower_core/lemmy2)")
+hdr = "; AUTO-EXTRACTED verbatim from lemmyc/proofs/x86_o0_translate.lemmy — do not edit.\n"
+open(out_path, "w", encoding="utf-8").write(hdr + body)
+print(f"  extracted {len(need)} tr_* decls from x86_o0_translate.lemmy")
+PY
+
 cat > "$ROOT/build/run_o0_bridge.lemmy" <<EOF
 ; Permanent -O0 semantic-bridge differential harness (executed by lemmyc/check/refinement.sh).
 ; Compiles verbatim-extracted ref_x86_step and ref_core_* from x86_o0_refinement.lemmy.
@@ -241,6 +334,7 @@ include "$ROOT/lemmyc/evidence.lemmy"
 include "$ROOT/lemmyc/kernel.lemmy"
 include "$ROOT/lemmyc/refinement.lemmy"
 include "$ROOT/build/ref_o0_extracted.lemmy"
+include "$ROOT/build/tr_o0_extracted.lemmy"
 
 def br_parse_nat(s : String) → Nat {
   let bs = String.toBytes(s)
@@ -890,6 +984,502 @@ def br_run_translate_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String
   Result.Ok("PASS x86_o0_translate_vs_lemmyi samples=" ++ ir_nat_to_string(samples) ++ " negatives=5")
 }
 
+; ---------------------------------------------------------------------------
+; Differential tie of lemmyc/proofs/x86_o0_translate.lemmy to the shipped code.
+; tr_* below are verbatim-extracted from the proof (build/tr_o0_extracted.lemmy).
+; ---------------------------------------------------------------------------
+
+; Total FnDecl -> TrFn projection (the proof's flat non-nested view of FnDecl).
+; Every IR construct outside TrFn's language maps to TrInstr.Other / TrTerm.Other.
+def br_tr_ty(t : CoreType) → TrTy {
+  match t {
+    CoreType.I1 ⇒ TrTy.I1
+    CoreType.I8 ⇒ TrTy.I8
+    CoreType.I16 ⇒ TrTy.I16
+    CoreType.I32 ⇒ TrTy.I32
+    CoreType.I64 ⇒ TrTy.I64
+    CoreType.I128 ⇒ TrTy.I128
+    CoreType.IPtr ⇒ TrTy.IPtr
+    CoreType.F32 ⇒ TrTy.F32
+    CoreType.F64 ⇒ TrTy.F64
+    CoreType.Ptr ⇒ TrTy.Ptr
+    CoreType.FnPtr(_, _, _) ⇒ TrTy.FnPtr
+    CoreType.Vec(_, _) ⇒ TrTy.Vec
+    CoreType.Struct(_) ⇒ TrTy.Struct
+    CoreType.PackedStruct(_) ⇒ TrTy.PackedStruct
+    CoreType.Array(_, _) ⇒ TrTy.Array
+  }
+}
+
+def br_tr_val(v : Val) → TrVal {
+  match v {
+    Val.Bits(w, u) ⇒ TrVal.VBits(w, u)
+    Val.Agg(_) ⇒ TrVal.VAgg
+  }
+}
+
+def br_tr_opnd(o : Operand) → TrOpnd {
+  match o {
+    Operand.Local(n) ⇒ TrOpnd.Local(n)
+    Operand.Lit(t, v) ⇒ TrOpnd.Lit(br_tr_ty(t), br_tr_val(v))
+    Operand.Sym(n) ⇒ TrOpnd.Sym(n)
+  }
+}
+
+def br_tr_opnds(os : List[Operand]) → List[TrOpnd] {
+  os.map(fun (o : Operand) ⇒ br_tr_opnd(o))
+}
+
+def br_tr_param(p : Param) → TrParam {
+  TrParam { name := p.name, ty := br_tr_ty(p.ty) }
+}
+
+def br_tr_instr(ins : Instr) → TrInstr {
+  match ins {
+    Instr.Const(d, t, v) ⇒ TrInstr.Const(d, br_tr_ty(t), br_tr_val(v))
+    Instr.IntBin(d, op, t, a, b) ⇒ TrInstr.IntBin(d, op, br_tr_ty(t), br_tr_opnd(a), br_tr_opnd(b))
+    Instr.ICmp(d, p, t, a, b) ⇒ TrInstr.ICmp(d, p, br_tr_ty(t), br_tr_opnd(a), br_tr_opnd(b))
+    Instr.Alloca(d, t, al) ⇒ TrInstr.Alloca(d, br_tr_ty(t), al)
+    Instr.Load(d, t, p, al) ⇒ TrInstr.Load(d, br_tr_ty(t), br_tr_opnd(p), al)
+    Instr.Store(t, v, p, al) ⇒ TrInstr.Store(br_tr_ty(t), br_tr_opnd(v), br_tr_opnd(p), al)
+    Instr.Call(ds, c, args) ⇒ TrInstr.Call(ds, c, br_tr_opnds(args))
+    _ ⇒ TrInstr.Other
+  }
+}
+
+def br_tr_term(t : Term) → TrTerm {
+  match t {
+    Term.Jmp(l, args) ⇒ TrTerm.Jmp(l, br_tr_opnds(args))
+    Term.Br(c, tl, ta, fl, fa) ⇒ TrTerm.Br(br_tr_opnd(c), tl, br_tr_opnds(ta), fl, br_tr_opnds(fa))
+    Term.Ret(vs) ⇒ TrTerm.Ret(br_tr_opnds(vs))
+    _ ⇒ TrTerm.Other
+  }
+}
+
+def br_tr_block(b : Block) → TrBlock {
+  TrBlock {
+    label := b.label,
+    params := b.params.map(fun (p : Param) ⇒ br_tr_param(p)),
+    instrs := b.instrs.map(fun (i : Instr) ⇒ br_tr_instr(i)),
+    term := br_tr_term(b.term)
+  }
+}
+
+def br_tr_fn(f : FnDecl) → TrFn {
+  TrFn {
+    name := f.name,
+    export_info := f.export_info,
+    params := f.params.map(fun (p : Param) ⇒ br_tr_param(p)),
+    results := f.results.map(fun (t : CoreType) ⇒ br_tr_ty(t)),
+    blocks := f.blocks.map(fun (b : Block) ⇒ br_tr_block(b))
+  }
+}
+
+; True iff every instruction/terminator of f lies inside TrFn's language
+; (no TrInstr.Other / TrTerm.Other after projection).
+def br_tr_fn_repr(f : FnDecl) → Bool {
+  for b in f.blocks {
+    match br_tr_term(b.term) {
+      TrTerm.Other ⇒ return false
+      _ ⇒ {}
+    }
+    for i in b.instrs {
+      match br_tr_instr(i) {
+        TrInstr.Other ⇒ return false
+        _ ⇒ {}
+      }
+    }
+  }
+  true
+}
+
+def br_tr_lit64(v : Nat) → Operand {
+  Operand.Lit(CoreType.I64, Val.Bits(64, v))
+}
+
+def br_tr_p64(nm : String) → Param {
+  Param { name := nm, ty := CoreType.I64 }
+}
+
+def br_tr_set_entry(f : FnDecl, e2 : Block) → FnDecl {
+  { f with blocks := [e2] ++ f.blocks.slice(1, f.blocks.length) }
+}
+
+; 22 negative mutation kinds, each a distinct x86_o0_translate_fn /
+; x86_o0_build_sigs rejection class (asserted rejected by the shipped gate).
+def br_tr_nmut() → Nat { 22 }
+
+def br_tr_mutate(f : FnDecl, kind : Nat) → List[FnDecl] {
+  let e = f.blocks[0]
+  let lit1 = br_tr_lit64(1)
+  let ret1 = Term.Ret([lit1])
+  let kk = kind mod br_tr_nmut()
+  if kk == 0 {
+    return [{ f with blocks := f.blocks ++ [e] }]
+  } else if kk == 1 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Const("%mdup", CoreType.I64, Val.Bits(64, 1)), Instr.Const("%mdup", CoreType.I64, Val.Bits(64, 2))] ++ e.instrs })]
+  } else if kk == 2 {
+    return [br_tr_set_entry(f, { e with params := [br_tr_p64("%mep")] })]
+  } else if kk == 3 {
+    return [{ f with blocks := f.blocks ++ [Block { label := "mna", params := [], cold := false, instrs := [Instr.Alloca("%mna", CoreType.I64, 8)], term := ret1 }] }]
+  } else if kk == 4 {
+    return [br_tr_set_entry(f, { e with term := Term.Jmp("no_such_label", []) })]
+  } else if kk == 5 {
+    return [br_tr_set_entry(f, { e with term := Term.Ret([Operand.Local("%no_such")]) })]
+  } else if kk == 6 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Const("%m6a", CoreType.I64, Val.Bits(64, 1)), Instr.IntBin("%m6", IntBinOp.Add, CoreType.I32, Operand.Local("%m6a"), Operand.Local("%m6a"))] ++ e.instrs })]
+  } else if kk == 7 {
+    return [{ f with results := [CoreType.I64, CoreType.I64] }]
+  } else if kk == 8 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Const("%m8", CoreType.I8, Val.Bits(8, 1))] ++ e.instrs })]
+  } else if kk == 9 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Const("%m9a", CoreType.I64, Val.Bits(64, 7)), Instr.IntBin("%m9", IntBinOp.SRem, CoreType.I64, lit1, Operand.Local("%m9a"))] ++ e.instrs })]
+  } else if kk == 10 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.AtomicFence(MemOrd.SeqCst)] ++ e.instrs })]
+  } else if kk == 11 {
+    return [br_tr_set_entry(f, { e with term := Term.Unreachable })]
+  } else if kk == 12 {
+    var big : List[Instr] = []
+    for i in 0..520 {
+      big = big ++ [Instr.Alloca("%mbig" ++ ir_nat_to_string(i), CoreType.I64, 8)]
+    }
+    return [br_tr_set_entry(f, { e with instrs := big ++ e.instrs })]
+  } else if kk == 13 {
+    return [{ f with params := [br_tr_p64("%mx")], export_info := some(ExportSpec { is_c := false, export_sym := "main" }) }]
+  } else if kk == 14 {
+    return [{ f with params := [br_tr_p64("%q1"), br_tr_p64("%q2"), br_tr_p64("%q3"), br_tr_p64("%q4"), br_tr_p64("%q5"), br_tr_p64("%q6"), br_tr_p64("%q7")] }]
+  } else if kk == 15 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Call([], "@no_such_fn", [])] ++ e.instrs })]
+  } else if kk == 16 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Call(["%m16"], f.name, [lit1])] ++ e.instrs })]
+  } else if kk == 17 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Alloca("%m17", CoreType.I64, 3)] ++ e.instrs })]
+  } else if kk == 18 {
+    let e18 = { e with term := Term.Jmp("m18b", []) }
+    let b18 = Block { label := "m18b", params := [br_tr_p64("%m18x")], cold := false, instrs := [], term := Term.Ret([Operand.Local("%m18x")]) }
+    return [{ f with blocks := [e18] ++ f.blocks.slice(1, f.blocks.length) ++ [b18] }]
+  } else if kk == 19 {
+    return [br_tr_set_entry(f, { e with instrs := [Instr.Alloca("%m19", CoreType.I64, 8)] ++ e.instrs, term := Term.Jmp(e.label, []) })]
+  } else if kk == 20 {
+    return [f, f]
+  }
+  [{ f with name := "@m21-x" }, { f with name := "@m21+x" }]
+}
+
+; Phase-7a widening probes: insert one dead instruction the widened shipped
+; translator lowers (IntUn.Not, UMin, Select, Conv.ZExt, PtrAdd, const Shl, SMax)
+; into an otherwise proved-subset fn, to measure the proof's coverage gap.
+def br_tr_nprobe() → Nat { 7 }
+
+def br_tr_probe(f : FnDecl, kind : Nat) → FnDecl {
+  let e = f.blocks[0]
+  let l64 = br_tr_lit64(5)
+  let pk = kind mod br_tr_nprobe()
+  let extra : List[Instr] =
+    if pk == 0 then [Instr.IntUn("%w0", IntUnOp.Not, CoreType.I64, l64)]
+    else if pk == 1 then [Instr.IntBin("%w1", IntBinOp.UMin, CoreType.I64, l64, br_tr_lit64(9))]
+    else if pk == 2 then [Instr.Select("%w2", CoreType.I1, Operand.Lit(CoreType.I1, Val.Bits(1, 1)), CoreType.I64, l64, br_tr_lit64(9))]
+    else if pk == 3 then [Instr.Conv("%w3", ConvOp.ZExt, CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 7)), CoreType.I64)]
+    else if pk == 4 then [Instr.Alloca("%w4p", CoreType.I64, 8), Instr.PtrAdd("%w4", Operand.Local("%w4p"), br_tr_lit64(0), 1)]
+    else if pk == 5 then [Instr.IntBin("%w5", IntBinOp.Shl, CoreType.I64, br_tr_lit64(1), br_tr_lit64(3))]
+    else [Instr.IntBin("%w6", IntBinOp.SMax, CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 3)), Operand.Lit(CoreType.I32, Val.Bits(32, 4)))]
+  br_tr_set_entry(f, { e with instrs := extra ++ e.instrs })
+}
+
+type BrTrStat {
+  fn_acc   : Nat
+  fn_rej   : Nat
+  fn_gap   : Nat
+  gate_acc : Bool
+  gate_gap : Bool
+  gap_note : String
+}
+
+; Compare shipped x86_o0_build_sigs / x86_o0_translate_fn / x86_o0_in_proved_subset
+; (on fns_s) against the proof's tr_build_sigs / tr_translate_fn / tr_check_subset
+; (on the projection of fns_t; fns_t == fns_s except under --inject-kind rej).
+; HARD failures: both accept with different X86O0Fn; tr accepts what shipped rejects;
+; any signature-table disagreement. COVERAGE GAP: shipped accepts a fn tr rejects.
+def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj : String, k : Nat) → Result[BrTrStat, String] {
+  let ks = " k=" ++ ir_nat_to_string(k)
+  let tfns = fns_t.map(fun (f : FnDecl) ⇒ br_tr_fn(f))
+  let ts_o0 = tr_build_sigs(tfns)
+  let ts_o = if inj == "sig" ∧ k == 0 then (match ts_o0 { some(sb) ⇒ some(sb.slice(1, sb.length)), none ⇒ none }) else ts_o0
+  var acc : Nat = 0
+  var rej : Nat = 0
+  var gap : Nat = 0
+  var note = ""
+  match (x86_o0_build_sigs(fns_s), ts_o) {
+    (Result.Err(_), none) ⇒ { rej = fns_s.length }
+    (Result.Err(e), some(_)) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped tr_build_sigs accepts what x86_o0_build_sigs rejects (" ++ e ++ ")" ++ ks)
+    (Result.Ok(_), none) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped x86_o0_build_sigs accepts what tr_build_sigs rejects" ++ ks)
+    (Result.Ok(ss), some(ts)) ⇒ {
+      if ts.length ≠ fns_s.length {
+        return Result.Err("REFUTED x86_o0_tr_vs_shipped signature table size " ++ ir_nat_to_string(ts.length) ++ " != " ++ ir_nat_to_string(fns_s.length) ++ ks)
+      }
+      for f in fns_s {
+        if Map.lookup(ss, f.name) ≠ tr_sig_lookup(ts, f.name) {
+          return Result.Err("REFUTED x86_o0_tr_vs_shipped signature mismatch for " ++ f.name ++ ks)
+        }
+      }
+      for fi in 0..fns_s.length {
+        let fs = fns_s[fi]
+        let tf = tfns[fi]
+        match (x86_o0_translate_fn(fs, ss), tr_translate_fn(tf, ts)) {
+          (Result.Err(_), none) ⇒ { rej = rej + 1 }
+          (Result.Err(e), some(_)) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped tr_translate_fn accepts " ++ fs.name ++ " which x86_o0_translate_fn rejects (" ++ e ++ ")" ++ ks)
+          (Result.Ok(_), none) ⇒ {
+            gap = gap + 1
+            if note == "" { note = fs.name ++ (if br_tr_fn_repr(fs) then " (in TrFn language)" else " (outside TrFn language)") }
+          }
+          (Result.Ok(a), some(b0)) ⇒ {
+            let b = if inj == "out" ∧ k == 0 then { b0 with frame_bytes := b0.frame_bytes + 16 } else b0
+            if a ≠ b {
+              return Result.Err("REFUTED x86_o0_tr_vs_shipped X86O0Fn mismatch for " ++ fs.name ++ " (frame " ++ ir_nat_to_string(a.frame_bytes) ++ " vs " ++ ir_nat_to_string(b.frame_bytes) ++ ", blocks " ++ ir_nat_to_string(a.blocks.length) ++ " vs " ++ ir_nat_to_string(b.blocks.length) ++ ")" ++ ks)
+            }
+            acc = acc + 1
+          }
+        }
+      }
+    }
+  }
+  let g_s = x86_o0_in_proved_subset(m)
+  let g_t0 = tr_check_subset(m.prog.globals.length, m.prog.externs.length, m.prog.arch_defs.length, tfns) == 1
+  let g_t = if inj == "gate" ∧ k == 0 then ¬g_t0 else g_t0
+  if g_t ∧ ¬g_s {
+    return Result.Err("REFUTED x86_o0_tr_vs_shipped tr_check_subset accepts a module x86_o0_in_proved_subset rejects" ++ ks)
+  }
+  if inj == "gate" ∧ k == 0 ∧ g_s ≠ g_t {
+    return Result.Err("REFUTED x86_o0_tr_vs_shipped subset gate disagreement" ++ ks)
+  }
+  Result.Ok(BrTrStat { fn_acc := acc, fn_rej := rej, fn_gap := gap, gate_acc := g_s ∧ g_t, gate_gap := g_s ∧ ¬g_t, gap_note := note })
+}
+
+; Translator agreement: verbatim proof translator vs shipped translator on
+; generated proved-subset modules, full-ISA modules, and 22 negative mutation kinds.
+; inject kinds: out (X86O0Fn equality), rej (rejection agreement), sig (signature
+; tables), gate (subset gate).
+def br_run_tr_vs_shipped(ev_dir : String, samples : Nat, inject_bug : Bool, inj_kind : String, emit_ev : Bool, strict : Bool) → Result[String, String] {
+  let base_seed : Nat = 0x52454616
+  var fn_acc : Nat = 0
+  var fn_rej : Nat = 0
+  var fn_gap : Nat = 0
+  var gate_acc : Nat = 0
+  var gate_gap : Nat = 0
+  var neg_ok : Nat = 0
+  var gap_note = ""
+  var probe_acc : Nat = 0
+  var mut_seen : List[Nat] = []
+  for i in 0..br_tr_nmut() { mut_seen = mut_seen ++ [0] }
+  var first_neg = true
+  var first_cmp = true
+  for k in 0..samples {
+    let draw = ev_splitmix64(base_seed, k)
+    let cls = k mod 5
+    let sub = k / 5
+    let empty_prog = CoreProgram { globals := [], externs := [], arch_defs := [], fns := [] }
+    var fns_s : List[FnDecl] = []
+    var fns_t : List[FnDecl] = []
+    var m = make_ir_module(empty_prog)
+    if cls == 0 {
+      fns_s = [ref_gen_o0_i64_fn(draw, sub mod 5, "@o0_f")]
+      fns_t = fns_s
+      m = make_ir_module({ empty_prog with fns := fns_s })
+    } else if cls == 1 {
+      m = ref_gen_o0_prog(draw, sub mod 6)
+      fns_s = m.prog.fns
+      fns_t = fns_s
+    } else if cls == 2 {
+      m = ref_gen_core_prog(draw, sub mod 12)
+      fns_s = m.prog.fns
+      fns_t = fns_s
+    } else if cls == 4 {
+      fns_s = [br_tr_probe(ref_gen_o0_i64_fn(draw, sub mod 5, "@o0_f"), sub mod br_tr_nprobe())]
+      fns_t = fns_s
+      m = make_ir_module({ empty_prog with fns := fns_s })
+      if x86_o0_in_proved_subset(m) { probe_acc = probe_acc + 1 }
+    } else {
+      let base = ref_gen_o0_i64_fn(draw, sub mod 5, "@o0_f")
+      let mk = sub mod br_tr_nmut()
+      fns_s = br_tr_mutate(base, mk)
+      fns_t = fns_s
+      m = make_ir_module({ empty_prog with fns := fns_s })
+      match x86_o0_check_proved_subset(m) {
+        Result.Ok(_) ⇒ return Result.Err("x86_o0_tr_vs_shipped harness error: mutation kind " ++ ir_nat_to_string(mk) ++ " was accepted by the shipped gate (k=" ++ ir_nat_to_string(k) ++ ")")
+        Result.Err(_) ⇒ {}
+      }
+      if inject_bug ∧ inj_kind == "rej" ∧ first_neg {
+        fns_t = [base]
+        first_neg = false
+      }
+      mut_seen = mdl_list_set_nat(mut_seen, mk, mut_seen[mk] + 1)
+      neg_ok = neg_ok + 1
+    }
+    let ik = if inject_bug ∧ first_cmp ∧ inj_kind ≠ "rej" then inj_kind else ""
+    let kk = if ik ≠ "" then 0 else k + 1
+    match br_tr_compare(fns_s, fns_t, m, ik, kk) {
+      Result.Err(e) ⇒ return Result.Err(e)
+      Result.Ok(st) ⇒ {
+        if ik ≠ "" ∧ (ik ≠ "out" ∨ st.fn_acc > 0) ∧ (ik ≠ "sig" ∨ st.fn_acc + st.fn_gap > 0) {
+          first_cmp = false
+        }
+        fn_acc = fn_acc + st.fn_acc
+        fn_rej = fn_rej + st.fn_rej
+        fn_gap = fn_gap + st.fn_gap
+        if st.gate_acc { gate_acc = gate_acc + 1 }
+        if st.gate_gap { gate_gap = gate_gap + 1 }
+        if gap_note == "" ∧ st.gap_note ≠ "" { gap_note = st.gap_note ++ " at k=" ++ ir_nat_to_string(k) }
+      }
+    }
+  }
+  if inject_bug {
+    return Result.Err("x86_o0_tr_vs_shipped harness error: --inject-kind " ++ inj_kind ++ " never triggered")
+  }
+  if fn_acc < samples / 4 ∨ fn_rej < samples / 8 ∨ gate_acc < samples / 8 {
+    return Result.Err("x86_o0_tr_vs_shipped harness error: weak coverage (fn_acc=" ++ ir_nat_to_string(fn_acc) ++ " fn_rej=" ++ ir_nat_to_string(fn_rej) ++ " gate_acc=" ++ ir_nat_to_string(gate_acc) ++ ")")
+  }
+  for i in 0..br_tr_nmut() {
+    if samples ≥ 5 * br_tr_nmut() ∧ mut_seen[i] == 0 {
+      return Result.Err("x86_o0_tr_vs_shipped harness error: mutation kind " ++ ir_nat_to_string(i) ++ " never exercised")
+    }
+  }
+  if strict ∧ (fn_gap > 0 ∨ gate_gap > 0) {
+    return Result.Err("REFUTED x86_o0_tr_vs_shipped coverage gap: shipped accepts " ++ ir_nat_to_string(fn_gap) ++ " fns / " ++ ir_nat_to_string(gate_gap) ++ " modules the proved translator rejects (e.g. " ++ gap_note ++ ")")
+  }
+  if emit_ev {
+    match br_write_ev(ev_dir, "x86_o0_tr_vs_shipped", "x86_o0_translate_fn == tr_translate_fn on every input tr_translate_fn accepts; tr accepts => shipped accepts", "br_tr_gen+22mut.v1", base_seed, samples) {
+      Result.Err(e) ⇒ return Result.Err(e)
+      Result.Ok(_) ⇒ {}
+    }
+  }
+  Result.Ok("PASS x86_o0_tr_vs_shipped samples=" ++ ir_nat_to_string(samples) ++ " fns_identical=" ++ ir_nat_to_string(fn_acc) ++ " fns_both_rejected=" ++ ir_nat_to_string(fn_rej) ++ " mutations=" ++ ir_nat_to_string(br_tr_nmut()) ++ "x" ++ ir_nat_to_string(neg_ok) ++ " gates_agree=" ++ ir_nat_to_string(gate_acc) ++ " phase7a_probes_shipped_accepted=" ++ ir_nat_to_string(probe_acc) ++ " coverage_gap_fns=" ++ ir_nat_to_string(fn_gap) ++ " coverage_gap_modules=" ++ ir_nat_to_string(gate_gap) ++ (if gap_note ≠ "" then " gap_example=" ++ gap_note else ""))
+}
+
+def br_tr_orc_none(c : String, vs : List[Nat], mm : TrMem) → TrCallRes {
+  let _ = (c, vs, mm)
+  TrCallRes.CNone
+}
+
+; Iterate the verbatim one-step bodies (== tr_run_src / tr_run_tgt by definition).
+def br_tr_run_src(fuel : Nat, out : TrTransOut, sigs : List[TrSigBind], tf : TrFn, rbp : Nat) → Option[Nat] {
+  let allocas = out.allocas
+  let nssa = out.ssa.length
+  let aa = fun (d : String) ⇒ match tr_alloca_lookup(allocas, nssa, d) {
+    some(ps) ⇒ tr_sub64(rbp, x86_o0_slot_off(ps))
+    none ⇒ 0
+  }
+  let rto = match tr_res_ty_opt(tf.results) {
+    some(r) ⇒ r
+    none ⇒ none
+  }
+  var cur = TrSrcOut.SOGoto(0, tr_src_bind_params(out.ssa, TrSEnv.SEEmpty, TrRegs.REmpty, tf.params, 0), TrMem.MEmpty)
+  for _ in 0..fuel {
+    match cur {
+      TrSrcOut.SORet(vo, _) ⇒ return vo
+      TrSrcOut.SOStuck ⇒ return none
+      _ ⇒ { cur = tr_step_out_src(out.ssa, sigs, tf.blocks, rto, ref_eval_bin, ref_eval_cmp, aa, br_tr_orc_none, cur) }
+    }
+  }
+  none
+}
+
+def br_tr_run_tgt(fuel : Nat, fn0 : X86O0Fn, rbp : Nat) → Option[Nat] {
+  var cur = TrTgtOut.TOGoto(0, tr_tgt_bind_params(TrRegs.REmpty, TrRegs.REmpty, fn0.param_slots, 0), TrMem.MEmpty)
+  for _ in 0..fuel {
+    match cur {
+      TrTgtOut.TORet(vo, _) ⇒ return vo
+      TrTgtOut.TOStuck ⇒ return none
+      _ ⇒ { cur = tr_step_out_tgt(fn0.blocks, ref_eval_bin, ref_eval_cmp, rbp, br_tr_orc_none, cur) }
+    }
+  }
+  none
+}
+
+; Source semantics: the proof's tr_run_src (source side of tr_translate_fn_sim)
+; vs unmodified lemmyi (LMC1), plus tr_run_src == tr_run_tgt on the translated
+; X86O0Fn and translated X86O0Fn == shipped x86_o0_translate_fn output.
+; inject kinds: lemmyi (tr_run_src vs lemmyi), tgt (tr_run_src vs tr_run_tgt).
+def br_run_tr_src_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, inj_kind : String, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] {
+  let base_seed : Nat = 0x52454617
+  let meta_p = tmp_dir ++ "/meta_tr_src.txt"
+  let rbp : Nat = 2147454976
+  if phase == "emit" {
+    var progs : List[CoreProgram] = []
+    var lines : List[String] = []
+    for k in 0..samples {
+      let draw = ev_splitmix64(base_seed, k)
+      let kind = k mod 5
+      let f = ref_gen_o0_i64_fn(draw, kind, "@o0_f")
+      let tf = br_tr_fn(f)
+      let ts = match tr_build_sigs([tf]) {
+        some(s) ⇒ s
+        none ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: tr_build_sigs rejected k=" ++ ir_nat_to_string(k))
+      }
+      let out = match tr_translate_fn_ex(tf, ts) {
+        some(o) ⇒ o
+        none ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: tr_translate_fn rejected generated fn k=" ++ ir_nat_to_string(k) ++ " kind=" ++ ir_nat_to_string(kind))
+      }
+      match x86_o0_build_sigs([f]) {
+        Result.Err(e) ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: shipped build_sigs rejected k=" ++ ir_nat_to_string(k) ++ ": " ++ e)
+        Result.Ok(ss) ⇒ {
+          match x86_o0_translate_fn(f, ss) {
+            Result.Err(e) ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: shipped translate rejected k=" ++ ir_nat_to_string(k) ++ ": " ++ e)
+            Result.Ok(fs0) ⇒ {
+              if fs0 ≠ out.fn0 {
+                return Result.Err("REFUTED x86_o0_tr_src_vs_lemmyi shipped X86O0Fn != tr_translate_fn output at k=" ++ ir_nat_to_string(k))
+              }
+            }
+          }
+        }
+      }
+      let vs = match br_tr_run_src(5000, out, ts, tf, rbp) {
+        some(v) ⇒ mdl_u64(v)
+        none ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: tr_run_src stuck/void at k=" ++ ir_nat_to_string(k) ++ " kind=" ++ ir_nat_to_string(kind))
+      }
+      let vt0 = match br_tr_run_tgt(5000, out.fn0, rbp) {
+        some(v) ⇒ mdl_u64(v)
+        none ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: tr_run_tgt stuck/void at k=" ++ ir_nat_to_string(k))
+      }
+      let vt = if inject_bug ∧ inj_kind == "tgt" ∧ k == 0 then mdl_u64(vt0 + 1) else vt0
+      if vs ≠ vt {
+        return Result.Err("REFUTED x86_o0_tr_src_vs_lemmyi tr_run_src=" ++ ir_nat_to_string(vs) ++ " != tr_run_tgt=" ++ ir_nat_to_string(vt) ++ " at k=" ++ ir_nat_to_string(k))
+      }
+      let rv = if inject_bug ∧ inj_kind == "lemmyi" ∧ k == 0 then mdl_u64(ir_bit_xor(64, vs, 1)) else vs
+      lines = lines ++ ["OK E" ++ ir_nat_to_string(rv mod 256) ++ " 1 1:" ++ ref_bytes_to_hex(br_u64_to_le_bytes(rv))]
+      progs = progs ++ [ref_wrap_i64_fn_for_lemmyi(f, [])]
+    }
+    match br_emit_lemmyi(tmp_dir, "tr_src", progs, 50000, mut jobs) {
+      Result.Err(e) ⇒ return Result.Err(e)
+      Result.Ok(_) ⇒ {}
+    }
+    if ¬Fs.writeFileText(meta_p, br_join_lines(lines)) {
+      return Result.Err("failed to write " ++ meta_p)
+    }
+    return Result.Ok("EMIT x86_o0_tr_src_vs_lemmyi samples=" ++ ir_nat_to_string(samples))
+  }
+  let mtxt = match Fs.readFileText(meta_p) {
+    none ⇒ return Result.Err("missing meta")
+    some(t) ⇒ t
+  }
+  let wants = ref_split_lines(mtxt)
+  let gots = match br_read_lemmyi(tmp_dir, "tr_src", samples) {
+    Result.Err(e) ⇒ return Result.Err(e)
+    Result.Ok(g) ⇒ g
+  }
+  for k in 0..samples {
+    if gots[k] ≠ wants[k] {
+      return Result.Err("REFUTED x86_o0_tr_src_vs_lemmyi at k=" ++ ir_nat_to_string(k) ++ " tr_run_src=[" ++ wants[k] ++ "] lemmyi=[" ++ gots[k] ++ "]")
+    }
+  }
+  if emit_ev ∧ ¬inject_bug {
+    match br_write_ev(ev_dir, "x86_o0_tr_src_vs_lemmyi", "tr_run_src == tr_run_tgt == lemmyi on tr_translate_fn-accepted call-free fns", "ref_gen_o0_i64_fn.5.tr.v1", base_seed, samples) {
+      Result.Err(e) ⇒ return Result.Err(e)
+      Result.Ok(_) ⇒ {}
+    }
+  }
+  Result.Ok("PASS x86_o0_tr_src_vs_lemmyi samples=" ++ ir_nat_to_string(samples) ++ " (tr_run_src == tr_run_tgt == lemmyi, shipped X86O0Fn == tr output)")
+}
+
 shell @main(args : List[String]) → Int / { Alloc } {
   var phase = "emit"
   var pass = ""
@@ -897,6 +1487,8 @@ shell @main(args : List[String]) → Int / { Alloc } {
   var tmp_dir = "/tmp"
   var samples : Nat = 2048
   var inject_bug = false
+  var inj_kind = "out"
+  var strict = false
   var emit_ev = true
   var i : Nat = 1
   for _ in 0..args.length {
@@ -920,6 +1512,12 @@ shell @main(args : List[String]) → Int / { Alloc } {
       } else if a == "--inject-bug" {
         inject_bug = true
         i = i + 1
+      } else if a == "--inject-kind" ∧ i + 1 < args.length {
+        inj_kind = args[i + 1]
+        i = i + 2
+      } else if a == "--strict" {
+        strict = true
+        i = i + 1
       } else if a == "--no-emit-ev" {
         emit_ev = false
         i = i + 1
@@ -939,6 +1537,10 @@ shell @main(args : List[String]) → Int / { Alloc } {
       br_run_ref_core_vs_lemmyi(phase, ev_dir, tmp_dir, samples, inject_bug, emit_ev, mut jobs)
     else if pass == "x86_o0_translate_vs_lemmyi" then
       br_run_translate_vs_lemmyi(phase, ev_dir, tmp_dir, samples, inject_bug, emit_ev, mut jobs)
+    else if pass == "x86_o0_tr_vs_shipped" then
+      (if phase == "emit" then br_run_tr_vs_shipped(ev_dir, samples, inject_bug, inj_kind, emit_ev, strict) else Result.Ok(""))
+    else if pass == "x86_o0_tr_src_vs_lemmyi" then
+      br_run_tr_src_vs_lemmyi(phase, ev_dir, tmp_dir, samples, inject_bug, inj_kind, emit_ev, mut jobs)
     else Result.Err("unknown bridge pass: " ++ pass)
   if phase == "emit" {
     let _ = Fs.writeFileText(tmp_dir ++ "/batch_list.txt", br_join_lines(jobs))
@@ -961,7 +1563,7 @@ EOF
   --cc "$CC" --cflags "$REF_CFLAGS" --ldflags "$LD_FAST" --core-hdr build/lemmyi_min.h --extra-objs "$RT_OBJS" >/dev/null
 echo "  PASS: built build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge (verifier: $LEMMYK)"
 
-echo "[3/6] Running differential refinement (17 passes/backends + 4 -O0 bridge harnesses)..."
+echo "[3/6] Running differential refinement (17 passes/backends + 6 -O0 bridge harnesses)..."
 MAIN_TMP="$TMPDIR/main"
 mkdir -p "$MAIN_TMP"
 rm -f build/evidence/passes/*.lmev
@@ -977,20 +1579,24 @@ for p in $ALL_PASSES; do
   pids="$pids $p:$!"
 done
 
-# Run the 4 -O0 semantic-bridge harnesses in parallel (enc & ref_x86 finish in emit phase)
+# Run the 6 -O0 semantic-bridge harnesses in parallel (enc, ref_x86, tr_vs_shipped finish in emit phase)
 bridge_samples() {
   case "$1" in
     x86_o0_enc_vs_mdl) echo "$SAMPLES_ENC" ;;
     x86_o0_ref_x86_vs_mdl) echo "$SAMPLES_STEP" ;;
     x86_o0_ref_core_vs_lemmyi) echo "$SAMPLES_CORE" ;;
     x86_o0_translate_vs_lemmyi) echo "$SAMPLES_TR" ;;
+    x86_o0_tr_vs_shipped) echo "$SAMPLES_TRV" ;;
+    x86_o0_tr_src_vs_lemmyi) echo "$SAMPLES_TRS" ;;
   esac
 }
 
 for bp in $BRIDGE_PASSES; do
   pdir="$MAIN_TMP/p_${bp}"
   mkdir -p "$pdir"
-  ./build/run_o0_bridge --phase emit --pass "$bp" \
+  extra=""
+  if [ "$bp" = "x86_o0_tr_vs_shipped" ]; then extra="$TR_STRICT_FLAG"; fi
+  ./build/run_o0_bridge --phase emit --pass "$bp" $extra \
     --ev-dir build/evidence/passes --tmp-dir "$pdir" \
     --samples "$(bridge_samples "$bp")" >"$pdir/emit.log" 2>&1 &
   pids="$pids $bp:$!"
@@ -1028,7 +1634,7 @@ done
 
 for bp in $BRIDGE_PASSES; do
   pdir="$MAIN_TMP/p_${bp}"
-  if [ "$bp" = "x86_o0_enc_vs_mdl" ] || [ "$bp" = "x86_o0_ref_x86_vs_mdl" ]; then
+  if bridge_emit_only "$bp"; then
     echo "  $(cat "$pdir/emit.log")"
   else
     if out="$(./build/run_o0_bridge --phase check --pass "$bp" \
@@ -1054,9 +1660,14 @@ o0_chg="$(sed -n 's/.*changed=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_opt_O0/check.
 [ "${o0_chg:-1}" -eq 0 ] || fail "opt_O0 reported changed=$o0_chg (expected 0)"
 o0_prv="$(sed -n 's/.*proved_subset=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_emit_x86_64_O0_proved/check.log" | tail -n 1)"
 [ "${o0_prv:-0}" -eq "$SAMPLES_BE" ] || fail "emit_x86_64_O0_proved reported proved_subset=${o0_prv:-0} != $SAMPLES_BE"
-echo "  PASS: all 17 passes + 4 -O0 bridge harnesses matched ($nbatches lemmyi batches)"
+tr_gap="$(sed -n 's/.*coverage_gap_fns=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_x86_o0_tr_vs_shipped/emit.log" | tail -n 1)"
+[ -n "$tr_gap" ] || fail "x86_o0_tr_vs_shipped did not report coverage_gap_fns"
+if [ "$tr_gap" -gt 0 ]; then
+  echo "  WARNING: shipped x86_o0_translate_fn accepted $tr_gap generated fns that the proved tr_translate_fn rejects (proof coverage gap; REF_TR_STRICT=1 makes this fatal)"
+fi
+echo "  PASS: all 17 passes + 6 -O0 bridge harnesses matched ($nbatches lemmyi batches)"
 
-echo "[4/6] Verifying all 21 LMEV v1 kind=2 records and lemmyc2 --check-demands..."
+echo "[4/6] Verifying all 23 LMEV v1 kind=2 records and lemmyc2 --check-demands..."
 ev_count=0
 for p in $ALL_PASSES $BRIDGE_PASSES; do
   evf="build/evidence/passes/${p}.lmev"
@@ -1071,7 +1682,7 @@ for p in $ALL_PASSES $BRIDGE_PASSES; do
   fi
   ev_count=$((ev_count + 1))
 done
-echo "  PASS: $ev_count/21 LMEV v1 kind=2 records (96B each) accepted by $(basename "$LEMMYK") and rejected by --proved-only"
+echo "  PASS: $ev_count/23 LMEV v1 kind=2 records (96B each) accepted by $(basename "$LEMMYK") and rejected by --proved-only"
 
 # Bind the 17 verified pass/backend records to the exact elaborated stmt_hash of
 # each restored `demand ... needs 🎲` in lemmyc/refinement.lemmy, then verify ALL
@@ -1171,7 +1782,7 @@ for kind in bad_seed bad_byte; do
 done
 echo "  PASS: --fuzz-evidence-dir fail-closed checks (5/5: missing flag, --deny=fuzzed, missing file, wrong seed, tampered byte)"
 
-echo "[5/6] Running output-level mutation self-test (--inject-bug) across all 21 oracles..."
+echo "[5/6] Running output-level mutation self-test (--inject-bug) across all 27 oracle checks..."
 MUT_TMP="$TMPDIR/mut"
 mkdir -p "$MUT_TMP"
 pids=""
@@ -1187,14 +1798,22 @@ for pair in $pids; do
   pid="${pair#*:}"
   wait "$pid" || fail "mutation emit failed for $p"
 done
-for bp in x86_o0_ref_core_vs_lemmyi x86_o0_translate_vs_lemmyi; do
-  mdir="$MUT_TMP/p_${bp}"
+# Bridge oracle checks as <pass>:<inject-kind> ("-" = the pass's single default injection).
+# Emit-phase checks refute during emit; the others refute after the lemmyi batch.
+BRIDGE_MUT_EMIT="x86_o0_enc_vs_mdl:- x86_o0_ref_x86_vs_mdl:- x86_o0_tr_vs_shipped:out x86_o0_tr_vs_shipped:rej x86_o0_tr_vs_shipped:sig x86_o0_tr_vs_shipped:gate x86_o0_tr_src_vs_lemmyi:tgt"
+BRIDGE_MUT_CHECK="x86_o0_ref_core_vs_lemmyi:- x86_o0_translate_vs_lemmyi:- x86_o0_tr_src_vs_lemmyi:lemmyi"
+bridge_mut_args() {
+  if [ "${1#*:}" = "-" ]; then echo "--inject-bug"; else echo "--inject-bug --inject-kind ${1#*:}"; fi
+}
+for bk in $BRIDGE_MUT_CHECK; do
+  bp="${bk%%:*}"
+  mdir="$MUT_TMP/b_$(printf '%s' "$bk" | tr ':' '_')"
   mkdir -p "$mdir"
-  ./build/run_o0_bridge --phase emit --pass "$bp" --inject-bug --no-emit-ev \
-    --ev-dir "$mdir" --tmp-dir "$mdir" --samples 4 >"$mdir/emit.log" 2>&1 \
-    || fail "mutation emit failed for $bp"
+  ./build/run_o0_bridge --phase emit --pass "$bp" $(bridge_mut_args "$bk") --no-emit-ev \
+    --ev-dir "$mdir" --tmp-dir "$mdir" --samples 8 >"$mdir/emit.log" 2>&1 \
+    || fail "mutation emit failed for $bk"
 done
-cat "$MUT_TMP"/p_*/batch_list.txt > "$MUT_TMP/all_batches.txt"
+cat "$MUT_TMP"/p_*/batch_list.txt "$MUT_TMP"/b_*/batch_list.txt > "$MUT_TMP/all_batches.txt"
 xargs -P "$NJOBS" -n 2 ./build/lemmyi_eval < "$MUT_TMP/all_batches.txt"
 
 mut_ok=0
@@ -1210,24 +1829,24 @@ for p in $ALL_PASSES; do
   fi
   mut_ok=$((mut_ok + 1))
 done
-for bp in $BRIDGE_PASSES; do
-  mdir="$MUT_TMP/p_${bp}"
+for bk in $BRIDGE_MUT_EMIT $BRIDGE_MUT_CHECK; do
+  bp="${bk%%:*}"
+  mdir="$MUT_TMP/b_$(printf '%s' "$bk" | tr ':' '_')"
   mkdir -p "$mdir"
   bphase="check"
-  if [ "$bp" = "x86_o0_enc_vs_mdl" ] || [ "$bp" = "x86_o0_ref_x86_vs_mdl" ]; then
-    bphase="emit"
-  fi
+  case " $BRIDGE_MUT_EMIT " in *" $bk "*) bphase="emit" ;; esac
   set +e
-  mout="$(./build/run_o0_bridge --phase "$bphase" --pass "$bp" --inject-bug --no-emit-ev \
-    --ev-dir "$mdir" --tmp-dir "$mdir" --samples 4 2>&1)"
+  mout="$(./build/run_o0_bridge --phase "$bphase" --pass "$bp" $(bridge_mut_args "$bk") --no-emit-ev \
+    --ev-dir "$mdir" --tmp-dir "$mdir" --samples 8 2>&1)"
   mrc=$?
   set -e
   if [ "$mrc" -eq 0 ] || ! printf '%s\n' "$mout" | grep -q 'REFUTED'; then
-    fail "mutation self-test FAILED for $bp (rc=$mrc): $mout"
+    fail "mutation self-test FAILED for $bk (rc=$mrc): $mout"
   fi
   mut_ok=$((mut_ok + 1))
 done
-echo "  PASS: $mut_ok/21 pass/bridge oracles refuted output-level injected bugs"
+[ "$mut_ok" -eq 27 ] || fail "expected 27 refuted oracle checks, got $mut_ok"
+echo "  PASS: $mut_ok/27 pass/bridge oracle checks refuted output-level injected bugs"
 
 echo "[6/6] Validating real-CPU MdlRecordings (§7.4(1), 64 fixtures)..."
 REC_TMP="$TMPDIR/recs"
