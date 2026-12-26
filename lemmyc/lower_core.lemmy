@@ -7721,19 +7721,22 @@ def low_hl_emit_runtime_hooks(mut m : LowHlMod, has_low_main : Bool) → List[Fn
     var c_cases : List[SwitchCase] = []
     var c_blks : List[Block] = []
     for cd in m.closures {
-      let lbl = "c_" ++ ast_nat_to_string(cd.cid)
+      let cid_s = ast_nat_to_string(cd.cid)
+      let lbl = "c_" ++ cid_s
+      let rv = "%r_c_" ++ cid_s
       c_cases = c_cases ++ [SwitchCase { lit_val := cd.cid, target := lbl, args := [] }]
       c_blks = c_blks ++ [Block {
         label := lbl, params := [], cold := false,
-        instrs := [Instr.Call(["%r"], low_hl_clos_sym(m, cd.cid), [
+        instrs := [Instr.Call([rv], low_hl_clos_sym(m, cd.cid), [
           Operand.Local("%env"), Operand.Local("%argc"), Operand.Local("%argv")
         ])],
-        term := Term.Ret([Operand.Local("%r")])
+        term := Term.Ret([Operand.Local(rv)])
       }]
     }
     let c_entry = Block {
       label := "entry", params := [], cold := false, instrs := [],
-      term := Term.Switch(CoreType.I64, Operand.Local("%fn_id"), "bad", [], c_cases)
+      term := if c_cases.length == 0 then Term.Jmp("bad", [])
+              else Term.Switch(CoreType.I64, Operand.Local("%fn_id"), "bad", [], c_cases)
     }
     let c_bad = Block {
       label := "bad", params := [], cold := true,
@@ -7757,30 +7760,35 @@ def low_hl_emit_runtime_hooks(mut m : LowHlMod, has_low_main : Bool) → List[Fn
   var h_cases : List[SwitchCase] = []
   var h_blks : List[Block] = []
   for hinfo in m.tabs.handler_list {
-    let hlbl = "h_" ++ ast_nat_to_string(hinfo.disp_id)
+    let did_s = ast_nat_to_string(hinfo.disp_id)
+    let hlbl = "h_" ++ did_s
     h_cases = h_cases ++ [SwitchCase { lit_val := hinfo.disp_id, target := hlbl, args := [] }]
     var m_cases : List[SwitchCase] = []
     var m_blks : List[Block] = []
     for hm_pair in hinfo.methods {
       let mid = hm_pair.1
-      let mlbl = "hm_" ++ ast_nat_to_string(hinfo.disp_id) ++ "_" ++ ast_nat_to_string(mid)
+      let mid_s = ast_nat_to_string(mid)
+      let mlbl = "hm_" ++ did_s ++ "_" ++ mid_s
+      let rv = "%r_hm_" ++ did_s ++ "_" ++ mid_s
       m_cases = m_cases ++ [SwitchCase { lit_val := mid, target := mlbl, args := [] }]
       m_blks = m_blks ++ [Block {
         label := mlbl, params := [], cold := false,
-        instrs := [Instr.Call(["%r"], "@__lemmy_hm_" ++ ast_nat_to_string(hinfo.disp_id) ++ "_" ++ ast_nat_to_string(mid), [
+        instrs := [Instr.Call([rv], "@__lemmy_hm_" ++ did_s ++ "_" ++ mid_s, [
           Operand.Local("%st"), Operand.Local("%argc"), Operand.Local("%argv")
         ])],
-        term := Term.Ret([Operand.Local("%r")])
+        term := Term.Ret([Operand.Local(rv)])
       }]
     }
     h_blks = h_blks ++ [Block {
       label := hlbl, params := [], cold := false, instrs := [],
-      term := Term.Switch(CoreType.I64, Operand.Local("%meth_id"), "bad", [], m_cases)
+      term := if m_cases.length == 0 then Term.Jmp("bad", [])
+              else Term.Switch(CoreType.I64, Operand.Local("%meth_id"), "bad", [], m_cases)
     }] ++ m_blks
   }
   let h_entry = Block {
     label := "entry", params := [], cold := false, instrs := [],
-    term := Term.Switch(CoreType.I64, Operand.Local("%disp_id"), "bad", [], h_cases)
+    term := if h_cases.length == 0 then Term.Jmp("bad", [])
+            else Term.Switch(CoreType.I64, Operand.Local("%disp_id"), "bad", [], h_cases)
   }
   let h_bad = Block {
     label := "bad", params := [], cold := true,
@@ -8022,6 +8030,107 @@ def low_apply_lower_opts(base : BuildOpts, opts : List[(String × AstTerm)]) →
     }
   }
   cur
+}
+
+def low_apply_lower_opts_checked(
+  outer   : BuildOpts,
+  sub_tgt : Target,
+  opts    : List[(String × AstTerm)],
+  sp      : Span
+) → Result[BuildOpts, Diag] {
+  var cur = default_build_opts(sub_tgt)
+  let outer_verified = match outer.trust { TrustMode.Verified ⇒ true, _ ⇒ false }
+  let outer_proved_facts = match outer.facts { FactsMode.Proved ⇒ true, _ ⇒ false }
+  for pair in opts {
+    let k = pair.1
+    let v = pair.2
+    if k == "opt" {
+      match low_term_to_name(v) {
+        some(s) ⇒ {
+          if s == ".O0" ∨ s == "O0" { cur = { cur with opt := OptLevel.O0 } }
+          else if s == ".O1" ∨ s == "O1" { cur = { cur with opt := OptLevel.O1 } }
+          else if s == ".O2" ∨ s == "O2" { cur = { cur with opt := OptLevel.O2 } }
+          else if outer_verified {
+            return Result.Err(diag_err(sp, "E_LOWER_TRUST", "invalid lower opt option under --trust=verified: " ++ s))
+          }
+        }
+        none ⇒ {
+          if outer_verified {
+            return Result.Err(diag_err(sp, "E_LOWER_TRUST", "invalid lower opt option under --trust=verified"))
+          }
+        }
+      }
+    } else if k == "facts" {
+      match low_term_to_name(v) {
+        some(s) ⇒ {
+          if s == ".Proved" ∨ s == "Proved" ∨ s == ".proved" ∨ s == "proved" {
+            cur = { cur with facts := FactsMode.Proved }
+          } else if s == ".Any" ∨ s == "Any" ∨ s == ".any" ∨ s == "any" {
+            if outer_proved_facts ∨ outer_verified {
+              return Result.Err(diag_err(sp, "E_LOWER_TRUST", "lower expression cannot downgrade facts mode below outer --facts=proved"))
+            }
+            cur = { cur with facts := FactsMode.Any }
+          } else if s == ".Checked" ∨ s == "Checked" ∨ s == ".checked" ∨ s == "checked" {
+            if outer_proved_facts ∨ outer_verified {
+              return Result.Err(diag_err(sp, "E_LOWER_TRUST", "lower expression cannot downgrade facts mode below outer --facts=proved"))
+            }
+            return Result.Err(diag_err(sp, "E_LOWER_TRUST", "unsupported lower facts option: " ++ s))
+          } else {
+            if outer_proved_facts ∨ outer_verified {
+              return Result.Err(diag_err(sp, "E_LOWER_TRUST", "invalid lower facts option under --facts=proved: " ++ s))
+            }
+          }
+        }
+        none ⇒ {
+          if outer_proved_facts ∨ outer_verified {
+            return Result.Err(diag_err(sp, "E_LOWER_TRUST", "invalid lower facts option under --facts=proved"))
+          }
+        }
+      }
+    } else if k == "trust" {
+      match low_term_to_name(v) {
+        some(s) ⇒ {
+          if s == ".verified" ∨ s == "verified" ∨ s == ".Verified" ∨ s == "Verified" {
+            cur = { cur with trust := TrustMode.Verified }
+          } else if s == ".mebro" ∨ s == "mebro" ∨ s == ".Mebro" ∨ s == "Mebro" {
+            if outer_verified {
+              return Result.Err(diag_err(sp, "E_LOWER_TRUST", "lower expression cannot downgrade trust mode below outer --trust=verified"))
+            }
+            cur = { cur with trust := TrustMode.Mebro }
+          } else {
+            if outer_verified {
+              return Result.Err(diag_err(sp, "E_LOWER_TRUST", "invalid lower trust option under --trust=verified: " ++ s))
+            }
+          }
+        }
+        none ⇒ {
+          if outer_verified {
+            return Result.Err(diag_err(sp, "E_LOWER_TRUST", "invalid lower trust option under --trust=verified"))
+          }
+        }
+      }
+    } else if k == "int64" {
+      match v { AstTerm.BoolLit(b, _) ⇒ { cur = { cur with spirv_int64 := b } }, _ ⇒ { } }
+    } else if k == "float64" {
+      match v { AstTerm.BoolLit(b, _) ⇒ { cur = { cur with spirv_float64 := b } }, _ ⇒ { } }
+    }
+  }
+  if outer_verified {
+    let cur_verified = match cur.trust { TrustMode.Verified ⇒ true, _ ⇒ false }
+    if ¬cur_verified {
+      return Result.Err(diag_err(sp, "E_LOWER_TRUST", "lower expression cannot downgrade trust mode below outer --trust=verified"))
+    }
+    let sub_tgt_proved = match sub_tgt { Target.X86_64 ⇒ true, _ ⇒ false }
+    let sub_opt_proved = match cur.opt { OptLevel.O0 ⇒ true, _ ⇒ false }
+    if ¬sub_tgt_proved ∨ ¬sub_opt_proved {
+      return Result.Err(diag_err(sp, "E_LOWER_TRUST", "lower sub-target requires proved target (x86_64 -O0) under --trust=verified"))
+    }
+  }
+  let cur_proved_facts = match cur.facts { FactsMode.Proved ⇒ true, _ ⇒ false }
+  if (outer_proved_facts ∨ outer_verified) ∧ (¬cur_proved_facts) {
+    return Result.Err(diag_err(sp, "E_LOWER_TRUST", "lower expression cannot downgrade facts mode below outer --facts=proved"))
+  }
+  Result.Ok(cur)
 }
 
 ; 12. Canonical `.core` text pretty-printer (for --emit-core)
@@ -8599,6 +8708,11 @@ def low_program_to_core_opts(
       none ⇒ { }
     }
   }
+  if match opts.trust { TrustMode.Verified ⇒ true, _ ⇒ false } {
+    let f0 = if chk.files.length > 0 then chk.files[0].path else ""
+    let sp0 = span_zero(f0)
+    return Result.Err([diag_err(sp0, "E_LOWER_TRUST", "trust=verified refuses unproved general lowerer (only proved pure Core-SSA fragment is supported)")])
+  }
   let env = low_build_env(chk, w)
   let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
   var hl_mod = low_hl_init_mod(chk, w)
@@ -8731,7 +8845,11 @@ def low_program_to_core_opts(
         return Result.Err([diag_err(sp, "E_LOWER_CAP", "undischarged capability in lower: " ++ rc)])
       }
     }
-    let sub_opts = low_apply_lower_opts(default_build_opts(sub_tgt), le.opts)
+    var sub_opts = default_build_opts(sub_tgt)
+    match low_apply_lower_opts_checked(opts, sub_tgt, le.opts, sp) {
+      Result.Err(dg) ⇒ { return Result.Err([dg]) }
+      Result.Ok(so)  ⇒ { sub_opts = so }
+    }
     match low_sub_program_for_entry(fns, globals, externs, arch_defs, le.sym) {
       none ⇒ return Result.Err([diag_err(sp, "E_LOWER_FN", "lower target function not found: " ++ le.sym)])
       some((sub_prog, root_fn)) ⇒ {
@@ -9753,6 +9871,14 @@ def low_program_prescan(
   let env = low_build_env(chk, w)
   let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
   var hl_mod = low_hl_init_mod(chk, w)
+  if match opts.trust { TrustMode.Verified ⇒ true, _ ⇒ false } {
+    return LowProgramPrescan {
+      can_shard := false, total_fns := 0, source_hash := 0,
+      chk := chk, env := env, proofs := proofs, hl_mod := hl_mod,
+      globals := [], externs := [], arch_defs := [], rt_fns := [], ext_fns := [],
+      has_low_main := false
+    }
+  }
 
   var globals : List[GlobalDecl] = []
   var externs : List[ExternDecl] = []
