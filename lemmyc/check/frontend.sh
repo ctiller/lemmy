@@ -717,12 +717,12 @@ def fe_run_suite(
 
   ; 7c. Self-contained runtime_core.lemmy checks (64-bit & 32-bit, 0 parse errors; persistent AVL Map/Set + ListBuf)
   let (g64, e64, f64, errs64) = rt_core_emit_runtime_checked(64)
-  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 182 {
+  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 183 {
     return "FAIL runtime_core 64-bit mismatch: errs=" ++ ast_nat_to_string(errs64.length) ++
            " g=" ++ ast_nat_to_string(g64.length) ++ " e=" ++ ast_nat_to_string(e64.length) ++ " f=" ++ ast_nat_to_string(f64.length)
   }
   let (g32, e32, f32, errs32) = rt_core_emit_runtime_checked(32)
-  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 182 {
+  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 183 {
     return "FAIL runtime_core 32-bit mismatch"
   }
 
@@ -1578,7 +1578,64 @@ shell @main(args : List[String]) → Int / { Alloc } {
   return 0
 }
 LE_EOF
-  for prog in divmod_repro:2:h divmod_e2e:0:h succ_e2e:0:h lowfix_e2e:0:h lowfix_enum_e2e:0:n; do
+  # Saturating `Nat` `-` (matches CIC `Nat.sub` and preserves `a : Nat => a >= 0`) vs signed `Int` `-`.
+  cat > "$TMPDIR/natsub_e2e.lemmy" << 'NS_EOF'
+def q(a : Nat) → Int { if a ≥ 0 then 1 else 2 }
+theorem q_one(a : Nat) : q(a) == 1 by { simp [q] }
+def nat_diff(a : Nat, b : Nat) → Nat { a - b }
+def int_diff(a : Nat, b : Nat) → Int { a - b }
+theorem idiff_1_5() : int_diff(1, 5) == 0 - 4 by { decide }
+def nat_chain(a : Nat, b : Nat) → Nat {
+  let d = a - b
+  d + 10
+}
+def nat_eq0(a : Nat, b : Nat) → Bool { a - b == 0 }
+def nat_mut(n : Nat, k : Nat) → Nat {
+  var x : Nat = n
+  x = x - k
+  x
+}
+def nat_subeq(n : Nat, k : Nat) → Nat {
+  var x : Nat = n
+  x -= k
+  x
+}
+def int_ctx(n : Nat) → Int {
+  let x : Int = n - 10
+  x
+}
+def nat_big(a : Nat, b : Nat) → Nat { a - b }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let n : Nat = args.length
+  let d : Nat = n - (n + 4)
+  if q(d) ≠ 1 { return 10 }
+  if d ≠ 0 { return 11 }
+  if nat_diff(n, n + 4) ≠ 0 { return 12 }
+  if nat_diff(n + 7, n + 2) ≠ 5 { return 13 }
+  if int_diff(n, n + 4) ≠ 0 - 4 { return 14 }
+  if nat_chain(n, n + 4) ≠ 10 { return 15 }
+  if ¬nat_eq0(n, n + 4) ∨ nat_eq0(n + 5, n) { return 16 }
+  if nat_mut(n, n + 9) ≠ 0 ∨ nat_subeq(n, n + 9) ≠ 0 { return 17 }
+  if int_ctx(n) ≠ 0 - 9 { return 18 }
+  let neg_cap : Int = args.length - 10
+  if neg_cap ≠ 0 - 9 { return 19 }
+  if Int.ofNat(nat_diff(n, n + 4)) ≠ 0 { return 20 }
+  let b1 : Nat = (n + 9999999999) * 10000000000
+  let b2 : Nat = b1 + 7
+  if nat_big(b1, b2) ≠ 0 ∨ nat_big(b2, b1) ≠ 7 { return 21 }
+  if nat_big(n, b1) ≠ 0 ∨ nat_big(b1, n) ≠ b1 - n { return 22 }
+  let asc_v = (1 : Int) - 10
+  if asc_v ≠ 0 - 9 { return 23 }
+  let asc_n = (1 : Nat) - 10
+  if asc_n ≠ 0 { return 24 }
+  let neg_lit = 0 - 3
+  if neg_lit ≠ 0 - 3 { return 25 }
+  let lam = fun (x : Nat, y : Nat) ⇒ x - y
+  if lam(n, n + 5) ≠ 0 ∨ lam(n + 5, n) ≠ 5 { return 26 }
+  return 0
+}
+NS_EOF
+  for prog in divmod_repro:2:h divmod_e2e:0:h succ_e2e:0:h lowfix_e2e:0:h lowfix_enum_e2e:0:n natsub_e2e:0:h; do
     pname="${prog%%:*}"
     prest="${prog#*:}"
     pexp="${prest%%:*}"

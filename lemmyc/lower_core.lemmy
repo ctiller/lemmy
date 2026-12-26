@@ -1882,14 +1882,15 @@ type LowHlFnSig {
 ; kind: 0=lambda, 1=def_ref, 2=rt_fn_ref, 3=fd_write_ref, 4=ctor_ref
 ; target: def sym, @rt.* fn name, or enum canon name; fd_num: 1=stdout, 2=stderr (for kind 3)
 type LowHlClosureDef {
-  cid      : Nat
-  kind     : Nat
-  target   : String
-  arity    : Nat
-  fd_num   : Nat
-  captures : List[String]
-  params   : List[String]
-  body     : Option[AstTerm]
+  cid       : Nat
+  kind      : Nat
+  target    : String
+  arity     : Nat
+  fd_num    : Nat
+  captures  : List[String]
+  params    : List[String]
+  param_num : List[Nat]
+  body      : Option[AstTerm]
 }
 
 type LowHlHandlerInfo {
@@ -1900,17 +1901,23 @@ type LowHlHandlerInfo {
   methods : List[(Nat × String × AstHandlerMethod)]
 }
 
+; `num_ty`: 0 = Unknown, 1 = Nat, 2 = Int (drives saturating `@rt.nat_sub` vs signed `@rt.sub`).
 enum LowVarBind {
-  Slot(ssa : String)
-  SsaVal(op : Operand)
+  Slot(ssa : String, num_ty : Nat)
+  SsaVal(op : Operand, num_ty : Nat)
 }
 
 type LowHlTables {
   w                : Nat
   fn_infos         : Map[String, LowHlFnSig]
+  fn_ret_num       : Map[String, Nat]
+  fn_param_num     : Map[String, List[Nat]]
   enum_variants    : Map[String, (String × Nat)]
+  ctor_param_num   : Map[String, List[Nat]]
   zero_arg_ctor    : Set[String]
   type_field_order : Map[String, List[String]]
+  rec_field_num    : Map[String, Nat]
+  uniq_field_num   : Map[String, Nat]
   uniq_field_idx   : Map[String, Nat]
   ambig_fields     : Set[String]
   cap_ids          : Map[String, Nat]
@@ -1950,6 +1957,125 @@ type LowHlMod {
   clos_pfx        : String
   unseeded_sym    : Bool
   extra_fns       : List[FnDecl]
+}
+
+def low_hl_ty_num_rec(ty : AstTerm, fuel : Nat) → Nat
+  decreases fuel
+{
+  if fuel == 0 { return 0 }
+  let f1 = fuel - 1
+  match ty {
+    AstTerm.Ident(nm, _) ⇒ if nm == "Nat" then 1 else if nm == "Int" then 2 else 0
+    AstTerm.Path(ps, _) ⇒
+      if ps.length == 1 then (if ps[0] == "Nat" then 1 else if ps[0] == "Int" then 2 else 0)
+      else 0
+    AstTerm.Tuple(es, _) ⇒ if es.length == 1 then low_hl_ty_num_rec(es[0], f1) else 0
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_ty_num_rec(inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_ty_num_rec(inner, f1)
+    _ ⇒ 0
+  }
+}
+
+def low_hl_ty_num(ty : AstTerm) → Nat {
+  low_hl_ty_num_rec(ty, 8)
+}
+
+def low_hl_list_has_num(xs : List[Nat]) → Bool {
+  for x in xs {
+    if x ≠ 0 { return true }
+  }
+  false
+}
+
+def low_hl_var_num(vars : Map[String, LowVarBind], nm : String) → Nat {
+  match Map.lookup(vars, nm) {
+    some(LowVarBind.SsaVal(_, n)) ⇒ n
+    some(LowVarBind.Slot(_, n))   ⇒ n
+    none                          ⇒ 0
+  }
+}
+
+def low_hl_builtin_ret_num(cname : String) → Nat {
+  if cname == "Int.natAbs" ∨ cname == "Int.toNat" ∨ cname == "String.length" ∨
+     cname == "String.byteAt" ∨ cname == "List.length" ∨ cname == "Map.size" ∨
+     cname == "Set.size" ∨ cname == "Nat.succ" ∨ cname == "succ" then 1
+  else if cname == "Int.ofNat" then 2
+  else 0
+}
+
+def low_hl_builtin_param_num(cname : String, idx : Nat) → Nat {
+  if idx == 0 {
+    if cname == "Int.ofNat" ∨ cname == "Nat.toString" ∨ cname == "Nat.succ" ∨
+       cname == "succ" ∨ cname == "List.range" { return 1 }
+    if cname == "Int.natAbs" ∨ cname == "Int.toNat" ∨ cname == "Int.toString" { return 2 }
+  }
+  if idx == 1 {
+    if cname == "List.slice" ∨ cname == "String.slice" ∨ cname == "String.byteAt" ∨
+       cname == "List.idx" { return 1 }
+  }
+  if idx == 2 {
+    if cname == "List.slice" ∨ cname == "String.slice" { return 1 }
+  }
+  0
+}
+
+def low_hl_eval_lit_int(t : AstTerm, fuel : Nat) → Option[Int]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.IntLit(raw, _) ⇒ ast_parse_int_raw(false, raw)
+    AstTerm.Zero(_)        ⇒ some(0)
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_eval_lit_int(inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_eval_lit_int(inner, f1)
+    AstTerm.Tuple(es, _) ⇒ if es.length == 1 then low_hl_eval_lit_int(es[0], f1) else none
+    AstTerm.Unary(op, inner, _) ⇒
+      match low_hl_eval_lit_int(inner, f1) {
+        some(v) ⇒ if op == "-" then some(0 - v) else if op == "+" then some(v) else none
+        none    ⇒ none
+      }
+    AstTerm.Binary(op, a, b, _) ⇒
+      if op == ":" ∨ op == "as" then
+        (if low_hl_ty_num(b) == 1 then none else low_hl_eval_lit_int(a, f1))
+      else match (low_hl_eval_lit_int(a, f1), low_hl_eval_lit_int(b, f1)) {
+        (some(va), some(vb)) ⇒
+          if op == "+" then some(va + vb)
+          else if op == "-" then some(va - vb)
+          else if op == "*" then some(va * vb)
+          else none
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def low_hl_const_int_lt(a : AstTerm, b : AstTerm) → Bool {
+  match (low_hl_eval_lit_int(a, 6), low_hl_eval_lit_int(b, 6)) {
+    (some(va), some(vb)) ⇒ va < vb
+    _ ⇒ false
+  }
+}
+
+def low_hl_is_nat_or_lit(s : Nat, e : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if s == 1 { return true }
+  if s == 2 ∨ fuel == 0 { return false }
+  let f1 = fuel - 1
+  match e {
+    AstTerm.IntLit(_, _) ⇒ true
+    AstTerm.Zero(_) ⇒ true
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_is_nat_or_lit(0, inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_is_nat_or_lit(0, inner, f1)
+    AstTerm.Tuple(es, _) ⇒ if es.length == 1 then low_hl_is_nat_or_lit(0, es[0], f1) else false
+    AstTerm.Unary(op, inner, _) ⇒ op == "+" ∧ low_hl_is_nat_or_lit(0, inner, f1)
+    AstTerm.Binary(op, a, b, _) ⇒
+      if op == "+" ∨ op == "*" ∨ op == "/" ∨ op == "mod" then
+        low_hl_is_nat_or_lit(0, a, f1) ∧ low_hl_is_nat_or_lit(0, b, f1)
+      else false
+    _ ⇒ false
+  }
 }
 
 def low_hl_is_upper_ascii(s : String) → Bool {
@@ -2289,9 +2415,15 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
 
   var has_hl_code = false
   var fn_infos = Map.empty[String, LowHlFnSig]
+  var fn_ret_num = Map.empty[String, Nat]
+  var fn_param_num = Map.empty[String, List[Nat]]
   var enum_variants = Map.empty[String, (String × Nat)]
+  var ctor_param_num = Map.empty[String, List[Nat]]
   var zero_arg_ctor = Set.empty[String]
   var type_field_order = Map.empty[String, List[String]]
+  var rec_field_num = Map.empty[String, Nat]
+  var uniq_field_num = Map.empty[String, Nat]
+  var ambig_field_num = Set.empty[String]
   var uniq_field_idx = Map.empty[String, Nat]
   var ambig_fields = Set.empty[String]
   var cap_ids = Map.empty[String, Nat]
@@ -2335,16 +2467,37 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
         let dup_type = Map.contains(type_field_order, tname)
         for fi in 0 .. flds.length {
           let fnm = flds[fi].name
+          let fnt = low_hl_ty_num(flds[fi].ty)
           fnames = fnames ++ [fnm]
+          if fnt ≠ 0 {
+            rec_field_num = Map.insert(rec_field_num, tname ++ "." ++ fnm, fnt)
+          }
           if dup_type {
             ambig_fields = Set.insert(ambig_fields, fnm)
-          } else if ¬(fnm ∈ ambig_fields) {
-            match Map.lookup(uniq_field_idx, fnm) {
-              some(prev_i) ⇒ {
-                if prev_i ≠ fi { ambig_fields = Set.insert(ambig_fields, fnm) }
+            ambig_field_num = Set.insert(ambig_field_num, fnm)
+            uniq_field_num = Map.remove(uniq_field_num, fnm)
+          } else {
+            if ¬(fnm ∈ ambig_field_num) {
+              match Map.lookup(uniq_field_num, fnm) {
+                some(prev_nt) ⇒ {
+                  if prev_nt ≠ fnt {
+                    ambig_field_num = Set.insert(ambig_field_num, fnm)
+                    uniq_field_num = Map.remove(uniq_field_num, fnm)
+                  }
+                }
+                none ⇒ {
+                  if fnt ≠ 0 { uniq_field_num = Map.insert(uniq_field_num, fnm, fnt) }
+                }
               }
-              none ⇒ {
-                uniq_field_idx = Map.insert(uniq_field_idx, fnm, fi)
+            }
+            if ¬(fnm ∈ ambig_fields) {
+              match Map.lookup(uniq_field_idx, fnm) {
+                some(prev_i) ⇒ {
+                  if prev_i ≠ fi { ambig_fields = Set.insert(ambig_fields, fnm) }
+                }
+                none ⇒ {
+                  uniq_field_idx = Map.insert(uniq_field_idx, fnm, fi)
+                }
               }
             }
           }
@@ -2363,45 +2516,69 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
             sym_ids = Map.insert(sym_ids, qname, sid)
           }
           enum_variants = Map.insert(enum_variants, qname, (qname, ar))
+          let vp_nums = v.params.map(fun (vp : AstVariantParam) ⇒ low_hl_ty_num(vp.ty))
+          if low_hl_list_has_num(vp_nums) {
+            ctor_param_num = Map.insert(ctor_param_num, qname, vp_nums)
+          }
           if ar == 0 {
             zero_arg_ctor = Set.insert(zero_arg_ctor, qname)
           }
           let cnt = match Map.lookup(bare_counts, v.name) { some(k) ⇒ k, none ⇒ 0 }
           if cnt == 1 ∧ low_hl_is_upper_ascii(v.name) ∧ ¬Map.contains(enum_variants, v.name) {
             enum_variants = Map.insert(enum_variants, v.name, (qname, ar))
+            if low_hl_list_has_num(vp_nums) {
+              ctor_param_num = Map.insert(ctor_param_num, v.name, vp_nums)
+            }
             if ar == 0 {
               zero_arg_ctor = Set.insert(zero_arg_ctor, v.name)
             }
           }
         }
       }
-      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, _, _) ⇒ {
+      AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, _, _) ⇒ {
         has_hl_code = true
         let csym = "@u_" ++ path
         var muts : List[Bool] = []
+        var pnums : List[Nat] = []
         for p in params {
           muts = muts ++ [p.mode == AstParamMode.Mut]
+          pnums = pnums ++ [low_hl_ty_num(p.ty)]
         }
         let sig = LowHlFnSig {
           sym := csym, param_is_mut := muts, arity := params.length,
           is_low_fn := false, param_tys := [], ret_ty := none
         }
         fn_infos = Map.insert(fn_infos, path, sig)
+        let rnum = low_hl_ty_num(ret)
+        if rnum ≠ 0 { fn_ret_num = Map.insert(fn_ret_num, path, rnum) }
+        if low_hl_list_has_num(pnums) { fn_param_num = Map.insert(fn_param_num, path, pnums) }
         if path == "main" {
           fn_infos = Map.insert(fn_infos, "@main", sig)
+          if rnum ≠ 0 { fn_ret_num = Map.insert(fn_ret_num, "@main", rnum) }
+          if low_hl_list_has_num(pnums) { fn_param_num = Map.insert(fn_param_num, "@main", pnums) }
         }
       }
-      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, _, _) ⇒ {
+      AstDecl.ShellDecl(_, sym, _, params, ret, _, _, _, _, _, _) ⇒ {
         has_hl_code = true
         let bare = low_strip_sigil(sym, 64)
         let csym = "@u__" ++ bare
         let muts = params.map(fun (p : AstParam) ⇒ p.mode == AstParamMode.Mut)
+        let pnums = params.map(fun (p : AstParam) ⇒ low_hl_ty_num(p.ty))
         let sig = LowHlFnSig {
           sym := csym, param_is_mut := muts, arity := params.length,
           is_low_fn := false, param_tys := [], ret_ty := none
         }
         fn_infos = Map.insert(fn_infos, sym, sig)
         fn_infos = Map.insert(fn_infos, bare, sig)
+        let rnum = low_hl_ty_num(ret)
+        if rnum ≠ 0 {
+          fn_ret_num = Map.insert(fn_ret_num, sym, rnum)
+          fn_ret_num = Map.insert(fn_ret_num, bare, rnum)
+        }
+        if low_hl_list_has_num(pnums) {
+          fn_param_num = Map.insert(fn_param_num, sym, pnums)
+          fn_param_num = Map.insert(fn_param_num, bare, pnums)
+        }
       }
       AstDecl.FnDecl(_, _, _, _, sym, spec_args, params, _, ret, _, _, _, _, _, _) ⇒ {
         if spec_args.length == 0 {
@@ -2479,9 +2656,14 @@ def low_hl_init_mod_from_decls(decls : List[AstDecl], w : Nat) → LowHlMod {
   let tabs = LowHlTables {
     w                := w,
     fn_infos         := fn_infos,
+    fn_ret_num       := fn_ret_num,
+    fn_param_num     := fn_param_num,
     enum_variants    := enum_variants,
+    ctor_param_num   := ctor_param_num,
     zero_arg_ctor    := zero_arg_ctor,
     type_field_order := type_field_order,
+    rec_field_num    := rec_field_num,
+    uniq_field_num   := uniq_field_num,
     uniq_field_idx   := uniq_field_idx,
     ambig_fields     := ambig_fields,
     cap_ids          := cap_ids,
@@ -2534,6 +2716,7 @@ type LowHlFnState {
   cur_ps       : List[Param]
   cur_cold     : Bool
   vars         : Map[String, LowVarBind]
+  ret_num      : Nat
   defers       : List[List[AstStmt]]
   active_hndls : List[String]
   loop_head    : Option[String]
@@ -2559,6 +2742,7 @@ def low_hl_ctx_new() → LowHlCtx {
       cur_ps       := [],
       cur_cold     := false,
       vars         := Map.empty[String, LowVarBind],
+      ret_num      := 0,
       defers       := [],
       active_hndls := [],
       loop_head    := none,
@@ -2620,8 +2804,8 @@ def low_hl_alloca(mut ctx : LowHlCtx, pfx : String, ty : CoreType) → String {
 def low_hl_load_var(mut ctx : LowHlCtx, nm : String) → Option[Operand] {
   match Map.lookup(ctx.st.vars, nm) {
     none ⇒ none
-    some(LowVarBind.SsaVal(op)) ⇒ some(op)
-    some(LowVarBind.Slot(sl)) ⇒ {
+    some(LowVarBind.SsaVal(op, _)) ⇒ some(op)
+    some(LowVarBind.Slot(sl, _)) ⇒ {
       let r = low_hl_tmp(mut ctx, "ld")
       low_hl_emit(mut ctx, Instr.Load(r, CoreType.I64, Operand.Local(sl), 0))
       some(Operand.Local(r))
@@ -2918,6 +3102,114 @@ def low_hl_dotted_name(t : AstTerm, vars : Map[String, LowVarBind], fuel : Nat) 
   }
 }
 
+; Infer static numeric kind (`0` = unknown, `1` = Nat, `2` = Int) matching `prover.lemmy` `cic_infer_term_sort`.
+def low_hl_infer_num(tabs : LowHlTables, vars : Map[String, LowVarBind], e : AstTerm, fuel : Nat) → Nat
+  decreases fuel
+{
+  if fuel == 0 { return 0 }
+  let f1 = fuel - 1
+  match e {
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_infer_num(tabs, vars, inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_infer_num(tabs, vars, inner, f1)
+    AstTerm.Tuple(es, _) ⇒ if es.length == 1 then low_hl_infer_num(tabs, vars, es[0], f1) else 0
+    AstTerm.Unary(op, inner, _) ⇒
+      if op == "-" then 2
+      else if op == "+" then low_hl_infer_num(tabs, vars, inner, f1)
+      else 0
+    AstTerm.Ident(nm, _) ⇒ low_hl_var_num(vars, nm)
+    AstTerm.Path(ps, _) ⇒
+      if ps.length == 1 then low_hl_var_num(vars, ps[0])
+      else if ps.length == 2 ∧ ps[0] == "Nat" ∧ ps[1] == "zero" then 1
+      else 0
+    AstTerm.FieldProj(base, fld, _) ⇒ {
+      if fld == "length" { return 1 }
+      match base {
+        AstTerm.Ident("Nat", _) ⇒ if fld == "zero" ∧ ¬Map.contains(vars, "Nat") { return 1 }
+        _ ⇒ { }
+      }
+      match Map.lookup(tabs.uniq_field_num, fld) {
+        some(nt) ⇒ nt
+        none     ⇒ 0
+      }
+    }
+    AstTerm.Call(raw_callee, _, _) ⇒ {
+      let callee = match raw_callee {
+        AstTerm.Index(inner_c, _, _) ⇒
+          match low_hl_dotted_name(inner_c, vars, 8) {
+            some(_) ⇒ inner_c
+            none    ⇒ raw_callee
+          }
+        _ ⇒ raw_callee
+      }
+      match low_hl_dotted_name(callee, vars, 8) {
+        some(cname) ⇒ {
+          let bn = low_hl_builtin_ret_num(cname)
+          if bn ≠ 0 { return bn }
+          match Map.lookup(tabs.fn_ret_num, cname) {
+            some(rn) ⇒ rn
+            none     ⇒ 0
+          }
+        }
+        none ⇒ 0
+      }
+    }
+    AstTerm.Binary(op, a, b, _) ⇒ {
+      if op == ":" ∨ op == "as" { return low_hl_ty_num(b) }
+      if op == "+" ∨ op == "-" ∨ op == "*" ∨ op == "/" ∨ op == "mod" ∨ op == "rem" {
+        let sa = low_hl_infer_num(tabs, vars, a, f1)
+        let sb = low_hl_infer_num(tabs, vars, b, f1)
+        if sa == 2 ∨ sb == 2 { return 2 }
+        if op == "-" ∧ low_hl_const_int_lt(a, b) { return 2 }
+        if sa == 1 ∨ sb == 1 { return 1 }
+      }
+      0
+    }
+    AstTerm.Ternary(_, tb, fb, _) ⇒ {
+      let st = low_hl_infer_num(tabs, vars, tb, f1)
+      let sf = low_hl_infer_num(tabs, vars, fb, f1)
+      if st == 2 ∨ sf == 2 then 2 else if st ≠ 0 then st else sf
+    }
+    AstTerm.IfExpr(_, tb, fb, _) ⇒ {
+      let st = low_hl_infer_num(tabs, vars, tb, f1)
+      let sf = low_hl_infer_num(tabs, vars, fb, f1)
+      if st == 2 ∨ sf == 2 then 2 else if st ≠ 0 then st else sf
+    }
+    AstTerm.LetExpr(pat, ty_opt, val_t, body, _) ⇒ {
+      let vh = match ty_opt { some(ty) ⇒ low_hl_ty_num(ty), none ⇒ 0 }
+      let vn = if vh ≠ 0 then vh else low_hl_infer_num(tabs, vars, val_t, f1)
+      let vars2 = match pat {
+        AstPat.SsaName(nm, _) ⇒ if nm ≠ "_" then Map.insert(vars, nm, LowVarBind.SsaVal(tabs.op_unit, vn)) else vars
+        AstPat.Ctor(nm, args, false, _) ⇒ if args.length == 0 ∧ nm ≠ "_" then Map.insert(vars, nm, LowVarBind.SsaVal(tabs.op_unit, vn)) else vars
+        _ ⇒ vars
+      }
+      low_hl_infer_num(tabs, vars2, body, f1)
+    }
+    AstTerm.MatchExpr(_, arms, _) ⇒ {
+      var res : Nat = 0
+      for arm in arms {
+        match arm.body_term {
+          some(bt) ⇒ {
+            let s = low_hl_infer_num(tabs, vars, bt, f1)
+            if s == 2 { return 2 }
+            if s ≠ 0 ∧ res == 0 { res = s }
+          }
+          none ⇒ { }
+        }
+      }
+      res
+    }
+    _ ⇒ 0
+  }
+}
+
+def low_hl_lval_num(tabs : LowHlTables, vars : Map[String, LowVarBind], lval : AstTerm) → Nat {
+  match lval {
+    AstTerm.Ident(nm, _) ⇒ low_hl_var_num(vars, nm)
+    AstTerm.FieldProj(_, fld, _) ⇒ match Map.lookup(tabs.uniq_field_num, fld) { some(nt) ⇒ nt, none ⇒ 0 }
+    _ ⇒ 0
+  }
+}
+
 ; Map built-in stdlib / OS / coverage function name -> (kind: 2=rt_fn | 3=fd_write, rt_fn_name, arity, fd_num, ext_group)
 def low_hl_builtin_rt_fn(nm : String) → Option[(Nat × String × Nat × Nat × String)] {
   if nm == "Int.ofNat" then some((2, "@rt.of_nat", 1, 0, ""))
@@ -3051,7 +3343,7 @@ def low_hl_ensure_def_closure(mut m : LowHlMod, sig : LowHlFnSig) → Nat {
       let cid = m.closures.length
       m.closures = m.closures ++ [LowHlClosureDef {
         cid := cid, kind := 1, target := sig.sym, arity := sig.arity, fd_num := 0,
-        captures := [], params := [], body := none
+        captures := [], params := [], param_num := [], body := none
       }]
       m.def_clos_ids = Map.insert(m.def_clos_ids, sig.sym, cid)
       cid
@@ -3066,7 +3358,7 @@ def low_hl_ensure_rt_closure(mut m : LowHlMod, key : String, kind : Nat, rt_fn :
       let cid = m.closures.length
       m.closures = m.closures ++ [LowHlClosureDef {
         cid := cid, kind := kind, target := rt_fn, arity := arity, fd_num := fd_num,
-        captures := [], params := [], body := none
+        captures := [], params := [], param_num := [], body := none
       }]
       m.rt_clos_ids = Map.insert(m.rt_clos_ids, key, cid)
       cid
@@ -3081,7 +3373,7 @@ def low_hl_ensure_ctor_closure(mut m : LowHlMod, canon : String, arity : Nat) �
       let cid = m.closures.length
       m.closures = m.closures ++ [LowHlClosureDef {
         cid := cid, kind := 4, target := canon, arity := arity, fd_num := 0,
-        captures := [], params := [], body := none
+        captures := [], params := [], param_num := [], body := none
       }]
       m.ctor_clos_ids = Map.insert(m.ctor_clos_ids, canon, cid)
       cid
@@ -3722,7 +4014,7 @@ def low_hl_pat_is_wild(pat : AstPat) → Bool {
 }
 
 ; Bind an irrefutable `let` pattern directly as SSA values (zero alloca/store/load!)
-def low_hl_bind_pat(mut ctx : LowHlCtx, val_op : Operand, pat : AstPat, fuel : Nat) → Unit
+def low_hl_bind_pat(mut ctx : LowHlCtx, val_op : Operand, pat : AstPat, num_ty : Nat, fuel : Nat) → Unit
   decreases fuel
 {
   if fuel == 0 ∨ ctx.sealed { return () }
@@ -3731,19 +4023,19 @@ def low_hl_bind_pat(mut ctx : LowHlCtx, val_op : Operand, pat : AstPat, fuel : N
     AstPat.Wild(_) ⇒ ()
     AstPat.SsaName(nm, _) ⇒ {
       if nm == "_" { return () }
-      low_hl_bind_var(mut ctx, nm, LowVarBind.SsaVal(val_op))
+      low_hl_bind_var(mut ctx, nm, LowVarBind.SsaVal(val_op, num_ty))
     }
     AstPat.Ctor(nm, args, has_p, _) ⇒ {
       if (¬has_p) ∧ args.length == 0 {
         if nm == "_" { return () }
-        low_hl_bind_var(mut ctx, nm, LowVarBind.SsaVal(val_op))
+        low_hl_bind_var(mut ctx, nm, LowVarBind.SsaVal(val_op, num_ty))
         return ()
       }
       for i in 0 .. args.length {
         if ¬low_hl_pat_is_wild(args[i]) {
           let ai = low_hl_tmp(mut ctx, "ea")
           low_hl_emit(mut ctx, Instr.Call([ai], "@rt.enum_arg", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
-          low_hl_bind_pat(mut ctx, Operand.Local(ai), args[i], f1)
+          low_hl_bind_pat(mut ctx, Operand.Local(ai), args[i], 0, f1)
         }
       }
     }
@@ -3752,7 +4044,7 @@ def low_hl_bind_pat(mut ctx : LowHlCtx, val_op : Operand, pat : AstPat, fuel : N
         if ¬low_hl_pat_is_wild(ps[i]) {
           let ei = low_hl_tmp(mut ctx, "tp")
           low_hl_emit(mut ctx, Instr.Call([ei], "@rt.tuple_proj", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i + 1))]))
-          low_hl_bind_pat(mut ctx, Operand.Local(ei), ps[i], f1)
+          low_hl_bind_pat(mut ctx, Operand.Local(ei), ps[i], 0, f1)
         }
       }
     }
@@ -3768,6 +4060,7 @@ def low_hl_match_pat_tagged(
   val_op        : Operand,
   known_tag_opt : Option[String],
   pat           : AstPat,
+  num_ty        : Nat,
   fail_lbl      : String,
   fuel          : Nat
 ) → Unit
@@ -3810,20 +4103,20 @@ def low_hl_match_pat_tagged(
       low_hl_seal(mut ctx, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
     }
     AstPat.SsaName(nm, _) ⇒ {
-      if nm ≠ "_" { low_hl_bind_var(mut ctx, nm, LowVarBind.SsaVal(val_op)) }
+      if nm ≠ "_" { low_hl_bind_var(mut ctx, nm, LowVarBind.SsaVal(val_op, num_ty)) }
     }
     AstPat.Ctor(path, args, has_p, _) ⇒ {
       if path == "true" ∨ path == "Bool.true" {
-        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.BoolLit(true, ast_pat_span(pat)), fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.BoolLit(true, ast_pat_span(pat)), 0, fail_lbl, f1)
         return ()
       }
       if path == "false" ∨ path == "Bool.false" {
-        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.BoolLit(false, ast_pat_span(pat)), fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.BoolLit(false, ast_pat_span(pat)), 0, fail_lbl, f1)
         return ()
       }
       let nat_k = low_hl_pat_nat_ctor(m.tabs, pat)
       if nat_k == 1 {
-        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.IntLit(false, "0", ast_pat_span(pat)), fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.IntLit(false, "0", ast_pat_span(pat)), 1, fail_lbl, f1)
         return ()
       }
       if nat_k == 2 {
@@ -3838,26 +4131,30 @@ def low_hl_match_pat_tagged(
         if ¬low_hl_pat_is_wild(args[0]) {
           let kv = low_hl_tmp(mut ctx, "nsk")
           low_hl_emit(mut ctx, Instr.Call([kv], "@rt.sub", [val_op, one]))
-          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(kv), none, args[0], fail_lbl, f1)
+          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(kv), none, args[0], 1, fail_lbl, f1)
         }
         return ()
       }
       let list_k = low_hl_pat_list_ctor(m.tabs, pat)
       if list_k == 1 {
-        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.ListLit([], ast_pat_span(pat)), fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.ListLit([], ast_pat_span(pat)), 0, fail_lbl, f1)
         return ()
       }
       if list_k == 2 {
-        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.Cons(args[0], args[1], ast_pat_span(pat)), fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.Cons(args[0], args[1], ast_pat_span(pat)), 0, fail_lbl, f1)
         return ()
       }
       if (¬has_p) ∧ args.length == 0 ∧ ¬(path ∈ m.tabs.zero_arg_ctor) {
-        if path ≠ "_" { low_hl_bind_var(mut ctx, path, LowVarBind.SsaVal(val_op)) }
+        if path ≠ "_" { low_hl_bind_var(mut ctx, path, LowVarBind.SsaVal(val_op, num_ty)) }
         return ()
       }
       let canon = match Map.lookup(m.tabs.enum_variants, path) {
         some(pair) ⇒ pair.1
         none       ⇒ path
+      }
+      let c_pnums = match Map.lookup(m.tabs.ctor_param_num, canon) {
+        some(ps) ⇒ ps
+        none     ⇒ []
       }
       let vsym = low_hl_intern_sym(mut m, canon)
       let tg = match known_tag_opt {
@@ -3884,7 +4181,8 @@ def low_hl_match_pat_tagged(
           } else {
             low_hl_emit(mut ctx, Instr.Call([ai], "@rt.enum_arg", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
           }
-          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ai), none, args[i], fail_lbl, f1)
+          let anum = if i < c_pnums.length then c_pnums[i] else 0
+          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ai), none, args[i], anum, fail_lbl, f1)
         }
       }
     }
@@ -3901,7 +4199,7 @@ def low_hl_match_pat_tagged(
           } else {
             low_hl_emit(mut ctx, Instr.Call([ei], "@rt.tuple_proj", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, i + 1))]))
           }
-          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ei), none, ps[i], fail_lbl, f1)
+          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ei), none, ps[i], 0, fail_lbl, f1)
         }
       }
     }
@@ -3919,7 +4217,7 @@ def low_hl_match_pat_tagged(
           low_hl_emit(mut ctx, Instr.Call([ei], "@rt.list_idx", [
             val_op, Operand.Lit(CoreType.I64, Val.Bits(64, low_tag_small_int(Int.ofNat(i))))
           ]))
-          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ei), none, ps[i], fail_lbl, f1)
+          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ei), none, ps[i], 0, fail_lbl, f1)
         }
       }
     }
@@ -3935,12 +4233,12 @@ def low_hl_match_pat_tagged(
       if ¬low_hl_pat_is_wild(hd) {
         let hv = low_hl_tmp(mut ctx, "chd")
         low_hl_emit(mut ctx, Instr.Call([hv], "@rt.list_idx", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, 1))]))
-        low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(hv), none, hd, fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(hv), none, hd, 0, fail_lbl, f1)
       }
       if ¬low_hl_pat_is_wild(tl) {
         let tv = low_hl_tmp(mut ctx, "ctl")
         low_hl_emit(mut ctx, Instr.Call([tv], "@rt.list_slice", [val_op, Operand.Lit(CoreType.I64, Val.Bits(64, 3)), Operand.Local(lv)]))
-        low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(tv), none, tl, fail_lbl, f1)
+        low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(tv), none, tl, 0, fail_lbl, f1)
       }
     }
   }
@@ -3961,8 +4259,8 @@ def low_hl_assign_lval(
   match lval {
     AstTerm.Ident(nm, _) ⇒
       match Map.lookup(ctx.st.vars, nm) {
-        some(LowVarBind.Slot(sl)) ⇒ low_hl_emit(mut ctx, Instr.Store(CoreType.I64, rhs, Operand.Local(sl), 0))
-        _                         ⇒ ()
+        some(LowVarBind.Slot(sl, _)) ⇒ low_hl_emit(mut ctx, Instr.Store(CoreType.I64, rhs, Operand.Local(sl), 0))
+        _                            ⇒ ()
       }
     AstTerm.FieldProj(base, fld, _) ⇒ {
       let bval = low_hl_expr(mut m, mut ctx, base, f1)
@@ -4007,16 +4305,16 @@ def low_hl_pat_is_enum_ctor(tabs : LowHlTables, pat : AstPat) → Bool {
   }
 }
 
-def low_hl_arm_eval(mut m : LowHlMod, mut ctx : LowHlCtx, arm : AstMatchArm, fuel : Nat) → Operand
+def low_hl_arm_eval_h(mut m : LowHlMod, mut ctx : LowHlCtx, arm : AstMatchArm, hint : Nat, fuel : Nat) → Operand
   decreases fuel
 {
   if fuel == 0 ∨ ctx.sealed { return Operand.Lit(CoreType.I64, Val.Bits(64, 0)) }
   let f1 = fuel - 1
   match arm.body_stmts {
-    some(bs) ⇒ low_hl_stmts(mut m, mut ctx, bs, f1)
+    some(bs) ⇒ low_hl_stmts_h(mut m, mut ctx, bs, hint, f1)
     none ⇒
       match arm.body_term {
-        some(bt) ⇒ low_hl_expr(mut m, mut ctx, bt, f1)
+        some(bt) ⇒ low_hl_expr_h(mut m, mut ctx, bt, hint, f1)
         none     ⇒ Operand.Lit(CoreType.I64, Val.Bits(64, 0))
       }
   }
@@ -4026,11 +4324,12 @@ def low_hl_arm_eval(mut m : LowHlMod, mut ctx : LowHlCtx, arm : AstMatchArm, fue
 ; - Fast path: single `@rt.enum_tag` + `Term.Switch` for distinct-ctor enum matches (zero block chain!)
 ; - Fallback path: hoists `@rt.enum_tag` at most once across all arms
 ; - Block-parameter join `mj(%mv : i64)` (zero `mres` alloca/store/load!)
-def low_hl_match(
+def low_hl_match_h(
   mut m   : LowHlMod,
   mut ctx : LowHlCtx,
   scrut   : AstTerm,
   arms    : List[AstMatchArm],
+  hint    : Nat,
   fuel    : Nat
 ) → Operand
   decreases fuel
@@ -4039,6 +4338,7 @@ def low_hl_match(
     return Operand.Lit(CoreType.I64, Val.Bits(64, 0))
   }
   let f1 = fuel - 1
+  let sv_num = low_hl_infer_num(m.tabs, ctx.st.vars, scrut, 8)
   let sv = low_hl_expr(mut m, mut ctx, scrut, f1)
   if ctx.sealed ∨ arms.length == 0 {
     return Operand.Lit(CoreType.I64, Val.Bits(64, 0))
@@ -4099,8 +4399,8 @@ def low_hl_match(
     }
     let def_lbl = low_hl_lbl_fast(m.tabs, mut ctx)
     var cases : List[SwitchCase] = []
-    ; Each dispatch entry: (lbl, arm_idx, opt_pat_args)
-    var targets : List[(String × Nat × List[AstPat])] = []
+    ; Each dispatch entry: (lbl, arm_idx, opt_pat_args, canon)
+    var targets : List[(String × Nat × List[AstPat] × String)] = []
     for ai in 0 .. ctor_end {
       let arm = arms[ai]
       var all_zero_args = true
@@ -4112,7 +4412,7 @@ def low_hl_match(
       }
       if all_zero_args {
         let albl = low_hl_lbl_fast(m.tabs, mut ctx)
-        targets = targets ++ [(albl, ai, [])]
+        targets = targets ++ [(albl, ai, [], "")]
         for pat in arm.pats {
           match pat {
             AstPat.Ctor(path, _, _, _) ⇒ {
@@ -4131,7 +4431,7 @@ def low_hl_match(
               let vsym = low_hl_intern_sym(mut m, canon)
               let albl = low_hl_lbl_fast(m.tabs, mut ctx)
               cases = cases ++ [SwitchCase { lit_val := vsym, target := albl, args := [] }]
-              targets = targets ++ [(albl, ai, args)]
+              targets = targets ++ [(albl, ai, args, canon)]
             }
             _ ⇒ { }
           }
@@ -4144,6 +4444,7 @@ def low_hl_match(
       low_hl_start_block(mut ctx, tgt.1, [])
       low_hl_set_vars(mut ctx, saved_vars)
       let pat_args = tgt.3
+      let c_pnums = match Map.lookup(m.tabs.ctor_param_num, tgt.4) { some(ps) ⇒ ps, none ⇒ [] }
       for i in 0 .. pat_args.length {
         if ¬low_hl_pat_is_wild(pat_args[i]) {
           let ai_s = low_hl_tmp_fast(m.tabs, mut ctx)
@@ -4156,10 +4457,11 @@ def low_hl_match(
           } else {
             low_hl_emit(mut ctx, Instr.Call([ai_s], "@rt.enum_arg", [sv, Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
           }
-          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ai_s), none, pat_args[i], def_lbl, 24)
+          let anum = if i < c_pnums.length then c_pnums[i] else 0
+          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(ai_s), none, pat_args[i], anum, def_lbl, 24)
         }
       }
-      let aval = low_hl_arm_eval(mut m, mut ctx, arms[tgt.2], f1)
+      let aval = low_hl_arm_eval_h(mut m, mut ctx, arms[tgt.2], hint, f1)
       if ¬ctx.sealed {
         any_reaches_join = true
         low_hl_seal_only(mut ctx, Term.Jmp(join_lbl, [aval]))
@@ -4170,8 +4472,8 @@ def low_hl_match(
     low_hl_set_vars(mut ctx, saved_vars)
     if has_default {
       let darm = arms[arms.length - 1]
-      low_hl_bind_pat(mut ctx, sv, darm.pats[0], 8)
-      let dval = low_hl_arm_eval(mut m, mut ctx, darm, f1)
+      low_hl_bind_pat(mut ctx, sv, darm.pats[0], sv_num, 8)
+      let dval = low_hl_arm_eval_h(mut m, mut ctx, darm, hint, f1)
       if ¬ctx.sealed {
         any_reaches_join = true
         low_hl_seal_only(mut ctx, Term.Jmp(join_lbl, [dval]))
@@ -4210,8 +4512,8 @@ def low_hl_match(
       let pat = arm.pats[pi]
       let fail_lbl = low_hl_lbl(mut ctx, "mf")
       low_hl_set_vars(mut ctx, saved_vars)
-      low_hl_match_pat_tagged(mut m, mut ctx, sv, hoisted_tag, pat, fail_lbl, 24)
-      let aval = low_hl_arm_eval(mut m, mut ctx, arm, f1)
+      low_hl_match_pat_tagged(mut m, mut ctx, sv, hoisted_tag, pat, sv_num, fail_lbl, 24)
+      let aval = low_hl_arm_eval_h(mut m, mut ctx, arm, hint, f1)
       if ¬ctx.sealed {
         any_reaches_join = true
         low_hl_seal(mut ctx, Term.Jmp(join_lbl, [aval]), fail_lbl)
@@ -4233,11 +4535,12 @@ def low_hl_match(
 }
 
 ; Evaluate a handler expression list for `with @H(...) { body }`, run body, and pop handlers
-def low_hl_with_handlers(
+def low_hl_with_handlers_h(
   mut m    : LowHlMod,
   mut ctx  : LowHlCtx,
   handlers : List[AstHandlerExpr],
   body     : List[AstStmt],
+  hint     : Nat,
   fuel     : Nat
 ) → Operand
   decreases fuel
@@ -4248,7 +4551,7 @@ def low_hl_with_handlers(
   let f1 = fuel - 1
   if handlers.length == 0 {
     let saved_vars = ctx.st.vars
-    let v = low_hl_stmts(mut m, mut ctx, body, f1)
+    let v = low_hl_stmts_h(mut m, mut ctx, body, hint, f1)
     low_hl_set_vars(mut ctx, saved_vars)
     return v
   }
@@ -4261,7 +4564,7 @@ def low_hl_with_handlers(
           match h.args[0].expr {
             AstTerm.Ident(vnm, _) ⇒
               match Map.lookup(ctx.st.vars, vnm) {
-                some(LowVarBind.Slot(sl)) ⇒ { st_op = Operand.Local(sl) }
+                some(LowVarBind.Slot(sl, _)) ⇒ { st_op = Operand.Local(sl) }
                 _ ⇒ { }
               }
             _ ⇒ { }
@@ -4296,7 +4599,7 @@ def low_hl_with_handlers(
   let saved_act = ctx.st.active_hndls
   let st_pre = ctx.st
   ctx.st = { st_pre with active_hndls := pushed_saved ++ saved_act }
-  let bv = low_hl_stmts(mut m, mut ctx, body, f1)
+  let bv = low_hl_stmts_h(mut m, mut ctx, body, hint, f1)
   let st_post = ctx.st
   ctx.st = { st_post with vars := saved_vars, active_hndls := saved_act }
   if ¬ctx.sealed {
@@ -4486,18 +4789,20 @@ def low_hl_cond_branch(
         low_hl_cond_branch(mut m, mut ctx, b, t_lbl, f_lbl, f1)
       } else if (op == "==" ∨ op == "≠" ∨ op == "!=") ∧
                 (low_hl_is_imm_eq_term(m.tabs, ctx.st.vars, a) ∨ low_hl_is_imm_eq_term(m.tabs, ctx.st.vars, b)) {
-        let oa = low_hl_expr(mut m, mut ctx, a, f1)
+        let ch = if low_hl_infer_num(m.tabs, ctx.st.vars, a, 8) == 2 ∨ low_hl_infer_num(m.tabs, ctx.st.vars, b, 8) == 2 then 2 else 0
+        let oa = low_hl_expr_h(mut m, mut ctx, a, ch, f1)
         if ctx.sealed { return () }
-        let ob = low_hl_expr(mut m, mut ctx, b, f1)
+        let ob = low_hl_expr_h(mut m, mut ctx, b, ch, f1)
         if ctx.sealed { return () }
         let cb = low_hl_tmp_fast(m.tabs, mut ctx)
         let pred = if op == "==" then CmpPred.Eq else CmpPred.Ne
         low_hl_emit(mut ctx, Instr.ICmp(cb, pred, CoreType.I64, oa, ob))
         low_hl_seal_only(mut ctx, Term.Br(Operand.Local(cb), t_lbl, [], f_lbl, []))
       } else if op == "<" ∨ op == "≤" ∨ op == "<=" ∨ op == ">" ∨ op == "≥" ∨ op == ">=" {
-        let oa = low_hl_expr(mut m, mut ctx, a, f1)
+        let ch = if low_hl_infer_num(m.tabs, ctx.st.vars, a, 8) == 2 ∨ low_hl_infer_num(m.tabs, ctx.st.vars, b, 8) == 2 then 2 else 0
+        let oa = low_hl_expr_h(mut m, mut ctx, a, ch, f1)
         if ctx.sealed { return () }
-        let ob = low_hl_expr(mut m, mut ctx, b, f1)
+        let ob = low_hl_expr_h(mut m, mut ctx, b, ch, f1)
         if ctx.sealed { return () }
         let pred = if op == "<" then CmpPred.Slt
                    else if op == "≤" ∨ op == "<=" then CmpPred.Sle
@@ -4556,7 +4861,8 @@ def low_hl_cond_branch(
 }
 
 ; Lower a high-level Bootstrap-Lemmy expression to an `i64` tagged-value `Operand`
-def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) → Operand
+; `hint`: expected static numeric kind (`0` = none, `1` = Nat, `2` = Int).
+def low_hl_expr_h(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, hint : Nat, fuel : Nat) → Operand
   decreases fuel
 {
   if fuel == 0 ∨ ctx.sealed {
@@ -4595,8 +4901,8 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         none     ⇒ Operand.Lit(CoreType.I64, Val.Bits(64, 0))
       }
     }
-    AstTerm.HashPin(inner, _, _) ⇒ low_hl_expr(mut m, mut ctx, inner, f1)
-    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_expr(mut m, mut ctx, inner, f1)
+    AstTerm.HashPin(inner, _, _) ⇒ low_hl_expr_h(mut m, mut ctx, inner, hint, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ low_hl_expr_h(mut m, mut ctx, inner, hint, f1)
     AstTerm.Ident(nm, _) ⇒ {
       match low_hl_load_var(mut ctx, nm) {
         some(op) ⇒ return op
@@ -4706,7 +5012,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         match inner {
           AstTerm.IntLit(raw, _) ⇒ return low_hl_emit_int_val(mut m, mut ctx, true, raw)
           _ ⇒ {
-            let ov = low_hl_expr(mut m, mut ctx, inner, f1)
+            let ov = low_hl_expr_h(mut m, mut ctx, inner, 2, f1)
             let r = low_hl_tmp(mut ctx, "neg")
             low_hl_emit(mut ctx, Instr.Call([r], "@rt.neg", [ov]))
             return Operand.Local(r)
@@ -4714,7 +5020,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         }
       }
       if op == "+" {
-        return low_hl_expr(mut m, mut ctx, inner, f1)
+        return low_hl_expr_h(mut m, mut ctx, inner, hint, f1)
       }
       let ov = low_hl_expr(mut m, mut ctx, inner, f1)
       if op == "¬" ∨ op == "!" {
@@ -4730,9 +5036,9 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       Operand.Local(r)
     }
     AstTerm.Binary(op, a, b, _) ⇒ {
-      ; Type ascription `(e : T)` and cast `(e as T)` erase the RHS type term
+      ; Type ascription `(e : T)` and cast `(e as T)` erase the RHS type term (propagating Nat/Int hint)
       if op == ":" ∨ op == "as" {
-        return low_hl_expr(mut m, mut ctx, a, f1)
+        return low_hl_expr_h(mut m, mut ctx, a, low_hl_ty_num(b), f1)
       }
       ; Short-circuit ∧ / && with block-parameter join (zero alloca/store/load!)
       if op == "∧" ∨ op == "&&" {
@@ -4809,8 +5115,9 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       ; Zero-call inline equality/inequality for non-heap literals & 64-bit 0-arg user enums!
       if (op == "==" ∨ op == "≠" ∨ op == "!=") ∧
          (low_hl_is_imm_eq_term(m.tabs, ctx.st.vars, a) ∨ low_hl_is_imm_eq_term(m.tabs, ctx.st.vars, b)) {
-        let oa = low_hl_expr(mut m, mut ctx, a, f1)
-        let ob = low_hl_expr(mut m, mut ctx, b, f1)
+        let ch = if low_hl_infer_num(m.tabs, ctx.st.vars, a, 8) == 2 ∨ low_hl_infer_num(m.tabs, ctx.st.vars, b, 8) == 2 then 2 else 0
+        let oa = low_hl_expr_h(mut m, mut ctx, a, ch, f1)
+        let ob = low_hl_expr_h(mut m, mut ctx, b, ch, f1)
         let cmp = low_hl_tmp_fast(m.tabs, mut ctx)
         let r = low_hl_tmp_fast(m.tabs, mut ctx)
         let pred = if op == "==" then CmpPred.Eq else CmpPred.Ne
@@ -4818,14 +5125,33 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         low_hl_emit(mut ctx, Instr.Select(r, CoreType.I1, Operand.Local(cmp), CoreType.I64, m.tabs.op_true, m.tabs.op_false))
         return Operand.Local(r)
       }
-      let oa = low_hl_expr(mut m, mut ctx, a, f1)
-      let ob = low_hl_expr(mut m, mut ctx, b, f1)
+      if op == "+" ∨ op == "-" ∨ op == "*" ∨ op == "/" ∨ op == "mod" ∨ op == "rem" {
+        let sa = low_hl_infer_num(m.tabs, ctx.st.vars, a, 8)
+        let sb = low_hl_infer_num(m.tabs, ctx.st.vars, b, 8)
+        let is_int = hint == 2 ∨ sa == 2 ∨ sb == 2 ∨ (op == "-" ∧ low_hl_const_int_lt(a, b))
+        let ch = if is_int then 2 else if hint == 1 then 1 else 0
+        let oa = low_hl_expr_h(mut m, mut ctx, a, ch, f1)
+        let ob = low_hl_expr_h(mut m, mut ctx, b, ch, f1)
+        let r = low_hl_tmp_fast(m.tabs, mut ctx)
+        let fnm = if op == "-" then (
+          if (¬is_int) ∧ (hint == 1 ∨ ((sa == 1 ∨ sb == 1) ∧ low_hl_is_nat_or_lit(sa, a, 8) ∧ low_hl_is_nat_or_lit(sb, b, 8))) then "@rt.nat_sub"
+          else "@rt.sub"
+        ) else low_hl_binop_rt(op)
+        low_hl_emit(mut ctx, Instr.Call([r], fnm, [oa, ob]))
+        return Operand.Local(r)
+      }
+      let ch_cmp =
+        if op == "==" ∨ op == "≠" ∨ op == "!=" ∨ op == "<" ∨ op == "≤" ∨ op == "<=" ∨ op == ">" ∨ op == "≥" ∨ op == ">=" then
+          (if low_hl_infer_num(m.tabs, ctx.st.vars, a, 8) == 2 ∨ low_hl_infer_num(m.tabs, ctx.st.vars, b, 8) == 2 then 2 else 0)
+        else 0
+      let oa = low_hl_expr_h(mut m, mut ctx, a, ch_cmp, f1)
+      let ob = low_hl_expr_h(mut m, mut ctx, b, ch_cmp, f1)
       let r = low_hl_tmp_fast(m.tabs, mut ctx)
       let fnm = low_hl_binop_rt(op)
       low_hl_emit(mut ctx, Instr.Call([r], fnm, [oa, ob]))
       Operand.Local(r)
     }
-    AstTerm.Ternary(cond, tb, fb, sp) ⇒ low_hl_expr(mut m, mut ctx, AstTerm.IfExpr(cond, tb, fb, sp), f1)
+    AstTerm.Ternary(cond, tb, fb, sp) ⇒ low_hl_expr_h(mut m, mut ctx, AstTerm.IfExpr(cond, tb, fb, sp), hint, f1)
     AstTerm.IfExpr(cond, tb, fb, _) ⇒ {
       let t_lbl = low_hl_lbl_fast(m.tabs, mut ctx)
       let f_lbl = low_hl_lbl_fast(m.tabs, mut ctx)
@@ -4833,7 +5159,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       let saved_vars = ctx.st.vars
       low_hl_cond_branch(mut m, mut ctx, cond, t_lbl, f_lbl, f1)
       low_hl_start_block(mut ctx, t_lbl, [])
-      let vt = low_hl_expr(mut m, mut ctx, tb, f1)
+      let vt = low_hl_expr_h(mut m, mut ctx, tb, hint, f1)
       let t_sealed = ctx.sealed
       if t_sealed {
         low_hl_start_block(mut ctx, f_lbl, [])
@@ -4841,7 +5167,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         low_hl_seal(mut ctx, Term.Jmp(j_lbl, [vt]), f_lbl)
       }
       low_hl_set_vars(mut ctx, saved_vars)
-      let vf = low_hl_expr(mut m, mut ctx, fb, f1)
+      let vf = low_hl_expr_h(mut m, mut ctx, fb, hint, f1)
       let f_sealed = ctx.sealed
       low_hl_set_vars(mut ctx, saved_vars)
       if t_sealed ∧ f_sealed {
@@ -4854,18 +5180,21 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       low_hl_start_block(mut ctx, j_lbl, [Param { name := rv, ty := CoreType.I64 }])
       Operand.Local(rv)
     }
-    AstTerm.LetExpr(pat, _, val_t, body, _) ⇒ {
+    AstTerm.LetExpr(pat, ty_opt, val_t, body, _) ⇒ {
       let saved_vars = ctx.st.vars
-      let vv = low_hl_expr(mut m, mut ctx, val_t, f1)
-      low_hl_bind_pat(mut ctx, vv, pat, 16)
-      let bv = low_hl_expr(mut m, mut ctx, body, f1)
+      let vh = match ty_opt { some(ty) ⇒ low_hl_ty_num(ty), none ⇒ 0 }
+      let vv = low_hl_expr_h(mut m, mut ctx, val_t, vh, f1)
+      let vn = if vh ≠ 0 then vh else low_hl_infer_num(m.tabs, saved_vars, val_t, 8)
+      low_hl_bind_pat(mut ctx, vv, pat, vn, 16)
+      let bv = low_hl_expr_h(mut m, mut ctx, body, hint, f1)
       low_hl_set_vars(mut ctx, saved_vars)
       bv
     }
-    AstTerm.MatchExpr(scrut, arms, _) ⇒ low_hl_match(mut m, mut ctx, scrut, arms, f1)
-    AstTerm.WithExpr(hs, body, _) ⇒ low_hl_with_handlers(mut m, mut ctx, hs, body, f1)
+    AstTerm.MatchExpr(scrut, arms, _) ⇒ low_hl_match_h(mut m, mut ctx, scrut, arms, hint, f1)
+    AstTerm.WithExpr(hs, body, _) ⇒ low_hl_with_handlers_h(mut m, mut ctx, hs, body, hint, f1)
     AstTerm.FunExpr(params, body, sp) ⇒ {
       let pnames = params.map(fun (p : (String × Option[AstTerm])) ⇒ p.1)
+      let pnums = params.map(fun (p : (String × Option[AstTerm])) ⇒ match p.2 { some(ty) ⇒ low_hl_ty_num(ty), none ⇒ 0 })
       var pset = Set.empty[String]
       for pn in pnames { pset = Set.insert(pset, pn) }
       let caps = low_hl_collect_fvs(body, pset, ctx.st.vars, [], 64)
@@ -4877,7 +5206,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
               let ncid = m.closures.length
               m.closures = m.closures ++ [LowHlClosureDef {
                 cid := ncid, kind := 0, target := "", arity := pnames.length, fd_num := 0,
-                captures := caps, params := pnames, body := some(body)
+                captures := caps, params := pnames, param_num := pnums, body := some(body)
               }]
               ncid
             }
@@ -4886,7 +5215,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
           let ncid = m.closures.length
           m.closures = m.closures ++ [LowHlClosureDef {
             cid := ncid, kind := 0, target := "", arity := pnames.length, fd_num := 0,
-            captures := caps, params := pnames, body := some(body)
+            captures := caps, params := pnames, param_num := pnums, body := some(body)
           }]
           ncid
         }
@@ -4945,7 +5274,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         return Operand.Lit(CoreType.I64, Val.Bits(64, 0))
       }
       if es.length == 1 {
-        return low_hl_expr(mut m, mut ctx, es[0], f1)
+        return low_hl_expr_h(mut m, mut ctx, es[0], hint, f1)
       }
       var eops : List[Operand] = []
       for i in 0 .. es.length {
@@ -4975,7 +5304,8 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       var fvals : List[(Nat × Operand)] = []
       var fval_map = Map.empty[String, (Nat × Operand)]
       for f in fields {
-        let fv = low_hl_expr(mut m, mut ctx, f.2, f1)
+        let fh = match Map.lookup(m.tabs.rec_field_num, path ++ "." ++ f.1) { some(nt) ⇒ nt, none ⇒ 0 }
+        let fv = low_hl_expr_h(mut m, mut ctx, f.2, fh, f1)
         let fsym = low_hl_intern_sym(mut m, f.1)
         fvals = fvals ++ [(fsym, fv)]
         fval_map = Map.insert(fval_map, f.1, (fsym, fv))
@@ -5032,7 +5362,8 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
         return bv
       }
       if fields.length == 1 {
-        let fv = low_hl_expr(mut m, mut ctx, fields[0].2, f1)
+        let fh = match Map.lookup(m.tabs.uniq_field_num, fields[0].1) { some(nt) ⇒ nt, none ⇒ 0 }
+        let fv = low_hl_expr_h(mut m, mut ctx, fields[0].2, fh, f1)
         let fsym = low_hl_intern_sym(mut m, fields[0].1)
         let nxt = low_hl_tmp(mut ctx, "ru")
         low_hl_emit(mut ctx, Instr.Call([nxt], "@rt.rec_set", [
@@ -5045,7 +5376,8 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
       let nr = low_hl_tmp(mut ctx, "rc")
       low_hl_emit(mut ctx, Instr.Call([nr], "@rt.rec_clone", [bv]))
       for f in fields {
-        let fv = low_hl_expr(mut m, mut ctx, f.2, f1)
+        let fh = match Map.lookup(m.tabs.uniq_field_num, f.1) { some(nt) ⇒ nt, none ⇒ 0 }
+        let fv = low_hl_expr_h(mut m, mut ctx, f.2, fh, f1)
         let fsym = low_hl_intern_sym(mut m, f.1)
         low_hl_emit(mut ctx, Instr.Call([], "@rt.rec_set_mut", [
           Operand.Local(nr), Operand.Lit(CoreType.I64, Val.Bits(64, fsym)), fv
@@ -5287,8 +5619,9 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
             some((kind, rfn, _, fdn, grp)) ⇒ {
               low_hl_mark_ext_group(mut m, grp)
               var aops : List[Operand] = []
-              for a in args {
-                let ov = low_hl_expr(mut m, mut ctx, a.expr, f1)
+              for ai in 0 .. args.length {
+                let ah = low_hl_builtin_param_num(cname, ai)
+                let ov = low_hl_expr_h(mut m, mut ctx, args[ai].expr, ah, f1)
                 aops = aops ++ [ov]
               }
               let r = low_hl_tmp_fast(m.tabs, mut ctx)
@@ -5307,9 +5640,11 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
           ; 2b. Enum constructor call (`some(x)`, `Result.Ok(x)`, `Enum.Var(a, b)`)
           match Map.lookup(m.tabs.enum_variants, cname) {
             some((canon, _)) ⇒ {
+              let cpnums = match Map.lookup(m.tabs.ctor_param_num, canon) { some(ps) ⇒ ps, none ⇒ [] }
               var aops : List[Operand] = []
-              for a in args {
-                let ov = low_hl_expr(mut m, mut ctx, a.expr, f1)
+              for ai in 0 .. args.length {
+                let ah = if ai < cpnums.length then cpnums[ai] else 0
+                let ov = low_hl_expr_h(mut m, mut ctx, args[ai].expr, ah, f1)
                 aops = aops ++ [ov]
               }
               if aops.length == 0 {
@@ -5356,16 +5691,18 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
                 }
                 return low_hl_emit_low_fn_call(m, mut ctx, sig, [], aops)
               }
+              let fpnums = match Map.lookup(m.tabs.fn_param_num, cname) { some(ps) ⇒ ps, none ⇒ [] }
               var aops : List[Operand] = []
               var writebacks : List[(AstTerm × String)] = []
               for i in 0 .. args.length {
                 let is_m = if i < sig.param_is_mut.length then sig.param_is_mut[i] else args[i].is_mut
+                let ah = if i < fpnums.length then fpnums[i] else 0
                 if is_m {
                   var direct_ptr : Option[String] = none
                   match args[i].expr {
                     AstTerm.Ident(vnm, _) ⇒ {
                       match Map.lookup(ctx.st.vars, vnm) {
-                        some(LowVarBind.Slot(sl)) ⇒ { direct_ptr = some(sl) }
+                        some(LowVarBind.Slot(sl, _)) ⇒ { direct_ptr = some(sl) }
                         _ ⇒ { }
                       }
                     }
@@ -5374,7 +5711,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
                   match direct_ptr {
                     some(sl) ⇒ { aops = aops ++ [Operand.Local(sl)] }
                     none ⇒ {
-                      let ov = low_hl_expr(mut m, mut ctx, args[i].expr, f1)
+                      let ov = low_hl_expr_h(mut m, mut ctx, args[i].expr, ah, f1)
                       let tsl = low_hl_alloca(mut ctx, "mut_t", CoreType.I64)
                       low_hl_emit(mut ctx, Instr.Store(CoreType.I64, ov, Operand.Local(tsl), 0))
                       aops = aops ++ [Operand.Local(tsl)]
@@ -5382,7 +5719,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
                     }
                   }
                 } else {
-                  let ov = low_hl_expr(mut m, mut ctx, args[i].expr, f1)
+                  let ov = low_hl_expr_h(mut m, mut ctx, args[i].expr, ah, f1)
                   aops = aops ++ [ov]
                 }
               }
@@ -5399,7 +5736,7 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
           }
           ; 2c'. Built-in `Nat.succ(e)` / `succ(e)` (no user def/ctor of that name) is `e + 1`
           if (cname == "succ" ∨ cname == "Nat.succ") ∧ args.length == 1 {
-            let sv = low_hl_expr(mut m, mut ctx, args[0].expr, f1)
+            let sv = low_hl_expr_h(mut m, mut ctx, args[0].expr, 1, f1)
             let r = low_hl_tmp_fast(m.tabs, mut ctx)
             low_hl_emit(mut ctx, Instr.Call([r], "@rt.add", [sv, Operand.Lit(CoreType.I64, Val.Bits(64, 3))]))
             return Operand.Local(r)
@@ -5514,8 +5851,12 @@ def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) �
   }
 }
 
+def low_hl_expr(mut m : LowHlMod, mut ctx : LowHlCtx, e : AstTerm, fuel : Nat) → Operand {
+  low_hl_expr_h(mut m, mut ctx, e, 0, fuel)
+}
+
 ; Lower a sequence of high-level Bootstrap-Lemmy statements
-def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fuel : Nat) → Operand
+def low_hl_stmts_h(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], ret_hint : Nat, fuel : Nat) → Operand
   decreases fuel
 {
   if fuel == 0 ∨ ctx.sealed {
@@ -5524,29 +5865,39 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
   let f1 = fuel - 1
   var last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
 
-  for s in stmts {
+  for si in 0 .. stmts.length {
     if ¬ctx.sealed {
+      let s = stmts[si]
+      let th = if si + 1 == stmts.length then ret_hint else 0
       match s {
-        AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
-          let rv = low_hl_expr(mut m, mut ctx, rhs, f1)
-          low_hl_bind_pat(mut ctx, rv, pat, 16)
+        AstStmt.LetStmt(pat, ty_opt, rhs, _) ⇒ {
+          let vh = match ty_opt { some(ty) ⇒ low_hl_ty_num(ty), none ⇒ 0 }
+          let rv = low_hl_expr_h(mut m, mut ctx, rhs, vh, f1)
+          let vn = if vh ≠ 0 then vh else low_hl_infer_num(m.tabs, ctx.st.vars, rhs, 8)
+          low_hl_bind_pat(mut ctx, rv, pat, vn, 16)
           last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
         }
-        AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
-          let rv = low_hl_expr(mut m, mut ctx, rhs, f1)
+        AstStmt.VarStmt(nm, ty_opt, rhs, _) ⇒ {
+          let vh = match ty_opt { some(ty) ⇒ low_hl_ty_num(ty), none ⇒ 0 }
+          let rv = low_hl_expr_h(mut m, mut ctx, rhs, vh, f1)
+          let vn = if vh ≠ 0 then vh else low_hl_infer_num(m.tabs, ctx.st.vars, rhs, 8)
           let sl = low_hl_alloca(mut ctx, "v", CoreType.I64)
           low_hl_emit(mut ctx, Instr.Store(CoreType.I64, rv, Operand.Local(sl), 0))
-          low_hl_bind_var(mut ctx, nm, LowVarBind.Slot(sl))
+          low_hl_bind_var(mut ctx, nm, LowVarBind.Slot(sl, vn))
           last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
         }
         AstStmt.Assign(lval, op, rhs, _) ⇒ {
-          let rv = low_hl_expr(mut m, mut ctx, rhs, f1)
+          let lh = low_hl_lval_num(m.tabs, ctx.st.vars, lval)
+          let rh = if op == "=" then lh else (if lh == 2 then 2 else 0)
+          let rv = low_hl_expr_h(mut m, mut ctx, rhs, rh, f1)
           if op == "=" {
             low_hl_assign_lval(mut m, mut ctx, lval, rv, f1)
           } else {
             let oldv = low_hl_expr(mut m, mut ctx, lval, f1)
             let newv = low_hl_tmp(mut ctx, "upd")
-            let rfn = if op == "+=" then "@rt.add" else if op == "-=" then "@rt.sub" else "@rt.mul"
+            let rfn = if op == "+=" then "@rt.add"
+                      else if op == "-=" then (if lh == 1 then "@rt.nat_sub" else "@rt.sub")
+                      else "@rt.mul"
             low_hl_emit(mut ctx, Instr.Call([newv], rfn, [oldv, rv]))
             low_hl_assign_lval(mut m, mut ctx, lval, Operand.Local(newv), f1)
           }
@@ -5570,7 +5921,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
         }
         AstStmt.ReturnStmt(vopt, _) ⇒ {
           let rv = match vopt {
-            some(ve) ⇒ low_hl_expr(mut m, mut ctx, ve, f1)
+            some(ve) ⇒ low_hl_expr_h(mut m, mut ctx, ve, ctx.st.ret_num, f1)
             none     ⇒ Operand.Lit(CoreType.I64, Val.Bits(64, 0))
           }
           let saved_defers = ctx.st.defers
@@ -5599,7 +5950,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
               let e_l = low_hl_lbl_fast(m.tabs, mut ctx)
               low_hl_cond_branch(mut m, mut ctx, cond, t_l, e_l, f1)
               low_hl_start_block(mut ctx, t_l, [])
-              let tv = low_hl_stmts(mut m, mut ctx, tb, f1)
+              let tv = low_hl_stmts_h(mut m, mut ctx, tb, th, f1)
               let t_s = ctx.sealed
               if t_s {
                 low_hl_start_block(mut ctx, e_l, [])
@@ -5607,7 +5958,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
                 low_hl_seal(mut ctx, Term.Jmp(j_l, [tv]), e_l)
               }
               low_hl_set_vars(mut ctx, saved_vars)
-              let ev = low_hl_stmts(mut m, mut ctx, eb, f1)
+              let ev = low_hl_stmts_h(mut m, mut ctx, eb, th, f1)
               let e_s = ctx.sealed
               low_hl_set_vars(mut ctx, saved_vars)
               if t_s ∧ e_s {
@@ -5664,6 +6015,9 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
           match iter {
             AstTerm.Binary("..", lo_e, hi_e, _) ⇒ {
               ; Zero-allocation fast integer range loop `for binder in lo .. hi`
+              let lo_n = low_hl_infer_num(m.tabs, saved_vars, lo_e, 8)
+              let hi_n = low_hl_infer_num(m.tabs, saved_vars, hi_e, 8)
+              let bnum : Nat = if lo_n == 2 ∨ hi_n == 2 then 2 else 1
               let lo_v = low_hl_expr(mut m, mut ctx, lo_e, f1)
               let hi_v = low_hl_expr(mut m, mut ctx, hi_e, f1)
               let lo_u = low_hl_tmp_fast(m.tabs, mut ctx)
@@ -5689,7 +6043,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
                 low_hl_emit(mut ctx, Instr.IntBin(sh1, IntBinOp.Shl, CoreType.I64, Operand.Local(iv), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
                 low_hl_emit(mut ctx, Instr.IntBin(bt, IntBinOp.Or, CoreType.I64, Operand.Local(sh1), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
                 let st_b = ctx.st
-                ctx.st = { st_b with vars := Map.insert(saved_vars, binder, LowVarBind.SsaVal(Operand.Local(bt))), loop_head := some(inc_l), loop_exit := some(x_l) }
+                ctx.st = { st_b with vars := Map.insert(saved_vars, binder, LowVarBind.SsaVal(Operand.Local(bt), bnum)), loop_head := some(inc_l), loop_exit := some(x_l) }
               } else {
                 let st_b = ctx.st
                 ctx.st = { st_b with loop_head := some(inc_l), loop_exit := some(x_l) }
@@ -5747,7 +6101,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
                   low_hl_emit(mut ctx, Instr.PtrAdd(ep, Operand.Local(data_p), Operand.Local(eo), 1))
                   low_hl_emit(mut ctx, Instr.Load(el, CoreType.I64, Operand.Local(ep), 0))
                   let st_b = ctx.st
-                  ctx.st = { st_b with vars := Map.insert(saved_vars, binder, LowVarBind.SsaVal(Operand.Local(el))), loop_head := some(inc_l), loop_exit := some(x_l) }
+                  ctx.st = { st_b with vars := Map.insert(saved_vars, binder, LowVarBind.SsaVal(Operand.Local(el), 0)), loop_head := some(inc_l), loop_exit := some(x_l) }
                 } else {
                   let st_b = ctx.st
                   ctx.st = { st_b with loop_head := some(inc_l), loop_exit := some(x_l) }
@@ -5791,7 +6145,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
                   low_hl_emit(mut ctx, Instr.IntBin(it, IntBinOp.Or, CoreType.I64, Operand.Local(it0), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
                   low_hl_emit(mut ctx, Instr.Call([el], "@rt.list_idx", [lv, Operand.Local(it)]))
                   let st_b = ctx.st
-                  ctx.st = { st_b with vars := Map.insert(saved_vars, binder, LowVarBind.SsaVal(Operand.Local(el))), loop_head := some(inc_l), loop_exit := some(x_l) }
+                  ctx.st = { st_b with vars := Map.insert(saved_vars, binder, LowVarBind.SsaVal(Operand.Local(el), 0)), loop_head := some(inc_l), loop_exit := some(x_l) }
                 } else {
                   let st_b = ctx.st
                   ctx.st = { st_b with loop_head := some(inc_l), loop_exit := some(x_l) }
@@ -5816,10 +6170,10 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
           last_val = Operand.Lit(CoreType.I64, Val.Bits(64, 0))
         }
         AstStmt.MatchStmt(scrut, arms, _) ⇒ {
-          last_val = low_hl_match(mut m, mut ctx, scrut, arms, f1)
+          last_val = low_hl_match_h(mut m, mut ctx, scrut, arms, th, f1)
         }
         AstStmt.ShellWith(hs, body, _, _) ⇒ {
-          last_val = low_hl_with_handlers(mut m, mut ctx, hs, body, f1)
+          last_val = low_hl_with_handlers_h(mut m, mut ctx, hs, body, th, f1)
         }
         AstStmt.BreakStmt(_) ⇒ {
           match ctx.st.loop_exit {
@@ -5834,7 +6188,7 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
           }
         }
         AstStmt.ExprStmt(expr, _) ⇒ {
-          last_val = low_hl_expr(mut m, mut ctx, expr, f1)
+          last_val = low_hl_expr_h(mut m, mut ctx, expr, th, f1)
         }
         _ ⇒ { }
       }
@@ -5843,10 +6197,15 @@ def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fu
   last_val
 }
 
+def low_hl_stmts(mut m : LowHlMod, mut ctx : LowHlCtx, stmts : List[AstStmt], fuel : Nat) → Operand {
+  low_hl_stmts_h(mut m, mut ctx, stmts, 0, fuel)
+}
+
 def low_hl_lower_fn(
   mut m  : LowHlMod,
   csym   : String,
   params : List[AstParam],
+  ret_ty : AstTerm,
   body   : List[AstStmt]
 ) → FnDecl {
   var c_ps : List[Param] = []
@@ -5854,17 +6213,20 @@ def low_hl_lower_fn(
   for i in 0 .. params.length {
     let p = params[i]
     let p_ssa = "%p_" ++ ast_nat_to_string(i)
+    let pnum = low_hl_ty_num(p.ty)
     if p.mode == AstParamMode.Mut {
       c_ps = c_ps ++ [Param { name := p_ssa, ty := CoreType.Ptr }]
-      init_vars = Map.insert(init_vars, p.name, LowVarBind.Slot(p_ssa))
+      init_vars = Map.insert(init_vars, p.name, LowVarBind.Slot(p_ssa, pnum))
     } else {
       c_ps = c_ps ++ [Param { name := p_ssa, ty := CoreType.I64 }]
-      init_vars = Map.insert(init_vars, p.name, LowVarBind.SsaVal(Operand.Local(p_ssa)))
+      init_vars = Map.insert(init_vars, p.name, LowVarBind.SsaVal(Operand.Local(p_ssa), pnum))
     }
   }
+  let rnum = low_hl_ty_num(ret_ty)
   var ctx = low_hl_ctx_new()
-  low_hl_set_vars(mut ctx, init_vars)
-  let last_v = low_hl_stmts(mut m, mut ctx, body, 128)
+  let st0 = ctx.st
+  ctx.st = { st0 with vars := init_vars, ret_num := rnum }
+  let last_v = low_hl_stmts_h(mut m, mut ctx, body, rnum, 128)
   FnDecl {
     name        := csym,
     export_info := none,
@@ -5895,12 +6257,13 @@ def low_hl_lower_all_closures(mut m : LowHlMod) → Unit {
       for i in 0 .. cd.captures.length {
         let cv = low_hl_tmp(mut ctx, "cv")
         low_hl_emit(mut ctx, Instr.Call([cv], "@rt.clos_env", [Operand.Local("%env"), Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
-        init_vars = Map.insert(init_vars, cd.captures[i], LowVarBind.SsaVal(Operand.Local(cv)))
+        init_vars = Map.insert(init_vars, cd.captures[i], LowVarBind.SsaVal(Operand.Local(cv), 0))
       }
       for j in 0 .. cd.params.length {
         let pv = low_hl_tmp(mut ctx, "pv")
         low_hl_emit(mut ctx, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
-        init_vars = Map.insert(init_vars, cd.params[j], LowVarBind.SsaVal(Operand.Local(pv)))
+        let pn = if j < cd.param_num.length then cd.param_num[j] else 0
+        init_vars = Map.insert(init_vars, cd.params[j], LowVarBind.SsaVal(Operand.Local(pv), pn))
       }
       low_hl_set_vars(mut ctx, init_vars)
       let rv = match cd.body {
@@ -5984,29 +6347,32 @@ def low_hl_lower_all_handlers(mut m : LowHlMod) → Unit {
       ]
       var init_vars = Map.empty[String, LowVarBind]
       if hinfo.params.length == 1 {
-        init_vars = Map.insert(init_vars, hinfo.params[0].name, LowVarBind.Slot("%st"))
+        init_vars = Map.insert(init_vars, hinfo.params[0].name, LowVarBind.Slot("%st", low_hl_ty_num(hinfo.params[0].ty)))
       } else {
         for pi in 0 .. hinfo.params.length {
           let hpv = low_hl_tmp(mut ctx, "hp")
           let sl = low_hl_alloca(mut ctx, "hsl", CoreType.I64)
           low_hl_emit(mut ctx, Instr.Call([hpv], "@rt.ld64", [Operand.Local("%st"), Operand.Lit(CoreType.I64, Val.Bits(64, pi * 8))]))
           low_hl_emit(mut ctx, Instr.Store(CoreType.I64, Operand.Local(hpv), Operand.Local(sl), 0))
-          init_vars = Map.insert(init_vars, hinfo.params[pi].name, LowVarBind.Slot(sl))
+          init_vars = Map.insert(init_vars, hinfo.params[pi].name, LowVarBind.Slot(sl, low_hl_ty_num(hinfo.params[pi].ty)))
         }
       }
       for j in 0 .. hm.params.length {
         let pv = low_hl_tmp(mut ctx, "mp")
         low_hl_emit(mut ctx, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
+        let pn = low_hl_ty_num(hm.params[j].ty)
         if hm.params[j].mode == AstParamMode.Mut {
           let sl = low_hl_alloca(mut ctx, "msl", CoreType.I64)
           low_hl_emit(mut ctx, Instr.Store(CoreType.I64, Operand.Local(pv), Operand.Local(sl), 0))
-          init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.Slot(sl))
+          init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.Slot(sl, pn))
         } else {
-          init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.SsaVal(Operand.Local(pv)))
+          init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.SsaVal(Operand.Local(pv), pn))
         }
       }
-      low_hl_set_vars(mut ctx, init_vars)
-      let rv = low_hl_stmts(mut m, mut ctx, hm.stmts, 128)
+      let hm_rnum = match hm.ret { AstDemandRet.Single(rt, _) ⇒ low_hl_ty_num(rt), _ ⇒ 0 }
+      let st_h0 = ctx.st
+      ctx.st = { st_h0 with vars := init_vars, ret_num := hm_rnum }
+      let rv = low_hl_stmts_h(mut m, mut ctx, hm.stmts, hm_rnum, 128)
       m.extra_fns = m.extra_fns ++ [FnDecl {
         name := mfn, export_info := none, inline_hint := InlineHint.Default,
         params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(mut ctx, rv)
@@ -6980,13 +7346,13 @@ def low_program_to_core_opts(
         }
         fns = fns ++ [low_lower_fn_decl(env, exp, ih, sym, params, ret, blocks, stmts)]
       }
-      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, body, _) ⇒ {
+      AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u_" ++ low_strip_sigil(path, 64)
-        fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, body)]
+        fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, ret, body)]
       }
-      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, body, _) ⇒ {
+      AstDecl.ShellDecl(_, sym, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u__" ++ low_strip_sigil(sym, 64)
-        fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, body)]
+        fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, ret, body)]
       }
       AstDecl.GlobalDecl(_, sym, ty_a, writable, align_opt, init_expr, sp) ⇒ {
         match init_expr {
@@ -7620,6 +7986,7 @@ def low_hl_prescan_expr(mut m : LowHlMod, e : AstTerm, vars : Set[String], fuel 
     }
     AstTerm.FunExpr(params, body, sp) ⇒ {
       let pnames = params.map(fun (p : (String × Option[AstTerm])) ⇒ p.1)
+      let pnums = params.map(fun (p : (String × Option[AstTerm])) ⇒ match p.2 { some(ty) ⇒ low_hl_ty_num(ty), none ⇒ 0 })
       var pset = Set.empty[String]
       for pn in pnames { pset = Set.insert(pset, pn) }
       let caps = low_hl_collect_fvs_set(body, pset, vars, [], 64)
@@ -7630,7 +7997,7 @@ def low_hl_prescan_expr(mut m : LowHlMod, e : AstTerm, vars : Set[String], fuel 
         let cid = m.closures.length
         m.closures = m.closures ++ [LowHlClosureDef {
           cid := cid, kind := 0, target := "", arity := pnames.length, fd_num := 0,
-          captures := caps, params := pnames, body := some(body)
+          captures := caps, params := pnames, param_num := pnums, body := some(body)
         }]
         m.lam_clos_ids = Map.insert(m.lam_clos_ids, lkey, cid)
       }
@@ -7929,12 +8296,13 @@ def low_hl_lower_one_closure(mut m : LowHlMod, cd : LowHlClosureDef) → FnDecl 
     for i in 0 .. cd.captures.length {
       let cv = low_hl_tmp(mut ctx, "cv")
       low_hl_emit(mut ctx, Instr.Call([cv], "@rt.clos_env", [Operand.Local("%env"), Operand.Lit(CoreType.I64, Val.Bits(64, i))]))
-      init_vars = Map.insert(init_vars, cd.captures[i], LowVarBind.SsaVal(Operand.Local(cv)))
+      init_vars = Map.insert(init_vars, cd.captures[i], LowVarBind.SsaVal(Operand.Local(cv), 0))
     }
     for j in 0 .. cd.params.length {
       let pv = low_hl_tmp(mut ctx, "pv")
       low_hl_emit(mut ctx, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
-      init_vars = Map.insert(init_vars, cd.params[j], LowVarBind.SsaVal(Operand.Local(pv)))
+      let pn = if j < cd.param_num.length then cd.param_num[j] else 0
+      init_vars = Map.insert(init_vars, cd.params[j], LowVarBind.SsaVal(Operand.Local(pv), pn))
     }
     low_hl_set_vars(mut ctx, init_vars)
     let rv = match cd.body {
@@ -8007,29 +8375,32 @@ def low_hl_lower_one_handler(mut m : LowHlMod, hinfo : LowHlHandlerInfo, mid : N
   ]
   var init_vars = Map.empty[String, LowVarBind]
   if hinfo.params.length == 1 {
-    init_vars = Map.insert(init_vars, hinfo.params[0].name, LowVarBind.Slot("%st"))
+    init_vars = Map.insert(init_vars, hinfo.params[0].name, LowVarBind.Slot("%st", low_hl_ty_num(hinfo.params[0].ty)))
   } else {
     for pi in 0 .. hinfo.params.length {
       let hpv = low_hl_tmp(mut ctx, "hp")
       let sl = low_hl_alloca(mut ctx, "hsl", CoreType.I64)
       low_hl_emit(mut ctx, Instr.Call([hpv], "@rt.ld64", [Operand.Local("%st"), Operand.Lit(CoreType.I64, Val.Bits(64, pi * 8))]))
       low_hl_emit(mut ctx, Instr.Store(CoreType.I64, Operand.Local(hpv), Operand.Local(sl), 0))
-      init_vars = Map.insert(init_vars, hinfo.params[pi].name, LowVarBind.Slot(sl))
+      init_vars = Map.insert(init_vars, hinfo.params[pi].name, LowVarBind.Slot(sl, low_hl_ty_num(hinfo.params[pi].ty)))
     }
   }
   for j in 0 .. hm.params.length {
     let pv = low_hl_tmp(mut ctx, "mp")
     low_hl_emit(mut ctx, Instr.Call([pv], "@rt.ld64", [Operand.Local("%argv"), Operand.Lit(CoreType.I64, Val.Bits(64, j * 8))]))
+    let pn = low_hl_ty_num(hm.params[j].ty)
     if hm.params[j].mode == AstParamMode.Mut {
       let sl = low_hl_alloca(mut ctx, "msl", CoreType.I64)
       low_hl_emit(mut ctx, Instr.Store(CoreType.I64, Operand.Local(pv), Operand.Local(sl), 0))
-      init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.Slot(sl))
+      init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.Slot(sl, pn))
     } else {
-      init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.SsaVal(Operand.Local(pv)))
+      init_vars = Map.insert(init_vars, hm.params[j].name, LowVarBind.SsaVal(Operand.Local(pv), pn))
     }
   }
-  low_hl_set_vars(mut ctx, init_vars)
-  let rv = low_hl_stmts(mut m, mut ctx, hm.stmts, 128)
+  let hm_rnum = match hm.ret { AstDemandRet.Single(rt, _) ⇒ low_hl_ty_num(rt), _ ⇒ 0 }
+  let st_h0 = ctx.st
+  ctx.st = { st_h0 with vars := init_vars, ret_num := hm_rnum }
+  let rv = low_hl_stmts_h(mut m, mut ctx, hm.stmts, hm_rnum, 128)
   FnDecl {
     name := mfn, export_info := none, inline_hint := InlineHint.Default,
     params := c_ps, results := [CoreType.I64], blocks := low_hl_finalize_blocks(mut ctx, rv)
@@ -8295,19 +8666,19 @@ def low_program_to_core_shard(
         }
         fi = fi + 1
       }
-      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, body, _) ⇒ {
+      AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u_" ++ low_strip_sigil(path, 64)
         if fi mod shard_count == shard_idx {
-          fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, body)]
+          fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, ret, body)]
         } else {
           fns = fns ++ [low_hl_stub_fn(csym, params)]
         }
         fi = fi + 1
       }
-      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, body, _) ⇒ {
+      AstDecl.ShellDecl(_, sym, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u__" ++ low_strip_sigil(sym, 64)
         if fi mod shard_count == shard_idx {
-          fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, body)]
+          fns = fns ++ [low_hl_lower_fn(mut hl_mod, csym, params, ret, body)]
         } else {
           fns = fns ++ [low_hl_stub_fn(csym, params)]
         }
@@ -8570,7 +8941,7 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     "@rt.list_push", "@rt.list_range2", "@rt.lshr", "@rt.lt", "@rt.map_cmp",
     "@rt.map_contains", "@rt.map_lookup", "@rt.map_remove",
     "@rt.mem_copy_from_bytes", "@rt.mem_copy_to_bytes", "@rt.mem_store_u64",
-    "@rt.mem_store_u8", "@rt.mod", "@rt.mul", "@rt.munmap_mem", "@rt.ne",
+    "@rt.mem_store_u8", "@rt.mod", "@rt.mul", "@rt.munmap_mem", "@rt.nat_sub", "@rt.ne",
     "@rt.proc_execve", "@rt.proc_kill", "@rt.quot", "@rt.rec_get", "@rt.rec_new", "@rt.rem",
     "@rt.set_cmp", "@rt.set_contains", "@rt.set_insert", "@rt.set_intersect",
     "@rt.set_remove", "@rt.set_subset", "@rt.set_union", "@rt.shl",
@@ -8919,14 +9290,14 @@ def low_chunk_to_core(
   var owned_names = Set.empty[String]
   for d in chunk_decls {
     match d {
-      AstDecl.DefDecl(_, path, _, params, _, _, _, _, _, body, _) ⇒ {
+      AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u_" ++ low_strip_sigil(path, 64)
-        chunk_fns = chunk_fns ++ [low_hl_lower_fn(mut hl, csym, params, body)]
+        chunk_fns = chunk_fns ++ [low_hl_lower_fn(mut hl, csym, params, ret, body)]
         owned_names = Set.insert(owned_names, csym)
       }
-      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, body, _) ⇒ {
+      AstDecl.ShellDecl(_, sym, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u__" ++ low_strip_sigil(sym, 64)
-        chunk_fns = chunk_fns ++ [low_hl_lower_fn(mut hl, csym, params, body)]
+        chunk_fns = chunk_fns ++ [low_hl_lower_fn(mut hl, csym, params, ret, body)]
         owned_names = Set.insert(owned_names, csym)
       }
       AstDecl.FnDecl(_, exp, ih, _, sym, spec_args, params, _, ret, _, _, _, blocks, stmts, _) ⇒ {
