@@ -531,6 +531,22 @@ type ChkArchInfo {
   span   : Span
 }
 
+; Executable-name resolution tables (see `chk_res_build_tabs`).
+type ChkResTabs {
+  ready         : Bool
+  is_chunk      : Bool
+  fns           : Map[String, (Bool × Nat)]
+  unfilled_dems : Set[String]
+  ctors         : Map[String, Nat]
+  ctor_sibs     : Map[String, Nat]
+  zero_ctors    : Set[String]
+  variant_names : Set[String]
+  cap_meths     : Set[String]
+  handlers      : Set[String]
+  prop_defs     : Set[String]
+  builtins      : Map[String, Nat]
+}
+
 type ChkCtx {
   ptr_width            : Nat
   is_gpu               : Bool
@@ -578,6 +594,10 @@ type ChkCtx {
   has_externs     : Bool
   has_fn_sigs     : Bool
   need_call_edges : Bool
+  res_tabs        : ChkResTabs
+  res_refs        : List[String]
+  res_dem_diags   : List[Diag]
+  res_root_file   : String
 }
 
 def chk_empty_ctx(ptr_width : Nat) → ChkCtx {
@@ -627,7 +647,11 @@ def chk_empty_ctx(ptr_width : Nat) → ChkCtx {
     has_caps        := false,
     has_externs     := false,
     has_fn_sigs     := false,
-    need_call_edges := false
+    need_call_edges := false,
+    res_tabs        := chk_res_empty_tabs(),
+    res_refs        := [],
+    res_dem_diags   := [],
+    res_root_file   := ""
   }
 }
 
@@ -18604,7 +18628,1296 @@ def chk_pass2_coherence_and_specs(mut ctx : ChkCtx, decls : List[AstDecl]) → U
   ()
 }
 
+; ---------------------------------------------------------------------------
+; Executable name resolution (def / shell / non-SSA handler bodies).
+;
+; `lower_core.lemmy` lowers an unresolvable identifier, call head, dotted path
+; or constructor pattern to a dummy operand (`0`), a closure application on it,
+; a field projection, or a binder that matches everything; the result is a
+; native binary that segfaults or silently takes the wrong arm.  This pass
+; mirrors the lowering's resolution order (`low_hl_expr` Ident/Path/FieldProj/
+; Index/Call, `low_hl_bind_pat`, `low_hl_match_pat_tagged`) over the same
+; declaration list and rejects everything the lowering cannot resolve, so the
+; accepted language is a subset of what lowering implements.  Proof-only
+; positions (requires/ensures/decreases, loop invariants, non-⚠️ asserts,
+; theorems, demands and `→ Prop` defs) are not executable and are not resolved
+; here; executable code may not call a `→ Prop` def.
+; ---------------------------------------------------------------------------
+
+; Lowered built-in names and arities.  MUST stay identical (names and arities) to
+; `low_hl_build_builtins_map` in `lower_core.lemmy`; `check/safety.sh` diffs the two.
+def chk_res_builtin_arities() → Map[String, Nat] {
+  var bm = Map.empty[String, Nat]
+  bm = Map.insert(bm, "Int.toNat", 1)
+  bm = Map.insert(bm, "Int.ofNat", 1)
+  bm = Map.insert(bm, "Int.natAbs", 1)
+  bm = Map.insert(bm, "Int.toString", 1)
+  bm = Map.insert(bm, "Nat.toString", 1)
+  bm = Map.insert(bm, "Int.band", 2)
+  bm = Map.insert(bm, "Int.bor", 2)
+  bm = Map.insert(bm, "Int.bxor", 2)
+  bm = Map.insert(bm, "Int.bnot", 1)
+  bm = Map.insert(bm, "Int.shl", 2)
+  bm = Map.insert(bm, "Int.ashr", 2)
+  bm = Map.insert(bm, "Int.lshr", 2)
+  bm = Map.insert(bm, "String.toBytes", 1)
+  bm = Map.insert(bm, "String.fromBytes", 1)
+  bm = Map.insert(bm, "String.length", 1)
+  bm = Map.insert(bm, "String.slice", 3)
+  bm = Map.insert(bm, "String.byteAt", 2)
+  bm = Map.insert(bm, "Symbol.ofString", 1)
+  bm = Map.insert(bm, "Symbol.toString", 1)
+  bm = Map.insert(bm, "List.empty", 0)
+  bm = Map.insert(bm, "List.range", 1)
+  bm = Map.insert(bm, "List.reverse", 1)
+  bm = Map.insert(bm, "List.map", 2)
+  bm = Map.insert(bm, "List.filter", 2)
+  bm = Map.insert(bm, "List.foldl", 3)
+  bm = Map.insert(bm, "List.all", 2)
+  bm = Map.insert(bm, "List.any", 2)
+  bm = Map.insert(bm, "List.slice", 3)
+  bm = Map.insert(bm, "List.length", 1)
+  bm = Map.insert(bm, "List.push", 2)
+  bm = Map.insert(bm, "List.concat", 2)
+  bm = Map.insert(bm, "Set.empty", 0)
+  bm = Map.insert(bm, "Set.singleton", 1)
+  bm = Map.insert(bm, "Set.contains", 2)
+  bm = Map.insert(bm, "Set.insert", 2)
+  bm = Map.insert(bm, "Set.remove", 2)
+  bm = Map.insert(bm, "Set.ofList", 1)
+  bm = Map.insert(bm, "Set.toList", 1)
+  bm = Map.insert(bm, "Set.union", 2)
+  bm = Map.insert(bm, "Set.intersect", 2)
+  bm = Map.insert(bm, "Set.subset", 2)
+  bm = Map.insert(bm, "Map.empty", 0)
+  bm = Map.insert(bm, "Map.contains", 2)
+  bm = Map.insert(bm, "Map.lookup", 2)
+  bm = Map.insert(bm, "Map.insert", 3)
+  bm = Map.insert(bm, "Map.remove", 2)
+  bm = Map.insert(bm, "Map.keys", 1)
+  bm = Map.insert(bm, "Map.entries", 1)
+  bm = Map.insert(bm, "Fs.open", 3)
+  bm = Map.insert(bm, "Fs.read", 2)
+  bm = Map.insert(bm, "Fs.write", 2)
+  bm = Map.insert(bm, "Fs.close", 1)
+  bm = Map.insert(bm, "Fs.readFile", 1)
+  bm = Map.insert(bm, "Fs.readFileText", 1)
+  bm = Map.insert(bm, "Fs.writeFile", 2)
+  bm = Map.insert(bm, "Fs.writeFileText", 2)
+  bm = Map.insert(bm, "Fs.readStdin", 0)
+  bm = Map.insert(bm, "Fs.writeStdout", 1)
+  bm = Map.insert(bm, "Fs.print", 1)
+  bm = Map.insert(bm, "Fs.writeStderr", 1)
+  bm = Map.insert(bm, "Fs.eprint", 1)
+  bm = Map.insert(bm, "Host.args", 0)
+  bm = Map.insert(bm, "Host.exit", 1)
+  bm = Map.insert(bm, "proc_exit", 1)
+  bm = Map.insert(bm, "Host.clockNs", 0)
+  bm = Map.insert(bm, "clock_ns", 0)
+  bm = Map.insert(bm, "__lemmy_cov_get_map", 0)
+  bm = Map.insert(bm, "__lemmy_cov_set_map", 1)
+  bm = Map.insert(bm, "__lemmy_cov_reset", 0)
+  bm = Map.insert(bm, "__lemmy_cov_map_size", 0)
+  bm = Map.insert(bm, "mem_load_u8", 1)
+  bm = Map.insert(bm, "mem_store_u8", 2)
+  bm = Map.insert(bm, "mem_load_u64", 1)
+  bm = Map.insert(bm, "mem_store_u64", 2)
+  bm = Map.insert(bm, "mem_copy_to_bytes", 2)
+  bm = Map.insert(bm, "mem_copy_from_bytes", 2)
+  bm = Map.insert(bm, "mmap_shared", 1)
+  bm = Map.insert(bm, "munmap_mem", 2)
+  bm = Map.insert(bm, "proc_fork", 0)
+  bm = Map.insert(bm, "proc_waitpid", 1)
+  bm = Map.insert(bm, "proc_kill", 2)
+  bm = Map.insert(bm, "proc_alarm_ms", 1)
+  bm = Map.insert(bm, "proc_alarm", 1)
+  bm = Map.insert(bm, "proc_execve", 2)
+  bm = Map.insert(bm, "proc_execve_capture", 3)
+  bm = Map.insert(bm, "sys_pipe", 0)
+  bm = Map.insert(bm, "sys_dup2", 2)
+  bm = Map.insert(bm, "sys_dup_above2", 1)
+  bm = Map.insert(bm, "sys_chdir", 1)
+  bm = Map.insert(bm, "sys_getpid", 0)
+  bm = Map.insert(bm, "sys_setsid", 0)
+  bm = Map.insert(bm, "sys_nanosleep_ms", 1)
+  bm = Map.insert(bm, "fs_mkdir", 1)
+  bm = Map.insert(bm, "fs_unlink", 1)
+  bm = Map.insert(bm, "fs_rename", 2)
+  bm = Map.insert(bm, "fs_rmdir", 1)
+  bm = Map.insert(bm, "fs_chmod", 2)
+  bm = Map.insert(bm, "fs_stat_mode", 1)
+  bm = Map.insert(bm, "fs_lstat_mode", 1)
+  bm = Map.insert(bm, "fs_exists", 1)
+  bm = Map.insert(bm, "fs_is_dir", 1)
+  bm = Map.insert(bm, "fs_is_file", 1)
+  bm = Map.insert(bm, "fs_getcwd", 0)
+  bm = Map.insert(bm, "fs_list_dir", 1)
+  bm = Map.insert(bm, "sock_unix_listen", 1)
+  bm = Map.insert(bm, "sock_unix_accept", 1)
+  bm = Map.insert(bm, "sock_unix_connect", 1)
+  bm = Map.insert(bm, "fd_open_raw", 3)
+  bm = Map.insert(bm, "fd_read_exact", 2)
+  bm = Map.insert(bm, "fd_read_some", 2)
+  bm = Map.insert(bm, "fd_read_all", 2)
+  bm = Map.insert(bm, "fd_write_all", 2)
+  bm = Map.insert(bm, "fd_write_all_text", 2)
+  bm = Map.insert(bm, "fd_close", 1)
+  bm = Map.insert(bm, "sys_getenv", 1)
+  bm
+}
+
+def chk_res_empty_tabs() → ChkResTabs {
+  ChkResTabs {
+    ready         := false,
+    is_chunk      := false,
+    fns           := Map.empty[String, (Bool × Nat)],
+    unfilled_dems := Set.empty[String],
+    ctors         := Map.empty[String, Nat],
+    ctor_sibs     := Map.empty[String, Nat],
+    zero_ctors    := Set.empty[String],
+    variant_names := Set.empty[String],
+    cap_meths     := Set.empty[String],
+    handlers      := Set.empty[String],
+    prop_defs     := Set.empty[String],
+    builtins      := Map.empty[String, Nat]
+  }
+}
+
+def chk_res_is_upper_ascii(s : String) → Bool {
+  let bs = String.toBytes(s)
+  bs.length > 0 ∧ bs[0] ≥ 65 ∧ bs[0] ≤ 90
+}
+
+def chk_res_has_dot(s : String) → Bool {
+  let bs = String.toBytes(s)
+  for i in 0 .. bs.length {
+    if bs[i] == 46 { return true }
+  }
+  false
+}
+
+def chk_res_strip_at(s : String) → String {
+  let bs = String.toBytes(s)
+  if bs.length > 0 ∧ bs[0] == 64 {
+    return String.fromBytes(bs.slice(1, bs.length))
+  }
+  s
+}
+
+def chk_res_is_prop_ret(ret : AstTerm) → Bool {
+  match ret {
+    AstTerm.Ident(nm, _) ⇒ nm == "Prop"
+    AstTerm.Path(ps, _)  ⇒ ps.length == 1 ∧ ps[0] == "Prop"
+    _                    ⇒ false
+  }
+}
+
+; Mirrors `low_term_to_name` (handler `for` type → capability name).
+def chk_res_term_name(t : AstTerm) → String {
+  match t {
+    AstTerm.Ident(n, _)  ⇒ n
+    AstTerm.Path(ps, _)  ⇒ ast_str_join(ps, ".")
+    AstTerm.Ssa(n, _)    ⇒ n
+    AstTerm.Sym(n, _)    ⇒ n
+    AstTerm.SymLit(n, _) ⇒ n
+    _                    ⇒ ""
+  }
+}
+
+; Mirrors the lowering tables built by `low_hl_init_mod_from_decls` over the same decls.
+def chk_res_build_tabs(decls : List[AstDecl], is_chunk : Bool) → ChkResTabs {
+  var fns = Map.empty[String, (Bool × Nat)]
+  var def_names = Set.empty[String]
+  var dem_names : List[String] = []
+  var ctors = Map.empty[String, Nat]
+  var zero_ctors = Set.empty[String]
+  var variant_names = Set.empty[String]
+  var cap_meths = Set.empty[String]
+  var handlers = Set.empty[String]
+  var prop_defs = Set.empty[String]
+  ctors = Map.insert(ctors, "none", 0)
+  ctors = Map.insert(ctors, "Option.none", 0)
+  ctors = Map.insert(ctors, "some", 1)
+  ctors = Map.insert(ctors, "Option.some", 1)
+  ctors = Map.insert(ctors, "Ok", 1)
+  ctors = Map.insert(ctors, "Result.Ok", 1)
+  ctors = Map.insert(ctors, "Err", 1)
+  ctors = Map.insert(ctors, "Result.Err", 1)
+  zero_ctors = Set.insert(Set.insert(zero_ctors, "none"), "Option.none")
+  var ctor_sibs = Map.empty[String, Nat]
+  for sn in ["none", "Option.none", "some", "Option.some", "Ok", "Result.Ok", "Err", "Result.Err"] {
+    ctor_sibs = Map.insert(ctor_sibs, sn, 2)
+  }
+  var bare_counts = Map.empty[String, Nat]
+  for d in decls {
+    match d {
+      AstDecl.EnumDecl(_, _, vs, _) ⇒ {
+        for v in vs {
+          let prev = match Map.lookup(bare_counts, v.name) { some(k) ⇒ k, none ⇒ 0 }
+          bare_counts = Map.insert(bare_counts, v.name, prev + 1)
+          variant_names = Set.insert(variant_names, v.name)
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  for d in decls {
+    match d {
+      AstDecl.EnumDecl(ename, _, vs, _) ⇒ {
+        for v in vs {
+          let qname = ename ++ "." ++ v.name
+          let ar = v.params.length
+          ctors = Map.insert(ctors, qname, ar)
+          ctor_sibs = Map.insert(ctor_sibs, qname, vs.length)
+          if ar == 0 { zero_ctors = Set.insert(zero_ctors, qname) }
+          let cnt = match Map.lookup(bare_counts, v.name) { some(k) ⇒ k, none ⇒ 0 }
+          if cnt == 1 ∧ chk_res_is_upper_ascii(v.name) ∧ ¬Map.contains(ctors, v.name) {
+            ctors = Map.insert(ctors, v.name, ar)
+            ctor_sibs = Map.insert(ctor_sibs, v.name, vs.length)
+            if ar == 0 { zero_ctors = Set.insert(zero_ctors, v.name) }
+          }
+        }
+      }
+      AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, _, _) ⇒ {
+        fns = Map.insert(fns, path, (false, params.length))
+        def_names = Set.insert(def_names, path)
+        if path == "main" { fns = Map.insert(fns, "@main", (false, params.length)) }
+        if chk_res_is_prop_ret(ret) ∧ path ≠ "main" { prop_defs = Set.insert(prop_defs, path) }
+      }
+      AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, _, _) ⇒ {
+        fns = Map.insert(fns, sym, (false, params.length))
+        fns = Map.insert(fns, chk_res_strip_at(sym), (false, params.length))
+      }
+      AstDecl.FnDecl(_, _, _, _, sym, spec_args, _, _, _, _, _, _, _, _, _) ⇒ {
+        if spec_args.length == 0 { fns = Map.insert(fns, sym, (true, 0)) }
+      }
+      ; A `demand def` is a declared def whose body may be supplied in another TU (e.g.
+      ; `refinement.lemmy` checked with `--check-demands`); calling an unfilled one from
+      ; an executable root is rejected below with `E_UNIMPLEMENTED_DEMAND`.
+      AstDecl.DemandDecl(AstDemandKind.DemandDef(path, _, params, ret, _, _, _), _) ⇒ {
+        if ¬Map.contains(fns, path) { fns = Map.insert(fns, path, (false, params.length)) }
+        dem_names = dem_names ++ [path]
+        if chk_res_is_prop_ret(ret) { prop_defs = Set.insert(prop_defs, path) }
+      }
+      AstDecl.CapDecl(is_ssa, path, _, _, members, _) ⇒ {
+        if ¬is_ssa {
+          for mm in members { cap_meths = Set.insert(cap_meths, path ++ "." ++ mm.name) }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  var unfilled_dems = Set.empty[String]
+  for dn in dem_names {
+    if ¬(dn ∈ def_names) { unfilled_dems = Set.insert(unfilled_dems, dn) }
+  }
+  for d in decls {
+    match d {
+      AstDecl.HandlerDecl(is_ssa, _, _, sym, _, _, for_ty, _, _, methods, _) ⇒ {
+        if ¬is_ssa {
+          handlers = Set.insert(handlers, sym)
+          handlers = Set.insert(handlers, chk_res_strip_at(sym))
+          let cname = chk_res_term_name(for_ty)
+          for hm in methods { cap_meths = Set.insert(cap_meths, cname ++ "." ++ hm.name) }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  ChkResTabs {
+    ready         := true,
+    is_chunk      := is_chunk,
+    fns           := fns,
+    unfilled_dems := unfilled_dems,
+    ctors         := ctors,
+    ctor_sibs     := ctor_sibs,
+    zero_ctors    := zero_ctors,
+    variant_names := variant_names,
+    cap_meths     := cap_meths,
+    handlers      := handlers,
+    prop_defs     := prop_defs,
+    builtins      := chk_res_builtin_arities()
+  }
+}
+
+; Names the prover understands but `lower_core.lemmy` does not lower for execution.
+def chk_res_proof_only_hint(nm : String) → String {
+  if nm ∈ ["Nat.pred", "min", "max", "Nat.min", "Nat.max", "Int.min", "Int.max", "Int.ofNat", "Int.negSucc", "List.cons", "List.nil", "Nat.succ", "succ", "zero"] {
+    " ('" ++ nm ++ "' is proof-only: the prover knows it but lowering does not implement it in executable code)"
+  } else {
+    ""
+  }
+}
+
+def chk_res_unresolved_name(mut ctx : ChkCtx, tabs : ChkResTabs, nm : String, sp : Span) → Unit {
+  if nm ∈ tabs.prop_defs {
+    chk_err(mut ctx, sp, "E_UNRESOLVED_NAME",
+      "'" ++ nm ++ "' is a proof-only `→ Prop` def and cannot be used in executable code")
+  } else {
+    chk_err(mut ctx, sp, "E_UNRESOLVED_NAME",
+      "unresolved name '" ++ nm ++ "' in executable code: not a local, def/shell/fn, constructor, or lowered builtin" ++
+      chk_res_proof_only_hint(nm))
+  }
+}
+
+; Record a static reference to a def/shell/fn (call-graph edge + unfilled demand def check).
+def chk_res_note_ref(mut ctx : ChkCtx, tabs : ChkResTabs, nm : String, sp : Span) → Unit {
+  if Map.contains(tabs.fns, nm) {
+    ctx.res_refs = ctx.res_refs ++ [nm]
+    if nm ∈ tabs.unfilled_dems {
+      ctx.res_dem_diags = ctx.res_dem_diags ++ [diag_err(sp, "E_UNIMPLEMENTED_DEMAND",
+        "demand def '" ++ nm ++ "' has no implementation and cannot be used in executable code")]
+    }
+  }
+}
+
+def chk_res_too_deep(mut ctx : ChkCtx, sp : Span) → Unit {
+  chk_err(mut ctx, sp, "E_RESOLVE_DEPTH", "executable expression nesting too deep to resolve names")
+}
+
+; Static (non-local) value names `low_hl_expr` resolves for Ident / Path / FieldProj.
+def chk_res_ident_static_ok(tabs : ChkResTabs, nm : String) → Bool {
+  if nm ∈ tabs.prop_defs { return false }
+  nm ∈ ["true", "false", "Bool.true", "Bool.false", "none", "Option.none"] ∨
+  nm ∈ tabs.zero_ctors ∨ Map.contains(tabs.builtins, nm) ∨ Map.contains(tabs.fns, nm) ∨ Map.contains(tabs.ctors, nm)
+}
+
+def chk_res_path_static_ok(tabs : ChkResTabs, full : String) → Bool {
+  if full ∈ tabs.prop_defs { return false }
+  full ∈ ["true", "false", "Bool.true", "Bool.false", "none", "Option.none", "List.empty", "Set.empty", "Map.empty", "Nat.zero"] ∨
+  full ∈ tabs.zero_ctors ∨ Map.contains(tabs.builtins, full) ∨ Map.contains(tabs.fns, full) ∨ Map.contains(tabs.ctors, full)
+}
+
+; `low_hl_expr` `FieldProj` does NOT resolve `fn_infos`, and only resolves `Nat.zero`
+; when `base` is `Ident("Nat")` and `fld == "zero"`.
+def chk_res_fieldproj_static_ok(tabs : ChkResTabs, base : AstTerm, fld : String, full : String) → Bool {
+  if full ∈ tabs.prop_defs { return false }
+  let is_nat_zero = match base {
+    AstTerm.Ident("Nat", _) ⇒ fld == "zero" ∧ ¬Map.contains(tabs.ctors, "Nat.zero") ∧ ¬Map.contains(tabs.fns, "Nat.zero")
+    _ ⇒ false
+  }
+  is_nat_zero ∨
+  full ∈ ["Bool.true", "Bool.false", "Option.none", "List.empty", "Set.empty", "Map.empty"] ∨
+  full ∈ tabs.zero_ctors ∨ Map.contains(tabs.builtins, full) ∨ Map.contains(tabs.ctors, full)
+}
+
+; Mirrors `low_hl_dotted_name`: static dotted path when the root is not a local.
+def chk_res_dotted(t : AstTerm, locals : Set[String], fuel : Nat) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  match t {
+    AstTerm.Ident(n, _) ⇒ if n ∈ locals then none else some(n)
+    AstTerm.Sym(n, _)   ⇒ some(n)
+    AstTerm.Path(ps, _) ⇒
+      if ps.length > 0 ∧ ps[0] ∈ locals then none else some(ast_str_join(ps, "."))
+    AstTerm.FieldProj(base, fld, _) ⇒
+      match chk_res_dotted(base, locals, fuel - 1) {
+        some(p) ⇒ some(p ++ "." ++ fld)
+        none    ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def chk_res_is_bridge(cname : String) → Bool {
+  cname ∈ ["String.withRawBytes", "String.withRawBytes2", "String.buildRaw", "String.buildRawFrom", "List.withRawI64", "RawBuf.withScratch", "RawBuf.withScratchBuildStr"]
+}
+
+def chk_res_bridge_kidx(cname : String) → Nat {
+  if cname ∈ ["String.withRawBytes2", "String.buildRawFrom", "RawBuf.withScratchBuildStr"] then 2 else 1
+}
+
+def chk_res_is_low_fn_sym(tabs : ChkResTabs, t : AstTerm) → Bool {
+  match t {
+    AstTerm.Sym(knm, _) ⇒
+      match Map.lookup(tabs.fns, knm) {
+        some(fi) ⇒ fi.1
+        none     ⇒ false
+      }
+    _ ⇒ false
+  }
+}
+
+; Value-receiver list methods lowered by `low_hl_expr` step 3, with their arities.
+def chk_res_list_meth_arity(meth : String) → Option[Nat] {
+  if meth ∈ ["map", "filter", "all", "any", "push", "concat", "contains"] then some(1)
+  else if meth ∈ ["foldl", "slice"] then some(2)
+  else if meth ∈ ["reverse", "toBytes"] then some(0)
+  else none
+}
+
+def chk_res_arity_err(mut ctx : ChkCtx, sp : Span, what : String, want : Nat, got : Nat) → Unit {
+  chk_err(mut ctx, sp, "E_CALL_ARG_ARITY",
+    what ++ " expects " ++ ast_nat_to_string(want) ++ " argument(s), got " ++ ast_nat_to_string(got))
+}
+
+def chk_res_record_complete(mut ctx : ChkCtx, path : String, fs : List[(String × AstTerm)], sp : Span) → Unit {
+  match Map.lookup(ctx.types, path) {
+    some(ti) ⇒ {
+      for df in ti.fields {
+        var found = false
+        for f in fs {
+          if f.1 == df.name { found = true }
+        }
+        if ¬found {
+          chk_err(mut ctx, sp, "E_RECORD_MISSING_FIELD",
+            "record literal for type " ++ path ++ " is missing field '" ++ df.name ++ "'")
+        }
+      }
+    }
+    none ⇒ chk_err(mut ctx, sp, "E_UNRESOLVED_NAME",
+      "unknown record type '" ++ path ++ "' in record literal")
+  }
+}
+
+; `let` patterns (`low_hl_bind_pat`): bare names always bind; constructor sub-patterns are
+; projected without a tag check, so they must name the only constructor of its enum
+; (irrefutable) with matching arity, or the projection reads another variant's cell.
+def chk_res_let_pat(mut ctx : ChkCtx, tabs : ChkResTabs, p : AstPat, mut sc : Set[String], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, ast_pat_span(p)) }
+  let f1 = fuel - 1
+  match p {
+    AstPat.SsaName(nm, _) ⇒ {
+      if nm ≠ "_" { sc = Set.insert(sc, nm) }
+    }
+    AstPat.Ctor(nm, args, has_p, sp) ⇒ {
+      if (¬has_p) ∧ args.length == 0 {
+        if nm ≠ "_" { sc = Set.insert(sc, nm) }
+        return ()
+      }
+      match Map.lookup(tabs.ctors, nm) {
+        some(ar) ⇒ {
+          if ar ≠ args.length {
+            chk_err(mut ctx, sp, "E_PATTERN_ARITY",
+              "constructor pattern " ++ nm ++ " expects " ++ ast_nat_to_string(ar) ++ " field(s), got " ++ ast_nat_to_string(args.length))
+          }
+          let sibs = match Map.lookup(tabs.ctor_sibs, nm) { some(k) ⇒ k, none ⇒ 2 }
+          if sibs ≠ 1 {
+            chk_err(mut ctx, sp, "E_REFUTABLE_LET_PATTERN",
+              "let pattern " ++ nm ++ " is refutable (its enum has " ++ ast_nat_to_string(sibs) ++ " constructors); use match")
+          }
+        }
+        none ⇒ chk_err(mut ctx, sp, "E_UNRESOLVED_PATTERN",
+          "let pattern constructor '" ++ nm ++ "' is not a declared enum constructor" ++ chk_res_proof_only_hint(nm))
+      }
+      for a in args {
+        chk_res_let_pat(mut ctx, tabs, a, mut sc, f1)
+      }
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      for q in ps {
+        chk_res_let_pat(mut ctx, tabs, q, mut sc, f1)
+      }
+    }
+    AstPat.ListLit(_, sp) ⇒ chk_err(mut ctx, sp, "E_UNRESOLVED_PATTERN",
+      "list patterns are not lowered in let bindings (use match)")
+    AstPat.Cons(_, _, sp) ⇒ chk_err(mut ctx, sp, "E_UNRESOLVED_PATTERN",
+      "cons patterns are not lowered in let bindings (use match)")
+    _ ⇒ ()
+  }
+}
+
+; `match` patterns (`low_hl_match_pat_tagged`).  A bare name that is not a nullary constructor
+; binds, so dotted names and unresolvable variant names must be rejected rather than silently
+; turned into catch-all binders.  `zero`/`Nat.zero`/`List.nil`, `succ(p)`/`Nat.succ(p)` and
+; `List.cons(h, t)` are lowered as Nat/List patterns when not declared constructors.
+def chk_res_match_pat(mut ctx : ChkCtx, tabs : ChkResTabs, p : AstPat, mut sc : Set[String], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, ast_pat_span(p)) }
+  let f1 = fuel - 1
+  match p {
+    AstPat.SsaName(nm, _) ⇒ {
+      if nm ≠ "_" { sc = Set.insert(sc, nm) }
+    }
+    AstPat.Ctor(path, args, has_p, sp) ⇒ {
+      if path ∈ ["true", "false", "Bool.true", "Bool.false"] {
+        if args.length > 0 {
+          chk_err(mut ctx, sp, "E_PATTERN_ARITY", "Bool pattern " ++ path ++ " takes no fields")
+        }
+        return ()
+      }
+      let is_ctor = Map.contains(tabs.ctors, path)
+      if (¬has_p) ∧ args.length == 0 ∧ ¬(path ∈ tabs.zero_ctors) {
+        if (¬is_ctor) ∧ path ∈ ["zero", "Nat.zero", "List.nil"] { return () }
+        if is_ctor {
+          chk_err(mut ctx, sp, "E_PATTERN_ARITY",
+            "constructor pattern " ++ path ++ " needs its fields; a bare constructor name would bind everything")
+          return ()
+        }
+        if chk_res_has_dot(path) {
+          chk_err(mut ctx, sp, "E_UNRESOLVED_PATTERN",
+            "pattern '" ++ path ++ "' is not a declared constructor (a dotted name cannot be a binder)" ++ chk_res_proof_only_hint(path))
+          return ()
+        }
+        if path ∈ tabs.variant_names {
+          chk_err(mut ctx, sp, "E_UNRESOLVED_PATTERN",
+            "pattern '" ++ path ++ "' names an enum variant that does not resolve unqualified (ambiguous or lowercase); qualify it as Enum." ++ path)
+          return ()
+        }
+        if path ≠ "_" { sc = Set.insert(sc, path) }
+        return ()
+      }
+      match Map.lookup(tabs.ctors, path) {
+        some(ar) ⇒ {
+          if ar ≠ args.length {
+            chk_err(mut ctx, sp, "E_PATTERN_ARITY",
+              "constructor pattern " ++ path ++ " expects " ++ ast_nat_to_string(ar) ++ " field(s), got " ++ ast_nat_to_string(args.length))
+          }
+        }
+        none ⇒ {
+          let ok_builtin =
+            ((path == "succ" ∨ path == "Nat.succ") ∧ args.length == 1) ∨
+            ((path == "zero" ∨ path == "Nat.zero" ∨ path == "List.nil") ∧ args.length == 0) ∨
+            (path == "List.cons" ∧ args.length == 2)
+          if ¬ok_builtin {
+            chk_err(mut ctx, sp, "E_UNRESOLVED_PATTERN",
+              "pattern constructor '" ++ path ++ "' is not a declared enum constructor and has no lowered pattern semantics" ++
+              chk_res_proof_only_hint(path))
+          }
+        }
+      }
+      for a in args {
+        chk_res_match_pat(mut ctx, tabs, a, mut sc, f1)
+      }
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      for q in ps {
+        chk_res_match_pat(mut ctx, tabs, q, mut sc, f1)
+      }
+    }
+    AstPat.ListLit(ps, _) ⇒ {
+      for q in ps {
+        chk_res_match_pat(mut ctx, tabs, q, mut sc, f1)
+      }
+    }
+    AstPat.Cons(h, t, _) ⇒ {
+      chk_res_match_pat(mut ctx, tabs, h, mut sc, f1)
+      chk_res_match_pat(mut ctx, tabs, t, mut sc, f1)
+    }
+    _ ⇒ ()
+  }
+}
+
+def chk_res_args(mut ctx : ChkCtx, tabs : ChkResTabs, locals : Set[String], args : List[AstArg], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  for a in args {
+    chk_res_term(mut ctx, tabs, locals, a.expr, fuel - 1)
+  }
+}
+
+def chk_res_handlers(mut ctx : ChkCtx, tabs : ChkResTabs, locals : Set[String], hs : List[AstHandlerExpr], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  for h in hs {
+    if ¬(h.sym ∈ tabs.handlers) {
+      chk_err(mut ctx, h.span, "E_UNRESOLVED_NAME",
+        "unresolved handler '" ++ h.sym ++ "' in with-expression")
+    }
+    chk_res_args(mut ctx, tabs, locals, h.args, fuel - 1)
+  }
+}
+
+; Static call head (`low_hl_expr` Call step 2: bridge, builtins, ctors, defs/shells/fns, capabilities).
+def chk_res_static_call(
+  mut ctx : ChkCtx,
+  tabs    : ChkResTabs,
+  locals  : Set[String],
+  cname   : String,
+  args    : List[AstArg],
+  sp      : Span,
+  fuel    : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, sp) }
+  let f1 = fuel - 1
+  if chk_res_is_bridge(cname) {
+    let kidx = chk_res_bridge_kidx(cname)
+    if args.length > kidx ∧ chk_res_is_low_fn_sym(tabs, args[kidx].expr) {
+      chk_res_term(mut ctx, tabs, locals, args[kidx].expr, f1)
+      for i in 0 .. args.length {
+        if i ≠ kidx { chk_res_term(mut ctx, tabs, locals, args[i].expr, f1) }
+      }
+      return ()
+    }
+  }
+  match Map.lookup(tabs.builtins, cname) {
+    some(ar) ⇒ {
+      if args.length ≠ ar { chk_res_arity_err(mut ctx, sp, "builtin " ++ cname, ar, args.length) }
+      return chk_res_args(mut ctx, tabs, locals, args, f1)
+    }
+    none ⇒ ()
+  }
+  match Map.lookup(tabs.ctors, cname) {
+    some(ar) ⇒ {
+      if args.length ≠ ar { chk_res_arity_err(mut ctx, sp, "constructor " ++ cname, ar, args.length) }
+      return chk_res_args(mut ctx, tabs, locals, args, f1)
+    }
+    none ⇒ ()
+  }
+  match Map.lookup(tabs.fns, cname) {
+    some(fi) ⇒ {
+      chk_res_note_ref(mut ctx, tabs, cname, sp)
+      if cname ∈ tabs.prop_defs {
+        chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+          "call to proof-only `→ Prop` def " ++ cname ++ " from executable code")
+      } else if (¬fi.1) ∧ args.length ≠ fi.2 {
+        chk_res_arity_err(mut ctx, sp, "call to " ++ cname, fi.2, args.length)
+      }
+      return chk_res_args(mut ctx, tabs, locals, args, f1)
+    }
+    none ⇒ ()
+  }
+  if (cname == "succ" ∨ cname == "Nat.succ") ∧ args.length == 1 {
+    return chk_res_args(mut ctx, tabs, locals, args, f1)
+  }
+  if cname ∈ tabs.cap_meths {
+    return chk_res_args(mut ctx, tabs, locals, args, f1)
+  }
+  if chk_res_is_bridge(cname) {
+    chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+      "bridge intrinsic " ++ cname ++ " requires a verified low-level `@fn` kernel argument at position " ++
+      ast_nat_to_string(chk_res_bridge_kidx(cname)))
+  } else {
+    chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+      "call to unresolved name '" ++ cname ++ "' in executable code: not a local closure, def/shell/fn, constructor, capability method, or lowered builtin" ++
+      chk_res_proof_only_hint(cname))
+  }
+  chk_res_args(mut ctx, tabs, locals, args, f1)
+}
+
+def chk_res_call(
+  mut ctx    : ChkCtx,
+  tabs       : ChkResTabs,
+  locals     : Set[String],
+  raw_callee : AstTerm,
+  args       : List[AstArg],
+  sp         : Span,
+  fuel       : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, sp) }
+  let f1 = fuel - 1
+  let callee = match raw_callee {
+    AstTerm.Index(inner_c, _, _) ⇒
+      match chk_res_dotted(inner_c, locals, 8) {
+        some(_) ⇒ inner_c
+        none    ⇒ raw_callee
+      }
+    _ ⇒ raw_callee
+  }
+  let is_local_closure = match callee {
+    AstTerm.Ident(nm, _) ⇒ nm ∈ locals
+    _ ⇒ false
+  }
+  if is_local_closure {
+    return chk_res_args(mut ctx, tabs, locals, args, f1)
+  }
+  match chk_res_dotted(callee, locals, 8) {
+    some(cname) ⇒ return chk_res_static_call(mut ctx, tabs, locals, cname, args, sp, f1)
+    none ⇒ ()
+  }
+  match callee {
+    AstTerm.FieldProj(recv, meth, _) ⇒ {
+      match chk_res_list_meth_arity(meth) {
+        some(k) ⇒ {
+          if args.length ≠ k { chk_res_arity_err(mut ctx, sp, "method ." ++ meth, k, args.length) }
+          chk_res_term(mut ctx, tabs, locals, recv, f1)
+          return chk_res_args(mut ctx, tabs, locals, args, f1)
+        }
+        none ⇒ ()
+      }
+    }
+    _ ⇒ ()
+  }
+  ; Dynamic closure value (record field, call result, lambda): resolve its parts.
+  chk_res_term(mut ctx, tabs, locals, callee, f1)
+  chk_res_args(mut ctx, tabs, locals, args, f1)
+}
+
+def chk_res_match(
+  mut ctx : ChkCtx,
+  tabs    : ChkResTabs,
+  locals  : Set[String],
+  scrut   : AstTerm,
+  arms    : List[AstMatchArm],
+  fuel    : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, ast_term_span(scrut)) }
+  let f1 = fuel - 1
+  chk_res_term(mut ctx, tabs, locals, scrut, f1)
+  for arm in arms {
+    var sc = locals
+    for ap in arm.pats {
+      chk_res_match_pat(mut ctx, tabs, ap, mut sc, f1)
+    }
+    match arm.body_stmts {
+      some(bs) ⇒ chk_res_stmts(mut ctx, tabs, sc, bs, f1)
+      none ⇒
+        match arm.body_term {
+          some(bt) ⇒ chk_res_term(mut ctx, tabs, sc, bt, f1)
+          none     ⇒ ()
+        }
+    }
+  }
+}
+
+def chk_res_lval(mut ctx : ChkCtx, tabs : ChkResTabs, locals : Set[String], lv : AstTerm, fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, ast_term_span(lv)) }
+  let f1 = fuel - 1
+  match lv {
+    AstTerm.Ident(nm, sp) ⇒ {
+      if ¬(nm ∈ locals) {
+        chk_err(mut ctx, sp, "E_UNRESOLVED_NAME", "assignment to undeclared variable '" ++ nm ++ "'")
+      }
+    }
+    AstTerm.Path(ps, sp) ⇒ {
+      if ps.length > 0 ∧ ¬(ps[0] ∈ locals) {
+        chk_err(mut ctx, sp, "E_UNRESOLVED_NAME", "assignment to undeclared variable '" ++ ps[0] ++ "'")
+      }
+    }
+    AstTerm.FieldProj(b, _, _) ⇒ chk_res_lval(mut ctx, tabs, locals, b, f1)
+    AstTerm.Index(b, idxs, _) ⇒ {
+      chk_res_lval(mut ctx, tabs, locals, b, f1)
+      for i in idxs {
+        chk_res_term(mut ctx, tabs, locals, i, f1)
+      }
+    }
+    _ ⇒ chk_res_term(mut ctx, tabs, locals, lv, f1)
+  }
+}
+
+def chk_res_term(mut ctx : ChkCtx, tabs : ChkResTabs, locals : Set[String], t : AstTerm, fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return chk_res_too_deep(mut ctx, ast_term_span(t)) }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, sp) ⇒ {
+      if ¬(nm ∈ locals) {
+        chk_res_note_ref(mut ctx, tabs, nm, sp)
+        if ¬chk_res_ident_static_ok(tabs, nm) {
+          chk_res_unresolved_name(mut ctx, tabs, nm, sp)
+        }
+      }
+    }
+    AstTerm.Path(ps, sp) ⇒ {
+      if ps.length > 0 ∧ ¬(ps[0] ∈ locals) {
+        let full = ast_str_join(ps, ".")
+        chk_res_note_ref(mut ctx, tabs, full, sp)
+        if ¬chk_res_path_static_ok(tabs, full) {
+          chk_res_unresolved_name(mut ctx, tabs, full, sp)
+        }
+      }
+    }
+    AstTerm.Sym(nm, sp) ⇒ {
+      chk_res_note_ref(mut ctx, tabs, nm, sp)
+      if ¬Map.contains(tabs.fns, nm) ∨ nm ∈ tabs.prop_defs {
+        chk_res_unresolved_name(mut ctx, tabs, nm, sp)
+      }
+    }
+    AstTerm.Ssa(nm, sp) ⇒ {
+      chk_err(mut ctx, sp, "E_UNRESOLVED_NAME",
+        "SSA name '" ++ nm ++ "' cannot be used in high-level executable code")
+    }
+    AstTerm.HashPin(inner, _, _) ⇒ chk_res_term(mut ctx, tabs, locals, inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ chk_res_term(mut ctx, tabs, locals, inner, f1)
+    AstTerm.Unary(_, inner, _) ⇒ chk_res_term(mut ctx, tabs, locals, inner, f1)
+    AstTerm.Binary(op, a, b, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, a, f1)
+      if op ≠ ":" ∧ op ≠ "as" {
+        chk_res_term(mut ctx, tabs, locals, b, f1)
+      }
+    }
+    AstTerm.Ternary(c, a, b, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, c, f1)
+      chk_res_term(mut ctx, tabs, locals, a, f1)
+      chk_res_term(mut ctx, tabs, locals, b, f1)
+    }
+    AstTerm.IfExpr(c, a, b, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, c, f1)
+      chk_res_term(mut ctx, tabs, locals, a, f1)
+      chk_res_term(mut ctx, tabs, locals, b, f1)
+    }
+    AstTerm.LetExpr(pat, _, v, body, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, v, f1)
+      var sc = locals
+      chk_res_let_pat(mut ctx, tabs, pat, mut sc, f1)
+      chk_res_term(mut ctx, tabs, sc, body, f1)
+    }
+    AstTerm.MatchExpr(scrut, arms, _) ⇒ chk_res_match(mut ctx, tabs, locals, scrut, arms, f1)
+    AstTerm.WithExpr(hs, body, _) ⇒ {
+      chk_res_handlers(mut ctx, tabs, locals, hs, f1)
+      chk_res_stmts(mut ctx, tabs, locals, body, f1)
+    }
+    AstTerm.FunExpr(ps, body, _) ⇒ {
+      var sc = locals
+      for fp in ps {
+        sc = Set.insert(sc, fp.1)
+      }
+      chk_res_term(mut ctx, tabs, sc, body, f1)
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      for e in es {
+        chk_res_term(mut ctx, tabs, locals, e, f1)
+      }
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      for e in es {
+        chk_res_term(mut ctx, tabs, locals, e, f1)
+      }
+    }
+    AstTerm.Record(path, fs, sp) ⇒ {
+      for f in fs {
+        chk_res_term(mut ctx, tabs, locals, f.2, f1)
+      }
+      chk_res_record_complete(mut ctx, path, fs, sp)
+    }
+    AstTerm.RecordUpdate(base, fs, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, base, f1)
+      for f in fs {
+        chk_res_term(mut ctx, tabs, locals, f.2, f1)
+      }
+    }
+    AstTerm.FieldProj(base, fld, sp) ⇒ {
+      let base_local = match base {
+        AstTerm.Ident(bn, _) ⇒ bn ∈ locals
+        _ ⇒ false
+      }
+      if ¬base_local {
+        match chk_res_dotted(t, locals, 8) {
+          some(full) ⇒ {
+            if ¬chk_res_fieldproj_static_ok(tabs, base, fld, full) {
+              chk_res_unresolved_name(mut ctx, tabs, full, sp)
+            }
+          }
+          none ⇒ chk_res_term(mut ctx, tabs, locals, base, f1)
+        }
+      }
+    }
+    AstTerm.Index(base, idxs, sp) ⇒ {
+      let static_generic = match chk_res_dotted(base, locals, 8) {
+        some(bn) ⇒ bn ∈ ["Map.empty", "Set.empty", "List.empty"] ∨ Map.contains(tabs.builtins, bn) ∨
+          (Map.contains(tabs.fns, bn) ∧ ¬(bn ∈ tabs.prop_defs))
+        none ⇒ false
+      }
+      match chk_res_dotted(base, locals, 8) {
+        some(bn) ⇒ chk_res_note_ref(mut ctx, tabs, bn, sp)
+        none     ⇒ ()
+      }
+      if ¬static_generic {
+        chk_res_term(mut ctx, tabs, locals, base, f1)
+        for i in idxs {
+          chk_res_term(mut ctx, tabs, locals, i, f1)
+        }
+      }
+    }
+    AstTerm.Jux(fn_t, arg_t, sp) ⇒
+      chk_res_call(mut ctx, tabs, locals, fn_t, [AstArg { is_mut := false, expr := arg_t, span := sp }], sp, f1)
+    AstTerm.Call(callee, args, sp) ⇒ chk_res_call(mut ctx, tabs, locals, callee, args, sp, f1)
+    _ ⇒ ()
+  }
+}
+
+def chk_res_stmts(mut ctx : ChkCtx, tabs : ChkResTabs, locals : Set[String], ss : List[AstStmt], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 {
+    if ss.length > 0 { chk_res_too_deep(mut ctx, ast_stmt_span(ss[0])) }
+    return ()
+  }
+  var sc = locals
+  for s in ss {
+    sc = chk_res_stmt(mut ctx, tabs, sc, s, fuel - 1)
+  }
+  ()
+}
+
+def chk_res_is_warn_ev(ev : AstEvidence) → Bool {
+  match ev {
+    AstEvidence.Warn        ⇒ true
+    AstEvidence.WarnFuzz(_) ⇒ true
+    _                       ⇒ false
+  }
+}
+
+; One statement (`low_hl_stmts`); returns the scope for the following statements.
+def chk_res_stmt(mut ctx : ChkCtx, tabs : ChkResTabs, locals : Set[String], s : AstStmt, fuel : Nat) → Set[String]
+  decreases fuel
+{
+  if fuel == 0 {
+    chk_res_too_deep(mut ctx, ast_stmt_span(s))
+    return locals
+  }
+  let f1 = fuel - 1
+  match s {
+    AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, rhs, f1)
+      var sc = locals
+      chk_res_let_pat(mut ctx, tabs, pat, mut sc, f1)
+      sc
+    }
+    AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, rhs, f1)
+      Set.insert(locals, nm)
+    }
+    AstStmt.Assign(lval, _, rhs, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, rhs, f1)
+      chk_res_lval(mut ctx, tabs, locals, lval, f1)
+      locals
+    }
+    AstStmt.DeferStmt(body, _) ⇒ {
+      chk_res_stmts(mut ctx, tabs, locals, body, f1)
+      locals
+    }
+    AstStmt.AssertStmt(prop, ev, _) ⇒ {
+      if chk_res_is_warn_ev(ev) {
+        chk_res_term(mut ctx, tabs, locals, prop, f1)
+      }
+      locals
+    }
+    AstStmt.ReturnStmt(vopt, _) ⇒ {
+      match vopt {
+        some(v) ⇒ chk_res_term(mut ctx, tabs, locals, v, f1)
+        none    ⇒ ()
+      }
+      locals
+    }
+    AstStmt.IfStmt(c, tb, eb_opt, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, c, f1)
+      chk_res_stmts(mut ctx, tabs, locals, tb, f1)
+      match eb_opt {
+        some(eb) ⇒ chk_res_stmts(mut ctx, tabs, locals, eb, f1)
+        none     ⇒ ()
+      }
+      locals
+    }
+    AstStmt.WhileStmt(c, _, _, body, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, c, f1)
+      chk_res_stmts(mut ctx, tabs, locals, body, f1)
+      locals
+    }
+    AstStmt.ForStmt(binder, iter, _, body, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, iter, f1)
+      let bsc = if binder == "_" then locals else Set.insert(locals, binder)
+      chk_res_stmts(mut ctx, tabs, bsc, body, f1)
+      locals
+    }
+    AstStmt.MatchStmt(scrut, arms, _) ⇒ {
+      chk_res_match(mut ctx, tabs, locals, scrut, arms, f1)
+      locals
+    }
+    AstStmt.ShellWith(hs, body, _, _) ⇒ {
+      chk_res_handlers(mut ctx, tabs, locals, hs, f1)
+      chk_res_stmts(mut ctx, tabs, locals, body, f1)
+      locals
+    }
+    AstStmt.ExprStmt(e, _) ⇒ {
+      chk_res_term(mut ctx, tabs, locals, e, f1)
+      locals
+    }
+    _ ⇒ locals
+  }
+}
+
+def chk_res_params_scope(ps : List[AstParam]) → Set[String] {
+  var sc = Set.empty[String]
+  for p in ps {
+    sc = Set.insert(sc, p.name)
+  }
+  sc
+}
+
+; Collect declared def/fn names mentioned in a proof/demand term (used only to seed
+; reachability from the root file in multi-file proof-only modules).
+def chk_res_collect_prop_refs(tabs : ChkResTabs, t : AstTerm, mut out : List[String], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(nm, _) ⇒ { if Map.contains(tabs.fns, nm) { out = out ++ [nm] } }
+    AstTerm.Path(ps, _) ⇒ {
+      let full = ast_str_join(ps, ".")
+      if Map.contains(tabs.fns, full) { out = out ++ [full] }
+    }
+    AstTerm.Sym(nm, _) ⇒ { if Map.contains(tabs.fns, nm) { out = out ++ [nm] } }
+    AstTerm.Unary(_, a, _) ⇒ chk_res_collect_prop_refs(tabs, a, mut out, f1)
+    AstTerm.Binary(_, a, b, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, a, mut out, f1)
+      chk_res_collect_prop_refs(tabs, b, mut out, f1)
+    }
+    AstTerm.Ternary(c, a, b, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, c, mut out, f1)
+      chk_res_collect_prop_refs(tabs, a, mut out, f1)
+      chk_res_collect_prop_refs(tabs, b, mut out, f1)
+    }
+    AstTerm.IfExpr(c, a, b, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, c, mut out, f1)
+      chk_res_collect_prop_refs(tabs, a, mut out, f1)
+      chk_res_collect_prop_refs(tabs, b, mut out, f1)
+    }
+    AstTerm.LetExpr(_, _, v, body, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, v, mut out, f1)
+      chk_res_collect_prop_refs(tabs, body, mut out, f1)
+    }
+    AstTerm.MatchExpr(s, arms, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, s, mut out, f1)
+      for arm in arms {
+        match arm.body_term {
+          some(bt) ⇒ chk_res_collect_prop_refs(tabs, bt, mut out, f1)
+          none     ⇒ ()
+        }
+      }
+    }
+    AstTerm.FunExpr(_, body, _) ⇒ chk_res_collect_prop_refs(tabs, body, mut out, f1)
+    AstTerm.Quant(_, _, body, _) ⇒ chk_res_collect_prop_refs(tabs, body, mut out, f1)
+    AstTerm.FieldProj(b, _, _) ⇒ chk_res_collect_prop_refs(tabs, b, mut out, f1)
+    AstTerm.Index(b, args, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, b, mut out, f1)
+      for a in args { chk_res_collect_prop_refs(tabs, a, mut out, f1) }
+    }
+    AstTerm.Call(c, args, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, c, mut out, f1)
+      for a in args { chk_res_collect_prop_refs(tabs, a.expr, mut out, f1) }
+    }
+    AstTerm.Jux(a, b, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, a, mut out, f1)
+      chk_res_collect_prop_refs(tabs, b, mut out, f1)
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      for e in es { chk_res_collect_prop_refs(tabs, e, mut out, f1) }
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      for e in es { chk_res_collect_prop_refs(tabs, e, mut out, f1) }
+    }
+    AstTerm.Record(_, fs, _) ⇒ {
+      for f in fs { chk_res_collect_prop_refs(tabs, f.2, mut out, f1) }
+    }
+    AstTerm.RecordUpdate(b, fs, _) ⇒ {
+      chk_res_collect_prop_refs(tabs, b, mut out, f1)
+      for f in fs { chk_res_collect_prop_refs(tabs, f.2, mut out, f1) }
+    }
+    AstTerm.HashPin(inner, _, _) ⇒ chk_res_collect_prop_refs(tabs, inner, mut out, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ chk_res_collect_prop_refs(tabs, inner, mut out, f1)
+    _ ⇒ ()
+  }
+}
+
+; Run resolution on one executable body, returning `(regular_diags, unfilled_demand_diags, refs)`.
+def chk_res_run_body(
+  mut ctx : ChkCtx,
+  tabs    : ChkResTabs,
+  sc      : Set[String],
+  body    : List[AstStmt]
+) → (List[Diag] × List[Diag] × List[String]) {
+  let saved_d = ctx.diags
+  ctx.diags = []
+  ctx.res_dem_diags = []
+  ctx.res_refs = []
+  chk_res_stmts(mut ctx, tabs, sc, body, 1024)
+  let out = (ctx.diags, ctx.res_dem_diags, ctx.res_refs)
+  ctx.diags = saved_d
+  ctx.res_dem_diags = []
+  ctx.res_refs = []
+  out
+}
+
+; Resolve executable bodies in `decls` against `ctx.res_tabs`:
+; - In parallel chunk mode (`tabs.is_chunk`) and all normal/single-file/executable programs,
+;   report every resolution error in every non-`→ Prop` def, shell, and non-SSA handler body;
+;   when an executable root exists, also reject calls to unfilled `demand def`s reachable from it.
+; - Only in proof-only multi-file modules (no shell/main/handler/export, has theorems/proofs,
+;   includes other files, e.g. `proofs/x86_o0_lemmyi_ops.lemmy` including `backend_x86_64_o0.lemmy`
+;   without `ir.lemmy`), scope reporting to defs declared in or reachable from the root file.
+def chk_res_check_decls(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
+  let tabs = ctx.res_tabs
+  if tabs.is_chunk {
+    for d in decls {
+      match d {
+        AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, _) ⇒ {
+          if (¬chk_res_is_prop_ret(ret)) ∨ path == "main" {
+            chk_res_stmts(mut ctx, tabs, chk_res_params_scope(params), body, 1024)
+          }
+        }
+        AstDecl.ShellDecl(_, _, _, params, _, _, _, _, _, body, _) ⇒ {
+          chk_res_stmts(mut ctx, tabs, chk_res_params_scope(params), body, 1024)
+        }
+        AstDecl.HandlerDecl(is_ssa, _, _, _, _, params, _, _, _, methods, _) ⇒ {
+          if ¬is_ssa {
+            let hsc = chk_res_params_scope(params)
+            for hm in methods {
+              if ¬hm.is_ssa {
+                var msc = hsc
+                for mp in hm.params { msc = Set.insert(msc, mp.name) }
+                chk_res_stmts(mut ctx, tabs, msc, hm.stmts, 1024)
+              }
+            }
+          }
+        }
+        _ ⇒ ()
+      }
+    }
+    return ()
+  }
+
+  var has_exec_root = false
+  var has_thm = false
+  for d in decls {
+    match d {
+      AstDecl.ShellDecl(_, _, _, _, _, _, _, _, _, _, _) ⇒ { has_exec_root = true }
+      AstDecl.HandlerDecl(is_ssa, _, _, _, _, _, _, _, _, _, _) ⇒ { if ¬is_ssa { has_exec_root = true } }
+      AstDecl.DefDecl(_, path, _, _, _, _, _, _, _, _, _) ⇒ { if path == "main" { has_exec_root = true } }
+      AstDecl.FnDecl(_, exp_opt, _, _, _, _, _, _, _, _, _, _, _, _, _) ⇒ {
+        match exp_opt { some(_) ⇒ { has_exec_root = true }, none ⇒ () }
+      }
+      AstDecl.ThmDecl(_, _, _, _, _, _) ⇒ { has_thm = true }
+      AstDecl.ProofDecl(_, _, _, _)     ⇒ { has_thm = true }
+      _ ⇒ ()
+    }
+  }
+  let is_proof_multi = (¬has_exec_root) ∧ has_thm ∧ (ctx.res_root_file ≠ "")
+
+  var def_res = Map.empty[String, (List[Diag] × List[Diag] × List[String])]
+  var all_diags : List[Diag] = []
+  var root_dem_diags : List[Diag] = []
+  var exec_work : List[String] = []
+  var proof_work : List[String] = []
+  var n_defs : Nat = 0
+  var any_dem_diag = false
+  for d in decls {
+    match d {
+      AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, sp) ⇒ {
+        if (¬chk_res_is_prop_ret(ret)) ∨ path == "main" {
+          let r = chk_res_run_body(mut ctx, tabs, chk_res_params_scope(params), body)
+          def_res = Map.insert(def_res, path, r)
+          n_defs = n_defs + 1
+          if ¬is_proof_multi { all_diags = all_diags ++ r.1 }
+          if r.2.length > 0 { any_dem_diag = true }
+          if path == "main" { exec_work = exec_work ++ [path] }
+          if is_proof_multi ∧ sp.file == ctx.res_root_file {
+            proof_work = proof_work ++ [path]
+          }
+        } else if is_proof_multi ∧ sp.file == ctx.res_root_file {
+          for st in body {
+            match st {
+              AstStmt.ExprStmt(e, _)       ⇒ chk_res_collect_prop_refs(tabs, e, mut proof_work, 64)
+              AstStmt.ReturnStmt(some(e), _) ⇒ chk_res_collect_prop_refs(tabs, e, mut proof_work, 64)
+              _ ⇒ ()
+            }
+          }
+        }
+      }
+      AstDecl.ShellDecl(_, _, _, params, _, _, _, _, _, body, _) ⇒ {
+        let r = chk_res_run_body(mut ctx, tabs, chk_res_params_scope(params), body)
+        all_diags = all_diags ++ r.1
+        root_dem_diags = root_dem_diags ++ r.2
+        if r.2.length > 0 { any_dem_diag = true }
+        exec_work = exec_work ++ r.3
+      }
+      AstDecl.HandlerDecl(is_ssa, _, _, _, _, params, _, _, _, methods, _) ⇒ {
+        if ¬is_ssa {
+          let hsc = chk_res_params_scope(params)
+          for hm in methods {
+            if ¬hm.is_ssa {
+              var msc = hsc
+              for mp in hm.params { msc = Set.insert(msc, mp.name) }
+              let r = chk_res_run_body(mut ctx, tabs, msc, hm.stmts)
+              all_diags = all_diags ++ r.1
+              root_dem_diags = root_dem_diags ++ r.2
+              if r.2.length > 0 { any_dem_diag = true }
+              exec_work = exec_work ++ r.3
+            }
+          }
+        }
+      }
+      AstDecl.ThmDecl(_, _, _, prop, _, sp) ⇒ {
+        if is_proof_multi ∧ sp.file == ctx.res_root_file {
+          chk_res_collect_prop_refs(tabs, prop, mut proof_work, 64)
+        }
+      }
+      AstDecl.ProofDecl(tgt, _, _, sp) ⇒ {
+        if is_proof_multi ∧ sp.file == ctx.res_root_file ∧ Map.contains(tabs.fns, tgt) {
+          proof_work = proof_work ++ [tgt]
+        }
+      }
+      AstDecl.DemandDecl(AstDemandKind.DemandProp(prop, _, _, _), sp) ⇒ {
+        if is_proof_multi ∧ sp.file == ctx.res_root_file {
+          chk_res_collect_prop_refs(tabs, prop, mut proof_work, 64)
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+
+  if is_proof_multi {
+    var seen = Set.empty[String]
+    var frontier = proof_work
+    for _ in 0 .. n_defs + 1 {
+      if frontier.length == 0 { return () }
+      var next : List[String] = []
+      for nm in frontier {
+        if ¬(nm ∈ seen) {
+          seen = Set.insert(seen, nm)
+          match Map.lookup(def_res, nm) {
+            some(r) ⇒ {
+              ctx.diags = ctx.diags ++ r.1
+              for rf in r.3 {
+                if ¬(rf ∈ seen) { next = next ++ [rf] }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      frontier = next
+    }
+    return ()
+  }
+
+  ctx.diags = ctx.diags ++ all_diags
+  if has_exec_root ∧ any_dem_diag {
+    ctx.diags = ctx.diags ++ root_dem_diags
+    var seen = Set.empty[String]
+    var frontier = exec_work
+    for _ in 0 .. n_defs + 1 {
+      if frontier.length == 0 { return () }
+      var next : List[String] = []
+      for nm in frontier {
+        if ¬(nm ∈ seen) {
+          seen = Set.insert(seen, nm)
+          match Map.lookup(def_res, nm) {
+            some(r) ⇒ {
+              ctx.diags = ctx.diags ++ r.2
+              for rf in r.3 {
+                if ¬(rf ∈ seen) { next = next ++ [rf] }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      frontier = next
+    }
+  }
+}
+
 def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
+  if ¬ctx.res_tabs.ready {
+    ctx.res_tabs = chk_res_build_tabs(decls, false)
+  }
   ; 1. Validate concrete type layouts, globals, externs, arch_defs, resources, places
   for d in decls {
     match d {
@@ -18891,6 +20204,8 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
       _ ⇒ ()
     }
   }
+  ; Every name in executable def/shell/handler bodies must resolve the way lowering resolves it
+  chk_res_check_decls(mut ctx, decls)
   ()
 }
 
@@ -18902,6 +20217,9 @@ def chk_program_for_target_opts(
 ) → Result[CheckedProgram, List[Diag]] {
   let eff_w = if ptr_width == 32 then 32 else 64
   var ctx = { chk_empty_ctx(eff_w) with is_gpu := is_gpu, allow_unchecked_core := allow_unchecked_core }
+  if files.length > 1 {
+    ctx.res_root_file = files[files.length - 1].path
+  }
   var all_decls : List[AstDecl] = []
   for f in files {
     all_decls = all_decls ++ f.decls
@@ -18941,6 +20259,8 @@ def chk_build_header_ctx(header_decls : List[AstDecl], ptr_width : Nat) → Opti
   let eff_w = if ptr_width == 32 then 32 else 64
   var ctx = { chk_empty_ctx(eff_w) with is_gpu := false }
   chk_pass1_index_decls(mut ctx, header_decls)
+  ; Chunk lowering resolves names against these same header decls (`low_chunk_build_shared`)
+  ctx.res_tabs = chk_res_build_tabs(header_decls, true)
   var p2_decls : List[AstDecl] = []
   for d in header_decls {
     match d {

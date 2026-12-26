@@ -1771,6 +1771,393 @@ bb0:
 }
 EOF
 
+# --- Executable name resolution (audit #590): every identifier, call head, dotted path and
+# constructor pattern in def/shell/handler bodies must resolve the way lower_core.lemmy
+# resolves it; otherwise lowering emits a dummy operand / closure call / catch-all binder
+# and the binary segfaults or takes the wrong arm.
+expect_reject_code() {
+  label="$1"
+  code="$2"
+  fname="$3"
+  f="$TMPDIR/$fname"
+  cat > "$f"
+  for mode in "default" "j1"; do
+    out_o="$TMPDIR/${fname}.${mode}.o"
+    rm -f "$out_o"
+    set +e
+    if [ "$mode" = "default" ]; then
+      msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$f" -o "$out_o" 2>&1)"
+      rc=$?
+    else
+      msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone --jobs=1 "$f" -o "$out_o" 2>&1)"
+      rc=$?
+    fi
+    set -e
+    if [ "$rc" -eq 0 ]; then
+      fail "[$label/$mode] unexpectedly accepted (rc=0): $msg"
+    fi
+    if [ "$rc" -ne 6 ] && [ "$rc" -ne 7 ] && [ "$rc" -ne 8 ]; then
+      fail "[$label/$mode] expected rc 6/7/8, got rc=$rc: $msg"
+    fi
+    if [ -e "$out_o" ]; then
+      fail "[$label/$mode] emitted output object $out_o despite rc=$rc"
+    fi
+    printf '%s\n' "$msg" | grep -q "$code" || fail "[$label/$mode] expected $code, got: $msg"
+  done
+  PASS_NEG=$((PASS_NEG + 1))
+}
+
+expect_reject_code "undefined fn call" "E_UNRESOLVED_CALL" "neg_res01_bogus_fn.lemmy" <<'EOF'
+def f(k : Nat) → Nat { bogus_fn(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  return f(args.length)
+}
+EOF
+
+expect_reject_code "min call (proof-only)" "E_UNRESOLVED_CALL" "neg_res02_min.lemmy" <<'EOF'
+def f(k : Nat) → Nat { min(k, 3) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "max call (proof-only)" "E_UNRESOLVED_CALL" "neg_res03_max.lemmy" <<'EOF'
+def f(k : Nat) → Nat { max(k, 1) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "Nat.pred call (proof-only)" "E_UNRESOLVED_CALL" "neg_res04_pred.lemmy" <<'EOF'
+def f(k : Nat) → Nat { Nat.pred(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "Int.negSucc expression" "E_UNRESOLVED_CALL" "neg_res05_negsucc_expr.lemmy" <<'EOF'
+def f(k : Nat) → Int { Int.negSucc(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "List.cons expression" "E_UNRESOLVED_CALL" "neg_res06_cons_expr.lemmy" <<'EOF'
+def f(k : Nat) → List[Nat] { List.cons(k, []) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "Int.ofNat pattern" "E_UNRESOLVED_PATTERN" "neg_res07_ofnat_pat.lemmy" <<'EOF'
+def f(x : Int) → Int {
+  match x {
+    Int.ofNat(n) ⇒ 1
+    _ ⇒ 2
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "Int.negSucc pattern" "E_UNRESOLVED_PATTERN" "neg_res08_negsucc_pat.lemmy" <<'EOF'
+def f(x : Int) → Int {
+  match x {
+    Int.negSucc(k) ⇒ 2
+    _ ⇒ 1
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "unbound variable" "E_UNRESOLVED_NAME" "neg_res09_unbound.lemmy" <<'EOF'
+def f(k : Nat) → Nat { k + yy }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "Nat.succ as a first-class value" "E_UNRESOLVED_NAME" "neg_res10_succ_value.lemmy" <<'EOF'
+def f(xs : List[Nat]) → List[Nat] { xs.map(Nat.succ) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "variable out of scope after if" "E_UNRESOLVED_NAME" "neg_res11_scope.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  if args.length > 1 {
+    let z = 3
+  }
+  return z
+}
+EOF
+
+expect_reject_code "match binder out of scope in next arm" "E_UNRESOLVED_NAME" "neg_res12_arm_scope.lemmy" <<'EOF'
+def f(o : Option[Nat]) → Nat {
+  match o {
+    some(v) ⇒ v
+    none ⇒ v
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "unresolved name in closure body" "E_UNRESOLVED_NAME" "neg_res13_closure.lemmy" <<'EOF'
+def f(xs : List[Nat]) → List[Nat] { xs.map(fun (x : Nat) ⇒ x + nope) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "unresolved dotted call" "E_UNRESOLVED_CALL" "neg_res14_dotted.lemmy" <<'EOF'
+def f(s : String) → Nat { String.frobnicate(s) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "dotted non-constructor pattern as binder" "E_UNRESOLVED_PATTERN" "neg_res15_dotted_binder.lemmy" <<'EOF'
+enum E {
+  A
+  B
+}
+def f(e : E) → Nat {
+  match e {
+    E.C ⇒ 1
+    _ ⇒ 2
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "ambiguous unqualified variant pattern" "E_UNRESOLVED_PATTERN" "neg_res16_ambig_variant.lemmy" <<'EOF'
+enum E {
+  A
+  B
+}
+enum F {
+  A
+  C
+}
+def f(e : E) → Nat {
+  match e {
+    A ⇒ 1
+    _ ⇒ 2
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "bare constructor with fields used as pattern" "E_PATTERN_ARITY" "neg_res17_bare_some.lemmy" <<'EOF'
+def f(o : Option[Nat]) → Nat {
+  match o {
+    some ⇒ 1
+    none ⇒ 2
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "constructor pattern arity (OOB field load)" "E_PATTERN_ARITY" "neg_res18_pat_arity.lemmy" <<'EOF'
+enum E {
+  A(x : Nat)
+  B
+}
+def f(k : Nat) → Nat {
+  match E.A(k) {
+    E.A(x, y) ⇒ y
+    E.B ⇒ 0
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "constructor call arity" "E_CALL_ARG_ARITY" "neg_res19_ctor_arity.lemmy" <<'EOF'
+def f(k : Nat) → Option[Nat] { some(k, k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "def call arity" "E_CALL_ARG_ARITY" "neg_res20_def_arity.lemmy" <<'EOF'
+def g(a : Nat, b : Nat) → Nat { a + b }
+def f(k : Nat) → Nat { g(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "builtin call arity" "E_CALL_ARG_ARITY" "neg_res21_builtin_arity.lemmy" <<'EOF'
+def f(k : Nat) → Nat { List.length() }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "record literal missing field (OOB field load)" "E_RECORD_MISSING_FIELD" "neg_res22_rec_missing.lemmy" <<'EOF'
+type P {
+  a : Nat
+  b : Nat
+  c : Nat
+}
+def f(k : Nat) → Nat {
+  let p = P { a := k }
+  p.c
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "executable call to a Prop def" "E_UNRESOLVED_CALL" "neg_res23_prop_call.lemmy" <<'EOF'
+def p(n : Nat) → Prop { Nat.succ(n) == 1 }
+def f(k : Nat) → Bool { p(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "let pattern with unknown constructor" "E_UNRESOLVED_PATTERN" "neg_res24_let_ctor.lemmy" <<'EOF'
+def f(k : Nat) → Nat {
+  let Nat.succ(m) = k
+  m
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "assignment to undeclared variable" "E_UNRESOLVED_NAME" "neg_res25_assign.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  undeclared = 3
+  return 0
+}
+EOF
+
+expect_reject_code "unresolved name in evaluated warn assert" "E_UNRESOLVED_NAME" "neg_res26_warn_assert.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  assert nope_flag ⚠️
+  return 0
+}
+EOF
+
+expect_reject_code "unresolved name in shell body" "E_UNRESOLVED_CALL" "neg_res27_shell.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  return Nat.pred(args.length)
+}
+EOF
+
+expect_reject_code "unresolved fn symbol value" "E_UNRESOLVED_NAME" "neg_res28_sym.lemmy" <<'EOF'
+def f(xs : List[Nat]) → List[Nat] { xs.map(@nope) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "list method arity" "E_CALL_ARG_ARITY" "neg_res29_meth_arity.lemmy" <<'EOF'
+def f(xs : List[Nat]) → List[Nat] { xs.map() }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "refutable let constructor pattern (projects another variant)" "E_REFUTABLE_LET_PATTERN" "neg_res31_refutable_let.lemmy" <<'EOF'
+def f(o : Option[Nat]) → Nat {
+  let some(x) = o
+  x + 1
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "unresolved name reachable through a def chain" "E_UNRESOLVED_CALL" "neg_res32_chain.lemmy" <<'EOF'
+def f(k : Nat) → Nat { bogus_helper(k) }
+def g(k : Nat) → Nat { f(k) + 1 }
+def h(xs : List[Nat]) → List[Nat] { xs.map(g) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  return h([1]).length
+}
+EOF
+
+expect_reject_code "Nat.zero applied as a constructor call" "E_UNRESOLVED_CALL" "neg_res30_zero_call.lemmy" <<'EOF'
+def f(k : Nat) → Nat { Nat.zero(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = f
+  return 0
+}
+EOF
+
+expect_reject_code "standalone def-only undefined call (no shell main)" "E_UNRESOLVED_CALL" "neg_res33_def_only.lemmy" <<'EOF'
+def f(k : Nat) → Nat { bogus_fn(k) }
+EOF
+
+expect_reject_code "executable call to unfilled demand def" "E_UNIMPLEMENTED_DEMAND" "neg_res34_unfilled_demand_def.lemmy" <<'EOF'
+demand def g(k : Nat) → Nat
+def f(k : Nat) → Nat { g(k) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  return f(args.length)
+}
+EOF
+
+expect_reject_code "unknown record type in record literal" "E_UNRESOLVED_NAME" "neg_res35_unknown_record.lemmy" <<'EOF'
+def f() → Nat {
+  let p = BogusRec { x := 1 }
+  p.x
+}
+EOF
+
+expect_reject_code "unresolved handler in with-expression" "E_UNRESOLVED_NAME" "neg_res36_unknown_handler.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  with @NoSuchHandler() {
+    return 0
+  }
+}
+EOF
+
+expect_reject_code "SSA name in high-level def body" "E_UNRESOLVED_NAME" "neg_res37_ssa_in_def.lemmy" <<'EOF'
+def f(k : Nat) → Nat { %k + 1 }
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -1954,7 +2341,32 @@ if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_trail_main.lemmy" -o "$T
   fail "parallel multi-file mode skipped trailing theorem on same line as type decl"
 fi
 [ ! -e "$TMPDIR/par_trail_main.o" ] || fail "par_trail_main emitted .o"
-echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, indented and trailing decls"
+
+cat > "$TMPDIR/par_unresolved_bad.lemmy" <<'EOF'
+def sneaky_bogus(k : Nat) → Nat { bogus_parallel_fn(k) }
+EOF
+cat > "$TMPDIR/par_unresolved_main.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_unresolved_bad.lemmy"
+shell @main(args : List[String]) → Int / { Alloc } {
+  return sneaky_bogus(args.length)
+}
+EOF
+rm -f "$TMPDIR/par_unresolved_main.o"
+set +e
+par_unres_msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/par_unresolved_main.lemmy" -o "$TMPDIR/par_unresolved_main.o" 2>&1)"
+par_unres_rc=$?
+set -e
+if [ "$par_unres_rc" -eq 0 ]; then
+  fail "parallel multi-file mode accepted unresolved call in separate chunk"
+fi
+printf '%s\n' "$par_unres_msg" | grep -q "E_UNRESOLVED_CALL" \
+  || fail "parallel multi-file mode expected E_UNRESOLVED_CALL, got: $par_unres_msg"
+[ ! -e "$TMPDIR/par_unresolved_main.o" ] || fail "par_unresolved_main emitted .o"
+echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, indented, trailing and unresolved decls"
 
 echo "[4/4] Running positive tests for valid proved memory-safe programs..."
 
@@ -2203,5 +2615,130 @@ set -e
 [ ! -e "$TMPDIR/bad_cic_mebro.o" ] || fail "--trust=mebro emitted output for bad_cic"
 PASS_POS=$((PASS_POS + 1))
 
+# Executable name resolution positives: lowered builtins, constructors (qualified and
+# unique-bare), defs as values, closures, list methods, record update, tuple/list/cons
+# patterns; proof-only names stay legal in `requires` and `→ Prop` defs.  Run natively.
+cat > "$TMPDIR/pos_res01_names.lemmy" <<'EOF'
+enum Shape {
+  Circle(r : Nat)
+  Sq(s : Nat)
+  Dot
+}
+type Pt {
+  x : Nat
+  y : Nat
+}
+def area(s : Shape) → Nat {
+  match s {
+    Shape.Circle(r) ⇒ 3 * r * r
+    Sq(a) ⇒ a * a
+    Dot ⇒ 0
+  }
+}
+def bump(k : Nat) → Nat
+  requires Nat.pred(k) + 1 ≥ 1
+{
+  k + 1
+}
+def p_ok(n : Nat) → Prop { Nat.succ(Nat.pred(n)) == n ∨ min(n, 0) == 0 }
+def h(xs : List[Nat], o : Option[Nat], m : Map[String, Nat]) → Nat {
+  let ys = xs.map(fun (v : Nat) ⇒ v + 1).filter(fun (v : Nat) ⇒ v > 1)
+  let n = List.length(ys) + String.length("abc")
+  let p = Pt { x := 1, y := 2 }
+  let q = { p with x := 3 }
+  let r = match o {
+    some(v) ⇒ v
+    none ⇒ 0
+  }
+  let k = match Map.lookup(m, "a") {
+    some(v) ⇒ v
+    none ⇒ 0
+  }
+  let f = area
+  let (a, b) = (q.x, p.y)
+  let w = match ys {
+    [] ⇒ 0
+    hd :: _ ⇒ hd
+  }
+  n + a + b + r + k + f(Shape.Dot) + area(Shape.Sq(2)) + w + Int.natAbs(-3)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  var acc = 0
+  for i in 0 .. 3 {
+    acc = acc + i
+  }
+  let o : Option[Nat] = if args.length > 5 then some(1) else none
+  let m = Map.insert(Map.empty[String, Nat], "a", 4)
+  let res = h([1, 2, 3], o, m)
+  return res + acc
+}
+EOF
+pr_msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/pos_res01_names.lemmy" -o "$TMPDIR/pos_res01_names.o" 2>&1)" \
+  || fail "pos_res01_names rejected valid program: $pr_msg"
+"$LD" -static -o "$TMPDIR/pos_res01_names.bin" "$TMPDIR/pos_res01_names.o" \
+  || fail "pos_res01_names link failed"
+set +e
+"$TMPDIR/pos_res01_names.bin" >/dev/null 2>&1
+pr_rc=$?
+set -e
+[ "$pr_rc" -eq 27 ] || fail "pos_res01_names expected exit 27, got $pr_rc"
+PASS_POS=$((PASS_POS + 1))
+# Lowered Nat/List patterns & expressions, Int.toNat, and Bool & | ^ execute cleanly natively.
+cat > "$TMPDIR/pos_res02_lowered_builtins.lemmy" <<'EOF'
+def nat_add1(k : Nat) → Nat { Nat.succ(k) }
+def nat_add2(k : Nat) → Nat { succ(succ(k)) }
+def nat_dec(k : Nat) → Nat {
+  match k {
+    Nat.zero ⇒ Nat.zero
+    Nat.succ(m) ⇒ m
+  }
+}
+def list_hd(xs : List[Nat]) → Nat {
+  match xs {
+    List.nil ⇒ 0
+    List.cons(h, _) ⇒ h
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let a = nat_add1(Nat.zero) + nat_add2(2) + nat_dec(5) + list_hd([7, 8])
+  let b = Int.toNat(-5) + Int.toNat(6)
+  let c = if (true ^ false) & (true | false) then 1 else 0
+  return a + b + c
+}
+EOF
+pr2_msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/pos_res02_lowered_builtins.lemmy" -o "$TMPDIR/pos_res02_lowered_builtins.o" 2>&1)" \
+  || fail "pos_res02_lowered_builtins rejected valid program: $pr2_msg"
+"$LD" -static -o "$TMPDIR/pos_res02_lowered_builtins.bin" "$TMPDIR/pos_res02_lowered_builtins.o" \
+  || fail "pos_res02_lowered_builtins link failed"
+set +e
+"$TMPDIR/pos_res02_lowered_builtins.bin" >/dev/null 2>&1
+pr2_rc=$?
+set -e
+# a = 1 + 4 + 4 + 7 = 16; b = 0 + 6 = 6; c = 1; total = 23
+[ "$pr2_rc" -eq 23 ] || fail "pos_res02_lowered_builtins expected exit 23, got $pr2_rc"
+PASS_POS=$((PASS_POS + 1))
+# Proof-only constructs remain legal inside theorems, demands, and `→ Prop` defs.
+cat > "$TMPDIR/pos_res03_proof_only_legal.lemmy" <<'EOF'
+def prop_spec(n : Nat) → Prop { Nat.succ(Nat.pred(n)) == n ∨ min(n, max(n, 0)) == n }
+theorem t_nat_succ_eq(n : Nat) : Nat.succ(n) == Nat.succ(n) by { rfl }
+demand (Nat.pred(k) == Nat.pred(k)) ∀ (k : Nat) needs proved
+EOF
+pr3_msg="$("$LEMMYC" --check-demands "$TMPDIR/pos_res03_proof_only_legal.lemmy" 2>&1)" \
+  || fail "pos_res03_proof_only_legal rejected valid proof-only constructs: $pr3_msg"
+PASS_POS=$((PASS_POS + 1))
+# The checker's lowered-builtin table must equal lower_core.lemmy's (names and arities):
+# a builtin the checker accepts but lowering lacks would compile to a closure call on 0.
+lo_bm="$(sed -n '/^def low_hl_build_builtins_map/,/^}/p' lemmyc/lower_core.lemmy \
+  | sed -n 's/^ *bm = Map.insert(bm, "\([^"]*\)", ([0-9]*, "[^"]*", \([0-9]*\),.*/\1 \2/p' | LC_ALL=C sort)"
+ck_bm="$(sed -n '/^def chk_res_builtin_arities/,/^}/p' lemmyc/check.lemmy \
+  | sed -n 's/^ *bm = Map.insert(bm, "\([^"]*\)", \([0-9]*\)).*/\1 \2/p' | LC_ALL=C sort)"
+lo_n="$(printf '%s\n' "$lo_bm" | grep -c .)"
+[ "$lo_n" -ge 100 ] || fail "builtin-table sync: could not parse low_hl_build_builtins_map ($lo_n entries)"
+if [ "$lo_bm" != "$ck_bm" ]; then
+  printf '%s\n' "$lo_bm" > "$TMPDIR/bm_lower.txt"
+  printf '%s\n' "$ck_bm" > "$TMPDIR/bm_check.txt"
+  fail "builtin-table sync: check.lemmy chk_res_builtin_arities differs from lower_core.lemmy low_hl_build_builtins_map: $(diff "$TMPDIR/bm_lower.txt" "$TMPDIR/bm_check.txt" | tr '\n' ' ')"
+fi
+PASS_POS=$((PASS_POS + 1))
 echo "  PASS: $PASS_POS positive tests accepted"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"
