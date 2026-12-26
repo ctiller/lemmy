@@ -3,15 +3,20 @@
 # Checks:
 #   1. Bootstrap-Lemmy hygiene (zero user `form`s, zero `axiom`s, zero `sorry`s)
 #   2. `lemmyc2 --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented`
-#      on `lemmyc/proofs/wp_adequacy.lemmy` (and `x86_o0_refinement.lemmy` once present),
-#      asserting 0 weak/sorry/refuted obligations and `artifacts == proved == total > 0`
+#      on all `lemmyc/proofs/*.lemmy` (requiring `wp_adequacy.lemmy`, `opt_refinement.lemmy`,
+#      and `x86_o0_refinement.lemmy`), asserting 0 weak/sorry/refuted obligations and
+#      `artifacts == proved == total > 0`
 #   3. Standalone `lemmyk2 --proved-only` checks (valid `LMEV v1` kind=1 accepted with
 #      `--stmt-hash` and `--content-hash`; tampered bytes, wrong hash, disallowed custom
-#      `Axiom`, malformed input, and kind=2 fuzz records rejected; plus any persisted
-#      `.lemmy/evidence/*` artifacts)
-#   4. Negative tamper checks on copied `wp_adequacy.lemmy` (false conclusion, missing
-#      `b ≠ 0` in `wp_udiv`, missing `s < 64` in `wp_shl`, `pts_uninit` passed to `load`,
-#      `pts_ro` passed to `store`, `pts_freed` passed to `free`, injected `sorry`)
+#      `Axiom`, malformed input, and kind=2 fuzz records rejected; all persisted
+#      `.lemmy/evidence/*` and `build/evidence/proofs/*.lmev` accepted; all
+#      `build/evidence/passes/*.lmev` fuzz records rejected; plus real exported
+#      `LMEV v1 kind=1` artifacts + 1-byte tamper rejection when `build/run_refinement`
+#      supports `--dump-evidence`)
+#   4. Negative tamper checks on copied `wp_adequacy.lemmy` (9 checks)
+#   5. Negative tamper checks on copied `opt_refinement.lemmy` + `opt.lemmy` (4 checks)
+#   6. Negative tamper checks on copied `x86_o0_refinement.lemmy` + `backend_x86_64_o0.lemmy`
+#      (7 checks: encoder bytes, `ref_x86_step` transition, core op, theorem goals, `sorry`)
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -28,9 +33,12 @@ case "$LEMMYK" in /*) ;; *) LEMMYK="$ROOT/$LEMMYK" ;; esac
 
 DENY="--deny=sorry,fuzzed,checked,trap,unimplemented"
 WP_FILE="$ROOT/lemmyc/proofs/wp_adequacy.lemmy"
+OPT_FILE="$ROOT/lemmyc/proofs/opt_refinement.lemmy"
 O0_FILE="$ROOT/lemmyc/proofs/x86_o0_refinement.lemmy"
 
-[ -f "$WP_FILE" ] || { echo "FAIL: missing proof module $WP_FILE" >&2; exit 1; }
+[ -f "$WP_FILE" ]  || { echo "FAIL: missing proof module $WP_FILE" >&2; exit 1; }
+[ -f "$OPT_FILE" ] || { echo "FAIL: missing proof module $OPT_FILE" >&2; exit 1; }
+[ -f "$O0_FILE" ]  || { echo "FAIL: missing proof module $O0_FILE" >&2; exit 1; }
 
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/lemmyc-proofs-check.XXXXXX")"
 trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM
@@ -40,7 +48,7 @@ fail() {
   exit 1
 }
 
-echo "[1/4] Checking Bootstrap-Lemmy hygiene and zero sorry/axiom in lemmyc/proofs/..."
+echo "[1/6] Checking Bootstrap-Lemmy hygiene and zero sorry/axiom in lemmyc/proofs/..."
 
 for f in "$ROOT"/lemmyc/proofs/*.lemmy; do
   [ -f "$f" ] || continue
@@ -59,7 +67,7 @@ for f in "$ROOT"/lemmyc/proofs/*.lemmy; do
 done
 echo "  PASS: hygiene clean (0 forms, 0 axioms, 0 sorry)"
 
-echo "[2/4] Verifying proof modules with lemmyc2 --check-demands --verify-evidence..."
+echo "[2/6] Verifying all proof modules with lemmyc2 --check-demands --verify-evidence..."
 
 verify_proof_file() {
   file="$1"
@@ -87,14 +95,19 @@ verify_proof_file() {
   echo "  PASS: $base ($prv/$tot proved, $art/$tot artifacts verified, 0 weak/sorry)"
 }
 
+verify_proof_file "$OPT_FILE"
 verify_proof_file "$WP_FILE"
-if [ -f "$O0_FILE" ]; then
-  verify_proof_file "$O0_FILE"
-else
-  echo "  SKIP: x86_o0_refinement.lemmy not present yet"
-fi
+# Verify any additional lemmyc/proofs/*.lemmy modules (e.g. wp_*, x86_o0_*) before the heaviest file.
+for f in "$ROOT"/lemmyc/proofs/*.lemmy; do
+  [ -f "$f" ] || continue
+  case "$(basename "$f")" in
+    opt_refinement.lemmy|wp_adequacy.lemmy|x86_o0_refinement.lemmy) continue ;;
+    *) verify_proof_file "$f" ;;
+  esac
+done
+verify_proof_file "$O0_FILE"
 
-echo "[3/4] Running standalone lemmyk2 --proved-only checks..."
+echo "[3/6] Running standalone lemmyk2 --proved-only checks..."
 
 python3 - "$LEMMYK" "$TMPDIR" <<'PY'
 import hashlib, os, struct, subprocess, sys
@@ -180,6 +193,9 @@ run_k("tampered_cic", bytes(bad_bit), False, ["--proved-only"])
 wrong_sh = bytes([sh[0] ^ 0xFF]) + sh[1:]
 run_k("wrong_stmt_hash", good, False, ["--proved-only", "--stmt-hash", wrong_sh.hex()])
 
+wrong_ch = bytes([ch[0] ^ 0xFF]) + ch[1:]
+run_k("wrong_content_hash", good, False, ["--proved-only", "--content-hash", wrong_ch.hex()])
+
 evil_ax, _ = encode_id_prop(True)
 run_k("disallowed_axiom", evil_ax, False, ["--proved-only"])
 
@@ -189,23 +205,79 @@ run_k("fuzz_default_ok", fuzz, True)
 run_k("fuzz_proved_only_reject", fuzz, False, ["--proved-only"])
 
 run_k("garbage_reject", b"not-lmev", False, ["--proved-only"])
-print("  PASS: lemmyk2 --proved-only checks (7/7: valid CIC, tamper, hash mismatch, axiom, fuzz accept/reject, garbage)")
+print("  PASS: lemmyk2 --proved-only checks (8/8: valid CIC, tamper, stmt/content hash mismatch, axiom, fuzz accept/reject, garbage)")
 PY
 
-if [ -d "$ROOT/.lemmy/evidence" ]; then
+check_proved_dir() {
+  dir="$1"
+  label="$2"
+  [ -d "$dir" ] || return 0
   ev_count=0
-  for blob in "$ROOT"/.lemmy/evidence/*; do
+  for blob in "$dir"/*; do
     [ -f "$blob" ] || continue
     "$LEMMYK" --proved-only "$blob" >/dev/null 2>&1 \
       || fail "lemmyk2 --proved-only rejected persisted artifact $blob"
     ev_count=$((ev_count + 1))
   done
   if [ "$ev_count" -gt 0 ]; then
-    echo "  PASS: $ev_count persisted .lemmy/evidence/* artifacts verified by lemmyk2 --proved-only"
+    echo "  PASS: $ev_count $label artifacts verified by lemmyk2 --proved-only"
+  fi
+}
+
+check_proved_dir "$ROOT/.lemmy/evidence" "persisted .lemmy/evidence/*"
+check_proved_dir "$ROOT/build/evidence/proofs" "build/evidence/proofs/*"
+
+if [ -d "$ROOT/build/evidence/passes" ]; then
+  fuzz_cnt=0
+  for blob in "$ROOT"/build/evidence/passes/*.lmev; do
+    [ -f "$blob" ] || continue
+    if "$LEMMYK" --proved-only "$blob" >/dev/null 2>&1; then
+      fail "lemmyk2 --proved-only unexpectedly accepted fuzz record $blob"
+    fi
+    "$LEMMYK" "$blob" >/dev/null 2>&1 \
+      || fail "lemmyk2 rejected valid fuzz record $blob"
+    fuzz_cnt=$((fuzz_cnt + 1))
+  done
+  if [ "$fuzz_cnt" -gt 0 ]; then
+    echo "  PASS: $fuzz_cnt build/evidence/passes/*.lmev fuzz records accepted normally and rejected by lemmyk2 --proved-only"
   fi
 fi
 
-echo "[4/4] Running negative tamper checks on copied wp_adequacy.lemmy..."
+# When build/run_refinement is built and supports --dump-evidence, export real
+# LMEV v1 kind=1 blobs for opt_refinement.lemmy and wp_adequacy.lemmy and check
+# every blob with standalone lemmyk2 --proved-only (plus 1-byte tamper rejection).
+if [ -x "$ROOT/build/run_refinement" ] && grep -q -- '--dump-evidence' "$ROOT/lemmyc/fuzz/run_refinement.lemmy"; then
+  for pf in "$OPT_FILE" "$WP_FILE"; do
+    pbase="$(basename "$pf" .lemmy)"
+    ddir="$TMPDIR/dump_${pbase}"
+    mkdir -p "$ddir"
+    "$ROOT/build/run_refinement" --dump-evidence --out-dir "$ddir" --rec-file "$pf" >/dev/null
+    dcnt=0
+    first_blob=""
+    while IFS=' ' read -r bname st_hex ch_hex; do
+      [ -n "$bname" ] || continue
+      bp="$ddir/$bname"
+      [ -f "$bp" ] || fail "missing dumped evidence blob $bp"
+      "$LEMMYK" --proved-only --stmt-hash "$st_hex" --content-hash "$ch_hex" "$bp" >/dev/null 2>&1 \
+        || fail "standalone lemmyk2 --proved-only rejected real artifact $pbase/$bname"
+      if [ -z "$first_blob" ]; then first_blob="$bp"; fi
+      dcnt=$((dcnt + 1))
+    done < "$ddir/manifest.txt"
+    [ "$dcnt" -gt 0 ] || fail "dump-evidence emitted 0 artifacts for $pbase"
+    python3 - "$first_blob" "$ddir/tampered.lmev" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+b[-1] ^= 0x01
+open(sys.argv[2], "wb").write(b)
+PY
+    if "$LEMMYK" --proved-only "$ddir/tampered.lmev" >/dev/null 2>&1; then
+      fail "standalone lemmyk2 --proved-only unexpectedly accepted tampered real artifact from $pbase"
+    fi
+    echo "  PASS: $dcnt/$dcnt real $pbase LMEV v1 kind=1 blobs verified by standalone lemmyk2 --proved-only (+1-byte tamper rejected)"
+  done
+fi
+
+echo "[4/6] Running negative tamper checks on copied wp_adequacy.lemmy..."
 
 python3 - "$LEMMYC" "$WP_FILE" "$TMPDIR" <<'PY'
 import os, re, subprocess, sys
@@ -262,7 +334,177 @@ run_reject("inject_sorry", src + '\ntheorem tamper_sorry() : 0 == 1 by { sorry("
 run_reject("auto_false", src + '\ntheorem tamper_auto_false() : False by { auto }\n')
 run_reject("auto_udiv", src + '\ntheorem tamper_auto_udiv(fuel : Nat, a : Nat, b : Nat, hx : Ptr → Cell, qx : Nat → (Ptr → Cell) → Prop) : qx(a / b, hx) → wp(fuel, Expr.UDiv(Atom.Lit(a), Atom.Lit(b)), hx, qx) by { auto }\n')
 
-print("  PASS: 9/9 negative tamper checks rejected by lemmyc2 --verify-evidence")
+print("  PASS: 9/9 wp_adequacy negative tamper checks rejected by lemmyc2 --verify-evidence")
+PY
+
+echo "[5/6] Running negative tamper checks on copied opt_refinement.lemmy + opt.lemmy..."
+
+python3 - "$LEMMYC" "$ROOT" "$TMPDIR" <<'PY'
+import os, shutil, subprocess, sys
+
+lemmy_c, root, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+deny = "--deny=sorry,fuzzed,checked,trap,unimplemented"
+opt_src = open(os.path.join(root, "lemmyc", "opt.lemmy"), "r", encoding="utf-8").read()
+prf_src = open(os.path.join(root, "lemmyc", "proofs", "opt_refinement.lemmy"), "r", encoding="utf-8").read()
+
+def run_case(label, new_opt, new_prf):
+    if new_opt == opt_src and new_prf == prf_src:
+        raise SystemExit(f"FAIL: opt tamper '{label}' did not modify source")
+    cdir = os.path.join(tmp, f"opt_case_{label}")
+    os.makedirs(os.path.join(cdir, "proofs"))
+    for dep in ("ir.lemmy", "backend_spirv.lemmy", "backend_wgsl.lemmy"):
+        os.symlink(os.path.join(root, "lemmyc", dep), os.path.join(cdir, dep))
+    with open(os.path.join(cdir, "opt.lemmy"), "w", encoding="utf-8") as f:
+        f.write(new_opt)
+    p = os.path.join(cdir, "proofs", "opt_refinement.lemmy")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(new_prf)
+    r = subprocess.run([lemmy_c, "--check-demands", "--verify-evidence", deny, p],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        raise SystemExit(f"FAIL: opt tamper '{label}' was unexpectedly ACCEPTED:\n{r.stdout}\n{r.stderr}")
+    if r.returncode not in (7, 8):
+        raise SystemExit(f"FAIL: opt tamper '{label}' expected exit 7 or 8, got {r.returncode}:\n{r.stderr}")
+
+# 1. Mutate opt_schedule_ids(OptLevel.O0) to be non-empty in shipped opt.lemmy
+run_case("o0_sched_nonempty",
+         opt_src.replace("OptLevel.O0 ⇒ []", "OptLevel.O0 ⇒ [OptPassId.Dce]", 1),
+         prf_src)
+
+# 2. Mutate opt_icmp_eq_refl goal from 1 to 0
+run_case("icmp_eq_goal",
+         opt_src,
+         prf_src.replace("opt_eval_icmp(bw, CmpPred.Eq, a, a) == 1",
+                         "opt_eval_icmp(bw, CmpPred.Eq, a, a) == 0", 1))
+
+# 3. Mutate pass_is_grounded(PassEvidence.Proved) goal to false
+run_case("pass_grounded_goal",
+         opt_src,
+         prf_src.replace("pass_is_grounded(PassEvidence.Proved) == true",
+                         "pass_is_grounded(PassEvidence.Proved) == false", 1))
+
+# 4. Inject sorry into opt_refinement.lemmy
+run_case("inject_sorry",
+         opt_src,
+         prf_src + '\ntheorem tamper_opt_sorry() : 0 == 1 by { sorry("tamper") }\n')
+
+print("  PASS: 4/4 opt_refinement negative tamper checks rejected by lemmyc2 --verify-evidence")
+PY
+
+echo "[6/6] Running negative tamper checks on copied x86_o0_refinement.lemmy + backend_x86_64_o0.lemmy..."
+
+python3 - "$LEMMYC" "$ROOT" "$TMPDIR" <<'PY'
+import concurrent.futures, os, re, subprocess, sys
+
+lemmy_c, root, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+deny = "--deny=sorry,fuzzed,checked,trap,unimplemented"
+be_src = open(os.path.join(root, "lemmyc", "backend_x86_64_o0.lemmy"), "r", encoding="utf-8").read()
+o0_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_refinement.lemmy"), "r", encoding="utf-8").read()
+
+def replace_once(text, old, new, label):
+    if old not in text:
+        raise SystemExit(f"FAIL: tamper '{label}' pattern not found: {old!r}")
+    return text.replace(old, new, 1)
+
+def run_case(item):
+    label, new_be, new_o0 = item
+    if new_be == be_src and new_o0 == o0_src:
+        return (label, -1, "did not modify source")
+    cdir = os.path.join(tmp, f"o0_case_{label}")
+    os.makedirs(os.path.join(cdir, "proofs"))
+    os.symlink(os.path.join(root, "lemmyc", "ir.lemmy"), os.path.join(cdir, "ir.lemmy"))
+    with open(os.path.join(cdir, "backend_x86_64_o0.lemmy"), "w", encoding="utf-8") as f:
+        f.write(new_be)
+    p = os.path.join(cdir, "proofs", "x86_o0_refinement.lemmy")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(new_o0)
+    r = subprocess.run([lemmy_c, "--check-demands", "--verify-evidence", deny, p],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        return (label, 0, f"unexpectedly ACCEPTED: {r.stdout}\n{r.stderr}")
+    if r.returncode not in (7, 8):
+        return (label, r.returncode, f"expected exit 7 or 8, got {r.returncode}: {r.stderr[:400]}")
+    first = (r.stderr.strip().splitlines()[0] if r.stderr.strip() else "")
+    return (label, r.returncode, first)
+
+# Place sorry right before Layer 0 so tamper runs on the full file fail cleanly without
+# waiting for all 921 valid proofs first.
+layer0_marker = "; 2. Layer 0:"
+sorry_o0 = replace_once(
+    o0_src,
+    layer0_marker,
+    'theorem tamper_o0_sorry() : 0 == 1 by { sorry("tamper") }\n\n' + layer0_marker,
+    "o0_inject_sorry",
+)
+
+cases = [
+    # 1. Encoder byte mutation: `ret` opcode 0xC3 (195) -> 0xC2 (194) in shipped backend_x86_64_o0.lemmy
+    ("o0_enc_ret_byte",
+     replace_once(be_src, "def x86_o0_enc_ret() → List[Nat] { [195] }",
+                          "def x86_o0_enc_ret() → List[Nat] { [194] }", "o0_enc_ret_byte"),
+     o0_src),
+    # 2. Encoder opcode mutation: `add r64, r64` opcode 1 -> 41 (`sub`) in shipped backend_x86_64_o0.lemmy
+    ("o0_enc_add_opcode",
+     replace_once(be_src, "[x86_rex(true, src, 0, dst), 1, x86_modrm(3, src, dst)]",
+                          "[x86_rex(true, src, 0, dst), 41, x86_modrm(3, src, dst)]", "o0_enc_add_opcode"),
+     o0_src),
+    # 3. `ref_x86_step` transition mutation: ADD `rip` increment 3 -> 4
+    ("o0_step_add_ip",
+     be_src,
+     replace_once(o0_src,
+                  "{ st with regs := ref_rset(st.regs, rm, ref_add64(a, b)), flags := ref_flags_add(a, b), rip := st.rip + 3 }",
+                  "{ st with regs := ref_rset(st.regs, rm, ref_add64(a, b)), flags := ref_flags_add(a, b), rip := st.rip + 4 }",
+                  "o0_step_add_ip")),
+    # 4. Core IR op mutation: `ref_eval_bin_raw` BAdd -> ref_sub64
+    ("o0_core_badd_op",
+     be_src,
+     replace_once(o0_src,
+                  "X86O0BinOp.BAdd ⇒ ref_add64(a, b)",
+                  "X86O0BinOp.BAdd ⇒ ref_sub64(a, b)",
+                  "o0_core_badd_op")),
+    # 5. Theorem goal mutation: `l1_enc_ret` rsp pop increment 8 -> 16
+    ("o0_goal_l1_ret_rsp",
+     be_src,
+     replace_once(o0_src,
+                  "ref_add64(ref_rget(rs, 4), 8)), ref_mread8",
+                  "ref_add64(ref_rget(rs, 4), 16)), ref_mread8",
+                  "o0_goal_l1_ret_rsp")),
+    # 6. Theorem goal mutation: `l1_enc_ud2` terminal status RTrapped -> RRunning
+    ("o0_goal_l1_ud2_status",
+     be_src,
+     replace_once(o0_src,
+                  "theorem l1_enc_ud2(rs : RefRegs, pc : Nat, fl : RefFlags, m : RefMem, hca : ref_code_at(m, pc, x86_o0_enc_ud2())) : ref_x86_step(ref_mk(rs, pc, fl, m)) == RefX86 { regs := rs, rip := pc, flags := fl, mem := m, status := RefStatus.RTrapped }",
+                  "theorem l1_enc_ud2(rs : RefRegs, pc : Nat, fl : RefFlags, m : RefMem, hca : ref_code_at(m, pc, x86_o0_enc_ud2())) : ref_x86_step(ref_mk(rs, pc, fl, m)) == RefX86 { regs := rs, rip := pc, flags := fl, mem := m, status := RefStatus.RRunning }",
+                  "o0_goal_l1_ud2_status")),
+    # 7. Injected sorry theorem
+    ("o0_inject_sorry", be_src, sorry_o0),
+]
+
+# Bound concurrency by available memory to avoid OOM when checking full 11k-line file.
+avail_gb = 16
+try:
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for ln in f:
+            if ln.startswith("MemAvailable:"):
+                avail_gb = int(ln.split()[1]) // (1024 * 1024)
+                break
+except OSError:
+    pass
+workers = 2 if avail_gb >= 64 else 1
+if os.environ.get("PROOFS_TAMPER_JOBS"):
+    workers = max(1, int(os.environ["PROOFS_TAMPER_JOBS"]))
+
+failures = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    for label, rc, msg in ex.map(run_case, cases):
+        if rc not in (7, 8):
+            failures.append(f"{label}: {msg}")
+        else:
+            print(f"    rejected {label} (rc={rc}): {msg[:110]}")
+
+if failures:
+    raise SystemExit("FAIL: x86_o0_refinement tamper failure(s):\n" + "\n".join(failures))
+print(f"  PASS: {len(cases)}/{len(cases)} x86_o0_refinement negative tamper checks rejected by lemmyc2 --verify-evidence")
 PY
 
 echo "ALL_PROOF_CHECKS_PASSED"
