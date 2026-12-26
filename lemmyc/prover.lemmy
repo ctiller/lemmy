@@ -177,6 +177,8 @@ type PrvEnv {
   ptr_width          : Nat
   nest_sat           : Map[String, String]
   nest_groups        : Map[String, List[String]]
+  bare_ctors         : Map[String, String]
+  nat_vars           : Set[String]
 }
 
 def prv_type_key_field_tys(env : PrvEnv, key : String) → List[AstTerm] {
@@ -557,8 +559,8 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
           structs = Map.insert(structs, pname, PrvStructInfo { name := pname, packed := false, fields := fs })
         }
       }
-      AstDecl.ExternDecl(_, abi, sym, _, _, _) ⇒ {
-        if ¬prv_is_builtin_host_abi(abi) {
+      AstDecl.ExternDecl(is_c, abi, sym, _, _, _) ⇒ {
+        if is_c ∨ ¬prv_is_builtin_host_abi(abi) {
           uext = Set.insert(uext, sym)
         }
       }
@@ -583,7 +585,9 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
     unverified_externs := uext,
     ptr_width          := chk.ptr_width,
     nest_sat           := Map.empty[String, String],
-    nest_groups        := Map.empty[String, List[String]]
+    nest_groups        := Map.empty[String, List[String]],
+    bare_ctors         := prv_bare_ctor_map(chk.decls),
+    nat_vars           := Set.empty[String]
   }, tkeys)
 }
 
@@ -1321,12 +1325,263 @@ def prv_term_key_opt(t : AstTerm, fuel : Nat) → Option[String] {
   if trunc then none else some(s)
 }
 
+
+def prv_alpha_is_binder(nm : String) → Bool {
+  if nm == "" ∨ nm == "_" ∨ prv_str_contains(nm, ".") { return false }
+  if nm == "none" ∨ nm == "zero" ∨ nm == "true" ∨ nm == "false" ∨ nm == "nil" ∨ nm == "unit" ∨
+     nm == "some" ∨ nm == "Ok" ∨ nm == "Err" ∨ nm == "succ" ∨ nm == "cons" { return false }
+  let bs = String.toBytes(nm)
+  if bs.length == 0 { return false }
+  ¬(bs[0] ≥ 65 ∧ bs[0] ≤ 90)
+}
+
+def prv_pat_alpha_norm(p : AstPat, ren : Map[String, String], lvl : Nat, fuel : Nat) → (AstPat × Map[String, String] × Nat)
+  decreases fuel
+{
+  if fuel == 0 { return (p, ren, lvl) }
+  let f1 = fuel - 1
+  match p {
+    AstPat.SsaName(nm, sp) ⇒ {
+      if nm == "_" { return (p, ren, lvl) }
+      let anm = "#α" ++ ast_nat_to_string(lvl)
+      (AstPat.SsaName(anm, sp), Map.insert(ren, nm, anm), lvl + 1)
+    }
+    AstPat.Ctor(nm, pargs, hp, sp) ⇒ {
+      if pargs.length == 0 ∧ ¬hp {
+        if prv_alpha_is_binder(nm) {
+          let anm = "#α" ++ ast_nat_to_string(lvl)
+          return (AstPat.Ctor(anm, [], false, sp), Map.insert(ren, nm, anm), lvl + 1)
+        }
+        return (p, ren, lvl)
+      }
+      var nps : List[AstPat] = []
+      var cr = ren
+      var cl = lvl
+      for q in pargs {
+        let (q1, r1, l1) = prv_pat_alpha_norm(q, cr, cl, f1)
+        nps = nps ++ [q1]
+        cr = r1
+        cl = l1
+      }
+      (AstPat.Ctor(nm, nps, hp, sp), cr, cl)
+    }
+    AstPat.Tuple(ps, sp) ⇒ {
+      var nps : List[AstPat] = []
+      var cr = ren
+      var cl = lvl
+      for q in ps {
+        let (q1, r1, l1) = prv_pat_alpha_norm(q, cr, cl, f1)
+        nps = nps ++ [q1]
+        cr = r1
+        cl = l1
+      }
+      (AstPat.Tuple(nps, sp), cr, cl)
+    }
+    AstPat.ListLit(ps, sp) ⇒ {
+      var nps : List[AstPat] = []
+      var cr = ren
+      var cl = lvl
+      for q in ps {
+        let (q1, r1, l1) = prv_pat_alpha_norm(q, cr, cl, f1)
+        nps = nps ++ [q1]
+        cr = r1
+        cl = l1
+      }
+      (AstPat.ListLit(nps, sp), cr, cl)
+    }
+    AstPat.Cons(h, t, sp) ⇒ {
+      let (h1, r1, l1) = prv_pat_alpha_norm(h, ren, lvl, f1)
+      let (t1, r2, l2) = prv_pat_alpha_norm(t, r1, l1, f1)
+      (AstPat.Cons(h1, t1, sp), r2, l2)
+    }
+    _ ⇒ (p, ren, lvl)
+  }
+}
+
+def prv_pat_drop_ren(p : AstPat, ren : Map[String, String], fuel : Nat) → Map[String, String]
+  decreases fuel
+{
+  if fuel == 0 { return ren }
+  let f1 = fuel - 1
+  match p {
+    AstPat.SsaName(nm, _) ⇒ Map.remove(ren, nm)
+    AstPat.Ctor(nm, pargs, hp, _) ⇒ {
+      if pargs.length == 0 ∧ ¬hp ∧ ¬prv_str_contains(nm, ".") { return Map.remove(ren, nm) }
+      var cr = ren
+      for q in pargs { cr = prv_pat_drop_ren(q, cr, f1) }
+      cr
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      var cr = ren
+      for q in ps { cr = prv_pat_drop_ren(q, cr, f1) }
+      cr
+    }
+    AstPat.ListLit(ps, _) ⇒ {
+      var cr = ren
+      for q in ps { cr = prv_pat_drop_ren(q, cr, f1) }
+      cr
+    }
+    AstPat.Cons(h, t, _) ⇒ prv_pat_drop_ren(t, prv_pat_drop_ren(h, ren, f1), f1)
+    _ ⇒ ren
+  }
+}
+
+def prv_term_alpha_norm(t : AstTerm, ren : Map[String, String], lvl : Nat, fuel : Nat) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 { return t }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, sp) ⇒
+      match Map.lookup(ren, n) { some(m) ⇒ AstTerm.Ident(m, sp), none ⇒ t }
+    AstTerm.Ssa(n, sp) ⇒
+      match Map.lookup(ren, n) { some(m) ⇒ AstTerm.Ssa(m, sp), none ⇒ t }
+    AstTerm.Unary(op, x, sp) ⇒ AstTerm.Unary(op, prv_term_alpha_norm(x, ren, lvl, f1), sp)
+    AstTerm.Binary(op, a, b, sp) ⇒
+      AstTerm.Binary(op, prv_term_alpha_norm(a, ren, lvl, f1), prv_term_alpha_norm(b, ren, lvl, f1), sp)
+    AstTerm.Ternary(c, a, b, sp) ⇒
+      AstTerm.Ternary(prv_term_alpha_norm(c, ren, lvl, f1), prv_term_alpha_norm(a, ren, lvl, f1), prv_term_alpha_norm(b, ren, lvl, f1), sp)
+    AstTerm.IfExpr(c, a, b, sp) ⇒
+      AstTerm.IfExpr(prv_term_alpha_norm(c, ren, lvl, f1), prv_term_alpha_norm(a, ren, lvl, f1), prv_term_alpha_norm(b, ren, lvl, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒ AstTerm.FieldProj(prv_term_alpha_norm(b, ren, lvl, f1), fld, sp)
+    AstTerm.Call(c, args, sp) ⇒
+      AstTerm.Call(prv_term_alpha_norm(c, ren, lvl, f1),
+        args.map(fun (a : AstArg) ⇒ AstArg { is_mut := a.is_mut, expr := prv_term_alpha_norm(a.expr, ren, lvl, f1), span := a.span }), sp)
+    AstTerm.Index(b, args, sp) ⇒
+      AstTerm.Index(prv_term_alpha_norm(b, ren, lvl, f1), args.map(fun (x : AstTerm) ⇒ prv_term_alpha_norm(x, ren, lvl, f1)), sp)
+    AstTerm.Jux(a, b, sp) ⇒
+      AstTerm.Jux(prv_term_alpha_norm(a, ren, lvl, f1), prv_term_alpha_norm(b, ren, lvl, f1), sp)
+    AstTerm.PureRes(p, sp) ⇒ AstTerm.PureRes(prv_term_alpha_norm(p, ren, lvl, f1), sp)
+    AstTerm.PointsTo(k, p, frs, ty, v, sl, sp) ⇒
+      AstTerm.PointsTo(k, prv_term_alpha_norm(p, ren, lvl, f1),
+        frs.map(fun (x : AstTerm) ⇒ prv_term_alpha_norm(x, ren, lvl, f1)),
+        prv_term_alpha_norm(ty, ren, lvl, f1), prv_term_alpha_norm(v, ren, lvl, f1), sl, sp)
+    AstTerm.AtView(v, r, sp) ⇒
+      AstTerm.AtView(prv_term_alpha_norm(v, ren, lvl, f1), prv_term_alpha_norm(r, ren, lvl, f1), sp)
+    AstTerm.Tuple(es, sp) ⇒ AstTerm.Tuple(es.map(fun (x : AstTerm) ⇒ prv_term_alpha_norm(x, ren, lvl, f1)), sp)
+    AstTerm.ListLit(es, sp) ⇒ AstTerm.ListLit(es.map(fun (x : AstTerm) ⇒ prv_term_alpha_norm(x, ren, lvl, f1)), sp)
+    AstTerm.VecLit(es, sp) ⇒ AstTerm.VecLit(es.map(fun (x : AstTerm) ⇒ prv_term_alpha_norm(x, ren, lvl, f1)), sp)
+    AstTerm.AlignWrap(x, al, sp) ⇒ AstTerm.AlignWrap(prv_term_alpha_norm(x, ren, lvl, f1), al, sp)
+    AstTerm.HashPin(x, h, sp) ⇒ AstTerm.HashPin(prv_term_alpha_norm(x, ren, lvl, f1), h, sp)
+    AstTerm.Record(p, fs, sp) ⇒
+      AstTerm.Record(p, fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_term_alpha_norm(ft.2, ren, lvl, f1))), sp)
+    AstTerm.RecordUpdate(b, fs, sp) ⇒
+      AstTerm.RecordUpdate(prv_term_alpha_norm(b, ren, lvl, f1),
+        fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_term_alpha_norm(ft.2, ren, lvl, f1))), sp)
+    AstTerm.LetExpr(pat, ty_opt, vt, body, sp) ⇒ {
+      let vt1 = prv_term_alpha_norm(vt, ren, lvl, f1)
+      let ty1 = match ty_opt { some(ty) ⇒ some(prv_term_alpha_norm(ty, ren, lvl, f1)), none ⇒ none }
+      let (pat1, ren1, lvl1) = prv_pat_alpha_norm(pat, ren, lvl, 64)
+      AstTerm.LetExpr(pat1, ty1, vt1, prv_term_alpha_norm(body, ren1, lvl1, f1), sp)
+    }
+    AstTerm.FunExpr(fps, body, sp) ⇒ {
+      var cr = ren
+      var cl = lvl
+      var nfps : List[(String × Option[AstTerm])] = []
+      for fp in fps {
+        let to1 = match fp.2 { some(ty) ⇒ some(prv_term_alpha_norm(ty, ren, lvl, f1)), none ⇒ none }
+        if fp.1 == "_" {
+          nfps = nfps ++ [(fp.1, to1)]
+        } else {
+          let anm = "#α" ++ ast_nat_to_string(cl)
+          cr = Map.insert(cr, fp.1, anm)
+          cl = cl + 1
+          nfps = nfps ++ [(anm, to1)]
+        }
+      }
+      AstTerm.FunExpr(nfps, prv_term_alpha_norm(body, cr, cl, f1), sp)
+    }
+    AstTerm.Quant(is_fa, bs, body, sp) ⇒ {
+      var cr = ren
+      var cl = lvl
+      var nbs : List[AstQuantBinder] = []
+      for b in bs {
+        match b {
+          AstQuantBinder.Typed(nm, to, bsp) ⇒ {
+            let to1 = match to { some(ty) ⇒ some(prv_term_alpha_norm(ty, cr, cl, f1)), none ⇒ none }
+            if nm == "_" {
+              nbs = nbs ++ [AstQuantBinder.Typed(nm, to1, bsp)]
+            } else {
+              let anm = "#α" ++ ast_nat_to_string(cl)
+              cr = Map.insert(cr, nm, anm)
+              cl = cl + 1
+              nbs = nbs ++ [AstQuantBinder.Typed(anm, to1, bsp)]
+            }
+          }
+          AstQuantBinder.Group(ps, bsp) ⇒ {
+            var nps : List[AstParam] = []
+            for p in ps {
+              let ty1 = prv_term_alpha_norm(p.ty, cr, cl, f1)
+              if p.name == "_" {
+                nps = nps ++ [{ p with ty := ty1 }]
+              } else {
+                let anm = "#α" ++ ast_nat_to_string(cl)
+                cr = Map.insert(cr, p.name, anm)
+                cl = cl + 1
+                nps = nps ++ [{ p with name := anm, ty := ty1 }]
+              }
+            }
+            nbs = nbs ++ [AstQuantBinder.Group(nps, bsp)]
+          }
+          AstQuantBinder.Mem(pat, dom, bsp) ⇒ {
+            let dom1 = prv_term_alpha_norm(dom, cr, cl, f1)
+            let (pat1, r1, l1) = prv_pat_alpha_norm(pat, cr, cl, 64)
+            cr = r1
+            cl = l1
+            nbs = nbs ++ [AstQuantBinder.Mem(pat1, dom1, bsp)]
+          }
+        }
+      }
+      AstTerm.Quant(is_fa, nbs, prv_term_alpha_norm(body, cr, cl, f1), sp)
+    }
+    AstTerm.MatchExpr(sc, arms, sp) ⇒ {
+      let sc1 = prv_term_alpha_norm(sc, ren, lvl, f1)
+      var narms : List[AstMatchArm] = []
+      for a in arms {
+        let bt_opt = match a.body_term {
+          some(bt) ⇒ some(bt)
+          none ⇒ match a.body_stmts { some(ss) ⇒ prv_extract_def_expr(ss), none ⇒ none }
+        }
+        if a.pats.length == 1 {
+          let (p1, ar, al) = prv_pat_alpha_norm(a.pats[0], ren, lvl, 64)
+          let nbt = match bt_opt { some(bt) ⇒ some(prv_term_alpha_norm(bt, ar, al, f1)), none ⇒ none }
+          narms = narms ++ [AstMatchArm {
+            pats := [p1], body_stmts := match nbt { some(_) ⇒ none, none ⇒ a.body_stmts }, body_term := nbt, span := a.span
+          }]
+        } else {
+          var ar = ren
+          for pt in a.pats { ar = prv_pat_drop_ren(pt, ar, 64) }
+          let nbt = match bt_opt { some(bt) ⇒ some(prv_term_alpha_norm(bt, ar, lvl, f1)), none ⇒ none }
+          narms = narms ++ [AstMatchArm {
+            pats := a.pats, body_stmts := match nbt { some(_) ⇒ none, none ⇒ a.body_stmts }, body_term := nbt, span := a.span
+          }]
+        }
+      }
+      AstTerm.MatchExpr(sc1, narms, sp)
+    }
+    _ ⇒ t
+  }
+}
+
 def prv_term_eq(a : AstTerm, b : AstTerm) → Bool {
   match prv_term_key_opt(a, 512) {
     none ⇒ false
     some(ka) ⇒ match prv_term_key_opt(b, 512) {
       none ⇒ false
-      some(kb) ⇒ ka == kb
+      some(kb) ⇒ {
+        if ka == kb { return true }
+        if prv_str_contains(ka, "match ") ∨ prv_str_contains(ka, "fun(") ∨ prv_str_contains(ka, "let ") ∨
+           prv_str_contains(ka, "∀") ∨ prv_str_contains(ka, "∃") {
+          let na = prv_term_alpha_norm(a, Map.empty[String, String], 0, 512)
+          let nb = prv_term_alpha_norm(b, Map.empty[String, String], 0, 512)
+          match (prv_term_key_opt(na, 512), prv_term_key_opt(nb, 512)) {
+            (some(ka2), some(kb2)) ⇒ ka2 == kb2
+            _ ⇒ false
+          }
+        } else {
+          false
+        }
+      }
     }
   }
 }
@@ -1369,7 +1624,244 @@ def prv_term_fits_depth(t : AstTerm, fuel : Nat) → Bool
   }
 }
 
-def prv_subst_term(t : AstTerm, subs : Map[String, AstTerm], fuel : Nat) → AstTerm
+; Distinct identifier names occurring in `t` (free or bound, including pattern
+; and binder names), as a set plus a list in first-occurrence order;
+; "#overflow" is added when the traversal runs out of fuel.
+def prv_term_idents_acc(t : AstTerm, acc : (Set[String] × List[String]), fuel : Nat) → (Set[String] × List[String])
+  decreases fuel
+{
+  if fuel == 0 { return prv_idents_add(acc, "#overflow") }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _) ⇒ prv_idents_add(acc, n)
+    AstTerm.Ssa(n, _) ⇒ prv_idents_add(acc, n)
+    AstTerm.Unary(_, x, _) ⇒ prv_term_idents_acc(x, acc, f1)
+    AstTerm.Binary(_, a, b, _) ⇒ prv_term_idents_acc(b, prv_term_idents_acc(a, acc, f1), f1)
+    AstTerm.Ternary(c, a, b, _) ⇒ prv_term_idents_acc(b, prv_term_idents_acc(a, prv_term_idents_acc(c, acc, f1), f1), f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒ prv_term_idents_acc(b, prv_term_idents_acc(a, prv_term_idents_acc(c, acc, f1), f1), f1)
+    AstTerm.FieldProj(b, _, _) ⇒ prv_term_idents_acc(b, acc, f1)
+    AstTerm.Call(c, args, _) ⇒ {
+      var cur = prv_term_idents_acc(c, acc, f1)
+      for a in args { cur = prv_term_idents_acc(a.expr, cur, f1) }
+      cur
+    }
+    AstTerm.Index(b, args, _) ⇒ {
+      var cur = prv_term_idents_acc(b, acc, f1)
+      for a in args { cur = prv_term_idents_acc(a, cur, f1) }
+      cur
+    }
+    AstTerm.Jux(a, b, _) ⇒ prv_term_idents_acc(b, prv_term_idents_acc(a, acc, f1), f1)
+    AstTerm.PureRes(p, _) ⇒ prv_term_idents_acc(p, acc, f1)
+    AstTerm.PointsTo(_, p, frs, ty, v, _, _) ⇒ {
+      var cur = prv_term_idents_acc(p, acc, f1)
+      for x in frs { cur = prv_term_idents_acc(x, cur, f1) }
+      prv_term_idents_acc(v, prv_term_idents_acc(ty, cur, f1), f1)
+    }
+    AstTerm.AtView(v, r, _) ⇒ prv_term_idents_acc(r, prv_term_idents_acc(v, acc, f1), f1)
+    AstTerm.Tuple(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = prv_term_idents_acc(x, cur, f1) }
+      cur
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = prv_term_idents_acc(x, cur, f1) }
+      cur
+    }
+    AstTerm.VecLit(es, _) ⇒ {
+      var cur = acc
+      for x in es { cur = prv_term_idents_acc(x, cur, f1) }
+      cur
+    }
+    AstTerm.Record(_, fs, _) ⇒ {
+      var cur = acc
+      for ft in fs { cur = prv_term_idents_acc(ft.2, cur, f1) }
+      cur
+    }
+    AstTerm.RecordUpdate(b, fs, _) ⇒ {
+      var cur = prv_term_idents_acc(b, acc, f1)
+      for ft in fs { cur = prv_term_idents_acc(ft.2, cur, f1) }
+      cur
+    }
+    AstTerm.AlignWrap(x, _, _) ⇒ prv_term_idents_acc(x, acc, f1)
+    AstTerm.HashPin(x, _, _) ⇒ prv_term_idents_acc(x, acc, f1)
+    AstTerm.LetExpr(pat, _, vt, body, _) ⇒
+      prv_idents_add_pat(prv_term_idents_acc(body, prv_term_idents_acc(vt, acc, f1), f1), pat)
+    AstTerm.FunExpr(fps, body, _) ⇒ {
+      var cur = prv_term_idents_acc(body, acc, f1)
+      for fp in fps { cur = prv_idents_add(cur, fp.1) }
+      cur
+    }
+    AstTerm.Quant(_, bs, body, _) ⇒ {
+      var cur = prv_term_idents_acc(body, acc, f1)
+      for b in bs {
+        match b {
+          AstQuantBinder.Typed(nm, _, _) ⇒ { cur = prv_idents_add(cur, nm) }
+          AstQuantBinder.Group(ps, _) ⇒ { for p in ps { cur = prv_idents_add(cur, p.name) } }
+          AstQuantBinder.Mem(pat, dom, _) ⇒ { cur = prv_idents_add_pat(prv_term_idents_acc(dom, cur, f1), pat) }
+        }
+      }
+      cur
+    }
+    AstTerm.MatchExpr(sc, arms, _) ⇒ {
+      var cur = prv_term_idents_acc(sc, acc, f1)
+      for a in arms {
+        for pt in a.pats { cur = prv_idents_add_pat(cur, pt) }
+        match a.body_term {
+          some(bt) ⇒ { cur = prv_term_idents_acc(bt, cur, f1) }
+          none ⇒ {
+            match a.body_stmts {
+              some(ss) ⇒ {
+                match prv_extract_def_expr(ss) {
+                  some(bt) ⇒ { cur = prv_term_idents_acc(bt, cur, f1) }
+                  none ⇒ ()
+                }
+              }
+              none ⇒ ()
+            }
+          }
+        }
+      }
+      cur
+    }
+    _ ⇒ acc
+  }
+}
+
+def prv_idents_add(acc : (Set[String] × List[String]), n : String) → (Set[String] × List[String]) {
+  if n ∈ acc.1 { return acc }
+  (Set.insert(acc.1, n), acc.2 ++ [n])
+}
+
+def prv_idents_add_pat(acc : (Set[String] × List[String]), p : AstPat) → (Set[String] × List[String]) {
+  match prv_pat_bound_vars_acc(p, [], 128) {
+    some(vs) ⇒ {
+      var cur = acc
+      for v in vs { cur = prv_idents_add(cur, v) }
+      cur
+    }
+    none ⇒ prv_idents_add(acc, "#overflow")
+  }
+}
+
+; A fresh variant of `b` that occurs nowhere in `taken`.
+def prv_fresh_name(b : String, taken : Set[String], fuel : Nat) → String {
+  var cand = b ++ "#" ++ ast_nat_to_string(fuel)
+  for i in 0 .. 64 {
+    if cand ∈ taken { cand = cand ++ "'" }
+  }
+  cand
+}
+
+def prv_pat_rename_binder(p : AstPat, from : String, to : String, fuel : Nat) → AstPat
+  decreases fuel
+{
+  if fuel == 0 { return p }
+  let f1 = fuel - 1
+  match p {
+    AstPat.SsaName(nm, sp) ⇒ if nm == from then AstPat.SsaName(to, sp) else p
+    AstPat.Ctor(nm, pargs, hp, sp) ⇒ {
+      if pargs.length == 0 ∧ ¬hp ∧ ¬prv_str_contains(nm, ".") {
+        if nm == from { return AstPat.Ctor(to, [], false, sp) }
+        return p
+      }
+      AstPat.Ctor(nm, pargs.map(fun (q : AstPat) ⇒ prv_pat_rename_binder(q, from, to, f1)), hp, sp)
+    }
+    AstPat.Tuple(es, sp) ⇒ AstPat.Tuple(es.map(fun (q : AstPat) ⇒ prv_pat_rename_binder(q, from, to, f1)), sp)
+    AstPat.ListLit(es, sp) ⇒ AstPat.ListLit(es.map(fun (q : AstPat) ⇒ prv_pat_rename_binder(q, from, to, f1)), sp)
+    AstPat.Cons(h, t, sp) ⇒ AstPat.Cons(prv_pat_rename_binder(h, from, to, f1), prv_pat_rename_binder(t, from, to, f1), sp)
+    _ ⇒ p
+  }
+}
+
+; Bare pattern names the prover never treats as binders (constructors or
+; rejected): nothing is bound, so nothing needs renaming.
+def prv_subst_never_binder(nm : String) → Bool {
+  nm == "none" ∨ nm == "zero" ∨ nm == "true" ∨ nm == "false" ∨ nm == "nil" ∨ nm == "unit" ∨
+  nm == "some" ∨ nm == "Ok" ∨ nm == "Err" ∨ nm == "succ" ∨ nm == "cons" ∨ nm == "_"
+}
+
+; True when renaming binder `b` is needed: some substituted name occurring in
+; `scope` has a value that mentions `b`.
+def prv_subst_captures(scope : List[AstTerm], subs : Map[String, AstTerm], b : String) → Bool {
+  var ids = (Set.empty[String], [])
+  for st in scope { ids = prv_term_idents_acc(st, ids, 2048) }
+  if "#overflow" ∈ ids.1 { return true }
+  for n in ids.2 {
+    if n ≠ b {
+      match Map.lookup(subs, n) {
+        some(v) ⇒ {
+          let vids = prv_term_idents_acc(v, (Set.empty[String], []), 2048)
+          if b ∈ vids.1 ∨ "#overflow" ∈ vids.1 { return true }
+        }
+        none ⇒ ()
+      }
+    }
+  }
+  false
+}
+
+; Rename the binders of `pat` that occur in a substituted value. Returns the
+; renamed pattern, the extended substitution, and false when a match-pattern
+; name could be a constructor (upper-case initial), where renaming is unsafe.
+def prv_subst_rename_pat(pat : AstPat, subs : Map[String, AstTerm], dng : Set[String], taken : Set[String], match_pat : Bool, scope : List[AstTerm], fuel : Nat) → (AstPat × Map[String, AstTerm] × Bool) {
+  let all_dng = "#overflow" ∈ dng
+  match prv_pat_bound_vars_acc(pat, [], 128) {
+    none ⇒ (pat, subs, false)
+    some(bvs) ⇒ {
+      var p = pat
+      var s = subs
+      for b in bvs {
+        if (b ∈ dng ∨ all_dng) ∧ ¬(match_pat ∧ prv_subst_never_binder(b)) ∧ prv_subst_captures(scope, subs, b) {
+          let bs = String.toBytes(b)
+          if match_pat ∧ bs.length > 0 ∧ bs[0] ≥ 65 ∧ bs[0] ≤ 90 { return (pat, subs, false) }
+          let nb = prv_fresh_name(b, taken, fuel)
+          p = prv_pat_rename_binder(p, b, nb, 128)
+          s = Map.insert(s, b, AstTerm.Ident(nb, ast_pat_span(pat)))
+        }
+      }
+      (p, s, true)
+    }
+  }
+}
+
+; Opaque stand-in for `t[subs]` when capture cannot be avoided: an
+; uninterpreted application to the code and the inserted values.
+def prv_subst_opaque(t : AstTerm, subs : Map[String, AstTerm], fuel : Nat) → AstTerm {
+  let sp = ast_term_span(t)
+  let ids = prv_term_idents_acc(t, (Set.empty[String], []), fuel + 8)
+  var args : List[AstArg] = [AstArg { is_mut := false, expr := t, span := sp }]
+  for n in ids.2 {
+    match Map.lookup(subs, n) {
+      some(v) ⇒ { args = args ++ [AstArg { is_mut := false, expr := v, span := sp }] }
+      none ⇒ ()
+    }
+  }
+  AstTerm.Call(AstTerm.Ident("_pm#capture", sp), args, sp)
+}
+
+; Capture-avoiding substitution of `subs` into `t`.
+def prv_subst_term(t : AstTerm, subs : Map[String, AstTerm], fuel : Nat) → AstTerm {
+  if subs == Map.empty[String, AstTerm] { return t }
+  let ids = prv_term_idents_acc(t, (Set.empty[String], []), fuel + 8)
+  var dng = Set.empty[String]
+  var taken = ids.1
+  for n in ids.2 {
+    match Map.lookup(subs, n) {
+      some(v) ⇒ {
+        let vids = prv_term_idents_acc(v, (Set.empty[String], []), 2048)
+        for x in vids.2 {
+          dng = Set.insert(dng, x)
+          taken = Set.insert(taken, x)
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  prv_subst_term_d(t, subs, dng, taken, fuel)
+}
+
+def prv_subst_term_d(t : AstTerm, subs : Map[String, AstTerm], dng : Set[String], taken : Set[String], fuel : Nat) → AstTerm
   decreases fuel
 {
   if fuel == 0 {
@@ -1381,74 +1873,142 @@ def prv_subst_term(t : AstTerm, subs : Map[String, AstTerm], fuel : Nat) → Ast
       match Map.lookup(subs, n) { some(v) ⇒ v, none ⇒ t }
     AstTerm.Ssa(n, _) ⇒
       match Map.lookup(subs, n) { some(v) ⇒ v, none ⇒ t }
-    AstTerm.Unary(op, x, sp) ⇒ AstTerm.Unary(op, prv_subst_term(x, subs, f1), sp)
-    AstTerm.Binary(op, a, b, sp) ⇒ AstTerm.Binary(op, prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
-    AstTerm.Ternary(c, a, b, sp) ⇒ AstTerm.Ternary(prv_subst_term(c, subs, f1), prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
-    AstTerm.IfExpr(c, a, b, sp) ⇒ AstTerm.IfExpr(prv_subst_term(c, subs, f1), prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
-    AstTerm.FieldProj(b, fld, sp) ⇒ AstTerm.FieldProj(prv_subst_term(b, subs, f1), fld, sp)
+    AstTerm.Unary(op, x, sp) ⇒ AstTerm.Unary(op, prv_subst_term_d(x, subs, dng, taken, f1), sp)
+    AstTerm.Binary(op, a, b, sp) ⇒ AstTerm.Binary(op, prv_subst_term_d(a, subs, dng, taken, f1), prv_subst_term_d(b, subs, dng, taken, f1), sp)
+    AstTerm.Ternary(c, a, b, sp) ⇒ AstTerm.Ternary(prv_subst_term_d(c, subs, dng, taken, f1), prv_subst_term_d(a, subs, dng, taken, f1), prv_subst_term_d(b, subs, dng, taken, f1), sp)
+    AstTerm.IfExpr(c, a, b, sp) ⇒ AstTerm.IfExpr(prv_subst_term_d(c, subs, dng, taken, f1), prv_subst_term_d(a, subs, dng, taken, f1), prv_subst_term_d(b, subs, dng, taken, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒ AstTerm.FieldProj(prv_subst_term_d(b, subs, dng, taken, f1), fld, sp)
     AstTerm.Call(c, args, sp) ⇒
-      AstTerm.Call(prv_subst_term(c, subs, f1),
-        args.map(fun (a : AstArg) ⇒ AstArg { is_mut := a.is_mut, expr := prv_subst_term(a.expr, subs, f1), span := a.span }), sp)
+      AstTerm.Call(prv_subst_term_d(c, subs, dng, taken, f1),
+        args.map(fun (a : AstArg) ⇒ AstArg { is_mut := a.is_mut, expr := prv_subst_term_d(a.expr, subs, dng, taken, f1), span := a.span }), sp)
     AstTerm.Index(b, args, sp) ⇒
-      AstTerm.Index(prv_subst_term(b, subs, f1), args.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)), sp)
-    AstTerm.Jux(a, b, sp) ⇒ AstTerm.Jux(prv_subst_term(a, subs, f1), prv_subst_term(b, subs, f1), sp)
-    AstTerm.PureRes(p, sp) ⇒ AstTerm.PureRes(prv_subst_term(p, subs, f1), sp)
+      AstTerm.Index(prv_subst_term_d(b, subs, dng, taken, f1), args.map(fun (x : AstTerm) ⇒ prv_subst_term_d(x, subs, dng, taken, f1)), sp)
+    AstTerm.Jux(a, b, sp) ⇒ AstTerm.Jux(prv_subst_term_d(a, subs, dng, taken, f1), prv_subst_term_d(b, subs, dng, taken, f1), sp)
+    AstTerm.PureRes(p, sp) ⇒ AstTerm.PureRes(prv_subst_term_d(p, subs, dng, taken, f1), sp)
     AstTerm.PointsTo(k, p, frs, ty, v, sl, sp) ⇒
-      AstTerm.PointsTo(k, prv_subst_term(p, subs, f1),
-        frs.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)),
-        prv_subst_term(ty, subs, f1), prv_subst_term(v, subs, f1), sl, sp)
-    AstTerm.AtView(v, r, sp) ⇒ AstTerm.AtView(prv_subst_term(v, subs, f1), prv_subst_term(r, subs, f1), sp)
-    AstTerm.Tuple(es, sp) ⇒ AstTerm.Tuple(es.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)), sp)
-    AstTerm.ListLit(es, sp) ⇒ AstTerm.ListLit(es.map(fun (x : AstTerm) ⇒ prv_subst_term(x, subs, f1)), sp)
+      AstTerm.PointsTo(k, prv_subst_term_d(p, subs, dng, taken, f1),
+        frs.map(fun (x : AstTerm) ⇒ prv_subst_term_d(x, subs, dng, taken, f1)),
+        prv_subst_term_d(ty, subs, dng, taken, f1), prv_subst_term_d(v, subs, dng, taken, f1), sl, sp)
+    AstTerm.AtView(v, r, sp) ⇒ AstTerm.AtView(prv_subst_term_d(v, subs, dng, taken, f1), prv_subst_term_d(r, subs, dng, taken, f1), sp)
+    AstTerm.Tuple(es, sp) ⇒ AstTerm.Tuple(es.map(fun (x : AstTerm) ⇒ prv_subst_term_d(x, subs, dng, taken, f1)), sp)
+    AstTerm.ListLit(es, sp) ⇒ AstTerm.ListLit(es.map(fun (x : AstTerm) ⇒ prv_subst_term_d(x, subs, dng, taken, f1)), sp)
+    AstTerm.VecLit(es, sp) ⇒ AstTerm.VecLit(es.map(fun (x : AstTerm) ⇒ prv_subst_term_d(x, subs, dng, taken, f1)), sp)
+    AstTerm.AlignWrap(x, al, sp) ⇒ AstTerm.AlignWrap(prv_subst_term_d(x, subs, dng, taken, f1), al, sp)
+    AstTerm.HashPin(x, h, sp) ⇒ AstTerm.HashPin(prv_subst_term_d(x, subs, dng, taken, f1), h, sp)
     AstTerm.Record(p, fs, sp) ⇒
-      AstTerm.Record(p, fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_subst_term(ft.2, subs, f1))), sp)
+      AstTerm.Record(p, fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_subst_term_d(ft.2, subs, dng, taken, f1))), sp)
     AstTerm.RecordUpdate(b, fs, sp) ⇒
-      AstTerm.RecordUpdate(prv_subst_term(b, subs, f1),
-        fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_subst_term(ft.2, subs, f1))), sp)
+      AstTerm.RecordUpdate(prv_subst_term_d(b, subs, dng, taken, f1),
+        fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_subst_term_d(ft.2, subs, dng, taken, f1))), sp)
     AstTerm.LetExpr(pat, ty_opt, vt, body, sp) ⇒ {
-      let vt1 = prv_subst_term(vt, subs, f1)
-      let bsub = prv_pat_remove_subs(pat, subs, 128)
-      AstTerm.LetExpr(pat, ty_opt, vt1, prv_subst_term(body, bsub, f1), sp)
+      let vt1 = prv_subst_term_d(vt, subs, dng, taken, f1)
+      let bsub0 = prv_pat_remove_subs(pat, subs, 128)
+      if bsub0 == Map.empty[String, AstTerm] { return AstTerm.LetExpr(pat, ty_opt, vt1, body, sp) }
+      let (pat1, bsub, ok) = prv_subst_rename_pat(pat, bsub0, dng, taken, false, [body], fuel)
+      if ¬ok { return prv_subst_opaque(t, subs, fuel) }
+      AstTerm.LetExpr(pat1, ty_opt, vt1, prv_subst_term_d(body, bsub, dng, taken, f1), sp)
     }
     AstTerm.FunExpr(fps, body, sp) ⇒ {
       var fsub = subs
       for fp in fps { fsub = Map.remove(fsub, fp.1) }
-      AstTerm.FunExpr(fps, prv_subst_term(body, fsub, f1), sp)
-    }
-    AstTerm.Quant(is_fa, bs, body, sp) ⇒ {
-      var safe_subs = subs
-      for b in bs {
-        match b {
-          AstQuantBinder.Typed(nm, _, _) ⇒ { safe_subs = Map.remove(safe_subs, nm) }
-          AstQuantBinder.Group(ps, _) ⇒ {
-            for p in ps { safe_subs = Map.remove(safe_subs, p.name) }
-          }
-          _ ⇒ { }
+      if fsub == Map.empty[String, AstTerm] { return t }
+      var nfps : List[(String × Option[AstTerm])] = []
+      for fp in fps {
+        if (fp.1 ∈ dng ∨ "#overflow" ∈ dng) ∧ prv_subst_captures([body], fsub, fp.1) {
+          let nb = prv_fresh_name(fp.1, taken, fuel)
+          fsub = Map.insert(fsub, fp.1, AstTerm.Ident(nb, sp))
+          nfps = nfps ++ [(nb, fp.2)]
+        } else {
+          nfps = nfps ++ [fp]
         }
       }
-      AstTerm.Quant(is_fa, bs, prv_subst_term(body, safe_subs, f1), sp)
+      AstTerm.FunExpr(nfps, prv_subst_term_d(body, fsub, dng, taken, f1), sp)
+    }
+    AstTerm.Quant(is_fa, bs, body, sp) ⇒ {
+      var cur = subs
+      var nbs : List[AstQuantBinder] = []
+      for b in bs {
+        match b {
+          AstQuantBinder.Typed(nm, ty_opt, bsp) ⇒ {
+            cur = Map.remove(cur, nm)
+            if (nm ∈ dng ∨ "#overflow" ∈ dng) ∧ cur ≠ Map.empty[String, AstTerm] ∧ prv_subst_captures([t], cur, nm) {
+              let nb = prv_fresh_name(nm, taken, fuel)
+              cur = Map.insert(cur, nm, AstTerm.Ident(nb, bsp))
+              nbs = nbs ++ [AstQuantBinder.Typed(nb, ty_opt, bsp)]
+            } else {
+              nbs = nbs ++ [b]
+            }
+          }
+          AstQuantBinder.Group(ps, bsp) ⇒ {
+            for p in ps { cur = Map.remove(cur, p.name) }
+            var nps : List[AstParam] = []
+            for p in ps {
+              if (p.name ∈ dng ∨ "#overflow" ∈ dng) ∧ cur ≠ Map.empty[String, AstTerm] ∧ prv_subst_captures([t], cur, p.name) {
+                let nb = prv_fresh_name(p.name, taken, fuel)
+                cur = Map.insert(cur, p.name, AstTerm.Ident(nb, bsp))
+                nps = nps ++ [{ p with name := nb }]
+              } else {
+                nps = nps ++ [p]
+              }
+            }
+            nbs = nbs ++ [AstQuantBinder.Group(nps, bsp)]
+          }
+          AstQuantBinder.Mem(pat, dom, bsp) ⇒ {
+            let dom1 = prv_subst_term_d(dom, cur, dng, taken, f1)
+            cur = prv_pat_remove_subs(pat, cur, 128)
+            if cur ≠ Map.empty[String, AstTerm] {
+              let (pat1, cur1, ok) = prv_subst_rename_pat(pat, cur, dng, taken, false, [t], fuel)
+              if ¬ok { return prv_subst_opaque(t, subs, fuel) }
+              cur = cur1
+              nbs = nbs ++ [AstQuantBinder.Mem(pat1, dom1, bsp)]
+            } else {
+              nbs = nbs ++ [AstQuantBinder.Mem(pat, dom1, bsp)]
+            }
+          }
+        }
+      }
+      AstTerm.Quant(is_fa, nbs, prv_subst_term_d(body, cur, dng, taken, f1), sp)
     }
     AstTerm.MatchExpr(sc, arms, sp) ⇒ {
-      let sc1 = prv_subst_term(sc, subs, f1)
-      let arms1 = arms.map(fun (a : AstMatchArm) ⇒ {
+      let sc1 = prv_subst_term_d(sc, subs, dng, taken, f1)
+      var arms1 : List[AstMatchArm] = []
+      for a in arms {
         var asub = subs
         for pt in a.pats {
           asub = prv_pat_remove_subs(pt, asub, 128)
         }
-        let bt_eff = match a.body_term {
-          some(bt) ⇒ some(prv_subst_term(bt, asub, f1))
+        let a_scope : List[AstTerm] = match a.body_term {
+          some(bt) ⇒ [bt]
           none ⇒ match a.body_stmts {
-            some(ss) ⇒ match prv_extract_def_expr(ss) { some(bt) ⇒ some(prv_subst_term(bt, asub, f1)), none ⇒ none }
+            some(ss) ⇒ match prv_extract_def_expr(ss) { some(bt) ⇒ [bt], none ⇒ [] }
+            none ⇒ []
+          }
+        }
+        var npats : List[AstPat] = []
+        for pt in a.pats {
+          if asub ≠ Map.empty[String, AstTerm] {
+            let (pt1, asub1, ok) = prv_subst_rename_pat(pt, asub, dng, taken, true, a_scope, fuel)
+            if ¬ok { return prv_subst_opaque(t, subs, fuel) }
+            asub = asub1
+            npats = npats ++ [pt1]
+          } else {
+            npats = npats ++ [pt]
+          }
+        }
+        let bt_eff = match a.body_term {
+          some(bt) ⇒ some(prv_subst_term_d(bt, asub, dng, taken, f1))
+          none ⇒ match a.body_stmts {
+            some(ss) ⇒ match prv_extract_def_expr(ss) { some(bt) ⇒ some(prv_subst_term_d(bt, asub, dng, taken, f1)), none ⇒ none }
             none ⇒ none
           }
         }
-        AstMatchArm {
-          pats       := a.pats,
+        arms1 = arms1 ++ [AstMatchArm {
+          pats       := npats,
           body_stmts := match bt_eff { some(_) ⇒ none, none ⇒ a.body_stmts },
           body_term  := bt_eff,
           span       := a.span
-        }
-      })
+        }]
+      }
       AstTerm.MatchExpr(sc1, arms1, sp)
     }
     _ ⇒ t
@@ -2616,7 +3176,10 @@ def prv_simp_term_deps(
             AstTerm.Tuple(es, _) ⇒ {
               if ps.length == es.length {
                 for i in 0 .. ps.length {
-                  match prv_pat_binder_name(ps[i]) { some(nm) ⇒ { subs = Map.insert(subs, nm, es[i]) }, none ⇒ () }
+                  match ps[i] {
+                    AstPat.Wild(_) ⇒ ()
+                    _ ⇒ match prv_pat_binder_name(ps[i]) { some(nm) ⇒ { subs = Map.insert(subs, nm, es[i]) }, none ⇒ { ok_bind = false } }
+                  }
                 }
               } else { ok_bind = false }
             }
@@ -2718,130 +3281,45 @@ def prv_simp_term_deps(
     }
     AstTerm.MatchExpr(scrut, arms, _) ⇒ {
       let (s1, b1, d1) = prv_simp_term_deps(env, unfold, scrut, b0, f1)
-      let sk = prv_term_key(s1, 10)
+      ; Exact first-match semantics: stop (leave the match unreduced) as soon as
+      ; an arm's pattern is unsupported or its outcome is undetermined.
+      var nat_ctx = false
       for arm in arms {
         for pat in arm.pats {
-          let m_opt : Option[Map[String, AstTerm]] = match pat {
-            AstPat.Wild(_) ⇒ some(Map.empty[String, AstTerm])
-            AstPat.BoolLit(bv, _) ⇒
-              match s1 { AstTerm.BoolLit(sv, _) ⇒ if bv == sv then some(Map.empty[String, AstTerm]) else none, _ ⇒ none }
-            AstPat.IntLit(is_neg, raw, _) ⇒
-              match (prv_eval_const_int(s1, 6), ast_parse_nat_raw(raw)) {
-                (some(sv), some(pv)) ⇒
-                  if sv == (if is_neg then 0 - Int.ofNat(pv) else Int.ofNat(pv)) then some(Map.empty[String, AstTerm]) else none
-                _ ⇒ none
-              }
-            AstPat.ListLit([], _) ⇒
-              match s1 { AstTerm.ListLit([], _) ⇒ some(Map.empty[String, AstTerm]), _ ⇒ none }
-            AstPat.Cons(ph, pt, _) ⇒
-              match s1 {
-                AstTerm.Binary("::", sh, st, _) ⇒ {
-                  var m = Map.empty[String, AstTerm]
-                  match prv_pat_binder_name(ph) { some(n) ⇒ { m = Map.insert(m, n, sh) }, none ⇒ () }
-                  match prv_pat_binder_name(pt) { some(n) ⇒ { m = Map.insert(m, n, st) }, none ⇒ () }
-                  some(m)
-                }
-                AstTerm.ListLit(es, _) ⇒
-                  if es.length > 0 then {
-                    var m = Map.empty[String, AstTerm]
-                    match prv_pat_binder_name(ph) { some(n) ⇒ { m = Map.insert(m, n, es[0]) }, none ⇒ () }
-                    match prv_pat_binder_name(pt) { some(n) ⇒ { m = Map.insert(m, n, AstTerm.ListLit(es.slice(1, es.length), sp)) }, none ⇒ () }
-                    some(m)
-                  } else none
-                _ ⇒ none
-              }
-            AstPat.Tuple(ps, _) ⇒
-              match s1 {
-                AstTerm.Tuple(es, _) ⇒
-                  if ps.length == es.length then {
-                    var m = Map.empty[String, AstTerm]
-                    for j in 0 .. ps.length {
-                      match prv_pat_binder_name(ps[j]) { some(n) ⇒ { m = Map.insert(m, n, es[j]) }, none ⇒ () }
-                    }
-                    some(m)
-                  } else none
-                _ ⇒ none
-              }
-            AstPat.Ctor(pnm, pargs, hp, _) ⇒ {
-              if pargs.length == 0 ∧ ¬hp {
-                let s_tail = match s1 {
-                  AstTerm.Path(ps, _) ⇒ if ps.length > 0 then ps[ps.length - 1] else sk
-                  AstTerm.FieldProj(_, cn, _) ⇒ cn
-                  AstTerm.Ident(sn, _) ⇒ sn
-                  _ ⇒ ""
-                }
-                let is_ctor_p = pnm == "none" ∨ pnm == "Option.none" ∨ pnm == "zero" ∨ pnm == "Nat.zero" ∨
-                  pnm == "List.nil" ∨ pnm == "true" ∨ pnm == "false" ∨ prv_str_contains(pnm, ".")
-                if is_ctor_p {
-                  if sk == pnm ∨ (s_tail ≠ "" ∧ (pnm == s_tail ∨ prv_str_ends_with(pnm, "." ++ s_tail))) {
-                    some(Map.empty[String, AstTerm])
-                  } else none
-                } else {
-                  ; Variable-binding pattern (only if not matching a known 0-arg enum variant name)
-                  some(Map.insert(Map.empty[String, AstTerm], pnm, s1))
-                }
-              } else if (pnm == "succ" ∨ pnm == "Nat.succ") ∧ pargs.length == 1 {
-                match prv_eval_const_int(s1, 6) {
-                  some(sv) ⇒
-                    if sv ≥ 1 then {
-                      var m = Map.empty[String, AstTerm]
-                      match prv_pat_binder_name(pargs[0]) { some(n) ⇒ { m = Map.insert(m, n, prv_mk_int_term(sv - 1, sp)) }, none ⇒ () }
-                      some(m)
-                    } else none
-                  none ⇒
-                    match s1 {
-                      AstTerm.Binary("+", kx, AstTerm.IntLit("1", _), _) ⇒ {
-                        var m = Map.empty[String, AstTerm]
-                        match prv_pat_binder_name(pargs[0]) { some(n) ⇒ { m = Map.insert(m, n, kx) }, none ⇒ () }
-                        some(m)
-                      }
-                      AstTerm.Call(sc, sargs, _) ⇒ {
-                        let sck = prv_term_key(sc, 8)
-                        if (sck == "succ" ∨ sck == "Nat.succ") ∧ sargs.length == 1 then {
-                          var m = Map.empty[String, AstTerm]
-                          match prv_pat_binder_name(pargs[0]) { some(n) ⇒ { m = Map.insert(m, n, sargs[0].expr) }, none ⇒ () }
-                          some(m)
-                        } else none
-                      }
-                      _ ⇒ none
-                    }
-                }
-              } else {
-                match s1 {
-                  AstTerm.Call(sc, sargs, _) ⇒ {
-                    let sck = prv_term_key(sc, 8)
-                    if (sck == pnm ∨ prv_str_ends_with(sck, "." ++ pnm) ∨ prv_str_ends_with(pnm, "." ++ sck)) ∧ sargs.length == pargs.length {
-                      var m = Map.empty[String, AstTerm]
-                      for j in 0 .. pargs.length {
-                        match prv_pat_binder_name(pargs[j]) { some(n) ⇒ { m = Map.insert(m, n, sargs[j].expr) }, none ⇒ () }
-                      }
-                      some(m)
-                    } else none
-                  }
-                  _ ⇒ none
-                }
-              }
-            }
-            _ ⇒ none
+          match prv_norm_pat(env, pat, 64) {
+            some(AstPat.Ctor("succ", _, _, _)) ⇒ { nat_ctx = true }
+            some(AstPat.IntLit(false, _, _)) ⇒ ()
+            _ ⇒ ()
           }
-          match m_opt {
-            some(sub) ⇒ {
-              let body_opt = match arm.body_term {
-                some(bt) ⇒ some(bt)
-                none ⇒ match arm.body_stmts { some(ss) ⇒ prv_extract_def_expr(ss), none ⇒ none }
-              }
-              match body_opt {
-                some(ab) ⇒ {
-                  if sub == Map.empty[String, AstTerm] ∨ prv_term_fits_depth(ab, 512) {
-                    let body_t = if sub == Map.empty[String, AstTerm] then ab else prv_subst_term(ab, sub, 512)
-                    let (r, br, dr) = prv_simp_term_deps(env, unfold, body_t, b1, f1)
-                    return (r, br, prv_deps_union(d1, dr))
-                  }
+        }
+      }
+      for arm in arms {
+        for pat in arm.pats {
+          match prv_norm_pat(env, pat, 64) {
+            none ⇒ { return (AstTerm.MatchExpr(s1, arms, sp), b1, d1) }
+            some(np) ⇒ {
+              let (code, bl) = prv_pm3(env, np, s1, nat_ctx, 64)
+              if code == 2 { return (AstTerm.MatchExpr(s1, arms, sp), b1, d1) }
+              if code == 1 {
+                var sub = Map.empty[String, AstTerm]
+                for b in bl { sub = Map.insert(sub, b.1, b.2) }
+                let body_opt = match arm.body_term {
+                  some(bt) ⇒ some(bt)
+                  none ⇒ match arm.body_stmts { some(ss) ⇒ prv_extract_def_expr(ss), none ⇒ none }
                 }
-                none ⇒ ()
+                match body_opt {
+                  some(ab) ⇒ {
+                    if bl.length == 0 ∨ prv_term_fits_depth(ab, 512) {
+                      let body_t = if bl.length == 0 then ab else prv_subst_term(ab, sub, 512)
+                      let (r, br, dr) = prv_simp_term_deps(env, unfold, body_t, b1, f1)
+                      return (r, br, prv_deps_union(d1, dr))
+                    }
+                  }
+                  none ⇒ ()
+                }
+                return (AstTerm.MatchExpr(s1, arms, sp), b1, d1)
               }
             }
-            none ⇒ ()
           }
         }
       }
@@ -2919,6 +3397,72 @@ def prv_simp_under_match_deps(
         }
       }
       (AstTerm.MatchExpr(sc1, narms, sp), b_cur, d_cur)
+    }
+    AstTerm.Call(c, args, sp) ⇒ {
+      let (c1, b1, d1) = prv_simp_under_match_deps(env, unfold, c, b0, f1)
+      var b_cur = b1
+      var d_cur = prv_deps_union(d0, d1)
+      var nargs : List[AstArg] = []
+      for a in args {
+        let (ae, bn, da) = prv_simp_under_match_deps(env, unfold, a.expr, b_cur, f1)
+        b_cur = bn
+        d_cur = prv_deps_union(d_cur, da)
+        nargs = nargs ++ [AstArg { is_mut := a.is_mut, expr := ae, span := a.span }]
+      }
+      (AstTerm.Call(c1, nargs, sp), b_cur, d_cur)
+    }
+    AstTerm.FieldProj(base, fld, sp) ⇒ {
+      let (sb, b1, d1) = prv_simp_under_match_deps(env, unfold, base, b0, f1)
+      (AstTerm.FieldProj(sb, fld, sp), b1, prv_deps_union(d0, d1))
+    }
+    AstTerm.Tuple(es, sp) ⇒ {
+      var b_cur = b0
+      var d_cur = d0
+      var nes : List[AstTerm] = []
+      for x in es {
+        let (sx, bn, dx) = prv_simp_under_match_deps(env, unfold, x, b_cur, f1)
+        b_cur = bn
+        d_cur = prv_deps_union(d_cur, dx)
+        nes = nes ++ [sx]
+      }
+      (AstTerm.Tuple(nes, sp), b_cur, d_cur)
+    }
+    AstTerm.ListLit(es, sp) ⇒ {
+      var b_cur = b0
+      var d_cur = d0
+      var nes : List[AstTerm] = []
+      for x in es {
+        let (sx, bn, dx) = prv_simp_under_match_deps(env, unfold, x, b_cur, f1)
+        b_cur = bn
+        d_cur = prv_deps_union(d_cur, dx)
+        nes = nes ++ [sx]
+      }
+      (AstTerm.ListLit(nes, sp), b_cur, d_cur)
+    }
+    AstTerm.Record(p, fs, sp) ⇒ {
+      var b_cur = b0
+      var d_cur = d0
+      var nfs : List[(String × AstTerm)] = []
+      for ft in fs {
+        let (sv, bn, df) = prv_simp_under_match_deps(env, unfold, ft.2, b_cur, f1)
+        b_cur = bn
+        d_cur = prv_deps_union(d_cur, df)
+        nfs = nfs ++ [(ft.1, sv)]
+      }
+      (AstTerm.Record(p, nfs, sp), b_cur, d_cur)
+    }
+    AstTerm.RecordUpdate(base, fs, sp) ⇒ {
+      let (sb, b1, d1) = prv_simp_under_match_deps(env, unfold, base, b0, f1)
+      var b_cur = b1
+      var d_cur = prv_deps_union(d0, d1)
+      var nfs : List[(String × AstTerm)] = []
+      for ft in fs {
+        let (sv, bn, df) = prv_simp_under_match_deps(env, unfold, ft.2, b_cur, f1)
+        b_cur = bn
+        d_cur = prv_deps_union(d_cur, df)
+        nfs = nfs ++ [(ft.1, sv)]
+      }
+      (AstTerm.RecordUpdate(sb, nfs, sp), b_cur, d_cur)
     }
     _ ⇒ (t0, b0, d0)
   }
@@ -5833,7 +6377,9 @@ def prv_is_objective(r : AstTerm, fuel : Nat) → Bool
     unverified_externs := Set.empty[String],
     ptr_width := 64,
     nest_sat := Map.empty[String, String],
-    nest_groups := Map.empty[String, List[String]]
+    nest_groups := Map.empty[String, List[String]],
+    bare_ctors := Map.empty[String, String],
+    nat_vars := Set.empty[String]
   }
   prv_is_objective_env(empty_env, r, fuel)
 }
@@ -6578,7 +7124,7 @@ def prv_mk_ptr_plus_off(p : AstTerm, off : Nat, sp : Span) → AstTerm {
   else AstTerm.Binary("+", p, AstTerm.IntLit(ast_nat_to_string(off), sp), sp)
 }
 
-def prv_rewrap_res(w : PrvUnwrappedRes, core : AstTerm, sp : Span) → AstTerm {
+def prv_rewrap_res(w : PrvResWrappers, core : AstTerm, sp : Span) → AstTerm {
   var res = core
   if w.has_plainonly { res = AstTerm.Jux(AstTerm.Ident("PlainOnly", sp), res, sp) }
   if w.has_unread { res = AstTerm.Jux(AstTerm.Ident("Unread", sp), res, sp) }
@@ -6727,7 +7273,7 @@ def prv_combine_lhs_atoms(
                           if adj_ok {
                             let (cat_s, _) = prv_simp_term(env, Set.empty[String], AstTerm.Binary("++", va, vb, sp), prv_budget_new(2048), 12)
                             let core_j = AstTerm.PointsTo(pk1, pa, fr1, t1, cat_s, true, sp)
-                            let w_j = PrvUnwrappedRes {
+                            let w_j = PrvResWrappers {
                               core := core_j,
                               has_plainonly := wi.has_plainonly ∧ wj.has_plainonly,
                               has_unread := wi.has_unread ∧ wj.has_unread,
@@ -6841,7 +7387,7 @@ def prv_combine_lhs_atoms(
                     _ ⇒ AstTerm.Tuple(f_vals.map(fun (fv : (String × AstTerm)) ⇒ fv.2), sp)
                   }
                 let spt = AstTerm.PointsTo(AstPointsToKind.Plain, base_p, nfr, s_ty, sval, false, sp)
-                let wr = PrvUnwrappedRes {
+                let wr = PrvResWrappers {
                   core := spt, has_plainonly := all_plain, has_unread := all_unread, within_opt := wi.within_opt
                 }
                 out3 = out3 ++ [prv_rewrap_res(wr, spt, sp)]
@@ -7265,7 +7811,7 @@ def prv_frame_entails_ctx_fuel(
                     if flayout.length > 0 {
                       let q_term = if lfr.length == 1 then lfr[0] else AstTerm.IntLit("1", lsp)
                       let pad_core = AstTerm.Jux(AstTerm.Jux(AstTerm.Jux(AstTerm.Ident("StructPad", lsp), q_term, lsp), lty, lsp), lp, lsp)
-                      let pad_atom = prv_rewrap_res(PrvUnwrappedRes { core := pad_core, has_plainonly := false, has_unread := false, within_opt := lw.within_opt }, pad_core, lsp)
+                      let pad_atom = prv_rewrap_res(PrvResWrappers { core := pad_core, has_plainonly := false, has_unread := false, within_opt := lw.within_opt }, pad_core, lsp)
                       var pieces : List[AstTerm] = [pad_atom]
                       for fi in 0 .. flayout.length {
                         let (fnm, fty, foff) = flayout[fi]
@@ -7358,7 +7904,9 @@ def prv_frame_entails(
     unverified_externs := Set.empty[String],
     ptr_width := 64,
     nest_sat := Map.empty[String, String],
-    nest_groups := Map.empty[String, List[String]]
+    nest_groups := Map.empty[String, List[String]],
+    bare_ctors := Map.empty[String, String],
+    nat_vars := Set.empty[String]
   }
   prv_frame_entails_ctx(empty_env, [], [], lhs_atoms, rhs_atoms, allow_leftover_linear)
 }
@@ -7804,7 +8352,9 @@ def prv_stage5_frame(hyps : List[AstTerm], goal : AstTerm, bud : PrvBudget) → 
     unverified_externs := Set.empty[String],
     ptr_width := 64,
     nest_sat := Map.empty[String, String],
-    nest_groups := Map.empty[String, List[String]]
+    nest_groups := Map.empty[String, List[String]],
+    bare_ctors := Map.empty[String, String],
+    nat_vars := Set.empty[String]
   }
   prv_stage5_frame_ctx(empty_env, [], hyps, goal, bud)
 }
@@ -7950,7 +8500,7 @@ def prv_check_list_eq_rule(la : AstTerm, rb : AstTerm) → Bool {
 }
 
 def prv_auto_solve_deps(
-  env         : PrvEnv,
+  env_in      : PrvEnv,
   ctx_binders : List[(String × AstTerm)],
   hyps        : List[AstTerm],
   goal        : AstTerm,
@@ -7962,6 +8512,7 @@ def prv_auto_solve_deps(
   if depth == 0 {
     return (false, "depth_limit", bud, [])
   }
+  let env = prv_env_with_nat_ctx(env_in, ctx_binders)
   let b0 = match prv_budget_tick(bud, 1) { some(nb) ⇒ nb, none ⇒ return (false, "budget_exhausted", bud, []) }
   let d1 = depth - 1
 
@@ -8592,8 +9143,128 @@ def prv_check_arg_has_type(
   }
 }
 
-def prv_check_proof_term_rec(
+def prv_ctx_drop_names(ctx : List[(String × AstTerm)], drop : List[String]) → List[(String × AstTerm)] {
+  if drop.length == 0 { return ctx }
+  var out : List[(String × AstTerm)] = []
+  for pair in ctx {
+    if ¬drop.any(fun (n : String) ⇒ n == pair.1) { out = out ++ [pair] }
+  }
+  out
+}
+
+; Soundly expand `{ base with f := v, ... }` to `R { f0 := base.f0, f := v, ... }`
+; whenever `base` has a known struct type `R` in `ctx` and all updated fields belong to `R`.
+def prv_expand_rec_upd(env : PrvEnv, ctx : List[(String × AstTerm)], t : AstTerm, fuel : Nat) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 { return t }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Unary(op, x, sp) ⇒ AstTerm.Unary(op, prv_expand_rec_upd(env, ctx, x, f1), sp)
+    AstTerm.Binary(op, a, b, sp) ⇒
+      AstTerm.Binary(op, prv_expand_rec_upd(env, ctx, a, f1), prv_expand_rec_upd(env, ctx, b, f1), sp)
+    AstTerm.Ternary(c, a, b, sp) ⇒
+      AstTerm.Ternary(prv_expand_rec_upd(env, ctx, c, f1), prv_expand_rec_upd(env, ctx, a, f1), prv_expand_rec_upd(env, ctx, b, f1), sp)
+    AstTerm.IfExpr(c, a, b, sp) ⇒
+      AstTerm.IfExpr(prv_expand_rec_upd(env, ctx, c, f1), prv_expand_rec_upd(env, ctx, a, f1), prv_expand_rec_upd(env, ctx, b, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒ AstTerm.FieldProj(prv_expand_rec_upd(env, ctx, b, f1), fld, sp)
+    AstTerm.Call(c, args, sp) ⇒
+      AstTerm.Call(prv_expand_rec_upd(env, ctx, c, f1),
+        args.map(fun (a : AstArg) ⇒ AstArg { is_mut := a.is_mut, expr := prv_expand_rec_upd(env, ctx, a.expr, f1), span := a.span }), sp)
+    AstTerm.Index(b, args, sp) ⇒
+      AstTerm.Index(prv_expand_rec_upd(env, ctx, b, f1), args.map(fun (x : AstTerm) ⇒ prv_expand_rec_upd(env, ctx, x, f1)), sp)
+    AstTerm.Jux(a, b, sp) ⇒
+      AstTerm.Jux(prv_expand_rec_upd(env, ctx, a, f1), prv_expand_rec_upd(env, ctx, b, f1), sp)
+    AstTerm.Tuple(es, sp) ⇒ AstTerm.Tuple(es.map(fun (x : AstTerm) ⇒ prv_expand_rec_upd(env, ctx, x, f1)), sp)
+    AstTerm.ListLit(es, sp) ⇒ AstTerm.ListLit(es.map(fun (x : AstTerm) ⇒ prv_expand_rec_upd(env, ctx, x, f1)), sp)
+    AstTerm.Record(p, fs, sp) ⇒
+      AstTerm.Record(p, fs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_expand_rec_upd(env, ctx, ft.2, f1))), sp)
+    AstTerm.RecordUpdate(base, ufs, sp) ⇒ {
+      let b1 = prv_expand_rec_upd(env, ctx, base, f1)
+      let ufs1 = ufs.map(fun (ft : (String × AstTerm)) ⇒ (ft.1, prv_expand_rec_upd(env, ctx, ft.2, f1)))
+      match prv_infer_term_type(env, ctx, b1, 6) {
+        some(ty_s) ⇒ {
+          let sname = if prv_str_contains(ty_s, "[") then prv_str_slice(ty_s, 0, Int.natAbs(prv_str_index_of(ty_s, "["))) else ty_s
+          match Map.lookup(env.structs, sname) {
+            some(si) ⇒ {
+              var umap = Map.empty[String, AstTerm]
+              var all_valid = true
+              for ft in ufs1 {
+                if ¬si.fields.any(fun (rf : (String × AstTerm)) ⇒ rf.1 == ft.1) { all_valid = false }
+                umap = Map.insert(umap, ft.1, ft.2)
+              }
+              if all_valid ∧ si.fields.length > 0 {
+                var nfs : List[(String × AstTerm)] = []
+                for rf in si.fields {
+                  match Map.lookup(umap, rf.1) {
+                    some(v) ⇒ { nfs = nfs ++ [(rf.1, v)] }
+                    none ⇒ { nfs = nfs ++ [(rf.1, AstTerm.FieldProj(b1, rf.1, sp))] }
+                  }
+                }
+                return AstTerm.Record(sname, nfs, sp)
+              }
+            }
+            none ⇒ ()
+          }
+        }
+        none ⇒ ()
+      }
+      AstTerm.RecordUpdate(b1, ufs1, sp)
+    }
+    AstTerm.MatchExpr(sc, arms, sp) ⇒ {
+      let sc1 = prv_expand_rec_upd(env, ctx, sc, f1)
+      var narms : List[AstMatchArm] = []
+      for a in arms {
+        let bt_opt = match a.body_term {
+          some(bt) ⇒ some(bt)
+          none ⇒ match a.body_stmts { some(ss) ⇒ prv_extract_def_expr(ss), none ⇒ none }
+        }
+        match bt_opt {
+          some(bt) ⇒ {
+            let bvs = match prv_arm_bound_vars(a) { some(vs) ⇒ vs, none ⇒ [] }
+            let actx = prv_ctx_drop_names(ctx, bvs)
+            let nbt = prv_expand_rec_upd(env, actx, bt, f1)
+            narms = narms ++ [AstMatchArm { pats := a.pats, body_stmts := none, body_term := some(nbt), span := a.span }]
+          }
+          none ⇒ { narms = narms ++ [a] }
+        }
+      }
+      AstTerm.MatchExpr(sc1, narms, sp)
+    }
+    _ ⇒ t
+  }
+}
+
+def prv_terms_match_deps(
   env         : PrvEnv,
+  ctx_binders : List[(String × AstTerm)],
+  a           : AstTerm,
+  b           : AstTerm,
+  bud         : PrvBudget
+) → (Bool × PrvBudget × List[String]) {
+  if prv_term_eq(a, b) { return (true, bud, []) }
+  let (sa, b1, da) = prv_simp_term_deps(env, Set.empty[String], a, bud, 12)
+  let (sb, b2, db) = prv_simp_term_deps(env, Set.empty[String], b, b1, 12)
+  let d12 = prv_deps_union(da, db)
+  if prv_term_eq(sa, sb) { return (true, b2, d12) }
+  let ea = prv_expand_rec_upd(env, ctx_binders, sa, 32)
+  let eb = prv_expand_rec_upd(env, ctx_binders, sb, 32)
+  if prv_term_eq(ea, eb) { return (true, b2, d12) }
+  let (sa2, b3, da2) = prv_simp_term_deps(env, Set.empty[String], prv_expand_rec_upd(env, ctx_binders, a, 32), b2, 64)
+  let (sb2, b4, db2) = prv_simp_term_deps(env, Set.empty[String], prv_expand_rec_upd(env, ctx_binders, b, 32), b3, 64)
+  let d64 = prv_deps_union(da2, db2)
+  if prv_term_eq(sa2, sb2) { return (true, b4, d64) }
+  let (ua, b5, dua) = prv_simp_under_match_deps(env, Set.empty[String], sa2, b4, 8)
+  let (ub, b6, dub) = prv_simp_under_match_deps(env, Set.empty[String], sb2, b5, 8)
+  let du = prv_deps_union(d64, prv_deps_union(dua, dub))
+  let ua2 = prv_expand_rec_upd(env, ctx_binders, ua, 32)
+  let ub2 = prv_expand_rec_upd(env, ctx_binders, ub, 32)
+  if prv_term_eq(ua2, ub2) { return (true, b6, du) }
+  (false, b6, [])
+}
+
+def prv_check_proof_term_rec(
+  env_in      : PrvEnv,
   owner_sym   : String,
   ctx_binders : List[(String × AstTerm)],
   named_hyps  : List[(String × AstTerm)],
@@ -8605,6 +9276,7 @@ def prv_check_proof_term_rec(
   decreases depth
 {
   if depth == 0 { return (false, "proof_term_depth", bud, []) }
+  let env = prv_env_with_nat_ctx(env_in, ctx_binders)
   let b0 = match prv_budget_tick(bud, 2) { some(nb) ⇒ nb, none ⇒ return (false, "budget_exhausted", bud, []) }
   ; Never accept authoring holes (`?_` / `?name` / `?`) as valid proof terms!
   match tm {
@@ -8849,6 +9521,13 @@ def prv_check_proof_term_rec(
           if prv_term_eq(sa, sb) {
             return (true, "exact_rfl_simp", b2, prv_deps_union(da, db))
           }
+          let (ua, b3, ua_d) = prv_simp_under_match_deps(env, Set.empty[String], sa, b2, 8)
+          let (ub, b4, ub_d) = prv_simp_under_match_deps(env, Set.empty[String], sb, b3, 8)
+          let ua2 = prv_expand_rec_upd(env, ctx_binders, ua, 32)
+          let ub2 = prv_expand_rec_upd(env, ctx_binders, ub, 32)
+          if prv_term_eq(ua2, ub2) {
+            return (true, "exact_rfl_simp", b4, prv_deps_union(prv_deps_union(da, db), prv_deps_union(ua_d, ub_d)))
+          }
         }
       }
       _ ⇒ { }
@@ -8903,12 +9582,11 @@ def prv_check_proof_term_rec(
           if prv_term_eq(hty, cur_goal) {
             return (true, "exact_hyp", b0, [])
           }
-          let (sh, b1, dh) = prv_simp_term_deps(env, Set.empty[String], hty, b0, 12)
-          let (sg, b2, dg) = prv_simp_term_deps(env, Set.empty[String], cur_goal, b1, 12)
-          if prv_term_eq(sh, sg) {
-            return (true, "exact_hyp_simp", b2, prv_deps_union(dh, dg))
+          let (mok, bm, dm) = prv_terms_match_deps(env, ctx_binders, hty, cur_goal, b0)
+          if mok {
+            return (true, "exact_hyp_simp", bm, dm)
           }
-          return (false, "exact_hyp_type_mismatch", b2, [])
+          return (false, "exact_hyp_type_mismatch", bm, [])
         }
         none ⇒ { }
       }
@@ -8974,9 +9652,8 @@ def prv_check_proof_term_rec(
         }
         if ok_h {
           if prv_term_eq(cur_t, cur_goal) { return (true, "exact_hyp_app", cur_b, arg_deps) }
-          let (st, b1, dt) = prv_simp_term_deps(env, Set.empty[String], cur_t, cur_b, 12)
-          let (sg, b2, dg) = prv_simp_term_deps(env, Set.empty[String], cur_goal, b1, 12)
-          if prv_term_eq(st, sg) { return (true, "exact_hyp_app_simp", b2, prv_deps_union(arg_deps, prv_deps_union(dt, dg))) }
+          let (mok, bm, dm) = prv_terms_match_deps(env, ctx_binders, cur_t, cur_goal, cur_b)
+          if mok { return (true, "exact_hyp_app_simp", bm, prv_deps_union(arg_deps, dm)) }
         }
       }
       none ⇒ ()
@@ -9025,12 +9702,11 @@ def prv_check_proof_term_rec(
       if prv_term_eq(inst_prop, cur_goal) {
         return (true, "exact_thm", cur_b, arg_deps)
       }
-      let (sp1, b1, dp1) = prv_simp_term_deps(env, Set.empty[String], inst_prop, cur_b, 12)
-      let (sg1, b2, dg1) = prv_simp_term_deps(env, Set.empty[String], cur_goal, b1, 12)
-      if prv_term_eq(sp1, sg1) {
-        return (true, "exact_thm_simp", b2, prv_deps_union(arg_deps, prv_deps_union(dp1, dg1)))
+      let (mok, bm, dm) = prv_terms_match_deps(env, ctx_binders, inst_prop, cur_goal, cur_b)
+      if mok {
+        return (true, "exact_thm_simp", bm, prv_deps_union(arg_deps, dm))
       }
-      return (false, "exact_thm_goal_mismatch", b2, [])
+      return (false, "exact_thm_goal_mismatch", bm, [])
     }
     none ⇒ { }
   }
@@ -9145,6 +9821,852 @@ def prv_pat_binder_name(pat : AstPat) → Option[String] {
   }
 }
 
+; ---------------------------------------------------------------------------
+; Match-pattern semantics shared by the evaluator (`prv_simp_term_deps`) and
+; CIC elaboration (`cic_elab_match`, `cic_try_elab_rec_def`).
+;
+; `prv_norm_pat` rewrites a surface pattern into a normal form whose meaning is
+; exactly the meaning `lower_core.lemmy` gives it, or returns none (fail closed):
+;   Wild | binder (SsaName, or a bare 0-arg Ctor other than `none`) | BoolLit |
+;   IntLit | ListLit([]) | Cons(h, t) | Tuple(ps) (ps.length ≠ 1) |
+;   Ctor("none", []) | Ctor("some" | "Ok" | "Err" | "succ", [p]) |
+;   Ctor("E.V", ps) for a declared variant `V` of enum `E` with arity ps.length.
+; `zero`/`Nat.zero` become the literal 0, `List.nil`/`[a, b]` become cons
+; chains, and a bare variant name resolves to its enum exactly as lowering
+; resolves it (unique across all enums and upper-case initial); any other bare
+; name that names a variant somewhere is rejected rather than guessed.
+; ---------------------------------------------------------------------------
+
+def prv_bare_ctor_map(decls : List[AstDecl]) → Map[String, String] {
+  var cnt = Map.empty[String, Nat]
+  var owner = Map.empty[String, String]
+  var dem = Set.empty[String]
+  var names : List[String] = []
+  for d in decls {
+    match d {
+      AstDecl.EnumDecl(ename, _, vs, _) ⇒ {
+        for v in vs {
+          let prev = match Map.lookup(cnt, v.name) { some(k) ⇒ k, none ⇒ 0 }
+          cnt = Map.insert(cnt, v.name, prev + 1)
+          owner = Map.insert(owner, v.name, ename)
+          names = names ++ [v.name]
+        }
+      }
+      AstDecl.DemandDecl(AstDemandKind.DemandEnum(_, _, vs, _, _), _) ⇒ {
+        for v in vs {
+          dem = Set.insert(dem, v.name)
+          names = names ++ [v.name]
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  var out = Map.empty[String, String]
+  for n in names {
+    let c = match Map.lookup(cnt, n) { some(k) ⇒ k, none ⇒ 0 }
+    let own = match Map.lookup(owner, n) { some(o) ⇒ o, none ⇒ "" }
+    let bs = String.toBytes(n)
+    let upper = bs.length > 0 ∧ bs[0] ≥ 65 ∧ bs[0] ≤ 90
+    let reserved = n == "Ok" ∨ n == "Err" ∨ n == "none" ∨ n == "some"
+    if c == 1 ∧ upper ∧ ¬(n ∈ dem) ∧ ¬reserved {
+      out = Map.insert(out, n, own)
+    } else {
+      out = Map.insert(out, n, "")
+    }
+  }
+  out
+}
+
+def prv_pm_is_binder(p : AstPat) → Bool {
+  match p {
+    AstPat.Wild(_) ⇒ true
+    AstPat.SsaName(_, _) ⇒ true
+    AstPat.Ctor(nm, [], false, _) ⇒ (¬prv_str_contains(nm, ".")) ∧ nm ≠ "none"
+    _ ⇒ false
+  }
+}
+
+def prv_pm_binder_bind(p : AstPat) → Option[String] {
+  match p {
+    AstPat.SsaName(nm, _) ⇒ if nm == "_" then none else some(nm)
+    AstPat.Ctor(nm, [], false, _) ⇒
+      if nm == "_" ∨ nm == "none" ∨ prv_str_contains(nm, ".") then none else some(nm)
+    _ ⇒ none
+  }
+}
+
+; Irrefutable without inspecting the value: binders, `_` and the unit pattern `()`.
+def cic_pm_irref(p : AstPat) → Bool {
+  if prv_pm_is_binder(p) { return true }
+  match p {
+    AstPat.Tuple([], _) ⇒ true
+    _ ⇒ false
+  }
+}
+
+def prv_norm_enum_ctor_pat(env : PrvEnv, en : String, vn : String, nk : List[AstPat], sp : Span) → Option[AstPat] {
+  match Map.lookup(env.enums, en) {
+    some(vs) ⇒ {
+      for v in vs {
+        if v.name == vn {
+          if v.field_tys.length == nk.length {
+            return some(AstPat.Ctor(en ++ "." ++ vn, nk, nk.length > 0, sp))
+          }
+          return none
+        }
+      }
+      none
+    }
+    none ⇒ none
+  }
+}
+
+def prv_norm_pat(env : PrvEnv, p : AstPat, fuel : Nat) → Option[AstPat]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match p {
+    AstPat.Wild(_) ⇒ { return some(p) }
+    AstPat.SsaName(nm, wsp) ⇒ {
+      if nm == "_" { return some(AstPat.Wild(wsp)) }
+      return some(AstPat.Ctor(nm, [], false, wsp))
+    }
+    AstPat.BoolLit(_, _) ⇒ { return some(p) }
+    AstPat.IntLit(_, raw, _) ⇒ {
+      match ast_parse_nat_raw(raw) {
+        some(_) ⇒ { return some(p) }
+        none ⇒ { return none }
+      }
+    }
+    AstPat.StrLit(_, _) ⇒ { return none }
+    AstPat.SymLit(_, _) ⇒ { return none }
+    _ ⇒ ()
+  }
+  let sp = ast_pat_span(p)
+  let kids : List[AstPat] = match p {
+    AstPat.Tuple(ps, _) ⇒ ps
+    AstPat.ListLit(ps, _) ⇒ ps
+    AstPat.Cons(h, t, _) ⇒ [h, t]
+    AstPat.Ctor(_, ps, _, _) ⇒ ps
+    _ ⇒ []
+  }
+  var nk : List[AstPat] = []
+  for q in kids {
+    match prv_norm_pat(env, q, f1) {
+      some(q1) ⇒ { nk = nk ++ [q1] }
+      none ⇒ { return none }
+    }
+  }
+  match p {
+    AstPat.Tuple(_, _) ⇒ {
+      if nk.length == 1 { return some(nk[0]) }
+      return some(AstPat.Tuple(nk, sp))
+    }
+    AstPat.ListLit(_, _) ⇒ {
+      var acc = AstPat.ListLit([], sp)
+      for i in 0 .. nk.length {
+        acc = AstPat.Cons(nk[(nk.length - 1) - i], acc, sp)
+      }
+      return some(acc)
+    }
+    AstPat.Cons(_, _, _) ⇒ {
+      if nk.length ≠ 2 { return none }
+      return some(AstPat.Cons(nk[0], nk[1], sp))
+    }
+    _ ⇒ ()
+  }
+  let nm = match p { AstPat.Ctor(n, _, _, _) ⇒ n, _ ⇒ "" }
+  let hp = match p { AstPat.Ctor(_, _, h, _) ⇒ h, _ ⇒ false }
+  if nm == "" { return none }
+  let ar = nk.length
+  if ¬prv_str_contains(nm, ".") {
+    match Map.lookup(env.bare_ctors, nm) {
+      some(en) ⇒ {
+        if en == "" { return none }
+        return prv_norm_enum_ctor_pat(env, en, nm, nk, sp)
+      }
+      none ⇒ ()
+    }
+    if ar == 0 ∧ ¬hp {
+      if nm == "none" { return some(AstPat.Ctor("none", [], false, sp)) }
+      if nm == "zero" { return some(AstPat.IntLit(false, "0", sp)) }
+      if nm == "true" { return some(AstPat.BoolLit(true, sp)) }
+      if nm == "false" { return some(AstPat.BoolLit(false, sp)) }
+      if nm == "_" { return some(AstPat.Wild(sp)) }
+      if nm == "some" ∨ nm == "Ok" ∨ nm == "Err" ∨ nm == "succ" ∨ nm == "nil" ∨ nm == "cons" ∨ nm == "unit" {
+        return none
+      }
+      return some(p)
+    }
+    if (nm == "some" ∨ nm == "Ok" ∨ nm == "Err" ∨ nm == "succ") ∧ ar == 1 {
+      return some(AstPat.Ctor(nm, nk, true, sp))
+    }
+    return none
+  }
+  if nm == "Option.none" ∧ ar == 0 { return some(AstPat.Ctor("none", [], false, sp)) }
+  if nm == "Nat.zero" ∧ ar == 0 { return some(AstPat.IntLit(false, "0", sp)) }
+  if nm == "List.nil" ∧ ar == 0 { return some(AstPat.ListLit([], sp)) }
+  if nm == "Bool.true" ∧ ar == 0 { return some(AstPat.BoolLit(true, sp)) }
+  if nm == "Bool.false" ∧ ar == 0 { return some(AstPat.BoolLit(false, sp)) }
+  if nm == "Option.some" ∧ ar == 1 { return some(AstPat.Ctor("some", nk, true, sp)) }
+  if nm == "Result.Ok" ∧ ar == 1 { return some(AstPat.Ctor("Ok", nk, true, sp)) }
+  if nm == "Result.Err" ∧ ar == 1 { return some(AstPat.Ctor("Err", nk, true, sp)) }
+  if nm == "Nat.succ" ∧ ar == 1 { return some(AstPat.Ctor("succ", nk, true, sp)) }
+  if nm == "List.cons" ∧ ar == 2 { return some(AstPat.Cons(nk[0], nk[1], sp)) }
+  let di = Int.natAbs(prv_str_index_of(nm, "."))
+  let en = prv_str_slice(nm, 0, di)
+  let vn = prv_str_slice(nm, di + 1, String.toBytes(nm).length)
+  prv_norm_enum_ctor_pat(env, en, vn, nk, sp)
+}
+
+; Value of a closed numeric term when every intermediate result is ≥ 0, so the
+; result is the same under `Nat` (truncating `-`) and `Int` semantics.
+def prv_pm_const_nat(t : AstTerm, fuel : Nat) → Option[Int]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.IntLit(raw, _) ⇒ ast_parse_int_raw(false, raw)
+    AstTerm.Zero(_) ⇒ some(0)
+    AstTerm.Binary(op, a, b, _) ⇒
+      match (prv_pm_const_nat(a, f1), prv_pm_const_nat(b, f1)) {
+        (some(va), some(vb)) ⇒ {
+          if op == "+" then some(va + vb)
+          else if op == "-" ∧ va ≥ vb then some(va - vb)
+          else if op == "*" then some(va * vb)
+          else if op == "/" ∧ vb > 0 then some(prv_euclid_div_mod(va, Int.natAbs(vb)).1)
+          else if op == "mod" ∧ vb > 0 then some(Int.ofNat(prv_euclid_div_mod(va, Int.natAbs(vb)).2))
+          else none
+        }
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+; `kx + c` (literal c ≥ 1) or `succ(kx)` as the predecessor term.
+def prv_env_with_nat_ctx(env : PrvEnv, ctx : List[(String × AstTerm)]) → PrvEnv {
+  var ns = env.nat_vars
+  for pair in ctx {
+    let tk = prv_term_key(pair.2, 4)
+    if tk == "Nat" { ns = Set.insert(ns, pair.1) } else { ns = Set.remove(ns, pair.1) }
+  }
+  { env with nat_vars := ns }
+}
+
+; True when `t` is guaranteed to denote a non-negative integer (Nat) under `env`.
+def prv_term_is_nat(env : PrvEnv, t : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.IntLit(_, _) ⇒ true
+    AstTerm.Zero(_) ⇒ true
+    AstTerm.Ident(nm, _) ⇒ nm ∈ env.nat_vars ∨ nm == "Nat.zero"
+    AstTerm.Ssa(nm, _) ⇒ nm ∈ env.nat_vars
+    AstTerm.Binary(op, a, b, _) ⇒
+      (op == "+" ∨ op == "*" ∨ op == "/" ∨ op == "mod") ∧ prv_term_is_nat(env, a, f1) ∧ prv_term_is_nat(env, b, f1)
+    AstTerm.FieldProj(_, fld, _) ⇒ fld == "length"
+    AstTerm.Call(c, _, _) ⇒ {
+      let ck = prv_term_key(c, 8)
+      if ck == "succ" ∨ ck == "Nat.succ" ∨ ck == "Int.toNat" ∨ ck == "Int.natAbs" { return true }
+      match Map.lookup(env.defs, ck) {
+        some(di) ⇒ prv_term_key(di.ret_ty, 4) == "Nat"
+        none ⇒ false
+      }
+    }
+    _ ⇒ false
+  }
+}
+
+def prv_pm_succ_pred(s : AstTerm) → Option[AstTerm] {
+  match s {
+    AstTerm.Binary("+", kx, AstTerm.IntLit(raw, rsp), bsp) ⇒
+      match ast_parse_nat_raw(raw) {
+        some(c) ⇒
+          if c == 1 then some(kx)
+          else if c ≥ 2 then some(AstTerm.Binary("+", kx, AstTerm.IntLit(ast_nat_to_string(c - 1), rsp), bsp))
+          else none
+        none ⇒ none
+      }
+    AstTerm.Call(sc, sargs, _) ⇒ {
+      let sck = prv_term_key(sc, 8)
+      if (sck == "succ" ∨ sck == "Nat.succ") ∧ sargs.length == 1 then some(sargs[0].expr) else none
+    }
+    _ ⇒ none
+  }
+}
+
+; (type, ctor, sub-patterns) of a normalized constructor pattern, or ("", "", []).
+def prv_pm_pat_ctor_key(p : AstPat) → (String × String × List[AstPat]) {
+  match p {
+    AstPat.ListLit([], _) ⇒ ("List", "nil", [])
+    AstPat.Cons(h, t, _) ⇒ ("List", "cons", [h, t])
+    AstPat.Ctor(nm, qs, _, _) ⇒ {
+      if nm == "none" ∧ qs.length == 0 { return ("Option", "none", []) }
+      if nm == "some" ∧ qs.length == 1 { return ("Option", "some", qs) }
+      if nm == "Ok" ∧ qs.length == 1 { return ("Result", "Ok", qs) }
+      if nm == "Err" ∧ qs.length == 1 { return ("Result", "Err", qs) }
+      let di = prv_str_index_of(nm, ".")
+      if di > 0 {
+        let d = Int.natAbs(di)
+        return (prv_str_slice(nm, 0, d), prv_str_slice(nm, d + 1, String.toBytes(nm).length), qs)
+      }
+      ("", "", [])
+    }
+    _ ⇒ ("", "", [])
+  }
+}
+
+; Three-valued match of a normalized pattern against a (simplified) term:
+; 0 = definitely no match, 1 = match (with bindings), 2 = undetermined.
+; `nat_ctx` records that the scrutinee is known to have type Nat.
+def prv_pm3(env : PrvEnv, p : AstPat, s : AstTerm, nat_ctx : Bool, fuel : Nat) → (Nat × List[(String × AstTerm)])
+  decreases fuel
+{
+  if fuel == 0 { return (2, []) }
+  let f1 = fuel - 1
+  if prv_pm_is_binder(p) {
+    match prv_pm_binder_bind(p) {
+      some(nm) ⇒ { return (1, [(nm, s)]) }
+      none ⇒ { return (1, []) }
+    }
+  }
+  var sub_ps : List[AstPat] = []
+  var sub_ts : List[AstTerm] = []
+  var sub_nat = false
+  match p {
+    AstPat.BoolLit(bv, _) ⇒ {
+      match prv_term_ctor_head(env, s) {
+        some((tn, cn, _)) ⇒ {
+          if tn == "Bool" {
+            if (cn == "true") == bv { return (1, []) }
+            return (0, [])
+          }
+        }
+        none ⇒ ()
+      }
+      return (2, [])
+    }
+    AstPat.IntLit(neg, raw, _) ⇒ {
+      let pv = match ast_parse_nat_raw(raw) { some(v) ⇒ v, none ⇒ 0 }
+      if neg {
+        match prv_eval_const_int(s, 6) {
+          some(sv) ⇒ { if sv == 0 - Int.ofNat(pv) { return (1, []) } else { return (0, []) } }
+          none ⇒ ()
+        }
+        return (2, [])
+      }
+      match prv_pm_const_nat(s, 8) {
+        some(sv) ⇒ { if sv == Int.ofNat(pv) { return (1, []) } else { return (0, []) } }
+        none ⇒ ()
+      }
+      match s {
+        AstTerm.Binary("+", kx, AstTerm.IntLit(craw, _), _) ⇒ {
+          if nat_ctx ∨ prv_term_is_nat(env, kx, 8) {
+            match ast_parse_nat_raw(craw) {
+              some(c) ⇒ { if pv < c { return (0, []) } }
+              none ⇒ ()
+            }
+          }
+        }
+        AstTerm.Call(sc, sargs, _) ⇒ {
+          let sck = prv_term_key(sc, 8)
+          if (sck == "succ" ∨ sck == "Nat.succ") ∧ sargs.length == 1 ∧ pv == 0 { return (0, []) }
+        }
+        _ ⇒ ()
+      }
+      return (2, [])
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      if ps.length == 0 { return (1, []) }
+      match s {
+        AstTerm.Tuple(es, _) ⇒ {
+          if es.length ≠ ps.length { return (2, []) }
+          sub_ps = ps
+          sub_ts = es
+        }
+        _ ⇒ { return (2, []) }
+      }
+    }
+    AstPat.Ctor("succ", qs, _, _) ⇒ {
+      if qs.length ≠ 1 { return (2, []) }
+      match prv_pm_const_nat(s, 8) {
+        some(sv) ⇒ {
+          if sv == 0 { return (0, []) }
+          sub_ps = qs
+          sub_ts = [prv_mk_int_term(sv - 1, ast_term_span(s))]
+          sub_nat = true
+        }
+        none ⇒ {
+          match prv_pm_succ_pred(s) {
+            some(kx) ⇒ {
+              sub_ps = qs
+              sub_ts = [kx]
+              sub_nat = true
+            }
+            none ⇒ { return (2, []) }
+          }
+        }
+      }
+    }
+    _ ⇒ {
+      let (pty, pcn, pqs) = prv_pm_pat_ctor_key(p)
+      if pty == "" { return (2, []) }
+      match s {
+        AstTerm.IntLit(_, _) ⇒ { return (2, []) }
+        _ ⇒ ()
+      }
+      match prv_term_ctor_head(env, s) {
+        some((tn, cn, targs)) ⇒ {
+          if tn ≠ pty { return (2, []) }
+          if cn ≠ pcn { return (0, []) }
+          if targs.length ≠ pqs.length { return (2, []) }
+          sub_ps = pqs
+          sub_ts = targs
+        }
+        none ⇒ { return (2, []) }
+      }
+    }
+  }
+  var binds : List[(String × AstTerm)] = []
+  var unk = false
+  for i in 0 .. sub_ps.length {
+    let (c, bl) = prv_pm3(env, sub_ps[i], sub_ts[i], sub_nat, f1)
+    if c == 0 { return (0, []) }
+    if c == 2 { unk = true } else { binds = binds ++ bl }
+  }
+  if unk { return (2, []) }
+  (1, binds)
+}
+
+; --- Pattern-matrix compilation into matches whose patterns are all simple ---
+
+type PrvPmRow {
+  pats  : List[AstPat]
+  binds : List[(String × AstTerm)]
+  body  : AstTerm
+}
+
+def cic_pm_fresh(ctr : Nat) → String {
+  "_pm#" ++ ast_nat_to_string(ctr)
+}
+
+def cic_pm_is_fresh_term(t : AstTerm) → Bool {
+  match t {
+    AstTerm.Ident(n, _) ⇒ io_has_prefix(n, "_pm#")
+    _ ⇒ false
+  }
+}
+
+; A pattern the per-sort CIC match elaborators handle exactly.
+def cic_pm_simple(p : AstPat, has_succ : Bool) → Bool {
+  if cic_pm_irref(p) { return true }
+  match p {
+    AstPat.BoolLit(_, _) ⇒ true
+    AstPat.IntLit(neg, raw, _) ⇒ {
+      if neg { return false }
+      if has_succ { return raw == "0" }
+      true
+    }
+    AstPat.ListLit([], _) ⇒ true
+    AstPat.Cons(h, t, _) ⇒ cic_pm_irref(h) ∧ cic_pm_irref(t)
+    AstPat.Tuple(ps, _) ⇒ ps.length == 2 ∧ cic_pm_irref(ps[0]) ∧ cic_pm_irref(ps[1])
+    AstPat.Ctor(_, qs, _, _) ⇒ qs.all(fun (q : AstPat) ⇒ cic_pm_irref(q))
+    _ ⇒ false
+  }
+}
+
+; Kind of a non-irrefutable normalized pattern (column type for compilation).
+def cic_pm_pat_kind(p : AstPat) → String {
+  match p {
+    AstPat.BoolLit(_, _) ⇒ "bool"
+    AstPat.IntLit(neg, _, _) ⇒ if neg then "?" else "nat"
+    AstPat.ListLit([], _) ⇒ "list"
+    AstPat.Cons(_, _, _) ⇒ "list"
+    AstPat.Tuple(ps, _) ⇒ if ps.length ≥ 2 then "tup" else "?"
+    AstPat.Ctor(nm, qs, _, _) ⇒ {
+      if nm == "succ" ∧ qs.length == 1 { return "succ" }
+      if nm == "none" ∨ nm == "some" { return "opt" }
+      if nm == "Ok" ∨ nm == "Err" { return "res" }
+      let di = prv_str_index_of(nm, ".")
+      if di > 0 { return "enum:" ++ prv_str_slice(nm, 0, Int.natAbs(di)) }
+      "?"
+    }
+    _ ⇒ "?"
+  }
+}
+
+; Sub-patterns of `p` when it matches constructor key `ck`, else none.
+; Keys: "true"/"false", "lit:<v>", "zero", "succ", "nil", "cons", "none", "some",
+; "Ok", "Err", "tup" (all components), "tup2" (head, rest-tuple), "E.V".
+def cic_pm_match_ctor(p : AstPat, ck : String, sp : Span) → Option[List[AstPat]] {
+  match p {
+    AstPat.BoolLit(b, _) ⇒ if ck == (if b then "true" else "false") then some([]) else none
+    AstPat.IntLit(false, raw, rsp) ⇒ {
+      match ast_parse_nat_raw(raw) {
+        some(v) ⇒ {
+          if ck == "lit:" ++ ast_nat_to_string(v) { return some([]) }
+          if ck == "zero" ∧ v == 0 { return some([]) }
+          if ck == "succ" ∧ v ≥ 1 { return some([AstPat.IntLit(false, ast_nat_to_string(v - 1), rsp)]) }
+          none
+        }
+        none ⇒ none
+      }
+    }
+    AstPat.ListLit([], _) ⇒ if ck == "nil" then some([]) else none
+    AstPat.Cons(h, t, _) ⇒ if ck == "cons" then some([h, t]) else none
+    AstPat.Tuple(ps, tsp) ⇒ {
+      if ck == "tup" { return some(ps) }
+      if ck == "tup2" ∧ ps.length ≥ 2 {
+        if ps.length == 2 { return some(ps) }
+        return some([ps[0], AstPat.Tuple(ps.slice(1, ps.length), tsp)])
+      }
+      none
+    }
+    AstPat.Ctor(nm, qs, _, _) ⇒ if nm == ck then some(qs) else none
+    _ ⇒ none
+  }
+}
+
+; Specialize column `j` (scrutinee term `x`) to constructor key `ck` of arity `ar`.
+; Returns (rows, ok); ok = false on an arity mismatch (fail closed).
+def cic_pm_spec(rows : List[PrvPmRow], j : Nat, x : AstTerm, ck : String, ar : Nat, sp : Span) → (List[PrvPmRow] × Bool) {
+  var out : List[PrvPmRow] = []
+  for r in rows {
+    let p = r.pats[j]
+    let pre = r.pats.slice(0, j)
+    let post = r.pats.slice(j + 1, r.pats.length)
+    if cic_pm_irref(p) {
+      var ws : List[AstPat] = []
+      for i in 0 .. ar { ws = ws ++ [AstPat.Wild(sp)] }
+      let nb = match prv_pm_binder_bind(p) { some(nm) ⇒ r.binds ++ [(nm, x)], none ⇒ r.binds }
+      out = out ++ [PrvPmRow { pats := pre ++ ws ++ post, binds := nb, body := r.body }]
+    } else {
+      match cic_pm_match_ctor(p, ck, sp) {
+        some(qs) ⇒ {
+          if qs.length ≠ ar { return ([], false) }
+          out = out ++ [PrvPmRow { pats := pre ++ qs ++ post, binds := r.binds, body := r.body }]
+        }
+        none ⇒ ()
+      }
+    }
+  }
+  (out, true)
+}
+
+; Leaf: bind the pattern variables, then the arm body. Bindings to fresh field
+; variables cannot be captured; bindings to user scrutinee terms go through
+; fresh temporaries first when there are several, so no binding shadows a
+; variable another binding's term mentions.
+def cic_pm_leaf(binds : List[(String × AstTerm)], body : AstTerm, ctr : Nat, sp : Span) → (Option[AstTerm] × Nat) {
+  var c = ctr
+  var seen = Set.empty[String]
+  var nf : List[(String × AstTerm)] = []
+  var fr : List[(String × AstTerm)] = []
+  for b in binds {
+    if b.1 ∈ seen { return (none, ctr) }
+    seen = Set.insert(seen, b.1)
+    if cic_pm_is_fresh_term(b.2) { fr = fr ++ [b] } else { nf = nf ++ [b] }
+  }
+  var out = body
+  for i in 0 .. fr.length {
+    let b = fr[(fr.length - 1) - i]
+    out = AstTerm.LetExpr(AstPat.Ctor(b.1, [], false, sp), none, b.2, out, sp)
+  }
+  if nf.length == 1 {
+    out = AstTerm.LetExpr(AstPat.Ctor(nf[0].1, [], false, sp), none, nf[0].2, out, sp)
+  } else if nf.length ≥ 2 {
+    var tmps : List[String] = []
+    for b in nf {
+      tmps = tmps ++ [cic_pm_fresh(c)]
+      c = c + 1
+    }
+    for i in 0 .. nf.length {
+      let ri = (nf.length - 1) - i
+      out = AstTerm.LetExpr(AstPat.Ctor(nf[ri].1, [], false, sp), none, AstTerm.Ident(tmps[ri], sp), out, sp)
+    }
+    for i in 0 .. nf.length {
+      let ri = (nf.length - 1) - i
+      out = AstTerm.LetExpr(AstPat.Ctor(tmps[ri], [], false, sp), none, nf[ri].2, out, sp)
+    }
+  }
+  (some(out), c)
+}
+
+def cic_pm_arm(p : AstPat, body : AstTerm, sp : Span) → AstMatchArm {
+  AstMatchArm { pats := [p], body_stmts := none, body_term := some(body), span := sp }
+}
+
+; Per-sort acceptance of a prepared (normalized, simple) pattern by the CIC
+; match elaborators. `rec_mode`: the structural-recursion elaborator accepts
+; only `_` and constructor patterns at the top level.
+def cic_pm_sort_ok(env : PrvEnv, ssort : CicValSort, p : AstPat, has_succ : Bool, rec_mode : Bool) → Bool {
+  match p {
+    AstPat.Wild(_) ⇒ { return true }
+    _ ⇒ ()
+  }
+  if cic_pm_irref(p) { return ¬rec_mode }
+  if ssort == CicValSort.SBool {
+    return match p { AstPat.BoolLit(_, _) ⇒ ¬rec_mode, _ ⇒ false }
+  }
+  if ssort == CicValSort.SUnit { return false }
+  if ssort == CicValSort.SNat {
+    return match p {
+      AstPat.IntLit(false, raw, _) ⇒ raw == "0" ∨ ((¬has_succ) ∧ ¬rec_mode)
+      AstPat.Ctor(nm, qs, _, _) ⇒ nm == "succ" ∧ qs.length == 1 ∧ cic_pm_irref(qs[0])
+      _ ⇒ false
+    }
+  }
+  match ssort {
+    CicValSort.SOption(_) ⇒ {
+      if rec_mode { return false }
+      return match p {
+        AstPat.Ctor(nm, qs, _, _) ⇒ (nm == "none" ∧ qs.length == 0) ∨ (nm == "some" ∧ qs.length == 1 ∧ cic_pm_irref(qs[0]))
+        _ ⇒ false
+      }
+    }
+    CicValSort.SResult(_, _) ⇒ {
+      if rec_mode { return false }
+      return match p {
+        AstPat.Ctor(nm, qs, _, _) ⇒ (nm == "Ok" ∨ nm == "Err") ∧ qs.length == 1 ∧ cic_pm_irref(qs[0])
+        _ ⇒ false
+      }
+    }
+    CicValSort.SProd(_, _) ⇒ {
+      if rec_mode { return false }
+      return match p {
+        AstPat.Tuple(ps, _) ⇒ ps.length == 2 ∧ cic_pm_irref(ps[0]) ∧ cic_pm_irref(ps[1])
+        _ ⇒ false
+      }
+    }
+    _ ⇒ ()
+  }
+  match cic_list_elem_sort(ssort) {
+    some(_) ⇒ {
+      return match p {
+        AstPat.ListLit([], _) ⇒ true
+        AstPat.Cons(h, t, _) ⇒ cic_pm_irref(h) ∧ cic_pm_irref(t)
+        _ ⇒ false
+      }
+    }
+    none ⇒ ()
+  }
+  match cic_enum_sort_info(ssort) {
+    some((en, _)) ⇒ {
+      return match p {
+        AstPat.Ctor(nm, qs, _, _) ⇒ io_has_prefix(nm, en ++ ".") ∧ qs.all(fun (q : AstPat) ⇒ cic_pm_irref(q))
+        _ ⇒ false
+      }
+    }
+    none ⇒ ()
+  }
+  false
+}
+
+def cic_pm_compile(env : PrvEnv, scruts : List[AstTerm], rows : List[PrvPmRow], ctr : Nat, sp : Span, fuel : Nat) → (Option[AstTerm] × Nat)
+  decreases fuel
+{
+  if fuel == 0 ∨ rows.length == 0 { return (none, ctr) }
+  let f1 = fuel - 1
+  let r0 = rows[0]
+  if r0.pats.length ≠ scruts.length { return (none, ctr) }
+  var j_opt : Option[Nat] = none
+  for jj in 0 .. r0.pats.length {
+    match j_opt {
+      none ⇒ { if ¬cic_pm_irref(r0.pats[jj]) { j_opt = some(jj) } }
+      some(_) ⇒ ()
+    }
+  }
+  let j = match j_opt {
+    some(v) ⇒ v
+    none ⇒ r0.pats.length
+  }
+  if j == r0.pats.length {
+    var bs = r0.binds
+    for jj in 0 .. r0.pats.length {
+      match prv_pm_binder_bind(r0.pats[jj]) {
+        some(nm) ⇒ { bs = bs ++ [(nm, scruts[jj])] }
+        none ⇒ ()
+      }
+    }
+    return cic_pm_leaf(bs, r0.body, ctr, sp)
+  }
+  let x = scruts[j]
+  let pre_s = scruts.slice(0, j)
+  let post_s = scruts.slice(j + 1, scruts.length)
+  ; Column kind: all refutable patterns in column j must agree.
+  var kind = ""
+  var saw_succ = false
+  var tup_n : Nat = 0
+  var max_lit : Nat = 0
+  var lits : List[Nat] = []
+  var ctors : List[String] = []
+  for r in rows {
+    let p = r.pats[j]
+    if ¬cic_pm_irref(p) {
+      let k0 = cic_pm_pat_kind(p)
+      if k0 == "?" { return (none, ctr) }
+      if k0 == "succ" { saw_succ = true }
+      let kg = if k0 == "succ" then "nat" else k0
+      if kind == "" { kind = kg } else if kind ≠ kg { return (none, ctr) }
+      match p {
+        AstPat.IntLit(_, raw, _) ⇒ {
+          let v = match ast_parse_nat_raw(raw) { some(vv) ⇒ vv, none ⇒ 0 }
+          if v > max_lit { max_lit = v }
+          if ¬lits.any(fun (q : Nat) ⇒ q == v) { lits = lits ++ [v] }
+        }
+        AstPat.Tuple(ps, _) ⇒ {
+          if tup_n ≠ 0 ∧ tup_n ≠ ps.length { return (none, ctr) }
+          tup_n = ps.length
+        }
+        AstPat.Ctor(nm, _, _, _) ⇒ { if ¬ctors.any(fun (q : String) ⇒ q == nm) { ctors = ctors ++ [nm] } }
+        _ ⇒ ()
+      }
+    }
+  }
+  if kind == "nat" ∧ saw_succ { kind = "succ" }
+  var c = ctr
+  let no_cols : List[AstTerm] = []
+  var arms : List[AstMatchArm] = []
+  ; (constructor key, arity, generated pattern) per arm; `_` arms use key "".
+  var plan : List[(String × Nat × AstPat × List[AstTerm])] = []
+  if kind == "bool" {
+    plan = [("true", 0, AstPat.BoolLit(true, sp), no_cols), ("false", 0, AstPat.BoolLit(false, sp), no_cols)]
+  } else if kind == "succ" {
+    if max_lit > 64 { return (none, ctr) }
+    let kn = cic_pm_fresh(c)
+    c = c + 1
+    plan = [("zero", 0, AstPat.IntLit(false, "0", sp), no_cols),
+            ("succ", 1, AstPat.Ctor("succ", [AstPat.Ctor(kn, [], false, sp)], true, sp), [AstTerm.Ident(kn, sp)])]
+  } else if kind == "nat" {
+    for v in lits {
+      plan = plan ++ [("lit:" ++ ast_nat_to_string(v), 0, AstPat.IntLit(false, ast_nat_to_string(v), sp), no_cols)]
+    }
+    plan = plan ++ [("", 0, AstPat.Wild(sp), no_cols)]
+  } else if kind == "list" {
+    let hn = cic_pm_fresh(c)
+    let tn = cic_pm_fresh(c + 1)
+    c = c + 2
+    plan = [("nil", 0, AstPat.ListLit([], sp), no_cols),
+            ("cons", 2, AstPat.Cons(AstPat.Ctor(hn, [], false, sp), AstPat.Ctor(tn, [], false, sp), sp),
+             [AstTerm.Ident(hn, sp), AstTerm.Ident(tn, sp)])]
+  } else if kind == "opt" {
+    let xn = cic_pm_fresh(c)
+    c = c + 1
+    plan = [("none", 0, AstPat.Ctor("none", [], false, sp), no_cols),
+            ("some", 1, AstPat.Ctor("some", [AstPat.Ctor(xn, [], false, sp)], true, sp), [AstTerm.Ident(xn, sp)])]
+  } else if kind == "res" {
+    let on = cic_pm_fresh(c)
+    let en = cic_pm_fresh(c + 1)
+    c = c + 2
+    plan = [("Ok", 1, AstPat.Ctor("Ok", [AstPat.Ctor(on, [], false, sp)], true, sp), [AstTerm.Ident(on, sp)]),
+            ("Err", 1, AstPat.Ctor("Err", [AstPat.Ctor(en, [], false, sp)], true, sp), [AstTerm.Ident(en, sp)])]
+  } else if kind == "tup" {
+    match x {
+      AstTerm.Tuple(es, _) ⇒ {
+        if es.length == tup_n {
+          ; Literal tuple scrutinee: match its components directly.
+          let (srows, ok) = cic_pm_spec(rows, j, x, "tup", tup_n, sp)
+          if ¬ok { return (none, ctr) }
+          return cic_pm_compile(env, pre_s ++ es ++ post_s, srows, c, sp, f1)
+        }
+      }
+      _ ⇒ ()
+    }
+    let an = cic_pm_fresh(c)
+    let bn = cic_pm_fresh(c + 1)
+    c = c + 2
+    plan = [(if tup_n == 2 then "tup" else "tup2", 2,
+             AstPat.Tuple([AstPat.Ctor(an, [], false, sp), AstPat.Ctor(bn, [], false, sp)], sp),
+             [AstTerm.Ident(an, sp), AstTerm.Ident(bn, sp)])]
+  } else if io_has_prefix(kind, "enum:") {
+    let ename = prv_str_slice(kind, 5, String.toBytes(kind).length)
+    let vs = match Map.lookup(env.enums, ename) { some(v) ⇒ v, none ⇒ [] }
+    if vs.length == 0 { return (none, ctr) }
+    var all_explicit = true
+    for v in vs {
+      let qn = ename ++ "." ++ v.name
+      if ctors.any(fun (q : String) ⇒ q == qn) {
+        var fps : List[AstPat] = []
+        var fts : List[AstTerm] = []
+        for i in 0 .. v.field_tys.length {
+          let fnm = cic_pm_fresh(c)
+          c = c + 1
+          fps = fps ++ [AstPat.Ctor(fnm, [], false, sp)]
+          fts = fts ++ [AstTerm.Ident(fnm, sp)]
+        }
+        plan = plan ++ [(qn, v.field_tys.length, AstPat.Ctor(qn, fps, fps.length > 0, sp), fts)]
+      } else {
+        all_explicit = false
+      }
+    }
+    for q in ctors {
+      if ¬vs.any(fun (v : PrvVariantInfo) ⇒ ename ++ "." ++ v.name == q) { return (none, ctr) }
+    }
+    if ¬all_explicit { plan = plan ++ [("", 0, AstPat.Wild(sp), no_cols)] }
+  } else {
+    return (none, ctr)
+  }
+  for pl in plan {
+    let (ck, ar, gpat, cols) = pl
+    let (srows, ok) = cic_pm_spec(rows, j, x, ck, ar, sp)
+    if ¬ok { return (none, ctr) }
+    let (sub_opt, c2) = cic_pm_compile(env, pre_s ++ cols ++ post_s, srows, c, sp, f1)
+    c = c2
+    match sub_opt {
+      some(st) ⇒ { arms = arms ++ [cic_pm_arm(gpat, st, sp)] }
+      none ⇒ { return (none, ctr) }
+    }
+  }
+  (some(AstTerm.MatchExpr(x, arms, sp)), c)
+}
+
+; Prepare a surface match for CIC elaboration.
+; Returns (0, _, _) when unsupported (fail closed), (1, arms', _) when every
+; normalized pattern is simple, (2, _, some(t)) with the compiled equivalent.
+def cic_pm_prepare(env : PrvEnv, scrut : AstTerm, arms : List[AstMatchArm], sp : Span) → (Nat × List[AstMatchArm] × Option[AstTerm]) {
+  var narms : List[AstMatchArm] = []
+  var rows : List[PrvPmRow] = []
+  var has_succ = false
+  for arm in arms {
+    var body = AstTerm.Ident("_", sp)
+    match cic_match_arm_body(arm) {
+      some(b) ⇒ { body = b }
+      none ⇒ { return (0, [], none) }
+    }
+    if arm.pats.length == 0 { return (0, [], none) }
+    var nps : List[AstPat] = []
+    for p in arm.pats {
+      match prv_norm_pat(env, p, 64) {
+        some(np) ⇒ {
+          nps = nps ++ [np]
+          rows = rows ++ [PrvPmRow { pats := [np], binds := [], body := body }]
+          match np {
+            AstPat.Ctor("succ", _, _, _) ⇒ { has_succ = true }
+            _ ⇒ ()
+          }
+        }
+        none ⇒ { return (0, [], none) }
+      }
+    }
+    narms = narms ++ [AstMatchArm { pats := nps, body_stmts := none, body_term := some(body), span := arm.span }]
+  }
+  var simple = true
+  for r in rows {
+    if ¬cic_pm_simple(r.pats[0], has_succ) { simple = false }
+  }
+  if simple { return (1, narms, none) }
+  let (t_opt, _) = cic_pm_compile(env, [scrut], rows, 0, sp, 256)
+  match t_opt {
+    some(t) ⇒ (2, [], some(t))
+    none ⇒ (0, [], none)
+  }
+}
+
 ; Check if `arms` exhaustively covers `ty_head` for `cases`
 def prv_cases_is_exhaustive(
   env     : PrvEnv,
@@ -9256,6 +10778,63 @@ def prv_cases_is_exhaustive(
     some(vs) ⇒ vs.length > 0 ∧ vs.all(fun (v : PrvVariantInfo) ⇒ v.name ∈ seen_ctors)
     none     ⇒ false
   }
+}
+
+; Constructor patterns (with fresh binders) for the values an irrefutable
+; `cases` arm must handle: every constructor of `ty_head` not fully covered by
+; an earlier arm. Returns (patterns, dead); dead = an earlier arm was already
+; irrefutable. Empty patterns = type not finitely split here.
+def prv_cases_wild_expansion(env : PrvEnv, ty_head : String, prior : List[AstPat], ctr : Nat, sp : Span) → (List[AstPat] × Bool) {
+  var covered : List[String] = []
+  for p in prior {
+    if prv_pat_is_irrefutable(env, ty_head, p) { return ([], true) }
+    match prv_norm_pat(env, p, 64) {
+      some(np) ⇒ {
+        let key = match np {
+          AstPat.BoolLit(b, _) ⇒ if b then "true" else "false"
+          AstPat.IntLit(false, raw, _) ⇒ if raw == "0" then "zero" else ""
+          AstPat.ListLit([], _) ⇒ "nil"
+          AstPat.Cons(h, t, _) ⇒ if cic_pm_irref(h) ∧ cic_pm_irref(t) then "cons" else ""
+          AstPat.Ctor(nm, qs, _, _) ⇒ if qs.all(fun (q : AstPat) ⇒ cic_pm_irref(q)) then nm else ""
+          _ ⇒ ""
+        }
+        if key ≠ "" { covered = covered ++ [key] }
+      }
+      none ⇒ ()
+    }
+  }
+  let w0 = AstPat.Ctor("_w#" ++ ast_nat_to_string(ctr) ++ "_0", [], false, sp)
+  let w1 = AstPat.Ctor("_w#" ++ ast_nat_to_string(ctr) ++ "_1", [], false, sp)
+  var cands : List[(String × AstPat)] = []
+  if ty_head == "Bool" {
+    cands = [("true", AstPat.BoolLit(true, sp)), ("false", AstPat.BoolLit(false, sp))]
+  } else if ty_head == "Option" {
+    cands = [("none", AstPat.Ctor("none", [], false, sp)), ("some", AstPat.Ctor("some", [w0], true, sp))]
+  } else if ty_head == "Result" {
+    cands = [("Ok", AstPat.Ctor("Ok", [w0], true, sp)), ("Err", AstPat.Ctor("Err", [w0], true, sp))]
+  } else if ty_head == "List" {
+    cands = [("nil", AstPat.ListLit([], sp)), ("cons", AstPat.Cons(w0, w1, sp))]
+  } else if ty_head == "Nat" {
+    cands = [("zero", AstPat.IntLit(false, "0", sp)), ("succ", AstPat.Ctor("succ", [w0], true, sp))]
+  } else {
+    match Map.lookup(env.enums, ty_head) {
+      some(vs) ⇒ {
+        for v in vs {
+          var ws : List[AstPat] = []
+          for j in 0 .. v.field_tys.length {
+            ws = ws ++ [AstPat.Ctor("_w#" ++ ast_nat_to_string(ctr) ++ "_" ++ ast_nat_to_string(j), [], false, sp)]
+          }
+          cands = cands ++ [(ty_head ++ "." ++ v.name, AstPat.Ctor(ty_head ++ "." ++ v.name, ws, ws.length > 0, sp))]
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  var out : List[AstPat] = []
+  for c in cands {
+    if ¬covered.any(fun (k : String) ⇒ k == c.1) { out = out ++ [c.2] }
+  }
+  (out, false)
 }
 
 ; Convert a non-wildcard pattern to a term + new variable bindings
@@ -9909,7 +11488,7 @@ def prv_apply_rewrite_list(
 ; Mutual recursion between `prv_run_tactics_with_holes` and `prv_run_proof_with_holes`
 ; Returns: (closed, used_sorry, method, budget, used_deps, holes, next_hole_id)
 def prv_run_tactics_with_holes(
-  env          : PrvEnv,
+  env_in       : PrvEnv,
   owner_sym    : String,
   ctx_binders  : List[(String × AstTerm)],
   named_hyps   : List[(String × AstTerm)],
@@ -9936,7 +11515,9 @@ def prv_run_tactics_with_holes(
   var cur_holes : List[PrvHoleReport] = []
   var cur_nid = next_hole_id
 
+  var env = prv_env_with_nat_ctx(env_in, ctx_binders)
   for step_i in 0 .. steps.length {
+    env = prv_env_with_nat_ctx(env_in, cur_ctx)
     let st = steps[step_i]
     let rest_steps = steps.slice(step_i + 1, steps.length)
     match st {
@@ -9947,6 +11528,7 @@ def prv_run_tactics_with_holes(
         return (false, true, "empty_sorry_reason", cur_bud, cur_deps, cur_holes, cur_nid)
       }
       AstTactic.Simp(lemmas, _) ⇒ {
+        let orig_goal_s = cur_goal
         var unf = Set.empty[String]
         var extra_hyps = cur_hyps
         var lemma_deps : List[String] = []
@@ -10035,6 +11617,15 @@ def prv_run_tactics_with_holes(
           let (mok, mm, mb2, mds2) = prv_auto_solve_deps(env, cur_ctx, extra_hyps, mg, mb, 8)
           if mok {
             return (cur_holes.length == 0, cur_sorry, "tactic_simp_" ++ mm, mb2, prv_deps_union(md, mds2), cur_holes, cur_nid)
+          }
+        }
+        if lemmas.length == 0 ∧ rest_steps.length > 0 {
+          let (ng0, b_nu, d_nu) = prv_simp_term_deps(env, Set.insert(Set.empty[String], "#no_unfold"), orig_goal_s, cur_bud, 64)
+          let (ok_nu, s_nu, m_nu, b_nu2, d_nu2, h_nu, nid_nu) = prv_run_tactics_with_holes(
+            env, owner_sym, cur_ctx, cur_nh, cur_hyps, ng0, rest_steps, b_nu, cur_nid, d1)
+          cur_bud = b_nu2
+          if ok_nu ∧ cur_holes.length == 0 ∧ h_nu.length == 0 {
+            return (true, cur_sorry ∨ s_nu, m_nu, cur_bud, prv_deps_union(cur_deps, prv_deps_union(d_nu, d_nu2)), cur_holes, nid_nu)
           }
         }
       }
@@ -10416,11 +12007,29 @@ def prv_run_tactics_with_holes(
         }
         var all_ok = true
         var any_sorry = cur_sorry
+        var prior_pats : List[AstPat] = []
+        var wc_ctr : Nat = 0
         for arm in arms {
           if arm.pats.length == 0 {
             all_ok = false
           }
-          for pat in arm.pats {
+          for pat0 in arm.pats {
+            ; An irrefutable arm is first tried once with the scrutinee left
+            ; symbolic; if that fails it is re-run once per constructor not
+            ; already covered by an earlier arm (the CIC side splits the same
+            ; way). A dead arm (after an irrefutable one) is skipped.
+            let (wexp, wdead) = if prv_pat_is_irrefutable(env, ty_head, pat0)
+              then prv_cases_wild_expansion(env, ty_head, prior_pats, wc_ctr, arm.span)
+              else ([], false)
+            wc_ctr = wc_ctr + 1
+            prior_pats = prior_pats ++ [pat0]
+            var eff_pats : List[AstPat] = if wdead then [] else [pat0]
+            var eff_i : Nat = 0
+            var sym_failed = false
+            for guard_i in 0 .. 1 + wexp.length {
+             if eff_i < eff_pats.length {
+            let pat = eff_pats[eff_i]
+            eff_i = eff_i + 1
             let (p_term_opt, new_bnds) = prv_pat_to_term_and_binders(env, ty_head, ty_args, pat, arm.span)
             let arm_ctx = cur_ctx ++ new_bnds
             var arm_hyps = cur_hyps
@@ -10448,11 +12057,19 @@ def prv_run_tactics_with_holes(
             let (aok, asor, _, bn, adeps, aholes, nid1) = prv_run_tactics_with_holes(
               env, owner_sym, arm_ctx, arm_nh, arm_hyps, sub_g, arm.body, cur_bud, cur_nid, d1)
             cur_bud = bn
-            cur_deps = prv_deps_union(cur_deps, adeps)
-            cur_holes = cur_holes ++ aholes
-            cur_nid = nid1
-            if ¬aok { all_ok = false }
-            if asor { any_sorry = true }
+            if ¬aok ∧ eff_i == 1 ∧ ¬sym_failed ∧ wexp.length > 0 ∧ aholes.length == 0 {
+              ; symbolic attempt of an irrefutable arm failed: split by constructor
+              sym_failed = true
+              eff_pats = eff_pats ++ wexp
+            } else {
+              cur_deps = prv_deps_union(cur_deps, adeps)
+              cur_holes = cur_holes ++ aholes
+              cur_nid = nid1
+              if ¬aok { all_ok = false }
+              if asor { any_sorry = true }
+            }
+             }
+            }
           }
         }
         if all_ok ∧ cur_holes.length == 0 {
@@ -11352,7 +12969,9 @@ def prv_draw_binder_val(ty : AstTerm, r : Nat, sp : Span) → (AstTerm × String
     unverified_externs := Set.empty[String],
     ptr_width := 64,
     nest_sat := Map.empty[String, String],
-    nest_groups := Map.empty[String, List[String]]
+    nest_groups := Map.empty[String, List[String]],
+    bare_ctors := Map.empty[String, String],
+    nat_vars := Set.empty[String]
   }
   prv_draw_binder_val_env(empty_env, ty, r, sp, 4)
 }
@@ -18937,15 +20556,41 @@ def cic_elab_match(
   mut st : CicElabState,
   env    : PrvEnv,
   scrut  : AstTerm,
-  arms   : List[AstMatchArm],
+  arms0  : List[AstMatchArm],
   hint   : CicValSort,
   fuel   : Nat
 ) → Option[(CicExpr × CicValSort)] {
   if fuel == 0 { return none }
   let f1 = fuel - 1
+  ; Normalize patterns to their exact runtime meaning; nested refutable
+  ; sub-patterns are compiled into nested matches over fresh variables.
+  let (pk, parms, pterm) = cic_pm_prepare(env, scrut, arms0, ast_term_span(scrut))
+  if pk == 0 { return none }
+  if pk == 2 {
+    match pterm {
+      some(AstTerm.MatchExpr(s2, a2, _)) ⇒ { return cic_elab_match(mut st, env, s2, a2, hint, f1) }
+      some(t2) ⇒ { return some(cic_elab_val(mut st, env, t2, hint, f1)) }
+      none ⇒ { return none }
+    }
+  }
+  let arms = parms
   let sc_hint = match cic_infer_term_sort(st, env, scrut, 8) { some(s) ⇒ s, none ⇒ CicValSort.SNat }
   let (esc, ssort) = cic_elab_val(mut st, env, scrut, sc_hint, f1)
   cic_elab_mark_sort(mut st, ssort)
+  var pm_has_succ = false
+  for arm in arms {
+    for pat in arm.pats {
+      match pat {
+        AstPat.Ctor("succ", _, _, _) ⇒ { pm_has_succ = true }
+        _ ⇒ ()
+      }
+    }
+  }
+  for arm in arms {
+    for pat in arm.pats {
+      if ¬cic_pm_sort_ok(env, ssort, pat, pm_has_succ, false) { return none }
+    }
+  }
   cic_elab_mark_sort(mut st, hint)
   let rty = cic_sort_to_ty(hint)
   let rlvl = cic_sort_lvl(hint)
@@ -19217,6 +20862,9 @@ def cic_elab_match(
                   } else if (pnm == "succ" ∨ pnm == "Nat.succ") ∧ pargs.length == 1 {
                     let kn = match prv_pat_binder_name(pargs[0]) { some(n) ⇒ n, none ⇒ "_k" }
                     match arm_s { none ⇒ { arm_s = some((kn, ab)) }, some(_) ⇒ () }
+                  } else if is_wild_or_var(pat) {
+                    match arm_z { none ⇒ { arm_z = some(bind_wild_arm(pat, ab)) }, some(_) ⇒ () }
+                    match arm_s { none ⇒ { arm_s = some(("_k", bind_wild_arm(pat, ab))) }, some(_) ⇒ () }
                   }
                 }
                 AstPat.Wild(_) ⇒ {
@@ -19249,7 +20897,7 @@ def cic_elab_match(
             match pat {
               AstPat.IntLit(false, raw, _) ⇒
                 match ast_parse_nat_raw(raw) {
-                  some(nv) ⇒ { lit_cases = lit_cases ++ [(nv, ab)] }
+                  some(nv) ⇒ match def_arm { none ⇒ { lit_cases = lit_cases ++ [(nv, ab)] }, some(_) ⇒ () }
                   none ⇒ ()
                 }
               _ ⇒ if is_wild_or_var(pat) {
@@ -19898,9 +21546,13 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
           lets = lets ++ [(nm, fid, lty, ev)]
         }
         AstPat.Tuple(ps, _) ⇒ {
-          let (root_fid, root_lty) = cic_elab_push_local(mut st, "_tup", sv, dummy_ty)
+          if ¬ps.all(fun (q : AstPat) ⇒ match q { AstPat.Wild(_) ⇒ true, AstPat.SsaName(_, _) ⇒ true, AstPat.Ctor(_, [], false, _) ⇒ true, _ ⇒ false }) {
+            let fid = cic_elab_add_compound_var(mut st, cic_elab_key(mut st, t), "let_" ++ ast_nat_to_string(st.binders.length), hint, t)
+            return (CicExpr.FVar(fid), hint)
+          }
+          let (root_fid, root_lty) = cic_elab_push_local(mut st, "_pm#tup", sv, dummy_ty)
           lids = Set.insert(lids, root_fid)
-          lets = lets ++ [("_tup", root_fid, root_lty, ev)]
+          lets = lets ++ [("_pm#tup", root_fid, root_lty, ev)]
           let flat_s = cic_flatten_prod_sort(sv, 16)
           var cur_e = CicExpr.FVar(root_fid)
           for i in 0 .. ps.length {
@@ -21177,9 +22829,13 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
           lets = lets ++ [(nm, fid, lty, ev)]
         }
         AstPat.Tuple(ps, _) ⇒ {
-          let (rfid, rlty) = cic_elab_push_local(mut st, "_tup", sv, d_ast)
+          if ¬ps.all(fun (q : AstPat) ⇒ match q { AstPat.Wild(_) ⇒ true, AstPat.SsaName(_, _) ⇒ true, AstPat.Ctor(_, [], false, _) ⇒ true, _ ⇒ false }) {
+            let fid = cic_elab_add_compound_var(mut st, cic_elab_key(mut st, t), "P_let_" ++ ast_nat_to_string(st.binders.length), CicValSort.SProp, t)
+            return CicExpr.FVar(fid)
+          }
+          let (rfid, rlty) = cic_elab_push_local(mut st, "_pm#tup", sv, d_ast)
           lids = Set.insert(lids, rfid)
-          lets = lets ++ [("_tup", rfid, rlty, ev)]
+          lets = lets ++ [("_pm#tup", rfid, rlty, ev)]
           let flat_s = cic_flatten_prod_sort(sv, 16)
           var cur_e = CicExpr.FVar(rfid)
           for i in 0 .. ps.length {
@@ -21196,7 +22852,10 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
             if i + 1 < ps.length { cur_e = CicExpr.Proj("Prod", 1, cur_e) }
           }
         }
-        _ ⇒ ()
+        _ ⇒ {
+          let fid = cic_elab_add_compound_var(mut st, cic_elab_key(mut st, t), "P_let_" ++ ast_nat_to_string(st.binders.length), CicValSort.SProp, t)
+          return CicExpr.FVar(fid)
+        }
       }
       var res = cic_elab_prop(mut st, env, body, f1)
       cic_elab_restore_scope(mut st, saved_len, lids, saved_map, saved_ctx)
@@ -21826,7 +23485,23 @@ def cic_try_elab_rec_def(
   let sp0 = ast_term_span(di.body)
   let dummy_t = AstTerm.IntLit("0", sp0)
   var target_opt : Option[(Nat × Bool × AstTerm × AstTerm × List[AstMatchArm])] = none
+  var body_p = di.body
   match di.body {
+    AstTerm.MatchExpr(sc0, arms0, msp) ⇒ {
+      let (pk, parms, pterm) = cic_pm_prepare(env, sc0, arms0, msp)
+      if pk == 0 { return none }
+      if pk == 1 {
+        body_p = AstTerm.MatchExpr(sc0, parms, msp)
+      } else {
+        match pterm {
+          some(t2) ⇒ { body_p = t2 }
+          none ⇒ { return none }
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+  match body_p {
     AstTerm.MatchExpr(AstTerm.Ident(snm, _), arms, _) ⇒ {
       for k in 0 .. pinfo.length {
         if pinfo[k].1 == snm {
@@ -21862,6 +23537,11 @@ def cic_try_elab_rec_def(
   let (k, mode_is_if, if_z, if_s, arms) = match target_opt {
     some(t) ⇒ t
     none ⇒ return none
+  }
+  for arm in arms {
+    for pat in arm.pats {
+      if ¬cic_pm_sort_ok(env, pinfo[k].3, pat, true, true) { return none }
+    }
   }
 
   let rty_base = cic_sort_to_ty(rsort)
@@ -34765,8 +36445,8 @@ def prv_tainted_syms(
   if env.unverified_externs ≠ Set.empty[String] {
     for d in chk.decls {
       match d {
-        AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
-          if (¬prv_is_builtin_host_abi(abi)) ∧ (¬(sym ∈ grounded)) {
+        AstDecl.ExternDecl(is_c, abi, sym, _, _, _) ⇒ {
+          if (is_c ∨ ¬prv_is_builtin_host_abi(abi)) ∧ (¬(sym ∈ grounded)) {
             tainted = Set.insert(tainted, sym)
           }
         }
@@ -34824,8 +36504,8 @@ def prv_compute_grounded(
   if env.unverified_externs ≠ Set.empty[String] {
     for d in chk.decls {
       match d {
-        AstDecl.ExternDecl(abi, _, sym, _, _, _, _) ⇒ {
-          if ¬prv_is_builtin_host_abi(abi) {
+        AstDecl.ExternDecl(is_c, abi, sym, _, _, _) ⇒ {
+          if is_c ∨ ¬prv_is_builtin_host_abi(abi) {
             if ¬(sym ∈ all_syms_set) {
               all_syms_set = Set.insert(all_syms_set, sym)
               all_syms = all_syms ++ [sym]
@@ -35030,8 +36710,8 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
           structs = Map.insert(structs, pname, PrvStructInfo { name := pname, packed := false, fields := fs })
         }
       }
-      AstDecl.ExternDecl(_, abi, sym, _, _, _) ⇒ {
-        if ¬prv_is_builtin_host_abi(abi) {
+      AstDecl.ExternDecl(is_c, abi, sym, _, _, _) ⇒ {
+        if is_c ∨ ¬prv_is_builtin_host_abi(abi) {
           uext = Set.insert(uext, sym)
         }
       }
@@ -35084,7 +36764,9 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
     unverified_externs := uext,
     ptr_width          := chk.ptr_width,
     nest_sat           := Map.empty[String, String],
-    nest_groups        := Map.empty[String, List[String]]
+    nest_groups        := Map.empty[String, List[String]],
+    bare_ctors         := prv_bare_ctor_map(chk.decls),
+    nat_vars           := Set.empty[String]
   }, tkeys)
 }
 
@@ -35092,8 +36774,8 @@ def prv_build_uext_env(chk : CheckedProgram) → PrvEnv {
   var uext = Set.empty[String]
   for d in chk.decls {
     match d {
-      AstDecl.ExternDecl(_, abi, sym, _, _, _) ⇒ {
-        if ¬prv_is_builtin_host_abi(abi) {
+      AstDecl.ExternDecl(is_c, abi, sym, _, _, _) ⇒ {
+        if is_c ∨ ¬prv_is_builtin_host_abi(abi) {
           uext = Set.insert(uext, sym)
         }
       }
@@ -35112,7 +36794,9 @@ def prv_build_uext_env(chk : CheckedProgram) → PrvEnv {
     unverified_externs := uext,
     ptr_width          := chk.ptr_width,
     nest_sat           := Map.empty[String, String],
-    nest_groups        := Map.empty[String, List[String]]
+    nest_groups        := Map.empty[String, List[String]],
+    bare_ctors         := prv_bare_ctor_map(chk.decls),
+    nat_vars           := Set.empty[String]
   }
 }
 

@@ -1007,6 +1007,174 @@ theorem bad(t : CT) : (FT { ty := t, al := 1 }).al == 0 by { rfl }
 EOF
 done
 
+# n48: match semantics agree with lowering exactly. Bare `zero`/`Nat.zero` match
+# only 0; nested literal/ctor sub-patterns are honoured with fall-through to
+# later arms; unqualified unique variant names are constructors; literal arms
+# after a catch-all are unreachable; substitution never captures.
+cat > "$TMPDIR/n48_defs.inc" <<'EOF'
+enum In {
+  X
+  Y
+}
+enum E {
+  A
+  B(n : Nat)
+}
+enum F {
+  FA
+  FB(c : Option[Nat])
+  FC(i : In)
+}
+def ps_zero(n : Nat) → Nat { match n { zero ⇒ 1
+    _ ⇒ 2 } }
+def ps_two(n : Nat) → Nat { match n { Nat.zero ⇒ 7
+    succ(0) ⇒ 8
+    succ(succ(k)) ⇒ k + 20 } }
+def has_c(e : F) → Bool { match e {
+    F.FB(some(_)) ⇒ true
+    _ ⇒ false } }
+def is_b0(e : E) → Bool { match e {
+    E.B(0) ⇒ true
+    _ ⇒ false } }
+def is_bx(e : F) → Bool { match e {
+    F.FC(In.X) ⇒ true
+    _ ⇒ false } }
+def fst_is0(p : (Nat × Nat)) → Bool { match p {
+    (0, _) ⇒ true
+    _ ⇒ false } }
+def head_is0(xs : List[Nat]) → Bool { match xs {
+    0 :: _ ⇒ true
+    _ ⇒ false } }
+def ok0(r : Result[Nat, Nat]) → Bool { match r {
+    Ok(0) ⇒ true
+    _ ⇒ false } }
+def cls(e : E) → Nat { match e {
+    E.B(0) ⇒ 10
+    E.B(_) ⇒ 20
+    E.A ⇒ 30 } }
+def is_x(i : In) → Bool { match i {
+    X ⇒ true
+    _ ⇒ false } }
+def g14(n : Nat) → Nat { match n {
+    0 ⇒ 5
+    m ⇒ m + 100
+    succ(k) ⇒ 7 } }
+def g15(n : Nat) → Nat { match n {
+    0 ⇒ 0
+    1 ⇒ 10
+    succ(k) ⇒ 20 } }
+def g16(xs : List[Nat]) → Nat { match xs {
+    [a, b] ⇒ a + b
+    _ :: (5 :: _) ⇒ 99
+    _ ⇒ 1 } }
+def g17(p : (Nat × Nat × Nat)) → Nat { match p {
+    (1, b, c) ⇒ b
+    (_, 2, c) ⇒ c
+    (a, b, c) ⇒ a + b + c } }
+def g18(o : Option[Option[Nat]]) → Nat { match o {
+    some(some(3)) ⇒ 1
+    some(none) ⇒ 2
+    some(some(k)) ⇒ k
+    none ⇒ 4 } }
+def h_opt(x : Option[Nat]) → Nat { match x { none ⇒ 1
+    _ ⇒ 2 } }
+def h_succ(n : Nat) → Nat { match n { succ(k) ⇒ 1
+    _ ⇒ 2 } }
+def cap_let(a : Nat, b : Nat) → Nat {
+  let y = 3
+  a + y
+}
+def cap_arm(p : Option[Nat]) → Nat {
+  match p {
+    some(x) ⇒ {
+      let y = 3
+      x + y
+    }
+    none ⇒ 0
+  }
+}
+def cap_fun(a : Nat) → Nat {
+  let g = fun (y : Nat) ⇒ a + y
+  g(3)
+}
+def int_p1(x : Int) → Nat { match x + 1 { 0 ⇒ 1
+    _ ⇒ 2 } }
+enum Amb1 {
+  Q
+  R
+}
+enum Amb2 {
+  Q
+  S
+}
+def amb_q(a : Amb1) → Bool { match a { Q ⇒ true
+    _ ⇒ false } }
+EOF
+_n48_case() {
+  # _n48_case <name> <params> <claim> <tactic>
+  { cat "$TMPDIR/n48_defs.inc"; printf 'theorem t(%s) : %s by { %s }\n' "$2" "$3" "$4"; } > "$TMPDIR/n48_$1.lemmy"
+}
+for _c in \
+  "zero0|ps_zero(0) == 2|decide" \
+  "succ_lit|ps_two(5) == 8|decide" \
+  "zero0_simp|ps_zero(0) == 2|simp [ps_zero]" \
+  "succ_lit_simp|ps_two(5) == 8|simp [ps_two]" \
+  "opt_sub|has_c(F.FB(none)) == true|simp [has_c]" \
+  "ctor_lit|is_b0(E.B(5)) == true|simp [is_b0]" \
+  "ctor_ctor|is_bx(F.FC(In.Y)) == true|simp [is_bx]" \
+  "tuple_lit|fst_is0((5, 1)) == true|simp [fst_is0]" \
+  "cons_lit|head_is0([5]) == true|simp [head_is0]" \
+  "ok_lit|ok0(Ok(7)) == true|simp [ok0]" \
+  "later_arm|cls(E.B(3)) == 10|simp [cls]" \
+  "unqual|is_x(In.Y) == true|simp [is_x]" \
+  "binder_before_succ|g14(3) == 7|decide" \
+  "lit_with_succ|g15(1) == 20|decide" \
+  "list_nested|g16([1, 5, 6]) == 1|decide" \
+  "tuple3|g17((1, 2, 3)) == 3|decide" \
+  "opt_opt|g18(some(some(3))) == 3|decide"; do
+  _nm="${_c%%|*}"; _rest="${_c#*|}"; _cl="${_rest%%|*}"; _tac="${_rest#*|}"
+  _n48_case "$_nm" "" "$_cl" "$_tac"
+  expect_reject "n48_${_nm}_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n48_$_nm.lemmy"
+  expect_reject "n48_${_nm}_F" "--check-demands" "" < "$TMPDIR/n48_$_nm.lemmy"
+done
+for _c in \
+  "sym_opt|x : Option[Nat]|h_opt(x) == 2|simp [h_opt]" \
+  "sym_succ|n : Nat|h_succ(n) == 2|simp [h_succ]" \
+  "cap_let|y : Nat|cap_let(y, 0) == 6|simp [cap_let]" \
+  "cap_arm|y : Nat|cap_arm(some(y)) == 6|simp [cap_arm]" \
+  "cap_fun|y : Nat|cap_fun(y) == 6|simp [cap_fun]" \
+  "int_p1|x : Int|int_p1(x) == 2|simp [int_p1]" \
+  "amb_q||amb_q(Amb1.R) == true|simp [amb_q]"; do
+  _nm="${_c%%|*}"; _rest="${_c#*|}"; _ps="${_rest%%|*}"; _rest="${_rest#*|}"; _cl="${_rest%%|*}"; _tac="${_rest#*|}"
+  _n48_case "$_nm" "$_ps" "$_cl" "$_tac"
+  expect_reject "n48_${_nm}_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n48_$_nm.lemmy"
+  expect_reject "n48_${_nm}_F" "--check-demands" "" < "$TMPDIR/n48_$_nm.lemmy"
+done
+# The true values are kernel-verified.
+{
+  cat "$TMPDIR/n48_defs.inc"
+  _i=0
+  for _cl in "ps_zero(0) == 1" "ps_zero(3) == 2" "ps_two(5) == 23" "ps_two(1) == 8" "ps_two(0) == 7" \
+             "g14(3) == 103" "g15(1) == 10" "g15(4) == 20" "g16([1, 5, 6]) == 99" "g16([1, 5]) == 6" \
+             "g17((1, 2, 3)) == 2" "g17((4, 2, 3)) == 3" "g17((4, 5, 3)) == 12" \
+             "g18(some(some(3))) == 1" "g18(some(some(8))) == 8" "g18(some(none)) == 2" "g18(none) == 4"; do
+    printf 'theorem ok_d%s() : %s by { decide }\n' "$_i" "$_cl"
+    _i=$((_i + 1))
+  done
+  for _pr in "has_c(F.FB(none)) == false|has_c" "has_c(F.FB(some(3))) == true|has_c" \
+             "is_b0(E.B(5)) == false|is_b0" "is_b0(E.B(0)) == true|is_b0" "is_bx(F.FC(In.Y)) == false|is_bx" \
+             "is_x(In.Y) == false|is_x" "is_x(In.X) == true|is_x" "fst_is0((5, 1)) == false|fst_is0" \
+             "head_is0([5]) == false|head_is0" "head_is0([0, 2]) == true|head_is0" "ok0(Ok(7)) == false|ok0" \
+             "ok0(Ok(0)) == true|ok0" "cls(E.B(3)) == 20|cls" "cls(E.B(0)) == 10|cls"; do
+    printf 'theorem ok_s%s() : %s by { simp [%s] }\n' "$_i" "${_pr%%|*}" "${_pr#*|}"
+    _i=$((_i + 1))
+  done
+  printf 'theorem ok_cap1(y : Nat) : cap_let(y, 0) == y + 3 by { simp [cap_let] }\n'
+  printf 'theorem ok_cap2(y : Nat) : cap_arm(some(y)) == y + 3 by { simp [cap_arm] }\n'
+  printf 'theorem ok_cap3(y : Nat) : cap_fun(y) == y + 3 by { simp [cap_fun] }\n'
+} > "$TMPDIR/n48_pos.lemmy"
+expect_cic_ok "n48_match_semantics_pos" 34 < "$TMPDIR/n48_pos.lemmy"
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
