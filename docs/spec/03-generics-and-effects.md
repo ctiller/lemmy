@@ -24,7 +24,20 @@ instance_decl = "instance" [ident ":"] type static_params "{" (ident ":=" term)*
 
 Type-class resolution enforces **global coherence**: at most one `instance` may
 exist for any `(Class, canonical_static_args)` key in a build (duplicate or
-overlapping instances reject compilation).
+overlapping instances reject compilation). Class constraints (`[Eq[T]]`) are
+excluded from this key. Evaluate only **closed** subterms (containing no
+declaration binders) to canonical ground values before forming the key; do not
+unfold open `def` calls or open operators. Heads must be well-sorted first-order patterns of declaration binders,
+canonical ground values, and free nominal/built-in constructors (evaluating
+closed `Nat.zero`/`Nat.succ` to canonical naturals while rejecting open
+`Nat.succ(n)`, dependent `(x : A) → B(x)`, refinement-type arguments, open
+refinement constructors `⟨v, pf⟩`, non-head `static` binders, non-class `[…]`
+parameters, and extra sort narrowing, level equalities, or refinement
+predicates not already enforced by the class and head constructors under §5.5's
+non-cumulative universes; see [§8.1](08-codebase-and-bootstrap.md) for the exact
+canonical-key, proof-irrelevance, and expected-sort rules). For `R` on two `Nat`s,
+`R[2, 2 mod 2]` and `R[2, 0]` have one key;
+`instance R[n, n mod 2] static (n : Nat) { }` rejects at elaboration.
 
 ### Type Universe Kinds (`MType`, `VType`, and `ghost Type u`)
 

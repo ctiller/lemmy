@@ -61,15 +61,107 @@ type NoteRow {
   reviewed_hash : Nat
 }
 
+; Rigid canonical constructors; only declaration binders are flexible.
+enum InstanceArg {
+  Param(binder : Nat)
+  Number(value : Nat)
+  Con(tag : Symbol, args : List[InstanceArg])
+}
+
+; Well-sorted elaborated terms after CIC level normalization and
+; proof/refinement erasure, without unfolding open def calls or open
+; operators. Only free constructors decompose; closed applications go
+; through the static evaluator.
+enum InstanceTerm {
+  Ready(arg : InstanceArg)
+  Construct(tag : Symbol, args : List[InstanceTerm])
+  Compute(args : List[InstanceTerm], evaluate : List[InstanceArg] → Option[InstanceArg])
+}
+
+type InstanceKey {
+  cls  : Symbol
+  args : List[InstanceArg]
+}
+
+type InstanceDecl {
+  decl       : DeclObj
+  file       : String
+  ord        : Nat
+  scope      : Symbol
+  is_private : Bool
+  head       : InstanceKey
+  origin     : Nat     ; same occurrence across edits and moves, fresh per addition
+}
+
+enum OriginHint {
+  External
+  Continue(origin : Nat)
+  Fresh
+}
+
 type DepEdge {
   user_key : ConflictKey
   used_sym : Symbol
+}
+
+type ScopedDecl {
+  decl  : DeclObj
+  scope : Symbol
+  file  : String
+  ord   : Nat
+}
+
+type ManifestSlot {
+  key  : ConflictKey
+  file : String
+  ord  : Nat
+}
+
+enum InstanceTarget {
+  Implicit(key : InstanceKey)
+  Explicit(sym : Symbol)
+}
+
+type InstanceLookup {
+  user_key : ConflictKey
+  target   : InstanceTarget
+}
+
+type ScopeImport {
+  importer : Symbol
+  imported : Symbol
+}
+
+type InstanceEnv {
+  instances : List[InstanceDecl]
+  imports   : List[ScopeImport]
+}
+
+type CommitView {
+  revision : Nat      ; handle to the complete buildable revision
+  ordinary : List[ScopedDecl]
+  env      : InstanceEnv
+  deps     : List[DepEdge]
+  lookups  : List[InstanceLookup]
 }
 
 type ConflictReport {
   written  : List[ConflictKey]
   read     : List[ConflictKey]
   affected : List[ConflictKey]
+}
+
+enum MergeBlock {
+  BadAncestry
+  BadLocation
+  ImportCycle
+}
+
+type MergeReport {
+  blocked   : Option[MergeBlock]
+  conflicts : ConflictReport
+  overlaps  : List[(InstanceDecl × InstanceDecl)]
+  forks     : List[CommitView]
 }
 
 ; 2. Demanded manifest and store operations
@@ -80,12 +172,16 @@ demand def same_note_slot(a : NoteRow, b : NoteRow) → Bool
 demand def note_state(row : NoteRow, cur_decl_hash : Nat) → NoteState
 demand def edit_decl_note(row : NoteRow, new_decl_hash : Nat, new_text : String, ack : Bool) → NoteRow
 demand def detect_renames(old_decls : List[DeclObj], new_decls : List[DeclObj]) → List[(Symbol × Symbol)]
+demand def canonical_instance_key(cls : Symbol, args : List[InstanceTerm]) → Option[InstanceKey]
+demand def track_instance(old : List[InstanceDecl], row : InstanceDecl, hint : OriginHint) → Option[InstanceDecl]
+demand def resolve_instance(env : InstanceEnv, scope : Symbol, key : InstanceKey) → Option[Nat]
 demand def classify_commit_conflicts(
   base_decls : List[DeclObj],
   head_decls : List[DeclObj],
   cand_decls : List[DeclObj],
   deps       : List[DepEdge]
 ) → ConflictReport
+demand def classify_merge_conflicts(base : CommitView, head : CommitView, cand : CommitView) → MergeReport
 
 ; 3. Reference implementation sketches
 def conflict_key_of_item(it : SourceItem) → ConflictKey {
@@ -238,27 +334,394 @@ def dedup_keys(xs : List[ConflictKey]) → List[ConflictKey] {
   xs.foldl(fun (acc : List[ConflictKey], ck : ConflictKey) ⇒ if ck ∈ acc then acc else acc ++ [ck], [])
 }
 
+def instance_vars(t : InstanceArg) → List[Nat]
+  decreases t
+{
+  match t {
+    InstanceArg.Param(i)   ⇒ [i]
+    InstanceArg.Number(_)  ⇒ []
+    InstanceArg.Con(_, xs) ⇒ xs.foldl(fun (acc : List[Nat], x : InstanceArg) ⇒ acc ++ instance_vars(x), [])
+  }
+}
+
+def normalize_instance_arg(t : InstanceTerm) → Option[InstanceArg]
+  decreases t
+{
+  match t {
+    InstanceTerm.Ready(a) ⇒ some(a)
+    InstanceTerm.Construct(c, xs) ⇒
+      match map_opt_list[InstanceTerm, InstanceArg](xs, fun (x : InstanceTerm) ⇒ normalize_instance_arg(x)) {
+        some(args) ⇒ some(InstanceArg.Con(c, args))
+        none ⇒ none
+      }
+    InstanceTerm.Compute(xs, evaluate) ⇒
+      match map_opt_list[InstanceTerm, InstanceArg](xs, fun (x : InstanceTerm) ⇒ normalize_instance_arg(x)) {
+        some(args) ⇒
+          if args.any(fun (a : InstanceArg) ⇒ instance_vars(a) ≠ []) then none
+          else match evaluate(args) {
+            some(v) ⇒ if instance_vars(v) == [] then some(v) else none
+            none ⇒ none
+          }
+        none ⇒ none
+      }
+  }
+}
+
+def canonical_instance_key(cls : Symbol, args : List[InstanceTerm]) → Option[InstanceKey] {
+  match map_opt_list[InstanceTerm, InstanceArg](args, fun (t : InstanceTerm) ⇒ normalize_instance_arg(t)) {
+    some(xs) ⇒ some(InstanceKey { cls := cls, args := xs })
+    none ⇒ none
+  }
+}
+
+; Unify two canonical heads with disjoint binder spaces. Substituting the
+; first disagreement eliminates at least one variable or detects a clash.
+def map_instance_vars(t : InstanceArg, f : Nat → InstanceArg) → InstanceArg
+  decreases t
+{
+  match t {
+    InstanceArg.Param(i)   ⇒ f(i)
+    InstanceArg.Number(_)  ⇒ t
+    InstanceArg.Con(c, xs) ⇒ InstanceArg.Con(c, xs.map(fun (x : InstanceArg) ⇒ map_instance_vars(x, f)))
+  }
+}
+
+def instance_disagreement(a : InstanceArg, b : InstanceArg) → (InstanceArg × InstanceArg)
+  decreases a
+{
+  match (a, b) {
+    (InstanceArg.Con(c, xs), InstanceArg.Con(d, ys)) ⇒
+      if c ≠ d ∨ xs.length ≠ ys.length then (a, b)
+      else
+        match List.range(xs.length).filter(fun (i : Nat) ⇒ xs[i] ≠ ys[i]) {
+          i :: _ ⇒ instance_disagreement(xs[i], ys[i])
+          []     ⇒ (a, b)
+        }
+    (_, InstanceArg.Param(_)) ⇒ (b, a)
+    _ ⇒ (a, b)
+  }
+}
+
+def instances_overlap(a : InstanceKey, b : InstanceKey) → Bool {
+  var x = map_instance_vars(InstanceArg.Con(a.cls, a.args), fun (i : Nat) ⇒ InstanceArg.Param(2 * i))
+  var y = map_instance_vars(InstanceArg.Con(b.cls, b.args), fun (i : Nat) ⇒ InstanceArg.Param(2 * i + 1))
+  for _ in 0 .. (instance_vars(x).length + instance_vars(y).length) {
+    if x == y { return true }
+    let (lhs, rhs) = instance_disagreement(x, y)
+    match lhs {
+      InstanceArg.Param(v) ⇒ {
+        if v ∈ instance_vars(rhs) { return false }
+        let sub = fun (i : Nat) ⇒ if i == v then rhs else InstanceArg.Param(i)
+        x = map_instance_vars(x, sub)
+        y = map_instance_vars(y, sub)
+      }
+      _ ⇒ { return false }
+    }
+  }
+  return x == y
+}
+
+def reachable_scopes(imports : List[ScopeImport], scope : Symbol) → List[Symbol] {
+  var visible = [scope]
+  for _ in 0 .. imports.length {
+    for edge in imports {
+      if edge.importer ∈ visible ∧ ¬(edge.imported ∈ visible) { visible = visible ++ [edge.imported] }
+    }
+  }
+  return visible
+}
+
+def resolve_target(env : InstanceEnv, scope : Symbol, target : InstanceTarget) → Option[Nat] {
+  let visible = reachable_scopes(env.imports, scope)
+  let hits = env.instances.filter(fun (it : InstanceDecl) ⇒
+    (it.scope == scope ∨ (¬it.is_private ∧ it.scope ∈ visible)) ∧
+    match target {
+      InstanceTarget.Explicit(s) ⇒ it.decl.key == ConflictKey.Named(DeclKind.Instance, s)
+      InstanceTarget.Implicit(k) ⇒
+        k.args.all(fun (a : InstanceArg) ⇒ instance_vars(a) == []) ∧ instances_overlap(it.head, k)
+    })
+  if hits.length == 1 then some(hits[0].decl.iface_hash) else none
+}
+
+def resolve_instance(env : InstanceEnv, scope : Symbol, key : InstanceKey) → Option[Nat] {
+  resolve_target(env, scope, InstanceTarget.Implicit(key))
+}
+
+; row.origin is the proposed fresh id. Only an unchanged external row
+; or an explicit continuation inherits a prior occurrence.
+def track_instance(old : List[InstanceDecl], row : InstanceDecl, hint : OriginHint) → Option[InstanceDecl] {
+  let known = fun (id : Nat) ⇒ old.any(fun (it : InstanceDecl) ⇒ it.origin == id)
+  let added = if known(row.origin) then none else some(row)
+  match hint {
+    OriginHint.Continue(id) ⇒ if known(id) then some({ row with origin := id }) else none
+    OriginHint.Fresh ⇒ added
+    OriginHint.External ⇒
+      match old.filter(fun (it : InstanceDecl) ⇒ it == { row with origin := it.origin }) {
+        it :: _ ⇒ some(it)
+        []      ⇒ added
+      }
+  }
+}
+
+def valid_merge_origins(base : CommitView, head : CommitView, cand : CommitView) → Bool {
+  let origins = fun (v : CommitView) ⇒ v.env.instances.map(fun (it : InstanceDecl) ⇒ it.origin)
+  let bs = origins(base)
+  let hs = origins(head)
+  let cs = origins(cand)
+  [bs, hs, cs].all(fun (ids : List[Nat]) ⇒
+    ids.all(fun (id : Nat) ⇒ ids.filter(fun (x : Nat) ⇒ x == id).length == 1)) ∧
+  hs.all(fun (id : Nat) ⇒ ¬(id ∈ cs) ∨ id ∈ bs)
+}
+
+def view_items(v : CommitView) → List[ScopedDecl] {
+  v.ordinary ++ v.env.instances.map(fun (it : InstanceDecl) ⇒
+    ScopedDecl { decl := it.decl, scope := it.scope, file := it.file, ord := it.ord })
+}
+
+def valid_location(it : ScopedDecl) → Bool {
+  match it.decl.key {
+    ConflictKey.Anon(f, i, _) ⇒ it.file == f ∧ it.ord == i
+    _ ⇒ true
+  }
+}
+
+; Project only the users, never their targets. A removed origin has no
+; edges in this merge; a surviving one uses its resulting manifest key.
+type MergeUsers {
+  items   : List[ScopedDecl]
+  deps    : List[DepEdge]
+  lookups : List[InstanceLookup]
+}
+
+def merge_users(v : CommitView, merged : InstanceEnv) → MergeUsers {
+  let project = fun (k : ConflictKey) ⇒
+    match v.env.instances.filter(fun (it : InstanceDecl) ⇒ it.decl.key == k) {
+      [] ⇒ some(k)
+      src :: _ ⇒
+        match merged.instances.filter(fun (it : InstanceDecl) ⇒ it.origin == src.origin) {
+          [] ⇒ none
+          dst :: _ ⇒
+            if merged.instances.filter(fun (x : InstanceDecl) ⇒ x.decl.key == dst.decl.key).length == 1
+            then some(dst.decl.key)
+            else none
+        }
+    }
+  let items = view_items(v).foldl(fun (acc : List[ScopedDecl], it : ScopedDecl) ⇒
+    match project(it.decl.key) {
+      none ⇒ acc
+      some(k) ⇒
+        let (f, i) = match k { ConflictKey.Anon(file, ord, _) ⇒ (file, ord), _ ⇒ (it.file, it.ord) }
+        acc ++ [{ it with decl := { it.decl with key := k }, file := f, ord := i }]
+    }, [])
+  let deps = v.deps.foldl(fun (acc : List[DepEdge], e : DepEdge) ⇒
+    match project(e.user_key) {
+      none ⇒ acc
+      some(k) ⇒ acc ++ [{ e with user_key := k }]
+    }, [])
+  let lookups = v.lookups.foldl(fun (acc : List[InstanceLookup], e : InstanceLookup) ⇒
+    match project(e.user_key) {
+      none ⇒ acc
+      some(k) ⇒ acc ++ [{ e with user_key := k }]
+    }, [])
+  MergeUsers { items := items, deps := deps, lookups := lookups }
+}
+
+def user_scope(v : MergeUsers, k : ConflictKey) → Option[Symbol] {
+  match v.items.filter(fun (it : ScopedDecl) ⇒ it.decl.key == k) {
+    it :: _ ⇒ some(it.scope)
+    []      ⇒ none
+  }
+}
+
+; Keep common rows unless removed by either side; union additions.
+def merged_rows static (T : VType) [Eq[T]] (bs : List[T], hs : List[T], cs : List[T]) → List[T] {
+  hs.filter(fun (x : T) ⇒ ¬(x ∈ bs) ∨ x ∈ cs) ++
+  cs.filter(fun (x : T) ⇒ ¬(x ∈ bs) ∧ ¬(x ∈ hs))
+}
+
+; Merge ordinary positions independently of bodies. The instance merge
+; has already settled which occurrences survive, including fresh additions.
+def slot_writes(base : CommitView, head : CommitView, cand : CommitView, merged : InstanceEnv) → List[ConflictKey] {
+  let slots = fun (v : CommitView) ⇒ v.ordinary.map(fun (it : ScopedDecl) ⇒
+    ManifestSlot { key := it.decl.key, file := it.file, ord := it.ord })
+  let bs = slots(base)
+  let hs = slots(head)
+  let cs = slots(cand)
+  let key = fun (s : ManifestSlot) ⇒ s.key
+  let divergent = bs.filter(fun (b : ManifestSlot) ⇒
+    let same = fun (s : ManifestSlot) ⇒ s.key == b.key
+    ¬(b ∈ hs) ∧ ¬(b ∈ cs) ∧ hs.filter(same) ≠ cs.filter(same)).map(key)
+  let live = merged_rows(bs, hs, cs).filter(fun (s : ManifestSlot) ⇒ ¬(s.key ∈ divergent)) ++
+    merged.instances.map(fun (it : InstanceDecl) ⇒ ManifestSlot { key := it.decl.key, file := it.file, ord := it.ord })
+  let clashes = live.filter(fun (s : ManifestSlot) ⇒ live.filter(fun (t : ManifestSlot) ⇒
+    s.key == t.key ∨ (s.file == t.file ∧ s.ord == t.ord)).length > 1)
+  divergent ++ clashes.map(key)
+}
+
+type LookupChanges {
+  edited    : List[ConflictKey]
+  in_head   : List[ConflictKey]
+  in_cand   : List[ConflictKey]
+}
+
+def invalid_named(base : List[DeclObj], other : List[DeclObj], deps : List[DepEdge]) → List[ConflictKey] {
+  deps.filter(fun (e : DepEdge) ⇒ sym_iface_changed(base, other, e.used_sym)).map(fun (e : DepEdge) ⇒ e.user_key)
+}
+
+def declaration_keys(bs : List[DeclObj], hs : List[DeclObj], cs : List[DeclObj]) → List[ConflictKey] {
+  dedup_keys((bs ++ hs ++ cs).map(fun (d : DeclObj) ⇒ d.key))
+}
+
+def identity_writes(bs : List[DeclObj], hs : List[DeclObj], cs : List[DeclObj]) → List[ConflictKey] {
+  declaration_keys(bs, hs, cs).filter(fun (k : ConflictKey) ⇒
+    decl_key_id_changed(bs, hs, k) ∧ decl_key_id_changed(bs, cs, k) ∧
+    find_decl_by_key(hs, k) ≠ find_decl_by_key(cs, k))
+}
+
+def classify_edges(
+  base_decls : List[DeclObj], head_decls : List[DeclObj], cand_decls : List[DeclObj],
+  written : List[ConflictKey], lookups : LookupChanges
+) → ConflictReport {
+  let all_keys = declaration_keys(base_decls, head_decls, cand_decls)
+  let cand_edited = all_keys.filter(fun (ck : ConflictKey) ⇒
+    decl_key_id_changed(base_decls, cand_decls, ck) ∨ ck ∈ lookups.edited)
+  let head_survives = dedup_keys(head_decls.map(fun (d : DeclObj) ⇒ d.key)).filter(fun (ck : ConflictKey) ⇒
+    ¬decl_key_id_changed(base_decls, cand_decls, ck))
+  let read_c = cand_edited.filter(fun (uk : ConflictKey) ⇒ uk ∈ lookups.in_cand)
+  let aff_c = head_survives.filter(fun (uk : ConflictKey) ⇒ uk ∈ lookups.in_head)
+  ConflictReport { written := written, read := read_c, affected := aff_c }
+}
+
 def classify_commit_conflicts(
   base_decls : List[DeclObj],
   head_decls : List[DeclObj],
   cand_decls : List[DeclObj],
   deps       : List[DepEdge]
 ) → ConflictReport {
-  let all_keys = dedup_keys(
-    base_decls.map(fun (d : DeclObj) ⇒ d.key) ++
-    head_decls.map(fun (d : DeclObj) ⇒ d.key) ++
-    cand_decls.map(fun (d : DeclObj) ⇒ d.key))
-  let written = all_keys.filter(fun (ck : ConflictKey) ⇒
-    decl_key_id_changed(base_decls, head_decls, ck) ∧
-    decl_key_id_changed(base_decls, cand_decls, ck) ∧
-    (find_decl_by_key(head_decls, ck) ≠ find_decl_by_key(cand_decls, ck)))
-  let cand_edited = all_keys.filter(fun (ck : ConflictKey) ⇒
-    decl_key_id_changed(base_decls, cand_decls, ck))
-  let head_untouched = dedup_keys(head_decls.map(fun (d : DeclObj) ⇒ d.key)).filter(fun (ck : ConflictKey) ⇒
-    ¬(ck ∈ cand_edited))
-  let read_c = cand_edited.filter(fun (uk : ConflictKey) ⇒
-    deps.any(fun (e : DepEdge) ⇒ e.user_key == uk ∧ sym_iface_changed(base_decls, head_decls, e.used_sym)))
-  let aff_c = head_untouched.filter(fun (uk : ConflictKey) ⇒
-    deps.any(fun (e : DepEdge) ⇒ e.user_key == uk ∧ sym_iface_changed(base_decls, cand_decls, e.used_sym)))
-  ConflictReport { written := written, read := read_c, affected := aff_c }
+  let written = identity_writes(base_decls, head_decls, cand_decls)
+  classify_edges(base_decls, head_decls, cand_decls, written, LookupChanges {
+    edited := [], in_head := invalid_named(base_decls, cand_decls, deps),
+    in_cand := invalid_named(base_decls, head_decls, deps) })
+}
+
+def classify_merge_conflicts(base : CommitView, head : CommitView, cand : CommitView) → MergeReport {
+  let ancestry = valid_merge_origins(base, head, cand)
+  let locations = [base, head, cand].all(fun (v : CommitView) ⇒
+    view_items(v).all(fun (it : ScopedDecl) ⇒ valid_location(it)))
+  if ¬ancestry ∨ ¬locations {
+    return MergeReport {
+      blocked := if ancestry then some(MergeBlock.BadLocation) else some(MergeBlock.BadAncestry),
+      overlaps := [], forks := [head, cand],
+      conflicts := ConflictReport { written := [], read := [], affected := [] }
+    }
+  }
+  ; A move changes an occurrence even when its named key and hash stay put.
+  let divergent = base.env.instances.filter(fun (b : InstanceDecl) ⇒
+    let same_origin = fun (it : InstanceDecl) ⇒ it.origin == b.origin
+    ¬(b ∈ head.env.instances) ∧ ¬(b ∈ cand.env.instances) ∧
+    head.env.instances.filter(same_origin) ≠ cand.env.instances.filter(same_origin))
+  let merged = InstanceEnv {
+    instances := merged_rows(base.env.instances, head.env.instances, cand.env.instances).filter(
+      fun (it : InstanceDecl) ⇒ ¬divergent.any(fun (b : InstanceDecl) ⇒ b.origin == it.origin)),
+    imports := merged_rows(base.env.imports, head.env.imports, cand.env.imports)
+  }
+  let cycle = merged.imports.any(fun (e : ScopeImport) ⇒ e.importer ∈ reachable_scopes(merged.imports, e.imported))
+  ; Only surviving users reach this step. A divergent instance row was
+  ; excluded above; an edge-only edit can still follow a scope change.
+  let bu = merge_users(base, merged)
+  let hu = merge_users(head, merged)
+  let cu = merge_users(cand, merged)
+  let result_scope = fun (k : ConflictKey) ⇒
+    let sb = user_scope(bu, k)
+    let sh = user_scope(hu, k)
+    let sc = user_scope(cu, k)
+    if sh == sb then sc else if sc == sb ∨ sh == sc then sh else none
+  let calls = merged_rows(bu.lookups, hu.lookups, cu.lookups)
+  let named = merged_rows(bu.deps, hu.deps, cu.deps)
+  let user = fun (e : InstanceLookup) ⇒ e.user_key
+  let direct = fun (v : MergeUsers) ⇒
+    v.lookups.foldl(fun (acc : List[DepEdge], e : InstanceLookup) ⇒
+      match e.target {
+        InstanceTarget.Explicit(s) ⇒ if e ∈ calls then acc ++ [DepEdge { user_key := e.user_key, used_sym := s }] else acc
+        _ ⇒ acc
+      }, v.deps.filter(fun (d : DepEdge) ⇒ d ∈ named))
+  let invalid = fun (v : MergeUsers, env : InstanceEnv) ⇒ v.lookups.filter(fun (e : InstanceLookup) ⇒
+    e ∈ calls ∧ match (user_scope(v, e.user_key), result_scope(e.user_key)) {
+      (some(s), some(m)) ⇒ resolve_target(env, s, e.target) ≠ resolve_target(merged, m, e.target)
+      _ ⇒ false
+    }).map(user)
+  let added_users = fun (a : MergeUsers, b : MergeUsers) ⇒
+    a.lookups.filter(fun (e : InstanceLookup) ⇒ ¬(e ∈ b.lookups)).map(user) ++
+    a.deps.filter(fun (e : DepEdge) ⇒ ¬(e ∈ b.deps)).map(fun (e : DepEdge) ⇒ e.user_key)
+  let changes = fun (a : MergeUsers, b : MergeUsers) ⇒ added_users(a, b) ++ added_users(b, a)
+  let objects = fun (v : MergeUsers) ⇒ v.items.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let bs = objects(bu)
+  let hs = objects(hu)
+  let cs = objects(cu)
+  let ce = changes(cu, bu)
+  let he = changes(hu, bu)
+  let disagree = changes(hu, cu)
+  let competing = declaration_keys(bs, hs, cs).filter(fun (k : ConflictKey) ⇒
+    (user_scope(cu, k) ≠ user_scope(bu, k) ∧ user_scope(hu, k) ≠ user_scope(bu, k) ∧ user_scope(hu, k) ≠ user_scope(cu, k)) ∨
+    (k ∈ disagree ∧ (k ∈ ce ∨ decl_key_id_changed(bs, cs, k)) ∧ (k ∈ he ∨ decl_key_id_changed(bs, hs, k))) ∨
+    (find_decl_by_key(bs, k) ≠ none ∧
+     ((find_decl_by_key(hs, k) == none ∧ find_decl_by_key(cs, k) ≠ none ∧ k ∈ ce) ∨
+      (find_decl_by_key(cs, k) == none ∧ find_decl_by_key(hs, k) ≠ none ∧ k ∈ he))))
+  ; Targets keep original bindings; non-surviving base instances check
+  ; deletion against kept edge edits or modified fresh in-place replacements.
+  let original = fun (v : CommitView) ⇒ MergeUsers { items := view_items(v), deps := v.deps, lookups := v.lookups }
+  let orig_b = original(base)
+  let orig_h = original(head)
+  let orig_c = original(cand)
+  let orig_hs = objects(orig_h)
+  let orig_cs = objects(orig_c)
+  let base_origins = base.env.instances.map(fun (it : InstanceDecl) ⇒ it.origin)
+  let replaced_vs_deleted = fun (del : CommitView, rep : CommitView, rep_u : MergeUsers) ⇒
+    let rep_edge_changed = changes(rep_u, orig_b)
+    base.env.instances.filter(fun (b : InstanceDecl) ⇒
+      ¬merged.instances.any(fun (m : InstanceDecl) ⇒ m.origin == b.origin) ∧
+      ¬del.env.instances.any(fun (d : InstanceDecl) ⇒ d.origin == b.origin) ∧
+      ((rep.env.instances.any(fun (r : InstanceDecl) ⇒ r.origin == b.origin) ∧ b.decl.key ∈ rep_edge_changed) ∨
+       rep.env.instances.any(fun (r : InstanceDecl) ⇒
+         ¬(r.origin ∈ base_origins) ∧ r.decl.key == b.decl.key ∧
+         (r.decl ≠ b.decl ∨ r.scope ≠ b.scope ∨ r.is_private ≠ b.is_private ∨ r.head ≠ b.head ∨
+          b.decl.key ∈ rep_edge_changed)))).map(fun (b : InstanceDecl) ⇒ b.decl.key)
+  let external_writes = replaced_vs_deleted(head, cand, orig_c) ++ replaced_vs_deleted(cand, head, orig_h)
+  let moved = cu.items.map(fun (it : ScopedDecl) ⇒ it.decl.key).filter(fun (k : ConflictKey) ⇒
+    user_scope(bu, k) ≠ user_scope(cu, k))
+  let ord_decls = fun (v : CommitView) ⇒ v.ordinary.map(fun (it : ScopedDecl) ⇒ it.decl)
+  let bo = ord_decls(base)
+  let ho = ord_decls(head)
+  let co = ord_decls(cand)
+  let merged_ord = declaration_keys(bo, ho, co).foldl(fun (acc : List[DeclObj], k : ConflictKey) ⇒
+    let ob = find_decl_by_key(bo, k)
+    let oh = find_decl_by_key(ho, k)
+    let oc = find_decl_by_key(co, k)
+    let chosen = if oh == ob then oc else if oc == ob ∨ oh == oc then oh else none
+    match chosen {
+      some(d) ⇒ acc ++ [d]
+      none    ⇒ acc
+    }, [])
+  let unique_merged_insts = merged.instances.filter(fun (it : InstanceDecl) ⇒
+    merged.instances.filter(fun (x : InstanceDecl) ⇒ x.decl.key == it.decl.key).length == 1).map(
+      fun (it : InstanceDecl) ⇒ it.decl)
+  let merged_decls = merged_ord ++ unique_merged_insts
+  let edges = classify_edges(bs, hs, cs, identity_writes(bs, hs, cs), LookupChanges {
+    edited := ce ++ moved,
+    in_head := invalid(hu, head.env) ++ invalid_named(orig_hs, merged_decls, direct(hu)),
+    in_cand := invalid(cu, cand.env) ++ invalid_named(orig_cs, merged_decls, direct(cu)) })
+  let writes = dedup_keys(edges.written ++ competing ++ external_writes ++
+    divergent.map(fun (b : InstanceDecl) ⇒ b.decl.key) ++ slot_writes(base, head, cand, merged))
+  ; Each input is coherent. Only opposing edits can introduce an overlap.
+  let edits = fun (v : CommitView) ⇒ v.env.instances.filter(fun (it : InstanceDecl) ⇒ ¬(it ∈ base.env.instances))
+  let added = edits(cand)
+  let clashes = edits(head).foldl(fun (acc : List[(InstanceDecl × InstanceDecl)], h : InstanceDecl) ⇒
+    acc ++ added.filter(fun (c : InstanceDecl) ⇒ h.origin ≠ c.origin ∧ instances_overlap(h.head, c.head)).map(
+      fun (c : InstanceDecl) ⇒ (h, c)), [])
+  let clean = ¬cycle ∧ writes == [] ∧ edges.read == [] ∧ edges.affected == [] ∧ clashes == []
+  return MergeReport {
+    blocked := if cycle then some(MergeBlock.ImportCycle) else none,
+    conflicts := { edges with written := writes }, overlaps := clashes,
+    forks := if clean then [] else [head, cand]
+  }
 }

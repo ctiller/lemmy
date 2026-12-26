@@ -65,6 +65,146 @@ interface hash rewrites dependents transitively to `@g`'s new identity hash with
 zero re-typechecking or re-proving; rebinding `@g` with a changed interface hash
 leaves un-updated dependents pinned to `@g#old_hash` (marked `stale`).
 
+Record one scope per user (`ScopedDecl.scope` and `InstanceDecl.scope`). Scope
+placement (and `is_private` on `InstanceDecl`) are store and view metadata
+outside `id_hash` and `iface_hash`, so visibility or scope changes do not
+re-hash an elaborated body; merge checks track user scope conflicts directly,
+and store-level `private` visibility and import-reachability govern `instance`
+declarations and `InstanceLookup` resolution (ordinary named `DepEdge`s check
+`sym_iface_changed`, leaving ordinary visibility checks to elaboration). Each
+`InstanceLookup` records either an explicit instance symbol or an implicit
+`(class, canonical static arguments)` (§3.1), including prerequisite lookups,
+whether the selected `instance` is named or anonymous. The store takes the
+visibility graph from elaboration (one scope and no imports for a flat build).
+A scope sees its own instances and public instances in its acyclic transitive
+imports, once per declaration, not per path.
+`resolve_instance` returns the unique match's **interface hash**, or `none`
+without a unique match. A different result (including loss of visibility)
+changes the dependency; a move, reorder or rename preserving that result does
+not. An explicit instance use must retain a unique visible declaration of
+that name. Derive its symbol edge from `lookups`; `deps` holds the other
+named references.
+
+`canonical_instance_key` (`lemmyi/store.demand`) takes §3.1's elaborated head
+arguments (class constraints like `[Eq[T]]` are excluded from the key).
+`Ready` carries declaration binders or canonical ground values, `Construct`
+carries only free nominal/built-in constructors, and `Compute` wraps any
+non-constructor application with its static evaluator. Only closed subterms
+evaluate, and must produce a ground canonical value; open `def` calls and open
+operators (such as `const0(n)`, `Id[T]`, `0 + n`, `n mod 2`) remain `Compute`
+over a binder and reject in heads (in lookups, any unevaluated non-constructor
+application over rigid use-site parameters encodes as a distinct
+alpha-canonical opaque rigid tag, never `Number` or a free constructor). `Nat`
+values use `Number`, never constructor aliases: `Nat.zero` and `Nat.succ` wrap
+in `Compute` rather than `Construct`, so closed `Nat` terms (such as
+`Nat.succ(0)`) evaluate to `Number(1)` while open `Nat.succ(n)` rejects in
+heads.
+
+Following §5.5's non-cumulative Lean 4 CIC (`MType ⊂ VType ⊂ Type 0 = Sort 1`,
+with `Prop = Sort 0` and each `Type k = Sort (k + 1)` pairwise incomparable),
+subkinds inside `Sort 1` add **no** outer coercion wrappers: every nominal or
+built-in type constructor (`i32`, `Nat`, tuples, `List`, `Option`, non-dependent
+`→`) keeps one canonical tag across universes. Under §5.5 proof irrelevance,
+every proof argument or value field (`e : P` with `P : Prop`) — in lookups
+(including rigid use-site proof parameters) and in heads other than declaration
+binders (which remain `Param(i)`) — collapses to one canonical tag
+`Con(.Proof, [])`, and a refinement value `⟨v, pf⟩ : { x : T | P }` erases `pf`
+to encode as `v`'s canonical key (rejecting open `⟨v, pf⟩` in heads, where
+authors bind the refinement parameter directly). Only **non-dependent** function types `A → B`
+(`x` not free in `B`) use the `→` tag; dependent function types `(x : A) → B(x)`
+and refinement types `{ x : T | P }` reject in instance heads and encode in
+lookups as distinct alpha-canonical opaque rigid tags (never `→` or `T`, so
+`C[A → B]` never matches `C[(x : Nat) → BitVec[x]]` and `C[Nat]` never matches
+`C[{ x : Nat | x > 0 }]`, while `C[X]` matches both). When a sort itself
+appears as an argument, CIC-normalize its level expression first: encode `Prop`
+(`Sort 0`) as `Con(.Sort, [Number(0)])`, concrete `Type k` (`Sort (k + 1)`) as
+`Con(.Sort, [Number(k + 1)])`, bare unconstrained `Sort u` in heads as
+`Con(.Sort, [Param(i)])`, and `MType`/`VType` as distinct 0-ary tags
+(`Con(.MType, [])`, `Con(.VType, [])`); reject open shifted/computed level
+expressions (including open `Type u = Sort (u + 1)`) in heads, and in lookups
+encode any non-ground `Sort ℓ` (including use-site `Sort v`, `Type v`, and
+`Sort (max v w)`) as `Con(.Sort, [rigid_lvl(ℓ)])` where `rigid_lvl(ℓ)` is a
+canonical opaque rigid tag invariant under CIC level equivalence (distinct from
+every `Number(k)`, so `Meta[Sort u]` matches `Meta[Type v]` and
+`Pair[Sort u, Sort u]` matches `Pair[Sort (max v w), Sort (max w v)]`, while
+`Meta[Type 0]` does not match `Meta[Type v]`). A universe-polymorphic parameter
+`(T : Type u)` or `(T : Sort u)` does not prepend `u` unless `u` is itself a
+static parameter.
+
+Use the non-cumulative sort preorder `MType < VType < Type 0`,
+`Type k < Type w < Sort v` (for every concrete `k ≥ 0`), and `Prop < Sort v`,
+with `Prop` and distinct concrete `Type k` pairwise incomparable, any two
+unconstrained `Type w1, Type w2` equivalent, and any two unconstrained
+`Sort v1, Sort v2` equivalent. Compute each head position's expected sort `E`
+from the **uninstantiated** class parameter sorts and constructor rules (never
+narrowed by instantiations of earlier arguments, e.g., in
+`class SameSort static (A : Sort u) (B : Sort u)`, slot 2's `E` stays `Sort u`
+even on `SameSort[Nat, Y]`; a dependent class or constructor parameter whose
+uninstantiated type is an earlier parameter rather than a sort, such as
+`(A : U)` under `(U : Type w)`, has no expected sort `E` in the preorder, so a
+bare type-universe binder directly in that slot rejects, while a constructor
+applied in that slot still assigns its own declared parameter sorts below with
+no parent-`E` narrowing). Elaboration requires that every `static` binder's presence, sort,
+level-variable equality, and refinement predicate be already entailed by
+well-typedness of the uninstantiated class parameters and head constructors
+(introducing no extra constraint that unsorted `resolve_instance` cannot check):
+- Every `static` binder of an `instance` (whether a type-universe, value, or
+  proof binder (`h : P` with `P : Prop`), `ghost` or non-`ghost`) must appear
+  at least once in its canonical head arguments (`InstanceKey.args`), and every
+  bracketed `[…]` parameter on an `instance` must be a type-class constraint
+  (resolved recursively after head selection, never an arbitrary `Prop`
+  assumption).
+- Every type-universe binder `X : U_X` (including `P : Prop`) must appear at
+  least once in a position with an expected sort `E` in the preorder satisfying
+  `E ≤ U_X` (ordinary value and proof binders such as `x : T` or `h : P` are
+  not type-universe binders).
+- Every level-variable equality involving a binder's sort (across two binders'
+  sorts, or between a binder's sort and a `Sort u` head term) must already be
+  entailed in non-cumulative CIC by the uninstantiated class signature and head
+  constructors' declared parameter and result sorts (so
+  `WellFounded[EitherSame[A, B]]` with
+  `enum EitherSame static (A : Type u) (B : Type u)` accepts because
+  `EitherSame` forces `level(A) == level(B)`, and `Pair[Sort u, Sort u]`
+  accepts because `u` appears in no binder's sort and `resolve_instance` checks
+  both slots via shared `Param(0)`, while `WellFounded[(T1 × T2)]` requires
+  distinct `T1 : Type u, T2 : Type v` because tuples do not force `u == v`, and
+  for `class Pair static (A : Sort w1) (B : Sort w2)`, `Pair[Sort u, T]` with
+  `T : Sort u` or `T : Type u` rejects).
+- For non-dependent `A → B` (CIC `Sort (imax u_A u_B)`): the domain `A` always
+  expects unconstrained `Sort u_A`; the codomain `B` expects `Prop` when
+  `E = Prop`, `Type 0` when `E = Type 0`, unconstrained `Type u_B` when `E` is
+  `Type k` (`k ≥ 1`) or `Type w`, and unconstrained `Sort u_B` when `E = Sort w`
+  or when there is no parent `E`.
+- For built-in single-universe polymorphic containers (`List`, `Option`, `Set`):
+  the type argument expects `E` when `E` is predicative (`VType`, `Type k`,
+  `Type w`), and unconstrained `Type u` when `E = Sort w` or there is no parent `E`.
+- For built-in multi-universe polymorphic containers (tuples `(T1 × … × Tk)`,
+  `Result`, `Map`): each component expects `E` when `E ∈ {VType, Type 0}`
+  (where `max u_i = 0` forces every `u_i = 0`), and unconstrained `Type u_i`
+  when `E` is `Type k` (`k ≥ 1`), `Type w`, `Sort w`, or absent.
+- For all other constructors (`[N × T]` and user-defined `type`/`enum`): each
+  parameter uses its declared sort, narrowed to `E` only when a parent `E` is
+  present and `F[…, T, …] : E` entails `T : E` in non-cumulative CIC (so
+  `[N × T]` expects `T : MType` even inside a non-sort dependent slot,
+  `enum Box static (T : Type u) { Mk(x : T) } : Type u` expects `E` for
+  predicative `E` and `Type u` when `E = Sort w` or absent, and phantom
+  parameters such as `type Phantom static (ghost A : Type u) { tag : Nat } : VType`
+  keep unconstrained `Type u`).
+- A bare binder in a `Sort w` slot therefore requires `Sort u` (rejecting
+  `Type u`), and any sub-universe narrowing to a fixed smaller sort (`MType`,
+  `VType`, `Prop`, or concrete `Type k`) rejects.
+
+Reject refinement-typed binders unless the binder appears in a
+position whose constructor or class parameter declares that refinement type
+(with earlier parameters instantiated by the corresponding head arguments;
+preserving §5.1 canonical `WellFounded[E[…]]` for `enum`s with refined static
+parameters). Tags identify constructors, not spellings or layouts. Only declaration
+binders are flexible. Heads overlap if their canonical keys unify syntactically
+after freshening their binders apart (conservatively rejecting syntactic
+unification even when a cross-slot unifier would be ill-sorted). Lookup
+arguments are rigid (use-site parameters are rigid tags); a flexible lookup
+returns `none`.
+
 ---
 
 ## 8.2 Checkout Manifest (`.lemmy/manifest`) and Git Round-Trip Identity
@@ -172,16 +312,93 @@ subcommands form part of the CLI contract:
   and lists every blocking `refuted`, `unimplemented`, `sorry`, `⚠️`, `⚠️🎲`,
   or `🎲` leaf.
 
-Against `.lemmy/manifest`, `lemmy commit` classifies conflict sets via
-`classify_commit_conflicts` (`lemmyi/store.demand`) over both named declarations
-(`ConflictKey.Named(kind, sym)`) and file-ordered anonymous items
-(`ConflictKey.Anon(file, ord, kind)` for anonymous `instance`, `demand_prop`,
-and `form_use`): `written`
-(same key edited differently in `head` and candidate), `read` (edited key whose
-used symbol's interface changed in `head`), and `affected` (untouched `head` key
-whose used symbol's interface changed in the commit), saving valid conflicting
-commits as buildable **`fork`**s (`lemmy checkout --fork F`,
-`lemmy commit --resolves F`).
+`lemmy commit` passes the base, head and candidate `CommitView`s to
+`classify_merge_conflicts` (`lemmyi/store.demand`). The four-argument
+`classify_commit_conflicts` is a simpler direct-only helper for declaration
+lists sharing one symbol-edge list: it compares `base_decls` directly against
+`head_decls` and `cand_decls` (rather than constructing merged declarations, so
+it differs from `classify_merge_conflicts` on identical two-sided interface
+edits and divergent targets) and does not check instance coherence.
+Each view identifies a complete, individually valid revision and lists every
+declaration with its manifest key, `(file, ord)` and scope, direct imports
+`(importer, imported)` and elaborated dependencies. Anonymous keys must agree
+with their row's location.
+
+`track_instance` assigns origins for a diff against its parent. The store
+records an injective ancestry map for edits and moves (`Continue` with the
+parent origin), separate from checkout and lookup keys. For external edits
+without a record, retain only unchanged rows (all `InstanceDecl` fields except
+origin); treat an unrecorded move as deletion and fresh addition. An identical
+replacement in place is unchanged unless explicitly marked `Fresh`. Reject
+unknown parents or non-injective ancestry. The store supplies a never-used
+ID for each proposed addition (`row.origin`); `track_instance` also rejects
+collisions with the parent. Independent additions get distinct origins even
+for identical content.
+
+Combine instance rows and imports by removing either side's deletions and
+taking the union of additions. An instance user owns its edges by origin:
+project surviving users to their resulting manifest keys before combining
+edges by the same rule, and check identity, scope, and edge `written`
+conflicts for ordinary declarations and surviving continuing instances on
+those projected keys (so moving or renaming a continuing instance does not
+conflict with a concurrent edge-only edit on it or with moving into a
+commonly deleted slot). For any non-surviving base instance deleted on one
+side, report `written` on its base key if the other side kept that origin
+with modified edges or placed a fresh (non-base-origin) replacement at the
+same manifest key differing in `decl`, `scope`, `is_private`, `head`, or edge
+set (an unrecorded move of an unchanged row stays deletion plus fresh
+addition). An identical in-place fresh replacement is not a write conflict against deletion, and still
+owns its edges as a new user: deleting its predecessor cannot erase its edges.
+
+For ordinary declarations merge location and scope separately from each
+other and the body. For a continuing instance the **whole row** takes
+precedence: even a scope-only change conflicts with a concurrent body edit,
+regardless of visibility. Remove divergent origins before resolution, and
+exclude key-clashing surviving instances (already reported in `written`) when
+projecting users so `read` and `affected` do not depend on instance list order.
+Edges are not row fields: recheck surviving edges, including edge-only additions
+from the other revision, in the resulting scope.
+Targets retain their original bindings: for named edges, compare the symbol's
+`Demand`, `Def` and named `Instance` interfaces between the user's revision and
+the resulting merged declarations (excluding ordinary targets with divergent
+`DeclObj` identity/interface, divergent instance origins, and key-clashing
+surviving instances).
+For both explicit and implicit instance uses, also compare the user's actual
+resolution with resolution in the resulting scope and import graph whenever the
+user has a non-divergent resulting scope (divergent user scopes are already
+reported in `written` and skipped by lookup rechecking, keeping `read` and
+`affected` branch-order invariant).
+
+- `written`: divergent identity or scope edits to one manifest key, including
+  addition or deletion. If both sides edit the body or its targets, differing
+  target sets also conflict. Divergent edits of one instance origin (including
+  move vs deletion) leave it unresolved; report its base key. Identical moves
+  agree. Divergent ordinary locations (including move vs deletion) conflict.
+  Report all surviving items sharing a key or `(file, ord)` across **all**
+  kinds; do not silently renumber competing slots.
+- `read`: candidate keys with new or changed identity, scope or edge set
+  whose surviving candidate dependencies changed.
+- `affected`: head keys whose surviving head dependencies changed and whose
+  body the candidate did not replace or remove.
+- `overlaps`: competing instance declarations, with **both source locations**.
+  Enforce §3.1 coherence across the whole merged build, even without a caller:
+  compare every added or changed head declaration with every added or changed
+  candidate declaration of a different origin, regardless of visibility.
+  A single move leaves no competing declaration at its old location.
+- `blocked`: reject invalid views before merging. First check for repeated
+  origins in one view or shared origins missing from the base (`BadAncestry`),
+  then anonymous key/row mismatches (`BadLocation`). For valid views report
+  `ImportCycle` if combining the import edits creates a cycle, else `none`.
+
+Only after a clean merge, close gaps left by deletions in ascending `ord`
+order within each file, carrying anonymous keys, user edges and note slots
+with their rows. This changes neither origins nor resolution. For example,
+deleting the only row at 0 while the other branch appends at 1 leaves the
+appended row at 0, not a conflict at 0.
+
+On any conflict retain both revisions as buildable **forks** (head first),
+not an invalid union. The owner chooses which declaration to keep via
+`lemmy checkout --fork F` and `lemmy commit --resolves F`.
 
 ---
 

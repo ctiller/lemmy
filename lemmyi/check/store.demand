@@ -81,3 +81,933 @@ demand (let it_anon_inst = SourceItem { file := "a.lemmy", ord := 0, kind := Dec
         conflict_key_of_item(it_pf) == ConflictKey.Named(DeclKind.Proof, sym) ∧
         conflict_key_of_item(it_pf) ≠ conflict_key_of_item(it_def))
   ∀ (sym : Symbol)
+
+; A sibling of another kind never masks the symbol being read.
+demand (let app = ConflictKey.Named(DeclKind.Def, .app)
+        let user = DeclObj { key := app, id_hash := 3, iface_hash := 2 }
+        let edit = { user with id_hash := 4 }
+        let lib = DeclObj { key := ConflictKey.Named(nk, .lib), id_hash := 5, iface_hash := 7 }
+        let sibling = if nk == DeclKind.Def then DeclKind.Demand else DeclKind.Def
+        let same = { lib with key := ConflictKey.Named(sibling, .lib) }
+        let other = { lib with key := ConflictKey.Named(DeclKind.Def, .other) }
+        let pf = { lib with key := ConflictKey.Named(DeclKind.Proof, .lib) }
+        let deps = [DepEdge { user_key := app, used_sym := .lib }]
+        let before = [user, same, lib, other]
+        let after = [user, same, { lib with id_hash := 6, iface_hash := 8 }, other]
+        let absent = [user, same, other]
+        let untouched = [user, same, lib, { other with id_hash := 9, iface_hash := 11 }]
+        ¬sym_iface_changed(before, untouched, .lib) ∧
+        sym_iface_changed(before, untouched, .other) ∧
+        ¬sym_iface_changed([], [pf], .lib) ∧ ¬sym_iface_changed([pf], [], .lib) ∧
+        ¬sym_iface_changed(before, before ++ [pf], .lib) ∧
+        ¬sym_iface_changed(before ++ [pf], before, .lib) ∧
+        classify_commit_conflicts(before, untouched, [edit, same, lib, other], deps).read == [] ∧
+        classify_commit_conflicts(before, before, untouched, deps).affected == [] ∧
+        classify_commit_conflicts(before, after, [edit, same, lib, other], deps).read == [app] ∧
+        classify_commit_conflicts(before, before, after, deps).affected == [app] ∧
+        classify_commit_conflicts(absent, before, [edit, same, other], deps).read == [app] ∧
+        classify_commit_conflicts(absent, absent, before, deps).affected == [app] ∧
+        classify_commit_conflicts(before, absent, [edit, same, lib, other], deps).read == [app] ∧
+        classify_commit_conflicts(before, before, absent, deps).affected == [app])
+  ∀ nk ∈ [DeclKind.Demand, DeclKind.Def, DeclKind.Instance]
+
+def store_instance(name : Option[Symbol], file : String, ord : Nat, origin : Nat, key : InstanceKey, h : Nat) → InstanceDecl {
+  let ck = match name {
+    some(s) ⇒ ConflictKey.Named(DeclKind.Instance, s)
+    none    ⇒ ConflictKey.Anon(file, ord, DeclKind.Instance)
+  }
+  InstanceDecl {
+    decl := DeclObj { key := ck, id_hash := h + 1, iface_hash := h },
+    file := file, ord := ord, scope := .Lib, is_private := false, head := key, origin := origin
+  }
+}
+
+def store_user(d : DeclObj, s : Symbol, file : String) → ScopedDecl {
+  ScopedDecl { decl := d, scope := s, file := file, ord := 0 }
+}
+
+def implicit_use(k : ConflictKey, head : InstanceKey) → InstanceLookup {
+  InstanceLookup { user_key := k, target := InstanceTarget.Implicit(head) }
+}
+
+def explicit_use(k : ConflictKey, s : Symbol) → InstanceLookup {
+  InstanceLookup { user_key := k, target := InstanceTarget.Explicit(s) }
+}
+
+def store_branch(rev : Nat, insts : List[InstanceDecl]) → CommitView {
+  CommitView { revision := rev, ordinary := [], env := InstanceEnv { instances := insts, imports := [] }, deps := [], lookups := [] }
+}
+
+; A diamond exposes one public declaration along two paths.
+demand (let t = InstanceArg.Con(.T, [])
+        let u = InstanceArg.Con(.U, [])
+        let k = InstanceKey { cls := .C, args := [t, u] }
+        let it = store_instance(name, "a.lemmy", 1, 1, k, 17)
+        let elsewhere = store_instance(none, "b.lemmy", 0, 2, { k with args := [u, t] }, 18)
+        let unrelated = store_instance(none, "c.lemmy", 0, 3, { k with cls := .D }, 19)
+        let app = ConflictKey.Named(DeclKind.Def, .app)
+        let user = DeclObj { key := app, id_hash := 7, iface_hash := 2 }
+        let link = fun (a : Symbol, b : Symbol) ⇒ ScopeImport { importer := a, imported := b }
+        let roots = [link(.App, .Left), link(.App, .Right)]
+        let left = link(.Left, .Lib)
+        let right = link(.Right, .Lib)
+        let branch = fun (rev : Nat, insts : List[InstanceDecl]) ⇒
+          let env = InstanceEnv { instances := insts, imports := [left, right] ++ roots }
+          CommitView { revision := rev, ordinary := [], env := env, deps := [], lookups := [] }
+        let base = branch(1, [elsewhere, unrelated, it])
+        let editor = { base with revision := 2, ordinary := [store_user(user, .App, "caller")], lookups := [implicit_use(app, k)] }
+        let changes = fun (v : CommitView) ⇒
+          let r = classify_merge_conflicts(base, v, editor)
+          let a = classify_merge_conflicts(base, editor, v)
+          r.conflicts.read == [app] ∧ a.conflicts.affected == [app] ∧ r.forks == [v, editor] ∧ a.forks == [editor, v]
+        let moved = store_instance(name, "new.lemmy", 9, 1, k, 17)
+        let shifted = branch(3, [moved, elsewhere, unrelated])
+        let lost = { base with revision := 4, env := { base.env with imports := roots } }
+        let gone = branch(5, [elsewhere, unrelated])
+        let changed = branch(6, [elsewhere, unrelated, store_instance(name, "a.lemmy", 1, 1, k, 20)])
+        let hidden = branch(7, [elsewhere, unrelated, { moved with scope := .Other }])
+        let removed = { gone with revision := 8, env := { gone.env with imports := roots } }
+        let local = branch(9, [elsewhere, unrelated, { it with is_private := true }])
+        let via_left = { editor with revision := 10, env := { base.env with imports := [left] ++ roots } }
+        let via_right = { editor with revision := 11, env := { base.env with imports := [right] ++ roots } }
+        let prior = { editor with revision := 12, ordinary := [store_user(user, .Left, "caller")] }
+        let prune = { via_left with revision := 13, ordinary := prior.ordinary }
+        let clean = MergeReport { blocked := none, conflicts := ConflictReport { written := [], read := [], affected := [] },
+                                  overlaps := [], forks := [] }
+        resolve_instance(base.env, .App, k) == some(17) ∧ resolve_instance(base.env, .Other, k) == none ∧
+        resolve_instance(shifted.env, .App, k) == some(17) ∧ resolve_instance(lost.env, .App, k) == none ∧
+        resolve_instance(gone.env, .App, k) == none ∧ resolve_instance(changed.env, .App, k) == some(20) ∧
+        resolve_instance(local.env, .Lib, k) == some(17) ∧ resolve_instance(local.env, .App, k) == none ∧
+        changes(lost) ∧ changes(gone) ∧ changes(changed) ∧ changes(hidden) ∧ changes(local) ∧
+        classify_merge_conflicts(base, editor, shifted) == clean ∧
+        classify_merge_conflicts(base, shifted, editor) == clean ∧
+        classify_merge_conflicts(base, shifted, { shifted with revision := 14 }) == clean ∧
+        classify_merge_conflicts(lost, removed, editor).conflicts.read == [app] ∧
+        classify_merge_conflicts(lost, editor, removed).conflicts.affected == [app] ∧
+        classify_merge_conflicts(editor, via_left, editor) == clean ∧
+        classify_merge_conflicts(editor, via_left, via_right).conflicts.affected == [app] ∧
+        classify_merge_conflicts(prior, prior, via_right) == clean ∧
+        classify_merge_conflicts(prior, via_right, prior) == clean ∧
+        classify_merge_conflicts(prior, prune, via_right).conflicts.read == [app] ∧
+        classify_merge_conflicts(prior, via_right, prune).conflicts.affected == [app])
+  ∀ name ∈ [none, some(.lib)]
+
+; A move and a different edit or deletion compete for one base occurrence.
+demand (let k = InstanceKey { cls := .C, args := [] }
+        let old = store_instance(name, "a.lemmy", 0, 1, k, 7)
+        let base = store_branch(1, [old])
+        let moved = store_branch(2, [store_instance(name, "b.lemmy", 1, 1, k, 7)])
+        let conflict = fun (v : CommitView) ⇒
+          let rep = classify_merge_conflicts(base, moved, v)
+          rep.conflicts.written == [old.decl.key] ∧ rep.overlaps == [] ∧ rep.forks == [moved, v] ∧
+          classify_merge_conflicts(base, v, moved).forks == [v, moved]
+        conflict(store_branch(3, [])) ∧
+        conflict(store_branch(4, [store_instance(name, "a.lemmy", 0, 1, k, 8)])) ∧
+        conflict(store_branch(5, [store_instance(name, "a.lemmy", 0, 1, { k with cls := .D }, 9)])))
+  ∀ name ∈ [none, some(.lib)]
+
+; A rename breaks the explicit edge but not the implicit one.
+demand (let k = InstanceKey { cls := .C, args := [InstanceArg.Con(.T, [])] }
+        let before = store_branch(1, [store_instance(some(.lib), "a.lemmy", 0, 1, k, h)])
+        let after = store_branch(2, [store_instance(some(.renamed), "a.lemmy", 0, 1, k, h)])
+        let direct = ConflictKey.Named(DeclKind.Def, .direct)
+        let auto = ConflictKey.Named(DeclKind.Def, .implicit)
+        let editor = { before with revision := 3,
+          ordinary := [store_user(DeclObj { key := direct, id_hash := 3, iface_hash := 1 }, .Lib, "direct"),
+                       store_user(DeclObj { key := auto, id_hash := 4, iface_hash := 1 }, .Lib, "auto")],
+          lookups := [explicit_use(direct, .lib), implicit_use(auto, k)] }
+        classify_merge_conflicts(before, after, editor).conflicts.read == [direct] ∧
+        classify_merge_conflicts(before, editor, after).conflicts.affected == [direct])
+  ∀ (h : Nat)
+
+; Distinct additions conflict even without a user or a body difference.
+demand (let k = InstanceKey { cls := .C, args := [InstanceArg.Con(.T, [])] }
+        let x = store_instance(none, "a.lemmy", 2, 1, k, 10)
+        let y = store_instance(none, "b.lemmy", 4, 2, k, h)
+        let base = store_branch(1, [])
+        let head = store_branch(2, [x])
+        let cand = store_branch(3, [y])
+        let same_site = store_branch(4, [{ x with origin := 3 }])
+        let app = ConflictKey.Named(DeclKind.Def, .app)
+        let caller = { cand with revision := 5, ordinary := [store_user(DeclObj { key := app, id_hash := 7, iface_hash := 2 }, .Lib, "caller")],
+                       lookups := [implicit_use(app, k)] }
+        let rep = classify_merge_conflicts(base, head, cand)
+        rep.conflicts.written == [] ∧ rep.conflicts.read == [] ∧ rep.conflicts.affected == [] ∧
+        rep.overlaps == [(x, y)] ∧ rep.forks == [head, cand] ∧
+        resolve_instance(InstanceEnv { instances := [x, y], imports := [] }, .Lib, k) == none ∧
+        classify_merge_conflicts(base, head, caller).conflicts.read == [app] ∧
+        classify_merge_conflicts(base, caller, head).conflicts.affected == [app] ∧
+        classify_merge_conflicts(base, head, same_site).forks == [head, same_site])
+  ∀ h ∈ [10, 11]
+
+; C[X, L[X]] intersects C[L[Y], L[L[Y]]] but not C[L[Y], Y].
+demand (let x = InstanceArg.Param(binder)
+        let t = InstanceArg.Con(.T, [])
+        let box = fun (a : InstanceArg) ⇒ InstanceArg.Con(.L, [a])
+        let pair = fun (a : InstanceArg, b : InstanceArg) ⇒ InstanceKey { cls := .C, args := [a, b] }
+        let left = store_instance(some(.family), "a.lemmy", 0, 1, pair(x, box(x)), 8)
+        let right = store_instance(none, "b.lemmy", 0, 2, pair(box(x), box(box(x))), 9)
+        let concrete = { right with head := pair(t, box(t)) }
+        let head = store_branch(2, [left])
+        let merge = fun (it : InstanceDecl) ⇒ classify_merge_conflicts(store_branch(1, []), head, store_branch(3, [it]))
+        resolve_instance(head.env, .Lib, pair(t, box(t))) == some(8) ∧
+        resolve_instance(head.env, .Lib, pair(x, box(x))) == none ∧
+        resolve_instance(head.env, .Lib, pair(t, box(box(t)))) == none ∧
+        merge(right).overlaps == [(left, right)] ∧ merge(right).forks == [head, store_branch(3, [right])] ∧
+        merge(concrete).overlaps == [(left, concrete)] ∧
+        merge({ right with head := pair(box(x), x) }).forks == [] ∧
+        merge({ right with head := InstanceKey { cls := .Other, args := [x, box(x)] } }).forks == [] ∧
+        ; Same constructor tag with unequal arities never unifies (either order, with binders).
+        ¬instances_overlap(InstanceKey { cls := .C, args := [InstanceArg.Con(.P, [t])] },
+                           InstanceKey { cls := .C, args := [InstanceArg.Con(.P, [t, t])] }) ∧
+        ¬instances_overlap(InstanceKey { cls := .C, args := [InstanceArg.Con(.P, [t, x])] },
+                           InstanceKey { cls := .C, args := [InstanceArg.Con(.P, [t])] }) ∧
+        ¬instances_overlap(InstanceKey { cls := .C, args := [InstanceArg.Con(.P, [x])] },
+                           InstanceKey { cls := .C, args := [InstanceArg.Con(.P, [t, t])] }) ∧
+        ; Wrapper-free non-cumulative universes share constructor tags across levels,
+        ; encode Prop/Type k/Sort u via one Sort constructor, and keep MType/VType distinct.
+        (let wf = fun (a : InstanceArg) ⇒ InstanceKey { cls := .WellFounded, args := [a] }
+         let meta = fun (a : InstanceArg) ⇒ InstanceKey { cls := .Meta, args := [a] }
+         let y = InstanceArg.Param(binder + 1)
+         let nat = InstanceArg.Con(.Nat, [])
+         let i32 = InstanceArg.Con(.I32, [])
+         let tup_nat = InstanceArg.Con(.Tuple2, [nat, nat])
+         let tup_xy = InstanceArg.Con(.Tuple2, [x, y])
+         let pr = InstanceArg.Con(.Sort, [InstanceArg.Number(0)])
+         let t0 = InstanceArg.Con(.Sort, [InstanceArg.Number(1)])
+         let t1 = InstanceArg.Con(.Sort, [InstanceArg.Number(2)])
+         let su = InstanceArg.Con(.Sort, [x])
+         let mt = InstanceArg.Con(.MType, [])
+         let vt = InstanceArg.Con(.VType, [])
+         instances_overlap(wf(tup_nat), wf(tup_xy)) ∧
+         instances_overlap(wf(x), wf(tup_xy)) ∧
+         instances_overlap(wf(InstanceArg.Con(.List, [i32])), wf(InstanceArg.Con(.List, [x]))) ∧
+         ¬instances_overlap(meta(pr), meta(t0)) ∧
+         ¬instances_overlap(meta(t0), meta(t1)) ∧
+         instances_overlap(meta(su), meta(pr)) ∧
+         instances_overlap(meta(su), meta(t0)) ∧
+         instances_overlap(meta(su), meta(t1)) ∧
+         ¬instances_overlap(meta(mt), meta(vt)) ∧
+         ¬instances_overlap(meta(mt), meta(pr)) ∧
+         ¬instances_overlap(meta(vt), meta(pr)) ∧
+         ¬instances_overlap(meta(vt), meta(t0))))
+  ∀ binder ∈ [0, 7]
+
+; At the typed term boundary, not the source parser: R[n, n mod 2].
+demand (let lit = fun (v : Nat) ⇒ InstanceTerm.Ready(InstanceArg.Number(v))
+        let parity = fun (x : InstanceTerm) ⇒ InstanceTerm.Compute([x], fun (args : List[InstanceArg]) ⇒
+          match args {
+            InstanceArg.Number(v) :: [] ⇒ some(InstanceArg.Number(v mod 2))
+            _ ⇒ none
+          })
+        let var_n = InstanceTerm.Ready(InstanceArg.Param(0))
+        let key = InstanceKey { cls := .R, args := [InstanceArg.Number(n), InstanceArg.Number(r)] }
+        let constant = fun (x : InstanceTerm) ⇒ InstanceTerm.Compute([x], fun (xs : List[InstanceArg]) ⇒
+          some(InstanceArg.Number(42)))
+        let wrap = fun (x : InstanceTerm) ⇒ InstanceTerm.Construct(.L, [InstanceTerm.Construct(.K, [x])])
+        let expected = InstanceArg.Con(.L, [InstanceArg.Con(.K, [InstanceArg.Number(42)])])
+        normalize_instance_arg(constant(wrap(var_n))) == none ∧
+        normalize_instance_arg(constant(parity(var_n))) == none ∧
+        normalize_instance_arg(InstanceTerm.Compute([lit(n)], fun (xs : List[InstanceArg]) ⇒ none)) == none ∧
+        normalize_instance_arg(wrap(constant(lit(n)))) == some(expected) ∧
+        canonical_instance_key(.R, [lit(n), parity(lit(n))]) == some(key) ∧
+        canonical_instance_key(.R, [var_n, parity(var_n)]) == none ∧
+        canonical_instance_key(.R, [lit(n), InstanceTerm.Compute([], fun (xs : List[InstanceArg]) ⇒
+          some(InstanceArg.Param(xs.length)))]) == none ∧
+        canonical_instance_key(.Q, [InstanceTerm.Construct(.Some, [parity(var_n)])]) == none ∧
+        canonical_instance_key(.R, [var_n, var_n]) == some(InstanceKey {
+          cls := .R, args := [InstanceArg.Param(0), InstanceArg.Param(0)] }))
+  ∀ (n, r) ∈ [(2, 0), (3, 1)]
+
+; A metadata-only edit must not hide the surviving body's new dependency.
+demand (let app = ConflictKey.Named(DeclKind.Def, .app)
+        let user = DeclObj { key := app, id_hash := 11, iface_hash := 2 }
+        let helper = { user with key := ConflictKey.Named(DeclKind.Def, .helper), id_hash := 13 }
+        let k = InstanceKey { cls := .Eq, args := [InstanceArg.Con(.Byte, [])] }
+        let eq = store_instance(none, "lib", 0, 1, k, 3)
+        let extra = store_instance(none, "lib", 1, 2, { k with cls := .Ord }, 4)
+        let use = implicit_use(app, k)
+        let env = InstanceEnv { instances := [eq, extra], imports := [ScopeImport { importer := .A, imported := .Lib },
+                                                                     ScopeImport { importer := .B, imported := .Lib }] }
+        let base = CommitView { revision := 1, ordinary := [store_user(user, .A, "caller"), store_user(helper, .Lib, "helper")], env := env, deps := [], lookups := [use] }
+        let edited = { base with revision := 2, ordinary := [store_user({ user with id_hash := 12 }, .A, "caller"), store_user(helper, .Lib, "helper")],
+          deps := if implicit then [] else [DepEdge { user_key := app, used_sym := .helper }],
+          lookups := if implicit then [use, implicit_use(app, extra.head)] else [use] }
+        let moved = { base with revision := 3, ordinary := [store_user(user, .B, "caller")], env := { env with instances := [eq] } }
+        let a = classify_merge_conflicts(base, edited, moved)
+        let r = classify_merge_conflicts(base, moved, edited)
+        a.conflicts.affected == [app] ∧ a.forks == [edited, moved] ∧
+        r.conflicts.read == [app] ∧ r.forks == [moved, edited])
+  ∀ implicit ∈ [true, false]
+
+; Opposing edits of two base origins and private additions all count, across scopes.
+demand (let make = fun (s : Symbol, file : String, cls : Symbol, id : Nat, h : Nat) ⇒
+          let it = store_instance(none, file, 0, id, InstanceKey { cls := cls, args := [] }, h)
+          { it with scope := s }
+        let k = make(.X, "x", .K, 1, 1)
+        let l = make(.Y, "y", .L, 2, 2)
+        let x = make(.X, "x", .D, 1, 3)
+        let y = make(.Y, "y", .D, 2, 4)
+        let z = { make(.Z, "z", .C, 3, h) with is_private := true }
+        let w = { make(.W, "w", .C, 4, h) with is_private := true }
+        let base = store_branch(1, [k, l])
+        let head = store_branch(2, [x, l, z])
+        let cand = store_branch(3, [k, y, w])
+        let a = classify_merge_conflicts(base, head, cand)
+        let b = classify_merge_conflicts(base, cand, head)
+        a.overlaps == [(x, y), (z, w)] ∧ a.forks == [head, cand] ∧
+        b.overlaps == [(y, x), (w, z)] ∧ b.forks == [cand, head])
+  ∀ (h : Nat)
+
+; Both import edits are acyclic separately.
+demand (let base = store_branch(1, [])
+        let arc = fun (v : Nat, a : Symbol, b : Symbol) ⇒
+          let env = InstanceEnv { instances := [], imports := [ScopeImport { importer := a, imported := b }] }
+          { base with revision := v, env := env }
+        let head = arc(2, .A, mid)
+        let cand = arc(3, mid, .A)
+        let rep = classify_merge_conflicts(base, head, cand)
+        rep.blocked == some(MergeBlock.ImportCycle) ∧ rep.forks == [head, cand] ∧
+        classify_merge_conflicts(base, arc(5, .A, .A), base).blocked == some(MergeBlock.ImportCycle) ∧
+        classify_merge_conflicts(base, base, arc(6, .A, .A)).blocked == some(MergeBlock.ImportCycle) ∧
+        classify_merge_conflicts(base, head, arc(4, mid, .D)).forks == [])
+  ∀ mid ∈ [.B, .C]
+
+; The same file diff may carry recorded ancestry or be an external delete/add.
+demand (let k = InstanceKey { cls := .C, args := [] }
+        let x = store_instance(name, "a", 0, 1, k, 7)
+        let y = store_instance(name, "b", 0, 2, k, 7)
+        let empty = store_branch(1, [])
+        let base = store_branch(2, [x])
+        let added = store_branch(3, [y])
+        let moved = store_branch(4, [{ y with origin := 1 }])
+        let app = ConflictKey.Named(DeclKind.Def, .app)
+        let caller = { base with revision := 5, ordinary := [store_user(DeclObj { key := app, id_hash := 11, iface_hash := 5 }, .Lib, "caller")],
+                       lookups := [implicit_use(app, k)] }
+        let bad = fun (a : CommitView, b : CommitView) ⇒
+          let rep = classify_merge_conflicts(empty, a, b)
+          rep.blocked == some(MergeBlock.BadAncestry) ∧ rep.forks == [a, b] ∧ rep.conflicts.affected == []
+        let dup = store_branch(6, [x, store_instance(none, "c", 0, 1, { k with cls := .D }, 9)])
+        track_instance([x], { x with origin := 2 }, OriginHint.External) == some(x) ∧
+        track_instance([x], { x with origin := 2 }, OriginHint.Fresh) == some({ x with origin := 2 }) ∧
+        track_instance([x], y, OriginHint.External) == some(y) ∧
+        track_instance([x], y, OriginHint.Continue(1)) == some({ y with origin := 1 }) ∧
+        track_instance([x], y, OriginHint.Continue(2)) == none ∧ track_instance([x], x, OriginHint.Fresh) == none ∧
+        track_instance([x], { y with origin := 1 }, OriginHint.External) == none ∧
+        classify_merge_conflicts(base, empty, added).forks == [] ∧
+        classify_merge_conflicts(base, added, empty).forks == [] ∧
+        classify_merge_conflicts(base, empty, moved).forks == [empty, moved] ∧
+        classify_merge_conflicts(base, caller, added).forks == [] ∧
+        classify_merge_conflicts(base, caller, moved).forks == [] ∧
+        bad(base, moved) ∧ bad(moved, base) ∧ bad(caller, moved) ∧
+        bad(dup, empty) ∧ bad(empty, dup) ∧
+        classify_merge_conflicts(dup, empty, empty).blocked == some(MergeBlock.BadAncestry))
+  ∀ name ∈ [none, some(.lib)]
+
+; A body adds a call in A while the other revision moves its user to B.
+demand (let app = ConflictKey.Named(DeclKind.Def, .app)
+        let user = DeclObj { key := app, id_hash := 1, iface_hash := 1 }
+        let eq = store_instance(none, "eq", 0, 1, InstanceKey { cls := .Eq, args := [] }, 7)
+        let extra = store_instance(some(.r), "ord", 0, 2, InstanceKey { cls := .Ord, args := [] }, 8)
+        let ord = { extra with scope := .Aux }
+        let see = fun (s : Symbol, t : Symbol) ⇒ ScopeImport { importer := s, imported := t }
+        let common = [see(.A, .Lib), see(.B, .Lib)]
+        let env = InstanceEnv { instances := [eq, ord], imports := common ++ [see(.A, .Aux)] }
+        let base = CommitView { revision := 1, ordinary := [store_user(user, .A, "caller")], env := env,
+                                deps := [], lookups := [implicit_use(app, eq.head)] }
+        let call = if named then explicit_use(app, .r) else implicit_use(app, ord.head)
+        let body = { base with revision := 2, ordinary := [store_user({ user with id_hash := 2 }, .A, "caller")],
+                     lookups := base.lookups ++ [call] }
+        let moved = { base with revision := 3, ordinary := [store_user(user, .B, "caller")] }
+        let dropped = { base with revision := 4, env := { env with imports := common } }
+        let hidden = { base with revision := 5, env := { env with instances := [eq, { ord with is_private := true }] } }
+        let visible = { moved with revision := 6, env := { env with imports := env.imports ++ [see(.B, .Aux)] } }
+        let other = DeclObj { key := ConflictKey.Named(DeclKind.Def, .r), id_hash := 5, iface_hash := 3 }
+        let sibling = { base with revision := 7, ordinary := base.ordinary ++ [store_user(other, .Aux, "other")] }
+        let fails = fun (v : CommitView) ⇒
+          let r = classify_merge_conflicts(base, v, body)
+          let a = classify_merge_conflicts(base, body, v)
+          r.conflicts.read == [app] ∧ r.forks == [v, body] ∧
+          a.conflicts.affected == [app] ∧ a.forks == [body, v]
+        fails(moved) ∧ fails(dropped) ∧ fails(hidden) ∧
+        (if named then fails(sibling) else classify_merge_conflicts(base, sibling, body).forks == []) ∧
+        classify_merge_conflicts(base, visible, body).forks == [] ∧
+        classify_merge_conflicts(base, body, visible).forks == [])
+  ∀ named ∈ [true, false]
+
+; A scope edit retains a symbol edge; a symbol edit retains an implicit edge.
+demand (let app = ConflictKey.Named(DeclKind.Def, .app)
+        let user = DeclObj { key := app, id_hash := 1, iface_hash := 1 }
+        let lib = DeclObj { key := ConflictKey.Named(DeclKind.Def, .lib), id_hash := 3, iface_hash := 2 }
+        let eq = store_instance(none, "eq", 0, 1, InstanceKey { cls := .Eq, args := [] }, 7)
+        let sib = store_instance(some(.lib), "ord", 0, 2, InstanceKey { cls := .Ord, args := [] }, 8)
+        let link = fun (s : Symbol) ⇒ ScopeImport { importer := s, imported := .Lib }
+        let env = InstanceEnv { instances := [eq], imports := [link(.A), link(dst)] }
+        let base = CommitView { revision := 1, ordinary := [store_user(user, .A, "caller"), store_user(lib, .Lib, "lib")], env := env,
+          deps := [DepEdge { user_key := app, used_sym := .lib }], lookups := [implicit_use(app, eq.head)] }
+        let moved = { base with revision := 2, ordinary := [store_user(user, dst, "caller"), store_user(lib, .Lib, "lib")] }
+        let sibling = { base with revision := 3, env := { env with instances := [eq, sib] } }
+        let both = { moved with revision := 4, env := sibling.env }
+        let no_name = { base with revision := 5, deps := [] }
+        let changed = { base with revision := 6, env := { env with instances := [store_instance(none, "eq", 0, 1, eq.head, 9)] } }
+        classify_merge_conflicts(base, base, both).conflicts.affected == [app] ∧
+        classify_merge_conflicts(base, moved, sibling).conflicts.affected == [app] ∧
+        classify_merge_conflicts(base, sibling, moved).conflicts.read == [app] ∧
+        classify_merge_conflicts(base, base, { no_name with env := changed.env }).conflicts.affected == [app] ∧
+        classify_merge_conflicts(base, no_name, changed).conflicts.affected == [app] ∧
+        classify_merge_conflicts(base, changed, no_name).conflicts.read == [app] ∧
+        classify_merge_conflicts(base, base, { changed with lookups := [] }).forks == [] ∧
+        classify_merge_conflicts(base, base, moved).forks == [] ∧
+        classify_merge_conflicts(base, base, { no_name with env := sibling.env }).forks == [])
+  ∀ dst ∈ [.B, .C]
+
+; Disjoint numbers do not excuse duplicate keys or duplicate source locations.
+demand (let k = fun (n : Nat) ⇒ InstanceKey { cls := .R, args := [InstanceArg.Number(n)] }
+        let old = store_instance(name, "a", 0, 1, k(10), 7)
+        let x = { old with origin := 2 }
+        let y = store_instance(name, "a", 0, 3, k(11), 8)
+        let base = store_branch(1, [old])
+        let head = store_branch(2, [x])
+        let collision = fun (it : InstanceDecl) ⇒
+          let cand = store_branch(3, [it])
+          let a = classify_merge_conflicts(base, head, cand)
+          let b = classify_merge_conflicts(base, cand, head)
+          a.overlaps == [] ∧ b.overlaps == [] ∧ a.forks == [head, cand] ∧ b.forks == [cand, head] ∧
+          x.decl.key ∈ a.conflicts.written ∧ it.decl.key ∈ a.conflicts.written ∧
+          x.decl.key ∈ b.conflicts.written ∧ it.decl.key ∈ b.conflicts.written
+        let other = store_instance(some(.other), "b", 0, 3, k(11), 8)
+        let clean = store_branch(4, [other])
+        let two = store_branch(5, [x, other])
+        let family = store_instance(none, "c", 0, 4, InstanceKey { cls := .R, args := [InstanceArg.Param(0)] }, 9)
+        let generic = store_branch(6, [family])
+        let empty = store_branch(7, [])
+        track_instance([old], x, OriginHint.Fresh) == some(x) ∧ track_instance([old], y, OriginHint.External) == some(y) ∧
+        collision(y) ∧ collision({ other with file := "a" }) ∧
+        (name == none ∨ collision(store_instance(name, "b", 1, 3, k(11), 8))) ∧
+        classify_merge_conflicts(base, head, clean).forks == [] ∧ classify_merge_conflicts(base, clean, head).forks == [] ∧
+        resolve_instance(two.env, .Lib, k(10)) == some(7) ∧ resolve_instance(two.env, .Lib, k(11)) == some(8) ∧
+        classify_merge_conflicts(empty, two, generic).overlaps == [(x, family), (other, family)] ∧
+        classify_merge_conflicts(empty, generic, two).overlaps == [(family, x), (family, other)])
+  ∀ name ∈ [none, some(.label)]
+
+; A fresh instance at a reused key owns its edges even if the old user is deleted.
+demand (let k = InstanceKey { cls := .C, args := [] }
+        let helper = store_user(DeclObj { key := ConflictKey.Named(DeclKind.Def, .helper),
+                                          id_hash := 3, iface_hash := 4 }, .Lib, "helper")
+        let provider = store_instance(some(.r), "lib", 0, 3, { k with cls := .D }, 8)
+        let link = ScopeImport { importer := .App, imported := .Lib }
+        let env = InstanceEnv { instances := [provider], imports := [link] }
+        let deleted = CommitView { revision := 1, ordinary := [helper], env := env, deps := [], lookups := [] }
+        let gone = { store_branch(2, []) with env := { env with instances := [] } }
+        let hidden = { deleted with revision := 3, env := { env with imports := [] } }
+        let unchanged = { deleted with revision := 4, ordinary := [store_user({ helper.decl with id_hash := 6 }, .Lib, "helper")],
+                          env := { env with instances := [{ provider with origin := 9 }] } }
+        let check = fun (mode : Symbol) ⇒
+          let consumer = fun (rev : Nat, id : Nat, pos : Nat) ⇒
+            let it = store_instance(name, "app", pos, id, k, 7)
+            let use = if mode == .implicit then implicit_use(it.decl.key, provider.head) else explicit_use(it.decl.key, .r)
+            { deleted with revision := rev, env := { env with instances := [provider, { it with scope := .App }] },
+              deps := if mode == .direct then [DepEdge { user_key := it.decl.key, used_sym := .helper }] else [],
+              lookups := if mode == .direct then [] else [use] }
+          let old = consumer(5, 1, 0)
+          let via = [ScopeImport { importer := .App, imported := .Mid }, ScopeImport { importer := .Mid, imported := .Lib }]
+          let base = { old with env := { old.env with imports := [link] ++ via } }
+          let indirect = { old with revision := 8, env := { old.env with imports := via } }
+          let replacement = consumer(6, 2, 0)
+          let moved = consumer(9, 1, 1)
+          let affected = fun (h : CommitView, c : CommitView) ⇒
+            let rep = classify_merge_conflicts(base, h, c)
+            rep.conflicts == ConflictReport { written := [], read := [], affected := [moved.env.instances[1].decl.key] } ∧
+            rep.forks == [h, c]
+          let fails = fun (fresh : CommitView, other : CommitView) ⇒
+            let user = fresh.env.instances[1].decl.key
+            let r = classify_merge_conflicts(base, other, fresh)
+            let a = classify_merge_conflicts(base, fresh, other)
+            r.conflicts.read == [user] ∧ r.forks == [other, fresh] ∧
+            a.conflicts.affected == [user] ∧ a.forks == [fresh, other]
+          fails(replacement, gone) ∧ fails(consumer(7, 2, 1), gone) ∧
+          (mode == .direct ∨ (fails(replacement, hidden) ∧ fails(replacement, indirect) ∧
+            affected(indirect, moved) ∧ affected(moved, indirect))) ∧
+          classify_merge_conflicts(base, base, moved).forks == [] ∧
+          classify_merge_conflicts(base, moved, base).forks == [] ∧
+          classify_merge_conflicts(base, replacement, unchanged).forks == [] ∧
+          classify_merge_conflicts(base, unchanged, replacement).forks == [] ∧
+          classify_merge_conflicts(base, deleted, replacement).forks == [] ∧
+          classify_merge_conflicts(base, replacement, deleted).forks == []
+        check(.direct) ∧ check(.explicit) ∧ check(.implicit))
+  ∀ name ∈ [none, some(.consumer)]
+
+; Divergent scope and target edits conflict independently of body identity.
+demand (let user = ConflictKey.Named(DeclKind.Def, .use)
+        let body = DeclObj { key := user, id_hash := 500, iface_hash := 1 }
+        let target = fun (s : Symbol, f : String) ⇒
+          store_user(DeclObj { key := ConflictKey.Named(DeclKind.Def, s), id_hash := 13, iface_hash := 13 }, .One, f)
+        let targets = [target(.One, "one"), target(.Two, "two"), target(.Three, "three")]
+        let branch = fun (rev : Nat, s : Symbol) ⇒
+          let scope = if move then s else (.One)
+          let deps = if move then [] else [DepEdge { user_key := user, used_sym := s }]
+          { store_branch(rev, []) with ordinary := [store_user(body, scope, "caller")] ++ targets, deps := deps }
+        let base = branch(1, .One)
+        let head = branch(2, .Two)
+        let cand = branch(3, .Three)
+        let conflict = fun (h : CommitView, c : CommitView) ⇒
+          let rep = classify_merge_conflicts(base, h, c)
+          rep.conflicts.written == [user] ∧ rep.forks == [h, c]
+        conflict(head, cand) ∧ conflict(cand, head) ∧
+        classify_merge_conflicts(base, head, branch(4, .Two)).forks == [] ∧
+        classify_merge_conflicts(base, base, cand).forks == [] ∧ classify_merge_conflicts(base, cand, base).forks == [])
+  ∀ move ∈ [true, false]
+
+; Deleting a key conflicts with changing its body, scope or targets in place,
+; even when the external replacement does not inherit the old origin.
+demand (let k = InstanceKey { cls := .Fmt, args := [InstanceArg.Number(20)] }
+        let old = store_instance(name, "one.lemmy", 0, 101, k, 11)
+        let fresh = { old with origin := 102 }
+        let edit = store_instance(name, "one.lemmy", 0, 102, k, 19)
+        let cls = store_user(DeclObj { key := ConflictKey.Named(DeclKind.Def, .Fmt), id_hash := 33, iface_hash := 33 }, .Lib, "class")
+        let alias = store_user({ cls.decl with key := ConflictKey.Named(DeclKind.Def, .Alias) }, .Lib, "alias")
+        let imports = [ScopeImport { importer := .Other, imported := .Lib }]
+        let deleted = { store_branch(1, []) with ordinary := [cls, alias], env := InstanceEnv { instances := [], imports := imports } }
+        let branch = fun (rev : Nat, it : InstanceDecl) ⇒
+          let use = DepEdge { user_key := it.decl.key, used_sym := .Fmt }
+          { deleted with revision := rev, env := { deleted.env with instances := [it] }, deps := [use] }
+        let base = branch(2, old)
+        let changed = branch(3, edit)
+        let same = branch(4, fresh)
+        let conflict = fun (prior : CommitView, v : CommitView) ⇒
+          let a = classify_merge_conflicts(prior, deleted, v)
+          let b = classify_merge_conflicts(prior, v, deleted)
+          a.conflicts.written == [old.decl.key] ∧ a.forks == [deleted, v] ∧
+          b.conflicts.written == [old.decl.key] ∧ b.forks == [v, deleted]
+        track_instance([old], edit, OriginHint.External) == some(edit) ∧
+        ; No differing edges to mask a missing manifest identity comparison.
+        conflict({ base with deps := [] }, { changed with deps := [] }) ∧
+        conflict(base, changed) ∧ conflict(base, branch(5, { fresh with scope := .Other })) ∧
+        conflict(base, { same with revision := 6, deps := [DepEdge { user_key := old.decl.key, used_sym := .Alias }] }) ∧
+        ; External is_private toggle vs deletion conflicts; kept edge edit vs deletion conflicts.
+        track_instance([old], { fresh with is_private := true }, OriginHint.External) == some({ fresh with is_private := true }) ∧
+        conflict(base, branch(7, { fresh with is_private := true })) ∧
+        conflict(base, { base with revision := 8, deps := [DepEdge { user_key := old.decl.key, used_sym := .Alias }] }) ∧
+        classify_merge_conflicts(base, base, branch(7, { fresh with is_private := true })).forks == [] ∧
+        classify_merge_conflicts(base, branch(7, { fresh with is_private := true }), base).forks == [] ∧
+        classify_merge_conflicts(base, deleted, same).forks == [] ∧ classify_merge_conflicts(base, same, deleted).forks == [] ∧
+        classify_merge_conflicts(base, base, changed).forks == [] ∧ classify_merge_conflicts(base, changed, base).forks == [])
+  ∀ name ∈ [none, some(.single)]
+
+; An explicit use selects x, not any visible named instance.
+demand (let x = store_instance(some(.x), "lib", 0, 1, InstanceKey { cls := .X, args := [] }, h)
+        let y = store_instance(some(.y), "lib", 1, 2, InstanceKey { cls := .Y, args := [] }, h + 1)
+        let z = store_instance(some(.z), "lib", 2, 3, InstanceKey { cls := .Z, args := [] }, h + 2)
+        let branch = fun (rev : Nat, a : InstanceDecl, b : InstanceDecl) ⇒
+          let env = InstanceEnv { instances := [a, b, z], imports := [ScopeImport { importer := .App, imported := .Lib }] }
+          { store_branch(rev, []) with env := env }
+        let base = branch(1, x, y)
+        let hidden = branch(2, { x with is_private := true }, y)
+        let visible = branch(3, x, { y with is_private := true })
+        let app = ConflictKey.Named(DeclKind.Def, .app)
+        let user = store_user(DeclObj { key := app, id_hash := 7, iface_hash := 1 }, .App, "caller")
+        let added = { base with revision := 4, ordinary := [user], lookups := [explicit_use(app, .x)] }
+        let r = classify_merge_conflicts(base, hidden, added)
+        let a = classify_merge_conflicts(base, added, hidden)
+        resolve_target(base.env, .App, InstanceTarget.Explicit(.x)) == some(h) ∧
+        resolve_target(hidden.env, .App, InstanceTarget.Explicit(.x)) == none ∧
+        resolve_target(visible.env, .App, InstanceTarget.Explicit(.x)) == some(h) ∧
+        r.conflicts.read == [app] ∧ r.forks == [hidden, added] ∧
+        a.conflicts.affected == [app] ∧ a.forks == [added, hidden] ∧
+        classify_merge_conflicts(base, visible, added).forks == [] ∧
+        classify_merge_conflicts(base, added, visible).forks == [])
+  ∀ (h : Nat)
+
+; A continuing instance's whole row wins over independent scope/body merging.
+demand (let k = InstanceKey { cls := .C, args := [] }
+        let it = store_instance(name, "user", 0, 1, k, 7)
+        let provider = store_instance(none, "lib", 0, 2, { k with cls := .D }, 9)
+        let base = store_branch(1, [it, provider])
+        let moved = store_branch(2, [{ it with scope := .New }, provider])
+        let imported = { moved with revision := 3, env := { moved.env with imports := [ScopeImport { importer := .New, imported := .Lib }] } }
+        let edge = { base with revision := 4, lookups := [implicit_use(it.decl.key, provider.head)] }
+        let body = { edge with revision := 5, env := { edge.env with instances := [store_instance(name, "user", 0, 1, k, 8), provider] } }
+        let written = fun (h : CommitView, c : CommitView) ⇒
+          let rep = classify_merge_conflicts(base, h, c)
+          rep.conflicts == ConflictReport { written := [it.decl.key], read := [], affected := [] } ∧ rep.forks == [h, c]
+        written(moved, body) ∧ written(body, moved) ∧ written(imported, body) ∧ written(body, imported) ∧
+        classify_merge_conflicts(base, moved, edge).conflicts.read == [it.decl.key] ∧
+        classify_merge_conflicts(base, edge, moved).conflicts.affected == [it.decl.key] ∧
+        classify_merge_conflicts(base, imported, edge).forks == [] ∧ classify_merge_conflicts(base, edge, imported).forks == [] ∧
+        classify_merge_conflicts(base, moved, { moved with revision := 6 }).forks == [])
+  ∀ name ∈ [none, some(.user)]
+
+; Independent additions cannot occupy a common checkout position, even across kinds.
+demand (let k = InstanceKey { cls := .C, args := [] }
+        let inst = store_instance(none, "same", 0, 1, k, 7)
+        let anon = kind == DeclKind.DemandProp ∨ kind == DeclKind.FormUse
+        let key = if anon then ConflictKey.Anon("same", 0, kind) else ConflictKey.Named(kind, .ordinary)
+        let row = store_user(DeclObj { key := key, id_hash := 8, iface_hash := 8 }, .Lib, "same")
+        let other = store_user(DeclObj { key := ConflictKey.Named(DeclKind.Def, .other), id_hash := 2, iface_hash := 1 }, .Lib, "same")
+        let base = store_branch(1, [])
+        let head = store_branch(2, [inst])
+        let cand = { base with revision := 3, ordinary := [row] }
+        let named = { base with revision := 4, ordinary := [other] }
+        let mismatch = fun (item : ScopedDecl) ⇒
+          classify_merge_conflicts(base, head, { cand with ordinary := [item] }).blocked == some(MergeBlock.BadLocation) ∧
+          classify_merge_conflicts(base, { cand with ordinary := [item] }, head).blocked == some(MergeBlock.BadLocation) ∧
+          classify_merge_conflicts({ cand with ordinary := [item] }, head, base).blocked == some(MergeBlock.BadLocation)
+        let misplaced = store_branch(6, [{ inst with ord := 1 }])
+        let mismatch_instance = fun (b : CommitView, h : CommitView, c : CommitView) ⇒
+          let rep = classify_merge_conflicts(b, h, c)
+          rep.blocked == some(MergeBlock.BadLocation) ∧ rep.forks == [h, c]
+        let collision = fun (h : CommitView, c : CommitView, ck : ConflictKey) ⇒
+          let rep = classify_merge_conflicts(base, h, c)
+          rep.conflicts.written.length == 2 ∧ ck ∈ rep.conflicts.written ∧ key ∈ rep.conflicts.written ∧
+          rep.overlaps == [] ∧ rep.forks == [h, c]
+        mismatch_instance(base, misplaced, cand) ∧ mismatch_instance(base, cand, misplaced) ∧
+        mismatch_instance(misplaced, head, cand) ∧
+        classify_merge_conflicts(base, head, misplaced).blocked == some(MergeBlock.BadAncestry) ∧
+        collision(head, cand, inst.decl.key) ∧ collision(cand, head, inst.decl.key) ∧
+        collision(named, cand, other.decl.key) ∧ collision(cand, named, other.decl.key) ∧
+        classify_merge_conflicts(base, cand, { cand with revision := 5 }).forks == [] ∧
+        classify_merge_conflicts(named, named, cand).forks == [] ∧ classify_merge_conflicts(named, cand, named).forks == [] ∧
+        (¬anon ∨ (mismatch({ row with ord := 1 }) ∧ mismatch({ row with file := "other" }))))
+  ∀ kind ∈ [DeclKind.DemandProp, DeclKind.FormUse, DeclKind.Def, DeclKind.Demand]
+
+; A named ordinary move vacates its old slot and can carry a concurrent body edit.
+demand (let key = ConflictKey.Named(DeclKind.Def, .f)
+        let row = store_user(DeclObj { key := key, id_hash := 1, iface_hash := 1 }, .Lib, "old")
+        let base = { store_branch(1, []) with ordinary := [row] }
+        let empty = store_branch(2, [])
+        let inst = store_instance(name, "old", 0, 1, InstanceKey { cls := .C, args := [] }, 7)
+        let moved = { store_branch(3, [inst]) with ordinary := [{ row with file := "new" }] }
+        let edited = { base with revision := 4, ordinary := [{ row with decl := { row.decl with id_hash := 2 } }] }
+        let other = { base with revision := 5, ordinary := [{ row with file := "third" }] }
+        let reused = store_branch(6, [inst])
+        let appended = { store_branch(7, [store_instance(name, "old", 1, 1, inst.head, 7)]) with ordinary := [row] }
+        let conflict = fun (v : CommitView) ⇒
+          let a = classify_merge_conflicts(base, v, moved)
+          let b = classify_merge_conflicts(base, moved, v)
+          a.conflicts.written == [key] ∧ b.conflicts.written == [key] ∧ a.forks == [v, moved] ∧ b.forks == [moved, v]
+        conflict(empty) ∧ conflict(other) ∧
+        classify_merge_conflicts(base, appended, empty).forks == [] ∧ classify_merge_conflicts(base, empty, appended).forks == [] ∧
+        classify_merge_conflicts(base, appended, edited).forks == [] ∧ classify_merge_conflicts(base, edited, appended).forks == [] ∧
+        classify_merge_conflicts(base, moved, edited).forks == [] ∧ classify_merge_conflicts(base, edited, moved).forks == [] ∧
+        classify_merge_conflicts(base, base, reused).forks == [] ∧ classify_merge_conflicts(base, reused, base).forks == [])
+  ∀ name ∈ [none, some(.inst)]
+
+; Continuing instance move or rename composes with concurrent edge-only edits,
+; and moving a continuing instance into a commonly deleted slot is not written.
+demand (let k = InstanceKey { cls := .C, args := [] }
+        let helper = store_user(DeclObj { key := ConflictKey.Named(DeclKind.Def, .helper), id_hash := 3, iface_hash := 4 }, .Lib, "h")
+        let provider = store_instance(none, "lib", 0, 9, { k with cls := .D }, 8)
+        let old = store_instance(if named then some(.old) else none, "a", 0, 1, k, 7)
+        let shifted = store_instance(if named then some(.new) else none, if named then "a" else "b", 0, 1, k, 7)
+        let base = { store_branch(1, [provider, old]) with ordinary := [helper] }
+        let moved = { base with revision := 2, env := { base.env with instances := [provider, shifted] } }
+        let add_dep = { base with revision := 3, deps := [DepEdge { user_key := old.decl.key, used_sym := .helper }] }
+        let add_imp = { base with revision := 4, lookups := [implicit_use(old.decl.key, provider.head)] }
+        let with_both = { base with revision := 5, deps := add_dep.deps, lookups := add_imp.lookups }
+        let moved_both = { moved with revision := 6,
+          deps := [DepEdge { user_key := shifted.decl.key, used_sym := .helper }],
+          lookups := [implicit_use(shifted.decl.key, provider.head)] }
+        let rm_dep = { with_both with revision := 7, deps := [] }
+        let broken = { moved with revision := 8, env := { moved.env with instances := [shifted] } }
+        let broken_dep = { moved with revision := 9, ordinary := [{ helper with decl := { helper.decl with id_hash := 4, iface_hash := 5 } }] }
+        let i1 = store_instance(none, "a", 0, 1, k, 11)
+        let i2 = store_instance(none, "a", 1, 2, { k with cls := .D }, 21)
+        let pair_base = store_branch(10, [i1, i2])
+        let del_i1 = store_branch(11, [i2])
+        let compact = store_branch(12, [store_instance(none, "a", 0, 2, { k with cls := .D }, 21)])
+        classify_merge_conflicts(base, moved, add_dep).forks == [] ∧
+        classify_merge_conflicts(base, add_dep, moved).forks == [] ∧
+        classify_merge_conflicts(base, moved, add_imp).forks == [] ∧
+        classify_merge_conflicts(base, add_imp, moved).forks == [] ∧
+        classify_merge_conflicts(with_both, moved_both, rm_dep).forks == [] ∧
+        classify_merge_conflicts(with_both, rm_dep, moved_both).forks == [] ∧
+        classify_merge_conflicts(base, broken, add_imp).conflicts == ConflictReport { written := [], read := [shifted.decl.key], affected := [] } ∧
+        classify_merge_conflicts(base, add_imp, broken).conflicts == ConflictReport { written := [], read := [], affected := [shifted.decl.key] } ∧
+        classify_merge_conflicts(base, broken_dep, add_dep).conflicts == ConflictReport { written := [], read := [shifted.decl.key], affected := [] } ∧
+        classify_merge_conflicts(base, add_dep, broken_dep).conflicts == ConflictReport { written := [], read := [], affected := [shifted.decl.key] } ∧
+        classify_merge_conflicts(pair_base, compact, del_i1).forks == [] ∧
+        classify_merge_conflicts(pair_base, del_i1, compact).forks == [])
+  ∀ named ∈ [false, true]
+
+; Identical named ordinary additions at distinct slots clash on key; body-only
+; vs edge-only edits compete; reverse 3-hop chains resolve and 4-scope cycles
+; block; 3-binder overlap unifies; External scope edits do not inherit origin.
+demand (let dup_k = ConflictKey.Named(DeclKind.Def, .dup)
+        let dup_d = DeclObj { key := dup_k, id_hash := 1, iface_hash := 1 }
+        let empty = store_branch(1, [])
+        let add_a = { store_branch(2, []) with ordinary := [store_user(dup_d, .Lib, "a")] }
+        let add_b = { store_branch(3, []) with ordinary := [store_user(dup_d, .Lib, "b")] }
+        let dup_m = classify_merge_conflicts(empty, add_a, add_b)
+        let f_k = ConflictKey.Named(DeclKind.Def, .f)
+        let f_row = store_user(DeclObj { key := f_k, id_hash := 1, iface_hash := 1 }, .Lib, "f")
+        let g_row = store_user(DeclObj { key := ConflictKey.Named(DeclKind.Def, .g), id_hash := 9, iface_hash := 9 }, .Lib, "g")
+        let comp_base = { store_branch(4, []) with ordinary := [f_row, g_row] }
+        let body_edit = { comp_base with revision := 5, ordinary := [{ f_row with decl := { f_row.decl with id_hash := 2 } }, g_row] }
+        let edge_edit = { comp_base with revision := 6, deps := [DepEdge { user_key := f_k, used_sym := .g }] }
+        let comp_1 = classify_merge_conflicts(comp_base, body_edit, edge_edit)
+        let comp_2 = classify_merge_conflicts(comp_base, edge_edit, body_edit)
+        let k0 = InstanceKey { cls := .C, args := [] }
+        let prov = { store_instance(none, "d", 0, 1, k0, 42) with scope := .D }
+        let rev3 = InstanceEnv {
+          imports := [ScopeImport { importer := .C, imported := .D }, ScopeImport { importer := .B, imported := .C }, ScopeImport { importer := .A, imported := .B }],
+          instances := [prov]
+        }
+        let cyc_base = { store_branch(7, []) with env := InstanceEnv {
+          imports := [ScopeImport { importer := .C, imported := .D }, ScopeImport { importer := .B, imported := .C }],
+          instances := []
+        } }
+        let cyc_h = { cyc_base with revision := 8, env := { cyc_base.env with imports := cyc_base.env.imports ++ [ScopeImport { importer := .A, imported := .B }] } }
+        let cyc_c = { cyc_base with revision := 9, env := { cyc_base.env with imports := cyc_base.env.imports ++ [ScopeImport { importer := .D, imported := .A }] } }
+        let cyc_1 = classify_merge_conflicts(cyc_base, cyc_h, cyc_c)
+        let cyc_2 = classify_merge_conflicts(cyc_base, cyc_c, cyc_h)
+        let pat3 = InstanceKey { cls := .C, args := [InstanceArg.Param(0), InstanceArg.Param(1), InstanceArg.Param(2)] }
+        let gnd3 = InstanceKey { cls := .C, args := [InstanceArg.Number(1), InstanceArg.Number(2), InstanceArg.Number(3)] }
+        let base_i = store_instance(none, "a", 0, 1, k0, 7)
+        let moved_scope = { base_i with scope := .Other, origin := 2 }
+        dup_m.conflicts.written == [dup_k] ∧ dup_m.forks == [add_a, add_b] ∧
+        comp_1.conflicts.written == [f_k] ∧ comp_1.forks == [body_edit, edge_edit] ∧
+        comp_2.conflicts.written == [f_k] ∧ comp_2.forks == [edge_edit, body_edit] ∧
+        resolve_instance(rev3, .A, k0) == some(42) ∧
+        cyc_1.blocked == some(MergeBlock.ImportCycle) ∧ cyc_1.forks == [cyc_h, cyc_c] ∧
+        cyc_2.blocked == some(MergeBlock.ImportCycle) ∧ cyc_2.forks == [cyc_c, cyc_h] ∧
+        instances_overlap(pat3, gnd3) ∧ instances_overlap(gnd3, pat3) ∧
+        track_instance([base_i], moved_scope, OriginHint.External) == some(moved_scope))
+
+; Pin remaining merge/tracking edges and key-collision list-order invariance.
+demand (let f_k = ConflictKey.Named(DeclKind.Def, .f)
+        let g_k = ConflictKey.Named(DeclKind.Def, .g)
+        let u_k = ConflictKey.Named(DeclKind.Def, .u)
+        let sib_k = ConflictKey.Named(DeclKind.Def, .sib)
+        let f1 = DeclObj { key := f_k, id_hash := 1, iface_hash := 1 }
+        let f2 = DeclObj { key := f_k, id_hash := 2, iface_hash := 1 }
+        let f3 = DeclObj { key := f_k, id_hash := 3, iface_hash := 1 }
+        let g1 = DeclObj { key := g_k, id_hash := 10, iface_hash := 10 }
+        let g2 = DeclObj { key := g_k, id_hash := 11, iface_hash := 20 }
+        let u1 = DeclObj { key := u_k, id_hash := 30, iface_hash := 30 }
+        let sib1 = DeclObj { key := sib_k, id_hash := 40, iface_hash := 40 }
+        ; 1. Ordinary divergent body edit & edit-vs-delete + head_survives on delete.
+        let b_ord = { store_branch(1, []) with ordinary := [store_user(f1, .Lib, "f"), store_user(g1, .Lib, "g")],
+          deps := [DepEdge { user_key := f_k, used_sym := .g }] }
+        let h_f2 = { b_ord with revision := 2, ordinary := [store_user(f2, .Lib, "f"), store_user(g1, .Lib, "g")] }
+        let c_f3 = { b_ord with revision := 3, ordinary := [store_user(f3, .Lib, "f"), store_user(g1, .Lib, "g")] }
+        let h_g2 = { b_ord with revision := 4, ordinary := [store_user(f1, .Lib, "f"), store_user(g2, .Lib, "g")] }
+        let c_del_f = { b_ord with revision := 5, ordinary := [store_user(g1, .Lib, "g")], deps := [] }
+        let div_body = classify_merge_conflicts(b_ord, h_f2, c_f3)
+        let ed_del = classify_merge_conflicts(b_ord, h_f2, c_del_f)
+        let surv_del = classify_merge_conflicts(b_ord, h_g2, c_del_f)
+        ; 2. Removed Explicit lookup in cand must not flag affected when cand changes target iface.
+        let k_c = InstanceKey { cls := .C, args := [] }
+        let k_d = InstanceKey { cls := .D, args := [] }
+        let inst1 = store_instance(some(.inst), "i", 0, 1, k_c, 100)
+        let inst2 = { inst1 with decl := { inst1.decl with id_hash := 200, iface_hash := 200 } }
+        let exp_use = InstanceLookup { user_key := u_k, target := InstanceTarget.Explicit(.inst) }
+        let exp_base = { store_branch(6, [inst1]) with ordinary := [store_user(u1, .Lib, "u")], lookups := [exp_use] }
+        let exp_cand = { store_branch(7, [inst2]) with ordinary := [store_user(u1, .Lib, "u")], lookups := [] }
+        let exp_m = classify_merge_conflicts(exp_base, exp_base, exp_cand)
+        ; 3. External ord and head changes keep fresh origin; replaced_vs_deleted checks head.
+        let moved_ord = { inst1 with ord := 1, origin := 2 }
+        let diff_head = { inst1 with head := k_d, origin := 2 }
+        let rvd_base = store_branch(8, [inst1])
+        let rvd_del = store_branch(9, [])
+        let rvd_rep = store_branch(10, [diff_head])
+        let rvd_1 = classify_merge_conflicts(rvd_base, rvd_del, rvd_rep)
+        let rvd_2 = classify_merge_conflicts(rvd_base, rvd_rep, rvd_del)
+        ; 4. Divergent ordinary move landing on added sibling's slot flags only the divergent key.
+        let sl_base = { store_branch(11, []) with ordinary := [store_user(f1, .Lib, "a")] }
+        let sl_head = { store_branch(12, []) with ordinary := [store_user(f1, .Lib, "b")] }
+        let sl_cand = { store_branch(13, []) with ordinary := [store_user(f1, .Lib, "c"), store_user(sib1, .Lib, "b")] }
+        let sl_m = classify_merge_conflicts(sl_base, sl_head, sl_cand)
+        ; 5. Key-collision between continuing rename and fresh addition is permutation-invariant.
+        let k_p = InstanceKey { cls := .P, args := [] }
+        let p1 = store_instance(none, "p", 0, 9, k_p, 100)
+        let p2 = { p1 with decl := { p1.decl with id_hash := 200, iface_hash := 200 } }
+        let b1 = { store_instance(some(.old), "a", 0, 1, k_c, 10) with decl := DeclObj { key := ConflictKey.Named(DeclKind.Instance, .old), id_hash := 10, iface_hash := 10 } }
+        let b1_ren = { b1 with decl := { b1.decl with key := ConflictKey.Named(DeclKind.Instance, .new) } }
+        let b2_r = { store_instance(some(.new), "b", 0, 2, k_d, 20) with decl := DeclObj { key := ConflictKey.Named(DeclKind.Instance, .new), id_hash := 20, iface_hash := 20 } }
+        let b2_a = { b2_r with decl := { b2_r.decl with id_hash := 10, iface_hash := 10 }, scope := .Other }
+        let kc_base = { store_branch(14, [p1, b1]) with lookups := [implicit_use(b1.decl.key, k_p)] }
+        let kc_h_r = { store_branch(15, [p2, b1_ren]) with lookups := [implicit_use(b1_ren.decl.key, k_p)] }
+        let kc_c_r1 = { store_branch(16, [p1, b1, b2_r]) with lookups := [implicit_use(b1.decl.key, k_p)] }
+        let kc_c_r2 = { store_branch(16, [p1, b2_r, b1]) with lookups := [implicit_use(b1.decl.key, k_p)] }
+        let kc_h_a = { store_branch(17, [p1, b1_ren]) with lookups := [implicit_use(b1_ren.decl.key, k_p)] }
+        let kc_c_a1 = { store_branch(18, [p1, b1, b2_a]) with lookups := [implicit_use(b1.decl.key, k_p)] }
+        let kc_c_a2 = { store_branch(18, [p1, b2_a, b1]) with lookups := [implicit_use(b1.decl.key, k_p)] }
+        let new_k = ConflictKey.Named(DeclKind.Instance, .new)
+        let kc_exp = ConflictReport { written := [new_k], read := [], affected := [] }
+        decl_key_id_changed([], [f1], f_k) ∧ decl_key_id_changed([f1], [], f_k) ∧
+        div_body.conflicts.written == [f_k] ∧ div_body.forks == [h_f2, c_f3] ∧
+        ed_del.conflicts.written == [f_k] ∧ ed_del.forks == [h_f2, c_del_f] ∧
+        surv_del.conflicts == ConflictReport { written := [], read := [], affected := [] } ∧ surv_del.forks == [] ∧
+        exp_m.conflicts == ConflictReport { written := [], read := [], affected := [] } ∧ exp_m.forks == [] ∧
+        track_instance([inst1], moved_ord, OriginHint.External) == some(moved_ord) ∧
+        track_instance([inst1], diff_head, OriginHint.External) == some(diff_head) ∧
+        rvd_1.conflicts.written == [inst1.decl.key] ∧ rvd_1.forks == [rvd_del, rvd_rep] ∧
+        rvd_2.conflicts.written == [inst1.decl.key] ∧ rvd_2.forks == [rvd_rep, rvd_del] ∧
+        sl_m.conflicts.written == [f_k] ∧ sl_m.forks == [sl_head, sl_cand] ∧
+        classify_merge_conflicts(kc_base, kc_h_r, kc_c_r1).conflicts == kc_exp ∧
+        classify_merge_conflicts(kc_base, kc_h_r, kc_c_r2).conflicts == kc_exp ∧
+        classify_merge_conflicts(kc_base, kc_h_a, kc_c_a1).conflicts == kc_exp ∧
+        classify_merge_conflicts(kc_base, kc_h_a, kc_c_a2).conflicts == kc_exp ∧
+        ; 6. Divergent base instances are removed before resolution (edit-vs-delete and two-sided edit).
+        (let app_k = ConflictKey.Named(DeclKind.Def, .app)
+         let app1 = store_user(DeclObj { key := app_k, id_hash := 50, iface_hash := 50 }, .Lib, "app")
+         let app2 = { app1 with decl := { app1.decl with id_hash := 51 } }
+         let d0 = store_instance(none, "d", 0, 1, k_c, 10)
+         let d_h = { d0 with decl := { d0.decl with id_hash := 20, iface_hash := 20 } }
+         let d_c = { d0 with decl := { d0.decl with id_hash := 30, iface_hash := 30 } }
+         let div_base = { store_branch(20, [d0]) with ordinary := [app1], lookups := [implicit_use(app_k, k_c)] }
+         let div_h = { div_base with revision := 21, env := { div_base.env with instances := [d_h] } }
+         let div_del = { div_base with revision := 22, env := { div_base.env with instances := [] } }
+         let div_c = { div_base with revision := 23, ordinary := [app2], env := { div_base.env with instances := [d_c] } }
+         let div_ed = classify_merge_conflicts(div_base, div_h, div_del)
+         let div_both_1 = classify_merge_conflicts(div_base, div_h, div_c)
+         let div_both_2 = classify_merge_conflicts(div_base, div_c, div_h)
+         let d_fresh = store_instance(none, "d2", 0, 2, k_c, 99)
+         let div_ov = classify_merge_conflicts(div_base, div_h, { div_del with revision := 41, env := { div_del.env with instances := [d_fresh] } })
+         div_ed.conflicts == ConflictReport { written := [d0.decl.key], read := [], affected := [app_k] } ∧
+         div_ed.forks == [div_h, div_del] ∧
+         div_both_1.conflicts == ConflictReport { written := [d0.decl.key], read := [app_k], affected := [] } ∧
+         div_both_1.forks == [div_h, div_c] ∧
+         div_both_2.conflicts == ConflictReport { written := [d0.decl.key], read := [], affected := [app_k] } ∧
+         div_both_2.forks == [div_c, div_h] ∧
+         div_ov.overlaps == [(d_h, d_fresh)]) ∧
+        ; 7. Deleting a single-edge ordinary decl vs removing its sole edge conflicts
+        ;    (both DepEdge and InstanceLookup, both branch orders), while mutual delete is clean.
+        (let a_k = ConflictKey.Named(DeclKind.Def, .app)
+         let a_row = store_user(DeclObj { key := a_k, id_hash := 60, iface_hash := 60 }, .Lib, "app")
+         let g_row = store_user(g1, .Lib, "g")
+         let b_dep = { store_branch(24, []) with ordinary := [a_row, g_row],
+           deps := [DepEdge { user_key := a_k, used_sym := .g }] }
+         let del_dep = { store_branch(25, []) with ordinary := [g_row] }
+         let drop_dep = { b_dep with revision := 26, deps := [] }
+         let b_lkp = { store_branch(27, [inst1]) with ordinary := [a_row],
+           lookups := [implicit_use(a_k, k_c)] }
+         let del_lkp = { store_branch(28, [inst1]) with ordinary := [] }
+         let drop_lkp = { b_lkp with revision := 29, lookups := [] }
+         classify_merge_conflicts(b_dep, del_dep, drop_dep).conflicts.written == [a_k] ∧
+         classify_merge_conflicts(b_dep, drop_dep, del_dep).conflicts.written == [a_k] ∧
+         classify_merge_conflicts(b_dep, del_dep, del_dep).forks == [] ∧
+         classify_merge_conflicts(b_lkp, del_lkp, drop_lkp).conflicts.written == [a_k] ∧
+         classify_merge_conflicts(b_lkp, drop_lkp, del_lkp).conflicts.written == [a_k] ∧
+         classify_merge_conflicts(b_lkp, del_lkp, del_lkp).forks == []) ∧
+        ; 8. Ambiguous Explicit lookup, two-sided ordinary additions (id/scope/edges),
+        ;    ordinary scope-edit vs deletion, anon instance file mismatch, and 0-ary key.
+        (let dup_i1 = { store_instance(some(.dup), "i1", 0, 1, k_c, 71) with scope := .L1 }
+         let dup_i2 = { store_instance(some(.dup), "i2", 0, 2, k_d, 72) with scope := .L2 }
+         let amb_env = InstanceEnv {
+           imports := [ScopeImport { importer := .A, imported := .L1 }, ScopeImport { importer := .A, imported := .L2 }],
+           instances := [dup_i1, dup_i2]
+         }
+         let add_k = ConflictKey.Named(DeclKind.Def, .add)
+         let add1 = DeclObj { key := add_k, id_hash := 1, iface_hash := 1 }
+         let add2 = DeclObj { key := add_k, id_hash := 2, iface_hash := 1 }
+         let g_row = store_user(g1, .Lib, "g")
+         let base_g = { store_branch(30, []) with ordinary := [g_row] }
+         let add_id_h = { base_g with revision := 31, ordinary := [store_user(add1, .Lib, "a"), g_row] }
+         let add_id_c = { base_g with revision := 32, ordinary := [store_user(add2, .Lib, "a"), g_row] }
+         let add_sc_c = { base_g with revision := 33, ordinary := [store_user(add1, .Other, "a"), g_row] }
+         let add_ed_c = { add_id_h with revision := 34, deps := [DepEdge { user_key := add_k, used_sym := .g }] }
+         let sc_base = { store_branch(35, []) with ordinary := [store_user(add1, .Lib, "s")] }
+         let sc_mv = { store_branch(36, []) with ordinary := [store_user(add1, .Other, "s")] }
+         let sc_del = store_branch(37, [])
+         let bad_f_inst = { store_instance(none, "a", 0, 1, k_c, 81) with file := "other" }
+         let bad_f_v = store_branch(38, [bad_f_inst])
+         resolve_target(amb_env, .A, InstanceTarget.Explicit(.dup)) == none ∧
+         canonical_instance_key(.C, []) == some(k_c) ∧
+         classify_merge_conflicts(base_g, add_id_h, add_id_c).conflicts.written == [add_k] ∧
+         classify_merge_conflicts(base_g, add_id_h, add_sc_c).conflicts.written == [add_k] ∧
+         classify_merge_conflicts(base_g, add_id_h, add_ed_c).conflicts.written == [add_k] ∧
+         classify_merge_conflicts(base_g, add_ed_c, add_id_h).conflicts.written == [add_k] ∧
+         classify_merge_conflicts(sc_base, sc_mv, sc_del).conflicts.written == [add_k] ∧
+         classify_merge_conflicts(sc_base, sc_del, sc_mv).conflicts.written == [add_k] ∧
+         classify_merge_conflicts(store_branch(39, []), bad_f_v, store_branch(40, [])).blocked == some(MergeBlock.BadLocation)) ∧
+        ; 9. Resurrecting a deleted Named(Instance) via external move or identical Fresh
+        ;    replacement invalidates surviving DepEdge users (read and affected).
+        (let p_k = ConflictKey.Named(DeclKind.Def, .p)
+         let g_def = store_user(DeclObj { key := g_k, id_hash := 1, iface_hash := 1 }, .Lib, "g")
+         let p1 = store_user(DeclObj { key := p_k, id_hash := 20, iface_hash := 20 }, .Lib, "p")
+         let p2 = store_user(DeclObj { key := p_k, id_hash := 21, iface_hash := 20 }, .Lib, "p")
+         let gi1 = store_instance(some(.g), "a", 0, 1, k_c, 10)
+         let gi_ext = store_instance(some(.g), "b", 0, 2, k_c, 10)
+         let gi_fresh = store_instance(some(.g), "a", 0, 2, k_c, 10)
+         let dep_pg = DepEdge { user_key := p_k, used_sym := .g }
+         let res_b1 = { store_branch(42, [gi1]) with ordinary := [g_def, p1], deps := [dep_pg] }
+         let res_h1 = { res_b1 with revision := 43, env := { res_b1.env with instances := [gi_ext] } }
+         let res_c1 = { store_branch(44, []) with ordinary := [g_def, p2], deps := [dep_pg] }
+         let res_m1 = classify_merge_conflicts(res_b1, res_h1, res_c1)
+         let res_b2 = { store_branch(45, [gi1]) with ordinary := [g_def, p1] }
+         let res_h2 = { store_branch(46, []) with ordinary := [g_def, p2], deps := [dep_pg] }
+         let res_c2 = { res_b2 with revision := 47, env := { res_b2.env with instances := [gi_fresh] } }
+         let res_m2 = classify_merge_conflicts(res_b2, res_h2, res_c2)
+         track_instance([gi1], gi_ext, OriginHint.External) == some(gi_ext) ∧
+         track_instance([gi1], gi_fresh, OriginHint.Fresh) == some(gi_fresh) ∧
+         res_m1.conflicts == ConflictReport { written := [], read := [p_k], affected := [] } ∧
+         res_m1.forks == [res_h1, res_c1] ∧
+         res_m2.conflicts == ConflictReport { written := [], read := [], affected := [p_k] } ∧
+         res_m2.forks == [res_h2, res_c2] ∧
+         ; Key-clashing Named(Instance) targets are excluded from merged_decls (order-invariant).
+         (let u_row = store_user(u1, .Lib, "u")
+          let dep_unew = [DepEdge { user_key := u_k, used_sym := .new }]
+          let kc_u1 = { kc_c_r1 with ordinary := [u_row], deps := dep_unew }
+          let kc_u2 = { kc_c_r2 with ordinary := [u_row], deps := dep_unew }
+          let kc_bh = { kc_base with ordinary := [u_row] }
+          let kc_hh = { kc_h_r with ordinary := [u_row], deps := dep_unew }
+          classify_merge_conflicts(kc_bh, kc_hh, kc_u1).conflicts == ConflictReport { written := [new_k], read := [u_k], affected := [u_k] } ∧
+          classify_merge_conflicts(kc_bh, kc_hh, kc_u2).conflicts == ConflictReport { written := [new_k], read := [u_k], affected := [u_k] })) ∧
+        ; 10. Symmetric result_scope on divergent moves, identical two-sided move lookup
+        ;     recheck, and merged_ord two-sided agreement / divergent-target exclusion.
+        (let rs_i = store_instance(none, "i", 0, 1, k_c, 100)
+         let rs_i2 = { rs_i with decl := { rs_i.decl with id_hash := 200, iface_hash := 200 } }
+         let rs_u = store_user(DeclObj { key := u_k, id_hash := 30, iface_hash := 30 }, .A, "u")
+         let imp_a = ScopeImport { importer := .A, imported := .Lib }
+         let imp_b = ScopeImport { importer := .B, imported := .Lib }
+         let imp_c = ScopeImport { importer := .C, imported := .Lib }
+         let rs_b = { store_branch(48, [rs_i]) with
+           env := InstanceEnv { instances := [rs_i], imports := [imp_a, imp_b, imp_c] },
+           ordinary := [rs_u], lookups := [implicit_use(u_k, k_c)] }
+         let rs_h = { rs_b with revision := 49,
+           env := InstanceEnv { instances := [rs_i], imports := [imp_a, imp_b] },
+           ordinary := [{ rs_u with scope := .B }] }
+         let rs_c = { rs_b with revision := 50,
+           ordinary := [{ rs_u with scope := .C }] }
+         let rs_div1 = classify_merge_conflicts(rs_b, rs_h, rs_c)
+         let rs_div2 = classify_merge_conflicts(rs_b, rs_c, rs_h)
+         let rs_h2 = { rs_b with revision := 51,
+           env := InstanceEnv { instances := [rs_i2], imports := [imp_a, imp_b, imp_c] },
+           ordinary := [{ rs_u with scope := .B }] }
+         let rs_c2 = { rs_b with revision := 52,
+           ordinary := [{ rs_u with scope := .B }] }
+         let rs_same1 = classify_merge_conflicts(rs_b, rs_h2, rs_c2)
+         let rs_same2 = classify_merge_conflicts(rs_b, rs_c2, rs_h2)
+         let v_k = ConflictKey.Named(DeclKind.Def, .v)
+         let mo_g0 = store_user(DeclObj { key := g_k, id_hash := 1, iface_hash := 10 }, .Lib, "g")
+         let mo_g_same = store_user(DeclObj { key := g_k, id_hash := 2, iface_hash := 20 }, .Lib, "g")
+         let mo_g_h = store_user(DeclObj { key := g_k, id_hash := 2, iface_hash := 10 }, .Lib, "g")
+         let mo_g_c = store_user(DeclObj { key := g_k, id_hash := 3, iface_hash := 10 }, .Lib, "g")
+         let mo_u1 = store_user(DeclObj { key := u_k, id_hash := 10, iface_hash := 10 }, .Lib, "u")
+         let mo_u2 = store_user(DeclObj { key := u_k, id_hash := 11, iface_hash := 10 }, .Lib, "u")
+         let mo_v1 = store_user(DeclObj { key := v_k, id_hash := 20, iface_hash := 20 }, .Lib, "v")
+         let mo_v2 = store_user(DeclObj { key := v_k, id_hash := 21, iface_hash := 20 }, .Lib, "v")
+         let mo_deps = [DepEdge { user_key := u_k, used_sym := .g }, DepEdge { user_key := v_k, used_sym := .g }]
+         let mo_b = { store_branch(53, []) with ordinary := [mo_g0, mo_u1, mo_v1], deps := mo_deps }
+         let mo_sh = { mo_b with revision := 54, ordinary := [mo_g_same, mo_u2, mo_v1] }
+         let mo_sc = { mo_b with revision := 55, ordinary := [mo_g_same, mo_u1, mo_v2] }
+         let mo_dh = { mo_b with revision := 56, ordinary := [mo_g_h, mo_u2, mo_v1] }
+         let mo_dc = { mo_b with revision := 57, ordinary := [mo_g_c, mo_u1, mo_v2] }
+         let mo_same = classify_merge_conflicts(mo_b, mo_sh, mo_sc)
+         let mo_div1 = classify_merge_conflicts(mo_b, mo_dh, mo_dc)
+         let mo_div2 = classify_merge_conflicts(mo_b, mo_dc, mo_dh)
+         rs_div1.conflicts == ConflictReport { written := [u_k], read := [], affected := [] } ∧
+         rs_div1.forks == [rs_h, rs_c] ∧
+         rs_div2.conflicts == ConflictReport { written := [u_k], read := [], affected := [] } ∧
+         rs_div2.forks == [rs_c, rs_h] ∧
+         rs_same1.conflicts == ConflictReport { written := [], read := [u_k], affected := [] } ∧
+         rs_same1.forks == [rs_h2, rs_c2] ∧
+         rs_same2.conflicts == ConflictReport { written := [], read := [], affected := [u_k] } ∧
+         rs_same2.forks == [rs_c2, rs_h2] ∧
+         mo_same.conflicts == ConflictReport { written := [], read := [], affected := [] } ∧
+         mo_same.forks == [] ∧
+         mo_div1.conflicts == ConflictReport { written := [g_k], read := [v_k], affected := [u_k] } ∧
+         mo_div1.forks == [mo_dh, mo_dc] ∧
+         mo_div2.conflicts == ConflictReport { written := [g_k], read := [u_k], affected := [v_k] } ∧
+         mo_div2.forks == [mo_dc, mo_dh]))
