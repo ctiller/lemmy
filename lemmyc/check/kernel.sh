@@ -1334,5 +1334,102 @@ d_r11b, _ = encode_cic(
 )
 run_case("r11b_string_no_struct_eta_rhs", d_r11b, False)
 
+# R12: Arbitrary-precision DagLitNat (> 2^64, no 64-bit wraparound)
+U64_MAX = (1 << 64) - 1
+TWO_64 = 1 << 64
+for nm, lhs, rhs, ok in [
+    ("r12a_litnat_u64_succ_ok", LitNat(TWO_64), App(Const("Nat.succ"), LitNat(U64_MAX)), True),
+    ("r12b_litnat_u64_plus1_succ_ok", LitNat(TWO_64 + 1), App(Const("Nat.succ"), LitNat(TWO_64)), True),
+    ("r12c_litnat_u64_wrap_reject", LitNat(TWO_64 + 1), LitNat(1), False),
+    ("r12d_litnat_u64_zero_reject", LitNat(TWO_64), LitNat(0), False),
+]:
+    st_r12 = Apps(Const("Eq", [L1]), Const("Nat"), lhs, rhs)
+    dr12, _ = encode_cic(
+        EQ_DECLS + NAT_DECLS + [("Thm", nm, [], st_r12, Apps(Const("Eq.refl", [L1]), Const("Nat"), lhs))],
+        nm, st_r12,
+    )
+    run_case(nm, dr12, ok)
+
+# R13: Multi-binder Lam beta-reduction & de Bruijn capture avoidance (k_inst_many / k_abs_many)
+lam4 = Lam("a", Const("Nat"), Lam("b", Const("Nat"), Lam("c", Const("Nat"), Lam("d", Const("Nat"),
+    Apps(Const("Nat.add"), BVar(3), BVar(1))))))
+st_r13a = Apps(Const("Eq", [L1]), Const("Nat"), Apps(lam4, LitNat(1), LitNat(2), LitNat(3), LitNat(4)), LitNat(4))
+dr13a, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [nat_add_def, ("Thm", "r13a", [], st_r13a, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(4)))],
+    "r13a", st_r13a,
+)
+run_case("r13a_multilam_order_ok", dr13a, True)
+
+st_r13b = Apps(Const("Eq", [L1]), Const("Nat"), Apps(lam4, LitNat(1), LitNat(2), LitNat(3), LitNat(4)), LitNat(3))
+dr13b, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [nat_add_def, ("Thm", "r13b", [], st_r13b, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(3)))],
+    "r13b", st_r13b,
+)
+run_case("r13b_multilam_swapped_reject", dr13b, False)
+
+# Partial beta under binder: (fun a b => fun x => a + x) applied to a=5, b=7 must NOT capture x
+lam_cap = Lam("a", Const("Nat"), Lam("b", Const("Nat"),
+    Lam("x", Const("Nat"), Apps(Const("Nat.add"), BVar(2), BVar(0)))))
+st_r13c = Apps(Const("Eq", [L1]), Const("Nat"), App(Apps(lam_cap, LitNat(5), LitNat(7)), LitNat(9)), LitNat(14))
+dr13c, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [nat_add_def, ("Thm", "r13c", [], st_r13c, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(14)))],
+    "r13c", st_r13c,
+)
+run_case("r13c_multilam_under_binder_ok", dr13c, True)
+
+# Dependent outer-binder partial beta with lifting into inner lambda:
+# (fun (y : Nat) => (fun (a : Nat) (b : Nat) => fun (x : Nat) => a) y 7) 11 99 == 11
+lam_lift = Lam("y", Const("Nat"),
+    Apps(Lam("a", Const("Nat"), Lam("b", Const("Nat"), Lam("x", Const("Nat"), BVar(2)))), BVar(0), LitNat(7)))
+st_r13d = Apps(Const("Eq", [L1]), Const("Nat"), Apps(lam_lift, LitNat(11), LitNat(99)), LitNat(11))
+dr13d, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [("Thm", "r13d", [], st_r13d, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(11)))],
+    "r13d", st_r13d,
+)
+run_case("r13d_multilam_lift_ok", dr13d, True)
+
+# R14: Deep flat WHNF tail-steps (> 1024 flat steps without blowing recursion depth)
+st_r14a = Apps(Const("Eq", [L1]), Const("Nat"), Apps(Const("Nat.add"), LitNat(200), LitNat(50)), LitNat(250))
+dr14a, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [nat_add_def, ("Thm", "r14a", [], st_r14a, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(250)))],
+    "r14a", st_r14a,
+)
+run_case("r14a_deep_nat_add_200_ok", dr14a, True)
+
+st_r14b = Apps(Const("Eq", [L1]), Const("Nat"), Apps(Const("Nat.add"), LitNat(200), LitNat(50)), LitNat(249))
+dr14b, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [nat_add_def, ("Thm", "r14b", [], st_r14b, Apps(Const("Eq.refl", [L1]), Const("Nat"), LitNat(249)))],
+    "r14b", st_r14b,
+)
+run_case("r14b_deep_nat_add_200_reject", dr14b, False)
+
+# R15: Cache isolation across cur_lparams changes (shared expr IDs for Sort u must not leak into decl lacking u)
+ty_u = ForallE("x", Sort(LU), Sort(LU))
+val_u = Lam("x", Sort(LU), BVar(0))
+dr15a, _ = encode_cic(
+    [("Def", "ok_u", ["u"], ty_u, val_u, 1, 1),
+     ("Def", "bad_v", ["v"], ty_u, val_u, 1, 1)],
+    "bad_v", ty_u,
+)
+run_case("r15a_cache_cur_lparams_leak_reject", dr15a, False)
+
+ty_uv_bad = ForallE("x", Sort(LU), Sort(LV))
+val_uv_bad = Lam("x", Sort(LU), BVar(0))
+dr15b, _ = encode_cic(
+    [("Def", "ok_uu", ["u"], ty_u, val_u, 1, 1),
+     ("Def", "bad_uv", ["u", "v"], ty_uv_bad, val_uv_bad, 1, 1)],
+    "bad_uv", ty_uv_bad,
+)
+run_case("r15b_cache_distinct_lparams_reject", dr15b, False)
+
+# R16: Proj on non-Sort struct type fails closed
+dr16, _ = encode_cic(
+    EQ_DECLS + NAT_DECLS + [
+        ("Thm", "bad_proj_nat", [], Const("Nat"), Proj("Nat", 0, LitNat(0))),
+    ],
+    "bad_proj_nat", Const("Nat"),
+)
+run_case("r16_proj_multi_ctor_reject", dr16, False)
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF
