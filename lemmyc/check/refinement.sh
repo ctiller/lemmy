@@ -581,11 +581,11 @@ def br_mk_enc_case(draw : Nat, op_idx : Nat, all_cc : Bool) → BrEncCase {
   else if oi == 3 then { defc with bs := x86_o0_enc_mov_ri64(d, imm64), want_len := 10 }
   else if oi == 4 then { defc with bs := x86_o0_enc_add_rr(d, s), want_len := 3 }
   else if oi == 5 then { defc with bs := x86_o0_enc_sub_rr(d, s), want_len := 3 }
-  else if oi == 6 then { defc with bs := x86_o0_enc_imul_rr(d, s), want_len := 4, check_flags := false }
+  else if oi == 6 then { defc with bs := x86_o0_enc_imul_rr(d, s), want_len := 4, check_flags := false } ; ref_x86_step leaves flags don't-care (never consumed by -O0); x86_o0_enc_vs_mdl checks cf/of directly
   else if oi == 7 then { defc with bs := x86_o0_enc_and_rr(d, s), want_len := 3 }
   else if oi == 8 then { defc with bs := x86_o0_enc_or_rr(d, s), want_len := 3 }
   else if oi == 9 then { defc with bs := x86_o0_enc_xor_rr(d, s), want_len := 3 }
-  else if oi == 10 then { defc with bs := x86_o0_enc_shl_cl(d), want_len := 3, check_flags := false }
+  else if oi == 10 then { defc with bs := x86_o0_enc_shl_cl(d), want_len := 3, check_flags := false } ; ref_x86_step leaves flags don't-care; x86_o0_enc_vs_mdl checks zf/sf/cf/of directly
   else if oi == 11 then { defc with bs := x86_o0_enc_shr_cl(d), want_len := 3, check_flags := false }
   else if oi == 12 then { defc with bs := x86_o0_enc_sar_cl(d), want_len := 3, check_flags := false }
   else if oi == 13 then { defc with bs := x86_o0_enc_movsxd_rr(d, s), want_len := 3 }
@@ -1210,7 +1210,7 @@ def br_run_tr_vs_shipped(ev_dir : String, samples : Nat, inject_bug : Bool, inj_
       fns_s = m.prog.fns
       fns_t = fns_s
     } else if cls == 2 {
-      m = ref_gen_core_prog(draw, sub mod 12)
+      m = ref_gen_core_prog(draw, sub mod 17)
       fns_s = m.prog.fns
       fns_t = fns_s
     } else if cls == 4 {

@@ -958,7 +958,8 @@ LemBig *lem_big_div(const LemBig *a, const LemBig *b) {
 
 LemBig *lem_big_mod(const LemBig *a, const LemBig *b) {
   LemBig *r = NULL;
-  if (b->sign == 0 || a->sign == 0) return lem_big_zero();
+  if (b->sign == 0) return (a->sign > 0) ? (LemBig *)a : lem_big_zero();
+  if (a->sign == 0) return lem_big_zero();
   if (a->len <= 2u && b->len <= 2u) {
     uint64_t av = (uint64_t)a->limbs[0] | ((a->len > 1u ? (uint64_t)a->limbs[1] : 0ULL) << 32);
     uint64_t bv = (uint64_t)b->limbs[0] | ((b->len > 1u ? (uint64_t)b->limbs[1] : 0ULL) << 32);

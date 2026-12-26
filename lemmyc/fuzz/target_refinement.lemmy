@@ -60,17 +60,53 @@ def ref_collect_op_syms(op : Operand, mut out : List[String]) → Unit {
   ()
 }
 
-; For pure small-int high-level `def` + `shell @main` programs that ignore `args`
-; and perform no heap allocation, replace `@__lemmy_entry_main` with a minimal
-; shim calling `@u__main(1)` (tagged small-int 0) directly so tree-shaking drops
-; `@rt.init_runtime` and the 170+ unused runtime helpers. Low-level `fn @main`
-; programs are returned untouched.
+; For high-level `def` + `shell @main` programs that ignore `args`, replace
+; `@__lemmy_entry_main` with a 0-arg shim calling `@u__main(1)` (tagged 0) so
+; `@rt.host_args` is skipped. When any user function calls a heap/container
+; runtime helper (`@rt.alloc`, `@rt.list_*`, `@rt.map_*`, `@rt.set_*`, `@rt.str_*`,
+; `@rt.mk_*`, `@rt.rec_*`, `@rt.enum_*`, `@rt.clos_*`, `@rt.init_user_syms`, etc.),
+; keep `@rt.init_runtime(0, null)` so global empty singletons and symbols are
+; initialized; otherwise omit it so tree-shaking drops unused runtime helpers.
+def ref_prog_needs_rt_init(prog : CoreProgram) → Bool {
+  for f in prog.fns {
+    if f.name == "@u__main" ∨ (f.name.length ≥ 4 ∧ String.toBytes(f.name)[1] == 117 ∧ String.toBytes(f.name)[2] == 95 ∧ String.toBytes(f.name)[3] == 95) {
+      for b in f.blocks {
+        for ins in b.instrs {
+          match ins {
+            Instr.Call(_, cal, _) ⇒ {
+              if cal ≠ "@rt.add" ∧ cal ≠ "@rt.sub" ∧ cal ≠ "@rt.nat_sub" ∧ cal ≠ "@rt.mul" ∧
+                 cal ≠ "@rt.div" ∧ cal ≠ "@rt.mod" ∧ cal ≠ "@rt.rem" ∧ cal ≠ "@rt.quot" ∧
+                 cal ≠ "@rt.lt" ∧ cal ≠ "@rt.le" ∧ cal ≠ "@rt.gt" ∧ cal ≠ "@rt.ge" ∧
+                 cal ≠ "@rt.eq" ∧ cal ≠ "@rt.ne" ∧ cal ≠ "@rt.to_bool" ∧ cal ≠ "@rt.mk_bool" ∧
+                 cal ≠ "@rt.to_i64" ∧ cal ≠ "@rt.mk_int" ∧ cal ≠ "@rt.mk_unit" ∧
+                 cal.length ≥ 4 ∧ String.toBytes(cal)[1] == 114 ∧ String.toBytes(cal)[2] == 116 ∧ String.toBytes(cal)[3] == 46 {
+                return true
+              }
+            }
+            Instr.Addr(_, sym) ⇒ {
+              if sym.length ≥ 4 ∧ String.toBytes(sym)[1] == 114 ∧ String.toBytes(sym)[2] == 116 ∧ String.toBytes(sym)[3] == 46 {
+                return true
+              }
+            }
+            _ ⇒ {}
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
 def ref_strip_hl_init_for_small_int(prog : CoreProgram) → CoreProgram {
   var has_entry_shim : Bool = false
   for f in prog.fns {
     if f.name == "@__lemmy_entry_main" { has_entry_shim = true }
   }
   if ¬has_entry_shim { return prog }
+  let need_init = ref_prog_needs_rt_init(prog)
+  let init_ins : List[Instr] = if need_init then [
+    Instr.Call([], "@rt.init_runtime", [ref_lit(64, CoreType.IPtr, 0), Operand.Lit(CoreType.Ptr, Val.Bits(64, 0))])
+  ] else []
   var nfns : List[FnDecl] = []
   for f in prog.fns {
     if f.name == "@__lemmy_entry_main" {
@@ -82,7 +118,7 @@ def ref_strip_hl_init_for_small_int(prog : CoreProgram) → CoreProgram {
         results := [CoreType.I32],
         blocks := [Block {
           label := "entry", params := [], cold := false,
-          instrs := [
+          instrs := init_ins ++ [
             Instr.Call(["%rv"], "@u__main", [ref_lit(64, CoreType.I64, 1)]),
             Instr.Call(["%rc64"], "@rt.to_i64", [Operand.Local("%rv")]),
             Instr.Conv("%rc32", ConvOp.Trunc, CoreType.I64, Operand.Local("%rc64"), CoreType.I32)
@@ -90,6 +126,13 @@ def ref_strip_hl_init_for_small_int(prog : CoreProgram) → CoreProgram {
           term := Term.Ret([Operand.Local("%rc32")])
         }]
       }]
+    } else if need_init ∧ f.name == "@rt.slab_size" {
+      ; Use a 16 KiB slab (instead of 16 MiB) under lemmyi RC11 byte-map evaluation
+      ; so pure-functional CoreMem does not materialize 16M cells per sample.
+      nfns = nfns ++ [{ f with blocks := [Block {
+        label := "entry", params := [], cold := false, instrs := [],
+        term := Term.Ret([ref_lit(64, CoreType.I64, 16384)])
+      }] }]
     } else {
       nfns = nfns ++ [f]
     }
@@ -207,7 +250,7 @@ def fuzz_target(data : List[Nat]) → Int {
     seed = seed + (data[i] mod 256) * mult
     mult = mult * 256
   }
-  let kind = if data.length > 8 then data[8] mod 12 else seed mod 12
+  let kind = if data.length > 8 then data[8] mod 17 else seed mod 17
   let m = ref_gen_core_prog(seed, kind)
   let o0 = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Mebro, standalone_exec := true }
   let o1 = { o0 with opt := OptLevel.O1 }
@@ -218,7 +261,7 @@ def fuzz_target(data : List[Nat]) → Int {
       let t0 = ref_mdl_trace_to_canon(mdl_x86_64_run(b0, [], tape, 50000))
       let t1 = ref_mdl_trace_to_canon(mdl_x86_64_run(b1, [], tape, 50000))
       let t2 = ref_mdl_trace_to_canon(mdl_x86_64_run(b2, [], tape, 50000))
-      if ¬ref_canon_is_ok_exited(t0) ∨ t0 ≠ t1 ∨ t0 ≠ t2 {
+      if ¬ref_canon_is_ok_or_trapped(t0) ∨ t0 ≠ t1 ∨ t0 ≠ t2 {
         return 1
       }
       0
