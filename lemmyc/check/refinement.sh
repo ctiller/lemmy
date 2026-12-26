@@ -151,29 +151,23 @@ if found != {"x86_64", "aarch64", "spirv", "wgsl"}:
     raise SystemExit(f"FAIL: missing @mdl_content_hash markers in models.lemmy: {sorted(found)}")
 PY
 
-# Verify all demand/theorem decls in models.lemmy and refinement.lemmy pass lemmyc2
+# Verify all demand/theorem decls in models.lemmy pass lemmyc2 --deny=sorry,fuzzed,...
 # (auto-build build/lemmyc2 when invoked directly without Makefile; never silently skip).
+# Full refinement.lemmy demands (including the 17 restored pass/backend `needs 🎲`
+# declarations pinned by `stmt_hash`) are verified in Step 4 right after Step 3
+# discharges them against unmodified `lemmyi`.
 if [ -z "$LEMMYC" ] || [ ! -x "$LEMMYC" ]; then
   make -j"$NJOBS" build/lemmyc2 || fail "failed to build build/lemmyc2 for --check-demands"
   LEMMYC="$ROOT/build/lemmyc2"
 fi
 [ -x "$LEMMYC" ] || fail "missing executable lemmyc2 for --check-demands"
-cat > "$TMPDIR/check_ref_dmds.lemmy" <<EOF
+cat > "$TMPDIR/check_mdl_dmds.lemmy" <<EOF
 include "$ROOT/lemmyc/ir.lemmy"
-include "$ROOT/lemmyc/opt.lemmy"
-include "$ROOT/lemmyc/elf64.lemmy"
-include "$ROOT/lemmyc/backend_x86_64_o0.lemmy"
-include "$ROOT/lemmyc/backend_x86_64.lemmy"
-include "$ROOT/lemmyc/backend_aarch64.lemmy"
-include "$ROOT/lemmyc/backend_spirv.lemmy"
-include "$ROOT/lemmyc/backend_wgsl.lemmy"
 include "$ROOT/lemmyc/models.lemmy"
-include "$ROOT/lemmyc/evidence.lemmy"
-include "$ROOT/lemmyc/refinement.lemmy"
 EOF
-dout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry "$TMPDIR/check_ref_dmds.lemmy" 2>&1)" \
-  || fail "lemmyc2 --check-demands failed on models.lemmy + refinement.lemmy:\n$dout"
-echo "  PASS: static checks + models.lemmy SHA-256 hashes + demands ($(printf '%s\n' "$dout" | tail -n 1))"
+mdout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/check_mdl_dmds.lemmy" 2>&1)" \
+  || fail "lemmyc2 --check-demands failed on models.lemmy:\n$mdout"
+echo "  PASS: static checks + models.lemmy SHA-256 hashes + model demands ($(printf '%s\n' "$mdout" | tail -n 1))"
 
 echo "[2/6] Building build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge..."
 if [ ! -x "$ROOT/build/lemmy2" ] || [ ! -x "$ROOT/build/lemmy0-fast" ] || [ ! -f "$ROOT/build/lemmyi_min_s/.objs" ] || [ ! -f "$ROOT/build/lemmy0d_rt_fast_p1.o" ]; then
@@ -1058,7 +1052,7 @@ o0_prv="$(sed -n 's/.*proved_subset=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_emit_x8
 [ "${o0_prv:-0}" -eq "$SAMPLES_BE" ] || fail "emit_x86_64_O0_proved reported proved_subset=${o0_prv:-0} != $SAMPLES_BE"
 echo "  PASS: all 17 passes + 4 -O0 bridge harnesses matched ($nbatches lemmyi batches)"
 
-echo "[4/6] Verifying all 21 LMEV v1 kind=2 fuzz evidence records with $(basename "$LEMMYK")..."
+echo "[4/6] Verifying all 21 LMEV v1 kind=2 records and lemmyc2 --check-demands..."
 ev_count=0
 for p in $ALL_PASSES $BRIDGE_PASSES; do
   evf="build/evidence/passes/${p}.lmev"
@@ -1074,6 +1068,94 @@ for p in $ALL_PASSES $BRIDGE_PASSES; do
   ev_count=$((ev_count + 1))
 done
 echo "  PASS: $ev_count/21 LMEV v1 kind=2 records (96B each) accepted by $(basename "$LEMMYK") and rejected by --proved-only"
+
+# Bind the 17 verified pass/backend records to the exact elaborated stmt_hash of
+# each restored `demand ... needs 🎲` in lemmyc/refinement.lemmy, then verify ALL
+# models.lemmy + refinement.lemmy demands under lemmyc2 --fuzz-evidence-dir.
+cat > "$TMPDIR/check_ref_dmds.lemmy" <<EOF
+include "$ROOT/lemmyc/ir.lemmy"
+include "$ROOT/lemmyc/opt.lemmy"
+include "$ROOT/lemmyc/elf64.lemmy"
+include "$ROOT/lemmyc/backend_x86_64_o0.lemmy"
+include "$ROOT/lemmyc/backend_x86_64.lemmy"
+include "$ROOT/lemmyc/backend_aarch64.lemmy"
+include "$ROOT/lemmyc/backend_spirv.lemmy"
+include "$ROOT/lemmyc/backend_wgsl.lemmy"
+include "$ROOT/lemmyc/models.lemmy"
+include "$ROOT/lemmyc/evidence.lemmy"
+include "$ROOT/lemmyc/refinement.lemmy"
+EOF
+FUZZ_DIR="build/evidence/fuzz"
+rm -rf "$FUZZ_DIR"
+mkdir -p "$FUZZ_DIR"
+efout="$(./build/run_refinement --emit-demand-fuzz --rec-file "$TMPDIR/check_ref_dmds.lemmy" --ev-dir build/evidence/passes --out-dir "$FUZZ_DIR" 2>&1)" \
+  || fail "emit-demand-fuzz failed:\n$efout"
+echo "  $efout"
+d_count=0
+first_df=""
+while IFS=' ' read -r pname st_hex _rest; do
+  [ -n "$pname" ] || continue
+  df="$FUZZ_DIR/${st_hex}.lmev"
+  [ -f "$df" ] || fail "missing demand fuzz record $df ($pname)"
+  "$LEMMYK" --stmt-hash "$st_hex" "$df" >/dev/null 2>&1 \
+    || fail "$LEMMYK rejected demand fuzz record $df ($pname)"
+  if "$LEMMYK" --proved-only "$df" >/dev/null 2>&1; then
+    fail "$LEMMYK --proved-only unexpectedly accepted demand fuzz record $df ($pname)"
+  fi
+  if [ -z "$first_df" ]; then first_df="${st_hex}.lmev"; fi
+  d_count=$((d_count + 1))
+done < "$FUZZ_DIR/manifest.txt"
+[ "$d_count" -eq 17 ] || fail "expected 17 demand fuzz records in manifest, got $d_count"
+
+dout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry --fuzz-evidence-dir "$FUZZ_DIR" "$TMPDIR/check_ref_dmds.lemmy" 2>&1)" \
+  || fail "lemmyc2 --check-demands --fuzz-evidence-dir failed:\n$dout"
+echo "  PASS: lemmyc2 verified all models+refinement demands ($(printf '%s\n' "$dout" | tail -n 1))"
+
+# Negative fail-closed checks on --fuzz-evidence-dir (must never upgrade or silently accept):
+# 1. Missing --fuzz-evidence-dir -> fail with E_FUZZ_UNDECIDABLE
+set +e
+n_noflag="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry "$TMPDIR/check_ref_dmds.lemmy" 2>&1)"
+nrc=$?
+set -e
+if [ "$nrc" -eq 0 ] || ! printf '%s\n' "$n_noflag" | grep -q 'E_FUZZ_UNDECIDABLE'; then
+  fail "expected E_FUZZ_UNDECIDABLE without --fuzz-evidence-dir (rc=$nrc): $n_noflag"
+fi
+# 2. --deny=sorry,fuzzed -> must reject the 24 Fuzzed demands (never upgraded to Proved)
+if "$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed --fuzz-evidence-dir "$FUZZ_DIR" "$TMPDIR/check_ref_dmds.lemmy" >/dev/null 2>&1; then
+  fail "--deny=fuzzed unexpectedly accepted external LMEV kind=2 records"
+fi
+# 3. Missing one record file -> fail with E_FUZZ_UNDECIDABLE
+FNEG="$TMPDIR/fuzz_neg"
+mkdir -p "$FNEG/missing" "$FNEG/bad_seed" "$FNEG/bad_byte"
+cp "$FUZZ_DIR"/*.lmev "$FNEG/missing/"
+rm -f "$FNEG/missing/$first_df"
+set +e
+n_miss="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry --fuzz-evidence-dir "$FNEG/missing" "$TMPDIR/check_ref_dmds.lemmy" 2>&1)"
+nrc=$?
+set -e
+if [ "$nrc" -eq 0 ] || ! printf '%s\n' "$n_miss" | grep -q 'E_FUZZ_UNDECIDABLE'; then
+  fail "expected E_FUZZ_UNDECIDABLE with missing $first_df (rc=$nrc)"
+fi
+# 4. Wrong seed (flip bit in byte 72) and 5. Tampered stmt_hash byte (flip bit in byte 8)
+cp "$FUZZ_DIR"/*.lmev "$FNEG/bad_seed/"
+cp "$FUZZ_DIR"/*.lmev "$FNEG/bad_byte/"
+python3 - "$FNEG/bad_seed/$first_df" "$FNEG/bad_byte/$first_df" <<'PY'
+import sys
+for path, off in ((sys.argv[1], 72), (sys.argv[2], 8)):
+    b = bytearray(open(path, "rb").read())
+    b[off] ^= 0x01
+    open(path, "wb").write(b)
+PY
+for kind in bad_seed bad_byte; do
+  set +e
+  nout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry --fuzz-evidence-dir "$FNEG/$kind" "$TMPDIR/check_ref_dmds.lemmy" 2>&1)"
+  nrc=$?
+  set -e
+  if [ "$nrc" -eq 0 ] || ! printf '%s\n' "$nout" | grep -q 'E_FUZZ_UNDECIDABLE'; then
+    fail "expected E_FUZZ_UNDECIDABLE on $kind $first_df (rc=$nrc)"
+  fi
+done
+echo "  PASS: --fuzz-evidence-dir fail-closed checks (5/5: missing flag, --deny=fuzzed, missing file, wrong seed, tampered byte)"
 
 echo "[5/6] Running output-level mutation self-test (--inject-bug) across all 21 oracles..."
 MUT_TMP="$TMPDIR/mut"

@@ -887,6 +887,168 @@ def rr_dump_evidence(proof_file : String, out_dir : String) → Result[String, S
   Result.Ok("DUMPED " ++ ir_nat_to_string(cnt) ++ " evidence blobs")
 }
 
+; Map the 17 pass/backend `demand ... needs 🎲` unique seeds (0x52454601..0x52454611)
+; to `(pass_name, declared_samples)`.
+def rr_demand_pass_for_seed(seed : Nat) → Option[(String × Nat)] {
+  if seed == 0x52454601 then some(("const_fold", 1024))
+  else if seed == 0x52454602 then some(("copy_prop", 1024))
+  else if seed == 0x52454603 then some(("proof_range_align_exact", 1024))
+  else if seed == 0x52454604 then some(("proof_alias_readonly", 1024))
+  else if seed == 0x52454605 then some(("dce", 1024))
+  else if seed == 0x52454606 then some(("opt_O0", 1024))
+  else if seed == 0x52454607 then some(("opt_O1", 1024))
+  else if seed == 0x52454608 then some(("opt_O2", 1024))
+  else if seed == 0x52454609 then some(("emit_x86_64_O0", 512))
+  else if seed == 0x5245460A then some(("emit_x86_64_O1", 512))
+  else if seed == 0x5245460B then some(("emit_x86_64_O2", 512))
+  else if seed == 0x5245460C then some(("emit_x86_64_shard", 512))
+  else if seed == 0x5245460D then some(("emit_aarch64", 512))
+  else if seed == 0x5245460E then some(("emit_spirv", 512))
+  else if seed == 0x5245460F then some(("emit_wgsl", 512))
+  else if seed == 0x52454610 then some(("lower_core", 256))
+  else if seed == 0x52454611 then some(("emit_x86_64_O0_proved", 512))
+  else none
+}
+
+; Bind each verified `passes_dir/<pass>.lmev` record from the native refinement
+; run to the exact elaborated `stmt_hash` of the matching `demand ... needs 🎲`
+; declaration in `ref_file`, writing `<fuzz_dir>/<stmt_hex>.lmev` for
+; `lemmyc2 --check-demands --fuzz-evidence-dir <fuzz_dir>`.
+def rr_emit_demand_fuzz(ref_file : String, passes_dir : String, fuzz_dir : String) → Result[String, String] {
+  let loaded = match io_load_dag_with([ref_file], Fs.readFileText) {
+    Result.Err(ds) ⇒ return Result.Err("load: " ++ cli_format_diags(ds))
+    Result.Ok(fs)  ⇒ fs
+  }
+  let tabs = parse_build_tables()
+  var parsed : List[AstFile] = []
+  for lf in loaded {
+    match parse_file_with_tables(lf.path, lf.src, tabs) {
+      Result.Err(ds) ⇒ return Result.Err("parse: " ++ cli_format_diags(ds))
+      Result.Ok(af)  ⇒ { parsed = parsed ++ [af] }
+    }
+  }
+  let expanded = match frm_expand_files(parsed) {
+    Result.Err(ds)      ⇒ return Result.Err("forms: " ++ cli_format_diags(ds))
+    Result.Ok((efs, _)) ⇒ efs
+  }
+  let checked = match chk_program_for_target_opts(expanded, 64, false, false) {
+    Result.Err(ds) ⇒ return Result.Err("check: " ++ cli_format_diags(ds))
+    Result.Ok(cp)  ⇒ cp
+  }
+  let env = prv_build_env(checked)
+  let env_sel = prv_build_env_selective(checked)
+  let def_gh = ev_default_gen_hash()
+  var seen_passes = Set.empty[String]
+  var manifest : List[String] = []
+  var emitted : Nat = 0
+
+  for obl in checked.obligations {
+    if obl.kind == CheckObligationKind.DemandPropObl {
+      match obl.evidence {
+        AstEvidence.Fuzz(fopts) ⇒ {
+          var req_seed : Nat = 0
+          var has_seed = false
+          var req_samples : Nat = prv_default_fuzz_samples()
+          var has_gen = false
+          for opt in fopts {
+            match opt {
+              AstFuzzOpt.Seed(e) ⇒ {
+                match prv_eval_const_int(e, 8) {
+                  some(z) ⇒ {
+                    req_seed = ir_wrap_bits(64, z)
+                    has_seed = true
+                  }
+                  none ⇒ ()
+                }
+              }
+              AstFuzzOpt.Samples(e) ⇒ {
+                match prv_eval_const_int(e, 8) {
+                  some(z) ⇒ { req_samples = Int.natAbs(z) }
+                  none    ⇒ ()
+                }
+              }
+              AstFuzzOpt.Gen(_) ⇒ { has_gen = true }
+            }
+          }
+          if has_seed ∧ ¬has_gen {
+            match rr_demand_pass_for_seed(req_seed) {
+              none ⇒ ()
+              some((pname, decl_samples)) ⇒ {
+                if req_samples ≠ decl_samples {
+                  return Result.Err("demand samples mismatch for " ++ pname ++ ": got " ++ ir_nat_to_string(req_samples) ++ " want " ++ ir_nat_to_string(decl_samples))
+                }
+                let ppath = passes_dir ++ "/" ++ pname ++ ".lmev"
+                let pbs = match Fs.readFile(ppath) {
+                  none    ⇒ return Result.Err("missing pass evidence " ++ ppath)
+                  some(b) ⇒ b
+                }
+                if pbs.length ≠ 96 {
+                  return Result.Err("bad pass evidence size for " ++ pname)
+                }
+                match kernel_verify_bytes(pbs, none) {
+                  KernelVerifyResult.KErr(_, msg) ⇒ return Result.Err("kernel rejected " ++ ppath ++ ": " ++ msg)
+                  KernelVerifyResult.KOk(_)       ⇒ ()
+                }
+                let prec = match ev_decode(pbs) {
+                  EvDecodeResult.EvDecOk(EvArtifact.EvFuzz(r)) ⇒ r
+                  _ ⇒ return Result.Err("pass evidence is not LMEV kind=2: " ++ ppath)
+                }
+                if prec.seed ≠ req_seed ∨ prec.samples ≠ req_samples ∨ prec.draws_used < req_samples ∨ prec.draws_used > req_samples * 16 {
+                  return Result.Err("pass evidence fields mismatch for " ++ pname)
+                }
+                let eo = cic_elaborate_obligation(env, obl)
+                let eo_sel = cic_elaborate_obligation(env_sel, obl)
+                if eo.stmt_hash ≠ eo_sel.stmt_hash {
+                  return Result.Err("selective vs full env stmt_hash mismatch for " ++ pname)
+                }
+                if eo.stmt_hash.length ≠ 32 {
+                  return Result.Err("bad elaborated stmt_hash length for " ++ pname)
+                }
+                let st_hex = ev_bytes_to_hex(eo.stmt_hash)
+                let fbs = ev_encode_fuzz(EvFuzzRecord {
+                  stmt_hash  := eo.stmt_hash,
+                  gen_hash   := def_gh,
+                  seed       := prec.seed,
+                  samples    := prec.samples,
+                  draws_used := prec.draws_used
+                })
+                if fbs.length ≠ 96 {
+                  return Result.Err("bad emitted demand fuzz size for " ++ pname)
+                }
+                match kernel_verify_bytes(fbs, some(eo.stmt_hash)) {
+                  KernelVerifyResult.KErr(_, msg) ⇒ return Result.Err("kernel rejected demand fuzz for " ++ pname ++ ": " ++ msg)
+                  KernelVerifyResult.KOk(_)       ⇒ ()
+                }
+                match kernel_verify_proved(fbs, some(eo.stmt_hash)) {
+                  KernelVerifyResult.KOk(_)       ⇒ return Result.Err("kernel_verify_proved accepted demand fuzz for " ++ pname)
+                  KernelVerifyResult.KErr(_, _)   ⇒ ()
+                }
+                if pname ∈ seen_passes {
+                  return Result.Err("duplicate demand for pass " ++ pname)
+                }
+                seen_passes = Set.insert(seen_passes, pname)
+                if ¬Fs.writeFile(fuzz_dir ++ "/" ++ st_hex ++ ".lmev", fbs) {
+                  return Result.Err("failed to write " ++ st_hex ++ ".lmev")
+                }
+                manifest = manifest ++ [pname ++ " " ++ st_hex ++ " " ++ ir_nat_to_string(prec.seed) ++ " " ++ ir_nat_to_string(prec.samples) ++ " " ++ ir_nat_to_string(prec.draws_used)]
+                emitted = emitted + 1
+              }
+            }
+          }
+        }
+        _ ⇒ ()
+      }
+    }
+  }
+  if emitted ≠ 17 {
+    return Result.Err("expected 17 pass/backend demand fuzz records, emitted " ++ ir_nat_to_string(emitted))
+  }
+  if ¬Fs.writeFileText(fuzz_dir ++ "/manifest.txt", rr_join_lines(manifest)) {
+    return Result.Err("failed to write demand fuzz manifest.txt")
+  }
+  Result.Ok("EMITTED " ++ ir_nat_to_string(emitted) ++ " demand-pinned LMEV v1 kind=2 records")
+}
+
 def rr_dispatch_pass(
   phase          : String,
   ev_dir         : String,
@@ -966,6 +1128,9 @@ shell @main(args : List[String]) → Int / { Alloc } {
       } else if a == "--dump-evidence" {
         mode = "dump-evidence"
         i = i + 1
+      } else if a == "--emit-demand-fuzz" {
+        mode = "emit-demand-fuzz"
+        i = i + 1
       } else if a == "--no-emit-ev" {
         emit_ev = false
         i = i + 1
@@ -1036,6 +1201,18 @@ shell @main(args : List[String]) → Int / { Alloc } {
   }
   if mode == "dump-evidence" {
     match rr_dump_evidence(rec_file, out_dir) {
+      Result.Ok(msg) ⇒ {
+        Fs.print(msg ++ "\n")
+        return 0
+      }
+      Result.Err(e) ⇒ {
+        Fs.eprint("FAIL: " ++ e ++ "\n")
+        return 1
+      }
+    }
+  }
+  if mode == "emit-demand-fuzz" {
+    match rr_emit_demand_fuzz(rec_file, ev_dir, out_dir) {
       Result.Ok(msg) ⇒ {
         Fs.print(msg ++ "\n")
         return 0
