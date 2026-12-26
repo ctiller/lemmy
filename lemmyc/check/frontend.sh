@@ -362,7 +362,7 @@ def fe_run_suite(
   ; --- 5. End-to-end CLI pipeline tests (DAG, --emit-core, --audit-tcb, --deny, lower, zero partial output) ---
   ; 5a. Diamond DAG include -> --emit-core -o out.core
   let r_dag = cli_run_pipeline(
-    ["--emit-core", "-o", "out.core", "dag_a.lemmy"],
+    ["--emit-core", "--trust=mebro", "-o", "out.core", "dag_a.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
   if r_dag.exit_code ≠ 0 { return "FAIL cli dag emit-core: " ++ r_dag.stderr_text }
   match r_dag.out_file {
@@ -427,11 +427,11 @@ def fe_run_suite(
 
   ; 5g. In-language `lower` -> ByteSlice + cyclic `lower` rejected (exit 9!)
   let r_low = cli_run_pipeline(
-    ["--emit-core", "-o", "lowered.core", "lower_prog.lemmy"],
+    ["--emit-core", "--trust=mebro", "-o", "lowered.core", "lower_prog.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
   if r_low.exit_code ≠ 0 { return "FAIL cli lower_prog: " ++ r_low.stderr_text }
   let r_lcyc = cli_run_pipeline(
-    ["--emit-core", "-o", "no.core", "lower_cycle.lemmy"],
+    ["--emit-core", "--trust=mebro", "-o", "no.core", "lower_cycle.lemmy"],
     fe_test_stub_read, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
   if r_lcyc.exit_code ≠ 9 { return "FAIL cli cyclic lower wrong exit: " ++ ast_int_to_string(r_lcyc.exit_code) ++ " " ++ r_lcyc.stderr_text }
   match r_lcyc.out_file {
@@ -663,7 +663,7 @@ def fe_run_suite(
     "}\n"
   let rd_uf = fun (p : String) ⇒ if p == "uf_ssa.lemmy" then some(ssa_uform_src) else none
   let r_uf = cli_run_pipeline(
-    ["--emit-core", "-o", "uf_ssa.core", "uf_ssa.lemmy"],
+    ["--emit-core", "--trust=mebro", "-o", "uf_ssa.core", "uf_ssa.lemmy"],
     rd_uf, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
   if r_uf.exit_code ≠ 0 { return "FAIL user-form SSA emit-core: " ++ r_uf.stderr_text }
   match r_uf.out_file {
@@ -726,6 +726,145 @@ def fe_run_suite(
     return "FAIL runtime_core 32-bit mismatch"
   }
 
+  ; 7d. Lowering soundness regressions (const fnptr/ptr, null fnptr, global sym_refs, i32 lits, bridge cap guard, vec warn, Operand.Sym)
+  let fp_src =
+    "global @g_i32 : i32 const = 7\n" ++
+    "fn @good() → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  ret(42)\n" ++
+    "}\n" ++
+    "fn @tail(%x : i32) → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  ret(%x)\n" ++
+    "}\n" ++
+    "fn @retm1() → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  ret(-1)\n" ++
+    "}\n" ++
+    "global @vtbl : [2 × fnptr () → (i32)] const = [@good, @good]\n" ++
+    "global @pair : {i32, ptr} const = {1, @g_i32}\n" ++
+    "fn @id32(%x : i32) → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  jmp next(-1)\n" ++
+    "next(%y : i32):\n" ++
+    "  %z = add i32 %x, %y\n" ++
+    "  become @tail(-1)\n" ++
+    "}\n" ++
+    "export \"main\" fn @main() → ret(%r : i32) / {} {\n" ++
+    "entry:\n" ++
+    "  %fp = const fnptr () → (i32) @good\n" ++
+    "  %gp = const ptr @g_i32\n" ++
+    "  %sc = const {i32, i32} {10, 20}\n" ++
+    "  %n = call @id32(-1)\n" ++
+    "  %v = call.ind () → (i32) %fp()\n" ++
+    "  ret(%v)\n" ++
+    "}\n"
+  let r_fp = cli_run_pipeline(
+    ["--emit-core", "--trust=mebro", "-o", "fp.core", "fp.lemmy"],
+    fun (p : String) ⇒ if p == "fp.lemmy" then some(fp_src) else none,
+    fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_fp.exit_code ≠ 0 { return "FAIL fp emit-core: " ++ r_fp.stderr_text }
+  match r_fp.out_file {
+    none ⇒ return "FAIL fp missing out_file"
+    some((_, fbs)) ⇒ {
+      let ftxt = String.fromBytes(fbs)
+      if ¬chk_str_contains_sub(ftxt, "%fp = addr @good") { return "FAIL const fnptr @good not lowered to addr: " ++ ftxt }
+      if chk_str_contains_sub(ftxt, "const fnptr() → (i32) 0") { return "FAIL const fnptr emitted 0: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "%gp = addr @g_i32") { return "FAIL const ptr @g_i32 not lowered to addr: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "[@good, @good]") { return "FAIL global @vtbl sym_refs dropped: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "{1, @g_i32}") { return "FAIL global @pair sym_ref dropped: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "%sc = const {i32, i32} {10, 20}") { return "FAIL const struct literal zeroed: " ++ ftxt }
+      if chk_str_contains_sub(ftxt, "18446744073709551615") { return "FAIL i32 -1 widened to i64: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "become @tail(4294967295)") { return "FAIL i32 become(-1) not wrapped to 32-bit: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "ret(4294967295)") { return "FAIL i32 ret(-1) not wrapped to 32-bit: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "jmp next(4294967295)") { return "FAIL i32 jmp(-1) not wrapped to 32-bit: " ++ ftxt }
+      if ¬chk_str_contains_sub(ftxt, "call @id32(4294967295)") { return "FAIL i32 call(-1) not wrapped to 32-bit: " ++ ftxt }
+    }
+  }
+  ; Null fnptr formats as `null` (not integer `0`)
+  if low_fmt_val(CoreType.FnPtr(false, [], [CoreType.I32]), Val.Bits(64, 0), 16) ≠ "null" {
+    return "FAIL null fnptr did not format as null"
+  }
+  ; Direct lowerer checks: extractvalue/insertvalue use ir_field_type (not ir_field_offset!), vector udiv ⚠️ reduces via reduce.and, sdiv ⚠️ guards INT_MIN/-1
+  let low_env0 = low_build_env_from_decls([], 64)
+  let low_acc0 = LowBlockAcc {
+    blocks := [], cur_lbl := "entry", cur_ps := [], cur_cold := false, cur_ins := [],
+    local_tys := Map.empty[String, CoreType], block_param_tys := Map.empty[String, List[CoreType]],
+    ret_tys := [], tmp_id := 0
+  }
+  let sty_pair = AstTerm.StructType(false, [(AstTerm.Ident("i32", sp0), 0), (AstTerm.Ident("i8", sp0), 0)], sp0)
+  let ev_acc = low_lower_ssa_instr(low_env0, low_acc0, AstSsaInstr.Op(
+    ["%e1"], "extractvalue", [], [sty_pair], [AstTerm.Ssa("%sc", sp0), AstTerm.IntLit("1", sp0)],
+    none, none, [], ast_empty_tail(), sp0))
+  match Map.lookup(ev_acc.local_tys, "%e1") {
+    some(CoreType.I8) ⇒ { }
+    _ ⇒ return "FAIL extractvalue did not resolve field type i8 via ir_field_type"
+  }
+  let iv_acc = low_lower_ssa_instr(low_env0, low_acc0, AstSsaInstr.Op(
+    ["%sc2"], "insertvalue", [], [sty_pair], [AstTerm.Ssa("%sc", sp0), AstTerm.Unary("-", AstTerm.IntLit("1", sp0), sp0), AstTerm.IntLit("1", sp0)],
+    none, none, [], ast_empty_tail(), sp0))
+  if iv_acc.cur_ins.length ≠ 1 ∨ ¬chk_str_contains_sub(low_fmt_instr(iv_acc.cur_ins[0]), ", 255, 1") {
+    return "FAIL insertvalue did not wrap i8 -1 to 255"
+  }
+  let warn_tail = { ast_empty_tail() with evidence := AstEvidence.Warn }
+  let vd_acc = low_lower_ssa_instr(low_env0, low_acc0, AstSsaInstr.Op(
+    ["%q"], "udiv", [], [AstTerm.VecType(AstTerm.IntLit("2", sp0), AstTerm.Ident("i32", sp0), sp0)],
+    [AstTerm.Ssa("%a", sp0), AstTerm.Ssa("%b", sp0)], none, none, [], warn_tail, sp0))
+  let vd_txt = ast_str_join((vd_acc.blocks ++ [Block { label := vd_acc.cur_lbl, params := [], cold := false, instrs := vd_acc.cur_ins, term := Term.Trap }]).map(fun (b : Block) ⇒
+    ast_str_join(b.instrs.map(low_fmt_instr), "\n")), "\n")
+  if ¬chk_str_contains_sub(vd_txt, "reduce.and ⟨2 × i1⟩") {
+    return "FAIL vec udiv warn missing reduce.and: " ++ vd_txt
+  }
+  let sd_acc = low_lower_ssa_instr(low_env0, low_acc0, AstSsaInstr.Op(
+    ["%q"], "sdiv", [], [AstTerm.Ident("i32", sp0)],
+    [AstTerm.Ssa("%a", sp0), AstTerm.Ssa("%b", sp0)], none, none, [], warn_tail, sp0))
+  let sd_txt = ast_str_join((sd_acc.blocks ++ [Block { label := sd_acc.cur_lbl, params := [], cold := false, instrs := sd_acc.cur_ins, term := Term.Trap }]).map(fun (b : Block) ⇒
+    ast_str_join(b.instrs.map(low_fmt_instr), "\n")), "\n")
+  if ¬chk_str_contains_sub(sd_txt, "2147483648") ∨ ¬chk_str_contains_sub(sd_txt, "4294967295") {
+    return "FAIL sdiv warn missing INT_MIN/-1 guard: " ++ sd_txt
+  }
+  ; Bridge capacity lowering uses @rt.to_i64_exact and upper-bound trap guard
+  let br_src =
+    "fn @empty_k(%dst : ptr, %cap : iptr) ghost (%dbs : List[BitVec[8]]) lin (%o : %dst ↦ [i8] %dbs) → ret(%n : iptr) lin (%out : %dst ↦ [i8] %dbs) / {}\n" ++
+    "  ensures u(%n) ≤ u(%cap)\n" ++
+    "{\n" ++
+    "entry:\n" ++
+    "  ret(0) lin (%o)\n" ++
+    "}\n" ++
+    "fn @scr_k(%buf : ptr, %nb : iptr) → ret(%n : i64) / {} {\n" ++
+    "entry:\n" ++
+    "  ret(0)\n" ++
+    "}\n" ++
+    "shell @main(args : List[String]) → Int / { Alloc } {\n" ++
+    "  let s = String.buildRaw(args.length, @empty_k)\n" ++
+    "  let _ = RawBuf.withScratch(args.length, @scr_k)\n" ++
+    "  return s.length\n" ++
+    "}\n"
+  let r_br = cli_run_pipeline(
+    ["--emit-core", "--trust=mebro", "-o", "br.core", "br.lemmy"],
+    fun (p : String) ⇒ if p == "br.lemmy" then some(br_src) else none,
+    fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r_br.exit_code ≠ 0 { return "FAIL bridge emit-core: " ++ r_br.stderr_text }
+  match r_br.out_file {
+    none ⇒ return "FAIL bridge missing out_file"
+    some((_, bbs)) ⇒ {
+      let btxt = String.fromBytes(bbs)
+      if ¬chk_str_contains_sub(btxt, "@rt.to_i64_exact") { return "FAIL bridge missing @rt.to_i64_exact" }
+      if ¬chk_str_contains_sub(btxt, "72057594037927903") { return "FAIL bridge missing 64-bit cap upper bound" }
+    }
+  }
+  ; low_collect_called_syms preserves Operand.Sym in call.ind
+  let ci_fn = FnDecl {
+    name := "@caller", export_info := none, inline_hint := InlineHint.Default,
+    params := [], results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [Instr.CallInd(["%r"], false, [], [CoreType.I32], Operand.Sym("@good"), [])],
+      term := Term.Ret([Operand.Local("%r")])
+    }]
+  }
+  if ¬("@good" ∈ low_collect_called_syms(ci_fn)) { return "FAIL low_collect_called_syms missed Operand.Sym" }
+
   "ALL_FRONTEND_TESTS_PASS"
 }
 
@@ -737,6 +876,20 @@ def fe_check_inputs_fs(paths : List[String], read_text : String → Option[Strin
     return "FAIL inputs " ++ ast_str_join(paths, ",") ++ ": " ++ r.stderr_text
   }
   "OK"
+}
+
+def fe_emit_core(src : String) → Result[List[Nat], String] {
+  let rd = fun (p : String) ⇒ if p == "e2e.lemmy" then some(src) else none
+  let r = cli_run_pipeline(
+    ["--emit-core", "--trust=mebro", "-o", "e2e.core", "e2e.lemmy"],
+    rd, fe_test_stub_read_bytes, fe_test_stub_compile, fe_test_stub_verify_ev)
+  if r.exit_code ≠ 0 {
+    return Result.Err("exit=" ++ ast_int_to_string(r.exit_code) ++ " " ++ r.stderr_text)
+  }
+  match r.out_file {
+    some((_, bs)) ⇒ Result.Ok(bs)
+    none          ⇒ Result.Err("missing out_file")
+  }
 }
 
 def fe_compile_hl_x86(src : String, compile_fn : IrModule → BuildOpts → CompileResult) → Result[List[Nat], String] {
@@ -871,6 +1024,53 @@ static LemVal cb_compile(LemVal *env, size_t nargs, const LemVal *args) {
 #endif
 
 int main(int argc, char **argv) {
+  if (argc >= 4 && strcmp(argv[1], "--emit-core") == 0) {
+    LemVal src = load_file_str(argv[2]);
+    LemVal cr = lem_fn_fe_emit_core(src);
+    const char *tag = lem_sym_str(cr.v.en->var_sym);
+    if (strcmp(tag, "Result.Ok") != 0) {
+      fprintf(stderr, "EMIT_CORE_ERR: %s\n", cr.v.en->args[0].v.str.data);
+      return 1;
+    }
+    {
+      LemVal bs = cr.v.en->args[0];
+      FILE *out = fopen(argv[3], "wb");
+      size_t i;
+      if (!out) { perror(argv[3]); return 1; }
+      for (i = 0; i < bs.v.seq->len; i++) {
+        LemVal bv = bs.v.seq->items[i];
+        unsigned char b = (unsigned char)(bv.v.big->len ? bv.v.big->limbs[0] : 0u);
+        fwrite(&b, 1, 1, out);
+      }
+      fclose(out);
+    }
+    return 0;
+  }
+#ifdef FE_HAS_X86
+  if (argc >= 4 && strcmp(argv[1], "--compile-x86") == 0) {
+    LemVal src = load_file_str(argv[2]);
+    LemVal cr = lem_fn_fe_compile_hl_x86(src, lem_mk_clos(cb_compile, 0, NULL));
+    const char *tag = lem_sym_str(cr.v.en->var_sym);
+    if (strcmp(tag, "Result.Ok") != 0) {
+      fprintf(stderr, "X86_ERR: %s\n", cr.v.en->args[0].v.str.data);
+      return 1;
+    }
+    {
+      LemVal bs = cr.v.en->args[0];
+      FILE *out = fopen(argv[3], "wb");
+      size_t i;
+      if (!out) { perror(argv[3]); return 1; }
+      for (i = 0; i < bs.v.seq->len; i++) {
+        LemVal bv = bs.v.seq->items[i];
+        unsigned char b = (unsigned char)(bv.v.big->len ? bv.v.big->limbs[0] : 0u);
+        fwrite(&b, 1, 1, out);
+      }
+      fclose(out);
+    }
+    return 0;
+  }
+#endif
+  {
   LemVal s_ast = load_file_str("lemmyi/ast.demand");
   LemVal s_fm  = load_file_str("docs/spec/examples/fill-machine.lemmy");
   LemVal s_fr  = load_file_str("docs/spec/examples/fill-refinement.lemmy");
@@ -931,6 +1131,7 @@ int main(int argc, char **argv) {
   (void)argc; (void)argv;
 #endif
   return 0;
+  }
 }
 C_EOF
 
@@ -1055,6 +1256,104 @@ HL_EOF
     echo "FAIL: unexpected native HL output: $HL_OUT" >&2
     exit 1
   fi
+
+  cat > "$TMPDIR/fnptr_e2e.lemmy" << 'FP_EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %fp = const fnptr () → (i32) @good
+  %v = call.ind () → (i32) %fp()
+  ret(%v)
+}
+FP_EOF
+  "$TMPDIR/fe_driver" --compile-x86 "$TMPDIR/fnptr_e2e.lemmy" "$TMPDIR/fnptr_e2e.o"
+  ld -static -o "$TMPDIR/fnptr_e2e_bin" "$TMPDIR/fnptr_e2e.o"
+  set +e
+  "$TMPDIR/fnptr_e2e_bin"
+  FP_RC=$?
+  set -e
+  if [ "$FP_RC" -ne 42 ]; then
+    echo "FAIL: fnptr_e2e x86_64 binary exited $FP_RC (expected 42)" >&2
+    exit 1
+  fi
+  echo "PASS: fnptr_e2e x86_64 binary returned 42"
+
+  "$TMPDIR/fe_driver" --emit-core "$TMPDIR/fnptr_e2e.lemmy" "$TMPDIR/fnptr_e2e.core"
+  LEMMY0_BIN=""
+  if [ -x "$ROOT/build/lemmy0" ]; then
+    LEMMY0_BIN="$ROOT/build/lemmy0"
+  elif [ -x "$ROOT/build/lemmy0-tables" ]; then
+    LEMMY0_BIN="$ROOT/build/lemmy0-tables"
+  fi
+  if [ -n "$LEMMY0_BIN" ]; then
+    set +e
+    "$LEMMY0_BIN" --host "$TMPDIR/fnptr_e2e.core"
+    L0_RC=$?
+    set -e
+    if [ "$L0_RC" -ne 42 ]; then
+      echo "FAIL: fnptr_e2e lemmy0 --host exited $L0_RC (expected 42)" >&2
+      exit 1
+    fi
+    echo "PASS: fnptr_e2e lemmy0 --host returned 42"
+  fi
+
+  cat > "$TMPDIR/bridge_e2e.lemmy" << 'BR_EOF'
+fn @empty_k(%dst : ptr, %cap : iptr)
+  ghost (%dbs : List[BitVec[8]])
+  lin (%o : %dst ↦ [i8] %dbs)
+  → ret(%n : iptr) lin (%out : %dst ↦ [i8] %dbs) / {}
+  ensures u(%n) ≤ u(%cap)
+{
+entry:
+  ret(0) lin (%o)
+}
+
+fn @scr_k(%buf : ptr, %nb : iptr) → ret(%n : i64) / {} {
+entry:
+  ret(0)
+}
+
+shell @main(args : List[String]) → Int / { Alloc } {
+  let mode = if args.length ≥ 2 then args[1] else "ok"
+  if mode == "ok" {
+    let neg_cap : Int = args.length - 10
+    let s1 = String.buildRaw(0, @empty_k)
+    let s2 = String.buildRaw(neg_cap, @empty_k)
+    let r = RawBuf.withScratch(neg_cap, @scr_k)
+    if s1.length ≠ 0 ∨ s2.length ≠ 0 ∨ r ≠ 0 { return 1 }
+    return 0
+  }
+  if mode == "p63" {
+    let p63 : Int = 4611686018427387904 * args.length
+    let _ = String.buildRaw(p63, @empty_k)
+    return 99
+  }
+  if mode == "big" {
+    let big : Int = 10000000000 * 10000000000 * args.length
+    let _ = RawBuf.withScratch(big, @scr_k)
+    return 99
+  }
+  return 0
+}
+BR_EOF
+  "$TMPDIR/fe_driver" --compile-x86 "$TMPDIR/bridge_e2e.lemmy" "$TMPDIR/bridge_e2e.o"
+  ld -static -o "$TMPDIR/bridge_e2e_bin" "$TMPDIR/bridge_e2e.o"
+  "$TMPDIR/bridge_e2e_bin" ok
+  for bmode in p63 big; do
+    set +e
+    "$TMPDIR/bridge_e2e_bin" "$bmode"
+    BRC=$?
+    set -e
+    if [ "$BRC" -ne 2 ]; then
+      echo "FAIL: bridge_e2e $bmode exited $BRC (expected 2)" >&2
+      exit 1
+    fi
+  done
+  echo "PASS: bridge_e2e negative clamp & 2^63/10^20 overflow traps"
 else
   "$TMPDIR/fe_driver"
 fi
