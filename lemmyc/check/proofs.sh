@@ -11,8 +11,8 @@
 #      `Axiom`, malformed input, and kind=2 fuzz records rejected; all persisted
 #      `.lemmy/evidence/*` and `build/evidence/proofs/*.lmev` accepted; all
 #      `build/evidence/passes/*.lmev` fuzz records rejected; plus real exported
-#      `LMEV v1 kind=1` artifacts + 1-byte tamper rejection when `build/run_refinement`
-#      supports `--dump-evidence`)
+#      `LMEV v1 kind=1` artifacts for every `lemmyc/proofs/*.lemmy` module + 1-byte
+#      tamper rejection, auto-building `build/run_refinement` if absent or stale)
 #   4. Negative tamper checks on copied `wp_adequacy.lemmy` (9 checks)
 #   5. Negative tamper checks on copied `opt_refinement.lemmy` + `opt.lemmy` (4 checks)
 #   6. Negative tamper checks on copied `x86_o0_refinement.lemmy` + `backend_x86_64_o0.lemmy`
@@ -243,17 +243,56 @@ if [ -d "$ROOT/build/evidence/passes" ]; then
   fi
 fi
 
-# When build/run_refinement is built and supports --dump-evidence, export real
-# LMEV v1 kind=1 blobs for every lemmyc/proofs/*.lemmy module and verify every
-# blob with standalone lemmyk2 --proved-only (plus 1-byte tamper rejection).
-if [ -x "$ROOT/build/run_refinement" ] && grep -q -- '--dump-evidence' "$ROOT/lemmyc/fuzz/run_refinement.lemmy"; then
-  for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
-    [ -f "$pf" ] || continue
-    pbase="$(basename "$pf" .lemmy)"
-    ddir="$TMPDIR/dump_${pbase}"
-    mkdir -p "$ddir"
-    "$ROOT/build/run_refinement" --dump-evidence --out-dir "$ddir" --rec-file "$pf" >/dev/null
-    dcnt="$(python3 - "$LEMMYK" "$ddir" "$pbase" <<'PY'
+# Export real LMEV v1 kind=1 blobs for every lemmyc/proofs/*.lemmy module and
+# verify every blob with standalone lemmyk2 --proved-only (plus 1-byte tamper
+# rejection). Auto-build build/run_refinement if absent or stale so fresh runs
+# (e.g. after `make clean`) never silently skip standalone blob verification.
+RR_BIN="$ROOT/build/run_refinement"
+RR_SRC="$ROOT/lemmyc/fuzz/run_refinement.lemmy"
+grep -q -- '--dump-evidence' "$RR_SRC" \
+  || fail "$RR_SRC is missing --dump-evidence support"
+need_rr="$(python3 - "$RR_BIN" "$ROOT/lemmyc" "$RR_SRC" <<'PY'
+import glob, os, sys
+rr, ldir, rsrc = sys.argv[1], sys.argv[2], sys.argv[3]
+if not (os.path.isfile(rr) and os.access(rr, os.X_OK)):
+    print("1"); raise SystemExit(0)
+rt = os.path.getmtime(rr)
+srcs = [rsrc] + glob.glob(os.path.join(ldir, "*.lemmy"))
+print("1" if any(os.path.getmtime(s) > rt for s in srcs) else "0")
+PY
+)"
+if [ "$need_rr" = "1" ]; then
+  echo "  building build/run_refinement for --dump-evidence..."
+  CC="${CC:-cc}"
+  LD_FAST=""
+  if command -v ld.lld >/dev/null 2>&1; then LD_FAST="-fuse-ld=lld"; fi
+  NJOBS="$(nproc 2>/dev/null || echo 8)"
+  if [ "$NJOBS" -gt 32 ]; then NJOBS=32; fi
+  if [ ! -x "$ROOT/build/lemmy2" ] || [ ! -x "$ROOT/build/lemmy0-fast" ] \
+     || [ ! -f "$ROOT/build/lemmyi_min_s/.objs" ] || [ ! -f "$ROOT/build/lemmyi_min.h" ] \
+     || [ ! -f "$ROOT/build/lemmy0d_rt_fast_p1.o" ] || [ ! -f "$ROOT/build/lemmy0d_rt_fast_p5.o" ]; then
+    make -j"$NJOBS" build/lemmy2 build/lemmy0-fast build/lemmyi_min_s/.objs \
+      build/lemmy0d_rt_fast_p1.o build/lemmy0d_rt_fast_p2.o build/lemmy0d_rt_fast_p3.o \
+      build/lemmy0d_rt_fast_p4.o build/lemmy0d_rt_fast_p5.o \
+      || fail "failed to build prerequisites for build/run_refinement"
+  fi
+  RT_OBJS="build/lemmy0d_rt_fast_p1.o build/lemmy0d_rt_fast_p2.o build/lemmy0d_rt_fast_p3.o build/lemmy0d_rt_fast_p4.o build/lemmy0d_rt_fast_p5.o $(ls build/lemmyi_min_s/shard_*.o | tr '\n' ' ')"
+  REF_CFLAGS="-std=c99 -pedantic -Wall -Wextra -Werror -O1 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-ident -pipe -DLEM_FS -DLEM_FAST_MEM -DLEM_EXT_RT"
+  mkdir -p build/ref_rr_s
+  "$ROOT/build/lemmy2" "$RR_SRC" -o build/run_refinement.core \
+    || fail "lemmy2 failed compiling $RR_SRC"
+  "$ROOT/build/lemmy0-fast" build/run_refinement.core -d build/ref_rr_s --shards=64 --build "$RR_BIN" \
+    --cc "$CC" --cflags "$REF_CFLAGS" --ldflags "$LD_FAST" --core-hdr build/lemmyi_min.h --extra-objs "$RT_OBJS" >/dev/null \
+    || fail "lemmy0-fast failed building $RR_BIN"
+fi
+[ -x "$RR_BIN" ] || fail "missing executable $RR_BIN for --dump-evidence"
+for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
+  [ -f "$pf" ] || continue
+  pbase="$(basename "$pf" .lemmy)"
+  ddir="$TMPDIR/dump_${pbase}"
+  mkdir -p "$ddir"
+  "$RR_BIN" --dump-evidence --out-dir "$ddir" --rec-file "$pf" >/dev/null
+  dcnt="$(python3 - "$LEMMYK" "$ddir" "$pbase" <<'PY'
 import concurrent.futures, os, subprocess, sys
 lemmyk, ddir, pbase = sys.argv[1], sys.argv[2], sys.argv[3]
 rows = [ln.strip().split() for ln in open(os.path.join(ddir, "manifest.txt"), encoding="utf-8") if ln.strip()]
@@ -284,10 +323,9 @@ if rt.returncode == 0:
 print(len(rows))
 PY
 )"
-    rm -rf "$ddir"
-    echo "  PASS: $dcnt/$dcnt real $pbase LMEV v1 kind=1 blobs verified by standalone lemmyk2 --proved-only (+1-byte tamper rejected)"
-  done
-fi
+  rm -rf "$ddir"
+  echo "  PASS: $dcnt/$dcnt real $pbase LMEV v1 kind=1 blobs verified by standalone lemmyk2 --proved-only (+1-byte tamper rejected)"
+done
 
 echo "[4/6] Running negative tamper checks on copied wp_adequacy.lemmy..."
 
