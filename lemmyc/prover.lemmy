@@ -3087,8 +3087,12 @@ def prv_simp_term_deps(
             let (sb_l, b_bl, d_bl) = prv_simp_term_deps(env, unfold, base_l, b_cur, f1)
             b_cur = b_bl
             ds = prv_deps_union(ds, d_bl)
-            let init_t = sargs[0].expr
-            let fn_t = sargs[1].expr
+            let fn_t = sargs[0].expr
+            let init_t = sargs[1].expr
+            let fn_ok = match fn_t { AstTerm.FunExpr(fps, _, _) ⇒ fps.length == 2, _ ⇒ false }
+            if ¬fn_ok {
+              return (AstTerm.Call(AstTerm.FieldProj(sb_l, "foldl", fsp), sargs, sp), b_cur, ds)
+            }
             match sb_l {
               AstTerm.ListLit(es, _) ⇒ {
                 var acc_t = init_t
@@ -3111,8 +3115,8 @@ def prv_simp_term_deps(
                 ], sp)
                 let (eh, b_h, d_h) = prv_simp_term_deps(env, unfold, call_h, b_cur, f1)
                 let rec_t = AstTerm.Call(AstTerm.FieldProj(tl_e, "foldl", fsp), [
-                  AstArg { is_mut := false, expr := eh, span := sp },
-                  sargs[1]
+                  sargs[0],
+                  AstArg { is_mut := false, expr := eh, span := sp }
                 ], sp)
                 let (et, b_t, d_t) = prv_simp_term_deps(env, unfold, rec_t, b_h, f1)
                 return (et, b_t, prv_deps_union(ds, prv_deps_union(d_h, d_t)))
@@ -19551,6 +19555,9 @@ type CicElabState {
   rec_ih_map       : Map[String, Nat]
   rec_mut_ih_map   : Map[String, (Nat × Nat)]
   rec_aux_ih_map   : Map[String, (Nat × CicValSort × String × CicExpr)]
+  rec_ih_keys      : List[String]
+  rec_mut_keys     : List[String]
+  rec_aux_keys     : List[String]
   rec_nat_pred_key : String
   rec_nat_pred_fv  : Nat
   def_bodies       : Map[String, CicExpr]
@@ -19581,6 +19588,9 @@ def cic_elab_init_ctx(ctx_binders : List[(String × AstTerm)]) → CicElabState 
     rec_ih_map       := Map.empty[String, Nat],
     rec_mut_ih_map   := Map.empty[String, (Nat × Nat)],
     rec_aux_ih_map   := Map.empty[String, (Nat × CicValSort × String × CicExpr)],
+    rec_ih_keys      := [],
+    rec_mut_keys     := [],
+    rec_aux_keys     := [],
     rec_nat_pred_key := "",
     rec_nat_pred_fv  := 0,
     def_bodies       := Map.empty[String, CicExpr],
@@ -19995,7 +20005,7 @@ def cic_infer_term_sort(st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat
       none
     }
     AstTerm.Call(AstTerm.FieldProj(_, "foldl", _), args, _) ⇒ {
-      if args.length == 2 { return cic_infer_term_sort(st, env, args[0].expr, f1) }
+      if args.length == 2 { return cic_infer_term_sort(st, env, args[1].expr, f1) }
       none
     }
     AstTerm.Call(AstTerm.FieldProj(base, "map", _), args, _) ⇒ {
@@ -20637,6 +20647,36 @@ def cic_elab_res_head(mut st : CicElabState, env : PrvEnv, hd : String, args : L
   none
 }
 
+type CicScopeSnap {
+  key_map          : Map[String, Nat]
+  binders_len      : Nat
+  ctx_binders      : List[(String × AstTerm)]
+  rec_fn_name      : String
+  rec_ih_map       : Map[String, Nat]
+  rec_mut_ih_map   : Map[String, (Nat × Nat)]
+  rec_aux_ih_map   : Map[String, (Nat × CicValSort × String × CicExpr)]
+  rec_ih_keys      : List[String]
+  rec_mut_keys     : List[String]
+  rec_aux_keys     : List[String]
+  rec_nat_pred_key : String
+}
+
+def cic_elab_save_scope(st : CicElabState) → CicScopeSnap {
+  CicScopeSnap {
+    key_map          := st.key_map,
+    binders_len      := st.binders.length,
+    ctx_binders      := st.ctx_binders,
+    rec_fn_name      := st.rec_fn_name,
+    rec_ih_map       := st.rec_ih_map,
+    rec_mut_ih_map   := st.rec_mut_ih_map,
+    rec_aux_ih_map   := st.rec_aux_ih_map,
+    rec_ih_keys      := st.rec_ih_keys,
+    rec_mut_keys     := st.rec_mut_keys,
+    rec_aux_keys     := st.rec_aux_keys,
+    rec_nat_pred_key := st.rec_nat_pred_key
+  }
+}
+
 def cic_elab_restore_scope(
   mut st    : CicElabState,
   saved_len : Nat,
@@ -20657,6 +20697,62 @@ def cic_elab_restore_scope(
   st.binders = kept
   st.key_map = kmap
   st.ctx_binders = saved_ctx
+}
+
+def cic_elab_restore_scope_full(mut st : CicElabState, snap : CicScopeSnap, local_ids : Set[Nat]) → Unit {
+  cic_elab_restore_scope(mut st, snap.binders_len, local_ids, snap.key_map, snap.ctx_binders)
+  st.rec_fn_name = snap.rec_fn_name
+  st.rec_ih_map = snap.rec_ih_map
+  st.rec_mut_ih_map = snap.rec_mut_ih_map
+  st.rec_aux_ih_map = snap.rec_aux_ih_map
+  st.rec_ih_keys = snap.rec_ih_keys
+  st.rec_mut_keys = snap.rec_mut_keys
+  st.rec_aux_keys = snap.rec_aux_keys
+  st.rec_nat_pred_key = snap.rec_nat_pred_key
+}
+
+def cic_elab_strip_ih(mut st : CicElabState, nm : String) → Unit {
+  if nm == "" ∨ nm == "_" { return () }
+  if st.rec_fn_name == nm { st.rec_fn_name = "" }
+  if st.rec_nat_pred_key ≠ "" ∧ prv_key_has_ident(st.rec_nat_pred_key, nm) {
+    st.rec_nat_pred_key = ""
+  }
+  if st.rec_ih_keys.length > 0 {
+    var keep : List[String] = []
+    for k in st.rec_ih_keys {
+      if k == nm ∨ io_has_prefix(k, nm ++ ".") ∨ prv_key_has_ident(k, nm) {
+        st.rec_ih_map = Map.remove(st.rec_ih_map, k)
+      } else {
+        keep = keep ++ [k]
+      }
+    }
+    st.rec_ih_keys = keep
+  }
+  if st.rec_mut_keys.length > 0 {
+    var keep : List[String] = []
+    for k in st.rec_mut_keys {
+      let ci = prv_str_index_of(k, ":")
+      let callee = if ci ≥ 0 then prv_str_slice(k, 0, Int.natAbs(ci)) else ""
+      let arg_k = if ci ≥ 0 then prv_str_slice(k, Int.natAbs(ci) + 1, String.toBytes(k).length) else k
+      if callee == nm ∨ arg_k == nm ∨ io_has_prefix(arg_k, nm ++ ".") ∨ prv_key_has_ident(arg_k, nm) {
+        st.rec_mut_ih_map = Map.remove(st.rec_mut_ih_map, k)
+      } else {
+        keep = keep ++ [k]
+      }
+    }
+    st.rec_mut_keys = keep
+  }
+  if st.rec_aux_keys.length > 0 {
+    var keep : List[String] = []
+    for k in st.rec_aux_keys {
+      if k == nm ∨ io_has_prefix(k, nm ++ ".") ∨ prv_key_has_ident(k, nm) {
+        st.rec_aux_ih_map = Map.remove(st.rec_aux_ih_map, k)
+      } else {
+        keep = keep ++ [k]
+      }
+    }
+    st.rec_aux_keys = keep
+  }
 }
 
 def cic_match_arm_body(arm : AstMatchArm) → Option[AstTerm] {
@@ -20756,6 +20852,7 @@ def cic_elab_push_local(
   }]
   st.key_map = Map.insert(st.key_map, nm, idx)
   st.ctx_binders = st.ctx_binders ++ [(nm, ast_ty)]
+  cic_elab_strip_ih(mut st, nm)
   (fid, lty)
 }
 
@@ -20769,9 +20866,7 @@ def cic_elab_match_arm(
   abody  : AstTerm,
   fuel   : Nat
 ) → CicExpr {
-  let saved_map = st.key_map
-  let saved_len = st.binders.length
-  let saved_ctx = st.ctx_binders
+  let snap = cic_elab_save_scope(st)
   var f_lams : List[(String × Nat × CicExpr)] = []
   var f_lids = Set.empty[Nat]
   for b in bs {
@@ -20785,7 +20880,7 @@ def cic_elab_match_arm(
     let (eb0, eb_s) = cic_elab_val(mut st, env, abody, hint, fuel)
     cic_coerce_sort(mut st, eb0, eb_s, hint)
   }
-  cic_elab_restore_scope(mut st, saved_len, f_lids, saved_map, saved_ctx)
+  cic_elab_restore_scope_full(mut st, snap, f_lids)
   for j in 0 .. n_ihs {
     eb = cic_lam("_ih", st.next_fv + j, ih_ty, eb)
   }
@@ -21193,18 +21288,18 @@ def cic_elab_match(
                             if prv_strip_enum_qual(en, pnm) == v.name ∧ pargs.length == v.field_tys.length {
                               var fnms : List[String] = []
                               for j in 0 .. pargs.length {
-                                fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_f" ++ ast_nat_to_string(j) }]
+                                fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_pm#f" ++ ast_nat_to_string(j) }]
                               }
                               found_arm = some((fnms, ab))
                             } else if is_wild_or_var(pat) {
                               var fnms : List[String] = []
-                              for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_f" ++ ast_nat_to_string(j)] }
+                              for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_pm#f" ++ ast_nat_to_string(j)] }
                               found_arm = some((fnms, bind_wild_arm(pat, ab)))
                             }
                           }
                           AstPat.Wild(_) ⇒ {
                             var fnms : List[String] = []
-                            for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_f" ++ ast_nat_to_string(j)] }
+                            for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_pm#f" ++ ast_nat_to_string(j)] }
                             found_arm = some((fnms, ab))
                           }
                           _ ⇒ ()
@@ -21481,9 +21576,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         st.need_bool = true
         st.need_res = true
         var local_fvs : List[(String × Nat × CicExpr)] = []
-        let saved_map = st.key_map
-        let saved_len = st.binders.length
-        let saved_ctx = st.ctx_binders
+        let snap = cic_elab_save_scope(st)
         var flat_ex : List[(String × AstTerm)] = []
         for b in bs {
           match b {
@@ -21511,11 +21604,12 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
             key := nm, name := nm, fv_id := fid, sort := bsrt, ty_cic := ty_c, is_hyp := false, ast_ty := bty
           }]
           st.key_map = Map.insert(st.key_map, nm, idx)
+          cic_elab_strip_ih(mut st, nm)
           local_fvs = local_fvs ++ [(nm, fid, ty_c)]
           local_ids = Set.insert(local_ids, fid)
         }
         var res = cic_elab_val(mut st, env, body, CicValSort.SRes, f1).1
-        cic_elab_restore_scope(mut st, saved_len, local_ids, saved_map, saved_ctx)
+        cic_elab_restore_scope_full(mut st, snap, local_ids)
         for i in 0 .. local_fvs.length {
           let ri = (local_fvs.length - 1) - i
           let (bnm, bfv, bty_c) = local_fvs[ri]
@@ -21770,9 +21864,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       let ev = match ty_opt { some(_) ⇒ cic_coerce_sort(mut st, ev0, sv0, vh), none ⇒ ev0 }
       let sv = match ty_opt { some(_) ⇒ vh, none ⇒ sv0 }
       let vty = cic_sort_to_ty(sv)
-      let saved_map = st.key_map
-      let saved_len = st.binders.length
-      let saved_ctx = st.ctx_binders
+      let snap = cic_elab_save_scope(st)
       var lids = Set.empty[Nat]
       var lets : List[(String × Nat × CicExpr × CicExpr)] = []
       let sp0 = ast_term_span(val_t)
@@ -21819,7 +21911,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         }
       }
       let (eb, sb) = cic_elab_val(mut st, env, body, hint, f1)
-      cic_elab_restore_scope(mut st, saved_len, lids, saved_map, saved_ctx)
+      cic_elab_restore_scope_full(mut st, snap, lids)
       var res = eb
       for i in 0 .. lets.length {
         let ri = (lets.length - 1) - i
@@ -21829,9 +21921,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       (res, sb)
     }
     AstTerm.FunExpr(fps, body, _) ⇒ {
-      let saved_map = st.key_map
-      let saved_len = st.binders.length
-      let saved_ctx = st.ctx_binders
+      let snap = cic_elab_save_scope(st)
       var lids = Set.empty[Nat]
       var lams : List[(String × Nat × CicValSort × CicExpr)] = []
       var rem_hint = hint
@@ -21860,11 +21950,12 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         }]
         st.key_map = Map.insert(st.key_map, fp.1, idx)
         st.ctx_binders = st.ctx_binders ++ [(fp.1, ast_ty)]
+        cic_elab_strip_ih(mut st, fp.1)
         lids = Set.insert(lids, fid)
         lams = lams ++ [(fp.1, fid, ds, dty)]
       }
       let (eb, sb) = cic_elab_val(mut st, env, body, rem_hint, f1)
-      cic_elab_restore_scope(mut st, saved_len, lids, saved_map, saved_ctx)
+      cic_elab_restore_scope_full(mut st, snap, lids)
       var res_e = eb
       var res_s = sb
       for i in 0 .. lams.length {
@@ -22167,10 +22258,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
                 some(e) ⇒ e
                 none ⇒ match cic_infer_term_sort(st, env, fbody, 8) { some(s) ⇒ s, none ⇒ elem_s }
               }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
-              let saved_rih = st.rec_ih_map
+              let snap = cic_elab_save_scope(st)
               let p_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
               let (p_fv, _) = cic_elab_push_local(mut st, pnm, elem_s, p_ast)
               let ih_v_fv = st.next_fv
@@ -22178,12 +22266,12 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               st.next_fv = st.next_fv + 2
               let rec_k = if elem_rf == "" then pnm else pnm ++ "." ++ elem_rf
               st.rec_ih_map = Map.insert(st.rec_ih_map, rec_k, ih_v_fv)
+              st.rec_ih_keys = st.rec_ih_keys ++ [rec_k]
               let (eb, sb) = cic_elab_val(mut st, env, fbody, out_hint, f1)
               let eb_c = cic_coerce_sort(mut st, eb, sb, out_hint)
               let res_s = out_hint
               cic_elab_mark_sort(mut st, res_s)
-              cic_elab_restore_scope(mut st, saved_len, Set.insert(Set.empty[Nat], p_fv), saved_map, saved_ctx)
-              st.rec_ih_map = saved_rih
+              cic_elab_restore_scope_full(mut st, snap, Set.insert(Set.empty[Nat], p_fv))
               let inner_lam = cic_lam(pnm, p_fv, elem_ty, cic_lam("_ihv", ih_v_fv, ih_val_ty, eb_c))
               let pair_body = cic_apps(inner_lam, [
                 CicExpr.Proj("Prod", 0, CicExpr.FVar(pair_fv)),
@@ -22205,9 +22293,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               cic_elab_mark_sort(mut st, el_s)
               let pnm = fps[0].1
               let p_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
+              let snap = cic_elab_save_scope(st)
               let (p_fv, _) = cic_elab_push_local(mut st, pnm, el_s, p_ast)
               let out_hint = match cic_list_elem_sort(hint) {
                 some(e) ⇒ e
@@ -22217,7 +22303,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               let res_s = match cic_list_elem_sort(hint) { some(e) ⇒ e, none ⇒ sb }
               let eb_c = cic_coerce_sort(mut st, eb, sb, res_s)
               cic_elab_mark_sort(mut st, res_s)
-              cic_elab_restore_scope(mut st, saved_len, Set.insert(Set.empty[Nat], p_fv), saved_map, saved_ctx)
+              cic_elab_restore_scope_full(mut st, snap, Set.insert(Set.empty[Nat], p_fv))
               let fn_cic = cic_lam(pnm, p_fv, cic_sort_to_ty(el_s), eb_c)
               let out_s = cic_mk_list_sort(res_s)
               cic_elab_mark_sort(mut st, out_s)
@@ -22232,80 +22318,78 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
     }
     AstTerm.Call(AstTerm.FieldProj(base, "foldl", _), args, _) ⇒ {
       if args.length == 2 {
-        let bk = match prv_term_key_opt(base, 64) { some(sk) ⇒ sk, none ⇒ "" }
-        let sp_m = ast_term_span(t)
-        let d_ast = AstTerm.Ident("Nat", sp_m)
-        let init_h = match cic_infer_term_sort(st, env, args[0].expr, 8) { some(s) ⇒ s, none ⇒ hint }
-        let (e_init, s_init) = cic_elab_val(mut st, env, args[0].expr, init_h, f1)
-        let acc_s = match hint { CicValSort.SNat ⇒ s_init, _ ⇒ s_init }
-        let acc_ty = cic_sort_to_ty(acc_s)
-        cic_elab_mark_sort(mut st, acc_s)
-        match (Map.lookup(st.rec_aux_ih_map, bk), args[1].expr) {
-          (some((aux_ih_fv, elem_s, elem_rf, ih_val_ty)), AstTerm.FunExpr(fps, fbody, _)) ⇒ {
-            if fps.length == 2 ∧ st.rec_fn_name ≠ "" ∧ cic_term_mentions_name(fbody, st.rec_fn_name, 128) {
-              st.need_list = true
-              st.need_data = true
-              cic_elab_mark_sort(mut st, elem_s)
-              let elem_ty = cic_sort_to_ty(elem_s)
-              let pair_ty = cic_apps(CicExpr.Const("Prod", []), [elem_ty, ih_val_ty])
-              let anm = fps[0].1
-              let pnm = fps[1].1
-              let a_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let p_ast = match fps[1].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
-              let saved_rih = st.rec_ih_map
-              let (a_fv, _) = cic_elab_push_local(mut st, anm, acc_s, a_ast)
-              let (p_fv, _) = cic_elab_push_local(mut st, pnm, elem_s, p_ast)
-              let ih_v_fv = st.next_fv
-              let pair_fv = st.next_fv + 1
-              st.next_fv = st.next_fv + 2
-              let rec_k = if elem_rf == "" then pnm else pnm ++ "." ++ elem_rf
-              st.rec_ih_map = Map.insert(st.rec_ih_map, rec_k, ih_v_fv)
-              let (eb, sb) = cic_elab_val(mut st, env, fbody, acc_s, f1)
-              let eb_c = cic_coerce_sort(mut st, eb, sb, acc_s)
-              var lids = Set.insert(Set.empty[Nat], a_fv)
-              lids = Set.insert(lids, p_fv)
-              cic_elab_restore_scope(mut st, saved_len, lids, saved_map, saved_ctx)
-              st.rec_ih_map = saved_rih
-              let inner_lam = cic_lam(pnm, p_fv, elem_ty, cic_lam("_ihv", ih_v_fv, ih_val_ty, eb_c))
-              let pair_body = cic_apps(inner_lam, [
-                CicExpr.Proj("Prod", 0, CicExpr.FVar(pair_fv)),
-                CicExpr.Proj("Prod", 1, CicExpr.FVar(pair_fv))
-              ])
-              let fn_cic = cic_lam(anm, a_fv, acc_ty, cic_lam("_pr", pair_fv, pair_ty, pair_body))
-              return (cic_apps(CicExpr.Const("List.foldl", []), [pair_ty, acc_ty, fn_cic, e_init, CicExpr.FVar(aux_ih_fv)]), acc_s)
+        let fn_ok = match args[0].expr { AstTerm.FunExpr(fps, _, _) ⇒ fps.length == 2, _ ⇒ false }
+        if fn_ok {
+          let bk = match prv_term_key_opt(base, 64) { some(sk) ⇒ sk, none ⇒ "" }
+          let sp_m = ast_term_span(t)
+          let d_ast = AstTerm.Ident("Nat", sp_m)
+          let init_h = match cic_infer_term_sort(st, env, args[1].expr, 8) { some(s) ⇒ s, none ⇒ hint }
+          let (e_init, s_init) = cic_elab_val(mut st, env, args[1].expr, init_h, f1)
+          let acc_s = s_init
+          let acc_ty = cic_sort_to_ty(acc_s)
+          cic_elab_mark_sort(mut st, acc_s)
+          match (Map.lookup(st.rec_aux_ih_map, bk), args[0].expr) {
+            (some((aux_ih_fv, elem_s, elem_rf, ih_val_ty)), AstTerm.FunExpr(fps, fbody, _)) ⇒ {
+              if fps.length == 2 ∧ st.rec_fn_name ≠ "" ∧ cic_term_mentions_name(fbody, st.rec_fn_name, 128) {
+                st.need_list = true
+                st.need_data = true
+                cic_elab_mark_sort(mut st, elem_s)
+                let elem_ty = cic_sort_to_ty(elem_s)
+                let pair_ty = cic_apps(CicExpr.Const("Prod", []), [elem_ty, ih_val_ty])
+                let anm = fps[0].1
+                let pnm = fps[1].1
+                let a_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
+                let p_ast = match fps[1].2 { some(at) ⇒ at, none ⇒ d_ast }
+                let snap = cic_elab_save_scope(st)
+                let (a_fv, _) = cic_elab_push_local(mut st, anm, acc_s, a_ast)
+                let (p_fv, _) = cic_elab_push_local(mut st, pnm, elem_s, p_ast)
+                let ih_v_fv = st.next_fv
+                let pair_fv = st.next_fv + 1
+                st.next_fv = st.next_fv + 2
+                let rec_k = if elem_rf == "" then pnm else pnm ++ "." ++ elem_rf
+                st.rec_ih_map = Map.insert(st.rec_ih_map, rec_k, ih_v_fv)
+                st.rec_ih_keys = st.rec_ih_keys ++ [rec_k]
+                let (eb, sb) = cic_elab_val(mut st, env, fbody, acc_s, f1)
+                let eb_c = cic_coerce_sort(mut st, eb, sb, acc_s)
+                var lids = Set.insert(Set.empty[Nat], a_fv)
+                lids = Set.insert(lids, p_fv)
+                cic_elab_restore_scope_full(mut st, snap, lids)
+                let inner_lam = cic_lam(pnm, p_fv, elem_ty, cic_lam("_ihv", ih_v_fv, ih_val_ty, eb_c))
+                let pair_body = cic_apps(inner_lam, [
+                  CicExpr.Proj("Prod", 0, CicExpr.FVar(pair_fv)),
+                  CicExpr.Proj("Prod", 1, CicExpr.FVar(pair_fv))
+                ])
+                let fn_cic = cic_lam(anm, a_fv, acc_ty, cic_lam("_pr", pair_fv, pair_ty, pair_body))
+                return (cic_apps(CicExpr.Const("List.foldl", []), [pair_ty, acc_ty, fn_cic, e_init, CicExpr.FVar(aux_ih_fv)]), acc_s)
+              }
             }
+            _ ⇒ ()
           }
-          _ ⇒ ()
-        }
-        let bh = match cic_infer_term_sort(st, env, base, 8) { some(s) ⇒ s, none ⇒ CicValSort.SListNat }
-        let (eb_xs, sb_xs) = cic_elab_val(mut st, env, base, bh, f1)
-        match (cic_list_elem_sort(sb_xs), args[1].expr) {
-          (some(el_s), AstTerm.FunExpr(fps, fbody, _)) ⇒ {
-            if fps.length == 2 {
-              st.need_list = true
-              cic_elab_mark_sort(mut st, el_s)
-              let anm = fps[0].1
-              let pnm = fps[1].1
-              let a_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let p_ast = match fps[1].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
-              let (a_fv, _) = cic_elab_push_local(mut st, anm, acc_s, a_ast)
-              let (p_fv, _) = cic_elab_push_local(mut st, pnm, el_s, p_ast)
-              let (eb, sb) = cic_elab_val(mut st, env, fbody, acc_s, f1)
-              let eb_c = cic_coerce_sort(mut st, eb, sb, acc_s)
-              var lids = Set.insert(Set.empty[Nat], a_fv)
-              lids = Set.insert(lids, p_fv)
-              cic_elab_restore_scope(mut st, saved_len, lids, saved_map, saved_ctx)
-              let fn_cic = cic_lam(anm, a_fv, acc_ty, cic_lam(pnm, p_fv, cic_sort_to_ty(el_s), eb_c))
-              return (cic_apps(CicExpr.Const("List.foldl", []), [cic_sort_to_ty(el_s), acc_ty, fn_cic, e_init, eb_xs]), acc_s)
+          let bh = match cic_infer_term_sort(st, env, base, 8) { some(s) ⇒ s, none ⇒ CicValSort.SListNat }
+          let (eb_xs, sb_xs) = cic_elab_val(mut st, env, base, bh, f1)
+          match (cic_list_elem_sort(sb_xs), args[0].expr) {
+            (some(el_s), AstTerm.FunExpr(fps, fbody, _)) ⇒ {
+              if fps.length == 2 {
+                st.need_list = true
+                cic_elab_mark_sort(mut st, el_s)
+                let anm = fps[0].1
+                let pnm = fps[1].1
+                let a_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
+                let p_ast = match fps[1].2 { some(at) ⇒ at, none ⇒ d_ast }
+                let snap = cic_elab_save_scope(st)
+                let (a_fv, _) = cic_elab_push_local(mut st, anm, acc_s, a_ast)
+                let (p_fv, _) = cic_elab_push_local(mut st, pnm, el_s, p_ast)
+                let (eb, sb) = cic_elab_val(mut st, env, fbody, acc_s, f1)
+                let eb_c = cic_coerce_sort(mut st, eb, sb, acc_s)
+                var lids = Set.insert(Set.empty[Nat], a_fv)
+                lids = Set.insert(lids, p_fv)
+                cic_elab_restore_scope_full(mut st, snap, lids)
+                let fn_cic = cic_lam(anm, a_fv, acc_ty, cic_lam(pnm, p_fv, cic_sort_to_ty(el_s), eb_c))
+                return (cic_apps(CicExpr.Const("List.foldl", []), [cic_sort_to_ty(el_s), acc_ty, fn_cic, e_init, eb_xs]), acc_s)
+              }
             }
+            _ ⇒ ()
           }
-          _ ⇒ ()
         }
       }
       let fid = cic_elab_add_compound_var(mut st, cic_elab_key(mut st, t), "v_" ++ ast_nat_to_string(st.binders.length), hint, t)
@@ -22327,20 +22411,17 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               let pair_ty = cic_apps(CicExpr.Const("Prod", []), [elem_ty, ih_val_ty])
               let pnm = fps[0].1
               let p_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
-              let saved_rih = st.rec_ih_map
+              let snap = cic_elab_save_scope(st)
               let (p_fv, _) = cic_elab_push_local(mut st, pnm, elem_s, p_ast)
               let ih_v_fv = st.next_fv
               let pair_fv = st.next_fv + 1
               st.next_fv = st.next_fv + 2
               let rec_k = if elem_rf == "" then pnm else pnm ++ "." ++ elem_rf
               st.rec_ih_map = Map.insert(st.rec_ih_map, rec_k, ih_v_fv)
+              st.rec_ih_keys = st.rec_ih_keys ++ [rec_k]
               let (eb, sb) = cic_elab_val(mut st, env, fbody, CicValSort.SBool, f1)
               let eb_c = cic_coerce_sort(mut st, eb, sb, CicValSort.SBool)
-              cic_elab_restore_scope(mut st, saved_len, Set.insert(Set.empty[Nat], p_fv), saved_map, saved_ctx)
-              st.rec_ih_map = saved_rih
+              cic_elab_restore_scope_full(mut st, snap, Set.insert(Set.empty[Nat], p_fv))
               let inner_lam = cic_lam(pnm, p_fv, elem_ty, cic_lam("_ihv", ih_v_fv, ih_val_ty, eb_c))
               let pair_body = cic_apps(inner_lam, [
                 CicExpr.Proj("Prod", 0, CicExpr.FVar(pair_fv)),
@@ -22362,13 +22443,11 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               cic_elab_mark_sort(mut st, el_s)
               let pnm = fps[0].1
               let p_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
+              let snap = cic_elab_save_scope(st)
               let (p_fv, _) = cic_elab_push_local(mut st, pnm, el_s, p_ast)
               let (eb, sb) = cic_elab_val(mut st, env, fbody, CicValSort.SBool, f1)
               let eb_c = cic_coerce_sort(mut st, eb, sb, CicValSort.SBool)
-              cic_elab_restore_scope(mut st, saved_len, Set.insert(Set.empty[Nat], p_fv), saved_map, saved_ctx)
+              cic_elab_restore_scope_full(mut st, snap, Set.insert(Set.empty[Nat], p_fv))
               let fn_cic = cic_lam(pnm, p_fv, cic_sort_to_ty(el_s), eb_c)
               return (cic_apps(CicExpr.Const("List.all", []), [cic_sort_to_ty(el_s), fn_cic, eb_xs]), CicValSort.SBool)
             }
@@ -22395,20 +22474,17 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               let pair_ty = cic_apps(CicExpr.Const("Prod", []), [elem_ty, ih_val_ty])
               let pnm = fps[0].1
               let p_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
-              let saved_rih = st.rec_ih_map
+              let snap = cic_elab_save_scope(st)
               let (p_fv, _) = cic_elab_push_local(mut st, pnm, elem_s, p_ast)
               let ih_v_fv = st.next_fv
               let pair_fv = st.next_fv + 1
               st.next_fv = st.next_fv + 2
               let rec_k = if elem_rf == "" then pnm else pnm ++ "." ++ elem_rf
               st.rec_ih_map = Map.insert(st.rec_ih_map, rec_k, ih_v_fv)
+              st.rec_ih_keys = st.rec_ih_keys ++ [rec_k]
               let (eb, sb) = cic_elab_val(mut st, env, fbody, CicValSort.SBool, f1)
               let eb_c = cic_coerce_sort(mut st, eb, sb, CicValSort.SBool)
-              cic_elab_restore_scope(mut st, saved_len, Set.insert(Set.empty[Nat], p_fv), saved_map, saved_ctx)
-              st.rec_ih_map = saved_rih
+              cic_elab_restore_scope_full(mut st, snap, Set.insert(Set.empty[Nat], p_fv))
               let inner_lam = cic_lam(pnm, p_fv, elem_ty, cic_lam("_ihv", ih_v_fv, ih_val_ty, eb_c))
               let pair_body = cic_apps(inner_lam, [
                 CicExpr.Proj("Prod", 0, CicExpr.FVar(pair_fv)),
@@ -22430,13 +22506,11 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               cic_elab_mark_sort(mut st, el_s)
               let pnm = fps[0].1
               let p_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
-              let saved_map = st.key_map
-              let saved_len = st.binders.length
-              let saved_ctx = st.ctx_binders
+              let snap = cic_elab_save_scope(st)
               let (p_fv, _) = cic_elab_push_local(mut st, pnm, el_s, p_ast)
               let (eb, sb) = cic_elab_val(mut st, env, fbody, CicValSort.SBool, f1)
               let eb_c = cic_coerce_sort(mut st, eb, sb, CicValSort.SBool)
-              cic_elab_restore_scope(mut st, saved_len, Set.insert(Set.empty[Nat], p_fv), saved_map, saved_ctx)
+              cic_elab_restore_scope_full(mut st, snap, Set.insert(Set.empty[Nat], p_fv))
               let fn_cic = cic_lam(pnm, p_fv, cic_sort_to_ty(el_s), eb_c)
               return (cic_apps(CicExpr.Const("List.any", []), [cic_sort_to_ty(el_s), fn_cic, eb_xs]), CicValSort.SBool)
             }
@@ -23003,9 +23077,7 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
     }
     AstTerm.Quant(is_fa, bs, body, sp) ⇒ {
       var local_fvs : List[(String × Nat × CicExpr × CicLevel)] = []
-      let saved_map = st.key_map
-      let saved_len = st.binders.length
-      let saved_ctx = st.ctx_binders
+      let snap = cic_elab_save_scope(st)
       let bv_vars_q = cic_collect_bv_used_vars(body, Set.empty[String], 16)
       var flat_bs : List[(String × AstTerm)] = []
       for b in bs {
@@ -23035,6 +23107,7 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
             key := nm, name := nm, fv_id := fid, sort := CicValSort.SProp, ty_cic := ty_c, is_hyp := true, ast_ty := bty
           }]
           st.key_map = Map.insert(st.key_map, nm, idx)
+          cic_elab_strip_ih(mut st, nm)
           local_fvs = local_fvs ++ [(nm, fid, ty_c, cic_l0())]
         } else {
           let bsrt = cic_classify_ast_ty_env(env, bty, bv_vars_q, nm)
@@ -23046,11 +23119,12 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
             key := nm, name := nm, fv_id := fid, sort := bsrt, ty_cic := ty_c, is_hyp := false, ast_ty := bty
           }]
           st.key_map = Map.insert(st.key_map, nm, idx)
+          cic_elab_strip_ih(mut st, nm)
           local_fvs = local_fvs ++ [(nm, fid, ty_c, u_lvl)]
         }
       }
       var res = cic_elab_prop(mut st, env, body, f1)
-      cic_elab_restore_scope(mut st, saved_len, local_ids, saved_map, saved_ctx)
+      cic_elab_restore_scope_full(mut st, snap, local_ids)
       for i in 0 .. local_fvs.length {
         let rev_i = (local_fvs.length - 1) - i
         let (bnm, bfv, bty_c, u_lvl) = local_fvs[rev_i]
@@ -23353,9 +23427,7 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
       let (ev0, sv0) = cic_elab_val(mut st, env, val_t, vh, f1)
       let ev = match ty_opt { some(_) ⇒ cic_coerce_sort(mut st, ev0, sv0, vh), none ⇒ ev0 }
       let sv = match ty_opt { some(_) ⇒ vh, none ⇒ sv0 }
-      let saved_map = st.key_map
-      let saved_len = st.binders.length
-      let saved_ctx = st.ctx_binders
+      let snap = cic_elab_save_scope(st)
       var lids = Set.empty[Nat]
       var lets : List[(String × Nat × CicExpr × CicExpr)] = []
       let d_ast = AstTerm.Ident("Nat", ast_term_span(val_t))
@@ -23401,7 +23473,7 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
         }
       }
       var res = cic_elab_prop(mut st, env, body, f1)
-      cic_elab_restore_scope(mut st, saved_len, lids, saved_map, saved_ctx)
+      cic_elab_restore_scope_full(mut st, snap, lids)
       for i in 0 .. lets.length {
         let ri = (lets.length - 1) - i
         let (lnm, lfid, lty, lval) = lets[ri]
@@ -24384,6 +24456,115 @@ def cic_term_mentions_name(t : AstTerm, target : String, fuel : Nat) → Bool {
   }
 }
 
+def cic_rec_elab_minor_typed_ds(
+  env         : PrvEnv,
+  di          : PrvDefInfo,
+  mut dst     : CicElabState,
+  k           : Nat,
+  others      : List[(String × CicValSort × CicExpr × AstTerm)],
+  rsort       : CicValSort,
+  field_bs    : List[(String × Nat × CicValSort × CicExpr × AstTerm)],
+  ih_bs       : List[(String × Nat × CicExpr)],
+  mut_ihs     : List[(String × Nat × Nat)],
+  aux_ihs     : List[(String × Nat × CicValSort × String × CicExpr)],
+  direct_sats : List[(Nat × Nat × CicExpr)],
+  pred_key    : String,
+  pred_fv     : Nat,
+  body_t      : AstTerm
+) → CicExpr {
+  let is_prop_ret = rsort == CicValSort.SProp
+  let snap = cic_elab_save_scope(dst)
+  let saved_rpi = dst.rec_param_idx
+  let saved_rpf = dst.rec_nat_pred_fv
+  var lids = Set.empty[Nat]
+  ; Push outer function params FIRST, then inner match binders (`field_bs`),
+  ; so inner pattern binders properly shadow outer parameters of the same name.
+  var o_lams : List[(String × Nat × CicExpr)] = []
+  for ob in others {
+    let (fid, _) = cic_elab_push_local(mut dst, ob.1, ob.2, ob.4)
+    lids = Set.insert(lids, fid)
+    o_lams = o_lams ++ [(ob.1, fid, ob.3)]
+  }
+  for fb in field_bs {
+    let idx = dst.binders.length
+    cic_elab_mark_sort(mut dst, fb.3)
+    dst.binders = dst.binders ++ [CicBinderEntry {
+      key := fb.1, name := fb.1, fv_id := fb.2, sort := fb.3, ty_cic := fb.4, is_hyp := false, ast_ty := fb.5
+    }]
+    dst.key_map = Map.insert(dst.key_map, fb.1, idx)
+    dst.ctx_binders = dst.ctx_binders ++ [(fb.1, fb.5)]
+    lids = Set.insert(lids, fb.2)
+  }
+  var ih_map = Map.empty[String, Nat]
+  var ih_keys : List[String] = []
+  for ib in ih_bs {
+    if ib.1 ≠ "" {
+      ih_map = Map.insert(ih_map, ib.1, ib.2)
+      ih_keys = ih_keys ++ [ib.1]
+    }
+  }
+  if pred_key ≠ "" ∧ ih_bs.length > 0 {
+    ih_map = Map.insert(ih_map, pred_key, ih_bs[0].2)
+    ih_keys = ih_keys ++ [pred_key]
+  }
+  var mut_map = Map.empty[String, (Nat × Nat)]
+  var mut_keys : List[String] = []
+  for mi in mut_ihs {
+    mut_map = Map.insert(mut_map, mi.1, (mi.2, mi.3))
+    mut_keys = mut_keys ++ [mi.1]
+  }
+  var aux_map = Map.empty[String, (Nat × CicValSort × String × CicExpr)]
+  var aux_keys : List[String] = []
+  for ai in aux_ihs {
+    aux_map = Map.insert(aux_map, ai.1, (ai.2, ai.3, ai.4, ai.5))
+    aux_keys = aux_keys ++ [ai.1]
+  }
+  dst.rec_fn_name = di.name
+  dst.rec_param_idx = k
+  dst.rec_ih_map = ih_map
+  dst.rec_mut_ih_map = mut_map
+  dst.rec_aux_ih_map = aux_map
+  dst.rec_ih_keys = ih_keys
+  dst.rec_mut_keys = mut_keys
+  dst.rec_aux_keys = aux_keys
+  dst.rec_nat_pred_key = pred_key
+  dst.rec_nat_pred_fv = pred_fv
+  var eb = if is_prop_ret then {
+    cic_elab_prop(mut dst, env, body_t, 512)
+  } else {
+    let (eb0, sb0) = cic_elab_val(mut dst, env, body_t, rsort, 512)
+    cic_coerce_sort(mut dst, eb0, sb0, rsort)
+  }
+  cic_elab_restore_scope_full(mut dst, snap, lids)
+  dst.rec_param_idx = saved_rpi
+  dst.rec_nat_pred_fv = saved_rpf
+  ; Substitute direct satellite-record IH projections BEFORE closing over ih_bs!
+  for ds in direct_sats {
+    let proj_e = CicExpr.Proj("Prod", 1, CicExpr.FVar(ds.2))
+    let lam_tmp = cic_lam("_ds", ds.1, ds.3, eb)
+    eb = match lam_tmp {
+      CicExpr.Lam(_, _, body_l, _) ⇒ {
+        var bud : Nat = 1048576
+        cic_inst_bvar0_bud(body_l, proj_e, 0, 4096, mut bud)
+      }
+      _ ⇒ eb
+    }
+  }
+  for j in 0 .. o_lams.length {
+    let rj = (o_lams.length - 1) - j
+    eb = cic_lam(o_lams[rj].1, o_lams[rj].2, o_lams[rj].3, eb)
+  }
+  for j in 0 .. ih_bs.length {
+    let rj = (ih_bs.length - 1) - j
+    eb = cic_lam("ih" ++ ast_nat_to_string(rj), ih_bs[rj].2, ih_bs[rj].3, eb)
+  }
+  for j in 0 .. field_bs.length {
+    let rj = (field_bs.length - 1) - j
+    eb = cic_lam(field_bs[rj].1, field_bs[rj].2, field_bs[rj].4, eb)
+  }
+  eb
+}
+
 def cic_rec_elab_minor_typed(
   env         : PrvEnv,
   di          : PrvDefInfo,
@@ -24399,77 +24580,7 @@ def cic_rec_elab_minor_typed(
   pred_fv     : Nat,
   body_t      : AstTerm
 ) → CicExpr {
-  let is_prop_ret = rsort == CicValSort.SProp
-  let saved_map = dst.key_map
-  let saved_len = dst.binders.length
-  let saved_ctx = dst.ctx_binders
-  let saved_rfn = dst.rec_fn_name
-  let saved_rpi = dst.rec_param_idx
-  let saved_rih = dst.rec_ih_map
-  let saved_rmi = dst.rec_mut_ih_map
-  let saved_rai = dst.rec_aux_ih_map
-  let saved_rpk = dst.rec_nat_pred_key
-  let saved_rpf = dst.rec_nat_pred_fv
-  var lids = Set.empty[Nat]
-  for fb in field_bs {
-    let idx = dst.binders.length
-    cic_elab_mark_sort(mut dst, fb.3)
-    dst.binders = dst.binders ++ [CicBinderEntry {
-      key := fb.1, name := fb.1, fv_id := fb.2, sort := fb.3, ty_cic := fb.4, is_hyp := false, ast_ty := fb.5
-    }]
-    dst.key_map = Map.insert(dst.key_map, fb.1, idx)
-    dst.ctx_binders = dst.ctx_binders ++ [(fb.1, fb.5)]
-    lids = Set.insert(lids, fb.2)
-  }
-  var o_lams : List[(String × Nat × CicExpr)] = []
-  for ob in others {
-    let (fid, _) = cic_elab_push_local(mut dst, ob.1, ob.2, ob.4)
-    lids = Set.insert(lids, fid)
-    o_lams = o_lams ++ [(ob.1, fid, ob.3)]
-  }
-  var ih_map = Map.empty[String, Nat]
-  for ib in ih_bs {
-    if ib.1 ≠ "" { ih_map = Map.insert(ih_map, ib.1, ib.2) }
-  }
-  if pred_key ≠ "" ∧ ih_bs.length > 0 { ih_map = Map.insert(ih_map, pred_key, ih_bs[0].2) }
-  var mut_map = Map.empty[String, (Nat × Nat)]
-  for mi in mut_ihs { mut_map = Map.insert(mut_map, mi.1, (mi.2, mi.3)) }
-  var aux_map = Map.empty[String, (Nat × CicValSort × String × CicExpr)]
-  for ai in aux_ihs { aux_map = Map.insert(aux_map, ai.1, (ai.2, ai.3, ai.4, ai.5)) }
-  dst.rec_fn_name = di.name
-  dst.rec_param_idx = k
-  dst.rec_ih_map = ih_map
-  dst.rec_mut_ih_map = mut_map
-  dst.rec_aux_ih_map = aux_map
-  dst.rec_nat_pred_key = pred_key
-  dst.rec_nat_pred_fv = pred_fv
-  var eb = if is_prop_ret then {
-    cic_elab_prop(mut dst, env, body_t, 512)
-  } else {
-    let (eb0, sb0) = cic_elab_val(mut dst, env, body_t, rsort, 512)
-    cic_coerce_sort(mut dst, eb0, sb0, rsort)
-  }
-  cic_elab_restore_scope(mut dst, saved_len, lids, saved_map, saved_ctx)
-  dst.rec_fn_name = saved_rfn
-  dst.rec_param_idx = saved_rpi
-  dst.rec_ih_map = saved_rih
-  dst.rec_mut_ih_map = saved_rmi
-  dst.rec_aux_ih_map = saved_rai
-  dst.rec_nat_pred_key = saved_rpk
-  dst.rec_nat_pred_fv = saved_rpf
-  for j in 0 .. o_lams.length {
-    let rj = (o_lams.length - 1) - j
-    eb = cic_lam(o_lams[rj].1, o_lams[rj].2, o_lams[rj].3, eb)
-  }
-  for j in 0 .. ih_bs.length {
-    let rj = (ih_bs.length - 1) - j
-    eb = cic_lam("ih" ++ ast_nat_to_string(rj), ih_bs[rj].2, ih_bs[rj].3, eb)
-  }
-  for j in 0 .. field_bs.length {
-    let rj = (field_bs.length - 1) - j
-    eb = cic_lam(field_bs[rj].1, field_bs[rj].2, field_bs[rj].4, eb)
-  }
-  eb
+  cic_rec_elab_minor_typed_ds(env, di, mut dst, k, others, rsort, field_bs, ih_bs, mut_ihs, aux_ihs, [], pred_key, pred_fv, body_t)
 }
 
 def cic_rec_elab_minor(
@@ -24711,14 +24822,14 @@ def cic_try_elab_rec_def(
                             if prv_strip_enum_qual(en, pnm) == v.name ∧ pargs.length == v.field_tys.length {
                               var fnms : List[String] = []
                               for j in 0 .. pargs.length {
-                                fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_f" ++ ast_nat_to_string(j) }]
+                                fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_pm#f" ++ ast_nat_to_string(j) }]
                               }
                               found = some((fnms, ab))
                             } else if cic_pat_is_var_catchall(env, pat) {
                               var fnms : List[String] = []
                               var cargs_ast : List[AstArg] = []
                               for j in 0 .. v.field_tys.length {
-                                let fnj = "_f" ++ ast_nat_to_string(j)
+                                let fnj = "_pm#f" ++ ast_nat_to_string(j)
                                 fnms = fnms ++ [fnj]
                                 cargs_ast = cargs_ast ++ [AstArg { is_mut := false, expr := AstTerm.Ident(fnj, sp0), span := sp0 }]
                               }
@@ -24733,7 +24844,7 @@ def cic_try_elab_rec_def(
                           }
                           AstPat.Wild(_) ⇒ {
                             var fnms : List[String] = []
-                            for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_f" ++ ast_nat_to_string(j)] }
+                            for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_pm#f" ++ ast_nat_to_string(j)] }
                             found = some((fnms, ab))
                           }
                           _ ⇒ ()
@@ -24872,14 +24983,14 @@ def cic_find_enum_arm(
               if prv_strip_enum_qual(en, pnm) == v.name ∧ pargs.length == v.field_tys.length {
                 var fnms : List[String] = []
                 for j in 0 .. pargs.length {
-                  fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_f" ++ ast_nat_to_string(j) }]
+                  fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_pm#f" ++ ast_nat_to_string(j) }]
                 }
                 return some((fnms, ab))
               } else if cic_pat_is_var_catchall(env, pat) {
                 var fnms : List[String] = []
                 var cargs_ast : List[AstArg] = []
                 for j in 0 .. v.field_tys.length {
-                  let fnj = "_f" ++ ast_nat_to_string(j)
+                  let fnj = "_pm#f" ++ ast_nat_to_string(j)
                   fnms = fnms ++ [fnj]
                   cargs_ast = cargs_ast ++ [AstArg { is_mut := false, expr := AstTerm.Ident(fnj, sp0), span := sp0 }]
                 }
@@ -24894,7 +25005,7 @@ def cic_find_enum_arm(
             }
             AstPat.Wild(_) ⇒ {
               var fnms : List[String] = []
-              for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_f" ++ ast_nat_to_string(j)] }
+              for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_pm#f" ++ ast_nat_to_string(j)] }
               return some((fnms, ab))
             }
             _ ⇒ ()
@@ -25140,30 +25251,13 @@ def cic_try_elab_nested_rec_def(
     if direct_sat_ihs.length == 0 {
       minors = minors ++ [cic_rec_elab_minor_typed(env, di, mut dst, k, others, rsort, fbs, extra_ihs, [], aux_ihs, "", 0, ab)]
     } else {
-      ; Bind `fnm.rfield -> Proj("Prod", 1, ih_id)` via beta-redex around body
       var mut_extra : List[(String × Nat × Nat)] = []
+      var ds_subs : List[(Nat × Nat × CicExpr)] = []
       for ds in direct_sat_ihs {
         mut_extra = mut_extra ++ [(di.name ++ ":" ++ ds.1, k, ds.3)]
+        ds_subs = ds_subs ++ [(ds.3, ds.2, ih_ty)]
       }
-      ; Elaborate inner body with direct_sat val_ids as locals, then wrap in beta-redexes
-      let saved_map = dst.key_map
-      let saved_len = dst.binders.length
-      let saved_ctx = dst.ctx_binders
-      let m_raw = cic_rec_elab_minor_typed(env, di, mut dst, k, others, rsort, fbs, extra_ihs, mut_extra, aux_ihs, "", 0, ab)
-      let _ = (saved_map, saved_len, saved_ctx)
-      ; Note: val_id is free inside m_raw under the field+ih+other lambdas; substitute Proj("Prod", 1, ih_id) for val_id
-      var m_sub = m_raw
-      for ds in direct_sat_ihs {
-        let proj_e = CicExpr.Proj("Prod", 1, CicExpr.FVar(ds.2))
-        let lam_tmp = cic_lam("_ds", ds.3, ih_ty, m_sub)
-        m_sub = match lam_tmp {
-          CicExpr.Lam(_, _, body_l, _) ⇒ {
-            var bud : Nat = 1048576
-            cic_inst_bvar0_bud(body_l, proj_e, 0, 4096, mut bud)
-          }
-          _ ⇒ m_sub
-        }
-      }
+      let m_sub = cic_rec_elab_minor_typed_ds(env, di, mut dst, k, others, rsort, fbs, extra_ihs, mut_extra, aux_ihs, ds_subs, "", 0, ab)
       minors = minors ++ [m_sub]
     }
   }
@@ -35973,14 +36067,14 @@ def cic_compile_cases_or_ind(
                         if prv_strip_enum_qual(en, p) == v.name ∧ pargs.length == v.field_tys.length {
                           var fnms : List[String] = []
                           for j in 0 .. pargs.length {
-                            fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_f" ++ ast_nat_to_string(j) }]
+                            fnms = fnms ++ [match prv_pat_binder_name(pargs[j]) { some(n) ⇒ n, none ⇒ "_pm#f" ++ ast_nat_to_string(j) }]
                           }
                           match_arm = some((fnms, arm.body))
                         }
                       }
                       AstPat.Wild(_) ⇒ {
                         var fnms : List[String] = []
-                        for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_f" ++ ast_nat_to_string(j)] }
+                        for j in 0 .. v.field_tys.length { fnms = fnms ++ ["_pm#f" ++ ast_nat_to_string(j)] }
                         match_arm = some((fnms, arm.body))
                       }
                       _ ⇒ ()

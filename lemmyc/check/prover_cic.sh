@@ -1216,7 +1216,7 @@ enum Rose {
 def rose_sum(r : Rose) → Nat {
   match r {
     Rose.Leaf(v) ⇒ v
-    Rose.Node(ks) ⇒ ks.foldl(0, fun (acc : Nat, k : Rose) ⇒ acc + rose_sum(k))
+    Rose.Node(ks) ⇒ ks.foldl(fun (acc : Nat, k : Rose) ⇒ acc + rose_sum(k), 0)
   }
 }
 def rose_inc(d : Nat, r : Rose) → Rose {
@@ -1341,6 +1341,169 @@ def ct_resolve(w : Nat, t : CT) → CT {
 theorem bad : ct_resolve(64, CT.Struct([FT { ty := CT.IPtr, al := none }])) == CT.Struct([FT { ty := CT.I32, al := none }]) by { rfl }
 EOF
 done
+
+expect_cic_ok "p_foldl_order_scoping_and_direct_sat" 7 <<'EOF'
+def list_sum(xs : List[Nat]) → Nat {
+  xs.foldl(fun (acc : Nat, x : Nat) ⇒ acc + x, 0)
+}
+def list_sub(xs : List[Nat]) → Nat {
+  xs.foldl(fun (acc : Nat, x : Nat) ⇒ acc - x, 20)
+}
+enum E {
+  Leaf(v : Nat)
+  Node(cs : List[E])
+}
+def param_shadow(r : E, x : Nat) → Nat {
+  match r {
+    E.Leaf(x) ⇒ x
+    E.Node(cs) ⇒ cs.foldl(fun (acc : Nat, c : E) ⇒ acc + param_shadow(c, x), 0)
+  }
+}
+def f0_param(r : E, _f0 : Nat) → E {
+  match r {
+    E.Node(cs) ⇒ E.Node(cs.map(fun (c : E) ⇒ f0_param(c, _f0)))
+    other ⇒ other
+  }
+}
+type Wrap {
+  tag : Nat
+  inner : WTree
+}
+enum WTree {
+  Leaf(v : Nat)
+  Boxed(w : Wrap)
+}
+def eval_wt(e : WTree) → Nat {
+  match e {
+    WTree.Leaf(v) ⇒ v
+    WTree.Boxed(w) ⇒ w.tag + eval_wt(w.inner)
+  }
+}
+theorem t_fold_empty : list_sum([]) == 0 by { rfl }
+theorem t_fold_sum : list_sum([1, 2, 3]) == 6 by { rfl }
+theorem t_fold_sub : list_sub([3, 5]) == 12 by { rfl }
+theorem t_param_shadow : param_shadow(E.Leaf(1), 99) == 1 by { simp [param_shadow] }
+theorem t_param_node : param_shadow(E.Node([E.Leaf(4), E.Leaf(5)]), 99) == 9 by { simp [param_shadow] }
+theorem t_f0_param : f0_param(E.Leaf(1), 99) == E.Leaf(1) by { simp [f0_param] }
+theorem t_direct_sat : eval_wt(WTree.Boxed(Wrap { tag := 10, inner := WTree.Leaf(5) })) == 15 by { simp [eval_wt] }
+EOF
+
+for _vf in V F; do
+  if [ "$_vf" = "V" ]; then _mode="--check-demands --verify-evidence"; else _mode="--check-demands"; fi
+  expect_reject "n53_foldl_swapped_empty_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  let xs : List[Nat] = []
+  xs.foldl(0, fun (acc : Nat, x : Nat) ⇒ acc + x)
+}
+theorem bad : f() == 0 by { simp [f] }
+EOF
+  expect_reject "n54_foldl_swapped_nonempty_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  let xs : List[Nat] = [1]
+  xs.foldl(0, fun (acc : Nat, x : Nat) ⇒ acc + x)
+}
+theorem bad : f() == 1 by { simp [f] }
+EOF
+done
+
+expect_reject "n55_ih_shadow_aux" "--check-demands --verify-evidence" "" <<'EOF'
+enum Rose { Leaf(v : Nat), Node(cs : List[Rose]) }
+def f(r : Rose) → Nat {
+  match r {
+    Rose.Leaf(v) ⇒ v
+    Rose.Node(cs) ⇒ {
+      let cs = [Rose.Leaf(99)]
+      cs.foldl(fun (acc : Nat, c : Rose) ⇒ acc + f(c), 0)
+    }
+  }
+}
+theorem bad : f(Rose.Node([])) == 0 by { rfl }
+EOF
+
+expect_reject "n56_ih_shadow_lam" "--check-demands --verify-evidence" "" <<'EOF'
+enum Rose { Leaf(v : Nat), Node(cs : List[Rose]) }
+def g(r : Rose) → Nat {
+  match r {
+    Rose.Leaf(v) ⇒ v
+    Rose.Node(cs) ⇒ cs.foldl(fun (acc : Nat, c : Rose) ⇒ {
+      let c = Rose.Leaf(99)
+      acc + g(c)
+    }, 0)
+  }
+}
+theorem bad : g(Rose.Node([Rose.Leaf(1)])) == 1 by { rfl }
+EOF
+
+expect_reject "n57_ih_shadow_mut" "--check-demands --verify-evidence" "" <<'EOF'
+enum Rose { Leaf(v : Nat), Node(cs : List[Rose]) }
+def m_tree(r : Rose) → Nat {
+  match r {
+    Rose.Leaf(v) ⇒ v
+    Rose.Node(cs) ⇒ {
+      let cs = [Rose.Leaf(99)]
+      m_list(cs)
+    }
+  }
+}
+def m_list(xs : List[Rose]) → Nat {
+  match xs {
+    [] ⇒ 0
+    h :: t ⇒ m_tree(h) + m_list(t)
+  }
+}
+theorem bad : m_tree(Rose.Node([])) == 0 by { rfl }
+EOF
+
+expect_reject "n58_ih_shadow_ord" "--check-demands --verify-evidence" "" <<'EOF'
+def h(n : Nat) → Nat
+  decreases n
+{
+  match n {
+    0 ⇒ 10
+    succ(k) ⇒ {
+      let k = 0
+      1 + h(k)
+    }
+  }
+}
+theorem bad : h(2) == 12 by { rfl }
+EOF
+
+expect_reject "n59_ih_shadow_match" "--check-demands --verify-evidence" "" <<'EOF'
+enum Rose { Leaf(v : Nat), Node(cs : List[Rose]) }
+def p(r : Rose, opt : Option[List[Rose]]) → Nat {
+  match r {
+    Rose.Leaf(v) ⇒ v
+    Rose.Node(cs) ⇒ match opt {
+      none ⇒ 0
+      some(cs) ⇒ cs.foldl(fun (acc : Nat, c : Rose) ⇒ acc + p(c, none), 0)
+    }
+  }
+}
+theorem bad : p(Rose.Node([]), some([Rose.Leaf(77)])) == 0 by { rfl }
+EOF
+
+expect_reject "n60_param_shadow_wrong" "--check-demands --verify-evidence" "" <<'EOF'
+enum E { Leaf(v : Nat), Node(cs : List[E]) }
+def bad_param(r : E, x : Nat) → Nat {
+  match r {
+    E.Leaf(x) ⇒ x
+    E.Node(cs) ⇒ cs.foldl(fun (acc : Nat, c : E) ⇒ acc + bad_param(c, x), 0)
+  }
+}
+theorem bad : bad_param(E.Leaf(1), 99) == 99 by { simp [bad_param] }
+EOF
+
+expect_reject "n61_f0_capture_wrong" "--check-demands --verify-evidence" "" <<'EOF'
+enum E { Leaf(v : Nat), Node(cs : List[E]) }
+def bad_f0(r : E, _f0 : Nat) → E {
+  match r {
+    E.Node(cs) ⇒ E.Node(cs.map(fun (c : E) ⇒ bad_f0(c, _f0)))
+    other ⇒ other
+  }
+}
+theorem bad : bad_f0(E.Leaf(1), 99) == E.Leaf(99) by { simp [bad_f0] }
+EOF
 
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
