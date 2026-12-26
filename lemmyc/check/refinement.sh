@@ -11,10 +11,10 @@
 #      100% `x86_o0_in_proved_subset`) + all 6 -O0 semantic-bridge harnesses
 #      (`x86_o0_enc_vs_mdl` 2048, `x86_o0_ref_x86_vs_mdl` 2048,
 #       `x86_o0_ref_core_vs_lemmyi` 5120, `x86_o0_translate_vs_lemmyi` 2048,
-#       `x86_o0_tr_vs_shipped` 2048: verbatim proof translator `tr_translate_fn`
-#       (lemmyc/proofs/x86_o0_translate.lemmy) vs shipped `x86_o0_translate_fn`,
-#       `x86_o0_tr_src_vs_lemmyi` 2048: the proof's source semantics `tr_run_src`
-#       vs unmodified lemmyi) and emit 23 96-byte LMEV v1 kind=2 records to
+#       `x86_o0_tr_vs_shipped` 2048: shipped proved core `tr_translate_fn` vs
+#       shipped `x86_o0_translate_fn` (including Phase-7a coverage gap),
+#       `x86_o0_tr_src_vs_lemmyi` 2048: verbatim proof source semantics
+#       `tr_run_src` (lemmyc/proofs/x86_o0_translate.lemmy) vs unmodified lemmyi) and emit 23 96-byte LMEV v1 kind=2 records to
 #      build/evidence/passes/<name>.lmev
 #   4. Verify all 23 LMEV records with lemmyk2 (accept) and lemmyk2 --proved-only (reject)
 #   5. Output-level mutation self-test (--inject-bug): assert EVERY oracle check (27/27) refutes
@@ -245,9 +245,11 @@ hdr = "; AUTO-EXTRACTED verbatim from lemmyc/proofs/x86_o0_refinement.lemmy — 
 open(out_path, "w", encoding="utf-8").write(hdr + chunk)
 PY
 
-# Extract verbatim the executable (non-Prop, non-theorem) dependency closure of
-# tr_translate_fn / tr_build_sigs / tr_check_subset / tr_step_out_src /
-# tr_step_out_tgt from lemmyc/proofs/x86_o0_translate.lemmy (zero hand copies).
+# Verify the shipped pure trie-backed translator API is present in
+# backend_x86_64_o0.lemmy, and extract verbatim the executable (non-Prop,
+# non-theorem) operational semantics closure (`tr_step_out_src`, `tr_step_out_tgt`,
+# `tr_src_bind_params`, `tr_tgt_bind_params`, `tr_sub64`, `tr_u64`) from
+# lemmyc/proofs/x86_o0_translate.lemmy (zero hand copies).
 # Decls already defined by the shipped includes are taken from the shipped code.
 # tr_run_src / tr_run_tgt are deliberately not roots: they recurse via a
 # succ(k) Nat pattern that lower_core / lemmy2 currently miscompile, so the
@@ -269,6 +271,16 @@ def top_names(path):
 shipped_names = set()
 for p in shipped:
     shipped_names |= top_names(p)
+shipped_req = [
+    "TrFn", "TrBlock", "TrInstr", "TrTerm", "TrOpnd", "TrVal", "TrTy", "TrParam",
+    "TrSigTbl", "TrSsaTbl", "TrIdxTbl", "TrTransOut",
+    "tr_translate_fn_ex", "tr_translate_fn", "tr_build_sigs", "tr_check_subset",
+    "tr_sig_empty", "tr_sig_lookup", "tr_res_ty_opt", "tr_alloca_lookup",
+    "tr_blocks_core", "x86_o0_tr_fn", "x86_o0_tr_fns", "x86_o0_tr_translate",
+]
+for req in shipped_req:
+    if req not in shipped_names:
+        raise SystemExit(f"FAIL: shipped translator decl {req} missing from shipped includes")
 lines = open(src_path, "r", encoding="utf-8").read().splitlines(True)
 chunks, cur = [], None
 for ln in lines:
@@ -294,10 +306,8 @@ for c in chunks:
         raise SystemExit(f"FAIL: duplicate decl {c['name']} in {src_path}")
     decls[c["name"]] = text
     order.append(c["name"])
-roots = ["TrFn", "TrBlock", "TrInstr", "TrTerm", "TrOpnd", "TrVal", "TrTy", "TrParam",
-         "TrTransOut", "tr_translate_fn_ex", "tr_translate_fn", "tr_build_sigs",
-         "tr_check_subset", "tr_sig_lookup", "tr_res_ty_opt", "tr_alloca_lookup", "tr_sub64",
-         "tr_u64", "tr_step_out_src", "tr_step_out_tgt", "tr_src_bind_params", "tr_tgt_bind_params"]
+roots = ["tr_sub64", "tr_u64", "tr_step_out_src", "tr_step_out_tgt",
+         "tr_src_bind_params", "tr_tgt_bind_params"]
 tok_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 need, stack = set(), list(roots)
 while stack:
@@ -310,12 +320,14 @@ while stack:
     for t in set(tok_re.findall(decls[n])):
         if t in decls and t not in need:
             stack.append(t)
+if not need:
+    raise SystemExit("FAIL: extracted 0 operational-semantics decls from x86_o0_translate.lemmy")
 body = "".join("\n" + decls[n] for n in order if n in need)
 if re.search(r"\bsucc\s*\(", body):
     raise SystemExit("FAIL: extracted tr_* closure uses a succ(k) pattern (miscompiled by lower_core/lemmy2)")
 hdr = "; AUTO-EXTRACTED verbatim from lemmyc/proofs/x86_o0_translate.lemmy — do not edit.\n"
 open(out_path, "w", encoding="utf-8").write(hdr + body)
-print(f"  extracted {len(need)} tr_* decls from x86_o0_translate.lemmy")
+print(f"  extracted {len(need)} tr_* semantics decls from x86_o0_translate.lemmy")
 PY
 
 cat > "$ROOT/build/run_o0_bridge.lemmy" <<EOF
@@ -986,112 +998,11 @@ def br_run_translate_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String
 
 ; ---------------------------------------------------------------------------
 ; Differential tie of lemmyc/proofs/x86_o0_translate.lemmy to the shipped code.
-; tr_* below are verbatim-extracted from the proof (build/tr_o0_extracted.lemmy).
+; tr_translate_fn / tr_build_sigs / tr_check_subset / x86_o0_tr_* are shipped
+; directly in lemmyc/backend_x86_64_o0.lemmy; the operational semantics
+; (tr_step_out_src / tr_step_out_tgt / tr_*_bind_params) are verbatim-extracted
+; from the proof (build/tr_o0_extracted.lemmy).
 ; ---------------------------------------------------------------------------
-
-; Total FnDecl -> TrFn projection (the proof's flat non-nested view of FnDecl).
-; Every IR construct outside TrFn's language maps to TrInstr.Other / TrTerm.Other.
-def br_tr_ty(t : CoreType) → TrTy {
-  match t {
-    CoreType.I1 ⇒ TrTy.I1
-    CoreType.I8 ⇒ TrTy.I8
-    CoreType.I16 ⇒ TrTy.I16
-    CoreType.I32 ⇒ TrTy.I32
-    CoreType.I64 ⇒ TrTy.I64
-    CoreType.I128 ⇒ TrTy.I128
-    CoreType.IPtr ⇒ TrTy.IPtr
-    CoreType.F32 ⇒ TrTy.F32
-    CoreType.F64 ⇒ TrTy.F64
-    CoreType.Ptr ⇒ TrTy.Ptr
-    CoreType.FnPtr(_, _, _) ⇒ TrTy.FnPtr
-    CoreType.Vec(_, _) ⇒ TrTy.Vec
-    CoreType.Struct(_) ⇒ TrTy.Struct
-    CoreType.PackedStruct(_) ⇒ TrTy.PackedStruct
-    CoreType.Array(_, _) ⇒ TrTy.Array
-  }
-}
-
-def br_tr_val(v : Val) → TrVal {
-  match v {
-    Val.Bits(w, u) ⇒ TrVal.VBits(w, u)
-    Val.Agg(_) ⇒ TrVal.VAgg
-  }
-}
-
-def br_tr_opnd(o : Operand) → TrOpnd {
-  match o {
-    Operand.Local(n) ⇒ TrOpnd.Local(n)
-    Operand.Lit(t, v) ⇒ TrOpnd.Lit(br_tr_ty(t), br_tr_val(v))
-    Operand.Sym(n) ⇒ TrOpnd.Sym(n)
-  }
-}
-
-def br_tr_opnds(os : List[Operand]) → List[TrOpnd] {
-  os.map(fun (o : Operand) ⇒ br_tr_opnd(o))
-}
-
-def br_tr_param(p : Param) → TrParam {
-  TrParam { name := p.name, ty := br_tr_ty(p.ty) }
-}
-
-def br_tr_instr(ins : Instr) → TrInstr {
-  match ins {
-    Instr.Const(d, t, v) ⇒ TrInstr.Const(d, br_tr_ty(t), br_tr_val(v))
-    Instr.IntBin(d, op, t, a, b) ⇒ TrInstr.IntBin(d, op, br_tr_ty(t), br_tr_opnd(a), br_tr_opnd(b))
-    Instr.ICmp(d, p, t, a, b) ⇒ TrInstr.ICmp(d, p, br_tr_ty(t), br_tr_opnd(a), br_tr_opnd(b))
-    Instr.Alloca(d, t, al) ⇒ TrInstr.Alloca(d, br_tr_ty(t), al)
-    Instr.Load(d, t, p, al) ⇒ TrInstr.Load(d, br_tr_ty(t), br_tr_opnd(p), al)
-    Instr.Store(t, v, p, al) ⇒ TrInstr.Store(br_tr_ty(t), br_tr_opnd(v), br_tr_opnd(p), al)
-    Instr.Call(ds, c, args) ⇒ TrInstr.Call(ds, c, br_tr_opnds(args))
-    _ ⇒ TrInstr.Other
-  }
-}
-
-def br_tr_term(t : Term) → TrTerm {
-  match t {
-    Term.Jmp(l, args) ⇒ TrTerm.Jmp(l, br_tr_opnds(args))
-    Term.Br(c, tl, ta, fl, fa) ⇒ TrTerm.Br(br_tr_opnd(c), tl, br_tr_opnds(ta), fl, br_tr_opnds(fa))
-    Term.Ret(vs) ⇒ TrTerm.Ret(br_tr_opnds(vs))
-    _ ⇒ TrTerm.Other
-  }
-}
-
-def br_tr_block(b : Block) → TrBlock {
-  TrBlock {
-    label := b.label,
-    params := b.params.map(fun (p : Param) ⇒ br_tr_param(p)),
-    instrs := b.instrs.map(fun (i : Instr) ⇒ br_tr_instr(i)),
-    term := br_tr_term(b.term)
-  }
-}
-
-def br_tr_fn(f : FnDecl) → TrFn {
-  TrFn {
-    name := f.name,
-    export_info := f.export_info,
-    params := f.params.map(fun (p : Param) ⇒ br_tr_param(p)),
-    results := f.results.map(fun (t : CoreType) ⇒ br_tr_ty(t)),
-    blocks := f.blocks.map(fun (b : Block) ⇒ br_tr_block(b))
-  }
-}
-
-; True iff every instruction/terminator of f lies inside TrFn's language
-; (no TrInstr.Other / TrTerm.Other after projection).
-def br_tr_fn_repr(f : FnDecl) → Bool {
-  for b in f.blocks {
-    match br_tr_term(b.term) {
-      TrTerm.Other ⇒ return false
-      _ ⇒ {}
-    }
-    for i in b.instrs {
-      match br_tr_instr(i) {
-        TrInstr.Other ⇒ return false
-        _ ⇒ {}
-      }
-    }
-  }
-  true
-}
 
 def br_tr_lit64(v : Nat) → Operand {
   Operand.Lit(CoreType.I64, Val.Bits(64, v))
@@ -1196,15 +1107,17 @@ type BrTrStat {
 }
 
 ; Compare shipped x86_o0_build_sigs / x86_o0_translate_fn / x86_o0_in_proved_subset
-; (on fns_s) against the proof's tr_build_sigs / tr_translate_fn / tr_check_subset
-; (on the projection of fns_t; fns_t == fns_s except under --inject-kind rej).
+; (on fns_s) against the proved core translator tr_build_sigs / tr_translate_fn /
+; tr_check_subset (on shipped x86_o0_tr_fns(fns_t); fns_t == fns_s except under
+; --inject-kind rej).
 ; HARD failures: both accept with different X86O0Fn; tr accepts what shipped rejects;
-; any signature-table disagreement. COVERAGE GAP: shipped accepts a fn tr rejects.
+; any TrSigTbl disagreement. COVERAGE GAP: shipped accepts a Phase-7a fn that the
+; proved core tr_translate_fn rejects.
 def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj : String, k : Nat) → Result[BrTrStat, String] {
   let ks = " k=" ++ ir_nat_to_string(k)
-  let tfns = fns_t.map(fun (f : FnDecl) ⇒ br_tr_fn(f))
+  let tfns = x86_o0_tr_fns(fns_t)
   let ts_o0 = tr_build_sigs(tfns)
-  let ts_o = if inj == "sig" ∧ k == 0 then (match ts_o0 { some(sb) ⇒ some(sb.slice(1, sb.length)), none ⇒ none }) else ts_o0
+  let ts_o = if inj == "sig" ∧ k == 0 then (match ts_o0 { some(_) ⇒ some(tr_sig_empty()), none ⇒ none }) else ts_o0
   var acc : Nat = 0
   var rej : Nat = 0
   var gap : Nat = 0
@@ -1214,11 +1127,17 @@ def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj 
     (Result.Err(e), some(_)) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped tr_build_sigs accepts what x86_o0_build_sigs rejects (" ++ e ++ ")" ++ ks)
     (Result.Ok(_), none) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped x86_o0_build_sigs accepts what tr_build_sigs rejects" ++ ks)
     (Result.Ok(ss), some(ts)) ⇒ {
-      if ts.length ≠ fns_s.length {
-        return Result.Err("REFUTED x86_o0_tr_vs_shipped signature table size " ++ ir_nat_to_string(ts.length) ++ " != " ++ ir_nat_to_string(fns_s.length) ++ ks)
+      if ss ≠ ts {
+        return Result.Err("REFUTED x86_o0_tr_vs_shipped signature table mismatch" ++ ks)
       }
       for f in fns_s {
-        if Map.lookup(ss, f.name) ≠ tr_sig_lookup(ts, f.name) {
+        let slk = tr_sig_lookup(ss, f.name)
+        let tlk = tr_sig_lookup(ts, f.name)
+        match slk {
+          none ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped missing signature for " ++ f.name ++ ks)
+          some(_) ⇒ {}
+        }
+        if slk ≠ tlk {
           return Result.Err("REFUTED x86_o0_tr_vs_shipped signature mismatch for " ++ f.name ++ ks)
         }
       }
@@ -1230,7 +1149,7 @@ def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj 
           (Result.Err(e), some(_)) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped tr_translate_fn accepts " ++ fs.name ++ " which x86_o0_translate_fn rejects (" ++ e ++ ")" ++ ks)
           (Result.Ok(_), none) ⇒ {
             gap = gap + 1
-            if note == "" { note = fs.name ++ (if br_tr_fn_repr(fs) then " (in TrFn language)" else " (outside TrFn language)") }
+            if note == "" { note = fs.name ++ (if tr_blocks_core(tf.blocks) == 1 then " (core TrFn)" else " (Phase-7a extended TrFn)") }
           }
           (Result.Ok(a), some(b0)) ⇒ {
             let b = if inj == "out" ∧ k == 0 then { b0 with frame_bytes := b0.frame_bytes + 16 } else b0
@@ -1252,7 +1171,8 @@ def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj 
   if inj == "gate" ∧ k == 0 ∧ g_s ≠ g_t {
     return Result.Err("REFUTED x86_o0_tr_vs_shipped subset gate disagreement" ++ ks)
   }
-  Result.Ok(BrTrStat { fn_acc := acc, fn_rej := rej, fn_gap := gap, gate_acc := g_s ∧ g_t, gate_gap := g_s ∧ ¬g_t, gap_note := note })
+  let g_core = g_t ∧ gap == 0
+  Result.Ok(BrTrStat { fn_acc := acc, fn_rej := rej, fn_gap := gap, gate_acc := g_s ∧ g_core, gate_gap := g_s ∧ ¬g_core, gap_note := note })
 }
 
 ; Translator agreement: verbatim proof translator vs shipped translator on
@@ -1361,9 +1281,9 @@ def br_tr_orc_none(c : String, vs : List[Nat], mm : TrMem) → TrCallRes {
 }
 
 ; Iterate the verbatim one-step bodies (== tr_run_src / tr_run_tgt by definition).
-def br_tr_run_src(fuel : Nat, out : TrTransOut, sigs : List[TrSigBind], tf : TrFn, rbp : Nat) → Option[Nat] {
+def br_tr_run_src(fuel : Nat, out : TrTransOut, sigs : TrSigTbl, tf : TrFn, rbp : Nat) → Option[Nat] {
   let allocas = out.allocas
-  let nssa = out.ssa.length
+  let nssa = out.ssa.len
   let aa = fun (d : String) ⇒ match tr_alloca_lookup(allocas, nssa, d) {
     some(ps) ⇒ tr_sub64(rbp, x86_o0_slot_off(ps))
     none ⇒ 0
@@ -1410,7 +1330,7 @@ def br_run_tr_src_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, s
       let draw = ev_splitmix64(base_seed, k)
       let kind = k mod 5
       let f = ref_gen_o0_i64_fn(draw, kind, "@o0_f")
-      let tf = br_tr_fn(f)
+      let tf = x86_o0_tr_fn(f)
       let ts = match tr_build_sigs([tf]) {
         some(s) ⇒ s
         none ⇒ return Result.Err("x86_o0_tr_src_vs_lemmyi: tr_build_sigs rejected k=" ++ ir_nat_to_string(k))
