@@ -175,6 +175,264 @@ type PrvEnv {
   shared_places      : Set[String]
   unverified_externs : Set[String]
   ptr_width          : Nat
+  nest_sat           : Map[String, String]
+  nest_groups        : Map[String, List[String]]
+}
+
+def prv_type_key_field_tys(env : PrvEnv, key : String) → List[AstTerm] {
+  let nm = prv_str_slice(key, 2, String.toBytes(key).length)
+  var out : List[AstTerm] = []
+  if io_has_prefix(key, "E:") {
+    match Map.lookup(env.enums, nm) {
+      some(vs) ⇒ { for v in vs { out = out ++ v.field_tys } }
+      none ⇒ ()
+    }
+  } else {
+    match Map.lookup(env.structs, nm) {
+      some(si) ⇒ { for f in si.fields { out = out ++ [f.2] } }
+      none ⇒ ()
+    }
+  }
+  out
+}
+
+def prv_type_key_tparams(env : PrvEnv, key : String) → List[String] {
+  let nm = prv_str_slice(key, 2, String.toBytes(key).length)
+  let tp = if io_has_prefix(key, "E:") then Map.lookup(env.enum_tparams, nm) else Map.lookup(env.struct_tparams, nm)
+  match tp { some(xs) ⇒ xs, none ⇒ [] }
+}
+
+; Collect identifier/path names appearing in a type expression (as a list, no Set iteration).
+def prv_type_names_rec(t : AstTerm, mut acc : List[String], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _) ⇒ { acc = acc ++ [n] }
+    AstTerm.Path(ps, _) ⇒ { acc = acc ++ [ast_str_join(ps, ".")] }
+    AstTerm.Unary(_, x, _) ⇒ prv_type_names_rec(x, mut acc, f1)
+    AstTerm.Binary(_, a, b, _) ⇒ {
+      prv_type_names_rec(a, mut acc, f1)
+      prv_type_names_rec(b, mut acc, f1)
+    }
+    AstTerm.Index(b, args, _) ⇒ {
+      prv_type_names_rec(b, mut acc, f1)
+      for a in args { prv_type_names_rec(a, mut acc, f1) }
+    }
+    AstTerm.Call(c, args, _) ⇒ {
+      prv_type_names_rec(c, mut acc, f1)
+      for a in args { prv_type_names_rec(a.expr, mut acc, f1) }
+    }
+    AstTerm.Jux(a, b, _) ⇒ {
+      prv_type_names_rec(a, mut acc, f1)
+      prv_type_names_rec(b, mut acc, f1)
+    }
+    AstTerm.Tuple(es, _) ⇒ { for x in es { prv_type_names_rec(x, mut acc, f1) } }
+    AstTerm.ListLit(es, _) ⇒ { for x in es { prv_type_names_rec(x, mut acc, f1) } }
+    AstTerm.VecType(a, b, _) ⇒ {
+      prv_type_names_rec(a, mut acc, f1)
+      prv_type_names_rec(b, mut acc, f1)
+    }
+    AstTerm.ArrType(a, b, _) ⇒ {
+      prv_type_names_rec(a, mut acc, f1)
+      prv_type_names_rec(b, mut acc, f1)
+    }
+    _ ⇒ ()
+  }
+}
+
+; Syntactic over-approximation of the enum/record keys mentioned by a type's fields.
+def prv_type_key_syn_deps(env : PrvEnv, key : String) → List[String] {
+  var names : List[String] = []
+  for ft in prv_type_key_field_tys(env, key) {
+    prv_type_names_rec(ft, mut names, 64)
+  }
+  var out : List[String] = []
+  var seen = Set.empty[String]
+  for n in names {
+    if Map.contains(env.enums, n) ∧ ¬(("E:" ++ n) ∈ seen) {
+      seen = Set.insert(seen, "E:" ++ n)
+      out = out ++ ["E:" ++ n]
+    }
+    if Map.contains(env.structs, n) ∧ ¬(("R:" ++ n) ∈ seen) {
+      seen = Set.insert(seen, "R:" ++ n)
+      out = out ++ ["R:" ++ n]
+    }
+  }
+  out
+}
+
+; Precise CIC-level type dependencies (same classification as CIC emission), including self.
+def prv_type_key_prec_deps(env : PrvEnv, key : String) → List[String] {
+  let nm = prv_str_slice(key, 2, String.toBytes(key).length)
+  let tps = prv_type_key_tparams(env, key)
+  var tpm = Map.empty[String, CicValSort]
+  for pi in 0 .. tps.length { tpm = Map.insert(tpm, tps[pi], CicValSort.STParam(tps[pi], 500 + pi)) }
+  var probe = cic_elab_init_ctx([])
+  var self_ref = false
+  for ft in prv_type_key_field_tys(env, key) {
+    if prv_type_head_and_args(ft).1 == nm {
+      self_ref = true
+    } else {
+      let fs = cic_classify_ast_ty_tp(env, tpm, ft, Set.empty[String], "", 20)
+      cic_elab_mark_sort(mut probe, fs)
+    }
+  }
+  var out : List[String] = if self_ref then [key] else []
+  for de in probe.used_enums { out = out ++ ["E:" ++ de] }
+  for dr in probe.used_records { out = out ++ ["R:" ++ dr] }
+  out
+}
+
+def prv_kos_dfs1(adj : Map[String, List[String]], k : String, mut vis : Set[String], mut ord : List[String], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 ∨ (k ∈ vis) { return () }
+  vis = Set.insert(vis, k)
+  match Map.lookup(adj, k) {
+    some(ns) ⇒ { for n in ns { prv_kos_dfs1(adj, n, mut vis, mut ord, fuel - 1) } }
+    none ⇒ ()
+  }
+  ord = ord ++ [k]
+}
+
+def prv_kos_dfs2(radj : Map[String, List[String]], k : String, mut vis : Set[String], mut comp : List[String], fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 ∨ (k ∈ vis) { return () }
+  vis = Set.insert(vis, k)
+  comp = comp ++ [k]
+  match Map.lookup(radj, k) {
+    some(ns) ⇒ { for n in ns { prv_kos_dfs2(radj, n, mut vis, mut comp, fuel - 1) } }
+    none ⇒ ()
+  }
+}
+
+; Kosaraju SCCs (only components with >= 2 members are returned).
+def prv_sccs_nontrivial(keys : List[String], adj : Map[String, List[String]]) → List[List[String]] {
+  let fuel = keys.length + 8
+  var vis = Set.empty[String]
+  var ord : List[String] = []
+  for k in keys { prv_kos_dfs1(adj, k, mut vis, mut ord, fuel) }
+  var radj = Map.empty[String, List[String]]
+  for k in keys {
+    match Map.lookup(adj, k) {
+      some(ns) ⇒ {
+        for n in ns {
+          let prev = match Map.lookup(radj, n) { some(xs) ⇒ xs, none ⇒ [] }
+          radj = Map.insert(radj, n, prev ++ [k])
+        }
+      }
+      none ⇒ ()
+    }
+  }
+  var vis2 = Set.empty[String]
+  var comps : List[List[String]] = []
+  for i in 0 .. ord.length {
+    let k = ord[(ord.length - 1) - i]
+    if ¬(k ∈ vis2) {
+      var comp : List[String] = []
+      prv_kos_dfs2(radj, k, mut vis2, mut comp, fuel)
+      if comp.length ≥ 2 { comps = comps ++ [comp] }
+    }
+  }
+  comps
+}
+
+def prv_nest_topo(adj : Map[String, List[String]], members : Set[String], k : String, mut done : Set[String], mut active : Set[String], mut ord : List[String], mut ok : Bool, fuel : Nat) → Unit
+  decreases fuel
+{
+  if fuel == 0 {
+    ok = false
+    return ()
+  }
+  if k ∈ done { return () }
+  if k ∈ active {
+    ok = false
+    return ()
+  }
+  active = Set.insert(active, k)
+  match Map.lookup(adj, k) {
+    some(ns) ⇒ {
+      for n in ns {
+        if n ≠ k ∧ (n ∈ members) { prv_nest_topo(adj, members, n, mut done, mut active, mut ord, mut ok, fuel - 1) }
+      }
+    }
+    none ⇒ ()
+  }
+  done = Set.insert(done, k)
+  ord = ord ++ [k]
+}
+
+; Pick a root (self-recursive, preferring enums) and a dependency-ordered acyclic satellite list.
+def prv_nest_pick(env : PrvEnv, comp : List[String], adj : Map[String, List[String]]) → Option[(String × List[String])] {
+  for k in comp {
+    if prv_type_key_tparams(env, k).length > 0 { return none }
+  }
+  var root = ""
+  for k in comp {
+    let self_e = match Map.lookup(adj, k) { some(ns) ⇒ k ∈ ns, none ⇒ false }
+    if root == "" ∧ self_e ∧ io_has_prefix(k, "E:") { root = k }
+  }
+  for k in comp {
+    let self_e = match Map.lookup(adj, k) { some(ns) ⇒ k ∈ ns, none ⇒ false }
+    if root == "" ∧ self_e { root = k }
+  }
+  for k in comp {
+    if root == "" ∧ io_has_prefix(k, "E:") { root = k }
+  }
+  if root == "" { root = comp[0] }
+  var sat_set = Set.empty[String]
+  for k in comp {
+    if k ≠ root { sat_set = Set.insert(sat_set, k) }
+  }
+  var done = Set.empty[String]
+  var active = Set.empty[String]
+  var ord : List[String] = []
+  var ok = true
+  for k in comp {
+    if k ≠ root { prv_nest_topo(adj, sat_set, k, mut done, mut active, mut ord, mut ok, comp.length + 4) }
+  }
+  if ¬ok { return none }
+  some((root, ord))
+}
+
+; Compute nest groups (mutually recursive enum/record SCCs through containers) once per env.
+def prv_env_with_nest(env : PrvEnv, tkeys : List[String]) → PrvEnv {
+  var sadj = Map.empty[String, List[String]]
+  for k in tkeys { sadj = Map.insert(sadj, k, prv_type_key_syn_deps(env, k)) }
+  let scomps = prv_sccs_nontrivial(tkeys, sadj)
+  if scomps.length == 0 { return env }
+  var nsat = Map.empty[String, String]
+  var ngrp = Map.empty[String, List[String]]
+  for sc in scomps {
+    var mset = Set.empty[String]
+    for k in sc { mset = Set.insert(mset, k) }
+    var padj = Map.empty[String, List[String]]
+    for k in sc {
+      var ns : List[String] = []
+      for d in prv_type_key_prec_deps(env, k) {
+        if d ∈ mset { ns = ns ++ [d] }
+      }
+      padj = Map.insert(padj, k, ns)
+    }
+    for pc in prv_sccs_nontrivial(sc, padj) {
+      match prv_nest_pick(env, pc, padj) {
+        some((rk, sats)) ⇒ {
+          ngrp = Map.insert(ngrp, rk, sats)
+          for sk in sats { nsat = Map.insert(nsat, sk, rk) }
+        }
+        none ⇒ ()
+      }
+    }
+  }
+  { env with nest_sat := nsat, nest_groups := ngrp }
+}
+
+; Projection type name for record `rn` (satellite records project through `lemmy.nest.rn`).
+def cic_rec_proj_tn(env : PrvEnv, rn : String) → String {
+  if Map.contains(env.nest_sat, "R:" ++ rn) then "lemmy.nest." ++ rn else "lemmy.rec." ++ rn
 }
 
 def prv_is_builtin_host_abi(abi : String) → Bool {
@@ -245,6 +503,7 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
   var struct_tps = Map.empty[String, List[String]]
   var splaces = Set.empty[String]
   var uext = Set.empty[String]
+  var tkeys : List[String] = []
   for d in chk.decls {
     match d {
       AstDecl.DefDecl(is_op, path, _, params, ret_ty, _, _, _, _, body, _) ⇒ {
@@ -263,22 +522,26 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
         thms = Map.insert(thms, path, PrvThmInfo { name := path, params := ps, prop := prop })
       }
       AstDecl.EnumDecl(ename, stp, vs, _) ⇒ {
+        tkeys = tkeys ++ ["E:" ++ ename]
         enums = Map.insert(enums, ename, prv_variants_from_decls(vs))
         let tps = prv_static_type_param_names(stp)
         if tps.length > 0 { enum_tps = Map.insert(enum_tps, ename, tps) }
       }
       AstDecl.TypeDecl(packed, _, tname, stp, fields, _, _) ⇒ {
+        tkeys = tkeys ++ ["R:" ++ tname]
         let fs = fields.map(fun (f : AstFieldDecl) ⇒ (f.name, f.ty))
         structs = Map.insert(structs, tname, PrvStructInfo { name := tname, packed := packed, fields := fs })
         let tps = prv_static_type_param_names(stp)
         if tps.length > 0 { struct_tps = Map.insert(struct_tps, tname, tps) }
       }
       AstDecl.DemandDecl(AstDemandKind.DemandEnum(ename, stp, vs, _, _), _) ⇒ {
+        tkeys = tkeys ++ ["E:" ++ ename]
         enums = Map.insert(enums, ename, prv_variants_from_decls(vs))
         let tps = prv_static_type_param_names(stp)
         if tps.length > 0 { enum_tps = Map.insert(enum_tps, ename, tps) }
       }
       AstDecl.DemandDecl(AstDemandKind.DemandType(packed, tname, stp, fields, _, _, _), _) ⇒ {
+        tkeys = tkeys ++ ["R:" ++ tname]
         let fs = fields.map(fun (f : AstFieldDecl) ⇒ (f.name, f.ty))
         structs = Map.insert(structs, tname, PrvStructInfo { name := tname, packed := packed, fields := fs })
         let tps = prv_static_type_param_names(stp)
@@ -289,6 +552,7 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
           splaces = Set.insert(splaces, pname)
         }
         if lfields.length > 0 {
+          tkeys = tkeys ++ ["R:" ++ pname]
           let fs = lfields.map(fun (f : AstFieldDecl) ⇒ (f.name, f.ty))
           structs = Map.insert(structs, pname, PrvStructInfo { name := pname, packed := false, fields := fs })
         }
@@ -307,7 +571,7 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
       _ ⇒ { }
     }
   }
-  PrvEnv {
+  prv_env_with_nest(PrvEnv {
     defs               := defs,
     thms               := thms,
     fn_ensures         := ens,
@@ -317,8 +581,10 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
     struct_tparams     := struct_tps,
     shared_places      := splaces,
     unverified_externs := uext,
-    ptr_width          := chk.ptr_width
-  }
+    ptr_width          := chk.ptr_width,
+    nest_sat           := Map.empty[String, String],
+    nest_groups        := Map.empty[String, List[String]]
+  }, tkeys)
 }
 
 def prv_deps_add(deps : List[String], nm : String) → List[String] {
@@ -5565,7 +5831,9 @@ def prv_is_objective(r : AstTerm, fuel : Nat) → Bool
     struct_tparams := Map.empty[String, List[String]],
     shared_places := Set.empty[String],
     unverified_externs := Set.empty[String],
-    ptr_width := 64
+    ptr_width := 64,
+    nest_sat := Map.empty[String, String],
+    nest_groups := Map.empty[String, List[String]]
   }
   prv_is_objective_env(empty_env, r, fuel)
 }
@@ -7088,7 +7356,9 @@ def prv_frame_entails(
     struct_tparams := Map.empty[String, List[String]],
     shared_places := Set.empty[String],
     unverified_externs := Set.empty[String],
-    ptr_width := 64
+    ptr_width := 64,
+    nest_sat := Map.empty[String, String],
+    nest_groups := Map.empty[String, List[String]]
   }
   prv_frame_entails_ctx(empty_env, [], [], lhs_atoms, rhs_atoms, allow_leftover_linear)
 }
@@ -7532,7 +7802,9 @@ def prv_stage5_frame(hyps : List[AstTerm], goal : AstTerm, bud : PrvBudget) → 
     struct_tparams := Map.empty[String, List[String]],
     shared_places := Set.empty[String],
     unverified_externs := Set.empty[String],
-    ptr_width := 64
+    ptr_width := 64,
+    nest_sat := Map.empty[String, String],
+    nest_groups := Map.empty[String, List[String]]
   }
   prv_stage5_frame_ctx(empty_env, [], hyps, goal, bud)
 }
@@ -11078,7 +11350,9 @@ def prv_draw_binder_val(ty : AstTerm, r : Nat, sp : Span) → (AstTerm × String
     struct_tparams := Map.empty[String, List[String]],
     shared_places := Set.empty[String],
     unverified_externs := Set.empty[String],
-    ptr_width := 64
+    ptr_width := 64,
+    nest_sat := Map.empty[String, String],
+    nest_groups := Map.empty[String, List[String]]
   }
   prv_draw_binder_val_env(empty_env, ty, r, sp, 4)
 }
@@ -18264,7 +18538,7 @@ def cic_mk_beq_expr(mut st : CicElabState, env : PrvEnv, sort : CicValSort, ea :
               var acc = bt
               for i in 0 .. si.fields.length {
                 let fs = cic_classify_ast_ty_tp(env, tpm, si.fields[i].2, Set.empty[String], "", 16)
-                match cic_mk_beq_expr(mut st, env, fs, CicExpr.Proj("lemmy.rec." ++ rn, i, ea), CicExpr.Proj("lemmy.rec." ++ rn, i, eb), f1) {
+                match cic_mk_beq_expr(mut st, env, fs, CicExpr.Proj(cic_rec_proj_tn(env, rn), i, ea), CicExpr.Proj(cic_rec_proj_tn(env, rn), i, eb), f1) {
                   some(feq) ⇒ { acc = if i == 0 then feq else cic_apps(CicExpr.Const("Bool.and", []), [acc, feq]) }
                   none ⇒ return none
                 }
@@ -19762,7 +20036,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
                     fargs = fargs ++ [cic_coerce_sort(mut st, ev, sv, fs)]
                   }
                   none ⇒ {
-                    fargs = fargs ++ [CicExpr.Proj("lemmy.rec." ++ rname, i, rfv)]
+                    fargs = fargs ++ [CicExpr.Proj(cic_rec_proj_tn(env, rname), i, rfv)]
                   }
                 }
               }
@@ -19843,7 +20117,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
                       let (eb, _) = cic_elab_val(mut st, env, base0, bs0, f1)
                       let fs = cic_classify_ast_ty_tp(env, tpm, si.fields[i].2, Set.empty[String], "", 16)
                       cic_elab_mark_sort(mut st, fs)
-                      return (CicExpr.Proj("lemmy.rec." ++ rname, i, eb), fs)
+                      return (CicExpr.Proj(cic_rec_proj_tn(env, rname), i, eb), fs)
                     }
                   }
                 }
@@ -20985,12 +21259,63 @@ type CicElabTypesOut {
   opaque_ts : List[String]
 }
 
+; Conservative constant-occurrence test (returns true on fuel exhaustion).
+def cic_expr_mentions_const(e : CicExpr, nm : String, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return true }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.Const(cn, _) ⇒ cn == nm
+    CicExpr.App(a, b) ⇒ cic_expr_mentions_const(a, nm, f1) ∨ cic_expr_mentions_const(b, nm, f1)
+    CicExpr.Lam(_, ty, body, _) ⇒ cic_expr_mentions_const(ty, nm, f1) ∨ cic_expr_mentions_const(body, nm, f1)
+    CicExpr.ForallE(_, ty, body, _) ⇒ cic_expr_mentions_const(ty, nm, f1) ∨ cic_expr_mentions_const(body, nm, f1)
+    CicExpr.LetE(_, ty, val, body) ⇒ cic_expr_mentions_const(ty, nm, f1) ∨ cic_expr_mentions_const(val, nm, f1) ∨ cic_expr_mentions_const(body, nm, f1)
+    CicExpr.Proj(tn, _, s) ⇒ tn == nm ∨ cic_expr_mentions_const(s, nm, f1)
+    _ ⇒ false
+  }
+}
+
 def cic_elab_one_ind_decls(
   env     : PrvEnv,
   ind_nm  : String,
   self_nm : String,
   tparams : List[String],
   ctors   : List[(String × List[AstTerm])],
+  mut st  : CicElabState
+) → List[CicConstInfo] {
+  cic_elab_one_ind_decls_sub(env, ind_nm, self_nm, tparams, ctors, [], mut st)
+}
+
+; Replace every `Const(n, _)` with `n` bound in `sub` by its replacement (closed) expression.
+def cic_subst_consts(e : CicExpr, sub : List[(String × CicExpr)], fuel : Nat) → CicExpr
+  decreases fuel
+{
+  if fuel == 0 ∨ sub.length == 0 { return e }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.Const(cn, _) ⇒ {
+      for kv in sub {
+        if kv.1 == cn { return kv.2 }
+      }
+      e
+    }
+    CicExpr.App(a, b) ⇒ CicExpr.App(cic_subst_consts(a, sub, f1), cic_subst_consts(b, sub, f1))
+    CicExpr.Lam(n, ty, body, bi) ⇒ CicExpr.Lam(n, cic_subst_consts(ty, sub, f1), cic_subst_consts(body, sub, f1), bi)
+    CicExpr.ForallE(n, ty, body, bi) ⇒ CicExpr.ForallE(n, cic_subst_consts(ty, sub, f1), cic_subst_consts(body, sub, f1), bi)
+    CicExpr.LetE(n, ty, v, body) ⇒ CicExpr.LetE(n, cic_subst_consts(ty, sub, f1), cic_subst_consts(v, sub, f1), cic_subst_consts(body, sub, f1))
+    CicExpr.Proj(tn, i, x) ⇒ CicExpr.Proj(tn, i, cic_subst_consts(x, sub, f1))
+    _ ⇒ e
+  }
+}
+
+def cic_elab_one_ind_decls_sub(
+  env     : PrvEnv,
+  ind_nm  : String,
+  self_nm : String,
+  tparams : List[String],
+  ctors   : List[(String × List[AstTerm])],
+  sub     : List[(String × CicExpr)],
   mut st  : CicElabState
 ) → List[CicConstInfo] {
   let t0 = cic_type0()
@@ -21018,9 +21343,7 @@ def cic_elab_one_ind_decls(
       if prv_type_head_and_args(ft).1 == self_nm { is_rec = true }
     }
   }
-  var decls : List[CicConstInfo] = [
-    CicConstInfo.Inductive(ind_nm, [], ind_ty_decl, np, 0, ctor_names, is_rec, false)
-  ]
+  var decls : List[CicConstInfo] = []
   var minor_tys : List[CicExpr] = []
   var field_sorts_all : List[List[(CicExpr × Bool)]] = []
   let m_fv = CicExpr.FVar(1)
@@ -21036,8 +21359,11 @@ def cic_elab_one_ind_decls(
       } else {
         let fs = cic_classify_ast_ty_tp(env, tpm, ft, Set.empty[String], "", 20)
         cic_elab_mark_sort(mut st, fs)
-        f_info = f_info ++ [(cic_sort_to_ty(fs), false)]
+        f_info = f_info ++ [(cic_subst_consts(cic_sort_to_ty(fs), sub, 4096), false)]
       }
+    }
+    for fe in f_info {
+      if (¬fe.2) ∧ cic_expr_mentions_const(fe.1, ind_nm, 512) { is_rec = true }
     }
     field_sorts_all = field_sorts_all ++ [f_info]
     var cty = ind_applied
@@ -21067,6 +21393,7 @@ def cic_elab_one_ind_decls(
     }
     minor_tys = minor_tys ++ [min_ty]
   }
+  decls = [CicConstInfo.Inductive(ind_nm, [], ind_ty_decl, np, 0, ctor_names, is_rec, false)] ++ decls
   var rec_ty = cic_forall("x", 50, ind_applied, CicExpr.App(m_fv, CicExpr.FVar(50)))
   for ci in 0 .. minor_tys.length {
     let rci = (minor_tys.length - 1) - ci
@@ -21123,7 +21450,133 @@ type PrvCachedType {
   dep_types : List[String]
 }
 
+def prv_type_key_user_ind(key : String) → String {
+  let nm = prv_str_slice(key, 2, String.toBytes(key).length)
+  if io_has_prefix(key, "E:") then "lemmy.enum." ++ nm else "lemmy.rec." ++ nm
+}
+
+def prv_type_key_ctors(env : PrvEnv, key : String) → List[(String × List[AstTerm])] {
+  let nm = prv_str_slice(key, 2, String.toBytes(key).length)
+  if io_has_prefix(key, "E:") {
+    match Map.lookup(env.enums, nm) {
+      some(vs) ⇒ vs.map(fun (v : PrvVariantInfo) ⇒ (v.name, v.field_tys))
+      none ⇒ []
+    }
+  } else {
+    match Map.lookup(env.structs, nm) {
+      some(si) ⇒ [("mk", si.fields.map(fun (f : (String × AstTerm)) ⇒ f.2))]
+      none ⇒ []
+    }
+  }
+}
+
+; Instantiate the outermost Π binder of `ty` with the closed expression `v`.
+def cic_pi_inst1(ty : CicExpr, v : CicExpr) → CicExpr {
+  match ty {
+    CicExpr.ForallE(_, _, body, _) ⇒ {
+      var bud : Nat = 1048576
+      cic_inst_bvar0_bud(body, v, 0, 4096, mut bud)
+    }
+    _ ⇒ ty
+  }
+}
+
+; Emit a nest group: every satellite S (mutually recursive with the root R only
+; through R) becomes `lemmy.nest.S (α : Type)` with R replaced by α, then R is a
+; (Lean 4 style) nested inductive over `lemmy.nest.S R`, and the user-level names
+; `lemmy.{enum,rec}.S`, its constructors and `.rec` are kernel-checked definitional
+; aliases instantiated at R.
+def cic_elab_nest_group(env : PrvEnv, root_key : String, sats : List[String]) → PrvCachedType {
+  var mst = cic_elab_init_ctx([])
+  let root_nm = prv_str_slice(root_key, 2, String.toBytes(root_key).length)
+  let root_ind = prv_type_key_user_ind(root_key)
+  let root_c = CicExpr.Const(root_ind, [])
+  let alpha_nm = "_nest_" ++ root_nm
+  let alpha_fv = CicExpr.FVar(500)
+  var decls : List[CicConstInfo] = []
+  var sub_sat : List[(String × CicExpr)] = [(root_ind, alpha_fv)]
+  for sk in sats {
+    let s_nm = prv_str_slice(sk, 2, String.toBytes(sk).length)
+    let s_user = prv_type_key_user_ind(sk)
+    let s_nest = "lemmy.nest." ++ s_nm
+    let s_self = (s_user, CicExpr.App(CicExpr.Const(s_nest, []), alpha_fv))
+    let ds = cic_elab_one_ind_decls_sub(env, s_nest, s_nm, [alpha_nm], prv_type_key_ctors(env, sk), sub_sat ++ [s_self], mut mst)
+    decls = decls ++ ds
+    sub_sat = sub_sat ++ [s_self]
+  }
+  var sub_root : List[(String × CicExpr)] = []
+  for sk in sats {
+    let s_nm = prv_str_slice(sk, 2, String.toBytes(sk).length)
+    sub_root = sub_root ++ [(prv_type_key_user_ind(sk), CicExpr.App(CicExpr.Const("lemmy.nest." ++ s_nm, []), root_c))]
+  }
+  decls = decls ++ cic_elab_one_ind_decls_sub(env, root_ind, root_nm, [], prv_type_key_ctors(env, root_key), sub_root, mut mst)
+  var aliases : List[CicConstInfo] = []
+  for sk in sats {
+    let s_nm = prv_str_slice(sk, 2, String.toBytes(sk).length)
+    let s_user = prv_type_key_user_ind(sk)
+    let s_nest = "lemmy.nest." ++ s_nm
+    let s_nest_pfx = s_nest ++ "."
+    let pfx_len = String.toBytes(s_nest_pfx).length
+    aliases = aliases ++ [CicConstInfo.Definition(s_user, [], cic_type0(),
+      CicExpr.App(CicExpr.Const(s_nest, []), root_c), CicReducibility.Regular, 1)]
+    for d in decls {
+      match d {
+        CicConstInfo.Constructor(cn, _, cty, ind, _, _, _) ⇒ {
+          if ind == s_nest ∧ io_has_prefix(cn, s_nest_pfx) {
+            let suffix = prv_str_slice(cn, pfx_len, String.toBytes(cn).length)
+            aliases = aliases ++ [CicConstInfo.Definition(s_user ++ "." ++ suffix, [], cic_pi_inst1(cty, root_c),
+              CicExpr.App(CicExpr.Const(cn, []), root_c), CicReducibility.Regular, 1)]
+          }
+        }
+        CicConstInfo.Recursor(rn, rlp, rty, ind, _, _, _, _, _, _, _) ⇒ {
+          if ind == s_nest ∧ rn == s_nest ++ ".rec" {
+            aliases = aliases ++ [CicConstInfo.Definition(s_user ++ ".rec", rlp, cic_pi_inst1(rty, root_c),
+              CicExpr.App(CicExpr.Const(rn, rlp.map(fun (lp : String) ⇒ CicLevel.Param(lp))), root_c), CicReducibility.Regular, 1)]
+          }
+        }
+        _ ⇒ ()
+      }
+    }
+  }
+  decls = decls ++ aliases
+  var members = Set.insert(Set.empty[String], root_key)
+  for sk in sats { members = Set.insert(members, sk) }
+  var deps : List[String] = []
+  for de in mst.used_enums {
+    let k = "E:" ++ de
+    if ¬(k ∈ members) { deps = deps ++ [k] }
+  }
+  for dr in mst.used_records {
+    let k = "R:" ++ dr
+    if ¬(k ∈ members) { deps = deps ++ [k] }
+  }
+  PrvCachedType {
+    decls     := decls,
+    need_bool := mst.need_bool,
+    need_data := mst.need_data,
+    need_nat  := mst.need_nat,
+    need_int  := mst.need_int,
+    need_list := mst.need_list,
+    need_bv   := mst.need_bv,
+    opaque_ts := mst.opaque_tys,
+    dep_types := deps
+  }
+}
+
 def cic_elab_single_type_key(env : PrvEnv, key : String) → PrvCachedType {
+  match Map.lookup(env.nest_sat, key) {
+    some(rk) ⇒ {
+      return PrvCachedType {
+        decls := [], need_bool := false, need_data := false, need_nat := false, need_int := false,
+        need_list := false, need_bv := false, opaque_ts := [], dep_types := [rk]
+      }
+    }
+    none ⇒ ()
+  }
+  match Map.lookup(env.nest_groups, key) {
+    some(sats) ⇒ return cic_elab_nest_group(env, key, sats)
+    none ⇒ ()
+  }
   var mst = cic_elab_init_ctx([])
   var decls : List[CicConstInfo] = []
   var deps : List[String] = []
@@ -27558,6 +28011,13 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
           if io_has_prefix(tn, "lemmy.rec.") ∧ cnm == tn ++ ".mk" {
             let rn = prv_str_slice(tn, 10, String.toBytes(tn).length)
             let np = match Map.lookup(env.struct_tparams, rn) { some(xs) ⇒ xs.length, none ⇒ 0 }
+            if np + idx < sargs.length {
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(sargs[np + idx], args), f1, mut bud)
+            }
+          }
+          if io_has_prefix(tn, "lemmy.nest.") {
+            let rn = prv_str_slice(tn, 11, String.toBytes(tn).length)
+            let np = if cnm == tn ++ ".mk" then 1 else if cnm == "lemmy.rec." ++ rn ++ ".mk" then 0 else 1000000
             if np + idx < sargs.length {
               return cic_norm_whnf_bud(env, dmap, unf, cic_apps(sargs[np + idx], args), f1, mut bud)
             }
@@ -34506,6 +34966,7 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
   var struct_tps = Map.empty[String, List[String]]
   var splaces = Set.empty[String]
   var uext = Set.empty[String]
+  var tkeys : List[String] = []
   var extra_wanted = Set.empty[String]
   for d in chk.decls {
     match d {
@@ -34531,6 +34992,7 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
       }
       AstDecl.EnumDecl(ename, stp, vs, _) ⇒ {
         if ename ∈ wanted {
+          tkeys = tkeys ++ ["E:" ++ ename]
           enums = Map.insert(enums, ename, prv_variants_from_decls(vs))
           let tps = prv_static_type_param_names(stp)
           if tps.length > 0 { enum_tps = Map.insert(enum_tps, ename, tps) }
@@ -34538,6 +35000,7 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
       }
       AstDecl.TypeDecl(packed, _, tname, stp, fields, _, _) ⇒ {
         if tname ∈ wanted {
+          tkeys = tkeys ++ ["R:" ++ tname]
           let fs = fields.map(fun (f : AstFieldDecl) ⇒ (f.name, f.ty))
           structs = Map.insert(structs, tname, PrvStructInfo { name := tname, packed := packed, fields := fs })
           let tps = prv_static_type_param_names(stp)
@@ -34546,11 +35009,13 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
       }
       AstDecl.DemandDecl(AstDemandKind.DemandEnum(ename, _, vs, _, _), _) ⇒ {
         if ename ∈ wanted {
+          tkeys = tkeys ++ ["E:" ++ ename]
           enums = Map.insert(enums, ename, prv_variants_from_decls(vs))
         }
       }
       AstDecl.DemandDecl(AstDemandKind.DemandType(packed, tname, _, fields, _, _, _), _) ⇒ {
         if tname ∈ wanted {
+          tkeys = tkeys ++ ["R:" ++ tname]
           let fs = fields.map(fun (f : AstFieldDecl) ⇒ (f.name, f.ty))
           structs = Map.insert(structs, tname, PrvStructInfo { name := tname, packed := packed, fields := fs })
         }
@@ -34560,6 +35025,7 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
           splaces = Set.insert(splaces, pname)
         }
         if pname ∈ wanted ∧ lfields.length > 0 {
+          tkeys = tkeys ++ ["R:" ++ pname]
           let fs = lfields.map(fun (f : AstFieldDecl) ⇒ (f.name, f.ty))
           structs = Map.insert(structs, pname, PrvStructInfo { name := pname, packed := false, fields := fs })
         }
@@ -34606,7 +35072,7 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
       return prv_build_env(chk)
     }
   }
-  PrvEnv {
+  prv_env_with_nest(PrvEnv {
     defs               := defs,
     thms               := thms,
     fn_ensures         := ens,
@@ -34616,8 +35082,10 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
     struct_tparams     := struct_tps,
     shared_places      := splaces,
     unverified_externs := uext,
-    ptr_width          := chk.ptr_width
-  }
+    ptr_width          := chk.ptr_width,
+    nest_sat           := Map.empty[String, String],
+    nest_groups        := Map.empty[String, List[String]]
+  }, tkeys)
 }
 
 def prv_build_uext_env(chk : CheckedProgram) → PrvEnv {
@@ -34642,7 +35110,9 @@ def prv_build_uext_env(chk : CheckedProgram) → PrvEnv {
     struct_tparams     := Map.empty[String, List[String]],
     shared_places      := Set.empty[String],
     unverified_externs := uext,
-    ptr_width          := chk.ptr_width
+    ptr_width          := chk.ptr_width,
+    nest_sat           := Map.empty[String, String],
+    nest_groups        := Map.empty[String, List[String]]
   }
 }
 

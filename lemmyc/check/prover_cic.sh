@@ -902,6 +902,111 @@ else
   pass_msg
 fi
 
+# Nested inductives: self-nested enum (Rose), mutual enum/record group through containers (CT/FT),
+# and the shipped `lemmyc/ir.lemmy` CoreType/FieldType/Val/FnDecl/IrModule types.
+cat > "$TMPDIR/n42_nested_rose.lemmy" <<'EOF'
+enum Rose {
+  Leaf(v : Nat)
+  Node(kids : List[Rose])
+}
+def rose_is_leaf(r : Rose) → Bool {
+  match r {
+    Rose.Leaf(_) ⇒ true
+    Rose.Node(_) ⇒ false
+  }
+}
+theorem rose_leaf_t(n : Nat) : rose_is_leaf(Rose.Leaf(n)) == true by { simp [rose_is_leaf] }
+theorem rose_node_f(ks : List[Rose]) : rose_is_leaf(Rose.Node(ks)) == false by { simp [rose_is_leaf] }
+theorem rose_refl(r : Rose) : r == r by { rfl }
+EOF
+cat > "$TMPDIR/n43_nested_group.lemmy" <<'EOF'
+enum CT {
+  I32
+  Fn(params : List[CT])
+  St(fields : List[FT])
+}
+type FT {
+  ty : CT
+  al : Nat
+}
+def ct_is_i32(t : CT) → Bool {
+  match t {
+    CT.I32 ⇒ true
+    _ ⇒ false
+  }
+}
+theorem ct_refl(t : CT) : t == t by { rfl }
+theorem ct_i32() : ct_is_i32(CT.I32) == true by { simp [ct_is_i32] }
+theorem ct_fn(ps : List[CT]) : ct_is_i32(CT.Fn(ps)) == false by { simp [ct_is_i32] }
+theorem ft_ty(t : CT, a : Nat) : (FT { ty := t, al := a }).ty == t by { rfl }
+EOF
+cat > "$TMPDIR/n44_nested_ir.lemmy" <<EOF
+include "$ROOT/lemmyc/ir.lemmy"
+include "$ROOT/lemmyc/opt.lemmy"
+theorem e2e_ct_refl(t : CoreType) : t == t by { rfl }
+theorem e2e_val_refl(v : Val) : v == v by { rfl }
+theorem e2e_is_int_i32(w : Nat) : ir_is_int_scalar(w, CoreType.I32) == true by { simp [ir_is_int_scalar] }
+theorem e2e_struct_not_int(w : Nat, fs : List[FieldType]) : ir_is_int_scalar(w, CoreType.Struct(fs)) == false by { simp [ir_is_int_scalar] }
+theorem e2e_fnptr_bits(w : Nat, c : Bool, ps : List[CoreType], rs : List[CoreType]) : ir_scalar_bit_width(w, CoreType.FnPtr(c, ps, rs)) == some(w) by { simp [ir_scalar_bit_width] }
+theorem e2e_field_ty(t : CoreType, a : Nat) : (FieldType { ty := t, align_override := a }).ty == t by { rfl }
+theorem e2e_fndecl_refl(f : FnDecl) : f == f by { rfl }
+theorem e2e_fndecl_results(f : FnDecl) : f.results == f.results by { rfl }
+theorem e2e_module_refl(m : IrModule) : m == m by { rfl }
+theorem e2e_o0_plan(m : IrModule) : opt_plan_for_level(OptLevel.O0) == OptPlan.Identity by { simp [opt_plan_for_level, opt_schedule_ids] }
+EOF
+for _pair in "n42_nested_rose:3" "n43_nested_group:4" "n44_nested_ir:16"; do
+  _nm="${_pair%%:*}"
+  _cnt="${_pair#*:}"
+  set +e
+  _out="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$TMPDIR/${_nm}.lemmy" 2>&1)"
+  _rc=$?
+  set -e
+  if [ "$_rc" -ne 0 ] || ! printf '%s\n' "$_out" | grep -q "evidence verified: ${_cnt} artifacts ok"; then
+    fail_msg "${_nm} expected ${_cnt} verified artifacts (rc=$_rc): $_out"
+  else
+    pass_msg
+  fi
+done
+expect_reject "n45_nested_nonpos" "--check-demands --verify-evidence" "E_NON_POSITIVE" <<'EOF'
+enum Bad {
+  Leaf
+  Node(kids : List[Bad → Bool])
+}
+theorem bad_refl(r : Bad) : r == r by { rfl }
+EOF
+for _vf in V F; do
+  if [ "$_vf" = "V" ]; then _mode="--check-demands --verify-evidence"; else _mode="--check-demands"; fi
+  expect_reject "n46_nested_false_match_${_vf}" "$_mode" "" <<'EOF'
+enum CT {
+  I32
+  Fn(params : List[CT])
+  St(fields : List[FT])
+}
+type FT {
+  ty : CT
+  al : Nat
+}
+def ct_is_i32(t : CT) → Bool {
+  match t {
+    CT.I32 ⇒ true
+    _ ⇒ false
+  }
+}
+theorem bad(ps : List[CT]) : ct_is_i32(CT.Fn(ps)) == true by { simp [ct_is_i32] }
+EOF
+  expect_reject "n47_nested_false_proj_${_vf}" "$_mode" "" <<'EOF'
+enum CT {
+  I32
+  St(fields : List[FT])
+}
+type FT {
+  ty : CT
+  al : Nat
+}
+theorem bad(t : CT) : (FT { ty := t, al := 1 }).al == 0 by { rfl }
+EOF
+done
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
