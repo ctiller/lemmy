@@ -2460,10 +2460,40 @@ def chk_s3_trap_prog(kind : Nat) → IrModule {
       Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 2147483648))]),
       Instr.Conv("%a32", ConvOp.Trunc, CoreType.I64, Operand.Local("%a"), CoreType.I32),
       Instr.IntBin("%dead", IntBinOp.SDiv, CoreType.I32, Operand.Local("%a32"), Operand.Lit(CoreType.I32, Val.Bits(32, 4294967295)))
-    ] else [
+    ] else if kind == 11 then [
       Instr.Const("%min128", CoreType.I128, Val.Bits(128, 170141183460469231731687303715884105728)),
       Instr.Const("%m1_128", CoreType.I128, Val.Bits(128, 340282366920938463463374607431768211455)),
       Instr.IntBin("%dead", IntBinOp.MulNsw, CoreType.I128, Operand.Local("%min128"), Operand.Local("%m1_128"))
+    ] else if kind == 12 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 9223372036854775808))]),
+      Instr.IntBin("%dead", IntBinOp.SDiv, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 18446744073709551615)))
+    ] else if kind == 13 then [
+      Instr.Call(["%z"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 0))]),
+      Instr.Conv("%z128", ConvOp.ZExt, CoreType.I64, Operand.Local("%z"), CoreType.I128),
+      Instr.IntBin("%dead", IntBinOp.UDiv, CoreType.I128, Operand.Lit(CoreType.I128, Val.Bits(128, 7)), Operand.Local("%z128"))
+    ] else if kind == 14 then [
+      Instr.Const("%min128", CoreType.I128, Val.Bits(128, 170141183460469231731687303715884105728)),
+      Instr.Const("%m1_128", CoreType.I128, Val.Bits(128, 340282366920938463463374607431768211455)),
+      Instr.IntBin("%dead", IntBinOp.SDiv, CoreType.I128, Operand.Local("%min128"), Operand.Local("%m1_128"))
+    ] else if kind == 15 then [
+      Instr.Const("%max128", CoreType.I128, Val.Bits(128, 340282366920938463463374607431768211455)),
+      Instr.IntBin("%dead", IntBinOp.AddNuw, CoreType.I128, Operand.Local("%max128"), Operand.Lit(CoreType.I128, Val.Bits(128, 1)))
+    ] else if kind == 16 then [
+      Instr.Call(["%z"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 0))]),
+      Instr.Conv("%z128", ConvOp.ZExt, CoreType.I64, Operand.Local("%z"), CoreType.I128),
+      Instr.IntBin("%dead", IntBinOp.SubNuw, CoreType.I128, Operand.Local("%z128"), Operand.Lit(CoreType.I128, Val.Bits(128, 1)))
+    ] else if kind == 17 then [
+      Instr.Call(["%s"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 128))]),
+      Instr.Conv("%s128", ConvOp.ZExt, CoreType.I64, Operand.Local("%s"), CoreType.I128),
+      Instr.IntBin("%dead", IntBinOp.Shl, CoreType.I128, Operand.Lit(CoreType.I128, Val.Bits(128, 1)), Operand.Local("%s128"))
+    ] else if kind == 18 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 5))]),
+      Instr.Conv("%a128", ConvOp.ZExt, CoreType.I64, Operand.Local("%a"), CoreType.I128),
+      Instr.IntBin("%dead", IntBinOp.LShrExact, CoreType.I128, Operand.Local("%a128"), Operand.Lit(CoreType.I128, Val.Bits(128, 1)))
+    ] else [
+      Instr.Const("%v0", CoreType.Vec(4, CoreType.I32), Val.Agg([Val.Bits(32, 4294967295), Val.Bits(32, 0), Val.Bits(32, 0), Val.Bits(32, 0)])),
+      Instr.Const("%v1", CoreType.Vec(4, CoreType.I32), Val.Agg([Val.Bits(32, 1), Val.Bits(32, 0), Val.Bits(32, 0), Val.Bits(32, 0)])),
+      Instr.IntBin("%dead", IntBinOp.AddNuw, CoreType.Vec(4, CoreType.I32), Operand.Local("%v0"), Operand.Local("%v1"))
     ]
   let fn_main = FnDecl {
     name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
@@ -2475,6 +2505,18 @@ def chk_s3_trap_prog(kind : Nat) → IrModule {
 
 def chk_emit_x86_s3_trap(kind : Nat) → CompileResult {
   compile_module(chk_s3_trap_prog(kind), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
+}
+def chk_emit_a64_s3_ok_o0() → CompileResult {
+  compile_module(chk_s3_x86_ok_prog(), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true })
+}
+def chk_emit_a64_s3_ok_o1() → CompileResult {
+  compile_module(chk_s3_x86_ok_prog(), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_a64_s3_ok_o2() → CompileResult {
+  compile_module(chk_s3_x86_ok_prog(), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
+}
+def chk_emit_a64_s3_trap(kind : Nat) → CompileResult {
+  compile_module(chk_s3_trap_prog(kind), { chk_mebro_opts(Target.Aarch64) with opt := OptLevel.O2, standalone_exec := true })
 }
 EOF
 
@@ -2546,6 +2588,13 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/a64_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_fl3());
   snprintf(p, sizeof(p), "%s/a64_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_flneg());
   snprintf(p, sizeof(p), "%s/a64_open_mode.o", argv[1]);  write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_mode());
+  snprintf(p, sizeof(p), "%s/a64_s3_ok_o0.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_s3_ok_o0());
+  snprintf(p, sizeof(p), "%s/a64_s3_ok_o1.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_s3_ok_o1());
+  snprintf(p, sizeof(p), "%s/a64_s3_ok_o2.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_s3_ok_o2());
+  for (int tk = 0; tk < 20; tk++) {
+    snprintf(p, sizeof(p), "%s/a64_s3_trap_%d.o", argv[1], tk);
+    write_compile_ok(p, lem_fn_chk_emit_a64_s3_trap(lem_mk_u64((uint64_t)tk)));
+  }
   char d[512];
   snprintf(d, sizeof(d), "%s/cov_x86_ld", argv[1]); snprintf(p, sizeof(p), "%s/x86_cov_ld.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_cov_ld(lem_mk_str(d)));
   snprintf(d, sizeof(d), "%s/cov_x86_cc", argv[1]); snprintf(p, sizeof(p), "%s/x86_cov_cc.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_cov_cc(lem_mk_str(d)));
@@ -2775,7 +2824,12 @@ if [ -n "$A64_OBJDUMP" ]; then
     echo "FAIL: unknown AArch64 instruction in a64_merged.o ($A64_OBJDUMP)" >&2
     exit 1
   fi
-  echo "  AArch64 disassembly clean ($A64_OBJDUMP: plain, --coverage, merged)"
+  "$A64_OBJDUMP" -d -r "$TMPDIR/a64_s3_ok_o2.o" > "$TMPDIR/a64_s3_ok_o2.dis"
+  if grep -Eq '<unknown>|\.word|udf' "$TMPDIR/a64_s3_ok_o2.dis"; then
+    echo "FAIL: unknown AArch64 instruction in a64_s3_ok_o2.o ($A64_OBJDUMP)" >&2
+    exit 1
+  fi
+  echo "  AArch64 disassembly clean ($A64_OBJDUMP: plain, --coverage, merged, s3_ok_o2)"
 fi
 
 cmp "$TMPDIR/a64_ld.o" "$TMPDIR/a64_nocov.o"
@@ -2824,6 +2878,34 @@ if [ -n "$LLD_BIN" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
     fi
   done
   echo "  AArch64 §1.6 extern \"open\" traps under qemu-aarch64 (bad_open_len/bad_open_flags[3,-1]/bad_open_mode): all SIGTRAP(133) before NULL path read"
+  for s3opt in o0 o1 o2; do
+    "$LLD_BIN" -static "$TMPDIR/a64_s3_ok_${s3opt}.o" -o "$TMPDIR/prog_a64_s3_ok_${s3opt}"
+    set +e
+    qemu-aarch64 "$TMPDIR/prog_a64_s3_ok_${s3opt}"
+    RC_A64S3=$?
+    set -e
+    if [ "$RC_A64S3" -ne 42 ]; then
+      echo "FAIL: qemu-aarch64 AArch64 parity regression (prog_a64_s3_ok_${s3opt}) rc=$RC_A64S3 (expected 42)" >&2
+      exit 1
+    fi
+  done
+  for tk in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
+    "$LLD_BIN" -static "$TMPDIR/a64_s3_trap_${tk}.o" -o "$TMPDIR/prog_a64_s3_trap_${tk}"
+    set +e
+    (ulimit -c 0; qemu-aarch64 "$TMPDIR/prog_a64_s3_trap_${tk}") >/dev/null 2>&1
+    RC_A64T=$?
+    set -e
+    if [ "$tk" -eq 1 ]; then
+      WANT_A64T=139
+    else
+      WANT_A64T=133
+    fi
+    if [ "$RC_A64T" -ne "$WANT_A64T" ]; then
+      echo "FAIL: qemu-aarch64 AArch64 trap ($tk) rc=$RC_A64T (expected $WANT_A64T)" >&2
+      exit 1
+    fi
+  done
+  echo "  AArch64 parity regressions under qemu-aarch64 (narrow PtrToInt/IntToPtr, exact i128 UMulOvf/SMulOvf, Become sret, O0/O1/O2, 20 O2 traps): PASS"
   "$LLD_BIN" -static "$TMPDIR/a64_large.o" -o "$TMPDIR/prog_a64_large"
   set +e
   qemu-aarch64 "$TMPDIR/prog_a64_large"
