@@ -1,0 +1,3623 @@
+; ============================================================================
+; Checker Obligation Bridge & `-O0` Frame/Heap/Code Memory-Safety Proof
+; (`lemmyc/proofs/wp_check_bridge.lemmy`)
+;
+; Spec & code references:
+;   - `lemmyc/proofs/wp_cfg_bridge.lemmy` (included directly, bringing in exact
+;     shipped `X86O0*` types, `x86_o0_slot_off`, `cfg_step`, `cfg_wp`,
+;     `cfg_safe_n`, `cfg_reaches`, and `cfg_wp_adequacy_post`)
+;   - `lemmyc/proofs/x86_o0_refinement.lemmy` lines 4643–4765 (`ref_slot_addr`,
+;     `ref_frame_ok`, `ref_data_range`, `ref_ty_width`, `ref_insn_ptr_safe`)
+;   - `lemmyc/ast.lemmy:1303` (`CheckObligationKind`) and `lemmyc/check.lemmy`
+;     lines 6905–6914 (`alloca` `FrameSlot`), 6915–7050 (`ReadableObl` at 6966,
+;     `WritableObl` at 7048), 7501–7565 (`DivZeroObl` at 7514, signed
+;     `OverflowObl` at 7522, `ShiftBoundsObl` at 7551), 7949 (`RequiresObl`),
+;     and 8954 (`EnsuresObl`)
+;   - `lemmyc/proofs/wp_mem_bytes.lemmy` (partial integer arithmetic UB and
+;     exact rational fractional permissions `Frac`)
+;
+; Authored strictly in Bootstrap-Lemmy (zero user `form` declarations).
+; Zero `sorry`, zero axioms; every obligation verified by `lemmyk2`.
+;
+; HONEST SCOPE, TRUST BOUNDARY & CONCURRENCY BOUNDARY
+; ---------------------------------------------------
+; What IS mechanically proved universally (∀) in this file:
+;   1. Gap 5 (`x86_o0_refinement.lemmy` / multi-call `l4_allowed` contract):
+;      - `chk_ref_slot_addr`, `chk_ref_frame_ok`, `chk_ref_data_range`, and
+;        `chk_ref_insn_ptr_safe` match `x86_o0_refinement.lemmy:4643-4765`
+;        verbatim (over `CfgRegs`/`cfg_eval_opnd`/`cfg_ty_width`).
+;      - `chk_l4_allowed(rbp, num_ssa, phi_base, a)` defines the single
+;        allowed-address predicate for an active frame (local alloca band
+;        `[rbp - 8 * phi_base, rbp - 8 * num_ssa)` plus outer/heap band
+;        `[rbp + 16, 2^64 - 1)`), proved strictly disjoint from code
+;        `[0, code_hi)`, caller SSA slots `[rbp - 8 * num_ssa, rbp)`, and
+;        saved-frame `[rbp, rbp + 16)` whenever `chk_ref_frame_ok` holds
+;        (`x86_o0_l4_excludes_code_ssa_saved`).
+;      - Active-frame disjointness (`x86_o0_active_frames_disjoint`): for
+;        `callee_rbp = caller_rbp - caller_fb - 16`, the callee frame
+;        `[callee_rbp - callee_fb, callee_rbp + 16)` is strictly disjoint from
+;        both `[0, code_hi)` and `[caller_rbp - caller_fb, caller_rbp + 16)`.
+;      - Non-straddling range theorem (`x86_o0_endpoints_to_data_range`): since
+;        `[rbp - 8 * num_ssa, rbp + 16)` has width `>= 16` and every `X86O0Ty`
+;        has width `w <= 8`, any `[p, p + w)` whose endpoints lie in
+;        `chk_l4_allowed` satisfies `chk_ref_data_range` without straddling.
+;      - Ownership-to-pointer-safety (`x86_o0_load_safe`, `x86_o0_store_safe`):
+;        `cfg_owned_in(h, chk_l4_allowed(...))` plus a successful `cfg_read_ty`
+;        or `cfg_cw_ty` directly yields `chk_ref_data_range`.
+;      - Full multi-frame stack/heap invariant `chk_mem_inv` (arbitrary call
+;        depth): preserved across all 7 `X86O0Insn` constructors and all 3
+;        `X86O0Term` constructors, including `ICall` (monotone containment of
+;        caller addresses inside callee `chk_l4_allowed`) and `TRet` (callee
+;        `cfg_teardown_allocs` clears all callee allocas from `cfg_owned`,
+;        restoring the caller's exact `chk_l4_allowed`).
+;   2. Checker-obligation bridge (`ChkObl` / `chk_emit_*_obls`):
+;      - Pure first-order obligation emitter `chk_emit_state_obls` over
+;        `X86O0Insn` / `X86O0Term` (`FrameAlloca`, `Readable`, `Writable`,
+;        `CallReq`, `RetEns`, `BranchTgt`, `CondBranch`, plus `DivZero`,
+;        `SDivOverflow`, `ShiftBounds` for partial integer ops).
+;      - `chk_step_sound`: whenever `chk_mem_inv` holds and every obligation
+;        emitted by `chk_emit_state_obls(st)` holds, `st` satisfies
+;        `x86_o0_mem_safe_step` and `cfg_owned_in(_, chk_l4_allowed(...))`, and
+;        `cfg_step` either succeeds with `Ok(st2)` preserving `chk_mem_inv` or
+;        halts with `Halted(v, h)` satisfying `post(v, h)` (never `Stuck`).
+;      - `chk_verified_implies_wp_and_mem_safe` (plus root `demand`): if a
+;        program's emitted obligations hold across an inductive invariant `inv`
+;        (`chk_prog_verified`), then for ALL `n : Nat`, `cfg_wp(n, ...)`,
+;        `cfg_safe_n(n, ...)` (`¬Stuck` at every step `<= n`), partial
+;        correctness (`cfg_reaches → post`), AND `x86_o0_mem_safe(n, ...)` hold.
+;      - `chk_arith_obls_prevent_ub`: `DivZero`, `SDivOverflow`, and
+;        `ShiftBounds` rule out `b == 0`, `(a == smin ∧ b == neg1)`, and
+;        `s >= bw`.
+;   3. Concrete non-vacuous witnesses:
+;      - `witness_x86_o0_frame_disjoint`
+;      - `witness_chk_verified_mem_fn` (`IAlloca` + `IStore` + `ILoad` + `TRet`)
+;      - `witness_chk_verified_call_fn` (2-fn `ICall` `main -> add1` with
+;        callee alloca and live disjoint caller heap byte `256`)
+;      - `witness_chk_verified_loop_fn(init_n)` (2-block backedge countdown
+;        loop, for arbitrary `init_n : Nat`)
+;      - `witness_chk_arith_obls_ok`.
+;
+; Explicitly outside the mechanized boundary of this file:
+;   - `lemmyc/check.lemmy` uses mutable `ChkCtx`, `AstTerm`, `Map`, `String`,
+;     and imperative loops that are not directly liftable to the prover's CIC
+;     kernel today. `chk_emit_insn_obls` / `chk_emit_term_obls` are a pure,
+;     total specification excerpt over the lowered `X86O0*` IR mirroring the
+;     emission sites listed above; proving syntactic refinement from
+;     `lemmyc/check.lemmy` (and `lemmyc/check.lemmy`'s linear resource tracking
+;     plus vector/bulk ops `gather`/`store.mask`/`scatter`/`memcpy`/`memset` at
+;     lines 7086–7186) remains future work once pure emission helpers are
+;     extracted into a CIC-liftable subset.
+;   - `X86O0BinOp` contains only the 6 total modulo-width ops; partial integer
+;     arithmetic (`udiv`/`urem`/`sdiv`/`srem`/`shl`/`lshr`/`ashr`) and `.exact`
+;     overflow checks are bridged at the obligation-predicate level here
+;     (`chk_arith_obls_prevent_ub`) and operationally in `wp_mem_bytes.lemmy`.
+;   - `x86_o0_mem_safe` states the predicate directly over `CfgRegs` /
+;     `cfg_eval_opnd` / `cfg_ty_width` with the exact same arithmetic formula as
+;     `x86_o0_refinement.lemmy`'s `ref_frame_ok` / `ref_data_range` /
+;     `ref_insn_ptr_safe` (linking the two files requires only a trivial
+;     `RefRegs ↔ CfgRegs` carrier transport once `x86_o0_refinement.lemmy` or a
+;     shared header imports both).
+;   - Strictly single-threaded execution: `lemmyi/mem.demand`'s RC11 atomic
+;     memory model (`View`, `Stamp`, `QTs`, `AtomicMsg`, `AtomicCellData`,
+;     `MemEntry.AtomicHead`/`AtomicTail`), release-acquire synchronization,
+;     fences, atomic RMW/CAS, and multi-threaded scheduling are NOT proved here.
+;     Extending to concurrent programs requires an RC11/view-based or Iris-style
+;     concurrent separation logic over `lemmyi/mem.demand`.
+; ============================================================================
+
+include "./wp_cfg_bridge.lemmy"
+
+; ============================================================================
+; 1. Small Logic, Arithmetic & Tag Helpers (O(1) Kernel Elaboration)
+; ============================================================================
+
+def chk_bool_tag(b : Bool) → Nat {
+  match b {
+    true  ⇒ 1
+    false ⇒ 0
+  }
+}
+
+theorem chk_bool_tag_eq(b1 : Bool, b2 : Bool, e : b1 == b2) : chk_bool_tag(b1) == chk_bool_tag(b2) by {
+  rw [e]
+  rfl
+}
+
+theorem chk_false_ne_true(e : false == true) : False by {
+  have t : chk_bool_tag(false) == chk_bool_tag(true) by { exact chk_bool_tag_eq(false, true, e) }
+  have t0 : chk_bool_tag(false) == 0 by { rfl }
+  have t1 : chk_bool_tag(true) == 1 by { rfl }
+  omega
+}
+
+def chk_opt_tag(o : Option[Nat]) → Nat {
+  match o {
+    none    ⇒ 0
+    some(_) ⇒ 1
+  }
+}
+
+theorem chk_opt_tag_eq(o1 : Option[Nat], o2 : Option[Nat], e : o1 == o2) : chk_opt_tag(o1) == chk_opt_tag(o2) by {
+  rw [e]
+  rfl
+}
+
+theorem chk_none_ne_some(v : Nat, e : none == some(v)) : False by {
+  have t : chk_opt_tag(none) == chk_opt_tag(some(v)) by { exact chk_opt_tag_eq(none, some(v), e) }
+  have t0 : chk_opt_tag(none) == 0 by { rfl }
+  have t1 : chk_opt_tag(some(v)) == 1 by { rfl }
+  omega
+}
+
+theorem chk_step_ok_inj(s1 : CfgCfg, s2 : CfgCfg, e : CfgStep.Ok(s1) == CfgStep.Ok(s2)) : s1 == s2 by {
+  have h : cfg_step_ok_val(CfgStep.Ok(s1), s1) == cfg_step_ok_val(CfgStep.Ok(s2), s1) by {
+    rw [e]
+    rfl
+  }
+  exact h
+}
+
+theorem chk_step_ok_ne_halt(s : CfgCfg, v : Option[Nat], h : CfgHeap, e : CfgStep.Ok(s) == CfgStep.Halted(v, h)) : False by {
+  have t : cfg_step_tag(CfgStep.Ok(s)) == cfg_step_tag(CfgStep.Halted(v, h)) by {
+    exact cfg_step_tag_eq(CfgStep.Ok(s), CfgStep.Halted(v, h), e)
+  }
+  have t0 : cfg_step_tag(CfgStep.Ok(s)) == 0 by { rfl }
+  have t1 : cfg_step_tag(CfgStep.Halted(v, h)) == 1 by { rfl }
+  omega
+}
+
+theorem chk_nat_eq_symm(a : Nat, b : Nat, e : a == b) : b == a by {
+  rw [e]
+  rfl
+}
+
+theorem chk_step_eq_symm(a : CfgStep, b : CfgStep, e : a == b) : b == a by {
+  rw [e]
+  rfl
+}
+
+theorem chk_nat_eq_trans(a : Nat, b : Nat, c : Nat, e1 : a == b, e2 : b == c) : a == c by {
+  rw [e1]
+  exact e2
+}
+
+theorem chk_step_eq_trans(a : CfgStep, b : CfgStep, c : CfgStep, e1 : a == b, e2 : b == c) : a == c by {
+  rw [e1]
+  exact e2
+}
+
+theorem chk_cfg_eq_symm(a : CfgCfg, b : CfgCfg, e : a == b) : b == a by {
+  rw [e]
+  rfl
+}
+
+theorem chk_cell_eq_symm(a : CfgCell, b : CfgCell, e : a == b) : b == a by {
+  rw [e]
+  rfl
+}
+
+theorem chk_nat_sub_add_aux(a : Nat, b : Nat, c : Nat, h1 : b ≤ a, h2 : c == a - b) : c + b == a by omega
+
+theorem chk_nat_sub_add(a : Nat, b : Nat, hle : b ≤ a) : (a - b) + b == a by {
+  have hr : a - b == a - b by { rfl }
+  exact chk_nat_sub_add_aux(a, b, a - b, hle, hr)
+}
+
+theorem chk_andb_elim_aux(a : Bool, b : Bool) : cfg_andb(a, b) == true → a == true ∧ b == true by {
+  cases a {
+    false ⇒ {
+      intro h
+      have hf : false == true by { exact h }
+      exact False.elim(chk_false_ne_true(hf))
+    }
+    true ⇒ {
+      intro h
+      have ht : true == true by { rfl }
+      have hb : b == true by { exact h }
+      exact And.intro(ht, hb)
+    }
+  }
+}
+
+theorem chk_andb_elim(a : Bool, b : Bool, h : cfg_andb(a, b) == true) : a == true ∧ b == true by {
+  have f : cfg_andb(a, b) == true → a == true ∧ b == true by { exact chk_andb_elim_aux(a, b) }
+  exact f(h)
+}
+
+theorem chk_nat_zero_or_pos(x : Nat) : x == 0 ∨ 1 ≤ x by {
+  cases x {
+    (0) ⇒ {
+      have r : 0 == 0 by { rfl }
+      exact Or.inl(r)
+    }
+    succ(k) ⇒ {
+      have hk : 0 ≤ k by { exact c_nat_nonneg(k) }
+      have h : 1 ≤ k + 1 by omega
+      exact Or.inr(h)
+    }
+  }
+}
+
+theorem chk_nat_lt_or_ge_aux(a : Nat) : ∀ (b : Nat), a < b ∨ b ≤ a by {
+  induction a {
+    (0) ⇒ {
+      intro b
+      cases b {
+        (0) ⇒ {
+          have h : 0 ≤ 0 by omega
+          exact Or.inr(h)
+        }
+        succ(m) ⇒ {
+          have hm : 0 ≤ m by { exact c_nat_nonneg(m) }
+          have h : 0 < m + 1 by omega
+          exact Or.inl(h)
+        }
+      }
+    }
+    succ(k) ⇒ {
+      intro b
+      have hk : 0 ≤ k by { exact c_nat_nonneg(k) }
+      cases b {
+        (0) ⇒ {
+          have h : 0 ≤ k + 1 by omega
+          exact Or.inr(h)
+        }
+        succ(m) ⇒ {
+          have hm : 0 ≤ m by { exact c_nat_nonneg(m) }
+          have r : k < m ∨ m ≤ k by { exact ih(m) }
+          cases r {
+            Or.inl(hl) ⇒ {
+              have h : k + 1 < m + 1 by omega
+              exact Or.inl(h)
+            }
+            Or.inr(hg) ⇒ {
+              have h : m + 1 ≤ k + 1 by omega
+              exact Or.inr(h)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+theorem chk_nat_lt_or_ge(a : Nat, b : Nat) : a < b ∨ b ≤ a by {
+  have f : ∀ (b : Nat), a < b ∨ b ≤ a by { exact chk_nat_lt_or_ge_aux(a) }
+  exact f(b)
+}
+
+theorem chk_nat_trichotomy3(lo : Nat, hi : Nat, q : Nat) : (q < lo ∨ hi ≤ q) ∨ (lo ≤ q ∧ q < hi) by {
+  have s1 : q < lo ∨ lo ≤ q by { exact chk_nat_lt_or_ge(q, lo) }
+  cases s1 {
+    Or.inl(hl) ⇒ { exact Or.inl(Or.inl(hl)) }
+    Or.inr(hg) ⇒ {
+      have s2 : q < hi ∨ hi ≤ q by { exact chk_nat_lt_or_ge(q, hi) }
+      cases s2 {
+        Or.inl(hl2) ⇒ { exact Or.inr(And.intro(hg, hl2)) }
+        Or.inr(hg2) ⇒ { exact Or.inl(Or.inr(hg2)) }
+      }
+    }
+  }
+}
+
+; ============================================================================
+; 2. Gap 5: Exact `x86_o0_refinement` Frame/Data-Range & `l4_allowed` Contract
+; ============================================================================
+
+def chk_ref_slot_addr(rbp : Nat, s : Nat) → Nat {
+  rbp - x86_o0_slot_off(s)
+}
+
+; Matches `lemmyc/proofs/x86_o0_refinement.lemmy:4647` verbatim
+def chk_ref_frame_ok(code_hi : Nat, rbp : Nat, frame_bytes : Nat, num_ssa : Nat, phi_base : Nat) → Prop {
+  num_ssa ≤ phi_base ∧
+  phi_base * 8 ≤ frame_bytes ∧
+  frame_bytes ≤ 4096 ∧
+  code_hi + frame_bytes ≤ rbp ∧
+  rbp < 18446744073709551616
+}
+
+; Matches `lemmyc/proofs/x86_o0_refinement.lemmy:4665` verbatim
+def chk_ref_data_range(rbp : Nat, num_ssa : Nat, phi_base : Nat, p : Nat, w : Nat) → Prop {
+  (rbp ≤ p + 8 * phi_base ∧ p + w + 8 * num_ssa ≤ rbp) ∨
+  (rbp + 16 ≤ p ∧ p + w < 18446744073709551616)
+}
+
+; Matches `lemmyc/proofs/x86_o0_refinement.lemmy:4757` verbatim (over `CfgRegs`)
+def chk_ref_insn_ptr_safe(slots : CfgRegs, rbp : Nat, num_ssa : Nat, phi_base : Nat, ins : X86O0Insn) → Prop {
+  match ins {
+    X86O0Insn.ILoad(_, ty, ptr_op) ⇒
+      chk_ref_data_range(rbp, num_ssa, phi_base, cfg_eval_opnd(slots, ptr_op), cfg_ty_width(ty))
+    X86O0Insn.IStore(ty, _, ptr_op) ⇒
+      chk_ref_data_range(rbp, num_ssa, phi_base, cfg_eval_opnd(slots, ptr_op), cfg_ty_width(ty))
+    _ ⇒ 0 == 0
+  }
+}
+
+; Single allowed-address predicate `l4_allowed : Nat → Prop` for multi-call link contract:
+; local alloca band `[rbp - 8 * phi_base, rbp - 8 * num_ssa)` plus outer/heap `[rbp + 16, 2^64 - 1)`.
+def chk_l4_allowed(rbp : Nat, num_ssa : Nat, phi_base : Nat, a : Nat) → Prop {
+  (rbp ≤ a + 8 * phi_base ∧ a + 1 + 8 * num_ssa ≤ rbp) ∨
+  (rbp + 16 ≤ a ∧ a + 1 < 18446744073709551616)
+}
+
+def chk_owned_in(h : CfgHeap, l4 : Nat → Prop) → Prop {
+  ∀ (a : Nat), cfg_owned(h, a) → l4(a)
+}
+
+theorem chk_owned_in_app(h : CfgHeap, l4 : Nat → Prop, hin : chk_owned_in(h, l4), a : Nat, ho : cfg_owned(h, a)) : l4(a) by {
+  have f : ∀ (a : Nat), cfg_owned(h, a) → l4(a) by { exact hin }
+  exact f(a, ho)
+}
+theorem chk_owned_in_l4_app(h : CfgHeap, rbp : Nat, ns : Nat, pb : Nat,
+                            hin : chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, ns, pb, x)),
+                            a : Nat, ho : cfg_owned(h, a)) : chk_l4_allowed(rbp, ns, pb, a) by {
+  exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, ns, pb, x), hin, a, ho)
+}
+
+theorem x86_o0_l4_excludes_code_ssa_saved(
+  code_hi : Nat, rbp : Nat, frame_bytes : Nat, num_ssa : Nat, phi_base : Nat, a : Nat,
+  hf : chk_ref_frame_ok(code_hi, rbp, frame_bytes, num_ssa, phi_base),
+  hl : chk_l4_allowed(rbp, num_ssa, phi_base, a)
+) : code_hi ≤ a ∧
+    (rbp ≤ a + 8 * num_ssa → a < rbp → False) ∧
+    (rbp ≤ a → a < rbp + 16 → False) ∧
+    (rbp ≤ a + frame_bytes → a + 8 * phi_base < rbp → False)
+by {
+  cases hf { And.intro(hf1234, _) ⇒ {
+    cases hf1234 { And.intro(hf123, hcr) ⇒ {
+      cases hf123 { And.intro(hf12, _) ⇒ {
+        cases hf12 { And.intro(hnp, hpf) ⇒ {
+          cases hl {
+            Or.inl(p) ⇒ {
+              cases p { And.intro(hlo, hhi) ⇒ {
+                have c1 : code_hi ≤ a by omega
+                have c2 : rbp ≤ a + 8 * num_ssa → a < rbp → False by { intros _ _
+                  omega }
+                have c3 : rbp ≤ a → a < rbp + 16 → False by { intros _ _
+                  omega }
+                have c4 : rbp ≤ a + frame_bytes → a + 8 * phi_base < rbp → False by { intros _ _
+                  omega }
+                exact And.intro(And.intro(And.intro(c1, c2), c3), c4)
+              } }
+            }
+            Or.inr(p) ⇒ {
+              cases p { And.intro(hlo, _) ⇒ {
+                have c1 : code_hi ≤ a by omega
+                have c2 : rbp ≤ a + 8 * num_ssa → a < rbp → False by { intros _ _
+                  omega }
+                have c3 : rbp ≤ a → a < rbp + 16 → False by { intros _ _
+                  omega }
+                have c4 : rbp ≤ a + frame_bytes → a + 8 * phi_base < rbp → False by { intros _ _
+                  omega }
+                exact And.intro(And.intro(And.intro(c1, c2), c3), c4)
+              } }
+            }
+          }
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem x86_o0_alloca_slot_bounds(
+  code_hi : Nat, rbp : Nat, frame_bytes : Nat, num_ssa : Nat, phi_base : Nat, ps : Nat,
+  hf : chk_ref_frame_ok(code_hi, rbp, frame_bytes, num_ssa, phi_base),
+  hlo : num_ssa ≤ ps, hhi : ps < phi_base
+) : x86_o0_slot_off(ps) ≤ rbp ∧
+    code_hi ≤ chk_ref_slot_addr(rbp, ps) ∧
+    chk_ref_slot_addr(rbp, ps) + 8 ≤ rbp ∧
+    rbp ≤ chk_ref_slot_addr(rbp, ps) + 8 * phi_base ∧
+    chk_ref_slot_addr(rbp, ps) + 8 + 8 * num_ssa ≤ rbp
+by {
+  cases hf { And.intro(hf1234, _) ⇒ {
+    cases hf1234 { And.intro(hf123, hcr) ⇒ {
+      cases hf123 { And.intro(hf12, _) ⇒ {
+        cases hf12 { And.intro(_, hpf) ⇒ {
+          have hoff_d : x86_o0_slot_off(ps) == 8 * (ps + 1) by { rfl }
+          have hle : x86_o0_slot_off(ps) ≤ rbp by { rw [hoff_d]
+            omega }
+          have hsub : chk_ref_slot_addr(rbp, ps) + x86_o0_slot_off(ps) == rbp by {
+            exact chk_nat_sub_add(rbp, x86_o0_slot_off(ps), hle)
+          }
+          have c1 : code_hi ≤ chk_ref_slot_addr(rbp, ps) by omega
+          have c2 : chk_ref_slot_addr(rbp, ps) + 8 ≤ rbp by omega
+          have c3 : rbp ≤ chk_ref_slot_addr(rbp, ps) + 8 * phi_base by omega
+          have c4 : chk_ref_slot_addr(rbp, ps) + 8 + 8 * num_ssa ≤ rbp by omega
+          exact And.intro(And.intro(And.intro(And.intro(hle, c1), c2), c3), c4)
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem x86_o0_alloca_in_data_range(
+  code_hi : Nat, rbp : Nat, frame_bytes : Nat, num_ssa : Nat, phi_base : Nat, ps : Nat, w : Nat,
+  hf : chk_ref_frame_ok(code_hi, rbp, frame_bytes, num_ssa, phi_base),
+  hlo : num_ssa ≤ ps, hhi : ps < phi_base, hw : w ≤ 8
+) : chk_ref_data_range(rbp, num_ssa, phi_base, chk_ref_slot_addr(rbp, ps), w) ∧
+    code_hi ≤ chk_ref_slot_addr(rbp, ps)
+by {
+  have hb : x86_o0_slot_off(ps) ≤ rbp ∧
+    code_hi ≤ chk_ref_slot_addr(rbp, ps) ∧
+    chk_ref_slot_addr(rbp, ps) + 8 ≤ rbp ∧
+    rbp ≤ chk_ref_slot_addr(rbp, ps) + 8 * phi_base ∧
+    chk_ref_slot_addr(rbp, ps) + 8 + 8 * num_ssa ≤ rbp by {
+    exact x86_o0_alloca_slot_bounds(code_hi, rbp, frame_bytes, num_ssa, phi_base, ps, hf, hlo, hhi)
+  }
+  cases hb { And.intro(hb1, hc4) ⇒ {
+    cases hb1 { And.intro(hb2, hc3) ⇒ {
+      cases hb2 { And.intro(hb3, _) ⇒ {
+        cases hb3 { And.intro(_, hc1) ⇒ {
+          have hc4w : chk_ref_slot_addr(rbp, ps) + w + 8 * num_ssa ≤ rbp by omega
+          have hdr : chk_ref_data_range(rbp, num_ssa, phi_base, chk_ref_slot_addr(rbp, ps), w) by {
+            unfold [chk_ref_data_range]
+            exact Or.inl(And.intro(hc3, hc4w))
+          }
+          exact And.intro(hdr, hc1)
+        } }
+      } }
+    } }
+  } }
+}
+
+; Callee frame `[callee_rbp - callee_fb, callee_rbp + 16)` is strictly disjoint
+; from code `[0, code_hi)` and caller frame `[caller_rbp - caller_fb, caller_rbp + 16)`.
+theorem x86_o0_active_frames_disjoint(
+  code_hi : Nat, caller_rbp : Nat, caller_fb : Nat, callee_fb : Nat,
+  h1 : caller_fb + 16 ≤ caller_rbp,
+  h2 : code_hi + callee_fb ≤ caller_rbp - caller_fb - 16
+) : code_hi ≤ (caller_rbp - caller_fb - 16) - callee_fb ∧
+    (caller_rbp - caller_fb - 16) + 16 ≤ caller_rbp - caller_fb
+by {
+  have hfb : caller_fb ≤ caller_rbp by omega
+  have s1 : (caller_rbp - caller_fb) + caller_fb == caller_rbp by { exact chk_nat_sub_add(caller_rbp, caller_fb, hfb) }
+  have h16 : 16 ≤ caller_rbp - caller_fb by omega
+  have s2 : (caller_rbp - caller_fb - 16) + 16 == caller_rbp - caller_fb by { exact chk_nat_sub_add(caller_rbp - caller_fb, 16, h16) }
+  have hcf : callee_fb ≤ caller_rbp - caller_fb - 16 by omega
+  have s3 : ((caller_rbp - caller_fb - 16) - callee_fb) + callee_fb == caller_rbp - caller_fb - 16 by {
+    exact chk_nat_sub_add(caller_rbp - caller_fb - 16, callee_fb, hcf)
+  }
+  have c1 : code_hi ≤ (caller_rbp - caller_fb - 16) - callee_fb by omega
+  have c2 : (caller_rbp - caller_fb - 16) + 16 ≤ caller_rbp - caller_fb by omega
+  exact And.intro(c1, c2)
+}
+
+; Non-straddling theorem: the reserved gap `[rbp - 8 * num_ssa, rbp + 16)` has width >= 16,
+; so any `[p, p + d + 1)` with `d < 8` whose endpoints lie in `chk_l4_allowed` satisfies `chk_ref_data_range`.
+theorem x86_o0_endpoints_to_data_range(
+  rbp : Nat, num_ssa : Nat, phi_base : Nat, p : Nat, d : Nat,
+  hd : d < 8,
+  h0 : chk_l4_allowed(rbp, num_ssa, phi_base, p),
+  h1 : chk_l4_allowed(rbp, num_ssa, phi_base, p + d)
+) : chk_ref_data_range(rbp, num_ssa, phi_base, p, d + 1)
+by {
+  have hn : 0 ≤ num_ssa by { exact c_nat_nonneg(num_ssa) }
+  have hp : 0 ≤ phi_base by { exact c_nat_nonneg(phi_base) }
+  have hr : 0 ≤ rbp by { exact c_nat_nonneg(rbp) }
+  have hdn : 0 ≤ d by { exact c_nat_nonneg(d) }
+  have hpn : 0 ≤ p by { exact c_nat_nonneg(p) }
+  have h0u : (rbp ≤ p + 8 * phi_base ∧ p + 1 + 8 * num_ssa ≤ rbp) ∨ (rbp + 16 ≤ p ∧ p + 1 < 18446744073709551616) by { exact h0 }
+  have h1u : (rbp ≤ (p + d) + 8 * phi_base ∧ (p + d) + 1 + 8 * num_ssa ≤ rbp) ∨ (rbp + 16 ≤ p + d ∧ (p + d) + 1 < 18446744073709551616) by { exact h1 }
+  unfold [chk_ref_data_range]
+  cases h0u {
+    Or.inl(a0) ⇒ {
+      cases a0 { And.intro(lo0, hi0) ⇒ {
+        cases h1u {
+          Or.inl(a1) ⇒ {
+            cases a1 { And.intro(_, hi1) ⇒ {
+              have hhi : p + (d + 1) + 8 * num_ssa ≤ rbp by omega
+              exact Or.inl(And.intro(lo0, hhi))
+            } }
+          }
+          Or.inr(a1) ⇒ {
+            cases a1 { And.intro(lo1, _) ⇒ {
+              have hf : False by omega
+              exact False.elim(hf)
+            } }
+          }
+        }
+      } }
+    }
+    Or.inr(a0) ⇒ {
+      cases a0 { And.intro(lo0, _) ⇒ {
+        cases h1u {
+          Or.inl(a1) ⇒ {
+            cases a1 { And.intro(_, hi1) ⇒ {
+              have hf : False by omega
+              exact False.elim(hf)
+            } }
+          }
+          Or.inr(a1) ⇒ {
+            cases a1 { And.intro(_, hi1) ⇒ {
+              have hhi : p + (d + 1) < 18446744073709551616 by omega
+              exact Or.inr(And.intro(lo0, hhi))
+            } }
+          }
+        }
+      } }
+    }
+  }
+}
+
+; ============================================================================
+; 3. Heap Ownership Inversion & Preservation Helpers
+; ============================================================================
+
+theorem chk_owned_of_eq(c1 : CfgCell, c2 : CfgCell, e : c1 == c2, ho : cfg_cell_owned(c1)) : cfg_cell_owned(c2) by {
+  have es : c2 == c1 by { exact chk_cell_eq_symm(c1, c2, e) }
+  rw [es]
+  exact ho
+}
+
+theorem chk_owned_freed_absurd(ho : cfg_cell_owned(CfgCell.Freed)) : False by { exact ho }
+
+theorem chk_cell_read_owned_aux(c : CfgCell) : ∀ (v : Nat), cfg_cell_read(c) == some(v) → cfg_cell_owned(c) by {
+  cases c {
+    CfgCell.Absent ⇒ {
+      intros v e
+      have hn : none == some(v) by { exact e }
+      exact False.elim(chk_none_ne_some(v, hn))
+    }
+    CfgCell.Uninit ⇒ {
+      intros v e
+      have hn : none == some(v) by { exact e }
+      exact False.elim(chk_none_ne_some(v, hn))
+    }
+    CfgCell.Freed ⇒ {
+      intros v e
+      have hn : none == some(v) by { exact e }
+      exact False.elim(chk_none_ne_some(v, hn))
+    }
+    CfgCell.Init(_, _) ⇒ {
+      intros _ _
+      have z : 0 == 0 by { rfl }
+      exact z
+    }
+  }
+}
+
+theorem chk_cell_read_owned(c : CfgCell, v : Nat, e : cfg_cell_read(c) == some(v)) : cfg_cell_owned(c) by {
+  have f : ∀ (v : Nat), cfg_cell_read(c) == some(v) → cfg_cell_owned(c) by { exact chk_cell_read_owned_aux(c) }
+  exact f(v, e)
+}
+
+theorem chk_cell_cw_owned_aux(c : CfgCell) : cfg_cell_can_write(c) == true → cfg_cell_owned(c) by {
+  cases c {
+    CfgCell.Absent ⇒ {
+      intro e
+      have hf : false == true by { exact e }
+      exact False.elim(chk_false_ne_true(hf))
+    }
+    CfgCell.Freed ⇒ {
+      intro e
+      have hf : false == true by { exact e }
+      exact False.elim(chk_false_ne_true(hf))
+    }
+    CfgCell.Uninit ⇒ {
+      intro _
+      have z : 0 == 0 by { rfl }
+      exact z
+    }
+    CfgCell.Init(_, _) ⇒ {
+      intro _
+      have z : 0 == 0 by { rfl }
+      exact z
+    }
+  }
+}
+
+theorem chk_cell_cw_owned(c : CfgCell, e : cfg_cell_can_write(c) == true) : cfg_cell_owned(c) by {
+  have f : cfg_cell_can_write(c) == true → cfg_cell_owned(c) by { exact chk_cell_cw_owned_aux(c) }
+  exact f(e)
+}
+
+theorem chk_comb4_some_ends_aux(o0 : Option[Nat], o1 : Option[Nat], o2 : Option[Nat], o3 : Option[Nat])
+  : ∀ (v : Nat), cfg_comb4(o0, o1, o2, o3) == some(v) → (∃ (b0 : Nat), o0 == some(b0)) ∧ (∃ (b3 : Nat), o3 == some(b3))
+by {
+  cases o0 {
+    none ⇒ {
+      intros v e
+      have hn : none == some(v) by { exact e }
+      exact False.elim(chk_none_ne_some(v, hn))
+    }
+    some(b0) ⇒ {
+      cases o1 {
+        none ⇒ {
+          intros v e
+          have hn : none == some(v) by { exact e }
+          exact False.elim(chk_none_ne_some(v, hn))
+        }
+        some(_) ⇒ {
+          cases o2 {
+            none ⇒ {
+              intros v e
+              have hn : none == some(v) by { exact e }
+              exact False.elim(chk_none_ne_some(v, hn))
+            }
+            some(_) ⇒ {
+              cases o3 {
+                none ⇒ {
+                  intros v e
+                  have hn : none == some(v) by { exact e }
+                  exact False.elim(chk_none_ne_some(v, hn))
+                }
+                some(b3) ⇒ {
+                  intros _ _
+                  have r0 : some(b0) == some(b0) by { rfl }
+                  have r3 : some(b3) == some(b3) by { rfl }
+                  exact And.intro(Exists.intro(b0, r0), Exists.intro(b3, r3))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+theorem chk_comb4_some_ends(o0 : Option[Nat], o1 : Option[Nat], o2 : Option[Nat], o3 : Option[Nat], v : Nat, e : cfg_comb4(o0, o1, o2, o3) == some(v))
+  : (∃ (b0 : Nat), o0 == some(b0)) ∧ (∃ (b3 : Nat), o3 == some(b3)) by {
+  have f : ∀ (v : Nat), cfg_comb4(o0, o1, o2, o3) == some(v) → (∃ (b0 : Nat), o0 == some(b0)) ∧ (∃ (b3 : Nat), o3 == some(b3)) by { exact chk_comb4_some_ends_aux(o0, o1, o2, o3) }
+  exact f(v, e)
+}
+
+theorem chk_comb8_some_both_aux(o0 : Option[Nat], o1 : Option[Nat])
+  : ∀ (v : Nat), cfg_comb8(o0, o1) == some(v) → (∃ (lo : Nat), o0 == some(lo)) ∧ (∃ (hi : Nat), o1 == some(hi))
+by {
+  cases o0 {
+    none ⇒ {
+      intros v e
+      have hn : none == some(v) by { exact e }
+      exact False.elim(chk_none_ne_some(v, hn))
+    }
+    some(lo) ⇒ {
+      cases o1 {
+        none ⇒ {
+          intros v e
+          have hn : none == some(v) by { exact e }
+          exact False.elim(chk_none_ne_some(v, hn))
+        }
+        some(hi) ⇒ {
+          intros _ _
+          have r0 : some(lo) == some(lo) by { rfl }
+          have r1 : some(hi) == some(hi) by { rfl }
+          exact And.intro(Exists.intro(lo, r0), Exists.intro(hi, r1))
+        }
+      }
+    }
+  }
+}
+
+theorem chk_comb8_some_both(o0 : Option[Nat], o1 : Option[Nat], v : Nat, e : cfg_comb8(o0, o1) == some(v))
+  : (∃ (lo : Nat), o0 == some(lo)) ∧ (∃ (hi : Nat), o1 == some(hi)) by {
+  have f : ∀ (v : Nat), cfg_comb8(o0, o1) == some(v) → (∃ (lo : Nat), o0 == some(lo)) ∧ (∃ (hi : Nat), o1 == some(hi)) by { exact chk_comb8_some_both_aux(o0, o1) }
+  exact f(v, e)
+}
+
+def chk_read_t1_cont(o : Option[Nat]) → Option[Nat] {
+  match o {
+    some(b) ⇒ some(b mod 2)
+    none    ⇒ none
+  }
+}
+
+theorem chk_read_t1_cont_some_aux(o : Option[Nat]) : ∀ (v : Nat), chk_read_t1_cont(o) == some(v) → ∃ (b : Nat), o == some(b) by {
+  cases o {
+    none ⇒ {
+      intros v e
+      have hn : none == some(v) by { exact e }
+      exact False.elim(chk_none_ne_some(v, hn))
+    }
+    some(b) ⇒ {
+      intros _ _
+      have rb : some(b) == some(b) by { rfl }
+      exact Exists.intro(b, rb)
+    }
+  }
+}
+
+theorem chk_read_t1_cont_some(o : Option[Nat], v : Nat, e : chk_read_t1_cont(o) == some(v)) : ∃ (b : Nat), o == some(b) by {
+  have f : ∀ (v : Nat), chk_read_t1_cont(o) == some(v) → ∃ (b : Nat), o == some(b) by { exact chk_read_t1_cont_some_aux(o) }
+  exact f(v, e)
+}
+
+theorem chk_read4_owned_ends(h : CfgHeap, a : Nat, v : Nat, hr : cfg_read4(h, a) == some(v))
+  : cfg_owned(h, a) ∧ cfg_owned(h, a + 3)
+by {
+  have hc : cfg_comb4(cfg_read1(h, a), cfg_read1(h, a + 1), cfg_read1(h, a + 2), cfg_read1(h, a + 3)) == some(v) by { exact hr }
+  have he : (∃ (b0 : Nat), cfg_read1(h, a) == some(b0)) ∧ (∃ (b3 : Nat), cfg_read1(h, a + 3) == some(b3)) by {
+    exact chk_comb4_some_ends(cfg_read1(h, a), cfg_read1(h, a + 1), cfg_read1(h, a + 2), cfg_read1(h, a + 3), v, hc)
+  }
+  cases he { And.intro(e0, e3) ⇒ {
+    cases e0 { Exists.intro(b0, r0) ⇒ {
+      cases e3 { Exists.intro(b3, r3) ⇒ {
+        have o0 : cfg_owned(h, a) by { exact chk_cell_read_owned(chget(h, a), b0, r0) }
+        have o3 : cfg_owned(h, a + 3) by { exact chk_cell_read_owned(chget(h, a + 3), b3, r3) }
+        exact And.intro(o0, o3)
+      } }
+    } }
+  } }
+}
+
+theorem chk_read8_owned_ends(h : CfgHeap, a : Nat, v : Nat, hr : cfg_read8(h, a) == some(v))
+  : cfg_owned(h, a) ∧ cfg_owned(h, a + 7)
+by {
+  have hc : cfg_comb8(cfg_read4(h, a), cfg_read4(h, a + 4)) == some(v) by { exact hr }
+  have he : (∃ (lo : Nat), cfg_read4(h, a) == some(lo)) ∧ (∃ (hi : Nat), cfg_read4(h, a + 4) == some(hi)) by {
+    exact chk_comb8_some_both(cfg_read4(h, a), cfg_read4(h, a + 4), v, hc)
+  }
+  cases he { And.intro(el, eh) ⇒ {
+    cases el { Exists.intro(lo, rl) ⇒ {
+      cases eh { Exists.intro(hi, rh) ⇒ {
+        have p0 : cfg_owned(h, a) ∧ cfg_owned(h, a + 3) by { exact chk_read4_owned_ends(h, a, lo, rl) }
+        have p1 : cfg_owned(h, a + 4) ∧ cfg_owned(h, (a + 4) + 3) by { exact chk_read4_owned_ends(h, a + 4, hi, rh) }
+        cases p0 { And.intro(o0, _) ⇒ {
+          cases p1 { And.intro(_, o7) ⇒ {
+            have eq7 : a + 7 == (a + 4) + 3 by omega
+            have o7b : cfg_owned(h, a + 7) by { rw [eq7]
+              exact o7 }
+            exact And.intro(o0, o7b)
+          } }
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem chk_cw4_owned_d(h : CfgHeap, a : Nat, o0 : cfg_owned(h, a), o1 : cfg_owned(h, a + 1), o2 : cfg_owned(h, a + 2), o3 : cfg_owned(h, a + 3), d : Nat)
+  : d < 4 → cfg_owned(h, a + d)
+by {
+  cases d {
+    (0) ⇒ {
+      intro _
+      have e : a + 0 == a by omega
+      rw [e]
+      exact o0
+    }
+    succ(d1) ⇒ {
+      cases d1 {
+        (0) ⇒ {
+          intro _
+          have e : a + (0 + 1) == a + 1 by omega
+          rw [e]
+          exact o1
+        }
+        succ(d2) ⇒ {
+          cases d2 {
+            (0) ⇒ {
+              intro _
+              have e : a + ((0 + 1) + 1) == a + 2 by omega
+              rw [e]
+              exact o2
+            }
+            succ(d3) ⇒ {
+              cases d3 {
+                (0) ⇒ {
+                  intro _
+                  have e : a + (((0 + 1) + 1) + 1) == a + 3 by omega
+                  rw [e]
+                  exact o3
+                }
+                succ(d4) ⇒ {
+                  intro hlt
+                  have hn : 0 ≤ d4 by { exact c_nat_nonneg(d4) }
+                  have hf : False by omega
+                  exact False.elim(hf)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+theorem chk_cw4_owned_all(h : CfgHeap, a : Nat, q : Nat, hcw : cfg_cw4(h, a) == true, hlo : a ≤ q, hhi : q < a + 4)
+  : cfg_owned(h, q)
+by {
+  have hcw0 : cfg_andb(cfg_cw1(h, a), cfg_andb(cfg_cw1(h, a + 1), cfg_andb(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3)))) == true by { exact hcw }
+  have p0 : cfg_cw1(h, a) == true ∧ cfg_andb(cfg_cw1(h, a + 1), cfg_andb(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3))) == true by {
+    exact chk_andb_elim(cfg_cw1(h, a), cfg_andb(cfg_cw1(h, a + 1), cfg_andb(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3))), hcw0)
+  }
+  cases p0 { And.intro(c0, r1) ⇒ {
+    have p1 : cfg_cw1(h, a + 1) == true ∧ cfg_andb(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3)) == true by {
+      exact chk_andb_elim(cfg_cw1(h, a + 1), cfg_andb(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3)), r1)
+    }
+    cases p1 { And.intro(c1, r2) ⇒ {
+      have p2 : cfg_cw1(h, a + 2) == true ∧ cfg_cw1(h, a + 3) == true by {
+        exact chk_andb_elim(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3), r2)
+      }
+      cases p2 { And.intro(c2, c3) ⇒ {
+        have o0 : cfg_owned(h, a) by { exact chk_cell_cw_owned(chget(h, a), c0) }
+        have o1 : cfg_owned(h, a + 1) by { exact chk_cell_cw_owned(chget(h, a + 1), c1) }
+        have o2 : cfg_owned(h, a + 2) by { exact chk_cell_cw_owned(chget(h, a + 2), c2) }
+        have o3 : cfg_owned(h, a + 3) by { exact chk_cell_cw_owned(chget(h, a + 3), c3) }
+        have fdiff : ∀ (q : Nat), a ≤ q → ∃ (d : Nat), q == a + d by { exact c_nat_exists_diff(a) }
+        have ed : ∃ (d : Nat), q == a + d by { exact fdiff(q, hlo) }
+        cases ed { Exists.intro(d, eqd) ⇒ {
+          have hd4 : d < 4 by omega
+          have fd : d < 4 → cfg_owned(h, a + d) by { exact chk_cw4_owned_d(h, a, o0, o1, o2, o3, d) }
+          rw [eqd]
+          exact fd(hd4)
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem chk_cw8_owned_all(h : CfgHeap, a : Nat, q : Nat, hcw : cfg_cw8(h, a) == true, hlo : a ≤ q, hhi : q < a + 8)
+  : cfg_owned(h, q)
+by {
+  have p : cfg_cw4(h, a) == true ∧ cfg_cw4(h, a + 4) == true by {
+    exact chk_andb_elim(cfg_cw4(h, a), cfg_cw4(h, a + 4), hcw)
+  }
+  cases p { And.intro(cl, ch) ⇒ {
+    have sp : q < a + 4 ∨ a + 4 ≤ q by { exact chk_nat_lt_or_ge(q, a + 4) }
+    cases sp {
+      Or.inl(lt4) ⇒ { exact chk_cw4_owned_all(h, a, q, cl, hlo, lt4) }
+      Or.inr(ge4) ⇒ {
+        have lt8 : q < (a + 4) + 4 by omega
+        exact chk_cw4_owned_all(h, a + 4, q, ch, ge4, lt8)
+      }
+    }
+  } }
+}
+
+theorem chk_write1_owned(h : CfgHeap, a : Nat, v : Nat, q : Nat, hcw : cfg_cw1(h, a) == true, ho : cfg_owned(cfg_write1(h, a, v), q))
+  : cfg_owned(h, q)
+by {
+  have sp : (q < a ∨ a + 1 ≤ q) ∨ (a ≤ q ∧ q < a + 1) by { exact chk_nat_trichotomy3(a, a + 1, q) }
+  cases sp {
+    Or.inl(out) ⇒ {
+      cases out {
+        Or.inl(lt) ⇒ {
+          have eq : chget(cfg_write1(h, a, v), q) == chget(h, q) by {
+            exact chget_gt(h, a, q, CfgCell.Init(true, v mod 256), lt)
+          }
+          exact chk_owned_of_eq(chget(cfg_write1(h, a, v), q), chget(h, q), eq, ho)
+        }
+        Or.inr(ge) ⇒ {
+          have gt : a < q by omega
+          have eq : chget(cfg_write1(h, a, v), q) == chget(h, q) by {
+            exact chget_lt(h, a, q, CfgCell.Init(true, v mod 256), gt)
+          }
+          exact chk_owned_of_eq(chget(cfg_write1(h, a, v), q), chget(h, q), eq, ho)
+        }
+      }
+    }
+    Or.inr(inr) ⇒ {
+      cases inr { And.intro(_, _) ⇒ {
+        have eq : q == a by omega
+        rw [eq]
+        exact chk_cell_cw_owned(chget(h, a), hcw)
+      } }
+    }
+  }
+}
+
+theorem chk_write4_owned(h : CfgHeap, a : Nat, v : Nat, q : Nat, hcw : cfg_cw4(h, a) == true, ho : cfg_owned(cfg_write4(h, a, v), q))
+  : cfg_owned(h, q)
+by {
+  have sp : (q < a ∨ a + 4 ≤ q) ∨ (a ≤ q ∧ q < a + 4) by { exact chk_nat_trichotomy3(a, a + 4, q) }
+  cases sp {
+    Or.inl(out) ⇒ {
+      have eq : chget(cfg_write4(h, a, v), q) == chget(h, q) by {
+        exact cfg_write4b_outside(h, a, q, cfg_b0(v), cfg_b1(v), cfg_b2(v), cfg_b3(v), out)
+      }
+      exact chk_owned_of_eq(chget(cfg_write4(h, a, v), q), chget(h, q), eq, ho)
+    }
+    Or.inr(inr) ⇒ {
+      cases inr { And.intro(hlo, hhi) ⇒ { exact chk_cw4_owned_all(h, a, q, hcw, hlo, hhi) } }
+    }
+  }
+}
+
+theorem chk_write8_owned(h : CfgHeap, a : Nat, v : Nat, q : Nat, hcw : cfg_cw8(h, a) == true, ho : cfg_owned(cfg_write8(h, a, v), q))
+  : cfg_owned(h, q)
+by {
+  have sp : (q < a ∨ a + 8 ≤ q) ∨ (a ≤ q ∧ q < a + 8) by { exact chk_nat_trichotomy3(a, a + 8, q) }
+  cases sp {
+    Or.inl(out) ⇒ {
+      have eq : chget(cfg_write8(h, a, v), q) == chget(h, q) by {
+        exact cfg_write8_outside(h, a, q, v, out)
+      }
+      exact chk_owned_of_eq(chget(cfg_write8(h, a, v), q), chget(h, q), eq, ho)
+    }
+    Or.inr(inr) ⇒ {
+      cases inr { And.intro(hlo, hhi) ⇒ { exact chk_cw8_owned_all(h, a, q, hcw, hlo, hhi) } }
+    }
+  }
+}
+
+theorem chk_write_ty_t1_owned(h : CfgHeap, a : Nat, v : Nat, q : Nat,
+                              hcw : cfg_cw_ty(h, X86O0Ty.T1, a) == true,
+                              ho : cfg_owned(cfg_write_ty(h, X86O0Ty.T1, a, v), q))
+  : cfg_owned(h, q) by {
+  have hcw1 : cfg_cw1(h, a) == true by { exact hcw }
+  have sp : (q < a ∨ a + 1 ≤ q) ∨ (a ≤ q ∧ q < a + 1) by { exact chk_nat_trichotomy3(a, a + 1, q) }
+  cases sp {
+    Or.inl(out) ⇒ {
+      cases out {
+        Or.inl(lt) ⇒ {
+          have eq : chget(cfg_write_ty(h, X86O0Ty.T1, a, v), q) == chget(h, q) by {
+            exact chget_gt(h, a, q, CfgCell.Init(true, (v mod 2) mod 256), lt)
+          }
+          exact chk_owned_of_eq(chget(cfg_write_ty(h, X86O0Ty.T1, a, v), q), chget(h, q), eq, ho)
+        }
+        Or.inr(ge) ⇒ {
+          have gt : a < q by omega
+          have eq : chget(cfg_write_ty(h, X86O0Ty.T1, a, v), q) == chget(h, q) by {
+            exact chget_lt(h, a, q, CfgCell.Init(true, (v mod 2) mod 256), gt)
+          }
+          exact chk_owned_of_eq(chget(cfg_write_ty(h, X86O0Ty.T1, a, v), q), chget(h, q), eq, ho)
+        }
+      }
+    }
+    Or.inr(inr) ⇒ {
+      cases inr { And.intro(_, _) ⇒ {
+        have eq : q == a by omega
+        rw [eq]
+        exact chk_cell_cw_owned(chget(h, a), hcw1)
+      } }
+    }
+  }
+}
+
+theorem chk_write_ty_owned_aux(ty : X86O0Ty)
+  : ∀ (h : CfgHeap), ∀ (a : Nat), ∀ (v : Nat), ∀ (q : Nat),
+      cfg_cw_ty(h, ty, a) == true → cfg_owned(cfg_write_ty(h, ty, a, v), q) → cfg_owned(h, q)
+by {
+  cases ty {
+    X86O0Ty.T1 ⇒ {
+      intros h a v q hcw ho
+      exact chk_write_ty_t1_owned(h, a, v, q, hcw, ho)
+    }
+    X86O0Ty.T32 ⇒ {
+      intros h a v q hcw ho
+      have ec : cfg_cw4(h, a) == cfg_cw_ty(h, X86O0Ty.T32, a) by { rfl }
+      have hcw4 : cfg_cw4(h, a) == true by { rw [ec]
+        exact hcw }
+      have ew : cfg_write4(h, a, v) == cfg_write_ty(h, X86O0Ty.T32, a, v) by { rfl }
+      have ho4 : cfg_owned(cfg_write4(h, a, v), q) by { rw [ew]
+        exact ho }
+      exact chk_write4_owned(h, a, v, q, hcw4, ho4)
+    }
+    X86O0Ty.T64 ⇒ {
+      intros h a v q hcw ho
+      have ec : cfg_cw8(h, a) == cfg_cw_ty(h, X86O0Ty.T64, a) by { rfl }
+      have hcw8 : cfg_cw8(h, a) == true by { rw [ec]
+        exact hcw }
+      have ew : cfg_write8(h, a, v) == cfg_write_ty(h, X86O0Ty.T64, a, v) by { rfl }
+      have ho8 : cfg_owned(cfg_write8(h, a, v), q) by { rw [ew]
+        exact ho }
+      exact chk_write8_owned(h, a, v, q, hcw8, ho8)
+    }
+    X86O0Ty.TPtr ⇒ {
+      intros h a v q hcw ho
+      have ec : cfg_cw8(h, a) == cfg_cw_ty(h, X86O0Ty.TPtr, a) by { rfl }
+      have hcw8 : cfg_cw8(h, a) == true by { rw [ec]
+        exact hcw }
+      have ew : cfg_write8(h, a, v) == cfg_write_ty(h, X86O0Ty.TPtr, a, v) by { rfl }
+      have ho8 : cfg_owned(cfg_write8(h, a, v), q) by { rw [ew]
+        exact ho }
+      exact chk_write8_owned(h, a, v, q, hcw8, ho8)
+    }
+  }
+}
+
+theorem chk_write_ty_owned(ty : X86O0Ty, h : CfgHeap, a : Nat, v : Nat, q : Nat,
+                           hcw : cfg_cw_ty(h, ty, a) == true, ho : cfg_owned(cfg_write_ty(h, ty, a, v), q))
+  : cfg_owned(h, q) by {
+  have f : ∀ (h : CfgHeap), ∀ (a : Nat), ∀ (v : Nat), ∀ (q : Nat), cfg_cw_ty(h, ty, a) == true → cfg_owned(cfg_write_ty(h, ty, a, v), q) → cfg_owned(h, q) by { exact chk_write_ty_owned_aux(ty) }
+  exact f(h, a, v, q, hcw, ho)
+}
+
+theorem chk_dr_w_cast(rbp : Nat, ns : Nat, pb : Nat, p : Nat, w1 : Nat, w2 : Nat, e : w1 == w2, h : chk_ref_data_range(rbp, ns, pb, p, w2))
+  : chk_ref_data_range(rbp, ns, pb, p, w1) by {
+  rw [e]
+  exact h
+}
+
+theorem x86_o0_load_safe_aux(ty : X86O0Ty)
+  : ∀ (h : CfgHeap), ∀ (rbp : Nat), ∀ (num_ssa : Nat), ∀ (phi_base : Nat), ∀ (p : Nat), ∀ (v : Nat),
+      chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x)) →
+      cfg_read_ty(h, ty, p) == some(v) →
+      chk_ref_data_range(rbp, num_ssa, phi_base, p, cfg_ty_width(ty))
+by {
+  cases ty {
+    X86O0Ty.T1 ⇒ {
+      intros h rbp num_ssa phi_base p v hin hr
+      have er : chk_read_t1_cont(cfg_read1(h, p)) == cfg_read_ty(h, X86O0Ty.T1, p) by { rfl }
+      have hc : chk_read_t1_cont(cfg_read1(h, p)) == some(v) by { rw [er]
+        exact hr }
+      have eb : ∃ (b : Nat), cfg_read1(h, p) == some(b) by { exact chk_read_t1_cont_some(cfg_read1(h, p), v, hc) }
+      cases eb { Exists.intro(b, rb) ⇒ {
+        have o0 : cfg_owned(h, p) by { exact chk_cell_read_owned(chget(h, p), b, rb) }
+        have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+        have eq0 : p + 0 == p by omega
+        have l1 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 0) by { rw [eq0]
+          exact l0 }
+        have hd : 0 < 8 by omega
+        have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 0 + 1) by {
+          exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 0, hd, l0, l1)
+        }
+        have ew : cfg_ty_width(X86O0Ty.T1) == 0 + 1 by { simp [cfg_ty_width] }
+        exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.T1), 0 + 1, ew, dr)
+      } }
+    }
+    X86O0Ty.T32 ⇒ {
+      intros h rbp num_ssa phi_base p v hin hr
+      have er : cfg_read4(h, p) == cfg_read_ty(h, X86O0Ty.T32, p) by { rfl }
+      have hr4 : cfg_read4(h, p) == some(v) by { rw [er]
+        exact hr }
+      have pe : cfg_owned(h, p) ∧ cfg_owned(h, p + 3) by { exact chk_read4_owned_ends(h, p, v, hr4) }
+      cases pe { And.intro(o0, o3) ⇒ {
+        have hd : 3 < 8 by omega
+        have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+        have l3 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 3) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p + 3, o3) }
+        have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 3 + 1) by {
+          exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 3, hd, l0, l3)
+        }
+        have ew : cfg_ty_width(X86O0Ty.T32) == 3 + 1 by { simp [cfg_ty_width] }
+        exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.T32), 3 + 1, ew, dr)
+      } }
+    }
+    X86O0Ty.T64 ⇒ {
+      intros h rbp num_ssa phi_base p v hin hr
+      have er : cfg_read8(h, p) == cfg_read_ty(h, X86O0Ty.T64, p) by { rfl }
+      have hr8 : cfg_read8(h, p) == some(v) by { rw [er]
+        exact hr }
+      have pe : cfg_owned(h, p) ∧ cfg_owned(h, p + 7) by { exact chk_read8_owned_ends(h, p, v, hr8) }
+      cases pe { And.intro(o0, o7) ⇒ {
+        have hd : 7 < 8 by omega
+        have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+        have l7 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 7) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p + 7, o7) }
+        have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 7 + 1) by {
+          exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 7, hd, l0, l7)
+        }
+        have ew : cfg_ty_width(X86O0Ty.T64) == 7 + 1 by { simp [cfg_ty_width] }
+        exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.T64), 7 + 1, ew, dr)
+      } }
+    }
+    X86O0Ty.TPtr ⇒ {
+      intros h rbp num_ssa phi_base p v hin hr
+      have er : cfg_read8(h, p) == cfg_read_ty(h, X86O0Ty.TPtr, p) by { rfl }
+      have hr8 : cfg_read8(h, p) == some(v) by { rw [er]
+        exact hr }
+      have pe : cfg_owned(h, p) ∧ cfg_owned(h, p + 7) by { exact chk_read8_owned_ends(h, p, v, hr8) }
+      cases pe { And.intro(o0, o7) ⇒ {
+        have hd : 7 < 8 by omega
+        have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+        have l7 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 7) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p + 7, o7) }
+        have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 7 + 1) by {
+          exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 7, hd, l0, l7)
+        }
+        have ew : cfg_ty_width(X86O0Ty.TPtr) == 7 + 1 by { simp [cfg_ty_width] }
+        exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.TPtr), 7 + 1, ew, dr)
+      } }
+    }
+  }
+}
+
+theorem x86_o0_load_safe(ty : X86O0Ty, h : CfgHeap, rbp : Nat, num_ssa : Nat, phi_base : Nat, p : Nat, v : Nat,
+                         hin : chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x)),
+                         hr : cfg_read_ty(h, ty, p) == some(v))
+  : chk_ref_data_range(rbp, num_ssa, phi_base, p, cfg_ty_width(ty)) by {
+  have f : ∀ (h : CfgHeap), ∀ (rbp : Nat), ∀ (num_ssa : Nat), ∀ (phi_base : Nat), ∀ (p : Nat), ∀ (v : Nat), chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x)) → cfg_read_ty(h, ty, p) == some(v) → chk_ref_data_range(rbp, num_ssa, phi_base, p, cfg_ty_width(ty)) by { exact x86_o0_load_safe_aux(ty) }
+  exact f(h, rbp, num_ssa, phi_base, p, v, hin, hr)
+}
+
+theorem x86_o0_store_safe_aux(ty : X86O0Ty)
+  : ∀ (h : CfgHeap), ∀ (rbp : Nat), ∀ (num_ssa : Nat), ∀ (phi_base : Nat), ∀ (p : Nat),
+      chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x)) →
+      cfg_cw_ty(h, ty, p) == true →
+      chk_ref_data_range(rbp, num_ssa, phi_base, p, cfg_ty_width(ty))
+by {
+  cases ty {
+    X86O0Ty.T1 ⇒ {
+      intros h rbp num_ssa phi_base p hin hcw
+      have ec : cfg_cw1(h, p) == cfg_cw_ty(h, X86O0Ty.T1, p) by { rfl }
+      have hcw1 : cfg_cw1(h, p) == true by { rw [ec]
+        exact hcw }
+      have o0 : cfg_owned(h, p) by { exact chk_cell_cw_owned(chget(h, p), hcw1) }
+      have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+      have eq0 : p + 0 == p by omega
+      have l1 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 0) by { rw [eq0]
+        exact l0 }
+      have hd : 0 < 8 by omega
+      have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 0 + 1) by {
+        exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 0, hd, l0, l1)
+      }
+      have ew : cfg_ty_width(X86O0Ty.T1) == 0 + 1 by { simp [cfg_ty_width] }
+      exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.T1), 0 + 1, ew, dr)
+    }
+    X86O0Ty.T32 ⇒ {
+      intros h rbp num_ssa phi_base p hin hcw
+      have ec : cfg_cw4(h, p) == cfg_cw_ty(h, X86O0Ty.T32, p) by { rfl }
+      have hcw4 : cfg_cw4(h, p) == true by { rw [ec]
+        exact hcw }
+      have a0 : p ≤ p by omega
+      have b0 : p < p + 4 by omega
+      have a3 : p ≤ p + 3 by omega
+      have b3 : p + 3 < p + 4 by omega
+      have o0 : cfg_owned(h, p) by { exact chk_cw4_owned_all(h, p, p, hcw4, a0, b0) }
+      have o3 : cfg_owned(h, p + 3) by { exact chk_cw4_owned_all(h, p, p + 3, hcw4, a3, b3) }
+      have hd : 3 < 8 by omega
+      have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+      have l3 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 3) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p + 3, o3) }
+      have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 3 + 1) by {
+        exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 3, hd, l0, l3)
+      }
+      have ew : cfg_ty_width(X86O0Ty.T32) == 3 + 1 by { simp [cfg_ty_width] }
+      exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.T32), 3 + 1, ew, dr)
+    }
+    X86O0Ty.T64 ⇒ {
+      intros h rbp num_ssa phi_base p hin hcw
+      have ec : cfg_cw8(h, p) == cfg_cw_ty(h, X86O0Ty.T64, p) by { rfl }
+      have hcw8 : cfg_cw8(h, p) == true by { rw [ec]
+        exact hcw }
+      have a0 : p ≤ p by omega
+      have b0 : p < p + 8 by omega
+      have a7 : p ≤ p + 7 by omega
+      have b7 : p + 7 < p + 8 by omega
+      have o0 : cfg_owned(h, p) by { exact chk_cw8_owned_all(h, p, p, hcw8, a0, b0) }
+      have o7 : cfg_owned(h, p + 7) by { exact chk_cw8_owned_all(h, p, p + 7, hcw8, a7, b7) }
+      have hd : 7 < 8 by omega
+      have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+      have l7 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 7) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p + 7, o7) }
+      have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 7 + 1) by {
+        exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 7, hd, l0, l7)
+      }
+      have ew : cfg_ty_width(X86O0Ty.T64) == 7 + 1 by { simp [cfg_ty_width] }
+      exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.T64), 7 + 1, ew, dr)
+    }
+    X86O0Ty.TPtr ⇒ {
+      intros h rbp num_ssa phi_base p hin hcw
+      have ec : cfg_cw8(h, p) == cfg_cw_ty(h, X86O0Ty.TPtr, p) by { rfl }
+      have hcw8 : cfg_cw8(h, p) == true by { rw [ec]
+        exact hcw }
+      have a0 : p ≤ p by omega
+      have b0 : p < p + 8 by omega
+      have a7 : p ≤ p + 7 by omega
+      have b7 : p + 7 < p + 8 by omega
+      have o0 : cfg_owned(h, p) by { exact chk_cw8_owned_all(h, p, p, hcw8, a0, b0) }
+      have o7 : cfg_owned(h, p + 7) by { exact chk_cw8_owned_all(h, p, p + 7, hcw8, a7, b7) }
+      have hd : 7 < 8 by omega
+      have l0 : chk_l4_allowed(rbp, num_ssa, phi_base, p) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p, o0) }
+      have l7 : chk_l4_allowed(rbp, num_ssa, phi_base, p + 7) by { exact chk_owned_in_app(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x), hin, p + 7, o7) }
+      have dr : chk_ref_data_range(rbp, num_ssa, phi_base, p, 7 + 1) by {
+        exact x86_o0_endpoints_to_data_range(rbp, num_ssa, phi_base, p, 7, hd, l0, l7)
+      }
+      have ew : cfg_ty_width(X86O0Ty.TPtr) == 7 + 1 by { simp [cfg_ty_width] }
+      exact chk_dr_w_cast(rbp, num_ssa, phi_base, p, cfg_ty_width(X86O0Ty.TPtr), 7 + 1, ew, dr)
+    }
+  }
+}
+
+theorem x86_o0_store_safe(ty : X86O0Ty, h : CfgHeap, rbp : Nat, num_ssa : Nat, phi_base : Nat, p : Nat,
+                          hin : chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x)),
+                          hcw : cfg_cw_ty(h, ty, p) == true)
+  : chk_ref_data_range(rbp, num_ssa, phi_base, p, cfg_ty_width(ty)) by {
+  have f : ∀ (h : CfgHeap), ∀ (rbp : Nat), ∀ (num_ssa : Nat), ∀ (phi_base : Nat), ∀ (p : Nat), chk_owned_in(h, fun (x : Nat) ⇒ chk_l4_allowed(rbp, num_ssa, phi_base, x)) → cfg_cw_ty(h, ty, p) == true → chk_ref_data_range(rbp, num_ssa, phi_base, p, cfg_ty_width(ty)) by { exact x86_o0_store_safe_aux(ty) }
+  exact f(h, rbp, num_ssa, phi_base, p, hin, hcw)
+}
+
+; ============================================================================
+; 4. Multi-Frame Stack / Alloca / Heap Disjointness Invariant (`chk_mem_inv`)
+; ============================================================================
+
+def chk_in_allocs(allocs : List[Nat], q : Nat) → Prop
+  decreases allocs
+{
+  match allocs {
+    []        ⇒ False
+    a :: rest ⇒ (a ≤ q ∧ q < a + 8) ∨ chk_in_allocs(rest, q)
+  }
+}
+
+def chk_allocs_in_band(rbp : Nat, num_ssa : Nat, phi_base : Nat, allocs : List[Nat]) → Prop
+  decreases allocs
+{
+  match allocs {
+    []        ⇒ 0 == 0
+    a :: rest ⇒ (rbp ≤ a + 8 * phi_base ∧ a + 8 + 8 * num_ssa ≤ rbp) ∧ chk_allocs_in_band(rbp, num_ssa, phi_base, rest)
+  }
+}
+
+theorem chk_in_allocs_to_band_aux(allocs : List[Nat])
+  : ∀ (rbp : Nat), ∀ (ns : Nat), ∀ (pb : Nat), ∀ (q : Nat),
+      chk_allocs_in_band(rbp, ns, pb, allocs) →
+      chk_in_allocs(allocs, q) →
+      rbp ≤ q + 8 * pb ∧ q + 1 + 8 * ns ≤ rbp
+by {
+  induction allocs {
+    [] ⇒ {
+      intros _ _ _ _ _ hin
+      exact False.elim(hin)
+    }
+    a :: rest ⇒ {
+      intros rbp ns pb q hb hin
+      have hb0 : (rbp ≤ a + 8 * pb ∧ a + 8 + 8 * ns ≤ rbp) ∧ chk_allocs_in_band(rbp, ns, pb, rest) by { exact hb }
+      have hin0 : (a ≤ q ∧ q < a + 8) ∨ chk_in_allocs(rest, q) by { exact hin }
+      cases hb0 { And.intro(ha, hr) ⇒ {
+        cases ha { And.intro(alo, ahi) ⇒ {
+          cases hin0 {
+            Or.inl(hq) ⇒ {
+              cases hq { And.intro(qlo, qhi) ⇒ {
+                have c1 : rbp ≤ q + 8 * pb by omega
+                have c2 : q + 1 + 8 * ns ≤ rbp by omega
+                exact And.intro(c1, c2)
+              } }
+            }
+            Or.inr(hrest) ⇒ { exact ih(rbp, ns, pb, q, hr, hrest) }
+          }
+        } }
+      } }
+    }
+  }
+}
+
+theorem chk_in_allocs_to_band(allocs : List[Nat], rbp : Nat, ns : Nat, pb : Nat, q : Nat,
+                              hb : chk_allocs_in_band(rbp, ns, pb, allocs), hin : chk_in_allocs(allocs, q))
+  : rbp ≤ q + 8 * pb ∧ q + 1 + 8 * ns ≤ rbp by {
+  have f : ∀ (rbp : Nat), ∀ (ns : Nat), ∀ (pb : Nat), ∀ (q : Nat), chk_allocs_in_band(rbp, ns, pb, allocs) → chk_in_allocs(allocs, q) → rbp ≤ q + 8 * pb ∧ q + 1 + 8 * ns ≤ rbp by { exact chk_in_allocs_to_band_aux(allocs) }
+  exact f(rbp, ns, pb, q, hb, hin)
+}
+
+theorem chk_teardown_clears_owned_aux(allocs : List[Nat])
+  : ∀ (h : CfgHeap), ∀ (q : Nat),
+      cfg_owned(cfg_teardown_allocs(h, allocs), q) →
+      cfg_owned(h, q) ∧ (chk_in_allocs(allocs, q) → False)
+by {
+  induction allocs {
+    [] ⇒ {
+      intros h q ho
+      have hn : False → False by { intro f
+        exact f }
+      exact And.intro(ho, hn)
+    }
+    a :: rest ⇒ {
+      intros h q ho
+      have p : cfg_owned(cfg_free_slot(h, a), q) ∧ (chk_in_allocs(rest, q) → False) by {
+        exact ih(cfg_free_slot(h, a), q, ho)
+      }
+      cases p { And.intro(hof, hnr) ⇒ {
+        have sp : (q < a ∨ a + 8 ≤ q) ∨ (a ≤ q ∧ q < a + 8) by { exact chk_nat_trichotomy3(a, a + 8, q) }
+        cases sp {
+          Or.inl(out) ⇒ {
+            have eq : chget(cfg_free_slot(h, a), q) == chget(h, q) by {
+              exact cfg_fill8_outside(h, a, q, CfgCell.Freed, out)
+            }
+            have oh : cfg_owned(h, q) by { exact chk_owned_of_eq(chget(cfg_free_slot(h, a), q), chget(h, q), eq, hof) }
+            have hn : chk_in_allocs(a :: rest, q) → False by {
+              intro hin
+              have hin0 : (a ≤ q ∧ q < a + 8) ∨ chk_in_allocs(rest, q) by { exact hin }
+              cases hin0 {
+                Or.inl(qr) ⇒ {
+                  cases qr { And.intro(_, _) ⇒ {
+                    cases out {
+                      Or.inl(_) ⇒ { omega }
+                      Or.inr(_) ⇒ { omega }
+                    }
+                  } }
+                }
+                Or.inr(hr) ⇒ { exact hnr(hr) }
+              }
+            }
+            exact And.intro(oh, hn)
+          }
+          Or.inr(qr) ⇒ {
+            cases qr { And.intro(qlo, qhi) ⇒ {
+              have ef : chget(cfg_free_slot(h, a), q) == CfgCell.Freed by {
+                exact cfg_free_slot_freed_at(h, a, q, qlo, qhi)
+              }
+              have bad : cfg_cell_owned(CfgCell.Freed) by {
+                exact chk_owned_of_eq(chget(cfg_free_slot(h, a), q), CfgCell.Freed, ef, hof)
+              }
+              exact False.elim(chk_owned_freed_absurd(bad))
+            } }
+          }
+        }
+      } }
+    }
+  }
+}
+
+theorem chk_teardown_clears_owned(allocs : List[Nat], h : CfgHeap, q : Nat,
+                                  ho : cfg_owned(cfg_teardown_allocs(h, allocs), q))
+  : cfg_owned(h, q) ∧ (chk_in_allocs(allocs, q) → False) by {
+  have f : ∀ (h : CfgHeap), ∀ (q : Nat), cfg_owned(cfg_teardown_allocs(h, allocs), q) → cfg_owned(h, q) ∧ (chk_in_allocs(allocs, q) → False) by { exact chk_teardown_clears_owned_aux(allocs) }
+  exact f(h, q, ho)
+}
+
+def chk_stack_wf(code_hi : Nat, num_ssa_of : X86O0Fn → Nat, cur_rbp : Nat, stk : List[CfgFrame]) → Prop
+  decreases stk
+{
+  match stk {
+    [] ⇒ 0 == 0
+    fr :: rest ⇒
+      chk_ref_frame_ok(code_hi, fr.rbp, fr.fn_val.frame_bytes, num_ssa_of(fr.fn_val), fr.fn_val.phi_base) ∧
+      fr.fn_val.frame_bytes + 16 ≤ fr.rbp ∧
+      cur_rbp + 16 ≤ fr.rbp - fr.fn_val.frame_bytes ∧
+      chk_allocs_in_band(fr.rbp, num_ssa_of(fr.fn_val), fr.fn_val.phi_base, fr.allocs) ∧
+      chk_stack_wf(code_hi, num_ssa_of, fr.rbp, rest)
+  }
+}
+
+def chk_all_stack_allocs(stk : List[CfgFrame], q : Nat) → Prop
+  decreases stk
+{
+  match stk {
+    []         ⇒ False
+    fr :: rest ⇒ chk_in_allocs(fr.allocs, q) ∨ chk_all_stack_allocs(rest, q)
+  }
+}
+
+def chk_stack_top_rbp(cur_rbp : Nat, stk : List[CfgFrame]) → Nat
+  decreases stk
+{
+  match stk {
+    []         ⇒ cur_rbp
+    fr :: rest ⇒ chk_stack_top_rbp(fr.rbp, rest)
+  }
+}
+
+theorem chk_stack_top_rbp_ge_aux(stk : List[CfgFrame])
+  : ∀ (code_hi : Nat), ∀ (num_ssa_of : X86O0Fn → Nat), ∀ (cur_rbp : Nat),
+      chk_stack_wf(code_hi, num_ssa_of, cur_rbp, stk) →
+      cur_rbp ≤ chk_stack_top_rbp(cur_rbp, stk)
+by {
+  induction stk {
+    [] ⇒ { intros _ _ cur_rbp _
+      have e : chk_stack_top_rbp(cur_rbp, []) == cur_rbp by { simp [chk_stack_top_rbp] }
+      rw [e]
+      omega }
+    fr :: rest ⇒ {
+      intros code_hi num_ssa_of cur_rbp hwf
+      have hwf0 : chk_ref_frame_ok(code_hi, fr.rbp, fr.fn_val.frame_bytes, num_ssa_of(fr.fn_val), fr.fn_val.phi_base) ∧ fr.fn_val.frame_bytes + 16 ≤ fr.rbp ∧ cur_rbp + 16 ≤ fr.rbp - fr.fn_val.frame_bytes ∧ chk_allocs_in_band(fr.rbp, num_ssa_of(fr.fn_val), fr.fn_val.phi_base, fr.allocs) ∧ chk_stack_wf(code_hi, num_ssa_of, fr.rbp, rest) by { exact hwf }
+      cases hwf0 { And.intro(w1, wrest) ⇒ {
+        cases w1 { And.intro(w2, _) ⇒ {
+          cases w2 { And.intro(w3, hgap) ⇒ {
+            cases w3 { And.intro(_, hfb16) ⇒ {
+              have hnn_fb : 0 ≤ fr.fn_val.frame_bytes by { exact c_nat_nonneg(fr.fn_val.frame_bytes) }
+              have hfb : fr.fn_val.frame_bytes ≤ fr.rbp by omega
+              have hs : (fr.rbp - fr.fn_val.frame_bytes) + fr.fn_val.frame_bytes == fr.rbp by {
+                exact chk_nat_sub_add(fr.rbp, fr.fn_val.frame_bytes, hfb)
+              }
+              have ht : fr.rbp ≤ chk_stack_top_rbp(fr.rbp, rest) by {
+                exact ih(code_hi, num_ssa_of, fr.rbp, wrest)
+              }
+              have e : chk_stack_top_rbp(cur_rbp, fr :: rest) == chk_stack_top_rbp(fr.rbp, rest) by { simp [chk_stack_top_rbp] }
+              rw [e]
+              omega
+            } }
+          } }
+        } }
+      } }
+    }
+  }
+}
+
+theorem chk_stack_top_rbp_ge(stk : List[CfgFrame], code_hi : Nat, num_ssa_of : X86O0Fn → Nat, cur_rbp : Nat,
+                             hwf : chk_stack_wf(code_hi, num_ssa_of, cur_rbp, stk))
+  : cur_rbp ≤ chk_stack_top_rbp(cur_rbp, stk) by {
+  have f : ∀ (code_hi : Nat), ∀ (num_ssa_of : X86O0Fn → Nat), ∀ (cur_rbp : Nat), chk_stack_wf(code_hi, num_ssa_of, cur_rbp, stk) → cur_rbp ≤ chk_stack_top_rbp(cur_rbp, stk) by { exact chk_stack_top_rbp_ge_aux(stk) }
+  exact f(code_hi, num_ssa_of, cur_rbp, hwf)
+}
+
+theorem chk_stack_allocs_above_aux(stk : List[CfgFrame])
+  : ∀ (code_hi : Nat), ∀ (num_ssa_of : X86O0Fn → Nat), ∀ (cur_rbp : Nat), ∀ (q : Nat),
+      chk_stack_wf(code_hi, num_ssa_of, cur_rbp, stk) →
+      chk_all_stack_allocs(stk, q) →
+      cur_rbp + 16 ≤ q ∧ q + 1 < 18446744073709551616
+by {
+  induction stk {
+    [] ⇒ {
+      intros _ _ _ _ _ hin
+      have hf : False by { exact hin }
+      exact False.elim(hf)
+    }
+    fr :: rest ⇒ {
+      intros code_hi num_ssa_of cur_rbp q hwf hin
+      have hwf0 : chk_ref_frame_ok(code_hi, fr.rbp, fr.fn_val.frame_bytes, num_ssa_of(fr.fn_val), fr.fn_val.phi_base) ∧ fr.fn_val.frame_bytes + 16 ≤ fr.rbp ∧ cur_rbp + 16 ≤ fr.rbp - fr.fn_val.frame_bytes ∧ chk_allocs_in_band(fr.rbp, num_ssa_of(fr.fn_val), fr.fn_val.phi_base, fr.allocs) ∧ chk_stack_wf(code_hi, num_ssa_of, fr.rbp, rest) by { exact hwf }
+      have hin0 : chk_in_allocs(fr.allocs, q) ∨ chk_all_stack_allocs(rest, q) by { exact hin }
+      cases hwf0 { And.intro(w1, wrest) ⇒ {
+        cases w1 { And.intro(w2, hband) ⇒ {
+          cases w2 { And.intro(w3, hgap) ⇒ {
+            cases w3 { And.intro(hfok, hfb16) ⇒ {
+              cases hfok { And.intro(hf1234, hlt64) ⇒ {
+                cases hf1234 { And.intro(hf123, _) ⇒ {
+                  cases hf123 { And.intro(hf12, _) ⇒ {
+                    cases hf12 { And.intro(_, hpf) ⇒ {
+                      have hnn_fb : 0 ≤ fr.fn_val.frame_bytes by { exact c_nat_nonneg(fr.fn_val.frame_bytes) }
+              have hfb : fr.fn_val.frame_bytes ≤ fr.rbp by omega
+                      have hs : (fr.rbp - fr.fn_val.frame_bytes) + fr.fn_val.frame_bytes == fr.rbp by {
+                        exact chk_nat_sub_add(fr.rbp, fr.fn_val.frame_bytes, hfb)
+                      }
+                      cases hin0 {
+                        Or.inl(hfr) ⇒ {
+                          have qb : fr.rbp ≤ q + 8 * fr.fn_val.phi_base ∧ q + 1 + 8 * num_ssa_of(fr.fn_val) ≤ fr.rbp by {
+                            exact chk_in_allocs_to_band(fr.allocs, fr.rbp, num_ssa_of(fr.fn_val), fr.fn_val.phi_base, q, hband, hfr)
+                          }
+                          cases qb { And.intro(_, _) ⇒ {
+                            have hnn : 0 ≤ num_ssa_of(fr.fn_val) by { exact c_nat_nonneg(num_ssa_of(fr.fn_val)) }
+                            have c1 : cur_rbp + 16 ≤ q by omega
+                            have c2 : q + 1 < 18446744073709551616 by omega
+                            exact And.intro(c1, c2)
+                          } }
+                        }
+                        Or.inr(hrest) ⇒ {
+                          have pr : fr.rbp + 16 ≤ q ∧ q + 1 < 18446744073709551616 by {
+                            exact ih(code_hi, num_ssa_of, fr.rbp, q, wrest, hrest)
+                          }
+                          cases pr { And.intro(_, c2) ⇒ {
+                            have c1 : cur_rbp + 16 ≤ q by omega
+                            exact And.intro(c1, c2)
+                          } }
+                        }
+                      }
+                    } }
+                  } }
+                } }
+              } }
+            } }
+          } }
+        } }
+      } }
+    }
+  }
+}
+
+theorem chk_stack_allocs_above(stk : List[CfgFrame], code_hi : Nat, num_ssa_of : X86O0Fn → Nat, cur_rbp : Nat, q : Nat,
+                               hwf : chk_stack_wf(code_hi, num_ssa_of, cur_rbp, stk),
+                               hin : chk_all_stack_allocs(stk, q))
+  : cur_rbp + 16 ≤ q ∧ q + 1 < 18446744073709551616 by {
+  have f : ∀ (code_hi : Nat), ∀ (num_ssa_of : X86O0Fn → Nat), ∀ (cur_rbp : Nat), ∀ (q : Nat), chk_stack_wf(code_hi, num_ssa_of, cur_rbp, stk) → chk_all_stack_allocs(stk, q) → cur_rbp + 16 ≤ q ∧ q + 1 < 18446744073709551616 by { exact chk_stack_allocs_above_aux(stk) }
+  exact f(code_hi, num_ssa_of, cur_rbp, q, hwf, hin)
+}
+
+def chk_owned_covered(allocs : List[Nat], stk : List[CfgFrame], heap_l4 : Nat → Prop, q : Nat) → Prop {
+  chk_in_allocs(allocs, q) ∨ (chk_all_stack_allocs(stk, q) ∨ heap_l4(q))
+}
+
+def chk_heap_l4_above(top_rbp : Nat, heap_l4 : Nat → Prop) → Prop {
+  ∀ (a : Nat), heap_l4(a) → top_rbp + 16 ≤ a ∧ a + 1 < 18446744073709551616
+}
+
+; Core 5-part multi-frame memory-safety invariant (depends only on cur_fn, rbp, allocs, heap, stack)
+def chk_mem_inv_fields(
+  code_hi : Nat, num_ssa_of : X86O0Fn → Nat, heap_l4 : Nat → Prop,
+  cur_fn : X86O0Fn, rbp : Nat, allocs : List[Nat], heap : CfgHeap, stack : List[CfgFrame]
+) → Prop {
+  chk_ref_frame_ok(code_hi, rbp, cur_fn.frame_bytes, num_ssa_of(cur_fn), cur_fn.phi_base) ∧
+  chk_allocs_in_band(rbp, num_ssa_of(cur_fn), cur_fn.phi_base, allocs) ∧
+  chk_stack_wf(code_hi, num_ssa_of, rbp, stack) ∧
+  chk_heap_l4_above(chk_stack_top_rbp(rbp, stack), heap_l4) ∧
+  (∀ (a : Nat), cfg_owned(heap, a) → chk_owned_covered(allocs, stack, heap_l4, a))
+}
+
+def chk_mem_inv(code_hi : Nat, num_ssa_of : X86O0Fn → Nat, heap_l4 : Nat → Prop, st : CfgCfg) → Prop {
+  chk_ref_frame_ok(code_hi, st.rbp, st.cur_fn.frame_bytes, num_ssa_of(st.cur_fn), st.cur_fn.phi_base) ∧
+  chk_allocs_in_band(st.rbp, num_ssa_of(st.cur_fn), st.cur_fn.phi_base, st.allocs) ∧
+  chk_stack_wf(code_hi, num_ssa_of, st.rbp, st.stack) ∧
+  chk_heap_l4_above(chk_stack_top_rbp(st.rbp, st.stack), heap_l4) ∧
+  (∀ (a : Nat), cfg_owned(st.heap, a) → chk_owned_covered(st.allocs, st.stack, heap_l4, a))
+}
+
+theorem chk_mem_inv_of_fields(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg,
+  hf : chk_mem_inv_fields(code_hi, nso, hl4, st.cur_fn, st.rbp, st.allocs, st.heap, st.stack)
+) : chk_mem_inv(code_hi, nso, hl4, st) by { exact hf }
+
+theorem chk_fields_of_mem_inv(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg,
+  hm : chk_mem_inv(code_hi, nso, hl4, st)
+) : chk_mem_inv_fields(code_hi, nso, hl4, st.cur_fn, st.rbp, st.allocs, st.heap, st.stack) by { exact hm }
+
+theorem chk_mem_inv_same(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, s1 : CfgCfg, s2 : CfgCfg,
+  e1 : s2.cur_fn == s1.cur_fn, e2 : s2.rbp == s1.rbp, e3 : s2.allocs == s1.allocs, e4 : s2.heap == s1.heap, e5 : s2.stack == s1.stack,
+  hm : chk_mem_inv(code_hi, nso, hl4, s1)
+) : chk_mem_inv(code_hi, nso, hl4, s2) by {
+  have hf : chk_mem_inv_fields(code_hi, nso, hl4, s1.cur_fn, s1.rbp, s1.allocs, s1.heap, s1.stack) by { exact hm }
+  have hf2 : chk_mem_inv_fields(code_hi, nso, hl4, s2.cur_fn, s2.rbp, s2.allocs, s2.heap, s2.stack) by {
+    rw [e1]
+    rw [e2]
+    rw [e3]
+    rw [e4]
+    rw [e5]
+    exact hf
+  }
+  exact chk_mem_inv_of_fields(code_hi, nso, hl4, s2, hf2)
+}
+
+theorem chk_allocs_in_band_cons_mk(rbp : Nat, ns : Nat, pb : Nat, a : Nat, rest : List[Nat],
+                                   c1 : rbp ≤ a + 8 * pb ∧ a + 8 + 8 * ns ≤ rbp,
+                                   c2 : chk_allocs_in_band(rbp, ns, pb, rest))
+  : chk_allocs_in_band(rbp, ns, pb, a :: rest) by {
+  unfold [chk_allocs_in_band]
+  exact And.intro(c1, c2)
+}
+
+theorem chk_in_allocs_head_mk(a : Nat, rest : List[Nat], q : Nat, h : a ≤ q ∧ q < a + 8)
+  : chk_in_allocs(a :: rest, q) by {
+  unfold [chk_in_allocs]
+  exact Or.inl(h)
+}
+
+theorem chk_in_allocs_tail_mk(a : Nat, rest : List[Nat], q : Nat, h : chk_in_allocs(rest, q))
+  : chk_in_allocs(a :: rest, q) by {
+  unfold [chk_in_allocs]
+  exact Or.inr(h)
+}
+
+theorem chk_all_stack_allocs_head_mk(fr : CfgFrame, rest : List[CfgFrame], q : Nat, h : chk_in_allocs(fr.allocs, q))
+  : chk_all_stack_allocs(fr :: rest, q) by {
+  unfold [chk_all_stack_allocs]
+  exact Or.inl(h)
+}
+
+theorem chk_all_stack_allocs_tail_mk(fr : CfgFrame, rest : List[CfgFrame], q : Nat, h : chk_all_stack_allocs(rest, q))
+  : chk_all_stack_allocs(fr :: rest, q) by {
+  unfold [chk_all_stack_allocs]
+  exact Or.inr(h)
+}
+
+theorem chk_cov_alloca(al : List[Nat], stk : List[CfgFrame], hl4 : Nat → Prop, hp : CfgHeap, addr : Nat,
+                       hcov : ∀ (a : Nat), cfg_owned(hp, a) → chk_owned_covered(al, stk, hl4, a))
+  : ∀ (a : Nat), cfg_owned(cfg_alloca_slot(hp, addr), a) → chk_owned_covered(addr :: al, stk, hl4, a)
+by {
+  intros a hoa
+  have sp : (a < addr ∨ addr + 8 ≤ a) ∨ (addr ≤ a ∧ a < addr + 8) by { exact chk_nat_trichotomy3(addr, addr + 8, a) }
+  unfold [chk_owned_covered]
+  cases sp {
+    Or.inl(out) ⇒ {
+      have eq : chget(cfg_alloca_slot(hp, addr), a) == chget(hp, a) by { exact cfg_fill8_outside(hp, addr, a, CfgCell.Uninit, out) }
+      have oh : cfg_owned(hp, a) by { exact chk_owned_of_eq(chget(cfg_alloca_slot(hp, addr), a), chget(hp, a), eq, hoa) }
+      have cc : chk_owned_covered(al, stk, hl4, a) by { exact hcov(a, oh) }
+      cases cc {
+        Or.inl(hal) ⇒ {
+          have r : chk_in_allocs(addr :: al, a) by { exact chk_in_allocs_tail_mk(addr, al, a, hal) }
+          exact Or.inl(r)
+        }
+        Or.inr(c2) ⇒ { exact Or.inr(c2) }
+      }
+    }
+    Or.inr(inr) ⇒ {
+      have r : chk_in_allocs(addr :: al, a) by { exact chk_in_allocs_head_mk(addr, al, a, inr) }
+      exact Or.inl(r)
+    }
+  }
+}
+
+theorem chk_cov_call(stk : List[CfgFrame], hl4 : Nat → Prop, hp : CfgHeap, fr : CfgFrame,
+                     hcov : ∀ (a : Nat), cfg_owned(hp, a) → chk_owned_covered(fr.allocs, stk, hl4, a))
+  : ∀ (a : Nat), cfg_owned(hp, a) → chk_owned_covered([], fr :: stk, hl4, a)
+by {
+  intros a hoa
+  have cc : chk_owned_covered(fr.allocs, stk, hl4, a) by { exact hcov(a, hoa) }
+  unfold [chk_owned_covered]
+  cases cc {
+    Or.inl(hal) ⇒ {
+      have r : chk_all_stack_allocs(fr :: stk, a) by { exact chk_all_stack_allocs_head_mk(fr, stk, a, hal) }
+      exact Or.inr(Or.inl(r))
+    }
+    Or.inr(c2) ⇒ {
+      cases c2 {
+        Or.inl(hst) ⇒ {
+          have r : chk_all_stack_allocs(fr :: stk, a) by { exact chk_all_stack_allocs_tail_mk(fr, stk, a, hst) }
+          exact Or.inr(Or.inl(r))
+        }
+        Or.inr(hhp) ⇒ { exact Or.inr(Or.inr(hhp)) }
+      }
+    }
+  }
+}
+
+theorem chk_cov_ret(al : List[Nat], fr : CfgFrame, rest : List[CfgFrame], hl4 : Nat → Prop, hp : CfgHeap,
+                    hcov : ∀ (a : Nat), cfg_owned(hp, a) → chk_owned_covered(al, fr :: rest, hl4, a))
+  : ∀ (a : Nat), cfg_owned(cfg_teardown_allocs(hp, al), a) → chk_owned_covered(fr.allocs, rest, hl4, a)
+by {
+  intros a hoa
+  have cl : cfg_owned(hp, a) ∧ (chk_in_allocs(al, a) → False) by { exact chk_teardown_clears_owned(al, hp, a, hoa) }
+  cases cl { And.intro(oh, hnal) ⇒ {
+    have cc : chk_owned_covered(al, fr :: rest, hl4, a) by { exact hcov(a, oh) }
+    cases cc {
+      Or.inl(hal) ⇒ {
+        have hf : False by { exact hnal(hal) }
+        exact False.elim(hf)
+      }
+      Or.inr(c2) ⇒ {
+        unfold [chk_owned_covered]
+        cases c2 {
+          Or.inl(hst) ⇒ {
+            have hst0 : chk_in_allocs(fr.allocs, a) ∨ chk_all_stack_allocs(rest, a) by { exact hst }
+            cases hst0 {
+              Or.inl(hfa) ⇒ { exact Or.inl(hfa) }
+              Or.inr(hrs) ⇒ { exact Or.inr(Or.inl(hrs)) }
+            }
+          }
+          Or.inr(hhp) ⇒ { exact Or.inr(Or.inr(hhp)) }
+        }
+      }
+    }
+  } }
+}
+
+theorem chk_stack_wf_cons_mk(
+  code_hi : Nat, nso : X86O0Fn → Nat, cur_rbp : Nat, fr : CfgFrame, rest : List[CfgFrame],
+  c1 : chk_ref_frame_ok(code_hi, fr.rbp, fr.fn_val.frame_bytes, nso(fr.fn_val), fr.fn_val.phi_base),
+  c2 : fr.fn_val.frame_bytes + 16 ≤ fr.rbp,
+  c3 : cur_rbp + 16 ≤ fr.rbp - fr.fn_val.frame_bytes,
+  c4 : chk_allocs_in_band(fr.rbp, nso(fr.fn_val), fr.fn_val.phi_base, fr.allocs),
+  c5 : chk_stack_wf(code_hi, nso, fr.rbp, rest)
+) : chk_stack_wf(code_hi, nso, cur_rbp, fr :: rest) by {
+  unfold [chk_stack_wf]
+  exact And.intro(And.intro(And.intro(And.intro(c1, c2), c3), c4), c5)
+}
+
+theorem chk_mem_inv_fields_mk(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop,
+  cf : X86O0Fn, rbp : Nat, al : List[Nat], hp : CfgHeap, stk : List[CfgFrame],
+  c1 : chk_ref_frame_ok(code_hi, rbp, cf.frame_bytes, nso(cf), cf.phi_base),
+  c2 : chk_allocs_in_band(rbp, nso(cf), cf.phi_base, al),
+  c3 : chk_stack_wf(code_hi, nso, rbp, stk),
+  c4 : chk_heap_l4_above(chk_stack_top_rbp(rbp, stk), hl4),
+  c5 : ∀ (a : Nat), cfg_owned(hp, a) → chk_owned_covered(al, stk, hl4, a)
+) : chk_mem_inv_fields(code_hi, nso, hl4, cf, rbp, al, hp, stk) by {
+  unfold [chk_mem_inv_fields]
+  exact And.intro(And.intro(And.intro(And.intro(c1, c2), c3), c4), c5)
+}
+
+theorem chk_mem_inv_call_push(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop,
+  st : CfgCfg, cf : X86O0Fn, dst : Option[Nat], rest : List[X86O0Insn],
+  hrbp1 : st.cur_fn.frame_bytes + 16 ≤ st.rbp,
+  hgap : (st.rbp - st.cur_fn.frame_bytes - 16) + 16 ≤ st.rbp - st.cur_fn.frame_bytes,
+  hcfok : chk_ref_frame_ok(code_hi, st.rbp - st.cur_fn.frame_bytes - 16, cf.frame_bytes, nso(cf), cf.phi_base),
+  hm : chk_mem_inv(code_hi, nso, hl4, st)
+) : chk_mem_inv_fields(code_hi, nso, hl4, cf, st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap,
+      CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack)
+by {
+  have aux : ∀ (fr : CfgFrame), fr.fn_val == st.cur_fn → fr.rbp == st.rbp → fr.allocs == st.allocs →
+    chk_mem_inv_fields(code_hi, nso, hl4, cf, st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap, fr :: st.stack) by {
+    intros fr efn erbp eal
+    cases hm { And.intro(m1, hcov) ⇒ {
+      cases m1 { And.intro(m2, hhl4) ⇒ {
+        cases m2 { And.intro(m3, hswf) ⇒ {
+          cases m3 { And.intro(hfok, hband) ⇒ {
+            have hbnil : chk_allocs_in_band(st.rbp - st.cur_fn.frame_bytes - 16, nso(cf), cf.phi_base, []) by { simp [chk_allocs_in_band] }
+            have c1 : chk_ref_frame_ok(code_hi, fr.rbp, fr.fn_val.frame_bytes, nso(fr.fn_val), fr.fn_val.phi_base) by { rw [efn]
+              rw [erbp]
+              exact hfok }
+            have c2 : fr.fn_val.frame_bytes + 16 ≤ fr.rbp by { rw [efn]
+              rw [erbp]
+              exact hrbp1 }
+            have c3 : (st.rbp - st.cur_fn.frame_bytes - 16) + 16 ≤ fr.rbp - fr.fn_val.frame_bytes by { rw [efn]
+              rw [erbp]
+              exact hgap }
+            have c4 : chk_allocs_in_band(fr.rbp, nso(fr.fn_val), fr.fn_val.phi_base, fr.allocs) by { rw [efn]
+              rw [erbp]
+              rw [eal]
+              exact hband }
+            have c5 : chk_stack_wf(code_hi, nso, fr.rbp, st.stack) by { rw [erbp]
+              exact hswf }
+            have hswf2 : chk_stack_wf(code_hi, nso, st.rbp - st.cur_fn.frame_bytes - 16, fr :: st.stack) by {
+              exact chk_stack_wf_cons_mk(code_hi, nso, st.rbp - st.cur_fn.frame_bytes - 16, fr, st.stack, c1, c2, c3, c4, c5)
+            }
+            have etop : chk_stack_top_rbp(st.rbp - st.cur_fn.frame_bytes - 16, fr :: st.stack) == chk_stack_top_rbp(fr.rbp, st.stack) by { simp [chk_stack_top_rbp] }
+            have hhl4c : chk_heap_l4_above(chk_stack_top_rbp(st.rbp - st.cur_fn.frame_bytes - 16, fr :: st.stack), hl4) by {
+              rw [etop]
+              rw [erbp]
+              exact hhl4
+            }
+            have hcov_f : ∀ (a : Nat), cfg_owned(st.heap, a) → chk_owned_covered(fr.allocs, st.stack, hl4, a) by {
+              intro a
+              rw [eal]
+              exact hcov(a)
+            }
+            have hcov2 : ∀ (a : Nat), cfg_owned(st.heap, a) → chk_owned_covered([], fr :: st.stack, hl4, a) by {
+              exact chk_cov_call(st.stack, hl4, st.heap, fr, hcov_f)
+            }
+            exact chk_mem_inv_fields_mk(code_hi, nso, hl4, cf, st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap, fr :: st.stack, hcfok, hbnil, hswf2, hhl4c, hcov2)
+          } }
+        } }
+      } }
+    } }
+  }
+  have r1 : (CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term }).fn_val == st.cur_fn by { rfl }
+  have r2 : (CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term }).rbp == st.rbp by { rfl }
+  have r3 : (CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term }).allocs == st.allocs by { rfl }
+  exact aux(CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term }, r1, r2, r3)
+}
+
+theorem chk_mem_inv_mk(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg,
+  c1 : chk_ref_frame_ok(code_hi, st.rbp, st.cur_fn.frame_bytes, nso(st.cur_fn), st.cur_fn.phi_base),
+  c2 : chk_allocs_in_band(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, st.allocs),
+  c3 : chk_stack_wf(code_hi, nso, st.rbp, st.stack),
+  c4 : chk_heap_l4_above(chk_stack_top_rbp(st.rbp, st.stack), hl4),
+  c5 : ∀ (a : Nat), cfg_owned(st.heap, a) → chk_owned_covered(st.allocs, st.stack, hl4, a)
+) : chk_mem_inv(code_hi, nso, hl4, st) by {
+  unfold [chk_mem_inv]
+  exact And.intro(And.intro(And.intro(And.intro(c1, c2), c3), c4), c5)
+}
+
+theorem chk_ref_frame_ok_mk(code_hi : Nat, rbp : Nat, fb : Nat, ns : Nat, pb : Nat,
+                            c1 : ns ≤ pb, c2 : pb * 8 ≤ fb, c3 : fb ≤ 4096, c4 : code_hi + fb ≤ rbp, c5 : rbp < 18446744073709551616)
+  : chk_ref_frame_ok(code_hi, rbp, fb, ns, pb) by {
+  unfold [chk_ref_frame_ok]
+  exact And.intro(And.intro(And.intro(And.intro(c1, c2), c3), c4), c5)
+}
+
+; Every owned byte in a `chk_mem_inv` state lies in the active frame's `chk_l4_allowed`
+theorem chk_mem_inv_implies_l4(
+  code_hi : Nat, num_ssa_of : X86O0Fn → Nat, heap_l4 : Nat → Prop, st : CfgCfg,
+  hm : chk_mem_inv(code_hi, num_ssa_of, heap_l4, st)
+) : chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, num_ssa_of(st.cur_fn), st.cur_fn.phi_base, x))
+by {
+  cases hm { And.intro(m1, hcov) ⇒ {
+    cases m1 { And.intro(m2, hhl4) ⇒ {
+      cases m2 { And.intro(m3, hswf) ⇒ {
+        cases m3 { And.intro(_, hband) ⇒ {
+          unfold [chk_owned_in]
+          intros a ho
+          have c : chk_owned_covered(st.allocs, st.stack, heap_l4, a) by { exact hcov(a, ho) }
+          simp [chk_l4_allowed]
+          cases c {
+            Or.inl(hal) ⇒ {
+              have r : st.rbp ≤ a + 8 * st.cur_fn.phi_base ∧ a + 1 + 8 * num_ssa_of(st.cur_fn) ≤ st.rbp by { exact chk_in_allocs_to_band(st.allocs, st.rbp, num_ssa_of(st.cur_fn), st.cur_fn.phi_base, a, hband, hal) }
+              exact Or.inl(r)
+            }
+            Or.inr(c2) ⇒ {
+              cases c2 {
+                Or.inl(hst) ⇒ {
+                  have r : st.rbp + 16 ≤ a ∧ a + 1 < 18446744073709551616 by { exact chk_stack_allocs_above(st.stack, code_hi, num_ssa_of, st.rbp, a, hswf, hst) }
+                  exact Or.inr(r)
+                }
+                Or.inr(hhp) ⇒ {
+                  have ht : st.rbp ≤ chk_stack_top_rbp(st.rbp, st.stack) by {
+                    exact chk_stack_top_rbp_ge(st.stack, code_hi, num_ssa_of, st.rbp, hswf)
+                  }
+                  have hhl4u : ∀ (a : Nat), heap_l4(a) → chk_stack_top_rbp(st.rbp, st.stack) + 16 ≤ a ∧ a + 1 < 18446744073709551616 by { exact hhl4 }
+                  have pa : chk_stack_top_rbp(st.rbp, st.stack) + 16 ≤ a ∧ a + 1 < 18446744073709551616 by {
+                    exact hhl4u(a, hhp)
+                  }
+                  cases pa { And.intro(_, p2) ⇒ {
+                    have p1 : st.rbp + 16 ≤ a by omega
+                    exact Or.inr(And.intro(p1, p2))
+                  } }
+                }
+              }
+            }
+          }
+        } }
+      } }
+    } }
+  } }
+}
+
+; Step-indexed memory safety (`x86_o0_mem_safe`): at every step <= n, `chk_mem_inv`,
+; `chk_owned_in(_, chk_l4_allowed(...))`, `chk_ref_insn_ptr_safe` (for `ILoad`/`IStore`),
+; and `¬Stuck` all hold.
+def x86_o0_mem_safe_step(num_ssa_of : X86O0Fn → Nat, st : CfgCfg) → Prop {
+  match st.insns {
+    []      ⇒ 0 == 0
+    ins :: _ ⇒ chk_ref_insn_ptr_safe(st.slots, st.rbp, num_ssa_of(st.cur_fn), st.cur_fn.phi_base, ins)
+  }
+}
+
+def x86_o0_mem_safe_f(f : CFuel, prog : CfgProg, num_ssa_of : X86O0Fn → Nat, heap_l4 : Nat → Prop, st : CfgCfg) → Prop
+  decreases f
+{
+  match f {
+    CFuel.Z ⇒
+      chk_mem_inv(prog.code_hi, num_ssa_of, heap_l4, st) ∧
+      chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, num_ssa_of(st.cur_fn), st.cur_fn.phi_base, x))
+    CFuel.S(k) ⇒
+      chk_mem_inv(prog.code_hi, num_ssa_of, heap_l4, st) ∧
+      chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, num_ssa_of(st.cur_fn), st.cur_fn.phi_base, x)) ∧
+      x86_o0_mem_safe_step(num_ssa_of, st) ∧
+      match cfg_step(prog, st) {
+        CfgStep.Ok(s2)       ⇒ x86_o0_mem_safe_f(k, prog, num_ssa_of, heap_l4, s2)
+        CfgStep.Halted(_, _) ⇒ 0 == 0
+        CfgStep.Stuck        ⇒ False
+      }
+  }
+}
+
+def x86_o0_mem_safe(n : Nat, prog : CfgProg, num_ssa_of : X86O0Fn → Nat, heap_l4 : Nat → Prop, st : CfgCfg) → Prop {
+  x86_o0_mem_safe_f(nat_to_cfuel(n), prog, num_ssa_of, heap_l4, st)
+}
+
+def chk_ms_match(k : CFuel, prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, r : CfgStep) → Prop {
+  match r {
+    CfgStep.Ok(s2)       ⇒ x86_o0_mem_safe_f(k, prog, nso, hl4, s2)
+    CfgStep.Halted(_, _) ⇒ 0 == 0
+    CfgStep.Stuck        ⇒ False
+  }
+}
+
+theorem chk_ms_match_ok(k : CFuel, prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg, s2 : CfgCfg,
+                        hs : cfg_step(prog, st) == CfgStep.Ok(s2), h2 : x86_o0_mem_safe_f(k, prog, nso, hl4, s2))
+  : chk_ms_match(k, prog, nso, hl4, cfg_step(prog, st))
+by {
+  rw [hs]
+  exact h2
+}
+
+theorem chk_ms_match_halt(k : CFuel, prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg, v : Option[Nat], h : CfgHeap,
+                          hs : cfg_step(prog, st) == CfgStep.Halted(v, h))
+  : chk_ms_match(k, prog, nso, hl4, cfg_step(prog, st))
+by {
+  rw [hs]
+  have z : 0 == 0 by { rfl }
+  exact z
+}
+
+; ============================================================================
+; 5. Pure Checker Obligation Emitter & Semantics (`lemmyc/check.lemmy` Bridge)
+; ============================================================================
+
+enum ChkObl {
+  FrameAlloca(ps : Nat)
+  Readable(ty : X86O0Ty, ptr_op : X86O0Opnd)
+  Writable(ty : X86O0Ty, ptr_op : X86O0Opnd)
+  CallReq(dst : Option[Nat], callee : String, args : List[X86O0Opnd])
+  RetEns(vo : Option[X86O0Opnd])
+  BranchTgt(tgt : Nat, copies : List[X86O0Copy])
+  CondBranch(cond : X86O0Opnd, ti : Nat, tc : List[X86O0Copy], fi : Nat, fc : List[X86O0Copy])
+  DivZero(b : Nat)
+  SDivOverflow(smin : Nat, neg1 : Nat, a : Nat, b : Nat)
+  ShiftBounds(bw : Nat, s : Nat)
+}
+
+def chk_emit_insn_obls(ins : X86O0Insn) → List[ChkObl] {
+  match ins {
+    X86O0Insn.IConst(_, _, _)          ⇒ []
+    X86O0Insn.IBin(_, _, _, _, _)      ⇒ []
+    X86O0Insn.ICmp(_, _, _, _, _)      ⇒ []
+    X86O0Insn.IAlloca(_, ps, _)        ⇒ [ChkObl.FrameAlloca(ps)]
+    X86O0Insn.ILoad(_, ty, ptr_op)     ⇒ [ChkObl.Readable(ty, ptr_op)]
+    X86O0Insn.IStore(ty, _, ptr_op)    ⇒ [ChkObl.Writable(ty, ptr_op)]
+    X86O0Insn.ICall(dst, callee, args) ⇒ [ChkObl.CallReq(dst, callee, args)]
+  }
+}
+
+def chk_emit_term_obls(tm : X86O0Term) → List[ChkObl] {
+  match tm {
+    X86O0Term.TRet(vo)                 ⇒ [ChkObl.RetEns(vo)]
+    X86O0Term.TJmp(tgt, copies)        ⇒ [ChkObl.BranchTgt(tgt, copies)]
+    X86O0Term.TBr(cond, ti, tc, fi, fc) ⇒ [ChkObl.CondBranch(cond, ti, tc, fi, fc)]
+  }
+}
+
+def chk_emit_state_obls(st : CfgCfg) → List[ChkObl] {
+  match st.insns {
+    []       ⇒ chk_emit_term_obls(st.term)
+    ins :: _ ⇒ chk_emit_insn_obls(ins)
+  }
+}
+
+def chk_eval_opt(slots : CfgRegs, vo : Option[X86O0Opnd]) → Option[Nat] {
+  match vo {
+    none    ⇒ none
+    some(o) ⇒ some(cfg_eval_opnd(slots, o))
+  }
+}
+
+def chk_ret_dest_ok(rd : Option[Nat], vo : Option[X86O0Opnd]) → Prop {
+  match rd {
+    none    ⇒ 0 == 0
+    some(_) ⇒ match vo {
+      none    ⇒ False
+      some(_) ⇒ 0 == 0
+    }
+  }
+}
+
+def chk_ret_ens_on(post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, vo : Option[X86O0Opnd], stk : List[CfgFrame]) → Prop {
+  match stk {
+    []      ⇒ post(chk_eval_opt(st.slots, vo), cfg_teardown_allocs(st.heap, st.allocs))
+    fr :: _ ⇒ chk_ret_dest_ok(fr.ret_dst, vo)
+  }
+}
+
+def chk_obl_holds(prog : CfgProg, num_ssa_of : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, ob : ChkObl) → Prop {
+  match ob {
+    ChkObl.FrameAlloca(ps) ⇒
+      st.blk_idx == 0 ∧
+      num_ssa_of(st.cur_fn) ≤ ps ∧
+      ps < st.cur_fn.phi_base ∧
+      cfg_abs8(st.heap, chk_ref_slot_addr(st.rbp, ps)) == true
+    ChkObl.Readable(ty, ptr_op) ⇒
+      cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) == true ∧
+      ∃ (v : Nat), cfg_read_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) == some(v)
+    ChkObl.Writable(ty, ptr_op) ⇒
+      cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) == true ∧
+      cfg_cw_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) == true
+    ChkObl.CallReq(_, callee, args) ⇒
+      args.length ≤ 6 ∧
+      ∃ (cf : X86O0Fn),
+        prog.lookup(callee) == some(cf) ∧
+        cf.param_slots.length == args.length ∧
+        st.cur_fn.frame_bytes + 16 ≤ st.rbp ∧
+        prog.code_hi + cf.frame_bytes ≤ st.rbp - st.cur_fn.frame_bytes - 16 ∧
+        chk_ref_frame_ok(prog.code_hi, st.rbp - st.cur_fn.frame_bytes - 16, cf.frame_bytes, num_ssa_of(cf), cf.phi_base) ∧
+        ∃ (eb : X86O0Block), cfg_blk_at(cf.blocks, 0) == some(eb)
+    ChkObl.RetEns(vo) ⇒ chk_ret_ens_on(post, st, vo, st.stack)
+    ChkObl.BranchTgt(tgt, _) ⇒
+      ∃ (b : X86O0Block), cfg_blk_at(st.cur_fn.blocks, tgt) == some(b)
+    ChkObl.CondBranch(cond, ti, _, fi, _) ⇒
+      (cfg_eval_opnd(st.slots, cond) == 0 → ∃ (b : X86O0Block), cfg_blk_at(st.cur_fn.blocks, fi) == some(b)) ∧
+      (1 ≤ cfg_eval_opnd(st.slots, cond) → ∃ (b : X86O0Block), cfg_blk_at(st.cur_fn.blocks, ti) == some(b))
+    ChkObl.DivZero(b) ⇒ 1 ≤ b
+    ChkObl.SDivOverflow(smin, neg1, a, b) ⇒ a == smin → b == neg1 → False
+    ChkObl.ShiftBounds(bw, s) ⇒ s < bw
+  }
+}
+
+def chk_obls_hold(prog : CfgProg, num_ssa_of : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, obs : List[ChkObl]) → Prop
+  decreases obs
+{
+  match obs {
+    []        ⇒ 0 == 0
+    ob :: rst ⇒ chk_obl_holds(prog, num_ssa_of, post, st, ob) ∧ chk_obls_hold(prog, num_ssa_of, post, st, rst)
+  }
+}
+
+theorem chk_obls_cons_elim(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, ob : ChkObl, rst : List[ChkObl],
+                           h : chk_obls_hold(prog, nso, post, st, ob :: rst))
+  : chk_obl_holds(prog, nso, post, st, ob) ∧ chk_obls_hold(prog, nso, post, st, rst) by {
+  have h0 : chk_obl_holds(prog, nso, post, st, ob) ∧ chk_obls_hold(prog, nso, post, st, rst) by { exact h }
+  exact h0
+}
+
+theorem chk_obls_head(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, ob : ChkObl, rst : List[ChkObl],
+                      h : chk_obls_hold(prog, nso, post, st, ob :: rst))
+  : chk_obl_holds(prog, nso, post, st, ob) by {
+  have p : chk_obl_holds(prog, nso, post, st, ob) ∧ chk_obls_hold(prog, nso, post, st, rst) by { exact h }
+  cases p { And.intro(a, _) ⇒ { exact a } }
+}
+
+theorem chk_obls_tail(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, ob : ChkObl, rst : List[ChkObl],
+                      h : chk_obls_hold(prog, nso, post, st, ob :: rst))
+  : chk_obls_hold(prog, nso, post, st, rst) by {
+  have p : chk_obl_holds(prog, nso, post, st, ob) ∧ chk_obls_hold(prog, nso, post, st, rst) by { exact h }
+  cases p { And.intro(_, b) ⇒ { exact b } }
+}
+
+theorem chk_obls_nil_mk(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg)
+  : chk_obls_hold(prog, nso, post, st, []) by { simp [chk_obls_hold] }
+
+theorem chk_obls_cons_mk(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, ob : ChkObl, rst : List[ChkObl],
+                         h1 : chk_obl_holds(prog, nso, post, st, ob), h2 : chk_obls_hold(prog, nso, post, st, rst))
+  : chk_obls_hold(prog, nso, post, st, ob :: rst) by {
+  unfold [chk_obls_hold]
+  exact And.intro(h1, h2)
+}
+
+theorem chk_obls_1_mk(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg, ob : ChkObl,
+                      h1 : chk_obl_holds(prog, nso, post, st, ob))
+  : chk_obls_hold(prog, nso, post, st, [ob]) by {
+  have hn : chk_obls_hold(prog, nso, post, st, []) by { exact chk_obls_nil_mk(prog, nso, post, st) }
+  exact chk_obls_cons_mk(prog, nso, post, st, ob, [], h1, hn)
+}
+
+def chk_prog_verified(prog : CfgProg, num_ssa_of : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, inv : CfgCfg → Prop) → Prop {
+  (∀ (st : CfgCfg), inv(st) → chk_obls_hold(prog, num_ssa_of, post, st, chk_emit_state_obls(st))) ∧
+  (∀ (st : CfgCfg), ∀ (s2 : CfgCfg), inv(st) → cfg_step(prog, st) == CfgStep.Ok(s2) → inv(s2))
+}
+
+; Partial arithmetic obligations (mirroring `check.lemmy:7514,7522,7551` and `wp_mem_bytes.lemmy`)
+def chk_arith_div_ub(b : Nat) → Prop { b == 0 }
+def chk_arith_sdiv_ub(smin : Nat, neg1 : Nat, a : Nat, b : Nat) → Prop { b == 0 ∨ (a == smin ∧ b == neg1) }
+def chk_arith_shift_ub(bw : Nat, s : Nat) → Prop { bw ≤ s }
+
+theorem chk_arith_obls_prevent_ub(
+  prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg,
+  smin : Nat, neg1 : Nat, a : Nat, b : Nat, bw : Nat, s : Nat,
+  h : chk_obls_hold(prog, nso, post, st, [ChkObl.DivZero(b), ChkObl.SDivOverflow(smin, neg1, a, b), ChkObl.ShiftBounds(bw, s)])
+) : (chk_arith_div_ub(b) → False) ∧ (chk_arith_sdiv_ub(smin, neg1, a, b) → False) ∧ (chk_arith_shift_ub(bw, s) → False)
+by {
+  have hdz : 1 ≤ b by { exact chk_obls_head(prog, nso, post, st, ChkObl.DivZero(b), [ChkObl.SDivOverflow(smin, neg1, a, b), ChkObl.ShiftBounds(bw, s)], h) }
+  have r1 : chk_obls_hold(prog, nso, post, st, [ChkObl.SDivOverflow(smin, neg1, a, b), ChkObl.ShiftBounds(bw, s)]) by { exact chk_obls_tail(prog, nso, post, st, ChkObl.DivZero(b), [ChkObl.SDivOverflow(smin, neg1, a, b), ChkObl.ShiftBounds(bw, s)], h) }
+  have hov : a == smin → b == neg1 → False by { exact chk_obls_head(prog, nso, post, st, ChkObl.SDivOverflow(smin, neg1, a, b), [ChkObl.ShiftBounds(bw, s)], r1) }
+  have r2 : chk_obls_hold(prog, nso, post, st, [ChkObl.ShiftBounds(bw, s)]) by { exact chk_obls_tail(prog, nso, post, st, ChkObl.SDivOverflow(smin, neg1, a, b), [ChkObl.ShiftBounds(bw, s)], r1) }
+  have hsh : s < bw by { exact chk_obls_head(prog, nso, post, st, ChkObl.ShiftBounds(bw, s), [], r2) }
+  have c1 : chk_arith_div_ub(b) → False by {
+    intro u
+    have u0 : b == 0 by { exact u }
+    omega
+  }
+  have c2 : chk_arith_sdiv_ub(smin, neg1, a, b) → False by {
+    intro u
+    have u0 : b == 0 ∨ (a == smin ∧ b == neg1) by { exact u }
+    cases u0 {
+      Or.inl(_) ⇒ { omega }
+      Or.inr(p) ⇒ { cases p { And.intro(ea, eb) ⇒ { exact hov(ea, eb) } } }
+    }
+  }
+  have c3 : chk_arith_shift_ub(bw, s) → False by {
+    intro u
+    have u0 : bw ≤ s by { exact u }
+    omega
+  }
+  exact And.intro(And.intro(c1, c2), c3)
+}
+
+; ============================================================================
+; 6. Soundness: Verified Obligations → `cfg_wp` ∧ `¬Stuck` ∧ `x86_o0_mem_safe`
+; ============================================================================
+
+theorem chk_ret_ens_unwrap(prog : CfgProg, nso : X86O0Fn → Nat, post : Option[Nat] → CfgHeap → Prop,
+                           st : CfgCfg, vo : Option[X86O0Opnd],
+                           h : chk_obl_holds(prog, nso, post, st, ChkObl.RetEns(vo)))
+  : chk_ret_ens_on(post, st, vo, st.stack) by { exact h }
+
+def chk_step_outcome(prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop, st : CfgCfg) → Prop {
+  (∃ (s2 : CfgCfg), cfg_step(prog, st) == CfgStep.Ok(s2) ∧ chk_mem_inv(prog.code_hi, nso, hl4, s2)) ∨
+  (∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(prog, st) == CfgStep.Halted(v, h) ∧ post(v, h))
+}
+
+def chk_step_term_on(st : CfgCfg, tm : X86O0Term) → CfgStep {
+  match tm {
+    X86O0Term.TRet(vo) ⇒ cfg_step_ret(st, vo)
+    X86O0Term.TJmp(tgt, copies) ⇒
+      cfg_enter_block(st.cur_fn, tgt, cfg_apply_copies(st.slots, st.slots, copies), st.rbp, st.allocs, st.heap, st.stack)
+    X86O0Term.TBr(cond, ti, tc, fi, fc) ⇒
+      c_sel_step(c_eq01(cfg_eval_opnd(st.slots, cond), 0),
+        cfg_enter_block(st.cur_fn, fi, cfg_apply_copies(st.slots, st.slots, fc), st.rbp, st.allocs, st.heap, st.stack),
+        cfg_enter_block(st.cur_fn, ti, cfg_apply_copies(st.slots, st.slots, tc), st.rbp, st.allocs, st.heap, st.stack))
+  }
+}
+
+def chk_ret_on_stk(st : CfgCfg, vo : Option[X86O0Opnd], stk : List[CfgFrame]) → CfgStep {
+  let h2 = cfg_teardown_allocs(st.heap, st.allocs)
+  let rval : Option[Nat] = match vo {
+    none    ⇒ none
+    some(o) ⇒ some(cfg_eval_opnd(st.slots, o))
+  }
+  match stk {
+    []         ⇒ CfgStep.Halted(rval, h2)
+    fr :: rest ⇒ match fr.ret_dst {
+      none ⇒ CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := fr.slots, rbp := fr.rbp, allocs := fr.allocs, heap := h2, stack := rest })
+      some(d) ⇒ match rval {
+        none    ⇒ CfgStep.Stuck
+        some(v) ⇒ CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, v), rbp := fr.rbp, allocs := fr.allocs, heap := h2, stack := rest })
+      }
+    }
+  }
+}
+
+theorem chk_ret_on_stk_nil(st : CfgCfg, vo : Option[X86O0Opnd])
+  : chk_ret_on_stk(st, vo, []) == CfgStep.Halted(chk_eval_opt(st.slots, vo), cfg_teardown_allocs(st.heap, st.allocs)) by { rfl }
+
+theorem chk_ret_on_stk_cons(st : CfgCfg, vo : Option[X86O0Opnd], fr : CfgFrame, rest : List[CfgFrame])
+  : chk_ret_on_stk(st, vo, fr :: rest) == cfg_ret_cont(fr, rest, cfg_teardown_allocs(st.heap, st.allocs), chk_eval_opt(st.slots, vo), fr.ret_dst) by { rfl }
+
+theorem chk_step_nil(prog : CfgProg, st : CfgCfg, hi : st.insns == [])
+  : cfg_step(prog, st) == chk_step_term_on(st, st.term) by {
+  have h1 : cfg_step(prog, st) == cfg_step_list(prog, st, st.insns) by { rfl }
+  have h2 : cfg_step_list(prog, st, []) == chk_step_term_on(st, st.term) by { rfl }
+  rw [h1]
+  rw [hi]
+  exact h2
+}
+
+theorem chk_ret_fr_step_aux(prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+                            st : CfgCfg, fr : CfgFrame, rest : List[CfgFrame], rd : Option[Nat], vo : Option[X86O0Opnd])
+  : cfg_step(prog, st) == cfg_ret_cont(fr, rest, cfg_teardown_allocs(st.heap, st.allocs), chk_eval_opt(st.slots, vo), rd) →
+    chk_ret_dest_ok(rd, vo) →
+    chk_mem_inv_fields(prog.code_hi, nso, hl4, fr.fn_val, fr.rbp, fr.allocs, cfg_teardown_allocs(st.heap, st.allocs), rest) →
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  cases rd {
+    none ⇒ {
+      intros hs _ hmc
+      have s_ok : cfg_step(prog, st) == CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := fr.slots, rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }) by { rw [hs]
+        rfl }
+      have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := fr.slots, rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }) by { exact chk_mem_inv_of_fields(prog.code_hi, nso, hl4, CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := fr.slots, rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }, hmc) }
+      unfold [chk_step_outcome]
+      exact Or.inl(Exists.intro(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := fr.slots, rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }, And.intro(s_ok, hm2)))
+    }
+    some(d) ⇒ {
+      cases vo {
+        none ⇒ {
+          intros _ hbad _
+          have hf : False by { exact hbad }
+          exact False.elim(hf)
+        }
+        some(o) ⇒ {
+          intros hs _ hmc
+          have s_ok : cfg_step(prog, st) == CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, cfg_eval_opnd(st.slots, o)), rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }) by { rw [hs]
+          rfl }
+          have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, cfg_eval_opnd(st.slots, o)), rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }) by { exact chk_mem_inv_of_fields(prog.code_hi, nso, hl4, CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, cfg_eval_opnd(st.slots, o)), rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }, hmc) }
+          unfold [chk_step_outcome]
+          exact Or.inl(Exists.intro(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, cfg_eval_opnd(st.slots, o)), rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(st.heap, st.allocs), stack := rest }, And.intro(s_ok, hm2)))
+        }
+      }
+    }
+  }
+}
+
+theorem chk_stk_eq_symm(a : List[CfgFrame], b : List[CfgFrame], e : a == b) : b == a by {
+  rw [e]
+  rfl
+}
+
+theorem chk_ret_stk_sound_aux(stk : List[CfgFrame])
+  : ∀ (prog : CfgProg), ∀ (nso : X86O0Fn → Nat), ∀ (hl4 : Nat → Prop), ∀ (post : Option[Nat] → CfgHeap → Prop),
+    ∀ (st1 : CfgCfg), ∀ (vo : Option[X86O0Opnd]),
+      st1.insns == [] → st1.term == X86O0Term.TRet(vo) → st1.stack == stk →
+      chk_mem_inv(prog.code_hi, nso, hl4, st1) →
+      chk_ret_ens_on(post, st1, vo, stk) →
+      chk_step_outcome(prog, nso, hl4, post, st1)
+by {
+  cases stk {
+    [] ⇒ {
+      intros prog nso hl4 post st1 vo hi ht hs0 _ hre
+      have h1 : cfg_step(prog, st1) == chk_step_term_on(st1, st1.term) by { exact chk_step_nil(prog, st1, hi) }
+      have h2 : chk_step_term_on(st1, X86O0Term.TRet(vo)) == chk_ret_on_stk(st1, vo, st1.stack) by { rfl }
+      have h3 : chk_ret_on_stk(st1, vo, []) == CfgStep.Halted(chk_eval_opt(st1.slots, vo), cfg_teardown_allocs(st1.heap, st1.allocs)) by { exact chk_ret_on_stk_nil(st1, vo) }
+      have hs : cfg_step(prog, st1) == CfgStep.Halted(chk_eval_opt(st1.slots, vo), cfg_teardown_allocs(st1.heap, st1.allocs)) by {
+        rw [h1]
+        rw [ht]
+        rw [h2]
+        rw [hs0]
+        exact h3
+      }
+      have hp0 : post(chk_eval_opt(st1.slots, vo), cfg_teardown_allocs(st1.heap, st1.allocs)) by { exact hre }
+      unfold [chk_step_outcome]
+      exact Or.inr(Exists.intro(chk_eval_opt(st1.slots, vo), Exists.intro(cfg_teardown_allocs(st1.heap, st1.allocs), And.intro(hs, hp0))))
+    }
+    fr :: rest ⇒ {
+      intros prog nso hl4 post st1 vo hi ht hs0 hm hre
+      have es : fr :: rest == st1.stack by { exact chk_stk_eq_symm(st1.stack, fr :: rest, hs0) }
+      have hre_on : chk_ret_dest_ok(fr.ret_dst, vo) by { exact hre }
+      have h1 : cfg_step(prog, st1) == chk_step_term_on(st1, st1.term) by { exact chk_step_nil(prog, st1, hi) }
+      have h2 : chk_step_term_on(st1, X86O0Term.TRet(vo)) == chk_ret_on_stk(st1, vo, st1.stack) by { rfl }
+      have h3 : chk_ret_on_stk(st1, vo, fr :: rest) == cfg_ret_cont(fr, rest, cfg_teardown_allocs(st1.heap, st1.allocs), chk_eval_opt(st1.slots, vo), fr.ret_dst) by { exact chk_ret_on_stk_cons(st1, vo, fr, rest) }
+      have hs : cfg_step(prog, st1) == cfg_ret_cont(fr, rest, cfg_teardown_allocs(st1.heap, st1.allocs), chk_eval_opt(st1.slots, vo), fr.ret_dst) by {
+        rw [h1]
+        rw [ht]
+        rw [h2]
+        rw [hs0]
+        exact h3
+      }
+      have hmc : chk_mem_inv_fields(prog.code_hi, nso, hl4, fr.fn_val, fr.rbp, fr.allocs, cfg_teardown_allocs(st1.heap, st1.allocs), rest) by {
+        have hm0 : chk_mem_inv_fields(prog.code_hi, nso, hl4, st1.cur_fn, st1.rbp, st1.allocs, st1.heap, st1.stack) by { exact chk_fields_of_mem_inv(prog.code_hi, nso, hl4, st1, hm) }
+        have hmf : chk_mem_inv_fields(prog.code_hi, nso, hl4, st1.cur_fn, st1.rbp, st1.allocs, st1.heap, fr :: rest) by {
+          rw [es]
+          exact hm0
+        }
+        cases hmf { And.intro(m1, hcov) ⇒ {
+          cases m1 { And.intro(m2, hhl4) ⇒ {
+            cases m2 { And.intro(_, hswf) ⇒ {
+              have hswf0 : chk_ref_frame_ok(prog.code_hi, fr.rbp, fr.fn_val.frame_bytes, nso(fr.fn_val), fr.fn_val.phi_base) ∧ fr.fn_val.frame_bytes + 16 ≤ fr.rbp ∧ st1.rbp + 16 ≤ fr.rbp - fr.fn_val.frame_bytes ∧ chk_allocs_in_band(fr.rbp, nso(fr.fn_val), fr.fn_val.phi_base, fr.allocs) ∧ chk_stack_wf(prog.code_hi, nso, fr.rbp, rest) by { exact hswf }
+              cases hswf0 { And.intro(w1, wrest) ⇒ {
+                cases w1 { And.intro(w2, hband) ⇒ {
+                  cases w2 { And.intro(w3, _) ⇒ {
+                    cases w3 { And.intro(hfok, _) ⇒ {
+                      have etop : chk_stack_top_rbp(fr.rbp, rest) == chk_stack_top_rbp(st1.rbp, fr :: rest) by { simp [chk_stack_top_rbp] }
+                      have hhl4r : chk_heap_l4_above(chk_stack_top_rbp(fr.rbp, rest), hl4) by { rw [etop]
+                        exact hhl4 }
+                      have hcov2 : ∀ (a : Nat), cfg_owned(cfg_teardown_allocs(st1.heap, st1.allocs), a) → chk_owned_covered(fr.allocs, rest, hl4, a) by { exact chk_cov_ret(st1.allocs, fr, rest, hl4, st1.heap, hcov) }
+                      exact chk_mem_inv_fields_mk(prog.code_hi, nso, hl4, fr.fn_val, fr.rbp, fr.allocs, cfg_teardown_allocs(st1.heap, st1.allocs), rest, hfok, hband, wrest, hhl4r, hcov2)
+                    } }
+                  } }
+                } }
+              } }
+            } }
+          } }
+        } }
+      }
+      have f : cfg_step(prog, st1) == cfg_ret_cont(fr, rest, cfg_teardown_allocs(st1.heap, st1.allocs), chk_eval_opt(st1.slots, vo), fr.ret_dst) →
+          chk_ret_dest_ok(fr.ret_dst, vo) →
+          chk_mem_inv_fields(prog.code_hi, nso, hl4, fr.fn_val, fr.rbp, fr.allocs, cfg_teardown_allocs(st1.heap, st1.allocs), rest) →
+          chk_step_outcome(prog, nso, hl4, post, st1) by { exact chk_ret_fr_step_aux(prog, nso, hl4, post, st1, fr, rest, fr.ret_dst, vo) }
+      exact f(hs, hre_on, hmc)
+    }
+  }
+}
+
+theorem chk_mem_inv_mk_same(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg,
+  bi : Nat, insns : List[X86O0Insn], tm : X86O0Term, sl : CfgRegs,
+  hm : chk_mem_inv(code_hi, nso, hl4, st)
+) : chk_mem_inv(code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }) by {
+  have r1 : (CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }).cur_fn == st.cur_fn by { rfl }
+  have r2 : (CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }).rbp == st.rbp by { rfl }
+  have r3 : (CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }).allocs == st.allocs by { rfl }
+  have r4 : (CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }).heap == st.heap by { rfl }
+  have r5 : (CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }).stack == st.stack by { rfl }
+  exact chk_mem_inv_same(code_hi, nso, hl4, st, CfgCfg { cur_fn := st.cur_fn, blk_idx := bi, insns := insns, term := tm, slots := sl, rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }, r1, r2, r3, r4, r5, hm)
+}
+
+theorem chk_step_term_sound_aux(tm : X86O0Term)
+  : ∀ (prog : CfgProg), ∀ (nso : X86O0Fn → Nat), ∀ (hl4 : Nat → Prop), ∀ (post : Option[Nat] → CfgHeap → Prop),
+    ∀ (st0 : CfgCfg),
+      st0.insns == [] → st0.term == tm →
+      chk_mem_inv(prog.code_hi, nso, hl4, st0) →
+      chk_obls_hold(prog, nso, post, st0, chk_emit_term_obls(tm)) →
+      chk_step_outcome(prog, nso, hl4, post, st0)
+by {
+  cases tm {
+    X86O0Term.TRet(vo) ⇒ {
+      intros prog nso hl4 post st0 hi ht hm hob
+      have hob0 : chk_obls_hold(prog, nso, post, st0, [ChkObl.RetEns(vo)]) by { exact hob }
+      have hre : chk_obl_holds(prog, nso, post, st0, ChkObl.RetEns(vo)) by {
+        exact chk_obls_head(prog, nso, post, st0, ChkObl.RetEns(vo), [], hob0)
+      }
+      have hreo : chk_ret_ens_on(post, st0, vo, st0.stack) by { exact chk_ret_ens_unwrap(prog, nso, post, st0, vo, hre) }
+      have hs0 : st0.stack == st0.stack by { rfl }
+      have f : ∀ (prog : CfgProg), ∀ (nso : X86O0Fn → Nat), ∀ (hl4 : Nat → Prop), ∀ (post : Option[Nat] → CfgHeap → Prop),
+        ∀ (st1 : CfgCfg), ∀ (vo : Option[X86O0Opnd]),
+          st1.insns == [] → st1.term == X86O0Term.TRet(vo) → st1.stack == st0.stack →
+          chk_mem_inv(prog.code_hi, nso, hl4, st1) →
+          chk_ret_ens_on(post, st1, vo, st0.stack) →
+          chk_step_outcome(prog, nso, hl4, post, st1) by { exact chk_ret_stk_sound_aux(st0.stack) }
+      exact f(prog, nso, hl4, post, st0, vo, hi, ht, hs0, hm, hreo)
+    }
+    X86O0Term.TJmp(tgt, copies) ⇒ {
+      intros prog nso hl4 post st0 hi ht hm hob
+      have hob0 : chk_obls_hold(prog, nso, post, st0, [ChkObl.BranchTgt(tgt, copies)]) by { exact hob }
+      have hbt : chk_obl_holds(prog, nso, post, st0, ChkObl.BranchTgt(tgt, copies)) by {
+        exact chk_obls_head(prog, nso, post, st0, ChkObl.BranchTgt(tgt, copies), [], hob0)
+      }
+      have hbt0 : ∃ (b : X86O0Block), cfg_blk_at(st0.cur_fn.blocks, tgt) == some(b) by { exact hbt }
+      cases hbt0 { Exists.intro(b, hb) ⇒ {
+        have h1 : cfg_step(prog, st0) == chk_step_term_on(st0, st0.term) by { exact chk_step_nil(prog, st0, hi) }
+        have h2 : chk_step_term_on(st0, X86O0Term.TJmp(tgt, copies)) == cfg_enter_block(st0.cur_fn, tgt, cfg_apply_copies(st0.slots, st0.slots, copies), st0.rbp, st0.allocs, st0.heap, st0.stack) by { rfl }
+        have he : cfg_enter_block(st0.cur_fn, tgt, cfg_apply_copies(st0.slots, st0.slots, copies), st0.rbp, st0.allocs, st0.heap, st0.stack) ==
+          CfgStep.Ok(CfgCfg { cur_fn := st0.cur_fn, blk_idx := tgt, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, copies), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+          exact cfg_enter_block_ok(st0.cur_fn, tgt, cfg_apply_copies(st0.slots, st0.slots, copies), st0.rbp, st0.allocs, st0.heap, st0.stack, b, hb)
+        }
+        have hs : cfg_step(prog, st0) ==
+          CfgStep.Ok(CfgCfg { cur_fn := st0.cur_fn, blk_idx := tgt, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, copies), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+          rw [h1]
+          rw [ht]
+          rw [h2]
+          exact he
+        }
+        have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st0.cur_fn, blk_idx := tgt, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, copies), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+          exact chk_mem_inv_mk_same(prog.code_hi, nso, hl4, st0, tgt, b.insns, b.term, cfg_apply_copies(st0.slots, st0.slots, copies), hm)
+        }
+        unfold [chk_step_outcome]
+        exact Or.inl(Exists.intro(CfgCfg { cur_fn := st0.cur_fn, blk_idx := tgt, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, copies), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }, And.intro(hs, hm2)))
+      } }
+    }
+    X86O0Term.TBr(cond, ti, tc, fi, fc) ⇒ {
+      intros prog nso hl4 post st0 hi ht hm hob
+      have hob0 : chk_obls_hold(prog, nso, post, st0, [ChkObl.CondBranch(cond, ti, tc, fi, fc)]) by { exact hob }
+      have hcb : chk_obl_holds(prog, nso, post, st0, ChkObl.CondBranch(cond, ti, tc, fi, fc)) by {
+        exact chk_obls_head(prog, nso, post, st0, ChkObl.CondBranch(cond, ti, tc, fi, fc), [], hob0)
+      }
+      have hcb0 : (cfg_eval_opnd(st0.slots, cond) == 0 → ∃ (b : X86O0Block), cfg_blk_at(st0.cur_fn.blocks, fi) == some(b)) ∧
+                  (1 ≤ cfg_eval_opnd(st0.slots, cond) → ∃ (b : X86O0Block), cfg_blk_at(st0.cur_fn.blocks, ti) == some(b)) by { exact hcb }
+      cases hcb0 { And.intro(hf0, ht0) ⇒ {
+        have sp : cfg_eval_opnd(st0.slots, cond) == 0 ∨ 1 ≤ cfg_eval_opnd(st0.slots, cond) by {
+          exact chk_nat_zero_or_pos(cfg_eval_opnd(st0.slots, cond))
+        }
+        have h1 : cfg_step(prog, st0) == chk_step_term_on(st0, st0.term) by { exact chk_step_nil(prog, st0, hi) }
+        unfold [chk_step_outcome]
+        cases sp {
+          Or.inl(ez) ⇒ {
+            have eb : ∃ (b : X86O0Block), cfg_blk_at(st0.cur_fn.blocks, fi) == some(b) by { exact hf0(ez) }
+            cases eb { Exists.intro(b, hb) ⇒ {
+              have fl : c_eq01(cfg_eval_opnd(st0.slots, cond), 0) == 1 by { exact c_eq01_eq(cfg_eval_opnd(st0.slots, cond), 0, ez) }
+              have hs1 : chk_step_term_on(st0, X86O0Term.TBr(cond, ti, tc, fi, fc)) ==
+                c_sel_step(c_eq01(cfg_eval_opnd(st0.slots, cond), 0),
+                  cfg_enter_block(st0.cur_fn, fi, cfg_apply_copies(st0.slots, st0.slots, fc), st0.rbp, st0.allocs, st0.heap, st0.stack),
+                  cfg_enter_block(st0.cur_fn, ti, cfg_apply_copies(st0.slots, st0.slots, tc), st0.rbp, st0.allocs, st0.heap, st0.stack)) by { rfl }
+              have he : cfg_enter_block(st0.cur_fn, fi, cfg_apply_copies(st0.slots, st0.slots, fc), st0.rbp, st0.allocs, st0.heap, st0.stack) ==
+                CfgStep.Ok(CfgCfg { cur_fn := st0.cur_fn, blk_idx := fi, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, fc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+                exact cfg_enter_block_ok(st0.cur_fn, fi, cfg_apply_copies(st0.slots, st0.slots, fc), st0.rbp, st0.allocs, st0.heap, st0.stack, b, hb)
+              }
+              have hs : cfg_step(prog, st0) ==
+                CfgStep.Ok(CfgCfg { cur_fn := st0.cur_fn, blk_idx := fi, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, fc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+                rw [h1]
+                rw [ht]
+                rw [hs1]
+                rw [fl]
+                exact he
+              }
+              have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st0.cur_fn, blk_idx := fi, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, fc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+                exact chk_mem_inv_mk_same(prog.code_hi, nso, hl4, st0, fi, b.insns, b.term, cfg_apply_copies(st0.slots, st0.slots, fc), hm)
+              }
+              exact Or.inl(Exists.intro(CfgCfg { cur_fn := st0.cur_fn, blk_idx := fi, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, fc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }, And.intro(hs, hm2)))
+            } }
+          }
+          Or.inr(ep) ⇒ {
+            have eb : ∃ (b : X86O0Block), cfg_blk_at(st0.cur_fn.blocks, ti) == some(b) by { exact ht0(ep) }
+            cases eb { Exists.intro(b, hb) ⇒ {
+              have hgt : 0 < cfg_eval_opnd(st0.slots, cond) by omega
+              have fl : c_eq01(cfg_eval_opnd(st0.slots, cond), 0) == 0 by { exact c_eq01_gt(cfg_eval_opnd(st0.slots, cond), 0, hgt) }
+              have hs1 : chk_step_term_on(st0, X86O0Term.TBr(cond, ti, tc, fi, fc)) ==
+                c_sel_step(c_eq01(cfg_eval_opnd(st0.slots, cond), 0),
+                  cfg_enter_block(st0.cur_fn, fi, cfg_apply_copies(st0.slots, st0.slots, fc), st0.rbp, st0.allocs, st0.heap, st0.stack),
+                  cfg_enter_block(st0.cur_fn, ti, cfg_apply_copies(st0.slots, st0.slots, tc), st0.rbp, st0.allocs, st0.heap, st0.stack)) by { rfl }
+              have he : cfg_enter_block(st0.cur_fn, ti, cfg_apply_copies(st0.slots, st0.slots, tc), st0.rbp, st0.allocs, st0.heap, st0.stack) ==
+                CfgStep.Ok(CfgCfg { cur_fn := st0.cur_fn, blk_idx := ti, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, tc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+                exact cfg_enter_block_ok(st0.cur_fn, ti, cfg_apply_copies(st0.slots, st0.slots, tc), st0.rbp, st0.allocs, st0.heap, st0.stack, b, hb)
+              }
+              have hs : cfg_step(prog, st0) ==
+                CfgStep.Ok(CfgCfg { cur_fn := st0.cur_fn, blk_idx := ti, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, tc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+                rw [h1]
+                rw [ht]
+                rw [hs1]
+                rw [fl]
+                exact he
+              }
+              have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st0.cur_fn, blk_idx := ti, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, tc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }) by {
+                exact chk_mem_inv_mk_same(prog.code_hi, nso, hl4, st0, ti, b.insns, b.term, cfg_apply_copies(st0.slots, st0.slots, tc), hm)
+              }
+              exact Or.inl(Exists.intro(CfgCfg { cur_fn := st0.cur_fn, blk_idx := ti, insns := b.insns, term := b.term, slots := cfg_apply_copies(st0.slots, st0.slots, tc), rbp := st0.rbp, allocs := st0.allocs, heap := st0.heap, stack := st0.stack }, And.intro(hs, hm2)))
+            } }
+          }
+        }
+      } }
+    }
+  }
+}
+
+theorem chk_step_term_sound(prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+                            st : CfgCfg, hi : st.insns == [], hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+                            hob : chk_obls_hold(prog, nso, post, st, chk_emit_term_obls(st.term)))
+  : chk_step_outcome(prog, nso, hl4, post, st) by {
+  have ht : st.term == st.term by { rfl }
+  have f : ∀ (prog : CfgProg), ∀ (nso : X86O0Fn → Nat), ∀ (hl4 : Nat → Prop), ∀ (post : Option[Nat] → CfgHeap → Prop),
+    ∀ (st0 : CfgCfg), st0.insns == [] → st0.term == st.term → chk_mem_inv(prog.code_hi, nso, hl4, st0) → chk_obls_hold(prog, nso, post, st0, chk_emit_term_obls(st.term)) → chk_step_outcome(prog, nso, hl4, post, st0) by {
+    exact chk_step_term_sound_aux(st.term)
+  }
+  exact f(prog, nso, hl4, post, st, hi, ht, hm, hob)
+}
+
+theorem chk_mem_inv_alloca_push(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg, addr : Nat,
+  hc3 : st.rbp ≤ addr + 8 * st.cur_fn.phi_base,
+  hc4 : addr + 8 + 8 * nso(st.cur_fn) ≤ st.rbp,
+  hm : chk_mem_inv(code_hi, nso, hl4, st)
+) : chk_mem_inv_fields(code_hi, nso, hl4, st.cur_fn, st.rbp, addr :: st.allocs, cfg_alloca_slot(st.heap, addr), st.stack)
+by {
+  cases hm { And.intro(m1, hcov) ⇒ {
+    cases m1 { And.intro(m2, hhl4) ⇒ {
+      cases m2 { And.intro(m3, hswf) ⇒ {
+        cases m3 { And.intro(hfok, hband) ⇒ {
+          have hpair : st.rbp ≤ addr + 8 * st.cur_fn.phi_base ∧ addr + 8 + 8 * nso(st.cur_fn) ≤ st.rbp by { exact And.intro(hc3, hc4) }
+          have hband2 : chk_allocs_in_band(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, addr :: st.allocs) by {
+            exact chk_allocs_in_band_cons_mk(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, addr, st.allocs, hpair, hband)
+          }
+          have hcov2 : ∀ (a : Nat), cfg_owned(cfg_alloca_slot(st.heap, addr), a) → chk_owned_covered(addr :: st.allocs, st.stack, hl4, a) by {
+            exact chk_cov_alloca(st.allocs, st.stack, hl4, st.heap, addr, hcov)
+          }
+          exact chk_mem_inv_fields_mk(code_hi, nso, hl4, st.cur_fn, st.rbp, addr :: st.allocs, cfg_alloca_slot(st.heap, addr), st.stack, hfok, hband2, hswf, hhl4, hcov2)
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem chk_mem_inv_frame_ok(
+  code_hi : Nat, nso : X86O0Fn → Nat, hl4 : Nat → Prop, st : CfgCfg,
+  hm : chk_mem_inv(code_hi, nso, hl4, st)
+) : chk_ref_frame_ok(code_hi, st.rbp, st.cur_fn.frame_bytes, nso(st.cur_fn), st.cur_fn.phi_base) by {
+  cases hm { And.intro(m1, _) ⇒ {
+    cases m1 { And.intro(m2, _) ⇒ {
+      cases m2 { And.intro(m3, _) ⇒ {
+        cases m3 { And.intro(hfok, _) ⇒ { exact hfok } }
+      } }
+    } }
+  } }
+}
+
+theorem chk_step_ialloca_sound(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, dst : Nat, ps : Nat, ty : X86O0Ty, rest : List[X86O0Insn],
+  hins : st.insns == X86O0Insn.IAlloca(dst, ps, ty) :: rest,
+  hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+  hob : chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(X86O0Insn.IAlloca(dst, ps, ty)))
+) : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.IAlloca(dst, ps, ty)) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.IAlloca(dst, ps, ty), rest) by {
+    exact cfg_step_cons(prog, st, X86O0Insn.IAlloca(dst, ps, ty), rest, hins)
+  }
+  have hob0 : chk_obls_hold(prog, nso, post, st, [ChkObl.FrameAlloca(ps)]) by { exact hob }
+  have hfa : chk_obl_holds(prog, nso, post, st, ChkObl.FrameAlloca(ps)) by {
+    exact chk_obls_head(prog, nso, post, st, ChkObl.FrameAlloca(ps), [], hob0)
+  }
+  have hfau : st.blk_idx == 0 ∧ nso(st.cur_fn) ≤ ps ∧ ps < st.cur_fn.phi_base ∧ cfg_abs8(st.heap, chk_ref_slot_addr(st.rbp, ps)) == true by { exact hfa }
+  have hfok : chk_ref_frame_ok(prog.code_hi, st.rbp, st.cur_fn.frame_bytes, nso(st.cur_fn), st.cur_fn.phi_base) by {
+    exact chk_mem_inv_frame_ok(prog.code_hi, nso, hl4, st, hm)
+  }
+  cases hfau { And.intro(fa1, habs) ⇒ {
+    cases fa1 { And.intro(fa2, hphi) ⇒ {
+      cases fa2 { And.intro(hbi, hns) ⇒ {
+        have hb : x86_o0_slot_off(ps) ≤ st.rbp ∧
+          prog.code_hi ≤ chk_ref_slot_addr(st.rbp, ps) ∧
+          chk_ref_slot_addr(st.rbp, ps) + 8 ≤ st.rbp ∧
+          st.rbp ≤ chk_ref_slot_addr(st.rbp, ps) + 8 * st.cur_fn.phi_base ∧
+          chk_ref_slot_addr(st.rbp, ps) + 8 + 8 * nso(st.cur_fn) ≤ st.rbp by {
+          exact x86_o0_alloca_slot_bounds(prog.code_hi, st.rbp, st.cur_fn.frame_bytes, nso(st.cur_fn), st.cur_fn.phi_base, ps, hfok, hns, hphi)
+        }
+        cases hb { And.intro(hb1, hc4) ⇒ {
+          cases hb1 { And.intro(hb2, hc3) ⇒ {
+            cases hb2 { And.intro(hb3, hc2) ⇒ {
+              cases hb3 { And.intro(hoff, hc1) ⇒ {
+                have haddr : st.rbp - x86_o0_slot_off(ps) == chk_ref_slot_addr(st.rbp, ps) by { rfl }
+                have hsi : cfg_step_insn(prog, st, X86O0Insn.IAlloca(dst, ps, ty), rest) ==
+                  CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, chk_ref_slot_addr(st.rbp, ps)), rbp := st.rbp, allocs := chk_ref_slot_addr(st.rbp, ps) :: st.allocs, heap := cfg_alloca_slot(st.heap, chk_ref_slot_addr(st.rbp, ps)), stack := st.stack }) by {
+                  exact cfg_step_ialloca_ok(prog, st, dst, ps, ty, rest, chk_ref_slot_addr(st.rbp, ps), hbi, hoff, haddr, hc1, hc2, habs)
+                }
+                have hs : cfg_step(prog, st) ==
+                  CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, chk_ref_slot_addr(st.rbp, ps)), rbp := st.rbp, allocs := chk_ref_slot_addr(st.rbp, ps) :: st.allocs, heap := cfg_alloca_slot(st.heap, chk_ref_slot_addr(st.rbp, ps)), stack := st.stack }) by {
+                  rw [hcons]
+                  exact hsi
+                }
+                have hmf : chk_mem_inv_fields(prog.code_hi, nso, hl4, st.cur_fn, st.rbp, chk_ref_slot_addr(st.rbp, ps) :: st.allocs, cfg_alloca_slot(st.heap, chk_ref_slot_addr(st.rbp, ps)), st.stack) by {
+                  exact chk_mem_inv_alloca_push(prog.code_hi, nso, hl4, st, chk_ref_slot_addr(st.rbp, ps), hc3, hc4, hm)
+                }
+                have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, chk_ref_slot_addr(st.rbp, ps)), rbp := st.rbp, allocs := chk_ref_slot_addr(st.rbp, ps) :: st.allocs, heap := cfg_alloca_slot(st.heap, chk_ref_slot_addr(st.rbp, ps)), stack := st.stack }) by {
+                  exact chk_mem_inv_of_fields(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, chk_ref_slot_addr(st.rbp, ps)), rbp := st.rbp, allocs := chk_ref_slot_addr(st.rbp, ps) :: st.allocs, heap := cfg_alloca_slot(st.heap, chk_ref_slot_addr(st.rbp, ps)), stack := st.stack }, hmf)
+                }
+                have hps : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.IAlloca(dst, ps, ty)) by { simp [chk_ref_insn_ptr_safe] }
+                have ho : chk_step_outcome(prog, nso, hl4, post, st) by {
+                  unfold [chk_step_outcome]
+                  exact Or.inl(Exists.intro(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, chk_ref_slot_addr(st.rbp, ps)), rbp := st.rbp, allocs := chk_ref_slot_addr(st.rbp, ps) :: st.allocs, heap := cfg_alloca_slot(st.heap, chk_ref_slot_addr(st.rbp, ps)), stack := st.stack }, And.intro(hs, hm2)))
+                }
+                exact And.intro(hps, ho)
+              } }
+            } }
+          } }
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem chk_step_iload_sound(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, dst : Nat, ty : X86O0Ty, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+  hins : st.insns == X86O0Insn.ILoad(dst, ty, ptr_op) :: rest,
+  hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+  hob : chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(X86O0Insn.ILoad(dst, ty, ptr_op)))
+) : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.ILoad(dst, ty, ptr_op)) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest) by {
+    exact cfg_step_cons(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest, hins)
+  }
+  have hl4i : chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) by {
+    exact chk_mem_inv_implies_l4(prog.code_hi, nso, hl4, st, hm)
+  }
+  have hob0 : chk_obls_hold(prog, nso, post, st, [ChkObl.Readable(ty, ptr_op)]) by { exact hob }
+  have hrd : chk_obl_holds(prog, nso, post, st, ChkObl.Readable(ty, ptr_op)) by {
+    exact chk_obls_head(prog, nso, post, st, ChkObl.Readable(ty, ptr_op), [], hob0)
+  }
+  have hrdu : cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) == true ∧ ∃ (v : Nat), cfg_read_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) == some(v) by { exact hrd }
+  cases hrdu { And.intro(hok, ev) ⇒ {
+    cases ev { Exists.intro(v, hrv) ⇒ {
+      have hps : chk_ref_data_range(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, cfg_eval_opnd(st.slots, ptr_op), cfg_ty_width(ty)) by {
+        exact x86_o0_load_safe(ty, st.heap, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, cfg_eval_opnd(st.slots, ptr_op), v, hl4i, hrv)
+      }
+      have ha : cfg_eval_opnd(st.slots, ptr_op) == cfg_eval_opnd(st.slots, ptr_op) by { rfl }
+      have hsi : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest) ==
+        CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, v), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }) by {
+        exact cfg_step_iload_ok(prog, st, dst, ty, ptr_op, rest, cfg_eval_opnd(st.slots, ptr_op), v, ha, hok, hrv)
+      }
+      have hs : cfg_step(prog, st) ==
+        CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, v), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }) by {
+        rw [hcons]
+        exact hsi
+      }
+      have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, v), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }) by {
+        exact chk_mem_inv_mk_same(prog.code_hi, nso, hl4, st, st.blk_idx, rest, st.term, crset(st.slots, dst, v), hm)
+      }
+      have ho : chk_step_outcome(prog, nso, hl4, post, st) by {
+        unfold [chk_step_outcome]
+        exact Or.inl(Exists.intro(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, v), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }, And.intro(hs, hm2)))
+      }
+      exact And.intro(hps, ho)
+    } }
+  } }
+}
+
+theorem chk_step_istore_sound(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, ty : X86O0Ty, val_op : X86O0Opnd, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+  hins : st.insns == X86O0Insn.IStore(ty, val_op, ptr_op) :: rest,
+  hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+  hob : chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(X86O0Insn.IStore(ty, val_op, ptr_op)))
+) : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.IStore(ty, val_op, ptr_op)) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.IStore(ty, val_op, ptr_op), rest) by {
+    exact cfg_step_cons(prog, st, X86O0Insn.IStore(ty, val_op, ptr_op), rest, hins)
+  }
+  have hl4i : chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) by {
+    exact chk_mem_inv_implies_l4(prog.code_hi, nso, hl4, st, hm)
+  }
+  have hob0 : chk_obls_hold(prog, nso, post, st, [ChkObl.Writable(ty, ptr_op)]) by { exact hob }
+  have hwr : chk_obl_holds(prog, nso, post, st, ChkObl.Writable(ty, ptr_op)) by {
+    exact chk_obls_head(prog, nso, post, st, ChkObl.Writable(ty, ptr_op), [], hob0)
+  }
+  have hwru : cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) == true ∧ cfg_cw_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) == true by { exact hwr }
+  cases hwru { And.intro(hok, hcw) ⇒ {
+    have hps : chk_ref_data_range(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, cfg_eval_opnd(st.slots, ptr_op), cfg_ty_width(ty)) by {
+      exact x86_o0_store_safe(ty, st.heap, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, cfg_eval_opnd(st.slots, ptr_op), hl4i, hcw)
+    }
+    have ha : cfg_eval_opnd(st.slots, ptr_op) == cfg_eval_opnd(st.slots, ptr_op) by { rfl }
+    have hv : cfg_eval_opnd(st.slots, val_op) == cfg_eval_opnd(st.slots, val_op) by { rfl }
+    have hsi : cfg_step_insn(prog, st, X86O0Insn.IStore(ty, val_op, ptr_op), rest) ==
+      CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }) by {
+      exact cfg_step_istore_ok(prog, st, ty, val_op, ptr_op, rest, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op), ha, hv, hok, hcw)
+    }
+    have hs : cfg_step(prog, st) ==
+      CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }) by {
+      rw [hcons]
+      exact hsi
+    }
+    have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }) by {
+      cases hm { And.intro(m1, hcov) ⇒ {
+        cases m1 { And.intro(m2, hhl4) ⇒ {
+          cases m2 { And.intro(m3, hswf) ⇒ {
+            cases m3 { And.intro(hfok, hband) ⇒ {
+              have hcov2 : ∀ (a : Nat), cfg_owned(cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), a) → chk_owned_covered(st.allocs, st.stack, hl4, a) by {
+                intros a hoa
+                have oh : cfg_owned(st.heap, a) by {
+                  exact chk_write_ty_owned(ty, st.heap, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op), a, hcw, hoa)
+                }
+                exact hcov(a, oh)
+              }
+              have hmf : chk_mem_inv_fields(prog.code_hi, nso, hl4, st.cur_fn, st.rbp, st.allocs, cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), st.stack) by {
+                exact chk_mem_inv_fields_mk(prog.code_hi, nso, hl4, st.cur_fn, st.rbp, st.allocs, cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), st.stack, hfok, hband, hswf, hhl4, hcov2)
+              }
+              exact chk_mem_inv_of_fields(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }, hmf)
+            } }
+          } }
+        } }
+      } }
+    }
+    have ho : chk_step_outcome(prog, nso, hl4, post, st) by {
+      unfold [chk_step_outcome]
+      exact Or.inl(Exists.intro(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }, And.intro(hs, hm2)))
+    }
+    exact And.intro(hps, ho)
+  } }
+}
+
+theorem chk_step_icall_sound(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, dst : Option[Nat], callee : String, args : List[X86O0Opnd], rest : List[X86O0Insn],
+  hins : st.insns == X86O0Insn.ICall(dst, callee, args) :: rest,
+  hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+  hob : chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(X86O0Insn.ICall(dst, callee, args)))
+) : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.ICall(dst, callee, args)) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.ICall(dst, callee, args), rest) by {
+    exact cfg_step_cons(prog, st, X86O0Insn.ICall(dst, callee, args), rest, hins)
+  }
+  have hob0 : chk_obls_hold(prog, nso, post, st, [ChkObl.CallReq(dst, callee, args)]) by { exact hob }
+  have hcr : chk_obl_holds(prog, nso, post, st, ChkObl.CallReq(dst, callee, args)) by {
+    exact chk_obls_head(prog, nso, post, st, ChkObl.CallReq(dst, callee, args), [], hob0)
+  }
+  have hcru : args.length ≤ 6 ∧ ∃ (cf : X86O0Fn), prog.lookup(callee) == some(cf) ∧ cf.param_slots.length == args.length ∧ st.cur_fn.frame_bytes + 16 ≤ st.rbp ∧ prog.code_hi + cf.frame_bytes ≤ st.rbp - st.cur_fn.frame_bytes - 16 ∧ chk_ref_frame_ok(prog.code_hi, st.rbp - st.cur_fn.frame_bytes - 16, cf.frame_bytes, nso(cf), cf.phi_base) ∧ ∃ (eb : X86O0Block), cfg_blk_at(cf.blocks, 0) == some(eb) by { exact hcr }
+  cases hcru { And.intro(hlen6, ecf) ⇒ {
+    cases ecf { Exists.intro(cf, cfp) ⇒ {
+      cases cfp { And.intro(cfp1, eeb) ⇒ {
+        cases cfp1 { And.intro(cfp2, hcfok) ⇒ {
+          cases cfp2 { And.intro(cfp3, hrbp2) ⇒ {
+            cases cfp3 { And.intro(cfp4, hrbp1) ⇒ {
+              cases cfp4 { And.intro(hlook, hplen) ⇒ {
+                cases eeb { Exists.intro(eb, hblk) ⇒ {
+                  have hsi : cfg_step_call(prog, st, rest, dst, callee, args) ==
+                    CfgStep.Ok(CfgCfg { cur_fn := cf, blk_idx := 0, insns := eb.insns, term := eb.term, slots := cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), rbp := st.rbp - st.cur_fn.frame_bytes - 16, allocs := [], heap := st.heap, stack := CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack }) by {
+                    exact cfg_step_call_ok(prog, st, rest, dst, callee, args, cf, eb, hlen6, hlook, hplen, hrbp1, hrbp2, hblk)
+                  }
+                  have hci : cfg_step_insn(prog, st, X86O0Insn.ICall(dst, callee, args), rest) == cfg_step_call(prog, st, rest, dst, callee, args) by { rfl }
+                  have hs : cfg_step(prog, st) ==
+                    CfgStep.Ok(CfgCfg { cur_fn := cf, blk_idx := 0, insns := eb.insns, term := eb.term, slots := cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), rbp := st.rbp - st.cur_fn.frame_bytes - 16, allocs := [], heap := st.heap, stack := CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack }) by {
+                    rw [hcons]
+                    rw [hci]
+                    exact hsi
+                  }
+                  have hdisj : prog.code_hi ≤ (st.rbp - st.cur_fn.frame_bytes - 16) - cf.frame_bytes ∧ (st.rbp - st.cur_fn.frame_bytes - 16) + 16 ≤ st.rbp - st.cur_fn.frame_bytes by {
+                    exact x86_o0_active_frames_disjoint(prog.code_hi, st.rbp, st.cur_fn.frame_bytes, cf.frame_bytes, hrbp1, hrbp2)
+                  }
+                  cases hdisj { And.intro(_, hgap) ⇒ {
+                    have hmf : chk_mem_inv_fields(prog.code_hi, nso, hl4, cf, st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap, CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack) by {
+                      exact chk_mem_inv_call_push(prog.code_hi, nso, hl4, st, cf, dst, rest, hrbp1, hgap, hcfok, hm)
+                    }
+                    have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := cf, blk_idx := 0, insns := eb.insns, term := eb.term, slots := cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), rbp := st.rbp - st.cur_fn.frame_bytes - 16, allocs := [], heap := st.heap, stack := CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack }) by {
+                      exact chk_mem_inv_of_fields(prog.code_hi, nso, hl4, CfgCfg { cur_fn := cf, blk_idx := 0, insns := eb.insns, term := eb.term, slots := cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), rbp := st.rbp - st.cur_fn.frame_bytes - 16, allocs := [], heap := st.heap, stack := CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack }, hmf)
+                    }
+                    have hps : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.ICall(dst, callee, args)) by { simp [chk_ref_insn_ptr_safe] }
+                    have ho : chk_step_outcome(prog, nso, hl4, post, st) by {
+                      unfold [chk_step_outcome]
+                      exact Or.inl(Exists.intro(CfgCfg { cur_fn := cf, blk_idx := 0, insns := eb.insns, term := eb.term, slots := cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), rbp := st.rbp - st.cur_fn.frame_bytes - 16, allocs := [], heap := st.heap, stack := CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack }, And.intro(hs, hm2)))
+                    }
+                    exact And.intro(hps, ho)
+                  } }
+                } }
+              } }
+            } }
+          } }
+        } }
+      } }
+    } }
+  } }
+}
+
+theorem chk_step_insn_sound_aux(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, ins : X86O0Insn, rest : List[X86O0Insn]
+) : st.insns == ins :: rest →
+    chk_mem_inv(prog.code_hi, nso, hl4, st) →
+    chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(ins)) →
+    chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, ins) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  cases ins {
+    X86O0Insn.IConst(dst, ty, v) ⇒ {
+      intros hins hm _
+      have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.IConst(dst, ty, v), rest) by { exact cfg_step_cons(prog, st, X86O0Insn.IConst(dst, ty, v), rest, hins) }
+      have hs : cfg_step(prog, st) == CfgStep.Ok({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }) by { rw [hcons]
+        rfl }
+      have r1 : ({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }).cur_fn == st.cur_fn by { rfl }
+      have r2 : ({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }).rbp == st.rbp by { rfl }
+      have r3 : ({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }).allocs == st.allocs by { rfl }
+      have r4 : ({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }).heap == st.heap by { rfl }
+      have r5 : ({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }).stack == st.stack by { rfl }
+      have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, { st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }) by { exact chk_mem_inv_same(prog.code_hi, nso, hl4, st, { st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }, r1, r2, r3, r4, r5, hm) }
+      have hps : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.IConst(dst, ty, v)) by { simp [chk_ref_insn_ptr_safe] }
+      have ho : chk_step_outcome(prog, nso, hl4, post, st) by { unfold [chk_step_outcome]
+        exact Or.inl(Exists.intro({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) }, And.intro(hs, hm2))) }
+      exact And.intro(hps, ho)
+    }
+    X86O0Insn.IBin(dst, op, ty, a, b) ⇒ {
+      intros hins hm _
+      have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.IBin(dst, op, ty, a, b), rest) by { exact cfg_step_cons(prog, st, X86O0Insn.IBin(dst, op, ty, a, b), rest, hins) }
+      have hs : cfg_step(prog, st) == CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }) by { rw [hcons]
+        rfl }
+      have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }) by { exact chk_mem_inv_mk_same(prog.code_hi, nso, hl4, st, st.blk_idx, rest, st.term, crset(st.slots, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))), hm) }
+      have hps : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.IBin(dst, op, ty, a, b)) by { simp [chk_ref_insn_ptr_safe] }
+      have ho : chk_step_outcome(prog, nso, hl4, post, st) by { unfold [chk_step_outcome]
+        exact Or.inl(Exists.intro(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack }, And.intro(hs, hm2))) }
+      exact And.intro(hps, ho)
+    }
+    X86O0Insn.ICmp(dst, pred, ty, a, b) ⇒ {
+      intros hins hm _
+      have hcons : cfg_step(prog, st) == cfg_step_insn(prog, st, X86O0Insn.ICmp(dst, pred, ty, a, b), rest) by { exact cfg_step_cons(prog, st, X86O0Insn.ICmp(dst, pred, ty, a, b), rest, hins) }
+      have hs : cfg_step(prog, st) == CfgStep.Ok({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }) by { rw [hcons]
+        rfl }
+      have r1 : ({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }).cur_fn == st.cur_fn by { rfl }
+      have r2 : ({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }).rbp == st.rbp by { rfl }
+      have r3 : ({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }).allocs == st.allocs by { rfl }
+      have r4 : ({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }).heap == st.heap by { rfl }
+      have r5 : ({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }).stack == st.stack by { rfl }
+      have hm2 : chk_mem_inv(prog.code_hi, nso, hl4, { st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }) by { exact chk_mem_inv_same(prog.code_hi, nso, hl4, st, { st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }, r1, r2, r3, r4, r5, hm) }
+      have hps : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, X86O0Insn.ICmp(dst, pred, ty, a, b)) by { simp [chk_ref_insn_ptr_safe] }
+      have ho : chk_step_outcome(prog, nso, hl4, post, st) by { unfold [chk_step_outcome]
+        exact Or.inl(Exists.intro({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) }, And.intro(hs, hm2))) }
+      exact And.intro(hps, ho)
+    }
+    X86O0Insn.IAlloca(dst, ps, ty) ⇒ {
+      intros hins hm hob
+      exact chk_step_ialloca_sound(prog, nso, hl4, post, st, dst, ps, ty, rest, hins, hm, hob)
+    }
+    X86O0Insn.ILoad(dst, ty, ptr_op) ⇒ {
+      intros hins hm hob
+      exact chk_step_iload_sound(prog, nso, hl4, post, st, dst, ty, ptr_op, rest, hins, hm, hob)
+    }
+    X86O0Insn.IStore(ty, val_op, ptr_op) ⇒ {
+      intros hins hm hob
+      exact chk_step_istore_sound(prog, nso, hl4, post, st, ty, val_op, ptr_op, rest, hins, hm, hob)
+    }
+    X86O0Insn.ICall(dst, callee, args) ⇒ {
+      intros hins hm hob
+      exact chk_step_icall_sound(prog, nso, hl4, post, st, dst, callee, args, rest, hins, hm, hob)
+    }
+  }
+}
+
+theorem chk_step_insn_sound(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, ins : X86O0Insn, rest : List[X86O0Insn], hins : st.insns == ins :: rest,
+  hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+  hob : chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(ins))
+) : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, ins) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  have f : st.insns == ins :: rest → chk_mem_inv(prog.code_hi, nso, hl4, st) → chk_obls_hold(prog, nso, post, st, chk_emit_insn_obls(ins)) → chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, ins) ∧ chk_step_outcome(prog, nso, hl4, post, st) by {
+    exact chk_step_insn_sound_aux(prog, nso, hl4, post, st, ins, rest)
+  }
+  exact f(hins, hm, hob)
+}
+
+def chk_ms_step_on(nso : X86O0Fn → Nat, st : CfgCfg, is0 : List[X86O0Insn]) → Prop {
+  match is0 {
+    []       ⇒ 0 == 0
+    ins :: _ ⇒ chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, ins)
+  }
+}
+
+def chk_emit_on(st : CfgCfg, is0 : List[X86O0Insn]) → List[ChkObl] {
+  match is0 {
+    []       ⇒ chk_emit_term_obls(st.term)
+    ins :: _ ⇒ chk_emit_insn_obls(ins)
+  }
+}
+
+theorem chk_step_sound_aux(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, is0 : List[X86O0Insn]
+) : st.insns == is0 →
+    chk_mem_inv(prog.code_hi, nso, hl4, st) →
+    chk_obls_hold(prog, nso, post, st, chk_emit_on(st, is0)) →
+    chk_ms_step_on(nso, st, is0) ∧
+    chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  cases is0 {
+    [] ⇒ {
+      intros hi hm hob
+      have hps : 0 == 0 by { rfl }
+      have hl : chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) by {
+        exact chk_mem_inv_implies_l4(prog.code_hi, nso, hl4, st, hm)
+      }
+      have ho : chk_step_outcome(prog, nso, hl4, post, st) by {
+        exact chk_step_term_sound(prog, nso, hl4, post, st, hi, hm, hob)
+      }
+      exact And.intro(And.intro(hps, hl), ho)
+    }
+    ins :: rest ⇒ {
+      intros hi hm hob
+      have hl : chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) by {
+        exact chk_mem_inv_implies_l4(prog.code_hi, nso, hl4, st, hm)
+      }
+      have pi : chk_ref_insn_ptr_safe(st.slots, st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, ins) ∧
+        chk_step_outcome(prog, nso, hl4, post, st) by {
+        exact chk_step_insn_sound(prog, nso, hl4, post, st, ins, rest, hi, hm, hob)
+      }
+      cases pi { And.intro(hps, ho) ⇒ { exact And.intro(And.intro(hps, hl), ho) } }
+    }
+  }
+}
+
+theorem chk_step_sound(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop,
+  st : CfgCfg, hm : chk_mem_inv(prog.code_hi, nso, hl4, st),
+  hob : chk_obls_hold(prog, nso, post, st, chk_emit_state_obls(st))
+) : x86_o0_mem_safe_step(nso, st) ∧
+    chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) ∧
+    chk_step_outcome(prog, nso, hl4, post, st)
+by {
+  have hi : st.insns == st.insns by { rfl }
+  have f : st.insns == st.insns → chk_mem_inv(prog.code_hi, nso, hl4, st) → chk_obls_hold(prog, nso, post, st, chk_emit_on(st, st.insns)) → chk_ms_step_on(nso, st, st.insns) ∧ chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) ∧ chk_step_outcome(prog, nso, hl4, post, st) by {
+    exact chk_step_sound_aux(prog, nso, hl4, post, st, st.insns)
+  }
+  exact f(hi, hm, hob)
+}
+
+theorem chk_mem_safe_f_of_verified_aux(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop, inv : CfgCfg → Prop,
+  hobs : ∀ (st : CfgCfg), inv(st) → chk_obls_hold(prog, nso, post, st, chk_emit_state_obls(st)),
+  hind : ∀ (st : CfgCfg), ∀ (s2 : CfgCfg), inv(st) → cfg_step(prog, st) == CfgStep.Ok(s2) → inv(s2),
+  f : CFuel
+) : ∀ (st : CfgCfg), inv(st) → chk_mem_inv(prog.code_hi, nso, hl4, st) → x86_o0_mem_safe_f(f, prog, nso, hl4, st)
+by {
+  induction f {
+    CFuel.Z ⇒ {
+      intros st _ hm
+      have hl : chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) by {
+        exact chk_mem_inv_implies_l4(prog.code_hi, nso, hl4, st, hm)
+      }
+      unfold [x86_o0_mem_safe_f]
+      exact And.intro(hm, hl)
+    }
+    CFuel.S(k) ⇒ {
+      intros st hi hm
+      have hob : chk_obls_hold(prog, nso, post, st, chk_emit_state_obls(st)) by { exact hobs(st, hi) }
+      have ps : x86_o0_mem_safe_step(nso, st) ∧
+        chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) ∧
+        chk_step_outcome(prog, nso, hl4, post, st) by {
+        exact chk_step_sound(prog, nso, hl4, post, st, hm, hob)
+      }
+      cases ps { And.intro(p1, ho) ⇒ {
+        cases p1 { And.intro(hps, hl) ⇒ {
+          have hmt : chk_ms_match(k, prog, nso, hl4, cfg_step(prog, st)) by {
+            cases ho {
+              Or.inl(ex) ⇒ {
+                cases ex { Exists.intro(s2, p2) ⇒ {
+                  cases p2 { And.intro(hs, hm2) ⇒ {
+                    have hi2 : inv(s2) by { exact hind(st, s2, hi, hs) }
+                    have hms2 : x86_o0_mem_safe_f(k, prog, nso, hl4, s2) by { exact ih0(s2, hi2, hm2) }
+                    exact chk_ms_match_ok(k, prog, nso, hl4, st, s2, hs, hms2)
+                  } }
+                } }
+              }
+              Or.inr(ex) ⇒ {
+                cases ex { Exists.intro(v, ex2) ⇒ {
+                  cases ex2 { Exists.intro(h, p2) ⇒ {
+                    cases p2 { And.intro(hs, _) ⇒ {
+                      exact chk_ms_match_halt(k, prog, nso, hl4, st, v, h, hs)
+                    } }
+                  } }
+                } }
+              }
+            }
+          }
+          unfold [x86_o0_mem_safe_f]
+          exact And.intro(And.intro(And.intro(hm, hl), hps), hmt)
+        } }
+      } }
+    }
+  }
+}
+
+theorem chk_wp_f_of_verified_aux(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop, inv : CfgCfg → Prop,
+  hobs : ∀ (st : CfgCfg), inv(st) → chk_obls_hold(prog, nso, post, st, chk_emit_state_obls(st)),
+  hind : ∀ (st : CfgCfg), ∀ (s2 : CfgCfg), inv(st) → cfg_step(prog, st) == CfgStep.Ok(s2) → inv(s2),
+  f : CFuel
+) : ∀ (st : CfgCfg), inv(st) → chk_mem_inv(prog.code_hi, nso, hl4, st) → cfg_wp_f(f, prog, st, post)
+by {
+  induction f {
+    CFuel.Z ⇒ {
+      intros st _ _
+      exact cfg_wp_f_zero(prog, st, post)
+    }
+    CFuel.S(k) ⇒ {
+      intros st hi hm
+      have hob : chk_obls_hold(prog, nso, post, st, chk_emit_state_obls(st)) by { exact hobs(st, hi) }
+      have ps : x86_o0_mem_safe_step(nso, st) ∧
+        chk_owned_in(st.heap, fun (x : Nat) ⇒ chk_l4_allowed(st.rbp, nso(st.cur_fn), st.cur_fn.phi_base, x)) ∧
+        chk_step_outcome(prog, nso, hl4, post, st) by {
+        exact chk_step_sound(prog, nso, hl4, post, st, hm, hob)
+      }
+      cases ps { And.intro(_, ho) ⇒ {
+        cases ho {
+          Or.inl(ex) ⇒ {
+            cases ex { Exists.intro(s2, p2) ⇒ {
+              cases p2 { And.intro(hs, hm2) ⇒ {
+                have hi2 : inv(s2) by { exact hind(st, s2, hi, hs) }
+                have hw2 : cfg_wp_f(k, prog, s2, post) by { exact ih0(s2, hi2, hm2) }
+                exact cfg_wp_f_step_ok(k, prog, st, s2, post, hs, hw2)
+              } }
+            } }
+          }
+          Or.inr(ex) ⇒ {
+            cases ex { Exists.intro(v, ex2) ⇒ {
+              cases ex2 { Exists.intro(h, p2) ⇒ {
+                cases p2 { And.intro(hs, hp) ⇒ {
+                  exact cfg_wp_f_step_halt(k, prog, st, v, h, post, hs, hp)
+                } }
+              } }
+            } }
+          }
+        }
+      } }
+    }
+  }
+}
+
+theorem chk_verified_implies_wp_and_mem_safe(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop, post : Option[Nat] → CfgHeap → Prop, inv : CfgCfg → Prop,
+  hver : chk_prog_verified(prog, nso, post, inv),
+  st : CfgCfg, hi : inv(st), hm : chk_mem_inv(prog.code_hi, nso, hl4, st)
+) : (∀ (n : Nat), cfg_wp(n, prog, st, post)) ∧
+    (∀ (n : Nat), cfg_safe_n(n, prog, st)) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, prog, st, v, h) → post(v, h)) ∧
+    (∀ (n : Nat), x86_o0_mem_safe(n, prog, nso, hl4, st))
+by {
+  have hver0 : (∀ (st : CfgCfg), inv(st) → chk_obls_hold(prog, nso, post, st, chk_emit_state_obls(st))) ∧ (∀ (st : CfgCfg), ∀ (s2 : CfgCfg), inv(st) → cfg_step(prog, st) == CfgStep.Ok(s2) → inv(s2)) by { exact hver }
+  cases hver0 { And.intro(hobs, hind) ⇒ {
+    have hwp : ∀ (n : Nat), cfg_wp(n, prog, st, post) by {
+      intro n
+      have fw : ∀ (st : CfgCfg), inv(st) → chk_mem_inv(prog.code_hi, nso, hl4, st) → cfg_wp_f(nat_to_cfuel(n), prog, st, post) by {
+        exact chk_wp_f_of_verified_aux(prog, nso, hl4, post, inv, hobs, hind, nat_to_cfuel(n))
+      }
+      unfold [cfg_wp]
+      exact fw(st, hi, hm)
+    }
+    have hap : (∀ (n : Nat), cfg_safe_n(n, prog, st)) ∧
+      (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, prog, st, v, h) → post(v, h)) by {
+      exact cfg_wp_adequacy_post(prog, st, post, hwp)
+    }
+    have hms : ∀ (n : Nat), x86_o0_mem_safe(n, prog, nso, hl4, st) by {
+      intro n
+      have fm : ∀ (st : CfgCfg), inv(st) → chk_mem_inv(prog.code_hi, nso, hl4, st) → x86_o0_mem_safe_f(nat_to_cfuel(n), prog, nso, hl4, st) by {
+        exact chk_mem_safe_f_of_verified_aux(prog, nso, hl4, post, inv, hobs, hind, nat_to_cfuel(n))
+      }
+      unfold [x86_o0_mem_safe]
+      exact fm(st, hi, hm)
+    }
+    cases hap { And.intro(hsf, hpo) ⇒ {
+      exact And.intro(And.intro(And.intro(hwp, hsf), hpo), hms)
+    } }
+  } }
+}
+
+theorem chk_verified_implies_wp_and_mem_safe_impl(
+  prog : CfgProg, nso : X86O0Fn → Nat, hl4 : Nat → Prop,
+  post : Option[Nat] → CfgHeap → Prop, inv : CfgCfg → Prop, st : CfgCfg
+) : chk_prog_verified(prog, nso, post, inv) →
+    inv(st) →
+    chk_mem_inv(prog.code_hi, nso, hl4, st) →
+    (∀ (n : Nat), cfg_wp(n, prog, st, post)) ∧
+    (∀ (n : Nat), cfg_safe_n(n, prog, st)) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, prog, st, v, h) → post(v, h)) ∧
+    (∀ (n : Nat), x86_o0_mem_safe(n, prog, nso, hl4, st))
+by {
+  intros hver hi hm
+  exact chk_verified_implies_wp_and_mem_safe(prog, nso, hl4, post, inv, hver, st, hi, hm)
+}
+
+; Root bridge demand: verified checker obligations imply `cfg_wp`, `¬Stuck`, postcondition, and `x86_o0_mem_safe`
+demand ∀ (prog : CfgProg), ∀ (nso : X86O0Fn → Nat), ∀ (hl4 : Nat → Prop),
+  ∀ (post : Option[Nat] → CfgHeap → Prop), ∀ (inv : CfgCfg → Prop),
+  ∀ (st : CfgCfg),
+  chk_prog_verified(prog, nso, post, inv) →
+  inv(st) →
+  chk_mem_inv(prog.code_hi, nso, hl4, st) →
+    (∀ (n : Nat), cfg_wp(n, prog, st, post)) ∧
+    (∀ (n : Nat), cfg_safe_n(n, prog, st)) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, prog, st, v, h) → post(v, h)) ∧
+    (∀ (n : Nat), x86_o0_mem_safe(n, prog, nso, hl4, st))
+
+; ============================================================================
+; 7. Concrete Non-Vacuous Witnesses
+; ============================================================================
+
+def w_nso_1(_f : X86O0Fn) → Nat { 1 }
+def w_hl4_empty(_a : Nat) → Prop { False }
+def w_hl4_256(a : Nat) → Prop { a == 256 }
+
+; --- Witness 1: Concrete frame layout, alloca in `chk_ref_data_range`, caller/callee/code disjoint ---
+theorem witness_x86_o0_frame_disjoint
+  : chk_ref_frame_ok(32, 192, 64, 1, 3) ∧
+    chk_ref_frame_ok(32, 112, 64, 1, 3) ∧
+    chk_ref_data_range(192, 1, 3, chk_ref_slot_addr(192, 1), 8) ∧
+    32 ≤ chk_ref_slot_addr(192, 1) ∧
+    32 ≤ (192 - 64 - 16) - 64 ∧
+    (192 - 64 - 16) + 16 ≤ 192 - 64
+by {
+  have hf1 : chk_ref_frame_ok(32, 192, 64, 1, 3) by { simp [chk_ref_frame_ok] }
+  have hf2 : chk_ref_frame_ok(32, 112, 64, 1, 3) by { simp [chk_ref_frame_ok] }
+  have hlo : 1 ≤ 1 by omega
+  have hhi : 1 < 3 by omega
+  have hw : 8 ≤ 8 by omega
+  have hal : chk_ref_data_range(192, 1, 3, chk_ref_slot_addr(192, 1), 8) ∧ 32 ≤ chk_ref_slot_addr(192, 1) by {
+    exact x86_o0_alloca_in_data_range(32, 192, 64, 1, 3, 1, 8, hf1, hlo, hhi, hw)
+  }
+  have h1 : 64 + 16 ≤ 192 by omega
+  have _a64 : 64 ≤ 192 by omega
+  have _s1 : (192 - 64) + 64 == 192 by { exact chk_nat_sub_add(192, 64, _a64) }
+  have _a16 : 16 ≤ 192 - 64 by omega
+  have _s2 : (192 - 64 - 16) + 16 == 192 - 64 by { exact chk_nat_sub_add(192 - 64, 16, _a16) }
+  have h2 : 32 + 64 ≤ 192 - 64 - 16 by omega
+  have hd : 32 ≤ (192 - 64 - 16) - 64 ∧ (192 - 64 - 16) + 16 ≤ 192 - 64 by {
+    exact x86_o0_active_frames_disjoint(32, 192, 64, 64, h1, h2)
+  }
+  cases hal { And.intro(al1, al2) ⇒ {
+    cases hd { And.intro(d1, d2) ⇒ {
+      exact And.intro(And.intro(And.intro(And.intro(And.intro(hf1, hf2), al1), al2), d1), d2)
+    } }
+  } }
+}
+
+; --- Witness 2: Full end-to-end `chk_verified_implies_wp_and_mem_safe` on `w_fn_mem` ---
+; (`IAlloca` + `IStore` + `ILoad` + `TRet`, `rbp = 192`, `slot = 1` -> `176`, returns `some(42)`)
+enum WMemTag {
+  M0
+  M1
+  M2
+  M3
+}
+
+def w_mem_tag_st(t : WMemTag) → CfgCfg {
+  match t {
+    WMemTag.M0 ⇒ w_mem_s0()
+    WMemTag.M1 ⇒ w_mem_s1()
+    WMemTag.M2 ⇒ w_mem_s2()
+    WMemTag.M3 ⇒ w_mem_s3()
+  }
+}
+
+def w_mem_inv(st : CfgCfg) → Prop {
+  ∃ (t : WMemTag), st == w_mem_tag_st(t)
+}
+
+theorem w_mem_inv_obs_tag(t : WMemTag)
+  : chk_obls_hold(w_prog_empty(), w_nso_1, w_post_42, w_mem_tag_st(t), chk_emit_state_obls(w_mem_tag_st(t)))
+by {
+  cases t {
+    WMemTag.M0 ⇒ {
+      have he : chk_emit_state_obls(w_mem_tag_st(WMemTag.M0)) == [ChkObl.FrameAlloca(1)] by { rfl }
+      have hs : w_mem_tag_st(WMemTag.M0) == w_mem_s0() by { rfl }
+      rw [he]
+      rw [hs]
+      have ho : chk_obl_holds(w_prog_empty(), w_nso_1, w_post_42, w_mem_s0(), ChkObl.FrameAlloca(1)) by {
+        simp [chk_obl_holds, chk_ref_slot_addr, x86_o0_slot_off, w_nso_1, w_mem_s0, w_fn_mem, w_mem_abs8_176]
+      }
+      exact chk_obls_1_mk(w_prog_empty(), w_nso_1, w_post_42, w_mem_s0(), ChkObl.FrameAlloca(1), ho)
+    }
+    WMemTag.M1 ⇒ {
+      have gp : cfg_eval_opnd(w_mem_r1(), X86O0Opnd.Slot(0)) == 176 by { exact crget_eq(CfgRegs.REmpty, 0, 176) }
+      have hok : cfg_addr_ok(cfg_eval_opnd(w_mem_r1(), X86O0Opnd.Slot(0)), X86O0Ty.T64) == true by {
+        rw [gp]
+        exact w_addr_176_ok
+      }
+      have hcw : cfg_cw_ty(w_mem_h1(), X86O0Ty.T64, cfg_eval_opnd(w_mem_r1(), X86O0Opnd.Slot(0))) == true by {
+        rw [gp]
+        exact cfg_alloca_slot_cw_t64(CfgHeap.HEmpty, 176)
+      }
+      have he : chk_emit_state_obls(w_mem_tag_st(WMemTag.M1)) == [ChkObl.Writable(X86O0Ty.T64, X86O0Opnd.Slot(0))] by { rfl }
+      have hs : w_mem_tag_st(WMemTag.M1) == w_mem_s1() by { rfl }
+      rw [he]
+      rw [hs]
+      have ho : chk_obl_holds(w_prog_empty(), w_nso_1, w_post_42, w_mem_s1(), ChkObl.Writable(X86O0Ty.T64, X86O0Opnd.Slot(0))) by {
+        simp [chk_obl_holds, w_mem_s1]
+        exact And.intro(hok, hcw)
+      }
+      exact chk_obls_1_mk(w_prog_empty(), w_nso_1, w_post_42, w_mem_s1(), ChkObl.Writable(X86O0Ty.T64, X86O0Opnd.Slot(0)), ho)
+    }
+    WMemTag.M2 ⇒ {
+      have gp : cfg_eval_opnd(w_mem_r1(), X86O0Opnd.Slot(0)) == 176 by { exact crget_eq(CfgRegs.REmpty, 0, 176) }
+      have hok : cfg_addr_ok(cfg_eval_opnd(w_mem_r1(), X86O0Opnd.Slot(0)), X86O0Ty.T64) == true by {
+        rw [gp]
+        exact w_addr_176_ok
+      }
+      have hlt : 42 < 256 by omega
+      have hr : cfg_read_ty(w_mem_h2(), X86O0Ty.T64, cfg_eval_opnd(w_mem_r1(), X86O0Opnd.Slot(0))) == some(42) by {
+        rw [gp]
+        exact cfg_read8_write8_small(w_mem_h1(), 176, 42, hlt)
+      }
+      have he : chk_emit_state_obls(w_mem_tag_st(WMemTag.M2)) == [ChkObl.Readable(X86O0Ty.T64, X86O0Opnd.Slot(0))] by { rfl }
+      have hs : w_mem_tag_st(WMemTag.M2) == w_mem_s2() by { rfl }
+      rw [he]
+      rw [hs]
+      have ho : chk_obl_holds(w_prog_empty(), w_nso_1, w_post_42, w_mem_s2(), ChkObl.Readable(X86O0Ty.T64, X86O0Opnd.Slot(0))) by {
+        simp [chk_obl_holds, w_mem_s2]
+        exact And.intro(hok, Exists.intro(42, hr))
+      }
+      exact chk_obls_1_mk(w_prog_empty(), w_nso_1, w_post_42, w_mem_s2(), ChkObl.Readable(X86O0Ty.T64, X86O0Opnd.Slot(0)), ho)
+    }
+    WMemTag.M3 ⇒ {
+      have gv : crget(w_mem_r2(), 2) == 42 by { exact crget_eq(w_mem_r1(), 2, 42) }
+      simp [chk_obls_hold, chk_emit_state_obls, chk_emit_term_obls, chk_obl_holds, chk_ret_ens_on, chk_eval_opt, cfg_eval_opnd, w_post_42, w_mem_tag_st, w_mem_s3, gv]
+    }
+  }
+}
+
+theorem chk_step_det_ok(prog : CfgProg, st : CfgCfg, s1 : CfgCfg, s2 : CfgCfg,
+                        h1 : cfg_step(prog, st) == CfgStep.Ok(s1), h2 : cfg_step(prog, st) == CfgStep.Ok(s2))
+  : s1 == s2 by {
+  have sy : CfgStep.Ok(s1) == cfg_step(prog, st) by { exact chk_step_eq_symm(cfg_step(prog, st), CfgStep.Ok(s1), h1) }
+  have tr : CfgStep.Ok(s1) == CfgStep.Ok(s2) by { exact chk_step_eq_trans(CfgStep.Ok(s1), cfg_step(prog, st), CfgStep.Ok(s2), sy, h2) }
+  exact chk_step_ok_inj(s1, s2, tr)
+}
+
+theorem chk_step_det_ok_halt(prog : CfgProg, st : CfgCfg, s1 : CfgCfg, v : Option[Nat], h : CfgHeap,
+                             h1 : cfg_step(prog, st) == CfgStep.Ok(s1), h2 : cfg_step(prog, st) == CfgStep.Halted(v, h))
+  : False by {
+  have sy : CfgStep.Ok(s1) == cfg_step(prog, st) by { exact chk_step_eq_symm(cfg_step(prog, st), CfgStep.Ok(s1), h1) }
+  have tr : CfgStep.Ok(s1) == CfgStep.Halted(v, h) by { exact chk_step_eq_trans(CfgStep.Ok(s1), cfg_step(prog, st), CfgStep.Halted(v, h), sy, h2) }
+  exact chk_step_ok_ne_halt(s1, v, h, tr)
+}
+
+theorem w_mem_inv_ind_tag(t : WMemTag)
+  : ∀ (s2 : CfgCfg), cfg_step(w_prog_empty(), w_mem_tag_st(t)) == CfgStep.Ok(s2) → w_mem_inv(s2)
+by {
+  cases t {
+    WMemTag.M0 ⇒ {
+      intros s2 hs
+      have _e : w_mem_s0() == w_mem_tag_st(WMemTag.M0) by { rfl }
+      have hs0 : cfg_step(w_prog_empty(), w_mem_s0()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_mem_s1() by { exact chk_step_det_ok(w_prog_empty(), w_mem_s0(), s2, w_mem_s1(), hs0, w_mem_step01) }
+      have _et : w_mem_tag_st(WMemTag.M1) == w_mem_s1() by { rfl }
+      have es1 : s2 == w_mem_tag_st(WMemTag.M1) by { rw [_et]
+        exact es }
+      unfold [w_mem_inv]
+      exact Exists.intro(WMemTag.M1, es1)
+    }
+    WMemTag.M1 ⇒ {
+      intros s2 hs
+      have _e : w_mem_s1() == w_mem_tag_st(WMemTag.M1) by { rfl }
+      have hs0 : cfg_step(w_prog_empty(), w_mem_s1()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_mem_s2() by { exact chk_step_det_ok(w_prog_empty(), w_mem_s1(), s2, w_mem_s2(), hs0, w_mem_step12) }
+      have _et : w_mem_tag_st(WMemTag.M2) == w_mem_s2() by { rfl }
+      have es1 : s2 == w_mem_tag_st(WMemTag.M2) by { rw [_et]
+        exact es }
+      unfold [w_mem_inv]
+      exact Exists.intro(WMemTag.M2, es1)
+    }
+    WMemTag.M2 ⇒ {
+      intros s2 hs
+      have _e : w_mem_s2() == w_mem_tag_st(WMemTag.M2) by { rfl }
+      have hs0 : cfg_step(w_prog_empty(), w_mem_s2()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_mem_s3() by { exact chk_step_det_ok(w_prog_empty(), w_mem_s2(), s2, w_mem_s3(), hs0, w_mem_step23) }
+      have _et : w_mem_tag_st(WMemTag.M3) == w_mem_s3() by { rfl }
+      have es1 : s2 == w_mem_tag_st(WMemTag.M3) by { rw [_et]
+        exact es }
+      unfold [w_mem_inv]
+      exact Exists.intro(WMemTag.M3, es1)
+    }
+    WMemTag.M3 ⇒ {
+      intros s2 hs
+      have _e : w_mem_s3() == w_mem_tag_st(WMemTag.M3) by { rfl }
+      have hs0 : cfg_step(w_prog_empty(), w_mem_s3()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have hf : False by { exact chk_step_det_ok_halt(w_prog_empty(), w_mem_s3(), s2, some(42), w_mem_h3(), hs0, w_mem_step3h) }
+      exact False.elim(hf)
+    }
+  }
+}
+
+theorem witness_chk_verified_mem_fn
+  : (∀ (n : Nat), cfg_wp(n, w_prog_empty(), w_mem_s0(), w_post_42)) ∧
+    (∀ (n : Nat), cfg_safe_n(n, w_prog_empty(), w_mem_s0())) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, w_prog_empty(), w_mem_s0(), v, h) → w_post_42(v, h)) ∧
+    (∀ (n : Nat), x86_o0_mem_safe(n, w_prog_empty(), w_nso_1, w_hl4_empty, w_mem_s0()))
+by {
+  have hobs : ∀ (st : CfgCfg), w_mem_inv(st) → chk_obls_hold(w_prog_empty(), w_nso_1, w_post_42, st, chk_emit_state_obls(st)) by {
+    intros st hi
+    cases hi { Exists.intro(t, et) ⇒ {
+      rw [et]
+      exact w_mem_inv_obs_tag(t)
+    } }
+  }
+  have hind : ∀ (st : CfgCfg), ∀ (s2 : CfgCfg), w_mem_inv(st) → cfg_step(w_prog_empty(), st) == CfgStep.Ok(s2) → w_mem_inv(s2) by {
+    intros st s2 hi
+    cases hi { Exists.intro(t, et) ⇒ {
+      rw [et]
+      have f : ∀ (s2 : CfgCfg), cfg_step(w_prog_empty(), w_mem_tag_st(t)) == CfgStep.Ok(s2) → w_mem_inv(s2) by { exact w_mem_inv_ind_tag(t) }
+      exact f(s2)
+    } }
+  }
+  have hi0 : w_mem_inv(w_mem_s0()) by {
+    unfold [w_mem_inv]
+    have r : w_mem_s0() == w_mem_tag_st(WMemTag.M0) by { rfl }
+    exact Exists.intro(WMemTag.M0, r)
+  }
+  have hfok : chk_ref_frame_ok(32, 192, 64, 1, 3) by { simp [chk_ref_frame_ok] }
+  have z : 0 == 0 by { rfl }
+  have hhl4 : chk_heap_l4_above(192, w_hl4_empty) by { unfold [chk_heap_l4_above]
+    intros _ f
+    exact False.elim(f) }
+  have hcov : ∀ (a : Nat), cfg_owned(CfgHeap.HEmpty, a) → chk_owned_covered([], [], w_hl4_empty, a) by {
+    intros _ f
+    have hf : False by { exact f }
+    exact False.elim(hf)
+  }
+  have hbn : chk_allocs_in_band(192, 1, 3, []) by { simp [chk_allocs_in_band] }
+  have hsw : chk_stack_wf(32, w_nso_1, 192, []) by { simp [chk_stack_wf] }
+  have hm0 : chk_mem_inv(w_prog_empty().code_hi, w_nso_1, w_hl4_empty, w_mem_s0()) by {
+    simp [chk_mem_inv, chk_ref_frame_ok, chk_allocs_in_band, chk_stack_wf, chk_stack_top_rbp, chk_heap_l4_above, w_hl4_empty, cfg_owned, chget, cfg_cell_owned, w_prog_empty, w_mem_s0, w_fn_mem, w_nso_1]
+  }
+  have hver : chk_prog_verified(w_prog_empty(), w_nso_1, w_post_42, w_mem_inv) by {
+    unfold [chk_prog_verified]
+    exact And.intro(hobs, hind)
+  }
+  exact chk_verified_implies_wp_and_mem_safe(w_prog_empty(), w_nso_1, w_hl4_empty, w_post_42, w_mem_inv, hver, w_mem_s0(), hi0, hm0)
+}
+
+; --- Witness 3: Full end-to-end 2-function `ICall` (`main -> add1`) with callee alloca & live heap byte 256 ---
+enum WCallTag {
+  C0
+  C1
+  C2
+  C3
+  C4
+}
+
+def w_call_tag_st(t : WCallTag) → CfgCfg {
+  match t {
+    WCallTag.C0 ⇒ w_call_s0()
+    WCallTag.C1 ⇒ w_call_s1()
+    WCallTag.C2 ⇒ w_call_s2()
+    WCallTag.C3 ⇒ w_call_s3()
+    WCallTag.C4 ⇒ w_call_s4()
+  }
+}
+
+def w_call_inv(st : CfgCfg) → Prop {
+  ∃ (t : WCallTag), st == w_call_tag_st(t)
+}
+
+theorem w_call_inv_obs_tag(t : WCallTag)
+  : chk_obls_hold(w_prog_call(), w_nso_1, w_post_42, w_call_tag_st(t), chk_emit_state_obls(w_call_tag_st(t)))
+by {
+  have z : 0 == 0 by { rfl }
+  cases t {
+    WCallTag.C0 ⇒ {
+      have la : [X86O0Opnd.Imm(41)].length == 1 by { exact list_nat_len_1_opnd(X86O0Opnd.Imm(41)) }
+      have lp : [X86O0ParamSlot { slot := 0, ty := X86O0Ty.T64 }].length == 1 by { exact list_nat_len_1_param(X86O0ParamSlot { slot := 0, ty := X86O0Ty.T64 }) }
+      have hplen : w_fn_add1().param_slots.length == [X86O0Opnd.Imm(41)].length by {
+        have hp : w_fn_add1().param_slots == [X86O0ParamSlot { slot := 0, ty := X86O0Ty.T64 }] by { rfl }
+        rw [hp]
+        omega
+      }
+      have h1 : 64 + 16 ≤ 192 by omega
+      have _a64 : 64 ≤ 192 by omega
+      have _s1 : (192 - 64) + 64 == 192 by { exact chk_nat_sub_add(192, 64, _a64) }
+      have _a16 : 16 ≤ 192 - 64 by omega
+      have _s2 : (192 - 64 - 16) + 16 == 192 - 64 by { exact chk_nat_sub_add(192 - 64, 16, _a16) }
+      have h2 : 32 + 64 ≤ 192 - 64 - 16 by omega
+      have er : 192 - 64 - 16 == 112 by omega
+      have hcfok : chk_ref_frame_ok(32, 192 - 64 - 16, 64, 1, 3) by {
+        rw [er]
+        simp [chk_ref_frame_ok]
+      }
+      have eeb : ∃ (eb : X86O0Block), cfg_blk_at(w_fn_add1().blocks, 0) == some(eb) by { exact Exists.intro(w_add1_blk0(), wc_hblk) }
+      have he : chk_emit_state_obls(w_call_tag_st(WCallTag.C0)) == [ChkObl.CallReq(some(0), "add1", [X86O0Opnd.Imm(41)])] by { rfl }
+      have hm : w_call_tag_st(WCallTag.C0) == w_call_s0() by { rfl }
+      rw [he]
+      rw [hm]
+      have ho : chk_obl_holds(w_prog_call(), w_nso_1, w_post_42, w_call_s0(), ChkObl.CallReq(some(0), "add1", [X86O0Opnd.Imm(41)])) by {
+        simp [chk_obl_holds]
+        have ecf : ∃ (cf : X86O0Fn), w_prog_call().lookup("add1") == some(cf) ∧ cf.param_slots.length == [X86O0Opnd.Imm(41)].length ∧ w_call_s0().cur_fn.frame_bytes + 16 ≤ w_call_s0().rbp ∧ w_prog_call().code_hi + cf.frame_bytes ≤ w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16 ∧ chk_ref_frame_ok(w_prog_call().code_hi, w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16, cf.frame_bytes, w_nso_1(cf), cf.phi_base) ∧ ∃ (eb : X86O0Block), cfg_blk_at(cf.blocks, 0) == some(eb) by {
+          exact Exists.intro(w_fn_add1(), And.intro(And.intro(And.intro(And.intro(And.intro(wc_hl, hplen), h1), h2), hcfok), eeb))
+        }
+        exact ecf
+      }
+      exact chk_obls_1_mk(w_prog_call(), w_nso_1, w_post_42, w_call_s0(), ChkObl.CallReq(some(0), "add1", [X86O0Opnd.Imm(41)]), ho)
+    }
+    WCallTag.C1 ⇒ {
+      have hns : 1 ≤ 1 by omega
+      have hph : 1 < 3 by omega
+      simp [chk_obls_hold, chk_emit_state_obls, chk_emit_insn_obls, chk_obl_holds, chk_ref_slot_addr, x86_o0_slot_off, w_nso_1, w_call_tag_st, w_call_s1, w_fn_add1, w_call_abs8_96]
+    }
+    WCallTag.C2 ⇒ { simp [chk_obls_hold, chk_emit_state_obls, chk_emit_insn_obls, w_call_tag_st, w_call_s2] }
+    WCallTag.C3 ⇒ { simp [chk_obls_hold, chk_emit_state_obls, chk_emit_insn_obls, chk_emit_term_obls, chk_obl_holds, chk_ret_ens_on, chk_ret_dest_ok, chk_eval_opt, w_post_42, w_post_0, w_nso_1, w_mem_tag_st, w_call_tag_st, w_loop_mk]
+      exact And.intro(z, z) }
+    WCallTag.C4 ⇒ {
+      have g0 : crget(crset(CfgRegs.REmpty, 0, 42), 0) == 42 by { exact crget_eq(CfgRegs.REmpty, 0, 42) }
+      have hp : some(crget(crset(CfgRegs.REmpty, 0, 42), 0)) == some(42) by { rw [g0]
+        rfl }
+      simp [chk_obls_hold, chk_emit_state_obls, chk_emit_term_obls, chk_obl_holds, chk_ret_ens_on, chk_eval_opt, cfg_eval_opnd, w_post_0, w_loop_mk, w_loop_mk_1, hz]
+    }
+  }
+}
+
+theorem w_call_inv_ind_tag(t : WCallTag)
+  : ∀ (s2 : CfgCfg), cfg_step(w_prog_call(), w_call_tag_st(t)) == CfgStep.Ok(s2) → w_call_inv(s2)
+by {
+  cases t {
+    WCallTag.C0 ⇒ {
+      intros s2 hs
+      have _e : w_call_s0() == w_call_tag_st(WCallTag.C0) by { rfl }
+      have hs0 : cfg_step(w_prog_call(), w_call_s0()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_call_s1() by { exact chk_step_det_ok(w_prog_call(), w_call_s0(), s2, w_call_s1(), hs0, w_call_step01) }
+      have _et : w_call_tag_st(WCallTag.C1) == w_call_s1() by { rfl }
+      have es1 : s2 == w_call_tag_st(WCallTag.C1) by { rw [_et]
+        exact es }
+      unfold [w_call_inv]
+      exact Exists.intro(WCallTag.C1, es1)
+    }
+    WCallTag.C1 ⇒ {
+      intros s2 hs
+      have _e : w_call_s1() == w_call_tag_st(WCallTag.C1) by { rfl }
+      have hs0 : cfg_step(w_prog_call(), w_call_s1()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_call_s2() by { exact chk_step_det_ok(w_prog_call(), w_call_s1(), s2, w_call_s2(), hs0, w_call_step12) }
+      have _et : w_call_tag_st(WCallTag.C2) == w_call_s2() by { rfl }
+      have es1 : s2 == w_call_tag_st(WCallTag.C2) by { rw [_et]
+        exact es }
+      unfold [w_call_inv]
+      exact Exists.intro(WCallTag.C2, es1)
+    }
+    WCallTag.C2 ⇒ {
+      intros s2 hs
+      have _e : w_call_s2() == w_call_tag_st(WCallTag.C2) by { rfl }
+      have hs0 : cfg_step(w_prog_call(), w_call_s2()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_call_s3() by { exact chk_step_det_ok(w_prog_call(), w_call_s2(), s2, w_call_s3(), hs0, w_call_step23) }
+      have _et : w_call_tag_st(WCallTag.C3) == w_call_s3() by { rfl }
+      have es1 : s2 == w_call_tag_st(WCallTag.C3) by { rw [_et]
+        exact es }
+      unfold [w_call_inv]
+      exact Exists.intro(WCallTag.C3, es1)
+    }
+    WCallTag.C3 ⇒ {
+      intros s2 hs
+      have _e : w_call_s3() == w_call_tag_st(WCallTag.C3) by { rfl }
+      have hs0 : cfg_step(w_prog_call(), w_call_s3()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have es : s2 == w_call_s4() by { exact chk_step_det_ok(w_prog_call(), w_call_s3(), s2, w_call_s4(), hs0, w_call_step34) }
+      have _et : w_call_tag_st(WCallTag.C4) == w_call_s4() by { rfl }
+      have es1 : s2 == w_call_tag_st(WCallTag.C4) by { rw [_et]
+        exact es }
+      unfold [w_call_inv]
+      exact Exists.intro(WCallTag.C4, es1)
+    }
+    WCallTag.C4 ⇒ {
+      intros s2 hs
+      have _e : w_call_s4() == w_call_tag_st(WCallTag.C4) by { rfl }
+      have hs0 : cfg_step(w_prog_call(), w_call_s4()) == CfgStep.Ok(s2) by { rw [_e]
+        exact hs }
+      have hf : False by { exact chk_step_det_ok_halt(w_prog_call(), w_call_s4(), s2, some(42), w_call_h2(), hs0, w_call_step4h) }
+      exact False.elim(hf)
+    }
+  }
+}
+
+theorem witness_chk_verified_call_fn
+  : (∀ (n : Nat), cfg_wp(n, w_prog_call(), w_call_s0(), w_post_42)) ∧
+    (∀ (n : Nat), cfg_safe_n(n, w_prog_call(), w_call_s0())) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, w_prog_call(), w_call_s0(), v, h) → w_post_42(v, h)) ∧
+    (∀ (n : Nat), x86_o0_mem_safe(n, w_prog_call(), w_nso_1, w_hl4_256, w_call_s0()))
+by {
+  have hobs : ∀ (st : CfgCfg), w_call_inv(st) → chk_obls_hold(w_prog_call(), w_nso_1, w_post_42, st, chk_emit_state_obls(st)) by {
+    intros st hi
+    cases hi { Exists.intro(t, et) ⇒ {
+      rw [et]
+      exact w_call_inv_obs_tag(t)
+    } }
+  }
+  have hind : ∀ (st : CfgCfg), ∀ (s2 : CfgCfg), w_call_inv(st) → cfg_step(w_prog_call(), st) == CfgStep.Ok(s2) → w_call_inv(s2) by {
+    intros st s2 hi
+    cases hi { Exists.intro(t, et) ⇒ {
+      rw [et]
+      have f : ∀ (s2 : CfgCfg), cfg_step(w_prog_call(), w_call_tag_st(t)) == CfgStep.Ok(s2) → w_call_inv(s2) by { exact w_call_inv_ind_tag(t) }
+      exact f(s2)
+    } }
+  }
+  have hi0 : w_call_inv(w_call_s0()) by {
+    unfold [w_call_inv]
+    have r : w_call_s0() == w_call_tag_st(WCallTag.C0) by { rfl }
+    exact Exists.intro(WCallTag.C0, r)
+  }
+  have hfok : chk_ref_frame_ok(32, 192, 64, 1, 2) by { simp [chk_ref_frame_ok] }
+  have z : 0 == 0 by { rfl }
+  have hhl4 : chk_heap_l4_above(192, w_hl4_256) by {
+    unfold [chk_heap_l4_above]
+    intros a ea
+    have ea0 : a == 256 by { exact ea }
+    have c1 : 192 + 16 ≤ a by omega
+    have c2 : a + 1 < 18446744073709551616 by omega
+    exact And.intro(c1, c2)
+  }
+  have hcov : ∀ (a : Nat), cfg_owned(w_call_h0(), a) → chk_owned_covered([], [], w_hl4_256, a) by {
+    intros a hoa
+    have sp : (a < 256 ∨ 257 ≤ a) ∨ (256 ≤ a ∧ a < 257) by { exact chk_nat_trichotomy3(256, 257, a) }
+    cases sp {
+      Or.inl(out) ⇒ {
+        cases out {
+          Or.inl(lt) ⇒ {
+            have eq : chget(w_call_h0(), a) == CfgCell.Absent by {
+              exact chget_gt(CfgHeap.HEmpty, 256, a, CfgCell.Init(true, 99), lt)
+            }
+            have hf : False by { exact chk_owned_of_eq(chget(w_call_h0(), a), CfgCell.Absent, eq, hoa) }
+            exact False.elim(hf)
+          }
+          Or.inr(ge) ⇒ {
+            have gt : 256 < a by omega
+            have eq : chget(w_call_h0(), a) == CfgCell.Absent by {
+              exact chget_lt(CfgHeap.HEmpty, 256, a, CfgCell.Init(true, 99), gt)
+            }
+            have hf : False by { exact chk_owned_of_eq(chget(w_call_h0(), a), CfgCell.Absent, eq, hoa) }
+            exact False.elim(hf)
+          }
+        }
+      }
+      Or.inr(_) ⇒ {
+        have ea : a == 256 by omega
+        unfold [chk_owned_covered]
+        exact Or.inr(Or.inr(ea))
+      }
+    }
+  }
+  have hbn : chk_allocs_in_band(192, 1, 2, []) by { simp [chk_allocs_in_band] }
+  have hsw : chk_stack_wf(32, w_nso_1, 192, []) by { simp [chk_stack_wf] }
+  have hm0 : chk_mem_inv(w_prog_call().code_hi, w_nso_1, w_hl4_256, w_call_s0()) by {
+    have hf0 : chk_ref_frame_ok(w_prog_call().code_hi, w_call_s0().rbp, w_call_s0().cur_fn.frame_bytes, w_nso_1(w_call_s0().cur_fn), w_call_s0().cur_fn.phi_base) by { simp [chk_ref_frame_ok, w_prog_call, w_call_s0, w_fn_main, w_nso_1] }
+    have hb0 : chk_allocs_in_band(w_call_s0().rbp, w_nso_1(w_call_s0().cur_fn), w_call_s0().cur_fn.phi_base, w_call_s0().allocs) by { simp [chk_allocs_in_band, w_call_s0] }
+    have hs0 : chk_stack_wf(w_prog_call().code_hi, w_nso_1, w_call_s0().rbp, w_call_s0().stack) by { simp [chk_stack_wf, w_call_s0] }
+    have hl0 : chk_heap_l4_above(chk_stack_top_rbp(w_call_s0().rbp, w_call_s0().stack), w_hl4_256) by {
+      have et : chk_stack_top_rbp(w_call_s0().rbp, w_call_s0().stack) == 192 by { rfl }
+      rw [et]
+      exact hhl4
+    }
+    have hc0 : ∀ (a : Nat), cfg_owned(w_call_s0().heap, a) → chk_owned_covered(w_call_s0().allocs, w_call_s0().stack, w_hl4_256, a) by {
+      intro a
+      have eh : w_call_s0().heap == w_call_h0() by { rfl }
+      have ea : w_call_s0().allocs == [] by { rfl }
+      have es : w_call_s0().stack == [] by { rfl }
+      rw [eh]
+      rw [ea]
+      rw [es]
+      exact hcov(a)
+    }
+    exact chk_mem_inv_mk(w_prog_call().code_hi, w_nso_1, w_hl4_256, w_call_s0(), hf0, hb0, hs0, hl0, hc0)
+  }
+  have hver : chk_prog_verified(w_prog_call(), w_nso_1, w_post_42, w_call_inv) by {
+    unfold [chk_prog_verified]
+    exact And.intro(hobs, hind)
+  }
+  exact chk_verified_implies_wp_and_mem_safe(w_prog_call(), w_nso_1, w_hl4_256, w_post_42, w_call_inv, hver, w_call_s0(), hi0, hm0)
+}
+
+; --- Witness 4: 2-block backedge countdown loop for arbitrary `init_n : Nat` ---
+def w_loop_blk0() → X86O0Block {
+  X86O0Block {
+    insns := [X86O0Insn.IBin(1, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))],
+    term  := w_loop_t0()
+  }
+}
+def w_loop_blk1() → X86O0Block {
+  X86O0Block { insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(0))) }
+}
+
+theorem w_loop_obs_tag(t : WLoopTag, rs : CfgRegs)
+  : w_loop_ok(t, rs) → chk_obls_hold(w_prog_empty(), w_nso_1, w_post_0, w_loop_mk(t, rs), chk_emit_state_obls(w_loop_mk(t, rs)))
+by {
+  have z : 0 == 0 by { rfl }
+  cases t {
+    WLoopTag.L0 ⇒ { intro _
+      simp [chk_obls_hold, chk_emit_state_obls, chk_emit_insn_obls, w_loop_mk, w_loop_mk_0] }
+    WLoopTag.L0t ⇒ {
+      intro _
+      have b0 : cfg_blk_at(w_fn_loop().blocks, 0) == some(w_loop_blk0()) by { simp [w_fn_loop, cfg_blk_at, w_loop_blk0] }
+      have b1 : cfg_blk_at(w_fn_loop().blocks, 1) == some(w_loop_blk1()) by { simp [w_fn_loop, cfg_blk_at, w_loop_blk1] }
+      have h1 : chk_obl_holds(w_prog_empty(), w_nso_1, w_post_0, w_loop_mk_0t(rs), ChkObl.CondBranch(X86O0Opnd.Slot(0), 0, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }], 1, [])) by {
+        simp [chk_obl_holds]
+        have hf : cfg_eval_opnd(w_loop_mk_0t(rs).slots, X86O0Opnd.Slot(0)) == 0 → ∃ (b : X86O0Block), cfg_blk_at(w_loop_mk_0t(rs).cur_fn.blocks, 1) == some(b) by {
+          intro _
+          exact Exists.intro(w_loop_blk1(), b1)
+        }
+        have ht : 1 ≤ cfg_eval_opnd(w_loop_mk_0t(rs).slots, X86O0Opnd.Slot(0)) → ∃ (b : X86O0Block), cfg_blk_at(w_loop_mk_0t(rs).cur_fn.blocks, 0) == some(b) by {
+          intro _
+          exact Exists.intro(w_loop_blk0(), b0)
+        }
+        exact And.intro(hf, ht)
+      }
+      have he : chk_emit_state_obls(w_loop_mk(WLoopTag.L0t, rs)) == [ChkObl.CondBranch(X86O0Opnd.Slot(0), 0, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }], 1, [])] by { rfl }
+      have hm : w_loop_mk(WLoopTag.L0t, rs) == w_loop_mk_0t(rs) by { rfl }
+      rw [he]
+      rw [hm]
+      exact chk_obls_1_mk(w_prog_empty(), w_nso_1, w_post_0, w_loop_mk_0t(rs), ChkObl.CondBranch(X86O0Opnd.Slot(0), 0, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }], 1, []), h1)
+    }
+    WLoopTag.L1 ⇒ {
+      intro hz
+      have hz0 : crget(rs, 0) == 0 by { exact hz }
+      simp [chk_obls_hold, chk_emit_state_obls, chk_emit_term_obls, chk_obl_holds, chk_ret_ens_on, chk_eval_opt, cfg_eval_opnd, w_post_0, w_loop_mk, w_loop_mk_1, hz0]
+    }
+  }
+}
+
+theorem w_loop_hm0(init_n : Nat) : chk_mem_inv(w_prog_empty().code_hi, w_nso_1, w_hl4_empty, w_loop_s0(init_n)) by {
+  have a : w_nso_1(w_loop_s0(init_n).cur_fn) ≤ w_loop_s0(init_n).cur_fn.phi_base by {
+    have e1 : w_nso_1(w_loop_s0(init_n).cur_fn) == 1 by { rfl }
+    have e2 : w_loop_s0(init_n).cur_fn.phi_base == 2 by { rfl }
+    omega
+  }
+  have b : w_loop_s0(init_n).cur_fn.phi_base * 8 ≤ w_loop_s0(init_n).cur_fn.frame_bytes by {
+    have e1 : w_loop_s0(init_n).cur_fn.phi_base == 2 by { rfl }
+    have e2 : w_loop_s0(init_n).cur_fn.frame_bytes == 64 by { rfl }
+    omega
+  }
+  have c : w_loop_s0(init_n).cur_fn.frame_bytes ≤ 4096 by {
+    have e1 : w_loop_s0(init_n).cur_fn.frame_bytes == 64 by { rfl }
+    omega
+  }
+  have d : w_prog_empty().code_hi + w_loop_s0(init_n).cur_fn.frame_bytes ≤ w_loop_s0(init_n).rbp by {
+    have e1 : w_prog_empty().code_hi == 32 by { rfl }
+    have e2 : w_loop_s0(init_n).cur_fn.frame_bytes == 64 by { rfl }
+    have e3 : w_loop_s0(init_n).rbp == 4096 by { rfl }
+    omega
+  }
+  have e : w_loop_s0(init_n).rbp < 18446744073709551616 by {
+    have e3 : w_loop_s0(init_n).rbp == 4096 by { rfl }
+    omega
+  }
+  have hf0 : chk_ref_frame_ok(w_prog_empty().code_hi, w_loop_s0(init_n).rbp, w_loop_s0(init_n).cur_fn.frame_bytes, w_nso_1(w_loop_s0(init_n).cur_fn), w_loop_s0(init_n).cur_fn.phi_base) by {
+    exact chk_ref_frame_ok_mk(w_prog_empty().code_hi, w_loop_s0(init_n).rbp, w_loop_s0(init_n).cur_fn.frame_bytes, w_nso_1(w_loop_s0(init_n).cur_fn), w_loop_s0(init_n).cur_fn.phi_base, a, b, c, d, e)
+  }
+  have hb0 : chk_allocs_in_band(w_loop_s0(init_n).rbp, w_nso_1(w_loop_s0(init_n).cur_fn), w_loop_s0(init_n).cur_fn.phi_base, w_loop_s0(init_n).allocs) by {
+    have ea : w_loop_s0(init_n).allocs == [] by { rfl }
+    rw [ea]
+    simp [chk_allocs_in_band]
+  }
+  have hs0 : chk_stack_wf(w_prog_empty().code_hi, w_nso_1, w_loop_s0(init_n).rbp, w_loop_s0(init_n).stack) by {
+    have es : w_loop_s0(init_n).stack == [] by { rfl }
+    rw [es]
+    simp [chk_stack_wf]
+  }
+  have hl0 : chk_heap_l4_above(chk_stack_top_rbp(w_loop_s0(init_n).rbp, w_loop_s0(init_n).stack), w_hl4_empty) by {
+    unfold [chk_heap_l4_above]
+    intros _ f
+    have hf : False by { exact f }
+    exact False.elim(hf)
+  }
+  have hc0 : ∀ (a : Nat), cfg_owned(w_loop_s0(init_n).heap, a) → chk_owned_covered(w_loop_s0(init_n).allocs, w_loop_s0(init_n).stack, w_hl4_empty, a) by {
+    intro x
+    have eh : w_loop_s0(init_n).heap == CfgHeap.HEmpty by { rfl }
+    rw [eh]
+    intro f
+    have hf : False by { exact f }
+    exact False.elim(hf)
+  }
+  exact chk_mem_inv_mk(w_prog_empty().code_hi, w_nso_1, w_hl4_empty, w_loop_s0(init_n), hf0, hb0, hs0, hl0, hc0)
+}
+
+theorem w_loop_prog_verified : chk_prog_verified(w_prog_empty(), w_nso_1, w_post_0, w_loop_inv) by {
+  have hobs : ∀ (st : CfgCfg), w_loop_inv(st) → chk_obls_hold(w_prog_empty(), w_nso_1, w_post_0, st, chk_emit_state_obls(st)) by {
+    intros st hi
+    cases hi { Exists.intro(t, ex) ⇒ {
+      cases ex { Exists.intro(rs, p) ⇒ {
+        cases p { And.intro(es, hok) ⇒ {
+          rw [es]
+          have f : w_loop_ok(t, rs) → chk_obls_hold(w_prog_empty(), w_nso_1, w_post_0, w_loop_mk(t, rs), chk_emit_state_obls(w_loop_mk(t, rs))) by { exact w_loop_obs_tag(t, rs) }
+          exact f(hok)
+        } }
+      } }
+    } }
+  }
+  have hind : ∀ (st : CfgCfg), ∀ (s2 : CfgCfg), w_loop_inv(st) → cfg_step(w_prog_empty(), st) == CfgStep.Ok(s2) → w_loop_inv(s2) by {
+    intros st s2 hi hs
+    have sg : w_loop_step_goal(st) by { exact w_loop_inv_step(st, hi) }
+    cases sg {
+      Or.inl(ex) ⇒ {
+        cases ex { Exists.intro(s3, p) ⇒ {
+          cases p { And.intro(hs3, hi3) ⇒ {
+            have es : s2 == s3 by { exact chk_step_det_ok(w_prog_empty(), st, s2, s3, hs, hs3) }
+            rw [es]
+            exact hi3
+          } }
+        } }
+      }
+      Or.inr(ex) ⇒ {
+        cases ex { Exists.intro(v, ex2) ⇒ {
+          cases ex2 { Exists.intro(h, p) ⇒ {
+            cases p { And.intro(hh, _) ⇒ {
+              have hf : False by { exact chk_step_det_ok_halt(w_prog_empty(), st, s2, v, h, hs, hh) }
+              exact False.elim(hf)
+            } }
+          } }
+        } }
+      }
+    }
+  }
+  unfold [chk_prog_verified]
+  exact And.intro(hobs, hind)
+}
+
+theorem witness_chk_verified_loop_fn(init_n : Nat)
+  : (∀ (n : Nat), cfg_wp(n, w_prog_empty(), w_loop_s0(init_n), w_post_0)) ∧
+    (∀ (n : Nat), cfg_safe_n(n, w_prog_empty(), w_loop_s0(init_n))) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, w_prog_empty(), w_loop_s0(init_n), v, h) → w_post_0(v, h)) ∧
+    (∀ (n : Nat), x86_o0_mem_safe(n, w_prog_empty(), w_nso_1, w_hl4_empty, w_loop_s0(init_n)))
+by {
+  have z : 0 == 0 by { rfl }
+  have hi0 : w_loop_inv(w_loop_s0(init_n)) by { exact w_loop_inv_mk(WLoopTag.L0, crset(CfgRegs.REmpty, 0, init_n), z) }
+  have hm0 : chk_mem_inv(w_prog_empty().code_hi, w_nso_1, w_hl4_empty, w_loop_s0(init_n)) by { exact w_loop_hm0(init_n) }
+  exact chk_verified_implies_wp_and_mem_safe(w_prog_empty(), w_nso_1, w_hl4_empty, w_post_0, w_loop_inv, w_loop_prog_verified, w_loop_s0(init_n), hi0, hm0)
+}
+
+; --- Witness 5: Concrete arithmetic obligation non-vacuity ---
+theorem witness_chk_arith_obls_ok
+  : (chk_arith_div_ub(7) → False) ∧
+    (chk_arith_sdiv_ub(9223372036854775808, 18446744073709551615, 100, 7) → False) ∧
+    (chk_arith_shift_ub(64, 3) → False)
+by {
+  have h1 : 1 ≤ 7 by omega
+  have h2 : 100 == 9223372036854775808 → 7 == 18446744073709551615 → False by { intros _ _
+    omega }
+  have h3 : 3 < 64 by omega
+  have z : 0 == 0 by { rfl }
+  have ho : chk_obls_hold(w_prog_empty(), w_nso_1, w_post_0, w_mem_s0(), [ChkObl.DivZero(7), ChkObl.SDivOverflow(9223372036854775808, 18446744073709551615, 100, 7), ChkObl.ShiftBounds(64, 3)]) by {
+    simp [chk_obls_hold, chk_emit_state_obls, chk_emit_insn_obls, chk_emit_term_obls, chk_obl_holds, chk_ret_ens_on, chk_ret_dest_ok, chk_eval_opt, w_post_42, w_post_0, w_nso_1, w_mem_tag_st, w_call_tag_st, w_loop_mk]
+      exact And.intro(h1, And.intro(h2, And.intro(h3, z)))
+  }
+  exact chk_arith_obls_prevent_ub(w_prog_empty(), w_nso_1, w_post_0, w_mem_s0(), 9223372036854775808, 18446744073709551615, 100, 7, 64, 3, ho)
+}
