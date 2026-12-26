@@ -1431,5 +1431,18 @@ dr16, _ = encode_cic(
 )
 run_case("r16_proj_multi_ctor_reject", dr16, False)
 
+# R17: Non-canonical DagLitNat (trailing zero byte, e.g. [0] or [1, 0]) rejected in LMEV v1
+def build_noncanon_litnat(raw_bytes):
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(1) + bstr("bad_nc")  # strings
+    out += u32(0)                   # levels
+    out += u32(1) + u8(8) + u32(len(raw_bytes)) + bytes(raw_bytes)  # exprs: DagLitNat(raw_bytes)
+    out += u32(1) + u8(2) + u32(0) + u32(0) + u32(0) + u32(0)       # decls
+    out += u32(0) + u32(0) + (b"\x00" * 32)
+    return bytes(out)
+
+run_case("r17a_noncanon_litnat_zero_reject", build_noncanon_litnat(b"\x00"), False)
+run_case("r17b_noncanon_litnat_trail_reject", build_noncanon_litnat(b"\x01\x00"), False)
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF
