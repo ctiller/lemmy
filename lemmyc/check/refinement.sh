@@ -167,6 +167,10 @@ include "$ROOT/lemmyc/models.lemmy"
 EOF
 mdout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/check_mdl_dmds.lemmy" 2>&1)" \
   || fail "lemmyc2 --check-demands failed on models.lemmy:\n$mdout"
+m_tot="$(printf '%s\n' "$mdout" | sed -n 's/.*total=\([0-9][0-9]*\).*/\1/p' | tail -n 1)"
+m_art="$(printf '%s\n' "$mdout" | sed -n 's/.*artifacts=\([0-9][0-9]*\).*/\1/p' | tail -n 1)"
+[ -n "$m_tot" ] && [ "$m_tot" -gt 0 ] && [ "$m_art" = "$m_tot" ] \
+  || fail "models.lemmy artifact count mismatch (artifacts=${m_art:-?} != total=${m_tot:-?}):\n$mdout"
 echo "  PASS: static checks + models.lemmy SHA-256 hashes + model demands ($(printf '%s\n' "$mdout" | tail -n 1))"
 
 echo "[2/6] Building build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge..."
@@ -1109,6 +1113,16 @@ done < "$FUZZ_DIR/manifest.txt"
 
 dout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry --fuzz-evidence-dir "$FUZZ_DIR" "$TMPDIR/check_ref_dmds.lemmy" 2>&1)" \
   || fail "lemmyc2 --check-demands --fuzz-evidence-dir failed:\n$dout"
+d_tot="$(printf '%s\n' "$dout" | sed -n 's/.*total=\([0-9][0-9]*\).*/\1/p' | tail -n 1)"
+d_art="$(printf '%s\n' "$dout" | sed -n 's/.*artifacts=\([0-9][0-9]*\).*/\1/p' | tail -n 1)"
+d_ver="$(printf '%s\n' "$dout" | sed -n 's/.*evidence verified: \([0-9][0-9]*\) artifacts ok.*/\1/p' | tail -n 1)"
+d_fuz="$(printf '%s\n' "$dout" | sed -n 's/.*fuzzed=\([0-9][0-9]*\).*/\1/p' | tail -n 1)"
+printf '%s\n' "$dout" | grep -q 'checked=0 sorry=0' \
+  || fail "models+refinement demands reported checked/sorry > 0:\n$dout"
+[ -n "$d_tot" ] && [ "$d_tot" -gt 0 ] && [ "$d_art" = "$d_tot" ] && [ "$d_ver" = "$d_tot" ] \
+  || fail "models+refinement artifact count mismatch (verified=${d_ver:-?} artifacts=${d_art:-?} != total=${d_tot:-?}):\n$dout"
+[ "${d_fuz:-0}" -ge 24 ] \
+  || fail "expected >= 24 fuzzed demands (17 pass/backend + 7 pure helpers), got ${d_fuz:-0}:\n$dout"
 echo "  PASS: lemmyc2 verified all models+refinement demands ($(printf '%s\n' "$dout" | tail -n 1))"
 
 # Negative fail-closed checks on --fuzz-evidence-dir (must never upgrade or silently accept):
