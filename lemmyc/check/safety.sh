@@ -581,6 +581,426 @@ entry:
 }
 EOF
 
+# 57-60: record literal field checks, DemandProp quant/where, custom fuzz gen
+expect_reject "unknown record literal field" "neg57_rec_unknown.lemmy" <<'EOF'
+type Pt { x : Nat, y : Nat }
+def mk() → Pt { Pt { x := 1, z := 2 } }
+EOF
+
+expect_reject "duplicate record literal field" "neg58_rec_dup.lemmy" <<'EOF'
+type Pt { x : Nat, y : Nat }
+def mk() → Pt { Pt { x := 1, x := 2 } }
+EOF
+
+expect_reject "DemandProp false under quant/where" "neg59_demand_prop_quant.lemmy" <<'EOF'
+demand x == 0 ∀ (x : Nat) where x > 0
+EOF
+
+expect_reject "unknown custom fuzz generator" "neg60_custom_gen_unknown.lemmy" <<'EOF'
+demand x ≥ 0 ∀ (x : Nat) needs 🎲(samples := 4, gen := no_such_gen)
+EOF
+
+# 61-70: def/shell boundary, vector warn/bitwidth, atomic borrow write, lin shadow, reverse CFG, FrameSlot shift, call.ind warn
+expect_reject "raw unreachable inside def" "neg61_mvs_unreachable.lemmy" <<'EOF'
+def f(x : Nat) → Nat {
+  unreachable
+  x
+}
+EOF
+
+expect_reject "raw bitcast inside def" "neg62_mvs_bitcast.lemmy" <<'EOF'
+def f(x : Nat) → Nat {
+  %y = bitcast i32 0 to f32
+  x
+}
+EOF
+
+expect_reject "vector udiv warn unsupported" "neg63_vec_udiv_warn.lemmy" <<'EOF'
+fn @f(%a : ⟨4 × i32⟩, %b : ⟨4 × i32⟩) → ret(%r : ⟨4 × i32⟩) / {} {
+entry:
+  %r = udiv ⟨4 × i32⟩ %a, %b ⚠️
+  ret(%r)
+}
+EOF
+
+expect_reject "vector shl warn unsupported" "neg64_vec_shl_warn.lemmy" <<'EOF'
+fn @f(%a : ⟨4 × i32⟩, %s : ⟨4 × i32⟩) → ret(%r : ⟨4 × i32⟩) / {} {
+entry:
+  %r = shl ⟨4 × i32⟩ %a, %s ⚠️
+  ret(%r)
+}
+EOF
+
+expect_reject "vector shl oob uses lane bitwidth" "neg65_vec_shl_oob.lemmy" <<'EOF'
+fn @f(%a : ⟨4 × i8⟩) → ret(%r : ⟨4 × i8⟩) / {} {
+entry:
+  %r = shl ⟨4 × i8⟩ %a, 16
+  ret(%r)
+}
+EOF
+
+expect_reject "atomic.store through lin borrow" "neg66_atomic_borrow_write.lemmy" <<'EOF'
+fn @f(%p : ptr)
+  ghost (v : View, h : List[AtomicEntry[BitVec[32]]])
+  lin borrow (%a : %p ↦ₐ{1, v, empty_view()} i32 h)
+  → ret() / {}
+{
+entry:
+  atomic.store relaxed i32 1, %p using %a
+  ret()
+}
+EOF
+
+expect_reject "pack overwrites live linear resource" "neg67_lin_shadow_pack.lemmy" <<'EOF'
+fn @f(%p : ptr) lin (%r : %p ↦ i32 5) → ret() / {} {
+entry:
+  pack () as %r : emp
+  ret()
+}
+EOF
+
+expect_reject "reverse block order leaks linear resource" "neg68_reverse_cfg_leak.lemmy" <<'EOF'
+fn @f(%p : ptr) lin (%r : %p ↦ i32 5) → ret() / {} {
+entry:
+  jmp b2
+b1:
+  ret()
+b2:
+  jmp b1
+}
+EOF
+
+expect_reject "FrameSlot escape after shift" "neg69_frameslot_shift_escape.lemmy" <<'EOF'
+fn @f() → ret(%p : ptr) lin (%o : %p ↦ i32 1) / {} {
+entry:
+  %p = alloca i32 as %s
+  store i32 1, %p using %s as %s1
+  shift %s1 ⇒ %s2 by frame
+  ret(%p) lin (%s2)
+}
+EOF
+
+expect_reject "shell if-branch assert hyp does not leak" "neg70_if_hyp_leak.lemmy" <<'EOF'
+shell @f(c : Bool) → Unit / {} {
+  if c {
+    assert (0 == 1) ⚠️
+  }
+  assert (0 == 1)
+  return
+}
+EOF
+
+cat > "$TMPDIR/neg71_callind_cd.lemmy" <<'EOF'
+fn @f(%fp : ptr, %x : i32) → ret(%r : i32) / {} {
+entry:
+  %r = call.ind (i32) → (i32) %fp(%x) ⚠️
+  ret(%r)
+}
+EOF
+set +e
+ci_cd_msg="$("$LEMMYC" --check-demands "$TMPDIR/neg71_callind_cd.lemmy" 2>&1)"
+ci_cd_rc=$?
+set -e
+[ "$ci_cd_rc" -ne 0 ] || fail "call.ind warn accepted by --check-demands: $ci_cd_msg"
+PASS_NEG=$((PASS_NEG + 1))
+
+# 72-96: adversarial exploit regressions (#500)
+expect_reject "bridge negative capacity" "neg72_bridge_neg_cap.lemmy" <<'EOF'
+fn @k(%dst : ptr, %cap : iptr)
+  ghost (%id : AllocId, %bs : List[BitVec[8]])
+  lin (%dr : Within %id %dst %cap (%dst ↦ [i8] %bs))
+  → ret(%actual : iptr) lin (%dro : Within %id %dst %cap (%dst ↦ [i8] %bs)) / {}
+  requires %bs.length == u(%cap) ∧ u(%cap) ≥ 8
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  ret(0) lin (%dr)
+}
+def pwn() → String { String.buildRaw(-1, @k) }
+EOF
+
+expect_reject "bridge dynamic capacity without >= 8" "neg73_bridge_dyn_cap.lemmy" <<'EOF'
+fn @k(%dst : ptr, %cap : iptr)
+  ghost (%id : AllocId, %bs : List[BitVec[8]])
+  lin (%dr : Within %id %dst %cap (%dst ↦ [i8] %bs))
+  → ret(%actual : iptr) lin (%dro : Within %id %dst %cap (%dst ↦ [i8] %bs)) / {}
+  requires %bs.length == u(%cap) ∧ u(%cap) ≥ 8
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  ret(0) lin (%dr)
+}
+def pwn(n : Int) → String { String.buildRaw(n, @k) }
+EOF
+
+expect_reject "bridge overflow capacity 2^56-33" "neg74_bridge_ovf_cap.lemmy" <<'EOF'
+fn @k(%dst : ptr, %cap : iptr)
+  ghost (%id : AllocId, %bs : List[BitVec[8]])
+  lin (%dr : Within %id %dst %cap (%dst ↦ [i8] %bs))
+  → ret(%actual : iptr) lin (%dro : Within %id %dst %cap (%dst ↦ [i8] %bs)) / {}
+  requires %bs.length == u(%cap)
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  ret(0) lin (%dr)
+}
+def pwn() → String { String.buildRaw(72057594037927903, @k) }
+EOF
+
+expect_reject "const fnptr integer literal" "neg75_fnptr_const_int.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %fp = const fnptr () → (i32) 3735928559
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "call passes i64 to fnptr param" "neg76_fnptr_call_int.lemmy" <<'EOF'
+fn @run_fp(%fp : fnptr () → (i32)) → ret(%r : i32) / {} {
+entry:
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %x = const i64 4660
+  %r = call @run_fp(%x)
+  ret(%r)
+}
+EOF
+
+expect_reject "jmp passes i64 to fnptr block param" "neg77_fnptr_jmp_int.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %x = const i64 4660
+  jmp target(%x)
+target(%fp : fnptr () → (i32)):
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "br passes i64 to fnptr block param" "neg78_fnptr_br_int.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %x = const i64 4660
+  br 1, target(%x), target(%x)
+target(%fp : fnptr () → (i32)):
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "become passes i64 to fnptr param" "neg79_fnptr_become_int.lemmy" <<'EOF'
+fn @run_fp(%fp : fnptr () → (i32)) → ret(%r : i32) / {} {
+entry:
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %x = const i64 4660
+  become @run_fp(%x)
+}
+EOF
+
+expect_reject "ret returns i64 as fnptr" "neg80_fnptr_ret_int.lemmy" <<'EOF'
+fn @f() → ret(%r : fnptr () → (i32)) / {} {
+entry:
+  %x = const i64 4660
+  ret(%x)
+}
+EOF
+
+expect_reject "const fnptr drops linear param" "neg81_fnptr_drops_lin.lemmy" <<'EOF'
+fn @write_val(%p : ptr, %v : i32) lin (%r : %p ↦ i32 0) → ret() lin (%o : %p ↦ i32 %v) / {} {
+entry:
+  store i32 %v, %p using %r as %o
+  ret() lin (%o)
+}
+fn @f(%p : ptr) → ret() / {} {
+entry:
+  %fp = const fnptr (ptr, i32) → () @write_val
+  call.ind (ptr, i32) → () %fp(%p, 7)
+  ret()
+}
+EOF
+
+expect_reject "const fnptr drops requires" "neg82_fnptr_drops_req.lemmy" <<'EOF'
+fn @req_fn(%x : i32) → ret(%r : i32) / {}
+  requires u(%x) > 10
+{
+entry:
+  ret(%x)
+}
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %fp = const fnptr (i32) → (i32) @req_fn
+  %r = call.ind (i32) → (i32) %fp(0)
+  ret(%r)
+}
+EOF
+
+expect_reject "const fnptr wrong param type" "neg83_fnptr_wrong_sig.lemmy" <<'EOF'
+fn @take_ptr(%p : ptr) → ret(%r : i32) / {} {
+entry:
+  ret(0)
+}
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %fp = const fnptr (i64) → (i32) @take_ptr
+  %r = call.ind (i64) → (i32) %fp(0)
+  ret(%r)
+}
+EOF
+
+expect_reject "const fnptr extern outside tcb" "neg84_fnptr_extern.lemmy" <<'EOF'
+extern "C" "memset" fn @my_memset(%p : ptr, %c : i32, %n : i64) → (ptr)
+fn @f(%p : ptr) → ret() / {} {
+entry:
+  %fp = const fnptr "C" (ptr, i32, i64) → (ptr) @my_memset
+  ret()
+}
+EOF
+
+expect_reject "select mixes fnptr and i64" "neg85_fnptr_select_int.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(1)
+}
+fn @f(%c : i1) → ret(%r : i32) / {} {
+entry:
+  %g = const fnptr () → (i32) @good
+  %x = const i64 4660
+  %fp = select i1 %c, fnptr () → (i32) %g, %x
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "surface let List[Int] = 42" "neg86_surface_let_mismatch.lemmy" <<'EOF'
+def f() → Nat {
+  let xs : List[Int] = 42
+  xs.length
+}
+EOF
+
+expect_reject "surface String.toBytes(42)" "neg87_surface_str_tobytes_int.lemmy" <<'EOF'
+def f() → List[Nat] { String.toBytes(42) }
+EOF
+
+expect_reject "bridge String.withRawBytes(42)" "neg88_bridge_str_int.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%sr : %p ↦ [i8] %bs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f() → Nat { String.withRawBytes(42, @k) }
+EOF
+
+expect_reject "bridge List.withRawI64(42)" "neg89_bridge_list_int.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr)
+  ghost (%xs : List[BitVec[64]])
+  lin borrow (%sr : %p ↦ [i64] %xs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f() → Nat { List.withRawI64(42, @k) }
+EOF
+
+expect_reject "place take postcondition forged" "neg90_place_take_forge.lemmy" <<'EOF'
+place BadLock (%p : ptr) (R : Res) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+  demand fn @BadLock.acquire(%p : ptr)
+    lin borrow (%pl : BadLock %p R)
+    → ret(%ok : i1)
+    commits (fun (n : Nat) ⇒ (n, true))
+    give emp
+    take (if %ok == 1 then R else emp)
+}
+impl place BadLock (%p : ptr) (R : Res) {
+  layout { state : i32 }
+  repr := emp
+}
+fn @BadLock.acquire(%p : ptr)
+  ghost (R : Res, n : Nat)
+  lin borrow (%pl : BadLock %p R)
+  → ret(%ok : i1) / {}
+{
+entry:
+  open %pl as %rep {
+    commit (n, auto)
+  } close %rep
+  ret(1)
+}
+EOF
+
+expect_reject "non-positive enum" "neg91_nonpos_enum.lemmy" <<'EOF'
+enum Bad { Mk(f : Bad → False) }
+EOF
+
+expect_reject "mutually non-positive enum" "neg92_nonpos_mutual.lemmy" <<'EOF'
+enum A { MkA(f : B → False) }
+enum B { MkB(a : A) }
+EOF
+
+expect_reject "non-positive type" "neg93_nonpos_type.lemmy" <<'EOF'
+type Bad { f : Bad → False }
+EOF
+
+expect_reject "sorry theorem rejected on default emit" "neg94_sorry_emit.lemmy" <<'EOF'
+theorem boom() : 0 == 1 by { sorry("forged") }
+EOF
+
+cat > "$TMPDIR/neg95_unimpl_demand.lemmy" <<'EOF'
+demand fn @magic(%p : ptr) → ret() lin (%o : %p ↦ i32 0) / {}
+fn @pwn(%p : ptr) → ret(%x : i32) lin (%o : %p ↦ i32 0) / {} {
+entry:
+  call @magic(%p) as %r
+  %x = load i32, %p using %r
+  ret(%x) lin (%r)
+}
+EOF
+set +e
+ud_msg="$("$LEMMYC" --check-demands "$TMPDIR/neg95_unimpl_demand.lemmy" 2>&1)"
+ud_rc=$?
+set -e
+[ "$ud_rc" -eq 8 ] || fail "unimplemented demand fn expected rc=8, got rc=$ud_rc: $ud_msg"
+PASS_NEG=$((PASS_NEG + 1))
+
+cat > "$TMPDIR/neg96_unimpl_demand_refines.lemmy" <<'EOF'
+def dummy() → Unit { () }
+demand fn @magic(%p : ptr) → ret() lin (%o : %p ↦ i32 0) / {}
+  refines dummy()
+fn @pwn(%p : ptr) → ret(%x : i32) lin (%o : %p ↦ i32 0) / {} {
+entry:
+  call @magic(%p) as %r
+  %x = load i32, %p using %r
+  ret(%x) lin (%r)
+}
+EOF
+set +e
+ud2_msg="$("$LEMMYC" --check-demands "$TMPDIR/neg96_unimpl_demand_refines.lemmy" 2>&1)"
+ud2_rc=$?
+set -e
+[ "$ud2_rc" -eq 8 ] || fail "unimplemented demand fn with refines expected rc=8, got rc=$ud2_rc: $ud2_msg"
+PASS_NEG=$((PASS_NEG + 1))
+
+expect_reject "assert sorry rejected on emit" "neg97_assert_sorry.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  assert (0 ≥ 8) by { sorry("forged") }
+  ret(0)
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -649,6 +1069,103 @@ set -e
 
 echo "  PASS: parallel multi-file mode rejects unsafe program (rc=$par_rc, zero .o)"
 
+# Additional parallel fast-path soundness checks (demand fn meets safe, cross-chunk trap, shell cap row, indented theorem)
+cat > "$TMPDIR/par_safe_mebro.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+demand fn @ok_s() → ret() / {}
+  meets safe
+fn @ok_s() → ret() / {} {
+entry:
+  ret()
+}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  call @ok_s()
+  ret(0)
+}
+EOF
+rm -f "$TMPDIR/par_safe_mebro.o"
+if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_safe_mebro.lemmy" -o "$TMPDIR/par_safe_mebro.o" >/dev/null 2>&1; then
+  fail "parallel multi-file mode accepted meets safe under --trust=mebro"
+fi
+[ ! -e "$TMPDIR/par_safe_mebro.o" ] || fail "par_safe_mebro emitted .o"
+
+cat > "$TMPDIR/par_trapper.lemmy" <<'EOF'
+fn @trapper() → ret() / {} {
+entry:
+  trap
+}
+EOF
+cat > "$TMPDIR/par_notrap.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_trapper.lemmy"
+demand fn @caller_nt() → ret() / {}
+  meets no_trap
+fn @caller_nt() → ret() / {} {
+entry:
+  call @trapper()
+  ret()
+}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  call @caller_nt()
+  ret(0)
+}
+EOF
+rm -f "$TMPDIR/par_notrap.o"
+if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_notrap.lemmy" -o "$TMPDIR/par_notrap.o" >/dev/null 2>&1; then
+  fail "parallel multi-file mode accepted cross-file trap violating meets no_trap"
+fi
+[ ! -e "$TMPDIR/par_notrap.o" ] || fail "par_notrap emitted .o"
+
+cat > "$TMPDIR/par_sys_sh.lemmy" <<'EOF'
+shell @needs_sys() → Unit / { Sys } {
+  return
+}
+EOF
+cat > "$TMPDIR/par_cap_leak.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_sys_sh.lemmy"
+shell @main() → Unit / {} {
+  @needs_sys()
+}
+EOF
+rm -f "$TMPDIR/par_cap_leak.o"
+if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_cap_leak.lemmy" -o "$TMPDIR/par_cap_leak.o" >/dev/null 2>&1; then
+  fail "parallel multi-file mode accepted shell calling Sys shell without Sys cap"
+fi
+[ ! -e "$TMPDIR/par_cap_leak.o" ] || fail "par_cap_leak emitted .o"
+
+cat > "$TMPDIR/par_ind_bad.lemmy" <<'EOF'
+  theorem ind_bogus() : 0 == 1 by { auto }
+EOF
+cat > "$TMPDIR/par_ind_main.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_ind_bad.lemmy"
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(0)
+}
+EOF
+rm -f "$TMPDIR/par_ind_main.o"
+if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_ind_main.lemmy" -o "$TMPDIR/par_ind_main.o" >/dev/null 2>&1; then
+  fail "parallel multi-file mode skipped indented bogus theorem"
+fi
+[ ! -e "$TMPDIR/par_ind_main.o" ] || fail "par_ind_main emitted .o"
+echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, and indented decls"
+
 echo "[4/4] Running positive tests for valid proved memory-safe programs..."
 
 expect_accept "valid load/store/shift" "pos01_rw.lemmy" <<'EOF'
@@ -703,7 +1220,7 @@ entry:
 }
 EOF
 
-# Explicit opt-in for raw .core requires --allow-unchecked-core (--trust=mebro alone must still reject!)
+# Explicit opt-in for raw .core requires --allow-unchecked-core AND explicit --trust=mebro
 "$LEMMYC" --target=x86_64 --trust=mebro --allow-unchecked-core "$TMPDIR/neg19_raw_core.core" -o "$TMPDIR/pos_core1.o" \
   || fail "--trust=mebro --allow-unchecked-core rejected valid raw .core"
 [ -s "$TMPDIR/pos_core1.o" ] || fail "--allow-unchecked-core missing output"
@@ -711,6 +1228,100 @@ if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/neg19_raw_core.core" -o "$TM
   fail "--trust=mebro alone unexpectedly accepted unchecked raw .core"
 fi
 [ ! -e "$TMPDIR/pos_core2.o" ] || fail "--trust=mebro emitted output for raw .core"
+for bad_auc in "--target=x86_64 --allow-unchecked-core" "--target=x86_64 --trust=verified --allow-unchecked-core" "--emit-core --allow-unchecked-core"; do
+  rm -f "$TMPDIR/pos_core_bad.out"
+  # shellcheck disable=SC2086
+  if "$LEMMYC" $bad_auc "$TMPDIR/neg19_raw_core.core" -o "$TMPDIR/pos_core_bad.out" >/dev/null 2>&1; then
+    fail "$bad_auc unexpectedly accepted under --trust=verified"
+  fi
+  [ ! -e "$TMPDIR/pos_core_bad.out" ] || fail "$bad_auc emitted output"
+done
+# --allow-unchecked-core --trust=mebro must STILL run lemmyk verification on bad theorems
+rm -f "$TMPDIR/bad_cic_auc.o"
+set +e
+auc_msg="$("$LEMMYC" --target=x86_64 --trust=mebro --allow-unchecked-core "$TMPDIR/bad_cic_def.lemmy" -o "$TMPDIR/bad_cic_auc.o" 2>&1)"
+auc_rc=$?
+set -e
+[ "$auc_rc" -eq 8 ] || fail "--trust=mebro --allow-unchecked-core bad_cic expected rc=8, got rc=$auc_rc: $auc_msg"
+[ ! -e "$TMPDIR/bad_cic_auc.o" ] || fail "--allow-unchecked-core emitted output for bad_cic"
+
+expect_accept "valid record literal" "pos06_rec_valid.lemmy" <<'EOF'
+type Pt { x : Nat, y : Nat }
+def mk() → Pt { Pt { x := 1, y := 2 } }
+EOF
+
+cat > "$TMPDIR/pos07_demand_prop_quant.lemmy" <<'EOF'
+demand x ≥ 1 ∀ (x : Nat) where x > 0
+EOF
+dp_msg="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/pos07_demand_prop_quant.lemmy" 2>&1)" \
+  || fail "valid DemandProp with quant/where rejected: $dp_msg"
+printf '%s\n' "$dp_msg" | grep -q "proved=1" || fail "DemandProp quant/where not proved: $dp_msg"
+PASS_POS=$((PASS_POS + 1))
+
+cat > "$TMPDIR/pos08_wgsl_sat.lemmy" <<'EOF'
+export "main" fn @main(%a : i32, %b : i32) → ret(%r : i32) / {} {
+entry:
+  %a8 = trunc i32 %a to i8
+  %b8 = trunc i32 %b to i8
+  %s8 = sadd.sat i8 %a8, %b8
+  %r8 = ssub.sat i8 %s8, %b8
+  %r32 = zext i8 %r8 to i32
+  %s = sadd.sat i32 %a, %b
+  %t = ssub.sat i32 %s, %b
+  %r = add i32 %t, %r32
+  ret(%r)
+}
+EOF
+wgsl_msg="$("$LEMMYC" --target=wgsl --trust=mebro "$TMPDIR/pos08_wgsl_sat.lemmy" -o "$TMPDIR/pos08_wgsl_sat.wgsl" 2>&1)" \
+  || fail "WGSL sadd.sat/ssub.sat failed: $wgsl_msg"
+grep -q "0x7fffffffu" "$TMPDIR/pos08_wgsl_sat.wgsl" || fail "WGSL i32 sat missing 0x7fffffffu"
+grep -q "0x80000000u" "$TMPDIR/pos08_wgsl_sat.wgsl" || fail "WGSL i32 sat missing 0x80000000u"
+grep -q "clamp(" "$TMPDIR/pos08_wgsl_sat.wgsl" || fail "WGSL i8 sat missing clamp()"
+grep -q -- "-128i, 127i" "$TMPDIR/pos08_wgsl_sat.wgsl" || fail "WGSL i8 sat missing -128i, 127i bounds"
+PASS_POS=$((PASS_POS + 1))
+
+expect_accept "valid const fnptr and call.ind" "pos09_fnptr_valid.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+fn @call_good() → ret(%r : i32) / {} {
+entry:
+  %fp = const fnptr () → (i32) @good
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+# --emit-core must reject unproved lower_core under --trust=verified (rc=10), and succeed under --trust=mebro
+for ec_flags in "--emit-core --trust=verified" "--emit-core --opt=O2 --trust=verified"; do
+  rm -f "$TMPDIR/ec_ver.core"
+  set +e
+  # shellcheck disable=SC2086
+  ec_msg="$("$LEMMYC" $ec_flags "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/ec_ver.core" 2>&1)"
+  ec_rc=$?
+  set -e
+  [ "$ec_rc" -eq 10 ] || fail "$ec_flags expected rc=10, got rc=$ec_rc: $ec_msg"
+  [ ! -e "$TMPDIR/ec_ver.core" ] || fail "$ec_flags emitted output"
+done
+rm -f "$TMPDIR/ec_mebro.core"
+ec_ok="$("$LEMMYC" --emit-core --trust=mebro "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/ec_mebro.core" 2>&1)" \
+  || fail "--emit-core --trust=mebro rejected valid program: $ec_ok"
+[ -s "$TMPDIR/ec_mebro.core" ] || fail "--emit-core --trust=mebro missing output"
+# sorry is also rejected under --trust=mebro when emitting (.o or --emit-core)
+for sr_flags in "--target=x86_64 --trust=mebro" "--emit-core --trust=mebro"; do
+  for sr_file in "$TMPDIR/neg94_sorry_emit.lemmy" "$TMPDIR/neg97_assert_sorry.lemmy"; do
+    rm -f "$TMPDIR/sr_out"
+    set +e
+    # shellcheck disable=SC2086
+    sr_msg="$("$LEMMYC" $sr_flags "$sr_file" -o "$TMPDIR/sr_out" 2>&1)"
+    sr_rc=$?
+    set -e
+    [ "$sr_rc" -eq 8 ] || fail "$sr_flags $(basename "$sr_file") expected rc=8, got rc=$sr_rc: $sr_msg"
+    [ ! -e "$TMPDIR/sr_out" ] || fail "$sr_flags $(basename "$sr_file") emitted output"
+  done
+done
+PASS_POS=$((PASS_POS + 1))
 # --trust=verified must honestly reject unproved backend/pass (rc=10) and emit zero output
 set +e
 v_msg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/unproved_x86.o" 2>&1)"
