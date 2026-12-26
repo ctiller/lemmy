@@ -1456,6 +1456,321 @@ set -e
 printf '%s\n' "$dt_msg" | grep -q "E_DENY_TRAP" || fail "dynamic bridge cap under --deny=trap wrong error: $dt_msg"
 PASS_NEG=$((PASS_NEG + 1))
 
+expect_reject "alloca zero-length array" "neg129_alloca_zero_arr.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %p = alloca [0 × i32] as %s
+  ret()
+}
+EOF
+
+expect_reject "alloca overflowing array size" "neg130_alloca_overflow_arr.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %p = alloca [1073741824 × i32] as %s
+  ret()
+}
+EOF
+
+expect_reject "alloca unsized type Unit" "neg131_alloca_unsized.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %p = alloca Unit as %s
+  ret()
+}
+EOF
+
+expect_reject "alloca duplicate FrameSlot as-binding" "neg132_alloca_dup_as.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %p = alloca i32 as (%a, %b)
+  ret()
+}
+EOF
+
+expect_reject "atomic.load invalid release ordering" "neg133_atomic_load_release.lemmy" <<'EOF'
+fn @f(%p : ptr)
+  ghost (v : View, h : List[AtomicEntry[BitVec[64]]])
+  lin borrow (%r : %p ↦ₐ{v} i64 h)
+  → ret(%x : i64) / {}
+{
+entry:
+  %x = atomic.load release i64, %p using %r
+  ret(%x)
+}
+EOF
+
+expect_reject "atomic.load lin borrow with 2 as-bindings forges owned atomic" "neg134_atomic_borrow_as2.lemmy" <<'EOF'
+fn @f(%p : ptr)
+  ghost (v : View, h : List[AtomicEntry[BitVec[32]]])
+  lin borrow (%r : %p ↦ₐ{v} i32 h)
+  → ret(%x : i32) / {}
+{
+entry:
+  %x = atomic.load relaxed i32, %p using %r as (%owned, %acq)
+  ret(%x)
+}
+EOF
+
+expect_reject "atomic.load with integer instead of ptr" "neg135_atomic_load_int_ptr.lemmy" <<'EOF'
+fn @f(%x : i64)
+  ghost (v : View, h : List[AtomicEntry[BitVec[32]]])
+  lin borrow (%r : %x ↦ₐ{v} i32 h)
+  → ret(%y : i32) / {}
+{
+entry:
+  %y = atomic.load relaxed i32, %x using %r
+  ret(%y)
+}
+EOF
+
+expect_reject "store as overwrites live non-Affine resource" "neg136_store_overwrite_lin.lemmy" <<'EOF'
+fn @f(%p : ptr, %q : ptr)
+  lin (%r1 : %p ↦ i32 0, %r2 : %q ↦ i32 0)
+  → ret() lin (%o : %p ↦ i32 1) / {}
+{
+entry:
+  store i32 1, %p using %r1 as %r2
+  ret() lin (%r2)
+}
+EOF
+
+expect_reject "memcpy to frozen destination" "neg137_memcpy_frozen_dst.lemmy" <<'EOF'
+fn @f(%d : ptr, %s : ptr, %n : iptr)
+  ghost (xs : List[BitVec[8]], ys : List[BitVec[8]])
+  lin (%rd : %d ↦□ [i8] xs, %rs : %s ↦ [i8] ys)
+  → ret() lin (%rs2 : %s ↦ [i8] ys, %od : %d ↦ [i8] ?) / {}
+{
+entry:
+  memcpy %d, %s, %n using %rd, %rs as %od
+  ret() lin (%rs, %od)
+}
+EOF
+
+expect_reject "memcpy from uninit source" "neg138_memcpy_uninit_src.lemmy" <<'EOF'
+fn @f(%d : ptr, %s : ptr, %n : iptr)
+  ghost (xs : List[BitVec[8]])
+  lin (%rd : %d ↦ [i8] xs, %rs : %s ↦ [i8] ?)
+  → ret() lin (%rs2 : %s ↦ [i8] ?, %od : %d ↦ [i8] ?) / {}
+{
+entry:
+  memcpy %d, %s, %n using %rd, %rs as %od
+  ret() lin (%rs, %od)
+}
+EOF
+
+expect_reject "memcpy with non-iptr length" "neg139_memcpy_bad_len_ty.lemmy" <<'EOF'
+fn @f(%d : ptr, %s : ptr, %n : i32)
+  ghost (xs : List[BitVec[8]], ys : List[BitVec[8]])
+  lin (%rd : %d ↦ [i8] xs, %rs : %s ↦ [i8] ys)
+  → ret() lin (%rs2 : %s ↦ [i8] ys, %od : %d ↦ [i8] ?) / {}
+{
+entry:
+  memcpy %d, %s, %n using %rd, %rs as %od
+  ret() lin (%rs, %od)
+}
+EOF
+
+expect_reject "memset with i32 byte operand" "neg140_memset_bad_byte_ty.lemmy" <<'EOF'
+fn @f(%d : ptr, %b : i32, %n : iptr)
+  ghost (xs : List[BitVec[8]])
+  lin (%rd : %d ↦ [i8] xs)
+  → ret() lin (%od : %d ↦ [i8] ?) / {}
+{
+entry:
+  memset %d, %b, %n using %rd as %od
+  ret() lin (%od)
+}
+EOF
+
+expect_reject "addr extern outside tcb handler" "neg141_addr_extern.lemmy" <<'EOF'
+extern "C" "puts" fn @my_puts(%p : ptr) → (i32)
+fn @f() → ret() / {} {
+entry:
+  %fp = addr @my_puts
+  ret()
+}
+EOF
+
+expect_reject "addr fn used as ptr in ptrtoint" "neg142_addr_fn_as_ptr.lemmy" <<'EOF'
+fn @g(%x : i32) → ret(%r : i32) / {} {
+entry:
+  ret(%x)
+}
+fn @f() → ret(%r : i64) / {} {
+entry:
+  %p = addr @g
+  %r = ptrtoint ptr %p to i64
+  ret(%r)
+}
+EOF
+
+expect_reject "addr unknown symbol" "neg143_addr_unknown.lemmy" <<'EOF'
+fn @f() → ret(%p : ptr) / {} {
+entry:
+  %p = addr @does_not_exist
+  ret(%p)
+}
+EOF
+
+expect_reject "ptradd with integer base" "neg144_ptradd_int_base.lemmy" <<'EOF'
+fn @f(%x : i64, %off : iptr) → ret(%q : ptr) / {} {
+entry:
+  %q = ptradd %x, %off
+  ret(%q)
+}
+EOF
+
+expect_reject "elemptr with integer base" "neg145_elemptr_int_base.lemmy" <<'EOF'
+fn @f(%x : i64, %i : iptr) → ret(%q : ptr) / {} {
+entry:
+  %q = elemptr i32, %x, %i
+  ret(%q)
+}
+EOF
+
+expect_reject "fieldptr out-of-bounds index" "neg146_fieldptr_oob.lemmy" <<'EOF'
+type Pair { a : i32, b : i32 }
+fn @f(%p : ptr) → ret(%q : ptr) / {} {
+entry:
+  %q = fieldptr Pair, %p, 5
+  ret(%q)
+}
+EOF
+
+expect_reject "switch duplicate bit pattern -1 vs 255 in i8" "neg147_switch_dup_signed_unsigned.lemmy" <<'EOF'
+fn @f(%x : i8) → ret(%r : i32) / {} {
+entry:
+  switch i8 %x, default bb0(), [-1: bb0(), 255: bb0()]
+bb0:
+  ret(0)
+}
+EOF
+
+expect_reject "switch on ptr scrutinee" "neg148_switch_ptr_scrut.lemmy" <<'EOF'
+fn @f(%p : ptr) → ret(%r : i32) / {} {
+entry:
+  switch ptr %p, default bb0(), [0: bb0()]
+bb0:
+  ret(0)
+}
+EOF
+
+expect_reject "const struct literal arity mismatch" "neg149_const_struct_arity.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %s = const {i32, i32} {1, 2, 3}
+  ret()
+}
+EOF
+
+expect_reject "const array literal element type mismatch" "neg150_const_arr_elem_mismatch.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %a = const [2 × i32] [null, 1]
+  ret()
+}
+EOF
+
+expect_reject "const tuple literal for scalar i32" "neg151_const_tuple_scalar.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %t = const i32 (1, 2)
+  ret()
+}
+EOF
+
+expect_reject "become return type mismatch" "neg152_become_ret_mismatch.lemmy" <<'EOF'
+fn @g() → ret(%r : i64) / {} {
+entry:
+  ret(0)
+}
+fn @f() → ret(%r : i32) / {} {
+entry:
+  become @g()
+}
+EOF
+
+expect_reject "unwind.resume outside cleanup block" "neg153_unwind_resume_outside_cleanup.lemmy" <<'EOF'
+fn @f(%s : i32) → ret() / {} {
+entry:
+  unwind.resume(%s)
+}
+EOF
+
+expect_reject "Slice.split with negative constant index" "neg154_slice_split_neg.lemmy" <<'EOF'
+fn @f(%p : ptr, %n : iptr)
+  ghost (xs : List[BitVec[32]], %len : xs.length == u(%n), %two : u(%n) == 2)
+  lin (%s : %p ↦ [i32] xs)
+  → ret() / {}
+{
+entry:
+  shift %s ⇒ %l, %r by Slice.split(-1)
+  ret()
+}
+EOF
+
+expect_reject "from_atomic drops extra non-Affine resource" "neg155_from_atomic_extra_drop.lemmy" <<'EOF'
+fn @f(%p : ptr, %q : ptr)
+  ghost (v : View, h : List[AtomicEntry[BitVec[32]]])
+  lin (%at : %p ↦ₐ{1, v, empty_view()} i32 h, %acq : AcqReceipt v, %extra : %q ↦ i32 0)
+  → ret() lin (%av : Unread (AtomicValue %p i32 h.last.val)) / {}
+{
+entry:
+  shift %at, %acq, %extra ⇒ %av by from_atomic
+  ret() lin (%av)
+}
+EOF
+
+expect_reject "stranger fn opens shared place handle" "neg156_place_open_stranger.lemmy" <<'EOF'
+place Secret (%p : ptr) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+}
+impl place Secret (%p : ptr) {
+  layout { state : i32 }
+  repr := emp
+}
+fn @spy(%p : ptr) lin borrow (%pl : Secret %p) → ret() / {} {
+entry:
+  open %pl as %rep {
+  } close %rep
+  ret()
+}
+EOF
+
+expect_reject "impl place field type mismatch" "neg157_impl_place_field_ty_mismatch.lemmy" <<'EOF'
+place P (%p : ptr) : shared {
+  layout { x : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+}
+impl place P (%p : ptr) {
+  layout { x : i64 }
+  repr := emp
+}
+EOF
+
+expect_reject "global unsized type Unit" "neg158_global_unsized.lemmy" <<'EOF'
+global @g : Unit const = zero
+EOF
+
+expect_reject "ptradd with f64 offset rejected" "neg159_ptradd_float_off.lemmy" <<'EOF'
+fn @f(%p : ptr, %off : f64) → ret(%q : ptr) / {} {
+entry:
+  %q = ptradd %p, %off
+  ret(%q)
+}
+EOF
+
+expect_reject "switch on f32 scrutinee rejected" "neg160_switch_f32_scrut.lemmy" <<'EOF'
+fn @f(%x : f32) → ret(%r : i32) / {} {
+entry:
+  switch f32 %x, default bb0(), [0: bb0()]
+bb0:
+  ret(0)
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -1619,7 +1934,27 @@ if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_ind_main.lemmy" -o "$TMP
   fail "parallel multi-file mode skipped indented bogus theorem"
 fi
 [ ! -e "$TMPDIR/par_ind_main.o" ] || fail "par_ind_main emitted .o"
-echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, and indented decls"
+
+cat > "$TMPDIR/par_trail_bad.lemmy" <<'EOF'
+type Tiny { x : Nat } theorem sneaky_trail() : 0 == 1 by { auto }
+EOF
+cat > "$TMPDIR/par_trail_main.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_trail_bad.lemmy"
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(0)
+}
+EOF
+rm -f "$TMPDIR/par_trail_main.o"
+if "$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/par_trail_main.lemmy" -o "$TMPDIR/par_trail_main.o" >/dev/null 2>&1; then
+  fail "parallel multi-file mode skipped trailing theorem on same line as type decl"
+fi
+[ ! -e "$TMPDIR/par_trail_main.o" ] || fail "par_trail_main emitted .o"
+echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, indented and trailing decls"
 
 echo "[4/4] Running positive tests for valid proved memory-safe programs..."
 
@@ -1822,13 +2157,43 @@ for sr_flags in "--target=x86_64 --trust=mebro" "--emit-core --trust=mebro"; do
   done
 done
 PASS_POS=$((PASS_POS + 1))
-# --trust=verified must honestly reject unproved backend/pass (rc=10) and emit zero output
-set +e
-v_msg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/unproved_x86.o" 2>&1)"
-v_rc=$?
-set -e
-[ "$v_rc" -eq 10 ] || fail "--trust=verified --opt=O0 expected rc=10 for unproved emit_x86_64, got rc=$v_rc: $v_msg"
-[ ! -e "$TMPDIR/unproved_x86.o" ] || fail "--trust=verified emitted output for unproved backend"
+# --trust=verified must honestly reject unproved backend/pass (rc=10) and emit zero output across all targets
+for vt in "x86_64" "aarch64" "spirv" "wgsl"; do
+  for vopt in "--opt=O0" "--opt=O1"; do
+    rm -f "$TMPDIR/unproved_${vt}.out"
+    set +e
+    v_msg="$("$LEMMYC" --target="$vt" "$vopt" --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/unproved_${vt}.out" 2>&1)"
+    v_rc=$?
+    set -e
+    [ "$v_rc" -eq 10 ] || fail "--trust=verified --target=$vt $vopt expected rc=10, got rc=$v_rc: $v_msg"
+    [ ! -e "$TMPDIR/unproved_${vt}.out" ] || fail "--trust=verified --target=$vt $vopt emitted output"
+  done
+done
+# DemandProp unique owner_sym: unrelated fuzzed demand must NOT strip CIC blob from proved demand
+cat > "$TMPDIR/pos12_demand_prop_unique_owner.lemmy" <<'EOF'
+theorem t() : 1 == 1 by { rfl }
+demand (1 == 1) needs proved
+demand (x == x) ∀ (x : Nat) needs 🎲(samples := 8, seed := 1)
+EOF
+dp_u_msg="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/pos12_demand_prop_unique_owner.lemmy" 2>&1)" \
+  || fail "pos12_demand_prop_unique_owner failed: $dp_u_msg"
+printf '%s\n' "$dp_u_msg" | grep -q "total=3 proved=2 fuzzed=1 checked=0 sorry=0 artifacts=3" \
+  || fail "pos12_demand_prop_unique_owner expected artifacts=3, got: $dp_u_msg"
+expect_accept "valid addr on global and fn" "pos13_addr_valid.lemmy" <<'EOF'
+global @g_ok : i32 const = 7
+fn @good_cb() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %gp = addr @g_ok
+  %fp = addr @good_cb
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+PASS_POS=$((PASS_POS + 1))
 # --trust=mebro must still run lemmyk kernel verification on user proofs when emitting
 set +e
 m_msg="$("$LEMMYC" --target=x86_64 --trust=mebro "$TMPDIR/bad_cic_def.lemmy" -o "$TMPDIR/bad_cic_mebro.o" 2>&1)"

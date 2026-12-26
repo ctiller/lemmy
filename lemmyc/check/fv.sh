@@ -221,7 +221,9 @@ place Lock (%p : ptr) (R : Res) (V0 : View) : shared {
 
 resource Held(%p : ptr) ghost (γ_h : GhostName) :=
   ∃ (V_h : View), own γ_h (Excl V_h) ∗ AcqReceipt V_h
-  sealed to @Lock.acquire, @Lock.release
+  ; @Lock.release remains an abstract demand fn until impl place repr unpacking
+  ; lands in the prover to consume `commit ... take %g` (R ∗ Held %p).
+  sealed to @Lock.acquire
 
 impl place Lock (%p : ptr) (R : Res) (V0 : View) {
   layout { state : i32 }
@@ -247,6 +249,13 @@ entry:
   ret(0)
 }
 
+EOF
+lock_out="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry,checked,trap "$TMPDIR/lock_place.lemmy" 2>&1)" \
+  || fail "§2.5 Lock place/Held/impl place failed: $lock_out"
+
+sed 's/sealed to @Lock.acquire$/sealed to @Lock.acquire, @Lock.release/' "$TMPDIR/lock_place.lemmy" > "$TMPDIR/neg_lock_release_omit_take.lemmy"
+cat >> "$TMPDIR/neg_lock_release_omit_take.lemmy" <<'EOF'
+
 fn @Lock.release(%p : ptr)
   ghost (R : Res, V0 : View, n : Nat)
   lin borrow (%pl : Lock %p R V0, %ready : AcqReceipt V0)
@@ -259,8 +268,12 @@ entry:
   ret()
 }
 EOF
-lock_out="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$TMPDIR/lock_place.lemmy" 2>&1)" \
-  || fail "§2.5 Lock place/Held/impl place failed: $lock_out"
+set +e
+lr_out="$("$LEMMYC" --check-demands "$DENY" "$TMPDIR/neg_lock_release_omit_take.lemmy" 2>&1)"
+lr_rc=$?
+set -e
+[ "$lr_rc" -ne 0 ] || fail "Lock.release omitting commit take unexpectedly passed"
+printf '%s\n' "$lr_out" | grep -q "E_COMMIT_TAKE_REQUIRED" || fail "Lock.release omitting commit take wrong error: $lr_out"
 
 cat > "$TMPDIR/swar_bytes.lemmy" <<'EOF'
 fn @swar_rw(%p : ptr, %n : iptr, %v : i64)
@@ -428,7 +441,7 @@ check_repo_file() {
   echo "  PASS: $file ($expected/$expected proved, mode=$mode)"
 }
 
-check_repo_file "lemmyc/main.lemmy" 605 "check"
+check_repo_file "lemmyc/main.lemmy" 605 "verify"
 check_repo_file "lemmyc/evidence.lemmy" 14 "verify"
 check_repo_file "lemmyc/ir.lemmy" 6 "verify"
 check_repo_file "lemmyc/verified_rt.lemmy" 83 "verify"
