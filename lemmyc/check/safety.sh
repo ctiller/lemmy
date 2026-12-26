@@ -2929,5 +2929,341 @@ if [ "$lo_bm" != "$ck_bm" ]; then
   fail "builtin-table sync: check.lemmy chk_res_builtin_arities differs from lower_core.lemmy low_hl_build_builtins_map: $(diff "$TMPDIR/bm_lower.txt" "$TMPDIR/bm_check.txt" | tr '\n' ' ')"
 fi
 PASS_POS=$((PASS_POS + 1))
+
+# Fail-closed TrustMode.Verified regression tests:
+# 1. Multi-file project (>=4 includes, eligible for parallel project compile & sharding)
+#    must NEVER be hijacked into parallel/sharded unproved codegen under --trust=verified.
+cat > "$TMPDIR/tv_h1.lemmy" <<'EOF'
+def tv_f1(x : Nat) → Nat { x + 1 }
+EOF
+cat > "$TMPDIR/tv_h2.lemmy" <<'EOF'
+def tv_f2(x : Nat) → Nat { x + 2 }
+EOF
+cat > "$TMPDIR/tv_h3.lemmy" <<'EOF'
+def tv_f3(x : Nat) → Nat { x + 3 }
+EOF
+cat > "$TMPDIR/tv_h4.lemmy" <<'EOF'
+def tv_f4(x : Nat) → Nat { x + 4 }
+EOF
+cat > "$TMPDIR/tv_main.lemmy" <<'EOF'
+include "tv_h1.lemmy"
+include "tv_h2.lemmy"
+include "tv_h3.lemmy"
+include "tv_h4.lemmy"
+shell @main(args : List[String]) → Int / { Alloc } {
+  return tv_f1(1) + tv_f2(2) + tv_f3(3) + tv_f4(4)
+}
+EOF
+for tv_flags in \
+  "--target=x86_64 --opt=O0 --trust=verified" \
+  "--target=x86_64 --opt=O0 --trust=verified --jobs=4" \
+  "--target=x86_64 --opt=O1 --trust=verified --jobs=4" \
+  "--target=x86_64 --opt=O0 --trust=verified --shard=0/2" \
+  "--target=x86_64 --opt=O0 --trust=verified --coverage"
+do
+  rm -f "$TMPDIR/tv_mf.o"
+  set +e
+  # shellcheck disable=SC2086
+  tv_msg="$("$LEMMYC" $tv_flags "$TMPDIR/tv_main.lemmy" -o "$TMPDIR/tv_mf.o" 2>&1)"
+  tv_rc=$?
+  set -e
+  [ "$tv_rc" -eq 10 ] || fail "multi-file $tv_flags expected rc=10, got rc=$tv_rc: $tv_msg"
+  [ ! -e "$TMPDIR/tv_mf.o" ] || fail "multi-file $tv_flags emitted output"
+done
+PASS_NEG=$((PASS_NEG + 1))
+
+# Same multi-file project succeeds under --trust=mebro --opt=O0 --jobs=4 --standalone and exits 20.
+tv_ok_msg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=mebro --jobs=4 --standalone "$TMPDIR/tv_main.lemmy" -o "$TMPDIR/tv_mf_ok.o" 2>&1)" \
+  || fail "multi-file --trust=mebro --opt=O0 --jobs=4 failed: $tv_ok_msg"
+"$LD" -static -o "$TMPDIR/tv_mf_ok.bin" "$TMPDIR/tv_mf_ok.o" || fail "tv_mf_ok link failed"
+set +e
+"$TMPDIR/tv_mf_ok.bin" >/dev/null 2>&1
+tv_ok_rc=$?
+set -e
+[ "$tv_ok_rc" -eq 20 ] || fail "tv_mf_ok expected exit 20, got $tv_ok_rc"
+PASS_POS=$((PASS_POS + 1))
+
+# 2. Direct internal API regression harness verifying all fail-closed TrustMode.Verified gates
+#    in opt.lemmy, backend_x86_64.lemmy (emit_x86_64_shard), and elf64.lemmy (elf64_emit_chunked_checked).
+cat > "$TMPDIR/pos_verified_failclosed.lemmy" <<EOF
+include "$ROOT/lemmyc/ir.lemmy"
+include "$ROOT/lemmyc/opt.lemmy"
+include "$ROOT/lemmyc/elf64.lemmy"
+include "$ROOT/lemmyc/backend_x86_64_o0.lemmy"
+include "$ROOT/lemmyc/backend_x86_64.lemmy"
+include "$ROOT/lemmyc/backend_aarch64.lemmy"
+include "$ROOT/lemmyc/backend_spirv.lemmy"
+include "$ROOT/lemmyc/backend_wgsl.lemmy"
+include "$ROOT/lemmyc/evidence.lemmy"
+include "$ROOT/lemmyc/kernel.lemmy"
+include "$ROOT/lemmyc/ast.lemmy"
+include "$ROOT/lemmyc/lex.lemmy"
+include "$ROOT/lemmyc/io.lemmy"
+include "$ROOT/lemmyc/parse.lemmy"
+include "$ROOT/lemmyc/forms.lemmy"
+include "$ROOT/lemmyc/check.lemmy"
+include "$ROOT/lemmyc/prover.lemmy"
+include "$ROOT/lemmyc/runtime_core.lemmy"
+include "$ROOT/lemmyc/lower_core.lemmy"
+include "$ROOT/lemmyc/cli.lemmy"
+
+def tv_is_compile_err(r : CompileResult) → Bool {
+  match r {
+    CompileResult.Err(_)    ⇒ true
+    CompileResult.Ok(_, _)  ⇒ false
+  }
+}
+
+def tv_is_res_err(r : Result[List[Nat], String]) → Bool {
+  match r {
+    Result.Err(_) ⇒ true
+    Result.Ok(_)  ⇒ false
+  }
+}
+
+shell @main(args : List[String]) → Int / { Alloc } {
+  let ok_fn = FnDecl {
+    name := "@main",
+    export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default,
+    params := [],
+    results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry",
+      params := [],
+      cold := false,
+      instrs := [],
+      term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 42))])
+    }]
+  }
+  let ok_mod = make_ir_module(CoreProgram { globals := [], fns := [ok_fn], externs := [], arch_defs := [] })
+  let o0_ver = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Verified, standalone_exec := true }
+  let o0_meb = { o0_ver with trust := TrustMode.Mebro }
+
+  ; A. opt.lemmy opt-aware backend naming & honest Fuzzed evidence for emit_x86_64_o0
+  if opt_backend_name(Target.X86_64, OptLevel.O0) ≠ "emit_x86_64_o0" { return 1 }
+  if opt_backend_name(Target.X86_64, OptLevel.O1) ≠ "emit_x86_64" { return 2 }
+  if opt_backend_name(Target.X86_64, OptLevel.O2) ≠ "emit_x86_64" { return 3 }
+  if opt_backend_name(Target.Aarch64, OptLevel.O0) ≠ "emit_aarch64" { return 4 }
+  if opt_pass_evidence("emit_x86_64_o0") ≠ PassEvidence.Fuzzed { return 5 }
+  if opt_backend_allowed(TrustMode.Verified, "emit_x86_64_o0") { return 6 }
+  if ¬opt_backend_allowed(TrustMode.Mebro, "emit_x86_64_o0") { return 7 }
+  let cm_err_ok = match compile_module(ok_mod, o0_ver) {
+    CompileResult.Err(msg) ⇒ msg == "trust=verified refused backend: emit_x86_64_o0"
+    CompileResult.Ok(_, _) ⇒ false
+  }
+  if ¬cm_err_ok { return 8 }
+
+  ; B. emit_x86_64_shard: proved-subset O0 canonical module succeeds under TrustMode.Verified
+  let direct_ok = match emit_x86_64(ok_mod, o0_ver) {
+    CompileResult.Ok(bs, ps) ⇒ bs.length > 0 ∧ ps == ["emit_x86_64_o0"]
+    CompileResult.Err(_)     ⇒ false
+  }
+  if ¬direct_ok { return 9 }
+
+  ; C. emit_x86_64_shard: O1/O2, sharding, and coverage MUST fail closed under TrustMode.Verified
+  if ¬tv_is_compile_err(emit_x86_64(ok_mod, { o0_ver with opt := OptLevel.O1 })) { return 10 }
+  if ¬tv_is_compile_err(emit_x86_64(ok_mod, { o0_ver with opt := OptLevel.O2 })) { return 11 }
+  if ¬tv_is_compile_err(emit_x86_64_shard(ok_mod, o0_ver, 0, 2)) { return 12 }
+  if ¬tv_is_compile_err(emit_x86_64_shard(ok_mod, o0_ver, 1, 1)) { return 13 }
+  if ¬tv_is_compile_err(emit_x86_64(ok_mod, ir_with_shard(o0_ver, 0, 2))) { return 14 }
+  if ¬tv_is_compile_err(emit_x86_64(ok_mod, { o0_ver with features := Set.insert(o0_ver.features, "__lemmy_coverage") })) { return 15 }
+
+  ; D. emit_x86_64_shard: non-proved-subset module, syscall/cov externs, threads, FMA, globals fail closed
+  let non_sub_mod = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [FnDecl {
+      name := "@main",
+      export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+      inline_hint := InlineHint.Default,
+      params := [],
+      results := [CoreType.I32],
+      blocks := [
+        Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("b1", []) },
+        Block { label := "b1", params := [], cold := false, instrs := [Instr.Alloca("%q", CoreType.I64, 8)], term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 0))]) }
+      ]
+    }],
+    externs := [],
+    arch_defs := []
+  })
+  if ¬tv_is_compile_err(emit_x86_64(non_sub_mod, o0_ver)) { return 16 }
+  if tv_is_compile_err(emit_x86_64(non_sub_mod, o0_meb)) { return 17 }
+
+  let sys_mod = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ok_fn],
+    externs := [ExternDecl { name := "@sys_w", is_c := false, extern_sym := "write", params := [Param { name := "%a", ty := CoreType.I64 }], results := [CoreType.I64] }],
+    arch_defs := []
+  })
+  if ¬tv_is_compile_err(emit_x86_64(sys_mod, o0_ver)) { return 18 }
+
+  let cov_ext_mod = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [ok_fn],
+    externs := [ExternDecl { name := "@cov_r", is_c := true, extern_sym := "__lemmy_cov_reset", params := [], results := [] }],
+    arch_defs := []
+  })
+  if ¬tv_is_compile_err(emit_x86_64(cov_ext_mod, o0_ver)) { return 19 }
+
+  let thr_mod = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [FnDecl {
+      name := "@main",
+      export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+      inline_hint := InlineHint.Default,
+      params := [],
+      results := [CoreType.I32],
+      blocks := [Block {
+        label := "entry", params := [], cold := false,
+        instrs := [Instr.ThreadSpawn("%t", Operand.Lit(CoreType.I64, Val.Bits(64, 0)), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))],
+        term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 0))])
+      }]
+    }],
+    externs := [],
+    arch_defs := []
+  })
+  if ¬tv_is_compile_err(emit_x86_64(thr_mod, o0_ver)) { return 20 }
+
+  let fma_mod = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [FnDecl {
+      name := "@main",
+      export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+      inline_hint := InlineHint.Default,
+      params := [],
+      results := [CoreType.I32],
+      blocks := [Block {
+        label := "entry", params := [], cold := false,
+        instrs := [Instr.FhwFma("%f", CoreType.F64, Operand.Lit(CoreType.F64, Val.Bits(64, 0)), Operand.Lit(CoreType.F64, Val.Bits(64, 0)), Operand.Lit(CoreType.F64, Val.Bits(64, 0)))],
+        term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 0))])
+      }]
+    }],
+    externs := [],
+    arch_defs := []
+  })
+  if ¬tv_is_compile_err(emit_x86_64(fma_mod, o0_ver)) { return 21 }
+
+  let glob_mod = make_ir_module(CoreProgram {
+    globals := [GlobalDecl { name := "@g", ty := CoreType.I64, writable := false, align_opt := 8, init_val := Val.Bits(64, 7), sym_refs := [] }],
+    fns := [ok_fn],
+    externs := [],
+    arch_defs := []
+  })
+  if ¬tv_is_compile_err(emit_x86_64(glob_mod, o0_ver)) { return 22 }
+
+  ; E. elf64_emit_chunked_checked: canonical succeeds bit-exactly; every fallback trigger fails closed under Verified
+  let sym_ok = ElfSymbol { name := "f0", bind := ElfBind.Global, sym_type := ElfSymType.Func, section := ElfSection.Text, value := 0, size := 1 }
+  let canon_exp = elf64_emit_o0_canon(elf_em_x86_64(), [195], [sym_ok], [])
+  let canon_got = match elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified) {
+    Result.Ok(bs) ⇒ bs == canon_exp
+    Result.Err(_) ⇒ false
+  }
+  if ¬canon_got { return 23 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_aarch64(), [[195]], 1, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified)) { return 24 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [[1]], 1, 16, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified)) { return 25 }
+  if tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [[1]], 1, 16, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Mebro)) { return 26 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [[1]], 1, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified)) { return 27 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [], 0, 16, 8, 16, [[sym_ok]], [], TrustMode.Verified)) { return 28 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 32, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified)) { return 29 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 65537, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified)) { return 30 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 2, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok]], [], TrustMode.Verified)) { return 31 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok, sym_ok]], [], TrustMode.Verified)) { return 32 }
+  let bad_rel = ElfReloc { section := ElfSection.Data, offset := 0, sym_name := "f0", reloc_type := elf_r_x86_64_64(), addend := 0 }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok]], [[bad_rel]], TrustMode.Verified)) { return 33 }
+  var many_syms : List[ElfSymbol] = []
+  for i in 0 .. 65 {
+    many_syms = many_syms ++ [ElfSymbol { name := "s" ++ ir_nat_to_string(i), bind := ElfBind.Local, sym_type := ElfSymType.Func, section := ElfSection.Text, value := 0, size := 1 }]
+  }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [], 0, 16, 0, 16, [many_syms], [], TrustMode.Verified)) { return 34 }
+  var many_rels : List[ElfReloc] = []
+  for i in 0 .. 65 {
+    many_rels = many_rels ++ [ElfReloc { section := ElfSection.Text, offset := 0, sym_name := "f0", reloc_type := elf_r_x86_64_plt32(), addend := 0 - 4 }]
+  }
+  if ¬tv_is_res_err(elf64_emit_chunked_checked(elf_em_x86_64(), [[195]], 1, [], 0, 16, [], 0, 16, 0, 16, [[sym_ok]], [many_rels], TrustMode.Verified)) { return 35 }
+
+  ; F. cli.lemmy: parallel project compile, eff_jobs, sharded prescan, and parallel compile all stay single-shard under Verified
+  let fork_host = CliHostOps {
+    read_text    := fun (p : String) ⇒ some("include \"a.lemmy\"\ninclude \"b.lemmy\"\ninclude \"c.lemmy\"\ninclude \"d.lemmy\"\n"),
+    read_bytes   := fun (p : String) ⇒ none,
+    write_bytes  := fun (p : String, bs : List[Nat]) ⇒ false,
+    write_text   := fun (p : String, s : String) ⇒ false,
+    str_slice    := fun (s : String, lo : Nat, hi : Nat) ⇒ String.fromBytes(String.toBytes(s).slice(lo, hi)),
+    compile_fn   := fun (m : IrModule, bo : BuildOpts) ⇒
+      if ir_parse_shard_opts(bo).2 > 1 ∨ ("__lemmy_sharded" ∈ bo.features) then
+        CompileResult.Err("unexpected sharded opts under verified")
+      else
+        emit_x86_64(m, bo),
+    verify_ev_fn := fun (bs : List[Nat], eh : Option[List[Nat]]) ⇒ Result.Ok("ok"),
+    merge_objs   := fun (objs : List[List[Nat]]) ⇒ Result.Err("merge_objs must not run under verified"),
+    fork_fn      := fun (u : Nat) ⇒ 999999,
+    waitpid_fn   := fun (pid : Int) ⇒ 256,
+    unlink_fn    := fun (p : String) ⇒ 0,
+    execve_fn    := fun (p : String, av : List[String]) ⇒ -1,
+    exit_fn      := fun (code : Int) ⇒ code,
+    can_fork     := true
+  }
+  let base_cli = cli_default_opts()
+  let ver_opts_j4 = { base_cli with inputs := ["root.lemmy"], opt_level := "O0", trust_mode := "verified", jobs := 4 }
+  let ver_opts_j0 = { ver_opts_j4 with jobs := 0 }
+  let meb_opts_j4 = { ver_opts_j4 with trust_mode := "mebro" }
+  let meb_opts_j0 = { ver_opts_j0 with trust_mode := "mebro" }
+  if cli_choose_eff_jobs(ver_opts_j4, fork_host, 1024) ≠ 1 { return 36 }
+  if cli_choose_eff_jobs(ver_opts_j0, fork_host, 1024) ≠ 1 { return 37 }
+  if cli_choose_eff_jobs(meb_opts_j4, fork_host, 1024) ≠ 4 { return 38 }
+  if cli_choose_eff_jobs(meb_opts_j0, fork_host, 1024) ≠ 32 { return 39 }
+  if cli_try_parallel_project_compile(ver_opts_j4, o0_ver, fork_host, "/tmp/never.o") { return 40 }
+  let par_ok = match cli_compile_parallel(ok_mod, o0_ver, ver_opts_j4, fork_host, 4) {
+    Result.Ok(bs) ⇒ bs.length > 0
+    Result.Err(_) ⇒ false
+  }
+  if ¬par_ok { return 41 }
+  let tiny_src = "def f(x : Nat) → Nat { x + 1 }\nshell @main(args : List[String]) → Int / { Alloc } { return f(1) }\n"
+  let ptabs = parse_build_tables()
+  let ps_stub_host = {
+    fork_host with
+    compile_fn := fun (m : IrModule, bo : BuildOpts) ⇒
+      if ir_parse_shard_opts(bo).2 > 1 ∨ ("__lemmy_sharded" ∈ bo.features) then
+        CompileResult.Err("unexpected sharded opts under verified")
+      else
+        CompileResult.Ok([77], ["stub"])
+  }
+  let ps_check = match parse_file_with_tables("tiny.lemmy", tiny_src, ptabs) {
+    Result.Err(_) ⇒ 1
+    Result.Ok(af) ⇒
+      match chk_program_for_target_opts([af], 64, false, false) {
+        Result.Err(_) ⇒ 2
+        Result.Ok(cp) ⇒ {
+          let ps = low_program_prescan(cp, Map.empty[Nat, FactState], o0_ver)
+          if ¬ps.can_shard then 3
+          else {
+            let r_stub = match cli_compile_sharded_prescan(ps, o0_ver, ver_opts_j4, ps_stub_host, 4) {
+              Result.Ok(bs) ⇒ bs == [77]
+              Result.Err(_) ⇒ false
+            }
+            let r_real = match cli_compile_sharded_prescan(ps, o0_ver, ver_opts_j4, fork_host, 4) {
+              Result.Err(msg) ⇒ msg == "x86_64: trust=verified rejects unproved syscall stubs"
+              Result.Ok(_)    ⇒ false
+            }
+            if ¬r_stub then 4 else if ¬r_real then 5 else 0
+          }
+        }
+      }
+  }
+  if ps_check ≠ 0 { return 41 + ps_check }
+
+  return 0
+}
+EOF
+tv_h_msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/pos_verified_failclosed.lemmy" -o "$TMPDIR/pos_verified_failclosed.o" 2>&1)" \
+  || fail "pos_verified_failclosed compile failed: $tv_h_msg"
+"$LD" -static -o "$TMPDIR/pos_verified_failclosed.bin" "$TMPDIR/pos_verified_failclosed.o" \
+  || fail "pos_verified_failclosed link failed"
+set +e
+"$TMPDIR/pos_verified_failclosed.bin" >/dev/null 2>&1
+tv_h_rc=$?
+set -e
+[ "$tv_h_rc" -eq 0 ] || fail "pos_verified_failclosed failed assertion #$tv_h_rc"
+PASS_POS=$((PASS_POS + 1))
+
 echo "  PASS: $PASS_POS positive tests accepted"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"

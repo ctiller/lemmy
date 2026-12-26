@@ -483,6 +483,7 @@ def cli_files_have_fuzz(loaded : List[IoLoadedFile]) → Bool {
 
 def cli_choose_eff_jobs(opts : CliOpts, host : CliHostOps, n_fns : Nat) → Nat {
   let is_native_elf = opts.target_name == "x86_64" ∨ opts.target_name == "aarch64"
+  if opts.trust_mode ≠ "mebro" { return 1 }
   if (¬host.can_fork) ∨ (¬is_native_elf) ∨ opts.emit_core ∨ opts.shard_count > 1 {
     return 1
   }
@@ -5097,6 +5098,13 @@ def cli_compile_sharded_prescan(
   host  : CliHostOps,
   njobs : Nat
 ) → Result[List[Nat], String] {
+  if bopts.trust == TrustMode.Verified ∨ njobs ≤ 1 {
+    let full_mod = low_program_to_core_shard(ps, 0, 1)
+    return match cli_h_compile(host, full_mod, bopts) {
+      CompileResult.Err(msg)     ⇒ Result.Err(msg)
+      CompileResult.Ok(bytes, _) ⇒ Result.Ok(bytes)
+    }
+  }
   let tmp_pfx = match opts.output_path {
     some(op) ⇒ op ++ ".s"
     none     ⇒ "/tmp/lemmyc_sh_" ++ ast_nat_to_string(ps.source_hash mod 1000000000) ++ ".s"
@@ -7577,7 +7585,7 @@ def cli_try_parallel_project_compile(
   host  : CliHostOps,
   out_p : String
 ) → Bool {
-  if opts.inputs.length ≠ 1 { return false }
+  if bopts.trust == TrustMode.Verified ∨ opts.inputs.length ≠ 1 { return false }
   let root_canon = io_normalize_path(opts.inputs[0])
   if root_canon == "" ∨ io_path_has_nul(root_canon) ∨ cli_is_raw_core_path(root_canon) { return false }
   let root_src = match cli_h_read_text(host, root_canon) {
@@ -8011,7 +8019,7 @@ def cli_compile_parallel(
   host   : CliHostOps,
   njobs  : Nat
 ) → Result[List[Nat], String] {
-  if njobs ≤ 1 {
+  if bopts.trust == TrustMode.Verified ∨ njobs ≤ 1 {
     return match cli_h_compile(host, ir_mod, bopts) {
       CompileResult.Err(msg)      ⇒ Result.Err(msg)
       CompileResult.Ok(bytes, _)  ⇒ Result.Ok(bytes)
@@ -8196,9 +8204,10 @@ def cli_run_pipeline_host(
   if host.can_fork ∧ opts.target_name == "x86_64" ∧ (¬opts.emit_core) ∧ (¬opts.check_demands) ∧
      (¬opts.verify_evidence) ∧ (¬opts.allow_unchecked_core) ∧ (¬opts.audit_tcb) ∧ (¬opts.coverage) ∧ (¬opts.fuzz_mode) ∧
      fuzz_ev_dir == "" ∧
+     bopts_proj.trust ≠ TrustMode.Verified ∧
      opt_pass_allowed(bopts_proj.trust, "lower_core") ∧
-     opt_backend_allowed(bopts_proj.trust, opt_backend_name(bopts_proj.target)) ∧
-     (bopts_proj.trust == TrustMode.Verified ∨ bopts_proj.trust == TrustMode.Mebro) ∧ bopts_proj.facts == FactsMode.Proved ∧
+     opt_backend_allowed(bopts_proj.trust, opt_backend_name(bopts_proj.target, bopts_proj.opt)) ∧
+     bopts_proj.trust == TrustMode.Mebro ∧ bopts_proj.facts == FactsMode.Proved ∧
      opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 ∧ opts.inputs.length == 1 {
     match opts.output_path {
       some(out_p) ⇒ {
@@ -8394,16 +8403,19 @@ def cli_run_pipeline_host(
     return cli_fail(10, "lemmyc: codegen error: trust=verified refused pass: lower_core\n")
   }
   if ¬opts.emit_core {
-    let bname_gate = opt_backend_name(bopts.target)
+    let bname_gate = opt_backend_name(bopts.target, bopts.opt)
     if ¬opt_backend_allowed(bopts.trust, bname_gate) {
       let tstr_gate = if bopts.trust == TrustMode.Mebro then "mebro" else "verified"
       return cli_fail(10, "lemmyc: codegen error: trust=" ++ tstr_gate ++ " refused backend: " ++ bname_gate ++ "\n")
+    }
+    if bopts.trust == TrustMode.Verified ∧ opts.shard_count > 1 {
+      return cli_fail(10, "lemmyc: codegen error: trust=verified rejects sharded emission\n")
     }
   }
 
   ; Step 8+9: Fast sharded parallel lowering + opt + codegen when forkable native ELF!
   let is_native_elf = opts.target_name == "x86_64" ∨ opts.target_name == "aarch64"
-  if host.can_fork ∧ is_native_elf ∧ (¬opts.emit_core) ∧ opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 {
+  if bopts.trust ≠ TrustMode.Verified ∧ host.can_fork ∧ is_native_elf ∧ (¬opts.emit_core) ∧ opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 {
     let ps = low_program_prescan(checked, prv_rep.obl_states, bopts)
     if ps.can_shard {
       let eff_jobs = cli_choose_eff_jobs(opts, host, ps.total_fns)
@@ -8442,7 +8454,7 @@ def cli_run_pipeline_host(
     }
   }
 
-  let eff_jobs = cli_choose_eff_jobs(opts, host, lowered.module.prog.fns.length)
+  let eff_jobs = if bopts.trust == TrustMode.Verified then 1 else cli_choose_eff_jobs(opts, host, lowered.module.prog.fns.length)
   match cli_compile_parallel(lowered.module, bopts, opts, host, eff_jobs) {
     Result.Err(msg) ⇒ cli_fail(10, "lemmyc: codegen error: " ++ msg ++ "\n")
     Result.Ok(out_bytes) ⇒ {

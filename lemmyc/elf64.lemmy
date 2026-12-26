@@ -1993,7 +1993,50 @@ ret_zero:
   ret(0) lin (%d1)
 }
 
-def elf64_emit_chunked(
+def elf64_try_emit_o0_canon(
+  machine       : Nat,
+  text_chunks   : List[List[Nat]],
+  text_len      : Nat,
+  rodata_len    : Nat,
+  rodata_align  : Nat,
+  data_len      : Nat,
+  data_align    : Nat,
+  bss_size      : Nat,
+  bss_align     : Nat,
+  sym_chunks    : List[List[ElfSymbol]],
+  reloc_chunks  : List[List[ElfReloc]]
+) → Result[List[Nat], String] {
+  if rodata_len ≠ 0 ∨ data_len ≠ 0 ∨ bss_size ≠ 0 {
+    return Result.Err("elf64: trust=verified requires text-only object (non-empty .rodata/.data/.bss)")
+  }
+  if ir_max_nat(1, rodata_align) ≠ 16 ∨ ir_max_nat(1, data_align) ≠ 16 ∨ ir_max_nat(1, bss_align) ≠ 16 {
+    return Result.Err("elf64: trust=verified requires canonical 16-byte section alignments")
+  }
+  if text_len > 65536 {
+    return Result.Err("elf64: trust=verified .text size exceeds canonical 65536-byte cap")
+  }
+  let flat_syms = elf_concat_sym_chunks(sym_chunks)
+  if flat_syms.length > 64 {
+    return Result.Err("elf64: trust=verified symbol count exceeds canonical 64-symbol cap")
+  }
+  let flat_relocs = elf_concat_reloc_chunks(reloc_chunks)
+  if flat_relocs.length > 64 {
+    return Result.Err("elf64: trust=verified relocation count exceeds canonical 64-reloc cap")
+  }
+  if ¬elf_sym_names_ok(flat_syms, []) {
+    return Result.Err("elf64: trust=verified rejected duplicate or empty ELF symbol names")
+  }
+  if ¬elf_relocs_text_ok(flat_relocs) {
+    return Result.Err("elf64: trust=verified rejected non-.text ELF relocation")
+  }
+  let flat_text = elf_concat_byte_chunks(text_chunks)
+  if flat_text.length ≠ text_len {
+    return Result.Err("elf64: trust=verified .text chunk length mismatch")
+  }
+  return Result.Ok(elf64_emit_o0_canon(machine, flat_text, flat_syms, flat_relocs))
+}
+
+def elf64_emit_chunked_imperative(
   machine       : Nat,
   text_chunks   : List[List[Nat]],
   text_len      : Nat,
@@ -2008,21 +2051,6 @@ def elf64_emit_chunked(
   sym_chunks    : List[List[ElfSymbol]],
   reloc_chunks  : List[List[ElfReloc]]
 ) → List[Nat] {
-  ; 0. Canonical pure single-shard text-only path (bit-exact with chunked path below)
-  if rodata_len == 0 ∧ data_len == 0 ∧ bss_size == 0 ∧
-     ir_max_nat(1, rodata_align) == 16 ∧ ir_max_nat(1, data_align) == 16 ∧ ir_max_nat(1, bss_align) == 16 ∧
-     text_len ≤ 65536 {
-    let flat_syms = elf_concat_sym_chunks(sym_chunks)
-    let flat_relocs = elf_concat_reloc_chunks(reloc_chunks)
-    if flat_syms.length ≤ 64 ∧ flat_relocs.length ≤ 64 ∧
-       elf_sym_names_ok(flat_syms, []) ∧ elf_relocs_text_ok(flat_relocs) {
-      let flat_text = elf_concat_byte_chunks(text_chunks)
-      if flat_text.length == text_len {
-        return elf64_emit_o0_canon(machine, flat_text, flat_syms, flat_relocs)
-      }
-    }
-  }
-
   ; 1. Static .shstrtab (103 bytes, fixed canonical section layout)
   let nul_s = String.fromBytes([0])
   let shstr_s = String.fromBytes(elf_shstrtab_bytes())
@@ -2429,6 +2457,91 @@ def elf64_emit_chunked(
   tail_s_chunks = tail_s_chunks ++ [String.fromBytes(shdrs)]
   let tail_bytes = String.toBytes(elf_concat_str_list(tail_s_chunks))
   return elf_concat_byte_chunks([ehdr] ++ body_chunks ++ [tail_bytes])
+}
+
+def elf64_emit_chunked_checked(
+  machine       : Nat,
+  text_chunks   : List[List[Nat]],
+  text_len      : Nat,
+  rodata_chunks : List[List[Nat]],
+  rodata_len    : Nat,
+  rodata_align  : Nat,
+  data_chunks   : List[List[Nat]],
+  data_len      : Nat,
+  data_align    : Nat,
+  bss_size      : Nat,
+  bss_align     : Nat,
+  sym_chunks    : List[List[ElfSymbol]],
+  reloc_chunks  : List[List[ElfReloc]],
+  trust         : TrustMode
+) → Result[List[Nat], String] {
+  match trust {
+    TrustMode.Verified ⇒ {
+      if machine ≠ elf_em_x86_64() {
+        return Result.Err("elf64: trust=verified only supports EM_X86_64")
+      }
+      return elf64_try_emit_o0_canon(
+        machine, text_chunks, text_len,
+        rodata_len, rodata_align,
+        data_len, data_align,
+        bss_size, bss_align,
+        sym_chunks, reloc_chunks
+      )
+    }
+    TrustMode.Mebro ⇒ {
+      match elf64_try_emit_o0_canon(
+        machine, text_chunks, text_len,
+        rodata_len, rodata_align,
+        data_len, data_align,
+        bss_size, bss_align,
+        sym_chunks, reloc_chunks
+      ) {
+        Result.Ok(bs) ⇒ return Result.Ok(bs)
+        Result.Err(_) ⇒ return Result.Ok(elf64_emit_chunked_imperative(
+          machine,
+          text_chunks, text_len,
+          rodata_chunks, rodata_len, rodata_align,
+          data_chunks, data_len, data_align,
+          bss_size, bss_align,
+          sym_chunks, reloc_chunks
+        ))
+      }
+    }
+  }
+}
+
+def elf64_emit_chunked(
+  machine       : Nat,
+  text_chunks   : List[List[Nat]],
+  text_len      : Nat,
+  rodata_chunks : List[List[Nat]],
+  rodata_len    : Nat,
+  rodata_align  : Nat,
+  data_chunks   : List[List[Nat]],
+  data_len      : Nat,
+  data_align    : Nat,
+  bss_size      : Nat,
+  bss_align     : Nat,
+  sym_chunks    : List[List[ElfSymbol]],
+  reloc_chunks  : List[List[ElfReloc]]
+) → List[Nat] {
+  match elf64_try_emit_o0_canon(
+    machine, text_chunks, text_len,
+    rodata_len, rodata_align,
+    data_len, data_align,
+    bss_size, bss_align,
+    sym_chunks, reloc_chunks
+  ) {
+    Result.Ok(bs) ⇒ bs
+    Result.Err(_) ⇒ elf64_emit_chunked_imperative(
+      machine,
+      text_chunks, text_len,
+      rodata_chunks, rodata_len, rodata_align,
+      data_chunks, data_len, data_align,
+      bss_size, bss_align,
+      sym_chunks, reloc_chunks
+    )
+  }
 }
 
 def elf64_emit(obj : ElfObject) → List[Nat] {

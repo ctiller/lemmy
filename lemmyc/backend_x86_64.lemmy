@@ -7960,6 +7960,10 @@ def x86_sig_is_fast_gp64(is_c : Bool, ptys : List[CoreType], rtys : List[CoreTyp
 def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_count : Nat) → CompileResult {
   let tcfg = build_opts_to_tcfg({ opts with target := Target.X86_64, ptr_width := 64 })
   let prog = m.prog
+  let verified = match opts.trust {
+    TrustMode.Verified ⇒ true
+    TrustMode.Mebro    ⇒ false
+  }
   let is_sharded = shard_count > 1
   let emit_shared = (¬is_sharded) ∨ (shard_idx == 0)
   let def_bind = if is_sharded then ElfBind.Global else ElfBind.Local
@@ -7995,6 +7999,7 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
   var wide_ret_fns = Set.empty[String]
   var has_wide_ret : Bool = false
   var needed_sys_stubs = Set.empty[String]
+  var has_sys_stubs : Bool = false
   var cov_extern_used : Bool = false
 
   for g in prog.globals {
@@ -8082,6 +8087,7 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
       } else if ir_is_native_ext_sys_extern(e.extern_sym) ∨ x86_ext_sys_kind(e.extern_sym) ≠ "" {
         let sk = x86_ext_sys_kind(e.extern_sym)
         needed_sys_stubs = Set.insert(needed_sys_stubs, sk)
+        has_sys_stubs = true
         sym_map = Map.insert(sym_map, e.name, X86SymInfo {
           elf_name     := e.extern_sym,
           is_external  := false,
@@ -8107,6 +8113,7 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
     } else if x86_is_builtin_host_extern(e.extern_sym) {
       let sname = "__lemmy_sys_" ++ e.extern_sym
       needed_sys_stubs = Set.insert(needed_sys_stubs, e.extern_sym)
+      has_sys_stubs = true
       sym_map = Map.insert(sym_map, e.name, X86SymInfo {
         elf_name     := sname,
         is_external  := false,
@@ -8132,6 +8139,27 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
   }
 
   let cov_needed = cov_on ∨ cov_extern_used
+
+  ; Fail closed under TrustMode.Verified: never fall back to unproved codegen, sharding, or stubs.
+  if verified {
+    if is_sharded ∨ shard_idx ≠ 0 ∨ shard_count ≠ 1 ∨ ("__lemmy_sharded" ∈ opts.features) {
+      return CompileResult.Err("x86_64: trust=verified rejects sharded emission")
+    }
+    if cov_needed {
+      return CompileResult.Err("x86_64: trust=verified rejects unproved coverage instrumentation")
+    }
+    if has_sys_stubs {
+      return CompileResult.Err("x86_64: trust=verified rejects unproved syscall stubs")
+    }
+    match opts.opt {
+      OptLevel.O0 ⇒ {}
+      _ ⇒ return CompileResult.Err("x86_64: trust=verified requires -O0 proved backend")
+    }
+    match x86_o0_check_proved_subset(m) {
+      Result.Err(why) ⇒ return CompileResult.Err("x86_64: trust=verified rejected module outside proved -O0 subset: " ++ why)
+      Result.Ok(_)    ⇒ {}
+    }
+  }
 
   ; 3. Emit globals into .rodata / .data / .bss (shard 0 / unsharded only)
   var rodata_chunks : List[List[Nat]] = []
@@ -8317,7 +8345,8 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
 
   let use_o0_proved = match opts.opt {
     OptLevel.O0 ⇒
-      (¬is_sharded) ∧ (¬cov_needed) ∧ x86_o0_in_proved_subset(m)
+      if verified then true
+      else (¬is_sharded) ∧ (¬cov_needed) ∧ x86_o0_in_proved_subset(m)
     _ ⇒ false
   }
   let fn_idxs = ir_shard_fn_indices(prog.fns, shard_idx, shard_count)
@@ -8344,6 +8373,8 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
               addend     := 0 - 4
             }), 0))
         }
+      else if verified then
+        Result.Err("x86_64: trust=verified refused fallback to unproved x86_emit_fn_with_feats_ex")
       else
         x86_emit_fn_with_feats_ex(f, fn_off, sym_map, prog.arch_defs, opts, i1_callees, has_i1_callees, wide_ret_fns, has_wide_ret, true)
     match emit_res {
@@ -8385,6 +8416,20 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
   }
 
   ; 5. Emit needed native Linux x86-64 syscall, runtime, coverage stubs & entry shim (shard 0 / unsharded)
+  if verified {
+    if has_sys_stubs {
+      return CompileResult.Err("x86_64: trust=verified rejects unproved syscall stubs")
+    }
+    if uses_threads {
+      return CompileResult.Err("x86_64: trust=verified rejects unproved thread stubs")
+    }
+    if uses_fma32 ∨ uses_fma64 {
+      return CompileResult.Err("x86_64: trust=verified rejects unproved FMA stubs")
+    }
+    if cov_needed {
+      return CompileResult.Err("x86_64: trust=verified rejects unproved coverage stubs")
+    }
+  }
   if emit_shared {
     let all_sys : List[String] = [
       "read", "write", "open", "close", "map", "unmap", "clock_ns", "exit",
@@ -8560,14 +8605,18 @@ def emit_x86_64_shard(m : IrModule, opts : BuildOpts, shard_idx : Nat, shard_cou
 
   if sym_cur.length > 0 { sym_chunks = sym_chunks ++ [sym_cur] }
 
-  return CompileResult.Ok(elf64_emit_chunked(
+  match elf64_emit_chunked_checked(
     elf_em_x86_64(),
     text_chunks, text_len,
     rodata_chunks, rodata_len, ro_align,
     data_chunks, data_len, da_align,
     bss_sz, bs_align,
-    sym_chunks, reloc_chunks
-  ), ["emit_x86_64"])
+    sym_chunks, reloc_chunks,
+    opts.trust
+  ) {
+    Result.Err(err) ⇒ return CompileResult.Err(err)
+    Result.Ok(bs)   ⇒ return CompileResult.Ok(bs, [if use_o0_proved then "emit_x86_64_o0" else "emit_x86_64"])
+  }
 }
 
 def emit_x86_64(m : IrModule, opts : BuildOpts) → CompileResult {
