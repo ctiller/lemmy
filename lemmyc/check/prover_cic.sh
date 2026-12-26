@@ -1505,6 +1505,395 @@ def bad_f0(r : E, _f0 : Nat) → E {
 theorem bad : bad_f0(E.Leaf(1), 99) == E.Leaf(99) by { simp [bad_f0] }
 EOF
 
+expect_cic_ok "p_imperative_lifting" 26 <<'EOF'
+def sum_to(n : Nat) → Nat {
+  var acc : Nat = 0
+  for i in 0 .. n {
+    acc += i
+  }
+  return acc
+}
+def sum_range(lo : Nat, hi : Nat) → Nat {
+  var acc : Nat = 0
+  for i in lo .. hi {
+    acc += i
+  }
+  return acc
+}
+def fact_imp(n : Nat) → Nat {
+  var acc : Nat = 1
+  for i in 1 .. (n + 1) {
+    acc *= i
+  }
+  return acc
+}
+def sub_nat_loop(init : Nat, k : Nat) → Nat {
+  var cur : Nat = init
+  for _ in 0 .. k {
+    cur -= 3
+  }
+  return cur
+}
+def sub_int_loop(init : Int, k : Nat) → Int {
+  var cur : Int = init
+  for _ in 0 .. k {
+    cur -= 3
+  }
+  return cur
+}
+def branch_mutate(x : Nat, y : Nat) → (Nat × Bool) {
+  var a : Nat = x
+  var flag : Bool = false
+  if x > y {
+    a += 10
+    flag = true
+  } else {
+    a = y
+  }
+  if a > 20 {
+    a -= 5
+  }
+  return (a, flag)
+}
+def early_ret_range(n : Nat, target : Nat) → Nat {
+  var cnt : Nat = 0
+  for i in 0 .. n {
+    if i == target {
+      return cnt
+    }
+    cnt += 10
+  }
+  return 999
+}
+def early_ret_zero_mut(xs : List[Nat], target : Nat) → Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  return false
+}
+enum PassId {
+  ConstFold
+  DeadCode
+  Forbidden
+}
+enum SchedOut {
+  Ok(count : Nat, tags : List[Nat])
+  Err(bad_code : Nat)
+}
+def run_pure_sched(init : Nat, sched : List[PassId]) → SchedOut {
+  var cur : Nat = init
+  var tags : List[Nat] = []
+  for pid in sched {
+    match pid {
+      PassId.Forbidden ⇒ { return SchedOut.Err(cur) }
+      PassId.ConstFold ⇒ {
+        cur += 1
+        tags = tags ++ [1]
+      }
+      PassId.DeadCode ⇒ {
+        cur += 2
+        tags = tags ++ [2]
+      }
+    }
+  }
+  return SchedOut.Ok(cur, tags)
+}
+def get_b4(b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat, idx : Nat) → Nat {
+  if idx == 0 then b0 else if idx == 1 then b1 else if idx == 2 then b2 else b3
+}
+def decode_pfx10(b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat) → (Nat × Bool × Bool × Nat × Nat) {
+  var p : Nat = 0
+  var has_66 : Bool = false
+  var has_f2 : Bool = false
+  var has_f3 : Bool = false
+  var has_rex : Bool = false
+  var rex_w : Nat = 0
+  var rex_r : Nat = 0
+  var rex_x : Nat = 0
+  var rex_b : Nat = 0
+  var done_pfx : Bool = false
+  for _ in 0 .. 5 {
+    if ¬done_pfx {
+      let b = get_b4(b0, b1, b2, b3, p)
+      if b == 102 {
+        has_66 = true
+        p += 1
+      } else if b == 242 {
+        has_f2 = true
+        p += 1
+      } else if b == 243 {
+        has_f3 = true
+        p += 1
+      } else if b == 240 {
+        p += 1
+      } else if b ≥ 64 ∧ b ≤ 79 {
+        has_rex = true
+        rex_w = (b / 8) mod 2
+        rex_r = (b / 4) mod 2
+        rex_x = (b / 2) mod 2
+        rex_b = b mod 2
+        p += 1
+        done_pfx = true
+      } else {
+        done_pfx = true
+      }
+    }
+  }
+  return (p, has_66, has_rex, rex_w, rex_b)
+}
+def find_pair_sum(m : Nat, n : Nat, target : Nat) → Nat {
+  var steps : Nat = 0
+  for i in 0 .. m {
+    for j in 0 .. n {
+      steps += 1
+      if i + j == target { return steps }
+    }
+  }
+  return 0
+}
+def lex_cap_var() → (Nat × Nat) {
+  var x : Nat = 1
+  let y = x
+  x = 5
+  return (x, y)
+}
+def mut_bound_and_list() → (Nat × Nat × Nat × List[Nat]) {
+  var n : Nat = 3
+  var acc : Nat = 0
+  for _ in 0 .. n {
+    n = 10
+    acc += 1
+  }
+  var xs : List[Nat] = [1, 2]
+  var s : Nat = 0
+  for x in xs {
+    xs = []
+    s += x
+  }
+  return (acc, n, s, xs)
+}
+theorem t_sum0 : sum_to(0) == 0 by { rfl }
+theorem t_sum5 : sum_to(5) == 10 by { rfl }
+theorem t_sum_step(n : Nat) : sum_to(n + 1) == sum_to(n) + n by { rfl }
+theorem t_range_2_5 : sum_range(2, 5) == 9 by { rfl }
+theorem t_range_empty : sum_range(5, 2) == 0 by { rfl }
+theorem t_range_eq : sum_range(7, 7) == 0 by { rfl }
+theorem t_fact5 : fact_imp(5) == 120 by { rfl }
+theorem t_sub_nat1 : sub_nat_loop(10, 3) == 1 by { rfl }
+theorem t_sub_nat0 : sub_nat_loop(5, 3) == 0 by { rfl }
+theorem t_sub_int : sub_int_loop(2, 2) == -4 by { rfl }
+theorem t_br_t : branch_mutate(15, 3) == (20, true) by { rfl }
+theorem t_br_f : branch_mutate(2, 7) == (7, false) by { rfl }
+theorem t_er_hit : early_ret_range(10, 3) == 30 by { rfl }
+theorem t_er_miss : early_ret_range(4, 9) == 999 by { rfl }
+theorem t_er_first : early_ret_range(5, 0) == 0 by { rfl }
+theorem t_er_empty : early_ret_range(0, 0) == 999 by { rfl }
+theorem t_er_zm_t : early_ret_zero_mut([3, 7, 9], 7) == true by { rfl }
+theorem t_er_zm_f : early_ret_zero_mut([3, 7, 9], 5) == false by { rfl }
+theorem t_sched_ok : run_pure_sched(10, [PassId.ConstFold, PassId.DeadCode]) == SchedOut.Ok(13, [1, 2]) by { rfl }
+theorem t_sched_err : run_pure_sched(10, [PassId.ConstFold, PassId.Forbidden, PassId.DeadCode]) == SchedOut.Err(11) by { rfl }
+theorem t_pfx_rex : decode_pfx10(102, 73, 144, 0) == (2, true, true, 1, 1) by { rfl }
+theorem t_pfx_none : decode_pfx10(144, 0, 0, 0) == (0, false, false, 0, 0) by { rfl }
+theorem t_pair_hit : find_pair_sum(3, 3, 3) == 6 by { rfl }
+theorem t_pair_miss : find_pair_sum(2, 2, 9) == 0 by { rfl }
+theorem t_lex_cap : lex_cap_var() == (5, 1) by { rfl }
+theorem t_mut_bl : mut_bound_and_list() == (3, 10, 3, []) by { rfl }
+EOF
+
+expect_cic_ok "p_imp_regressions" 8 <<'EOF'
+; 1. Nested match arm with `let ...; match ...` inside MatchExpr body_stmts
+def nested_let_match(a : Option[Nat], b : Option[Nat]) → Option[Nat] {
+  match a {
+    none ⇒ none
+    some(x) ⇒ match b {
+      none ⇒ none
+      some(y) ⇒
+        let z = x + y
+        match z {
+          0 ⇒ some(99)
+          _ ⇒ some(z)
+        }
+    }
+  }
+}
+theorem t_nlm_0 : nested_let_match(some(0), some(0)) == some(99) by { rfl }
+theorem t_nlm_7 : nested_let_match(some(3), some(4)) == some(7) by { rfl }
+theorem t_nlm_none(a : Option[Nat]) : nested_let_match(a, none) == none by {
+  cases a {
+    none ⇒ { rfl }
+    some(_) ⇒ { rfl }
+  }
+}
+
+; 2. Rewriting `a + 1` after `unfold`/`simp` (must not coerce `Nat.add a 1` to `Nat.succ a`)
+def add1_wrap(f : Nat, a : Nat) → Nat { f + (a + 1) }
+theorem t_rw_add1(f : Nat, a : Nat, h : a + 1 == 7) : add1_wrap(f, a) == f + 7 by {
+  unfold [add1_wrap]
+  rw [h]
+  rfl
+}
+
+; 3. RecordUpdate projection with nested symbolic Nat.div/Nat.mod must not blow simp budget
+type RegBox { m : Nat, r : Nat }
+def div_chain(v : Nat) → Nat { (((((v / 4294967296) mod 4294967296) / 256) / 256) / 256) mod 256 }
+theorem t_rec_div_simp(b : RegBox, v : Nat) : ({ b with m := div_chain(v), r := b.r + 3 }).m == div_chain(v) by { simp }
+
+; 4. `Int.ediv` 0-divisor guard + `Int.ediv_zero` + `Int.ediv_emod_spec` kernel-verified
+theorem t_ediv_spec(a : Int) : 3 * (a / 3) + (a mod 3) == a by omega
+theorem t_ediv_mod_lt(a : Int) : a mod 3 < 3 by omega
+theorem t_ediv_neg_div_spec(a : Int, ha : a == -5) : 3 * (a / 3) + (a mod 3) == -5 by omega
+EOF
+
+for _vf in V F; do
+  if [ "$_vf" = "V" ]; then _mode="--check-demands --verify-evidence"; else _mode="--check-demands"; fi
+  expect_reject "n62_imp_mut_arg_${_vf}" "$_mode" "" <<'EOF'
+def bump(mut x : Nat) → Nat {
+  x += 1
+  return 0
+}
+def f() → Nat {
+  var a : Nat = 0
+  let _ = bump(mut a)
+  return a
+}
+theorem bad : f() == 0 by { simp [f] }
+EOF
+  expect_reject "n63_imp_while_${_vf}" "$_mode" "" <<'EOF'
+def f(n : Nat) → Nat {
+  var i : Nat = 0
+  while i < n decreases n - i {
+    i += 1
+  }
+  return i
+}
+theorem bad : f(3) == 0 by { simp [f] }
+EOF
+  expect_reject "n64_imp_break_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  var s : Nat = 0
+  for i in 0 .. 5 {
+    if i == 2 { break }
+    s += 1
+  }
+  return s
+}
+theorem bad : f() == 5 by { simp [f] }
+EOF
+  expect_reject "n65_imp_continue_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  var s : Nat = 0
+  for i in 0 .. 5 {
+    if i == 2 { continue }
+    s += 1
+  }
+  return s
+}
+theorem bad : f() == 5 by { simp [f] }
+EOF
+  expect_reject "n66_imp_shadow_var_${_vf}" "$_mode" "" <<'EOF'
+def f(c : Bool) → Nat {
+  var x : Nat = 1
+  if c {
+    var x : Nat = 99
+    x = 100
+  }
+  return x
+}
+theorem bad : f(true) == 100 by { simp [f] }
+EOF
+  expect_reject "n67_imp_shadow_let_${_vf}" "$_mode" "" <<'EOF'
+def f(c : Bool) → Nat {
+  var x : Nat = 1
+  var y : Nat = 0
+  if c {
+    let x : Nat = 99
+    y = x
+  }
+  return x
+}
+theorem bad : f(true) == 99 by { simp [f] }
+EOF
+  expect_reject "n68_imp_shadow_for_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  var i : Nat = 50
+  var s : Nat = 0
+  for i in 0 .. 3 {
+    s += i
+  }
+  return i
+}
+theorem bad : f() == 2 by { simp [f] }
+EOF
+  expect_reject "n69_imp_shadow_match_${_vf}" "$_mode" "" <<'EOF'
+def f(o : Option[Nat]) → Nat {
+  var x : Nat = 50
+  var y : Nat = 0
+  match o {
+    some(x) ⇒ { y = x }
+    none ⇒ {}
+  }
+  return x
+}
+theorem bad : f(some(99)) == 99 by { simp [f] }
+EOF
+  expect_reject "n70_imp_neg_range_lit_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  var c : Nat = 0
+  for _ in (-3) .. 2 {
+    c += 1
+  }
+  return c
+}
+theorem bad : f() == 0 by { rfl }
+EOF
+  expect_reject "n71_imp_neg_range_var_${_vf}" "$_mode" "" <<'EOF'
+def f(lo : Int) → Nat {
+  var c : Nat = 0
+  for _ in lo .. 2 {
+    c += 1
+  }
+  return c
+}
+theorem bad : f(-3) == 0 by { rfl }
+EOF
+  expect_reject "n72_imp_early_ret_overwrite_${_vf}" "$_mode" "" <<'EOF'
+def f() → Nat {
+  for i in 0 .. 5 {
+    if i == 1 { return 11 }
+    if i == 2 { return 22 }
+  }
+  return 99
+}
+theorem bad : f() == 22 by { rfl }
+EOF
+  expect_reject "n73_imp_match_expr_mut_${_vf}" "$_mode" "" <<'EOF'
+def f(c : Bool) → Nat {
+  var x : Nat = 0
+  let _ = match c {
+    true ⇒ {
+      x = 1
+      2
+    }
+    false ⇒ 3
+  }
+  return x
+}
+theorem bad : f(true) == 0 by { simp [f] }
+EOF
+  expect_reject "n74_imp_int_sub_wrong_${_vf}" "$_mode" "" <<'EOF'
+def f() → Int {
+  var cur : Int = 2
+  for _ in 0 .. 2 {
+    cur -= 3
+  }
+  return cur
+}
+theorem bad : f() == 0 by { rfl }
+EOF
+done
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then

@@ -442,49 +442,782 @@ def prv_is_builtin_host_abi(abi : String) → Bool {
   abi == "map" ∨ abi == "unmap" ∨ abi == "clock_ns" ∨ abi == "exit"
 }
 
-def prv_extract_def_expr(stmts : List[AstStmt]) → Option[AstTerm] {
-  if stmts.length == 0 {
-    return none
+def prv_str_in_list(xs : List[String], nm : String) → Bool {
+  for x in xs {
+    if x == nm { return true }
   }
-  let last = stmts[stmts.length - 1]
-  var acc : AstTerm = match last {
-    AstStmt.ReturnStmt(some(e), _) ⇒ e
-    AstStmt.ExprStmt(e, _)         ⇒ e
-    AstStmt.MatchStmt(sc, arms, sp) ⇒ AstTerm.MatchExpr(sc, arms, sp)
-    AstStmt.IfStmt(c, t_ss, some(e_ss), sp) ⇒
-      match (prv_extract_def_expr(t_ss), prv_extract_def_expr(e_ss)) {
-        (some(te), some(ee)) ⇒ AstTerm.IfExpr(c, te, ee, sp)
-        _ ⇒ return none
+  false
+}
+
+def prv_imp_pat_names(p : AstPat, acc : List[String], fuel : Nat) → List[String]
+  decreases fuel
+{
+  if fuel == 0 { return acc }
+  let f1 = fuel - 1
+  match p {
+    AstPat.Wild(_) ⇒ acc
+    AstPat.BoolLit(_, _) ⇒ acc
+    AstPat.IntLit(_, _, _) ⇒ acc
+    AstPat.StrLit(_, _) ⇒ acc
+    AstPat.SymLit(_, _) ⇒ acc
+    AstPat.SsaName(nm, _) ⇒ if nm == "_" then acc else acc ++ [nm]
+    AstPat.Ctor(nm, args, has_p, _) ⇒ {
+      if args.length == 0 ∧ ¬has_p ∧ ¬prv_str_contains(nm, ".") ∧
+         nm ≠ "none" ∧ nm ≠ "zero" ∧ nm ≠ "true" ∧ nm ≠ "false" ∧ nm ≠ "nil" ∧ nm ≠ "Ok" ∧ nm ≠ "Err" ∧ nm ≠ "some" ∧ nm ≠ "_" {
+        return acc ++ [nm]
       }
-    _ ⇒ return none
+      var cur = acc
+      for a in args { cur = prv_imp_pat_names(a, cur, f1) }
+      cur
+    }
+    AstPat.Tuple(es, _) ⇒ {
+      var cur = acc
+      for e in es { cur = prv_imp_pat_names(e, cur, f1) }
+      cur
+    }
+    AstPat.ListLit(es, _) ⇒ {
+      var cur = acc
+      for e in es { cur = prv_imp_pat_names(e, cur, f1) }
+      cur
+    }
+    AstPat.Cons(h, tl, _) ⇒ prv_imp_pat_names(tl, prv_imp_pat_names(h, acc, f1), f1)
   }
-  if stmts.length == 1 {
-    return some(acc)
+}
+
+def prv_imp_pat_clashes(p : AstPat, cur_vars : List[String]) → Bool {
+  let ns = prv_imp_pat_names(p, [], 64)
+  for n in ns {
+    if prv_str_in_list(cur_vars, n) { return true }
   }
-  for i in 1 .. stmts.length {
-    let idx = (stmts.length - 1) - i
-    match stmts[idx] {
-      AstStmt.LetStmt(pat, ty_opt, rhs, sp) ⇒ {
-        acc = AstTerm.LetExpr(pat, ty_opt, rhs, acc, sp)
+  false
+}
+
+def prv_imp_expr_stmts_pure(ss : List[AstStmt], fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 ∨ ss.length == 0 { return false }
+  let f1 = fuel - 1
+  for si in 0 .. ss.length {
+    let is_last = si + 1 == ss.length
+    match ss[si] {
+      AstStmt.LetStmt(_, _, rhs, _) ⇒ {
+        if is_last ∨ ¬prv_imp_term_pure(rhs, f1) { return false }
       }
-      AstStmt.IfStmt(c, t_ss, none, sp) ⇒ {
-        if t_ss.length > 0 {
-          match t_ss[t_ss.length - 1] {
-            AstStmt.ReturnStmt(_, _) ⇒
-              match prv_extract_def_expr(t_ss) {
-                some(te) ⇒ { acc = AstTerm.IfExpr(c, te, acc, sp) }
-                none     ⇒ return none
-              }
-            _ ⇒ return none
+      AstStmt.ExprStmt(e, _) ⇒ {
+        if ¬is_last ∨ ¬prv_imp_term_pure(e, f1) { return false }
+      }
+      AstStmt.MatchStmt(sc, arms, _) ⇒ {
+        if ¬is_last ∨ ¬prv_imp_term_pure(sc, f1) ∨ arms.length == 0 { return false }
+        for arm in arms {
+          match arm.body_term {
+            some(bt) ⇒ if ¬prv_imp_term_pure(bt, f1) { return false }
+            none ⇒ match arm.body_stmts {
+              some(ass) ⇒ if ¬prv_imp_expr_stmts_pure(ass, f1) { return false }
+              none ⇒ return false
+            }
           }
-        } else {
-          return none
+        }
+      }
+      AstStmt.IfStmt(c, t_ss, some(e_ss), _) ⇒ {
+        if ¬is_last ∨ ¬prv_imp_term_pure(c, f1) { return false }
+        if ¬prv_imp_expr_stmts_pure(t_ss, f1) ∨ ¬prv_imp_expr_stmts_pure(e_ss, f1) { return false }
+      }
+      _ ⇒ return false
+    }
+  }
+  true
+}
+
+def prv_imp_term_pure(t : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.WithExpr(_, _, _) ⇒ false
+    AstTerm.Lower(_) ⇒ false
+    AstTerm.FormExpr(_, _, _, _) ⇒ false
+    AstTerm.Unary(_, x, _) ⇒ prv_imp_term_pure(x, f1)
+    AstTerm.Binary(_, a, b, _) ⇒ prv_imp_term_pure(a, f1) ∧ prv_imp_term_pure(b, f1)
+    AstTerm.Ternary(c, a, b, _) ⇒ prv_imp_term_pure(c, f1) ∧ prv_imp_term_pure(a, f1) ∧ prv_imp_term_pure(b, f1)
+    AstTerm.IfExpr(c, a, b, _) ⇒ prv_imp_term_pure(c, f1) ∧ prv_imp_term_pure(a, f1) ∧ prv_imp_term_pure(b, f1)
+    AstTerm.LetExpr(_, _, v, b, _) ⇒ prv_imp_term_pure(v, f1) ∧ prv_imp_term_pure(b, f1)
+    AstTerm.FunExpr(_, b, _) ⇒ prv_imp_term_pure(b, f1)
+    AstTerm.Quant(_, _, b, _) ⇒ prv_imp_term_pure(b, f1)
+    AstTerm.FieldProj(b, _, _) ⇒ prv_imp_term_pure(b, f1)
+    AstTerm.Index(b, args, _) ⇒ {
+      if ¬prv_imp_term_pure(b, f1) { return false }
+      for a in args {
+        if ¬prv_imp_term_pure(a, f1) { return false }
+      }
+      true
+    }
+    AstTerm.Call(c, args, _) ⇒ {
+      if ¬prv_imp_term_pure(c, f1) { return false }
+      for a in args {
+        if a.is_mut { return false }
+        if ¬prv_imp_term_pure(a.expr, f1) { return false }
+      }
+      true
+    }
+    AstTerm.Jux(a, b, _) ⇒ prv_imp_term_pure(a, f1) ∧ prv_imp_term_pure(b, f1)
+    AstTerm.Record(_, fs, _) ⇒ {
+      for f in fs {
+        if ¬prv_imp_term_pure(f.2, f1) { return false }
+      }
+      true
+    }
+    AstTerm.RecordUpdate(b, fs, _) ⇒ {
+      if ¬prv_imp_term_pure(b, f1) { return false }
+      for f in fs {
+        if ¬prv_imp_term_pure(f.2, f1) { return false }
+      }
+      true
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      for e in es {
+        if ¬prv_imp_term_pure(e, f1) { return false }
+      }
+      true
+    }
+    AstTerm.ListLit(es, _) ⇒ {
+      for e in es {
+        if ¬prv_imp_term_pure(e, f1) { return false }
+      }
+      true
+    }
+    AstTerm.VecLit(es, _) ⇒ {
+      for e in es {
+        if ¬prv_imp_term_pure(e, f1) { return false }
+      }
+      true
+    }
+    AstTerm.MatchExpr(sc, arms, _) ⇒ {
+      if ¬prv_imp_term_pure(sc, f1) { return false }
+      for arm in arms {
+        match arm.body_term {
+          some(bt) ⇒ if ¬prv_imp_term_pure(bt, f1) { return false }
+          none ⇒ match arm.body_stmts {
+            some(ss) ⇒ if ¬prv_imp_expr_stmts_pure(ss, f1) { return false }
+            none ⇒ return false
+          }
+        }
+      }
+      true
+    }
+    AstTerm.PointsTo(_, p, frs, ty, v, _, _) ⇒ {
+      if ¬prv_imp_term_pure(p, f1) ∨ ¬prv_imp_term_pure(ty, f1) ∨ ¬prv_imp_term_pure(v, f1) { return false }
+      for fr in frs {
+        if ¬prv_imp_term_pure(fr, f1) { return false }
+      }
+      true
+    }
+    AstTerm.PureRes(p, _) ⇒ prv_imp_term_pure(p, f1)
+    AstTerm.Denote(ty, _) ⇒ prv_imp_term_pure(ty, f1)
+    AstTerm.AtView(v, r, _) ⇒ prv_imp_term_pure(v, f1) ∧ prv_imp_term_pure(r, f1)
+    AstTerm.AlignWrap(x, _, _) ⇒ prv_imp_term_pure(x, f1)
+    AstTerm.HashPin(x, _, _) ⇒ prv_imp_term_pure(x, f1)
+    _ ⇒ true
+  }
+}
+
+def prv_imp_fresh(pfx : String, mut ctr : Nat) → String {
+  let n = ctr
+  ctr = n + 1
+  pfx ++ ast_nat_to_string(n)
+}
+
+def prv_imp_assign_rhs(nm : String, op : String, rhs : AstTerm, sp : Span) → Option[AstTerm] {
+  if op == "=" { return some(rhs) }
+  let id = AstTerm.Ident(nm, sp)
+  if op == "+=" { return some(AstTerm.Binary("+", id, rhs, sp)) }
+  if op == "-=" { return some(AstTerm.Binary("-", id, rhs, sp)) }
+  if op == "*=" { return some(AstTerm.Binary("*", id, rhs, sp)) }
+  none
+}
+
+def prv_imp_vars_tuple(vs : List[String], sp : Span) → AstTerm {
+  if vs.length == 0 { return AstTerm.Tuple([], sp) }
+  if vs.length == 1 { return AstTerm.Ident(vs[0], sp) }
+  AstTerm.Tuple(vs.map(fun (v : String) ⇒ AstTerm.Ident(v, sp)), sp)
+}
+
+def prv_imp_vars_pat(vs : List[String], sp : Span) → AstPat {
+  if vs.length == 0 { return AstPat.Wild(sp) }
+  if vs.length == 1 { return AstPat.Ctor(vs[0], [], false, sp) }
+  AstPat.Tuple(vs.map(fun (v : String) ⇒ AstPat.Ctor(v, [], false, sp)), sp)
+}
+
+def prv_imp_mk_some(e : AstTerm, sp : Span) → AstTerm {
+  AstTerm.Call(AstTerm.Ident("some", sp), [AstArg { is_mut := false, expr := e, span := sp }], sp)
+}
+
+def prv_imp_ret_state(ret_e : AstTerm, vs : List[String], sp : Span) → AstTerm {
+  if vs.length == 0 { return ret_e }
+  AstTerm.Tuple([ret_e] ++ vs.map(fun (v : String) ⇒ AstTerm.Ident(v, sp)), sp)
+}
+
+def prv_imp_ret_pat(ret_nm : String, vs : List[String], sp : Span) → AstPat {
+  let rp = AstPat.Ctor(ret_nm, [], false, sp)
+  if vs.length == 0 { return rp }
+  AstPat.Tuple([rp] ++ vs.map(fun (v : String) ⇒ AstPat.Ctor(v, [], false, sp)), sp)
+}
+
+def prv_imp_merge_mvs(order : List[String], a : List[String], b : List[String]) → List[String] {
+  var out : List[String] = []
+  for v in order {
+    if prv_str_in_list(a, v) ∨ prv_str_in_list(b, v) {
+      out = out ++ [v]
+    }
+  }
+  out
+}
+
+def prv_imp_make_loop(iter : AstTerm, st_init : AstTerm, step_fn : AstTerm, sp : Span) → AstTerm {
+  match iter {
+    AstTerm.Binary("..", lo, hi, _) ⇒
+      AstTerm.Call(AstTerm.Path(["Nat", "for_range"], sp), [
+        AstArg { is_mut := false, expr := lo, span := sp },
+        AstArg { is_mut := false, expr := hi, span := sp },
+        AstArg { is_mut := false, expr := st_init, span := sp },
+        AstArg { is_mut := false, expr := step_fn, span := sp }
+      ], sp)
+    _ ⇒
+      AstTerm.Call(AstTerm.FieldProj(iter, "foldl", sp), [
+        AstArg { is_mut := false, expr := step_fn, span := sp },
+        AstArg { is_mut := false, expr := st_init, span := sp }
+      ], sp)
+  }
+}
+
+def prv_imp_is_unit_term(e : AstTerm) → Bool {
+  match e {
+    AstTerm.Tuple(es, _) ⇒ es.length == 0
+    _ ⇒ false
+  }
+}
+
+def prv_imp_stmt_span(s : AstStmt, fallback : Span) → Span {
+  match s {
+    AstStmt.LetStmt(_, _, _, sp) ⇒ sp
+    AstStmt.VarStmt(_, _, _, sp) ⇒ sp
+    AstStmt.Assign(_, _, _, sp) ⇒ sp
+    AstStmt.IfStmt(_, _, _, sp) ⇒ sp
+    AstStmt.ForStmt(_, _, _, _, sp) ⇒ sp
+    AstStmt.MatchStmt(_, _, sp) ⇒ sp
+    AstStmt.ReturnStmt(_, sp) ⇒ sp
+    AstStmt.ExprStmt(_, sp) ⇒ sp
+    _ ⇒ fallback
+  }
+}
+
+; Analyze a statement block relative to `target_vars` (enclosing mutable vars to track)
+; and `cur_vars` (all live mutable vars in scope). Returns some((exit_kind, mutated_target_vars))
+; where exit_kind is 0 = EX_FALL, 1 = EX_RET, 2 = EX_MAY; or none if unsupported/impure/shadowing.
+def prv_imp_analyze(
+  stmts       : List[AstStmt],
+  target_vars : List[String],
+  cur_vars0   : List[String],
+  fuel        : Nat
+) → Option[(Nat × List[String])]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  var cur_vars = cur_vars0
+  var mv : List[String] = []
+  var cur_ek : Nat = 0
+  for i in 0 .. stmts.length {
+    if cur_ek == 1 {
+      return some((1, mv))
+    }
+    match stmts[i] {
+      AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
+        if ¬prv_imp_term_pure(rhs, 256) ∨ prv_imp_pat_clashes(pat, cur_vars) { return none }
+      }
+      AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
+        if nm == "_" ∨ ¬prv_imp_term_pure(rhs, 256) ∨ prv_str_in_list(cur_vars, nm) { return none }
+        cur_vars = cur_vars ++ [nm]
+      }
+      AstStmt.Assign(lval, op, rhs, _) ⇒ {
+        if ¬(op == "=" ∨ op == "+=" ∨ op == "-=" ∨ op == "*=") { return none }
+        if ¬prv_imp_term_pure(rhs, 256) { return none }
+        match lval {
+          AstTerm.Ident(nm, _) ⇒ {
+            if ¬prv_str_in_list(cur_vars, nm) { return none }
+            if prv_str_in_list(target_vars, nm) ∧ ¬prv_str_in_list(mv, nm) {
+              mv = prv_imp_merge_mvs(target_vars, mv, [nm])
+            }
+          }
+          _ ⇒ return none
+        }
+      }
+      AstStmt.ReturnStmt(vopt, _) ⇒ {
+        match vopt {
+          some(e) ⇒ {
+            if ¬prv_imp_term_pure(e, 256) { return none }
+            return some((1, mv))
+          }
+          none ⇒ return none
+        }
+      }
+      AstStmt.ExprStmt(e, _) ⇒ {
+        if ¬prv_imp_is_unit_term(e) { return none }
+      }
+      AstStmt.IfStmt(c, t_ss, e_ss_opt, _) ⇒ {
+        if ¬prv_imp_term_pure(c, 256) { return none }
+        let e_ss = match e_ss_opt { some(es) ⇒ es, none ⇒ [] }
+        match prv_imp_analyze(t_ss, target_vars, cur_vars, f1) {
+          none ⇒ return none
+          some((ek_t, mv_t)) ⇒ match prv_imp_analyze(e_ss, target_vars, cur_vars, f1) {
+            none ⇒ return none
+            some((ek_e, mv_e)) ⇒ {
+              mv = prv_imp_merge_mvs(target_vars, mv, prv_imp_merge_mvs(target_vars, mv_t, mv_e))
+              if ek_t == 1 ∧ ek_e == 1 { cur_ek = 1 }
+              else if ek_t == 0 ∧ ek_e == 0 { () }
+              else { cur_ek = 2 }
+            }
+          }
+        }
+      }
+      AstStmt.MatchStmt(sc, arms, _) ⇒ {
+        if ¬prv_imp_term_pure(sc, 256) ∨ arms.length == 0 { return none }
+        var all_ret = true
+        var all_fall = true
+        for arm in arms {
+          for p in arm.pats {
+            if prv_imp_pat_clashes(p, cur_vars) { return none }
+          }
+          match arm.body_stmts {
+            some(ss) ⇒ match prv_imp_analyze(ss, target_vars, cur_vars, f1) {
+              none ⇒ return none
+              some((ek_a, mv_a)) ⇒ {
+                mv = prv_imp_merge_mvs(target_vars, mv, mv_a)
+                if ek_a ≠ 1 { all_ret = false }
+                if ek_a ≠ 0 { all_fall = false }
+              }
+            }
+            none ⇒ match arm.body_term {
+              some(bt) ⇒ {
+                if ¬prv_imp_is_unit_term(bt) { return none }
+                all_ret = false
+              }
+              none ⇒ return none
+            }
+          }
+        }
+        if all_ret { cur_ek = 1 }
+        else if all_fall { () }
+        else { cur_ek = 2 }
+      }
+      AstStmt.ForStmt(binder, iter, _, body, _) ⇒ {
+        if ¬prv_imp_term_pure(iter, 256) { return none }
+        if binder ≠ "_" ∧ prv_str_in_list(cur_vars, binder) { return none }
+        match prv_imp_analyze(body, target_vars, cur_vars, f1) {
+          none ⇒ return none
+          some((ek_b, mv_b)) ⇒ {
+            mv = prv_imp_merge_mvs(target_vars, mv, mv_b)
+            if ek_b ≠ 0 { cur_ek = 2 }
+          }
         }
       }
       _ ⇒ return none
     }
   }
-  some(acc)
+  some((cur_ek, mv))
+}
+
+def prv_imp_unpack_may_cont(
+  mode       : Nat,
+  res_e      : AstTerm,
+  mv         : List[String],
+  yield_vars : List[String],
+  cont       : AstTerm,
+  mut ctr    : Nat,
+  sp         : Span
+) → AstTerm {
+  let lr = prv_imp_fresh("_imp#lr", mut ctr)
+  let rv = prv_imp_fresh("_imp#rv", mut ctr)
+  let some_body = if mode == 0 then AstTerm.Ident(rv, sp)
+                  else prv_imp_ret_state(prv_imp_mk_some(AstTerm.Ident(rv, sp), sp), yield_vars, sp)
+  let arm_s = AstMatchArm {
+    pats := [AstPat.Ctor("some", [AstPat.Ctor(rv, [], false, sp)], true, sp)],
+    body_stmts := none,
+    body_term := some(some_body),
+    span := sp
+  }
+  let arm_n = AstMatchArm {
+    pats := [AstPat.Ctor("none", [], false, sp)],
+    body_stmts := none,
+    body_term := some(cont),
+    span := sp
+  }
+  if mv.length == 0 {
+    let me = AstTerm.MatchExpr(AstTerm.Ident(lr, sp), [arm_s, arm_n], sp)
+    return AstTerm.LetExpr(AstPat.Ctor(lr, [], false, sp), none, res_e, me, sp)
+  }
+  let r2 = prv_imp_fresh("_imp#r2", mut ctr)
+  let me = AstTerm.MatchExpr(AstTerm.Ident(r2, sp), [arm_s, arm_n], sp)
+  let unp = AstTerm.LetExpr(prv_imp_ret_pat(r2, mv, sp), none, AstTerm.Ident(lr, sp), me, sp)
+  AstTerm.LetExpr(AstPat.Ctor(lr, [], false, sp), none, res_e, unp, sp)
+}
+
+; Unified imperative-to-functional compiler:
+; mode 0 = TAIL (must produce RetTy), mode 1 = FALL (produces yield_vars tuple),
+; mode 2 = MAY (produces (Option[RetTy], yield_vars) using rn_nm as typed `none`).
+def prv_imp_compile(
+  mode       : Nat,
+  stmts      : List[AstStmt],
+  idx        : Nat,
+  cur_vars   : List[String],
+  var_tys    : Map[String, AstTerm],
+  yield_vars : List[String],
+  rn_nm      : String,
+  ret_ty_opt : Option[AstTerm],
+  sp_def     : Span,
+  mut ctr    : Nat,
+  fuel       : Nat
+) → Option[AstTerm]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  if idx ≥ stmts.length {
+    if mode == 0 { return none }
+    if mode == 1 { return some(prv_imp_vars_tuple(yield_vars, sp_def)) }
+    return some(prv_imp_ret_state(AstTerm.Ident(rn_nm, sp_def), yield_vars, sp_def))
+  }
+  let s = stmts[idx]
+  let is_last = idx + 1 == stmts.length
+  let sp = prv_imp_stmt_span(s, sp_def)
+  match s {
+    AstStmt.ReturnStmt(vopt, rsp) ⇒ {
+      match vopt {
+        some(e) ⇒ {
+          if ¬prv_imp_term_pure(e, 256) { return none }
+          if mode == 0 { return some(e) }
+          if mode == 1 { return none }
+          return some(prv_imp_ret_state(prv_imp_mk_some(e, rsp), yield_vars, rsp))
+        }
+        none ⇒ return none
+      }
+    }
+    AstStmt.ExprStmt(e, _) ⇒ {
+      if ¬prv_imp_term_pure(e, 256) { return none }
+      if mode == 0 ∧ is_last { return some(e) }
+      if prv_imp_is_unit_term(e) {
+        let rest_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, sp, mut ctr, f1)
+        return rest_o
+      }
+      return none
+    }
+    AstStmt.LetStmt(pat, ty_opt, rhs, lsp) ⇒ {
+      if ¬prv_imp_term_pure(rhs, 256) ∨ prv_imp_pat_clashes(pat, cur_vars) { return none }
+      let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, lsp, mut ctr, f1)
+      match cont_o {
+        some(cont) ⇒ return some(AstTerm.LetExpr(pat, ty_opt, rhs, cont, lsp))
+        none ⇒ return none
+      }
+    }
+    AstStmt.VarStmt(nm, ty_opt, rhs, vsp) ⇒ {
+      if nm == "_" ∨ ¬prv_imp_term_pure(rhs, 256) ∨ prv_str_in_list(cur_vars, nm) { return none }
+      let nvars = cur_vars ++ [nm]
+      let ntys = match ty_opt { some(ty) ⇒ Map.insert(var_tys, nm, ty), none ⇒ var_tys }
+      let cont_o = prv_imp_compile(mode, stmts, idx + 1, nvars, ntys, yield_vars, rn_nm, ret_ty_opt, vsp, mut ctr, f1)
+      match cont_o {
+        some(cont) ⇒ return some(AstTerm.LetExpr(AstPat.Ctor(nm, [], false, vsp), ty_opt, rhs, cont, vsp))
+        none ⇒ return none
+      }
+    }
+    AstStmt.Assign(lval, op, rhs, asp) ⇒ {
+      if ¬prv_imp_term_pure(rhs, 256) { return none }
+      match lval {
+        AstTerm.Ident(nm, _) ⇒ {
+          if ¬prv_str_in_list(cur_vars, nm) { return none }
+          match prv_imp_assign_rhs(nm, op, rhs, asp) {
+            none ⇒ return none
+            some(val_e) ⇒ {
+              let aty = Map.lookup(var_tys, nm)
+              let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, asp, mut ctr, f1)
+              match cont_o {
+                some(cont) ⇒ return some(AstTerm.LetExpr(AstPat.Ctor(nm, [], false, asp), aty, val_e, cont, asp))
+                none ⇒ return none
+              }
+            }
+          }
+        }
+        _ ⇒ return none
+      }
+    }
+    AstStmt.IfStmt(c, t_ss, e_ss_opt, isp) ⇒ {
+      if ¬prv_imp_term_pure(c, 256) { return none }
+      let e_ss = match e_ss_opt { some(es) ⇒ es, none ⇒ [] }
+      if is_last {
+        if mode == 0 ∧ match e_ss_opt { none ⇒ true, some(_) ⇒ false } { return none }
+        let te_o = prv_imp_compile(mode, t_ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+        let ee_o = prv_imp_compile(mode, e_ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+        match (te_o, ee_o) {
+          (some(te), some(ee)) ⇒ return some(AstTerm.IfExpr(c, te, ee, isp))
+          _ ⇒ return none
+        }
+      }
+      let at_o = prv_imp_analyze(t_ss, cur_vars, cur_vars, 256)
+      let ae_o = prv_imp_analyze(e_ss, cur_vars, cur_vars, 256)
+      match (at_o, ae_o) {
+        (some((ek_t, mv_t)), some((ek_e, mv_e))) ⇒ {
+          if ek_t == 1 ∧ ek_e == 1 {
+            if mode == 1 { return none }
+            let te_o = prv_imp_compile(mode, t_ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            let ee_o = prv_imp_compile(mode, e_ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            match (te_o, ee_o) {
+              (some(te), some(ee)) ⇒ return some(AstTerm.IfExpr(c, te, ee, isp))
+              _ ⇒ return none
+            }
+          }
+          if ek_t == 1 ∧ ek_e == 0 ∧ mv_e.length == 0 {
+            if mode == 1 { return none }
+            let te_o = prv_imp_compile(mode, t_ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            match (te_o, cont_o) {
+              (some(te), some(cont)) ⇒ return some(AstTerm.IfExpr(c, te, cont, isp))
+              _ ⇒ return none
+            }
+          }
+          if ek_t == 0 ∧ mv_t.length == 0 ∧ ek_e == 1 {
+            if mode == 1 { return none }
+            let ee_o = prv_imp_compile(mode, e_ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            match (ee_o, cont_o) {
+              (some(ee), some(cont)) ⇒ return some(AstTerm.IfExpr(c, cont, ee, isp))
+              _ ⇒ return none
+            }
+          }
+          let mv = prv_imp_merge_mvs(cur_vars, mv_t, mv_e)
+          let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+          let cont = match cont_o { some(ct) ⇒ ct, none ⇒ return none }
+          if ek_t == 0 ∧ ek_e == 0 {
+            if mv.length == 0 { return some(cont) }
+            let te_o = prv_imp_compile(1, t_ss, 0, cur_vars, var_tys, mv, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            let ee_o = prv_imp_compile(1, e_ss, 0, cur_vars, var_tys, mv, rn_nm, ret_ty_opt, isp, mut ctr, f1)
+            match (te_o, ee_o) {
+              (some(te), some(ee)) ⇒
+                return some(AstTerm.LetExpr(prv_imp_vars_pat(mv, isp), none, AstTerm.IfExpr(c, te, ee, isp), cont, isp))
+              _ ⇒ return none
+            }
+          }
+          if mode == 1 { return none }
+          let need_rn = mode == 0
+          let opt_ty = match ret_ty_opt {
+            some(rty) ⇒ AstTerm.Index(AstTerm.Ident("Option", isp), [rty], isp)
+            none ⇒ return none
+          }
+          let rn_use = if need_rn then prv_imp_fresh("_imp#rn", mut ctr) else rn_nm
+          let te_o = prv_imp_compile(2, t_ss, 0, cur_vars, var_tys, mv, rn_use, ret_ty_opt, isp, mut ctr, f1)
+          let ee_o = prv_imp_compile(2, e_ss, 0, cur_vars, var_tys, mv, rn_use, ret_ty_opt, isp, mut ctr, f1)
+          match (te_o, ee_o) {
+            (some(te), some(ee)) ⇒ {
+              let wrapped = prv_imp_unpack_may_cont(mode, AstTerm.IfExpr(c, te, ee, isp), mv, yield_vars, cont, mut ctr, isp)
+              if need_rn {
+                return some(AstTerm.LetExpr(AstPat.Ctor(rn_use, [], false, isp), some(opt_ty), AstTerm.Ident("none", isp), wrapped, isp))
+              }
+              return some(wrapped)
+            }
+            _ ⇒ return none
+          }
+        }
+        _ ⇒ return none
+      }
+    }
+    AstStmt.MatchStmt(sc, arms, msp) ⇒ {
+      if ¬prv_imp_term_pure(sc, 256) ∨ arms.length == 0 { return none }
+      for arm in arms {
+        for p in arm.pats {
+          if prv_imp_pat_clashes(p, cur_vars) { return none }
+        }
+      }
+      if is_last {
+        var narms : List[AstMatchArm] = []
+        for arm in arms {
+          match arm.body_stmts {
+            some(ss) ⇒ {
+              let ab_o = prv_imp_compile(mode, ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, arm.span, mut ctr, f1)
+              match ab_o {
+                some(ab) ⇒ { narms = narms ++ [AstMatchArm { pats := arm.pats, body_stmts := none, body_term := some(ab), span := arm.span }] }
+                none ⇒ return none
+              }
+            }
+            none ⇒ match arm.body_term {
+              some(bt) ⇒ {
+                if mode == 0 {
+                  if ¬prv_imp_term_pure(bt, 256) { return none }
+                  narms = narms ++ [arm]
+                } else if prv_imp_is_unit_term(bt) {
+                  let ab_o = prv_imp_compile(mode, [], 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, arm.span, mut ctr, f1)
+                  match ab_o {
+                    some(ab) ⇒ { narms = narms ++ [AstMatchArm { pats := arm.pats, body_stmts := none, body_term := some(ab), span := arm.span }] }
+                    none ⇒ return none
+                  }
+                } else { return none }
+              }
+              none ⇒ return none
+            }
+          }
+        }
+        return some(AstTerm.MatchExpr(sc, narms, msp))
+      }
+      ; Non-tail MatchStmt
+      var all_ret = true
+      var all_fall = true
+      var mv : List[String] = []
+      for arm in arms {
+        match arm.body_stmts {
+          some(ss) ⇒ match prv_imp_analyze(ss, cur_vars, cur_vars, 256) {
+            none ⇒ return none
+            some((ek_a, mv_a)) ⇒ {
+              mv = prv_imp_merge_mvs(cur_vars, mv, mv_a)
+              if ek_a ≠ 1 { all_ret = false }
+              if ek_a ≠ 0 { all_fall = false }
+            }
+          }
+          none ⇒ match arm.body_term {
+            some(bt) ⇒ {
+              if ¬prv_imp_is_unit_term(bt) { return none }
+              all_ret = false
+            }
+            none ⇒ return none
+          }
+        }
+      }
+      if all_ret {
+        if mode == 1 { return none }
+        var narms : List[AstMatchArm] = []
+        for arm in arms {
+          let ss = match arm.body_stmts { some(xs) ⇒ xs, none ⇒ return none }
+          let ab_o = prv_imp_compile(mode, ss, 0, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, arm.span, mut ctr, f1)
+          match ab_o {
+            some(ab) ⇒ { narms = narms ++ [AstMatchArm { pats := arm.pats, body_stmts := none, body_term := some(ab), span := arm.span }] }
+            none ⇒ return none
+          }
+        }
+        return some(AstTerm.MatchExpr(sc, narms, msp))
+      }
+      let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, msp, mut ctr, f1)
+      let cont = match cont_o { some(ct) ⇒ ct, none ⇒ return none }
+      if all_fall {
+        if mv.length == 0 { return some(cont) }
+        var narms : List[AstMatchArm] = []
+        for arm in arms {
+          let ss = match arm.body_stmts { some(xs) ⇒ xs, none ⇒ [] }
+          let ab_o = prv_imp_compile(1, ss, 0, cur_vars, var_tys, mv, rn_nm, ret_ty_opt, arm.span, mut ctr, f1)
+          match ab_o {
+            some(ab) ⇒ { narms = narms ++ [AstMatchArm { pats := arm.pats, body_stmts := none, body_term := some(ab), span := arm.span }] }
+            none ⇒ return none
+          }
+        }
+        return some(AstTerm.LetExpr(prv_imp_vars_pat(mv, msp), none, AstTerm.MatchExpr(sc, narms, msp), cont, msp))
+      }
+      if mode == 1 { return none }
+      let need_rn = mode == 0
+      let opt_ty = match ret_ty_opt {
+        some(rty) ⇒ AstTerm.Index(AstTerm.Ident("Option", msp), [rty], msp)
+        none ⇒ return none
+      }
+      let rn_use = if need_rn then prv_imp_fresh("_imp#rn", mut ctr) else rn_nm
+      var narms : List[AstMatchArm] = []
+      for arm in arms {
+        let ss = match arm.body_stmts { some(xs) ⇒ xs, none ⇒ [] }
+        let ab_o = prv_imp_compile(2, ss, 0, cur_vars, var_tys, mv, rn_use, ret_ty_opt, arm.span, mut ctr, f1)
+        match ab_o {
+          some(ab) ⇒ { narms = narms ++ [AstMatchArm { pats := arm.pats, body_stmts := none, body_term := some(ab), span := arm.span }] }
+          none ⇒ return none
+        }
+      }
+      let wrapped = prv_imp_unpack_may_cont(mode, AstTerm.MatchExpr(sc, narms, msp), mv, yield_vars, cont, mut ctr, msp)
+      if need_rn {
+        return some(AstTerm.LetExpr(AstPat.Ctor(rn_use, [], false, msp), some(opt_ty), AstTerm.Ident("none", msp), wrapped, msp))
+      }
+      return some(wrapped)
+    }
+    AstStmt.ForStmt(binder, iter, _, body, fsp) ⇒ {
+      if ¬prv_imp_term_pure(iter, 256) { return none }
+      if binder ≠ "_" ∧ prv_str_in_list(cur_vars, binder) { return none }
+      match prv_imp_analyze(body, cur_vars, cur_vars, 256) {
+        none ⇒ return none
+        some((ek_b, mv)) ⇒ {
+          let cont_o = prv_imp_compile(mode, stmts, idx + 1, cur_vars, var_tys, yield_vars, rn_nm, ret_ty_opt, fsp, mut ctr, f1)
+          let cont = match cont_o { some(ct) ⇒ ct, none ⇒ return none }
+          if ek_b == 0 {
+            if mv.length == 0 { return some(cont) }
+            let ib = if binder == "_" then prv_imp_fresh("_imp#fi", mut ctr) else binder
+            let body_o = prv_imp_compile(1, body, 0, cur_vars, var_tys, mv, rn_nm, ret_ty_opt, fsp, mut ctr, f1)
+            let body_e = match body_o { some(be) ⇒ be, none ⇒ return none }
+            let step_fn = if mv.length == 1 then {
+              AstTerm.FunExpr([(mv[0], none), (ib, none)], body_e, fsp)
+            } else {
+              let st_nm = prv_imp_fresh("_imp#st", mut ctr)
+              let unp = AstTerm.LetExpr(prv_imp_vars_pat(mv, fsp), none, AstTerm.Ident(st_nm, fsp), body_e, fsp)
+              AstTerm.FunExpr([(st_nm, none), (ib, none)], unp, fsp)
+            }
+            let loop_e = prv_imp_make_loop(iter, prv_imp_vars_tuple(mv, fsp), step_fn, fsp)
+            return some(AstTerm.LetExpr(prv_imp_vars_pat(mv, fsp), none, loop_e, cont, fsp))
+          }
+          if mode == 1 { return none }
+          let need_rn = mode == 0
+          let opt_ty = match ret_ty_opt {
+            some(rty) ⇒ AstTerm.Index(AstTerm.Ident("Option", fsp), [rty], fsp)
+            none ⇒ return none
+          }
+          let rn_use = if need_rn then prv_imp_fresh("_imp#rn", mut ctr) else rn_nm
+          let ib = if binder == "_" then prv_imp_fresh("_imp#fi", mut ctr) else binder
+          let body_o = prv_imp_compile(2, body, 0, cur_vars, var_tys, mv, rn_use, ret_ty_opt, fsp, mut ctr, f1)
+          let body_e = match body_o { some(be) ⇒ be, none ⇒ return none }
+          let st_nm = prv_imp_fresh("_imp#st", mut ctr)
+          let arm_s = AstMatchArm {
+            pats := [AstPat.Ctor("some", [AstPat.Wild(fsp)], true, fsp)],
+            body_stmts := none,
+            body_term := some(AstTerm.Ident(st_nm, fsp)),
+            span := fsp
+          }
+          let arm_n = AstMatchArm {
+            pats := [AstPat.Ctor("none", [], false, fsp)],
+            body_stmts := none,
+            body_term := some(body_e),
+            span := fsp
+          }
+          let step_body = if mv.length == 0 then {
+            AstTerm.MatchExpr(AstTerm.Ident(st_nm, fsp), [arm_s, arm_n], fsp)
+          } else {
+            let ro_nm = prv_imp_fresh("_imp#ro", mut ctr)
+            let me = AstTerm.MatchExpr(AstTerm.Ident(ro_nm, fsp), [arm_s, arm_n], fsp)
+            AstTerm.LetExpr(prv_imp_ret_pat(ro_nm, mv, fsp), none, AstTerm.Ident(st_nm, fsp), me, fsp)
+          }
+          let step_fn = AstTerm.FunExpr([(st_nm, none), (ib, none)], step_body, fsp)
+          let st_init = prv_imp_ret_state(AstTerm.Ident(rn_use, fsp), mv, fsp)
+          let loop_e = prv_imp_make_loop(iter, st_init, step_fn, fsp)
+          let wrapped = prv_imp_unpack_may_cont(mode, loop_e, mv, yield_vars, cont, mut ctr, fsp)
+          if need_rn {
+            return some(AstTerm.LetExpr(AstPat.Ctor(rn_use, [], false, fsp), some(opt_ty), AstTerm.Ident("none", fsp), wrapped, fsp))
+          }
+          return some(wrapped)
+        }
+      }
+    }
+    _ ⇒ return none
+  }
+}
+
+def prv_extract_def_expr_ty(stmts : List[AstStmt], ret_ty_opt : Option[AstTerm]) → Option[AstTerm] {
+  if stmts.length == 0 {
+    return none
+  }
+  let sp0 = prv_imp_stmt_span(stmts[0], Span { file := "", start := 0, end_pos := 0, line := 0, col := 0 })
+  var ctr : Nat = 0
+  let res = prv_imp_compile(0, stmts, 0, [], Map.empty[String, AstTerm], [], "", ret_ty_opt, sp0, mut ctr, 256)
+  res
+}
+
+def prv_extract_def_expr(stmts : List[AstStmt]) → Option[AstTerm] {
+  prv_extract_def_expr_ty(stmts, none)
 }
 
 def prv_variants_from_decls(vs : List[AstVariantDecl]) → List[PrvVariantInfo] {
@@ -509,14 +1242,16 @@ def prv_build_env(chk : CheckedProgram) → PrvEnv {
   for d in chk.decls {
     match d {
       AstDecl.DefDecl(is_op, path, _, params, ret_ty, _, _, _, _, body, _) ⇒ {
-        match prv_extract_def_expr(body) {
-          some(be) ⇒ {
-            let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
-            defs = Map.insert(defs, path, PrvDefInfo {
-              name := path, params := ps, ret_ty := ret_ty, body := be, is_opaque := is_op
-            })
+        if params.all(fun (p : AstParam) ⇒ p.mode == AstParamMode.Plain) {
+          match prv_extract_def_expr_ty(body, some(ret_ty)) {
+            some(be) ⇒ {
+              let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
+              defs = Map.insert(defs, path, PrvDefInfo {
+                name := path, params := ps, ret_ty := ret_ty, body := be, is_opaque := is_op
+              })
+            }
+            none ⇒ { }
           }
-          none ⇒ { }
         }
       }
       AstDecl.ThmDecl(path, _, params, prop, _, _) ⇒ {
@@ -3020,6 +3755,72 @@ def prv_simp_term_deps(
           _ ⇒ { }
         }
       }
+      if cname == "Nat.for_range" ∧ sargs.length == 4 {
+        let lo_t = sargs[0].expr
+        let hi_t = sargs[1].expr
+        let init_t = sargs[2].expr
+        let step_t = sargs[3].expr
+        if prv_term_eq(lo_t, hi_t) {
+          return (init_t, b_cur, ds)
+        }
+        match (prv_eval_const_int(lo_t, 8), prv_eval_const_int(hi_t, 8)) {
+          (some(lo_z), some(hi_z)) ⇒ {
+            if lo_z ≥ 0 ∧ hi_z ≥ 0 {
+              if lo_z ≥ hi_z {
+                return (init_t, b_cur, ds)
+              }
+              let cnt = Int.natAbs(hi_z - lo_z)
+              if cnt ≤ 1024 {
+                let lo_n = Int.natAbs(lo_z)
+                var acc_t = init_t
+                for k in 0 .. cnt {
+                  if b_cur.rem == 0 {
+                    return (AstTerm.Call(callee, sargs, sp), b_cur, ds)
+                  }
+                  let idx_t = AstTerm.IntLit(ast_nat_to_string(lo_n + k), sp)
+                  let call_e = AstTerm.Call(step_t, [
+                    AstArg { is_mut := false, expr := acc_t, span := sp },
+                    AstArg { is_mut := false, expr := idx_t, span := sp }
+                  ], sp)
+                  let (ev, b_e, d_e) = prv_simp_term_deps(env, unfold, call_e, b_cur, f1)
+                  b_cur = b_e
+                  ds = prv_deps_union(ds, d_e)
+                  acc_t = ev
+                }
+                return (acc_t, b_cur, ds)
+              }
+            }
+          }
+          _ ⇒ {
+            if prv_eval_const_int(lo_t, 8) == some(0) {
+              let pred_hi : Option[AstTerm] = match hi_t {
+                AstTerm.Binary("+", n_e, AstTerm.IntLit("1", _), _) ⇒ some(n_e)
+                AstTerm.Call(AstTerm.Ident("Nat.succ", _), pa, _) ⇒ if pa.length == 1 then some(pa[0].expr) else none
+                AstTerm.Call(AstTerm.Ident("succ", _), pa, _) ⇒ if pa.length == 1 then some(pa[0].expr) else none
+                _ ⇒ none
+              }
+              match pred_hi {
+                some(n_e) ⇒ {
+                  let prev_e = AstTerm.Call(callee, [
+                    sargs[0],
+                    AstArg { is_mut := false, expr := n_e, span := sp },
+                    sargs[2],
+                    sargs[3]
+                  ], sp)
+                  let call_e = AstTerm.Call(step_t, [
+                    AstArg { is_mut := false, expr := prev_e, span := sp },
+                    AstArg { is_mut := false, expr := n_e, span := sp }
+                  ], sp)
+                  let (ev, b_e, d_e) = prv_simp_term_deps(env, unfold, call_e, b_cur, f1)
+                  return (ev, b_e, prv_deps_union(ds, d_e))
+                }
+                none ⇒ ()
+              }
+            }
+          }
+        }
+        return (AstTerm.Call(callee, sargs, sp), b_cur, ds)
+      }
       ; List.slice full-range & empty-range simplifications (§5.2) — both `xs.slice(lo, hi)` and `List.slice(xs, lo, hi)`
       if cname == "List.slice" ∧ sargs.length == 3 {
         let sb_l = sargs[0].expr
@@ -3309,8 +4110,18 @@ def prv_simp_term_deps(
       }
       (rebuilt, b2, ds)
     }
-    AstTerm.LetExpr(pat, _, vt, body, _) ⇒ {
-      let (sv, b1, d1) = prv_simp_term_deps(env, unfold, vt, b0, f1)
+    AstTerm.LetExpr(pat, ty_opt, vt, body, _) ⇒ {
+      let (sv0, b1, d1) = prv_simp_term_deps(env, unfold, vt, b0, f1)
+      let is_nat_let = match ty_opt { some(AstTerm.Ident("Nat", _)) ⇒ true, _ ⇒ false }
+      let sv = if is_nat_let then {
+        match vt {
+          AstTerm.Binary("-", _, _, _) ⇒ match prv_eval_const_int(sv0, 4) {
+            some(vz) ⇒ if vz < 0 then AstTerm.IntLit("0", sp) else sv0
+            none ⇒ sv0
+          }
+          _ ⇒ sv0
+        }
+      } else sv0
       var subs = Map.empty[String, AstTerm]
       var ok_bind = true
       match pat {
@@ -14386,6 +15197,18 @@ def cic_prelude_nat() → List[CicConstInfo] {
       cic_lam("q", 4, cic_mk_nat_lt(fa, fb), fd),
       cic_apps(CicExpr.Const("Nat.le_or_lt", []), [fb, fa])]))))
 
+  let nfor_ty = cic_forall("a", 1, cic_type0(),
+    cic_arrow(nty, cic_arrow(nty, cic_arrow(fa, cic_arrow(cic_arrow(fa, cic_arrow(nty, fa)), fa)))))
+  let nfor_val = cic_lam("a", 1, cic_type0(),
+    cic_lam("lo", 2, nty, cic_lam("hi", 3, nty,
+      cic_lam("init", 4, fa, cic_lam("step", 5, cic_arrow(fa, cic_arrow(nty, fa)),
+        cic_apps(CicExpr.Const("Nat.rec", [l1]), [
+          cic_lam("_", 6, nty, fa),
+          fd,
+          cic_lam("k", 6, nty, cic_lam("ih", 7, fa, cic_apps(fe, [fg, cic_mk_nat_add(ff, fb)]))),
+          cic_mk_nat_sub(fc, fb)
+        ]))))))
+
   [
     CicConstInfo.Inductive("Nat", [], cic_type0(), 0, 0, ["Nat.zero", "Nat.succ"], true, false),
     CicConstInfo.Constructor("Nat.zero", [], nty, "Nat", 0, 0, 0),
@@ -14401,6 +15224,7 @@ def cic_prelude_nat() → List[CicConstInfo] {
     CicConstInfo.Definition("Nat.beq", [], cic_arrow(nty, cic_arrow(nty, bty)), nbeq_val, CicReducibility.Regular, 1),
     CicConstInfo.Definition("Nat.le", [], cic_arrow(nty, cic_arrow(nty, cic_prop())), nle_val, CicReducibility.Regular, 2),
     CicConstInfo.Definition("Nat.lt", [], cic_arrow(nty, cic_arrow(nty, cic_prop())), nlt_val, CicReducibility.Regular, 3),
+    CicConstInfo.Definition("Nat.for_range", [], nfor_ty, nfor_val, CicReducibility.Regular, 3),
     CicConstInfo.Theorem("Nat.succ_ne_zero", [], succ_nz_ty, succ_nz_val),
     CicConstInfo.Theorem("Nat.succ_inj", [], succ_inj_ty, succ_inj_val),
     CicConstInfo.Theorem("Nat.zero_add", [], zero_add_ty, zero_add_val),
@@ -17899,16 +18723,20 @@ def cic_prelude_int_order_divmod() → List[CicConstInfo] {
             cic_apps(CicExpr.Const("Int.ofNat_add", []), [fa, fd]),
             cic_mk_congr(l1, l1, nty, ity, CicExpr.Const("Int.ofNat", []), cic_mk_nat_add(fa, fd), fb, fe))))), fc]))))
 
-  ; Int.ediv / Int.emod (Euclidean division by `c : Nat`, `c > 0`) + spec theorems!
+  ; Int.ediv / Int.emod (Euclidean division by `c : Nat`, `c > 0`; totalized at `c = 0` -> `0`) + spec theorems!
   let iediv_val = cic_lam("a", 1, ity, cic_lam("c", 2, nty,
     cic_apps(CicExpr.Const("Int.rec", [l1]), [
       cic_lam("_", 3, ity, ity),
       cic_lam("n", 3, nty, cic_mk_int_of_nat(cic_mk_nat_div(fc, fb))),
       cic_lam("n", 3, nty, cic_apps(CicExpr.Const("Bool.rec", [l1]), [
         cic_lam("_", 4, bty, ity),
-        cic_mk_int_neg_succ(cic_mk_nat_div(cic_mk_nat_succ(fc), fb)),
-        ineg(cic_mk_int_of_nat(cic_mk_nat_div(cic_mk_nat_succ(fc), fb))),
-        cic_apps(CicExpr.Const("Nat.beq", []), [cic_mk_nat_mod(cic_mk_nat_succ(fc), fb), nz])])), fa])))
+        cic_apps(CicExpr.Const("Bool.rec", [l1]), [
+          cic_lam("_", 5, bty, ity),
+          cic_mk_int_neg_succ(cic_mk_nat_div(cic_mk_nat_succ(fc), fb)),
+          ineg(cic_mk_int_of_nat(cic_mk_nat_div(cic_mk_nat_succ(fc), fb))),
+          cic_apps(CicExpr.Const("Nat.beq", []), [cic_mk_nat_mod(cic_mk_nat_succ(fc), fb), nz])]),
+        iz,
+        cic_apps(CicExpr.Const("Nat.beq", []), [fb, nz])])), fa])))
 
   let iemod_val = cic_lam("a", 1, ity, cic_lam("c", 2, nty,
     cic_apps(CicExpr.Const("Int.rec", [l1]), [
@@ -17932,6 +18760,18 @@ def cic_prelude_int_order_divmod() → List[CicConstInfo] {
     let r = cic_mk_nat_mod(m, c_e)
     let q_i = cic_apps(CicExpr.Const("Bool.rec", [l1]), [cic_lam("_", 72, bty, ity), cic_mk_int_neg_succ(q), CicExpr.App(CicExpr.Const("Int.neg", []), cic_mk_int_of_nat(q)), bv])
     let r_n = cic_apps(CicExpr.Const("Bool.rec", [l1]), [cic_lam("_", 73, bty, nty), cic_mk_nat_sub(c_e, r), nz, bv])
+    cic_mk_and(
+      cic_mk_eq_int(cic_mk_int_neg_succ(n_e), cic_mk_int_add(cic_mk_int_mul(cic_mk_int_of_nat(c_e), q_i), cic_mk_int_of_nat(r_n))),
+      cic_mk_nat_lt(r_n, c_e))
+  }
+  let iedm_neg_c = fun (n_e : CicExpr, c_e : CicExpr, bc : CicExpr) ⇒ {
+    let m = cic_mk_nat_succ(n_e)
+    let q = cic_mk_nat_div(m, c_e)
+    let r = cic_mk_nat_mod(m, c_e)
+    let beq_r = cic_apps(CicExpr.Const("Nat.beq", []), [r, nz])
+    let q_in = cic_apps(CicExpr.Const("Bool.rec", [l1]), [cic_lam("_", 74, bty, ity), cic_mk_int_neg_succ(q), ineg(cic_mk_int_of_nat(q)), beq_r])
+    let q_i = cic_apps(CicExpr.Const("Bool.rec", [l1]), [cic_lam("_", 75, bty, ity), q_in, iz, bc])
+    let r_n = cic_apps(CicExpr.Const("Bool.rec", [l1]), [cic_lam("_", 76, bty, nty), cic_mk_nat_sub(c_e, r), nz, beq_r])
     cic_mk_and(
       cic_mk_eq_int(cic_mk_int_neg_succ(n_e), cic_mk_int_add(cic_mk_int_mul(cic_mk_int_of_nat(c_e), q_i), cic_mk_int_of_nat(r_n))),
       cic_mk_nat_lt(r_n, c_e))
@@ -17967,12 +18807,27 @@ def cic_prelude_int_order_divmod() → List[CicConstInfo] {
         let q = cic_mk_nat_div(m, fb)
         let r = cic_mk_nat_mod(m, fb)
         let beq_e = cic_apps(CicExpr.Const("Nat.beq", []), [r, nz])
+        let cbeq_e = cic_apps(CicExpr.Const("Nat.beq", []), [fb, nz])
         let hm = cic_apps(CicExpr.Const("Nat.div_mod_spec", []), [m, fb, fc])
         let hrlt = cic_apps(CicExpr.Const("Nat.mod_lt", []), [m, fb, fc])
-        cic_apps(CicExpr.Const("Or.rec", []), [
+        let h_c_bf = cic_apps(CicExpr.Const("Or.rec", []), [
+          cic_mk_and(cic_mk_eq(l1, bty, cbeq_e, bt), cic_mk_eq_nat(fb, nz)),
+          cic_mk_and(cic_mk_eq(l1, bty, cbeq_e, bf), cic_mk_not(cic_mk_eq_nat(fb, nz))),
+          cic_mk_eq(l1, bty, cbeq_e, bf),
+          cic_lam("hct", 5, cic_mk_and(cic_mk_eq(l1, bty, cbeq_e, bt), cic_mk_eq_nat(fb, nz)),
+            cic_apps(CicExpr.Const("False.rec", [l0]), [
+              cic_mk_eq(l1, bty, cbeq_e, bf),
+              cic_apps(CicExpr.Const("Nat.not_lt_zero", []), [
+                nz,
+                cic_mk_subst(l1, nty, cic_lam("z", 6, nty, cic_mk_nat_lt(nz, ff)),
+                  fb, nz, CicExpr.Proj("And", 1, fe), fc)])])),
+          cic_lam("hcf", 5, cic_mk_and(cic_mk_eq(l1, bty, cbeq_e, bf), cic_mk_not(cic_mk_eq_nat(fb, nz))),
+            CicExpr.Proj("And", 0, fe)),
+          cic_apps(CicExpr.Const("Nat.beq_spec", []), [fb, nz])])
+        let inner_or = cic_apps(CicExpr.Const("Or.rec", []), [
           cic_mk_and(cic_mk_eq(l1, bty, beq_e, bt), cic_mk_eq_nat(r, nz)),
           cic_mk_and(cic_mk_eq(l1, bty, beq_e, bf), cic_mk_not(cic_mk_eq_nat(r, nz))),
-          iedm_p(cic_mk_int_neg_succ(fd), fb),
+          iedm_neg_m(fd, fb, beq_e),
           ; r == 0
           cic_lam("ht", 5, cic_mk_and(cic_mk_eq(l1, bty, beq_e, bt), cic_mk_eq_nat(r, nz)),
             cic_mk_subst(l1, bty, cic_lam("bv", 6, bty, iedm_neg_m(fd, fb, ff)),
@@ -18059,7 +18914,9 @@ def cic_prelude_int_order_divmod() → List[CicConstInfo] {
               cic_apps(CicExpr.Const("And.intro", []), [
                 cic_mk_eq_int(cic_mk_int_neg_succ(fd), cic_mk_int_add(cic_mk_int_mul(cic_mk_int_of_nat(fb), cic_mk_int_neg_succ(q)), cic_mk_int_of_nat(cr))),
                 cic_mk_nat_lt(cr, fb), p_eq, cic_apps(CicExpr.Const("Nat.sub_lt_self", []), [fb, r, fc, hr_pos])])) }),
-          cic_apps(CicExpr.Const("Nat.beq_spec", []), [r, nz])]) }), fa]))))
+          cic_apps(CicExpr.Const("Nat.beq_spec", []), [r, nz])])
+        cic_mk_subst(l1, bty, cic_lam("bc", 77, bty, iedm_neg_c(fd, fb, CicExpr.FVar(77))),
+          bf, cbeq_e, cic_mk_symm(l1, bty, cbeq_e, bf, h_c_bf), inner_or) }), fa]))))
 
   let ied_sp_ty = cic_forall("a", 1, ity, cic_forall("c", 2, nty,
     cic_arrow(cic_mk_nat_lt(nz, fb), cic_mk_eq_int(fa, cic_mk_int_add(cic_mk_int_mul(cic_mk_int_of_nat(fb), cic_mk_int_ediv(fa, fb)), cic_mk_int_of_nat(cic_mk_int_emod(fa, fb)))))))
@@ -18070,6 +18927,21 @@ def cic_prelude_int_order_divmod() → List[CicConstInfo] {
     cic_arrow(cic_mk_nat_lt(nz, fb), cic_mk_nat_lt(cic_mk_int_emod(fa, fb), fb))))
   let iem_lt_val = cic_lam("a", 1, ity, cic_lam("c", 2, nty, cic_lam("hc", 3, cic_mk_nat_lt(nz, fb),
     CicExpr.Proj("And", 1, cic_apps(CicExpr.Const("Int.ediv_emod_inv", []), [fa, fb, fc])))))
+
+  let ied_z_ty = cic_forall("a", 1, ity, cic_mk_eq_int(cic_mk_int_ediv(fa, nz), iz))
+  let ied_z_val = cic_lam("a", 1, ity,
+    cic_apps(CicExpr.Const("Int.rec", [l0]), [
+      cic_lam("x", 2, ity, cic_mk_eq_int(cic_mk_int_ediv(fb, nz), iz)),
+      cic_lam("n", 2, nty,
+        cic_mk_congr(l1, l1, nty, ity, CicExpr.Const("Int.ofNat", []),
+          cic_mk_nat_div(fb, nz), nz,
+          cic_apps(CicExpr.Const("Nat.rec", [l0]), [
+            cic_lam("k", 3, nty, cic_mk_eq_nat(cic_mk_nat_div(fc, nz), nz)),
+            cic_mk_refl_nat(nz),
+            cic_lam("k", 3, nty, cic_lam("ih", 4, cic_mk_eq_nat(cic_mk_nat_div(fc, nz), nz), fd)),
+            fb]))),
+      cic_lam("n", 2, nty, cic_mk_refl_int(iz)),
+      fa]))
 
   [
     CicConstInfo.Theorem("Int.le_refl", [], lr_ty, lr_val),
@@ -18085,6 +18957,7 @@ def cic_prelude_int_order_divmod() → List[CicConstInfo] {
     CicConstInfo.Theorem("Int.ofNat_le", [], onle_ty, onle_val),
     CicConstInfo.Definition("Int.ediv", [], cic_arrow(ity, cic_arrow(nty, ity)), iediv_val, CicReducibility.Regular, 5),
     CicConstInfo.Definition("Int.emod", [], cic_arrow(ity, cic_arrow(nty, nty)), iemod_val, CicReducibility.Regular, 5),
+    CicConstInfo.Theorem("Int.ediv_zero", [], ied_z_ty, ied_z_val),
     CicConstInfo.Theorem("Int.ediv_emod_inv", [], iedm_ty, iedm_val),
     CicConstInfo.Theorem("Int.ediv_emod_spec", [], ied_sp_ty, ied_sp_val),
     CicConstInfo.Theorem("Int.emod_lt", [], iem_lt_ty, iem_lt_val)
@@ -20057,6 +20930,7 @@ def cic_infer_term_sort(st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat
         }
         none ⇒ ()
       }
+      if cname == "Nat.for_range" ∧ all_args.length == 4 { return cic_infer_term_sort(st, env, all_args[2], f1) }
       if cname == "Nat.succ" ∨ cname == "succ" { return some(CicValSort.SNat) }
       if (cname == "wrap_W" ∨ cname == "wrap_128" ∨ cname == "wrap_64" ∨ cname == "wrap_32" ∨ cname == "wrap_16" ∨ cname == "wrap_8") ∧ all_args.length == 1 { return some(CicValSort.SNat) }
       if cname == "List.slice" ∧ all_args.length == 3 {
@@ -21438,14 +22312,35 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         return cic_elab_val(mut st, env, es[0], hint, f1)
       }
       st.need_data = true
-      let hflat = cic_flatten_prod_sort(hint, 16)
+      var have_h = match hint { CicValSort.SProd(_, _) ⇒ true, _ ⇒ false }
+      var cur_h = hint
       var items : List[(CicExpr × CicValSort)] = []
       for i in 0 .. es.length {
-        let eh = if i < hflat.length then hflat[i]
-                 else match cic_infer_term_sort(st, env, es[i], 8) { some(s) ⇒ s, none ⇒ CicValSort.SNat }
+        var use_h = false
+        var eh = CicValSort.SNat
+        if have_h {
+          if i + 1 == es.length {
+            use_h = true
+            eh = cur_h
+          } else {
+            match cur_h {
+              CicValSort.SProd(ls, rs) ⇒ {
+                use_h = true
+                eh = ls
+                cur_h = rs
+              }
+              _ ⇒ {
+                have_h = false
+              }
+            }
+          }
+        }
+        if ¬use_h {
+          eh = match cic_infer_term_sort(st, env, es[i], 64) { some(s) ⇒ s, none ⇒ CicValSort.SNat }
+        }
         let (ev0, sv0) = cic_elab_val(mut st, env, es[i], eh, f1)
-        let ev = if i < hflat.length then cic_coerce_sort(mut st, ev0, sv0, eh) else ev0
-        let sv = if i < hflat.length ∧ (eh == CicValSort.SNat ∨ eh == CicValSort.SInt) then eh else sv0
+        let ev = if use_h then cic_coerce_sort(mut st, ev0, sv0, eh) else ev0
+        let sv = if use_h ∧ (eh == CicValSort.SNat ∨ eh == CicValSort.SInt) then eh else sv0
         items = items ++ [(ev, sv)]
       }
       var cur_e = items[items.length - 1].1
@@ -21819,12 +22714,12 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
     AstTerm.IfExpr(c, tb, fb, _) ⇒ {
       match cic_elab_cond_bool(mut st, env, c, f1) {
         some(cb) ⇒ {
-          let br_hint = match cic_infer_term_sort(st, env, tb, 8) {
+          let br_hint = match cic_infer_term_sort(st, env, tb, 64) {
             some(s) ⇒ match hint {
               CicValSort.SNat ⇒ s
               _ ⇒ hint
             }
-            none ⇒ match cic_infer_term_sort(st, env, fb, 8) {
+            none ⇒ match cic_infer_term_sort(st, env, fb, 64) {
               some(s) ⇒ match hint {
                 CicValSort.SNat ⇒ s
                 _ ⇒ hint
@@ -21858,7 +22753,31 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
     AstTerm.LetExpr(pat, ty_opt, val_t, body, _) ⇒ {
       let vh = match ty_opt {
         some(ty) ⇒ cic_classify_ast_ty_env(env, ty, Set.empty[String], "")
-        none ⇒ match cic_infer_term_sort(st, env, val_t, 10) { some(s) ⇒ s, none ⇒ CicValSort.SNat }
+        none ⇒ match cic_infer_term_sort(st, env, val_t, 64) {
+          some(s) ⇒ s
+          none ⇒ match pat {
+            AstPat.Ctor(nm, [], false, _) ⇒ match cic_elab_lookup_key(st, nm) {
+              some(be) ⇒ {
+                if ¬be.is_hyp {
+                  let compat = match val_t {
+                    AstTerm.IntLit(_, _) ⇒ be.sort == CicValSort.SInt ∨ be.sort == CicValSort.SNat ∨ match be.sort { CicValSort.SBV(_) ⇒ true, _ ⇒ false }
+                    AstTerm.Zero(_) ⇒ be.sort == CicValSort.SInt ∨ be.sort == CicValSort.SNat ∨ match be.sort { CicValSort.SBV(_) ⇒ true, _ ⇒ false }
+                    AstTerm.ListLit(es, _) ⇒ es.length == 0 ∧ match cic_list_elem_sort(be.sort) { some(_) ⇒ true, none ⇒ false }
+                    AstTerm.Ident("List.nil", _) ⇒ match cic_list_elem_sort(be.sort) { some(_) ⇒ true, none ⇒ false }
+                    AstTerm.Ident("none", _) ⇒ match be.sort { CicValSort.SOption(_) ⇒ true, _ ⇒ false }
+                    AstTerm.Ident("Option.none", _) ⇒ match be.sort { CicValSort.SOption(_) ⇒ true, _ ⇒ false }
+                    _ ⇒ false
+                  }
+                  if compat then be.sort else CicValSort.SNat
+                } else {
+                  CicValSort.SNat
+                }
+              }
+              none ⇒ CicValSort.SNat
+            }
+            _ ⇒ CicValSort.SNat
+          }
+        }
       }
       let (ev0, sv0) = cic_elab_val(mut st, env, val_t, vh, f1)
       let ev = match ty_opt { some(_) ⇒ cic_coerce_sort(mut st, ev0, sv0, vh), none ⇒ ev0 }
@@ -21889,11 +22808,15 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
           let (root_fid, root_lty) = cic_elab_push_local(mut st, "_pm#tup", sv, dummy_ty)
           lids = Set.insert(lids, root_fid)
           lets = lets ++ [("_pm#tup", root_fid, root_lty, ev)]
-          let flat_s = cic_flatten_prod_sort(sv, 16)
           var cur_e = CicExpr.FVar(root_fid)
+          var cur_s = sv
           for i in 0 .. ps.length {
-            let es = if i < flat_s.length then flat_s[i] else CicValSort.SNat
-            let elem_e = if i + 1 == ps.length then cur_e else CicExpr.Proj("Prod", 0, cur_e)
+            let (es, elem_e, next_e, next_s) =
+              if i + 1 == ps.length then (cur_s, cur_e, cur_e, cur_s)
+              else match cur_s {
+                CicValSort.SProd(ls, rs) ⇒ (ls, CicExpr.Proj("Prod", 0, cur_e), CicExpr.Proj("Prod", 1, cur_e), rs)
+                _ ⇒ (CicValSort.SNat, CicExpr.Proj("Prod", 0, cur_e), CicExpr.Proj("Prod", 1, cur_e), CicValSort.SNat)
+              }
             match prv_pat_binder_name(ps[i]) {
               some(nm) ⇒ {
                 let (efid, elty) = cic_elab_push_local(mut st, nm, es, AstTerm.Ident("Nat", sp0))
@@ -21902,7 +22825,10 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
               }
               none ⇒ ()
             }
-            if i + 1 < ps.length { cur_e = CicExpr.Proj("Prod", 1, cur_e) }
+            if i + 1 < ps.length {
+              cur_e = next_e
+              cur_s = next_s
+            }
           }
         }
         _ ⇒ {
@@ -22323,7 +23249,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
           let bk = match prv_term_key_opt(base, 64) { some(sk) ⇒ sk, none ⇒ "" }
           let sp_m = ast_term_span(t)
           let d_ast = AstTerm.Ident("Nat", sp_m)
-          let init_h = match cic_infer_term_sort(st, env, args[1].expr, 8) { some(s) ⇒ s, none ⇒ hint }
+          let init_h = match cic_infer_term_sort(st, env, args[1].expr, 64) { some(s) ⇒ s, none ⇒ hint }
           let (e_init, s_init) = cic_elab_val(mut st, env, args[1].expr, init_h, f1)
           let acc_s = s_init
           let acc_ty = cic_sort_to_ty(acc_s)
@@ -22709,6 +23635,45 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         let (el, sb) = cic_elab_val(mut st, env, args[1].expr, lh, f1)
         let el_s = match cic_list_elem_sort(sb) { some(e) ⇒ e, none ⇒ CicValSort.SNat }
         return (cic_apps(CicExpr.Const(cname, []), [cic_sort_to_ty(el_s), cic_lift_to_nat(mut st, en, sn), el]), cic_mk_list_sort(el_s))
+      }
+      if cname == "Nat.for_range" ∧ args.length == 4 {
+        let lo_inf = cic_infer_term_sort(st, env, args[0].expr, 8)
+        let hi_inf = cic_infer_term_sort(st, env, args[1].expr, 8)
+        if lo_inf ≠ some(CicValSort.SInt) ∧ hi_inf ≠ some(CicValSort.SInt) {
+          let (e_lo, s_lo) = cic_elab_val(mut st, env, args[0].expr, CicValSort.SNat, f1)
+          let (e_hi, s_hi) = cic_elab_val(mut st, env, args[1].expr, CicValSort.SNat, f1)
+          if s_lo == CicValSort.SNat ∧ s_hi == CicValSort.SNat {
+            match args[3].expr {
+              AstTerm.FunExpr(fps, fbody, _) ⇒ {
+                if fps.length == 2 {
+                  st.need_nat = true
+                  let init_h = match cic_infer_term_sort(st, env, args[2].expr, 64) { some(s) ⇒ s, none ⇒ hint }
+                  let (e_init, s_init) = cic_elab_val(mut st, env, args[2].expr, init_h, f1)
+                  let acc_s = s_init
+                  let acc_ty = cic_sort_to_ty(acc_s)
+                  cic_elab_mark_sort(mut st, acc_s)
+                  let sp_m = ast_term_span(t)
+                  let d_ast = AstTerm.Ident("Nat", sp_m)
+                  let anm = fps[0].1
+                  let pnm = fps[1].1
+                  let a_ast = match fps[0].2 { some(at) ⇒ at, none ⇒ d_ast }
+                  let p_ast = match fps[1].2 { some(at) ⇒ at, none ⇒ d_ast }
+                  let snap = cic_elab_save_scope(st)
+                  let (a_fv, _) = cic_elab_push_local(mut st, anm, acc_s, a_ast)
+                  let (p_fv, _) = cic_elab_push_local(mut st, pnm, CicValSort.SNat, p_ast)
+                  let (eb, sb) = cic_elab_val(mut st, env, fbody, acc_s, f1)
+                  let eb_c = cic_coerce_sort(mut st, eb, sb, acc_s)
+                  var lids = Set.insert(Set.empty[Nat], a_fv)
+                  lids = Set.insert(lids, p_fv)
+                  cic_elab_restore_scope_full(mut st, snap, lids)
+                  let fn_cic = cic_lam(anm, a_fv, acc_ty, cic_lam(pnm, p_fv, cic_nat_ty(), eb_c))
+                  return (cic_apps(CicExpr.Const("Nat.for_range", []), [acc_ty, e_lo, e_hi, e_init, fn_cic]), acc_s)
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+        }
       }
       if cname == "Nat.succ" ∨ cname == "succ" {
         if args.length == 1 {
@@ -23422,7 +24387,31 @@ def cic_elab_prop(mut st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat) 
     AstTerm.LetExpr(pat, ty_opt, val_t, body, _) ⇒ {
       let vh = match ty_opt {
         some(ty) ⇒ cic_classify_ast_ty_env(env, ty, Set.empty[String], "")
-        none ⇒ match cic_infer_term_sort(st, env, val_t, 10) { some(s) ⇒ s, none ⇒ CicValSort.SNat }
+        none ⇒ match cic_infer_term_sort(st, env, val_t, 64) {
+          some(s) ⇒ s
+          none ⇒ match pat {
+            AstPat.Ctor(nm, [], false, _) ⇒ match cic_elab_lookup_key(st, nm) {
+              some(be) ⇒ {
+                if ¬be.is_hyp {
+                  let compat = match val_t {
+                    AstTerm.IntLit(_, _) ⇒ be.sort == CicValSort.SInt ∨ be.sort == CicValSort.SNat ∨ match be.sort { CicValSort.SBV(_) ⇒ true, _ ⇒ false }
+                    AstTerm.Zero(_) ⇒ be.sort == CicValSort.SInt ∨ be.sort == CicValSort.SNat ∨ match be.sort { CicValSort.SBV(_) ⇒ true, _ ⇒ false }
+                    AstTerm.ListLit(es, _) ⇒ es.length == 0 ∧ match cic_list_elem_sort(be.sort) { some(_) ⇒ true, none ⇒ false }
+                    AstTerm.Ident("List.nil", _) ⇒ match cic_list_elem_sort(be.sort) { some(_) ⇒ true, none ⇒ false }
+                    AstTerm.Ident("none", _) ⇒ match be.sort { CicValSort.SOption(_) ⇒ true, _ ⇒ false }
+                    AstTerm.Ident("Option.none", _) ⇒ match be.sort { CicValSort.SOption(_) ⇒ true, _ ⇒ false }
+                    _ ⇒ false
+                  }
+                  if compat then be.sort else CicValSort.SNat
+                } else {
+                  CicValSort.SNat
+                }
+              }
+              none ⇒ CicValSort.SNat
+            }
+            _ ⇒ CicValSort.SNat
+          }
+        }
       }
       let (ev0, sv0) = cic_elab_val(mut st, env, val_t, vh, f1)
       let ev = match ty_opt { some(_) ⇒ cic_coerce_sort(mut st, ev0, sv0, vh), none ⇒ ev0 }
@@ -31584,13 +32573,22 @@ def cic_defs_to_map(decls : List[CicConstInfo]) → Map[String, CicExpr] {
   m
 }
 
-def cic_eval_nat_lit_or_zero(e : CicExpr) → Option[Nat] {
+def cic_eval_nat_lit_rec(e : CicExpr, fuel : Nat) → Option[Nat]
+  decreases fuel
+{
+  if fuel == 0 { return none }
   match e {
     CicExpr.Const("Nat.zero", _) ⇒ some(0)
     CicExpr.Lit(CicLiteral.NatVal(n)) ⇒ some(n)
     CicExpr.App(CicExpr.Const("Nat.ofBin", _), bn) ⇒ cic_binnat_to_nat(bn, 140)
+    CicExpr.App(CicExpr.Const("Nat.succ", _), k) ⇒
+      match cic_eval_nat_lit_rec(k, fuel - 1) { some(n) ⇒ some(n + 1), none ⇒ none }
     _ ⇒ none
   }
+}
+
+def cic_eval_nat_lit_or_zero(e : CicExpr) → Option[Nat] {
+  cic_eval_nat_lit_rec(e, 16)
 }
 
 def cic_peel_nat_succ(e : CicExpr) → Option[CicExpr] {
@@ -31773,8 +32771,21 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
   let f1 = fuel - 1
   let (hd, args) = cic_unpack_app_expr(e, 256)
   match hd {
-    CicExpr.LetE(_, _, val, body) ⇒ {
-      let r = cic_inst_bvar0_bud(body, val, 0, 512, mut bud)
+    CicExpr.LetE(lnm, _, val, body) ⇒ {
+      if lnm == "_pm#tup" ∧ unf ≠ Set.empty[String] {
+        let (vh, _) = cic_unpack_app_expr(val, 8)
+        if vh ≠ CicExpr.Const("Prod.mk", []) {
+          return e
+        }
+      }
+      let val_sub = if unf == Set.empty[String] ∧ lnm == "_pm#tup" then
+        cic_norm_loop_state(env, dmap, unf, val, f1, mut bud)
+      else match val {
+        CicExpr.Proj(_, _, _) ⇒ if unf == Set.empty[String] then cic_norm_whnf_bud(env, dmap, unf, val, f1, mut bud) else val
+        _ ⇒ val
+      }
+      if bud == 0 { return e }
+      let r = cic_inst_bvar0_bud(body, val_sub, 0, 512, mut bud)
       if bud == 0 { return e }
       return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args), f1, mut bud)
     }
@@ -31821,6 +32832,79 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
     }
     CicExpr.Const(nm, lvls) ⇒ {
       let allow_delta = unf == Set.empty[String] ∨ (nm ∈ unf)
+      if allow_delta ∧ nm == "Nat.for_range" ∧ args.length ≥ 5 {
+        let lo_w = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
+        let hi_w = cic_norm_whnf_bud(env, dmap, unf, args[2], f1, mut bud)
+        let tail = args.slice(5, args.length)
+        match (cic_eval_nat_lit_or_zero(lo_w), cic_eval_nat_lit_or_zero(hi_w)) {
+          (some(lo_n), some(hi_n)) ⇒ {
+            if lo_n ≥ hi_n {
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[3], tail), f1, mut bud)
+            }
+            let cnt = hi_n - lo_n
+            if cnt ≤ 1024 {
+              var acc = cic_norm_loop_state(env, dmap, unf, args[3], f1, mut bud)
+              for k in 0 .. cnt {
+                if bud == 0 { return e }
+                acc = cic_norm_loop_state(env, dmap, unf, cic_apps(args[4], [acc, cic_mk_nat_const(lo_n + k)]), f1, mut bud)
+              }
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(acc, tail), f1, mut bud)
+            }
+          }
+          _ ⇒ {
+            if cic_eval_nat_lit_or_zero(lo_w) == some(0) {
+              let pred_hi : Option[CicExpr] = match cic_peel_nat_succ(hi_w) {
+                some(k) ⇒ some(k)
+                none ⇒ {
+                  let (hh, ha) = cic_unpack_app_expr(hi_w, 8)
+                  if hh == CicExpr.Const("Nat.add", []) ∧ ha.length == 2 {
+                    let h1 = cic_norm_whnf_bud(env, dmap, unf, ha[1], f1, mut bud)
+                    if cic_eval_nat_lit_or_zero(h1) == some(1) then some(ha[0]) else none
+                  } else none
+                }
+              }
+              match pred_hi {
+                some(k) ⇒ {
+                  let prev = cic_apps(CicExpr.Const("Nat.for_range", []), [args[0], args[1], k, args[3], args[4]])
+                  return cic_norm_whnf_bud(env, dmap, unf, cic_apps(args[4], [prev, k] ++ tail), f1, mut bud)
+                }
+                none ⇒ ()
+              }
+            }
+          }
+        }
+      }
+      if allow_delta ∧ nm == "List.foldl" ∧ args.length ≥ 5 {
+        let tail = args.slice(5, args.length)
+        var cur_xs = cic_norm_whnf_bud(env, dmap, unf, args[4], f1, mut bud)
+        var acc = cic_norm_loop_state(env, dmap, unf, args[3], f1, mut bud)
+        var steps_l : Nat = 0
+        var done_l = false
+        for _ in 0 .. 1024 {
+          if ¬done_l {
+            if bud == 0 { return e }
+            let (xh, xa) = cic_unpack_app_expr(cur_xs, 8)
+            match xh {
+              CicExpr.Const("List.nil", _) ⇒ {
+                return cic_norm_whnf_bud(env, dmap, unf, cic_apps(acc, tail), f1, mut bud)
+              }
+              CicExpr.Const("List.cons", _) ⇒ {
+                if xa.length == 3 {
+                  acc = cic_norm_loop_state(env, dmap, unf, cic_apps(args[2], [acc, xa[1]]), f1, mut bud)
+                  cur_xs = cic_norm_whnf_bud(env, dmap, unf, xa[2], f1, mut bud)
+                  steps_l = steps_l + 1
+                } else {
+                  done_l = true
+                }
+              }
+              _ ⇒ { done_l = true }
+            }
+          }
+        }
+        if steps_l > 0 {
+          return cic_apps(CicExpr.Const("List.foldl", []), [args[0], args[1], args[2], acc, cur_xs] ++ tail)
+        }
+      }
       if allow_delta {
         match Map.lookup(dmap, nm) {
           some(val) ⇒ {
@@ -31900,7 +32984,7 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
           some(y) ⇒ {
             let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
             match cic_eval_nat_lit_or_zero(a0) {
-              some(x) ⇒ if x + y ≤ 1000000 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(x + y), args.slice(2, args.length)), f1, mut bud) }
+              some(x) ⇒ if x ≤ 18446744073709551616 ∧ y ≤ 18446744073709551616 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(x + y), args.slice(2, args.length)), f1, mut bud) }
               none ⇒ ()
             }
           }
@@ -31928,8 +33012,40 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
         let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
         let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
         match (cic_eval_nat_lit_or_zero(a0), cic_eval_nat_lit_or_zero(a1)) {
-          (some(x), some(y)) ⇒ if x * y ≤ 1000000 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(x * y), args.slice(2, args.length)), f1, mut bud) }
+          (some(x), some(y)) ⇒ if x ≤ 18446744073709551616 ∧ y ≤ 18446744073709551616 { return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(x * y), args.slice(2, args.length)), f1, mut bud) }
           _ ⇒ ()
+        }
+      }
+      if nm == "Nat.div" ∧ args.length ≥ 2 ∧ ¬cic_expr_has_any_fv(args[0], 160) ∧ ¬cic_expr_has_any_fv(args[1], 160) {
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
+        match cic_eval_nat_lit_or_zero(a1) {
+          some(y) ⇒ {
+            let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+            match cic_eval_nat_lit_or_zero(a0) {
+              some(x) ⇒ {
+                let q : Nat = if y == 0 then 0 else x / y
+                return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(q), args.slice(2, args.length)), f1, mut bud)
+              }
+              none ⇒ ()
+            }
+          }
+          none ⇒ ()
+        }
+      }
+      if nm == "Nat.mod" ∧ args.length ≥ 2 ∧ ¬cic_expr_has_any_fv(args[0], 160) ∧ ¬cic_expr_has_any_fv(args[1], 160) {
+        let a1 = cic_norm_whnf_bud(env, dmap, unf, args[1], f1, mut bud)
+        match cic_eval_nat_lit_or_zero(a1) {
+          some(y) ⇒ {
+            let a0 = cic_norm_whnf_bud(env, dmap, unf, args[0], f1, mut bud)
+            match cic_eval_nat_lit_or_zero(a0) {
+              some(x) ⇒ {
+                let r : Nat = if y == 0 then x else x mod y
+                return cic_norm_whnf_bud(env, dmap, unf, cic_apps(cic_mk_nat_const(r), args.slice(2, args.length)), f1, mut bud)
+              }
+              none ⇒ ()
+            }
+          }
+          none ⇒ ()
         }
       }
       if nm == "Int.toNat" ∧ args.length ≥ 1 {
@@ -32223,6 +33339,38 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
     _ ⇒ e
   }
 }
+def cic_norm_loop_state(
+  env     : PrvEnv,
+  dmap    : Map[String, CicExpr],
+  unf     : Set[String],
+  e       : CicExpr,
+  fuel    : Nat,
+  mut bud : Nat
+) → CicExpr
+  decreases fuel
+{
+  if fuel == 0 ∨ bud == 0 { return e }
+  let f1 = fuel - 1
+  let w = cic_norm_whnf_bud(env, dmap, unf, e, f1, mut bud)
+  if bud == 0 { return w }
+  let (hd, args) = cic_unpack_app_expr(w, 16)
+  match hd {
+    CicExpr.Const("Prod.mk", _) ⇒
+      if args.length == 4 {
+        let a1 = cic_norm_loop_state(env, dmap, unf, args[2], f1, mut bud)
+        let a2 = cic_norm_loop_state(env, dmap, unf, args[3], f1, mut bud)
+        return cic_apps(CicExpr.Const("Prod.mk", []), [args[0], args[1], a1, a2])
+      }
+    CicExpr.Const("Option.some", _) ⇒
+      if args.length == 2 {
+        let v1 = cic_norm_loop_state(env, dmap, unf, args[1], f1, mut bud)
+        return cic_apps(CicExpr.Const("Option.some", []), [args[0], v1])
+      }
+    _ ⇒ ()
+  }
+  w
+}
+
 def cic_norm_whnf(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[String], e : CicExpr, fuel : Nat) → CicExpr {
   var bud : Nat = 524288
   let r = cic_norm_whnf_bud(env, dmap, unf, e, fuel, mut bud)
@@ -32387,9 +33535,9 @@ def cic_defeq_lazy(
       cic_defeq_lazy(env, dmap, no_delta, wa, cic_apps(vb, ab), f1, mut bud)
     (none, none) ⇒ {
       let empty = Set.empty[String]
-      let wa2 = cic_norm_whnf_bud(env, dmap, empty, wa, 128, mut bud)
+      let wa2 = cic_norm_whnf_bud(env, dmap, empty, wa, 256, mut bud)
       if bud == 0 { return false }
-      let wb2 = cic_norm_whnf_bud(env, dmap, empty, wb, 128, mut bud)
+      let wb2 = cic_norm_whnf_bud(env, dmap, empty, wb, 256, mut bud)
       if bud == 0 { return false }
       if wa2 ≠ wa ∨ wb2 ≠ wb then cic_defeq_lazy(env, dmap, no_delta, wa2, wb2, f1, mut bud) else false
     }
@@ -37241,7 +38389,7 @@ def prv_pcache_register_decls(mut pc : PrvPreludeCache, xs : List[CicConstInfo])
     pc.decl_map = Map.insert(pc.decl_map, nm, d)
     match d {
       CicConstInfo.Definition(_, _, _, dv, _, _) ⇒ {
-        if nm == "List.map" ∨ nm == "List.foldl" ∨ nm == "List.all" ∨ nm == "List.any" ∨
+        if nm == "Nat.for_range" ∨ nm == "List.map" ∨ nm == "List.foldl" ∨ nm == "List.all" ∨ nm == "List.any" ∨
            (io_has_prefix(nm, "lemmy.enum.") ∧ prv_str_index_of(nm, ".rec_aux_") ≥ 0) ∨
            (io_has_prefix(nm, "lemmy.rec.") ∧ prv_str_ends_with(nm, ".mk")) {
           pc.def_map = Map.insert(pc.def_map, nm, dv)
@@ -37935,6 +39083,7 @@ def prv_build_real_cic_proof_cached(
     }
     for dn in dord {
       let cd = prv_pcache_get_def(env, dn, mut pcache)
+      if cd.need_nat { let _ = prv_pcache_nat(mut pcache) }
       if cd.need_list { let _ = prv_pcache_list(mut pcache) }
       for en in cd.used_enums {
         let _ = prv_pcache_get_type(env, "E:" ++ en, mut pcache)
@@ -37944,6 +39093,7 @@ def prv_build_real_cic_proof_cached(
       }
     }
   }
+  if eo.state.need_nat { let _ = prv_pcache_nat(mut pcache) }
   if eo.state.need_list { let _ = prv_pcache_list(mut pcache) }
   for en in eo.state.used_enums {
     let _ = prv_pcache_get_type(env, "E:" ++ en, mut pcache)
@@ -38807,6 +39957,35 @@ def prv_collect_term_names(t : AstTerm, acc : Set[String], fuel : Nat) → Set[S
       for x in es { cur = prv_collect_term_names(x, cur, f1) }
       cur
     }
+    AstTerm.LetExpr(_, _, vt, body, _) ⇒
+      prv_collect_term_names(body, prv_collect_term_names(vt, acc, f1), f1)
+    AstTerm.FunExpr(_, body, _) ⇒ prv_collect_term_names(body, acc, f1)
+    AstTerm.Record(rn, fs, _) ⇒ {
+      var cur = Set.insert(acc, rn)
+      for f in fs { cur = prv_collect_term_names(f.2, cur, f1) }
+      cur
+    }
+    AstTerm.RecordUpdate(b, fs, _) ⇒ {
+      var cur = prv_collect_term_names(b, acc, f1)
+      for f in fs { cur = prv_collect_term_names(f.2, cur, f1) }
+      cur
+    }
+    AstTerm.MatchExpr(sc, arms, _) ⇒ {
+      var cur = prv_collect_term_names(sc, acc, f1)
+      for arm in arms {
+        match arm.body_term {
+          some(bt) ⇒ { cur = prv_collect_term_names(bt, cur, f1) }
+          none ⇒ match arm.body_stmts {
+            some(ss) ⇒ match prv_extract_def_expr(ss) {
+              some(bt) ⇒ { cur = prv_collect_term_names(bt, cur, f1) }
+              none ⇒ ()
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      cur
+    }
     AstTerm.Quant(_, _, body, _) ⇒ prv_collect_term_names(body, acc, f1)
     AstTerm.PureRes(p, _) ⇒ prv_collect_term_names(p, acc, f1)
     _ ⇒ acc
@@ -38846,14 +40025,14 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
   for d in chk.decls {
     match d {
       AstDecl.DefDecl(is_op, path, _, params, ret_ty, _, _, _, _, body, _) ⇒ {
-        if path ∈ wanted {
-          match prv_extract_def_expr(body) {
+        if path ∈ wanted ∧ params.all(fun (p : AstParam) ⇒ p.mode == AstParamMode.Plain) {
+          match prv_extract_def_expr_ty(body, some(ret_ty)) {
             some(be) ⇒ {
               let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
               defs = Map.insert(defs, path, PrvDefInfo {
                 name := path, params := ps, ret_ty := ret_ty, body := be, is_opaque := is_op
               })
-              extra_wanted = prv_collect_term_names(be, extra_wanted, 12)
+              extra_wanted = prv_collect_term_names(be, extra_wanted, 64)
             }
             none ⇒ { }
           }
@@ -38927,8 +40106,8 @@ def prv_build_env_selective(chk : CheckedProgram) → PrvEnv {
     for d in chk.decls {
       match d {
         AstDecl.DefDecl(is_op, path, _, params, ret_ty, _, _, _, _, body, _) ⇒ {
-          if (path ∈ extra_wanted) ∧ (¬(path ∈ wanted)) {
-            match prv_extract_def_expr(body) {
+          if (path ∈ extra_wanted) ∧ (¬(path ∈ wanted)) ∧ params.all(fun (p : AstParam) ⇒ p.mode == AstParamMode.Plain) {
+            match prv_extract_def_expr_ty(body, some(ret_ty)) {
               some(be) ⇒ {
                 let ps = params.map(fun (p : AstParam) ⇒ (p.name, p.ty))
                 defs = Map.insert(defs, path, PrvDefInfo {
