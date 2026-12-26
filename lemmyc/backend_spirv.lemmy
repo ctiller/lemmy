@@ -2557,7 +2557,12 @@ def spv_emit_scalar_int_bin(mut st : SpvState, mut fc : SpvFnCtx, op : IntBinOp,
         spv_emit_res(mut st, mut fc, spv_op_logical_ne(), bool_ty, [a_id, b_id])
       IntBinOp.Mul | IntBinOp.MulNuw | IntBinOp.MulNsw ⇒
         spv_emit_res(mut st, mut fc, spv_op_logical_and(), bool_ty, [a_id, b_id])
-      IntBinOp.UMax ⇒ spv_emit_res(mut st, mut fc, spv_op_logical_or(), bool_ty, [a_id, b_id])
+      IntBinOp.UMax | IntBinOp.UAddSat | IntBinOp.SAddSat ⇒
+        spv_emit_res(mut st, mut fc, spv_op_logical_or(), bool_ty, [a_id, b_id])
+      IntBinOp.USubSat | IntBinOp.SSubSat ⇒ {
+        let nb = spv_emit_res(mut st, mut fc, spv_op_logical_not(), bool_ty, [b_id])
+        spv_emit_res(mut st, mut fc, spv_op_logical_and(), bool_ty, [a_id, nb])
+      }
       IntBinOp.UMin ⇒ spv_emit_res(mut st, mut fc, spv_op_logical_and(), bool_ty, [a_id, b_id])
       _ ⇒ a_id
     }
@@ -2592,16 +2597,58 @@ def spv_emit_scalar_int_bin(mut st : SpvState, mut fc : SpvFnCtx, op : IntBinOp,
       spv_emit_res(mut st, mut fc, spv_op_select(), res_ty, [under, zero_c, diff])
     }
     IntBinOp.SAddSat ⇒ {
-      let sa = if is_small then spv_sext_small_to_i32(mut st, mut fc, rty, a_id) else spv_emit_res(mut st, mut fc, spv_op_bitcast(), s_ty, [a_id])
-      let sb = if is_small then spv_sext_small_to_i32(mut st, mut fc, rty, b_id) else spv_emit_res(mut st, mut fc, spv_op_bitcast(), s_ty, [b_id])
-      let sum_s = spv_emit_res(mut st, mut fc, spv_op_iadd(), s_ty, [sa, sb])
-      spv_emit_res(mut st, mut fc, spv_op_bitcast(), res_ty, [sum_s])
+      if is_small {
+        let sa = spv_sext_small_to_i32(mut st, mut fc, rty, a_id)
+        let sb = spv_sext_small_to_i32(mut st, mut fc, rty, b_id)
+        let sum_s = spv_emit_res(mut st, mut fc, spv_op_iadd(), s_ty, [sa, sb])
+        let half = ir_pow2(bw - 1)
+        let lo_c = spv_intern_const(mut st, SpvConstKey.I32(4294967296 - half))
+        let hi_c = spv_intern_const(mut st, SpvConstKey.I32(half - 1))
+        let cl_lo = spv_emit_glsl(mut st, mut fc, s_ty, spv_glsl_smax(), [sum_s, lo_c])
+        let cl = spv_emit_glsl(mut st, mut fc, s_ty, spv_glsl_smin(), [cl_lo, hi_c])
+        spv_emit_res(mut st, mut fc, spv_op_bitcast(), res_ty, [cl])
+      } else {
+        let sum = spv_emit_res(mut st, mut fc, spv_op_iadd(), res_ty, [a_id, b_id])
+        let sh_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(63)) else spv_intern_const_u32(mut st, 31)
+        let zero_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(0)) else spv_intern_const_u32(mut st, 0)
+        let smax_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(9223372036854775807)) else spv_intern_const_u32(mut st, 2147483647)
+        let sign_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(9223372036854775808)) else spv_intern_const_u32(mut st, 2147483648)
+        let a_sign = spv_emit_res(mut st, mut fc, spv_op_shr_logical(), res_ty, [a_id, sh_c])
+        let sat = spv_emit_res(mut st, mut fc, spv_op_iadd(), res_ty, [smax_c, a_sign])
+        let xa = spv_emit_res(mut st, mut fc, spv_op_bitwise_xor(), res_ty, [sum, a_id])
+        let xb = spv_emit_res(mut st, mut fc, spv_op_bitwise_xor(), res_ty, [sum, b_id])
+        let xab = spv_emit_res(mut st, mut fc, spv_op_bitwise_and(), res_ty, [xa, xb])
+        let ovf_bits = spv_emit_res(mut st, mut fc, spv_op_bitwise_and(), res_ty, [xab, sign_c])
+        let ovf = spv_emit_res(mut st, mut fc, spv_op_ine(), bool_ty, [ovf_bits, zero_c])
+        spv_emit_res(mut st, mut fc, spv_op_select(), res_ty, [ovf, sat, sum])
+      }
     }
     IntBinOp.SSubSat ⇒ {
-      let sa = if is_small then spv_sext_small_to_i32(mut st, mut fc, rty, a_id) else spv_emit_res(mut st, mut fc, spv_op_bitcast(), s_ty, [a_id])
-      let sb = if is_small then spv_sext_small_to_i32(mut st, mut fc, rty, b_id) else spv_emit_res(mut st, mut fc, spv_op_bitcast(), s_ty, [b_id])
-      let diff_s = spv_emit_res(mut st, mut fc, spv_op_isub(), s_ty, [sa, sb])
-      spv_emit_res(mut st, mut fc, spv_op_bitcast(), res_ty, [diff_s])
+      if is_small {
+        let sa = spv_sext_small_to_i32(mut st, mut fc, rty, a_id)
+        let sb = spv_sext_small_to_i32(mut st, mut fc, rty, b_id)
+        let diff_s = spv_emit_res(mut st, mut fc, spv_op_isub(), s_ty, [sa, sb])
+        let half = ir_pow2(bw - 1)
+        let lo_c = spv_intern_const(mut st, SpvConstKey.I32(4294967296 - half))
+        let hi_c = spv_intern_const(mut st, SpvConstKey.I32(half - 1))
+        let cl_lo = spv_emit_glsl(mut st, mut fc, s_ty, spv_glsl_smax(), [diff_s, lo_c])
+        let cl = spv_emit_glsl(mut st, mut fc, s_ty, spv_glsl_smin(), [cl_lo, hi_c])
+        spv_emit_res(mut st, mut fc, spv_op_bitcast(), res_ty, [cl])
+      } else {
+        let diff = spv_emit_res(mut st, mut fc, spv_op_isub(), res_ty, [a_id, b_id])
+        let sh_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(63)) else spv_intern_const_u32(mut st, 31)
+        let zero_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(0)) else spv_intern_const_u32(mut st, 0)
+        let smax_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(9223372036854775807)) else spv_intern_const_u32(mut st, 2147483647)
+        let sign_c = if bw == 64 then spv_intern_const(mut st, SpvConstKey.U64(9223372036854775808)) else spv_intern_const_u32(mut st, 2147483648)
+        let a_sign = spv_emit_res(mut st, mut fc, spv_op_shr_logical(), res_ty, [a_id, sh_c])
+        let sat = spv_emit_res(mut st, mut fc, spv_op_iadd(), res_ty, [smax_c, a_sign])
+        let xab = spv_emit_res(mut st, mut fc, spv_op_bitwise_xor(), res_ty, [a_id, b_id])
+        let xad = spv_emit_res(mut st, mut fc, spv_op_bitwise_xor(), res_ty, [a_id, diff])
+        let xand = spv_emit_res(mut st, mut fc, spv_op_bitwise_and(), res_ty, [xab, xad])
+        let ovf_bits = spv_emit_res(mut st, mut fc, spv_op_bitwise_and(), res_ty, [xand, sign_c])
+        let ovf = spv_emit_res(mut st, mut fc, spv_op_ine(), bool_ty, [ovf_bits, zero_c])
+        spv_emit_res(mut st, mut fc, spv_op_select(), res_ty, [ovf, sat, diff])
+      }
     }
     IntBinOp.UDiv | IntBinOp.UDivExact ⇒
       spv_emit_res(mut st, mut fc, spv_op_udiv(), res_ty, [a_id, b_id])

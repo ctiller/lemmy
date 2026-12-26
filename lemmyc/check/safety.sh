@@ -1001,6 +1001,236 @@ entry:
 }
 EOF
 
+expect_reject "bitcast i64 to fnptr" "neg98_bitcast_i64_fnptr.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %x = const i64 4660
+  %fp = bitcast i64 %x to fnptr () → (i32)
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "bitcast fnptr operand under i64 annotation" "neg99_bitcast_fnptr_op.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(1)
+}
+fn @f() → ret(%r : i64) / {} {
+entry:
+  %fp = const fnptr () → (i32) @good
+  %r = bitcast i64 %fp to i64
+  ret(%r)
+}
+EOF
+
+expect_reject "inttoptr i64 to fnptr" "neg100_inttoptr_fnptr.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %x = const i64 4660
+  %fp = inttoptr i64 %x to fnptr () → (i32)
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "ptrtoint fnptr to i64" "neg101_ptrtoint_fnptr.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(1)
+}
+fn @f() → ret(%r : i64) / {} {
+entry:
+  %fp = const fnptr () → (i32) @good
+  %r = ptrtoint ptr %fp to i64
+  ret(%r)
+}
+EOF
+
+expect_reject "extractvalue punning i64 struct as fnptr" "neg102_extractvalue_fnptr_pun.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %s = const {i64} {4660}
+  %fp = extractvalue {fnptr () → (i32)} %s, 0
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "insertvalue i64 into fnptr field" "neg103_insertvalue_i64_fnptr.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(1)
+}
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %s0 = const {fnptr () → (i32)} {@good}
+  %x = const i64 4660
+  %s1 = insertvalue {fnptr () → (i32)} %s0, %x, 0
+  %fp = extractvalue {fnptr () → (i32)} %s1, 0
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "const struct with integer literal in fnptr field" "neg104_const_agg_fnptr_int.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %s = const {i32, fnptr () → (i32)} {1, 4660}
+  %fp = extractvalue {i32, fnptr () → (i32)} %s, 1
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "const struct zero with fnptr field" "neg105_const_agg_fnptr_zero.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %s = const {fnptr () → (i32)} zero
+  %fp = extractvalue {fnptr () → (i32)} %s, 0
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "extractvalue i64 returned as fnptr" "neg106_extractvalue_i64_ret_fnptr.lemmy" <<'EOF'
+fn @f() → ret(%r : i32) / {} {
+entry:
+  %s = const {i32, i64} {1, 4660}
+  %fp = extractvalue {i32, i64} %s, 1
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+
+expect_reject "commit outside place fn drops linear resource" "neg107_commit_outside_place.lemmy" <<'EOF'
+fn @f(%p : ptr) lin (%r : %p ↦ i32 0) → ret() / {} {
+entry:
+  commit (0, auto) give %r
+  ret()
+}
+EOF
+
+expect_reject "commit give drops resource when take is emp" "neg108_commit_give_drop.lemmy" <<'EOF'
+place P (%p : ptr) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+  demand fn @P.op(%p : ptr)
+    lin borrow (%pl : P %p)
+    → ret()
+    commits (fun (n : Nat) ⇒ (n, true))
+    give emp
+    take emp
+}
+impl place P (%p : ptr) {
+  layout { state : i32 }
+  repr := emp
+}
+fn @P.op(%p : ptr)
+  ghost (n : Nat)
+  lin (%pl : P %p, %r : %p ↦ i32 0)
+  → ret() / {}
+{
+entry:
+  open %pl as %rep {
+    commit (n, auto) give %r
+  } close %rep
+  ret()
+}
+EOF
+
+expect_reject "commit take when give is emp" "neg109_commit_take_forge.lemmy" <<'EOF'
+place P (%p : ptr) (R : Res) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+  demand fn @P.op(%p : ptr)
+    lin borrow (%pl : P %p R)
+    → ret()
+    commits (fun (n : Nat) ⇒ (n, true))
+    give emp
+    take emp
+}
+impl place P (%p : ptr) (R : Res) {
+  layout { state : i32 }
+  repr := emp
+}
+fn @P.op(%p : ptr)
+  ghost (R : Res, n : Nat)
+  lin borrow (%pl : P %p R)
+  → ret() / {}
+{
+entry:
+  open %pl as %rep {
+    commit (n, auto) take %fake
+  } close %rep
+  ret()
+}
+EOF
+
+cat > "$TMPDIR/neg111_place_call_missing_give.lemmy" <<'EOF'
+place P (%p : ptr) (R : Res) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+  demand fn @P.rel(%p : ptr)
+    lin borrow (%pl : P %p R)
+    → ret()
+    commits (fun (n : Nat) ⇒ (n, true))
+    give R
+    take emp
+}
+impl place P (%p : ptr) (R : Res) {
+  layout { state : i32 }
+  repr := emp
+}
+fn @P.rel(%p : ptr) ghost (R : Res, n : Nat) lin borrow (%pl : P %p R) → ret() / {} {
+entry:
+  open %pl as %rep {
+    commit (n, auto)
+  } close %rep
+  ret()
+}
+fn @caller(%p : ptr) ghost (R : Res) lin borrow (%pl : P %p R) → ret() / {} {
+entry:
+  call @P.rel(%p) ghost (R, 0) lin borrow (%pl)
+  ret()
+}
+EOF
+set +e
+pg_msg="$("$LEMMYC" --check-demands "$TMPDIR/neg111_place_call_missing_give.lemmy" 2>&1)"
+pg_rc=$?
+set -e
+[ "$pg_rc" -eq 6 ] || [ "$pg_rc" -eq 7 ] || [ "$pg_rc" -eq 8 ] || fail "place call missing give expected rc 6/7/8, got rc=$pg_rc: $pg_msg"
+printf '%s\n' "$pg_msg" | grep -q "E_PLACE_GIVE_REQUIRED" || fail "place call missing give wrong error: $pg_msg"
+PASS_NEG=$((PASS_NEG + 1))
+
+expect_reject "commit take leaks non-Affine give resource" "neg110_commit_take_leak.lemmy" <<'EOF'
+place P (%p : ptr) (R : Res) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+  demand fn @P.op(%p : ptr)
+    lin borrow (%pl : P %p R)
+    → ret()
+    commits (fun (n : Nat) ⇒ (n, true))
+    give R
+    take emp
+}
+impl place P (%p : ptr) (R : Res) {
+  layout { state : i32 }
+  repr := emp
+}
+fn @P.op(%p : ptr)
+  ghost (R : Res, n : Nat)
+  lin borrow (%pl : P %p R)
+  → ret() / {}
+{
+entry:
+  open %pl as %rep {
+    commit (n, auto) take %g
+  } close %rep
+  ret()
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -1292,6 +1522,51 @@ entry:
   ret(%r)
 }
 EOF
+
+cat > "$TMPDIR/pos10_extractvalue_valid.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+fn @get_first() → ret(%r : i32) / {} {
+entry:
+  %s = const {i32, i8} {42, 7}
+  %r = extractvalue {i32, i8} %s, 0
+  ret(%r)
+}
+fn @get_fp() → ret(%r : i32) / {} {
+entry:
+  %s = const {i32, fnptr () → (i32)} {1, @good}
+  %fp = extractvalue {i32, fnptr () → (i32)} %s, 1
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+EOF
+ev_msg="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/pos10_extractvalue_valid.lemmy" 2>&1)" \
+  || fail "valid extractvalue rejected by checker: $ev_msg"
+PASS_POS=$((PASS_POS + 1))
+
+cat > "$TMPDIR/pos11_spirv_sat.lemmy" <<'EOF'
+export "main" fn @main(%a : i32, %b : i32) → ret(%r : i32) / {} {
+entry:
+  %a8 = trunc i32 %a to i8
+  %b8 = trunc i32 %b to i8
+  %s8 = sadd.sat i8 %a8, %b8
+  %r8 = ssub.sat i8 %s8, %b8
+  %r32 = zext i8 %r8 to i32
+  %s = sadd.sat i32 %a, %b
+  %t = ssub.sat i32 %s, %b
+  %r = add i32 %t, %r32
+  ret(%r)
+}
+EOF
+spv_msg="$("$LEMMYC" --target=spirv --trust=mebro "$TMPDIR/pos11_spirv_sat.lemmy" -o "$TMPDIR/pos11_spirv_sat.spv" 2>&1)" \
+  || fail "SPIR-V sadd.sat/ssub.sat failed: $spv_msg"
+[ -s "$TMPDIR/pos11_spirv_sat.spv" ] || fail "SPIR-V sadd.sat/ssub.sat missing output"
+if command -v spirv-val >/dev/null 2>&1; then
+  spirv-val "$TMPDIR/pos11_spirv_sat.spv" || fail "spirv-val rejected SPIR-V sadd.sat/ssub.sat"
+fi
+PASS_POS=$((PASS_POS + 1))
 
 # --emit-core must reject unproved lower_core under --trust=verified (rc=10), and succeed under --trust=mebro
 for ec_flags in "--emit-core --trust=verified" "--emit-core --opt=O2 --trust=verified"; do
