@@ -1855,6 +1855,1280 @@ def low_lower_fn_decl(
   }
 }
 
+; ============================================================================
+; 7b. Pure, CIC-Liftable Core-SSA Lowering Fast Path (Formally Verified Core)
+; ============================================================================
+; Acyclic projection `LowPure*` of pure CPU Core-SSA modules and a 100% pure,
+; structurally recursive lowerer `low_lower_pure_ssa_mod` emitting `IrModule`
+; directly. Wired as the live fast path at the top of `low_program_to_core_opts`
+; (falling back to the general path on `none`).
+
+enum LowPureScalar {
+  I1
+  I8
+  I16
+  I32
+  I64
+  I128
+  IPtr
+  Ptr
+}
+
+type LowPureField {
+  ty             : LowPureScalar
+  align_override : Nat
+}
+
+enum LowPureTy {
+  Scalar(s : LowPureScalar)
+  Array(len : Nat, elem : LowPureScalar)
+  Struct(fields : List[LowPureField])
+  PackedStruct(fields : List[LowPureScalar])
+}
+
+enum LowPureOpnd {
+  Local(name : String)
+  NatLit(val : Nat)
+  NegLit(mag : Nat)
+  BoolLit(val : Bool)
+  NullLit
+  ZeroLit
+}
+
+type LowPureParam {
+  name : String
+  ty   : LowPureScalar
+}
+
+type LowPureEdge {
+  label : String
+  args  : List[LowPureOpnd]
+}
+
+type LowPureSwitchCase {
+  neg  : Bool
+  mag  : Nat
+  edge : LowPureEdge
+}
+
+enum LowPureInstr {
+  IntBin(dst : String, mn : String, ty : LowPureScalar, a : LowPureOpnd, b : LowPureOpnd)
+  IntUn(dst : String, mn : String, ty : LowPureScalar, a : LowPureOpnd)
+  ICmp(dst : String, pred : String, ty : LowPureScalar, a : LowPureOpnd, b : LowPureOpnd)
+  Conv(dst : String, mn : String, src_ty : LowPureScalar, a : LowPureOpnd, dst_ty : LowPureScalar)
+  Select(dst : String, cond_ty : LowPureScalar, c : LowPureOpnd, val_ty : LowPureScalar, a : LowPureOpnd, b : LowPureOpnd)
+  Const(dst : String, ty : LowPureScalar, val : LowPureOpnd)
+  Alloca(dst : String, ty : LowPureTy, align : Nat)
+  Load(dst : String, ty : LowPureScalar, ptr_op : LowPureOpnd, align : Nat)
+  Store(ty : LowPureScalar, val_op : LowPureOpnd, ptr_op : LowPureOpnd, align : Nat)
+  PtrAdd(dst : String, base : LowPureOpnd, off : LowPureOpnd, scale : Nat)
+  FieldPtr(dst : String, struct_ty : LowPureTy, base : LowPureOpnd, field_idx : Nat)
+  ElemPtr(dst : String, arr_ty : LowPureTy, base : LowPureOpnd, idx : LowPureOpnd)
+  Call(dsts : List[String], callee : String, args : List[LowPureOpnd])
+}
+
+enum LowPureTerm {
+  Jmp(edge : LowPureEdge)
+  Br(cond : LowPureOpnd, t_edge : LowPureEdge, f_edge : LowPureEdge)
+  Switch(scrut_ty : LowPureScalar, scrut : LowPureOpnd, def_edge : LowPureEdge, cases : List[LowPureSwitchCase])
+  Ret(vals : List[LowPureOpnd])
+  Trap
+  Unreachable
+}
+
+type LowPureBlock {
+  label  : String
+  params : List[LowPureParam]
+  cold   : Bool
+  instrs : List[LowPureInstr]
+  term   : LowPureTerm
+}
+
+type LowPureFn {
+  name        : String
+  export_info : Option[AstExportSpec]
+  inline_hint : AstInlineHint
+  params      : List[LowPureParam]
+  results     : List[LowPureScalar]
+  blocks      : List[LowPureBlock]
+}
+
+type LowPureMod {
+  fns : List[LowPureFn]
+}
+
+type LowPureSigBind {
+  name      : String
+  param_tys : List[LowPureScalar]
+  res_tys   : List[LowPureScalar]
+}
+
+type LowPureBlkBind {
+  label     : String
+  param_tys : List[LowPureScalar]
+}
+
+def low_pure_str_eq(a : String, b : String) → Bool {
+  a == b
+}
+
+def low_pure_scalar_bw(w : Nat, s : LowPureScalar) → Nat {
+  match s {
+    LowPureScalar.I1   ⇒ 1
+    LowPureScalar.I8   ⇒ 8
+    LowPureScalar.I16  ⇒ 16
+    LowPureScalar.I32  ⇒ 32
+    LowPureScalar.I64  ⇒ 64
+    LowPureScalar.I128 ⇒ 128
+    LowPureScalar.IPtr ⇒ w
+    LowPureScalar.Ptr  ⇒ w
+  }
+}
+
+def low_pure_pow2(bw : Nat) → Nat {
+  if bw == 1 then 2
+  else if bw == 8 then 256
+  else if bw == 16 then 65536
+  else if bw == 32 then 4294967296
+  else if bw == 64 then 18446744073709551616
+  else if bw == 128 then 340282366920938463463374607431768211456
+  else 1
+}
+
+def low_pure_wrap_nat(bw : Nat, v : Nat) → Nat {
+  v mod low_pure_pow2(bw)
+}
+
+def low_pure_wrap_neg(bw : Nat, mag : Nat) → Nat {
+  let m = low_pure_pow2(bw)
+  let r = mag mod m
+  if r == 0 then 0 else m - r
+}
+
+def low_pure_lower_scalar(s : LowPureScalar) → CoreType {
+  match s {
+    LowPureScalar.I1   ⇒ CoreType.I1
+    LowPureScalar.I8   ⇒ CoreType.I8
+    LowPureScalar.I16  ⇒ CoreType.I16
+    LowPureScalar.I32  ⇒ CoreType.I32
+    LowPureScalar.I64  ⇒ CoreType.I64
+    LowPureScalar.I128 ⇒ CoreType.I128
+    LowPureScalar.IPtr ⇒ CoreType.IPtr
+    LowPureScalar.Ptr  ⇒ CoreType.Ptr
+  }
+}
+
+def low_pure_lower_fields(fs : List[LowPureField]) → List[FieldType]
+  decreases fs
+{
+  match fs {
+    [] ⇒ []
+    f :: rest ⇒
+      FieldType { ty := low_pure_lower_scalar(f.ty), align_override := f.align_override } :: low_pure_lower_fields(rest)
+  }
+}
+
+def low_pure_lower_scalars(ss : List[LowPureScalar]) → List[CoreType]
+  decreases ss
+{
+  match ss {
+    [] ⇒ []
+    s :: rest ⇒ low_pure_lower_scalar(s) :: low_pure_lower_scalars(rest)
+  }
+}
+
+def low_pure_lower_ty(ty : LowPureTy) → CoreType {
+  match ty {
+    LowPureTy.Scalar(s)        ⇒ low_pure_lower_scalar(s)
+    LowPureTy.Array(len, elem) ⇒ CoreType.Array(len, low_pure_lower_scalar(elem))
+    LowPureTy.Struct(fs)       ⇒ CoreType.Struct(low_pure_lower_fields(fs))
+    LowPureTy.PackedStruct(fs) ⇒ CoreType.PackedStruct(low_pure_lower_scalars(fs))
+  }
+}
+
+def low_pure_lower_params(ps : List[LowPureParam]) → List[Param]
+  decreases ps
+{
+  match ps {
+    [] ⇒ []
+    p :: rest ⇒
+      Param { name := p.name, ty := low_pure_lower_scalar(p.ty) } :: low_pure_lower_params(rest)
+  }
+}
+
+def low_pure_param_tys(ps : List[LowPureParam]) → List[LowPureScalar]
+  decreases ps
+{
+  match ps {
+    [] ⇒ []
+    p :: rest ⇒ p.ty :: low_pure_param_tys(rest)
+  }
+}
+
+def low_pure_parse_cmp_pred(p : String) → Option[CmpPred] {
+  if p == "eq" then some(CmpPred.Eq)
+  else if p == "ne" then some(CmpPred.Ne)
+  else if p == "ult" then some(CmpPred.Ult)
+  else if p == "ule" then some(CmpPred.Ule)
+  else if p == "ugt" then some(CmpPred.Ugt)
+  else if p == "uge" then some(CmpPred.Uge)
+  else if p == "slt" then some(CmpPred.Slt)
+  else if p == "sle" then some(CmpPred.Sle)
+  else if p == "sgt" then some(CmpPred.Sgt)
+  else if p == "sge" then some(CmpPred.Sge)
+  else none
+}
+
+def low_pure_lower_val(w : Nat, ty : LowPureScalar, opnd : LowPureOpnd) → Option[Val] {
+  let bw = low_pure_scalar_bw(w, ty)
+  match opnd {
+    LowPureOpnd.Local(_)    ⇒ none
+    LowPureOpnd.NatLit(v)   ⇒ some(Val.Bits(bw, low_pure_wrap_nat(bw, v)))
+    LowPureOpnd.NegLit(mag) ⇒ some(Val.Bits(bw, low_pure_wrap_neg(bw, mag)))
+    LowPureOpnd.BoolLit(b)  ⇒ some(Val.Bits(bw, if b then 1 else 0))
+    LowPureOpnd.NullLit     ⇒ some(Val.Bits(w, 0))
+    LowPureOpnd.ZeroLit     ⇒ some(Val.Bits(bw, 0))
+  }
+}
+
+def low_pure_lower_opnd(w : Nat, ty : LowPureScalar, opnd : LowPureOpnd) → Operand {
+  let cty = low_pure_lower_scalar(ty)
+  let bw = low_pure_scalar_bw(w, ty)
+  match opnd {
+    LowPureOpnd.Local(nm)   ⇒ Operand.Local(nm)
+    LowPureOpnd.NatLit(v)   ⇒ Operand.Lit(cty, Val.Bits(bw, low_pure_wrap_nat(bw, v)))
+    LowPureOpnd.NegLit(mag) ⇒ Operand.Lit(cty, Val.Bits(bw, low_pure_wrap_neg(bw, mag)))
+    LowPureOpnd.BoolLit(b)  ⇒ Operand.Lit(cty, Val.Bits(bw, if b then 1 else 0))
+    LowPureOpnd.NullLit     ⇒ Operand.Lit(cty, Val.Bits(w, 0))
+    LowPureOpnd.ZeroLit     ⇒ Operand.Lit(cty, Val.Bits(bw, 0))
+  }
+}
+
+def low_pure_lower_opnds_exact(
+  w   : Nat,
+  tys : List[LowPureScalar],
+  ops : List[LowPureOpnd]
+) → Option[List[Operand]]
+  decreases tys
+{
+  match tys {
+    [] ⇒
+      match ops {
+        [] ⇒ some([])
+        _  ⇒ none
+      }
+    t :: trest ⇒
+      match ops {
+        [] ⇒ none
+        o :: orest ⇒
+          match low_pure_lower_opnds_exact(w, trest, orest) {
+            none ⇒ none
+            some(rest_ops) ⇒ some(low_pure_lower_opnd(w, t, o) :: rest_ops)
+          }
+      }
+  }
+}
+
+def low_pure_build_sigs(fns : List[LowPureFn]) → List[LowPureSigBind]
+  decreases fns
+{
+  match fns {
+    [] ⇒ []
+    f :: rest ⇒
+      LowPureSigBind {
+        name      := f.name,
+        param_tys := low_pure_param_tys(f.params),
+        res_tys   := f.results
+      } :: low_pure_build_sigs(rest)
+  }
+}
+
+def low_pure_lookup_sig(sigs : List[LowPureSigBind], name : String) → Option[LowPureSigBind]
+  decreases sigs
+{
+  match sigs {
+    [] ⇒ none
+    s :: rest ⇒ if low_pure_str_eq(s.name, name) then some(s) else low_pure_lookup_sig(rest, name)
+  }
+}
+
+def low_pure_build_blks(bs : List[LowPureBlock]) → List[LowPureBlkBind]
+  decreases bs
+{
+  match bs {
+    [] ⇒ []
+    b :: rest ⇒
+      LowPureBlkBind {
+        label     := b.label,
+        param_tys := low_pure_param_tys(b.params)
+      } :: low_pure_build_blks(rest)
+  }
+}
+
+def low_pure_lookup_blk(blks : List[LowPureBlkBind], lbl : String) → Option[LowPureBlkBind]
+  decreases blks
+{
+  match blks {
+    [] ⇒ none
+    b :: rest ⇒ if low_pure_str_eq(b.label, lbl) then some(b) else low_pure_lookup_blk(rest, lbl)
+  }
+}
+
+def low_pure_lower_edge(
+  w    : Nat,
+  blks : List[LowPureBlkBind],
+  e    : LowPureEdge
+) → Option[List[Operand]] {
+  match low_pure_lookup_blk(blks, e.label) {
+    none ⇒ none
+    some(bb) ⇒ low_pure_lower_opnds_exact(w, bb.param_tys, e.args)
+  }
+}
+
+def low_pure_lower_sw_cases(
+  w    : Nat,
+  bw   : Nat,
+  blks : List[LowPureBlkBind],
+  cs   : List[LowPureSwitchCase]
+) → Option[List[SwitchCase]]
+  decreases cs
+{
+  match cs {
+    [] ⇒ some([])
+    c :: rest ⇒
+      match low_pure_lower_edge(w, blks, c.edge) {
+        none ⇒ none
+        some(aops) ⇒
+          match low_pure_lower_sw_cases(w, bw, blks, rest) {
+            none ⇒ none
+            some(rcases) ⇒
+              some(SwitchCase {
+                lit_val := if c.neg then low_pure_wrap_neg(bw, c.mag) else low_pure_wrap_nat(bw, c.mag),
+                target  := c.edge.label,
+                args    := aops
+              } :: rcases)
+          }
+      }
+  }
+}
+
+def low_pure_lower_instr(
+  w    : Nat,
+  sigs : List[LowPureSigBind],
+  ins  : LowPureInstr
+) → Option[Instr] {
+  match ins {
+    LowPureInstr.IntBin(dst, mn, ty, a, b) ⇒
+      match low_parse_int_binop(mn) {
+        none ⇒ none
+        some(bop) ⇒
+          some(Instr.IntBin(
+            dst,
+            bop,
+            low_pure_lower_scalar(ty),
+            low_pure_lower_opnd(w, ty, a),
+            low_pure_lower_opnd(w, ty, b)
+          ))
+      }
+    LowPureInstr.IntUn(dst, mn, ty, a) ⇒
+      match low_parse_int_unop(mn) {
+        none ⇒ none
+        some(uop) ⇒
+          some(Instr.IntUn(
+            dst,
+            uop,
+            low_pure_lower_scalar(ty),
+            low_pure_lower_opnd(w, ty, a)
+          ))
+      }
+    LowPureInstr.ICmp(dst, pred, ty, a, b) ⇒
+      match low_pure_parse_cmp_pred(pred) {
+        none ⇒ none
+        some(cp) ⇒
+          some(Instr.ICmp(
+            dst,
+            cp,
+            low_pure_lower_scalar(ty),
+            low_pure_lower_opnd(w, ty, a),
+            low_pure_lower_opnd(w, ty, b)
+          ))
+      }
+    LowPureInstr.Conv(dst, mn, src_ty, a, dst_ty) ⇒
+      match low_parse_conv_op(mn) {
+        none ⇒ none
+        some(cop) ⇒
+          some(Instr.Conv(
+            dst,
+            cop,
+            low_pure_lower_scalar(src_ty),
+            low_pure_lower_opnd(w, src_ty, a),
+            low_pure_lower_scalar(dst_ty)
+          ))
+      }
+    LowPureInstr.Select(dst, cond_ty, c, val_ty, a, b) ⇒
+      some(Instr.Select(
+        dst,
+        low_pure_lower_scalar(cond_ty),
+        low_pure_lower_opnd(w, cond_ty, c),
+        low_pure_lower_scalar(val_ty),
+        low_pure_lower_opnd(w, val_ty, a),
+        low_pure_lower_opnd(w, val_ty, b)
+      ))
+    LowPureInstr.Const(dst, ty, val) ⇒
+      match low_pure_lower_val(w, ty, val) {
+        none ⇒ none
+        some(v) ⇒ some(Instr.Const(dst, low_pure_lower_scalar(ty), v))
+      }
+    LowPureInstr.Alloca(dst, ty, aln) ⇒
+      some(Instr.Alloca(dst, low_pure_lower_ty(ty), aln))
+    LowPureInstr.Load(dst, ty, ptr_op, aln) ⇒
+      some(Instr.Load(
+        dst,
+        low_pure_lower_scalar(ty),
+        low_pure_lower_opnd(w, LowPureScalar.Ptr, ptr_op),
+        aln
+      ))
+    LowPureInstr.Store(ty, val_op, ptr_op, aln) ⇒
+      some(Instr.Store(
+        low_pure_lower_scalar(ty),
+        low_pure_lower_opnd(w, ty, val_op),
+        low_pure_lower_opnd(w, LowPureScalar.Ptr, ptr_op),
+        aln
+      ))
+    LowPureInstr.PtrAdd(dst, base, off, sc) ⇒
+      some(Instr.PtrAdd(
+        dst,
+        low_pure_lower_opnd(w, LowPureScalar.Ptr, base),
+        low_pure_lower_opnd(w, LowPureScalar.IPtr, off),
+        sc
+      ))
+    LowPureInstr.FieldPtr(dst, sty, base, fidx) ⇒
+      some(Instr.FieldPtr(
+        dst,
+        low_pure_lower_ty(sty),
+        low_pure_lower_opnd(w, LowPureScalar.Ptr, base),
+        fidx
+      ))
+    LowPureInstr.ElemPtr(dst, aty, base, idx) ⇒
+      some(Instr.ElemPtr(
+        dst,
+        low_pure_lower_ty(aty),
+        low_pure_lower_opnd(w, LowPureScalar.Ptr, base),
+        low_pure_lower_opnd(w, LowPureScalar.IPtr, idx)
+      ))
+    LowPureInstr.Call(dsts, callee, args) ⇒
+      match low_pure_lookup_sig(sigs, callee) {
+        none ⇒ none
+        some(csig) ⇒
+          if dsts.length == csig.res_tys.length then
+            match low_pure_lower_opnds_exact(w, csig.param_tys, args) {
+              none ⇒ none
+              some(arg_ops) ⇒ some(Instr.Call(dsts, callee, arg_ops))
+            }
+          else none
+      }
+  }
+}
+
+def low_pure_lower_instrs(
+  w    : Nat,
+  sigs : List[LowPureSigBind],
+  ins  : List[LowPureInstr]
+) → Option[List[Instr]]
+  decreases ins
+{
+  match ins {
+    [] ⇒ some([])
+    i :: rest ⇒
+      match low_pure_lower_instr(w, sigs, i) {
+        none ⇒ none
+        some(ci) ⇒
+          match low_pure_lower_instrs(w, sigs, rest) {
+            none ⇒ none
+            some(crest) ⇒ some(ci :: crest)
+          }
+      }
+  }
+}
+
+def low_pure_lower_term(
+  w       : Nat,
+  blks    : List[LowPureBlkBind],
+  ret_tys : List[LowPureScalar],
+  tm      : LowPureTerm
+) → Option[Term] {
+  match tm {
+    LowPureTerm.Jmp(edge) ⇒
+      match low_pure_lower_edge(w, blks, edge) {
+        none ⇒ none
+        some(aops) ⇒ some(Term.Jmp(edge.label, aops))
+      }
+    LowPureTerm.Br(cond, te, fe) ⇒
+      match low_pure_lower_edge(w, blks, te) {
+        none ⇒ none
+        some(tops) ⇒
+          match low_pure_lower_edge(w, blks, fe) {
+            none ⇒ none
+            some(fops) ⇒
+              some(Term.Br(low_pure_lower_opnd(w, LowPureScalar.I1, cond), te.label, tops, fe.label, fops))
+          }
+      }
+    LowPureTerm.Switch(sty, scrut, def_e, cs) ⇒
+      match low_pure_lower_edge(w, blks, def_e) {
+        none ⇒ none
+        some(dops) ⇒
+          match low_pure_lower_sw_cases(w, low_pure_scalar_bw(w, sty), blks, cs) {
+            none ⇒ none
+            some(lcs) ⇒
+              some(Term.Switch(low_pure_lower_scalar(sty), low_pure_lower_opnd(w, sty, scrut), def_e.label, dops, lcs))
+          }
+      }
+    LowPureTerm.Ret(vs) ⇒
+      match low_pure_lower_opnds_exact(w, ret_tys, vs) {
+        none ⇒ none
+        some(vops) ⇒ some(Term.Ret(vops))
+      }
+    LowPureTerm.Trap        ⇒ some(Term.Trap)
+    LowPureTerm.Unreachable ⇒ some(Term.Unreachable)
+  }
+}
+
+def low_pure_lower_block(
+  w       : Nat,
+  sigs    : List[LowPureSigBind],
+  blks    : List[LowPureBlkBind],
+  ret_tys : List[LowPureScalar],
+  b       : LowPureBlock
+) → Option[Block] {
+  match low_pure_lower_instrs(w, sigs, b.instrs) {
+    none ⇒ none
+    some(cins) ⇒
+      match low_pure_lower_term(w, blks, ret_tys, b.term) {
+        none ⇒ none
+        some(ctm) ⇒
+          some(Block {
+            label  := b.label,
+            params := low_pure_lower_params(b.params),
+            cold   := b.cold,
+            instrs := cins,
+            term   := ctm
+          })
+      }
+  }
+}
+
+def low_pure_lower_blocks(
+  w       : Nat,
+  sigs    : List[LowPureSigBind],
+  blks    : List[LowPureBlkBind],
+  ret_tys : List[LowPureScalar],
+  bs      : List[LowPureBlock]
+) → Option[List[Block]]
+  decreases bs
+{
+  match bs {
+    [] ⇒ some([])
+    b :: rest ⇒
+      match low_pure_lower_block(w, sigs, blks, ret_tys, b) {
+        none ⇒ none
+        some(cb) ⇒
+          match low_pure_lower_blocks(w, sigs, blks, ret_tys, rest) {
+            none ⇒ none
+            some(crest) ⇒ some(cb :: crest)
+          }
+      }
+  }
+}
+
+def low_pure_lower_export(e : Option[AstExportSpec]) → Option[ExportSpec] {
+  match e {
+    none     ⇒ none
+    some(es) ⇒ some(ExportSpec { is_c := es.is_c, export_sym := es.export_sym })
+  }
+}
+
+def low_pure_lower_inline(ih : AstInlineHint) → InlineHint {
+  match ih {
+    AstInlineHint.Default ⇒ InlineHint.Default
+    AstInlineHint.Always  ⇒ InlineHint.Always
+    AstInlineHint.Never   ⇒ InlineHint.Never
+  }
+}
+
+def low_pure_lower_fn(
+  w    : Nat,
+  sigs : List[LowPureSigBind],
+  f    : LowPureFn
+) → Option[FnDecl] {
+  let blks = low_pure_build_blks(f.blocks)
+  match low_pure_lower_blocks(w, sigs, blks, f.results, f.blocks) {
+    none ⇒ none
+    some(cbs) ⇒
+      some(FnDecl {
+        name        := f.name,
+        export_info := low_pure_lower_export(f.export_info),
+        inline_hint := low_pure_lower_inline(f.inline_hint),
+        params      := low_pure_lower_params(f.params),
+        results     := low_pure_lower_scalars(f.results),
+        blocks      := cbs
+      })
+  }
+}
+
+def low_pure_lower_fns(
+  w    : Nat,
+  sigs : List[LowPureSigBind],
+  fns  : List[LowPureFn]
+) → Option[List[FnDecl]]
+  decreases fns
+{
+  match fns {
+    [] ⇒ some([])
+    f :: rest ⇒
+      match low_pure_lower_fn(w, sigs, f) {
+        none ⇒ none
+        some(cf) ⇒
+          match low_pure_lower_fns(w, sigs, rest) {
+            none ⇒ none
+            some(crest) ⇒ some(cf :: crest)
+          }
+      }
+  }
+}
+
+def low_pure_width_ok(w : Nat) → Bool {
+  if w == 64 then true else if w == 32 then true else false
+}
+
+def low_lower_pure_ssa_prog(w : Nat, pm : LowPureMod) → Option[CoreProgram] {
+  if low_pure_width_ok(w) then
+    match low_pure_lower_fns(w, low_pure_build_sigs(pm.fns), pm.fns) {
+      none ⇒ none
+      some(cfns) ⇒
+        some(CoreProgram {
+          globals   := [],
+          fns       := cfns,
+          externs   := [],
+          arch_defs := []
+        })
+    }
+  else none
+}
+
+def low_lower_pure_ssa_mod(w : Nat, pm : LowPureMod) → Option[IrModule] {
+  match low_lower_pure_ssa_prog(w, pm) {
+    none ⇒ none
+    some(prog) ⇒
+      some(IrModule {
+        prog        := prog,
+        proofs      := empty_proof_meta(),
+        gpu_meta    := none,
+        source_hash := 0
+      })
+  }
+}
+
+; Shallow syntactic extractor: `CheckedProgram` -> `Option[LowPureMod]`.
+; Accepts only CPU pure Core-SSA modules (zero high-level `def`/`shell`/globals/
+; externs/handlers/bundles/specializations/warn-guards) with unique fn names and
+; unique block labels per fn; returns `none` on any feature outside the pure
+; Core-SSA subset so `low_program_to_core_opts` falls back to the general path.
+
+def low_extract_pure_scalar(t : AstTerm, fuel : Nat) → Option[LowPureScalar]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(name, _) ⇒ {
+      if name == "i1" { return some(LowPureScalar.I1) }
+      if name == "i8" { return some(LowPureScalar.I8) }
+      if name == "i16" { return some(LowPureScalar.I16) }
+      if name == "i32" { return some(LowPureScalar.I32) }
+      if name == "i64" { return some(LowPureScalar.I64) }
+      if name == "i128" { return some(LowPureScalar.I128) }
+      if name == "iptr" { return some(LowPureScalar.IPtr) }
+      if name == "ptr" { return some(LowPureScalar.Ptr) }
+      none
+    }
+    AstTerm.Refinement(_, base_t, _, _) ⇒ low_extract_pure_scalar(base_t, f1)
+    AstTerm.AlignWrap(inner, _, _)      ⇒ low_extract_pure_scalar(inner, f1)
+    _ ⇒ none
+  }
+}
+
+def low_extract_pure_ty(t : AstTerm, fuel : Nat) → Option[LowPureTy]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  match low_extract_pure_scalar(t, f1) {
+    some(s) ⇒ return some(LowPureTy.Scalar(s))
+    none    ⇒ { }
+  }
+  match t {
+    AstTerm.Ident(name, _) ⇒ {
+      if name == "ByteSlice" {
+        return some(LowPureTy.Struct([
+          LowPureField { ty := LowPureScalar.Ptr, align_override := 0 },
+          LowPureField { ty := LowPureScalar.IPtr, align_override := 0 }
+        ]))
+      }
+      none
+    }
+    AstTerm.Path(ps, _) ⇒ {
+      if ast_str_join(ps, ".") == "ByteSlice" {
+        return some(LowPureTy.Struct([
+          LowPureField { ty := LowPureScalar.Ptr, align_override := 0 },
+          LowPureField { ty := LowPureScalar.IPtr, align_override := 0 }
+        ]))
+      }
+      none
+    }
+    AstTerm.ArrType(len_t, elem_t, _) ⇒ {
+      match low_eval_const_nat(len_t) {
+        some(n) ⇒
+          match low_extract_pure_scalar(elem_t, f1) {
+            some(es) ⇒ some(LowPureTy.Array(n, es))
+            none     ⇒ none
+          }
+        none ⇒ none
+      }
+    }
+    AstTerm.StructType(packed, flds, _) ⇒ {
+      if packed {
+        var ss : List[LowPureScalar] = []
+        for fl in flds {
+          match low_extract_pure_scalar(fl.1, f1) {
+            some(s) ⇒ { ss = ss ++ [s] }
+            none    ⇒ return none
+          }
+        }
+        some(LowPureTy.PackedStruct(ss))
+      } else {
+        var out : List[LowPureField] = []
+        for fl in flds {
+          match low_extract_pure_scalar(fl.1, f1) {
+            some(s) ⇒ { out = out ++ [LowPureField { ty := s, align_override := fl.2 }] }
+            none    ⇒ return none
+          }
+        }
+        some(LowPureTy.Struct(out))
+      }
+    }
+    AstTerm.Tuple(es, _) ⇒ {
+      if es.length == 0 {
+        return none
+      }
+      var out : List[LowPureField] = []
+      for et in es {
+        match low_extract_pure_scalar(et, f1) {
+          some(s) ⇒ { out = out ++ [LowPureField { ty := s, align_override := 0 }] }
+          none    ⇒ return none
+        }
+      }
+      some(LowPureTy.Struct(out))
+    }
+    AstTerm.Refinement(_, base_t, _, _) ⇒ low_extract_pure_ty(base_t, f1)
+    AstTerm.AlignWrap(inner, _, _)      ⇒ low_extract_pure_ty(inner, f1)
+    _ ⇒ none
+  }
+}
+
+def low_extract_pure_opnd(t : AstTerm, fuel : Nat) → Option[LowPureOpnd]
+  decreases fuel
+{
+  if fuel == 0 {
+    return none
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Tuple(es, _) ⇒
+      if es.length == 1 then low_extract_pure_opnd(es[0], f1) else none
+    AstTerm.Ssa(n, _)     ⇒ some(LowPureOpnd.Local(n))
+    AstTerm.Ident(n, _)   ⇒ some(LowPureOpnd.Local(low_ensure_ssa(n)))
+    AstTerm.IntLit(raw, _) ⇒
+      match ast_parse_nat_raw(raw) {
+        some(v) ⇒ some(LowPureOpnd.NatLit(v))
+        none    ⇒ none
+      }
+    AstTerm.Unary(op, inner, _) ⇒ {
+      if op ≠ "-" {
+        return none
+      }
+      match inner {
+        AstTerm.IntLit(raw, _) ⇒
+          match ast_parse_nat_raw(raw) {
+            some(mag) ⇒ some(LowPureOpnd.NegLit(mag))
+            none      ⇒ none
+          }
+        _ ⇒ none
+      }
+    }
+    AstTerm.BoolLit(b, _) ⇒ some(LowPureOpnd.BoolLit(b))
+    AstTerm.Null(_)       ⇒ some(LowPureOpnd.NullLit)
+    AstTerm.Zero(_)       ⇒ some(LowPureOpnd.ZeroLit)
+    _ ⇒ none
+  }
+}
+
+def low_extract_pure_lit_opnd(t : AstTerm, fuel : Nat) → Option[LowPureOpnd] {
+  match low_extract_pure_opnd(t, fuel) {
+    some(opnd) ⇒
+      match opnd {
+        LowPureOpnd.Local(_) ⇒ none
+        _                    ⇒ some(opnd)
+      }
+    none ⇒ none
+  }
+}
+
+def low_extract_pure_args(args : List[AstArg]) → Option[List[LowPureOpnd]] {
+  var out : List[LowPureOpnd] = []
+  for a in args {
+    match low_extract_pure_opnd(a.expr, 16) {
+      some(opnd) ⇒ { out = out ++ [opnd] }
+      none       ⇒ return none
+    }
+  }
+  some(out)
+}
+
+def low_extract_pure_edge(e : AstSsaEdge) → Option[LowPureEdge] {
+  match low_extract_pure_args(e.args) {
+    some(aops) ⇒ some(LowPureEdge { label := e.label, args := aops })
+    none       ⇒ none
+  }
+}
+
+def low_extract_pure_params(ps : List[AstParam]) → Option[List[LowPureParam]] {
+  var out : List[LowPureParam] = []
+  for p in ps {
+    match p.bundle_opt {
+      some(_) ⇒ return none
+      none    ⇒ { }
+    }
+    if p.mode == AstParamMode.Block ∨ p.mode == AstParamMode.BlockCtlFree {
+      return none
+    }
+    match low_extract_pure_scalar(p.ty, 16) {
+      some(sty) ⇒ { out = out ++ [LowPureParam { name := low_ensure_ssa(p.name), ty := sty }] }
+      none      ⇒ return none
+    }
+  }
+  some(out)
+}
+
+def low_extract_pure_opt_nat(opt_t : Option[AstTerm], def_val : Nat) → Option[Nat] {
+  match opt_t {
+    none ⇒ some(def_val)
+    some(t) ⇒
+      match low_eval_const_nat(t) {
+        some(k) ⇒ some(k)
+        none    ⇒ none
+      }
+  }
+}
+
+def low_extract_pure_instr(ins : AstSsaInstr) → Option[Option[LowPureInstr]] {
+  match ins {
+    AstSsaInstr.Shift(_, _, _, _)      ⇒ some(none)
+    AstSsaInstr.Unpack(_, _, _)        ⇒ some(none)
+    AstSsaInstr.Pack(_, _, _, _)       ⇒ some(none)
+    AstSsaInstr.Have(_, _, _, _)       ⇒ some(none)
+    AstSsaInstr.Dup(_, _, _, _)        ⇒ some(none)
+    AstSsaInstr.Drop(_, _)             ⇒ some(none)
+    AstSsaInstr.GhostAlloc(_, _, _, _) ⇒ some(none)
+    AstSsaInstr.InvAlloc(_, _, _, _)   ⇒ some(none)
+    AstSsaInstr.Call(dsts, callee, spec_args, args, _, _, _, tail, _) ⇒ {
+      if spec_args.length > 0 ∨ low_is_warn_evidence(tail.evidence) {
+        return none
+      }
+      match low_extract_pure_args(args) {
+        some(aops) ⇒ some(some(LowPureInstr.Call(dsts, callee, aops)))
+        none       ⇒ none
+      }
+    }
+    AstSsaInstr.Op(dsts, mn, quals, tys_a, ops_a, align_opt, scale_opt, shuf_a, tail, _) ⇒ {
+      if low_is_warn_evidence(tail.evidence) ∨ shuf_a.length > 0 {
+        return none
+      }
+      match low_parse_int_binop(mn) {
+        some(_) ⇒ {
+          if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 2 {
+            return none
+          }
+          match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opnd(ops_a[1], 16)) {
+            (some(ty0), some(oa), some(ob)) ⇒ return some(some(LowPureInstr.IntBin(dsts[0], mn, ty0, oa, ob)))
+            _ ⇒ return none
+          }
+        }
+        none ⇒ { }
+      }
+      match low_parse_int_unop(mn) {
+        some(_) ⇒ {
+          if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 1 {
+            return none
+          }
+          match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16)) {
+            (some(ty0), some(oa)) ⇒ return some(some(LowPureInstr.IntUn(dsts[0], mn, ty0, oa)))
+            _ ⇒ return none
+          }
+        }
+        none ⇒ { }
+      }
+      match low_parse_conv_op(mn) {
+        some(_) ⇒ {
+          if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 2 ∨ ops_a.length ≠ 1 {
+            return none
+          }
+          match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_scalar(tys_a[1], 16), low_extract_pure_opnd(ops_a[0], 16)) {
+            (some(ty0), some(ty1), some(oa)) ⇒ return some(some(LowPureInstr.Conv(dsts[0], mn, ty0, oa, ty1)))
+            _ ⇒ return none
+          }
+        }
+        none ⇒ { }
+      }
+      if mn == "icmp" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 1 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 2 {
+          return none
+        }
+        match low_pure_parse_cmp_pred(quals[0]) {
+          none    ⇒ return none
+          some(_) ⇒ { }
+        }
+        match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opnd(ops_a[1], 16)) {
+          (some(ty0), some(oa), some(ob)) ⇒ return some(some(LowPureInstr.ICmp(dsts[0], quals[0], ty0, oa, ob)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "select" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 2 ∨ ops_a.length ≠ 3 {
+          return none
+        }
+        match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_scalar(tys_a[1], 16),
+               low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opnd(ops_a[1], 16), low_extract_pure_opnd(ops_a[2], 16)) {
+          (some(cty), some(vty), some(oc), some(oa), some(ob)) ⇒
+            return some(some(LowPureInstr.Select(dsts[0], cty, oc, vty, oa, ob)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "const" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 1 {
+          return none
+        }
+        match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_lit_opnd(ops_a[0], 16)) {
+          (some(ty0), some(ov)) ⇒ return some(some(LowPureInstr.Const(dsts[0], ty0, ov)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "alloca" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 0 {
+          return none
+        }
+        match (low_extract_pure_ty(tys_a[0], 16), low_extract_pure_opt_nat(align_opt, 0)) {
+          (some(ty0), some(aln)) ⇒ return some(some(LowPureInstr.Alloca(dsts[0], ty0, aln)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "load" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 1 {
+          return none
+        }
+        match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opt_nat(align_opt, 0)) {
+          (some(ty0), some(op), some(aln)) ⇒ return some(some(LowPureInstr.Load(dsts[0], ty0, op, aln)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "store" {
+        if dsts.length ≠ 0 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 2 {
+          return none
+        }
+        match (low_extract_pure_scalar(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opnd(ops_a[1], 16), low_extract_pure_opt_nat(align_opt, 0)) {
+          (some(ty0), some(ov), some(op), some(aln)) ⇒ return some(some(LowPureInstr.Store(ty0, ov, op, aln)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "ptradd" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ ops_a.length ≠ 2 {
+          return none
+        }
+        match (low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opnd(ops_a[1], 16), low_extract_pure_opt_nat(scale_opt, 1)) {
+          (some(ob), some(oo), some(sc)) ⇒ return some(some(LowPureInstr.PtrAdd(dsts[0], ob, oo, sc)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "fieldptr" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 2 {
+          return none
+        }
+        let fidx_opt : Option[Nat] = match ops_a[1] {
+          AstTerm.IntLit(raw, _) ⇒ ast_parse_nat_raw(raw)
+          _ ⇒ none
+        }
+        match (low_extract_pure_ty(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16), fidx_opt) {
+          (some(sty), some(ob), some(fidx)) ⇒ return some(some(LowPureInstr.FieldPtr(dsts[0], sty, ob, fidx)))
+          _ ⇒ return none
+        }
+      }
+      if mn == "elemptr" {
+        if dsts.length ≠ 1 ∨ quals.length ≠ 0 ∨ tys_a.length ≠ 1 ∨ ops_a.length ≠ 2 {
+          return none
+        }
+        match (low_extract_pure_ty(tys_a[0], 16), low_extract_pure_opnd(ops_a[0], 16), low_extract_pure_opnd(ops_a[1], 16)) {
+          (some(aty), some(ob), some(oi)) ⇒ return some(some(LowPureInstr.ElemPtr(dsts[0], aty, ob, oi)))
+          _ ⇒ return none
+        }
+      }
+      none
+    }
+    _ ⇒ none
+  }
+}
+
+def low_extract_pure_term(tm : AstSsaTerm) → Option[LowPureTerm] {
+  match tm {
+    AstSsaTerm.Jmp(edge, _) ⇒
+      match low_extract_pure_edge(edge) {
+        some(pe) ⇒ some(LowPureTerm.Jmp(pe))
+        none     ⇒ none
+      }
+    AstSsaTerm.Br(cond, te, fe, _) ⇒
+      match (low_extract_pure_opnd(cond, 16), low_extract_pure_edge(te), low_extract_pure_edge(fe)) {
+        (some(oc), some(pte), some(pfe)) ⇒ some(LowPureTerm.Br(oc, pte, pfe))
+        _ ⇒ none
+      }
+    AstSsaTerm.Switch(ty_opt, scrut, def_e, cases, _) ⇒ {
+      let sty = match ty_opt {
+        some(tt) ⇒
+          match low_extract_pure_scalar(tt, 16) {
+            some(s) ⇒ s
+            none    ⇒ return none
+          }
+        none ⇒ return none
+      }
+      let osc = match low_extract_pure_opnd(scrut, 16) {
+        some(o) ⇒ o
+        none    ⇒ return none
+      }
+      let pde = match low_extract_pure_edge(def_e) {
+        some(e) ⇒ e
+        none    ⇒ return none
+      }
+      var pcs : List[LowPureSwitchCase] = []
+      for sc in cases {
+        match (ast_parse_nat_raw(sc.raw), low_extract_pure_edge(sc.edge)) {
+          (some(mag), some(pe)) ⇒ {
+            pcs = pcs ++ [LowPureSwitchCase { neg := sc.neg, mag := mag, edge := pe }]
+          }
+          _ ⇒ return none
+        }
+      }
+      some(LowPureTerm.Switch(sty, osc, pde, pcs))
+    }
+    AstSsaTerm.Ret(vs, _, _, _, _) ⇒
+      match low_extract_pure_args(vs) {
+        some(vops) ⇒ some(LowPureTerm.Ret(vops))
+        none       ⇒ none
+      }
+    AstSsaTerm.Trap(_)        ⇒ some(LowPureTerm.Trap)
+    AstSsaTerm.Unreachable(_) ⇒ some(LowPureTerm.Unreachable)
+    _ ⇒ none
+  }
+}
+
+def low_extract_pure_stmts(stmts : List[AstStmt]) → Option[(List[LowPureInstr] × Option[LowPureTerm])] {
+  var ins : List[LowPureInstr] = []
+  for s in stmts {
+    match s {
+      AstStmt.SsaInstrStmt(si) ⇒ {
+        match low_extract_pure_instr(si) {
+          some(some(pi)) ⇒ { ins = ins ++ [pi] }
+          some(none)     ⇒ { }
+          none           ⇒ return none
+        }
+      }
+      AstStmt.SsaTermStmt(tm) ⇒ {
+        match low_extract_pure_term(tm) {
+          some(pt) ⇒ return some((ins, some(pt)))
+          none     ⇒ return none
+        }
+      }
+      AstStmt.CommitStmt(_, _, _, _, _) ⇒ { }
+      AstStmt.AssertStmt(_, ev, _) ⇒ {
+        if low_is_warn_evidence(ev) {
+          return none
+        }
+      }
+      _ ⇒ return none
+    }
+  }
+  some((ins, none))
+}
+
+def low_extract_pure_ret_tys(ret : AstDemandRet) → Option[List[LowPureScalar]] {
+  match ret {
+    AstDemandRet.SsaRet(ps, _) ⇒ {
+      var out : List[LowPureScalar] = []
+      for p in ps {
+        match low_extract_pure_scalar(p.ty, 16) {
+          some(s) ⇒ { out = out ++ [s] }
+          none    ⇒ return none
+        }
+      }
+      some(out)
+    }
+    AstDemandRet.Tuple(ps) ⇒ {
+      var out : List[LowPureScalar] = []
+      for p in ps {
+        match low_extract_pure_scalar(p.ty, 16) {
+          some(s) ⇒ { out = out ++ [s] }
+          none    ⇒ return none
+        }
+      }
+      some(out)
+    }
+    AstDemandRet.Single(rt, bopt) ⇒ {
+      match bopt {
+        some(_) ⇒ return none
+        none    ⇒ { }
+      }
+      match low_extract_pure_scalar(rt, 16) {
+        some(s) ⇒ some([s])
+        none    ⇒ none
+      }
+    }
+    AstDemandRet.Never ⇒ some([])
+  }
+}
+
+def low_extract_pure_fn(
+  exp    : Option[AstExportSpec],
+  ih     : AstInlineHint,
+  sym    : String,
+  params : List[AstParam],
+  ret    : AstDemandRet,
+  blocks : List[AstFnBlock],
+  stmts  : List[AstStmt]
+) → Option[LowPureFn] {
+  let pps = match low_extract_pure_params(params) {
+    some(ps) ⇒ ps
+    none     ⇒ return none
+  }
+  let rts = match low_extract_pure_ret_tys(ret) {
+    some(rs) ⇒ rs
+    none     ⇒ return none
+  }
+  var pbs : List[LowPureBlock] = []
+  if blocks.length > 0 {
+    var seen_lbls = Set.empty[String]
+    for b in blocks {
+      if b.label ∈ seen_lbls {
+        return none
+      }
+      seen_lbls = Set.insert(seen_lbls, b.label)
+      let bps = match low_extract_pure_params(b.params) {
+        some(ps) ⇒ ps
+        none     ⇒ return none
+      }
+      let (ins, tm_opt) = match low_extract_pure_stmts(b.stmts) {
+        some(pair) ⇒ pair
+        none       ⇒ return none
+      }
+      let ptm = match tm_opt {
+        some(pt) ⇒ pt
+        none ⇒
+          match b.term_opt {
+            some(tm_a) ⇒
+              match low_extract_pure_term(tm_a) {
+                some(pt) ⇒ pt
+                none     ⇒ return none
+              }
+            none ⇒ LowPureTerm.Ret([])
+          }
+      }
+      pbs = pbs ++ [LowPureBlock {
+        label  := b.label,
+        params := bps,
+        cold   := b.cold,
+        instrs := ins,
+        term   := ptm
+      }]
+    }
+  } else {
+    let (ins, tm_opt) = match low_extract_pure_stmts(stmts) {
+      some(pair) ⇒ pair
+      none       ⇒ return none
+    }
+    let ptm = match tm_opt {
+      some(pt) ⇒ pt
+      none     ⇒ LowPureTerm.Ret([])
+    }
+    pbs = [LowPureBlock {
+      label  := "entry",
+      params := [],
+      cold   := false,
+      instrs := ins,
+      term   := ptm
+    }]
+  }
+  some(LowPureFn {
+    name        := sym,
+    export_info := exp,
+    inline_hint := ih,
+    params      := pps,
+    results     := rts,
+    blocks      := pbs
+  })
+}
+
+def low_extract_pure_ssa_module(chk : CheckedProgram) → Option[LowPureMod] {
+  if chk.specializations.length > 0 {
+    return none
+  }
+  for fi in chk.fn_infos {
+    if fi.has_ctl ∨ fi.is_shell {
+      return none
+    }
+  }
+  var fns : List[LowPureFn] = []
+  var seen_fns = Set.empty[String]
+  for d in chk.decls {
+    match d {
+      AstDecl.FnDecl(_, exp, ih, _, sym, spec_args, params, _, ret, _, _, fills_opt, blocks, stmts, _) ⇒ {
+        if spec_args.length > 0 {
+          return none
+        }
+        match fills_opt {
+          some(_) ⇒ return none
+          none    ⇒ { }
+        }
+        if sym ∈ seen_fns {
+          return none
+        }
+        seen_fns = Set.insert(seen_fns, sym)
+        match low_extract_pure_fn(exp, ih, sym, params, ret, blocks, stmts) {
+          some(pf) ⇒ { fns = fns ++ [pf] }
+          none     ⇒ return none
+        }
+      }
+      AstDecl.IncludeDecl(_, _) ⇒ { }
+      AstDecl.ThmDecl(_, _, _, _, _, _) ⇒ { }
+      AstDecl.ProofDecl(_, _, _, _) ⇒ { }
+      AstDecl.DemandDecl(_, _) ⇒ { }
+      _ ⇒ return none
+    }
+  }
+  if fns.length == 0 {
+    return none
+  }
+  some(LowPureMod { fns := fns })
+}
+
 ; 8. Complete Bootstrap-Lemmy Pure/Shell/Handler RC+COW Lowering to Erased Core IR
 ; 64-bit tagged handles matching `lemmyc/runtime_core.lemmy` (`@rt.*`):
 ; - Unit = 0; Bool false = 2, true = 4; Symbol(id) = (id << 4) | 8;
@@ -7299,6 +8573,32 @@ def low_program_to_core_opts(
   want_core_text : Bool
 ) → Result[LowerResult, List[Diag]] {
   let w = opts.ptr_width
+  let is_gpu = match opts.target { Target.SpirV | Target.Wgsl ⇒ true, _ ⇒ false }
+  if ¬is_gpu {
+    match low_extract_pure_ssa_module(chk) {
+      some(pm) ⇒
+        match low_lower_pure_ssa_mod(w, pm) {
+          some(base_mod) ⇒ {
+            let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
+            let prog = base_mod.prog
+            let core_text = if want_core_text then low_emit_core_text(w, prog) else ""
+            let mod_hash = if want_core_text then ir_fnv1a_bytes(0, String.toBytes(core_text))
+                           else {
+                             var h = ir_fnv1a_bytes(0, String.toBytes(ast_nat_to_string(prog.fns.length) ++ ":0"))
+                             for f in prog.fns { h = ir_fnv1a_bytes(h, String.toBytes(f.name)) }
+                             h
+                           }
+            return Result.Ok(LowerResult {
+              module     := { base_mod with proofs := proofs, source_hash := mod_hash },
+              build_keys := [],
+              core_text  := core_text
+            })
+          }
+          none ⇒ { }
+        }
+      none ⇒ { }
+    }
+  }
   let env = low_build_env(chk, w)
   let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
   var hl_mod = low_hl_init_mod(chk, w)
