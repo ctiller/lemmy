@@ -1099,16 +1099,6 @@ def cap_fun(a : Nat) → Nat {
 }
 def int_p1(x : Int) → Nat { match x + 1 { 0 ⇒ 1
     _ ⇒ 2 } }
-enum Amb1 {
-  Q
-  R
-}
-enum Amb2 {
-  Q
-  S
-}
-def amb_q(a : Amb1) → Bool { match a { Q ⇒ true
-    _ ⇒ false } }
 EOF
 _n48_case() {
   # _n48_case <name> <params> <claim> <tactic>
@@ -1143,13 +1133,28 @@ for _c in \
   "cap_let|y : Nat|cap_let(y, 0) == 6|simp [cap_let]" \
   "cap_arm|y : Nat|cap_arm(some(y)) == 6|simp [cap_arm]" \
   "cap_fun|y : Nat|cap_fun(y) == 6|simp [cap_fun]" \
-  "int_p1|x : Int|int_p1(x) == 2|simp [int_p1]" \
-  "amb_q||amb_q(Amb1.R) == true|simp [amb_q]"; do
+  "int_p1|x : Int|int_p1(x) == 2|simp [int_p1]"; do
   _nm="${_c%%|*}"; _rest="${_c#*|}"; _ps="${_rest%%|*}"; _rest="${_rest#*|}"; _cl="${_rest%%|*}"; _tac="${_rest#*|}"
   _n48_case "$_nm" "$_ps" "$_cl" "$_tac"
   expect_reject "n48_${_nm}_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n48_$_nm.lemmy"
   expect_reject "n48_${_nm}_F" "--check-demands" "" < "$TMPDIR/n48_$_nm.lemmy"
 done
+# Ambiguous bare variant name across two enums must fail closed (never act as a binder).
+cat > "$TMPDIR/n48_amb_q.lemmy" <<'EOF'
+enum Amb1 {
+  Q
+  R
+}
+enum Amb2 {
+  Q
+  S
+}
+def amb_q(a : Amb1) → Bool { match a { Q ⇒ true
+    _ ⇒ false } }
+theorem t() : amb_q(Amb1.R) == true by { simp [amb_q] }
+EOF
+expect_reject "n48_amb_q_V" "--check-demands --verify-evidence" "" < "$TMPDIR/n48_amb_q.lemmy"
+expect_reject "n48_amb_q_F" "--check-demands" "" < "$TMPDIR/n48_amb_q.lemmy"
 # The true values are kernel-verified.
 {
   cat "$TMPDIR/n48_defs.inc"
