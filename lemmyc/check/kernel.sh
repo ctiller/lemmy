@@ -1881,5 +1881,354 @@ def _r20():
 
 _r20()
 
+# R21: Full nested recursors (`nm > 1` with auxiliary motives for nested containers).
+def _r21():
+    NAT_T = Const("Nat")
+    LIST_T = lambda a: App(Const("List"), a)
+    LIST_DECLS = [
+        ("Induct", "List", [], Arrow(TYPE0, TYPE0), 1, 0, ["List.nil", "List.cons"], 1, 0),
+        ("Ctor", "List.nil", [], ForallE("a", TYPE0, LIST_T(BVar(0))), "List", 0, 1, 0),
+        ("Ctor", "List.cons", [], ForallE("a", TYPE0, Arrow(BVar(0), Arrow(LIST_T(BVar(1)), LIST_T(BVar(2))))), "List", 1, 1, 2),
+        ("Rec", "List.rec", ["u"],
+         ForallE("a", TYPE0,
+           ForallE("m", ForallE("xs", LIST_T(BVar(0)), SORT_U),
+             ForallE("hn", App(BVar(0), App(Const("List.nil"), BVar(1))),
+               ForallE("hc", ForallE("h", BVar(2), ForallE("t", LIST_T(BVar(3)),
+                 Arrow(App(BVar(3), BVar(0)), App(BVar(4), Apps(Const("List.cons"), BVar(5), BVar(2), BVar(1)))))),
+                 ForallE("xs", LIST_T(BVar(3)), App(BVar(3), BVar(0))))))),
+         "List", 1, 0, 1, 2, 0,
+         [("List.nil", 0,
+           Lam("a", TYPE0, Lam("m", ForallE("xs", LIST_T(BVar(0)), SORT_U),
+             Lam("hn", App(BVar(0), App(Const("List.nil"), BVar(1))),
+               Lam("hc", ForallE("h", BVar(2), ForallE("t", LIST_T(BVar(3)),
+                 Arrow(App(BVar(3), BVar(0)), App(BVar(4), Apps(Const("List.cons"), BVar(5), BVar(2), BVar(1)))))),
+                 BVar(1)))))),
+          ("List.cons", 2,
+           Lam("a", TYPE0, Lam("m", ForallE("xs", LIST_T(BVar(0)), SORT_U),
+             Lam("hn", App(BVar(0), App(Const("List.nil"), BVar(1))),
+               Lam("hc", ForallE("h", BVar(2), ForallE("t", LIST_T(BVar(3)),
+                 Arrow(App(BVar(3), BVar(0)), App(BVar(4), Apps(Const("List.cons"), BVar(5), BVar(2), BVar(1)))))),
+                 Lam("h", BVar(3), Lam("t", LIST_T(BVar(4)),
+                   Apps(BVar(2), BVar(1), BVar(0), Apps(Const("List.rec", [LU]), BVar(5), BVar(4), BVar(3), BVar(2), BVar(0))))))))))],
+         0),
+    ]
+    REC1 = Const("Nat.rec", [L1])
+    ADD_DEF = ("Def", "Nat.add", [], Arrow(NAT_T, Arrow(NAT_T, NAT_T)),
+               Lam("a", NAT_T, Lam("b", NAT_T, Apps(REC1, Lam("_", NAT_T, NAT_T), BVar(1), Lam("k", NAT_T, Lam("ih", NAT_T, App(Const("Nat.succ"), BVar(0)))), BVar(0)))),
+               1, 1)
+    BASE = EQ_DECLS + NAT_DECLS + [ADD_DEF] + LIST_DECLS
+
+    # 1. Rose tree (`Rose.leaf Nat`, `Rose.node (List Rose)`) with nm=2 nested recursor `Rose.rec`
+    ROSE_T = Const("Rose")
+    LROSE_T = LIST_T(ROSE_T)
+    M0_TY = ForallE("r", ROSE_T, SORT_U)
+    M1_TY = ForallE("xs", LROSE_T, SORT_U)
+    MIN_LEAF = ForallE("n", NAT_T, App(BVar(2), App(Const("Rose.leaf"), BVar(0))))
+    MIN_NODE = ForallE("ks", LROSE_T, Arrow(App(BVar(2), BVar(0)), App(BVar(4), App(Const("Rose.node"), BVar(1)))))
+    MIN_NIL  = App(BVar(2), App(Const("List.nil"), ROSE_T))
+    MIN_CONS = ForallE("h", ROSE_T, ForallE("t", LROSE_T,
+                 Arrow(App(BVar(6), BVar(1)),
+                   Arrow(App(BVar(6), BVar(1)),
+                     App(BVar(7), Apps(Const("List.cons"), ROSE_T, BVar(3), BVar(2)))))))
+    ROSE_REC_TY = ForallE("m0", M0_TY, ForallE("m1", M1_TY,
+                    ForallE("hl", MIN_LEAF, ForallE("hn", MIN_NODE,
+                      ForallE("h0", MIN_NIL, ForallE("hc", MIN_CONS,
+                        ForallE("r", ROSE_T, App(BVar(6), BVar(0)))))))))
+    def rose_lam(body):
+        return Lam("m0", M0_TY, Lam("m1", M1_TY,
+                 Lam("hl", MIN_LEAF, Lam("hn", MIN_NODE,
+                   Lam("h0", MIN_NIL, Lam("hc", MIN_CONS, body))))))
+    # Under m0(5) m1(4) hl(3) hn(2) h0(1) hc(0):
+    rhs_leaf = rose_lam(Lam("n", NAT_T, App(BVar(4), BVar(0))))
+    # Under m0(6) m1(5) hl(4) hn(3) h0(2) hc(1) ks(0):
+    # List.rec.{u} Rose m1 h0 (λ h t ih_t. hc h t (Rose.rec.{u} m0 m1 hl hn h0 hc h) ih_t) ks
+    list_step = Lam("h", ROSE_T, Lam("t", LROSE_T, Lam("ih_t", App(BVar(7), BVar(0)),
+                  Apps(BVar(4), BVar(2), BVar(1),
+                       Apps(Const("Rose.rec", [LU]), BVar(9), BVar(8), BVar(7), BVar(6), BVar(5), BVar(4), BVar(2)),
+                       BVar(0)))))
+    rhs_node = rose_lam(Lam("ks", LROSE_T,
+                 Apps(BVar(3), BVar(0),
+                      Apps(Const("List.rec", [LU]), ROSE_T, BVar(5), BVar(2), list_step, BVar(0)))))
+    ROSE_IND = [
+        ("Induct", "Rose", [], TYPE0, 0, 0, ["Rose.leaf", "Rose.node"], 1, 0),
+        ("Ctor", "Rose.leaf", [], Arrow(NAT_T, ROSE_T), "Rose", 0, 0, 1),
+        ("Ctor", "Rose.node", [], Arrow(LROSE_T, ROSE_T), "Rose", 1, 0, 1),
+    ]
+    ROSE_REC = ("Rec", "Rose.rec", ["u"], ROSE_REC_TY, "Rose", 0, 0, 2, 4, 0,
+                [("Rose.leaf", 1, rhs_leaf), ("Rose.node", 1, rhs_node)], 0)
+    # Concrete rose_sum: leaf n => n, node ks => sum(ks), tested via Eq.refl!
+    RSUM_DEF = ("Def", "rose_sum", [], Arrow(ROSE_T, NAT_T),
+                Lam("r", ROSE_T,
+                  Apps(Const("Rose.rec", [L1]),
+                       Lam("_", ROSE_T, NAT_T),
+                       Lam("_", LROSE_T, NAT_T),
+                       Lam("n", NAT_T, BVar(0)),
+                       Lam("ks", LROSE_T, Lam("ih", NAT_T, BVar(0))),
+                       Const("Nat.zero"),
+                       Lam("h", ROSE_T, Lam("t", LROSE_T, Lam("ih_h", NAT_T, Lam("ih_t", NAT_T, Apps(Const("Nat.add"), BVar(1), BVar(0)))))),
+                       BVar(0))), 1, 2)
+    def mk_rlist(elems):
+        cur = App(Const("List.nil"), ROSE_T)
+        for e in reversed(elems):
+            cur = Apps(Const("List.cons"), ROSE_T, e, cur)
+        return cur
+    sample_rose = App(Const("Rose.node"), mk_rlist([
+        App(Const("Rose.leaf"), LitNat(10)),
+        App(Const("Rose.node"), mk_rlist([App(Const("Rose.leaf"), LitNat(20)), App(Const("Rose.leaf"), LitNat(12))]))
+    ]))
+    st_rsum = Apps(Const("Eq", [L1]), NAT_T, App(Const("rose_sum"), sample_rose), LitNat(42))
+    th_rsum = ("Thm", "rsum_ok", [], st_rsum, Apps(Const("Eq.refl", [L1]), NAT_T, LitNat(42)))
+    run_case("r21a_nested_rose_rec_nm2_compute_accept",
+             encode_cic(BASE + ROSE_IND + [ROSE_REC, RSUM_DEF, th_rsum], "rsum_ok", st_rsum)[0], True)
+
+    # Wrong concrete sum must reject
+    st_rbad = Apps(Const("Eq", [L1]), NAT_T, App(Const("rose_sum"), sample_rose), LitNat(43))
+    th_rbad = ("Thm", "rsum_bad", [], st_rbad, Apps(Const("Eq.refl", [L1]), NAT_T, LitNat(43)))
+    run_case("r21b_nested_rose_wrong_sum_reject",
+             encode_cic(BASE + ROSE_IND + [ROSE_REC, RSUM_DEF, th_rbad], "rsum_bad", st_rbad)[0], False)
+
+    # 2. Two-level CoreType-like nested inductive: MyCT with FnPtr(List MyCT, List MyCT) and Struct(List (NestFT MyCT))
+    NFT_T = lambda a: App(Const("NestFT"), a)
+    NFT_DECLS = [
+        ("Induct", "NestFT", [], Arrow(TYPE0, TYPE0), 1, 0, ["NestFT.mk"], 0, 0),
+        ("Ctor", "NestFT.mk", [], ForallE("a", TYPE0, Arrow(BVar(0), Arrow(NAT_T, NFT_T(BVar(2))))), "NestFT", 0, 1, 2),
+        ("Rec", "NestFT.rec", ["u"],
+         ForallE("a", TYPE0,
+           ForallE("m", ForallE("x", NFT_T(BVar(0)), SORT_U),
+             ForallE("hmk", ForallE("t", BVar(1), ForallE("al", NAT_T, App(BVar(2), Apps(Const("NestFT.mk"), BVar(3), BVar(1), BVar(0))))),
+               ForallE("x", NFT_T(BVar(2)), App(BVar(2), BVar(0)))))),
+         "NestFT", 1, 0, 1, 1, 0,
+         [("NestFT.mk", 2,
+           Lam("a", TYPE0, Lam("m", ForallE("x", NFT_T(BVar(0)), SORT_U),
+             Lam("hmk", ForallE("t", BVar(1), ForallE("al", NAT_T, App(BVar(2), Apps(Const("NestFT.mk"), BVar(3), BVar(1), BVar(0))))),
+               Lam("t", BVar(2), Lam("al", NAT_T, Apps(BVar(2), BVar(1), BVar(0))))))))],
+         0),
+    ]
+    CT_T = Const("MyCT")
+    LCT_T = LIST_T(CT_T)
+    FT_CT = NFT_T(CT_T)
+    LFT_T = LIST_T(FT_CT)
+    # Aux order: A0 = List MyCT, A1 = List (NestFT MyCT), A2 = NestFT MyCT => nm = 4, nmin = 3 + 2 + 2 + 1 = 8
+    CM0 = ForallE("x", CT_T, SORT_U)
+    CM1 = ForallE("x", LCT_T, SORT_U)
+    CM2 = ForallE("x", LFT_T, SORT_U)
+    CM3 = ForallE("x", FT_CT, SORT_U)
+    # Minors under m0, m1, m2, m3 (stack grows by 1 per preceding minor!):
+    # c0 (I32): under m0(3) m1(2) m2(1) m3(0)
+    C_M_I32 = App(BVar(3), Const("MyCT.I32"))
+    # c1 (Fn ps rs): under m0(4) m1(3) m2(2) m3(1) c0(0)
+    C_M_FN = ForallE("ps", LCT_T, ForallE("rs", LCT_T,
+               Arrow(App(BVar(5), BVar(1)), Arrow(App(BVar(6), BVar(1)),
+                 App(BVar(8), Apps(Const("MyCT.Fn"), BVar(3), BVar(2)))))))
+    # c2 (St fs): under m0(5) m1(4) m2(3) m3(2) c0(1) c1(0)
+    C_M_ST = ForallE("fs", LFT_T, Arrow(App(BVar(4), BVar(0)), App(BVar(7), App(Const("MyCT.St"), BVar(1)))))
+    # c3 (LCT nil): under m0(6) m1(5) m2(4) m3(3) c0..c2(2..0)
+    C_M_LCT0 = App(BVar(5), App(Const("List.nil"), CT_T))
+    # c4 (LCT cons): under m0(7) m1(6) m2(5) m3(4) c0..c3(3..0)
+    C_M_LCT1 = ForallE("h", CT_T, ForallE("t", LCT_T,
+                 Arrow(App(BVar(9), BVar(1)), Arrow(App(BVar(9), BVar(1)),
+                   App(BVar(10), Apps(Const("List.cons"), CT_T, BVar(3), BVar(2)))))))
+    # c5 (LFT nil): under m0(8) m1(7) m2(6) m3(5) c0..c4(4..0)
+    C_M_LFT0 = App(BVar(6), App(Const("List.nil"), FT_CT))
+    # c6 (LFT cons): under m0(9) m1(8) m2(7) m3(6) c0..c5(5..0)
+    C_M_LFT1 = ForallE("f", FT_CT, ForallE("r", LFT_T,
+                 Arrow(App(BVar(8), BVar(1)), Arrow(App(BVar(10), BVar(1)),
+                   App(BVar(11), Apps(Const("List.cons"), FT_CT, BVar(3), BVar(2)))))))
+    # c7 (FT mk): under m0(10) m1(9) m2(8) m3(7) c0..c6(6..0)
+    C_M_FT = ForallE("ty", CT_T, ForallE("al", NAT_T,
+               Arrow(App(BVar(12), BVar(1)),
+                 App(BVar(10), Apps(Const("NestFT.mk"), CT_T, BVar(2), BVar(1))))))
+    CT_REC_TY = ForallE("m0", CM0, ForallE("m1", CM1, ForallE("m2", CM2, ForallE("m3", CM3,
+                  ForallE("c0", C_M_I32, ForallE("c1", C_M_FN, ForallE("c2", C_M_ST,
+                    ForallE("c3", C_M_LCT0, ForallE("c4", C_M_LCT1, ForallE("c5", C_M_LFT0,
+                      ForallE("c6", C_M_LFT1, ForallE("c7", C_M_FT,
+                        ForallE("x", CT_T, App(BVar(12), BVar(0)))))))))))))))
+    def ct_lam(body):
+        return Lam("m0", CM0, Lam("m1", CM1, Lam("m2", CM2, Lam("m3", CM3,
+                 Lam("c0", C_M_I32, Lam("c1", C_M_FN, Lam("c2", C_M_ST,
+                   Lam("c3", C_M_LCT0, Lam("c4", C_M_LCT1, Lam("c5", C_M_LFT0,
+                     Lam("c6", C_M_LFT1, Lam("c7", C_M_FT, body))))))))))))
+    # Inside ct_lam (12 binders: m0=11,m1=10,m2=9,m3=8, c0=7,c1=6,c2=5,c3=4,c4=3,c5=2,c6=1,c7=0):
+    def ct_rec_app(extra_depth, arg):
+        # BVar(11+d) .. BVar(0+d)
+        return Apps(Const("MyCT.rec", [LU]), *[BVar(11 + extra_depth - i) for i in range(12)], arg)
+    def lct_elim(extra_depth, arg):
+        # m1=10+d, c3=4+d, c4=3+d; inside step (3 binders: h=2,t=1,ih_t=0): d2=extra_depth+3
+        d2 = extra_depth + 3
+        stp = Lam("h", CT_T, Lam("t", LCT_T, Lam("ih_t", App(BVar(10 + extra_depth + 2), BVar(0)),
+                Apps(BVar(3 + d2), BVar(2), BVar(1), ct_rec_app(d2, BVar(2)), BVar(0)))))
+        return Apps(Const("List.rec", [LU]), CT_T, BVar(10 + extra_depth), BVar(4 + extra_depth), stp, arg)
+    def ft_elim(extra_depth, arg):
+        # m3=8+d, c7=0+d; inside step (2 binders: ty=1,al=0): d2=extra_depth+2
+        d2 = extra_depth + 2
+        stp = Lam("ty", CT_T, Lam("al", NAT_T, Apps(BVar(0 + d2), BVar(1), BVar(0), ct_rec_app(d2, BVar(1)))))
+        return Apps(Const("NestFT.rec", [LU]), CT_T, BVar(8 + extra_depth), stp, arg)
+    def lft_elim(extra_depth, arg):
+        # m2=9+d, c5=2+d, c6=1+d; inside step (3 binders: f=2,r=1,ih_r=0): d2=extra_depth+3
+        d2 = extra_depth + 3
+        stp = Lam("f", FT_CT, Lam("r", LFT_T, Lam("ih_r", App(BVar(9 + extra_depth + 2), BVar(0)),
+                Apps(BVar(1 + d2), BVar(2), BVar(1), ft_elim(d2, BVar(2)), BVar(0)))))
+        return Apps(Const("List.rec", [LU]), FT_CT, BVar(9 + extra_depth), BVar(2 + extra_depth), stp, arg)
+    ct_rhs_i32 = ct_lam(BVar(7))
+    ct_rhs_fn  = ct_lam(Lam("ps", LCT_T, Lam("rs", LCT_T, Apps(BVar(8), BVar(1), BVar(0), lct_elim(2, BVar(1)), lct_elim(2, BVar(0))))))
+    ct_rhs_st  = ct_lam(Lam("fs", LFT_T, Apps(BVar(6), BVar(0), lft_elim(1, BVar(0)))))
+    CT_DECLS = NFT_DECLS + [
+        ("Induct", "MyCT", [], TYPE0, 0, 0, ["MyCT.I32", "MyCT.Fn", "MyCT.St"], 1, 0),
+        ("Ctor", "MyCT.I32", [], CT_T, "MyCT", 0, 0, 0),
+        ("Ctor", "MyCT.Fn", [], Arrow(LCT_T, Arrow(LCT_T, CT_T)), "MyCT", 1, 0, 2),
+        ("Ctor", "MyCT.St", [], Arrow(LFT_T, CT_T), "MyCT", 2, 0, 1),
+        ("Rec", "MyCT.rec", ["u"], CT_REC_TY, "MyCT", 0, 0, 4, 8, 0,
+         [("MyCT.I32", 0, ct_rhs_i32), ("MyCT.Fn", 2, ct_rhs_fn), ("MyCT.St", 1, ct_rhs_st)], 0),
+    ]
+    # Concrete rank function over MyCT: I32=>1, Fn ps rs => 1+rank(ps)+rank(rs), St fs => 1+rank(fs)
+    RANK_DEF = ("Def", "ct_rank", [], Arrow(CT_T, NAT_T),
+                Lam("x", CT_T,
+                  Apps(Const("MyCT.rec", [L1]),
+                       Lam("_", CT_T, NAT_T), Lam("_", LCT_T, NAT_T), Lam("_", LFT_T, NAT_T), Lam("_", FT_CT, NAT_T),
+                       LitNat(1),
+                       Lam("ps", LCT_T, Lam("rs", LCT_T, Lam("ip", NAT_T, Lam("ir", NAT_T,
+                         Apps(Const("Nat.add"), LitNat(1), Apps(Const("Nat.add"), BVar(1), BVar(0))))))),
+                       Lam("fs", LFT_T, Lam("if", NAT_T, Apps(Const("Nat.add"), LitNat(1), BVar(0)))),
+                       Const("Nat.zero"),
+                       Lam("h", CT_T, Lam("t", LCT_T, Lam("ih", NAT_T, Lam("it", NAT_T,
+                         Apps(Const("Nat.add"), LitNat(1), Apps(Const("Nat.add"), BVar(1), BVar(0))))))),
+                       Const("Nat.zero"),
+                       Lam("f", FT_CT, Lam("r", LFT_T, Lam("if", NAT_T, Lam("ir", NAT_T,
+                         Apps(Const("Nat.add"), LitNat(1), Apps(Const("Nat.add"), BVar(1), BVar(0))))))),
+                       Lam("ty", CT_T, Lam("al", NAT_T, Lam("it", NAT_T, BVar(0)))),
+                       BVar(0))), 1, 2)
+    # St([FT(Fn([I32], []), 4)]) => 1 + (1 + (1 + (1 + 1 + 0) + 0) + 0) = 5
+    ct_one = Apps(Const("List.cons"), CT_T, Const("MyCT.I32"), App(Const("List.nil"), CT_T))
+    ct_fn  = Apps(Const("MyCT.Fn"), ct_one, App(Const("List.nil"), CT_T))
+    ct_ft  = Apps(Const("NestFT.mk"), CT_T, ct_fn, LitNat(4))
+    ct_st  = App(Const("MyCT.St"), Apps(Const("List.cons"), FT_CT, ct_ft, App(Const("List.nil"), FT_CT)))
+    st_rk  = Apps(Const("Eq", [L1]), NAT_T, App(Const("ct_rank"), ct_st), LitNat(5))
+    th_rk  = ("Thm", "ct_rank_ok", [], st_rk, Apps(Const("Eq.refl", [L1]), NAT_T, LitNat(5)))
+    run_case("r21c_nested_2level_coretype_nm4_rank_accept",
+             encode_cic(BASE + CT_DECLS + [RANK_DEF, th_rk], "ct_rank_ok", st_rk)[0], True)
+
+    # 3. Prop nested inductive eliminating to Prop (nm=2, 0 extra lparams) -> accept; to Type (lparams=["u"]) -> reject!
+    PLIST_T = lambda p: App(Const("PList"), p)
+    PLIST_DECLS = [
+        ("Induct", "PList", [], Arrow(PROP, TYPE0), 1, 0, ["PList.nil", "PList.cons"], 1, 0),
+        ("Ctor", "PList.nil", [], ForallE("p", PROP, PLIST_T(BVar(0))), "PList", 0, 1, 0),
+        ("Ctor", "PList.cons", [], ForallE("p", PROP, Arrow(BVar(0), Arrow(PLIST_T(BVar(1)), PLIST_T(BVar(2))))), "PList", 1, 1, 2),
+        ("Rec", "PList.rec", ["u"],
+         ForallE("p", PROP,
+           ForallE("m", ForallE("xs", PLIST_T(BVar(0)), SORT_U),
+             ForallE("hn", App(BVar(0), App(Const("PList.nil"), BVar(1))),
+               ForallE("hc", ForallE("h", BVar(2), ForallE("t", PLIST_T(BVar(3)),
+                 Arrow(App(BVar(3), BVar(0)), App(BVar(4), Apps(Const("PList.cons"), BVar(5), BVar(2), BVar(1)))))),
+                 ForallE("xs", PLIST_T(BVar(3)), App(BVar(3), BVar(0))))))),
+         "PList", 1, 0, 1, 2, 0,
+         [("PList.nil", 0,
+           Lam("p", PROP, Lam("m", ForallE("xs", PLIST_T(BVar(0)), SORT_U),
+             Lam("hn", App(BVar(0), App(Const("PList.nil"), BVar(1))),
+               Lam("hc", ForallE("h", BVar(2), ForallE("t", PLIST_T(BVar(3)),
+                 Arrow(App(BVar(3), BVar(0)), App(BVar(4), Apps(Const("PList.cons"), BVar(5), BVar(2), BVar(1)))))),
+                 BVar(1)))))),
+          ("PList.cons", 2,
+           Lam("p", PROP, Lam("m", ForallE("xs", PLIST_T(BVar(0)), SORT_U),
+             Lam("hn", App(BVar(0), App(Const("PList.nil"), BVar(1))),
+               Lam("hc", ForallE("h", BVar(2), ForallE("t", PLIST_T(BVar(3)),
+                 Arrow(App(BVar(3), BVar(0)), App(BVar(4), Apps(Const("PList.cons"), BVar(5), BVar(2), BVar(1)))))),
+                 Lam("h", BVar(3), Lam("t", PLIST_T(BVar(4)),
+                   Apps(BVar(2), BVar(1), BVar(0), Apps(Const("PList.rec", [LU]), BVar(5), BVar(4), BVar(3), BVar(2), BVar(0))))))))))],
+         0),
+    ]
+    PI_T = Const("PInd")
+    LPI_T = PLIST_T(PI_T)
+    PM0 = ForallE("x", PI_T, PROP)
+    PM1 = ForallE("xs", LPI_T, PROP)
+    P_MIN_MK = ForallE("xs", LPI_T, Arrow(App(BVar(1), BVar(0)), App(BVar(3), App(Const("PInd.mk"), BVar(1)))))
+    P_MIN_0  = App(BVar(1), App(Const("PList.nil"), PI_T))
+    P_MIN_C  = ForallE("h", PI_T, ForallE("t", LPI_T,
+                 Arrow(App(BVar(5), BVar(1)), Arrow(App(BVar(5), BVar(1)),
+                   App(BVar(6), Apps(Const("PList.cons"), PI_T, BVar(3), BVar(2)))))))
+    P_REC_TY = ForallE("m0", PM0, ForallE("m1", PM1, ForallE("hmk", P_MIN_MK,
+                 ForallE("h0", P_MIN_0, ForallE("hc", P_MIN_C, ForallE("x", PI_T, App(BVar(5), BVar(0))))))))
+    p_step = Lam("h", PI_T, Lam("t", LPI_T, Lam("ih", App(BVar(6), BVar(0)),
+               Apps(BVar(4), BVar(2), BVar(1),
+                    Apps(Const("PInd.rec"), BVar(8), BVar(7), BVar(6), BVar(5), BVar(4), BVar(2)), BVar(0)))))
+    p_rhs = Lam("m0", PM0, Lam("m1", PM1, Lam("hmk", P_MIN_MK, Lam("h0", P_MIN_0, Lam("hc", P_MIN_C,
+              Lam("xs", LPI_T, Apps(BVar(3), BVar(0),
+                Apps(Const("PList.rec", [L0]), PI_T, BVar(4), BVar(2), p_step, BVar(0)))))))))
+    PIND_DECLS = PLIST_DECLS + [
+        ("Induct", "PInd", [], PROP, 0, 0, ["PInd.mk"], 1, 0),
+        ("Ctor", "PInd.mk", [], Arrow(LPI_T, PI_T), "PInd", 0, 0, 1),
+    ]
+    PIND_REC_OK = ("Rec", "PInd.rec", [], P_REC_TY, "PInd", 0, 0, 2, 3, 0, [("PInd.mk", 1, p_rhs)], 0)
+    st_pi = Apps(Const("Eq", [L1]), NAT_T, Const("Nat.zero"), Const("Nat.zero"))
+    th_pi = ("Thm", "pi_ok", [], st_pi, Apps(Const("Eq.refl", [L1]), NAT_T, Const("Nat.zero")))
+    run_case("r21d_prop_nested_rec_to_prop_accept",
+             encode_cic(BASE + PIND_DECLS + [PIND_REC_OK, th_pi], "pi_ok", st_pi)[0], True)
+
+    # Adversarial negatives:
+    # r21e: illegal large elimination out of Prop nested inductive
+    PM0U = ForallE("x", PI_T, SORT_U)
+    PM1U = ForallE("xs", LPI_T, SORT_U)
+    P_REC_BADU = ("Rec", "PInd.rec", ["u"],
+                  ForallE("m0", PM0U, ForallE("m1", PM1U, ForallE("hmk", P_MIN_MK,
+                    ForallE("h0", P_MIN_0, ForallE("hc", P_MIN_C, ForallE("x", PI_T, App(BVar(5), BVar(0)))))))),
+                  "PInd", 0, 0, 2, 3, 0, [("PInd.mk", 1, p_rhs)], 0)
+    run_case("r21e_prop_nested_large_elim_reject",
+             encode_cic(BASE + PIND_DECLS + [P_REC_BADU, th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21f: nm=2 on non-nested Nat rejected
+    bad_nat_rec = ("Rec", "Nat.rec2", ["u"], ROSE_REC_TY, "Nat", 0, 0, 2, 2, 0,
+                   [("Nat.zero", 0, Const("Nat.zero")), ("Nat.succ", 1, Const("Nat.zero"))], 0)
+    run_case("r21f_nm2_on_non_nested_nat_reject",
+             encode_cic(BASE + ROSE_IND + [bad_nat_rec, th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21g: wrong nm (nm=3 instead of 2 on Rose) rejected
+    bad_nm = ("Rec", "Rose.rec", ["u"], ROSE_REC_TY, "Rose", 0, 0, 3, 4, 0,
+              [("Rose.leaf", 1, rhs_leaf), ("Rose.node", 1, rhs_node)], 0)
+    run_case("r21g_nested_wrong_nm_reject",
+             encode_cic(BASE + ROSE_IND + [bad_nm, th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21h: wrong nmin (nmin=3 instead of 4 on Rose) rejected
+    bad_nmin = ("Rec", "Rose.rec", ["u"], ROSE_REC_TY, "Rose", 0, 0, 2, 3, 0,
+                [("Rose.leaf", 1, rhs_leaf), ("Rose.node", 1, rhs_node)], 0)
+    run_case("r21h_nested_wrong_nmin_reject",
+             encode_cic(BASE + ROSE_IND + [bad_nmin, th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21i: forged RHS returning h0 instead of List.rec on Rose.node rejected
+    forged_rhs_node = rose_lam(Lam("ks", LROSE_T, Apps(BVar(3), BVar(0), BVar(2))))
+    bad_rhs = ("Rec", "Rose.rec", ["u"], ROSE_REC_TY, "Rose", 0, 0, 2, 4, 0,
+               [("Rose.leaf", 1, rhs_leaf), ("Rose.node", 1, forged_rhs_node)], 0)
+    run_case("r21i_nested_forged_rhs_no_listrec_reject",
+             encode_cic(BASE + ROSE_IND + [bad_rhs, th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21j: kflag=1 on nested recursor rejected
+    bad_kf = ("Rec", "Rose.rec", ["u"], ROSE_REC_TY, "Rose", 0, 0, 2, 4, 1,
+              [("Rose.leaf", 1, rhs_leaf), ("Rose.node", 1, rhs_node)], 0)
+    run_case("r21j_nested_kflag_reject",
+             encode_cic(BASE + ROSE_IND + [bad_kf, th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21k: swapped auxiliary motives on MyCT (m1=LFT_T, m2=LCT_T) rejected
+    swapped_ty = ForallE("m0", CM0, ForallE("m1", CM2, ForallE("m2", CM1, ForallE("m3", CM3,
+                   ForallE("c0", C_M_I32, ForallE("c1", C_M_FN, ForallE("c2", C_M_ST,
+                     ForallE("c3", C_M_LCT0, ForallE("c4", C_M_LCT1, ForallE("c5", C_M_LFT0,
+                       ForallE("c6", C_M_LFT1, ForallE("c7", C_M_FT,
+                         ForallE("x", CT_T, App(BVar(12), BVar(0)))))))))))))))
+    CT_SWAP = NFT_DECLS + [
+        ("Induct", "MyCT", [], TYPE0, 0, 0, ["MyCT.I32", "MyCT.Fn", "MyCT.St"], 1, 0),
+        ("Ctor", "MyCT.I32", [], CT_T, "MyCT", 0, 0, 0),
+        ("Ctor", "MyCT.Fn", [], Arrow(LCT_T, Arrow(LCT_T, CT_T)), "MyCT", 1, 0, 2),
+        ("Ctor", "MyCT.St", [], Arrow(LFT_T, CT_T), "MyCT", 2, 0, 1),
+        ("Rec", "MyCT.rec", ["u"], swapped_ty, "MyCT", 0, 0, 4, 8, 0,
+         [("MyCT.I32", 0, ct_rhs_i32), ("MyCT.Fn", 2, ct_rhs_fn), ("MyCT.St", 1, ct_rhs_st)], 0),
+    ]
+    run_case("r21k_nested_swapped_aux_motives_reject",
+             encode_cic(BASE + CT_SWAP + [th_pi], "pi_ok", st_pi)[0], False)
+
+    # r21l: nm=0 rejected
+    bad_nm0 = ("Rec", "Rose.rec", ["u"], ROSE_REC_TY, "Rose", 0, 0, 0, 4, 0,
+               [("Rose.leaf", 1, rhs_leaf), ("Rose.node", 1, rhs_node)], 0)
+    run_case("r21l_nested_nm0_reject",
+             encode_cic(BASE + ROSE_IND + [bad_nm0, th_pi], "pi_ok", st_pi)[0], False)
+
+_r21()
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF

@@ -1436,16 +1436,35 @@ def k_const_occurs(mut st : KernelState, eid : Nat, target : String) → Bool {
 
 def k_nat_lit_unfold(mut st : KernelState, nbs : List[Nat]) → Nat {
   if nbs.length == 0 {
-    k_mk_const(mut st, "Nat.zero", [])
-  } else {
-    let v = ev_le_bytes_to_nat(nbs)
-    if v == 0 {
-      return k_mk_const(mut st, "Nat.zero", [])
-    }
-    let pred_e = k_intern_expr(mut st, EvDagExpr.DagLitNat(ev_nat_to_le_bytes(v - 1)))
-    let succ_c = k_mk_const(mut st, "Nat.succ", [])
-    k_mk_app(mut st, succ_c, pred_e)
+    return k_mk_const(mut st, "Nat.zero", [])
   }
+  if nbs.length > 64 {
+    st.steps = st.steps + nbs.length * 4
+    if st.steps > st.step_limit {
+      k_fail(mut st, -2, "kernel step limit exceeded")
+      return 0
+    }
+  }
+  ; O(N) little-endian byte decrement (borrowing across zero bytes, stripping trailing zeros).
+  var nz_idx : Int = -1
+  for i in 0 .. nbs.length {
+    if nz_idx < 0 ∧ nbs[i] > 0 { nz_idx = Int.ofNat(i) }
+  }
+  if nz_idx < 0 {
+    return k_mk_const(mut st, "Nat.zero", [])
+  }
+  let bi = Int.natAbs(nz_idx)
+  var pbs : List[Nat] = []
+  for _ in 0 .. bi { pbs = pbs ++ [255] }
+  let d = nbs[bi] - 1
+  if bi + 1 < nbs.length {
+    pbs = pbs ++ [d] ++ nbs.slice(bi + 1, nbs.length)
+  } else if d > 0 {
+    pbs = pbs ++ [d]
+  }
+  let pred_e = if pbs.length == 0 then k_mk_const(mut st, "Nat.zero", []) else k_intern_expr(mut st, EvDagExpr.DagLitNat(pbs))
+  let succ_c = k_mk_const(mut st, "Nat.succ", [])
+  k_mk_app(mut st, succ_c, pred_e)
 }
 
 ; ============================================================================
@@ -1840,6 +1859,13 @@ def k_nat_lit_of(mut st : KernelState, e : Nat, fuel : Nat) → Option[Nat] {
     match st.exprs[w] {
       EvDagExpr.DagLitNat(bs) ⇒ {
         if bs.length > 4096 { return none }
+        if bs.length > 64 {
+          st.steps = st.steps + bs.length
+          if st.steps > st.step_limit {
+            k_fail(mut st, -2, "kernel step limit exceeded")
+            return none
+          }
+        }
         return some(ev_le_bytes_to_nat(bs) + add)
       }
       EvDagExpr.DagConst(ns, ls) ⇒ {
@@ -1889,6 +1915,15 @@ def k_natop_eval(mut st : KernelState, name : String, args : List[Nat], fuel : N
     match b_opt {
       some(v) ⇒ { b = v }
       none ⇒ return none
+    }
+    if b == 0 {
+      if ¬k_tick(mut st) { return none }
+      let zres = if name == "Nat.mul" then k_mk_const(mut st, "Nat.zero", []) else args[0]
+      if k_has_err(st) { return none }
+      let rest = args.slice(arity, args.length)
+      if rest.length == 0 { return some(zres) }
+      let app = k_mk_apps(mut st, zres, rest)
+      return some(app)
     }
     let a_opt = k_nat_lit_of(mut st, args[0], fuel - 1)
     match a_opt {
@@ -3436,23 +3471,43 @@ def k_can_elim_to_type(mut st : KernelState, ind : KernelEnvEntry) → Bool {
 
 ; Close an open expression over a list of (fvar_id, ty, name) binders (from outermost to innermost)
 def k_close_foralls(mut st : KernelState, fv_ids : List[Nat], tys : List[Nat], body : Nat) → Nat {
-  var cur : Nat = body
   let n = fv_ids.length
+  if n == 0 { return body }
+  if n == 1 {
+    let abs_b = k_abs1(mut st, body, fv_ids[0])
+    let r1 = k_mk_forall(mut st, "x", 0, tys[0], abs_b)
+    return r1
+  }
+  var abs_tys : List[Nat] = []
+  for i in 0 .. n {
+    let aty = k_abs_many(mut st, tys[i], fv_ids.slice(0, i))
+    abs_tys = abs_tys ++ [aty]
+  }
+  var cur : Nat = k_abs_many(mut st, body, fv_ids)
   for k in 0 .. n {
     let i = (n - 1) - k
-    let abs_b = k_abs1(mut st, cur, fv_ids[i])
-    cur = k_mk_forall(mut st, "x", 0, tys[i], abs_b)
+    cur = k_mk_forall(mut st, "x", 0, abs_tys[i], cur)
   }
   cur
 }
 
 def k_close_lams(mut st : KernelState, fv_ids : List[Nat], tys : List[Nat], body : Nat) → Nat {
-  var cur : Nat = body
   let n = fv_ids.length
+  if n == 0 { return body }
+  if n == 1 {
+    let abs_b = k_abs1(mut st, body, fv_ids[0])
+    let r1 = k_mk_lam(mut st, "x", 0, tys[0], abs_b)
+    return r1
+  }
+  var abs_tys : List[Nat] = []
+  for i in 0 .. n {
+    let aty = k_abs_many(mut st, tys[i], fv_ids.slice(0, i))
+    abs_tys = abs_tys ++ [aty]
+  }
+  var cur : Nat = k_abs_many(mut st, body, fv_ids)
   for k in 0 .. n {
     let i = (n - 1) - k
-    let abs_b = k_abs1(mut st, cur, fv_ids[i])
-    cur = k_mk_lam(mut st, "x", 0, tys[i], abs_b)
+    cur = k_mk_lam(mut st, "x", 0, abs_tys[i], cur)
   }
   cur
 }
@@ -3755,6 +3810,1055 @@ def k_build_canonical_recursor(
 
   for _ in 0 .. (minor_ids.length + 1 + param_ids.length) { k_pop_local(mut st) }
   KCanonRec { ok := ¬k_has_err(st), rec_ty := full_rec_ty, rhses := rhses }
+}
+
+; ============================================================================
+; Canonical Nested Recursor Synthesis (`nm > 1`, Lean 4 style auxiliary motives)
+; ============================================================================
+
+type KNestedAux {
+  ty_id     : Nat
+  jname     : String
+  jlp       : List[String]
+  jls       : List[Nat]
+  jparams   : List[Nat]
+  jcnames   : List[String]
+  jrec_name : String
+  jrec_lvls : List[Nat]
+  jrec_dep  : Bool
+  jrec_flds : List[List[Bool]]
+}
+
+def k_nat_in_list(x : Nat, xs : List[Nat]) → Bool {
+  for y in xs {
+    if y == x { return true }
+  }
+  false
+}
+
+def k_aux_find(mut st : KernelState, auxs : List[KNestedAux], ty_id : Nat) → Option[Nat] {
+  for i in 0 .. auxs.length {
+    let eq = k_is_def_eq(mut st, ty_id, auxs[i].ty_id)
+    if k_has_err(st) { return none }
+    if eq { return some(i) }
+  }
+  none
+}
+
+def k_make_nested_aux(
+  mut st     : KernelState,
+  ty_id      : Nat,
+  motive_lvl : Nat,
+  dep_elim   : Bool
+) → Option[KNestedAux] {
+  let w = k_whnf(mut st, ty_id)
+  if k_has_err(st) { return none }
+  let u = k_unpack_app(st, w)
+  var jname : String = ""
+  var jls : List[Nat] = []
+  match st.exprs[u.1] {
+    EvDagExpr.DagConst(jns, jlvls) ⇒ {
+      jname = st.strings[jns]
+      jls = jlvls
+    }
+    _ ⇒ return none
+  }
+  if String.toBytes(jname).length == 0 { return none }
+  var jlp : List[String] = []
+  var jty : Nat = 0
+  var jnp : Nat = 0
+  var jni : Nat = 0
+  var jcnames : List[String] = []
+  var jsort : Nat = 0
+  match Map.lookup(st.env, jname) {
+    some(KernelEnvEntry.EInduct(_, elp, ety, enp, eni, ecn, _, esl)) ⇒ {
+      jlp = elp
+      jty = ety
+      jnp = enp
+      jni = eni
+      jcnames = ecn
+      jsort = esl
+    }
+    _ ⇒ return none
+  }
+  if jni ≠ 0 ∨ ¬k_lvl_is_nonzero(st, jsort) ∨ u.2.length ≠ jnp ∨ jls.length ≠ jlp.length {
+    return none
+  }
+  let jrec_name = jname ++ ".rec"
+  var jrlp : List[String] = []
+  var jrty : Nat = 0
+  var jr_ok : Bool = false
+  match Map.lookup(st.env, jrec_name) {
+    some(KernelEnvEntry.ERec(_, elp, ety, eind, enp, eni, enm, enmin, ekf, _)) ⇒ {
+      if eind == jname ∧ enp == jnp ∧ eni == 0 ∧ enm == 1 ∧ enmin == jcnames.length ∧ ¬ekf {
+        jrlp = elp
+        jrty = ety
+        jr_ok = true
+      }
+    }
+    _ ⇒ ()
+  }
+  if ¬jr_ok { return none }
+  var jrec_lvls : List[Nat] = []
+  if jrlp.length == jlp.length + 1 {
+    jrec_lvls = [motive_lvl] ++ jls
+  } else if jrlp.length == jlp.length {
+    let is_z = k_lvl_is_zero(mut st, motive_lvl)
+    if ¬is_z ∨ k_has_err(st) { return none }
+    jrec_lvls = jls
+  } else {
+    return none
+  }
+  ; Inspect J.rec's motive binder to determine whether J.rec is dependent
+  var cur_jr : Nat = k_subst_levels_expr(mut st, jrty, jrlp, jrec_lvls)
+  if k_has_err(st) { return none }
+  for pi in 0 .. jnp {
+    let rw = k_whnf(mut st, cur_jr)
+    if k_has_err(st) { return none }
+    match st.exprs[rw] {
+      EvDagExpr.DagForallE(_, _, _, body) ⇒ { cur_jr = k_inst1(mut st, body, u.2[pi]) }
+      _ ⇒ return none
+    }
+  }
+  let m_w = k_whnf(mut st, cur_jr)
+  if k_has_err(st) { return none }
+  var jrec_dep : Bool = false
+  match st.exprs[m_w] {
+    EvDagExpr.DagForallE(_, _, m_dom, _) ⇒ {
+      let md_w = k_whnf(mut st, m_dom)
+      if k_has_err(st) { return none }
+      match st.exprs[md_w] {
+        EvDagExpr.DagForallE(_, _, _, _) ⇒ { jrec_dep = true }
+        EvDagExpr.DagSort(_) ⇒ { jrec_dep = false }
+        _ ⇒ return none
+      }
+    }
+    _ ⇒ return none
+  }
+  if dep_elim ∧ ¬jrec_dep { return none }
+  ; Compute which fields of each J constructor are direct J-recursive fields
+  ; (rejecting containers that are themselves nested or higher-order recursive).
+  var cur_jty : Nat = k_subst_levels_expr(mut st, jty, jlp, jls)
+  if k_has_err(st) { return none }
+  var jp_ids : List[Nat] = []
+  var jp_fvs : List[Nat] = []
+  for _ in 0 .. jnp {
+    let jw = k_whnf(mut st, cur_jty)
+    if k_has_err(st) {
+      for _ in 0 .. jp_ids.length { k_pop_local(mut st) }
+      return none
+    }
+    match st.exprs[jw] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        jp_ids = jp_ids ++ [fid]
+        jp_fvs = jp_fvs ++ [fe]
+        cur_jty = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ {
+        for _ in 0 .. jp_ids.length { k_pop_local(mut st) }
+        return none
+      }
+    }
+  }
+  var jrec_flds : List[List[Bool]] = []
+  var flds_ok : Bool = true
+  for q in 0 .. jcnames.length {
+    if flds_ok {
+      var clp : List[String] = []
+      var cty : Nat = 0
+      var cnp : Nat = 0
+      var cnf : Nat = 0
+      var cfound : Bool = false
+      match Map.lookup(st.env, jcnames[q]) {
+        some(KernelEnvEntry.ECtor(_, elp, ety, _, _, enp, enf)) ⇒ {
+          clp = elp
+          cty = ety
+          cnp = enp
+          cnf = enf
+          cfound = true
+        }
+        _ ⇒ ()
+      }
+      if ¬cfound ∨ cnp ≠ jnp {
+        flds_ok = false
+      } else {
+        var cur_c : Nat = k_subst_levels_expr(mut st, cty, clp, jls)
+        if k_has_err(st) { flds_ok = false }
+        for pi in 0 .. jnp {
+          if flds_ok {
+            let cw = k_whnf(mut st, cur_c)
+            if k_has_err(st) { flds_ok = false }
+            else {
+              match st.exprs[cw] {
+                EvDagExpr.DagForallE(_, _, _, cbody) ⇒ { cur_c = k_inst1(mut st, cbody, jp_fvs[pi]) }
+                _ ⇒ { flds_ok = false }
+              }
+            }
+          }
+        }
+        var cf_rec : List[Bool] = []
+        var pushed_f : Nat = 0
+        for _ in 0 .. cnf {
+          if flds_ok {
+            let cw = k_whnf(mut st, cur_c)
+            if k_has_err(st) { flds_ok = false }
+            else {
+              match st.exprs[cw] {
+                EvDagExpr.DagForallE(_, _, fdom, fbody) ⇒ {
+                  let jpos = k_check_strict_pos(mut st, fdom, jname, jp_fvs, jls, 0)
+                  if ¬jpos.ok ∨ jpos.nested ∨ (jpos.is_rec ∧ jpos.arg_tys.length > 0) ∨ k_has_err(st) {
+                    flds_ok = false
+                  } else {
+                    cf_rec = cf_rec ++ [jpos.is_rec]
+                    let fid = k_push_local(mut st, fdom, none)
+                    pushed_f = pushed_f + 1
+                    let fe = k_mk_fvar(mut st, fid)
+                    cur_c = k_inst1(mut st, fbody, fe)
+                  }
+                }
+                _ ⇒ { flds_ok = false }
+              }
+            }
+          }
+        }
+        for _ in 0 .. pushed_f { k_pop_local(mut st) }
+        jrec_flds = jrec_flds ++ [cf_rec]
+      }
+    }
+  }
+  for _ in 0 .. jp_ids.length { k_pop_local(mut st) }
+  if ¬flds_ok ∨ k_has_err(st) { return none }
+  some(KNestedAux {
+    ty_id := w, jname := jname, jlp := jlp, jls := jls, jparams := u.2,
+    jcnames := jcnames, jrec_name := jrec_name, jrec_lvls := jrec_lvls,
+    jrec_dep := jrec_dep, jrec_flds := jrec_flds
+  })
+}
+
+def k_collect_nested_aux(
+  mut st     : KernelState,
+  ind_name   : String,
+  ind_lvls   : List[Nat],
+  param_fvs  : List[Nat],
+  np         : Nat,
+  ni         : Nat,
+  cnames     : List[String],
+  motive_lvl : Nat,
+  dep_elim   : Bool
+) → Option[List[KNestedAux]] {
+  var auxs : List[KNestedAux] = []
+  ; 1. Scan direct constructors of ind_name
+  for ci in 0 .. cnames.length {
+    var cty : Nat = 0
+    var cnf : Nat = 0
+    var ok_c : Bool = false
+    match Map.lookup(st.env, cnames[ci]) {
+      some(KernelEnvEntry.ECtor(_, _, ety, _, _, _, enf)) ⇒ {
+        cty = ety
+        cnf = enf
+        ok_c = true
+      }
+      _ ⇒ ()
+    }
+    if ¬ok_c { return none }
+    var cur_c : Nat = cty
+    for pi in 0 .. np {
+      let cw = k_whnf(mut st, cur_c)
+      if k_has_err(st) { return none }
+      match st.exprs[cw] {
+        EvDagExpr.DagForallE(_, _, _, cbody) ⇒ { cur_c = k_inst1(mut st, cbody, param_fvs[pi]) }
+        _ ⇒ return none
+      }
+    }
+    var pushed : Nat = 0
+    var fld_ok : Bool = true
+    for _ in 0 .. cnf {
+      if fld_ok {
+        let cw = k_whnf(mut st, cur_c)
+        if k_has_err(st) { fld_ok = false }
+        else {
+          match st.exprs[cw] {
+            EvDagExpr.DagForallE(_, _, fdom, fbody) ⇒ {
+              let fpos = k_check_strict_pos(mut st, fdom, ind_name, param_fvs, ind_lvls, ni)
+              if ¬fpos.ok ∨ k_has_err(st) {
+                fld_ok = false
+              } else {
+                if fpos.nested {
+                  let existing = k_aux_find(mut st, auxs, fdom)
+                  if k_has_err(st) { fld_ok = false }
+                  else {
+                    match existing {
+                      some(_) ⇒ ()
+                      none ⇒ {
+                        if auxs.length ≥ 64 { fld_ok = false }
+                        else {
+                          let made = k_make_nested_aux(mut st, fdom, motive_lvl, dep_elim)
+                          match made {
+                            some(ax) ⇒ { auxs = auxs ++ [ax] }
+                            none ⇒ { fld_ok = false }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                let fid = k_push_local(mut st, fdom, none)
+                pushed = pushed + 1
+                let fe = k_mk_fvar(mut st, fid)
+                cur_c = k_inst1(mut st, fbody, fe)
+              }
+            }
+            _ ⇒ { fld_ok = false }
+          }
+        }
+      }
+    }
+    for _ in 0 .. pushed { k_pop_local(mut st) }
+    if ¬fld_ok ∨ k_has_err(st) { return none }
+  }
+  ; 2. BFS-expand nested fields inside every discovered auxiliary type
+  var qi : Nat = 0
+  for _ in 0 .. 64 {
+    if qi < auxs.length {
+      let ax = auxs[qi]
+      for q in 0 .. ax.jcnames.length {
+        var clp : List[String] = []
+        var cty : Nat = 0
+        var cnf : Nat = 0
+        var cfound : Bool = false
+        match Map.lookup(st.env, ax.jcnames[q]) {
+          some(KernelEnvEntry.ECtor(_, elp, ety, _, _, _, enf)) ⇒ {
+            clp = elp
+            cty = ety
+            cnf = enf
+            cfound = true
+          }
+          _ ⇒ ()
+        }
+        if ¬cfound { return none }
+        var cur_c : Nat = k_subst_levels_expr(mut st, cty, clp, ax.jls)
+        if k_has_err(st) { return none }
+        for pi in 0 .. ax.jparams.length {
+          let cw = k_whnf(mut st, cur_c)
+          if k_has_err(st) { return none }
+          match st.exprs[cw] {
+            EvDagExpr.DagForallE(_, _, _, cbody) ⇒ { cur_c = k_inst1(mut st, cbody, ax.jparams[pi]) }
+            _ ⇒ return none
+          }
+        }
+        var pushed : Nat = 0
+        var fld_ok : Bool = true
+        for _ in 0 .. cnf {
+          if fld_ok {
+            let cw = k_whnf(mut st, cur_c)
+            if k_has_err(st) { fld_ok = false }
+            else {
+              match st.exprs[cw] {
+                EvDagExpr.DagForallE(_, _, fdom, fbody) ⇒ {
+                  let fpos = k_check_strict_pos(mut st, fdom, ind_name, param_fvs, ind_lvls, ni)
+                  if ¬fpos.ok ∨ k_has_err(st) {
+                    fld_ok = false
+                  } else {
+                    if fpos.nested {
+                      let existing = k_aux_find(mut st, auxs, fdom)
+                      if k_has_err(st) { fld_ok = false }
+                      else {
+                        match existing {
+                          some(_) ⇒ ()
+                          none ⇒ {
+                            if auxs.length ≥ 64 { fld_ok = false }
+                            else {
+                              let made = k_make_nested_aux(mut st, fdom, motive_lvl, dep_elim)
+                              match made {
+                                some(ax2) ⇒ { auxs = auxs ++ [ax2] }
+                                none ⇒ { fld_ok = false }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    let fid = k_push_local(mut st, fdom, none)
+                    pushed = pushed + 1
+                    let fe = k_mk_fvar(mut st, fid)
+                    cur_c = k_inst1(mut st, fbody, fe)
+                  }
+                }
+                _ ⇒ { fld_ok = false }
+              }
+            }
+          }
+        }
+        for _ in 0 .. pushed { k_pop_local(mut st) }
+        if ¬fld_ok ∨ k_has_err(st) { return none }
+      }
+      qi = qi + 1
+    }
+  }
+  if qi < auxs.length { return none }
+  some(auxs)
+}
+
+def k_build_aux_elim(
+  mut st         : KernelState,
+  auxs           : List[KNestedAux],
+  aux_idx        : Nat,
+  arg_e          : Nat,
+  ind_name       : String,
+  ind_lvls       : List[Nat],
+  np             : Nat,
+  ni             : Nat,
+  param_fvs      : List[Nat],
+  rec_const      : Nat,
+  all_motive_fvs : List[Nat],
+  all_minor_fvs  : List[Nat],
+  aux_minor_offs : List[Nat],
+  dep_elim       : Bool,
+  visited        : List[Nat],
+  depth          : Nat
+) → Option[Nat]
+  decreases depth
+{
+  if depth == 0 ∨ k_nat_in_list(aux_idx, visited) ∨ k_has_err(st) { return none }
+  let ax = auxs[aux_idx]
+  let vis2 = visited ++ [aux_idx]
+  let d1 = depth - 1
+  let m_fv = all_motive_fvs[1 + aux_idx]
+  var j_motive : Nat = m_fv
+  if ¬dep_elim ∧ ax.jrec_dep {
+    let dm_id = k_push_local(mut st, ax.ty_id, none)
+    j_motive = k_close_lams(mut st, [dm_id], [ax.ty_id], m_fv)
+    k_pop_local(mut st)
+  }
+  var j_minors : List[Nat] = []
+  for q in 0 .. ax.jcnames.length {
+    var clp : List[String] = []
+    var cty : Nat = 0
+    var cnf : Nat = 0
+    var cfound : Bool = false
+    match Map.lookup(st.env, ax.jcnames[q]) {
+      some(KernelEnvEntry.ECtor(_, elp, ety, _, _, _, enf)) ⇒ {
+        clp = elp
+        cty = ety
+        cnf = enf
+        cfound = true
+      }
+      _ ⇒ ()
+    }
+    if ¬cfound { return none }
+    var cur_c : Nat = k_subst_levels_expr(mut st, cty, clp, ax.jls)
+    if k_has_err(st) { return none }
+    for pi in 0 .. ax.jparams.length {
+      let cw = k_whnf(mut st, cur_c)
+      if k_has_err(st) { return none }
+      match st.exprs[cw] {
+        EvDagExpr.DagForallE(_, _, _, cbody) ⇒ { cur_c = k_inst1(mut st, cbody, ax.jparams[pi]) }
+        _ ⇒ return none
+      }
+    }
+    var gf_ids : List[Nat] = []
+    var gf_tys : List[Nat] = []
+    var gf_fvs : List[Nat] = []
+    for _ in 0 .. cnf {
+      let cw = k_whnf(mut st, cur_c)
+      if k_has_err(st) {
+        for _ in 0 .. gf_ids.length { k_pop_local(mut st) }
+        return none
+      }
+      match st.exprs[cw] {
+        EvDagExpr.DagForallE(_, _, fdom, fbody) ⇒ {
+          let fid = k_push_local(mut st, fdom, none)
+          let fe = k_mk_fvar(mut st, fid)
+          gf_ids = gf_ids ++ [fid]
+          gf_tys = gf_tys ++ [fdom]
+          gf_fvs = gf_fvs ++ [fe]
+          cur_c = k_inst1(mut st, fbody, fe)
+        }
+        _ ⇒ {
+          for _ in 0 .. gf_ids.length { k_pop_local(mut st) }
+          return none
+        }
+      }
+    }
+    var jih_ids : List[Nat] = []
+    var jih_tys : List[Nat] = []
+    var jih_by_fld : List[Option[Nat]] = []
+    for fi in 0 .. cnf {
+      if ax.jrec_flds[q][fi] {
+        let j_ih_ty = if dep_elim then k_mk_app(mut st, m_fv, gf_fvs[fi]) else m_fv
+        let jfid = k_push_local(mut st, j_ih_ty, none)
+        let jfe = k_mk_fvar(mut st, jfid)
+        jih_ids = jih_ids ++ [jfid]
+        jih_tys = jih_tys ++ [j_ih_ty]
+        jih_by_fld = jih_by_fld ++ [some(jfe)]
+      } else {
+        jih_by_fld = jih_by_fld ++ [none]
+      }
+    }
+    var ih_args : List[Nat] = []
+    var args_ok : Bool = true
+    for fi in 0 .. cnf {
+      if args_ok {
+        match jih_by_fld[fi] {
+          some(jfe) ⇒ {
+            let b_opt = k_aux_find(mut st, auxs, gf_tys[fi])
+            match b_opt {
+              some(b) ⇒ if b == aux_idx then { ih_args = ih_args ++ [jfe] } else { args_ok = false }
+              none ⇒ { args_ok = false }
+            }
+          }
+          none ⇒ {
+            let fpos = k_check_strict_pos(mut st, gf_tys[fi], ind_name, param_fvs, ind_lvls, ni)
+            if ¬fpos.ok ∨ k_has_err(st) {
+              args_ok = false
+            } else if fpos.is_rec {
+              var cur_rf : Nat = gf_tys[fi]
+              var rf_ids : List[Nat] = []
+              var rf_tys : List[Nat] = []
+              var rf_fvs : List[Nat] = []
+              for _ in 0 .. fpos.arg_tys.length {
+                let rw = k_whnf(mut st, cur_rf)
+                match st.exprs[rw] {
+                  EvDagExpr.DagForallE(_, _, rdom, rbody) ⇒ {
+                    let rfid = k_push_local(mut st, rdom, none)
+                    let rfe = k_mk_fvar(mut st, rfid)
+                    rf_ids = rf_ids ++ [rfid]
+                    rf_tys = rf_tys ++ [rdom]
+                    rf_fvs = rf_fvs ++ [rfe]
+                    cur_rf = k_inst1(mut st, rbody, rfe)
+                  }
+                  _ ⇒ ()
+                }
+              }
+              let rfw = k_whnf(mut st, cur_rf)
+              let rfu = k_unpack_app(st, rfw)
+              let rf_idxs = rfu.2.slice(np, np + ni)
+              let f_applied = k_mk_apps(mut st, gf_fvs[fi], rf_fvs)
+              let rec_call = k_mk_apps(mut st, rec_const, param_fvs ++ all_motive_fvs ++ all_minor_fvs ++ rf_idxs ++ [f_applied])
+              let ih_lam = k_close_lams(mut st, rf_ids, rf_tys, rec_call)
+              for _ in 0 .. rf_ids.length { k_pop_local(mut st) }
+              ih_args = ih_args ++ [ih_lam]
+            } else if fpos.nested {
+              let b_opt = k_aux_find(mut st, auxs, gf_tys[fi])
+              match b_opt {
+                some(b) ⇒ {
+                  if b == aux_idx {
+                    args_ok = false
+                  } else {
+                    let sub_opt = k_build_aux_elim(mut st, auxs, b, gf_fvs[fi], ind_name, ind_lvls, np, ni, param_fvs, rec_const, all_motive_fvs, all_minor_fvs, aux_minor_offs, dep_elim, vis2, d1)
+                    match sub_opt {
+                      some(se) ⇒ { ih_args = ih_args ++ [se] }
+                      none ⇒ { args_ok = false }
+                    }
+                  }
+                }
+                none ⇒ { args_ok = false }
+              }
+            }
+          }
+        }
+      }
+    }
+    if ¬args_ok ∨ k_has_err(st) {
+      for _ in 0 .. (jih_ids.length + gf_ids.length) { k_pop_local(mut st) }
+      return none
+    }
+    let body = k_mk_apps(mut st, all_minor_fvs[aux_minor_offs[aux_idx] + q], gf_fvs ++ ih_args)
+    let j_minor = k_close_lams(mut st, gf_ids ++ jih_ids, gf_tys ++ jih_tys, body)
+    for _ in 0 .. (jih_ids.length + gf_ids.length) { k_pop_local(mut st) }
+    j_minors = j_minors ++ [j_minor]
+  }
+  let jrec_c = k_mk_const(mut st, ax.jrec_name, ax.jrec_lvls)
+  let res = k_mk_apps(mut st, jrec_c, ax.jparams ++ [j_motive] ++ j_minors ++ [arg_e])
+  if k_has_err(st) then none else some(res)
+}
+
+def k_build_canonical_nested_recursor(
+  mut st      : KernelState,
+  rec_name    : String,
+  rec_lparams : List[String],
+  ind_name    : String,
+  ind_lparams : List[String],
+  ind_ty      : Nat,
+  np          : Nat,
+  ni          : Nat,
+  nm_want     : Nat,
+  nmin_want   : Nat,
+  cnames      : List[String],
+  motive_lvl  : Nat,
+  dep_elim    : Bool
+) → KCanonRec {
+  var ind_lvls : List[Nat] = []
+  for p in ind_lparams {
+    let sid = k_intern_str(mut st, p)
+    let lid = k_intern_lvl(mut st, EvDagLevel.DagParam(sid))
+    ind_lvls = ind_lvls ++ [lid]
+  }
+  var rec_lvls : List[Nat] = []
+  for p in rec_lparams {
+    let sid = k_intern_str(mut st, p)
+    let lid = k_intern_lvl(mut st, EvDagLevel.DagParam(sid))
+    rec_lvls = rec_lvls ++ [lid]
+  }
+  let ind_const = k_mk_const(mut st, ind_name, ind_lvls)
+  let rec_const = k_mk_const(mut st, rec_name, rec_lvls)
+
+  ; 1. Open parameters of ind_ty
+  var cur_ind : Nat = ind_ty
+  var param_ids : List[Nat] = []
+  var param_tys : List[Nat] = []
+  var param_fvs : List[Nat] = []
+  for _ in 0 .. np {
+    let w = k_whnf(mut st, cur_ind)
+    match st.exprs[w] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        param_ids = param_ids ++ [fid]
+        param_tys = param_tys ++ [dom]
+        param_fvs = param_fvs ++ [fe]
+        cur_ind = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ {
+        for _ in 0 .. param_ids.length { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+    }
+  }
+
+  ; 2. Discover canonical nested auxiliary types and verify nm / nmin counts
+  let auxs_opt = k_collect_nested_aux(mut st, ind_name, ind_lvls, param_fvs, np, ni, cnames, motive_lvl, dep_elim)
+  let auxs = match auxs_opt {
+    some(xs) ⇒ xs
+    none ⇒ {
+      for _ in 0 .. param_ids.length { k_pop_local(mut st) }
+      return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+    }
+  }
+  var total_minors : Nat = cnames.length
+  var aux_minor_offs : List[Nat] = []
+  for a in 0 .. auxs.length {
+    aux_minor_offs = aux_minor_offs ++ [total_minors]
+    total_minors = total_minors + auxs[a].jcnames.length
+  }
+  if auxs.length == 0 ∨ nm_want ≠ 1 + auxs.length ∨ nmin_want ≠ total_minors {
+    for _ in 0 .. param_ids.length { k_pop_local(mut st) }
+    return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+  }
+
+  ; 3. Open indices of ind_ty to build primary motive, then auxiliary motives
+  var cur_idx : Nat = cur_ind
+  var idx_ids : List[Nat] = []
+  var idx_tys : List[Nat] = []
+  var idx_fvs : List[Nat] = []
+  for _ in 0 .. ni {
+    let w = k_whnf(mut st, cur_idx)
+    match st.exprs[w] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        idx_ids = idx_ids ++ [fid]
+        idx_tys = idx_tys ++ [dom]
+        idx_fvs = idx_fvs ++ [fe]
+        cur_idx = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ {
+        for _ in 0 .. (idx_ids.length + param_ids.length) { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+    }
+  }
+  let ind_applied = k_mk_apps(mut st, ind_const, param_fvs ++ idx_fvs)
+  let motive_sort_e = k_mk_sort(mut st, motive_lvl)
+  let motive_inner = if dep_elim then {
+    let major_fid = k_push_local(mut st, ind_applied, none)
+    let res = k_close_foralls(mut st, [major_fid], [ind_applied], motive_sort_e)
+    k_pop_local(mut st)
+    res
+  } else motive_sort_e
+  let m0_ty = k_close_foralls(mut st, idx_ids, idx_tys, motive_inner)
+  for _ in 0 .. idx_ids.length { k_pop_local(mut st) }
+
+  let m0_fid = k_push_local(mut st, m0_ty, none)
+  let m0_fv = k_mk_fvar(mut st, m0_fid)
+  var all_motive_ids : List[Nat] = [m0_fid]
+  var all_motive_tys : List[Nat] = [m0_ty]
+  var all_motive_fvs : List[Nat] = [m0_fv]
+  for a in 0 .. auxs.length {
+    let ax_ty = auxs[a].ty_id
+    let am_ty = if dep_elim then {
+      let afid = k_push_local(mut st, ax_ty, none)
+      let res = k_close_foralls(mut st, [afid], [ax_ty], motive_sort_e)
+      k_pop_local(mut st)
+      res
+    } else motive_sort_e
+    let mfid = k_push_local(mut st, am_ty, none)
+    let mfv = k_mk_fvar(mut st, mfid)
+    all_motive_ids = all_motive_ids ++ [mfid]
+    all_motive_tys = all_motive_tys ++ [am_ty]
+    all_motive_fvs = all_motive_fvs ++ [mfv]
+  }
+
+  ; 4. Build minor premise types for constructors of ind_name
+  var all_minor_ids : List[Nat] = []
+  var all_minor_tys : List[Nat] = []
+  var all_minor_fvs : List[Nat] = []
+  for ci in 0 .. cnames.length {
+    let cname = cnames[ci]
+    let ctor_e = match Map.lookup(st.env, cname) {
+      some(KernelEnvEntry.ECtor(_, _, cty, _, _, _, cnf)) ⇒ (cty, cnf)
+      _ ⇒ {
+        for _ in 0 .. (all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+    }
+    var cur_c : Nat = ctor_e.1
+    for pi in 0 .. np {
+      let w = k_whnf(mut st, cur_c)
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, _, body) ⇒ { cur_c = k_inst1(mut st, body, param_fvs[pi]) }
+        _ ⇒ {
+          for _ in 0 .. (all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+          return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+        }
+      }
+    }
+    var fld_ids : List[Nat] = []
+    var fld_tys : List[Nat] = []
+    var fld_fvs : List[Nat] = []
+    var ih_ids : List[Nat] = []
+    var ih_tys : List[Nat] = []
+    for _ in 0 .. ctor_e.2 {
+      let w = k_whnf(mut st, cur_c)
+      match st.exprs[w] {
+        EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+          let fid = k_push_local(mut st, dom, none)
+          let fe = k_mk_fvar(mut st, fid)
+          fld_ids = fld_ids ++ [fid]
+          fld_tys = fld_tys ++ [dom]
+          fld_fvs = fld_fvs ++ [fe]
+          cur_c = k_inst1(mut st, body, fe)
+        }
+        _ ⇒ {
+          for _ in 0 .. (fld_ids.length + all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+          return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+        }
+      }
+    }
+    for fi in 0 .. fld_tys.length {
+      let fpos = k_check_strict_pos(mut st, fld_tys[fi], ind_name, param_fvs, ind_lvls, ni)
+      if fpos.is_rec {
+        var cur_rf : Nat = fld_tys[fi]
+        var rf_ids : List[Nat] = []
+        var rf_tys : List[Nat] = []
+        var rf_fvs : List[Nat] = []
+        for _ in 0 .. fpos.arg_tys.length {
+          let rw = k_whnf(mut st, cur_rf)
+          match st.exprs[rw] {
+            EvDagExpr.DagForallE(_, _, rdom, rbody) ⇒ {
+              let rfid = k_push_local(mut st, rdom, none)
+              let rfe = k_mk_fvar(mut st, rfid)
+              rf_ids = rf_ids ++ [rfid]
+              rf_tys = rf_tys ++ [rdom]
+              rf_fvs = rf_fvs ++ [rfe]
+              cur_rf = k_inst1(mut st, rbody, rfe)
+            }
+            _ ⇒ ()
+          }
+        }
+        let rfw = k_whnf(mut st, cur_rf)
+        let rfu = k_unpack_app(st, rfw)
+        let rf_idxs = rfu.2.slice(np, np + ni)
+        let f_applied = k_mk_apps(mut st, fld_fvs[fi], rf_fvs)
+        let ih_ret = if dep_elim then k_mk_apps(mut st, m0_fv, rf_idxs ++ [f_applied])
+                     else k_mk_apps(mut st, m0_fv, rf_idxs)
+        let ih_ty = k_close_foralls(mut st, rf_ids, rf_tys, ih_ret)
+        for _ in 0 .. rf_ids.length { k_pop_local(mut st) }
+        let ih_fid = k_push_local(mut st, ih_ty, none)
+        ih_ids = ih_ids ++ [ih_fid]
+        ih_tys = ih_tys ++ [ih_ty]
+      } else if fpos.nested {
+        let a_opt = k_aux_find(mut st, auxs, fld_tys[fi])
+        match a_opt {
+          some(a) ⇒ {
+            let am_fv = all_motive_fvs[1 + a]
+            let ih_ty = if dep_elim then k_mk_app(mut st, am_fv, fld_fvs[fi]) else am_fv
+            let ih_fid = k_push_local(mut st, ih_ty, none)
+            ih_ids = ih_ids ++ [ih_fid]
+            ih_tys = ih_tys ++ [ih_ty]
+          }
+          none ⇒ {
+            for _ in 0 .. (ih_ids.length + fld_ids.length + all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+            return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+          }
+        }
+      }
+    }
+    let ret_w = k_whnf(mut st, cur_c)
+    let ret_u = k_unpack_app(st, ret_w)
+    let ctor_idxs = ret_u.2.slice(np, np + ni)
+    let ctor_const = k_mk_const(mut st, cname, ind_lvls)
+    let ctor_applied = k_mk_apps(mut st, ctor_const, param_fvs ++ fld_fvs)
+    let minor_ret = if dep_elim then k_mk_apps(mut st, m0_fv, ctor_idxs ++ [ctor_applied])
+                    else k_mk_apps(mut st, m0_fv, ctor_idxs)
+    let minor_ty = k_close_foralls(mut st, fld_ids ++ ih_ids, fld_tys ++ ih_tys, minor_ret)
+    for _ in 0 .. (ih_ids.length + fld_ids.length) { k_pop_local(mut st) }
+    let mfid = k_push_local(mut st, minor_ty, none)
+    let mfv = k_mk_fvar(mut st, mfid)
+    all_minor_ids = all_minor_ids ++ [mfid]
+    all_minor_tys = all_minor_tys ++ [minor_ty]
+    all_minor_fvs = all_minor_fvs ++ [mfv]
+  }
+
+  ; 5. Build minor premise types for constructors of each auxiliary type
+  for a in 0 .. auxs.length {
+    let ax = auxs[a]
+    let am_fv = all_motive_fvs[1 + a]
+    for q in 0 .. ax.jcnames.length {
+      let jcn = ax.jcnames[q]
+      var clp : List[String] = []
+      var cty : Nat = 0
+      var cnf : Nat = 0
+      var cfound : Bool = false
+      match Map.lookup(st.env, jcn) {
+        some(KernelEnvEntry.ECtor(_, elp, ety, _, _, _, enf)) ⇒ {
+          clp = elp
+          cty = ety
+          cnf = enf
+          cfound = true
+        }
+        _ ⇒ ()
+      }
+      if ¬cfound {
+        for _ in 0 .. (all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+        return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+      }
+      var cur_c : Nat = k_subst_levels_expr(mut st, cty, clp, ax.jls)
+      for pi in 0 .. ax.jparams.length {
+        let w = k_whnf(mut st, cur_c)
+        match st.exprs[w] {
+          EvDagExpr.DagForallE(_, _, _, body) ⇒ { cur_c = k_inst1(mut st, body, ax.jparams[pi]) }
+          _ ⇒ {
+            for _ in 0 .. (all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+            return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+          }
+        }
+      }
+      var gf_ids : List[Nat] = []
+      var gf_tys : List[Nat] = []
+      var gf_fvs : List[Nat] = []
+      var ih_ids : List[Nat] = []
+      var ih_tys : List[Nat] = []
+      for _ in 0 .. cnf {
+        let w = k_whnf(mut st, cur_c)
+        match st.exprs[w] {
+          EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+            let fid = k_push_local(mut st, dom, none)
+            let fe = k_mk_fvar(mut st, fid)
+            gf_ids = gf_ids ++ [fid]
+            gf_tys = gf_tys ++ [dom]
+            gf_fvs = gf_fvs ++ [fe]
+            cur_c = k_inst1(mut st, body, fe)
+          }
+          _ ⇒ {
+            for _ in 0 .. (gf_ids.length + all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+            return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+          }
+        }
+      }
+      for fi in 0 .. gf_tys.length {
+        let fpos = k_check_strict_pos(mut st, gf_tys[fi], ind_name, param_fvs, ind_lvls, ni)
+        if fpos.is_rec {
+          var cur_rf : Nat = gf_tys[fi]
+          var rf_ids : List[Nat] = []
+          var rf_tys : List[Nat] = []
+          var rf_fvs : List[Nat] = []
+          for _ in 0 .. fpos.arg_tys.length {
+            let rw = k_whnf(mut st, cur_rf)
+            match st.exprs[rw] {
+              EvDagExpr.DagForallE(_, _, rdom, rbody) ⇒ {
+                let rfid = k_push_local(mut st, rdom, none)
+                let rfe = k_mk_fvar(mut st, rfid)
+                rf_ids = rf_ids ++ [rfid]
+                rf_tys = rf_tys ++ [rdom]
+                rf_fvs = rf_fvs ++ [rfe]
+                cur_rf = k_inst1(mut st, rbody, rfe)
+              }
+              _ ⇒ ()
+            }
+          }
+          let rfw = k_whnf(mut st, cur_rf)
+          let rfu = k_unpack_app(st, rfw)
+          let rf_idxs = rfu.2.slice(np, np + ni)
+          let f_applied = k_mk_apps(mut st, gf_fvs[fi], rf_fvs)
+          let ih_ret = if dep_elim then k_mk_apps(mut st, m0_fv, rf_idxs ++ [f_applied])
+                       else k_mk_apps(mut st, m0_fv, rf_idxs)
+          let ih_ty = k_close_foralls(mut st, rf_ids, rf_tys, ih_ret)
+          for _ in 0 .. rf_ids.length { k_pop_local(mut st) }
+          let ih_fid = k_push_local(mut st, ih_ty, none)
+          ih_ids = ih_ids ++ [ih_fid]
+          ih_tys = ih_tys ++ [ih_ty]
+        } else if fpos.nested {
+          let b_opt = k_aux_find(mut st, auxs, gf_tys[fi])
+          match b_opt {
+            some(b) ⇒ {
+              let bm_fv = all_motive_fvs[1 + b]
+              let ih_ty = if dep_elim then k_mk_app(mut st, bm_fv, gf_fvs[fi]) else bm_fv
+              let ih_fid = k_push_local(mut st, ih_ty, none)
+              ih_ids = ih_ids ++ [ih_fid]
+              ih_tys = ih_tys ++ [ih_ty]
+            }
+            none ⇒ {
+              for _ in 0 .. (ih_ids.length + gf_ids.length + all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+              return KCanonRec { ok := false, rec_ty := 0, rhses := [] }
+            }
+          }
+        }
+      }
+      let jctor_c = k_mk_const(mut st, jcn, ax.jls)
+      let jctor_app = k_mk_apps(mut st, jctor_c, ax.jparams ++ gf_fvs)
+      let minor_ret = if dep_elim then k_mk_app(mut st, am_fv, jctor_app) else am_fv
+      let minor_ty = k_close_foralls(mut st, gf_ids ++ ih_ids, gf_tys ++ ih_tys, minor_ret)
+      for _ in 0 .. (ih_ids.length + gf_ids.length) { k_pop_local(mut st) }
+      let mfid = k_push_local(mut st, minor_ty, none)
+      let mfv = k_mk_fvar(mut st, mfid)
+      all_minor_ids = all_minor_ids ++ [mfid]
+      all_minor_tys = all_minor_tys ++ [minor_ty]
+      all_minor_fvs = all_minor_fvs ++ [mfv]
+    }
+  }
+
+  ; 6. Build trailing indices + major premise -> m_0 idxs [major]
+  var cur_idx2 : Nat = cur_ind
+  var idx2_ids : List[Nat] = []
+  var idx2_tys : List[Nat] = []
+  var idx2_fvs : List[Nat] = []
+  for _ in 0 .. ni {
+    let w = k_whnf(mut st, cur_idx2)
+    match st.exprs[w] {
+      EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+        let fid = k_push_local(mut st, dom, none)
+        let fe = k_mk_fvar(mut st, fid)
+        idx2_ids = idx2_ids ++ [fid]
+        idx2_tys = idx2_tys ++ [dom]
+        idx2_fvs = idx2_fvs ++ [fe]
+        cur_idx2 = k_inst1(mut st, body, fe)
+      }
+      _ ⇒ ()
+    }
+  }
+  let major_ty = k_mk_apps(mut st, ind_const, param_fvs ++ idx2_fvs)
+  let major_fid = k_push_local(mut st, major_ty, none)
+  let major_fv = k_mk_fvar(mut st, major_fid)
+  let final_ret = if dep_elim then k_mk_apps(mut st, m0_fv, idx2_fvs ++ [major_fv])
+                  else k_mk_apps(mut st, m0_fv, idx2_fvs)
+  let tail_ty = k_close_foralls(mut st, idx2_ids ++ [major_fid], idx2_tys ++ [major_ty], final_ret)
+  for _ in 0 .. (idx2_ids.length + 1) { k_pop_local(mut st) }
+
+  let full_rec_ty = k_close_foralls(
+    mut st,
+    param_ids ++ all_motive_ids ++ all_minor_ids,
+    param_tys ++ all_motive_tys ++ all_minor_tys,
+    tail_ty)
+
+  ; 7. Build canonical iota RHS lambda for each constructor of ind_name
+  var rhses : List[Nat] = []
+  var rhs_ok : Bool = true
+  for ci in 0 .. cnames.length {
+    if rhs_ok {
+      let cname = cnames[ci]
+      let ctor_e = match Map.lookup(st.env, cname) {
+        some(KernelEnvEntry.ECtor(_, _, cty, _, _, _, cnf)) ⇒ (cty, cnf)
+        _ ⇒ (0, 0)
+      }
+      var cur_c : Nat = ctor_e.1
+      for pi in 0 .. np {
+        let w = k_whnf(mut st, cur_c)
+        match st.exprs[w] {
+          EvDagExpr.DagForallE(_, _, _, body) ⇒ { cur_c = k_inst1(mut st, body, param_fvs[pi]) }
+          _ ⇒ ()
+        }
+      }
+      var fld_ids : List[Nat] = []
+      var fld_tys : List[Nat] = []
+      var fld_fvs : List[Nat] = []
+      for _ in 0 .. ctor_e.2 {
+        let w = k_whnf(mut st, cur_c)
+        match st.exprs[w] {
+          EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
+            let fid = k_push_local(mut st, dom, none)
+            let fe = k_mk_fvar(mut st, fid)
+            fld_ids = fld_ids ++ [fid]
+            fld_tys = fld_tys ++ [dom]
+            fld_fvs = fld_fvs ++ [fe]
+            cur_c = k_inst1(mut st, body, fe)
+          }
+          _ ⇒ ()
+        }
+      }
+      var ih_args : List[Nat] = []
+      for fi in 0 .. fld_tys.length {
+        if rhs_ok {
+          let fpos = k_check_strict_pos(mut st, fld_tys[fi], ind_name, param_fvs, ind_lvls, ni)
+          if fpos.is_rec {
+            var cur_rf : Nat = fld_tys[fi]
+            var rf_ids : List[Nat] = []
+            var rf_tys : List[Nat] = []
+            var rf_fvs : List[Nat] = []
+            for _ in 0 .. fpos.arg_tys.length {
+              let rw = k_whnf(mut st, cur_rf)
+              match st.exprs[rw] {
+                EvDagExpr.DagForallE(_, _, rdom, rbody) ⇒ {
+                  let rfid = k_push_local(mut st, rdom, none)
+                  let rfe = k_mk_fvar(mut st, rfid)
+                  rf_ids = rf_ids ++ [rfid]
+                  rf_tys = rf_tys ++ [rdom]
+                  rf_fvs = rf_fvs ++ [rfe]
+                  cur_rf = k_inst1(mut st, rbody, rfe)
+                }
+                _ ⇒ ()
+              }
+            }
+            let rfw = k_whnf(mut st, cur_rf)
+            let rfu = k_unpack_app(st, rfw)
+            let rf_idxs = rfu.2.slice(np, np + ni)
+            let f_applied = k_mk_apps(mut st, fld_fvs[fi], rf_fvs)
+            let rec_call = k_mk_apps(mut st, rec_const, param_fvs ++ all_motive_fvs ++ all_minor_fvs ++ rf_idxs ++ [f_applied])
+            let ih_lam = k_close_lams(mut st, rf_ids, rf_tys, rec_call)
+            for _ in 0 .. rf_ids.length { k_pop_local(mut st) }
+            ih_args = ih_args ++ [ih_lam]
+          } else if fpos.nested {
+            let a_opt = k_aux_find(mut st, auxs, fld_tys[fi])
+            match a_opt {
+              some(a) ⇒ {
+                let elim_opt = k_build_aux_elim(mut st, auxs, a, fld_fvs[fi], ind_name, ind_lvls, np, ni, param_fvs, rec_const, all_motive_fvs, all_minor_fvs, aux_minor_offs, dep_elim, [], auxs.length + 1)
+                match elim_opt {
+                  some(ee) ⇒ { ih_args = ih_args ++ [ee] }
+                  none ⇒ { rhs_ok = false }
+                }
+              }
+              none ⇒ { rhs_ok = false }
+            }
+          }
+        }
+      }
+      if rhs_ok {
+        let rhs_body = k_mk_apps(mut st, all_minor_fvs[ci], fld_fvs ++ ih_args)
+        let rhs_lam = k_close_lams(
+          mut st,
+          param_ids ++ all_motive_ids ++ all_minor_ids ++ fld_ids,
+          param_tys ++ all_motive_tys ++ all_minor_tys ++ fld_tys,
+          rhs_body)
+        rhses = rhses ++ [rhs_lam]
+      }
+      for _ in 0 .. fld_ids.length { k_pop_local(mut st) }
+    }
+  }
+
+  for _ in 0 .. (all_minor_ids.length + all_motive_ids.length + param_ids.length) { k_pop_local(mut st) }
+  KCanonRec { ok := rhs_ok ∧ ¬k_has_err(st), rec_ty := full_rec_ty, rhses := rhses }
 }
 
 def k_check_canonical_nat(mut st : KernelState, fuel : Nat) → Bool {
@@ -4594,8 +5698,16 @@ def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool)
       }
       match ind_entry {
         KernelEnvEntry.EInduct(_, ilp, ity, inp, ini, cnames, _, sort_lvl) ⇒ {
-          if inp ≠ np ∨ ini ≠ ni ∨ nm ≠ 1 ∨ nmin ≠ cnames.length ∨ drules.length ≠ cnames.length {
+          if inp ≠ np ∨ ini ≠ ni ∨ nm == 0 ∨ drules.length ≠ cnames.length {
             k_fail(mut st, -6, "recursor arity mismatch for " ++ name)
+            return ()
+          }
+          if nm == 1 ∧ nmin ≠ cnames.length {
+            k_fail(mut st, -6, "recursor arity mismatch for " ++ name)
+            return ()
+          }
+          if nm > 1 ∧ kflag {
+            k_fail(mut st, -6, "illegal K-like recursor flag on nested recursor " ++ name)
             return ()
           }
           ; All constructors must already be declared
@@ -4645,8 +5757,11 @@ def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool)
             return ()
           }
           ; Synthesize canonical recursor (try dependent motive first; if mismatch, try non-dep)
-          let canon_dep = k_build_canonical_recursor(
-            mut st, name, lparams, ind_name, ilp, ity, np, ni, cnames, motive_lvl, true)
+          let canon_dep = if nm == 1 then {
+            k_build_canonical_recursor(mut st, name, lparams, ind_name, ilp, ity, np, ni, cnames, motive_lvl, true)
+          } else {
+            k_build_canonical_nested_recursor(mut st, name, lparams, ind_name, ilp, ity, np, ni, nm, nmin, cnames, motive_lvl, true)
+          }
           if st.err_code == -2 { return () }
           let chosen = if canon_dep.ok ∧ k_is_def_eq(mut st, ty, canon_dep.rec_ty) then {
             some(canon_dep)
@@ -4654,8 +5769,11 @@ def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool)
             if st.err_code == -2 { return () }
             st.err_code = 0
             st.err_msg = ""
-            let canon_nd = k_build_canonical_recursor(
-              mut st, name, lparams, ind_name, ilp, ity, np, ni, cnames, motive_lvl, false)
+            let canon_nd = if nm == 1 then {
+              k_build_canonical_recursor(mut st, name, lparams, ind_name, ilp, ity, np, ni, cnames, motive_lvl, false)
+            } else {
+              k_build_canonical_nested_recursor(mut st, name, lparams, ind_name, ilp, ity, np, ni, nm, nmin, cnames, motive_lvl, false)
+            }
             if st.err_code == -2 { return () }
             if canon_nd.ok ∧ k_is_def_eq(mut st, ty, canon_nd.rec_ty) then some(canon_nd)
             else none
@@ -4673,6 +5791,7 @@ def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool)
           st.whnf_cache = Map.empty[Nat, Nat]
           var krules : List[KernelRecRule] = []
           for ci in 0 .. drules.length {
+            st.steps = 0
             let decl_rhs = drules[ci].rhs_id
             if ¬k_check_closed_expr(mut st, decl_rhs, "recursor rule RHS in " ++ name) { return () }
             let _ = k_infer_type(mut st, decl_rhs)

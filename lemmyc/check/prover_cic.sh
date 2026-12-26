@@ -1208,6 +1208,140 @@ expect_reject "n50_fast_nat_false_le" "--check-demands --verify-evidence" "" <<'
 theorem bad : 4113 ≤ 4112 by { decide }
 EOF
 
+expect_cic_ok "p_nested_recursors_and_list_hofs" 15 <<'EOF'
+enum Rose {
+  Leaf(v : Nat)
+  Node(kids : List[Rose])
+}
+def rose_sum(r : Rose) → Nat {
+  match r {
+    Rose.Leaf(v) ⇒ v
+    Rose.Node(ks) ⇒ ks.foldl(0, fun (acc : Nat, k : Rose) ⇒ acc + rose_sum(k))
+  }
+}
+def rose_inc(d : Nat, r : Rose) → Rose {
+  match r {
+    Rose.Leaf(v) ⇒ Rose.Leaf(v + d)
+    Rose.Node(ks) ⇒ Rose.Node(ks.map(fun (k : Rose) ⇒ rose_inc(d, k)))
+  }
+}
+def rose_all_pos(r : Rose) → Bool {
+  match r {
+    Rose.Leaf(v) ⇒ v > 0
+    Rose.Node(ks) ⇒ ks.all(fun (k : Rose) ⇒ rose_all_pos(k))
+  }
+}
+def rose_any_zero(r : Rose) → Bool {
+  match r {
+    Rose.Leaf(v) ⇒ v == 0
+    Rose.Node(ks) ⇒ ks.any(fun (k : Rose) ⇒ rose_any_zero(k))
+  }
+}
+enum CT {
+  I32
+  I64
+  IPtr
+  FnPtr(is_c : Bool, ps : List[CT], rs : List[CT])
+  Vec(k : Nat, e : CT)
+  Struct(fs : List[FT])
+}
+type FT {
+  ty : CT
+  al : Option[Nat]
+}
+def ct_rank_fields(fs : List[FT]) → Nat {
+  match fs {
+    [] ⇒ 0
+    f :: rest ⇒ 1 + ct_rank(f.ty) + ct_rank_fields(rest)
+  }
+}
+def ct_rank_list(ts : List[CT]) → Nat {
+  match ts {
+    [] ⇒ 0
+    t :: rest ⇒ 1 + ct_rank(t) + ct_rank_list(rest)
+  }
+}
+def ct_rank(t : CT) → Nat {
+  match t {
+    CT.FnPtr(_, ps, rs) ⇒ 1 + ct_rank_list(ps) + ct_rank_list(rs)
+    CT.Vec(_, e) ⇒ 1 + ct_rank(e)
+    CT.Struct(fs) ⇒ 1 + ct_rank_fields(fs)
+    _ ⇒ 1
+  }
+}
+def ct_resolve(w : Nat, t : CT) → CT {
+  match t {
+    CT.IPtr ⇒ if w == 64 then CT.I64 else CT.I32
+    CT.FnPtr(c, ps, rs) ⇒ CT.FnPtr(c, ps.map(fun (x : CT) ⇒ ct_resolve(w, x)), rs.map(fun (x : CT) ⇒ ct_resolve(w, x)))
+    CT.Vec(k, e) ⇒ CT.Vec(k, ct_resolve(w, e))
+    CT.Struct(fs) ⇒ CT.Struct(fs.map(fun (f : FT) ⇒ FT { ty := ct_resolve(w, f.ty), al := f.al }))
+    other ⇒ other
+  }
+}
+theorem t_rose_sum : rose_sum(Rose.Node([Rose.Leaf(10), Rose.Node([Rose.Leaf(20), Rose.Leaf(12)])])) == 42 by { rfl }
+theorem t_rose_inc : rose_inc(1, Rose.Node([Rose.Leaf(2), Rose.Node([Rose.Leaf(3)])])) == Rose.Node([Rose.Leaf(3), Rose.Node([Rose.Leaf(4)])]) by { rfl }
+theorem t_rose_pos_t : rose_all_pos(Rose.Node([Rose.Leaf(1), Rose.Node([Rose.Leaf(2)])])) == true by { rfl }
+theorem t_rose_pos_f : rose_all_pos(Rose.Node([Rose.Leaf(1), Rose.Node([Rose.Leaf(0)])])) == false by { rfl }
+theorem t_rose_any_z : rose_any_zero(Rose.Node([Rose.Leaf(1), Rose.Node([Rose.Leaf(0)])])) == true by { rfl }
+theorem t_rank_vec(e : CT) : ct_rank(CT.Vec(4, e)) == 1 + ct_rank(e) by { rfl }
+theorem t_rank_fnptr(c : Bool, ps : List[CT], rs : List[CT]) : ct_rank(CT.FnPtr(c, ps, rs)) == 1 + ct_rank_list(ps) + ct_rank_list(rs) by { rfl }
+theorem t_rank_struct(fs : List[FT]) : ct_rank(CT.Struct(fs)) == 1 + ct_rank_fields(fs) by { rfl }
+theorem t_rank_list_cons(t : CT, rest : List[CT]) : ct_rank_list(t :: rest) == 1 + ct_rank(t) + ct_rank_list(rest) by { rfl }
+theorem t_rank_fields_cons(t : CT, al : Option[Nat], rest : List[FT]) : ct_rank_fields(FT { ty := t, al := al } :: rest) == 1 + ct_rank(t) + ct_rank_fields(rest) by { rfl }
+theorem t_rank_concrete : ct_rank(CT.Struct([FT { ty := CT.FnPtr(true, [CT.I32], []), al := none }])) == 5 by { rfl }
+theorem t_res_iptr64 : ct_resolve(64, CT.IPtr) == CT.I64 by { rfl }
+theorem t_res_i32(w : Nat) : ct_resolve(w, CT.I32) == CT.I32 by { rfl }
+theorem t_res_fnptr : ct_resolve(64, CT.FnPtr(true, [CT.IPtr, CT.I32], [CT.IPtr])) == CT.FnPtr(true, [CT.I64, CT.I32], [CT.I64]) by { rfl }
+theorem t_res_struct : ct_resolve(64, CT.Struct([FT { ty := CT.IPtr, al := some(8) }, FT { ty := CT.I32, al := none }])) == CT.Struct([FT { ty := CT.I64, al := some(8) }, FT { ty := CT.I32, al := none }]) by { rfl }
+EOF
+
+for _vf in V F; do
+  if [ "$_vf" = "V" ]; then _mode="--check-demands --verify-evidence"; else _mode="--check-demands"; fi
+  expect_reject "n51_nested_rec_false_rank_${_vf}" "$_mode" "" <<'EOF'
+enum CT {
+  I32
+  Struct(fs : List[FT])
+}
+type FT {
+  ty : CT
+  al : Option[Nat]
+}
+def ct_rank_fields(fs : List[FT]) → Nat {
+  match fs {
+    [] ⇒ 0
+    f :: rest ⇒ 1 + ct_rank(f.ty) + ct_rank_fields(rest)
+  }
+}
+def ct_rank(t : CT) → Nat {
+  match t {
+    CT.Struct(fs) ⇒ 1 + ct_rank_fields(fs)
+    _ ⇒ 1
+  }
+}
+theorem bad : ct_rank(CT.Struct([FT { ty := CT.I32, al := none }])) == 4 by { rfl }
+EOF
+  expect_reject "n52_nested_rec_false_resolve_${_vf}" "$_mode" "" <<'EOF'
+enum CT {
+  I32
+  I64
+  IPtr
+  Struct(fs : List[FT])
+}
+type FT {
+  ty : CT
+  al : Option[Nat]
+}
+def ct_resolve(w : Nat, t : CT) → CT {
+  match t {
+    CT.IPtr ⇒ if w == 64 then CT.I64 else CT.I32
+    CT.Struct(fs) ⇒ CT.Struct(fs.map(fun (f : FT) ⇒ FT { ty := ct_resolve(w, f.ty), al := f.al }))
+    other ⇒ other
+  }
+}
+theorem bad : ct_resolve(64, CT.Struct([FT { ty := CT.IPtr, al := none }])) == CT.Struct([FT { ty := CT.I32, al := none }]) by { rfl }
+EOF
+done
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
