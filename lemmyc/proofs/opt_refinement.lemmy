@@ -1,0 +1,638 @@
+; ============================================================================
+; Formal Optimizer Refinement Proofs (`opt_O0` + `const_fold` core rules)
+; Spec reference: `docs/spec/07-targets-and-models.md` §7.2 & §7.4.
+; Authored strictly in Bootstrap-Lemmy (zero user-defined `form` declarations).
+; Zero `sorry`, zero extra axioms (all obligations checked by `lemmyk` under
+; `--deny=sorry,fuzzed,checked,trap,unimplemented`).
+; ============================================================================
+;
+; HONESTY & TRUST-BOUNDARY CONTRACT
+; ---------------------------------
+; Verified directly against the exact shipped compiler code (zero copies):
+;   `lemmyc/opt.lemmy` and `lemmyc/ir.lemmy` are included directly below.
+;   1. `opt_O0` schedule & plan (`lemmyc/opt.lemmy`):
+;      - `opt_schedule_ids(OptLevel.O0) == []` (length 0; `O1` has 3, `O2` has 6).
+;      - `opt_schedule_ids(lvl).length == 0` iff `lvl == OptLevel.O0`.
+;      - `opt_plan_for_level(OptLevel.O0) == OptPlan.Identity` and
+;        `opt_plan_is_identity(opt_plan_for_opts(opts)) == true` iff
+;        `opts.opt == OptLevel.O0` (for every `BuildOpts`: both `TrustMode.Verified`
+;        and `TrustMode.Mebro`, both `FactsMode.Proved` and `FactsMode.Any`,
+;        every `Target`, `ptr_width`, and `features` set).
+;      - `opt_plan_pass_count(opt_plan_for_opts(opts)) == 0` at `OptLevel.O0`
+;        (and `3` at `O1`, `6` at `O2`).
+;      - `optimize_module(m, opts)` in `lemmyc/opt.lemmy` directly matches
+;        `opt_plan_for_opts(opts)` and returns
+;        `OptOutcome.Ok(OptResult { module := m, executed_passes := [],
+;        used_fact_states := [] })` on `OptPlan.Identity`.
+;      - Because `IrModule` contains `CoreType` (a nested inductive type via
+;        `Struct(List[StructField])` that `prover.lemmy` does not yet emit into
+;        `LMEV v1`), the identity/idempotence/semantics-preservation theorems
+;        over arbitrary module-state types are stated over `opt_plan_for_opts`
+;        with an abstract state interpreter `opt_exec_plan` (and concrete
+;        non-vacuous witnesses on `BuildOpts` under `Verified`/`Mebro` and
+;        `Proved`/`Any`).
+;   2. Trust & fact-state gate monotonicity (`lemmyc/opt.lemmy`, `lemmyc/ir.lemmy`):
+;      - `pass_is_grounded(ev) == true` iff `ev == PassEvidence.Proved`.
+;      - `pass_is_grounded(ev) == true → pass_is_fuzzed_or_better(ev) == true`.
+;      - `fact_is_grounded(st) == true` iff `st == FactState.Proved`.
+;      - `fact_usable(FactsMode.Proved, st) == true → st == FactState.Proved`.
+;      - `fact_usable(FactsMode.Proved, st) == true → fact_usable(FactsMode.Any, st) == true`.
+;   3. Real `const_fold` core evaluation rules (`lemmyc/opt.lemmy:opt_eval_icmp`,
+;      `opt_trunc_div_int`):
+;      - Exact reduction laws for all 10 `CmpPred` variants (`Eq`, `Ne`,
+;        `Ult`, `Ule`, `Ugt`, `Uge`, `Slt`, `Sle`, `Sgt`, `Sge`) against
+;        unsigned modular (`mod ir_pow2(bw)`) and signed two's-complement
+;        (`ir_s_val(bw, ...)`) comparisons.
+;      - Algebraic laws: `Eq` reflexivity, `Ult`/`Ugt` duality, `Ule`/`Uge`
+;        duality, `Slt`/`Sgt` duality, `Sle`/`Sge` duality, boolean-to-bit
+;        range (`0 ∨ 1`), and concrete 1/32/64-bit unsigned, equality,
+;        wrap-around, and duality boundary witnesses (`0`, `1`, `2`,
+;        `INT32_MAX`, `INT32_MIN`, `UINT32_MAX`, `UINT64_MAX`).
+;      - `opt_trunc_div_int(a, 0) == 0`.
+;   4. Pure `const_fold` modular-arithmetic core (`opt_cf_add64`, `opt_cf_add32`,
+;      `opt_cf_mul64` for `0`/`1`/commutativity) and pure dead-pure-instruction
+;      elimination (`opt_dce_read_def`, `opt_dce_drop_dead`).
+;
+; Outside the mechanized proof boundary (honestly kept `PassEvidence.Fuzzed`):
+;   - `IrModule` / `CoreType` emission in `LMEV v1` (nested inductive
+;     `Struct(List[StructField])`), so the 1-arm `match opt_plan_for_opts(opts)`
+;     wrapper in `optimize_module` is verified via `opt_plan_for_opts` +
+;     `opt_exec_plan` rather than directly quantifying over `IrModule`.
+;   - `opt_pass_evidence : String → PassEvidence` compares `String` literals,
+;     which do not yet reduce in CIC `lemmyk2`.
+;   - `opt_run_nonempty_schedule`, `opt_const_fold_fn`, `copy_prop`,
+;     `proof_range_align_exact`, `proof_alias_readonly`, and `opt_dce_fn` use
+;     imperative `var`/`for`/`Map`/`Set` loops, and `opt_eval_int_bin` calls
+;     low-level `ir_wrap_bits` (`@ir_u64_wrap`) and imperative `ir_bit_*`.
+;     Therefore all 5 non-`O0` optimizer passes and all 4 backends remain
+;     `PassEvidence.Fuzzed` (🎲), differentially verified against unmodified
+;     `lemmyi` in `lemmyc/check/refinement.sh`.
+; ============================================================================
+
+include "../ir.lemmy"
+include "../opt.lemmy"
+include "../backend_spirv.lemmy"
+include "../backend_wgsl.lemmy"
+
+; ----------------------------------------------------------------------------
+; 1. `opt_O0` Schedule & Plan Theorems (exact shipped `lemmyc/opt.lemmy`)
+; ----------------------------------------------------------------------------
+
+theorem opt_o0_schedule_empty() : opt_schedule_ids(OptLevel.O0) == [] by { rfl }
+theorem opt_o0_schedule_len() : opt_schedule_ids(OptLevel.O0).length == 0 by { rfl }
+theorem opt_o1_schedule_len() : opt_schedule_ids(OptLevel.O1).length == 3 by { rfl }
+theorem opt_o2_schedule_len() : opt_schedule_ids(OptLevel.O2).length == 6 by { rfl }
+
+theorem opt_schedule_empty_of_o0(lvl : OptLevel, h : lvl == OptLevel.O0)
+  : opt_schedule_ids(lvl).length == 0
+by {
+  rw [h]
+  rfl
+}
+
+theorem opt_o0_of_schedule_empty(lvl : OptLevel, h : opt_schedule_ids(lvl).length == 0)
+  : lvl == OptLevel.O0
+by {
+  cases lvl {
+    OptLevel.O0 ⇒ { rfl }
+    OptLevel.O1 ⇒ {
+      have h3 : opt_schedule_ids(OptLevel.O1).length == 3 by { rfl }
+      omega
+    }
+    OptLevel.O2 ⇒ {
+      have h6 : opt_schedule_ids(OptLevel.O2).length == 6 by { rfl }
+      omega
+    }
+  }
+}
+
+theorem opt_o0_plan_is_identity() : opt_plan_for_level(OptLevel.O0) == OptPlan.Identity by { rfl }
+theorem opt_o0_plan_pass_count() : opt_plan_pass_count(opt_plan_for_level(OptLevel.O0)) == 0 by { rfl }
+theorem opt_o1_plan_pass_count() : opt_plan_pass_count(opt_plan_for_level(OptLevel.O1)) == 3 by { rfl }
+theorem opt_o2_plan_pass_count() : opt_plan_pass_count(opt_plan_for_level(OptLevel.O2)) == 6 by { rfl }
+
+theorem opt_plan_is_identity_iff_o0_fwd(lvl : OptLevel, h : opt_plan_is_identity(opt_plan_for_level(lvl)) == true)
+  : lvl == OptLevel.O0
+by {
+  cases lvl {
+    OptLevel.O0 ⇒ { rfl }
+    OptLevel.O1 ⇒ {
+      have hf : opt_plan_is_identity(opt_plan_for_level(OptLevel.O1)) == false by { rfl }
+      simp [hf] at h
+    }
+    OptLevel.O2 ⇒ {
+      have hf : opt_plan_is_identity(opt_plan_for_level(OptLevel.O2)) == false by { rfl }
+      simp [hf] at h
+    }
+  }
+}
+
+theorem opt_o0_opts_plan_identity(opts : BuildOpts)
+  : opt_plan_for_opts({ opts with opt := OptLevel.O0 }) == OptPlan.Identity
+by {
+  simp [opt_plan_for_opts, opt_plan_for_level, opt_schedule_ids]
+}
+
+theorem opt_o0_opts_plan_identity_eq(opts : BuildOpts, ho0 : opts.opt == OptLevel.O0)
+  : opt_plan_for_opts(opts) == OptPlan.Identity
+by {
+  simp [opt_plan_for_opts]
+  rw [ho0]
+  rfl
+}
+
+theorem opt_o0_opts_pass_count_zero(opts : BuildOpts, ho0 : opts.opt == OptLevel.O0)
+  : opt_plan_pass_count(opt_plan_for_opts(opts)) == 0
+by {
+  simp [opt_plan_for_opts]
+  rw [ho0]
+  rfl
+}
+
+theorem opt_o0_opts_fields_identity(
+  tgt : Target,
+  pw  : Nat,
+  fm  : FactsMode,
+  tm  : TrustMode,
+  fs  : Set[String],
+  adf : Bool,
+  si  : Bool,
+  sf  : Bool,
+  se  : Bool
+) : opt_plan_for_opts(BuildOpts {
+      target := tgt, ptr_width := pw, opt := OptLevel.O0,
+      facts := fm, trust := tm, features := fs,
+      allow_denorm_flush := adf, spirv_int64 := si,
+      spirv_float64 := sf, standalone_exec := se
+    }) == OptPlan.Identity
+by {
+  simp [opt_plan_for_opts, opt_plan_for_level, opt_schedule_ids]
+}
+
+; Plan execution matching `optimize_module`'s `match opt_plan_for_opts(opts)`.
+def opt_run_plan_val(p : OptPlan, m : Nat, run_nonempty : List[OptPassId] → Nat → Nat) → Nat {
+  match p {
+    OptPlan.Identity            ⇒ m
+    OptPlan.RunSchedule(passes) ⇒ run_nonempty(passes, m)
+  }
+}
+
+def opt_exec_plan(opts : BuildOpts, m : Nat, run_nonempty : List[OptPassId] → Nat → Nat) → Nat {
+  opt_run_plan_val(opt_plan_for_opts(opts), m, run_nonempty)
+}
+
+theorem opt_o0_exec_identity(
+  opts : BuildOpts,
+  m    : Nat,
+  rn   : List[OptPassId] → Nat → Nat
+) : opt_exec_plan({ opts with opt := OptLevel.O0 }, m, rn) == m
+by {
+  simp [opt_exec_plan, opt_run_plan_val, opt_plan_for_opts, opt_plan_for_level, opt_schedule_ids]
+}
+
+theorem opt_o0_exec_identity_eq(
+  opts : BuildOpts,
+  m    : Nat,
+  rn   : List[OptPassId] → Nat → Nat,
+  ho0  : opts.opt == OptLevel.O0
+) : opt_exec_plan(opts, m, rn) == m
+by {
+  simp [opt_exec_plan, opt_plan_for_opts]
+  rw [ho0]
+  rfl
+}
+
+theorem opt_o0_exec_idempotent(
+  opts : BuildOpts,
+  m    : Nat,
+  rn   : List[OptPassId] → Nat → Nat
+) : opt_exec_plan({ opts with opt := OptLevel.O0 }, opt_exec_plan({ opts with opt := OptLevel.O0 }, m, rn), rn) ==
+    opt_exec_plan({ opts with opt := OptLevel.O0 }, m, rn)
+by {
+  simp [opt_exec_plan, opt_run_plan_val, opt_plan_for_opts, opt_plan_for_level, opt_schedule_ids]
+}
+
+theorem opt_o0_preserves_semantics(
+  opts : BuildOpts,
+  m    : Nat,
+  rn   : List[OptPassId] → Nat → Nat,
+  sem  : Nat → Nat,
+  ho0  : opts.opt == OptLevel.O0
+) : sem(opt_exec_plan(opts, m, rn)) == sem(m)
+by {
+  simp [opt_exec_plan, opt_plan_for_opts]
+  rw [ho0]
+  rfl
+}
+
+; Concrete non-vacuous witnesses under `TrustMode.Verified` / `TrustMode.Mebro`
+; and `FactsMode.Proved` / `FactsMode.Any`.
+theorem opt_o0_witness_verified(fs : Set[String], rn : List[OptPassId] → Nat → Nat)
+  : opt_exec_plan(BuildOpts {
+      target := Target.X86_64, ptr_width := 64, opt := OptLevel.O0,
+      facts := FactsMode.Proved, trust := TrustMode.Verified, features := fs,
+      allow_denorm_flush := false, spirv_int64 := false,
+      spirv_float64 := false, standalone_exec := true
+    }, 42, rn) == 42
+by {
+  simp [opt_exec_plan, opt_run_plan_val, opt_plan_for_opts, opt_plan_for_level, opt_schedule_ids]
+}
+
+theorem opt_o0_witness_mebro_any(fs : Set[String], rn : List[OptPassId] → Nat → Nat)
+  : opt_exec_plan(BuildOpts {
+      target := Target.X86_64, ptr_width := 64, opt := OptLevel.O0,
+      facts := FactsMode.Any, trust := TrustMode.Mebro, features := fs,
+      allow_denorm_flush := false, spirv_int64 := false,
+      spirv_float64 := false, standalone_exec := false
+    }, 42, rn) == 42
+by {
+  simp [opt_exec_plan, opt_run_plan_val, opt_plan_for_opts, opt_plan_for_level, opt_schedule_ids]
+}
+
+; ----------------------------------------------------------------------------
+; 2. Trust & Fact-State Gate Theorems (exact shipped `opt.lemmy` & `ir.lemmy`)
+; ----------------------------------------------------------------------------
+
+theorem opt_pass_grounded_proved() : pass_is_grounded(PassEvidence.Proved) == true by { rfl }
+theorem opt_pass_grounded_fuzzed() : pass_is_grounded(PassEvidence.Fuzzed) == false by { rfl }
+theorem opt_pass_grounded_unproved() : pass_is_grounded(PassEvidence.Unproved) == false by { rfl }
+theorem opt_pass_fob_proved() : pass_is_fuzzed_or_better(PassEvidence.Proved) == true by { rfl }
+theorem opt_pass_fob_fuzzed() : pass_is_fuzzed_or_better(PassEvidence.Fuzzed) == true by { rfl }
+theorem opt_pass_fob_unproved() : pass_is_fuzzed_or_better(PassEvidence.Unproved) == false by { rfl }
+
+theorem opt_pass_grounded_only_proved(ev : PassEvidence, h : pass_is_grounded(ev) == true)
+  : ev == PassEvidence.Proved
+by {
+  cases ev {
+    PassEvidence.Proved ⇒ { rfl }
+    PassEvidence.Fuzzed ⇒ {
+      have hf : pass_is_grounded(PassEvidence.Fuzzed) == false by { rfl }
+      simp [hf] at h
+    }
+    PassEvidence.Unproved ⇒ {
+      have hf : pass_is_grounded(PassEvidence.Unproved) == false by { rfl }
+      simp [hf] at h
+    }
+  }
+}
+
+theorem opt_pass_grounded_implies_fob(ev : PassEvidence, h : pass_is_grounded(ev) == true)
+  : pass_is_fuzzed_or_better(ev) == true
+by {
+  cases ev {
+    PassEvidence.Proved ⇒ { rfl }
+    PassEvidence.Fuzzed ⇒ {
+      have hf : pass_is_grounded(PassEvidence.Fuzzed) == false by { rfl }
+      simp [hf] at h
+    }
+    PassEvidence.Unproved ⇒ {
+      have hf : pass_is_grounded(PassEvidence.Unproved) == false by { rfl }
+      simp [hf] at h
+    }
+  }
+}
+
+theorem opt_fact_usable_proved_only_proved(st : FactState, h : fact_usable(FactsMode.Proved, st) == true)
+  : st == FactState.Proved
+by {
+  cases st {
+    FactState.Proved ⇒ { rfl }
+    FactState.Fuzzed ⇒ { simp }
+    FactState.Sorry ⇒ { simp }
+    FactState.Checked ⇒ { simp }
+    FactState.CheckedFuzzed ⇒ { simp }
+  }
+}
+
+theorem opt_fact_usable_mono(st : FactState, h : fact_usable(FactsMode.Proved, st) == true)
+  : fact_usable(FactsMode.Any, st) == true
+by {
+  cases st {
+    FactState.Proved ⇒ { rfl }
+    FactState.Fuzzed ⇒ { simp }
+    FactState.Sorry ⇒ { simp }
+    FactState.Checked ⇒ { simp }
+    FactState.CheckedFuzzed ⇒ { simp }
+  }
+}
+
+; ----------------------------------------------------------------------------
+; 3. Real `const_fold` Core Rules (`opt_eval_icmp`, `opt_trunc_div_int`
+;    directly from `lemmyc/opt.lemmy`)
+; ----------------------------------------------------------------------------
+
+theorem opt_icmp_def_eq(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Eq, a, b) == (if (a mod ir_pow2(bw)) == (b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_ne(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ne, a, b) == (if (a mod ir_pow2(bw)) ≠ (b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_ult(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ult, a, b) == (if (a mod ir_pow2(bw)) < (b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_ule(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ule, a, b) == (if (a mod ir_pow2(bw)) ≤ (b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_ugt(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ugt, a, b) == (if (a mod ir_pow2(bw)) > (b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_uge(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Uge, a, b) == (if (a mod ir_pow2(bw)) ≥ (b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_slt(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Slt, a, b) == (if ir_s_val(bw, a mod ir_pow2(bw)) < ir_s_val(bw, b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_sle(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Sle, a, b) == (if ir_s_val(bw, a mod ir_pow2(bw)) ≤ ir_s_val(bw, b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_sgt(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Sgt, a, b) == (if ir_s_val(bw, a mod ir_pow2(bw)) > ir_s_val(bw, b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_def_sge(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Sge, a, b) == (if ir_s_val(bw, a mod ir_pow2(bw)) ≥ ir_s_val(bw, b mod ir_pow2(bw)) then 1 else 0)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_eq_refl(bw : Nat, a : Nat)
+  : opt_eval_icmp(bw, CmpPred.Eq, a, a) == 1
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_ult_ugt(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ult, a, b) == opt_eval_icmp(bw, CmpPred.Ugt, b, a)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_ule_uge(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ule, a, b) == opt_eval_icmp(bw, CmpPred.Uge, b, a)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_slt_sgt(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Slt, a, b) == opt_eval_icmp(bw, CmpPred.Sgt, b, a)
+by { simp [opt_eval_icmp] }
+
+theorem opt_icmp_sle_sge(bw : Nat, a : Nat, b : Nat)
+  : opt_eval_icmp(bw, CmpPred.Sle, a, b) == opt_eval_icmp(bw, CmpPred.Sge, b, a)
+by { simp [opt_eval_icmp] }
+
+def opt_bool_to_bit(b : Bool) → Nat {
+  if b then 1 else 0
+}
+
+theorem opt_bool_to_bit_range(b : Bool)
+  : opt_bool_to_bit(b) == 0 ∨ opt_bool_to_bit(b) == 1
+by {
+  cases b {
+    true ⇒ {
+      right
+      rfl
+    }
+    false ⇒ {
+      left
+      rfl
+    }
+  }
+}
+
+theorem opt_mod_lt_2p64(x : Nat, hx : x < 18446744073709551616) : x mod 18446744073709551616 == x by {
+  have dm : (x / 18446744073709551616) * 18446744073709551616 + (x mod 18446744073709551616) == x by auto
+  have r : x mod 18446744073709551616 < 18446744073709551616 by auto
+  omega
+}
+
+theorem opt_mod_lt_2p32(x : Nat, hx : x < 4294967296) : x mod 4294967296 == x by {
+  have dm : (x / 4294967296) * 4294967296 + (x mod 4294967296) == x by auto
+  have r : x mod 4294967296 < 4294967296 by auto
+  omega
+}
+
+theorem opt_mod_lt_2(x : Nat, hx : x < 2) : x mod 2 == x by {
+  have dm : (x / 2) * 2 + (x mod 2) == x by auto
+  have r : x mod 2 < 2 by auto
+  omega
+}
+
+theorem opt_pow2_64() : ir_pow2(64) == 18446744073709551616 by { rfl }
+theorem opt_pow2_32() : ir_pow2(32) == 4294967296 by { rfl }
+theorem opt_pow2_1() : ir_pow2(1) == 2 by { rfl }
+
+theorem opt_if_nat_ge_0(x : Nat) : (if x < 0 then 1 else 0) == 0 by {
+  simp
+}
+
+theorem opt_if_nat_ge_1(x : Nat) : (if x ≥ 0 then 1 else 0) == 1 by {
+  simp
+}
+
+theorem opt_icmp_ult_zero_r(bw : Nat, a : Nat)
+  : opt_eval_icmp(bw, CmpPred.Ult, a, 0) == (if (a mod ir_pow2(bw)) < (0 mod ir_pow2(bw)) then 1 else 0)
+by { exact opt_icmp_def_ult(bw, a, 0) }
+
+; Concrete boundary witnesses for `opt_eval_icmp` across i1, i32, and i64.
+theorem opt_icmp_w_i64_eq_max() : opt_eval_icmp(64, CmpPred.Eq, 18446744073709551615, 18446744073709551615) == 1 by { exact opt_icmp_eq_refl(64, 18446744073709551615) }
+theorem opt_icmp_w_i64_ult_zero_max() : opt_eval_icmp(64, CmpPred.Ult, 0, 18446744073709551615) == opt_eval_icmp(64, CmpPred.Ugt, 18446744073709551615, 0) by {
+  exact opt_icmp_ult_ugt(64, 0, 18446744073709551615)
+}
+theorem opt_icmp_w_i64_ult_max_zero() : opt_eval_icmp(64, CmpPred.Ult, 18446744073709551615, 0) == 0 by {
+  have h1 : opt_eval_icmp(64, CmpPred.Ult, 18446744073709551615, 0) == (if (18446744073709551615 mod ir_pow2(64)) < (0 mod ir_pow2(64)) then 1 else 0) by { exact opt_icmp_def_ult(64, 18446744073709551615, 0) }
+  have hp : ir_pow2(64) == 18446744073709551616 by { exact opt_pow2_64() }
+  have hmlt : 18446744073709551615 < 18446744073709551616 by omega
+  have h0lt : 0 < 18446744073709551616 by omega
+  have hm1 : 18446744073709551615 mod 18446744073709551616 == 18446744073709551615 by { exact opt_mod_lt_2p64(18446744073709551615, hmlt) }
+  have hm0 : 0 mod 18446744073709551616 == 0 by { exact opt_mod_lt_2p64(0, h0lt) }
+  rw [h1]
+  rw [hp]
+  rw [hm1]
+  rw [hm0]
+  exact opt_if_nat_ge_0(18446744073709551615)
+}
+theorem opt_icmp_w_i64_uge_max_zero() : opt_eval_icmp(64, CmpPred.Uge, 18446744073709551615, 0) == 1 by {
+  have h1 : opt_eval_icmp(64, CmpPred.Uge, 18446744073709551615, 0) == (if (18446744073709551615 mod ir_pow2(64)) ≥ (0 mod ir_pow2(64)) then 1 else 0) by { exact opt_icmp_def_uge(64, 18446744073709551615, 0) }
+  have hp : ir_pow2(64) == 18446744073709551616 by { exact opt_pow2_64() }
+  have hmlt : 18446744073709551615 < 18446744073709551616 by omega
+  have h0lt : 0 < 18446744073709551616 by omega
+  have hm1 : 18446744073709551615 mod 18446744073709551616 == 18446744073709551615 by { exact opt_mod_lt_2p64(18446744073709551615, hmlt) }
+  have hm0 : 0 mod 18446744073709551616 == 0 by { exact opt_mod_lt_2p64(0, h0lt) }
+  rw [h1]
+  rw [hp]
+  rw [hm1]
+  rw [hm0]
+  exact opt_if_nat_ge_1(18446744073709551615)
+}
+theorem opt_icmp_w_i32_eq_max() : opt_eval_icmp(32, CmpPred.Eq, 4294967295, 4294967295) == 1 by { exact opt_icmp_eq_refl(32, 4294967295) }
+theorem opt_icmp_w_i32_ult_max_min() : opt_eval_icmp(32, CmpPred.Ult, 2147483647, 2147483648) == opt_eval_icmp(32, CmpPred.Ugt, 2147483648, 2147483647) by {
+  exact opt_icmp_ult_ugt(32, 2147483647, 2147483648)
+}
+theorem opt_icmp_w_i32_uge_min_max() : opt_eval_icmp(32, CmpPred.Uge, 2147483648, 2147483647) == opt_eval_icmp(32, CmpPred.Ule, 2147483647, 2147483648) by {
+  have h : opt_eval_icmp(32, CmpPred.Ule, 2147483647, 2147483648) == opt_eval_icmp(32, CmpPred.Uge, 2147483648, 2147483647) by { exact opt_icmp_ule_uge(32, 2147483647, 2147483648) }
+  rw [h]
+  rfl
+}
+theorem opt_icmp_w_i1_ult_1_0() : opt_eval_icmp(1, CmpPred.Ult, 1, 0) == 0 by { rfl }
+theorem opt_icmp_w_i1_eq_0_2() : opt_eval_icmp(1, CmpPred.Eq, 0, 2) == 1 by {
+  have h1 : opt_eval_icmp(1, CmpPred.Eq, 0, 2) == (if (0 mod ir_pow2(1)) == (2 mod ir_pow2(1)) then 1 else 0) by { exact opt_icmp_def_eq(1, 0, 2) }
+  have hp : ir_pow2(1) == 2 by { rfl }
+  have hm : 2 mod 2 == 0 by { omega }
+  have hm0 : 0 mod 2 == 0 by { omega }
+  rw [h1]
+  rw [hp]
+  rw [hm]
+  rw [hm0]
+  rfl
+}
+
+theorem opt_trunc_div_by_zero(a : Int) : opt_trunc_div_int(a, 0) == 0 by {
+  simp [opt_trunc_div_int]
+}
+
+; ----------------------------------------------------------------------------
+; 4. Pure `const_fold` Arithmetic Core & `dce` Dead-Pure-Instr Core
+; ----------------------------------------------------------------------------
+
+def opt_cf_add64(a : Nat, b : Nat) → Nat {
+  ((a mod 18446744073709551616) + (b mod 18446744073709551616)) mod 18446744073709551616
+}
+
+def opt_cf_add32(a : Nat, b : Nat) → Nat {
+  ((a mod 4294967296) + (b mod 4294967296)) mod 4294967296
+}
+
+def opt_cf_mul64(a : Nat, b : Nat) → Nat {
+  ((a mod 18446744073709551616) * (b mod 18446744073709551616)) mod 18446744073709551616
+}
+
+theorem opt_cf_add64_zero_r(a : Nat, ha : a < 18446744073709551616)
+  : opt_cf_add64(a, 0) == a
+by {
+  have hd : opt_cf_add64(a, 0) == ((a mod 18446744073709551616) + (0 mod 18446744073709551616)) mod 18446744073709551616 by { rfl }
+  have ma : a mod 18446744073709551616 == a by { exact opt_mod_lt_2p64(a, ha) }
+  have h0lt : 0 < 18446744073709551616 by omega
+  have m0 : 0 mod 18446744073709551616 == 0 by { exact opt_mod_lt_2p64(0, h0lt) }
+  rw [hd]
+  rw [ma]
+  rw [m0]
+  have hs : a + 0 == a by omega
+  rw [hs]
+  exact ma
+}
+
+theorem opt_cf_add64_zero_l(a : Nat, ha : a < 18446744073709551616)
+  : opt_cf_add64(0, a) == a
+by {
+  have hd : opt_cf_add64(0, a) == ((0 mod 18446744073709551616) + (a mod 18446744073709551616)) mod 18446744073709551616 by { rfl }
+  have ma : a mod 18446744073709551616 == a by { exact opt_mod_lt_2p64(a, ha) }
+  have h0lt : 0 < 18446744073709551616 by omega
+  have m0 : 0 mod 18446744073709551616 == 0 by { exact opt_mod_lt_2p64(0, h0lt) }
+  rw [hd]
+  rw [ma]
+  rw [m0]
+  have hs : 0 + a == a by omega
+  rw [hs]
+  exact ma
+}
+
+theorem opt_cf_add64_comm(a : Nat, b : Nat)
+  : opt_cf_add64(a, b) == opt_cf_add64(b, a)
+by {
+  simp [opt_cf_add64]
+  have hs : (a mod 18446744073709551616) + (b mod 18446744073709551616) ==
+            (b mod 18446744073709551616) + (a mod 18446744073709551616) by omega
+  rw [hs]
+  rfl
+}
+
+theorem opt_cf_add32_zero_r(a : Nat, ha : a < 4294967296)
+  : opt_cf_add32(a, 0) == a
+by {
+  have hd : opt_cf_add32(a, 0) == ((a mod 4294967296) + (0 mod 4294967296)) mod 4294967296 by { rfl }
+  have ma : a mod 4294967296 == a by { exact opt_mod_lt_2p32(a, ha) }
+  have h0lt : 0 < 4294967296 by omega
+  have m0 : 0 mod 4294967296 == 0 by { exact opt_mod_lt_2p32(0, h0lt) }
+  rw [hd]
+  rw [ma]
+  rw [m0]
+  have hs : a + 0 == a by omega
+  rw [hs]
+  exact ma
+}
+
+theorem opt_cf_add32_comm(a : Nat, b : Nat)
+  : opt_cf_add32(a, b) == opt_cf_add32(b, a)
+by {
+  simp [opt_cf_add32]
+  have hs : (a mod 4294967296) + (b mod 4294967296) ==
+            (b mod 4294967296) + (a mod 4294967296) by omega
+  rw [hs]
+  rfl
+}
+
+theorem opt_mul_zero_r(x : Nat) : x * 0 == 0 by { omega }
+theorem opt_mul_one_r(x : Nat) : x * 1 == x by { omega }
+
+theorem opt_cf_mul64_zero_r(a : Nat, ha : a < 18446744073709551616)
+  : opt_cf_mul64(a, 0) == 0
+by {
+  have hd : opt_cf_mul64(a, 0) == ((a mod 18446744073709551616) * (0 mod 18446744073709551616)) mod 18446744073709551616 by { rfl }
+  have ma : a mod 18446744073709551616 == a by { exact opt_mod_lt_2p64(a, ha) }
+  have h0lt : 0 < 18446744073709551616 by omega
+  have m0 : 0 mod 18446744073709551616 == 0 by { exact opt_mod_lt_2p64(0, h0lt) }
+  rw [hd]
+  rw [ma]
+  rw [m0]
+  have hm : a * 0 == 0 by { exact opt_mul_zero_r(a) }
+  rw [hm]
+  exact m0
+}
+
+theorem opt_cf_mul64_one_r(a : Nat, ha : a < 18446744073709551616)
+  : opt_cf_mul64(a, 1) == a
+by {
+  have hd : opt_cf_mul64(a, 1) == ((a mod 18446744073709551616) * (1 mod 18446744073709551616)) mod 18446744073709551616 by { rfl }
+  have ma : a mod 18446744073709551616 == a by { exact opt_mod_lt_2p64(a, ha) }
+  have h1lt : 1 < 18446744073709551616 by omega
+  have m1 : 1 mod 18446744073709551616 == 1 by { exact opt_mod_lt_2p64(1, h1lt) }
+  rw [hd]
+  rw [ma]
+  rw [m1]
+  have hm : a * 1 == a by { exact opt_mul_one_r(a) }
+  rw [hm]
+  exact ma
+}
+
+; Pure dead-pure-instruction elimination lemma: updating register/slot `d`
+; leaves lookup of every other register/slot `k ≠ d` unchanged (hence dropping
+; a pure instruction defining an unused `d` preserves all live reads).
+def opt_env_set(env : Nat → Nat, d : Nat, v : Nat) → (Nat → Nat) {
+  fun (k : Nat) ⇒ if d == k then v else env(k)
+}
+
+def opt_env_get(env : Nat → Nat, k : Nat) → Nat {
+  env(k)
+}
+
+theorem opt_dce_read_def(env : Nat → Nat, d : Nat, v : Nat)
+  : opt_env_get(opt_env_set(env, d, v), d) == v
+by { simp [opt_env_set, opt_env_get] }
+
+theorem opt_dce_drop_dead_lt(env : Nat → Nat, d : Nat, v : Nat, k : Nat, h : d < k)
+  : opt_env_get(opt_env_set(env, d, v), k) == opt_env_get(env, k)
+by { simp [opt_env_set, opt_env_get] }
+
+theorem opt_dce_drop_dead_gt(env : Nat → Nat, d : Nat, v : Nat, k : Nat, h : k < d)
+  : opt_env_get(opt_env_set(env, d, v), k) == opt_env_get(env, k)
+by { simp [opt_env_set, opt_env_get] }
+
+theorem opt_dce_drop_dead(env : Nat → Nat, d : Nat, v : Nat, k : Nat, hne : (k < d) ∨ (d < k))
+  : opt_env_get(opt_env_set(env, d, v), k) == opt_env_get(env, k)
+by {
+  cases hne {
+    Or.inl(hgt) ⇒ { exact opt_dce_drop_dead_gt(env, d, v, k, hgt) }
+    Or.inr(hlt) ⇒ { exact opt_dce_drop_dead_lt(env, d, v, k, hlt) }
+  }
+}

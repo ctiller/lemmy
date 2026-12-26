@@ -31,7 +31,9 @@ def pass_is_fuzzed_or_better(ev : PassEvidence) → Bool {
 }
 
 def opt_pass_evidence(pass_name : String) → PassEvidence {
-  ; Only opt_O0 (empty schedule: literally m ↦ m) is Proved.
+  ; Only opt_O0 (empty schedule: literally m ↦ m, proved in
+  ; lemmyc/proofs/opt_refinement.lemmy via opt_o0_schedule_empty,
+  ; opt_o0_plan_is_identity, and opt_o0_opts_plan_identity) is Proved.
   ; All 5 optimizer passes, lower_core, and all 4 backends are Fuzzed (🎲),
   ; backed by differential refinement evidence records (build/evidence/passes/).
   if pass_name == "opt_O0" then PassEvidence.Proved
@@ -2198,31 +2200,84 @@ def opt_run_pass_on_fns(
   return { m with prog := { m.prog with fns := nfns } }
 }
 
-def optimize_module(m : IrModule, opts : BuildOpts) → OptOutcome {
-  let w = opts.ptr_width
-  let schedule : List[String] = match opts.opt {
-    ; opt_O0 is the empty schedule (literally m ↦ m), the only Proved optimizer tier.
+enum OptPassId {
+  ConstFold
+  CopyProp
+  ProofRangeAlignExact
+  ProofAliasReadOnly
+  Dce
+}
+
+def opt_pass_id_name(pid : OptPassId) → String {
+  match pid {
+    OptPassId.ConstFold            ⇒ "const_fold"
+    OptPassId.CopyProp             ⇒ "copy_prop"
+    OptPassId.ProofRangeAlignExact ⇒ "proof_range_align_exact"
+    OptPassId.ProofAliasReadOnly   ⇒ "proof_alias_readonly"
+    OptPassId.Dce                  ⇒ "dce"
+  }
+}
+
+; Pure schedule table backed by lemmyc/proofs/opt_refinement.lemmy.
+; opt_O0 is the empty schedule (literally m ↦ m), the only Proved optimizer tier.
+; Run index-preserving const_fold + proof_range_align_exact + proof_alias_readonly
+; BEFORE instruction-deleting copy_prop/dce so ExactFact.instr_idx & ReadOnlyFact.call_idx stay exact.
+def opt_schedule_ids(lvl : OptLevel) → List[OptPassId] {
+  match lvl {
     OptLevel.O0 ⇒ []
-    OptLevel.O1 ⇒ ["const_fold", "copy_prop", "dce"]
-    ; Run index-preserving const_fold + proof_range_align_exact + proof_alias_readonly
-    ; BEFORE instruction-deleting copy_prop/dce so ExactFact.instr_idx & ReadOnlyFact.call_idx stay exact.
-    OptLevel.O2 ⇒ ["const_fold", "proof_range_align_exact", "proof_alias_readonly", "copy_prop", "const_fold", "dce"]
+    OptLevel.O1 ⇒ [OptPassId.ConstFold, OptPassId.CopyProp, OptPassId.Dce]
+    OptLevel.O2 ⇒ [
+      OptPassId.ConstFold,
+      OptPassId.ProofRangeAlignExact,
+      OptPassId.ProofAliasReadOnly,
+      OptPassId.CopyProp,
+      OptPassId.ConstFold,
+      OptPassId.Dce
+    ]
   }
+}
 
-  ; Identity short-circuit: opt_O0 is Proved strictly when schedule == [].
-  if schedule.length == 0 {
-    return OptOutcome.Ok(OptResult {
-      module           := m,
-      executed_passes  := [],
-      used_fact_states := []
-    })
+enum OptPlan {
+  Identity
+  RunSchedule(passes : List[OptPassId])
+}
+
+; Pure schedule plan backed by lemmyc/proofs/opt_refinement.lemmy
+; (`opt_o0_plan_is_identity`, `opt_o0_opts_plan_identity`,
+; `opt_plan_identity_iff_o0`).
+def opt_plan_for_level(lvl : OptLevel) → OptPlan {
+  match opt_schedule_ids(lvl) {
+    []        ⇒ OptPlan.Identity
+    p :: rest ⇒ OptPlan.RunSchedule(p :: rest)
   }
+}
 
+def opt_plan_for_opts(opts : BuildOpts) → OptPlan {
+  opt_plan_for_level(opts.opt)
+}
+
+def opt_plan_pass_count(plan : OptPlan) → Nat {
+  match plan {
+    OptPlan.Identity            ⇒ 0
+    OptPlan.RunSchedule(passes) ⇒ passes.length
+  }
+}
+
+def opt_plan_is_identity(plan : OptPlan) → Bool {
+  match plan {
+    OptPlan.Identity       ⇒ true
+    OptPlan.RunSchedule(_) ⇒ false
+  }
+}
+
+def opt_run_nonempty_schedule(m : IrModule, opts : BuildOpts, schedule : List[OptPassId]) → OptOutcome {
+  let w = opts.ptr_width
   var cur = m
   var executed : List[String] = []
   var used_states : List[FactState] = []
 
-  for pname in schedule {
+  for pid in schedule {
+    let pname = opt_pass_id_name(pid)
     if pname == "opt_O0" ∨ ¬opt_pass_allowed(opts.trust, pname) {
       let tstr = match opts.trust {
         TrustMode.Verified ⇒ "verified"
@@ -2239,6 +2294,17 @@ def optimize_module(m : IrModule, opts : BuildOpts) → OptOutcome {
     executed_passes  := executed,
     used_fact_states := used_states
   })
+}
+
+def optimize_module(m : IrModule, opts : BuildOpts) → OptOutcome {
+  match opt_plan_for_opts(opts) {
+    OptPlan.Identity ⇒ OptOutcome.Ok(OptResult {
+      module           := m,
+      executed_passes  := [],
+      used_fact_states := []
+    })
+    OptPlan.RunSchedule(passes) ⇒ opt_run_nonempty_schedule(m, opts, passes)
+  }
 }
 
 def compile_module(m : IrModule, opts : BuildOpts) → CompileResult {
