@@ -843,6 +843,65 @@ else
   pass_msg
 fi
 
+# #549: Int.natAbs soundness (must NOT collapse to Int.toNat on negative Int) + large-enum (36-ctor) rec unfolding
+cat > "$TMPDIR/n37_natabs_pos.lemmy" <<'EOF'
+theorem natabs_neg5() : Int.natAbs(-5) == 5 by { rfl }
+theorem natabs_sub5() : Int.natAbs(0 - 5) == 5 by { rfl }
+theorem natabs_pos5() : Int.natAbs(Int.ofNat(5)) == 5 by { rfl }
+theorem natabs_ofnat(n : Nat) : Int.natAbs(Int.ofNat(n)) == n by { rfl }
+theorem tonat_neg5() : Int.toNat(-5) == 0 by { rfl }
+theorem tonat_ofnat(n : Nat) : Int.toNat(Int.ofNat(n)) == n by { rfl }
+EOF
+set +e
+_n37_out="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$TMPDIR/n37_natabs_pos.lemmy" 2>&1)"
+_n37_rc=$?
+set -e
+if [ "$_n37_rc" -ne 0 ] || ! printf '%s\n' "$_n37_out" | grep -q "evidence verified: 6 artifacts ok"; then
+  fail_msg "n37_natabs_pos failed (rc=$_n37_rc): $_n37_out"
+else
+  pass_msg
+fi
+expect_reject "n38_natabs_neg5_zero_V" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad() : Int.natAbs(-5) == 0 by { rfl }
+EOF
+expect_reject "n38_natabs_neg5_zero_F" "--check-demands" "" <<'EOF'
+theorem bad() : Int.natAbs(-5) == 0 by { rfl }
+EOF
+expect_reject "n39_natabs_sub5_zero_V" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad() : Int.natAbs(0 - 5) == 0 by { rfl }
+EOF
+expect_reject "n39_natabs_sub5_zero_F" "--check-demands" "" <<'EOF'
+theorem bad() : Int.natAbs(0 - 5) == 0 by { rfl }
+EOF
+expect_reject "n40_tonat_neg5_five_V" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad() : Int.toNat(-5) == 5 by { rfl }
+EOF
+expect_reject "n40_tonat_neg5_five_F" "--check-demands" "" <<'EOF'
+theorem bad() : Int.toNat(-5) == 5 by { rfl }
+EOF
+
+python3 - "$TMPDIR/n41_big_enum.lemmy" <<'PY'
+import sys
+n = 36
+vs = ", ".join(f"V{i}" for i in range(n))
+arms = ", ".join(f"Big.V{i} ⇒ {i}" for i in range(n))
+open(sys.argv[1], "w").write(
+    f"enum Big {{ {vs} }}\n"
+    f"def tag(b : Big) → Nat {{ match b {{ {arms} }} }}\n"
+    "theorem t0() : tag(Big.V0) == 0 by { simp [tag] }\n"
+    "theorem t35() : tag(Big.V35) == 35 by { simp [tag] }\n"
+)
+PY
+set +e
+_n41_out="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$TMPDIR/n41_big_enum.lemmy" 2>&1)"
+_n41_rc=$?
+set -e
+if [ "$_n41_rc" -ne 0 ] || ! printf '%s\n' "$_n41_out" | grep -q "evidence verified: 2 artifacts ok"; then
+  fail_msg "n41_big_enum failed (rc=$_n41_rc): $_n41_out"
+else
+  pass_msg
+fi
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
