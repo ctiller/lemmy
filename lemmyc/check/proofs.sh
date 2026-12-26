@@ -244,35 +244,47 @@ if [ -d "$ROOT/build/evidence/passes" ]; then
 fi
 
 # When build/run_refinement is built and supports --dump-evidence, export real
-# LMEV v1 kind=1 blobs for opt_refinement.lemmy and wp_adequacy.lemmy and check
-# every blob with standalone lemmyk2 --proved-only (plus 1-byte tamper rejection).
+# LMEV v1 kind=1 blobs for every lemmyc/proofs/*.lemmy module and verify every
+# blob with standalone lemmyk2 --proved-only (plus 1-byte tamper rejection).
 if [ -x "$ROOT/build/run_refinement" ] && grep -q -- '--dump-evidence' "$ROOT/lemmyc/fuzz/run_refinement.lemmy"; then
-  for pf in "$OPT_FILE" "$WP_FILE"; do
+  for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
+    [ -f "$pf" ] || continue
     pbase="$(basename "$pf" .lemmy)"
     ddir="$TMPDIR/dump_${pbase}"
     mkdir -p "$ddir"
     "$ROOT/build/run_refinement" --dump-evidence --out-dir "$ddir" --rec-file "$pf" >/dev/null
-    dcnt=0
-    first_blob=""
-    while IFS=' ' read -r bname st_hex ch_hex; do
-      [ -n "$bname" ] || continue
-      bp="$ddir/$bname"
-      [ -f "$bp" ] || fail "missing dumped evidence blob $bp"
-      "$LEMMYK" --proved-only --stmt-hash "$st_hex" --content-hash "$ch_hex" "$bp" >/dev/null 2>&1 \
-        || fail "standalone lemmyk2 --proved-only rejected real artifact $pbase/$bname"
-      if [ -z "$first_blob" ]; then first_blob="$bp"; fi
-      dcnt=$((dcnt + 1))
-    done < "$ddir/manifest.txt"
-    [ "$dcnt" -gt 0 ] || fail "dump-evidence emitted 0 artifacts for $pbase"
-    python3 - "$first_blob" "$ddir/tampered.lmev" <<'PY'
-import sys
-b = bytearray(open(sys.argv[1], "rb").read())
-b[-1] ^= 0x01
-open(sys.argv[2], "wb").write(b)
+    dcnt="$(python3 - "$LEMMYK" "$ddir" "$pbase" <<'PY'
+import concurrent.futures, os, subprocess, sys
+lemmyk, ddir, pbase = sys.argv[1], sys.argv[2], sys.argv[3]
+rows = [ln.strip().split() for ln in open(os.path.join(ddir, "manifest.txt"), encoding="utf-8") if ln.strip()]
+if not rows:
+    raise SystemExit(f"FAIL: dump-evidence emitted 0 artifacts for {pbase}")
+def check_one(row):
+    bname, st_hex, ch_hex = row
+    bp = os.path.join(ddir, bname)
+    if not os.path.isfile(bp):
+        return f"missing {bp}"
+    r = subprocess.run([lemmyk, "--proved-only", "--stmt-hash", st_hex, "--content-hash", ch_hex, bp],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return f"{bname} rc={r.returncode}: {r.stderr.strip()[:200]}"
+    return None
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    for err in ex.map(check_one, rows):
+        if err:
+            raise SystemExit(f"FAIL: standalone lemmyk2 --proved-only rejected real artifact {pbase}/{err}")
+first_bp = os.path.join(ddir, rows[0][0])
+tamp = bytearray(open(first_bp, "rb").read())
+tamp[-1] ^= 0x01
+tp = os.path.join(ddir, "tampered.lmev")
+open(tp, "wb").write(tamp)
+rt = subprocess.run([lemmyk, "--proved-only", tp], capture_output=True, text=True)
+if rt.returncode == 0:
+    raise SystemExit(f"FAIL: standalone lemmyk2 --proved-only unexpectedly accepted tampered real artifact from {pbase}")
+print(len(rows))
 PY
-    if "$LEMMYK" --proved-only "$ddir/tampered.lmev" >/dev/null 2>&1; then
-      fail "standalone lemmyk2 --proved-only unexpectedly accepted tampered real artifact from $pbase"
-    fi
+)"
+    rm -rf "$ddir"
     echo "  PASS: $dcnt/$dcnt real $pbase LMEV v1 kind=1 blobs verified by standalone lemmyk2 --proved-only (+1-byte tamper rejected)"
   done
 fi
@@ -490,7 +502,7 @@ try:
                 break
 except OSError:
     pass
-workers = 2 if avail_gb >= 64 else 1
+workers = 2 if avail_gb >= 128 else 1
 if os.environ.get("PROOFS_TAMPER_JOBS"):
     workers = max(1, int(os.environ["PROOFS_TAMPER_JOBS"]))
 
