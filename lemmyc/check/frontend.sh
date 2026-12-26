@@ -717,12 +717,12 @@ def fe_run_suite(
 
   ; 7c. Self-contained runtime_core.lemmy checks (64-bit & 32-bit, 0 parse errors; persistent AVL Map/Set + ListBuf)
   let (g64, e64, f64, errs64) = rt_core_emit_runtime_checked(64)
-  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 181 {
+  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 182 {
     return "FAIL runtime_core 64-bit mismatch: errs=" ++ ast_nat_to_string(errs64.length) ++
            " g=" ++ ast_nat_to_string(g64.length) ++ " e=" ++ ast_nat_to_string(e64.length) ++ " f=" ++ ast_nat_to_string(f64.length)
   }
   let (g32, e32, f32, errs32) = rt_core_emit_runtime_checked(32)
-  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 181 {
+  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 182 {
     return "FAIL runtime_core 32-bit mismatch"
   }
 
@@ -1515,9 +1515,74 @@ shell @main(args : List[String]) → Int / { Alloc } {
   return 0
 }
 SC_EOF
-  for prog in divmod_repro:2 divmod_e2e:0 succ_e2e:0; do
+  # `Int.toNat`, Bool `&`/`|`/`^`, `List.nil`/`List.cons` patterns, `Nat.succ(e)`/`succ(e)`/`Nat.zero`
+  # expressions: each previously crashed or took the wrong arm although the checker accepted it.
+  cat > "$TMPDIR/lowfix_e2e.lemmy" << 'LF_EOF'
+def nadd(a : Nat, b : Nat) → Nat
+  decreases a
+{
+  match a {
+    0 ⇒ b
+    succ(k) ⇒ Nat.succ(nadd(k, b))
+  }
+}
+def bump(n : Nat) → Nat { succ(n) }
+def nz(n : Nat) → Nat { n + Nat.zero }
+def tn(x : Int) → Nat { Int.toNat(x) }
+theorem tn7() : tn(7) == 7 by { decide }
+def bx(a : Bool, b : Bool) → Bool { a ^ b }
+def ba(a : Bool, b : Bool) → Bool { a & b }
+def bo(a : Bool, b : Bool) → Bool { a | b }
+theorem bx_tt() : bx(true, true) == false by { decide }
+def lh(xs : List[Nat]) → Nat {
+  match xs {
+    List.nil ⇒ 50
+    List.cons(h, List.nil) ⇒ h + 100
+    List.cons(_, t) ⇒ t.length
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let z : Nat = args.length - 1
+  let zi : Int = args.length - 1
+  if nadd(z + 3, z + 4) ≠ 7 { return 10 }
+  if bump(z + 41) ≠ 42 ∨ nz(z + 5) ≠ 5 { return 11 }
+  if tn(zi + 7) ≠ 7 ∨ tn(zi - 7) ≠ 0 ∨ tn(zi - 100000000000000000000) ≠ 0 { return 12 }
+  if tn(zi + 100000000000000000000) ≠ 100000000000000000000 { return 13 }
+  let t : Bool = z == 0
+  let f : Bool = z == 1
+  if bx(t, t) ∨ ¬bx(t, f) ∨ ¬bx(f, t) ∨ bx(f, f) { return 14 }
+  if ¬ba(t, t) ∨ ba(t, f) ∨ ba(f, t) ∨ ba(f, f) { return 15 }
+  if ¬bo(t, t) ∨ ¬bo(t, f) ∨ ¬bo(f, t) ∨ bo(f, f) { return 16 }
+  if (zi + 12) ^ (zi + 10) ≠ 6 ∨ (zi + 12) & (zi + 10) ≠ 8 ∨ (zi + 12) | (zi + 10) ≠ 14 { return 17 }
+  if lh([]) ≠ 50 ∨ lh([z + 7]) ≠ 107 ∨ lh([z + 7, z + 8, z + 9]) ≠ 2 { return 18 }
+  return 0
+}
+LF_EOF
+  # Nested built-in patterns under a user enum ctor (native only: `lemmy0 --host` gets
+  # Stuck(misaligned_or_oob_load) on any program declaring a user enum, independent of this test).
+  cat > "$TMPDIR/lowfix_enum_e2e.lemmy" << 'LE_EOF'
+enum Pk {
+  Ka
+  Kb(v : Nat)
+}
+def pk(p : Pk) → Nat {
+  match p {
+    Pk.Ka ⇒ 1
+    Pk.Kb(succ(k)) ⇒ k
+    Pk.Kb(_) ⇒ 99
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let z : Nat = args.length - 1
+  if pk(Pk.Ka) ≠ 1 ∨ pk(Pk.Kb(z + 5)) ≠ 4 ∨ pk(Pk.Kb(z)) ≠ 99 { return 19 }
+  return 0
+}
+LE_EOF
+  for prog in divmod_repro:2:h divmod_e2e:0:h succ_e2e:0:h lowfix_e2e:0:h lowfix_enum_e2e:0:n; do
     pname="${prog%%:*}"
-    pexp="${prog##*:}"
+    prest="${prog#*:}"
+    pexp="${prest%%:*}"
+    phost="${prest##*:}"
     for popt in O0 O1 O2; do
       "$TMPDIR/fe_driver" --compile-x86-opt "$popt" "$TMPDIR/$pname.lemmy" "$TMPDIR/${pname}_$popt.o"
       ld -static -o "$TMPDIR/${pname}_$popt" "$TMPDIR/${pname}_$popt.o"
@@ -1530,7 +1595,7 @@ SC_EOF
         exit 1
       fi
     done
-    if [ -n "$LEMMY0_BIN" ]; then
+    if [ -n "$LEMMY0_BIN" ] && [ "$phost" = h ]; then
       "$TMPDIR/fe_driver" --emit-core "$TMPDIR/$pname.lemmy" "$TMPDIR/$pname.core"
       set +e
       "$LEMMY0_BIN" --host "$TMPDIR/$pname.core"
@@ -1541,7 +1606,7 @@ SC_EOF
         exit 1
       fi
     fi
-    echo "PASS: $pname exits $pexp at -O0/-O1/-O2 (and lemmy0 --host when built)"
+    echo "PASS: $pname exits $pexp at -O0/-O1/-O2 (host=$phost)"
   done
 else
   "$TMPDIR/fe_driver"
