@@ -303,6 +303,96 @@ def chk_run_opt_tests() → Nat {
     ¬opt_pass_allowed(TrustMode.Mebro, "unproved_pass")
   if ev_ok { mask += 32768 }
 
+  ; 16: DCE must keep potentially trapping IntBin/Load/FhwCvt/LoadMask/Gather/ExtractElement/InsertElement/ArchOp
+  ;     while still dropping truly dead pure instructions (Add/Const)
+  let fn_dce_trap = FnDecl {
+    name := "@dce_trap", export_info := none, inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%a", ty := CoreType.I64 },
+      Param { name := "%b", ty := CoreType.I64 },
+      Param { name := "%p", ty := CoreType.Ptr },
+      Param { name := "%f", ty := CoreType.F64 },
+      Param { name := "%v", ty := CoreType.Vec(2, CoreType.I64) },
+      Param { name := "%i", ty := CoreType.I32 }
+    ],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.IntBin("%dead_pure", IntBinOp.Add, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.IntBin("%t_udiv", IntBinOp.UDiv, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.IntBin("%t_nuw", IntBinOp.AddNuw, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.IntBin("%t_nsw", IntBinOp.MulNsw, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.IntBin("%t_shl", IntBinOp.Shl, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.IntBin("%t_ex", IntBinOp.LShrExact, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.Load("%t_ld", CoreType.I64, Operand.Local("%p"), 8),
+        Instr.FhwCvt("%t_cvt", FhwCvtOp.FpToSi, CoreType.F64, Operand.Local("%f"), CoreType.I64),
+        Instr.LoadMask("%t_lm", CoreType.Vec(2, CoreType.I64), Operand.Local("%p"), Operand.Lit(CoreType.Vec(2, CoreType.I1), Val.Agg([Val.Bits(1, 1), Val.Bits(1, 1)])), Operand.Local("%v"), 8),
+        Instr.Gather("%t_ga", CoreType.Vec(2, CoreType.I64), Operand.Local("%p"), Operand.Lit(CoreType.Vec(2, CoreType.I1), Val.Agg([Val.Bits(1, 1), Val.Bits(1, 1)])), Operand.Local("%v"), 8),
+        Instr.ExtractElement("%t_ee", CoreType.Vec(2, CoreType.I64), Operand.Local("%v"), Operand.Local("%i")),
+        Instr.InsertElement("%t_ie", CoreType.Vec(2, CoreType.I64), Operand.Local("%v"), Operand.Local("%a"), Operand.Local("%i")),
+        Instr.ArchOp("%t_ao", Target.X86_64, "Avx2", "op", [CoreType.I64], CoreType.I64, [Operand.Local("%a")])
+      ],
+      term := Term.Ret([Operand.Lit(CoreType.I64, Val.Bits(64, 0))])
+    }]
+  }
+  let m_dce_trap = make_ir_module(CoreProgram { globals := [], fns := [fn_dce_trap], externs := [], arch_defs := [] })
+  match optimize_module(m_dce_trap, o2_p) {
+    OptOutcome.Ok(r) ⇒ {
+      let ins_out = r.module.prog.fns[0].blocks[0].instrs
+      if ins_out.length == 12 { mask += 65536 }
+    }
+    _ ⇒ {}
+  }
+
+  ; 17: proof_alias_readonly checks alignment before forwarding Load and clears cache on LoadIo/ArchOp
+  let fn_al_chk = FnDecl {
+    name := "@al_chk", export_info := none, inline_hint := InlineHint.Default,
+    params := [
+      Param { name := "%p", ty := CoreType.Ptr },
+      Param { name := "%q", ty := CoreType.Ptr },
+      Param { name := "%v", ty := CoreType.I64 }
+    ],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        ; Store align 4 -> Load align 8 MUST NOT be forwarded (stricter align trap)
+        Instr.Store(CoreType.I64, Operand.Local("%v"), Operand.Local("%p"), 4),
+        Instr.Load("%l1", CoreType.I64, Operand.Local("%p"), 8),
+        ; Load align 8 -> Load align 4 MAY be forwarded (weaker align implied by 8)
+        Instr.Load("%l2", CoreType.I64, Operand.Local("%p"), 4),
+        ; LoadIo MUST clear cache so Load %l3 is kept
+        Instr.LoadIo("%io", CoreType.I64, Operand.Local("%q")),
+        Instr.Load("%l3", CoreType.I64, Operand.Local("%p"), 8),
+        ; ArchOp MUST clear cache so Load %l4 is kept
+        Instr.ArchOp("%ao", Target.X86_64, "Avx2", "op", [CoreType.I64], CoreType.I64, [Operand.Local("%l3")]),
+        Instr.Load("%l4", CoreType.I64, Operand.Local("%p"), 8),
+        Instr.IntBin("%s1", IntBinOp.Add, CoreType.I64, Operand.Local("%l1"), Operand.Local("%l2")),
+        Instr.IntBin("%s2", IntBinOp.Add, CoreType.I64, Operand.Local("%s1"), Operand.Local("%l3")),
+        Instr.IntBin("%s3", IntBinOp.Add, CoreType.I64, Operand.Local("%s2"), Operand.Local("%l4")),
+        Instr.IntBin("%s4", IntBinOp.Add, CoreType.I64, Operand.Local("%s3"), Operand.Local("%io")),
+        Instr.IntBin("%s5", IntBinOp.Add, CoreType.I64, Operand.Local("%s4"), Operand.Local("%ao"))
+      ],
+      term := Term.Ret([Operand.Local("%s5")])
+    }]
+  }
+  let m_al_chk = IrModule {
+    prog := CoreProgram { globals := [], fns := [fn_al_chk], externs := [], arch_defs := [] },
+    proofs := ProofMeta {
+      noalias := [NoAliasFact { fn_name := "@al_chk", ptr_a := "%p", size_a := 8, ptr_b := "%q", size_b := 8, state := FactState.Proved }],
+      readonly := [], ranges := [], aligns := [], exacts := [], non_nans := [], obligations := []
+    },
+    gpu_meta := none, source_hash := 4
+  }
+  match optimize_module(m_al_chk, o2_p) {
+    OptOutcome.Ok(r) ⇒ {
+      ; Expect 3 loads kept (%l1, %l3, %l4) and 1 forwarded (%l2)
+      if chk_count_loads(r.module.prog.fns[0]) == 3 { mask += 131072 }
+    }
+    _ ⇒ {}
+  }
+
   return mask
 }
 
@@ -2144,6 +2234,248 @@ def chk_emit_spv() → CompileResult {
 def chk_emit_wgsl() → CompileResult {
   compile_module(chk_gpu_saxpy_module(), { chk_mebro_opts(Target.Wgsl) with opt := OptLevel.O1 })
 }
+
+; ---- Surface 3 x86_64 refinement regressions (narrow PtrToInt/IntToPtr, exact i128 UMulOvf/SMulOvf,
+;      Term.Become with sret, and exact traps on DCE + trapping arithmetic) ----
+def chk_s3_x86_ok_prog() → IrModule {
+  let sret_ty = CoreType.Struct([
+    FieldType { ty := CoreType.I64, align_override := 0 },
+    FieldType { ty := CoreType.I64, align_override := 0 },
+    FieldType { ty := CoreType.I64, align_override := 0 }
+  ])
+  let fn_callee = FnDecl {
+    name := "@s3_callee", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%x", ty := CoreType.I64 }],
+    results := [sret_ty],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.Alloca("%p", sret_ty, 8),
+        Instr.FieldPtr("%f0", sret_ty, Operand.Local("%p"), 0),
+        Instr.FieldPtr("%f1", sret_ty, Operand.Local("%p"), 1),
+        Instr.FieldPtr("%f2", sret_ty, Operand.Local("%p"), 2),
+        Instr.IntBin("%v1", IntBinOp.Add, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 10))),
+        Instr.IntBin("%v2", IntBinOp.Add, CoreType.I64, Operand.Local("%x"), Operand.Lit(CoreType.I64, Val.Bits(64, 20))),
+        Instr.Store(CoreType.I64, Operand.Local("%x"), Operand.Local("%f0"), 8),
+        Instr.Store(CoreType.I64, Operand.Local("%v1"), Operand.Local("%f1"), 8),
+        Instr.Store(CoreType.I64, Operand.Local("%v2"), Operand.Local("%f2"), 8),
+        Instr.Load("%res", sret_ty, Operand.Local("%p"), 8)
+      ],
+      term := Term.Ret([Operand.Local("%res")])
+    }]
+  }
+  let fn_wrap = FnDecl {
+    name := "@s3_wrap", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%x", ty := CoreType.I64 }],
+    results := [sret_ty],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [],
+      term := Term.Become("@s3_callee", [Operand.Local("%x")])
+    }]
+  }
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        ; 1. Narrow PtrToInt / IntToPtr (i32, i16, i8, i1) mask & zero-extend cleanly
+        Instr.Alloca("%sp", CoreType.I64, 8),
+        Instr.Conv("%x32", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%sp"), CoreType.I32),
+        Instr.Conv("%q32", ConvOp.IntToPtr, CoreType.I32, Operand.Local("%x32"), CoreType.Ptr),
+        Instr.Conv("%q32_64", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%q32"), CoreType.I64),
+        Instr.IntBin("%hi32", IntBinOp.LShr, CoreType.I64, Operand.Local("%q32_64"), Operand.Lit(CoreType.I64, Val.Bits(64, 32))),
+        Instr.ICmp("%ok_p32", CmpPred.Eq, CoreType.I64, Operand.Local("%hi32"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+        Instr.Conv("%x1", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%sp"), CoreType.I1),
+        Instr.Conv("%q1", ConvOp.IntToPtr, CoreType.I1, Operand.Local("%x1"), CoreType.Ptr),
+        Instr.Conv("%q1_64", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%q1"), CoreType.I64),
+        Instr.ICmp("%ok_p1", CmpPred.Eq, CoreType.I64, Operand.Local("%q1_64"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+        Instr.Conv("%x8", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%sp"), CoreType.I8),
+        Instr.Conv("%q8", ConvOp.IntToPtr, CoreType.I8, Operand.Local("%x8"), CoreType.Ptr),
+        Instr.Conv("%q8_64", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%q8"), CoreType.I64),
+        Instr.IntBin("%hi8", IntBinOp.LShr, CoreType.I64, Operand.Local("%q8_64"), Operand.Lit(CoreType.I64, Val.Bits(64, 8))),
+        Instr.ICmp("%ok_p8", CmpPred.Eq, CoreType.I64, Operand.Local("%hi8"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+        Instr.Conv("%x16", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%sp"), CoreType.I16),
+        Instr.Conv("%q16", ConvOp.IntToPtr, CoreType.I16, Operand.Local("%x16"), CoreType.Ptr),
+        Instr.Conv("%q16_64", ConvOp.PtrToInt, CoreType.Ptr, Operand.Local("%q16"), CoreType.I64),
+        Instr.IntBin("%hi16", IntBinOp.LShr, CoreType.I64, Operand.Local("%q16_64"), Operand.Lit(CoreType.I64, Val.Bits(64, 16))),
+        Instr.ICmp("%ok_p16", CmpPred.Eq, CoreType.I64, Operand.Local("%hi16"), Operand.Lit(CoreType.I64, Val.Bits(64, 0))),
+
+        ; 2. Exact i128 UMulOvf & SMulOvf edge cases (product AND overflow flag)
+        Instr.Const("%c_m1", CoreType.I128, Val.Bits(128, 340282366920938463463374607431768211455)),
+        Instr.Const("%c_min", CoreType.I128, Val.Bits(128, 170141183460469231731687303715884105728)),
+        Instr.Const("%c_max", CoreType.I128, Val.Bits(128, 170141183460469231731687303715884105727)),
+        Instr.Const("%c_nmax", CoreType.I128, Val.Bits(128, 170141183460469231731687303715884105729)),
+        Instr.Const("%c_u64m", CoreType.I128, Val.Bits(128, 18446744073709551615)),
+        Instr.Const("%c_u64p1", CoreType.I128, Val.Bits(128, 18446744073709551617)),
+        Instr.Const("%c_u64p2", CoreType.I128, Val.Bits(128, 18446744073709551618)),
+        Instr.Const("%c_p63", CoreType.I128, Val.Bits(128, 9223372036854775808)),
+        Instr.Const("%c_p64", CoreType.I128, Val.Bits(128, 18446744073709551616)),
+        Instr.Const("%c_n64", CoreType.I128, Val.Bits(128, 340282366920938463444927863358058659840)),
+        Instr.Const("%c_n64m1", CoreType.I128, Val.Bits(128, 340282366920938463444927863358058659839)),
+        ; umul(2^127, 2) -> (0, 1)
+        Instr.IntOvf("%up1", "%uo1", OvfOp.UMulOvf, CoreType.I128, Operand.Local("%c_min"), Operand.Lit(CoreType.I128, Val.Bits(128, 2))),
+        Instr.ICmp("%ok_u1a", CmpPred.Eq, CoreType.I128, Operand.Local("%up1"), Operand.Lit(CoreType.I128, Val.Bits(128, 0))),
+        Instr.IntBin("%ok_u1", IntBinOp.And, CoreType.I1, Operand.Local("%ok_u1a"), Operand.Local("%uo1")),
+        ; umul(2^64-1, 2^64-1) -> (2^128 - 2*2^64 + 1, 0)
+        Instr.IntOvf("%up2", "%uo2", OvfOp.UMulOvf, CoreType.I128, Operand.Local("%c_u64m"), Operand.Local("%c_u64m")),
+        Instr.ICmp("%ok_u2a", CmpPred.Eq, CoreType.I128, Operand.Local("%up2"), Operand.Lit(CoreType.I128, Val.Bits(128, 340282366920938463426481119284349108225))),
+        Instr.ICmp("%ok_u2b", CmpPred.Eq, CoreType.I1, Operand.Local("%uo2"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_u2", IntBinOp.And, CoreType.I1, Operand.Local("%ok_u2a"), Operand.Local("%ok_u2b")),
+        ; umul(2^64+1, 2^64-1) -> (2^128-1, 0); umul(2^64+2, 2^64-1) -> (2^64-2, 1)
+        Instr.IntOvf("%up3", "%uo3", OvfOp.UMulOvf, CoreType.I128, Operand.Local("%c_u64p1"), Operand.Local("%c_u64m")),
+        Instr.ICmp("%ok_u3a", CmpPred.Eq, CoreType.I128, Operand.Local("%up3"), Operand.Local("%c_m1")),
+        Instr.ICmp("%ok_u3b", CmpPred.Eq, CoreType.I1, Operand.Local("%uo3"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_u3", IntBinOp.And, CoreType.I1, Operand.Local("%ok_u3a"), Operand.Local("%ok_u3b")),
+        Instr.IntOvf("%up4", "%uo4", OvfOp.UMulOvf, CoreType.I128, Operand.Local("%c_u64p2"), Operand.Local("%c_u64m")),
+        Instr.ICmp("%ok_u4a", CmpPred.Eq, CoreType.I128, Operand.Local("%up4"), Operand.Lit(CoreType.I128, Val.Bits(128, 18446744073709551614))),
+        Instr.IntBin("%ok_u4", IntBinOp.And, CoreType.I1, Operand.Local("%ok_u4a"), Operand.Local("%uo4")),
+        ; smul(-1, -1) -> (1, 0); smul(MIN, 1) -> (MIN, 0); smul(MIN, -1) -> (MIN, 1); smul(MIN, 0) -> (0, 0)
+        Instr.IntOvf("%sp1", "%so1", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_m1"), Operand.Local("%c_m1")),
+        Instr.ICmp("%ok_s1a", CmpPred.Eq, CoreType.I128, Operand.Local("%sp1"), Operand.Lit(CoreType.I128, Val.Bits(128, 1))),
+        Instr.ICmp("%ok_s1b", CmpPred.Eq, CoreType.I1, Operand.Local("%so1"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_s1", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s1a"), Operand.Local("%ok_s1b")),
+        Instr.IntOvf("%sp2", "%so2", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_min"), Operand.Lit(CoreType.I128, Val.Bits(128, 1))),
+        Instr.ICmp("%ok_s2a", CmpPred.Eq, CoreType.I128, Operand.Local("%sp2"), Operand.Local("%c_min")),
+        Instr.ICmp("%ok_s2b", CmpPred.Eq, CoreType.I1, Operand.Local("%so2"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_s2", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s2a"), Operand.Local("%ok_s2b")),
+        Instr.IntOvf("%sp3", "%so3", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_min"), Operand.Local("%c_m1")),
+        Instr.ICmp("%ok_s3a", CmpPred.Eq, CoreType.I128, Operand.Local("%sp3"), Operand.Local("%c_min")),
+        Instr.IntBin("%ok_s3", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s3a"), Operand.Local("%so3")),
+        Instr.IntOvf("%sp4", "%so4", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_min"), Operand.Lit(CoreType.I128, Val.Bits(128, 0))),
+        Instr.ICmp("%ok_s4a", CmpPred.Eq, CoreType.I128, Operand.Local("%sp4"), Operand.Lit(CoreType.I128, Val.Bits(128, 0))),
+        Instr.ICmp("%ok_s4b", CmpPred.Eq, CoreType.I1, Operand.Local("%so4"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_s4", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s4a"), Operand.Local("%ok_s4b")),
+        ; smul(-2^64, 2^63) -> (MIN, 0); smul(-2^64-1, 2^63) -> ovf=1; smul(2^63, 2^64) -> ovf=1; smul(MAX, -1) -> (-MAX, 0)
+        Instr.IntOvf("%sp5", "%so5", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_n64"), Operand.Local("%c_p63")),
+        Instr.ICmp("%ok_s5a", CmpPred.Eq, CoreType.I128, Operand.Local("%sp5"), Operand.Local("%c_min")),
+        Instr.ICmp("%ok_s5b", CmpPred.Eq, CoreType.I1, Operand.Local("%so5"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_s5", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s5a"), Operand.Local("%ok_s5b")),
+        Instr.IntOvf("%sp6", "%so6", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_n64m1"), Operand.Local("%c_p63")),
+        Instr.IntOvf("%sp7", "%so7", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_p63"), Operand.Local("%c_p64")),
+        Instr.IntOvf("%sp8", "%so8", OvfOp.SMulOvf, CoreType.I128, Operand.Local("%c_max"), Operand.Local("%c_m1")),
+        Instr.ICmp("%ok_s8a", CmpPred.Eq, CoreType.I128, Operand.Local("%sp8"), Operand.Local("%c_nmax")),
+        Instr.ICmp("%ok_s8b", CmpPred.Eq, CoreType.I1, Operand.Local("%so8"), Operand.Lit(CoreType.I1, Val.Bits(1, 0))),
+        Instr.IntBin("%ok_s8", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s8a"), Operand.Local("%ok_s8b")),
+
+        ; 3. Term.Become with sret {i64, i64, i64}
+        Instr.Call(["%bs"], "@s3_wrap", [Operand.Lit(CoreType.I64, Val.Bits(64, 7))]),
+        Instr.ExtractValue("%ba", sret_ty, Operand.Local("%bs"), 0),
+        Instr.ExtractValue("%bb", sret_ty, Operand.Local("%bs"), 1),
+        Instr.ExtractValue("%bc", sret_ty, Operand.Local("%bs"), 2),
+        Instr.IntBin("%bab", IntBinOp.Add, CoreType.I64, Operand.Local("%ba"), Operand.Local("%bb")),
+        Instr.IntBin("%bsum", IntBinOp.Add, CoreType.I64, Operand.Local("%bab"), Operand.Local("%bc")),
+        Instr.ICmp("%ok_bec", CmpPred.Eq, CoreType.I64, Operand.Local("%bsum"), Operand.Lit(CoreType.I64, Val.Bits(64, 51))),
+
+        ; 4. Valid non-trapping *Nuw / *Nsw / *Exact / Shl / LShrExact / AShrExact (64-bit, i8, i128)
+        Instr.IntBin("%nv1", IntBinOp.AddNuw, CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 10)), Operand.Lit(CoreType.I64, Val.Bits(64, 20))),
+        Instr.IntBin("%nv2", IntBinOp.SubNuw, CoreType.I64, Operand.Local("%nv1"), Operand.Lit(CoreType.I64, Val.Bits(64, 5))),
+        Instr.IntBin("%nv3", IntBinOp.MulNuw, CoreType.I64, Operand.Local("%nv2"), Operand.Lit(CoreType.I64, Val.Bits(64, 4))),
+        Instr.IntBin("%nv4", IntBinOp.UDivExact, CoreType.I64, Operand.Local("%nv3"), Operand.Lit(CoreType.I64, Val.Bits(64, 5))),
+        Instr.IntBin("%nv5", IntBinOp.LShrExact, CoreType.I64, Operand.Local("%nv4"), Operand.Lit(CoreType.I64, Val.Bits(64, 2))),
+        Instr.ICmp("%ok_nv1", CmpPred.Eq, CoreType.I64, Operand.Local("%nv5"), Operand.Lit(CoreType.I64, Val.Bits(64, 5))),
+        Instr.IntBin("%ns1", IntBinOp.AShrExact, CoreType.I8, Operand.Lit(CoreType.I8, Val.Bits(8, 252)), Operand.Lit(CoreType.I8, Val.Bits(8, 2))),
+        Instr.ICmp("%ok_nv2", CmpPred.Eq, CoreType.I8, Operand.Local("%ns1"), Operand.Lit(CoreType.I8, Val.Bits(8, 255))),
+
+        ; Combine all checks -> return 42 iff every single check passes
+        Instr.IntBin("%g1", IntBinOp.And, CoreType.I1, Operand.Local("%ok_p32"), Operand.Local("%ok_p1")),
+        Instr.IntBin("%g2", IntBinOp.And, CoreType.I1, Operand.Local("%ok_p8"), Operand.Local("%ok_p16")),
+        Instr.IntBin("%g3", IntBinOp.And, CoreType.I1, Operand.Local("%ok_u1"), Operand.Local("%ok_u2")),
+        Instr.IntBin("%g4", IntBinOp.And, CoreType.I1, Operand.Local("%ok_u3"), Operand.Local("%ok_u4")),
+        Instr.IntBin("%g5", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s1"), Operand.Local("%ok_s2")),
+        Instr.IntBin("%g6", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s3"), Operand.Local("%ok_s4")),
+        Instr.IntBin("%g7", IntBinOp.And, CoreType.I1, Operand.Local("%ok_s5"), Operand.Local("%so6")),
+        Instr.IntBin("%g8", IntBinOp.And, CoreType.I1, Operand.Local("%so7"), Operand.Local("%ok_s8")),
+        Instr.IntBin("%g9", IntBinOp.And, CoreType.I1, Operand.Local("%ok_bec"), Operand.Local("%ok_nv1")),
+        Instr.IntBin("%g10", IntBinOp.And, CoreType.I1, Operand.Local("%g9"), Operand.Local("%ok_nv2")),
+        Instr.IntBin("%h1", IntBinOp.And, CoreType.I1, Operand.Local("%g1"), Operand.Local("%g2")),
+        Instr.IntBin("%h2", IntBinOp.And, CoreType.I1, Operand.Local("%g3"), Operand.Local("%g4")),
+        Instr.IntBin("%h3", IntBinOp.And, CoreType.I1, Operand.Local("%g5"), Operand.Local("%g6")),
+        Instr.IntBin("%h4", IntBinOp.And, CoreType.I1, Operand.Local("%g7"), Operand.Local("%g8")),
+        Instr.IntBin("%h12", IntBinOp.And, CoreType.I1, Operand.Local("%h1"), Operand.Local("%h2")),
+        Instr.IntBin("%h34", IntBinOp.And, CoreType.I1, Operand.Local("%h3"), Operand.Local("%h4")),
+        Instr.IntBin("%h14", IntBinOp.And, CoreType.I1, Operand.Local("%h12"), Operand.Local("%h34")),
+        Instr.IntBin("%hall", IntBinOp.And, CoreType.I1, Operand.Local("%h14"), Operand.Local("%g10")),
+        Instr.Select("%ec", CoreType.I1, Operand.Local("%hall"), CoreType.I32, Operand.Lit(CoreType.I32, Val.Bits(32, 42)), Operand.Lit(CoreType.I32, Val.Bits(32, 99)))
+      ],
+      term := Term.Ret([Operand.Local("%ec")])
+    }]
+  }
+  make_ir_module(CoreProgram { globals := [], fns := [fn_callee, fn_wrap, fn_main], externs := [], arch_defs := [] })
+}
+
+def chk_emit_x86_s3_ok_o0() → CompileResult {
+  compile_module(chk_s3_x86_ok_prog(), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true })
+}
+def chk_emit_x86_s3_ok_o1() → CompileResult {
+  compile_module(chk_s3_x86_ok_prog(), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true })
+}
+def chk_emit_x86_s3_ok_o2() → CompileResult {
+  compile_module(chk_s3_x86_ok_prog(), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
+}
+
+def chk_s3_trap_prog(kind : Nat) → IrModule {
+  ; Helper @id keeps operands dynamic so const_fold does not see constants; DCE must still keep the dead trapping op!
+  let fn_id = FnDecl {
+    name := "@id64", export_info := none, inline_hint := InlineHint.Default,
+    params := [Param { name := "%x", ty := CoreType.I64 }],
+    results := [CoreType.I64],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Ret([Operand.Local("%x")]) }]
+  }
+  let body : List[Instr] =
+    if kind == 0 then [
+      Instr.Call(["%z"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 0))]),
+      Instr.IntBin("%dead", IntBinOp.UDiv, CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 10)), Operand.Local("%z"))
+    ] else if kind == 1 then [
+      Instr.Call(["%z"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 0))]),
+      Instr.Conv("%np", ConvOp.IntToPtr, CoreType.I64, Operand.Local("%z"), CoreType.Ptr),
+      Instr.Load("%dead", CoreType.I64, Operand.Local("%np"), 8)
+    ] else if kind == 2 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 18446744073709551615))]),
+      Instr.IntBin("%dead", IntBinOp.AddNuw, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 1)))
+    ] else if kind == 3 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 127))]),
+      Instr.Conv("%a8", ConvOp.Trunc, CoreType.I64, Operand.Local("%a"), CoreType.I8),
+      Instr.IntBin("%dead", IntBinOp.AddNsw, CoreType.I8, Operand.Local("%a8"), Operand.Lit(CoreType.I8, Val.Bits(8, 1)))
+    ] else if kind == 4 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 4294967296))]),
+      Instr.IntBin("%dead", IntBinOp.MulNuw, CoreType.I64, Operand.Local("%a"), Operand.Local("%a"))
+    ] else if kind == 5 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 9223372036854775808))]),
+      Instr.IntBin("%dead", IntBinOp.MulNsw, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 18446744073709551615)))
+    ] else if kind == 6 then [
+      Instr.Call(["%s"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 64))]),
+      Instr.IntBin("%dead", IntBinOp.Shl, CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 7)), Operand.Local("%s"))
+    ] else if kind == 7 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 7))]),
+      Instr.IntBin("%dead", IntBinOp.UDivExact, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 3)))
+    ] else if kind == 8 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 5))]),
+      Instr.IntBin("%dead", IntBinOp.LShrExact, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 1)))
+    ] else if kind == 9 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 18446744073709551613))]),
+      Instr.IntBin("%dead", IntBinOp.AShrExact, CoreType.I64, Operand.Local("%a"), Operand.Lit(CoreType.I64, Val.Bits(64, 1)))
+    ] else if kind == 10 then [
+      Instr.Call(["%a"], "@id64", [Operand.Lit(CoreType.I64, Val.Bits(64, 2147483648))]),
+      Instr.Conv("%a32", ConvOp.Trunc, CoreType.I64, Operand.Local("%a"), CoreType.I32),
+      Instr.IntBin("%dead", IntBinOp.SDiv, CoreType.I32, Operand.Local("%a32"), Operand.Lit(CoreType.I32, Val.Bits(32, 4294967295)))
+    ] else [
+      Instr.Const("%min128", CoreType.I128, Val.Bits(128, 170141183460469231731687303715884105728)),
+      Instr.Const("%m1_128", CoreType.I128, Val.Bits(128, 340282366920938463463374607431768211455)),
+      Instr.IntBin("%dead", IntBinOp.MulNsw, CoreType.I128, Operand.Local("%min128"), Operand.Local("%m1_128"))
+    ]
+  let fn_main = FnDecl {
+    name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+    blocks := [Block { label := "entry", params := [], cold := false, instrs := body, term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 0))]) }]
+  }
+  make_ir_module(CoreProgram { globals := [], fns := [fn_id, fn_main], externs := [], arch_defs := [] })
+}
+
+def chk_emit_x86_s3_trap(kind : Nat) → CompileResult {
+  compile_module(chk_s3_trap_prog(kind), { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O2, standalone_exec := true })
+}
 EOF
 
 "$LEMMY0D" -o "$TMPDIR/suite_gen.c" -h "$TMPDIR/suite_gen.h" $BACKEND_SRCS "$TMPDIR/suite.lemmy"
@@ -2177,8 +2509,8 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
 
   m_opt = lem_big_to_u64(lem_fn_chk_run_opt_tests().v.big);
-  printf("  opt suite mask    = 0x%lx (expected 0xffff)\n", (unsigned long)m_opt);
-  if (m_opt != 0xffffu) return 10;
+  printf("  opt suite mask    = 0x%lx (expected 0x3ffff)\n", (unsigned long)m_opt);
+  if (m_opt != 0x3ffffu) return 10;
 
   m_gpu = lem_big_to_u64(lem_fn_chk_gpu_reject_suite().v.big);
   printf("  gpu/cabi mask     = 0x%lx (expected 0x7ff)\n", (unsigned long)m_gpu);
@@ -2203,6 +2535,13 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/x86_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_fl3());
   snprintf(p, sizeof(p), "%s/x86_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_flneg());
   snprintf(p, sizeof(p), "%s/x86_open_mode.o", argv[1]);  write_compile_ok(p, lem_fn_chk_emit_x86_open_trap_mode());
+  snprintf(p, sizeof(p), "%s/x86_s3_ok_o0.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_s3_ok_o0());
+  snprintf(p, sizeof(p), "%s/x86_s3_ok_o1.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_s3_ok_o1());
+  snprintf(p, sizeof(p), "%s/x86_s3_ok_o2.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_x86_s3_ok_o2());
+  for (int tk = 0; tk < 12; tk++) {
+    snprintf(p, sizeof(p), "%s/x86_s3_trap_%d.o", argv[1], tk);
+    write_compile_ok(p, lem_fn_chk_emit_x86_s3_trap(lem_mk_u64((uint64_t)tk)));
+  }
   snprintf(p, sizeof(p), "%s/a64_open_len.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_len());
   snprintf(p, sizeof(p), "%s/a64_open_fl3.o", argv[1]);   write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_fl3());
   snprintf(p, sizeof(p), "%s/a64_open_flneg.o", argv[1]); write_compile_ok(p, lem_fn_chk_emit_a64_open_trap_flneg());
@@ -2300,6 +2639,37 @@ for tcase in len fl3 flneg mode; do
   fi
 done
 echo "  x86_64 §1.6 extern \"open\" traps (bad_open_len/bad_open_flags[3,-1]/bad_open_mode): all SIGILL(132) before NULL path read"
+
+for s3opt in o0 o1 o2; do
+  ld "$TMPDIR/x86_s3_ok_${s3opt}.o" -o "$TMPDIR/prog_x86_s3_ok_${s3opt}"
+  set +e
+  "$TMPDIR/prog_x86_s3_ok_${s3opt}"
+  RC_S3OK=$?
+  set -e
+  if [ "$RC_S3OK" -ne 42 ]; then
+    echo "FAIL: x86_64 Surface 3 regression (prog_x86_s3_ok_${s3opt}) rc=$RC_S3OK (expected 42)" >&2
+    exit 1
+  fi
+done
+for tk in 0 1 2 3 4 5 6 7 8 9 10 11; do
+  ld "$TMPDIR/x86_s3_trap_${tk}.o" -o "$TMPDIR/prog_x86_s3_trap_${tk}"
+  set +e
+  (ulimit -c 0; "$TMPDIR/prog_x86_s3_trap_${tk}") >/dev/null 2>&1
+  RC_S3T=$?
+  set -e
+  if [ "$tk" -eq 0 ]; then
+    WANT_S3T=136
+  elif [ "$tk" -eq 1 ]; then
+    WANT_S3T=139
+  else
+    WANT_S3T=132
+  fi
+  if [ "$RC_S3T" -ne "$WANT_S3T" ]; then
+    echo "FAIL: x86_64 Surface 3 trap ($tk) rc=$RC_S3T (expected $WANT_S3T)" >&2
+    exit 1
+  fi
+done
+echo "  x86_64 Surface 3 regressions (narrow PtrToInt/IntToPtr, exact i128 UMulOvf/SMulOvf, Become sret, O0/O1/O2 parity, 12 O2 traps): PASS"
 
 ld "$TMPDIR/x86_large.o" -o "$TMPDIR/prog_x86_large"
 set +e

@@ -1548,27 +1548,37 @@ type CachedMemVal {
   ptr_name : String
   ty       : CoreType
   size     : Nat
+  align    : Nat
   val_op   : Operand
 }
 
-def opt_cache_lookup(cache : List[CachedMemVal], pnm : String, ty : CoreType) → Option[Operand] {
+def opt_eff_align(w : Nat, ty : CoreType, align_opt : Nat) → Nat {
+  if align_opt == 0 then ir_type_align(w, ty) else align_opt
+}
+
+def opt_align_implies(proven_al : Nat, req_al : Nat) → Bool {
+  if req_al ≤ 1 then true
+  else proven_al ≥ req_al ∧ (proven_al mod req_al == 0)
+}
+
+def opt_cache_lookup(cache : List[CachedMemVal], pnm : String, ty : CoreType, req_al : Nat) → Option[Operand] {
   var found : Option[Operand] = none
   for c in cache {
-    if c.ptr_name == pnm ∧ c.ty == ty {
+    if c.ptr_name == pnm ∧ c.ty == ty ∧ opt_align_implies(c.align, req_al) {
       found = some(c.val_op)
     }
   }
   return found
 }
 
-def opt_cache_set(cache : List[CachedMemVal], pnm : String, ty : CoreType, sz : Nat, v : Operand) → List[CachedMemVal] {
+def opt_cache_set(cache : List[CachedMemVal], pnm : String, ty : CoreType, sz : Nat, al : Nat, v : Operand) → List[CachedMemVal] {
   var out : List[CachedMemVal] = []
   for c in cache {
     if c.ptr_name ≠ pnm {
       out = out ++ [c]
     }
   }
-  return out ++ [CachedMemVal { ptr_name := pnm, ty := ty, size := sz, val_op := v }]
+  return out ++ [CachedMemVal { ptr_name := pnm, ty := ty, size := sz, align := al, val_op := v }]
 }
 
 def opt_proof_alias_readonly_fn(
@@ -1610,21 +1620,23 @@ def opt_proof_alias_readonly_fn(
     for raw_ins in b.instrs {
       let ins = if global_keys.length > 0 then opt_subst_instr(global_subst, raw_ins) else raw_ins
       match ins {
-        Instr.Load(d, ty, Operand.Local(pnm), _) ⇒ {
+        Instr.Load(d, ty, Operand.Local(pnm), align_opt) ⇒ {
           let lsz = ir_type_size(w, ty)
-          match opt_cache_lookup(cache, pnm, ty) {
+          let lal = opt_eff_align(w, ty, align_opt)
+          match opt_cache_lookup(cache, pnm, ty, lal) {
             some(cached_v) ⇒ {
               global_subst = Map.insert(global_subst, d, cached_v)
               global_keys = global_keys ++ [d]
             }
             none ⇒ {
-              cache = opt_cache_set(cache, pnm, ty, lsz, Operand.Local(d))
+              cache = opt_cache_set(cache, pnm, ty, lsz, lal, Operand.Local(d))
               new_ins = new_ins ++ [ins]
             }
           }
         }
-        Instr.Store(ty, v, Operand.Local(pnm), _) ⇒ {
+        Instr.Store(ty, v, Operand.Local(pnm), align_opt) ⇒ {
           let ssz = ir_type_size(w, ty)
+          let sal = opt_eff_align(w, ty, align_opt)
           ; Retain cached entries proved disjoint (with full byte-extent coverage!) via NoAliasFact
           var next_cache : List[CachedMemVal] = []
           for c in cache {
@@ -1638,7 +1650,7 @@ def opt_proof_alias_readonly_fn(
               }
             }
           }
-          cache = next_cache ++ [CachedMemVal { ptr_name := pnm, ty := ty, size := ssz, val_op := v }]
+          cache = next_cache ++ [CachedMemVal { ptr_name := pnm, ty := ty, size := ssz, align := sal, val_op := v }]
           new_ins = new_ins ++ [ins]
         }
         Instr.Call(_, _, _) | Instr.CallInd(_, _, _, _, _, _) ⇒ {
@@ -1657,10 +1669,11 @@ def opt_proof_alias_readonly_fn(
           new_ins = new_ins ++ [ins]
         }
         Instr.Store(_, _, _, _) | Instr.StoreMask(_, _, _, _, _) | Instr.Scatter(_, _, _, _, _) |
-        Instr.Memcpy(_, _, _) | Instr.Memset(_, _, _) | Instr.StoreIo(_, _, _) |
-        Instr.AtomicStore(_, _, _, _) | Instr.AtomicRmw(_, _, _, _, _, _) |
+        Instr.Memcpy(_, _, _) | Instr.Memset(_, _, _) | Instr.LoadIo(_, _, _) | Instr.StoreIo(_, _, _) |
+        Instr.AtomicLoad(_, _, _, _) | Instr.AtomicStore(_, _, _, _) | Instr.AtomicRmw(_, _, _, _, _, _) |
         Instr.AtomicCmpxchg(_, _, _, _, _, _, _, _) | Instr.AtomicFence(_) |
-        Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) ⇒ {
+        Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) |
+        Instr.ArchOp(_, _, _, _, _, _, _) ⇒ {
           cache = []
           new_ins = new_ins ++ [ins]
         }
@@ -2084,6 +2097,14 @@ def opt_dce_clear_hot(
 
 def opt_dce_instr_must_keep(ins : Instr) → Bool {
   match ins {
+    Instr.IntBin(_, op, _, _, _) ⇒ ¬opt_intbin_is_pure(op)
+    Instr.FhwCvt(_, op, _, _, _) ⇒ ¬opt_fhwcvt_is_pure(op)
+    Instr.Load(_, _, _, _) |
+    Instr.LoadMask(_, _, _, _, _, _) |
+    Instr.Gather(_, _, _, _, _, _) |
+    Instr.ExtractElement(_, _, _, _) |
+    Instr.InsertElement(_, _, _, _, _) |
+    Instr.ArchOp(_, _, _, _, _, _, _) |
     Instr.Store(_, _, _, _) |
     Instr.Prefetch(_, _, _) |
     Instr.LoadIo(_, _, _) |
@@ -2144,11 +2165,8 @@ def opt_dce_scan_block(
         }
       }
       Instr.Load(d, _, p, _) ⇒ {
-        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
-          match p { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
-        } else {
-          dropped_desc = dropped_desc ++ [ii]
-        }
+        opt_dce_clear_hot(mut hn, mut h0, mut h1, mut h2, mut h3, d)
+        match p { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
       }
       Instr.Store(_, v, p, _) ⇒ {
         match p { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
@@ -2169,8 +2187,12 @@ def opt_dce_scan_block(
           dropped_desc = dropped_desc ++ [ii]
         }
       }
-      Instr.IntBin(d, _, _, a, b_op) ⇒ {
-        if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
+      Instr.IntBin(d, op, _, a, b_op) ⇒ {
+        if ¬opt_intbin_is_pure(op) {
+          opt_dce_clear_hot(mut hn, mut h0, mut h1, mut h2, mut h3, d)
+          match b_op { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+          match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
+        } else if opt_dce_consume_def(mut hn, mut h0, mut h1, mut h2, mut h3, spilled, has_spilled, d) {
           match b_op { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
           match a { Operand.Local(nm) ⇒ opt_dce_mark_nm(mut hn, mut h0, mut h1, mut h2, mut h3, mut spilled, mut has_spilled, nm), _ ⇒ () }
         } else {
