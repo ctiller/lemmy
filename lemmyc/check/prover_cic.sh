@@ -567,11 +567,11 @@ def bad_rec(n : Nat) → Nat
 }
 EOF
 
-expect_reject "n11_nonpos_enum" "--check-demands" "E_ENUM_NON_POSITIVE" <<'EOF'
+expect_reject "n11_nonpos_enum" "--check-demands" "E_NON_POSITIVE" <<'EOF'
 enum Bad { Mk(f : Bad → False) }
 EOF
 
-expect_reject "n12_nonpos_enum_nested" "--check-demands" "E_ENUM_NON_POSITIVE" <<'EOF'
+expect_reject "n12_nonpos_enum_nested" "--check-demands" "E_NON_POSITIVE" <<'EOF'
 enum Bad2 { Mk(f : (Bad2 → Nat) → Nat) }
 EOF
 
