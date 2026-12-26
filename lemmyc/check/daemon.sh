@@ -711,9 +711,10 @@ entry:
   ret(%q)
 }
 
-fn @fn_ind(%fp : ptr, %x : i32) → ret(%r : i32) / {} {
+fn @fn_ind(%fp : fnptr (i32) → (i32), %x : i32) → ret(%r : i32) / {} {
 entry:
-  %r = call.ind (i32) → (i32) %fp(%x) ⚠️
+  %q = udiv i32 %x, 2 ⚠️
+  %r = call.ind (i32) → (i32) %fp(%q)
   ret(%r)
 }
 
