@@ -58,6 +58,25 @@
 ;          and `PtsUninit` does not entail `PtsTo`; null deref, UAF, OOB,
 ;          misaligned load (`o mod al >= 1`, equivalent to `o mod al != 0` on
 ;          `Nat`), div-by-zero, and shift UB are all impossible under `wp`.
+;        - Concrete non-vacuity witnesses instantiating `wp_adequacy` and
+;          `wp_adequacy_post` with explicit `reaches` traces (ruling out
+;          vacuous `Retry` and `wp` hypotheses) on:
+;            * `alloca; store 40; load; add 2; free; ret 42` (`n = 11`, value `42`)
+;            * `if 1 then add 19 23 else udiv 1 0` (`n = 3`, value `42`)
+;            * `if 0 then shl 1 64 else sub 50 8` (`n = 3`, value `42`)
+;            * bounded heap-decrement `loop` from `1` to `0` (`n = 17`, value `0`)
+;
+; Self-audit caveats of this cell-level model (addressed by companion modules
+; `wp_mem_bytes.lemmy` and `wp_cfg_bridge.lemmy` where applicable):
+;   - `eval_pure_udiv`, `lshr64`, and `Expr.Const` operate on unbounded `Nat`
+;     operands without wrapping modulo `2^64` (so `wp_udiv` guards `b ≠ 0` on
+;     `Nat`, and `sdiv`/`srem`/`INT_MIN / -1`/`ashr` are omitted here; see
+;     `wp_mem_bytes.lemmy` for exact `i8`/`i16`/`i32`/`i64` bounds and `INT_MIN / -1`).
+;   - `Alloca` allocates a single cell `(fresh, 0)` and `Free` marks only the
+;     addressed cell `Freed` (multi-byte ranges, `PtrAdd`, `Within`, and
+;     `FrameSlot` unwinding are proved in `wp_mem_bytes.lemmy` / `wp_cfg_bridge.lemmy`).
+;   - `wp_adequacy` is strictly single-threaded/sequential; multi-threaded RC11
+;     weak memory in `lemmyi/mem.demand` is outside this proof's scope.
 ;
 ; What remains to close the end-to-end link to the full implementation:
 ;   - `lemmyi/step.demand` executes the full multi-threaded RC11 byte-level
@@ -5846,6 +5865,1391 @@ by {
     exact step_shift_ub_stuck(a, s, hx, hge)
   }
   exact false_of_wp_stuck(k, Expr.Shl(Atom.Lit(a), Atom.Lit(s)), hx, qx, hw, hs)
+}
+
+; ----------------------------------------------------------------------------
+; 7b. Concrete Non-Vacuity Witnesses (`wp_adequacy` + `wp_adequacy_post` + `reaches`)
+; ----------------------------------------------------------------------------
+; Every witness below constructs (1) a `wp` derivation from the rules above,
+; (2) an explicit instantiation of `wp_adequacy` yielding `safe_n` and `¬Stuck`,
+; (3) a concrete finite `reaches` trace (ruling out `ExecRes.Retry` and
+;     demonstrating the exact returned value and final heap), and
+; (4) an explicit instantiation of `wp_adequacy_post`.
+
+def oracle_one(_k : Nat) → Nat { 1 }
+
+theorem exec_safe_ne_stuck(r : ExecRes) : exec_safe(r) → r == ExecRes.Stuck → False by {
+  cases r {
+    ExecRes.Running(_, _) ⇒ { intro _
+      intro heq
+      simp }
+    ExecRes.Halted(_, _) ⇒ { intro _
+      intro heq
+      simp }
+    ExecRes.Retry ⇒ { intro _
+      intro heq
+      simp }
+    ExecRes.Stuck ⇒ { intro hs
+      intro _
+      exact hs }
+  }
+}
+
+theorem safe_n_not_stuck(fuel : Nat, n : Nat, oracles : Nat → Nat, ex : Expr, hx : Ptr → Cell,
+                         hle : n ≤ fuel, hs : safe_n(fuel, ex, hx))
+  : exec_n(n, oracles, ex, hx) == ExecRes.Stuck → False
+by {
+  unfold [exec_n]
+  have hfl : fuel_to_nat(nat_to_fuel(n)) == n by { exact fuel_roundtrip(n) }
+  have hle2 : fuel_to_nat(nat_to_fuel(n)) ≤ fuel by { rw [hfl]
+    exact hle }
+  have hsf : safe_n(fuel, ex, hx) → exec_safe(exec_fuel(nat_to_fuel(n), Cfg.Mk(oracles, ex, hx))) by {
+    unfold [safe_n]
+    intro h
+    exact h(nat_to_fuel(n), oracles, hle2)
+  }
+  have f : exec_safe(exec_fuel(nat_to_fuel(n), Cfg.Mk(oracles, ex, hx))) → exec_fuel(nat_to_fuel(n), Cfg.Mk(oracles, ex, hx)) == ExecRes.Stuck → False by {
+    exact exec_safe_ne_stuck(exec_fuel(nat_to_fuel(n), Cfg.Mk(oracles, ex, hx)))
+  }
+  exact f(hsf(hs))
+}
+
+theorem reaches_fuel_step_ok(k : Fuel, oracles : Nat → Nat, ex : Expr, hx : Ptr → Cell,
+                             ep : Expr, hp : Ptr → Cell, rv : Nat, h_fin : Ptr → Cell,
+                             hs : step(ex, hx, oracle_at(oracles, fuel_to_nat(k))) == Step.Ok(ep, hp),
+                             hr : reaches_res(exec_fuel(k, Cfg.Mk(oracles, ep, hp)), rv, h_fin))
+  : reaches_res(exec_fuel(Fuel.S(k), Cfg.Mk(oracles, ex, hx)), rv, h_fin)
+by {
+  have he : exec_fuel(Fuel.S(k), Cfg.Mk(oracles, ex, hx)) == exec_fuel(k, Cfg.Mk(oracles, ep, hp)) by {
+    exact exec_fuel_succ_ok(k, oracles, ex, hx, ep, hp, hs)
+  }
+  rw [he]
+  exact hr
+}
+
+theorem reaches_fuel_halt_ret(k : Fuel, oracles : Nat → Nat, rv : Nat, hx : Ptr → Cell, h_fin : Ptr → Cell,
+                              hh : heap_eq(hx, h_fin))
+  : reaches_res(exec_fuel(Fuel.S(k), Cfg.Mk(oracles, Expr.Ret(Atom.Lit(rv)), hx)), rv, h_fin)
+by {
+  have hs : step(Expr.Ret(Atom.Lit(rv)), hx, oracle_at(oracles, fuel_to_nat(k))) == Step.Halted(rv, hx) by {
+    simp [step, eval_pure_ret, step_pure]
+  }
+  have he : exec_fuel(Fuel.S(k), Cfg.Mk(oracles, Expr.Ret(Atom.Lit(rv)), hx)) == ExecRes.Halted(rv, hx) by {
+    exact exec_fuel_succ_halted(k, oracles, Expr.Ret(Atom.Lit(rv)), hx, rv, hx, hs)
+  }
+  rw [he]
+  have r : rv == rv by { rfl }
+  have g : rv == rv ∧ heap_eq(hx, h_fin) by { exact And.intro(r, hh) }
+  exact g
+}
+
+theorem step_bind_ok_of(e1 : Expr, e2 : Expr, e1p : Expr, hx : Ptr → Cell, hp : Ptr → Cell, fr : Nat,
+                        hs : step(e1, hx, fr) == Step.Ok(e1p, hp))
+  : step(Expr.Bind(e1, e2), hx, fr) == Step.Ok(Expr.Bind(e1p, e2), hp)
+by {
+  have h1 : step_bind_res(step(e1, hx, fr), e2) == step_bind_res(Step.Ok(e1p, hp), e2) by {
+    rw [hs]
+    rfl
+  }
+  exact h1
+}
+
+theorem step_bind_ret_of(v : Nat, e2 : Expr, e2p : Expr, hx : Ptr → Cell, fr : Nat,
+                         hsb : subst_expr(e2, 0, v) == e2p)
+  : step(Expr.Bind(Expr.Ret(Atom.Lit(v)), e2), hx, fr) == Step.Ok(e2p, hx)
+by {
+  have h1 : Step.Ok(subst_expr(e2, 0, v), hx) == Step.Ok(e2p, hx) by {
+    rw [hsb]
+    rfl
+  }
+  exact h1
+}
+
+theorem step_seq_ret_of(v : Nat, e2 : Expr, hx : Ptr → Cell, fr : Nat)
+  : step(Expr.Seq(Expr.Ret(Atom.Lit(v)), e2), hx, fr) == Step.Ok(e2, hx)
+by {
+  rfl
+}
+
+theorem step_seq_ok_any(e1 : Expr, e2 : Expr, e1p : Expr, hx : Ptr → Cell, hp : Ptr → Cell, fr : Nat,
+                        hs : step(e1, hx, fr) == Step.Ok(e1p, hp))
+  : step(Expr.Seq(e1, e2), hx, fr) == Step.Ok(Expr.Seq(e1p, e2), hp)
+by {
+  have h1 : step_seq_res(step(e1, hx, fr), e2) == step_seq_res(Step.Ok(e1p, hp), e2) by {
+    rw [hs]
+    rfl
+  }
+  exact h1
+}
+
+theorem add64_small(a : Nat, b : Nat, h : a + b < 18446744073709551616) : add64(a, b) == a + b by {
+  unfold [add64, wrap64]
+  auto
+}
+
+theorem add64_40_2 : add64(40, 2) == 42 by {
+  have h : 40 + 2 < 18446744073709551616 by omega
+  have ha : add64(40, 2) == 40 + 2 by { exact add64_small(40, 2, h) }
+  have hb : 40 + 2 == 42 by omega
+  rw [ha]
+  exact hb
+}
+
+theorem add64_19_23 : add64(19, 23) == 42 by {
+  have h : 19 + 23 < 18446744073709551616 by omega
+  have ha : add64(19, 23) == 19 + 23 by { exact add64_small(19, 23, h) }
+  have hb : 19 + 23 == 42 by omega
+  rw [ha]
+  exact hb
+}
+
+theorem wp_adequacy_safe(fuel : Nat, ex : Expr, hx : Ptr → Cell, qx : Nat → (Ptr → Cell) → Prop,
+                         hw : wp(fuel, ex, hx, qx))
+  : safe_n(fuel, ex, hx)
+by {
+  have f : wp(fuel, ex, hx, qx) → safe_n(fuel, ex, hx) ∧ (∀ (v : Nat), ex == Expr.Ret(Atom.Lit(v)) → qx(v, hx)) by {
+    exact wp_adequacy(fuel, ex, hx, qx)
+  }
+  have had : safe_n(fuel, ex, hx) ∧ (∀ (v : Nat), ex == Expr.Ret(Atom.Lit(v)) → qx(v, hx)) by {
+    exact f(hw)
+  }
+  cases had { And.intro(hs, _) ⇒ { exact hs } }
+}
+
+theorem wp_add_imp(fuel : Nat, a : Nat, b : Nat, hx : Ptr → Cell, qx : Nat → (Ptr → Cell) → Prop)
+  : qx(add64(a, b), hx) → wp(fuel, Expr.Add(Atom.Lit(a), Atom.Lit(b)), hx, qx)
+by {
+  intro hq
+  exact wp_add(fuel, a, b, hx, qx, hq)
+}
+
+theorem wp_sub_imp(fuel : Nat, a : Nat, b : Nat, hx : Ptr → Cell, qx : Nat → (Ptr → Cell) → Prop)
+  : qx(sub64(a, b), hx) → wp(fuel, Expr.Sub(Atom.Lit(a), Atom.Lit(b)), hx, qx)
+by {
+  intro hq
+  exact wp_sub(fuel, a, b, hx, qx, hq)
+}
+
+theorem nat_add_sub_comm_aux(a : Nat, b : Nat, m : Nat, c1 : Nat, c2 : Nat, h : b ≤ a, h1 : c1 == (a + m) - b, h2 : c2 == a - b) : c1 == m + c2 by omega
+
+theorem nat_add_sub_comm(a : Nat, b : Nat, m : Nat, hba : b ≤ a) : (a + m) - b == m + (a - b) by {
+  have r1 : (a + m) - b == (a + m) - b by { rfl }
+  have r2 : a - b == a - b by { rfl }
+  exact nat_add_sub_comm_aux(a, b, m, (a + m) - b, a - b, hba, r1, r2)
+}
+
+theorem add_mod_2p64(x : Nat, hx : x < 18446744073709551616)
+  : (18446744073709551616 + x) mod 18446744073709551616 == x
+by {
+  have dm : ((18446744073709551616 + x) / 18446744073709551616) * 18446744073709551616 + ((18446744073709551616 + x) mod 18446744073709551616) == 18446744073709551616 + x by auto
+  have r : (18446744073709551616 + x) mod 18446744073709551616 < 18446744073709551616 by auto
+  omega
+}
+
+theorem nat_mod_2p64_lt(a : Nat, ha : a < 18446744073709551616) : a mod 18446744073709551616 == a by auto
+
+theorem sub64_ge_small(a : Nat, b : Nat, ha : a < 18446744073709551616, hb : b < 18446744073709551616, hba : b ≤ a)
+  : sub64(a, b) == a - b
+by {
+  unfold [sub64, wrap64]
+  have ma : a mod 18446744073709551616 == a by { exact nat_mod_2p64_lt(a, ha) }
+  have mb : b mod 18446744073709551616 == b by { exact nat_mod_2p64_lt(b, hb) }
+  have hc : (a + 18446744073709551616) - b == 18446744073709551616 + (a - b) by { exact nat_add_sub_comm(a, b, 18446744073709551616, hba) }
+  have h1 : (((a mod 18446744073709551616) + 18446744073709551616) - (b mod 18446744073709551616)) mod 18446744073709551616 == (18446744073709551616 + (a - b)) mod 18446744073709551616 by {
+    rw [ma]
+    rw [mb]
+    rw [hc]
+    rfl
+  }
+  have r : a - b == a - b by { rfl }
+  have hlt : a - b < 18446744073709551616 by {
+    have u : ∀ (c : Nat), c == a - b → c < 18446744073709551616 by { intro c
+      intro e
+      omega }
+    exact u(a - b, r)
+  }
+  rw [h1]
+  exact add_mod_2p64(a - b, hlt)
+}
+
+theorem sub64_50_8 : sub64(50, 8) == 42 by {
+  have h1 : 50 < 18446744073709551616 by omega
+  have h2 : 8 < 18446744073709551616 by omega
+  have h3 : 8 ≤ 50 by omega
+  have hs : sub64(50, 8) == 50 - 8 by { exact sub64_ge_small(50, 8, h1, h2, h3) }
+  have h4 : 50 - 8 == 42 by omega
+  rw [hs]
+  exact h4
+}
+
+theorem sub64_1_1 : sub64(1, 1) == 0 by {
+  have h1 : 1 < 18446744073709551616 by omega
+  have h2 : 1 ≤ 1 by omega
+  have hs : sub64(1, 1) == 1 - 1 by { exact sub64_ge_small(1, 1, h1, h1, h2) }
+  have h4 : 1 - 1 == 0 by omega
+  rw [hs]
+  exact h4
+}
+
+; --- Witness 1: alloca; store 40; load; add 2; free; ret 42 ---
+
+def witness_alloc_add_k4(id : Nat, lv : Nat) → Expr {
+  Expr.Bind(Expr.Add(Atom.Lit(lv), Atom.Lit(2)),
+    Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))
+}
+
+def witness_alloc_add_k3(id : Nat) → Expr {
+  Expr.Bind(Expr.Load(Atom.Lit(id), Atom.Lit(0), 8),
+    Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)),
+      Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))))
+}
+
+def witness_alloc_add_k2(id : Nat) → Expr {
+  Expr.Seq(Expr.Store(Atom.Lit(id), Atom.Lit(0), 8, Atom.Lit(40)),
+    witness_alloc_add_k3(id))
+}
+
+def witness_alloc_add_k1() → Expr {
+  Expr.Seq(Expr.Store(Atom.Var(0), Atom.Lit(0), 8, Atom.Lit(40)),
+    Expr.Bind(Expr.Load(Atom.Var(0), Atom.Lit(0), 8),
+      Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)),
+        Expr.Seq(Expr.Free(Atom.Var(2), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))))
+}
+
+def witness_alloc_add_prog() → Expr {
+  Expr.Bind(Expr.Alloca, witness_alloc_add_k1())
+}
+
+def witness_post_42(v : Nat, _hp : Ptr → Cell) → Prop { v == 42 }
+
+def witness_post_init_40(id : Nat, _v : Nat, hp : Ptr → Cell) → Prop {
+  sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp)
+}
+
+def witness_post_loaded_40(id : Nat, v : Nat, hp : Ptr → Cell) → Prop {
+  v == 40 ∧ sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp)
+}
+
+def witness_post_added_42(id : Nat, v : Nat, hp : Ptr → Cell) → Prop {
+  v == 42 ∧ sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp)
+}
+
+theorem witness_post_42_ext : is_ext_post(witness_post_42) by {
+  intros v h1 h2 heq hv
+  exact hv
+}
+
+theorem witness_subst_aa1(id : Nat)
+  : subst_expr(witness_alloc_add_k1(), 0, id) == witness_alloc_add_k2(id)
+by {
+  simp [witness_alloc_add_k1, witness_alloc_add_k2, witness_alloc_add_k3, subst_expr, subst_atom, nat_eq]
+}
+
+theorem witness_subst_aa2(id : Nat, lv : Nat)
+  : subst_expr(Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)),
+      Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), 0, lv) == witness_alloc_add_k4(id, lv)
+by {
+  simp [witness_alloc_add_k4, subst_expr, subst_atom, nat_eq]
+}
+
+theorem witness_subst_aa3(id : Nat, sv : Nat)
+  : subst_expr(Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), 0, sv) == Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Lit(sv)))
+by {
+  simp [subst_expr, subst_atom, nat_eq]
+}
+
+theorem witness_aa_tail(k : Nat, id : Nat, sv : Nat, hp : Ptr → Cell, hnz : id ≠ 0,
+                        hsv : sv == 42, hpts : sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp))
+  : wp(k, Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Lit(sv))), hp, witness_post_42)
+by {
+  have hf : wp(k, Expr.Free(Atom.Lit(id), Atom.Lit(0)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2)) by {
+    have g : id ≠ 0 → sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp) → (∀ (hp : Ptr → Cell), sat(Assert.PtsFreed(Ptr.Mk(id, 0)), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2))(0, hp)) → wp(k, Expr.Free(Atom.Lit(id), Atom.Lit(0)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2)) by {
+      exact wp_free(k, id, 0, 40, hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2))
+    }
+    have hp1 : ∀ (hp : Ptr → Cell), sat(Assert.PtsFreed(Ptr.Mk(id, 0)), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2))(0, hp) by {
+      intros h2 hs2
+      exact hs2
+    }
+    exact g(hnz, hpts, hp1)
+  }
+  have fs : wp(k, Expr.Free(Atom.Lit(id), Atom.Lit(0)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2))(v, hp) → wp(k2, Expr.Ret(Atom.Lit(sv)), hp, witness_post_42)) → wp(k, Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Lit(sv))), hp, witness_post_42) by {
+    exact wp_seq(k, Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Lit(sv)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2), witness_post_42)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ post_freed_id(id, v, h2))(v, hp) → wp(k2, Expr.Ret(Atom.Lit(sv)), hp, witness_post_42) by {
+    intros k2 v h2 _ _
+    exact wp_ret(k2, sv, h2, witness_post_42, hsv)
+  }
+  exact fs(hf, hc)
+}
+
+theorem witness_aa_k4_cont(k2 : Nat, id : Nat, sv : Nat, h2 : Ptr → Cell, hnz : id ≠ 0,
+                           hpm : witness_post_added_42(id, sv, h2))
+  : wp(k2, subst_expr(Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), 0, sv), h2, witness_post_42)
+by {
+  have hsb : subst_expr(Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), 0, sv) == Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Lit(sv))) by {
+    exact witness_subst_aa3(id, sv)
+  }
+  rw [hsb]
+  cases hpm { And.intro(hsv, hpts) ⇒ { exact witness_aa_tail(k2, id, sv, h2, hnz, hsv, hpts) } }
+}
+
+theorem witness_post_loaded_40_mk(id : Nat, v : Nat, h2 : Ptr → Cell, hv : v == 40, hs2 : sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), h2))
+  : witness_post_loaded_40(id, v, h2)
+by {
+  have g : v == 40 ∧ sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), h2) by { exact And.intro(hv, hs2) }
+  exact g
+}
+
+theorem witness_post_added_42_mk(id : Nat, v : Nat, h2 : Ptr → Cell, hv : v == 42, hs2 : sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), h2))
+  : witness_post_added_42(id, v, h2)
+by {
+  have g : v == 42 ∧ sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), h2) by { exact And.intro(hv, hs2) }
+  exact g
+}
+
+theorem witness_aa_k4(k : Nat, id : Nat, lv : Nat, hp : Ptr → Cell, hnz : id ≠ 0,
+                      hlv : lv == 40, hpts : sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp))
+  : wp(k, witness_alloc_add_k4(id, lv), hp, witness_post_42)
+by {
+  unfold [witness_alloc_add_k4]
+  rw [hlv]
+  have ha : wp(k, Expr.Add(Atom.Lit(40), Atom.Lit(2)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2)) by {
+    have g : (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2))(add64(40, 2), hp) → wp(k, Expr.Add(Atom.Lit(40), Atom.Lit(2)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2)) by {
+      exact wp_add_imp(k, 40, 2, hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2))
+    }
+    exact g(witness_post_added_42_mk(id, add64(40, 2), hp, add64_40_2, hpts))
+  }
+  have fb : wp(k, Expr.Add(Atom.Lit(40), Atom.Lit(2)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2))(v, hp) → wp(k2, subst_expr(Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), 0, v), hp, witness_post_42)) → wp(k, Expr.Bind(Expr.Add(Atom.Lit(40), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), hp, witness_post_42) by {
+    exact wp_bind(k, Expr.Add(Atom.Lit(40), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2), witness_post_42)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_added_42(id, v, h2))(v, hp) → wp(k2, subst_expr(Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), 0, v), hp, witness_post_42) by {
+    intros k2 sv h2 _ hpm
+    exact witness_aa_k4_cont(k2, id, sv, h2, hnz, hpm)
+  }
+  exact fb(ha, hc)
+}
+
+theorem witness_aa_k3_cont(k2 : Nat, id : Nat, lv : Nat, h2 : Ptr → Cell, hnz : id ≠ 0,
+                           hpm : witness_post_loaded_40(id, lv, h2))
+  : wp(k2, subst_expr(Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)),
+      Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), 0, lv), h2, witness_post_42)
+by {
+  have hsb : subst_expr(Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)),
+      Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), 0, lv) == witness_alloc_add_k4(id, lv) by {
+    exact witness_subst_aa2(id, lv)
+  }
+  rw [hsb]
+  cases hpm { And.intro(hlv, hpts) ⇒ { exact witness_aa_k4(k2, id, lv, h2, hnz, hlv, hpts) } }
+}
+
+theorem witness_aa_k3(k : Nat, id : Nat, hp : Ptr → Cell, hnz : id ≠ 0,
+                      hpts : sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp))
+  : wp(k, witness_alloc_add_k3(id), hp, witness_post_42)
+by {
+  unfold [witness_alloc_add_k3]
+  have hl : wp(k, Expr.Load(Atom.Lit(id), Atom.Lit(0), 8), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2)) by {
+    have g : id ≠ 0 → 8 ≠ 0 → 0 mod 8 == 0 → sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp) → (∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2))(40, hp)) → wp(k, Expr.Load(Atom.Lit(id), Atom.Lit(0), 8), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2)) by {
+      exact wp_load_excl(k, id, 0, 8, 40, hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2))
+    }
+    have hal : 8 ≠ 0 by { omega }
+    have hm : 0 mod 8 == 0 by { simp }
+    have hp1 : ∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2))(40, hp) by {
+      intros h2 hs2
+      have r : 40 == 40 by { rfl }
+      exact witness_post_loaded_40_mk(id, 40, h2, r, hs2)
+    }
+    exact g(hnz, hal, hm, hpts, hp1)
+  }
+  have fb : wp(k, Expr.Load(Atom.Lit(id), Atom.Lit(0), 8), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2))(v, hp) → wp(k2, subst_expr(Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), 0, v), hp, witness_post_42)) → wp(k, Expr.Bind(Expr.Load(Atom.Lit(id), Atom.Lit(0), 8), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))), hp, witness_post_42) by {
+    exact wp_bind(k, Expr.Load(Atom.Lit(id), Atom.Lit(0), 8), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2), witness_post_42)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_loaded_40(id, v, h2))(v, hp) → wp(k2, subst_expr(Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(id), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), 0, v), hp, witness_post_42) by {
+    intros k2 lv h2 _ hpm
+    exact witness_aa_k3_cont(k2, id, lv, h2, hnz, hpm)
+  }
+  exact fb(hl, hc)
+}
+
+theorem witness_aa_k2(k : Nat, id : Nat, hp : Ptr → Cell, hnz : id ≠ 0,
+                      hu : sat(Assert.PtsUninit(Ptr.Mk(id, 0)), hp))
+  : wp(k, witness_alloc_add_k2(id), hp, witness_post_42)
+by {
+  unfold [witness_alloc_add_k2]
+  have hst : wp(k, Expr.Store(Atom.Lit(id), Atom.Lit(0), 8, Atom.Lit(40)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2)) by {
+    have g : id ≠ 0 → 8 ≠ 0 → 0 mod 8 == 0 → sat(Assert.PtsUninit(Ptr.Mk(id, 0)), hp) → (∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2))(0, hp)) → wp(k, Expr.Store(Atom.Lit(id), Atom.Lit(0), 8, Atom.Lit(40)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2)) by {
+      exact wp_store_uninit(k, id, 0, 8, 40, hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2))
+    }
+    have hal : 8 ≠ 0 by { omega }
+    have hm : 0 mod 8 == 0 by { simp }
+    have hp1 : ∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(id, 0), 40), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2))(0, hp) by {
+      intros h2 hs2
+      exact hs2
+    }
+    exact g(hnz, hal, hm, hu, hp1)
+  }
+  have fs : wp(k, Expr.Store(Atom.Lit(id), Atom.Lit(0), 8, Atom.Lit(40)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2))(v, hp) → wp(k2, witness_alloc_add_k3(id), hp, witness_post_42)) → wp(k, Expr.Seq(Expr.Store(Atom.Lit(id), Atom.Lit(0), 8, Atom.Lit(40)), witness_alloc_add_k3(id)), hp, witness_post_42) by {
+    exact wp_seq(k, Expr.Store(Atom.Lit(id), Atom.Lit(0), 8, Atom.Lit(40)), witness_alloc_add_k3(id), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2), witness_post_42)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_post_init_40(id, v, h2))(v, hp) → wp(k2, witness_alloc_add_k3(id), hp, witness_post_42) by {
+    intros k2 _ h2 _ hpts
+    exact witness_aa_k3(k2, id, h2, hnz, hpts)
+  }
+  exact fs(hst, hc)
+}
+
+theorem witness_aa_k1_cont(k2 : Nat, id : Nat, hp : Ptr → Cell, hpm : post_uninit_id(id, hp))
+  : wp(k2, subst_expr(witness_alloc_add_k1(), 0, id), hp, witness_post_42)
+by {
+  have hsb : subst_expr(witness_alloc_add_k1(), 0, id) == witness_alloc_add_k2(id) by {
+    exact witness_subst_aa1(id)
+  }
+  rw [hsb]
+  cases hpm { And.intro(hnz, hu) ⇒ { exact witness_aa_k2(k2, id, hp, hnz, hu) } }
+}
+
+theorem witness_alloc_add_wp(fuel : Nat)
+  : wp(fuel, witness_alloc_add_prog(), empty_heap(), witness_post_42)
+by {
+  unfold [witness_alloc_add_prog]
+  have ha : wp(fuel, Expr.Alloca, empty_heap(), post_uninit_id) by {
+    have g : sat(Assert.Emp, empty_heap()) → (∀ (id : Nat), ∀ (hp : Ptr → Cell), id ≠ 0 → sat(Assert.PtsUninit(Ptr.Mk(id, 0)), hp) → post_uninit_id(id, hp)) → wp(fuel, Expr.Alloca, empty_heap(), post_uninit_id) by {
+      exact wp_alloca(fuel, empty_heap(), post_uninit_id)
+    }
+    have hp1 : ∀ (id : Nat), ∀ (hp : Ptr → Cell), id ≠ 0 → sat(Assert.PtsUninit(Ptr.Mk(id, 0)), hp) → post_uninit_id(id, hp) by {
+      intros id hp hnz hu
+      unfold [post_uninit_id]
+      exact And.intro(hnz, hu)
+    }
+    have he : sat(Assert.Emp, empty_heap()) by { exact sat_emp_intro(empty_heap(), heap_eq_refl(empty_heap())) }
+    exact g(he, hp1)
+  }
+  have fb : wp(fuel, Expr.Alloca, empty_heap(), post_uninit_id) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < fuel → post_uninit_id(v, hp) → wp(k2, subst_expr(witness_alloc_add_k1(), 0, v), hp, witness_post_42)) → wp(fuel, Expr.Bind(Expr.Alloca, witness_alloc_add_k1()), empty_heap(), witness_post_42) by {
+    exact wp_bind(fuel, Expr.Alloca, witness_alloc_add_k1(), empty_heap(), post_uninit_id, witness_post_42)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < fuel → post_uninit_id(v, hp) → wp(k2, subst_expr(witness_alloc_add_k1(), 0, v), hp, witness_post_42) by {
+    intros k2 id hp _ hpm
+    exact witness_aa_k1_cont(k2, id, hp, hpm)
+  }
+  exact fb(ha, hc)
+}
+
+theorem witness_alloc_add_not_stuck(n : Nat, oracles : Nat → Nat)
+  : exec_n(n, oracles, witness_alloc_add_prog(), empty_heap()) == ExecRes.Stuck → False
+by {
+  have hw : wp(n, witness_alloc_add_prog(), empty_heap(), witness_post_42) by {
+    exact witness_alloc_add_wp(n)
+  }
+  have fad : wp(n, witness_alloc_add_prog(), empty_heap(), witness_post_42) → safe_n(n, witness_alloc_add_prog(), empty_heap()) ∧ (∀ (v : Nat), witness_alloc_add_prog() == Expr.Ret(Atom.Lit(v)) → witness_post_42(v, empty_heap())) by {
+    exact wp_adequacy(n, witness_alloc_add_prog(), empty_heap(), witness_post_42)
+  }
+  have had : safe_n(n, witness_alloc_add_prog(), empty_heap()) ∧ (∀ (v : Nat), witness_alloc_add_prog() == Expr.Ret(Atom.Lit(v)) → witness_post_42(v, empty_heap())) by {
+    exact fad(hw)
+  }
+  cases had { And.intro(hs, _) ⇒ {
+    have hle : n ≤ n by { omega }
+    exact safe_n_not_stuck(n, n, oracles, witness_alloc_add_prog(), empty_heap(), hle, hs)
+  } }
+}
+
+theorem witness_alloc_add_reaches
+  : reaches(11, oracle_one, witness_alloc_add_prog(), empty_heap(), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed))
+by {
+  unfold [reaches, exec_n, witness_alloc_add_prog]
+  have h1nz : 1 ≠ 0 by { omega }
+  have h8nz : 8 ≠ 0 by { omega }
+  have h0m8 : 0 mod 8 == 0 by { simp }
+  have h1 : step(Expr.Alloca, empty_heap(), 1) == Step.Ok(Expr.Ret(Atom.Lit(1)), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit)) by {
+    exact step_alloca_emp_nz(1, empty_heap(), h1nz, heap_eq_refl(empty_heap()))
+  }
+  have hsu : hget(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0)) == Cell.Uninit by {
+    exact hget_of_eq_sing(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Uninit, heap_eq_refl(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit)))
+  }
+  have h2eq : heap_eq(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact heap_set_of_eq_sing(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Uninit, Cell.Init(Perm.Full, 40), heap_eq_refl(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit)))
+  }
+  have hs40 : hget(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0)) == Cell.Init(Perm.Full, 40) by {
+    exact hget_of_eq_sing(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40), h2eq)
+  }
+  have h3eq : heap_eq(heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact heap_set_of_eq_sing(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40), Cell.Freed, h2eq)
+  }
+  have st1 : step(Expr.Bind(Expr.Alloca, witness_alloc_add_k1()), empty_heap(), 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_alloc_add_k1()), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit)) by {
+    exact step_bind_ok_of(Expr.Alloca, witness_alloc_add_k1(), Expr.Ret(Atom.Lit(1)), empty_heap(), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 1, h1)
+  }
+  have st2 : step(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_alloc_add_k1()), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 1) == Step.Ok(witness_alloc_add_k2(1), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit)) by {
+    exact step_bind_ret_of(1, witness_alloc_add_k1(), witness_alloc_add_k2(1), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 1, witness_subst_aa1(1))
+  }
+  have hsto : step(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(40)), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact step_store_uninit_ok(1, 0, 8, 40, singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 1, h1nz, h8nz, h0m8, hsu)
+  }
+  have st3 : step(witness_alloc_add_k2(1), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 1) == Step.Ok(Expr.Seq(Expr.Ret(Atom.Lit(0)), witness_alloc_add_k3(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    unfold [witness_alloc_add_k2]
+    exact step_seq_ok_any(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(40)), witness_alloc_add_k3(1), Expr.Ret(Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, hsto)
+  }
+  have st4 : step(Expr.Seq(Expr.Ret(Atom.Lit(0)), witness_alloc_add_k3(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(witness_alloc_add_k3(1), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact step_seq_ret_of(0, witness_alloc_add_k3(1), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1)
+  }
+  have hld : step(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Ret(Atom.Lit(40)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact step_load_ok(1, 0, 8, Perm.Full, 40, heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, h1nz, h8nz, h0m8, hs40)
+  }
+  have st5 : step(witness_alloc_add_k3(1), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(40)), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    unfold [witness_alloc_add_k3]
+    exact step_bind_ok_of(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), Expr.Ret(Atom.Lit(40)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, hld)
+  }
+  have st6 : step(Expr.Bind(Expr.Ret(Atom.Lit(40)), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(witness_alloc_add_k4(1, 40), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact step_bind_ret_of(40, Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), witness_alloc_add_k4(1, 40), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, witness_subst_aa2(1, 40))
+  }
+  have hadda : Step.Ok(Expr.Ret(Atom.Lit(add64(40, 2))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) == Step.Ok(Expr.Ret(Atom.Lit(42)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    have h42 : add64(40, 2) == 42 by { exact add64_40_2 }
+    rw [h42]
+    rfl
+  }
+  have hadd : step(Expr.Add(Atom.Lit(40), Atom.Lit(2)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Ret(Atom.Lit(42)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact hadda
+  }
+  have st7 : step(witness_alloc_add_k4(1, 40), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(42)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    unfold [witness_alloc_add_k4]
+    exact step_bind_ok_of(Expr.Add(Atom.Lit(40), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), Expr.Ret(Atom.Lit(42)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, hadd)
+  }
+  have st8 : step(Expr.Bind(Expr.Ret(Atom.Lit(42)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40))) by {
+    exact step_bind_ret_of(42, Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, witness_subst_aa3(1, 42))
+  }
+  have hfr : step(Expr.Free(Atom.Lit(1), Atom.Lit(0)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact step_free_full_ok(1, 0, 40, heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1, h1nz, hs40)
+  }
+  have st9 : step(Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 1) == Step.Ok(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact step_seq_ok_any(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42)), Expr.Ret(Atom.Lit(0)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), 1, hfr)
+  }
+  have st10 : step(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), 1) == Step.Ok(Expr.Ret(Atom.Lit(42)), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact step_seq_ret_of(0, Expr.Ret(Atom.Lit(42)), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), 1)
+  }
+  have r10 : reaches_res(exec_fuel(nat_to_fuel(1), Cfg.Mk(oracle_one, Expr.Ret(Atom.Lit(42)), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_halt_ret(Fuel.Z, oracle_one, 42, heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), singleton_heap(Ptr.Mk(1, 0), Cell.Freed), h3eq)
+  }
+  have r9 : reaches_res(exec_fuel(nat_to_fuel(2), Cfg.Mk(oracle_one, Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(1), oracle_one, Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), Expr.Ret(Atom.Lit(42)), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st10, r10)
+  }
+  have r8 : reaches_res(exec_fuel(nat_to_fuel(3), Cfg.Mk(oracle_one, Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(2), oracle_one, Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Ptr.Mk(1, 0), Cell.Freed), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st9, r9)
+  }
+  have r7 : reaches_res(exec_fuel(nat_to_fuel(4), Cfg.Mk(oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(42)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(3), oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(42)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Lit(42))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st8, r8)
+  }
+  have r6 : reaches_res(exec_fuel(nat_to_fuel(5), Cfg.Mk(oracle_one, witness_alloc_add_k4(1, 40), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(4), oracle_one, witness_alloc_add_k4(1, 40), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Expr.Bind(Expr.Ret(Atom.Lit(42)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0)))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st7, r7)
+  }
+  have r5 : reaches_res(exec_fuel(nat_to_fuel(6), Cfg.Mk(oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(40)), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(5), oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(40)), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), witness_alloc_add_k4(1, 40), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st6, r6)
+  }
+  have r4 : reaches_res(exec_fuel(nat_to_fuel(7), Cfg.Mk(oracle_one, witness_alloc_add_k3(1), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(6), oracle_one, witness_alloc_add_k3(1), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), Expr.Bind(Expr.Ret(Atom.Lit(40)), Expr.Bind(Expr.Add(Atom.Var(0), Atom.Lit(2)), Expr.Seq(Expr.Free(Atom.Lit(1), Atom.Lit(0)), Expr.Ret(Atom.Var(0))))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st5, r5)
+  }
+  have r3 : reaches_res(exec_fuel(nat_to_fuel(8), Cfg.Mk(oracle_one, Expr.Seq(Expr.Ret(Atom.Lit(0)), witness_alloc_add_k3(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(7), oracle_one, Expr.Seq(Expr.Ret(Atom.Lit(0)), witness_alloc_add_k3(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), witness_alloc_add_k3(1), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st4, r4)
+  }
+  have r2 : reaches_res(exec_fuel(nat_to_fuel(9), Cfg.Mk(oracle_one, witness_alloc_add_k2(1), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(8), oracle_one, witness_alloc_add_k2(1), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Expr.Seq(Expr.Ret(Atom.Lit(0)), witness_alloc_add_k3(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 40)), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st3, r3)
+  }
+  have r1 : reaches_res(exec_fuel(nat_to_fuel(10), Cfg.Mk(oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_alloc_add_k1()), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit))), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(9), oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_alloc_add_k1()), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), witness_alloc_add_k2(1), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st2, r2)
+  }
+  exact reaches_fuel_step_ok(nat_to_fuel(10), oracle_one, Expr.Bind(Expr.Alloca, witness_alloc_add_k1()), empty_heap(), Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_alloc_add_k1()), singleton_heap(Ptr.Mk(1, 0), Cell.Uninit), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), st1, r1)
+}
+
+theorem witness_alloc_add_post_inst(n : Nat, oracles : Nat → Nat, v : Nat, hf : Ptr → Cell,
+                                    hr : reaches(n, oracles, witness_alloc_add_prog(), empty_heap(), v, hf))
+  : v == 42
+by {
+  have hle : n ≤ n by { omega }
+  exact wp_adequacy_post(n, n, oracles, witness_alloc_add_prog(), empty_heap(), v, hf,
+    witness_post_42, witness_post_42_ext, hle, witness_alloc_add_wp(n), hr)
+}
+
+theorem witness_alloc_add_end_to_end
+  : reaches(11, oracle_one, witness_alloc_add_prog(), empty_heap(), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) ∧ safe_n(11, witness_alloc_add_prog(), empty_heap()) ∧ witness_post_42(42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed))
+by {
+  have hr : reaches(11, oracle_one, witness_alloc_add_prog(), empty_heap(), 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact witness_alloc_add_reaches
+  }
+  have fad : wp(11, witness_alloc_add_prog(), empty_heap(), witness_post_42) → safe_n(11, witness_alloc_add_prog(), empty_heap()) ∧ (∀ (v : Nat), witness_alloc_add_prog() == Expr.Ret(Atom.Lit(v)) → witness_post_42(v, empty_heap())) by {
+    exact wp_adequacy(11, witness_alloc_add_prog(), empty_heap(), witness_post_42)
+  }
+  have hp : witness_post_42(42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed)) by {
+    exact witness_alloc_add_post_inst(11, oracle_one, 42, singleton_heap(Ptr.Mk(1, 0), Cell.Freed), hr)
+  }
+  have had : safe_n(11, witness_alloc_add_prog(), empty_heap()) ∧ (∀ (v : Nat), witness_alloc_add_prog() == Expr.Ret(Atom.Lit(v)) → witness_post_42(v, empty_heap())) by {
+    exact fad(witness_alloc_add_wp(11))
+  }
+  cases had { And.intro(hs, _) ⇒ {
+    exact And.intro(And.intro(hr, hs), hp)
+  } }
+}
+
+; --- Witness 2: conditional `if` (true & false branches, dead branch is UB) ---
+
+def witness_if_true_prog() → Expr {
+  Expr.If(Atom.Lit(1), Expr.Add(Atom.Lit(19), Atom.Lit(23)), Expr.UDiv(Atom.Lit(1), Atom.Lit(0)))
+}
+
+def witness_if_false_prog() → Expr {
+  Expr.If(Atom.Lit(0), Expr.Shl(Atom.Lit(1), Atom.Lit(64)), Expr.Sub(Atom.Lit(50), Atom.Lit(8)))
+}
+
+theorem witness_if_true_wp(fuel : Nat)
+  : wp(fuel, witness_if_true_prog(), empty_heap(), witness_post_42)
+by {
+  unfold [witness_if_true_prog]
+  have fi : (1 ≠ 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap(), witness_post_42)) → (1 == 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.UDiv(Atom.Lit(1), Atom.Lit(0)), empty_heap(), witness_post_42)) → wp(fuel, Expr.If(Atom.Lit(1), Expr.Add(Atom.Lit(19), Atom.Lit(23)), Expr.UDiv(Atom.Lit(1), Atom.Lit(0))), empty_heap(), witness_post_42) by {
+    exact wp_if(fuel, 1, Expr.Add(Atom.Lit(19), Atom.Lit(23)), Expr.UDiv(Atom.Lit(1), Atom.Lit(0)), empty_heap(), witness_post_42)
+  }
+  have ht : 1 ≠ 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap(), witness_post_42) by {
+    intros _ k _
+    exact wp_add(k, 19, 23, empty_heap(), witness_post_42, add64_19_23)
+  }
+  have hf : 1 == 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.UDiv(Atom.Lit(1), Atom.Lit(0)), empty_heap(), witness_post_42) by {
+    intro h0
+    have ff : False by { omega }
+    exact False.elim(ff)
+  }
+  exact fi(ht, hf)
+}
+
+theorem witness_if_true_reaches
+  : reaches(3, oracle_one, witness_if_true_prog(), empty_heap(), 42, empty_heap())
+by {
+  unfold [reaches, exec_n, witness_if_true_prog]
+  have h1nz : 1 ≠ 0 by { omega }
+  have s1 : step(Expr.If(Atom.Lit(1), Expr.Add(Atom.Lit(19), Atom.Lit(23)), Expr.UDiv(Atom.Lit(1), Atom.Lit(0))), empty_heap(), 1) == Step.Ok(Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap()) by {
+    exact step_if_nz_ok(1, h1nz, Expr.Add(Atom.Lit(19), Atom.Lit(23)), Expr.UDiv(Atom.Lit(1), Atom.Lit(0)), empty_heap(), 1)
+  }
+  have s2a : Step.Ok(Expr.Ret(Atom.Lit(add64(19, 23))), empty_heap()) == Step.Ok(Expr.Ret(Atom.Lit(42)), empty_heap()) by {
+    have h42 : add64(19, 23) == 42 by { exact add64_19_23 }
+    rw [h42]
+    rfl
+  }
+  have s2 : step(Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap(), 1) == Step.Ok(Expr.Ret(Atom.Lit(42)), empty_heap()) by {
+    exact s2a
+  }
+  have r2 : reaches_res(exec_fuel(nat_to_fuel(1), Cfg.Mk(oracle_one, Expr.Ret(Atom.Lit(42)), empty_heap())), 42, empty_heap()) by {
+    exact reaches_fuel_halt_ret(Fuel.Z, oracle_one, 42, empty_heap(), empty_heap(), heap_eq_refl(empty_heap()))
+  }
+  have r1 : reaches_res(exec_fuel(nat_to_fuel(2), Cfg.Mk(oracle_one, Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap())), 42, empty_heap()) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(1), oracle_one, Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap(), Expr.Ret(Atom.Lit(42)), empty_heap(), 42, empty_heap(), s2, r2)
+  }
+  exact reaches_fuel_step_ok(nat_to_fuel(2), oracle_one, Expr.If(Atom.Lit(1), Expr.Add(Atom.Lit(19), Atom.Lit(23)), Expr.UDiv(Atom.Lit(1), Atom.Lit(0))), empty_heap(), Expr.Add(Atom.Lit(19), Atom.Lit(23)), empty_heap(), 42, empty_heap(), s1, r1)
+}
+
+theorem witness_if_true_end_to_end(n : Nat, oracles : Nat → Nat, rv : Nat, hf : Ptr → Cell,
+                                   hr : reaches(n, oracles, witness_if_true_prog(), empty_heap(), rv, hf))
+  : safe_n(n, witness_if_true_prog(), empty_heap()) ∧ witness_post_42(rv, hf)
+by {
+  have hw : wp(n, witness_if_true_prog(), empty_heap(), witness_post_42) by { exact witness_if_true_wp(n) }
+  have hs : safe_n(n, witness_if_true_prog(), empty_heap()) by {
+    exact wp_adequacy_safe(n, witness_if_true_prog(), empty_heap(), witness_post_42, hw)
+  }
+  have hle : n ≤ n by { omega }
+  have hv : witness_post_42(rv, hf) by {
+    exact wp_adequacy_post(n, n, oracles, witness_if_true_prog(), empty_heap(), rv, hf, witness_post_42, witness_post_42_ext, hle, hw, hr)
+  }
+  exact And.intro(hs, hv)
+}
+
+theorem witness_if_false_wp(fuel : Nat)
+  : wp(fuel, witness_if_false_prog(), empty_heap(), witness_post_42)
+by {
+  unfold [witness_if_false_prog]
+  have fi : (0 ≠ 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.Shl(Atom.Lit(1), Atom.Lit(64)), empty_heap(), witness_post_42)) → (0 == 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap(), witness_post_42)) → wp(fuel, Expr.If(Atom.Lit(0), Expr.Shl(Atom.Lit(1), Atom.Lit(64)), Expr.Sub(Atom.Lit(50), Atom.Lit(8))), empty_heap(), witness_post_42) by {
+    exact wp_if(fuel, 0, Expr.Shl(Atom.Lit(1), Atom.Lit(64)), Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap(), witness_post_42)
+  }
+  have ht : 0 ≠ 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.Shl(Atom.Lit(1), Atom.Lit(64)), empty_heap(), witness_post_42) by {
+    intro hnz
+    simp
+  }
+  have hf : 0 == 0 → ∀ (k : Nat), k < fuel → wp(k, Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap(), witness_post_42) by {
+    intros _ k _
+    exact wp_sub(k, 50, 8, empty_heap(), witness_post_42, sub64_50_8)
+  }
+  exact fi(ht, hf)
+}
+
+theorem witness_if_false_reaches
+  : reaches(3, oracle_one, witness_if_false_prog(), empty_heap(), 42, empty_heap())
+by {
+  unfold [reaches, exec_n, witness_if_false_prog]
+  have s1 : step(Expr.If(Atom.Lit(0), Expr.Shl(Atom.Lit(1), Atom.Lit(64)), Expr.Sub(Atom.Lit(50), Atom.Lit(8))), empty_heap(), 1) == Step.Ok(Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap()) by {
+    simp [step, eval_pure_if, nat_eq, step_pure]
+  }
+  have s2a : Step.Ok(Expr.Ret(Atom.Lit(sub64(50, 8))), empty_heap()) == Step.Ok(Expr.Ret(Atom.Lit(42)), empty_heap()) by {
+    have h42 : sub64(50, 8) == 42 by { exact sub64_50_8 }
+    rw [h42]
+    rfl
+  }
+  have s2 : step(Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap(), 1) == Step.Ok(Expr.Ret(Atom.Lit(42)), empty_heap()) by {
+    exact s2a
+  }
+  have r2 : reaches_res(exec_fuel(nat_to_fuel(1), Cfg.Mk(oracle_one, Expr.Ret(Atom.Lit(42)), empty_heap())), 42, empty_heap()) by {
+    exact reaches_fuel_halt_ret(Fuel.Z, oracle_one, 42, empty_heap(), empty_heap(), heap_eq_refl(empty_heap()))
+  }
+  have r1 : reaches_res(exec_fuel(nat_to_fuel(2), Cfg.Mk(oracle_one, Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap())), 42, empty_heap()) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(1), oracle_one, Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap(), Expr.Ret(Atom.Lit(42)), empty_heap(), 42, empty_heap(), s2, r2)
+  }
+  exact reaches_fuel_step_ok(nat_to_fuel(2), oracle_one, Expr.If(Atom.Lit(0), Expr.Shl(Atom.Lit(1), Atom.Lit(64)), Expr.Sub(Atom.Lit(50), Atom.Lit(8))), empty_heap(), Expr.Sub(Atom.Lit(50), Atom.Lit(8)), empty_heap(), 42, empty_heap(), s1, r1)
+}
+
+theorem witness_if_false_end_to_end(n : Nat, oracles : Nat → Nat, rv : Nat, hf : Ptr → Cell,
+                                    hr : reaches(n, oracles, witness_if_false_prog(), empty_heap(), rv, hf))
+  : safe_n(n, witness_if_false_prog(), empty_heap()) ∧ witness_post_42(rv, hf)
+by {
+  have hw : wp(n, witness_if_false_prog(), empty_heap(), witness_post_42) by { exact witness_if_false_wp(n) }
+  have hs : safe_n(n, witness_if_false_prog(), empty_heap()) by {
+    exact wp_adequacy_safe(n, witness_if_false_prog(), empty_heap(), witness_post_42, hw)
+  }
+  have hle : n ≤ n by { omega }
+  have hv : witness_post_42(rv, hf) by {
+    exact wp_adequacy_post(n, n, oracles, witness_if_false_prog(), empty_heap(), rv, hf, witness_post_42, witness_post_42_ext, hle, hw, hr)
+  }
+  exact And.intro(hs, hv)
+}
+
+; --- Witness 3: bounded heap-decrement loop (1 -> 0, returning 0) ---
+
+def witness_loop_store_cont() → Expr {
+  Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Var(0)), Expr.Ret(Atom.Lit(1)))
+}
+
+def witness_loop_if_cont() → Expr {
+  Expr.If(Atom.Var(0),
+    Expr.Bind(Expr.Sub(Atom.Var(0), Atom.Lit(1)), witness_loop_store_cont()),
+    Expr.Ret(Atom.Lit(0)))
+}
+
+def witness_loop_body() → Expr {
+  Expr.Bind(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), witness_loop_if_cont())
+}
+
+def witness_loop_prog() → Expr {
+  Expr.Loop(witness_loop_body())
+}
+
+def witness_loop_inv(hp : Ptr → Cell) → Prop {
+  ∃ (c : Nat), sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp)
+}
+
+def witness_loop_loaded(c : Nat, v : Nat, hp : Ptr → Cell) → Prop {
+  v == c ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp)
+}
+
+def witness_loop_subbed(c : Nat, v : Nat, hp : Ptr → Cell) → Prop {
+  v == sub64(c, 1) ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp)
+}
+
+def witness_loop_mid(w : Nat, hp : Ptr → Cell) → Prop {
+  (w == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp)) ∨ (w == 1 ∧ witness_loop_inv(hp))
+}
+
+def witness_loop_post(v : Nat, hp : Ptr → Cell) → Prop {
+  v == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp)
+}
+
+theorem witness_loop_inv_mk(c : Nat, hp : Ptr → Cell, h : sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp)) : witness_loop_inv(hp) by {
+  have g : ∃ (c : Nat), sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp) by {
+    use c
+    exact h
+  }
+  exact g
+}
+
+theorem witness_loop_loaded_mk(c : Nat, v : Nat, hp : Ptr → Cell, hv : v == c, hs : sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp)) : witness_loop_loaded(c, v, hp) by {
+  have g : v == c ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp) by { exact And.intro(hv, hs) }
+  exact g
+}
+
+theorem witness_loop_subbed_mk(c : Nat, v : Nat, hp : Ptr → Cell, hv : v == sub64(c, 1), hs : sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp)) : witness_loop_subbed(c, v, hp) by {
+  have g : v == sub64(c, 1) ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp) by { exact And.intro(hv, hs) }
+  exact g
+}
+
+theorem witness_loop_post_mk(v : Nat, hp : Ptr → Cell, hv : v == 0, hs : sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp)) : witness_loop_post(v, hp) by {
+  have g : v == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp) by { exact And.intro(hv, hs) }
+  exact g
+}
+
+theorem witness_loop_mid_stop(hp : Ptr → Cell, hs : sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp)) : witness_loop_mid(0, hp) by {
+  have r : 0 == 0 by { rfl }
+  have g : (0 == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp)) ∨ (0 == 1 ∧ witness_loop_inv(hp)) by {
+    exact Or.inl(And.intro(r, hs))
+  }
+  exact g
+}
+
+theorem witness_loop_mid_cont(hp : Ptr → Cell, hi : witness_loop_inv(hp)) : witness_loop_mid(1, hp) by {
+  have r : 1 == 1 by { rfl }
+  have g : (1 == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp)) ∨ (1 == 1 ∧ witness_loop_inv(hp)) by {
+    exact Or.inr(And.intro(r, hi))
+  }
+  exact g
+}
+
+theorem witness_loop_post_elim(v : Nat, hp : Ptr → Cell, h : witness_loop_post(v, hp)) : v == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), hp) by {
+  exact h
+}
+
+theorem witness_loop_post_ext : is_ext_post(witness_loop_post) by {
+  unfold [is_ext_post]
+  intros v h1 h2 heq hp
+  have hp2 : v == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), h1) by { exact witness_loop_post_elim(v, h1, hp) }
+  cases hp2 { And.intro(hv, hs) ⇒ {
+    exact witness_loop_post_mk(v, h2, hv, sat_ext(Assert.PtsTo(Ptr.Mk(1, 0), 0), h1, h2, heq, hs))
+  } }
+}
+
+theorem witness_loop_body_closed(w : Nat)
+  : subst_expr(witness_loop_body(), 0, w) == witness_loop_body()
+by {
+  simp [witness_loop_body, witness_loop_if_cont, witness_loop_store_cont, subst_expr, subst_atom, nat_eq]
+}
+
+theorem witness_loop_subst_store_1(c : Nat)
+  : subst_expr(witness_loop_store_cont(), 0 + 1, c) == witness_loop_store_cont()
+by {
+  simp [witness_loop_store_cont, subst_expr, subst_atom, nat_eq]
+}
+
+theorem subst_expr_if_eq(c0 : Atom, et : Expr, ef : Expr, d : Nat, v : Nat)
+  : subst_expr(Expr.If(c0, et, ef), d, v) == Expr.If(subst_atom(c0, d, v), subst_expr(et, d, v), subst_expr(ef, d, v))
+by { rfl }
+
+theorem subst_expr_bind_eq(e1 : Expr, e2 : Expr, d : Nat, v : Nat)
+  : subst_expr(Expr.Bind(e1, e2), d, v) == Expr.Bind(subst_expr(e1, d, v), subst_expr(e2, d + 1, v))
+by { rfl }
+
+theorem subst_expr_sub_eq(a : Atom, b : Atom, d : Nat, v : Nat)
+  : subst_expr(Expr.Sub(a, b), d, v) == Expr.Sub(subst_atom(a, d, v), subst_atom(b, d, v))
+by { rfl }
+
+theorem witness_loop_subst_if(c : Nat)
+  : subst_expr(witness_loop_if_cont(), 0, c) == Expr.If(Atom.Lit(c), Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0)))
+by {
+  unfold [witness_loop_if_cont]
+  have hf : subst_expr(Expr.If(Atom.Var(0), Expr.Bind(Expr.Sub(Atom.Var(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), 0, c) == Expr.If(subst_atom(Atom.Var(0), 0, c), subst_expr(Expr.Bind(Expr.Sub(Atom.Var(0), Atom.Lit(1)), witness_loop_store_cont()), 0, c), subst_expr(Expr.Ret(Atom.Lit(0)), 0, c)) by {
+    exact subst_expr_if_eq(Atom.Var(0), Expr.Bind(Expr.Sub(Atom.Var(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0)), 0, c)
+  }
+  have hb : subst_expr(Expr.Bind(Expr.Sub(Atom.Var(0), Atom.Lit(1)), witness_loop_store_cont()), 0, c) == Expr.Bind(subst_expr(Expr.Sub(Atom.Var(0), Atom.Lit(1)), 0, c), subst_expr(witness_loop_store_cont(), 0 + 1, c)) by {
+    exact subst_expr_bind_eq(Expr.Sub(Atom.Var(0), Atom.Lit(1)), witness_loop_store_cont(), 0, c)
+  }
+  have hs : subst_expr(Expr.Sub(Atom.Var(0), Atom.Lit(1)), 0, c) == Expr.Sub(subst_atom(Atom.Var(0), 0, c), subst_atom(Atom.Lit(1), 0, c)) by {
+    exact subst_expr_sub_eq(Atom.Var(0), Atom.Lit(1), 0, c)
+  }
+  have h1 : subst_atom(Atom.Var(0), 0, c) == Atom.Lit(c) by { rfl }
+  have hl1 : subst_atom(Atom.Lit(1), 0, c) == Atom.Lit(1) by { rfl }
+  have h2 : subst_expr(witness_loop_store_cont(), 0 + 1, c) == witness_loop_store_cont() by {
+    exact witness_loop_subst_store_1(c)
+  }
+  have h3 : subst_expr(Expr.Ret(Atom.Lit(0)), 0, c) == Expr.Ret(Atom.Lit(0)) by { rfl }
+  rw [hf]
+  rw [hb]
+  rw [hs]
+  rw [h1]
+  rw [hl1]
+  rw [h2]
+  rw [h3]
+  rfl
+}
+
+theorem witness_loop_subst_store(nv : Nat)
+  : subst_expr(witness_loop_store_cont(), 0, nv) == Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), Expr.Ret(Atom.Lit(1)))
+by {
+  rfl
+}
+
+theorem witness_loop_subst_wrap(v : Nat)
+  : subst_expr(Expr.If(Atom.Var(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), 0, v) == Expr.If(Atom.Lit(v), witness_loop_prog(), Expr.Ret(Atom.Lit(0)))
+by {
+  have hc : subst_expr(witness_loop_body(), 0, v) == witness_loop_body() by {
+    exact witness_loop_body_closed(v)
+  }
+  have h1 : Expr.If(Atom.Lit(v), Expr.Loop(subst_expr(witness_loop_body(), 0, v)), Expr.Ret(Atom.Lit(0))) == Expr.If(Atom.Lit(v), Expr.Loop(witness_loop_body()), Expr.Ret(Atom.Lit(0))) by {
+    rw [hc]
+    rfl
+  }
+  exact h1
+}
+
+theorem witness_loop_body_store(k : Nat, c : Nat, nv : Nat, hp : Ptr → Cell,
+                                hpts : sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp))
+  : wp(k, Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), Expr.Ret(Atom.Lit(1))), hp, witness_loop_mid)
+by {
+  have h1nz : 1 ≠ 0 by { omega }
+  have h8nz : 8 ≠ 0 by { omega }
+  have h0m8 : 0 mod 8 == 0 by { simp }
+  have hst : wp(k, Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), hp, fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2)) by {
+    have g : 1 ≠ 0 → 8 ≠ 0 → 0 mod 8 == 0 → sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp) → (∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(1, 0), nv), hp) → (fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2))(0, hp)) → wp(k, Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), hp, fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2)) by {
+      exact wp_store_excl(k, 1, 0, 8, c, nv, hp, fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2))
+    }
+    have hp1 : ∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(1, 0), nv), hp) → (fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2))(0, hp) by {
+      intros h2 hs2
+      exact witness_loop_inv_mk(nv, h2, hs2)
+    }
+    exact g(h1nz, h8nz, h0m8, hpts, hp1)
+  }
+  have fs : wp(k, Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), hp, fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2))(v, hp) → wp(k2, Expr.Ret(Atom.Lit(1)), hp, witness_loop_mid)) → wp(k, Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), Expr.Ret(Atom.Lit(1))), hp, witness_loop_mid) by {
+    exact wp_seq(k, Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), Expr.Ret(Atom.Lit(1)), hp, fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2), witness_loop_mid)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (_v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_inv(h2))(v, hp) → wp(k2, Expr.Ret(Atom.Lit(1)), hp, witness_loop_mid) by {
+    intros k2 _ h2 _ hi
+    exact wp_ret(k2, 1, h2, witness_loop_mid, witness_loop_mid_cont(h2, hi))
+  }
+  exact fs(hst, hc)
+}
+
+theorem witness_loop_body_dec_cont(k2 : Nat, c : Nat, nv : Nat, h2 : Ptr → Cell, hpm : witness_loop_subbed(c, nv, h2))
+  : wp(k2, subst_expr(witness_loop_store_cont(), 0, nv), h2, witness_loop_mid)
+by {
+  have hsb : subst_expr(witness_loop_store_cont(), 0, nv) == Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(nv)), Expr.Ret(Atom.Lit(1))) by {
+    exact witness_loop_subst_store(nv)
+  }
+  rw [hsb]
+  cases hpm { And.intro(_, hp2) ⇒ { exact witness_loop_body_store(k2, c, nv, h2, hp2) } }
+}
+
+theorem witness_loop_body_dec(k : Nat, c : Nat, hp : Ptr → Cell,
+                              hpts : sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp))
+  : wp(k, Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), hp, witness_loop_mid)
+by {
+  have hs : wp(k, Expr.Sub(Atom.Lit(c), Atom.Lit(1)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2)) by {
+    have g : (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2))(sub64(c, 1), hp) → wp(k, Expr.Sub(Atom.Lit(c), Atom.Lit(1)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2)) by {
+      exact wp_sub_imp(k, c, 1, hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2))
+    }
+    have r : sub64(c, 1) == sub64(c, 1) by { rfl }
+    exact g(witness_loop_subbed_mk(c, sub64(c, 1), hp, r, hpts))
+  }
+  have fb : wp(k, Expr.Sub(Atom.Lit(c), Atom.Lit(1)), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2))(v, hp) → wp(k2, subst_expr(witness_loop_store_cont(), 0, v), hp, witness_loop_mid)) → wp(k, Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), hp, witness_loop_mid) by {
+    exact wp_bind(k, Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont(), hp, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2), witness_loop_mid)
+  }
+  have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_subbed(c, v, h2))(v, hp) → wp(k2, subst_expr(witness_loop_store_cont(), 0, v), hp, witness_loop_mid) by {
+    intros k2 nv h2 _ hpm
+    exact witness_loop_body_dec_cont(k2, c, nv, h2, hpm)
+  }
+  exact fb(hs, hc)
+}
+
+theorem sat_pts_val_eq(p : Ptr, a : Nat, b : Nat, h : Ptr → Cell, hab : a == b, hs : sat(Assert.PtsTo(p, a), h))
+  : sat(Assert.PtsTo(p, b), h)
+by {
+  have hes : b == a by { exact eq_symm(hab) }
+  rw [hes]
+  exact hs
+}
+
+theorem witness_loop_body_wp_cont(k2 : Nat, c : Nat, v : Nat, h2 : Ptr → Cell, hpm : witness_loop_loaded(c, v, h2))
+  : wp(k2, subst_expr(witness_loop_if_cont(), 0, v), h2, witness_loop_mid)
+by {
+  cases hpm { And.intro(hvc, hp2) ⇒ {
+    rw [hvc]
+    have hsb : subst_expr(witness_loop_if_cont(), 0, c) == Expr.If(Atom.Lit(c), Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))) by {
+      exact witness_loop_subst_if(c)
+    }
+    rw [hsb]
+    have fi : (c ≠ 0 → ∀ (k : Nat), k < k2 → wp(k, Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), h2, witness_loop_mid)) → (c == 0 → ∀ (k : Nat), k < k2 → wp(k, Expr.Ret(Atom.Lit(0)), h2, witness_loop_mid)) → wp(k2, Expr.If(Atom.Lit(c), Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), h2, witness_loop_mid) by {
+      exact wp_if(k2, c, Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0)), h2, witness_loop_mid)
+    }
+    have ht : c ≠ 0 → ∀ (k : Nat), k < k2 → wp(k, Expr.Bind(Expr.Sub(Atom.Lit(c), Atom.Lit(1)), witness_loop_store_cont()), h2, witness_loop_mid) by {
+      intros _ k _
+      exact witness_loop_body_dec(k, c, h2, hp2)
+    }
+    have hf : c == 0 → ∀ (k : Nat), k < k2 → wp(k, Expr.Ret(Atom.Lit(0)), h2, witness_loop_mid) by {
+      intros hc0 k _
+      have hp0 : sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), h2) by {
+        exact sat_pts_val_eq(Ptr.Mk(1, 0), c, 0, h2, hc0, hp2)
+      }
+      have hm0 : witness_loop_mid(0, h2) by { exact witness_loop_mid_stop(h2, hp0) }
+      exact wp_ret(k, 0, h2, witness_loop_mid, hm0)
+    }
+    exact fi(ht, hf)
+  } }
+}
+
+theorem witness_loop_body_wp(k : Nat, hx : Ptr → Cell, hi : witness_loop_inv(hx))
+  : wp(k, witness_loop_body(), hx, witness_loop_mid)
+by {
+  have hi2 : ∃ (c : Nat), sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hx) by { exact hi }
+  cases hi2 { Exists.intro(c, hpts) ⇒ {
+    unfold [witness_loop_body]
+    have h1nz : 1 ≠ 0 by { omega }
+    have h8nz : 8 ≠ 0 by { omega }
+    have h0m8 : 0 mod 8 == 0 by { simp }
+    have hl : wp(k, Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), hx, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2)) by {
+      have g : 1 ≠ 0 → 8 ≠ 0 → 0 mod 8 == 0 → sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hx) → (∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2))(c, hp)) → wp(k, Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), hx, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2)) by {
+        exact wp_load_excl(k, 1, 0, 8, c, hx, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2))
+      }
+      have hp1 : ∀ (hp : Ptr → Cell), sat(Assert.PtsTo(Ptr.Mk(1, 0), c), hp) → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2))(c, hp) by {
+        intros h2 hs2
+        have r : c == c by { rfl }
+        exact witness_loop_loaded_mk(c, c, h2, r, hs2)
+      }
+      exact g(h1nz, h8nz, h0m8, hpts, hp1)
+    }
+    have fb : wp(k, Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), hx, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2)) → (∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2))(v, hp) → wp(k2, subst_expr(witness_loop_if_cont(), 0, v), hp, witness_loop_mid)) → wp(k, Expr.Bind(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), witness_loop_if_cont()), hx, witness_loop_mid) by {
+      exact wp_bind(k, Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), witness_loop_if_cont(), hx, fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2), witness_loop_mid)
+    }
+    have hc : ∀ (k2 : Nat), ∀ (v : Nat), ∀ (hp : Ptr → Cell), k2 < k → (fun (v : Nat, h2 : Ptr → Cell) ⇒ witness_loop_loaded(c, v, h2))(v, hp) → wp(k2, subst_expr(witness_loop_if_cont(), 0, v), hp, witness_loop_mid) by {
+      intros k2 v h2 _ hpm
+      exact witness_loop_body_wp_cont(k2, c, v, h2, hpm)
+    }
+    exact fb(hl, hc)
+  } }
+}
+
+theorem witness_loop_mid_to_inv(w : Nat, h2 : Ptr → Cell, hm : witness_loop_mid(w, h2), hnz : w ≠ 0) : witness_loop_inv(h2) by {
+  have hm2 : (w == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), h2)) ∨ (w == 1 ∧ witness_loop_inv(h2)) by { exact hm }
+  cases hm2 {
+    Or.inl(a) ⇒ { cases a { And.intro(hw0, _) ⇒ {
+      have h0s : 0 == w by { exact eq_symm(hw0) }
+      have ff : False by {
+        cases w {
+          0 ⇒ { simp }
+          succ(_) ⇒ { omega }
+        }
+      }
+      exact False.elim(ff)
+    } } }
+    Or.inr(b) ⇒ { cases b { And.intro(_, hi2) ⇒ { exact hi2 } } }
+  }
+}
+
+theorem witness_loop_mid_to_post(w : Nat, h2 : Ptr → Cell, hm : witness_loop_mid(w, h2), hw0 : w == 0) : witness_loop_post(0, h2) by {
+  have hm2 : (w == 0 ∧ sat(Assert.PtsTo(Ptr.Mk(1, 0), 0), h2)) ∨ (w == 1 ∧ witness_loop_inv(h2)) by { exact hm }
+  cases hm2 {
+    Or.inl(a) ⇒ { cases a { And.intro(_, hs0) ⇒ {
+      have r : 0 == 0 by { rfl }
+      exact witness_loop_post_mk(0, h2, r, hs0)
+    } } }
+    Or.inr(b) ⇒ { cases b { And.intro(hw1, _) ⇒ {
+      have ff : False by { omega }
+      exact False.elim(ff)
+    } } }
+  }
+}
+
+theorem witness_loop_wp(fuel : Nat, c0 : Nat)
+  : wp(fuel, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), witness_loop_post)
+by {
+  unfold [witness_loop_prog]
+  have fl : (∀ (w : Nat), subst_expr(witness_loop_body(), 0, w) == witness_loop_body()) → witness_loop_inv(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0))) → (∀ (k : Nat), ∀ (h2 : Ptr → Cell), witness_loop_inv(h2) → wp(k, witness_loop_body(), h2, witness_loop_mid)) → (∀ (w : Nat), ∀ (h2 : Ptr → Cell), witness_loop_mid(w, h2) → w ≠ 0 → witness_loop_inv(h2)) → (∀ (w : Nat), ∀ (h2 : Ptr → Cell), witness_loop_mid(w, h2) → w == 0 → witness_loop_post(0, h2)) → wp(fuel, Expr.Loop(witness_loop_body()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), witness_loop_post) by {
+    exact wp_loop(fuel, witness_loop_body(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), witness_loop_inv, witness_loop_mid, witness_loop_post)
+  }
+  have hcl : ∀ (w : Nat), subst_expr(witness_loop_body(), 0, w) == witness_loop_body() by {
+    intro w
+    exact witness_loop_body_closed(w)
+  }
+  have hi0 : witness_loop_inv(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0))) by {
+    have hr : heap_eq(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0))) by {
+      exact heap_eq_refl(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)))
+    }
+    have hs0 : sat(Assert.PtsTo(Ptr.Mk(1, 0), c0), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0))) by {
+      exact sat_pts_intro(Ptr.Mk(1, 0), c0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), hr)
+    }
+    exact witness_loop_inv_mk(c0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), hs0)
+  }
+  have hbd : ∀ (k : Nat), ∀ (h2 : Ptr → Cell), witness_loop_inv(h2) → wp(k, witness_loop_body(), h2, witness_loop_mid) by {
+    intros k h2 hi
+    exact witness_loop_body_wp(k, h2, hi)
+  }
+  have hcont : ∀ (w : Nat), ∀ (h2 : Ptr → Cell), witness_loop_mid(w, h2) → w ≠ 0 → witness_loop_inv(h2) by {
+    intros w h2 hm hnz
+    exact witness_loop_mid_to_inv(w, h2, hm, hnz)
+  }
+  have hstop : ∀ (w : Nat), ∀ (h2 : Ptr → Cell), witness_loop_mid(w, h2) → w == 0 → witness_loop_post(0, h2) by {
+    intros w h2 hm hw0
+    exact witness_loop_mid_to_post(w, h2, hm, hw0)
+  }
+  exact fl(hcl, hi0, hbd, hcont, hstop)
+}
+
+def witness_loop_wrap() → Expr {
+  Expr.If(Atom.Var(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0)))
+}
+
+theorem witness_loop_reaches_from_0(hx : Ptr → Cell, heq : heap_eq(hx, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))))
+  : reaches_res(exec_fuel(nat_to_fuel(7), Cfg.Mk(oracle_one, witness_loop_prog(), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))
+by {
+  have h1nz : 1 ≠ 0 by { omega }
+  have h8nz : 8 ≠ 0 by { omega }
+  have h0m8 : 0 mod 8 == 0 by { simp }
+  have hget0 : hget(hx, Ptr.Mk(1, 0)) == Cell.Init(Perm.Full, 0) by {
+    exact hget_of_eq_sing(hx, Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0), heq)
+  }
+  have s1 : step(witness_loop_prog(), hx, 1) == Step.Ok(Expr.Bind(witness_loop_body(), witness_loop_wrap()), hx) by {
+    simp [witness_loop_prog, witness_loop_wrap, step, step_pure]
+  }
+  have hld : step(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), hx, 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), hx) by {
+    exact step_load_ok(1, 0, 8, Perm.Full, 0, hx, 1, h1nz, h8nz, h0m8, hget0)
+  }
+  have s2a : step(witness_loop_body(), hx, 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), hx) by {
+    unfold [witness_loop_body]
+    exact step_bind_ok_of(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), witness_loop_if_cont(), Expr.Ret(Atom.Lit(0)), hx, hx, 1, hld)
+  }
+  have s2 : step(Expr.Bind(witness_loop_body(), witness_loop_wrap()), hx, 1) == Step.Ok(Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), witness_loop_wrap()), hx) by {
+    exact step_bind_ok_of(witness_loop_body(), witness_loop_wrap(), Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), hx, hx, 1, s2a)
+  }
+  have s3a : step(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), hx, 1) == Step.Ok(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), hx) by {
+    exact step_bind_ret_of(0, witness_loop_if_cont(), Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), hx, 1, witness_loop_subst_if(0))
+  }
+  have s3 : step(Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), witness_loop_wrap()), hx, 1) == Step.Ok(Expr.Bind(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), hx) by {
+    exact step_bind_ok_of(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), witness_loop_wrap(), Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), hx, hx, 1, s3a)
+  }
+  have s4a : step(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), hx, 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), hx) by {
+    simp [step, eval_pure_if, nat_eq, step_pure]
+  }
+  have s4 : step(Expr.Bind(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), hx, 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_wrap()), hx) by {
+    exact step_bind_ok_of(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap(), Expr.Ret(Atom.Lit(0)), hx, hx, 1, s4a)
+  }
+  have s5 : step(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_wrap()), hx, 1) == Step.Ok(Expr.If(Atom.Lit(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), hx) by {
+    exact step_bind_ret_of(0, witness_loop_wrap(), Expr.If(Atom.Lit(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), hx, 1, witness_loop_subst_wrap(0))
+  }
+  have s6 : step(Expr.If(Atom.Lit(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), hx, 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), hx) by {
+    simp [step, eval_pure_if, nat_eq, step_pure]
+  }
+  have r6 : reaches_res(exec_fuel(nat_to_fuel(1), Cfg.Mk(oracle_one, Expr.Ret(Atom.Lit(0)), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_halt_ret(Fuel.Z, oracle_one, 0, hx, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), heq)
+  }
+  have r5 : reaches_res(exec_fuel(nat_to_fuel(2), Cfg.Mk(oracle_one, Expr.If(Atom.Lit(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(1), oracle_one, Expr.If(Atom.Lit(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), hx, Expr.Ret(Atom.Lit(0)), hx, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s6, r6)
+  }
+  have r4 : reaches_res(exec_fuel(nat_to_fuel(3), Cfg.Mk(oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_wrap()), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(2), oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_wrap()), hx, Expr.If(Atom.Lit(0), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), hx, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s5, r5)
+  }
+  have r3 : reaches_res(exec_fuel(nat_to_fuel(4), Cfg.Mk(oracle_one, Expr.Bind(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(3), oracle_one, Expr.Bind(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), hx, Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_wrap()), hx, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s4, r4)
+  }
+  have r2 : reaches_res(exec_fuel(nat_to_fuel(5), Cfg.Mk(oracle_one, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), witness_loop_wrap()), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(4), oracle_one, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), witness_loop_wrap()), hx, Expr.Bind(Expr.If(Atom.Lit(0), Expr.Bind(Expr.Sub(Atom.Lit(0), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), hx, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s3, r3)
+  }
+  have r1 : reaches_res(exec_fuel(nat_to_fuel(6), Cfg.Mk(oracle_one, Expr.Bind(witness_loop_body(), witness_loop_wrap()), hx)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(nat_to_fuel(5), oracle_one, Expr.Bind(witness_loop_body(), witness_loop_wrap()), hx, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_if_cont()), witness_loop_wrap()), hx, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s2, r2)
+  }
+  exact reaches_fuel_step_ok(nat_to_fuel(6), oracle_one, witness_loop_prog(), hx, Expr.Bind(witness_loop_body(), witness_loop_wrap()), hx, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s1, r1)
+}
+
+theorem witness_loop_reaches_1_to_0(k : Fuel,
+                                    hr : reaches_res(exec_fuel(k, Cfg.Mk(oracle_one, witness_loop_prog(), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))))
+  : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))))))))), Cfg.Mk(oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))
+by {
+  have h1nz : 1 ≠ 0 by { omega }
+  have h8nz : 8 ≠ 0 by { omega }
+  have h0m8 : 0 mod 8 == 0 by { simp }
+  have hget1 : hget(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0)) == Cell.Init(Perm.Full, 1) by {
+    exact hget_of_eq_sing(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1), heap_eq_refl(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))))
+  }
+  have h0eq : heap_eq(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact heap_set_of_eq_sing(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1), Cell.Init(Perm.Full, 0), heap_eq_refl(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))))
+  }
+  have s1 : step(witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(witness_loop_body(), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    simp [witness_loop_prog, witness_loop_wrap, step, step_pure]
+  }
+  have hld : step(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Ret(Atom.Lit(1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_load_ok(1, 0, 8, Perm.Full, 1, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, h1nz, h8nz, h0m8, hget1)
+  }
+  have s2a : step(witness_loop_body(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    unfold [witness_loop_body]
+    exact step_bind_ok_of(Expr.Load(Atom.Lit(1), Atom.Lit(0), 8), witness_loop_if_cont(), Expr.Ret(Atom.Lit(1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, hld)
+  }
+  have s2 : step(Expr.Bind(witness_loop_body(), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ok_of(witness_loop_body(), witness_loop_wrap(), Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, s2a)
+  }
+  have s3a : step(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ret_of(1, witness_loop_if_cont(), Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, witness_loop_subst_if(1))
+  }
+  have s3 : step(Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ok_of(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), witness_loop_wrap(), Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, s3a)
+  }
+  have s4a : step(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_if_nz_ok(1, h1nz, Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1)
+  }
+  have s4 : step(Expr.Bind(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ok_of(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap(), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, s4a)
+  }
+  have hsuba : Step.Ok(Expr.Ret(Atom.Lit(sub64(1, 1))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) == Step.Ok(Expr.Ret(Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    have h0 : sub64(1, 1) == 0 by { exact sub64_1_1 }
+    rw [h0]
+    rfl
+  }
+  have hsub : step(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact hsuba
+  }
+  have s5a : step(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ok_of(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont(), Expr.Ret(Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, hsub)
+  }
+  have s5 : step(Expr.Bind(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ok_of(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), witness_loop_wrap(), Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, s5a)
+  }
+  have s6a : step(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ret_of(0, witness_loop_store_cont(), Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, witness_loop_subst_store(0))
+  }
+  have s6 : step(Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact step_bind_ok_of(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), witness_loop_wrap(), Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, s6a)
+  }
+  have hsto : step(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Ret(Atom.Lit(0)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_store_full_ok(1, 0, 8, 1, 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1, h1nz, h8nz, h0m8, hget1)
+  }
+  have s7a : step(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_seq_ok_any(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1)), Expr.Ret(Atom.Lit(0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1, hsto)
+  }
+  have s7 : step(Expr.Bind(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 1) == Step.Ok(Expr.Bind(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_bind_ok_of(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap(), Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1, s7a)
+  }
+  have s8a : step(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1) == Step.Ok(Expr.Ret(Atom.Lit(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_seq_ret_of(0, Expr.Ret(Atom.Lit(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1)
+  }
+  have s8 : step(Expr.Bind(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1) == Step.Ok(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_bind_ok_of(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap(), Expr.Ret(Atom.Lit(1)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1, s8a)
+  }
+  have s9 : step(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1) == Step.Ok(Expr.If(Atom.Lit(1), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_bind_ret_of(1, witness_loop_wrap(), Expr.If(Atom.Lit(1), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1, witness_loop_subst_wrap(1))
+  }
+  have s10 : step(Expr.If(Atom.Lit(1), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1) == Step.Ok(witness_loop_prog(), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact step_if_nz_ok(1, h1nz, witness_loop_prog(), Expr.Ret(Atom.Lit(0)), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 1)
+  }
+  have r9 : reaches_res(exec_fuel(Fuel.S(k), Cfg.Mk(oracle_one, Expr.If(Atom.Lit(1), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(k, oracle_one, Expr.If(Atom.Lit(1), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), witness_loop_prog(), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s10, hr)
+  }
+  have r8 : reaches_res(exec_fuel(Fuel.S(Fuel.S(k)), Cfg.Mk(oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(k), oracle_one, Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), Expr.If(Atom.Lit(1), witness_loop_prog(), Expr.Ret(Atom.Lit(0))), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s9, r9)
+  }
+  have r7 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(k))), Cfg.Mk(oracle_one, Expr.Bind(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(k)), oracle_one, Expr.Bind(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s8, r8)
+  }
+  have r6 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))), Cfg.Mk(oracle_one, Expr.Bind(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(k))), oracle_one, Expr.Bind(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(Expr.Seq(Expr.Ret(Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s7, r7)
+  }
+  have r5 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k))))), Cfg.Mk(oracle_one, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))), oracle_one, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(Expr.Seq(Expr.Store(Atom.Lit(1), Atom.Lit(0), 8, Atom.Lit(0)), Expr.Ret(Atom.Lit(1))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s6, r6)
+  }
+  have r4 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))))), Cfg.Mk(oracle_one, Expr.Bind(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k))))), oracle_one, Expr.Bind(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(0)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s5, r5)
+  }
+  have r3 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k))))))), Cfg.Mk(oracle_one, Expr.Bind(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))))), oracle_one, Expr.Bind(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s4, r4)
+  }
+  have r2 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))))))), Cfg.Mk(oracle_one, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k))))))), oracle_one, Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(Expr.If(Atom.Lit(1), Expr.Bind(Expr.Sub(Atom.Lit(1), Atom.Lit(1)), witness_loop_store_cont()), Expr.Ret(Atom.Lit(0))), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s3, r3)
+  }
+  have r1 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k))))))))), Cfg.Mk(oracle_one, Expr.Bind(witness_loop_body(), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k)))))))), oracle_one, Expr.Bind(witness_loop_body(), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(Expr.Bind(Expr.Ret(Atom.Lit(1)), witness_loop_if_cont()), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s2, r2)
+  }
+  exact reaches_fuel_step_ok(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(k))))))))), oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Expr.Bind(witness_loop_body(), witness_loop_wrap()), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), s1, r1)
+}
+
+theorem nat_to_fuel_add1_eq(n : Nat) : nat_to_fuel(n + 1) == Fuel.S(nat_to_fuel(n)) by {
+  have h1 : fuel_to_nat(nat_to_fuel(n + 1)) == n + 1 by { exact fuel_roundtrip(n + 1) }
+  have h2 : fuel_to_nat(Fuel.S(nat_to_fuel(n))) == fuel_to_nat(nat_to_fuel(n)) + 1 by { rfl }
+  have h3 : fuel_to_nat(nat_to_fuel(n)) == n by { exact fuel_roundtrip(n) }
+  have heq : fuel_to_nat(nat_to_fuel(n + 1)) == fuel_to_nat(Fuel.S(nat_to_fuel(n))) by {
+    rw [h1]
+    rw [h2]
+    rw [h3]
+    rfl
+  }
+  have finj : ∀ (f2 : Fuel), fuel_to_nat(nat_to_fuel(n + 1)) == fuel_to_nat(f2) → nat_to_fuel(n + 1) == f2 by {
+    exact fuel_to_nat_inj_aux(nat_to_fuel(n + 1))
+  }
+  exact finj(Fuel.S(nat_to_fuel(n)), heq)
+}
+
+theorem nat_to_fuel_add5_eq(n : Nat) : nat_to_fuel(n + 5) == Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(nat_to_fuel(n)))))) by {
+  have h1 : nat_to_fuel((n + 4) + 1) == Fuel.S(nat_to_fuel(n + 4)) by { exact nat_to_fuel_add1_eq(n + 4) }
+  have h2 : nat_to_fuel((n + 3) + 1) == Fuel.S(nat_to_fuel(n + 3)) by { exact nat_to_fuel_add1_eq(n + 3) }
+  have h3 : nat_to_fuel((n + 2) + 1) == Fuel.S(nat_to_fuel(n + 2)) by { exact nat_to_fuel_add1_eq(n + 2) }
+  have h4 : nat_to_fuel((n + 1) + 1) == Fuel.S(nat_to_fuel(n + 1)) by { exact nat_to_fuel_add1_eq(n + 1) }
+  have h5 : nat_to_fuel(n + 1) == Fuel.S(nat_to_fuel(n)) by { exact nat_to_fuel_add1_eq(n) }
+  have e1 : n + 5 == (n + 4) + 1 by omega
+  have e2 : n + 4 == (n + 3) + 1 by omega
+  have e3 : n + 3 == (n + 2) + 1 by omega
+  have e4 : n + 2 == (n + 1) + 1 by omega
+  rw [e1]
+  rw [h1]
+  rw [e2]
+  rw [h2]
+  rw [e3]
+  rw [h3]
+  rw [e4]
+  rw [h4]
+  rw [h5]
+  rfl
+}
+
+theorem nat_to_fuel_17_eq
+  : nat_to_fuel(17) == Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(nat_to_fuel(7)))))))))))
+by {
+  have e1 : 17 == 12 + 5 by omega
+  have e2 : 12 == 7 + 5 by omega
+  have h1 : nat_to_fuel(12 + 5) == Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(nat_to_fuel(12)))))) by { exact nat_to_fuel_add5_eq(12) }
+  have h2 : nat_to_fuel(7 + 5) == Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(nat_to_fuel(7)))))) by { exact nat_to_fuel_add5_eq(7) }
+  rw [e1]
+  rw [h1]
+  rw [e2]
+  rw [h2]
+  rfl
+}
+
+theorem reaches_of_fuel(n : Nat, oracles : Nat → Nat, ex : Expr, hx : Ptr → Cell, rv : Nat, h_fin : Ptr → Cell,
+                        k : Fuel, hk : nat_to_fuel(n) == k,
+                        hr : reaches_res(exec_fuel(k, Cfg.Mk(oracles, ex, hx)), rv, h_fin))
+  : reaches(n, oracles, ex, hx, rv, h_fin)
+by {
+  unfold [reaches, exec_n]
+  rw [hk]
+  exact hr
+}
+
+theorem witness_loop_reaches_from_1
+  : reaches(17, oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))
+by {
+  have h1ref : heap_eq(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact heap_eq_refl(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))
+  }
+  have h0eq : heap_eq(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact heap_set_of_eq_sing(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1), Cell.Init(Perm.Full, 0), h1ref)
+  }
+  have r10 : reaches_res(exec_fuel(nat_to_fuel(7), Cfg.Mk(oracle_one, witness_loop_prog(), heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact witness_loop_reaches_from_0(heap_set(singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), h0eq)
+  }
+  have r17 : reaches_res(exec_fuel(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(nat_to_fuel(7))))))))))), Cfg.Mk(oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)))), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact witness_loop_reaches_1_to_0(nat_to_fuel(7), r10)
+  }
+  exact reaches_of_fuel(17, oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(Fuel.S(nat_to_fuel(7))))))))))), nat_to_fuel_17_eq, r17)
+}
+
+theorem witness_loop_end_to_end
+  : reaches(17, oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) ∧ safe_n(17, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) ∧ witness_loop_post(0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)))
+by {
+  have hr : reaches(17, oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact witness_loop_reaches_from_1
+  }
+  have hw : wp(17, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), witness_loop_post) by {
+    exact witness_loop_wp(17, 1)
+  }
+  have hs : safe_n(17, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1))) by {
+    exact wp_adequacy_safe(17, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), witness_loop_post, hw)
+  }
+  have hle : 17 ≤ 17 by { omega }
+  have hp : witness_loop_post(0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0))) by {
+    exact wp_adequacy_post(17, 17, oracle_one, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 1)), 0, singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, 0)), witness_loop_post, witness_loop_post_ext, hle, hw, hr)
+  }
+  exact And.intro(And.intro(hr, hs), hp)
+}
+
+theorem witness_loop_not_stuck(n : Nat, c0 : Nat, oracles : Nat → Nat)
+  : exec_n(n, oracles, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0))) == ExecRes.Stuck → False
+by {
+  have hw : wp(n, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), witness_loop_post) by {
+    exact witness_loop_wp(n, c0)
+  }
+  have hs : safe_n(n, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0))) by {
+    exact wp_adequacy_safe(n, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), witness_loop_post, hw)
+  }
+  have hle : n ≤ n by { omega }
+  exact safe_n_not_stuck(n, n, oracles, witness_loop_prog(), singleton_heap(Ptr.Mk(1, 0), Cell.Init(Perm.Full, c0)), hle, hs)
 }
 
 ; --- Root soundness demand (`docs/spec/05-proofs-and-evidence.md` §5.5) ---
