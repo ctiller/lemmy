@@ -5264,9 +5264,11 @@ def cli_find_def_body_brace(bs : List[Nat], start : Nat) → Option[Nat] {
       if b ≠ 32 ∧ b ≠ 9 ∧ b ≠ 13 ∧ b ≠ 10 {
         ; Bail out if signature contains `requires`, `ensures`, or `meets`
         if pdepth == 0 ∧ bdepth == 0 {
-          if (b == 114 ∧ cli_bytes_match_kw(bs, p, [114, 101, 113, 117, 105, 114, 101, 115])) ∨
-             (b == 101 ∧ cli_bytes_match_kw(bs, p, [101, 110, 115, 117, 114, 101, 115])) ∨
-             (b == 109 ∧ cli_bytes_match_kw(bs, p, [109, 101, 101, 116, 115])) {
+          let prev_ok = (p == start) ∨ ¬cli_is_ident_byte(bs[p - 1])
+          if prev_ok ∧
+             ((b == 114 ∧ cli_bytes_match_kw(bs, p, [114, 101, 113, 117, 105, 114, 101, 115])) ∨
+              (b == 101 ∧ cli_bytes_match_kw(bs, p, [101, 110, 115, 117, 114, 101, 115])) ∨
+              (b == 109 ∧ cli_bytes_match_kw(bs, p, [109, 101, 101, 116, 115]))) {
             return none
           }
         }
@@ -5450,7 +5452,7 @@ type CliFileScanRes {
   saw_tq     : Bool
   extra_syms : List[String]
   ranges     : List[(Nat × Nat × Nat)]
-  sigs       : List[(Nat × String × Nat × Nat)]
+  sigs       : List[(Nat × String × Nat × Nat × String)]
   types      : List[(String × List[String])]
   enums      : List[(String × List[(String × Nat)])]
   hdr_str    : String
@@ -5958,41 +5960,183 @@ def cli_sig_tail_needs_full_hdr(bs : List[Nat], after_rp : Nat, bpos : Nat, is_s
     cli_range_has_kw(bs, after_rp, bpos, kw_where)
 }
 
-def cli_scan_ret_ty_tag(bs : List[Nat], after_rp : Nat, bpos : Nat) → Nat {
-  var p = cli_skip_ws_cmts_in_sig(bs, after_rp, bpos)
-  if p + 2 < bpos ∧ bs[p] == 226 ∧ bs[p + 1] == 134 ∧ bs[p + 2] == 146 {
-    p = p + 3
-  } else if p + 1 < bpos ∧ bs[p] == 45 ∧ bs[p + 1] == 62 {
-    p = p + 2
-  } else {
-    return 0
-  }
-  p = cli_skip_ws_cmts_in_sig(bs, p, bpos)
-  if p ≥ bpos { return 0 }
-  let e = cli_scan_ident_end(bs, p, bpos)
-  if e ≤ p { return 0 }
-  let nxt = cli_skip_ws_cmts_in_sig(bs, e, bpos)
-  if nxt < bpos ∧ (bs[nxt] == 91 ∨ bs[nxt] == 46 ∨ bs[nxt] == 195) { return 0 }
-  let nm = String.fromBytes(bs.slice(p, e))
-  if nm == "Nat" then 1
-  else if nm == "Int" then 2
-  else if nm == "String" then 3
-  else if nm == "Bytes" then 4
-  else if nm == "Bool" then 5
-  else 0
+def cli_is_non_ty_kw(nm : String) → Bool {
+  nm == "static" ∨ nm == "mut" ∨ nm == "requires" ∨ nm == "ensures" ∨
+    nm == "decreases" ∨ nm == "where" ∨ nm == "meets" ∨ nm == "ghost" ∨
+    nm == "lin" ∨ nm == "own" ∨ nm == "borrow" ∨ nm == "fun" ∨
+    nm == "let" ∨ nm == "var" ∨ nm == "if" ∨ nm == "match" ∨ nm == "return"
 }
 
-; Fast parser for `def`/`shell` signatures: extracts (is_shell + 2*ret_tag, name, nparams, mut_mask)
-; directly in Phase-1 workers so parent skips lexing/parsing ~215 KB of stubbed defs!
+; Compact whitespace-free type encoder for `def`/`shell` signatures:
+;   lvl 0: arrow `A → B` encoded as `A>B` (right-associative)
+;   lvl 1: product `A × B` encoded as `A*B` (left-associative)
+;   lvl 2: atom `()`, `(T)`, `(T1,T2)`, `Ident`, `Ident[T1,T2]`, or digit literal
+; Returns `none` on any unsupported/complex syntax so the caller falls back to `hdr_str`.
+def cli_scan_compact_ty_rec(
+  bs    : List[Nat],
+  start : Nat,
+  lim   : Nat,
+  lvl   : Nat,
+  fuel  : Nat
+) → Option[(String × Nat)]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  if lvl == 0 {
+    match cli_scan_compact_ty_rec(bs, start, lim, 1, f1) {
+      none ⇒ return none
+      some((ls, p1)) ⇒ {
+        let q = cli_skip_ws_cmts_in_sig(bs, p1, lim)
+        if q + 2 < lim ∧ bs[q] == 226 ∧ bs[q + 1] == 134 ∧ bs[q + 2] == 146 {
+          match cli_scan_compact_ty_rec(bs, q + 3, lim, 0, f1) {
+            none           ⇒ return none
+            some((rs, p2)) ⇒ return some((ls ++ ">" ++ rs, p2))
+          }
+        } else if q + 1 < lim ∧ bs[q] == 45 ∧ bs[q + 1] == 62 {
+          match cli_scan_compact_ty_rec(bs, q + 2, lim, 0, f1) {
+            none           ⇒ return none
+            some((rs, p2)) ⇒ return some((ls ++ ">" ++ rs, p2))
+          }
+        } else {
+          return some((ls, p1))
+        }
+      }
+    }
+  } else if lvl == 1 {
+    match cli_scan_compact_ty_rec(bs, start, lim, 2, f1) {
+      none ⇒ return none
+      some((s0, p0)) ⇒ {
+        var acc = s0
+        var p = p0
+        for _ in 0 .. 32 {
+          let q = cli_skip_ws_cmts_in_sig(bs, p, lim)
+          if q + 1 < lim ∧ bs[q] == 195 ∧ bs[q + 1] == 151 {
+            match cli_scan_compact_ty_rec(bs, q + 2, lim, 2, f1) {
+              none           ⇒ return none
+              some((rs, p2)) ⇒ {
+                acc = acc ++ "*" ++ rs
+                p = p2
+              }
+            }
+          } else if q < lim ∧ bs[q] == 42 {
+            match cli_scan_compact_ty_rec(bs, q + 1, lim, 2, f1) {
+              none           ⇒ return none
+              some((rs, p2)) ⇒ {
+                acc = acc ++ "*" ++ rs
+                p = p2
+              }
+            }
+          } else {
+            return some((acc, p))
+          }
+        }
+        return none
+      }
+    }
+  } else {
+    let p = cli_skip_ws_cmts_in_sig(bs, start, lim)
+    if p ≥ lim { return none }
+    let b = bs[p]
+    if b == 40 {
+      let p1 = cli_skip_ws_cmts_in_sig(bs, p + 1, lim)
+      if p1 < lim ∧ bs[p1] == 41 {
+        return some(("()", p1 + 1))
+      }
+      match cli_scan_compact_ty_rec(bs, p1, lim, 0, f1) {
+        none ⇒ return none
+        some((s0, q0)) ⇒ {
+          var q = cli_skip_ws_cmts_in_sig(bs, q0, lim)
+          if q < lim ∧ bs[q] == 41 {
+            return some(("(" ++ s0 ++ ")", q + 1))
+          } else if q < lim ∧ bs[q] == 44 {
+            var acc = "(" ++ s0
+            for _ in 0 .. 32 {
+              if q < lim ∧ bs[q] == 44 {
+                match cli_scan_compact_ty_rec(bs, q + 1, lim, 0, f1) {
+                  none           ⇒ return none
+                  some((si, qi)) ⇒ {
+                    acc = acc ++ "," ++ si
+                    q = cli_skip_ws_cmts_in_sig(bs, qi, lim)
+                  }
+                }
+              } else if q < lim ∧ bs[q] == 41 {
+                return some((acc ++ ")", q + 1))
+              } else {
+                return none
+              }
+            }
+            return none
+          } else {
+            return none
+          }
+        }
+      }
+    } else if (b ≥ 65 ∧ b ≤ 90) ∨ (b ≥ 97 ∧ b ≤ 122) ∨ b == 95 {
+      let e = cli_scan_ident_end(bs, p, lim)
+      if e ≤ p { return none }
+      let nm = String.fromBytes(bs.slice(p, e))
+      if cli_is_non_ty_kw(nm) { return none }
+      let q0 = cli_skip_ws_cmts_in_sig(bs, e, lim)
+      if q0 < lim ∧ bs[q0] == 91 {
+        match cli_scan_compact_ty_rec(bs, q0 + 1, lim, 0, f1) {
+          none ⇒ return none
+          some((a0, r0)) ⇒ {
+            var acc = nm ++ "[" ++ a0
+            var r = cli_skip_ws_cmts_in_sig(bs, r0, lim)
+            for _ in 0 .. 16 {
+              if r < lim ∧ bs[r] == 44 {
+                match cli_scan_compact_ty_rec(bs, r + 1, lim, 0, f1) {
+                  none           ⇒ return none
+                  some((ai, ri)) ⇒ {
+                    acc = acc ++ "," ++ ai
+                    r = cli_skip_ws_cmts_in_sig(bs, ri, lim)
+                  }
+                }
+              } else if r < lim ∧ bs[r] == 93 {
+                return some((acc ++ "]", r + 1))
+              } else {
+                return none
+              }
+            }
+            return none
+          }
+        }
+      } else {
+        return some((nm, e))
+      }
+    } else if b ≥ 48 ∧ b ≤ 57 {
+      var e = p
+      for _ in p .. lim {
+        if e ≥ lim ∨ bs[e] < 48 ∨ bs[e] > 57 {
+          return some((String.fromBytes(bs.slice(p, e)), e))
+        }
+        e = e + 1
+      }
+      return some((String.fromBytes(bs.slice(p, e)), e))
+    } else {
+      return none
+    }
+  }
+}
+
+def cli_scan_compact_ty(bs : List[Nat], start : Nat, lim : Nat) → Option[(String × Nat)] {
+  cli_scan_compact_ty_rec(bs, start, lim, 0, 64)
+}
+
+; Fast parser for `def`/`shell` signatures: extracts (is_shell, name, nparams, mut_mask, tys_enc)
+; where `tys_enc` is `<ret_ty>` or `<ret_ty>;<p0>;<p1>;...`, preserving exact cross-file
+; parameter and return types directly in Phase-1 workers!
 ; Returns `none` for generic/static/complex signatures (seamlessly falling back to hdr_str).
 def cli_parse_def_sig_fast(
   bs       : List[Nat],
   pos      : Nat,
   bpos     : Nat,
   is_shell : Bool
-) → Option[(Nat × String × Nat × Nat)] {
-  let kw_static : List[Nat] = [115, 116, 97, 116, 105, 99]
-  let kw_mut    : List[Nat] = [109, 117, 116]
+) → Option[(Nat × String × Nat × Nat × String)] {
+  let kw_static    : List[Nat] = [115, 116, 97, 116, 105, 99]
+  let kw_mut       : List[Nat] = [109, 117, 116]
+  let kw_decreases : List[Nat] = [100, 101, 99, 114, 101, 97, 115, 101, 115]
   let p0 = cli_skip_ws_cmts_in_sig(bs, pos + (if is_shell then 5 else 3), bpos)
   if p0 ≥ bpos { return none }
   let name_start = p0
@@ -6006,71 +6150,79 @@ def cli_parse_def_sig_fast(
   let lp = cli_skip_ws_cmts_in_sig(bs, name_end, bpos)
   if lp ≥ bpos ∨ bs[lp] ≠ 40 { return none }
 
-  ; Scan top-level comma-separated parameters inside (...)
-  var q = lp + 1
-  var pdepth : Nat = 1
-  var bdepth : Nat = 0
+  ; Scan top-level comma-separated `(mut)? name : ty` parameters inside (...)
+  var q = cli_skip_ws_cmts_in_sig(bs, lp + 1, bpos)
   var p_idx : Nat = 0
   var mut_mask : Nat = 0
-  var any_param = false
-  var at_start = true
-  for _ in (lp + 1) .. bpos {
-    if q ≥ bpos { return none }
-    if at_start {
-      q = cli_skip_ws_cmts_in_sig(bs, q, bpos)
-      if q ≥ bpos { return none }
-      if bs[q] == 41 {
-        if cli_sig_tail_needs_full_hdr(bs, q + 1, bpos, is_shell) { return none }
-        let nparams = if any_param then p_idx + 1 else 0
-        let rtag = cli_scan_ret_ty_tag(bs, q + 1, bpos)
-        let flg = (if is_shell then 1 else 0) + rtag * 2
-        return some((flg, fname, nparams, mut_mask))
-      }
-      any_param = true
-      if cli_bytes_match_kw(bs, q, kw_static) { return none }
-      if cli_bytes_match_kw(bs, q, kw_mut) {
-        if p_idx ≥ 50 { return none }
-        mut_mask = mut_mask + ir_pow2(p_idx)
-        q = q + 3
-      }
-      at_start = false
-    } else {
-      let b = bs[q]
-      if b == 59 {
-        let nl = lex_scan_not_nl(bs, q + 1)
-        q = if nl < bpos then nl + 1 else bpos
-      } else if b == 34 {
-        let nl = lex_scan_not_nl(bs, q + 1)
-        q = cli_skip_single_str_line(bs, q + 1, if nl < bpos then nl else bpos)
-      } else if b == 40 {
-        pdepth = pdepth + 1
-        q = q + 1
-      } else if b == 41 {
-        pdepth = pdepth - 1
-        if pdepth == 0 {
-          if cli_sig_tail_needs_full_hdr(bs, q + 1, bpos, is_shell) { return none }
-          let nparams = if any_param then p_idx + 1 else 0
-          let rtag = cli_scan_ret_ty_tag(bs, q + 1, bpos)
-          let flg = (if is_shell then 1 else 0) + rtag * 2
-          return some((flg, fname, nparams, mut_mask))
+  var ptys_enc : List[String] = []
+  var rp_pos : Nat = bpos
+  if q < bpos ∧ bs[q] == 41 {
+    rp_pos = q
+  } else {
+    var done_params = false
+    for _ in (lp + 1) .. bpos {
+      if ¬done_params {
+        q = cli_skip_ws_cmts_in_sig(bs, q, bpos)
+        if q ≥ bpos { return none }
+        if bs[q] == 41 {
+          rp_pos = q
+          done_params = true
+        } else {
+          if cli_bytes_match_kw(bs, q, kw_static) { return none }
+          if cli_bytes_match_kw(bs, q, kw_mut) {
+            if p_idx ≥ 50 { return none }
+            mut_mask = mut_mask + ir_pow2(p_idx)
+            q = cli_skip_ws_cmts_in_sig(bs, q + 3, bpos)
+          }
+          if q ≥ bpos { return none }
+          let pe = cli_scan_ident_end(bs, q, bpos)
+          if pe ≤ q { return none }
+          let col = cli_skip_ws_cmts_in_sig(bs, pe, bpos)
+          if col ≥ bpos ∨ bs[col] ≠ 58 { return none }
+          match cli_scan_compact_ty(bs, col + 1, bpos) {
+            none ⇒ return none
+            some((ty_s, after_ty)) ⇒ {
+              ptys_enc = ptys_enc ++ [ty_s]
+              p_idx = p_idx + 1
+              let sep = cli_skip_ws_cmts_in_sig(bs, after_ty, bpos)
+              if sep < bpos ∧ bs[sep] == 44 {
+                q = sep + 1
+              } else if sep < bpos ∧ bs[sep] == 41 {
+                rp_pos = sep
+                done_params = true
+              } else {
+                return none
+              }
+            }
+          }
         }
-        q = q + 1
-      } else if b == 91 {
-        bdepth = bdepth + 1
-        q = q + 1
-      } else if b == 93 {
-        if bdepth > 0 { bdepth = bdepth - 1 }
-        q = q + 1
-      } else if pdepth == 1 ∧ bdepth == 0 ∧ b == 44 {
-        p_idx = p_idx + 1
-        at_start = true
-        q = q + 1
-      } else {
-        q = q + 1
       }
     }
+    if ¬done_params { return none }
   }
-  none
+
+  if cli_sig_tail_needs_full_hdr(bs, rp_pos + 1, bpos, is_shell) { return none }
+  var r0 = cli_skip_ws_cmts_in_sig(bs, rp_pos + 1, bpos)
+  if r0 + 2 < bpos ∧ bs[r0] == 226 ∧ bs[r0 + 1] == 134 ∧ bs[r0 + 2] == 146 {
+    r0 = r0 + 3
+  } else if r0 + 1 < bpos ∧ bs[r0] == 45 ∧ bs[r0 + 1] == 62 {
+    r0 = r0 + 2
+  } else {
+    return none
+  }
+  match cli_scan_compact_ty(bs, r0, bpos) {
+    none ⇒ return none
+    some((rty_s, after_ret)) ⇒ {
+      let rem = cli_skip_ws_cmts_in_sig(bs, after_ret, bpos)
+      if rem < bpos ∧ ¬cli_bytes_match_kw(bs, rem, kw_decreases) { return none }
+      var tys_enc = rty_s
+      for ps in ptys_enc {
+        tys_enc = tys_enc ++ ";" ++ ps
+      }
+      let flg : Nat = if is_shell then 1 else 0
+      some((flg, fname, ptys_enc.length, mut_mask, tys_enc))
+    }
+  }
 }
 
 def cli_find_decl_cut(bs : List[Nat], start : Nat, lim : Nat) → Option[Nat] {
@@ -6157,16 +6309,18 @@ def cli_find_fn_body_brace(bs : List[Nat], start : Nat, hi : Nat) → Option[Nat
     } else {
       if b ≠ 32 ∧ b ≠ 9 ∧ b ≠ 13 ∧ b ≠ 10 {
         if pdepth == 0 ∧ bdepth == 0 {
-          if b == 102 ∧ cli_bytes_match_kw(bs, p, kw_fills) {
+          let prev_ok = (p == start) ∨ ¬cli_is_ident_byte(bs[p - 1])
+          if prev_ok ∧ b == 102 ∧ cli_bytes_match_kw(bs, p, kw_fills) {
             return none
           }
-          if b == 109 ∧ cli_bytes_match_kw(bs, p, kw_mask) {
+          if prev_ok ∧ b == 109 ∧ cli_bytes_match_kw(bs, p, kw_mask) {
             last_was_mask = true
             last_nw = 107
             p = p + 4
-          } else if (b == 114 ∧ cli_bytes_match_kw(bs, p, kw_requires)) ∨
-                    (b == 101 ∧ cli_bytes_match_kw(bs, p, kw_ensures)) ∨
-                    (b == 100 ∧ cli_bytes_match_kw(bs, p, kw_dec)) {
+          } else if prev_ok ∧
+                    ((b == 114 ∧ cli_bytes_match_kw(bs, p, kw_requires)) ∨
+                     (b == 101 ∧ cli_bytes_match_kw(bs, p, kw_ensures)) ∨
+                     (b == 100 ∧ cli_bytes_match_kw(bs, p, kw_dec))) {
             in_clause = true
             last_was_mask = false
             last_nw = b
@@ -6333,7 +6487,8 @@ def cli_find_proof_end(bs : List[Nat], start : Nat, hi : Nat, is_thm : Bool) →
         let eol = lex_scan_not_nl(bs, p)
         return some(if eol < hi then eol + 1 else hi)
       }
-    } else if (¬saw_brace) ∧ pdepth == 0 ∧ bdepth == 0 ∧ brdepth == 0 ∧ b == 98 ∧ cli_bytes_match_kw(bs, p, kw_by) {
+    } else if (¬saw_brace) ∧ pdepth == 0 ∧ bdepth == 0 ∧ brdepth == 0 ∧ b == 98 ∧
+              ((p == start) ∨ ¬cli_is_ident_byte(bs[p - 1])) ∧ cli_bytes_match_kw(bs, p, kw_by) {
       let q = cli_skip_ws_cmts_in_sig(bs, p + 2, lim)
       if q < lim ∧ bs[q] == 123 {
         saw_by = true
@@ -6420,7 +6575,7 @@ def cli_demand_fn_has_static_params(bs : List[Nat], pos : Nat, dend : Nat) → B
       p = if nl < lim then nl else lim
     } else if b == 91 {
       return true
-    } else if b == 115 ∧ cli_bytes_match_kw(bs, p, kw_static) {
+    } else if b == 115 ∧ ((p == pos) ∨ ¬cli_is_ident_byte(bs[p - 1])) ∧ cli_bytes_match_kw(bs, p, kw_static) {
       return true
     } else if b == 40 {
       return false
@@ -6497,7 +6652,7 @@ def cli_scan_file_range_compact(
   let fn_stub_tail : List[Nat] = [32, 123, 32, 101, 110, 116, 114, 121, 58, 32, 116, 114, 97, 112, 32, 125, 10]
   var hdr_s_chunks : List[String] = []
   var ranges : List[(Nat × Nat × Nat)] = []
-  var sigs : List[(Nat × String × Nat × Nat)] = []
+  var sigs : List[(Nat × String × Nat × Nat × String)] = []
   var types : List[(String × List[String])] = []
   var enums : List[(String × List[(String × Nat)])] = []
   var total_item_bytes : Nat = 0
@@ -6842,7 +6997,7 @@ def cli_serialize_file_scan(sr : CliFileScanRes) → String {
   var scnt : Nat = 0
   for sg in sr.sigs {
     scur = scur ++ ast_nat_to_string(sg.1) ++ " " ++ sg.2 ++ " " ++
-           ast_nat_to_string(sg.3) ++ " " ++ ast_nat_to_string(sg.4) ++ "\n"
+           ast_nat_to_string(sg.3) ++ " " ++ ast_nat_to_string(sg.4) ++ " " ++ sg.5 ++ "\n"
     scnt = scnt + 1
     if scnt ≥ 64 {
       parts = parts ++ [scur]
@@ -6911,14 +7066,15 @@ def cli_parse_file_scan_h(host : CliHostOps, raw : String) → Option[CliFileSca
     ranges = ranges ++ [(a, b, w)]
     pos = if qw < n ∧ bs[qw] == 10 then qw + 1 else qw
   }
-  var sigs : List[(Nat × String × Nat × Nat)] = []
+  var sigs : List[(Nat × String × Nat × Nat × String)] = []
   for _ in 0 .. nsg {
     let (ish, q1) = cli_rd_nat_ws(bs, pos)
     let (nm, q2) = cli_rd_word_ws_str(host, raw, bs, q1)
     let (np, q3) = cli_rd_nat_ws(bs, q2)
     let (mm, q4) = cli_rd_nat_ws(bs, q3)
-    sigs = sigs ++ [(ish, nm, np, mm)]
-    pos = if q4 < n ∧ bs[q4] == 10 then q4 + 1 else q4
+    let (tys, q5) = cli_rd_word_ws_str(host, raw, bs, q4)
+    sigs = sigs ++ [(ish, nm, np, mm, tys)]
+    pos = if q5 < n ∧ bs[q5] == 10 then q5 + 1 else q5
   }
   var types : List[(String × List[String])] = []
   for _ in 0 .. nty {
@@ -6985,14 +7141,15 @@ def cli_parse_file_scan(raw : String) → Option[CliFileScanRes] {
     ranges = ranges ++ [(a, b, w)]
     pos = if qw < n ∧ bs[qw] == 10 then qw + 1 else qw
   }
-  var sigs : List[(Nat × String × Nat × Nat)] = []
+  var sigs : List[(Nat × String × Nat × Nat × String)] = []
   for _ in 0 .. nsg {
     let (ish, q1) = cli_rd_nat_ws(bs, pos)
     let (nm, q2) = cli_rd_word_ws(bs, q1)
     let (np, q3) = cli_rd_nat_ws(bs, q2)
     let (mm, q4) = cli_rd_nat_ws(bs, q3)
-    sigs = sigs ++ [(ish, nm, np, mm)]
-    pos = if q4 < n ∧ bs[q4] == 10 then q4 + 1 else q4
+    let (tys, q5) = cli_rd_word_ws(bs, q4)
+    sigs = sigs ++ [(ish, nm, np, mm, tys)]
+    pos = if q5 < n ∧ bs[q5] == 10 then q5 + 1 else q5
   }
   var types : List[(String × List[String])] = []
   for _ in 0 .. nty {
@@ -7104,8 +7261,174 @@ def cli_build_stub_decls_from_te(
   out
 }
 
+def cli_decode_ty_rec(
+  enc   : String,
+  start : Nat,
+  lim   : Nat,
+  lvl   : Nat,
+  sp0   : Span,
+  fuel  : Nat
+) → Option[(AstTerm × Nat)]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  if lvl == 0 {
+    match cli_decode_ty_rec(enc, start, lim, 1, sp0, f1) {
+      none ⇒ return none
+      some((lt, p1)) ⇒ {
+        if p1 < lim ∧ String.byteAt(enc, p1) == 62 {
+          match cli_decode_ty_rec(enc, p1 + 1, lim, 0, sp0, f1) {
+            none           ⇒ return none
+            some((rt, p2)) ⇒ return some((AstTerm.Binary("→", lt, rt, sp0), p2))
+          }
+        } else {
+          return some((lt, p1))
+        }
+      }
+    }
+  } else if lvl == 1 {
+    match cli_decode_ty_rec(enc, start, lim, 2, sp0, f1) {
+      none ⇒ return none
+      some((t0, p0)) ⇒ {
+        var acc = t0
+        var p = p0
+        for _ in 0 .. 32 {
+          if p < lim ∧ String.byteAt(enc, p) == 42 {
+            match cli_decode_ty_rec(enc, p + 1, lim, 2, sp0, f1) {
+              none           ⇒ return none
+              some((rt, p2)) ⇒ {
+                acc = AstTerm.Binary("×", acc, rt, sp0)
+                p = p2
+              }
+            }
+          } else {
+            return some((acc, p))
+          }
+        }
+        return none
+      }
+    }
+  } else {
+    if start ≥ lim { return none }
+    let b = String.byteAt(enc, start)
+    if b == 40 {
+      if start + 1 < lim ∧ String.byteAt(enc, start + 1) == 41 {
+        return some((AstTerm.Tuple([], sp0), start + 2))
+      }
+      match cli_decode_ty_rec(enc, start + 1, lim, 0, sp0, f1) {
+        none ⇒ return none
+        some((t0, q0)) ⇒ {
+          if q0 < lim ∧ String.byteAt(enc, q0) == 41 {
+            return some((t0, q0 + 1))
+          } else if q0 < lim ∧ String.byteAt(enc, q0) == 44 {
+            var elems : List[AstTerm] = [t0]
+            var q = q0
+            for _ in 0 .. 32 {
+              if q < lim ∧ String.byteAt(enc, q) == 44 {
+                match cli_decode_ty_rec(enc, q + 1, lim, 0, sp0, f1) {
+                  none           ⇒ return none
+                  some((ti, qi)) ⇒ {
+                    elems = elems ++ [ti]
+                    q = qi
+                  }
+                }
+              } else if q < lim ∧ String.byteAt(enc, q) == 41 {
+                return some((AstTerm.Tuple(elems, sp0), q + 1))
+              } else {
+                return none
+              }
+            }
+            return none
+          } else {
+            return none
+          }
+        }
+      }
+    } else if b ≥ 48 ∧ b ≤ 57 {
+      var e = start
+      for _ in start .. lim {
+        if e ≥ lim ∨ String.byteAt(enc, e) < 48 ∨ String.byteAt(enc, e) > 57 {
+          return some((AstTerm.IntLit(String.slice(enc, start, e), sp0), e))
+        }
+        e = e + 1
+      }
+      return some((AstTerm.IntLit(String.slice(enc, start, e), sp0), e))
+    } else if (b ≥ 65 ∧ b ≤ 90) ∨ (b ≥ 97 ∧ b ≤ 122) ∨ b == 95 {
+      var e = start
+      var scan_done = false
+      for _ in start .. lim {
+        if ¬scan_done {
+          if e < lim ∧ cli_is_ident_byte(String.byteAt(enc, e)) {
+            e = e + 1
+          } else {
+            scan_done = true
+          }
+        }
+      }
+      let nm = String.slice(enc, start, e)
+      let base = AstTerm.Ident(nm, sp0)
+      if e < lim ∧ String.byteAt(enc, e) == 91 {
+        match cli_decode_ty_rec(enc, e + 1, lim, 0, sp0, f1) {
+          none ⇒ return none
+          some((a0, r0)) ⇒ {
+            var args : List[AstTerm] = [a0]
+            var r = r0
+            for _ in 0 .. 16 {
+              if r < lim ∧ String.byteAt(enc, r) == 44 {
+                match cli_decode_ty_rec(enc, r + 1, lim, 0, sp0, f1) {
+                  none           ⇒ return none
+                  some((ai, ri)) ⇒ {
+                    args = args ++ [ai]
+                    r = ri
+                  }
+                }
+              } else if r < lim ∧ String.byteAt(enc, r) == 93 {
+                return some((AstTerm.Index(base, args, sp0), r + 1))
+              } else {
+                return none
+              }
+            }
+            return none
+          }
+        }
+      } else {
+        return some((base, e))
+      }
+    } else {
+      return none
+    }
+  }
+}
+
+def cli_decode_ty_seg(
+  enc      : String,
+  lo       : Nat,
+  hi       : Nat,
+  unit_ty  : AstTerm,
+  nat_ty   : AstTerm,
+  int_ty   : AstTerm,
+  str_ty   : AstTerm,
+  bytes_ty : AstTerm,
+  bool_ty  : AstTerm,
+  sp0      : Span
+) → AstTerm {
+  if hi ≤ lo { return unit_ty }
+  let s = String.slice(enc, lo, hi)
+  if s == "Nat" then nat_ty
+  else if s == "Int" then int_ty
+  else if s == "String" then str_ty
+  else if s == "Bytes" then bytes_ty
+  else if s == "Bool" then bool_ty
+  else if s == "Unit" then unit_ty
+  else match cli_decode_ty_rec(enc, lo, hi, 0, sp0, 64) {
+    some((ty, ep)) ⇒ if ep == hi then ty else unit_ty
+    none           ⇒ unit_ty
+  }
+}
+
 def cli_build_stub_decls_from_sigs(
-  sigs : List[(Nat × String × Nat × Nat)]
+  sigs : List[(Nat × String × Nat × Nat × String)]
 ) → List[AstDecl] {
   let sp0 = span_zero("<headers>")
   let unit_ty = AstTerm.Ident("Unit", sp0)
@@ -7116,33 +7439,34 @@ def cli_build_stub_decls_from_sigs(
   let bool_ty = AstTerm.Ident("Bool", sp0)
   let emp_st = ast_empty_statics()
   let stub_body : List[AstStmt] = [AstStmt.ExprStmt(AstTerm.Tuple([], sp0), sp0)]
-  var p_plain : List[AstParam] = []
-  var p_mut : List[AstParam] = []
+  var pnames : List[String] = []
   for i in 0 .. 50 {
-    let pn = "p" ++ ast_nat_to_string(i)
-    p_plain = p_plain ++ [AstParam { mode := AstParamMode.Plain, name := pn, ty := unit_ty, bundle_opt := none, span := sp0 }]
-    p_mut = p_mut ++ [AstParam { mode := AstParamMode.Mut, name := pn, ty := unit_ty, bundle_opt := none, span := sp0 }]
+    pnames = pnames ++ ["p" ++ ast_nat_to_string(i)]
   }
   var out : List[AstDecl] = []
   for sg in sigs {
+    let enc = sg.5
+    let elen = enc.length
+    var seg_tys : List[AstTerm] = []
+    var seg_start : Nat = 0
+    for j in 0 .. (elen + 1) {
+      if j == elen ∨ String.byteAt(enc, j) == 59 {
+        seg_tys = seg_tys ++ [cli_decode_ty_seg(enc, seg_start, j, unit_ty, nat_ty, int_ty, str_ty, bytes_ty, bool_ty, sp0)]
+        seg_start = j + 1
+      }
+    }
+    let rty = if seg_tys.length > 0 then seg_tys[0] else unit_ty
     var ps : List[AstParam] = []
     var mm = sg.4
     for i in 0 .. sg.3 {
       let is_m = (mm mod 2) == 1
       mm = mm / 2
-      let pr = if i < 50 then (if is_m then p_mut[i] else p_plain[i])
-               else AstParam { mode := if is_m then AstParamMode.Mut else AstParamMode.Plain, name := "p" ++ ast_nat_to_string(i), ty := unit_ty, bundle_opt := none, span := sp0 }
-      ps = ps ++ [pr]
+      let pty = if i + 1 < seg_tys.length then seg_tys[i + 1] else unit_ty
+      let pn = if i < 50 then pnames[i] else "p" ++ ast_nat_to_string(i)
+      let md = if is_m then AstParamMode.Mut else AstParamMode.Plain
+      ps = ps ++ [AstParam { mode := md, name := pn, ty := pty, bundle_opt := none, span := sp0 }]
     }
     let is_sh = (sg.1 mod 2) == 1
-    let rtag = sg.1 / 2
-    let rty =
-      if rtag == 1 then nat_ty
-      else if rtag == 2 then int_ty
-      else if rtag == 3 then str_ty
-      else if rtag == 4 then bytes_ty
-      else if rtag == 5 then bool_ty
-      else unit_ty
     if is_sh {
       out = out ++ [AstDecl.ShellDecl(false, sg.2, emp_st, ps, rty, none, none, none, none, stub_body, sp0)]
     } else {
@@ -7652,7 +7976,7 @@ def cli_try_parallel_project_compile(
   var extra_syms : List[String] = []
   var seen_esyms = Set.empty[String]
   var hdr_s_chunks : List[String] = []
-  var all_sigs : List[(Nat × String × Nat × Nat)] = []
+  var all_sigs : List[(Nat × String × Nat × Nat × String)] = []
   var all_types : List[(String × List[String])] = []
   var all_enums : List[(String × List[(String × Nat)])] = []
   var file_ranges : List[List[(Nat × Nat × Nat)]] = []

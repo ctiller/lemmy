@@ -2308,6 +2308,621 @@ shell @main(args : List[String]) → Int / { Alloc } {
 }
 EOF
 
+# Surface 1 soundness & memory-safety regressions:
+# F1: Stale mst.hyps invalidation across var, for, mut args, if-branch, let-shadow, match-arm
+expect_reject_code "stale hyp after var reassignment proves 0 == 1" "E_PROVE_AUTO" "neg_s1_01_stale_hyp_var_false.lemmy" <<'EOF'
+def prove_false_in_def() → Nat {
+  var x : Nat = 0
+  if x == 0 {
+    x = 1
+    if x == 1 {
+      assert 0 == 1
+    }
+  }
+  x
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(prove_false_in_def())
+}
+EOF
+
+expect_reject_code "stale hyp after var reassignment allows bridge OOB read" "E_PROVE_AUTO" "neg_s1_02_stale_hyp_bridge_oob_read.lemmy" <<'EOF'
+fn @read_at(%p : ptr, %n : iptr, %idx : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%r : %p ↦ [i8] %bs)
+  → ret(%out : i64) / {}
+  requires u(%idx) < %bs.length
+{
+entry:
+  %q = ptradd %p, %idx
+  %b = load i8, %q, align 1 using %r by Readable.from_bytes
+  %w = zext i8 %b to i64
+  ret(%w)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  var x : Nat = 0
+  if x == 0 {
+    x = 1
+    if x == 1 {
+      let v = String.withRawBytes("abcd", @read_at, 100000000)
+      Int.ofNat(v)
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+EOF
+
+expect_reject_code "stale hyp after var reassignment allows bridge OOB write" "E_PROVE_AUTO" "neg_s1_03_stale_hyp_bridge_oob_write.lemmy" <<'EOF'
+fn @write_at(%dst : ptr, %cap : iptr, %idx : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin (%r : %dst ↦ [i8] %bs)
+  → ret(%out : iptr) lin (%r2 : ∃ (bs2 : List[BitVec[8]]), %dst ↦ [i8] bs2) / {}
+  requires u(%idx) < %bs.length
+  ensures u(%out) ≤ u(%cap)
+{
+entry:
+  %q = ptradd %dst, %idx
+  store i8 65, %q, align 1 using %r as %r1
+  pack (slice_write(%bs, u(%q) - u(%dst), encode_zero(i8, 65)), %r1) as %r2 : ∃ (bs2 : List[BitVec[8]]), %dst ↦ [i8] bs2
+  ret(0) lin (%r2)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  var x : Nat = 0
+  if x == 0 {
+    x = 1
+    if x == 1 {
+      let s = String.buildRaw(16, @write_at, 100000000)
+      Int.ofNat(s.length)
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+EOF
+
+expect_reject_code "stale hyp after var reassignment allows udiv by zero" "E_PROVE_AUTO" "neg_s1_04_stale_hyp_var_div0.lemmy" <<'EOF'
+fn @div_safe(%a : i64, %b : i64) → ret(%q : i64) / {}
+  requires u(%b) > 0
+{
+entry:
+  %q = udiv i64 %a, %b
+  ret(%q)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  var x : Nat = 0
+  if x == 0 {
+    x = 1
+    if x == 1 {
+      let q = @div_safe(100, 0)
+      Int.ofNat(q)
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+EOF
+
+expect_reject_code "stale hyp after for-loop mutation proves 0 == 1" "E_PROVE_AUTO" "neg_s1_05_stale_hyp_for_loop.lemmy" <<'EOF'
+def stale_for() → Nat {
+  var x : Nat = 0
+  if x == 0 {
+    for i in 0 .. 2 {
+      x = i + 1
+    }
+    if x == 2 {
+      assert 0 == 1
+    }
+  }
+  x
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(stale_for())
+}
+EOF
+
+expect_reject_code "stale hyp after mut-param call proves 0 == 1" "E_PROVE_AUTO" "neg_s1_06_stale_hyp_mut_call.lemmy" <<'EOF'
+def mutate_to_one(mut x : Nat) → Unit {
+  x = 1
+  ()
+}
+def stale_mut_call() → Nat {
+  var x : Nat = 0
+  if x == 0 {
+    mutate_to_one(mut x)
+    if x == 1 {
+      assert 0 == 1
+    }
+  }
+  x
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(stale_mut_call())
+}
+EOF
+
+expect_reject_code "stale hyp after conditional branch mutation" "E_PROVE_AUTO" "neg_s1_07_stale_hyp_if_branch_mut.lemmy" <<'EOF'
+def f(flag : Bool) → Nat {
+  var x : Nat = 0
+  if x == 0 {
+    if flag { x = 1 }
+    assert x == 0
+  }
+  x
+}
+EOF
+
+expect_reject_code "stale hyp after let-shadowing" "E_PROVE_AUTO" "neg_s1_08_stale_hyp_let_shadow.lemmy" <<'EOF'
+def f(x : Nat) → Nat {
+  if x == 0 {
+    let x : Nat = 5
+    assert x == 0
+  }
+  0
+}
+EOF
+
+expect_reject_code "stale hyp after match-arm mutation" "E_PROVE_AUTO" "neg_s1_09_stale_hyp_match_arm_mut.lemmy" <<'EOF'
+enum E { A, B }
+def f(e : E) → Nat {
+  var x : Nat = 0
+  if x == 0 {
+    match e {
+      E.A ⇒ { x = 2 }
+      E.B ⇒ { }
+    }
+    assert x == 0
+  }
+  x
+}
+EOF
+
+# F2/F3: def/shell/fn requires enforcement and argument substitution
+expect_reject_code "def requires unchecked at call site" "E_PROVE_AUTO" "neg_s1_10_def_req_unchecked.lemmy" <<'EOF'
+def trust_req(x : Nat) → Nat
+  requires x == 999
+{
+  assert x == 999
+  x
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(trust_req(0))
+}
+EOF
+
+expect_reject_code "def requires unchecked allows bridge OOB read" "E_PROVE_AUTO" "neg_s1_11_def_req_bridge_oob.lemmy" <<'EOF'
+fn @read_at(%p : ptr, %n : iptr, %idx : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%r : %p ↦ [i8] %bs)
+  → ret(%out : i64) / {}
+  requires u(%idx) < %bs.length
+{
+entry:
+  %q = ptradd %p, %idx
+  %b = load i8, %q, align 1 using %r by Readable.from_bytes
+  %w = zext i8 %b to i64
+  ret(%w)
+}
+def oob_via_def_req(idx : Nat) → Nat
+  requires u(idx) < 4
+{
+  let s = "abcd"
+  if s.length == 4 {
+    String.withRawBytes(s, @read_at, idx)
+  } else {
+    0
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(oob_via_def_req(100000000))
+}
+EOF
+
+expect_reject_code "def with false requires cannot be called" "E_PROVE_AUTO" "neg_s1_12_def_req_false.lemmy" <<'EOF'
+def magic_zero_eq_one() → Nat
+  requires 0 == 1
+{
+  assert 2 + 2 == 5
+  0
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(magic_zero_eq_one())
+}
+EOF
+
+expect_reject_code "def requires unmet after argument substitution" "E_PROVE_AUTO" "neg_s1_13_def_req_unmet_subst.lemmy" <<'EOF'
+def need_big(k : Nat) → Nat requires k > 10 { k }
+def caller(x : Nat) → Nat requires x > 0 { need_big(x) }
+EOF
+
+expect_reject_code "shell requires must substitute call arguments" "E_PROVE_AUTO" "neg_s1_14_shell_req_unsubst.lemmy" <<'EOF'
+shell @need_pos(x : Nat) → Nat / { Alloc }
+  requires x > 0
+{
+  x
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let x : Nat = 5
+  if x > 0 {
+    let r = @need_pos(0)
+    Int.ofNat(r)
+  } else {
+    0
+  }
+}
+EOF
+
+expect_reject_code "shell requires unsubst cannot bypass bridge OOB check" "E_PROVE_AUTO" "neg_s1_15_shell_req_unsubst_bridge.lemmy" <<'EOF'
+fn @read_at(%p : ptr, %n : iptr, %idx : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%r : %p ↦ [i8] %bs)
+  → ret(%out : i64) / {}
+  requires u(%idx) < %bs.length
+{
+entry:
+  %q = ptradd %p, %idx
+  %b = load i8, %q, align 1 using %r by Readable.from_bytes
+  %w = zext i8 %b to i64
+  ret(%w)
+}
+shell @read_trusted(s : String, i : Nat) → Nat / { Alloc }
+  requires i == 0 ∧ s.length == 4
+{
+  String.withRawBytes(s, @read_at, i)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let i : Nat = 0
+  let s = "abcd"
+  if i == 0 ∧ s.length == 4 {
+    let v = @read_trusted(s, 100000000)
+    Int.ofNat(v)
+  } else {
+    0
+  }
+}
+EOF
+
+# F4: Safe-Lemmy coarse & parametric type safety (p01..p15, p35, s2_25)
+expect_reject_code "List.foldl swapped arguments" "E_TYPE_MISMATCH" "neg_s1_16_p01_foldl_swapped.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let xs : List[Nat] = [1, 2, 3]
+  let s = xs.foldl(0, fun (acc : Nat, x : Nat) ⇒ acc + x)
+  Int.ofNat(s)
+}
+EOF
+
+expect_reject_code "List.map receiver call with non-function" "E_TYPE_MISMATCH" "neg_s1_17_p02_map_nonfn.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let xs : List[Nat] = [1, 2, 3]
+  let ys = xs.map(0)
+  Int.ofNat(ys.length)
+}
+EOF
+
+expect_reject_code "List.map static call with non-function" "E_TYPE_MISMATCH" "neg_s1_18_p03_list_map_nonfn.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let xs : List[Nat] = [1, 2, 3]
+  let ys = List.map(xs, 0)
+  Int.ofNat(ys.length)
+}
+EOF
+
+expect_reject_code "List.append with non-list second argument" "E_TYPE_MISMATCH" "neg_s1_19_p03b_list_append_nonlist.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let xs : List[Nat] = [1, 2]
+  let ys = List.append(xs, 42)
+  Int.ofNat(ys.length)
+}
+EOF
+
+expect_reject_code "String.contains with non-string second argument" "E_TYPE_MISMATCH" "neg_s1_20_p03c_str_contains_nonstring.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  if String.contains("hello", 42) then 1 else 0
+}
+EOF
+
+expect_reject_code "calling non-function local variable" "E_TYPE_MISMATCH" "neg_s1_21_p04_call_nonfn_local.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let f : Nat = 42
+  let r = f(1)
+  Int.ofNat(r)
+}
+EOF
+
+expect_reject_code "calling closure with wrong argument type" "E_TYPE_MISMATCH" "neg_s1_22_p05_call_closure_wrong_arg.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let f : String → Nat = fun (s : String) ⇒ s.length
+  let r = f(42)
+  Int.ofNat(r)
+}
+EOF
+
+expect_reject_code "calling non-function tuple element" "E_TYPE_MISMATCH" "neg_s1_23_p06_call_tuple_nonfn.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let t : (Nat × Nat) = (42, 43)
+  let r = t.1(0)
+  Int.ofNat(r)
+}
+EOF
+
+expect_reject_code "List[String] element type confusion" "E_TYPE_MISMATCH" "neg_s1_24_p07_list_elem_confusion.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let xs : List[String] = [42]
+  Int.ofNat(xs[0].length)
+}
+EOF
+
+expect_reject_code "Option[String] payload type confusion" "E_TYPE_MISMATCH" "neg_s1_25_p08_option_payload_confusion.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let o : Option[String] = some(42)
+  match o {
+    some(s) ⇒ Int.ofNat(s.length)
+    none ⇒ 0
+  }
+}
+EOF
+
+expect_reject_code "tuple element type confusion" "E_TYPE_MISMATCH" "neg_s1_26_p09_tuple_elem_confusion.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let t : (String × Nat) = (42, 0)
+  Int.ofNat(t.1.length)
+}
+EOF
+
+expect_reject_code "match list patterns on Nat scrutinee" "E_TYPE_MISMATCH" "neg_s1_27_p10_match_scrutinee_confusion.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let x : Nat = 42
+  match x {
+    h :: t ⇒ Int.ofNat(h + t.length)
+    [] ⇒ 0
+  }
+}
+EOF
+
+expect_reject_code "let tuple destructure of non-tuple" "E_TYPE_MISMATCH" "neg_s1_28_p11_let_destructure_non_tuple.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let (a, b) = 42
+  Int.ofNat(a + b)
+}
+EOF
+
+expect_reject_code "record field assignment type confusion" "E_TYPE_MISMATCH" "neg_s1_29_p12_field_assign_confusion.lemmy" <<'EOF'
+type Box { s : String }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  var b = Box { s := "ok" }
+  b.s = 42
+  Int.ofNat(b.s.length)
+}
+EOF
+
+expect_reject_code "list indexing with non-Nat index" "E_TYPE_MISMATCH" "neg_s1_30_p13_list_index_nonnat.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let xs : List[Nat] = [10, 20]
+  Int.ofNat(xs["hi"])
+}
+EOF
+
+expect_reject_code "binary addition on Int and String" "E_TYPE_MISMATCH" "neg_s1_31_p14_int_plus_string.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let x = 1 + "hello"
+  x
+}
+EOF
+
+expect_reject_code "String.fromBytes with non-integer list elements" "E_TYPE_MISMATCH" "neg_s1_32_p15_str_frombytes_nonint.lemmy" <<'EOF'
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.fromBytes(["hello"])
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "cross-enum match pattern confusion" "E_TYPE_MISMATCH" "neg_s1_33_p35_cross_enum_match.lemmy" <<'EOF'
+enum E1 { A(x : String), A2(n : Nat) }
+enum E2 { B(x : Nat), B2(s : String) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let v : E2 = E2.B(42)
+  match v {
+    E1.A(s) ⇒ Int.ofNat(s.length)
+    _ ⇒ 0
+  }
+}
+EOF
+
+expect_reject_code "indexing a closure value" "E_TYPE_MISMATCH" "neg_s1_34_index_closure_fn.lemmy" <<'EOF'
+def f() → Nat {
+  let g = fun (x : Nat) ⇒ x
+  g[0]
+}
+EOF
+
+expect_reject_code "Map index with wrong key type" "E_TYPE_MISMATCH" "neg_s1_35_map_index_wrong_key.lemmy" <<'EOF'
+def f() → Nat {
+  let m : Map[String, Nat] = Map.empty[String, Nat]
+  m[42]
+}
+EOF
+
+expect_reject_code "List[String] element assigned to Nat" "E_TYPE_MISMATCH" "neg_s1_36_list_elem_to_nat.lemmy" <<'EOF'
+def f() → Nat {
+  let xs : List[String] = ["abc"]
+  let n : Nat = xs[0]
+  n
+}
+EOF
+
+expect_reject_code "record update on non-record Nat" "E_TYPE_MISMATCH" "neg_s1_37_record_update_nonrec.lemmy" <<'EOF'
+type Foo { a : Nat }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let x : Nat = 42
+  let y = { x with a := 1 }
+  Int.ofNat(y.a)
+}
+EOF
+
+# F6: Int -> Char -> Nat and container Int -> Nat refinement escapes
+expect_reject_code "Int to Char to Nat negative refinement bypass" "E_TYPE_MISMATCH" "neg_s1_38_p16_int_char_nat.lemmy" <<'EOF'
+def forge_neg_nat(z : Int) → Nat {
+  let c : Char = z
+  let n : Nat = c
+  n
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let n : Nat = forge_neg_nat(0 - 5)
+  if n < 0 then 99 else 0
+}
+EOF
+
+expect_reject_code "Option[Int] to Option[Nat] refinement escape" "E_TYPE_MISMATCH" "neg_s1_39_p17_option_int_to_nat.lemmy" <<'EOF'
+def opt_neg_nat(z : Int) → Nat {
+  let o : Option[Nat] = some(z)
+  match o {
+    some(n) ⇒ n
+    none ⇒ 0
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let n : Nat = opt_neg_nat(0 - 5)
+  if n < 0 then 99 else 0
+}
+EOF
+
+expect_reject_code "List[Int] to List[Nat] refinement escape" "E_TYPE_MISMATCH" "neg_s1_40_p18_list_int_to_nat.lemmy" <<'EOF'
+def list_neg_nat(z : Int) → Nat {
+  let xs : List[Nat] = [z]
+  xs[0]
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let n : Nat = list_neg_nat(0 - 5)
+  if n < 0 then 99 else 0
+}
+EOF
+
+# F7: Totality (while decreases, mutual recursion) & pure explicit-row I/O
+expect_reject_code "while loop with constant non-decreasing measure" "E_WHILE_DECREASES" "neg_s1_41_p23_while_decreases_0.lemmy" <<'EOF'
+def inf_while(n : Nat) → Nat {
+  while true decreases 0 {
+    let _ = n
+  }
+  0
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let _ = inf_while
+  0
+}
+EOF
+
+expect_reject_code "while loop where one branch stalls measure" "E_PROVE_AUTO" "neg_s1_42_while_dec_stalls.lemmy" <<'EOF'
+def f(n0 : Nat, flag : Bool) → Nat {
+  var n = n0
+  while n > 0 decreases n {
+    if flag { n = n - 1 } else { n = n }
+  }
+  n
+}
+EOF
+
+expect_reject_code "while loop where measure increases" "E_PROVE_AUTO" "neg_s1_43_while_dec_increases.lemmy" <<'EOF'
+def f(n0 : Nat) → Nat {
+  var n = n0
+  while n > 0 decreases n {
+    n = n + 1
+  }
+  n
+}
+EOF
+
+expect_reject_code "mutually recursive pure defs without decreases" "E_DEF_MUTUAL_REC_NO_DECREASES" "neg_s1_44_p24_mutual_rec_no_dec.lemmy" <<'EOF'
+def ping(n : Nat) → Nat { pong(n + 1) }
+def pong(n : Nat) → Nat { ping(n + 1) }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let _ = ping
+  0
+}
+EOF
+
+expect_reject_code "explicit empty effect row def calling Fs.print" "E_CAP_MISSING" "neg_s1_45_explicit_empty_row_fs.lemmy" <<'EOF'
+def pure_no_fs() → Unit / {} {
+  Fs.print("leak")
+}
+EOF
+
+# F8: SSA typing (binop on ptr, br non-i1, call unknown @sym)
+expect_reject_code "SSA integer binop on ptr operand" "E_SSA_TYPE_MISMATCH" "neg_s1_46_p29_ssa_binop_ptr.lemmy" <<'EOF'
+fn @bad_ssa(%p : ptr) → ret(%r : i64) / {} {
+entry:
+  %x = add i64 %p, 1
+  ret(%x)
+}
+export "main" fn @main() → ret(%rc : i32) / {} {
+entry:
+  %a = alloca i64 as %slot
+  %y = call @bad_ssa(%a)
+  %rc = trunc i64 %y to i32
+  ret(%rc)
+}
+EOF
+
+expect_reject_code "SSA br with non-i1 condition" "E_SSA_TYPE_MISMATCH" "neg_s1_47_p30_ssa_br_non_i1.lemmy" <<'EOF'
+export "main" fn @main() → ret(%rc : i32) / {} {
+entry:
+  %a = const i64 2
+  br %a, t, f
+t:
+  ret(1)
+f:
+  ret(0)
+}
+EOF
+
+expect_reject_code "SSA call to unknown symbol" "E_UNRESOLVED_CALL" "neg_s1_48_s2_22_ssa_call_unknown.lemmy" <<'EOF'
+export "main" fn @main() → ret(%rc : i32) / {} {
+entry:
+  %r = call @does_not_exist(1, 2)
+  ret(0)
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -2516,7 +3131,115 @@ fi
 printf '%s\n' "$par_unres_msg" | grep -q "E_UNRESOLVED_CALL" \
   || fail "parallel multi-file mode expected E_UNRESOLVED_CALL, got: $par_unres_msg"
 [ ! -e "$TMPDIR/par_unresolved_main.o" ] || fail "par_unresolved_main emitted .o"
-echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, indented, trailing and unresolved decls"
+
+# Cross-file parameter, container, return, and record field type checks on BOTH parallel (default) and sequential (--jobs=1) paths
+cat > "$TMPDIR/par_s1_mod.lemmy" <<'EOF'
+type ParBox { s : String }
+def par_take_str(s : String) → Nat { s.length }
+def par_take_strs(xs : List[String]) → Nat { xs.length }
+def par_read_box(b : ParBox) → Nat { b.s.length }
+def par_ret_str() → String { "ok" }
+def par_helper_requires(x : Nat) → Nat { x + 1 }
+def par_helper_ensures(s : String) → Nat { s.length }
+def par_helper_meets(x : Nat) → Nat { x * 2 }
+EOF
+
+cat > "$TMPDIR/par_01_cross_arg.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_s1_mod.lemmy"
+shell @main() → Int {
+  let n = par_take_str(42)
+  return Int.ofNat(n)
+}
+EOF
+
+cat > "$TMPDIR/par_01b_cross_list_arg.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_s1_mod.lemmy"
+shell @main() → Int {
+  let n = par_take_strs([42])
+  return Int.ofNat(n)
+}
+EOF
+
+cat > "$TMPDIR/par_01c_cross_ret_type.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_s1_mod.lemmy"
+shell @main() → Int {
+  let n : Nat = par_ret_str()
+  return Int.ofNat(n)
+}
+EOF
+
+cat > "$TMPDIR/par_02_cross_rec_field.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_s1_mod.lemmy"
+shell @main() → Int {
+  let b = ParBox { s := 42 }
+  return Int.ofNat(par_read_box(b))
+}
+EOF
+
+for par_case in par_01_cross_arg par_01b_cross_list_arg par_01c_cross_ret_type par_02_cross_rec_field; do
+  for par_mode in "default" "j1"; do
+    par_o="$TMPDIR/${par_case}.${par_mode}.o"
+    rm -f "$par_o"
+    set +e
+    if [ "$par_mode" = "default" ]; then
+      par_cmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/${par_case}.lemmy" -o "$par_o" 2>&1)"
+      par_crc=$?
+    else
+      par_cmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone --jobs=1 "$TMPDIR/${par_case}.lemmy" -o "$par_o" 2>&1)"
+      par_crc=$?
+    fi
+    set -e
+    [ "$par_crc" -eq 7 ] || fail "[$par_case/$par_mode] expected rc=7, got rc=$par_crc: $par_cmsg"
+    printf '%s\n' "$par_cmsg" | grep -q "E_TYPE_MISMATCH" \
+      || fail "[$par_case/$par_mode] expected E_TYPE_MISMATCH, got: $par_cmsg"
+    [ ! -e "$par_o" ] || fail "[$par_case/$par_mode] emitted .o despite rc=$par_crc"
+  done
+  PASS_NEG=$((PASS_NEG + 1))
+done
+
+# Positive parallel multi-file control: def names ending in requires/ensures/meets must not break prescan
+cat > "$TMPDIR/par_pos_kw_suffix.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_s1_mod.lemmy"
+shell @main() → Int {
+  let n = par_helper_requires(1) + par_helper_ensures("ok") + par_helper_meets(3)
+  return Int.ofNat(n)
+}
+EOF
+for par_mode in "default" "j1"; do
+  par_o="$TMPDIR/par_pos_kw_suffix.${par_mode}.o"
+  rm -f "$par_o"
+  if [ "$par_mode" = "default" ]; then
+    par_pmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/par_pos_kw_suffix.lemmy" -o "$par_o" 2>&1)" \
+      || fail "[par_pos_kw_suffix/$par_mode] rejected valid parallel project: $par_pmsg"
+  else
+    par_pmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone --jobs=1 "$TMPDIR/par_pos_kw_suffix.lemmy" -o "$par_o" 2>&1)" \
+      || fail "[par_pos_kw_suffix/$par_mode] rejected valid parallel project: $par_pmsg"
+  fi
+  [ -s "$par_o" ] || fail "[par_pos_kw_suffix/$par_mode] did not produce non-empty .o"
+done
+PASS_POS=$((PASS_POS + 1))
+
+echo "  PASS: parallel fast-path enforces demand fn gates, shell caps, cross-file types, kw-suffix defs, and unresolved decls"
 
 echo "[4/4] Running positive tests for valid proved memory-safe programs..."
 
@@ -3233,8 +3956,10 @@ shell @main(args : List[String]) → Int / { Alloc } {
       match chk_program_for_target_opts([af], 64, false, false) {
         Result.Err(_) ⇒ 2
         Result.Ok(cp) ⇒ {
-          let ps = low_program_prescan(cp, Map.empty[Nat, FactState], o0_ver)
-          if ¬ps.can_shard then 3
+          let ps_ver = low_program_prescan(cp, Map.empty[Nat, FactState], o0_ver)
+          let o0_meb = { o0_ver with trust := TrustMode.Mebro }
+          let ps = low_program_prescan(cp, Map.empty[Nat, FactState], o0_meb)
+          if ps_ver.can_shard ∨ ¬ps.can_shard then 3
           else {
             let r_stub = match cli_compile_sharded_prescan(ps, o0_ver, ver_opts_j4, ps_stub_host, 4) {
               Result.Ok(bs) ⇒ bs == [77]
@@ -3264,6 +3989,74 @@ tv_h_rc=$?
 set -e
 [ "$tv_h_rc" -eq 0 ] || fail "pos_verified_failclosed failed assertion #$tv_h_rc"
 PASS_POS=$((PASS_POS + 1))
+
+# Surface 1 positive controls
+expect_accept "p19 valid saturating var sub assign on Nat" "pos_s1_p19_var_sub_assign_nat.lemmy" <<'EOF'
+def sub_assign_nat() → Nat {
+  var x : Nat = 0
+  x -= 5
+  x
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let n : Nat = sub_assign_nat()
+  if n < 0 then 99 else Int.ofNat(n)
+}
+EOF
+
+expect_accept "valid strictly decreasing while loop" "pos_s1_while_dec_valid.lemmy" <<'EOF'
+def count_down(n0 : Nat) → Nat {
+  var n = n0
+  while n > 0 decreases n {
+    n = n - 1
+  }
+  n
+}
+EOF
+
+expect_accept "valid mutually recursive pure defs with decreases" "pos_s1_mutual_rec_with_dec.lemmy" <<'EOF'
+def is_even_m(n : Nat) → Bool
+  decreases n
+{
+  if n == 0 then true else is_odd_m(n - 1)
+}
+def is_odd_m(n : Nat) → Bool
+  decreases n
+{
+  if n == 0 then false else is_even_m(n - 1)
+}
+EOF
+
+expect_accept "valid def requires with satisfied argument" "pos_s1_def_req_satisfied.lemmy" <<'EOF'
+def need_pos(k : Nat) → Nat requires k > 0 { k }
+def ok_call() → Nat { need_pos(5) }
+EOF
+
+expect_accept "valid foldl, containers, generic def, and SSA" "pos_s1_foldl_containers_generic_ssa.lemmy" <<'EOF'
+def sum_list(xs : List[Nat]) → Nat {
+  xs.foldl(fun (a : Nat, x : Nat) ⇒ a + x, 0)
+}
+def id_gen static (T : VType) (x : T) → T { x }
+def use_id() → Nat { id_gen[Nat](42) }
+def use_containers(xs : List[Nat], p : (String × Nat)) → Nat {
+  let (s, n) = p
+  let o : Option[Nat] = some(n)
+  match o {
+    some(v) ⇒ v + s.length + xs.length + sum_list(xs) + use_id()
+    none    ⇒ 0
+  }
+}
+fn @ok_ssa(%a : i64, %b : i64) → ret(%r : i64) / {} {
+entry:
+  %s = add i64 %a, %b
+  %c = icmp eq i64 %s, 0
+  br %c, bb1(), bb2()
+bb1:
+  ret(1)
+bb2:
+  ret(%s)
+}
+EOF
 
 echo "  PASS: $PASS_POS positive tests accepted"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"
