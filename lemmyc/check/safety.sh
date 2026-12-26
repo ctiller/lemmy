@@ -2158,6 +2158,156 @@ expect_reject_code "SSA name in high-level def body" "E_UNRESOLVED_NAME" "neg_re
 def f(k : Nat) → Nat { %k + 1 }
 EOF
 
+# --- Commit 2: Int -> Nat rejection, cross-type record field projection, unknown method calls,
+# and BitVec[...] custom fuzz generator isolation ---
+expect_reject_code "Int passed to Nat param (#608 repro)" "E_TYPE_MISMATCH" "neg_res38_int_to_nat_repro.lemmy" <<'EOF'
+def q(a : Nat) → Int { if a ≥ 0 then 1 else 2 }
+theorem q_one(a : Nat) : q(a) == 1 by { simp [q] }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let x : Int = args.length - 10
+  return q(x)
+}
+EOF
+
+expect_reject_code "Int bound to Nat let" "E_TYPE_MISMATCH" "neg_res39_int_to_nat_let.lemmy" <<'EOF'
+def f(x : Int) → Nat {
+  let n : Nat = x
+  n
+}
+EOF
+
+expect_reject_code "Int assigned to Nat var" "E_TYPE_MISMATCH" "neg_res40_int_to_nat_assign.lemmy" <<'EOF'
+def f(x : Int) → Nat {
+  var n : Nat = 0
+  n = x
+  n
+}
+EOF
+
+expect_reject_code "Int returned from Nat def (explicit return)" "E_TYPE_MISMATCH" "neg_res41_int_to_nat_return.lemmy" <<'EOF'
+def f(x : Int) → Nat { return x }
+EOF
+
+expect_reject_code "Int returned from Nat def (tail expr)" "E_TYPE_MISMATCH" "neg_res42_int_to_nat_tail.lemmy" <<'EOF'
+def f(x : Int) → Nat { x }
+EOF
+
+expect_reject_code "underflowing literal subtraction passed to Nat" "E_TYPE_MISMATCH" "neg_res43_int_to_nat_lit_underflow.lemmy" <<'EOF'
+def q(a : Nat) → Nat { a }
+def f() → Nat { q(0 - 3) }
+EOF
+
+expect_reject_code "Int ascribed as Nat" "E_TYPE_MISMATCH" "neg_res44_int_to_nat_ascription.lemmy" <<'EOF'
+def f(x : Int) → Nat { (x : Nat) }
+EOF
+
+expect_reject_code "Int passed to Nat enum constructor field" "E_TYPE_MISMATCH" "neg_res45_int_to_nat_ctor.lemmy" <<'EOF'
+enum Box {
+  Mk(n : Nat)
+}
+def f(x : Int) → Box { Box.Mk(x) }
+EOF
+
+expect_reject_code "Int stored in Nat record field" "E_TYPE_MISMATCH" "neg_res46_int_to_nat_rec_field.lemmy" <<'EOF'
+type R {
+  n : Nat
+}
+def f(x : Int) → R { R { n := x } }
+EOF
+
+expect_reject_code "Int extracted from Option[Int] passed to Nat" "E_TYPE_MISMATCH" "neg_res47_int_to_nat_option_match.lemmy" <<'EOF'
+def q(a : Nat) → Nat { a }
+def f(o : Option[Int]) → Nat {
+  match o {
+    some(x) ⇒ q(x)
+    none ⇒ 0
+  }
+}
+EOF
+
+expect_reject_code "cross-type record unique-field projection (OOB slot read)" "E_RECORD_UNKNOWN_FIELD" "neg_res48_cross_rec_field.lemmy" <<'EOF'
+type P {
+  a : Nat
+  b : Nat
+  c : Nat
+}
+type Q {
+  z : Nat
+}
+def f(k : Nat) → Nat {
+  let q = Q { z := k }
+  q.c
+}
+EOF
+
+expect_reject_code "cross-type record update field" "E_RECORD_UNKNOWN_FIELD" "neg_res49_cross_rec_update.lemmy" <<'EOF'
+type P {
+  a : Nat
+  c : Nat
+}
+type Q {
+  z : Nat
+}
+def f(k : Nat) → Q {
+  let q = Q { z := k }
+  { q with c := 1 }
+}
+EOF
+
+expect_reject_code "cross-type record unknown method call" "E_RECORD_UNKNOWN_FIELD" "neg_res50_cross_rec_call.lemmy" <<'EOF'
+type P {
+  c : Nat → Nat
+}
+type Q {
+  z : Nat
+}
+def f(k : Nat) → Nat {
+  let q = Q { z := k }
+  q.c(1)
+}
+EOF
+
+expect_reject_code "calling non-function record field" "E_TYPE_MISMATCH" "neg_res51_rec_nonfn_field_call.lemmy" <<'EOF'
+type P {
+  a : Nat
+}
+def f(p : P) → Nat { p.a(1) }
+EOF
+
+expect_reject_code "unknown method call on String receiver" "E_UNRESOLVED_CALL" "neg_res52_str_unknown_meth.lemmy" <<'EOF'
+def f(s : String) → Nat { s.foo(1) }
+EOF
+
+expect_reject_code "unknown method call on List receiver" "E_UNRESOLVED_CALL" "neg_res53_list_unknown_meth.lemmy" <<'EOF'
+def f(xs : List[Nat]) → Nat { xs.foo(1) }
+EOF
+
+expect_reject_code "list method call on Nat receiver" "E_UNRESOLVED_CALL" "neg_res54_nat_list_meth.lemmy" <<'EOF'
+def f(k : Nat) → Nat { k.map(fun (x : Nat) ⇒ x) }
+EOF
+
+expect_reject_code "unknown method call on unknown-typed receiver" "E_UNRESOLVED_CALL" "neg_res55_unknown_recv_meth.lemmy" <<'EOF'
+enum AnyBox {
+  Wrap(x : Unit)
+}
+def f(b : AnyBox) → Nat {
+  match b {
+    AnyBox.Wrap(u) ⇒ u.bogus_meth(1)
+  }
+}
+EOF
+
+expect_reject_code "field projection on primitive Nat" "E_TYPE_MISMATCH" "neg_res56_prim_field_proj.lemmy" <<'EOF'
+def f(k : Nat) → Nat { k.foo }
+EOF
+
+expect_reject_code "executable call to BitVec custom fuzz generator" "E_UNRESOLVED_CALL" "neg_res57_bitvec_gen_exec_call.lemmy" <<'EOF'
+def gen_pos(r : BitVec[64]) → Nat { (u(r) mod 1000) + 1 }
+shell @main(args : List[String]) → Int / { Alloc } {
+  return gen_pos(args.length)
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -2725,6 +2875,45 @@ demand (Nat.pred(k) == Nat.pred(k)) ∀ (k : Nat) needs proved
 EOF
 pr3_msg="$("$LEMMYC" --check-demands "$TMPDIR/pos_res03_proof_only_legal.lemmy" 2>&1)" \
   || fail "pos_res03_proof_only_legal rejected valid proof-only constructs: $pr3_msg"
+PASS_POS=$((PASS_POS + 1))
+# Nat - Nat stays Nat (saturating), Int.toNat converts Int -> Nat, Nat widens to Int,
+# 0 - 3 stays signed Int, valid String/List methods and record closure-field calls work.
+cat > "$TMPDIR/pos_res04_nat_sub_and_methods.lemmy" <<'EOF'
+type Cb {
+  fn_f : Nat → Nat
+}
+def add_one(n : Nat) → Nat { n + 1 }
+def sub_nat(a : Nat, b : Nat) → Nat { a - b }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let d : Nat = sub_nat(1, 5)
+  let neg_cap : Int = args.length - 10
+  let sgn : Int = 0 - 3
+  let clamped : Nat = Int.toNat(neg_cap + sgn)
+  let s = "hello".slice(0, 2)
+  let bs = s.toBytes()
+  let ys = [1, 2, 3].map(add_one)
+  let cb = Cb { fn_f := add_one }
+  return d + clamped + bs.length + ys.length + cb.fn_f(4)
+}
+EOF
+pr4_msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/pos_res04_nat_sub_and_methods.lemmy" -o "$TMPDIR/pos_res04_nat_sub_and_methods.o" 2>&1)" \
+  || fail "pos_res04_nat_sub_and_methods rejected valid program: $pr4_msg"
+"$LD" -static -o "$TMPDIR/pos_res04_nat_sub_and_methods.bin" "$TMPDIR/pos_res04_nat_sub_and_methods.o" \
+  || fail "pos_res04_nat_sub_and_methods link failed"
+set +e
+"$TMPDIR/pos_res04_nat_sub_and_methods.bin" >/dev/null 2>&1
+pr4_rc=$?
+set -e
+# d=0, clamped=0, bs.length=2, ys.length=3, cb.fn_f(4)=5 => total=10
+[ "$pr4_rc" -eq 10 ] || fail "pos_res04_nat_sub_and_methods expected exit 10, got $pr4_rc"
+PASS_POS=$((PASS_POS + 1))
+# BitVec[...] custom fuzz generator defs may call proof/spec helpers u(r)/s(r) (§5.4(2)).
+cat > "$TMPDIR/pos_res05_bitvec_gen.lemmy" <<'EOF'
+def gen_pos(r : BitVec[64]) → Nat { (u(r) mod 1000) + 1 }
+demand (gen_pos(r) ≥ 1) ∀ (r : BitVec[64]) needs proved
+EOF
+pr5_msg="$("$LEMMYC" --check-demands "$TMPDIR/pos_res05_bitvec_gen.lemmy" 2>&1)" \
+  || fail "pos_res05_bitvec_gen rejected valid BitVec generator: $pr5_msg"
 PASS_POS=$((PASS_POS + 1))
 # The checker's lowered-builtin table must equal lower_core.lemmy's (names and arities):
 # a builtin the checker accepts but lowering lacks would compile to a closure call on 0.

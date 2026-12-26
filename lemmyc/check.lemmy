@@ -533,18 +533,20 @@ type ChkArchInfo {
 
 ; Executable-name resolution tables (see `chk_res_build_tabs`).
 type ChkResTabs {
-  ready         : Bool
-  is_chunk      : Bool
-  fns           : Map[String, (Bool × Nat)]
-  unfilled_dems : Set[String]
-  ctors         : Map[String, Nat]
-  ctor_sibs     : Map[String, Nat]
-  zero_ctors    : Set[String]
-  variant_names : Set[String]
-  cap_meths     : Set[String]
-  handlers      : Set[String]
-  prop_defs     : Set[String]
-  builtins      : Map[String, Nat]
+  ready          : Bool
+  is_chunk       : Bool
+  fns            : Map[String, (Bool × Nat)]
+  unfilled_dems  : Set[String]
+  ctors          : Map[String, Nat]
+  ctor_sibs      : Map[String, Nat]
+  ctor_params    : Map[String, List[AstTerm]]
+  zero_ctors     : Set[String]
+  variant_names  : Set[String]
+  all_rec_fields : Set[String]
+  cap_meths      : Set[String]
+  handlers       : Set[String]
+  prop_defs      : Set[String]
+  builtins       : Map[String, Nat]
 }
 
 type ChkCtx {
@@ -11834,6 +11836,7 @@ type ChkMvsState {
   owner_sym        : String
   is_def           : Bool
   is_shell         : Bool
+  is_prop          : Bool
   is_total         : Bool
   in_tcb_handler   : Bool
   need_alloc_chk   : Bool
@@ -11849,6 +11852,7 @@ type ChkMvsState {
   callees        : List[String]
   tcb_uses       : List[String]
   local_tys      : Map[String, AstTerm]
+  ret_ty_opt     : Option[AstTerm]
   ctx_binders    : List[(String × AstTerm)]
   hyps           : List[AstTerm]
   param_names    : List[String]
@@ -11944,7 +11948,8 @@ def chk_mvs_coarse_of_ty(ctx : ChkCtx, ty : AstTerm, allow_unit : Bool) → Opti
     AstTerm.Ident("Result", _)    ⇒ some("Result")
     AstTerm.Ident("BitVec", _)    ⇒ some("Nat")
     AstTerm.Ident(nm, _) ⇒ {
-      if chk_is_int_scalar_name(nm) then some("Int")
+      if nm == "i1" then some("Bool")
+      else if chk_is_int_scalar_name(nm) then some("Nat")
       else if chk_is_float_scalar_name(nm) then some("Float")
       else if Map.contains(ctx.types, nm) then some("rec:" ++ nm)
       else if Map.contains(ctx.enums, nm) then some("enum:" ++ nm)
@@ -11969,11 +11974,191 @@ def chk_mvs_coarse_of_ty(ctx : ChkCtx, ty : AstTerm, allow_unit : Bool) → Opti
 
 def chk_mvs_coarse_compat(got : String, want : String) → Bool {
   if got == want { return true }
-  if (got == "Nat" ∧ want == "Int") ∨ (got == "Int" ∧ want == "Nat") { return true }
+  ; Nat → Int is widening (every Nat ≥ 0); Int → Nat is forbidden because negative Int
+  ; values break the prover's `a : Nat ⇒ a ≥ 0` invariant (use `Int.toNat` / `Int.natAbs`).
+  if got == "Nat" ∧ want == "Int" { return true }
   if got == "NegInt" ∧ want == "Int" { return true }
   if (got == "Bytes" ∧ want == "List") ∨ (got == "List" ∧ want == "Bytes") { return true }
   if (got == "Char" ∧ (want == "Nat" ∨ want == "Int")) ∨ ((got == "Nat" ∨ got == "Int") ∧ want == "Char") { return true }
   false
+}
+
+def chk_mvs_is_all_digits(s : String) → Bool {
+  let bs = String.toBytes(s)
+  if bs.length == 0 { return false }
+  for b in bs {
+    if b < 48 ∨ b > 57 { return false }
+  }
+  true
+}
+
+; Mirrors `low_hl_eval_lit_int` / `low_hl_const_int_lt` so constant underflowing
+; subtractions (`0 - 3`, `1 - 10`) stay signed `Int` rather than saturating `Nat`.
+def chk_mvs_eval_lit_int(t : AstTerm, fuel : Nat) → Option[Int]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.IntLit(raw, _) ⇒ ast_parse_int_raw(false, raw)
+    AstTerm.Zero(_) ⇒ some(0)
+    AstTerm.HashPin(inner, _, _) ⇒ chk_mvs_eval_lit_int(inner, f1)
+    AstTerm.AlignWrap(inner, _, _) ⇒ chk_mvs_eval_lit_int(inner, f1)
+    AstTerm.Tuple(es, _) ⇒ if es.length == 1 then chk_mvs_eval_lit_int(es[0], f1) else none
+    AstTerm.Unary(op, inner, _) ⇒
+      match chk_mvs_eval_lit_int(inner, f1) {
+        some(v) ⇒ if op == "-" then some(0 - v) else if op == "+" then some(v) else none
+        none    ⇒ none
+      }
+    AstTerm.Binary(op, a, b, _) ⇒
+      if op == ":" ∨ op == "as" then
+        (if chk_term_str(b) == "Nat" then none else chk_mvs_eval_lit_int(a, f1))
+      else match (chk_mvs_eval_lit_int(a, f1), chk_mvs_eval_lit_int(b, f1)) {
+        (some(va), some(vb)) ⇒
+          if op == "+" then some(va + vb)
+          else if op == "-" then some(va - vb)
+          else if op == "*" then some(va * vb)
+          else none
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def chk_mvs_const_int_lt(a : AstTerm, b : AstTerm) → Bool {
+  match (chk_mvs_eval_lit_int(a, 6), chk_mvs_eval_lit_int(b, 6)) {
+    (some(va), some(vb)) ⇒ va < vb
+    _ ⇒ false
+  }
+}
+
+; Bind pattern variable types from a known scrutinee/RHS AST type (Option, Result, List,
+; Tuple, Nat.succ, and declared enum constructors).
+def chk_mvs_bind_pat_tys(
+  ctx    : ChkCtx,
+  pat    : AstPat,
+  ty_opt : Option[AstTerm],
+  ltys   : Map[String, AstTerm],
+  fuel   : Nat
+) → Map[String, AstTerm]
+  decreases fuel
+{
+  if fuel == 0 { return ltys }
+  let f1 = fuel - 1
+  match pat {
+    AstPat.SsaName(nm, _) ⇒ {
+      if nm ≠ "_" ∧ nm ≠ "" {
+        match ty_opt {
+          some(ty) ⇒ Map.insert(ltys, nm, ty)
+          none     ⇒ ltys
+        }
+      } else ltys
+    }
+    AstPat.Ctor(nm, [], false, _) ⇒ {
+      if nm ≠ "_" ∧ nm ≠ "" ∧ ¬(nm ∈ ctx.res_tabs.zero_ctors) ∧ ¬(nm ∈ ["true", "false", "Bool.true", "Bool.false", "zero", "Nat.zero", "List.nil"]) {
+        match ty_opt {
+          some(ty) ⇒ Map.insert(ltys, nm, ty)
+          none     ⇒ ltys
+        }
+      } else ltys
+    }
+    AstPat.Ctor(path, args, true, sp) ⇒ {
+      if (path == "some" ∨ path == "Option.some") ∧ args.length == 1 {
+        let ety : Option[AstTerm] = match ty_opt {
+          some(AstTerm.Index(AstTerm.Ident("Option", _), ets, _)) ⇒ if ets.length == 1 then some(ets[0]) else none
+          _ ⇒ none
+        }
+        chk_mvs_bind_pat_tys(ctx, args[0], ety, ltys, f1)
+      } else if (path == "Ok" ∨ path == "Result.Ok") ∧ args.length == 1 {
+        let ety : Option[AstTerm] = match ty_opt {
+          some(AstTerm.Index(AstTerm.Ident("Result", _), ets, _)) ⇒ if ets.length == 2 then some(ets[0]) else none
+          _ ⇒ none
+        }
+        chk_mvs_bind_pat_tys(ctx, args[0], ety, ltys, f1)
+      } else if (path == "Err" ∨ path == "Result.Err") ∧ args.length == 1 {
+        let ety : Option[AstTerm] = match ty_opt {
+          some(AstTerm.Index(AstTerm.Ident("Result", _), ets, _)) ⇒ if ets.length == 2 then some(ets[1]) else none
+          _ ⇒ none
+        }
+        chk_mvs_bind_pat_tys(ctx, args[0], ety, ltys, f1)
+      } else if (path == "succ" ∨ path == "Nat.succ") ∧ args.length == 1 {
+        chk_mvs_bind_pat_tys(ctx, args[0], some(AstTerm.Ident("Nat", sp)), ltys, f1)
+      } else if path == "List.cons" ∧ args.length == 2 {
+        let ety : Option[AstTerm] = match ty_opt {
+          some(AstTerm.Index(AstTerm.Ident("List", _), ets, _)) ⇒ if ets.length == 1 then some(ets[0]) else none
+          some(AstTerm.Ident("Bytes", _)) ⇒ some(AstTerm.Ident("Nat", sp))
+          _ ⇒ none
+        }
+        let lt1 = chk_mvs_bind_pat_tys(ctx, args[0], ety, ltys, f1)
+        chk_mvs_bind_pat_tys(ctx, args[1], ty_opt, lt1, f1)
+      } else {
+        match Map.lookup(ctx.res_tabs.ctor_params, path) {
+          some(ptys) ⇒ {
+            if ptys.length == args.length {
+              var cur = ltys
+              for i in 0 .. args.length {
+                let pty_bind : Option[AstTerm] = match chk_mvs_coarse_of_ty(ctx, ptys[i], false) {
+                  some(c) ⇒ if chk_str_starts_with(c, "enum:") then none else some(ptys[i])
+                  none    ⇒ some(ptys[i])
+                }
+                cur = chk_mvs_bind_pat_tys(ctx, args[i], pty_bind, cur, f1)
+              }
+              cur
+            } else ltys
+          }
+          none ⇒ ltys
+        }
+      }
+    }
+    AstPat.Tuple(ps, _) ⇒ {
+      match ty_opt {
+        some(AstTerm.Tuple(ets, _)) ⇒ {
+          if ets.length == ps.length {
+            var cur = ltys
+            for i in 0 .. ps.length {
+              cur = chk_mvs_bind_pat_tys(ctx, ps[i], some(ets[i]), cur, f1)
+            }
+            cur
+          } else ltys
+        }
+        some(AstTerm.Binary("×", _, _, _)) ⇒ match chk_flatten_tuple_type(match ty_opt { some(t) ⇒ t, none ⇒ AstTerm.Tuple([], ast_pat_span(pat)) }) {
+          some(ets) ⇒ {
+            if ets.length == ps.length {
+              var cur = ltys
+              for i in 0 .. ps.length {
+                cur = chk_mvs_bind_pat_tys(ctx, ps[i], some(ets[i]), cur, f1)
+              }
+              cur
+            } else ltys
+          }
+          none ⇒ ltys
+        }
+        _ ⇒ ltys
+      }
+    }
+    AstPat.Cons(hd, tl, sp) ⇒ {
+      let ety : Option[AstTerm] = match ty_opt {
+        some(AstTerm.Index(AstTerm.Ident("List", _), ets, _)) ⇒ if ets.length == 1 then some(ets[0]) else none
+        some(AstTerm.Ident("Bytes", _)) ⇒ some(AstTerm.Ident("Nat", sp))
+        _ ⇒ none
+      }
+      let lt1 = chk_mvs_bind_pat_tys(ctx, hd, ety, ltys, f1)
+      chk_mvs_bind_pat_tys(ctx, tl, ty_opt, lt1, f1)
+    }
+    AstPat.ListLit(ps, sp) ⇒ {
+      let ety : Option[AstTerm] = match ty_opt {
+        some(AstTerm.Index(AstTerm.Ident("List", _), ets, _)) ⇒ if ets.length == 1 then some(ets[0]) else none
+        some(AstTerm.Ident("Bytes", _)) ⇒ some(AstTerm.Ident("Nat", sp))
+        _ ⇒ none
+      }
+      var cur = ltys
+      for q in ps {
+        cur = chk_mvs_bind_pat_tys(ctx, q, ety, cur, f1)
+      }
+      cur
+    }
+    _ ⇒ ltys
+  }
 }
 
 def chk_mvs_coarse_to_ast(c : String, sp : Span) → AstTerm {
@@ -12118,24 +12303,40 @@ def chk_mvs_infer_ast_ty_map(ctx : ChkCtx, ltys : Map[String, AstTerm], root : A
     AstTerm.Ident("none", _) ⇒ some(AstTerm.Ident("Option", sp))
     AstTerm.Ident(nm, _) ⇒ Map.lookup(ltys, nm)
     AstTerm.Path(ps, _) ⇒ {
-      if ps.length == 2 ∧ Map.contains(ctx.enums, ps[0]) then some(AstTerm.Ident(ps[0], sp))
+      if ps.length == 2 ∧ ps[0] == "Nat" ∧ ps[1] == "zero" then some(nat_t)
+      else if ps.length == 2 ∧ Map.contains(ctx.enums, ps[0]) then some(AstTerm.Ident(ps[0], sp))
       else none
     }
-    AstTerm.FieldProj(AstTerm.Ident(enm, _), _, _) ⇒ {
-      if Map.contains(ctx.enums, enm) then some(AstTerm.Ident(enm, sp)) else none
+    AstTerm.FieldProj(AstTerm.Ident(enm, _), fld, _) ⇒ {
+      if enm == "Nat" ∧ fld == "zero" then some(nat_t)
+      else if Map.contains(ctx.enums, enm) then some(AstTerm.Ident(enm, sp))
+      else none
+    }
+    AstTerm.Binary(op, _, r, _) ⇒ {
+      if op == ":" ∨ op == "as" then some(r) else none
     }
     AstTerm.Call(callee, cargs, _) ⇒ {
       match chk_term_head_name(callee) {
         some(cnm) ⇒ {
           if cnm == "String.toBytes" ∨ cnm == "Fs.readFile" then
             some(AstTerm.Index(AstTerm.Ident("List", sp), [nat_t], sp))
-          else if cnm ∈ ["String.fromBytes", "String.slice", "String.trim", "String.concat", "String.buildRaw", "String.buildRawFrom", "RawBuf.withScratchBuildStr", "String.toLower", "String.toUpper", "Fs.readFileText"] then
+          else if cnm ∈ ["String.fromBytes", "String.slice", "String.trim", "String.concat", "String.buildRaw", "String.buildRawFrom", "RawBuf.withScratchBuildStr", "String.toLower", "String.toUpper", "Fs.readFileText", "Int.toString", "Nat.toString", "Symbol.toString"] then
             some(str_t)
-          else if cnm ∈ ["String.length", "String.byteAt", "List.length", "Map.size", "Set.size", "Int.natAbs"] then
+          else if cnm ∈ ["String.length", "String.byteAt", "List.length", "Map.size", "Set.size", "Int.natAbs", "Int.toNat", "Nat.succ", "succ"] then
             some(nat_t)
           else if cnm == "Int.ofNat" then some(int_t)
-          else if cnm ∈ ["String.contains", "String.startsWith", "String.endsWith", "Map.contains", "Map.isEmpty", "Set.contains", "Set.isEmpty", "Fs.writeFile", "Fs.writeFileText"] then
+          else if cnm ∈ ["String.contains", "String.startsWith", "String.endsWith", "Map.contains", "Map.isEmpty", "Set.contains", "Set.isEmpty", "Set.subset", "Fs.writeFile", "Fs.writeFileText"] then
             some(bool_t)
+          else if cnm == "Map.lookup" ∧ cargs.length == 2 then
+            match cargs[0].expr {
+              AstTerm.Ident(mnm, _) ⇒ match Map.lookup(ltys, mnm) {
+                some(AstTerm.Index(AstTerm.Ident("Map", _), mts, _)) ⇒
+                  if mts.length == 2 then some(AstTerm.Index(AstTerm.Ident("Option", sp), [mts[1]], sp))
+                  else some(AstTerm.Ident("Option", sp))
+                _ ⇒ some(AstTerm.Ident("Option", sp))
+              }
+              _ ⇒ some(AstTerm.Ident("Option", sp))
+            }
           else if cnm ∈ ["List.push", "List.slice", "List.filter", "List.reverse"] ∧ cargs.length ≥ 1 then
             match cargs[0].expr {
               AstTerm.Ident(anm, _) ⇒ match Map.lookup(ltys, anm) {
@@ -12237,7 +12438,11 @@ def chk_mvs_infer_ast_ty_map(ctx : ChkCtx, ltys : Map[String, AstTerm], root : A
   base_ty_opt
 }
 
-def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : AstTerm) → Option[String] {
+def chk_mvs_infer_coarse_fuel(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : AstTerm, fuel : Nat) → Option[String]
+  decreases fuel
+{
+  if fuel == 0 { return none }
+  let f1 = fuel - 1
   var wl : List[(AstTerm × Map[String, AstTerm])] = [(root, ltys0)]
   var acc : Option[String] = none
   for _ in 0 .. 128 {
@@ -12265,7 +12470,7 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
         wl = wl ++ [(tb, ltys), (fb, ltys)]
         pushed = true
       }
-      AstTerm.LetExpr(pat, ty_opt, val_t, body, _) ⇒ {
+      AstTerm.LetExpr(pat, ty_opt, val_t, body, sp) ⇒ {
         var lt2 = ltys
         let bs = chk_pat_binders(pat)
         for b in bs { lt2 = Map.remove(lt2, b) }
@@ -12279,7 +12484,10 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
             if bs.length == 1 ∧ chk_pat_is_simple_var(pat) {
               match chk_mvs_infer_ast_ty_map(ctx, ltys, val_t) {
                 some(vt) ⇒ { lt2 = Map.insert(lt2, bs[0], vt) }
-                none     ⇒ ()
+                none ⇒ match chk_mvs_infer_coarse_fuel(ctx, ltys, val_t, f1) {
+                  some(gc) ⇒ { lt2 = Map.insert(lt2, bs[0], chk_mvs_coarse_to_ast(gc, sp)) }
+                  none     ⇒ ()
+                }
               }
             }
           }
@@ -12287,12 +12495,14 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
         wl = wl ++ [(body, lt2)]
         pushed = true
       }
-      AstTerm.MatchExpr(_, arms, _) ⇒ {
+      AstTerm.MatchExpr(scrut, arms, _) ⇒ {
         if arms.length == 0 { return none }
+        let scrut_ty = chk_mvs_infer_ast_ty_map(ctx, ltys, scrut)
         for arm in arms {
           var lt2 = ltys
           for ap in arm.pats {
             for b in chk_pat_binders(ap) { lt2 = Map.remove(lt2, b) }
+            lt2 = chk_mvs_bind_pat_tys(ctx, ap, scrut_ty, lt2, 8)
           }
           match arm.body_term {
             some(bt) ⇒ { wl = wl ++ [(bt, lt2)] }
@@ -12314,9 +12524,10 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
           var lt2 = ltys
           for si in 0 .. (stmts.length - 1) {
             match stmts[si] {
-              AstStmt.LetStmt(pat, ty_opt, rhs, _) ⇒ {
+              AstStmt.LetStmt(pat, ty_opt, rhs, lsp) ⇒ {
                 let is_sv = chk_pat_is_simple_var(pat)
                 let inf_vt = if is_sv then chk_mvs_infer_ast_ty_map(ctx, lt2, rhs) else none
+                let inf_c = if is_sv ∧ (match inf_vt { none ⇒ true, some(_) ⇒ false }) then chk_mvs_infer_coarse_fuel(ctx, lt2, rhs, f1) else none
                 let bs = chk_pat_binders(pat)
                 for b in bs { lt2 = Map.remove(lt2, b) }
                 match ty_opt {
@@ -12325,18 +12536,24 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
                     if is_sv ∧ bs.length == 1 {
                       match inf_vt {
                         some(vt) ⇒ { lt2 = Map.insert(lt2, bs[0], vt) }
-                        none     ⇒ ()
+                        none ⇒ match inf_c {
+                          some(gc) ⇒ { lt2 = Map.insert(lt2, bs[0], chk_mvs_coarse_to_ast(gc, lsp)) }
+                          none     ⇒ ()
+                        }
                       }
                     }
                   }
                 }
               }
-              AstStmt.VarStmt(nm, ty_opt, rhs, _) ⇒ {
+              AstStmt.VarStmt(nm, ty_opt, rhs, vsp) ⇒ {
                 match ty_opt {
                   some(ty) ⇒ { lt2 = Map.insert(lt2, nm, ty) }
                   none ⇒ match chk_mvs_infer_ast_ty_map(ctx, lt2, rhs) {
                     some(vt) ⇒ { lt2 = Map.insert(lt2, nm, vt) }
-                    none     ⇒ { lt2 = Map.remove(lt2, nm) }
+                    none ⇒ match chk_mvs_infer_coarse_fuel(ctx, lt2, rhs, f1) {
+                      some(gc) ⇒ { lt2 = Map.insert(lt2, nm, chk_mvs_coarse_to_ast(gc, vsp)) }
+                      none     ⇒ { lt2 = Map.remove(lt2, nm) }
+                    }
                   }
                 }
               }
@@ -12379,7 +12596,10 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
         }
       }
       AstTerm.Path(ps, _) ⇒ {
-        leaf = if ps.length == 2 ∧ Map.contains(ctx.enums, ps[0]) then some("enum:" ++ ps[0]) else none
+        leaf =
+          if ps.length == 2 ∧ ps[0] == "Nat" ∧ ps[1] == "zero" then some("Nat")
+          else if ps.length == 2 ∧ Map.contains(ctx.enums, ps[0]) then some("enum:" ++ ps[0])
+          else none
       }
       AstTerm.FieldProj(_, _, _) ⇒ {
         match chk_mvs_infer_ast_ty_map(ctx, ltys, e) {
@@ -12387,7 +12607,8 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
           none ⇒ {
             leaf = match e {
               AstTerm.FieldProj(AstTerm.Ident(enm, _), fld, _) ⇒
-                if Map.contains(ctx.enums, enm) then some("enum:" ++ enm)
+                if enm == "Nat" ∧ fld == "zero" ∧ ¬Map.contains(ltys, "Nat") then some("Nat")
+                else if Map.contains(ctx.enums, enm) then some("enum:" ++ enm)
                 else if fld == "length" then some("Nat")
                 else none
               AstTerm.FieldProj(_, "length", _) ⇒ some("Nat")
@@ -12414,13 +12635,27 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
           none     ⇒ none
         }
       }
-      AstTerm.Binary(op, l, _, _) ⇒ {
+      AstTerm.Binary(op, l, r, _) ⇒ {
         if op ∈ ["==", "!=", "≠", "<", "≤", "<=", ">", "≥", ">=", "∧", "∨", "&&", "||", "∈"] {
           leaf = some("Bool")
-        } else if op ∈ ["+", "*", "/", "mod"] {
-          leaf = if chk_mvs_expr_is_nat_arith(ctx, ltys, e) then some("Nat") else some("Int")
-        } else if op == "-" {
-          leaf = some("Int")
+        } else if op == ":" ∨ op == "as" {
+          leaf = chk_mvs_coarse_of_ty(ctx, r, true)
+        } else if op ∈ ["+", "-", "*", "/", "mod", "rem", "&", "|", "^", "<<", ">>"] {
+          if op == "-" ∧ chk_mvs_const_int_lt(l, r) {
+            leaf = some("Int")
+          } else {
+            let lc = chk_mvs_infer_coarse_fuel(ctx, ltys, l, f1)
+            let rc = chk_mvs_infer_coarse_fuel(ctx, ltys, r, f1)
+            if op ∈ ["&", "|", "^"] ∧ (lc == some("Bool") ∨ rc == some("Bool")) {
+              leaf = if lc == some("Bool") ∧ rc == some("Bool") then some("Bool") else none
+            } else if lc == some("Int") ∨ lc == some("NegInt") ∨ rc == some("Int") ∨ rc == some("NegInt") {
+              leaf = some("Int")
+            } else if lc == some("Nat") ∧ rc == some("Nat") {
+              leaf = some("Nat")
+            } else {
+              leaf = none
+            }
+          }
         } else if op == "::" {
           leaf = some("List")
         } else if op == "++" {
@@ -12431,32 +12666,52 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
         }
       }
       AstTerm.Call(callee, _, _) ⇒ {
-        leaf = match chk_term_head_name(callee) {
-          some(cnm) ⇒ {
-            if cnm == "some" then some("Option")
-            else if cnm == "Result.Ok" ∨ cnm == "Result.Err" then some("Result")
-            else if cnm == "String.toBytes" then some("List")
-            else if cnm ∈ ["String.fromBytes", "String.slice", "String.trim", "String.concat", "String.buildRaw", "String.buildRawFrom", "RawBuf.withScratchBuildStr", "String.toLower", "String.toUpper", "Fs.readFileText"] then some("String")
-            else if cnm ∈ ["String.length", "String.byteAt", "List.length", "Map.size", "Set.size", "Int.natAbs"] then some("Nat")
-            else if cnm == "Int.ofNat" then some("Int")
-            else if cnm ∈ ["String.contains", "String.startsWith", "String.endsWith", "Map.contains", "Map.isEmpty", "Set.contains", "Set.isEmpty", "Fs.writeFile", "Fs.writeFileText"] then some("Bool")
-            else if cnm ∈ ["Map.empty", "Map.insert", "Map.remove"] then some("Map")
-            else if cnm == "Map.lookup" then some("Option")
-            else if cnm ∈ ["Set.empty", "Set.insert", "Set.remove", "Set.ofList", "Set.union", "Set.inter"] then some("Set")
-            else if cnm ∈ ["List.push", "List.append", "List.slice", "List.map", "List.filter", "List.reverse", "List.concat", "Fs.readFile"] then some("List")
-            else {
-              let parts = chk_str_split_char(cnm, 46)
-              if parts.length == 2 ∧ Map.contains(ctx.enums, parts[0]) then some("enum:" ++ parts[0])
-              else match Map.lookup(ctx.defs, cnm) {
-                some(di) ⇒ chk_mvs_coarse_of_ty(ctx, di.ret, false)
-                none ⇒ match Map.lookup(ctx.fn_sigs, cnm) {
-                  some(csig) ⇒ if csig.result_tys.length == 1 then chk_mvs_coarse_of_ty(ctx, csig.result_tys[0], false) else none
-                  none       ⇒ none
-                }
-              }
+        let meth_res : Option[String] = match callee {
+          AstTerm.FieldProj(recv, meth, _) ⇒ {
+            match chk_mvs_infer_coarse_fuel(ctx, ltys, recv, f1) {
+              some(rc) ⇒
+                if meth == "toBytes" ∧ rc == "String" then some("List")
+                else if meth == "slice" ∧ rc == "String" then some("String")
+                else if meth == "concat" ∧ rc == "String" then some("String")
+                else if (rc == "List" ∨ rc == "Bytes") ∧ meth ∈ ["map", "filter", "slice", "reverse", "push", "concat"] then some("List")
+                else if meth ∈ ["all", "any", "contains"] ∧ (rc ∈ ["List", "Bytes", "Set", "Map"]) then some("Bool")
+                else none
+              none ⇒ none
             }
           }
-          none ⇒ none
+          _ ⇒ none
+        }
+        match meth_res {
+          some(mr) ⇒ { leaf = some(mr) }
+          none ⇒ {
+            leaf = match chk_term_head_name(callee) {
+              some(cnm) ⇒ {
+                if cnm == "some" ∨ cnm == "Option.some" then some("Option")
+                else if cnm ∈ ["Ok", "Err", "Result.Ok", "Result.Err"] then some("Result")
+                else if cnm == "String.toBytes" then some("List")
+                else if cnm ∈ ["String.fromBytes", "String.slice", "String.trim", "String.concat", "String.buildRaw", "String.buildRawFrom", "RawBuf.withScratchBuildStr", "String.toLower", "String.toUpper", "Fs.readFileText", "Int.toString", "Nat.toString", "Symbol.toString"] then some("String")
+                else if cnm ∈ ["String.length", "String.byteAt", "List.length", "Map.size", "Set.size", "Int.natAbs", "Int.toNat", "Nat.succ", "succ", "Host.clockNs", "clock_ns"] then some("Nat")
+                else if cnm == "Int.ofNat" then some("Int")
+                else if cnm ∈ ["String.contains", "String.startsWith", "String.endsWith", "Map.contains", "Map.isEmpty", "Set.contains", "Set.isEmpty", "Set.subset", "Fs.writeFile", "Fs.writeFileText"] then some("Bool")
+                else if cnm ∈ ["Map.empty", "Map.insert", "Map.remove"] then some("Map")
+                else if cnm == "Map.lookup" then some("Option")
+                else if cnm ∈ ["Set.empty", "Set.singleton", "Set.insert", "Set.remove", "Set.ofList", "Set.union", "Set.inter", "Set.intersect"] then some("Set")
+                else if cnm ∈ ["List.empty", "List.range", "List.push", "List.append", "List.slice", "List.map", "List.filter", "List.reverse", "List.concat", "Fs.readFile", "Host.args"] then some("List")
+                else {
+                  let parts = chk_str_split_char(cnm, 46)
+                  if parts.length == 2 ∧ Map.contains(ctx.enums, parts[0]) then some("enum:" ++ parts[0])
+                  else match Map.lookup(ctx.defs, cnm) {
+                    some(di) ⇒ chk_mvs_coarse_of_ty(ctx, di.ret, false)
+                    none ⇒ match Map.lookup(ctx.fn_sigs, cnm) {
+                      some(csig) ⇒ if csig.result_tys.length == 1 then chk_mvs_coarse_of_ty(ctx, csig.result_tys[0], false) else none
+                      none       ⇒ none
+                    }
+                  }
+                }
+              }
+              none ⇒ none
+            }
+          }
         }
       }
       _ ⇒ { leaf = none }
@@ -12479,6 +12734,10 @@ def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : 
     }
   }
   none
+}
+
+def chk_mvs_infer_coarse_map(ctx : ChkCtx, ltys0 : Map[String, AstTerm], root : AstTerm) → Option[String] {
+  chk_mvs_infer_coarse_fuel(ctx, ltys0, root, 16)
 }
 
 def chk_mvs_infer_coarse(ctx : ChkCtx, mst : ChkMvsState, e : AstTerm) → Option[String] {
@@ -12631,7 +12890,7 @@ def chk_mvs_check_bridge_arg_ty(
       if got == "NegInt" ∧ want == "Nat" {
         chk_err(mut ctx, arg.span, "E_BRIDGE_NEG_CAP",
           "writable bridge " ++ cnm ++ " capacity cannot be negative")
-      } else if ¬chk_mvs_coarse_compat(got, want) {
+      } else if ¬(got == "Int" ∧ want == "Nat") ∧ ¬chk_mvs_coarse_compat(got, want) {
         chk_err(mut ctx, arg.span, "E_BRIDGE_ARG_TYPE",
           "bridge intrinsic " ++ cnm ++ " expects " ++ want ++ ", got " ++ got)
       }
@@ -13130,7 +13389,18 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
     }
     AstTerm.Binary(op, l, r, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, l)
-      chk_mvs_check_term(mut ctx, mut mst, r)
+      if op ≠ ":" ∧ op ≠ "as" {
+        chk_mvs_check_term(mut ctx, mut mst, r)
+      } else if ¬mst.is_prop {
+        match (chk_mvs_infer_coarse(ctx, mst, l), chk_mvs_coarse_of_ty(ctx, r, false)) {
+          (some(got), some(want)) ⇒ {
+            if ¬chk_mvs_coarse_compat(got, want) {
+              chk_err(mut ctx, sp, "E_TYPE_MISMATCH", "type ascription expects " ++ want ++ ", got " ++ got)
+            }
+          }
+          _ ⇒ ()
+        }
+      }
       if mst.need_alloc_chk ∧ (op == "::" ∨ op == "++") {
         chk_check_shell_alloc_req(mut ctx, mst, sp, "heap sequence operation '" ++ op ++ "'")
       }
@@ -13210,12 +13480,14 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
     AstTerm.MatchExpr(scrut, arms, _) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, scrut)
       let saved_me_ltys = mst.local_tys
+      let scrut_ty = chk_mvs_infer_ast_ty_map(ctx, saved_me_ltys, scrut)
       for arm in arms {
         mst.local_tys = saved_me_ltys
         for ap in arm.pats {
           for b in chk_pat_binders(ap) {
             mst.local_tys = Map.remove(mst.local_tys, b)
           }
+          mst.local_tys = chk_mvs_bind_pat_tys(ctx, ap, scrut_ty, mst.local_tys, 8)
         }
         match arm.body_term {
           some(bt) ⇒ chk_mvs_check_term(mut ctx, mut mst, bt)
@@ -13279,15 +13551,60 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
     }
     AstTerm.FieldProj(b, fld, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, b)
-      if fld == "length" {
-        match chk_mvs_infer_coarse(ctx, mst, b) {
-          some(bc) ⇒ {
+      match chk_mvs_infer_coarse(ctx, mst, b) {
+        some(bc) ⇒ {
+          if chk_str_starts_with(bc, "rec:") {
+            let rnm = String.slice(bc, 4, bc.length)
+            match Map.lookup(ctx.types, rnm) {
+              some(ti) ⇒ {
+                var found_f = false
+                for df in ti.fields {
+                  if df.name == fld { found_f = true }
+                }
+                if ¬found_f {
+                  chk_err(mut ctx, sp, "E_RECORD_UNKNOWN_FIELD",
+                    "type " ++ rnm ++ " has no field '" ++ fld ++ "'")
+                }
+              }
+              none ⇒ ()
+            }
+          } else if fld == "length" {
             if bc ∈ ["Nat", "Int", "NegInt", "Bool", "Float", "Unit", "Tuple", "Map", "Set", "Option", "Result", "Fn"] ∨ chk_str_starts_with(bc, "enum:") {
               chk_err(mut ctx, sp, "E_TYPE_MISMATCH", "cannot access .length on value of type " ++ bc)
             }
+          } else if bc == "Tuple" {
+            if ¬chk_mvs_is_all_digits(fld) {
+              chk_err(mut ctx, sp, "E_TYPE_MISMATCH", "cannot access non-numeric field '." ++ fld ++ "' on Tuple")
+            } else if ¬mst.is_prop {
+              match chk_mvs_infer_ast_ty_map(ctx, mst.local_tys, b) {
+                some(t_ty) ⇒ {
+                  let ar_opt : Option[Nat] = match t_ty {
+                    AstTerm.Tuple(ets, _) ⇒ some(ets.length)
+                    AstTerm.Binary("×", _, _, _) ⇒ match chk_flatten_tuple_type(t_ty) {
+                      some(flat) ⇒ some(flat.length)
+                      none       ⇒ none
+                    }
+                    _ ⇒ none
+                  }
+                  match (ar_opt, ast_parse_nat_raw(fld)) {
+                    (some(ar), some(idx)) ⇒ {
+                      if idx == 0 ∨ idx > ar {
+                        chk_err(mut ctx, sp, "E_TYPE_MISMATCH",
+                          "tuple index ." ++ fld ++ " out of bounds for " ++ ast_nat_to_string(ar) ++ "-tuple")
+                      }
+                    }
+                    _ ⇒ ()
+                  }
+                }
+                none ⇒ ()
+              }
+            }
+          } else if ¬mst.is_prop {
+            chk_err(mut ctx, sp, "E_TYPE_MISMATCH",
+              "cannot access field '." ++ fld ++ "' on value of type " ++ bc)
           }
-          none ⇒ ()
         }
+        none ⇒ ()
       }
     }
     AstTerm.Index(b, args, sp) ⇒ {
@@ -13319,7 +13636,69 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
         }
         chk_check_call_mut_disjointness_opts(mut ctx, args, (¬mst.is_def) ∨ is_sym_call, sp)
       }
-      chk_mvs_check_term(mut ctx, mut mst, callee)
+      match callee {
+        AstTerm.FieldProj(recv_e, meth_nm, _) ⇒ {
+          chk_mvs_check_term(mut ctx, mut mst, recv_e)
+          if ¬mst.is_prop {
+            match chk_mvs_infer_coarse(ctx, mst, recv_e) {
+              some(rc) ⇒ {
+                if rc == "List" ∨ rc == "Bytes" {
+                  if ¬(meth_nm ∈ ["map", "filter", "foldl", "all", "any", "slice", "reverse", "push", "concat", "contains"]) {
+                    chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+                      rc ++ " value has no method '." ++ meth_nm ++ "'")
+                  }
+                } else if rc == "String" {
+                  if ¬(meth_nm ∈ ["toBytes", "slice", "concat"]) {
+                    chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+                      "String value has no method '." ++ meth_nm ++ "'")
+                  }
+                } else if rc == "Set" ∨ rc == "Map" {
+                  if meth_nm ≠ "contains" {
+                    chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+                      rc ++ " value has no method '." ++ meth_nm ++ "'")
+                  }
+                } else if chk_str_starts_with(rc, "rec:") {
+                  let rnm = String.slice(rc, 4, rc.length)
+                  match Map.lookup(ctx.types, rnm) {
+                    some(ti) ⇒ {
+                      var found_m = false
+                      for df in ti.fields {
+                        if df.name == meth_nm {
+                          found_m = true
+                          if ti.span.file ≠ "<headers>" {
+                            match chk_mvs_coarse_of_ty(ctx, df.ty, false) {
+                              some(fc) ⇒ if fc ≠ "Fn" {
+                                chk_err(mut ctx, sp, "E_TYPE_MISMATCH",
+                                  "cannot call non-function field '" ++ meth_nm ++ "' of type " ++ fc ++ " on " ++ rnm)
+                              }
+                              none ⇒ ()
+                            }
+                          }
+                        }
+                      }
+                      if ¬found_m {
+                        chk_err(mut ctx, sp, "E_RECORD_UNKNOWN_FIELD",
+                          "type " ++ rnm ++ " has no field or method '" ++ meth_nm ++ "'")
+                      }
+                    }
+                    none ⇒ ()
+                  }
+                } else if rc == "Tuple" {
+                  if ¬chk_mvs_is_all_digits(meth_nm) {
+                    chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+                      "Tuple value has no method '." ++ meth_nm ++ "'")
+                  }
+                } else {
+                  chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+                    "value of type " ++ rc ++ " has no method '." ++ meth_nm ++ "'")
+                }
+              }
+              none ⇒ ()
+            }
+          }
+        }
+        _ ⇒ chk_mvs_check_term(mut ctx, mut mst, callee)
+      }
       for a in args {
         chk_mvs_check_term(mut ctx, mut mst, a.expr)
       }
@@ -13402,12 +13781,13 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
           ; Check verified slice-borrow bridge intrinsics (String.withRawBytes, etc.)
           let is_bridge = chk_check_bridge_intrinsic_call(mut ctx, mut mst, cnm, args, sp)
           ; Lightweight coarse argument type checks for core stdlib builtins
-          if (¬is_bridge) ∧ args.length ≥ 1 {
+          if (¬is_bridge) ∧ (¬mst.is_prop) ∧ args.length ≥ 1 {
             let std_want_opt =
               if cnm ∈ ["String.toBytes", "String.slice", "String.byteAt", "String.length", "String.trim", "String.contains", "String.startsWith", "String.endsWith", "String.split", "String.toLower", "String.toUpper", "String.indexOf", "String.chars"] then some("String")
               else if cnm ∈ ["String.fromBytes", "Set.ofList", "List.length", "List.slice", "List.push", "List.append", "List.map", "List.filter", "List.reverse", "List.head", "List.tail", "List.contains", "List.any", "List.all", "List.get", "List.set", "List.concat"] then some("List")
               else if cnm ∈ ["Map.lookup", "Map.insert", "Map.remove", "Map.contains", "Map.size", "Map.isEmpty"] then some("Map")
-              else if cnm ∈ ["Set.insert", "Set.remove", "Set.contains", "Set.union", "Set.inter", "Set.size", "Set.isEmpty"] then some("Set")
+              else if cnm ∈ ["Set.insert", "Set.remove", "Set.contains", "Set.union", "Set.inter", "Set.intersect", "Set.subset", "Set.size", "Set.isEmpty"] then some("Set")
+              else if cnm ∈ ["Int.ofNat", "Nat.toString", "Nat.succ", "succ", "List.range"] then some("Nat")
               else none
             match std_want_opt {
               some(sw) ⇒ match chk_mvs_infer_coarse(ctx, mst, args[0].expr) {
@@ -13418,6 +13798,80 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
                 none ⇒ ()
               }
               none ⇒ ()
+            }
+            if cnm == "String.byteAt" ∧ args.length ≥ 2 {
+              match chk_mvs_infer_coarse(ctx, mst, args[1].expr) {
+                some(sg) ⇒ if ¬chk_mvs_coarse_compat(sg, "Nat") {
+                  chk_err(mut ctx, args[1].span, "E_TYPE_MISMATCH",
+                    cnm ++ " argument 2 expects Nat, got " ++ sg)
+                }
+                none ⇒ ()
+              }
+            } else if (cnm == "String.slice" ∨ cnm == "List.slice") ∧ args.length ≥ 3 {
+              for si in 1 .. 3 {
+                match chk_mvs_infer_coarse(ctx, mst, args[si].expr) {
+                  some(sg) ⇒ if ¬chk_mvs_coarse_compat(sg, "Nat") {
+                    chk_err(mut ctx, args[si].span, "E_TYPE_MISMATCH",
+                      cnm ++ " argument " ++ ast_nat_to_string(si + 1) ++ " expects Nat, got " ++ sg)
+                  }
+                  none ⇒ ()
+                }
+              }
+            }
+          }
+          ; Coarse argument type checks for declared defs, shells, and enum constructors
+          if (¬is_bridge) ∧ (¬mst.is_prop) {
+            let is_local_call = match callee {
+              AstTerm.Ident(lnm, _) ⇒ Map.contains(mst.local_tys, lnm)
+              _ ⇒ false
+            }
+            if ¬is_local_call {
+              match Map.lookup(ctx.defs, cnm) {
+                some(cdi) ⇒ {
+                  if cdi.span.file ≠ "<headers>" ∧ cdi.params.length == args.length {
+                    for ai in 0 .. args.length {
+                      match (chk_mvs_infer_coarse(ctx, mst, args[ai].expr), chk_mvs_coarse_of_ty(ctx, cdi.params[ai].ty, false)) {
+                        (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+                          chk_err(mut ctx, args[ai].span, "E_TYPE_MISMATCH",
+                            "call to " ++ cnm ++ " argument " ++ ast_nat_to_string(ai + 1) ++ " expects " ++ want ++ ", got " ++ got)
+                        }
+                        _ ⇒ ()
+                      }
+                    }
+                  }
+                }
+                none ⇒ match Map.lookup(ctx.fn_sigs, cnm) {
+                  some(csig) ⇒ {
+                    if csig.is_shell ∧ csig.span.file ≠ "<headers>" ∧ csig.param_tys.length == args.length {
+                      for ai in 0 .. args.length {
+                        match (chk_mvs_infer_coarse(ctx, mst, args[ai].expr), chk_mvs_coarse_of_ty(ctx, csig.param_tys[ai], false)) {
+                          (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+                            chk_err(mut ctx, args[ai].span, "E_TYPE_MISMATCH",
+                              "call to " ++ cnm ++ " argument " ++ ast_nat_to_string(ai + 1) ++ " expects " ++ want ++ ", got " ++ got)
+                          }
+                          _ ⇒ ()
+                        }
+                      }
+                    }
+                  }
+                  none ⇒ match Map.lookup(ctx.res_tabs.ctor_params, cnm) {
+                    some(ctys) ⇒ {
+                      if ctys.length == args.length {
+                        for ai in 0 .. args.length {
+                          match (chk_mvs_infer_coarse(ctx, mst, args[ai].expr), chk_mvs_coarse_of_ty(ctx, ctys[ai], false)) {
+                            (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+                              chk_err(mut ctx, args[ai].span, "E_TYPE_MISMATCH",
+                                "constructor " ++ cnm ++ " argument " ++ ast_nat_to_string(ai + 1) ++ " expects " ++ want ++ ", got " ++ got)
+                            }
+                            _ ⇒ ()
+                          }
+                        }
+                      }
+                    }
+                    none ⇒ ()
+                  }
+                }
+              }
             }
           }
           ; Check call to known fn/shell
@@ -13487,7 +13941,18 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
             } else {
               var found_f = false
               for df in ti.fields {
-                if df.name == fnm { found_f = true }
+                if df.name == fnm {
+                  found_f = true
+                  if (¬mst.is_prop) ∧ ti.span.file ≠ "<headers>" {
+                    match (chk_mvs_infer_coarse(ctx, mst, fs[fi].2), chk_mvs_coarse_of_ty(ctx, df.ty, false)) {
+                      (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+                        chk_err(mut ctx, ast_term_span(fs[fi].2), "E_TYPE_MISMATCH",
+                          "record " ++ nm ++ " field '" ++ fnm ++ "' expects " ++ want ++ ", got " ++ got)
+                      }
+                      _ ⇒ ()
+                    }
+                  }
+                }
               }
               if ¬found_f {
                 chk_err(mut ctx, sp, "E_RECORD_UNKNOWN_FIELD",
@@ -13507,7 +13972,40 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
       for pr in fs {
         chk_mvs_check_term(mut ctx, mut mst, pr.2)
       }
-      let _ = sp
+      if ¬mst.is_prop {
+        match chk_mvs_infer_coarse(ctx, mst, b) {
+          some(bc) ⇒ if chk_str_starts_with(bc, "rec:") {
+            let rnm = String.slice(bc, 4, bc.length)
+            match Map.lookup(ctx.types, rnm) {
+              some(ti) ⇒ {
+                for pr in fs {
+                  var found_u = false
+                  for df in ti.fields {
+                    if df.name == pr.1 {
+                      found_u = true
+                      if ti.span.file ≠ "<headers>" {
+                        match (chk_mvs_infer_coarse(ctx, mst, pr.2), chk_mvs_coarse_of_ty(ctx, df.ty, false)) {
+                          (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+                            chk_err(mut ctx, ast_term_span(pr.2), "E_TYPE_MISMATCH",
+                              "record update " ++ rnm ++ "." ++ pr.1 ++ " expects " ++ want ++ ", got " ++ got)
+                          }
+                          _ ⇒ ()
+                        }
+                      }
+                    }
+                  }
+                  if ¬found_u {
+                    chk_err(mut ctx, sp, "E_RECORD_UNKNOWN_FIELD",
+                      "type " ++ rnm ++ " has no field '" ++ pr.1 ++ "' in record update")
+                  }
+                }
+              }
+              none ⇒ ()
+            }
+          }
+          none ⇒ ()
+        }
+      }
     }
     AstTerm.Tuple(es, _) ⇒ {
       for e in es {
@@ -13605,7 +14103,7 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
     AstStmt.Assign(lval, aop, rhs, sp) ⇒ {
       chk_mvs_check_term(mut ctx, mut mst, lval)
       chk_mvs_check_term(mut ctx, mut mst, rhs)
-      if aop == "=" {
+      if aop ∈ ["=", "+=", "-=", "*="] {
         match lval {
           AstTerm.Ident(lnm, _) ⇒ match Map.lookup(mst.local_tys, lnm) {
             some(lty) ⇒ match (chk_mvs_infer_coarse(ctx, mst, rhs), chk_mvs_coarse_of_ty(ctx, lty, true)) {
@@ -13714,8 +14212,9 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
       if fbinder ≠ "" ∧ fbinder ≠ "_" {
         mst.local_tys = Map.remove(mst.local_tys, fbinder)
         match iter {
-          AstTerm.Binary("..", lo_t, hi_t, _) ⇒ {
-            let is_nat_r = chk_mvs_infer_coarse(ctx, mst, lo_t) == some("Nat") ∧ chk_mvs_infer_coarse(ctx, mst, hi_t) == some("Nat")
+          AstTerm.Binary("..", lo_t, _, _) ⇒ {
+            ; Every `i` in `lo .. hi` satisfies `lo ≤ i`, so `lo : Nat` guarantees `i : Nat`.
+            let is_nat_r = chk_mvs_infer_coarse(ctx, mst, lo_t) == some("Nat")
             mst.local_tys = Map.insert(mst.local_tys, fbinder, AstTerm.Ident(if is_nat_r then "Nat" else "Int", sp))
           }
           _ ⇒ match chk_mvs_infer_ast_ty_map(ctx, saved_f_ltys, iter) {
@@ -13750,6 +14249,7 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
       chk_mvs_check_term(mut ctx, mut mst, scrut)
       let saved_m_hyps = mst.hyps
       let saved_m_ltys = mst.local_tys
+      let scrut_ty = chk_mvs_infer_ast_ty_map(ctx, saved_m_ltys, scrut)
       for arm in arms {
         mst.hyps = saved_m_hyps
         mst.local_tys = saved_m_ltys
@@ -13757,6 +14257,7 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
           for b in chk_pat_binders(ap) {
             mst.local_tys = Map.remove(mst.local_tys, b)
           }
+          mst.local_tys = chk_mvs_bind_pat_tys(ctx, ap, scrut_ty, mst.local_tys, 8)
         }
         match arm.body_term {
           some(bt) ⇒ chk_mvs_check_term(mut ctx, mut mst, bt)
@@ -13824,7 +14325,10 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
       mst.in_cleanup = saved_cl
     }
     AstStmt.AssertStmt(prop, ev, sp) ⇒ {
+      let saved_ip = mst.is_prop
+      if ¬chk_res_is_warn_ev(ev) { mst.is_prop = true }
       chk_mvs_check_term(mut ctx, mut mst, prop)
+      mst.is_prop = saved_ip
       match ev {
         AstEvidence.Warn ⇒ {
           mst.has_warn = true
@@ -13864,10 +14368,24 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
       }
       mst.hyps = mst.hyps ++ [prop]
     }
-    AstStmt.ReturnStmt(vopt, _) ⇒ {
+    AstStmt.ReturnStmt(vopt, sp) ⇒ {
       match vopt {
-        some(v) ⇒ chk_mvs_check_term(mut ctx, mut mst, v)
-        none    ⇒ ()
+        some(v) ⇒ {
+          chk_mvs_check_term(mut ctx, mut mst, v)
+          if ¬mst.is_prop {
+            match mst.ret_ty_opt {
+              some(rty) ⇒ match (chk_mvs_infer_coarse(ctx, mst, v), chk_mvs_coarse_of_ty(ctx, rty, false)) {
+                (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+                  chk_err(mut ctx, sp, "E_TYPE_MISMATCH",
+                    "return in " ++ mst.owner_sym ++ " expects " ++ want ++ ", got " ++ got)
+                }
+                _ ⇒ ()
+              }
+              none ⇒ ()
+            }
+          }
+        }
+        none ⇒ ()
       }
     }
     AstStmt.SsaTermStmt(AstSsaTerm.Trap(sp)) ⇒ {
@@ -16659,10 +17177,12 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
   for p in di.params {
     def_ltys = Map.insert(def_ltys, p.name, p.ty)
   }
+  let is_prop_def = chk_res_is_spec_def(di.path, di.params, di.ret)
   var mst = ChkMvsState {
     owner_sym        := di.path,
     is_def           := true,
     is_shell         := false,
+    is_prop          := is_prop_def,
     is_total         := true,
     in_tcb_handler   := false,
     need_alloc_chk   := false,
@@ -16678,6 +17198,7 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
     callees        := [],
     tcb_uses       := [],
     local_tys      := def_ltys,
+    ret_ty_opt     := if is_prop_def then none else some(di.ret),
     ctx_binders    := cbs,
     hyps           := init_hyps,
     param_names    := [],
@@ -16685,6 +17206,20 @@ def chk_check_def_decl(mut ctx : ChkCtx, di : ChkDefInfo) → Unit {
   }
   for st in di.body {
     chk_mvs_check_stmt(mut ctx, mut mst, st)
+  }
+  if (¬is_prop_def) ∧ di.body.length > 0 {
+    match di.body[di.body.length - 1] {
+      AstStmt.ExprStmt(tail_e, tsp) ⇒ {
+        match (chk_mvs_infer_coarse(ctx, mst, tail_e), chk_mvs_coarse_of_ty(ctx, di.ret, false)) {
+          (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+            chk_err(mut ctx, tsp, "E_TYPE_MISMATCH",
+              "def " ++ di.path ++ " return value expects " ++ want ++ ", got " ++ got)
+          }
+          _ ⇒ ()
+        }
+      }
+      _ ⇒ ()
+    }
   }
   ; Check recursion termination (structural Occurs decrease or explicit WellFounded decreases)
   if mst.has_self_call {
@@ -17074,6 +17609,7 @@ def chk_check_shell_decl(
   is_total : Bool,
   sym      : String,
   params   : List[AstParam],
+  ret      : AstTerm,
   row_opt  : Option[AstRow],
   req_opt  : Option[AstTerm],
   ens_opt  : Option[AstTerm],
@@ -17102,6 +17638,7 @@ def chk_check_shell_decl(
     owner_sym        := sym,
     is_def           := false,
     is_shell         := true,
+    is_prop          := false,
     is_total         := is_total,
     in_tcb_handler   := false,
     need_alloc_chk   := need_alloc,
@@ -17117,6 +17654,7 @@ def chk_check_shell_decl(
     callees        := [],
     tcb_uses       := [],
     local_tys      := ltys,
+    ret_ty_opt     := some(ret),
     ctx_binders    := cbs,
     hyps           := init_hyps,
     param_names    := [],
@@ -17124,6 +17662,20 @@ def chk_check_shell_decl(
   }
   for st in body {
     chk_mvs_check_stmt(mut ctx, mut mst, st)
+  }
+  if body.length > 0 {
+    match body[body.length - 1] {
+      AstStmt.ExprStmt(tail_e, tsp) ⇒ {
+        match (chk_mvs_infer_coarse(ctx, mst, tail_e), chk_mvs_coarse_of_ty(ctx, ret, false)) {
+          (some(got), some(want)) ⇒ if ¬chk_mvs_coarse_compat(got, want) {
+            chk_err(mut ctx, tsp, "E_TYPE_MISMATCH",
+              "shell " ++ sym ++ " return value expects " ++ want ++ ", got " ++ got)
+          }
+          _ ⇒ ()
+        }
+      }
+      _ ⇒ ()
+    }
   }
   if is_total ∧ mst.has_self_call {
     match dec_opt {
@@ -17334,10 +17886,15 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         cbs = cbs ++ [(p.name, p.ty)]
         pnames = pnames ++ [p.name]
       }
+      let hm_ret_opt : Option[AstTerm] = match m.ret {
+        AstDemandRet.Single(rt, _) ⇒ some(rt)
+        _ ⇒ none
+      }
       var mst = ChkMvsState {
         owner_sym        := hi.sym,
         is_def           := false,
         is_shell         := false,
+        is_prop          := false,
         is_total         := hi.is_total,
         in_tcb_handler   := is_tcb,
         need_alloc_chk   := false,
@@ -17353,6 +17910,7 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         callees        := [],
         tcb_uses       := [],
         local_tys      := ltys,
+        ret_ty_opt     := hm_ret_opt,
         ctx_binders    := cbs,
         hyps           := [],
         param_names    := pnames,
@@ -18768,18 +19326,20 @@ def chk_res_builtin_arities() → Map[String, Nat] {
 
 def chk_res_empty_tabs() → ChkResTabs {
   ChkResTabs {
-    ready         := false,
-    is_chunk      := false,
-    fns           := Map.empty[String, (Bool × Nat)],
-    unfilled_dems := Set.empty[String],
-    ctors         := Map.empty[String, Nat],
-    ctor_sibs     := Map.empty[String, Nat],
-    zero_ctors    := Set.empty[String],
-    variant_names := Set.empty[String],
-    cap_meths     := Set.empty[String],
-    handlers      := Set.empty[String],
-    prop_defs     := Set.empty[String],
-    builtins      := Map.empty[String, Nat]
+    ready          := false,
+    is_chunk       := false,
+    fns            := Map.empty[String, (Bool × Nat)],
+    unfilled_dems  := Set.empty[String],
+    ctors          := Map.empty[String, Nat],
+    ctor_sibs      := Map.empty[String, Nat],
+    ctor_params    := Map.empty[String, List[AstTerm]],
+    zero_ctors     := Set.empty[String],
+    variant_names  := Set.empty[String],
+    all_rec_fields := Set.empty[String],
+    cap_meths      := Set.empty[String],
+    handlers       := Set.empty[String],
+    prop_defs      := Set.empty[String],
+    builtins       := Map.empty[String, Nat]
   }
 }
 
@@ -18812,6 +19372,28 @@ def chk_res_is_prop_ret(ret : AstTerm) → Bool {
   }
 }
 
+def chk_res_ty_is_bitvec(ty : AstTerm) → Bool {
+  match ty {
+    AstTerm.Ident("BitVec", _) ⇒ true
+    AstTerm.Index(AstTerm.Ident("BitVec", _), _, _) ⇒ true
+    AstTerm.Path(ps, _) ⇒ ps.length == 1 ∧ ps[0] == "BitVec"
+    _ ⇒ false
+  }
+}
+
+def chk_res_has_bitvec_param(params : List[AstParam]) → Bool {
+  for p in params {
+    if chk_res_ty_is_bitvec(p.ty) { return true }
+  }
+  false
+}
+
+; Spec/proof-only defs (`→ Prop` predicates and `BitVec[...]` custom fuzz generators, §5.4(2)):
+; may use proof-only constructs (`u`/`s`/`Nat.pred`/etc.), and cannot be called from executable code.
+def chk_res_is_spec_def(path : String, params : List[AstParam], ret : AstTerm) → Bool {
+  (chk_res_is_prop_ret(ret) ∨ chk_res_has_bitvec_param(params)) ∧ path ≠ "main"
+}
+
 ; Mirrors `low_term_to_name` (handler `for` type → capability name).
 def chk_res_term_name(t : AstTerm) → String {
   match t {
@@ -18830,8 +19412,10 @@ def chk_res_build_tabs(decls : List[AstDecl], is_chunk : Bool) → ChkResTabs {
   var def_names = Set.empty[String]
   var dem_names : List[String] = []
   var ctors = Map.empty[String, Nat]
+  var ctor_params = Map.empty[String, List[AstTerm]]
   var zero_ctors = Set.empty[String]
   var variant_names = Set.empty[String]
+  var all_rec_fields = Set.empty[String]
   var cap_meths = Set.empty[String]
   var handlers = Set.empty[String]
   var prop_defs = Set.empty[String]
@@ -18863,17 +19447,23 @@ def chk_res_build_tabs(decls : List[AstDecl], is_chunk : Bool) → ChkResTabs {
   }
   for d in decls {
     match d {
-      AstDecl.EnumDecl(ename, _, vs, _) ⇒ {
+      AstDecl.TypeDecl(_, _, _, _, flds, _, _) ⇒ {
+        for f in flds { all_rec_fields = Set.insert(all_rec_fields, f.name) }
+      }
+      AstDecl.EnumDecl(ename, _, vs, sp) ⇒ {
         for v in vs {
           let qname = ename ++ "." ++ v.name
           let ar = v.params.length
+          let ptys = if sp.file ≠ "<headers>" then v.params.map(fun (vp : AstVariantParam) ⇒ vp.ty) else []
           ctors = Map.insert(ctors, qname, ar)
           ctor_sibs = Map.insert(ctor_sibs, qname, vs.length)
+          if ptys.length == ar ∧ ar > 0 { ctor_params = Map.insert(ctor_params, qname, ptys) }
           if ar == 0 { zero_ctors = Set.insert(zero_ctors, qname) }
           let cnt = match Map.lookup(bare_counts, v.name) { some(k) ⇒ k, none ⇒ 0 }
           if cnt == 1 ∧ chk_res_is_upper_ascii(v.name) ∧ ¬Map.contains(ctors, v.name) {
             ctors = Map.insert(ctors, v.name, ar)
             ctor_sibs = Map.insert(ctor_sibs, v.name, vs.length)
+            if ptys.length == ar ∧ ar > 0 { ctor_params = Map.insert(ctor_params, v.name, ptys) }
             if ar == 0 { zero_ctors = Set.insert(zero_ctors, v.name) }
           }
         }
@@ -18882,7 +19472,7 @@ def chk_res_build_tabs(decls : List[AstDecl], is_chunk : Bool) → ChkResTabs {
         fns = Map.insert(fns, path, (false, params.length))
         def_names = Set.insert(def_names, path)
         if path == "main" { fns = Map.insert(fns, "@main", (false, params.length)) }
-        if chk_res_is_prop_ret(ret) ∧ path ≠ "main" { prop_defs = Set.insert(prop_defs, path) }
+        if chk_res_is_spec_def(path, params, ret) { prop_defs = Set.insert(prop_defs, path) }
       }
       AstDecl.ShellDecl(_, sym, _, params, _, _, _, _, _, _, _) ⇒ {
         fns = Map.insert(fns, sym, (false, params.length))
@@ -18897,7 +19487,7 @@ def chk_res_build_tabs(decls : List[AstDecl], is_chunk : Bool) → ChkResTabs {
       AstDecl.DemandDecl(AstDemandKind.DemandDef(path, _, params, ret, _, _, _), _) ⇒ {
         if ¬Map.contains(fns, path) { fns = Map.insert(fns, path, (false, params.length)) }
         dem_names = dem_names ++ [path]
-        if chk_res_is_prop_ret(ret) { prop_defs = Set.insert(prop_defs, path) }
+        if chk_res_is_spec_def(path, params, ret) { prop_defs = Set.insert(prop_defs, path) }
       }
       AstDecl.CapDecl(is_ssa, path, _, _, members, _) ⇒ {
         if ¬is_ssa {
@@ -18925,18 +19515,20 @@ def chk_res_build_tabs(decls : List[AstDecl], is_chunk : Bool) → ChkResTabs {
     }
   }
   ChkResTabs {
-    ready         := true,
-    is_chunk      := is_chunk,
-    fns           := fns,
-    unfilled_dems := unfilled_dems,
-    ctors         := ctors,
-    ctor_sibs     := ctor_sibs,
-    zero_ctors    := zero_ctors,
-    variant_names := variant_names,
-    cap_meths     := cap_meths,
-    handlers      := handlers,
-    prop_defs     := prop_defs,
-    builtins      := chk_res_builtin_arities()
+    ready          := true,
+    is_chunk       := is_chunk,
+    fns            := fns,
+    unfilled_dems  := unfilled_dems,
+    ctors          := ctors,
+    ctor_sibs      := ctor_sibs,
+    ctor_params    := ctor_params,
+    zero_ctors     := zero_ctors,
+    variant_names  := variant_names,
+    all_rec_fields := all_rec_fields,
+    cap_meths      := cap_meths,
+    handlers       := handlers,
+    prop_defs      := prop_defs,
+    builtins       := chk_res_builtin_arities()
   }
 }
 
@@ -18952,7 +19544,7 @@ def chk_res_proof_only_hint(nm : String) → String {
 def chk_res_unresolved_name(mut ctx : ChkCtx, tabs : ChkResTabs, nm : String, sp : Span) → Unit {
   if nm ∈ tabs.prop_defs {
     chk_err(mut ctx, sp, "E_UNRESOLVED_NAME",
-      "'" ++ nm ++ "' is a proof-only `→ Prop` def and cannot be used in executable code")
+      "'" ++ nm ++ "' is a proof/spec-only def (`→ Prop` or `BitVec[...]` generator) and cannot be used in executable code")
   } else {
     chk_err(mut ctx, sp, "E_UNRESOLVED_NAME",
       "unresolved name '" ++ nm ++ "' in executable code: not a local, def/shell/fn, constructor, or lowered builtin" ++
@@ -19267,7 +19859,7 @@ def chk_res_static_call(
       chk_res_note_ref(mut ctx, tabs, cname, sp)
       if cname ∈ tabs.prop_defs {
         chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
-          "call to proof-only `→ Prop` def " ++ cname ++ " from executable code")
+          "call to proof/spec-only def " ++ cname ++ " (`→ Prop` or `BitVec[...]` generator) from executable code")
       } else if (¬fi.1) ∧ args.length ≠ fi.2 {
         chk_res_arity_err(mut ctx, sp, "call to " ++ cname, fi.2, args.length)
       }
@@ -19333,7 +19925,14 @@ def chk_res_call(
           chk_res_term(mut ctx, tabs, locals, recv, f1)
           return chk_res_args(mut ctx, tabs, locals, args, f1)
         }
-        none ⇒ ()
+        none ⇒ {
+          if (¬chk_mvs_is_all_digits(meth)) ∧ (¬(meth ∈ tabs.all_rec_fields)) {
+            chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
+              "unknown method '." ++ meth ++ "' on value receiver: not a lowered method or declared record field")
+            chk_res_term(mut ctx, tabs, locals, recv, f1)
+            return chk_res_args(mut ctx, tabs, locals, args, f1)
+          }
+        }
       }
     }
     _ ⇒ ()
@@ -19748,7 +20347,7 @@ def chk_res_check_decls(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
     for d in decls {
       match d {
         AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, _) ⇒ {
-          if (¬chk_res_is_prop_ret(ret)) ∨ path == "main" {
+          if ¬chk_res_is_spec_def(path, params, ret) {
             chk_res_stmts(mut ctx, tabs, chk_res_params_scope(params), body, 1024)
           }
         }
@@ -19800,7 +20399,7 @@ def chk_res_check_decls(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
   for d in decls {
     match d {
       AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, sp) ⇒ {
-        if (¬chk_res_is_prop_ret(ret)) ∨ path == "main" {
+        if ¬chk_res_is_spec_def(path, params, ret) {
           let r = chk_res_run_body(mut ctx, tabs, chk_res_params_scope(params), body)
           def_res = Map.insert(def_res, path, r)
           n_defs = n_defs + 1
@@ -20196,8 +20795,8 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
         ctx.fn_infos = ctx.fn_infos ++ [fi]
         ctx.fn_info_map = Map.insert(ctx.fn_info_map, encoded_sym, fi)
       }
-      AstDecl.ShellDecl(is_total, sym, _, params, _, row_opt, req_opt, ens_opt, dec_opt, body, sp) ⇒ {
-        let fi = chk_check_shell_decl(mut ctx, is_total, sym, params, row_opt, req_opt, ens_opt, dec_opt, body, sp)
+      AstDecl.ShellDecl(is_total, sym, _, params, ret, row_opt, req_opt, ens_opt, dec_opt, body, sp) ⇒ {
+        let fi = chk_check_shell_decl(mut ctx, is_total, sym, params, ret, row_opt, req_opt, ens_opt, dec_opt, body, sp)
         ctx.fn_infos = ctx.fn_infos ++ [fi]
         ctx.fn_info_map = Map.insert(ctx.fn_info_map, sym, fi)
       }
