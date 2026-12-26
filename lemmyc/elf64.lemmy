@@ -9,6 +9,31 @@
 def elf_em_x86_64() → Nat { 62 }
 def elf_em_aarch64() → Nat { 183 }
 
+; ELF64 header / layout constants (SysV AMD64 / ELF64)
+def elf_class_64() → Nat { 2 }
+def elf_data_2lsb() → Nat { 1 }
+def elf_ev_current() → Nat { 1 }
+def elf_et_rel() → Nat { 1 }
+def elf_ehdr_size() → Nat { 64 }
+def elf_shdr_size() → Nat { 64 }
+def elf_sym_size() → Nat { 24 }
+def elf_rela_size() → Nat { 24 }
+def elf_shnum_canon() → Nat { 12 }
+def elf_shstrndx_canon() → Nat { 10 }
+def elf_shstrtab_len() → Nat { 103 }
+
+; Section header types and flags
+def elf_sht_null() → Nat { 0 }
+def elf_sht_progbits() → Nat { 1 }
+def elf_sht_symtab() → Nat { 2 }
+def elf_sht_strtab() → Nat { 3 }
+def elf_sht_rela() → Nat { 4 }
+def elf_sht_nobits() → Nat { 8 }
+def elf_shf_write() → Nat { 1 }
+def elf_shf_alloc() → Nat { 2 }
+def elf_shf_execinstr() → Nat { 4 }
+def elf_shf_info_link() → Nat { 64 }
+
 ; x86_64 relocations
 def elf_r_x86_64_none() → Nat { 0 }
 def elf_r_x86_64_64() → Nat { 1 }
@@ -212,124 +237,83 @@ def elf_strtab_bytes(tab : ElfStrTab) → List[Nat] {
   else elf_concat_byte_chunks(tab.chunks)
 }
 
+; Pure, total canonical little-endian byte writers & alignment helpers
+; (zero `let`/`var`/`for`, directly called by the real ELF64 emitter below and
+; directly lifted into CIC by `lemmyc/proofs/x86_o0_elf64.lemmy`).
+def elf_u16_le(v : Nat) → List[Nat] {
+  [v mod 256, (v / 256) mod 256]
+}
+
+def elf_u32_le(v : Nat) → List[Nat] {
+  [v mod 256, (v / 256) mod 256, ((v / 256) / 256) mod 256, (((v / 256) / 256) / 256) mod 256]
+}
+
+def elf_u64_le(v : Nat) → List[Nat] {
+  elf_u32_le(v mod 4294967296) ++ elf_u32_le((v / 4294967296) mod 4294967296)
+}
+
+def elf_i32_to_u32(z : Int) → Nat {
+  if z == 0 then 0
+  else if z == (0 - 4) then 4294967292
+  else if z ≥ 0 then Int.natAbs(z) mod 4294967296
+  else if Int.natAbs(0 - z) mod 4294967296 == 0 then 0
+  else 4294967296 - (Int.natAbs(0 - z) mod 4294967296)
+}
+
+def elf_i32_le(z : Int) → List[Nat] {
+  elf_u32_le(elf_i32_to_u32(z))
+}
+
+def elf_i64_to_u64(z : Int) → Nat {
+  if z == 0 then 0
+  else if z == (0 - 4) then 18446744073709551612
+  else if z ≥ 0 then Int.natAbs(z) mod 18446744073709551616
+  else if Int.natAbs(0 - z) mod 18446744073709551616 == 0 then 0
+  else 18446744073709551616 - (Int.natAbs(0 - z) mod 18446744073709551616)
+}
+
+def elf_round_up(n : Nat, a : Nat) → Nat {
+  if a ≤ 1 then n
+  else if n mod a == 0 then n
+  else n + (a - (n mod a))
+}
+
+def elf_pad_len(n : Nat, a : Nat) → Nat {
+  elf_round_up(n, a) - n
+}
+
+def elf_zeros(n : Nat) → List[Nat]
+  decreases n
+{
+  if n == 0 then [] else 0 :: elf_zeros(n - 1)
+}
+
+def elf_sym_info(bind : ElfBind, stype : ElfSymType) → Nat {
+  ((elf_bind_val(bind) * 16) + elf_sym_type_val(stype)) mod 256
+}
+
+def elf_encode_sym_raw(name_off : Nat, info : Nat, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
+  elf_u32_le(name_off) ++ [info mod 256, 0] ++ elf_u16_le(shndx) ++ elf_u64_le(val) ++ elf_u64_le(sz)
+}
+
+def elf_encode_sym_canon(name_off : Nat, bind : ElfBind, stype : ElfSymType, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
+  elf_encode_sym_raw(name_off, elf_sym_info(bind, stype), shndx, val, sz)
+}
+
 def elf_encode_sym(name_off : Nat, bind : ElfBind, stype : ElfSymType, shndx : Nat, val : Nat, sz : Nat) → List[Nat] {
-  let info = ((elf_bind_val(bind) * 16) + elf_sym_type_val(stype)) mod 256
-  if name_off < 4294967296 ∧ val < 4294967296 ∧ sz < 4294967296 ∧ shndx < 256 {
-    let n1 = name_off / 256
-    let n0 = name_off - n1 * 256
-    let n2 = n1 / 256
-    let n1b = n1 - n2 * 256
-    let n3 = n2 / 256
-    let n2b = n2 - n3 * 256
-    let v1 = val / 256
-    let v0 = val - v1 * 256
-    let v2 = v1 / 256
-    let v1b = v1 - v2 * 256
-    let v3 = v2 / 256
-    let v2b = v2 - v3 * 256
-    let s1 = sz / 256
-    let s0 = sz - s1 * 256
-    let s2 = s1 / 256
-    let s1b = s1 - s2 * 256
-    let s3 = s2 / 256
-    let s2b = s2 - s3 * 256
-    [
-      n0, n1b, n2b, n3,
-      info, 0,
-      shndx, 0,
-      v0, v1b, v2b, v3,
-      0, 0, 0, 0,
-      s0, s1b, s2b, s3,
-      0, 0, 0, 0
-    ]
-  } else {
-    let no = if name_off < 4294967296 then name_off else name_off mod 4294967296
-    let sh = shndx mod 65536
-    let vlo = if val < 4294967296 then val else val mod 4294967296
-    let vhi = if val < 4294967296 then 0 else (val / 4294967296) mod 4294967296
-    let slo = if sz < 4294967296 then sz else sz mod 4294967296
-    let shi = if sz < 4294967296 then 0 else (sz / 4294967296) mod 4294967296
-    [
-      no mod 256, (no / 256) mod 256, (no / 65536) mod 256, (no / 16777216) mod 256,
-      info, 0,
-      sh mod 256, (sh / 256) mod 256,
-      vlo mod 256, (vlo / 256) mod 256, (vlo / 65536) mod 256, (vlo / 16777216) mod 256,
-      vhi mod 256, (vhi / 256) mod 256, (vhi / 65536) mod 256, (vhi / 16777216) mod 256,
-      slo mod 256, (slo / 256) mod 256, (slo / 65536) mod 256, (slo / 16777216) mod 256,
-      shi mod 256, (shi / 256) mod 256, (shi / 65536) mod 256, (shi / 16777216) mod 256
-    ]
-  }
+  elf_encode_sym_canon(name_off, bind, stype, shndx, val, sz)
+}
+
+def elf_encode_rela_u64(offset : Nat, sym_idx : Nat, rtype : Nat, addend_u64 : Nat) → List[Nat] {
+  elf_u64_le(offset) ++ elf_u32_le(rtype) ++ elf_u32_le(sym_idx) ++ elf_u64_le(addend_u64)
+}
+
+def elf_encode_rela_canon(offset : Nat, sym_idx : Nat, rtype : Nat, addend : Int) → List[Nat] {
+  elf_encode_rela_u64(offset, sym_idx, rtype, elf_i64_to_u64(addend))
 }
 
 def elf_encode_rela(offset : Nat, sym_idx : Nat, rtype : Nat, addend : Int) → List[Nat] {
-  if offset < 4294967296 ∧ rtype < 256 ∧ sym_idx < 65536 {
-    let q1 = offset / 256
-    let o0 = offset - q1 * 256
-    let q2 = q1 / 256
-    let o1 = q1 - q2 * 256
-    let o3 = q2 / 256
-    let o2 = q2 - o3 * 256
-    let s1 = sym_idx / 256
-    let s0 = sym_idx - s1 * 256
-    if addend == (0 - 4) {
-      return [o0, o1, o2, o3, 0, 0, 0, 0, rtype, 0, 0, 0, s0, s1, 0, 0, 252, 255, 255, 255, 255, 255, 255, 255]
-    } else if addend == 0 {
-      return [o0, o1, o2, o3, 0, 0, 0, 0, rtype, 0, 0, 0, s0, s1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    }
-  }
-  let olo = if offset < 4294967296 then offset else offset mod 4294967296
-  let ohi = if offset < 4294967296 then 0 else (offset / 4294967296) mod 4294967296
-  let rlo = if rtype < 4294967296 then rtype else rtype mod 4294967296
-  let rhi = if sym_idx < 4294967296 then sym_idx else sym_idx mod 4294967296
-  if addend == 0 {
-    [
-      olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, (olo / 16777216) mod 256,
-      ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, (ohi / 16777216) mod 256,
-      rlo mod 256, (rlo / 256) mod 256, (rlo / 65536) mod 256, (rlo / 16777216) mod 256,
-      rhi mod 256, (rhi / 256) mod 256, (rhi / 65536) mod 256, (rhi / 16777216) mod 256,
-      0, 0, 0, 0, 0, 0, 0, 0
-    ]
-  } else if addend == (0 - 4) {
-    [
-      olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, (olo / 16777216) mod 256,
-      ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, (ohi / 16777216) mod 256,
-      rlo mod 256, (rlo / 256) mod 256, (rlo / 65536) mod 256, (rlo / 16777216) mod 256,
-      rhi mod 256, (rhi / 256) mod 256, (rhi / 65536) mod 256, (rhi / 16777216) mod 256,
-      252, 255, 255, 255, 255, 255, 255, 255
-    ]
-  } else if addend > 0 ∧ addend < 4294967296 {
-    let alo = Int.natAbs(addend)
-    [
-      olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, (olo / 16777216) mod 256,
-      ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, (ohi / 16777216) mod 256,
-      rlo mod 256, (rlo / 256) mod 256, (rlo / 65536) mod 256, (rlo / 16777216) mod 256,
-      rhi mod 256, (rhi / 256) mod 256, (rhi / 65536) mod 256, (rhi / 16777216) mod 256,
-      alo mod 256, (alo / 256) mod 256, (alo / 65536) mod 256, (alo / 16777216) mod 256,
-      0, 0, 0, 0
-    ]
-  } else if addend < 0 ∧ addend ≥ (0 - 4294967296) {
-    let alo = 4294967296 - Int.natAbs(0 - addend)
-    [
-      olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, (olo / 16777216) mod 256,
-      ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, (ohi / 16777216) mod 256,
-      rlo mod 256, (rlo / 256) mod 256, (rlo / 65536) mod 256, (rlo / 16777216) mod 256,
-      rhi mod 256, (rhi / 256) mod 256, (rhi / 65536) mod 256, (rhi / 16777216) mod 256,
-      alo mod 256, (alo / 256) mod 256, (alo / 65536) mod 256, (alo / 16777216) mod 256,
-      255, 255, 255, 255
-    ]
-  } else {
-    let au = ir_emod(addend, 18446744073709551616)
-    let alo = au mod 4294967296
-    let ahi = (au / 4294967296) mod 4294967296
-    [
-      olo mod 256, (olo / 256) mod 256, (olo / 65536) mod 256, (olo / 16777216) mod 256,
-      ohi mod 256, (ohi / 256) mod 256, (ohi / 65536) mod 256, (ohi / 16777216) mod 256,
-      rlo mod 256, (rlo / 256) mod 256, (rlo / 65536) mod 256, (rlo / 16777216) mod 256,
-      rhi mod 256, (rhi / 256) mod 256, (rhi / 65536) mod 256, (rhi / 16777216) mod 256,
-      alo mod 256, (alo / 256) mod 256, (alo / 65536) mod 256, (alo / 16777216) mod 256,
-      ahi mod 256, (ahi / 256) mod 256, (ahi / 65536) mod 256, (ahi / 16777216) mod 256
-    ]
-  }
+  elf_encode_rela_canon(offset, sym_idx, rtype, addend)
 }
 
 def elf_encode_shdr(
@@ -344,16 +328,375 @@ def elf_encode_shdr(
   sh_addralign : Nat,
   sh_entsize   : Nat
 ) → List[Nat] {
-  ir_u32_le(sh_name) ++
-  ir_u32_le(sh_type) ++
-  ir_u64_le(sh_flags) ++
-  ir_u64_le(sh_addr) ++
-  ir_u64_le(sh_offset) ++
-  ir_u64_le(sh_size) ++
-  ir_u32_le(sh_link) ++
-  ir_u32_le(sh_info) ++
-  ir_u64_le(sh_addralign) ++
-  ir_u64_le(sh_entsize)
+  elf_u32_le(sh_name) ++
+  elf_u32_le(sh_type) ++
+  elf_u64_le(sh_flags) ++
+  elf_u64_le(sh_addr) ++
+  elf_u64_le(sh_offset) ++
+  elf_u64_le(sh_size) ++
+  elf_u32_le(sh_link) ++
+  elf_u32_le(sh_info) ++
+  elf_u64_le(sh_addralign) ++
+  elf_u64_le(sh_entsize)
+}
+
+; Canonical 64-byte Elf64_Ehdr for a relocatable object (`ET_REL`).
+def elf_encode_ehdr(machine : Nat, shoff : Nat, shnum : Nat, shstrndx : Nat) → List[Nat] {
+  [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++
+  elf_u16_le(1) ++
+  elf_u16_le(machine) ++
+  elf_u32_le(1) ++
+  elf_u64_le(0) ++
+  elf_u64_le(0) ++
+  elf_u64_le(shoff) ++
+  elf_u32_le(0) ++
+  elf_u16_le(64) ++
+  elf_u16_le(0) ++
+  elf_u16_le(0) ++
+  elf_u16_le(64) ++
+  elf_u16_le(shnum) ++
+  elf_u16_le(shstrndx)
+}
+
+; Canonical 103-byte `.shstrtab` matching the fixed 12-section table below:
+;   0:"", 1:".text", 7:".rodata", 15:".data", 21:".bss", 26:".rela.text",
+;   37:".rela.rodata", 50:".rela.data", 61:".symtab", 69:".strtab",
+;   77:".shstrtab", 87:".note.GNU-stack".
+def elf_shstrtab_bytes() → List[Nat] {
+  [
+    0,
+    46, 116, 101, 120, 116, 0,
+    46, 114, 111, 100, 97, 116, 97, 0,
+    46, 100, 97, 116, 97, 0,
+    46, 98, 115, 115, 0,
+    46, 114, 101, 108, 97, 46, 116, 101, 120, 116, 0,
+    46, 114, 101, 108, 97, 46, 114, 111, 100, 97, 116, 97, 0,
+    46, 114, 101, 108, 97, 46, 100, 97, 116, 97, 0,
+    46, 115, 121, 109, 116, 97, 98, 0,
+    46, 115, 116, 114, 116, 97, 98, 0,
+    46, 115, 104, 115, 116, 114, 116, 97, 98, 0,
+    46, 110, 111, 116, 101, 46, 71, 78, 85, 45, 115, 116, 97, 99, 107, 0
+  ]
+}
+
+; Canonical 12-entry (768-byte) section header table.
+def elf_encode_shdrs_12(
+  text_off : Nat, text_len : Nat, text_align : Nat,
+  rodata_off : Nat, rodata_len : Nat, ro_align : Nat,
+  data_off : Nat, data_len : Nat, da_align : Nat,
+  bss_off : Nat, bss_size : Nat, bs_align : Nat,
+  rtext_off : Nat, rtext_len : Nat,
+  rro_off : Nat, rro_len : Nat,
+  rdata_off : Nat, rdata_len : Nat,
+  symtab_off : Nat, symtab_len : Nat, first_global_idx : Nat,
+  strtab_off : Nat, str_len : Nat,
+  shstr_off : Nat, shstr_len : Nat,
+  note_off : Nat
+) → List[Nat] {
+  elf_encode_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ++
+  elf_encode_shdr(1, 1, 6, 0, text_off, text_len, 0, 0, text_align, 0) ++
+  elf_encode_shdr(7, 1, 2, 0, rodata_off, rodata_len, 0, 0, ro_align, 0) ++
+  elf_encode_shdr(15, 1, 3, 0, data_off, data_len, 0, 0, da_align, 0) ++
+  elf_encode_shdr(21, 8, 3, 0, bss_off, bss_size, 0, 0, bs_align, 0) ++
+  elf_encode_shdr(26, 4, 64, 0, rtext_off, rtext_len, 8, 1, 8, 24) ++
+  elf_encode_shdr(37, 4, 64, 0, rro_off, rro_len, 8, 2, 8, 24) ++
+  elf_encode_shdr(50, 4, 64, 0, rdata_off, rdata_len, 8, 3, 8, 24) ++
+  elf_encode_shdr(61, 2, 0, 0, symtab_off, symtab_len, 9, first_global_idx, 8, 24) ++
+  elf_encode_shdr(69, 3, 0, 0, strtab_off, str_len, 0, 0, 1, 0) ++
+  elf_encode_shdr(77, 3, 0, 0, shstr_off, shstr_len, 0, 0, 1, 0) ++
+  elf_encode_shdr(87, 1, 0, 0, note_off, 0, 0, 0, 1, 0)
+}
+
+; Canonical pure layout & single-shard text-only ELF64 `.o` assembler
+; (invoked directly by `elf64_emit_chunked` on `-O0`-shaped single-shard
+; text-only objects with default 16-byte section alignments).
+def elf_o0_rtext_off(text_len : Nat) → Nat {
+  elf_round_up(64 + text_len, 16)
+}
+
+def elf_o0_symtab_off(text_len : Nat, rtext_len : Nat) → Nat {
+  elf_round_up(elf_o0_rtext_off(text_len) + rtext_len, 8)
+}
+
+def elf_o0_strtab_off(text_len : Nat, rtext_len : Nat, symtab_len : Nat) → Nat {
+  elf_o0_symtab_off(text_len, rtext_len) + symtab_len
+}
+
+def elf_o0_shstr_off(text_len : Nat, rtext_len : Nat, symtab_len : Nat, str_len : Nat) → Nat {
+  elf_o0_strtab_off(text_len, rtext_len, symtab_len) + str_len
+}
+
+def elf_o0_note_off(text_len : Nat, rtext_len : Nat, symtab_len : Nat, str_len : Nat) → Nat {
+  elf_o0_shstr_off(text_len, rtext_len, symtab_len, str_len) + 103
+}
+
+def elf_o0_shoff(text_len : Nat, rtext_len : Nat, symtab_len : Nat, str_len : Nat) → Nat {
+  elf_round_up(elf_o0_note_off(text_len, rtext_len, symtab_len, str_len), 8)
+}
+
+def elf64_assemble_text_obj(
+  machine : Nat,
+  text : List[Nat],
+  rtext : List[Nat],
+  symtab : List[Nat],
+  first_global : Nat,
+  strtab : List[Nat]
+) → List[Nat] {
+  elf_encode_ehdr(machine, elf_o0_shoff(text.length, rtext.length, symtab.length, strtab.length), 12, 10) ++
+  text ++
+  elf_zeros(elf_pad_len(64 + text.length, 16)) ++
+  rtext ++
+  elf_zeros(elf_pad_len(elf_o0_rtext_off(text.length) + rtext.length, 8)) ++
+  symtab ++
+  strtab ++
+  elf_shstrtab_bytes() ++
+  elf_zeros(elf_pad_len(elf_o0_note_off(text.length, rtext.length, symtab.length, strtab.length), 8)) ++
+  elf_encode_shdrs_12(
+    64, text.length, 16,
+    elf_o0_rtext_off(text.length), 0, 16,
+    elf_o0_rtext_off(text.length), 0, 16,
+    elf_o0_rtext_off(text.length), 0, 16,
+    elf_o0_rtext_off(text.length), rtext.length,
+    elf_o0_symtab_off(text.length, rtext.length), 0,
+    elf_o0_symtab_off(text.length, rtext.length), 0,
+    elf_o0_symtab_off(text.length, rtext.length), symtab.length, first_global,
+    elf_o0_strtab_off(text.length, rtext.length, symtab.length), strtab.length,
+    elf_o0_shstr_off(text.length, rtext.length, symtab.length, strtab.length), 103,
+    elf_o0_note_off(text.length, rtext.length, symtab.length, strtab.length)
+  )
+}
+
+def elf_str_in(s : String, xs : List[String]) → Bool
+  decreases xs
+{
+  match xs {
+    [] ⇒ false
+    h :: tl ⇒ if h == s then true else elf_str_in(s, tl)
+  }
+}
+
+def elf_is_reserved_sec_name(s : String) → Bool {
+  s == "" ∨ s == ".text" ∨ s == ".rodata" ∨ s == ".data" ∨ s == ".bss"
+}
+
+def elf_sym_names_ok(syms : List[ElfSymbol], seen : List[String]) → Bool
+  decreases syms
+{
+  match syms {
+    [] ⇒ true
+    s :: tl ⇒
+      if elf_is_reserved_sec_name(s.name) ∨ elf_str_in(s.name, seen) then false
+      else elf_sym_names_ok(tl, s.name :: seen)
+  }
+}
+
+def elf_relocs_text_ok(relocs : List[ElfReloc]) → Bool
+  decreases relocs
+{
+  match relocs {
+    [] ⇒ true
+    r :: tl ⇒
+      match r.section {
+        ElfSection.Text ⇒ if r.sym_name == "" then false else elf_relocs_text_ok(tl)
+        _ ⇒ false
+      }
+  }
+}
+
+def elf_filter_local(syms : List[ElfSymbol]) → List[ElfSymbol]
+  decreases syms
+{
+  match syms {
+    [] ⇒ []
+    s :: tl ⇒ if elf_is_local(s.bind) then s :: elf_filter_local(tl) else elf_filter_local(tl)
+  }
+}
+
+def elf_filter_nonlocal(syms : List[ElfSymbol]) → List[ElfSymbol]
+  decreases syms
+{
+  match syms {
+    [] ⇒ []
+    s :: tl ⇒ if elf_is_local(s.bind) then elf_filter_nonlocal(tl) else s :: elf_filter_nonlocal(tl)
+  }
+}
+
+def elf_sym_name_list(syms : List[ElfSymbol]) → List[String]
+  decreases syms
+{
+  match syms {
+    [] ⇒ []
+    s :: tl ⇒ s.name :: elf_sym_name_list(tl)
+  }
+}
+
+def elf_collect_undef_names(relocs : List[ElfReloc], seen : List[String]) → List[String]
+  decreases relocs
+{
+  match relocs {
+    [] ⇒ []
+    r :: tl ⇒
+      if elf_is_reserved_sec_name(r.sym_name) ∨ elf_str_in(r.sym_name, seen) then
+        elf_collect_undef_names(tl, seen)
+      else
+        r.sym_name :: elf_collect_undef_names(tl, r.sym_name :: seen)
+  }
+}
+
+def elf_undef_syms(names : List[String]) → List[ElfSymbol]
+  decreases names
+{
+  match names {
+    [] ⇒ []
+    nm :: tl ⇒
+      ElfSymbol {
+        name     := nm,
+        bind     := ElfBind.Global,
+        sym_type := ElfSymType.NoType,
+        section  := ElfSection.Undef,
+        value    := 0,
+        size     := 0
+      } :: elf_undef_syms(tl)
+  }
+}
+
+def elf_std_symtab_prefix() → List[Nat] {
+  elf_encode_sym_canon(0, ElfBind.Local, ElfSymType.NoType, 0, 0, 0) ++
+  elf_encode_sym_canon(0, ElfBind.Local, ElfSymType.Section, 1, 0, 0) ++
+  elf_encode_sym_canon(0, ElfBind.Local, ElfSymType.Section, 2, 0, 0) ++
+  elf_encode_sym_canon(0, ElfBind.Local, ElfSymType.Section, 3, 0, 0) ++
+  elf_encode_sym_canon(0, ElfBind.Local, ElfSymType.Section, 4, 0, 0)
+}
+
+def elf_encode_strtab_names(syms : List[ElfSymbol]) → List[Nat]
+  decreases syms
+{
+  match syms {
+    [] ⇒ []
+    s :: tl ⇒
+      if s.name == "" then elf_encode_strtab_names(tl)
+      else String.toBytes(s.name) ++ [0] ++ elf_encode_strtab_names(tl)
+  }
+}
+
+def elf_encode_sym_list(syms : List[ElfSymbol], str_off : Nat) → List[Nat]
+  decreases syms
+{
+  match syms {
+    [] ⇒ []
+    s :: tl ⇒
+      if s.name == "" then
+        elf_encode_sym_canon(0, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size) ++
+        elf_encode_sym_list(tl, str_off)
+      else
+        elf_encode_sym_canon(str_off, s.bind, s.sym_type, elf_shndx_of(s.section), s.value, s.size) ++
+        elf_encode_sym_list(tl, str_off + String.toBytes(s.name).length + 1)
+  }
+}
+
+def elf_lookup_sym_in(nm : String, syms : List[ElfSymbol], idx : Nat) → Nat
+  decreases syms
+{
+  match syms {
+    [] ⇒ 0
+    s :: tl ⇒ if s.name == nm then idx else elf_lookup_sym_in(nm, tl, idx + 1)
+  }
+}
+
+def elf_lookup_sym_idx(nm : String, all_syms : List[ElfSymbol]) → Nat {
+  if nm == "" then 0
+  else if nm == ".text" then 1
+  else if nm == ".rodata" then 2
+  else if nm == ".data" then 3
+  else if nm == ".bss" then 4
+  else elf_lookup_sym_in(nm, all_syms, 5)
+}
+
+def elf_encode_rela_list(relocs : List[ElfReloc], all_syms : List[ElfSymbol]) → List[Nat]
+  decreases relocs
+{
+  match relocs {
+    [] ⇒ []
+    r :: tl ⇒
+      elf_encode_rela_canon(r.offset, elf_lookup_sym_idx(r.sym_name, all_syms), r.reloc_type, r.addend) ++
+      elf_encode_rela_list(tl, all_syms)
+  }
+}
+
+def elf_all_syms_canon(syms : List[ElfSymbol], relocs : List[ElfReloc]) → List[ElfSymbol] {
+  elf_filter_local(syms) ++
+  elf_filter_nonlocal(syms) ++
+  elf_undef_syms(elf_collect_undef_names(relocs, elf_sym_name_list(syms)))
+}
+
+def elf64_emit_o0_canon(
+  machine : Nat,
+  text : List[Nat],
+  syms : List[ElfSymbol],
+  relocs : List[ElfReloc]
+) → List[Nat] {
+  elf64_assemble_text_obj(
+    machine,
+    text,
+    elf_encode_rela_list(relocs, elf_all_syms_canon(syms, relocs)),
+    elf_std_symtab_prefix() ++ elf_encode_sym_list(elf_all_syms_canon(syms, relocs), 1),
+    5 + elf_filter_local(syms).length,
+    0 :: elf_encode_strtab_names(elf_all_syms_canon(syms, relocs))
+  )
+}
+
+; Canonical pure x86_64 `_start` (standalone) and C-ABI `main` entry shim
+; matching `x86_emit_main_shim(..., cov_init := false, ...)` in
+; `lemmyc/backend_x86_64.lemmy` byte-for-byte.
+; Standalone (`_start`):
+;   [has_args: mov rdi,[rsp] (48 8b 3c 24); lea rsi,[rsp+8] (48 8d 74 24 08)]
+;   and rsp, -16 (48 83 e4 f0)
+;   call main_sym (e8 00 00 00 00, R_X86_64_PLT32 addend=-4)
+;   [has_ret: mov rdi,rax (48 89 c7); and rdi,255 (48 81 e7 ff 00 00 00) | else: xor edi,edi (31 ff)]
+;   mov eax, 231 (b8 e7 00 00 00); syscall (0f 05); ud2 (0f 0b)
+; C-ABI (`main`):
+;   push rbp (55); mov rbp,rsp (48 89 e5)
+;   [has_args: movsxd rdi,edi (48 63 ff)]
+;   call main_sym (e8 00 00 00 00, R_X86_64_PLT32 addend=-4)
+;   [has_ret: and rax,255 (48 81 e0 ff 00 00 00) | else: xor eax,eax (31 c0)]
+;   leave (c9); ret (c3)
+def elf_x86_main_shim_prefix(has_args : Bool, standalone : Bool) → List[Nat] {
+  if standalone then
+    (if has_args then [72, 139, 60, 36, 72, 141, 116, 36, 8] else []) ++ [72, 131, 228, 240]
+  else
+    [85, 72, 137, 229] ++ (if has_args then [72, 99, 255] else [])
+}
+
+def elf_x86_main_shim_suffix(has_ret : Bool, standalone : Bool) → List[Nat] {
+  if standalone then
+    (if has_ret then [72, 137, 199, 72, 129, 231, 255, 0, 0, 0] else [49, 255]) ++
+    [184, 231, 0, 0, 0, 15, 5, 15, 11]
+  else
+    (if has_ret then [72, 129, 224, 255, 0, 0, 0] else [49, 192]) ++
+    [201, 195]
+}
+
+def elf_x86_main_shim_bytes(has_args : Bool, has_ret : Bool, standalone : Bool) → List[Nat] {
+  elf_x86_main_shim_prefix(has_args, standalone) ++
+  [232, 0, 0, 0, 0] ++
+  elf_x86_main_shim_suffix(has_ret, standalone)
+}
+
+def elf_x86_main_shim_call_reloc_off(has_args : Bool, standalone : Bool) → Nat {
+  elf_x86_main_shim_prefix(has_args, standalone).length + 1
+}
+
+def elf_x86_main_shim(main_sym : String, has_args : Bool, has_ret : Bool, standalone : Bool, base_off : Nat) → (List[Nat] × List[ElfReloc]) {
+  (
+    elf_x86_main_shim_bytes(has_args, has_ret, standalone),
+    [ElfReloc {
+      section    := ElfSection.Text,
+      offset     := base_off + elf_x86_main_shim_call_reloc_off(has_args, standalone),
+      sym_name   := main_sym,
+      reloc_type := elf_r_x86_64_plt32(),
+      addend     := 0 - 4
+    }]
+  )
 }
 
 def elf_pad_to(buf : List[Nat], align : Nat) → List[Nat] {
@@ -603,7 +946,7 @@ def elf_enc_one_sym_spec(m : Nat, v : Nat, s : Nat) → List[Nat] {
   let noff = m mod 4294967296
   let info = (m / 4294967296) mod 256
   let shndx = (m / 1099511627776) mod 65536
-  ir_u32_le(noff) ++ [info, 0] ++ ir_u16_le(shndx) ++ ir_u64_le(v) ++ ir_u64_le(s)
+  elf_encode_sym_raw(noff, info, shndx, v, s)
 }
 
 def elf_enc_sym2_spec(
@@ -1665,23 +2008,24 @@ def elf64_emit_chunked(
   sym_chunks    : List[List[ElfSymbol]],
   reloc_chunks  : List[List[ElfReloc]]
 ) → List[Nat] {
+  ; 0. Canonical pure single-shard text-only path (bit-exact with chunked path below)
+  if rodata_len == 0 ∧ data_len == 0 ∧ bss_size == 0 ∧
+     ir_max_nat(1, rodata_align) == 16 ∧ ir_max_nat(1, data_align) == 16 ∧ ir_max_nat(1, bss_align) == 16 ∧
+     text_len ≤ 65536 {
+    let flat_syms = elf_concat_sym_chunks(sym_chunks)
+    let flat_relocs = elf_concat_reloc_chunks(reloc_chunks)
+    if flat_syms.length ≤ 64 ∧ flat_relocs.length ≤ 64 ∧
+       elf_sym_names_ok(flat_syms, []) ∧ elf_relocs_text_ok(flat_relocs) {
+      let flat_text = elf_concat_byte_chunks(text_chunks)
+      if flat_text.length == text_len {
+        return elf64_emit_o0_canon(machine, flat_text, flat_syms, flat_relocs)
+      }
+    }
+  }
+
   ; 1. Static .shstrtab (103 bytes, fixed canonical section layout)
-  let sh_text_nm   : Nat = 1
-  let sh_rodata_nm : Nat = 7
-  let sh_data_nm   : Nat = 15
-  let sh_bss_nm    : Nat = 21
-  let sh_rtext_nm  : Nat = 26
-  let sh_rro_nm    : Nat = 37
-  let sh_rdata_nm  : Nat = 50
-  let sh_sym_nm    : Nat = 61
-  let sh_str_nm    : Nat = 69
-  let sh_shstr_nm  : Nat = 77
-  let sh_note_nm   : Nat = 87
   let nul_s = String.fromBytes([0])
-  let shstr_s =
-    nul_s ++ ".text" ++ nul_s ++ ".rodata" ++ nul_s ++ ".data" ++ nul_s ++ ".bss" ++ nul_s ++
-    ".rela.text" ++ nul_s ++ ".rela.rodata" ++ nul_s ++ ".rela.data" ++ nul_s ++
-    ".symtab" ++ nul_s ++ ".strtab" ++ nul_s ++ ".shstrtab" ++ nul_s ++ ".note.GNU-stack" ++ nul_s
+  let shstr_s = String.fromBytes(elf_shstrtab_bytes())
 
   ; 2. Deduplicate and partition defined symbols: local symbols MUST precede global/weak symbols
   var local_syms : List[ElfSymbol] = []
@@ -2065,38 +2409,22 @@ def elf64_emit_chunked(
   }
 
   ; 6. Encode 64-byte Elf64_Ehdr
-  let shnum : Nat = 12
-  let shstrndx : Nat = 10
-  let ehdr : List[Nat] =
-    [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++
-    ir_u16_le(1) ++
-    ir_u16_le(machine) ++
-    ir_u32_le(1) ++
-    ir_u64_le(0) ++
-    ir_u64_le(0) ++
-    ir_u64_le(shoff) ++
-    ir_u32_le(0) ++
-    ir_u16_le(64) ++
-    ir_u16_le(0) ++
-    ir_u16_le(0) ++
-    ir_u16_le(64) ++
-    ir_u16_le(shnum) ++
-    ir_u16_le(shstrndx)
+  let ehdr : List[Nat] = elf_encode_ehdr(machine, shoff, 12, 10)
 
   ; 7. Encode 12 Section Headers (64 bytes each)
-  let shdrs : List[Nat] =
-    elf_encode_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ++
-    elf_encode_shdr(sh_text_nm, 1, 6, 0, text_off, text_len, 0, 0, text_align, 0) ++
-    elf_encode_shdr(sh_rodata_nm, 1, 2, 0, rodata_off, rodata_len, 0, 0, ro_align, 0) ++
-    elf_encode_shdr(sh_data_nm, 1, 3, 0, data_off, data_len, 0, 0, da_align, 0) ++
-    elf_encode_shdr(sh_bss_nm, 8, 3, 0, bss_off, bss_size, 0, 0, bs_align, 0) ++
-    elf_encode_shdr(sh_rtext_nm, 4, 64, 0, rtext_off, rtext_len, 8, 1, 8, 24) ++
-    elf_encode_shdr(sh_rro_nm, 4, 64, 0, rro_off, rro_len, 8, 2, 8, 24) ++
-    elf_encode_shdr(sh_rdata_nm, 4, 64, 0, rdata_off, rdata_len, 8, 3, 8, 24) ++
-    elf_encode_shdr(sh_sym_nm, 2, 0, 0, symtab_off, symtab_len, 9, first_global_idx, 8, 24) ++
-    elf_encode_shdr(sh_str_nm, 3, 0, 0, strtab_off, str_len, 0, 0, 1, 0) ++
-    elf_encode_shdr(sh_shstr_nm, 3, 0, 0, shstr_off, shstr_s.length, 0, 0, 1, 0) ++
-    elf_encode_shdr(sh_note_nm, 1, 0, 0, note_off, 0, 0, 0, 1, 0)
+  let shdrs : List[Nat] = elf_encode_shdrs_12(
+    text_off, text_len, text_align,
+    rodata_off, rodata_len, ro_align,
+    data_off, data_len, da_align,
+    bss_off, bss_size, bs_align,
+    rtext_off, rtext_len,
+    rro_off, rro_len,
+    rdata_off, rdata_len,
+    symtab_off, symtab_len, first_global_idx,
+    strtab_off, str_len,
+    shstr_off, shstr_s.length,
+    note_off
+  )
 
   tail_s_chunks = tail_s_chunks ++ [String.fromBytes(shdrs)]
   let tail_bytes = String.toBytes(elf_concat_str_list(tail_s_chunks))
