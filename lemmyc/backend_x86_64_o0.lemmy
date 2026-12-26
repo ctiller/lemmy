@@ -808,133 +808,6 @@ type X86O0BlkInfo {
   param_tys   : List[X86O0Ty]
 }
 
-def x86_o0_conv_ty_list(ts : List[CoreType]) → Option[List[X86O0Ty]] {
-  var out : List[X86O0Ty] = []
-  for t in ts {
-    match x86_o0_from_core_ty(t) {
-      none     ⇒ { return none }
-      some(ot) ⇒ { out = out ++ [ot] }
-    }
-  }
-  return some(out)
-}
-
-def x86_o0_sanitize_byte(c : Nat) → List[Nat] {
-  if (c ≥ 48 ∧ c ≤ 57) ∨ (c ≥ 65 ∧ c ≤ 90) ∨ (c ≥ 97 ∧ c ≤ 122) ∨ c == 95 then [c]
-  else if c == 46 then [95, 95]
-  else [95]
-}
-
-def x86_o0_sanitize_bytes(bs : List[Nat]) → List[Nat]
-  decreases bs
-{
-  match bs {
-    []        ⇒ []
-    c :: rest ⇒ x86_o0_sanitize_byte(c) ++ x86_o0_sanitize_bytes(rest)
-  }
-}
-
-def x86_o0_sanitize_name(s : String) → String {
-  let bs = String.toBytes(s)
-  let body = match bs {
-    c :: rest ⇒ if c == 64 then rest else bs
-    []        ⇒ []
-  }
-  return "lemmy_fn_" ++ String.fromBytes(x86_o0_sanitize_bytes(body))
-}
-
-def x86_o0_build_sigs(fns : List[FnDecl]) → Result[Map[String, X86O0FnSig], String] {
-  var sigs = Map.empty[String, X86O0FnSig]
-  var seen_elf = Set.empty[String]
-  for f in fns {
-    if f.name == "@__sh_pad" {
-      return Result.Err("unproved -O0 opcode/type: sharded pad function")
-    }
-    match Map.lookup(sigs, f.name) {
-      some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate function " ++ f.name) }
-      none    ⇒ {}
-    }
-    let ename = x86_o0_sanitize_name(f.name)
-    if ename ∈ seen_elf {
-      return Result.Err("unproved -O0 opcode/type: duplicate mangled symbol " ++ ename)
-    }
-    seen_elf = Set.insert(seen_elf, ename)
-    match f.export_info {
-      none ⇒ {}
-      some(es) ⇒ {
-        if es.is_c ∨ es.export_sym ≠ "main" {
-          return Result.Err("unproved -O0 opcode/type: export ABI on " ++ f.name)
-        }
-        if f.params.length ≠ 0 {
-          return Result.Err("unproved -O0 opcode/type: main params on " ++ f.name)
-        }
-      }
-    }
-    if ¬x86_o0_sig_arity_ok(f.params.length, f.results.length) {
-      if f.params.length > 6 {
-        return Result.Err("unproved -O0 opcode/type: >6 params on " ++ f.name)
-      }
-      return Result.Err("unproved -O0 opcode/type: >1 results on " ++ f.name)
-    }
-    let pt_raw = f.params.map(fun (p : Param) ⇒ p.ty)
-    match x86_o0_conv_ty_list(pt_raw) {
-      none ⇒ { return Result.Err("unproved -O0 opcode/type: param type on " ++ f.name) }
-      some(pts) ⇒ {
-        match x86_o0_conv_ty_list(f.results) {
-          none ⇒ { return Result.Err("unproved -O0 opcode/type: result type on " ++ f.name) }
-          some(rts) ⇒ {
-            sigs = Map.insert(sigs, f.name, X86O0FnSig {
-              elf_name := ename,
-              params   := pts,
-              results  := rts
-            })
-          }
-        }
-      }
-    }
-  }
-  return Result.Ok(sigs)
-}
-
-def x86_o0_conv_opnd(ssa : Map[String, X86O0SsaEntry], want : X86O0Ty, op : Operand) → Result[X86O0Opnd, String] {
-  match op {
-    Operand.Local(nm) ⇒
-      match Map.lookup(ssa, nm) {
-        none ⇒ Result.Err("unproved -O0 opcode/type: unknown local " ++ nm)
-        some(e) ⇒
-          if e.ty == want then Result.Ok(X86O0Opnd.Slot(e.slot))
-          else Result.Err("unproved -O0 opcode/type: operand type mismatch on " ++ nm)
-      }
-    Operand.Lit(lty, val) ⇒
-      match (x86_o0_from_core_ty(lty), val) {
-        (some(lt), Val.Bits(bw, u)) ⇒
-          if lt == want ∧ bw == x86_o0_ty_bits(want) then
-            Result.Ok(X86O0Opnd.Imm(x86_o0_ty_mask_val(want, u)))
-          else Result.Err("unproved -O0 opcode/type: literal type/width mismatch")
-        _ ⇒ Result.Err("unproved -O0 opcode/type: unsupported literal")
-      }
-    Operand.Sym(_) ⇒ Result.Err("unproved -O0 opcode/type: symbol operand")
-  }
-}
-
-def x86_o0_conv_copies(
-  ssa  : Map[String, X86O0SsaEntry],
-  info : X86O0BlkInfo,
-  args : List[Operand]
-) → Result[List[X86O0Copy], String] {
-  if args.length ≠ info.param_slots.length {
-    return Result.Err("unproved -O0 opcode/type: block arg arity mismatch")
-  }
-  var out : List[X86O0Copy] = []
-  for i in 0..args.length {
-    match x86_o0_conv_opnd(ssa, info.param_tys[i], args[i]) {
-      Result.Err(e) ⇒ { return Result.Err(e) }
-      Result.Ok(co) ⇒ { out = out ++ [X86O0Copy { src := co, dst_slot := info.param_slots[i] }] }
-    }
-  }
-  return Result.Ok(out)
-}
-
 ; ============================================================================
 ; 5. Pure Zero-Enum-Change Lowering Helpers (directly proved in x86_o0_ext)
 ; ============================================================================
@@ -1211,24 +1084,6 @@ def x86_o0_ext_switch_blocks(
   }
 }
 
-def x86_o0_ext_const_shl(op : IntBinOp, ot : X86O0Ty, b_op : Operand) → Option[Nat] {
-  let is_mask_opt : Option[Bool] = match op {
-    IntBinOp.Shl     ⇒ some(false)
-    IntBinOp.ShlMask ⇒ some(true)
-    _                ⇒ none
-  }
-  match (is_mask_opt, b_op) {
-    (some(is_mask), Operand.Lit(lty, Val.Bits(bw, raw_k))) ⇒
-      match x86_o0_from_core_int_ty(lty) {
-        some(lt) ⇒
-          if lt == ot ∧ bw == x86_o0_ty_bits(ot) then x86_o0_ext_shl_amount(is_mask, ot, raw_k)
-          else none
-        none ⇒ none
-      }
-    _ ⇒ none
-  }
-}
-
 def x86_o0_fieldptr_off(sty : CoreType, fidx : Nat) → Option[Nat] {
   match ir_resolve_type(64, sty) {
     CoreType.Struct(fs)       ⇒ if fidx < fs.length then some(ir_field_offset(64, sty, fidx)) else none
@@ -1244,754 +1099,2244 @@ def x86_o0_elemptr_stride(aty : CoreType) → Option[Nat] {
   }
 }
 
-def x86_o0_translate_fn(f : FnDecl, sigs : Map[String, X86O0FnSig]) → Result[X86O0Fn, String] {
-  if f.blocks.length == 0 {
-    return Result.Err("unproved -O0 opcode/type: empty function " ++ f.name)
-  }
-  if ¬x86_o0_sig_arity_ok(f.params.length, f.results.length) {
-    return Result.Err("unproved -O0 opcode/type: function arity on " ++ f.name)
-  }
-  var res_ty_opt : Option[X86O0Ty] = none
-  if f.results.length == 1 {
-    match x86_o0_from_core_ty(f.results[0]) {
-      none     ⇒ { return Result.Err("unproved -O0 opcode/type: result type on " ++ f.name) }
-      some(rt) ⇒ { res_ty_opt = some(rt) }
-    }
-  }
-  var ssa = Map.empty[String, X86O0SsaEntry]
-  var next_slot : Nat = 0
-  var scratch_count : Nat = 0
-  var needs_sp : Bool = false
-  var param_slots : List[X86O0ParamSlot] = []
+; ============================================================================
+; 6. Pure String-Keyed -O0 Translator (`FnDecl -> X86O0Fn`)
+; ============================================================================
+; The shipped -O0 translator is a pure, total, structurally recursive
+; function family over a flat projection `TrFn` of `FnDecl` (6h).  It uses
+; 8-bit hash-trie tables instead of mutable maps and `Option` instead of early
+; returns, so it is lifted verbatim into CIC and proved directly in
+; `lemmyc/proofs/x86_o0_translate.lemmy` (trie injectivity, pass-1/pass-2
+; well-formedness, frame sizing, and step-for-step simulation).
+;
+;   6a. String equality, ELF name sanitization, string-keyed tables
+;   6b. Flat IR projection types, signature table, operand conversion
+;   6c. Core path: pass 1 (SSA/blocks/allocas) and pass 2 (one output block
+;       per source block), `tr_translate_fn`
+;   6d-6f. Extended (Phase 7a) path with scratch slots, the spill slot and
+;       block splitting, `tr_x_translate_fn`
+;   6g. `x86_o0_tr_translate`: core functions take the core path, all others
+;       the extended path
+;   6h. Projection `FnDecl -> TrFn`; 6i. public entry points
 
-  for p in f.params {
-    match x86_o0_from_core_ty(p.ty) {
-      none ⇒ { return Result.Err("unproved -O0 opcode/type: param type") }
-      some(pt) ⇒ {
-        match Map.lookup(ssa, p.name) {
-          some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ p.name) }
-          none    ⇒ {}
-        }
-        ssa = Map.insert(ssa, p.name, X86O0SsaEntry { slot := next_slot, ty := pt })
-        param_slots = param_slots ++ [X86O0ParamSlot { slot := next_slot, ty := pt }]
-        next_slot += 1
+def tr_ty_tag(ty : X86O0Ty) → Nat {
+  match ty {
+    X86O0Ty.T1   ⇒ 0
+    X86O0Ty.T32  ⇒ 1
+    X86O0Ty.T64  ⇒ 2
+    X86O0Ty.TPtr ⇒ 3
+  }
+}
+
+def tr_ty_eq_n(a : X86O0Ty, b : X86O0Ty) → Nat {
+  if tr_ty_tag(a) == tr_ty_tag(b) then 1 else 0
+}
+
+def tr_str_bytes(s : String) → List[Nat] { String.toBytes(s) }
+
+def tr_str_from_bytes(bs : List[Nat]) → String { String.fromBytes(bs) }
+
+def x86_o0_sanitize_byte(c : Nat) → List[Nat] {
+  if (c ≥ 48 ∧ c ≤ 57) ∨ (c ≥ 65 ∧ c ≤ 90) ∨ (c ≥ 97 ∧ c ≤ 122) ∨ c == 95 then [c]
+  else if c == 46 then [95, 95]
+  else [95]
+}
+
+def x86_o0_sanitize_bytes(bs : List[Nat]) → List[Nat]
+  decreases bs
+{
+  match bs {
+    []        ⇒ []
+    c :: rest ⇒ x86_o0_sanitize_byte(c) ++ x86_o0_sanitize_bytes(rest)
+  }
+}
+
+def tr_strip_at(bs : List[Nat]) → List[Nat] {
+  match bs {
+    []      ⇒ []
+    c :: tl ⇒ if c == 64 then tl else c :: tl
+  }
+}
+
+def tr_sanitize_name(s : String) → String {
+  tr_str_from_bytes([108, 101, 109, 109, 121, 95, 102, 110, 95] ++ x86_o0_sanitize_bytes(tr_strip_at(tr_str_bytes(s))))
+}
+
+def tr_bytes_eq_n(xs : List[Nat], ys : List[Nat]) → Nat
+  decreases xs
+{
+  match xs {
+    [] ⇒ match ys { [] ⇒ 1, _ ⇒ 0 }
+    x :: xt ⇒ match ys { [] ⇒ 0, y :: yt ⇒ if x == y then tr_bytes_eq_n(xt, yt) else 0 }
+  }
+}
+
+def tr_str_eqn(a : String, b : String) → Nat {
+  tr_bytes_eq_n(tr_str_bytes(a), tr_str_bytes(b))
+}
+
+def tr_eq_n(a : Nat, b : Nat) → Nat { if a == b then 1 else 0 }
+
+def tr_le_n(a : Nat, b : Nat) → Nat { if a ≤ b then 1 else 0 }
+
+enum TrBits {
+  End
+  Bit0(tl : TrBits)
+  Bit1(tl : TrBits)
+}
+
+def tr_bit_n(h : Nat, k : Nat) → Nat { (h / k) mod 2 }
+
+def tr_bit_cons(b : Nat, tl : TrBits) → TrBits {
+  if tr_eq_n(b, 0) == 1 then TrBits.Bit0(tl) else TrBits.Bit1(tl)
+}
+
+def tr_mk8(b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat, b4 : Nat, b5 : Nat, b6 : Nat, b7 : Nat) → TrBits {
+  tr_bit_cons(b0, tr_bit_cons(b1, tr_bit_cons(b2, tr_bit_cons(b3,
+    tr_bit_cons(b4, tr_bit_cons(b5, tr_bit_cons(b6, tr_bit_cons(b7, TrBits.End))))))))
+}
+
+def tr_u8_to_bits(h : Nat) → TrBits {
+  tr_mk8(tr_bit_n(h, 1), tr_bit_n(h, 2), tr_bit_n(h, 4), tr_bit_n(h, 8),
+         tr_bit_n(h, 16), tr_bit_n(h, 32), tr_bit_n(h, 64), tr_bit_n(h, 128))
+}
+
+def tr_hash_step(acc : Nat, b : Nat) → Nat { ((acc * 31) + b) mod 256 }
+
+def tr_bytes_bits_go(bs : List[Nat], acc : Nat) → TrBits
+  decreases bs
+{
+  match bs {
+    []      ⇒ tr_u8_to_bits(acc)
+    b :: tl ⇒ tr_bytes_bits_go(tl, tr_hash_step(acc, b))
+  }
+}
+
+def tr_bytes_bits(bs : List[Nat]) → TrBits {
+  tr_bytes_bits_go(bs, 0)
+}
+
+; --- Indexed string table (allocas, seen_elf) ---
+enum TrIdxBkt {
+  Empty
+  Cons(bytes : List[Nat], idx : Nat, rest : TrIdxBkt)
+}
+
+def tr_idx_bkt_lookup(xs : TrIdxBkt, bs : List[Nat]) → Option[Nat]
+  decreases xs
+{
+  match xs {
+    TrIdxBkt.Empty ⇒ none
+    TrIdxBkt.Cons(k, idx, tl) ⇒
+      if tr_bytes_eq_n(k, bs) == 1 then some(idx) else tr_idx_bkt_lookup(tl, bs)
+  }
+}
+
+enum TrIdxNode {
+  Empty
+  Leaf(xs : TrIdxBkt)
+  Branch(l : TrIdxNode, r : TrIdxNode)
+}
+
+def tr_idx_node_lookup(bits : TrBits, n : TrIdxNode, bs : List[Nat]) → Option[Nat]
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrIdxNode.Leaf(xs) ⇒ tr_idx_bkt_lookup(xs, bs)
+        _                  ⇒ none
       }
-    }
-  }
-
-  var blk_map = Map.empty[String, X86O0BlkInfo]
-  var max_blk_params : Nat = 0
-  var alloca_names : List[String] = []
-  let entry_lbl = f.blocks[0].label
-
-  for bi in 0..f.blocks.length {
-    let b = f.blocks[bi]
-    match Map.lookup(blk_map, b.label) {
-      some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate block " ++ b.label) }
-      none    ⇒ {}
-    }
-    if bi == 0 ∧ b.params.length ≠ 0 {
-      return Result.Err("unproved -O0 opcode/type: entry block parameters")
-    }
-    if b.params.length > max_blk_params { max_blk_params = b.params.length }
-    var bps : List[Nat] = []
-    var bpts : List[X86O0Ty] = []
-    for bp in b.params {
-      match x86_o0_from_core_ty(bp.ty) {
-        none ⇒ { return Result.Err("unproved -O0 opcode/type: block param type") }
-        some(bt) ⇒ {
-          match Map.lookup(ssa, bp.name) {
-            some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ bp.name) }
-            none    ⇒ {}
-          }
-          ssa = Map.insert(ssa, bp.name, X86O0SsaEntry { slot := next_slot, ty := bt })
-          bps = bps ++ [next_slot]
-          bpts = bpts ++ [bt]
-          next_slot += 1
-        }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrIdxNode.Branch(l, _) ⇒ tr_idx_node_lookup(tl, l, bs)
+        _                      ⇒ none
       }
-    }
-    blk_map = Map.insert(blk_map, b.label, X86O0BlkInfo { idx := bi, param_slots := bps, param_tys := bpts })
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrIdxNode.Branch(_, r) ⇒ tr_idx_node_lookup(tl, r, bs)
+        _                      ⇒ none
+      }
+  }
+}
 
-    for ins in b.instrs {
-      match ins {
-        Instr.Const(d, ty, _) ⇒ {
-          match x86_o0_from_core_int_ty(ty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: const type") }
-            some(ot) ⇒ {
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := ot })
-              next_slot += 1
-            }
+def tr_idx_node_insert(bits : TrBits, n : TrIdxNode, bs : List[Nat], idx : Nat) → TrIdxNode
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrIdxNode.Leaf(xs) ⇒ TrIdxNode.Leaf(TrIdxBkt.Cons(bs, idx, xs))
+        _                  ⇒ TrIdxNode.Leaf(TrIdxBkt.Cons(bs, idx, TrIdxBkt.Empty))
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrIdxNode.Branch(l, r) ⇒ TrIdxNode.Branch(tr_idx_node_insert(tl, l, bs, idx), r)
+        _                      ⇒ TrIdxNode.Branch(tr_idx_node_insert(tl, TrIdxNode.Empty, bs, idx), TrIdxNode.Empty)
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrIdxNode.Branch(l, r) ⇒ TrIdxNode.Branch(l, tr_idx_node_insert(tl, r, bs, idx))
+        _                      ⇒ TrIdxNode.Branch(TrIdxNode.Empty, tr_idx_node_insert(tl, TrIdxNode.Empty, bs, idx))
+      }
+  }
+}
+
+type TrIdxTbl {
+  len  : Nat
+  tree : TrIdxNode
+}
+
+def tr_idx_empty() → TrIdxTbl {
+  TrIdxTbl { len := 0, tree := TrIdxNode.Empty }
+}
+
+def tr_idx_lookup(tbl : TrIdxTbl, k : String) → Option[Nat] {
+  tr_idx_node_lookup(tr_bytes_bits(tr_str_bytes(k)), tbl.tree, tr_str_bytes(k))
+}
+
+def tr_idx_snoc(tbl : TrIdxTbl, k : String) → TrIdxTbl {
+  TrIdxTbl { len := tbl.len + 1, tree := tr_idx_node_insert(tr_bytes_bits(tr_str_bytes(k)), tbl.tree, tr_str_bytes(k), tbl.len) }
+}
+
+def tr_alloca_lookup(allocas : TrIdxTbl, num_ssa : Nat, nm : String) → Option[Nat] {
+  match tr_idx_lookup(allocas, nm) {
+    none    ⇒ none
+    some(i) ⇒ some(num_ssa + i)
+  }
+}
+
+; --- Typed SSA table ---
+enum TrSsaBkt {
+  Empty
+  Cons(bytes : List[Nat], slot : Nat, ty : X86O0Ty, rest : TrSsaBkt)
+}
+
+def tr_ssa_bkt_lookup(xs : TrSsaBkt, bs : List[Nat]) → Option[X86O0SsaEntry]
+  decreases xs
+{
+  match xs {
+    TrSsaBkt.Empty ⇒ none
+    TrSsaBkt.Cons(k, sl, ty, tl) ⇒
+      if tr_bytes_eq_n(k, bs) == 1 then some(X86O0SsaEntry { slot := sl, ty := ty })
+      else tr_ssa_bkt_lookup(tl, bs)
+  }
+}
+
+enum TrSsaNode {
+  Empty
+  Leaf(xs : TrSsaBkt)
+  Branch(l : TrSsaNode, r : TrSsaNode)
+}
+
+def tr_ssa_node_lookup(bits : TrBits, n : TrSsaNode, bs : List[Nat]) → Option[X86O0SsaEntry]
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrSsaNode.Leaf(xs) ⇒ tr_ssa_bkt_lookup(xs, bs)
+        _                  ⇒ none
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrSsaNode.Branch(l, _) ⇒ tr_ssa_node_lookup(tl, l, bs)
+        _                      ⇒ none
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrSsaNode.Branch(_, r) ⇒ tr_ssa_node_lookup(tl, r, bs)
+        _                      ⇒ none
+      }
+  }
+}
+
+def tr_ssa_node_insert(bits : TrBits, n : TrSsaNode, bs : List[Nat], sl : Nat, ty : X86O0Ty) → TrSsaNode
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrSsaNode.Leaf(xs) ⇒ TrSsaNode.Leaf(TrSsaBkt.Cons(bs, sl, ty, xs))
+        _                  ⇒ TrSsaNode.Leaf(TrSsaBkt.Cons(bs, sl, ty, TrSsaBkt.Empty))
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrSsaNode.Branch(l, r) ⇒ TrSsaNode.Branch(tr_ssa_node_insert(tl, l, bs, sl, ty), r)
+        _                      ⇒ TrSsaNode.Branch(tr_ssa_node_insert(tl, TrSsaNode.Empty, bs, sl, ty), TrSsaNode.Empty)
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrSsaNode.Branch(l, r) ⇒ TrSsaNode.Branch(l, tr_ssa_node_insert(tl, r, bs, sl, ty))
+        _                      ⇒ TrSsaNode.Branch(TrSsaNode.Empty, tr_ssa_node_insert(tl, TrSsaNode.Empty, bs, sl, ty))
+      }
+  }
+}
+
+type TrSsaTbl {
+  len  : Nat
+  tree : TrSsaNode
+}
+
+def tr_ssa_empty() → TrSsaTbl {
+  TrSsaTbl { len := 0, tree := TrSsaNode.Empty }
+}
+
+def tr_ssa_lookup(tbl : TrSsaTbl, nm : String) → Option[X86O0SsaEntry] {
+  tr_ssa_node_lookup(tr_bytes_bits(tr_str_bytes(nm)), tbl.tree, tr_str_bytes(nm))
+}
+
+def tr_ssa_snoc(tbl : TrSsaTbl, nm : String, ty : X86O0Ty) → TrSsaTbl {
+  TrSsaTbl { len := tbl.len + 1, tree := tr_ssa_node_insert(tr_bytes_bits(tr_str_bytes(nm)), tbl.tree, tr_str_bytes(nm), tbl.len, ty) }
+}
+
+; --- Block label table ---
+enum TrBlkBkt {
+  Empty
+  Cons(bytes : List[Nat], info : X86O0BlkInfo, rest : TrBlkBkt)
+}
+
+def tr_blk_bkt_lookup(xs : TrBlkBkt, bs : List[Nat]) → Option[X86O0BlkInfo]
+  decreases xs
+{
+  match xs {
+    TrBlkBkt.Empty ⇒ none
+    TrBlkBkt.Cons(k, info, tl) ⇒
+      if tr_bytes_eq_n(k, bs) == 1 then some(info) else tr_blk_bkt_lookup(tl, bs)
+  }
+}
+
+enum TrBlkNode {
+  Empty
+  Leaf(xs : TrBlkBkt)
+  Branch(l : TrBlkNode, r : TrBlkNode)
+}
+
+def tr_blk_node_lookup(bits : TrBits, n : TrBlkNode, bs : List[Nat]) → Option[X86O0BlkInfo]
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrBlkNode.Leaf(xs) ⇒ tr_blk_bkt_lookup(xs, bs)
+        _                  ⇒ none
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrBlkNode.Branch(l, _) ⇒ tr_blk_node_lookup(tl, l, bs)
+        _                      ⇒ none
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrBlkNode.Branch(_, r) ⇒ tr_blk_node_lookup(tl, r, bs)
+        _                      ⇒ none
+      }
+  }
+}
+
+def tr_blk_node_insert(bits : TrBits, n : TrBlkNode, bs : List[Nat], info : X86O0BlkInfo) → TrBlkNode
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrBlkNode.Leaf(xs) ⇒ TrBlkNode.Leaf(TrBlkBkt.Cons(bs, info, xs))
+        _                  ⇒ TrBlkNode.Leaf(TrBlkBkt.Cons(bs, info, TrBlkBkt.Empty))
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrBlkNode.Branch(l, r) ⇒ TrBlkNode.Branch(tr_blk_node_insert(tl, l, bs, info), r)
+        _                      ⇒ TrBlkNode.Branch(tr_blk_node_insert(tl, TrBlkNode.Empty, bs, info), TrBlkNode.Empty)
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrBlkNode.Branch(l, r) ⇒ TrBlkNode.Branch(l, tr_blk_node_insert(tl, r, bs, info))
+        _                      ⇒ TrBlkNode.Branch(TrBlkNode.Empty, tr_blk_node_insert(tl, TrBlkNode.Empty, bs, info))
+      }
+  }
+}
+
+type TrBlkTbl {
+  tree : TrBlkNode
+}
+
+def tr_blk_empty() → TrBlkTbl {
+  TrBlkTbl { tree := TrBlkNode.Empty }
+}
+
+def tr_blk_lookup(tbl : TrBlkTbl, lbl : String) → Option[X86O0BlkInfo] {
+  tr_blk_node_lookup(tr_bytes_bits(tr_str_bytes(lbl)), tbl.tree, tr_str_bytes(lbl))
+}
+
+def tr_blk_insert(tbl : TrBlkTbl, lbl : String, info : X86O0BlkInfo) → TrBlkTbl {
+  TrBlkTbl { tree := tr_blk_node_insert(tr_bytes_bits(tr_str_bytes(lbl)), tbl.tree, tr_str_bytes(lbl), info) }
+}
+
+; --- Function signature table ---
+enum TrSigBkt {
+  Empty
+  Cons(bytes : List[Nat], sig : X86O0FnSig, rest : TrSigBkt)
+}
+
+def tr_sig_bkt_lookup(xs : TrSigBkt, bs : List[Nat]) → Option[X86O0FnSig]
+  decreases xs
+{
+  match xs {
+    TrSigBkt.Empty ⇒ none
+    TrSigBkt.Cons(k, sig, tl) ⇒
+      if tr_bytes_eq_n(k, bs) == 1 then some(sig) else tr_sig_bkt_lookup(tl, bs)
+  }
+}
+
+enum TrSigNode {
+  Empty
+  Leaf(xs : TrSigBkt)
+  Branch(l : TrSigNode, r : TrSigNode)
+}
+
+def tr_sig_node_lookup(bits : TrBits, n : TrSigNode, bs : List[Nat]) → Option[X86O0FnSig]
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrSigNode.Leaf(xs) ⇒ tr_sig_bkt_lookup(xs, bs)
+        _                  ⇒ none
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrSigNode.Branch(l, _) ⇒ tr_sig_node_lookup(tl, l, bs)
+        _                      ⇒ none
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrSigNode.Branch(_, r) ⇒ tr_sig_node_lookup(tl, r, bs)
+        _                      ⇒ none
+      }
+  }
+}
+
+def tr_sig_node_insert(bits : TrBits, n : TrSigNode, bs : List[Nat], sig : X86O0FnSig) → TrSigNode
+  decreases bits
+{
+  match bits {
+    TrBits.End ⇒
+      match n {
+        TrSigNode.Leaf(xs) ⇒ TrSigNode.Leaf(TrSigBkt.Cons(bs, sig, xs))
+        _                  ⇒ TrSigNode.Leaf(TrSigBkt.Cons(bs, sig, TrSigBkt.Empty))
+      }
+    TrBits.Bit0(tl) ⇒
+      match n {
+        TrSigNode.Branch(l, r) ⇒ TrSigNode.Branch(tr_sig_node_insert(tl, l, bs, sig), r)
+        _                      ⇒ TrSigNode.Branch(tr_sig_node_insert(tl, TrSigNode.Empty, bs, sig), TrSigNode.Empty)
+      }
+    TrBits.Bit1(tl) ⇒
+      match n {
+        TrSigNode.Branch(l, r) ⇒ TrSigNode.Branch(l, tr_sig_node_insert(tl, r, bs, sig))
+        _                      ⇒ TrSigNode.Branch(TrSigNode.Empty, tr_sig_node_insert(tl, TrSigNode.Empty, bs, sig))
+      }
+  }
+}
+
+type TrSigTbl {
+  tree : TrSigNode
+}
+
+def tr_sig_empty() → TrSigTbl {
+  TrSigTbl { tree := TrSigNode.Empty }
+}
+
+def tr_sig_lookup(tbl : TrSigTbl, nm : String) → Option[X86O0FnSig] {
+  tr_sig_node_lookup(tr_bytes_bits(tr_str_bytes(nm)), tbl.tree, tr_str_bytes(nm))
+}
+
+def tr_sig_insert(tbl : TrSigTbl, nm : String, sig : X86O0FnSig) → TrSigTbl {
+  TrSigTbl { tree := tr_sig_node_insert(tr_bytes_bits(tr_str_bytes(nm)), tbl.tree, tr_str_bytes(nm), sig) }
+}
+
+enum TrTy {
+  I1
+  I8
+  I16
+  I32
+  I64
+  I128
+  IPtr
+  F32
+  F64
+  Ptr
+  FnPtr
+  Vec
+  Struct
+  PackedStruct
+  Array
+}
+
+enum TrVal {
+  VBits(width : Nat, uval : Nat)
+  VAgg
+}
+
+enum TrOpnd {
+  Local(name : String)
+  Lit(ty : TrTy, val : TrVal)
+  Sym(name : String)
+}
+
+type TrParam {
+  name : String
+  ty   : TrTy
+}
+
+enum TrInstr {
+  Const(dst : String, ty : TrTy, val : TrVal)
+  IntBin(dst : String, op : IntBinOp, ty : TrTy, a : TrOpnd, b : TrOpnd)
+  ICmp(dst : String, pred : CmpPred, ty : TrTy, a : TrOpnd, b : TrOpnd)
+  Alloca(dst : String, ty : TrTy, align_opt : Nat)
+  Load(dst : String, ty : TrTy, ptr_op : TrOpnd, align_opt : Nat)
+  Store(ty : TrTy, val_op : TrOpnd, ptr_op : TrOpnd, align_opt : Nat)
+  Call(dsts : List[String], callee : String, args : List[TrOpnd])
+  IntUn(dst : String, op : IntUnOp, ty : TrTy, a : TrOpnd)
+  Conv(dst : String, op : ConvOp, src_ty : TrTy, a : TrOpnd, dst_ty : TrTy)
+  Select(dst : String, cond_ty : TrTy, c : TrOpnd, val_ty : TrTy, a : TrOpnd, b : TrOpnd)
+  PtrAdd(dst : String, base : TrOpnd, off : TrOpnd, scale : Nat)
+  FieldPtr(dst : String, foff : Option[Nat], base : TrOpnd)
+  ElemPtr(dst : String, stride : Option[Nat], base : TrOpnd, idx : TrOpnd)
+  Other
+}
+
+type TrCase {
+  lit_val : Nat
+  target  : String
+  args    : List[TrOpnd]
+}
+
+enum TrTerm {
+  Jmp(target : String, args : List[TrOpnd])
+  Br(cond : TrOpnd, t_lbl : String, t_args : List[TrOpnd], f_lbl : String, f_args : List[TrOpnd])
+  Ret(vals : List[TrOpnd])
+  Switch(scrut_ty : TrTy, scrut : TrOpnd, def_lbl : String, def_args : List[TrOpnd], cases : List[TrCase])
+  Other
+}
+
+type TrBlock {
+  label  : String
+  params : List[TrParam]
+  instrs : List[TrInstr]
+  term   : TrTerm
+}
+
+type TrFn {
+  name        : String
+  export_info : Option[ExportSpec]
+  params      : List[TrParam]
+  results     : List[TrTy]
+  blocks      : List[TrBlock]
+}
+
+def tr_from_core_ty(ty : TrTy) → Option[X86O0Ty] {
+  match ty {
+    TrTy.I1  ⇒ some(X86O0Ty.T1)
+    TrTy.I32 ⇒ some(X86O0Ty.T32)
+    TrTy.I64 ⇒ some(X86O0Ty.T64)
+    TrTy.IPtr ⇒ some(X86O0Ty.T64)
+    TrTy.Ptr ⇒ some(X86O0Ty.TPtr)
+    _        ⇒ none
+  }
+}
+
+def tr_from_core_int_ty(ty : TrTy) → Option[X86O0Ty] {
+  match ty {
+    TrTy.I1  ⇒ some(X86O0Ty.T1)
+    TrTy.I32 ⇒ some(X86O0Ty.T32)
+    TrTy.I64 ⇒ some(X86O0Ty.T64)
+    TrTy.IPtr ⇒ some(X86O0Ty.T64)
+    _        ⇒ none
+  }
+}
+
+def tr_cons_ty_opt(ot : X86O0Ty, o2 : Option[List[X86O0Ty]]) → Option[List[X86O0Ty]] {
+  match o2 { none ⇒ none, some(rest) ⇒ some(ot :: rest) }
+}
+
+def tr_conv_ty_list(ts : List[TrTy]) → Option[List[X86O0Ty]]
+  decreases ts
+{
+  match ts {
+    [] ⇒ some([])
+    t :: tl ⇒
+      match tr_from_core_ty(t) {
+        none ⇒ none
+        some(ot) ⇒ tr_cons_ty_opt(ot, tr_conv_ty_list(tl))
+      }
+  }
+}
+
+def tr_params_tys(ps : List[TrParam]) → List[TrTy]
+  decreases ps
+{
+  match ps {
+    [] ⇒ []
+    p :: tl ⇒ p.ty :: tr_params_tys(tl)
+  }
+}
+
+def tr_export_ok(eo : Option[ExportSpec], nparams : Nat) → Nat {
+  match eo {
+    none ⇒ 1
+    some(es) ⇒
+      if es.is_c then 0
+      else if tr_str_eqn(es.export_sym, "main") == 0 then 0
+      else if nparams == 0 then 1
+      else 0
+  }
+}
+
+
+def tr_entry_params_bad(bi : Nat, np : Nat) → Nat {
+  if bi == 0 then if np == 0 then 0 else 1 else 0
+}
+
+def tr_alloca_jmp_bad(has_alloca : Nat, tgt : String, entry_lbl : String) → Nat {
+  if has_alloca == 1 then tr_str_eqn(tgt, entry_lbl) else 0
+}
+
+def tr_alloca_br_bad(has_alloca : Nat, tl : String, fl : String, entry_lbl : String) → Nat {
+  if has_alloca == 1 then
+    if tr_str_eqn(tl, entry_lbl) == 1 then 1 else tr_str_eqn(fl, entry_lbl)
+  else 0
+}
+
+def tr_bs_k3(f : TrFn, sigs : TrSigTbl, ename : String, pts : List[X86O0Ty], rts_o : Option[List[X86O0Ty]]) → Option[TrSigTbl] {
+  match rts_o {
+    none ⇒ none
+    some(rts) ⇒ some(tr_sig_insert(sigs, f.name, X86O0FnSig { elf_name := ename, params := pts, results := rts }))
+  }
+}
+
+def tr_bs_k2(f : TrFn, sigs : TrSigTbl, ename : String, pts_o : Option[List[X86O0Ty]]) → Option[TrSigTbl] {
+  match pts_o {
+    none ⇒ none
+    some(pts) ⇒ tr_bs_k3(f, sigs, ename, pts, tr_conv_ty_list(f.results))
+  }
+}
+
+def tr_bs_k1(f : TrFn, sigs : TrSigTbl, ename : String, seen_o : Option[Nat]) → Option[TrSigTbl] {
+  match seen_o {
+    some(_) ⇒ none
+    none ⇒
+      if tr_export_ok(f.export_info, f.params.length) == 0 then none
+      else if tr_le_n(f.params.length, 6) == 0 then none
+      else if tr_le_n(f.results.length, 1) == 0 then none
+      else tr_bs_k2(f, sigs, ename, tr_conv_ty_list(tr_params_tys(f.params)))
+  }
+}
+
+def tr_bs_k0(f : TrFn, sigs : TrSigTbl, seen_elf : TrIdxTbl, lk_o : Option[X86O0FnSig]) → Option[TrSigTbl] {
+  match lk_o {
+    some(_) ⇒ none
+    none ⇒ tr_bs_k1(f, sigs, tr_sanitize_name(f.name), tr_idx_lookup(seen_elf, tr_sanitize_name(f.name)))
+  }
+}
+
+def tr_bs_one(f : TrFn, sigs : TrSigTbl, seen_elf : TrIdxTbl) → Option[TrSigTbl] {
+  if tr_str_eqn(f.name, "@__sh_pad") == 1 then none
+  else tr_bs_k0(f, sigs, seen_elf, tr_sig_lookup(sigs, f.name))
+}
+
+def tr_build_sigs_acc(fns : List[TrFn], sigs : TrSigTbl, seen_elf : TrIdxTbl) → Option[TrSigTbl]
+  decreases fns
+{
+  match fns {
+    [] ⇒ some(sigs)
+    f :: rest ⇒
+      match tr_bs_one(f, sigs, seen_elf) {
+        none ⇒ none
+        some(sigs1) ⇒ tr_build_sigs_acc(rest, sigs1, tr_idx_snoc(seen_elf, tr_sanitize_name(f.name)))
+      }
+  }
+}
+
+def tr_build_sigs(fns : List[TrFn]) → Option[TrSigTbl] {
+  tr_build_sigs_acc(fns, tr_sig_empty(), tr_idx_empty())
+}
+
+def tr_conv_lit_v(want : X86O0Ty, lt : X86O0Ty, val : TrVal) → Option[X86O0Opnd] {
+  match val {
+    TrVal.VBits(bw, u) ⇒
+      if tr_ty_eq_n(lt, want) == 1 then
+        if tr_eq_n(bw, x86_o0_ty_bits(want)) == 1 then some(X86O0Opnd.Imm(x86_o0_ty_mask_val(want, u))) else none
+      else none
+    TrVal.VAgg ⇒ none
+  }
+}
+
+def tr_conv_lit(want : X86O0Ty, lto : Option[X86O0Ty], val : TrVal) → Option[X86O0Opnd] {
+  match lto {
+    none ⇒ none
+    some(lt) ⇒ tr_conv_lit_v(want, lt, val)
+  }
+}
+
+def tr_conv_opnd(ssa : TrSsaTbl, want : X86O0Ty, op : TrOpnd) → Option[X86O0Opnd] {
+  match op {
+    TrOpnd.Local(nm) ⇒
+      match tr_ssa_lookup(ssa, nm) {
+        none ⇒ none
+        some(e) ⇒ if tr_ty_eq_n(e.ty, want) == 1 then some(X86O0Opnd.Slot(e.slot)) else none
+      }
+    TrOpnd.Lit(lty, val) ⇒ tr_conv_lit(want, tr_from_core_ty(lty), val)
+    TrOpnd.Sym(_) ⇒ none
+  }
+}
+
+def tr_cons_opnd_opt(ca : X86O0Opnd, o2 : Option[List[X86O0Opnd]]) → Option[List[X86O0Opnd]] {
+  match o2 {
+    none      ⇒ none
+    some(rest) ⇒ some(ca :: rest)
+  }
+}
+
+def tr_conv_opnd_list(ssa : TrSsaTbl, tys : List[X86O0Ty], args : List[TrOpnd]) → Option[List[X86O0Opnd]]
+  decreases tys
+{
+  match tys {
+    [] ⇒ match args { [] ⇒ some([]), _ ⇒ none }
+    t :: tr ⇒
+      match args {
+        [] ⇒ none
+        a :: ar ⇒
+          match tr_conv_opnd(ssa, t, a) {
+            none ⇒ none
+            some(ca) ⇒ tr_cons_opnd_opt(ca, tr_conv_opnd_list(ssa, tr, ar))
           }
-        }
-        Instr.IntBin(d, op, ty, _, b_op) ⇒ {
-          match x86_o0_from_core_int_ty(ty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: intbin op/type") }
-            some(ot) ⇒ {
-              var ok_bin : Bool = false
-              match x86_o0_from_core_binop(op) {
-                some(_) ⇒ { ok_bin = true }
-                none    ⇒ {}
-              }
-              if ¬ok_bin {
-                match x86_o0_ext_minmax_pred(op) {
-                  some(_) ⇒ {
-                    ok_bin = true
-                    scratch_count += 1
-                    if max_blk_params < 1 { max_blk_params = 1 }
+      }
+  }
+}
+
+def tr_conv_copies_go(ssa : TrSsaTbl, slots : List[Nat], tys : List[X86O0Ty], args : List[TrOpnd]) → Option[List[X86O0Copy]]
+  decreases slots
+{
+  match slots {
+    [] ⇒
+      match tys {
+        [] ⇒ match args { [] ⇒ some([]), _ ⇒ none }
+        _  ⇒ none
+      }
+    s :: sr ⇒
+      match tys {
+        [] ⇒ none
+        t :: tr ⇒
+          match args {
+            [] ⇒ none
+            a :: ar ⇒
+              match tr_conv_opnd(ssa, t, a) {
+                none ⇒ none
+                some(co) ⇒
+                  match tr_conv_copies_go(ssa, sr, tr, ar) {
+                    none ⇒ none
+                    some(rest) ⇒ some(X86O0Copy { src := co, dst_slot := s } :: rest)
                   }
-                  none ⇒ {}
-                }
               }
-              if ¬ok_bin {
-                match x86_o0_ext_const_shl(op, ot, b_op) {
-                  some(_) ⇒ { ok_bin = true }
-                  none    ⇒ {}
-                }
-              }
-              if ¬ok_bin {
-                return Result.Err("unproved -O0 opcode/type: intbin op/type")
-              }
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := ot })
-              next_slot += 1
-            }
           }
-        }
-        Instr.IntUn(d, op, ty, _) ⇒ {
-          match (op, x86_o0_from_core_int_ty(ty)) {
-            (IntUnOp.Not, some(ot)) ⇒ {
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := ot })
-              next_slot += 1
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: intun op/type") }
-          }
-        }
-        Instr.Conv(d, op, src_ty, _, dst_ty) ⇒ {
-          match (x86_o0_from_core_ty(src_ty), x86_o0_from_core_ty(dst_ty)) {
-            (some(st), some(dt)) ⇒ {
-              match x86_o0_conv_kind(op, st, dt) {
-                none ⇒ { return Result.Err("unproved -O0 opcode/type: conv op/type") }
-                some(ck) ⇒ {
-                  scratch_count += x86_o0_conv_scratch(ck)
-                  if x86_o0_conv_needs_sp(ck) { needs_sp = true }
-                  if x86_o0_conv_splits(ck) ∧ max_blk_params < 1 { max_blk_params = 1 }
-                  match Map.lookup(ssa, d) {
-                    some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                    none    ⇒ {}
-                  }
-                  ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := dt })
-                  next_slot += 1
-                }
-              }
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: conv type") }
-          }
-        }
-        Instr.Select(d, cond_ty, _, val_ty, _, _) ⇒ {
-          match (x86_o0_from_core_int_ty(cond_ty), x86_o0_from_core_ty(val_ty)) {
-            (some(X86O0Ty.T1), some(vt)) ⇒ {
-              if max_blk_params < 1 { max_blk_params = 1 }
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := vt })
-              next_slot += 1
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: select type") }
-          }
-        }
-        Instr.PtrAdd(d, _, _, _) ⇒ {
-          scratch_count += 2
-          needs_sp = true
-          match Map.lookup(ssa, d) {
-            some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-            none    ⇒ {}
-          }
-          ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := X86O0Ty.TPtr })
-          next_slot += 1
-        }
-        Instr.FieldPtr(d, sty, _, fidx) ⇒ {
-          match x86_o0_fieldptr_off(sty, fidx) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: fieldptr layout") }
-            some(_) ⇒ {
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := X86O0Ty.TPtr })
-              next_slot += 1
-            }
-          }
-        }
-        Instr.ElemPtr(d, aty, _, _) ⇒ {
-          match x86_o0_elemptr_stride(aty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: elemptr layout") }
-            some(_) ⇒ {
-              scratch_count += 2
-              needs_sp = true
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := X86O0Ty.TPtr })
-              next_slot += 1
-            }
-          }
-        }
-        Instr.ICmp(d, _, ty, _, _) ⇒ {
-          match x86_o0_from_core_int_ty(ty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: icmp type") }
-            some(_) ⇒ {
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := X86O0Ty.T1 })
-              next_slot += 1
-            }
-          }
-        }
-        Instr.Alloca(d, ty, al) ⇒ {
-          if bi ≠ 0 {
-            return Result.Err("unproved -O0 opcode/type: non-entry alloca")
-          }
-          if ¬x86_o0_align_ok(al) {
-            return Result.Err("unproved -O0 opcode/type: alloca align")
-          }
-          match x86_o0_from_core_ty(ty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: alloca type") }
-            some(_) ⇒ {
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := X86O0Ty.TPtr })
-              next_slot += 1
-              alloca_names = alloca_names ++ [d]
-            }
-          }
-        }
-        Instr.Load(d, ty, _, al) ⇒ {
-          if ¬x86_o0_align_ok(al) {
-            return Result.Err("unproved -O0 opcode/type: load align")
-          }
-          match x86_o0_from_core_ty(ty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: load type") }
-            some(ot) ⇒ {
-              match Map.lookup(ssa, d) {
-                some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                none    ⇒ {}
-              }
-              ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := ot })
-              next_slot += 1
-            }
-          }
-        }
-        Instr.Store(ty, _, _, al) ⇒ {
-          if ¬x86_o0_align_ok(al) {
-            return Result.Err("unproved -O0 opcode/type: store align")
-          }
-          match x86_o0_from_core_ty(ty) {
-            none    ⇒ { return Result.Err("unproved -O0 opcode/type: store type") }
-            some(_) ⇒ {}
-          }
-        }
-        Instr.Call(dsts, callee, args) ⇒ {
-          match Map.lookup(sigs, callee) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: unknown callee " ++ callee) }
-            some(csig) ⇒ {
-              if args.length ≠ csig.params.length ∨ dsts.length ≠ csig.results.length ∨ csig.results.length > 1 {
-                return Result.Err("unproved -O0 opcode/type: call arity on " ++ callee)
-              }
-              if dsts.length == 1 {
-                let d = dsts[0]
-                match Map.lookup(ssa, d) {
-                  some(_) ⇒ { return Result.Err("unproved -O0 opcode/type: duplicate SSA " ++ d) }
-                  none    ⇒ {}
-                }
-                ssa = Map.insert(ssa, d, X86O0SsaEntry { slot := next_slot, ty := csig.results[0] })
-                next_slot += 1
-              }
-            }
-          }
-        }
-        _ ⇒ { return Result.Err("unproved -O0 opcode/type: unsupported instruction") }
       }
-    }
-    match b.term {
-      Term.Switch(scrut_ty, _, _, _, cases) ⇒ {
-        match x86_o0_from_core_int_ty(scrut_ty) {
-          none    ⇒ { return Result.Err("unproved -O0 opcode/type: switch type") }
-          some(_) ⇒ { scratch_count += cases.length }
-        }
-      }
-      _ ⇒ {}
-    }
   }
+}
 
-  var scratch_cursor : Nat = next_slot
-  next_slot += scratch_count
-  let sp_slot : Nat = next_slot
-  if needs_sp { next_slot += 1 }
-  var alloca_slots = Map.empty[String, Nat]
-  for anm in alloca_names {
-    alloca_slots = Map.insert(alloca_slots, anm, next_slot)
-    next_slot += 1
-  }
-  let sp_payload : Nat = next_slot
-  if needs_sp { next_slot += 1 }
-  let has_alloca = alloca_names.length > 0 ∨ needs_sp
-  let phi_base = next_slot
-  let frame_bytes = x86_o0_frame_bytes(phi_base, max_blk_params)
-  if ¬x86_o0_frame_ok_b(phi_base, max_blk_params) {
-    return Result.Err("unproved -O0 opcode/type: frame exceeds 4096 bytes")
-  }
+def tr_conv_copies(ssa : TrSsaTbl, info : X86O0BlkInfo, args : List[TrOpnd]) → Option[List[X86O0Copy]] {
+  tr_conv_copies_go(ssa, info.param_slots, info.param_tys, args)
+}
 
-  var out_blocks : List[X86O0Block] = []
-  var extra_blocks : List[X86O0Block] = []
-  let n_orig_blks : Nat = f.blocks.length
-  for bi in 0..f.blocks.length {
-    let b = f.blocks[bi]
-    var out_insns : List[X86O0Insn] =
-      if bi == 0 ∧ needs_sp then [X86O0Insn.IAlloca(sp_slot, sp_payload, X86O0Ty.T64)] else []
-    var first_done : Bool = false
-    for ins in b.instrs {
-      match ins {
-        Instr.Const(d, ty, val) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_from_core_int_ty(ty), val) {
-            (some(de), some(ot), Val.Bits(bw, u)) ⇒ {
-              if bw ≠ x86_o0_ty_bits(ot) {
-                return Result.Err("unproved -O0 opcode/type: const width mismatch")
-              }
-              out_insns = out_insns ++ [X86O0Insn.IConst(de.slot, ot, x86_o0_ty_mask_val(ot, u))]
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: bad const value") }
+type TrP1Params {
+  ssa         : TrSsaTbl
+  param_slots : List[X86O0ParamSlot]
+}
+
+def tr_add_ssa(ssa : TrSsaTbl, nm : String, ty : X86O0Ty) → Option[TrSsaTbl] {
+  match tr_ssa_lookup(ssa, nm) {
+    some(_) ⇒ none
+    none    ⇒ some(tr_ssa_snoc(ssa, nm, ty))
+  }
+}
+
+def tr_collect_params(ps : List[TrParam], ssa : TrSsaTbl, out : List[X86O0ParamSlot]) → Option[TrP1Params]
+  decreases ps
+{
+  match ps {
+    [] ⇒ some(TrP1Params { ssa := ssa, param_slots := out })
+    p :: rest ⇒
+      match tr_from_core_ty(p.ty) {
+        none ⇒ none
+        some(pt) ⇒
+          let slot = ssa.len
+          match tr_add_ssa(ssa, p.name, pt) {
+            none ⇒ none
+            some(ssa1) ⇒ tr_collect_params(rest, ssa1, out ++ [X86O0ParamSlot { slot := slot, ty := pt }])
           }
-        }
-        Instr.IntBin(d, op, ty, a, b_op) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_from_core_int_ty(ty)) {
-            (some(de), some(ot)) ⇒ {
-              match x86_o0_from_core_binop(op) {
-                some(bop) ⇒ {
-                  match (x86_o0_conv_opnd(ssa, ot, a), x86_o0_conv_opnd(ssa, ot, b_op)) {
-                    (Result.Ok(ca), Result.Ok(cb)) ⇒ {
-                      out_insns = out_insns ++ [X86O0Insn.IBin(de.slot, bop, ot, ca, cb)]
-                    }
-                    (Result.Err(e), _) ⇒ { return Result.Err(e) }
-                    (_, Result.Err(e)) ⇒ { return Result.Err(e) }
-                  }
-                }
-                none ⇒ {
-                  match x86_o0_ext_minmax_pred(op) {
-                    some(mp) ⇒ {
-                      match (x86_o0_conv_opnd(ssa, ot, a), x86_o0_conv_opnd(ssa, ot, b_op)) {
-                        (Result.Ok(ca), Result.Ok(cb)) ⇒ {
-                          let tc = scratch_cursor
-                          scratch_cursor += 1
-                          out_insns = out_insns ++ [X86O0Insn.ICmp(tc, mp, ot, ca, cb)]
-                          let cont_idx = x86_o0_next_extra_blk(n_orig_blks, extra_blocks.length, first_done)
-                          let blk = X86O0Block {
-                            insns := out_insns,
-                            term  := x86_o0_ext_select_term(de.slot, X86O0Opnd.Slot(tc), ca, cb, cont_idx)
-                          }
-                          if first_done { extra_blocks = extra_blocks ++ [blk] }
-                          else {
-                            out_blocks = out_blocks ++ [blk]
-                            first_done = true
-                          }
-                          out_insns = []
-                        }
-                        (Result.Err(e), _) ⇒ { return Result.Err(e) }
-                        (_, Result.Err(e)) ⇒ { return Result.Err(e) }
-                      }
-                    }
-                    none ⇒ {
-                      match x86_o0_ext_const_shl(op, ot, b_op) {
-                        some(sh) ⇒ {
-                          match x86_o0_conv_opnd(ssa, ot, a) {
-                            Result.Ok(ca) ⇒ {
-                              out_insns = out_insns ++ x86_o0_ext_shl_const_insns(de.slot, ot, ca, sh)
-                            }
-                            Result.Err(e) ⇒ { return Result.Err(e) }
-                          }
-                        }
-                        none ⇒ { return Result.Err("unproved -O0 opcode/type: intbin") }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: intbin") }
-          }
-        }
-        Instr.IntUn(d, op, ty, a) ⇒ {
-          match (Map.lookup(ssa, d), op, x86_o0_from_core_int_ty(ty)) {
-            (some(de), IntUnOp.Not, some(ot)) ⇒ {
-              match x86_o0_conv_opnd(ssa, ot, a) {
-                Result.Ok(ca) ⇒ { out_insns = out_insns ++ x86_o0_ext_not_insns(de.slot, ot, ca) }
-                Result.Err(e) ⇒ { return Result.Err(e) }
-              }
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: intun") }
-          }
-        }
-        Instr.Conv(d, op, src_ty, a, dst_ty) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_from_core_ty(src_ty), x86_o0_from_core_ty(dst_ty)) {
-            (some(de), some(st), some(dt)) ⇒ {
-              match (x86_o0_conv_kind(op, st, dt), x86_o0_conv_opnd(ssa, st, a)) {
-                (some(ck), Result.Ok(ca)) ⇒ {
-                  match ck {
-                    X86O0ConvKind.CKId ⇒ {
-                      out_insns = out_insns ++ x86_o0_ext_id_insns(de.slot, dt, ca)
-                    }
-                    X86O0ConvKind.CKTruncToI1 ⇒ {
-                      let t0 = scratch_cursor
-                      scratch_cursor += 1
-                      out_insns = out_insns ++ x86_o0_ext_trunc_to_i1_insns(de.slot, t0, st, ca)
-                    }
-                    X86O0ConvKind.CKTrunc64To32 ⇒ {
-                      out_insns = out_insns ++ x86_o0_ext_trunc64_32_insns(de.slot, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKZExt32To64 ⇒ {
-                      out_insns = out_insns ++ x86_o0_ext_zext32_64_insns(de.slot, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKSExt32To64 ⇒ {
-                      let t0 = scratch_cursor
-                      let t1 = scratch_cursor + 1
-                      scratch_cursor += 2
-                      out_insns = out_insns ++ x86_o0_ext_sext32_64_insns(de.slot, t0, t1, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKPtrToI64 ⇒ {
-                      out_insns = out_insns ++ x86_o0_ext_ptr_to_i64_insns(de.slot, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKI64ToPtr ⇒ {
-                      out_insns = out_insns ++ x86_o0_ext_i64_to_ptr_insns(de.slot, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKPtrToI32 ⇒ {
-                      let t0 = scratch_cursor
-                      scratch_cursor += 1
-                      out_insns = out_insns ++ x86_o0_ext_ptr_to_i32_insns(de.slot, t0, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKPtrToI1 ⇒ {
-                      let t0 = scratch_cursor
-                      let t1 = scratch_cursor + 1
-                      scratch_cursor += 2
-                      out_insns = out_insns ++ x86_o0_ext_ptr_to_i1_insns(de.slot, t0, t1, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKI32ToPtr ⇒ {
-                      let t0 = scratch_cursor
-                      scratch_cursor += 1
-                      out_insns = out_insns ++ x86_o0_ext_i32_to_ptr_insns(de.slot, t0, sp_slot, ca)
-                    }
-                    X86O0ConvKind.CKZExtI1 ⇒ {
-                      let cont_idx = x86_o0_next_extra_blk(n_orig_blks, extra_blocks.length, first_done)
-                      let blk = X86O0Block { insns := out_insns, term := x86_o0_ext_zext_i1_term(de.slot, ca, cont_idx) }
-                      if first_done { extra_blocks = extra_blocks ++ [blk] }
-                      else {
-                        out_blocks = out_blocks ++ [blk]
-                        first_done = true
-                      }
-                      out_insns = []
-                    }
-                    X86O0ConvKind.CKSExtI1 ⇒ {
-                      let cont_idx = x86_o0_next_extra_blk(n_orig_blks, extra_blocks.length, first_done)
-                      let blk = X86O0Block { insns := out_insns, term := x86_o0_ext_sext_i1_term(de.slot, dt, ca, cont_idx) }
-                      if first_done { extra_blocks = extra_blocks ++ [blk] }
-                      else {
-                        out_blocks = out_blocks ++ [blk]
-                        first_done = true
-                      }
-                      out_insns = []
-                    }
-                    X86O0ConvKind.CKI1ToPtr ⇒ {
-                      let t0 = scratch_cursor
-                      scratch_cursor += 1
-                      let cont_idx = x86_o0_next_extra_blk(n_orig_blks, extra_blocks.length, first_done)
-                      let blk = X86O0Block { insns := out_insns, term := x86_o0_ext_zext_i1_term(t0, ca, cont_idx) }
-                      if first_done { extra_blocks = extra_blocks ++ [blk] }
-                      else {
-                        out_blocks = out_blocks ++ [blk]
-                        first_done = true
-                      }
-                      out_insns = x86_o0_ext_i64_to_ptr_insns(de.slot, sp_slot, X86O0Opnd.Slot(t0))
-                    }
-                  }
-                }
-                (_, Result.Err(e)) ⇒ { return Result.Err(e) }
-                _ ⇒ { return Result.Err("unproved -O0 opcode/type: conv") }
-              }
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: conv") }
-          }
-        }
-        Instr.Select(d, cond_ty, c, val_ty, a, b_op) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_from_core_int_ty(cond_ty), x86_o0_from_core_ty(val_ty)) {
-            (some(de), some(X86O0Ty.T1), some(vt)) ⇒ {
-              match (x86_o0_conv_opnd(ssa, X86O0Ty.T1, c), x86_o0_conv_opnd(ssa, vt, a), x86_o0_conv_opnd(ssa, vt, b_op)) {
-                (Result.Ok(cc), Result.Ok(ca), Result.Ok(cb)) ⇒ {
-                  let cont_idx = x86_o0_next_extra_blk(n_orig_blks, extra_blocks.length, first_done)
-                  let blk = X86O0Block { insns := out_insns, term := x86_o0_ext_select_term(de.slot, cc, ca, cb, cont_idx) }
-                  if first_done { extra_blocks = extra_blocks ++ [blk] }
-                  else {
-                    out_blocks = out_blocks ++ [blk]
-                    first_done = true
-                  }
-                  out_insns = []
-                }
-                (Result.Err(e), _, _) ⇒ { return Result.Err(e) }
-                (_, Result.Err(e), _) ⇒ { return Result.Err(e) }
-                (_, _, Result.Err(e)) ⇒ { return Result.Err(e) }
-              }
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: select") }
-          }
-        }
-        Instr.PtrAdd(d, base, off, scale) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_conv_opnd(ssa, X86O0Ty.TPtr, base), x86_o0_conv_opnd(ssa, X86O0Ty.T64, off)) {
-            (some(de), Result.Ok(cb), Result.Ok(co)) ⇒ {
-              let t0 = scratch_cursor
-              let t1 = scratch_cursor + 1
-              scratch_cursor += 2
-              out_insns = out_insns ++ x86_o0_ext_ptradd_insns(de.slot, t0, t1, sp_slot, cb, co, scale)
-            }
-            (_, Result.Err(e), _) ⇒ { return Result.Err(e) }
-            (_, _, Result.Err(e)) ⇒ { return Result.Err(e) }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: ptradd") }
-          }
-        }
-        Instr.FieldPtr(d, sty, base, fidx) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_fieldptr_off(sty, fidx), x86_o0_conv_opnd(ssa, X86O0Ty.TPtr, base)) {
-            (some(de), some(foff), Result.Ok(cb)) ⇒ {
-              out_insns = out_insns ++ x86_o0_ext_fieldptr_insns(de.slot, cb, foff)
-            }
-            (_, _, Result.Err(e)) ⇒ { return Result.Err(e) }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: fieldptr") }
-          }
-        }
-        Instr.ElemPtr(d, aty, base, idx) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_elemptr_stride(aty), x86_o0_conv_opnd(ssa, X86O0Ty.TPtr, base), x86_o0_conv_opnd(ssa, X86O0Ty.T64, idx)) {
-            (some(de), some(stride), Result.Ok(cb), Result.Ok(ci)) ⇒ {
-              let t0 = scratch_cursor
-              let t1 = scratch_cursor + 1
-              scratch_cursor += 2
-              out_insns = out_insns ++ x86_o0_ext_ptradd_insns(de.slot, t0, t1, sp_slot, cb, ci, stride)
-            }
-            (_, _, Result.Err(e), _) ⇒ { return Result.Err(e) }
-            (_, _, _, Result.Err(e)) ⇒ { return Result.Err(e) }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: elemptr") }
-          }
-        }
-        Instr.ICmp(d, pred, ty, a, b_op) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_from_core_int_ty(ty)) {
-            (some(de), some(ot)) ⇒ {
-              match (x86_o0_conv_opnd(ssa, ot, a), x86_o0_conv_opnd(ssa, ot, b_op)) {
-                (Result.Ok(ca), Result.Ok(cb)) ⇒ {
-                  out_insns = out_insns ++ [X86O0Insn.ICmp(de.slot, x86_o0_from_core_cmp(pred), ot, ca, cb)]
-                }
-                (Result.Err(e), _) ⇒ { return Result.Err(e) }
-                (_, Result.Err(e)) ⇒ { return Result.Err(e) }
-              }
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: icmp") }
-          }
-        }
-        Instr.Alloca(d, ty, _) ⇒ {
-          match (Map.lookup(ssa, d), Map.lookup(alloca_slots, d), x86_o0_from_core_ty(ty)) {
-            (some(de), some(ps), some(ot)) ⇒ {
-              out_insns = out_insns ++ [X86O0Insn.IAlloca(de.slot, ps, ot)]
-            }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: alloca") }
-          }
-        }
-        Instr.Load(d, ty, ptr_op, _) ⇒ {
-          match (Map.lookup(ssa, d), x86_o0_from_core_ty(ty), x86_o0_conv_opnd(ssa, X86O0Ty.TPtr, ptr_op)) {
-            (some(de), some(ot), Result.Ok(cp)) ⇒ {
-              out_insns = out_insns ++ [X86O0Insn.ILoad(de.slot, ot, cp)]
-            }
-            (_, _, Result.Err(e)) ⇒ { return Result.Err(e) }
-            _ ⇒ { return Result.Err("unproved -O0 opcode/type: load") }
-          }
-        }
-        Instr.Store(ty, val_op, ptr_op, _) ⇒ {
-          match x86_o0_from_core_ty(ty) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: store type") }
-            some(ot) ⇒ {
-              match (x86_o0_conv_opnd(ssa, ot, val_op), x86_o0_conv_opnd(ssa, X86O0Ty.TPtr, ptr_op)) {
-                (Result.Ok(cv), Result.Ok(cp)) ⇒ {
-                  out_insns = out_insns ++ [X86O0Insn.IStore(ot, cv, cp)]
-                }
-                (Result.Err(e), _) ⇒ { return Result.Err(e) }
-                (_, Result.Err(e)) ⇒ { return Result.Err(e) }
-              }
-            }
-          }
-        }
-        Instr.Call(dsts, callee, args) ⇒ {
-          match Map.lookup(sigs, callee) {
-            none ⇒ { return Result.Err("unproved -O0 opcode/type: callee " ++ callee) }
-            some(csig) ⇒ {
-              var cargs : List[X86O0Opnd] = []
-              for i in 0..args.length {
-                match x86_o0_conv_opnd(ssa, csig.params[i], args[i]) {
-                  Result.Err(e) ⇒ { return Result.Err(e) }
-                  Result.Ok(ca) ⇒ { cargs = cargs ++ [ca] }
-                }
-              }
-              let dst_opt : Option[Nat] =
-                if dsts.length == 0 then none
-                else match Map.lookup(ssa, dsts[0]) {
-                  some(de) ⇒ some(de.slot)
-                  none     ⇒ none
-                }
-              out_insns = out_insns ++ [X86O0Insn.ICall(dst_opt, csig.elf_name, cargs)]
-            }
-          }
-        }
-        _ ⇒ { return Result.Err("unproved -O0 opcode/type: unsupported instruction") }
       }
+  }
+}
+
+type TrP1BParams {
+  ssa   : TrSsaTbl
+  slots : List[Nat]
+  tys   : List[X86O0Ty]
+}
+
+def tr_collect_bparams(ps : List[TrParam], ssa : TrSsaTbl, slots : List[Nat], tys : List[X86O0Ty]) → Option[TrP1BParams]
+  decreases ps
+{
+  match ps {
+    [] ⇒ some(TrP1BParams { ssa := ssa, slots := slots, tys := tys })
+    p :: rest ⇒
+      match tr_from_core_ty(p.ty) {
+        none ⇒ none
+        some(bt) ⇒
+          let slot = ssa.len
+          match tr_add_ssa(ssa, p.name, bt) {
+            none ⇒ none
+            some(ssa1) ⇒ tr_collect_bparams(rest, ssa1, slots ++ [slot], tys ++ [bt])
+          }
+      }
+  }
+}
+
+type TrP1Insns {
+  ssa     : TrSsaTbl
+  allocas : TrIdxTbl
+}
+
+def tr_call_dsts_p1(st : TrP1Insns, dsts : List[String], res : List[X86O0Ty]) → Option[TrP1Insns] {
+  match dsts {
+    [] ⇒ some(st)
+    d :: dr ⇒
+      match dr {
+        [] ⇒
+          match res {
+            [] ⇒ none
+            rt :: _ ⇒
+              match tr_add_ssa(st.ssa, d, rt) {
+                none ⇒ none
+                some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := st.allocas })
+              }
+          }
+        _ ⇒ none
+      }
+  }
+}
+
+def tr_collect_insn(bi : Nat, sigs : TrSigTbl, ins : TrInstr, st : TrP1Insns) → Option[TrP1Insns] {
+  match ins {
+    TrInstr.Const(d, ty, _) ⇒
+      match tr_from_core_int_ty(ty) {
+        none ⇒ none
+        some(ot) ⇒
+          match tr_add_ssa(st.ssa, d, ot) {
+            none ⇒ none
+            some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := st.allocas })
+          }
+      }
+    TrInstr.IntBin(d, op, ty, _, b) ⇒
+      match x86_o0_from_core_binop(op) {
+        none ⇒ tr_p1x_bin(st, d, op, ty, b)
+        some(_) ⇒
+          match tr_from_core_int_ty(ty) {
+            none ⇒ none
+            some(ot) ⇒
+              match tr_add_ssa(st.ssa, d, ot) {
+                none ⇒ none
+                some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := st.allocas })
+              }
+          }
+      }
+    TrInstr.ICmp(d, _, ty, _, _) ⇒
+      match tr_from_core_int_ty(ty) {
+        none ⇒ none
+        some(_) ⇒
+          match tr_add_ssa(st.ssa, d, X86O0Ty.T1) {
+            none ⇒ none
+            some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := st.allocas })
+          }
+      }
+    TrInstr.Alloca(d, ty, al) ⇒
+      if tr_eq_n(bi, 0) == 1 then
+        if x86_o0_align_ok(al) then
+          match tr_from_core_ty(ty) {
+            none ⇒ none
+            some(_) ⇒
+              match tr_add_ssa(st.ssa, d, X86O0Ty.TPtr) {
+                none ⇒ none
+                some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := tr_idx_snoc(st.allocas, d) })
+              }
+          }
+        else none
+      else none
+    TrInstr.Load(d, ty, _, al) ⇒
+      if x86_o0_align_ok(al) then
+        match tr_from_core_ty(ty) {
+          none ⇒ none
+          some(ot) ⇒
+            match tr_add_ssa(st.ssa, d, ot) {
+              none ⇒ none
+              some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := st.allocas })
+            }
+        }
+      else none
+    TrInstr.Store(ty, _, _, al) ⇒
+      if x86_o0_align_ok(al) then
+        match tr_from_core_ty(ty) {
+          none ⇒ none
+          some(_) ⇒ some(st)
+        }
+      else none
+    TrInstr.Call(dsts, callee, args) ⇒
+      match tr_sig_lookup(sigs, callee) {
+        none ⇒ none
+        some(csig) ⇒
+          if tr_eq_n(args.length, csig.params.length) == 1 then
+            if tr_eq_n(dsts.length, csig.results.length) == 1 then
+              tr_call_dsts_p1(st, dsts, csig.results)
+            else none
+          else none
+      }
+    TrInstr.IntUn(d, op, ty, _) ⇒ tr_p1x_un(st, d, op, ty)
+    TrInstr.Conv(d, op, sty, _, dty) ⇒ tr_p1x_conv(st, d, op, sty, dty)
+    TrInstr.Select(d, cty, _, vty, _, _) ⇒ tr_p1x_sel(st, d, cty, vty)
+    TrInstr.PtrAdd(d, _, _, _) ⇒ tr_p1x_add(st, d, X86O0Ty.TPtr)
+    TrInstr.FieldPtr(d, fo, _) ⇒ tr_p1x_lay(st, d, fo)
+    TrInstr.ElemPtr(d, so, _, _) ⇒ tr_p1x_lay(st, d, so)
+    TrInstr.Other ⇒ none
+  }
+}
+
+def tr_collect_insns(bi : Nat, sigs : TrSigTbl, insns : List[TrInstr], st : TrP1Insns) → Option[TrP1Insns]
+  decreases insns
+{
+  match insns {
+    [] ⇒ some(st)
+    ins :: rest ⇒
+      match tr_collect_insn(bi, sigs, ins, st) {
+        none ⇒ none
+        some(st1) ⇒ tr_collect_insns(bi, sigs, rest, st1)
+      }
+  }
+}
+
+type TrP1State {
+  ssa     : TrSsaTbl
+  blks    : TrBlkTbl
+  allocas : TrIdxTbl
+  max_bp  : Nat
+}
+
+def tr_collect_blocks(sigs : TrSigTbl, bs : List[TrBlock], bi : Nat, st : TrP1State) → Option[TrP1State]
+  decreases bs
+{
+  match bs {
+    [] ⇒ some(st)
+    b :: rest ⇒
+      match tr_blk_lookup(st.blks, b.label) {
+        some(_) ⇒ none
+        none ⇒
+          if tr_entry_params_bad(bi, b.params.length) == 1 then none
+          else
+            match tr_collect_bparams(b.params, st.ssa, [], []) {
+              none ⇒ none
+              some(bp) ⇒
+                match tr_collect_insns(bi, sigs, b.instrs, TrP1Insns { ssa := bp.ssa, allocas := st.allocas }) {
+                  none ⇒ none
+                  some(ist) ⇒
+                    tr_collect_blocks(sigs, rest, bi + 1, TrP1State {
+                      ssa     := ist.ssa,
+                      blks    := tr_blk_insert(st.blks, b.label, X86O0BlkInfo { idx := bi, param_slots := bp.slots, param_tys := bp.tys }),
+                      allocas := ist.allocas,
+                      max_bp  := ir_max_nat(st.max_bp, b.params.length)
+                    })
+                }
+            }
+      }
+  }
+}
+
+def tr_ei_const_v(slot : Nat, ot : X86O0Ty, val : TrVal) → Option[X86O0Insn] {
+  match val {
+    TrVal.VBits(bw, u) ⇒ if tr_eq_n(bw, x86_o0_ty_bits(ot)) == 1 then some(X86O0Insn.IConst(slot, ot, x86_o0_ty_mask_val(ot, u))) else none
+    TrVal.VAgg ⇒ none
+  }
+}
+
+def tr_ei_const_t(de : X86O0SsaEntry, to : Option[X86O0Ty], val : TrVal) → Option[X86O0Insn] {
+  match to {
+    none ⇒ none
+    some(ot) ⇒ if tr_ty_eq_n(de.ty, ot) == 1 then tr_ei_const_v(de.slot, ot, val) else none
+  }
+}
+
+def tr_ei_const(ssa : TrSsaTbl, d : String, ty : TrTy, val : TrVal) → Option[X86O0Insn] {
+  match tr_ssa_lookup(ssa, d) {
+    none ⇒ none
+    some(de) ⇒ tr_ei_const_t(de, tr_from_core_int_ty(ty), val)
+  }
+}
+
+def tr_ei_bin_b(slot : Nat, bop : X86O0BinOp, ot : X86O0Ty, ca : X86O0Opnd, bo : Option[X86O0Opnd]) → Option[X86O0Insn] {
+  match bo { none ⇒ none, some(cb) ⇒ some(X86O0Insn.IBin(slot, bop, ot, ca, cb)) }
+}
+
+def tr_ei_bin_a(ssa : TrSsaTbl, slot : Nat, bop : X86O0BinOp, ot : X86O0Ty, ao : Option[X86O0Opnd], b : TrOpnd) → Option[X86O0Insn] {
+  match ao { none ⇒ none, some(ca) ⇒ tr_ei_bin_b(slot, bop, ot, ca, tr_conv_opnd(ssa, ot, b)) }
+}
+
+def tr_ei_bin_t(ssa : TrSsaTbl, de : X86O0SsaEntry, bop : X86O0BinOp, to : Option[X86O0Ty], a : TrOpnd, b : TrOpnd) → Option[X86O0Insn] {
+  match to {
+    none ⇒ none
+    some(ot) ⇒ if tr_ty_eq_n(de.ty, ot) == 1 then tr_ei_bin_a(ssa, de.slot, bop, ot, tr_conv_opnd(ssa, ot, a), b) else none
+  }
+}
+
+def tr_ei_bin_o(ssa : TrSsaTbl, de : X86O0SsaEntry, oo : Option[X86O0BinOp], ty : TrTy, a : TrOpnd, b : TrOpnd) → Option[X86O0Insn] {
+  match oo { none ⇒ none, some(bop) ⇒ tr_ei_bin_t(ssa, de, bop, tr_from_core_int_ty(ty), a, b) }
+}
+
+def tr_ei_bin(ssa : TrSsaTbl, d : String, op : IntBinOp, ty : TrTy, a : TrOpnd, b : TrOpnd) → Option[X86O0Insn] {
+  match tr_ssa_lookup(ssa, d) { none ⇒ none, some(de) ⇒ tr_ei_bin_o(ssa, de, x86_o0_from_core_binop(op), ty, a, b) }
+}
+
+def tr_ei_cmp_b(slot : Nat, cp : X86O0Cmp, ot : X86O0Ty, ca : X86O0Opnd, bo : Option[X86O0Opnd]) → Option[X86O0Insn] {
+  match bo { none ⇒ none, some(cb) ⇒ some(X86O0Insn.ICmp(slot, cp, ot, ca, cb)) }
+}
+
+def tr_ei_cmp_a(ssa : TrSsaTbl, slot : Nat, cp : X86O0Cmp, ot : X86O0Ty, ao : Option[X86O0Opnd], b : TrOpnd) → Option[X86O0Insn] {
+  match ao { none ⇒ none, some(ca) ⇒ tr_ei_cmp_b(slot, cp, ot, ca, tr_conv_opnd(ssa, ot, b)) }
+}
+
+def tr_ei_cmp_t(ssa : TrSsaTbl, de : X86O0SsaEntry, pred : CmpPred, to : Option[X86O0Ty], a : TrOpnd, b : TrOpnd) → Option[X86O0Insn] {
+  match to {
+    none ⇒ none
+    some(ot) ⇒ if tr_ty_eq_n(de.ty, X86O0Ty.T1) == 1 then tr_ei_cmp_a(ssa, de.slot, x86_o0_from_core_cmp(pred), ot, tr_conv_opnd(ssa, ot, a), b) else none
+  }
+}
+
+def tr_ei_cmp(ssa : TrSsaTbl, d : String, pred : CmpPred, ty : TrTy, a : TrOpnd, b : TrOpnd) → Option[X86O0Insn] {
+  match tr_ssa_lookup(ssa, d) { none ⇒ none, some(de) ⇒ tr_ei_cmp_t(ssa, de, pred, tr_from_core_int_ty(ty), a, b) }
+}
+
+def tr_ei_alloca_t(de : X86O0SsaEntry, ps : Nat, to : Option[X86O0Ty]) → Option[X86O0Insn] {
+  match to {
+    none ⇒ none
+    some(ot) ⇒ if tr_ty_eq_n(de.ty, X86O0Ty.TPtr) == 1 then some(X86O0Insn.IAlloca(de.slot, ps, ot)) else none
+  }
+}
+
+def tr_ei_alloca_p(de : X86O0SsaEntry, po : Option[Nat], ty : TrTy) → Option[X86O0Insn] {
+  match po { none ⇒ none, some(ps) ⇒ tr_ei_alloca_t(de, ps, tr_from_core_ty(ty)) }
+}
+
+def tr_ei_alloca(ssa : TrSsaTbl, allocas : TrIdxTbl, num_ssa : Nat, d : String, ty : TrTy) → Option[X86O0Insn] {
+  match tr_ssa_lookup(ssa, d) { none ⇒ none, some(de) ⇒ tr_ei_alloca_p(de, tr_alloca_lookup(allocas, num_ssa, d), ty) }
+}
+
+def tr_ei_load_p(slot : Nat, ot : X86O0Ty, po : Option[X86O0Opnd]) → Option[X86O0Insn] {
+  match po { none ⇒ none, some(cp) ⇒ some(X86O0Insn.ILoad(slot, ot, cp)) }
+}
+
+def tr_ei_load_t(ssa : TrSsaTbl, de : X86O0SsaEntry, to : Option[X86O0Ty], ptr_op : TrOpnd) → Option[X86O0Insn] {
+  match to {
+    none ⇒ none
+    some(ot) ⇒ if tr_ty_eq_n(de.ty, ot) == 1 then tr_ei_load_p(de.slot, ot, tr_conv_opnd(ssa, X86O0Ty.TPtr, ptr_op)) else none
+  }
+}
+
+def tr_ei_load(ssa : TrSsaTbl, d : String, ty : TrTy, ptr_op : TrOpnd) → Option[X86O0Insn] {
+  match tr_ssa_lookup(ssa, d) { none ⇒ none, some(de) ⇒ tr_ei_load_t(ssa, de, tr_from_core_ty(ty), ptr_op) }
+}
+
+def tr_ei_store_p(ot : X86O0Ty, cv : X86O0Opnd, po : Option[X86O0Opnd]) → Option[X86O0Insn] {
+  match po { none ⇒ none, some(cp) ⇒ some(X86O0Insn.IStore(ot, cv, cp)) }
+}
+
+def tr_ei_store_v(ssa : TrSsaTbl, ot : X86O0Ty, vo : Option[X86O0Opnd], ptr_op : TrOpnd) → Option[X86O0Insn] {
+  match vo { none ⇒ none, some(cv) ⇒ tr_ei_store_p(ot, cv, tr_conv_opnd(ssa, X86O0Ty.TPtr, ptr_op)) }
+}
+
+def tr_ei_store(ssa : TrSsaTbl, ty : TrTy, val_op : TrOpnd, ptr_op : TrOpnd) → Option[X86O0Insn] {
+  match tr_from_core_ty(ty) { none ⇒ none, some(ot) ⇒ tr_ei_store_v(ssa, ot, tr_conv_opnd(ssa, ot, val_op), ptr_op) }
+}
+
+def tr_ei_call_d(rt : X86O0Ty, ename : String, cargs : List[X86O0Opnd], deo : Option[X86O0SsaEntry]) → Option[X86O0Insn] {
+  match deo {
+    none ⇒ none
+    some(de) ⇒ if tr_ty_eq_n(de.ty, rt) == 1 then some(X86O0Insn.ICall(some(de.slot), ename, cargs)) else none
+  }
+}
+
+def tr_ei_call_d_end(rt : X86O0Ty, rtr : List[X86O0Ty], ename : String, cargs : List[X86O0Opnd], ssa : TrSsaTbl, d : String) → Option[X86O0Insn] {
+  match rtr { [] ⇒ tr_ei_call_d(rt, ename, cargs, tr_ssa_lookup(ssa, d)), _ ⇒ none }
+}
+
+def tr_ei_call_r(ssa : TrSsaTbl, d : String, res : List[X86O0Ty], ename : String, cargs : List[X86O0Opnd]) → Option[X86O0Insn] {
+  match res {
+    [] ⇒ none
+    rt :: rtr ⇒ tr_ei_call_d_end(rt, rtr, ename, cargs, ssa, d)
+  }
+}
+
+def tr_ei_call_void(res : List[X86O0Ty], ename : String, cargs : List[X86O0Opnd]) → Option[X86O0Insn] {
+  match res { [] ⇒ some(X86O0Insn.ICall(none, ename, cargs)), _ ⇒ none }
+}
+
+def tr_ei_call_ds1(ssa : TrSsaTbl, d : String, dr : List[String], res : List[X86O0Ty], ename : String, cargs : List[X86O0Opnd]) → Option[X86O0Insn] {
+  match dr { [] ⇒ tr_ei_call_r(ssa, d, res, ename, cargs), _ ⇒ none }
+}
+
+def tr_ei_call_ds(ssa : TrSsaTbl, dsts : List[String], res : List[X86O0Ty], ename : String, cargs : List[X86O0Opnd]) → Option[X86O0Insn] {
+  match dsts {
+    [] ⇒ tr_ei_call_void(res, ename, cargs)
+    d :: dr ⇒ tr_ei_call_ds1(ssa, d, dr, res, ename, cargs)
+  }
+}
+
+def tr_ei_call_a(ssa : TrSsaTbl, dsts : List[String], csig : X86O0FnSig, ao : Option[List[X86O0Opnd]]) → Option[X86O0Insn] {
+  match ao { none ⇒ none, some(cargs) ⇒ tr_ei_call_ds(ssa, dsts, csig.results, csig.elf_name, cargs) }
+}
+
+def tr_ei_call(ssa : TrSsaTbl, sigs : TrSigTbl, dsts : List[String], callee : String, args : List[TrOpnd]) → Option[X86O0Insn] {
+  match tr_sig_lookup(sigs, callee) { none ⇒ none, some(csig) ⇒ tr_ei_call_a(ssa, dsts, csig, tr_conv_opnd_list(ssa, csig.params, args)) }
+}
+
+def tr_emit_insn(ssa : TrSsaTbl, allocas : TrIdxTbl, num_ssa : Nat, sigs : TrSigTbl, ins : TrInstr) → Option[X86O0Insn] {
+  match ins {
+    TrInstr.Const(d, ty, val)         ⇒ tr_ei_const(ssa, d, ty, val)
+    TrInstr.IntBin(d, op, ty, a, b)   ⇒ tr_ei_bin(ssa, d, op, ty, a, b)
+    TrInstr.ICmp(d, pred, ty, a, b)   ⇒ tr_ei_cmp(ssa, d, pred, ty, a, b)
+    TrInstr.Alloca(d, ty, _)          ⇒ tr_ei_alloca(ssa, allocas, num_ssa, d, ty)
+    TrInstr.Load(d, ty, ptr_op, _)    ⇒ tr_ei_load(ssa, d, ty, ptr_op)
+    TrInstr.Store(ty, val_op, ptr_op, _) ⇒ tr_ei_store(ssa, ty, val_op, ptr_op)
+    TrInstr.Call(dsts, callee, args)  ⇒ tr_ei_call(ssa, sigs, dsts, callee, args)
+    TrInstr.IntUn(_, _, _, _)         ⇒ none
+    TrInstr.Conv(_, _, _, _, _)       ⇒ none
+    TrInstr.Select(_, _, _, _, _, _)  ⇒ none
+    TrInstr.PtrAdd(_, _, _, _)        ⇒ none
+    TrInstr.FieldPtr(_, _, _)         ⇒ none
+    TrInstr.ElemPtr(_, _, _, _)       ⇒ none
+    TrInstr.Other                     ⇒ none
+  }
+}
+
+def tr_cons_insn_opt(oi : X86O0Insn, o2 : Option[List[X86O0Insn]]) → Option[List[X86O0Insn]] {
+  match o2 { none ⇒ none, some(r) ⇒ some(oi :: r) }
+}
+
+def tr_emit_insns(ssa : TrSsaTbl, allocas : TrIdxTbl, num_ssa : Nat, sigs : TrSigTbl, insns : List[TrInstr]) → Option[List[X86O0Insn]]
+  decreases insns
+{
+  match insns {
+    [] ⇒ some([])
+    ins :: rest ⇒
+      match tr_emit_insn(ssa, allocas, num_ssa, sigs, ins) {
+        none ⇒ none
+        some(oi) ⇒ tr_cons_insn_opt(oi, tr_emit_insns(ssa, allocas, num_ssa, sigs, rest))
+      }
+  }
+}
+
+def tr_et_ret_v(vo : Option[X86O0Opnd]) → Option[X86O0Term] {
+  match vo { none ⇒ none, some(cv) ⇒ some(X86O0Term.TRet(some(cv))) }
+}
+
+def tr_et_ret0(vals : List[TrOpnd]) → Option[X86O0Term] {
+  match vals { [] ⇒ some(X86O0Term.TRet(none)), _ ⇒ none }
+}
+
+def tr_et_ret1(ssa : TrSsaTbl, rt : X86O0Ty, v : TrOpnd, vr : List[TrOpnd]) → Option[X86O0Term] {
+  match vr { [] ⇒ tr_et_ret_v(tr_conv_opnd(ssa, rt, v)), _ ⇒ none }
+}
+
+def tr_et_ret_some(ssa : TrSsaTbl, rt : X86O0Ty, vals : List[TrOpnd]) → Option[X86O0Term] {
+  match vals { [] ⇒ none, v :: vr ⇒ tr_et_ret1(ssa, rt, v, vr) }
+}
+
+def tr_et_ret(ssa : TrSsaTbl, rto : Option[X86O0Ty], vals : List[TrOpnd]) → Option[X86O0Term] {
+  match rto { none ⇒ tr_et_ret0(vals), some(rt) ⇒ tr_et_ret_some(ssa, rt, vals) }
+}
+
+def tr_et_jmp_c(idx : Nat, co : Option[List[X86O0Copy]]) → Option[X86O0Term] {
+  match co { none ⇒ none, some(cps) ⇒ some(X86O0Term.TJmp(idx, cps)) }
+}
+
+def tr_et_jmp_b(ssa : TrSsaTbl, bo : Option[X86O0BlkInfo], args : List[TrOpnd]) → Option[X86O0Term] {
+  match bo { none ⇒ none, some(bi) ⇒ tr_et_jmp_c(bi.idx, tr_conv_copies(ssa, bi, args)) }
+}
+
+def tr_et_br_fc(cc : X86O0Opnd, tidx : Nat, tc : List[X86O0Copy], fidx : Nat, fco : Option[List[X86O0Copy]]) → Option[X86O0Term] {
+  match fco { none ⇒ none, some(fc) ⇒ some(X86O0Term.TBr(cc, tidx, tc, fidx, fc)) }
+}
+
+def tr_et_br_tc(ssa : TrSsaTbl, cc : X86O0Opnd, tidx : Nat, fi : X86O0BlkInfo, fa : List[TrOpnd], tco : Option[List[X86O0Copy]]) → Option[X86O0Term] {
+  match tco { none ⇒ none, some(tc) ⇒ tr_et_br_fc(cc, tidx, tc, fi.idx, tr_conv_copies(ssa, fi, fa)) }
+}
+
+def tr_et_br_fi(ssa : TrSsaTbl, cc : X86O0Opnd, ti : X86O0BlkInfo, ta : List[TrOpnd], fio : Option[X86O0BlkInfo], fa : List[TrOpnd]) → Option[X86O0Term] {
+  match fio { none ⇒ none, some(fi) ⇒ tr_et_br_tc(ssa, cc, ti.idx, fi, fa, tr_conv_copies(ssa, ti, ta)) }
+}
+
+def tr_et_br_ti(ssa : TrSsaTbl, blks : TrBlkTbl, cc : X86O0Opnd, tio : Option[X86O0BlkInfo], ta : List[TrOpnd], fl : String, fa : List[TrOpnd]) → Option[X86O0Term] {
+  match tio { none ⇒ none, some(ti) ⇒ tr_et_br_fi(ssa, cc, ti, ta, tr_blk_lookup(blks, fl), fa) }
+}
+
+def tr_et_br_c(ssa : TrSsaTbl, blks : TrBlkTbl, co : Option[X86O0Opnd], tl : String, ta : List[TrOpnd], fl : String, fa : List[TrOpnd]) → Option[X86O0Term] {
+  match co { none ⇒ none, some(cc) ⇒ tr_et_br_ti(ssa, blks, cc, tr_blk_lookup(blks, tl), ta, fl, fa) }
+}
+
+def tr_emit_term(ssa : TrSsaTbl, blks : TrBlkTbl, has_alloca : Nat, entry_lbl : String, res_ty_opt : Option[X86O0Ty], term : TrTerm) → Option[X86O0Term] {
+  match term {
+    TrTerm.Ret(vals) ⇒ tr_et_ret(ssa, res_ty_opt, vals)
+    TrTerm.Jmp(tgt, args) ⇒
+      if tr_alloca_jmp_bad(has_alloca, tgt, entry_lbl) == 1 then none
+      else tr_et_jmp_b(ssa, tr_blk_lookup(blks, tgt), args)
+    TrTerm.Br(cond, tl, ta, fl, fa) ⇒
+      if tr_alloca_br_bad(has_alloca, tl, fl, entry_lbl) == 1 then none
+      else tr_et_br_c(ssa, blks, tr_conv_opnd(ssa, X86O0Ty.T1, cond), tl, ta, fl, fa)
+    TrTerm.Switch(_, _, _, _, _) ⇒ none
+    TrTerm.Other ⇒ none
+  }
+}
+
+def tr_mk_blk_opt(ois : List[X86O0Insn], oto : Option[X86O0Term]) → Option[X86O0Block] {
+  match oto { none ⇒ none, some(ot) ⇒ some(X86O0Block { insns := ois, term := ot }) }
+}
+
+def tr_emit_block(ssa : TrSsaTbl, allocas : TrIdxTbl, num_ssa : Nat, sigs : TrSigTbl, blks : TrBlkTbl, has_alloca : Nat, entry_lbl : String, res_ty_opt : Option[X86O0Ty], b : TrBlock) → Option[X86O0Block] {
+  match tr_emit_insns(ssa, allocas, num_ssa, sigs, b.instrs) {
+    none ⇒ none
+    some(ois) ⇒ tr_mk_blk_opt(ois, tr_emit_term(ssa, blks, has_alloca, entry_lbl, res_ty_opt, b.term))
+  }
+}
+
+def tr_cons_blk_opt(ob : X86O0Block, o2 : Option[List[X86O0Block]]) → Option[List[X86O0Block]] {
+  match o2 { none ⇒ none, some(r) ⇒ some(ob :: r) }
+}
+
+def tr_emit_blocks(ssa : TrSsaTbl, allocas : TrIdxTbl, num_ssa : Nat, sigs : TrSigTbl, blks : TrBlkTbl, has_alloca : Nat, entry_lbl : String, res_ty_opt : Option[X86O0Ty], bs : List[TrBlock]) → Option[List[X86O0Block]]
+  decreases bs
+{
+  match bs {
+    [] ⇒ some([])
+    b :: rest ⇒
+      match tr_emit_block(ssa, allocas, num_ssa, sigs, blks, has_alloca, entry_lbl, res_ty_opt, b) {
+        none ⇒ none
+        some(ob) ⇒ tr_cons_blk_opt(ob, tr_emit_blocks(ssa, allocas, num_ssa, sigs, blks, has_alloca, entry_lbl, res_ty_opt, rest))
+      }
+  }
+}
+
+type TrTransOut {
+  fn0     : X86O0Fn
+  ssa     : TrSsaTbl
+  allocas : TrIdxTbl
+  blks    : TrBlkTbl
+  max_bp  : Nat
+}
+
+def tr_res_ty_opt(rs : List[TrTy]) → Option[Option[X86O0Ty]] {
+  match rs {
+    [] ⇒ some(none)
+    r :: rr ⇒
+      match rr {
+        [] ⇒
+          match tr_from_core_ty(r) {
+            none ⇒ none
+            some(ot) ⇒ some(some(ot))
+          }
+        _ ⇒ none
+      }
+  }
+}
+
+def tr_tf_k4(pp : TrP1Params, st : TrP1State, phi_base : Nat, frame_bytes : Nat, obso : Option[List[X86O0Block]]) → Option[TrTransOut] {
+  match obso {
+    none ⇒ none
+    some(obs) ⇒
+      some(TrTransOut {
+        fn0 := X86O0Fn { param_slots := pp.param_slots, phi_base := phi_base, frame_bytes := frame_bytes, blocks := obs },
+        ssa := st.ssa, allocas := st.allocas, blks := st.blks, max_bp := st.max_bp
+      })
+  }
+}
+
+def tr_tf_k3(f : TrFn, sigs : TrSigTbl, entry_lbl : String, rto : Option[X86O0Ty], pp : TrP1Params, sto : Option[TrP1State]) → Option[TrTransOut] {
+  match sto {
+    none ⇒ none
+    some(st) ⇒
+      if tr_le_n(x86_o0_frame_bytes(st.ssa.len + st.allocas.len, st.max_bp), 4096) == 0 then none
+      else tr_tf_k4(pp, st, st.ssa.len + st.allocas.len, x86_o0_frame_bytes(st.ssa.len + st.allocas.len, st.max_bp), tr_emit_blocks(st.ssa, st.allocas, st.ssa.len, sigs, st.blks, if tr_eq_n(st.allocas.len, 0) == 1 then 0 else 1, entry_lbl, rto, f.blocks))
+  }
+}
+
+def tr_tf_k2(f : TrFn, sigs : TrSigTbl, entry_lbl : String, rto : Option[X86O0Ty], ppo : Option[TrP1Params]) → Option[TrTransOut] {
+  match ppo {
+    none ⇒ none
+    some(pp) ⇒ tr_tf_k3(f, sigs, entry_lbl, rto, pp, tr_collect_blocks(sigs, f.blocks, 0, TrP1State { ssa := pp.ssa, blks := tr_blk_empty(), allocas := tr_idx_empty(), max_bp := 0 }))
+  }
+}
+
+def tr_tf_k1(f : TrFn, sigs : TrSigTbl, entry_lbl : String, rtoo : Option[Option[X86O0Ty]]) → Option[TrTransOut] {
+  match rtoo {
+    none ⇒ none
+    some(rto) ⇒ tr_tf_k2(f, sigs, entry_lbl, rto, tr_collect_params(f.params, tr_ssa_empty(), []))
+  }
+}
+
+def tr_translate_fn_ex(f : TrFn, sigs : TrSigTbl) → Option[TrTransOut] {
+  match f.blocks {
+    [] ⇒ none
+    entry :: _ ⇒ tr_tf_k1(f, sigs, entry.label, tr_res_ty_opt(f.results))
+  }
+}
+
+def tr_translate_fn(f : TrFn, sigs : TrSigTbl) → Option[X86O0Fn] {
+  match tr_translate_fn_ex(f, sigs) {
+    none      ⇒ none
+    some(out) ⇒ some(out.fn0)
+  }
+}
+
+def tr_check_all_fns(fns : List[TrFn], sigs : TrSigTbl) → Nat
+  decreases fns
+{
+  match fns {
+    [] ⇒ 1
+    f :: rest ⇒
+      match x86_o0_tr_translate(f, sigs) {
+        none    ⇒ 0
+        some(_) ⇒ tr_check_all_fns(rest, sigs)
+      }
+  }
+}
+
+def tr_check_subset(n_globals : Nat, n_externs : Nat, n_arch_defs : Nat, fns : List[TrFn]) → Nat {
+  if n_globals > 0 then 0
+  else if n_externs > 0 then 0
+  else if n_arch_defs > 0 then 0
+  else match fns {
+    [] ⇒ 0
+    _ ⇒
+      match tr_build_sigs(fns) {
+        none ⇒ 0
+        some(sigs) ⇒ tr_check_all_fns(fns, sigs)
+      }
+  }
+}
+
+; ----------------------------------------------------------------------------
+; 6d. Pass-1 acceptance of the extended (Phase 7a) instructions
+; ----------------------------------------------------------------------------
+
+def tr_p1x_add(st : TrP1Insns, d : String, ty : X86O0Ty) → Option[TrP1Insns] {
+  match tr_add_ssa(st.ssa, d, ty) {
+    none ⇒ none
+    some(s1) ⇒ some(TrP1Insns { ssa := s1, allocas := st.allocas })
+  }
+}
+
+def tr_x_shl_mask(op : IntBinOp) → Option[Bool] {
+  match op {
+    IntBinOp.Shl     ⇒ some(false)
+    IntBinOp.ShlMask ⇒ some(true)
+    _                ⇒ none
+  }
+}
+
+def tr_x_shl_lit(is_mask : Bool, ot : X86O0Ty, lto : Option[X86O0Ty], v : TrVal) → Option[Nat] {
+  match lto {
+    none ⇒ none
+    some(lt) ⇒
+      match v {
+        TrVal.VBits(bw, raw_k) ⇒
+          if tr_ty_eq_n(lt, ot) == 1 then
+            if tr_eq_n(bw, x86_o0_ty_bits(ot)) == 1 then x86_o0_ext_shl_amount(is_mask, ot, raw_k) else none
+          else none
+        TrVal.VAgg ⇒ none
+      }
+  }
+}
+
+def tr_x_shl_opnd(is_mask : Bool, ot : X86O0Ty, b : TrOpnd) → Option[Nat] {
+  match b {
+    TrOpnd.Lit(lty, v) ⇒ tr_x_shl_lit(is_mask, ot, tr_from_core_int_ty(lty), v)
+    _                  ⇒ none
+  }
+}
+
+; Constant shift amount of `Shl`/`ShlMask` by a literal of the operand type.
+def tr_x_const_shl(op : IntBinOp, ot : X86O0Ty, b : TrOpnd) → Option[Nat] {
+  match tr_x_shl_mask(op) {
+    none ⇒ none
+    some(is_mask) ⇒ tr_x_shl_opnd(is_mask, ot, b)
+  }
+}
+
+def tr_p1x_bin_t(st : TrP1Insns, d : String, op : IntBinOp, ot : X86O0Ty, b : TrOpnd) → Option[TrP1Insns] {
+  match x86_o0_ext_minmax_pred(op) {
+    some(_) ⇒ tr_p1x_add(st, d, ot)
+    none ⇒
+      match tr_x_const_shl(op, ot, b) {
+        none ⇒ none
+        some(_) ⇒ tr_p1x_add(st, d, ot)
+      }
+  }
+}
+
+def tr_p1x_bin(st : TrP1Insns, d : String, op : IntBinOp, ty : TrTy, b : TrOpnd) → Option[TrP1Insns] {
+  match tr_from_core_int_ty(ty) {
+    none ⇒ none
+    some(ot) ⇒ tr_p1x_bin_t(st, d, op, ot, b)
+  }
+}
+
+def tr_p1x_un(st : TrP1Insns, d : String, op : IntUnOp, ty : TrTy) → Option[TrP1Insns] {
+  match op {
+    IntUnOp.Not ⇒
+      match tr_from_core_int_ty(ty) {
+        none ⇒ none
+        some(ot) ⇒ tr_p1x_add(st, d, ot)
+      }
+    _ ⇒ none
+  }
+}
+
+def tr_conv_kind_t(op : ConvOp, sto : Option[X86O0Ty], dto : Option[X86O0Ty]) → Option[X86O0ConvKind] {
+  match sto {
+    none ⇒ none
+    some(st) ⇒
+      match dto {
+        none ⇒ none
+        some(dt) ⇒ x86_o0_conv_kind(op, st, dt)
+      }
+  }
+}
+
+def tr_conv_kind_of(op : ConvOp, sty : TrTy, dty : TrTy) → Option[X86O0ConvKind] {
+  tr_conv_kind_t(op, tr_from_core_ty(sty), tr_from_core_ty(dty))
+}
+
+def tr_ck_n(cko : Option[X86O0ConvKind]) → Nat {
+  match cko {
+    none ⇒ 0
+    some(_) ⇒ 1
+  }
+}
+
+def tr_p1x_conv(st : TrP1Insns, d : String, op : ConvOp, sty : TrTy, dty : TrTy) → Option[TrP1Insns] {
+  if tr_ck_n(tr_conv_kind_of(op, sty, dty)) == 1 then
+    match tr_from_core_ty(dty) {
+      none ⇒ none
+      some(dt) ⇒ tr_p1x_add(st, d, dt)
     }
+  else none
+}
 
-    var sw_extra : List[X86O0Block] = []
-    let out_term : X86O0Term = match b.term {
-      Term.Ret(vals) ⇒
-        match (res_ty_opt, vals) {
-          (none, []) ⇒ X86O0Term.TRet(none)
-          (some(rt), [v]) ⇒
-            match x86_o0_conv_opnd(ssa, rt, v) {
-              Result.Ok(cv) ⇒ X86O0Term.TRet(some(cv))
-              Result.Err(e) ⇒ { return Result.Err(e) }
-            }
-          _ ⇒ { return Result.Err("unproved -O0 opcode/type: ret arity mismatch") }
-        }
-      Term.Jmp(tgt, args) ⇒ {
-        if has_alloca ∧ tgt == entry_lbl {
-          return Result.Err("unproved -O0 opcode/type: branch to entry block with alloca")
-        }
-        match Map.lookup(blk_map, tgt) {
-          none ⇒ { return Result.Err("unproved -O0 opcode/type: unknown block " ++ tgt) }
-          some(bi_info) ⇒
-            match x86_o0_conv_copies(ssa, bi_info, args) {
-              Result.Ok(cps) ⇒ X86O0Term.TJmp(bi_info.idx, cps)
-              Result.Err(e)  ⇒ { return Result.Err(e) }
-            }
-        }
-      }
-      Term.Br(cond, tl, ta, fl, fa) ⇒ {
-        if has_alloca ∧ (tl == entry_lbl ∨ fl == entry_lbl) {
-          return Result.Err("unproved -O0 opcode/type: branch to entry block with alloca")
-        }
-        let cc = match x86_o0_conv_opnd(ssa, X86O0Ty.T1, cond) {
-          Result.Ok(c)  ⇒ c
-          Result.Err(e) ⇒ { return Result.Err(e) }
-        }
-        match (Map.lookup(blk_map, tl), Map.lookup(blk_map, fl)) {
-          (some(ti), some(fi)) ⇒
-            match (x86_o0_conv_copies(ssa, ti, ta), x86_o0_conv_copies(ssa, fi, fa)) {
-              (Result.Ok(tc), Result.Ok(fc)) ⇒ X86O0Term.TBr(cc, ti.idx, tc, fi.idx, fc)
-              (Result.Err(e), _) ⇒ { return Result.Err(e) }
-              (_, Result.Err(e)) ⇒ { return Result.Err(e) }
-            }
-          _ ⇒ { return Result.Err("unproved -O0 opcode/type: unknown br target") }
-        }
-      }
-      Term.Switch(scrut_ty, scrut, def_lbl, def_args, cases) ⇒ {
-        if has_alloca ∧ def_lbl == entry_lbl {
-          return Result.Err("unproved -O0 opcode/type: branch to entry block with alloca")
-        }
-        let st = match x86_o0_from_core_int_ty(scrut_ty) {
-          some(t) ⇒ t
-          none    ⇒ { return Result.Err("unproved -O0 opcode/type: switch type") }
-        }
-        let cs = match x86_o0_conv_opnd(ssa, st, scrut) {
-          Result.Ok(c)  ⇒ c
-          Result.Err(e) ⇒ { return Result.Err(e) }
-        }
-        let di = match Map.lookup(blk_map, def_lbl) {
-          some(info) ⇒ info
-          none       ⇒ { return Result.Err("unproved -O0 opcode/type: unknown switch default " ++ def_lbl) }
-        }
-        let dcps = match x86_o0_conv_copies(ssa, di, def_args) {
-          Result.Ok(cp) ⇒ cp
-          Result.Err(e) ⇒ { return Result.Err(e) }
-        }
-        var raw_arms : List[X86O0SwArm] = []
-        for sc in cases {
-          if has_alloca ∧ sc.target == entry_lbl {
-            return Result.Err("unproved -O0 opcode/type: branch to entry block with alloca")
-          }
-          let ci = match Map.lookup(blk_map, sc.target) {
-            some(info) ⇒ info
-            none       ⇒ { return Result.Err("unproved -O0 opcode/type: unknown switch target " ++ sc.target) }
-          }
-          let ccps = match x86_o0_conv_copies(ssa, ci, sc.args) {
-            Result.Ok(cp) ⇒ cp
-            Result.Err(e) ⇒ { return Result.Err(e) }
-          }
-          raw_arms = raw_arms ++ [X86O0SwArm { lit_val := sc.lit_val, tgt_idx := ci.idx, copies := ccps }]
-        }
-        let f_arms = x86_o0_ext_switch_filter_arms(st, raw_arms)
-        let sc_base = scratch_cursor
-        scratch_cursor += cases.length
-        let sw_base = x86_o0_next_extra_blk(n_orig_blks, extra_blocks.length, first_done)
-        sw_extra = x86_o0_ext_switch_blocks(st, cs, sc_base, di.idx, dcps, f_arms, sw_base)
-        x86_o0_ext_switch_entry_term(di.idx, dcps, f_arms, sw_base)
-      }
-      _ ⇒ { return Result.Err("unproved -O0 opcode/type: unsupported terminator") }
-    }
-    let tail_blk = X86O0Block { insns := out_insns, term := out_term }
-    if first_done { extra_blocks = extra_blocks ++ [tail_blk] }
-    else { out_blocks = out_blocks ++ [tail_blk] }
-    if sw_extra.length > 0 { extra_blocks = extra_blocks ++ sw_extra }
+def tr_is_t1_opt(o : Option[X86O0Ty]) → Nat {
+  match o {
+    none ⇒ 0
+    some(t) ⇒ tr_ty_eq_n(t, X86O0Ty.T1)
   }
+}
 
-  return Result.Ok(X86O0Fn {
-    param_slots := param_slots,
-    phi_base    := phi_base,
-    frame_bytes := frame_bytes,
-    blocks      := out_blocks ++ extra_blocks
-  })
+def tr_p1x_sel(st : TrP1Insns, d : String, cty : TrTy, vty : TrTy) → Option[TrP1Insns] {
+  if tr_is_t1_opt(tr_from_core_int_ty(cty)) == 1 then
+    match tr_from_core_ty(vty) {
+      none ⇒ none
+      some(vt) ⇒ tr_p1x_add(st, d, vt)
+    }
+  else none
+}
+
+def tr_p1x_lay(st : TrP1Insns, d : String, lo : Option[Nat]) → Option[TrP1Insns] {
+  match lo {
+    none ⇒ none
+    some(_) ⇒ tr_p1x_add(st, d, X86O0Ty.TPtr)
+  }
+}
+
+; ----------------------------------------------------------------------------
+; 6e. Core / extended classification and frame resources of the extended path
+; ----------------------------------------------------------------------------
+; Core functions (no Phase 7a instruction or terminator) never need scratch
+; slots, the spill slot, or block splitting, and are translated by the proved
+; core path `tr_translate_fn`.  All other functions are translated by the
+; block-splitting path `tr_x_translate_fn` below.
+
+def tr_insn_is_core(ins : TrInstr) → Nat {
+  match ins {
+    TrInstr.IntBin(_, op, _, _, _) ⇒
+      match x86_o0_from_core_binop(op) {
+        none    ⇒ 0
+        some(_) ⇒ 1
+      }
+    TrInstr.IntUn(_, _, _, _)          ⇒ 0
+    TrInstr.Conv(_, _, _, _, _)        ⇒ 0
+    TrInstr.Select(_, _, _, _, _, _)   ⇒ 0
+    TrInstr.PtrAdd(_, _, _, _)         ⇒ 0
+    TrInstr.FieldPtr(_, _, _)          ⇒ 0
+    TrInstr.ElemPtr(_, _, _, _)        ⇒ 0
+    _                                  ⇒ 1
+  }
+}
+
+def tr_insns_core(insns : List[TrInstr]) → Nat
+  decreases insns
+{
+  match insns {
+    [] ⇒ 1
+    ins :: rest ⇒ if tr_insn_is_core(ins) == 1 then tr_insns_core(rest) else 0
+  }
+}
+
+def tr_term_is_core(t : TrTerm) → Nat {
+  match t {
+    TrTerm.Switch(_, _, _, _, _) ⇒ 0
+    _                            ⇒ 1
+  }
+}
+
+def tr_blocks_core(bs : List[TrBlock]) → Nat
+  decreases bs
+{
+  match bs {
+    [] ⇒ 1
+    b :: rest ⇒
+      if tr_insns_core(b.instrs) == 1 then
+        if tr_term_is_core(b.term) == 1 then tr_blocks_core(rest) else 0
+      else 0
+  }
+}
+
+def tr_x_ck_scratch(cko : Option[X86O0ConvKind]) → Nat {
+  match cko {
+    none ⇒ 0
+    some(ck) ⇒ x86_o0_conv_scratch(ck)
+  }
+}
+
+def tr_x_ck_sp(cko : Option[X86O0ConvKind]) → Bool {
+  match cko {
+    none ⇒ false
+    some(ck) ⇒ x86_o0_conv_needs_sp(ck)
+  }
+}
+
+def tr_x_ck_split(cko : Option[X86O0ConvKind]) → Bool {
+  match cko {
+    none ⇒ false
+    some(ck) ⇒ x86_o0_conv_splits(ck)
+  }
+}
+
+def tr_x_lay_n(lo : Option[Nat], k : Nat) → Nat {
+  match lo {
+    none ⇒ 0
+    some(_) ⇒ k
+  }
+}
+
+def tr_x_lay_b(lo : Option[Nat]) → Bool {
+  match lo {
+    none ⇒ false
+    some(_) ⇒ true
+  }
+}
+
+def tr_x_minmax_n(op : IntBinOp) → Nat {
+  match x86_o0_ext_minmax_pred(op) {
+    none ⇒ 0
+    some(_) ⇒ 1
+  }
+}
+
+def tr_x_insn_scratch(ins : TrInstr) → Nat {
+  match ins {
+    TrInstr.IntBin(_, op, _, _, _)    ⇒ tr_x_minmax_n(op)
+    TrInstr.Conv(_, op, sty, _, dty)  ⇒ tr_x_ck_scratch(tr_conv_kind_of(op, sty, dty))
+    TrInstr.PtrAdd(_, _, _, _)        ⇒ 2
+    TrInstr.ElemPtr(_, so, _, _)      ⇒ tr_x_lay_n(so, 2)
+    _                                 ⇒ 0
+  }
+}
+
+def tr_x_insn_sp(ins : TrInstr) → Bool {
+  match ins {
+    TrInstr.Conv(_, op, sty, _, dty)  ⇒ tr_x_ck_sp(tr_conv_kind_of(op, sty, dty))
+    TrInstr.PtrAdd(_, _, _, _)        ⇒ true
+    TrInstr.ElemPtr(_, so, _, _)      ⇒ tr_x_lay_b(so)
+    _                                 ⇒ false
+  }
+}
+
+def tr_x_insn_split(ins : TrInstr) → Bool {
+  match ins {
+    TrInstr.IntBin(_, op, _, _, _)    ⇒ tr_x_minmax_n(op) == 1
+    TrInstr.Conv(_, op, sty, _, dty)  ⇒ tr_x_ck_split(tr_conv_kind_of(op, sty, dty))
+    TrInstr.Select(_, _, _, _, _, _)  ⇒ true
+    _                                 ⇒ false
+  }
+}
+
+def tr_x_term_scratch(t : TrTerm) → Nat {
+  match t {
+    TrTerm.Switch(_, _, _, _, cases) ⇒ cases.length
+    _                                ⇒ 0
+  }
+}
+
+def tr_x_insns_scratch(insns : List[TrInstr]) → Nat
+  decreases insns
+{
+  match insns {
+    [] ⇒ 0
+    ins :: rest ⇒ tr_x_insn_scratch(ins) + tr_x_insns_scratch(rest)
+  }
+}
+
+def tr_x_insns_sp(insns : List[TrInstr]) → Bool
+  decreases insns
+{
+  match insns {
+    [] ⇒ false
+    ins :: rest ⇒ if tr_x_insn_sp(ins) then true else tr_x_insns_sp(rest)
+  }
+}
+
+def tr_x_insns_split(insns : List[TrInstr]) → Bool
+  decreases insns
+{
+  match insns {
+    [] ⇒ false
+    ins :: rest ⇒ if tr_x_insn_split(ins) then true else tr_x_insns_split(rest)
+  }
+}
+
+def tr_x_blocks_scratch(bs : List[TrBlock]) → Nat
+  decreases bs
+{
+  match bs {
+    [] ⇒ 0
+    b :: rest ⇒ tr_x_insns_scratch(b.instrs) + tr_x_term_scratch(b.term) + tr_x_blocks_scratch(rest)
+  }
+}
+
+def tr_x_blocks_sp(bs : List[TrBlock]) → Bool
+  decreases bs
+{
+  match bs {
+    [] ⇒ false
+    b :: rest ⇒ if tr_x_insns_sp(b.instrs) then true else tr_x_blocks_sp(rest)
+  }
+}
+
+def tr_x_blocks_split(bs : List[TrBlock]) → Bool
+  decreases bs
+{
+  match bs {
+    [] ⇒ false
+    b :: rest ⇒ if tr_x_insns_split(b.instrs) then true else tr_x_blocks_split(rest)
+  }
+}
+
+; ----------------------------------------------------------------------------
+; 6f. Pass 2 of the extended path: block-splitting instruction emission
+; ----------------------------------------------------------------------------
+; Splitting instructions (Select, Min/Max, i1 extensions) end the current
+; output block with a two-way branch to a continuation block.  The first
+; piece of source block `bi` is output block `bi`; later pieces and switch
+; comparison chains are appended after all `n_orig` source blocks, in order.
+
+type TrXCtx {
+  ssa         : TrSsaTbl
+  allocas     : TrIdxTbl
+  alloca_base : Nat
+  sigs        : TrSigTbl
+  sp_slot     : Nat
+  n_orig      : Nat
+}
+
+type TrXSt {
+  cur    : List[X86O0Insn]
+  done   : Bool
+  head   : List[X86O0Block]
+  extras : List[X86O0Block]
+  cursor : Nat
+}
+
+def tr_x_app(st : TrXSt, ins : List[X86O0Insn]) → TrXSt {
+  TrXSt { cur := st.cur ++ ins, done := st.done, head := st.head, extras := st.extras, cursor := st.cursor }
+}
+
+def tr_x_app_bump(st : TrXSt, ins : List[X86O0Insn], k : Nat) → TrXSt {
+  TrXSt { cur := st.cur ++ ins, done := st.done, head := st.head, extras := st.extras, cursor := st.cursor + k }
+}
+
+def tr_x_cont(cx : TrXCtx, st : TrXSt) → Nat {
+  x86_o0_next_extra_blk(cx.n_orig, st.extras.length, st.done)
+}
+
+; Close the current piece with `term`, continue with `cur := next`.
+def tr_x_split(st : TrXSt, term : X86O0Term, next : List[X86O0Insn], cursor : Nat) → TrXSt {
+  if st.done then
+    TrXSt { cur := next, done := true, head := st.head, extras := st.extras ++ [X86O0Block { insns := st.cur, term := term }], cursor := cursor }
+  else
+    TrXSt { cur := next, done := true, head := [X86O0Block { insns := st.cur, term := term }], extras := st.extras, cursor := cursor }
+}
+
+def tr_x_core(cx : TrXCtx, st : TrXSt, ins : TrInstr) → Option[TrXSt] {
+  match tr_emit_insn(cx.ssa, cx.allocas, cx.alloca_base, cx.sigs, ins) {
+    none ⇒ none
+    some(oi) ⇒ some(tr_x_app(st, [oi]))
+  }
+}
+
+def tr_x_dst(cx : TrXCtx, d : String, ty : X86O0Ty) → Option[Nat] {
+  match tr_ssa_lookup(cx.ssa, d) {
+    none ⇒ none
+    some(de) ⇒ if tr_ty_eq_n(de.ty, ty) == 1 then some(de.slot) else none
+  }
+}
+
+def tr_x_minmax_b(cx : TrXCtx, st : TrXSt, ds : Nat, mp : X86O0Cmp, ot : X86O0Ty, ca : X86O0Opnd, bo : Option[X86O0Opnd]) → Option[TrXSt] {
+  match bo {
+    none ⇒ none
+    some(cb) ⇒
+      let st1 = tr_x_app(st, [X86O0Insn.ICmp(st.cursor, mp, ot, ca, cb)])
+      some(tr_x_split(st1, x86_o0_ext_select_term(ds, X86O0Opnd.Slot(st.cursor), ca, cb, tr_x_cont(cx, st1)), [], st.cursor + 1))
+  }
+}
+
+def tr_x_minmax(cx : TrXCtx, st : TrXSt, ds : Nat, mp : X86O0Cmp, ot : X86O0Ty, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  match tr_conv_opnd(cx.ssa, ot, a) {
+    none ⇒ none
+    some(ca) ⇒ tr_x_minmax_b(cx, st, ds, mp, ot, ca, tr_conv_opnd(cx.ssa, ot, b))
+  }
+}
+
+def tr_x_shl(cx : TrXCtx, st : TrXSt, ds : Nat, ot : X86O0Ty, a : TrOpnd, sho : Option[Nat]) → Option[TrXSt] {
+  match sho {
+    none ⇒ none
+    some(sh) ⇒
+      match tr_conv_opnd(cx.ssa, ot, a) {
+        none ⇒ none
+        some(ca) ⇒ some(tr_x_app(st, x86_o0_ext_shl_const_insns(ds, ot, ca, sh)))
+      }
+  }
+}
+
+def tr_x_bin_t(cx : TrXCtx, st : TrXSt, ds : Nat, op : IntBinOp, ot : X86O0Ty, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  match x86_o0_ext_minmax_pred(op) {
+    some(mp) ⇒ tr_x_minmax(cx, st, ds, mp, ot, a, b)
+    none ⇒ tr_x_shl(cx, st, ds, ot, a, tr_x_const_shl(op, ot, b))
+  }
+}
+
+def tr_x_bin_d(cx : TrXCtx, st : TrXSt, d : String, op : IntBinOp, ot : X86O0Ty, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  match tr_x_dst(cx, d, ot) {
+    none ⇒ none
+    some(ds) ⇒ tr_x_bin_t(cx, st, ds, op, ot, a, b)
+  }
+}
+
+def tr_x_bin(cx : TrXCtx, st : TrXSt, d : String, op : IntBinOp, ty : TrTy, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  match tr_from_core_int_ty(ty) {
+    none ⇒ none
+    some(ot) ⇒ tr_x_bin_d(cx, st, d, op, ot, a, b)
+  }
+}
+
+def tr_x_not_t(cx : TrXCtx, st : TrXSt, d : String, ot : X86O0Ty, a : TrOpnd) → Option[TrXSt] {
+  match tr_x_dst(cx, d, ot) {
+    none ⇒ none
+    some(ds) ⇒
+      match tr_conv_opnd(cx.ssa, ot, a) {
+        none ⇒ none
+        some(ca) ⇒ some(tr_x_app(st, x86_o0_ext_not_insns(ds, ot, ca)))
+      }
+  }
+}
+
+def tr_x_not(cx : TrXCtx, st : TrXSt, d : String, op : IntUnOp, ty : TrTy, a : TrOpnd) → Option[TrXSt] {
+  match op {
+    IntUnOp.Not ⇒
+      match tr_from_core_int_ty(ty) {
+        none ⇒ none
+        some(ot) ⇒ tr_x_not_t(cx, st, d, ot, a)
+      }
+    _ ⇒ none
+  }
+}
+
+def tr_x_conv_k(cx : TrXCtx, st : TrXSt, ck : X86O0ConvKind, ds : Nat, sty : X86O0Ty, dt : X86O0Ty, ca : X86O0Opnd) → TrXSt {
+  let c = st.cursor
+  let sp = cx.sp_slot
+  match ck {
+    X86O0ConvKind.CKId          ⇒ tr_x_app(st, x86_o0_ext_id_insns(ds, dt, ca))
+    X86O0ConvKind.CKTruncToI1   ⇒ tr_x_app_bump(st, x86_o0_ext_trunc_to_i1_insns(ds, c, sty, ca), 1)
+    X86O0ConvKind.CKTrunc64To32 ⇒ tr_x_app(st, x86_o0_ext_trunc64_32_insns(ds, sp, ca))
+    X86O0ConvKind.CKZExt32To64  ⇒ tr_x_app(st, x86_o0_ext_zext32_64_insns(ds, sp, ca))
+    X86O0ConvKind.CKSExt32To64  ⇒ tr_x_app_bump(st, x86_o0_ext_sext32_64_insns(ds, c, c + 1, sp, ca), 2)
+    X86O0ConvKind.CKPtrToI64    ⇒ tr_x_app(st, x86_o0_ext_ptr_to_i64_insns(ds, sp, ca))
+    X86O0ConvKind.CKI64ToPtr    ⇒ tr_x_app(st, x86_o0_ext_i64_to_ptr_insns(ds, sp, ca))
+    X86O0ConvKind.CKPtrToI32    ⇒ tr_x_app_bump(st, x86_o0_ext_ptr_to_i32_insns(ds, c, sp, ca), 1)
+    X86O0ConvKind.CKPtrToI1     ⇒ tr_x_app_bump(st, x86_o0_ext_ptr_to_i1_insns(ds, c, c + 1, sp, ca), 2)
+    X86O0ConvKind.CKI32ToPtr    ⇒ tr_x_app_bump(st, x86_o0_ext_i32_to_ptr_insns(ds, c, sp, ca), 1)
+    X86O0ConvKind.CKZExtI1      ⇒ tr_x_split(st, x86_o0_ext_zext_i1_term(ds, ca, tr_x_cont(cx, st)), [], c)
+    X86O0ConvKind.CKSExtI1      ⇒ tr_x_split(st, x86_o0_ext_sext_i1_term(ds, dt, ca, tr_x_cont(cx, st)), [], c)
+    X86O0ConvKind.CKI1ToPtr     ⇒ tr_x_split(st, x86_o0_ext_zext_i1_term(c, ca, tr_x_cont(cx, st)), x86_o0_ext_i64_to_ptr_insns(ds, sp, X86O0Opnd.Slot(c)), c + 1)
+  }
+}
+
+def tr_x_conv_a(cx : TrXCtx, st : TrXSt, ds : Nat, ck : X86O0ConvKind, sty : X86O0Ty, dt : X86O0Ty, a : TrOpnd) → Option[TrXSt] {
+  match tr_conv_opnd(cx.ssa, sty, a) {
+    none ⇒ none
+    some(ca) ⇒ some(tr_x_conv_k(cx, st, ck, ds, sty, dt, ca))
+  }
+}
+
+def tr_x_conv_c(cx : TrXCtx, st : TrXSt, d : String, cko : Option[X86O0ConvKind], sty : X86O0Ty, dt : X86O0Ty, a : TrOpnd) → Option[TrXSt] {
+  match cko {
+    none ⇒ none
+    some(ck) ⇒
+      match tr_x_dst(cx, d, dt) {
+        none ⇒ none
+        some(ds) ⇒ tr_x_conv_a(cx, st, ds, ck, sty, dt, a)
+      }
+  }
+}
+
+def tr_x_conv(cx : TrXCtx, st : TrXSt, d : String, op : ConvOp, sty : TrTy, a : TrOpnd, dty : TrTy) → Option[TrXSt] {
+  match tr_from_core_ty(sty) {
+    none ⇒ none
+    some(st_ty) ⇒
+      match tr_from_core_ty(dty) {
+        none ⇒ none
+        some(dt) ⇒ tr_x_conv_c(cx, st, d, x86_o0_conv_kind(op, st_ty, dt), st_ty, dt, a)
+      }
+  }
+}
+
+def tr_x_sel_v(cx : TrXCtx, st : TrXSt, ds : Nat, cc : X86O0Opnd, vt : X86O0Ty, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  match tr_conv_opnd(cx.ssa, vt, a) {
+    none ⇒ none
+    some(ca) ⇒
+      match tr_conv_opnd(cx.ssa, vt, b) {
+        none ⇒ none
+        some(cb) ⇒ some(tr_x_split(st, x86_o0_ext_select_term(ds, cc, ca, cb, tr_x_cont(cx, st)), [], st.cursor))
+      }
+  }
+}
+
+def tr_x_sel_t(cx : TrXCtx, st : TrXSt, d : String, c : TrOpnd, vt : X86O0Ty, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  match tr_x_dst(cx, d, vt) {
+    none ⇒ none
+    some(ds) ⇒
+      match tr_conv_opnd(cx.ssa, X86O0Ty.T1, c) {
+        none ⇒ none
+        some(cc) ⇒ tr_x_sel_v(cx, st, ds, cc, vt, a, b)
+      }
+  }
+}
+
+def tr_x_sel(cx : TrXCtx, st : TrXSt, d : String, cty : TrTy, c : TrOpnd, vty : TrTy, a : TrOpnd, b : TrOpnd) → Option[TrXSt] {
+  if tr_is_t1_opt(tr_from_core_int_ty(cty)) == 1 then
+    match tr_from_core_ty(vty) {
+      none ⇒ none
+      some(vt) ⇒ tr_x_sel_t(cx, st, d, c, vt, a, b)
+    }
+  else none
+}
+
+def tr_x_ptradd_o(cx : TrXCtx, st : TrXSt, ds : Nat, cb : X86O0Opnd, oo : Option[X86O0Opnd], scale : Nat) → Option[TrXSt] {
+  match oo {
+    none ⇒ none
+    some(co) ⇒ some(tr_x_app_bump(st, x86_o0_ext_ptradd_insns(ds, st.cursor, st.cursor + 1, cx.sp_slot, cb, co, scale), 2))
+  }
+}
+
+def tr_x_ptradd(cx : TrXCtx, st : TrXSt, d : String, base : TrOpnd, off : TrOpnd, scale : Nat) → Option[TrXSt] {
+  match tr_x_dst(cx, d, X86O0Ty.TPtr) {
+    none ⇒ none
+    some(ds) ⇒
+      match tr_conv_opnd(cx.ssa, X86O0Ty.TPtr, base) {
+        none ⇒ none
+        some(cb) ⇒ tr_x_ptradd_o(cx, st, ds, cb, tr_conv_opnd(cx.ssa, X86O0Ty.T64, off), scale)
+      }
+  }
+}
+
+def tr_x_fieldptr(cx : TrXCtx, st : TrXSt, d : String, fo : Option[Nat], base : TrOpnd) → Option[TrXSt] {
+  match fo {
+    none ⇒ none
+    some(foff) ⇒
+      match tr_x_dst(cx, d, X86O0Ty.TPtr) {
+        none ⇒ none
+        some(ds) ⇒
+          match tr_conv_opnd(cx.ssa, X86O0Ty.TPtr, base) {
+            none ⇒ none
+            some(cb) ⇒ some(tr_x_app(st, x86_o0_ext_fieldptr_insns(ds, cb, foff)))
+          }
+      }
+  }
+}
+
+def tr_x_elemptr(cx : TrXCtx, st : TrXSt, d : String, so : Option[Nat], base : TrOpnd, idx : TrOpnd) → Option[TrXSt] {
+  match so {
+    none ⇒ none
+    some(stride) ⇒ tr_x_ptradd(cx, st, d, base, idx, stride)
+  }
+}
+
+def tr_x_insn(cx : TrXCtx, st : TrXSt, ins : TrInstr) → Option[TrXSt] {
+  match ins {
+    TrInstr.IntBin(d, op, ty, a, b) ⇒
+      match x86_o0_from_core_binop(op) {
+        some(_) ⇒ tr_x_core(cx, st, ins)
+        none    ⇒ tr_x_bin(cx, st, d, op, ty, a, b)
+      }
+    TrInstr.IntUn(d, op, ty, a)           ⇒ tr_x_not(cx, st, d, op, ty, a)
+    TrInstr.Conv(d, op, sty, a, dty)      ⇒ tr_x_conv(cx, st, d, op, sty, a, dty)
+    TrInstr.Select(d, cty, c, vty, a, b)  ⇒ tr_x_sel(cx, st, d, cty, c, vty, a, b)
+    TrInstr.PtrAdd(d, base, off, scale)   ⇒ tr_x_ptradd(cx, st, d, base, off, scale)
+    TrInstr.FieldPtr(d, fo, base)         ⇒ tr_x_fieldptr(cx, st, d, fo, base)
+    TrInstr.ElemPtr(d, so, base, idx)     ⇒ tr_x_elemptr(cx, st, d, so, base, idx)
+    _                                     ⇒ tr_x_core(cx, st, ins)
+  }
+}
+
+def tr_x_insns(cx : TrXCtx, st : TrXSt, insns : List[TrInstr]) → Option[TrXSt]
+  decreases insns
+{
+  match insns {
+    [] ⇒ some(st)
+    ins :: rest ⇒
+      match tr_x_insn(cx, st, ins) {
+        none ⇒ none
+        some(st1) ⇒ tr_x_insns(cx, st1, rest)
+      }
+  }
+}
+
+; Close the last piece of a source block with its terminator, then append
+; any switch comparison blocks.
+def tr_x_finish(st : TrXSt, term : X86O0Term, sw : List[X86O0Block]) → TrXSt {
+  if st.done then
+    TrXSt { cur := [], done := true, head := st.head, extras := (st.extras ++ [X86O0Block { insns := st.cur, term := term }]) ++ sw, cursor := st.cursor }
+  else
+    TrXSt { cur := [], done := true, head := [X86O0Block { insns := st.cur, term := term }], extras := st.extras ++ sw, cursor := st.cursor }
+}
+
+def tr_x_arm_c(ci : X86O0BlkInfo, lit : Nat, co : Option[List[X86O0Copy]], ro : Option[List[X86O0SwArm]]) → Option[List[X86O0SwArm]] {
+  match co {
+    none ⇒ none
+    some(cps) ⇒
+      match ro {
+        none ⇒ none
+        some(r) ⇒ some(X86O0SwArm { lit_val := lit, tgt_idx := ci.idx, copies := cps } :: r)
+      }
+  }
+}
+
+def tr_x_arms(ssa : TrSsaTbl, blks : TrBlkTbl, ha : Nat, el : String, cases : List[TrCase]) → Option[List[X86O0SwArm]]
+  decreases cases
+{
+  match cases {
+    [] ⇒ some([])
+    c :: rest ⇒
+      if tr_alloca_jmp_bad(ha, c.target, el) == 1 then none
+      else
+        match tr_blk_lookup(blks, c.target) {
+          none ⇒ none
+          some(ci) ⇒ tr_x_arm_c(ci, c.lit_val, tr_conv_copies(ssa, ci, c.args), tr_x_arms(ssa, blks, ha, el, rest))
+        }
+  }
+}
+
+def tr_x_switch_a(cx : TrXCtx, st : TrXSt, t : X86O0Ty, cs : X86O0Opnd, di : X86O0BlkInfo, dcps : List[X86O0Copy], ncases : Nat, ao : Option[List[X86O0SwArm]]) → Option[TrXSt] {
+  match ao {
+    none ⇒ none
+    some(raw) ⇒
+      let arms = x86_o0_ext_switch_filter_arms(t, raw)
+      let base = tr_x_cont(cx, st)
+      let st1 = TrXSt { cur := st.cur, done := st.done, head := st.head, extras := st.extras, cursor := st.cursor + ncases }
+      some(tr_x_finish(st1, x86_o0_ext_switch_entry_term(di.idx, dcps, arms, base), x86_o0_ext_switch_blocks(t, cs, st.cursor, di.idx, dcps, arms, base)))
+  }
+}
+
+def tr_x_switch_d(cx : TrXCtx, blks : TrBlkTbl, ha : Nat, el : String, st : TrXSt, t : X86O0Ty, cs : X86O0Opnd, dio : Option[X86O0BlkInfo], da : List[TrOpnd], cases : List[TrCase]) → Option[TrXSt] {
+  match dio {
+    none ⇒ none
+    some(di) ⇒
+      match tr_conv_copies(cx.ssa, di, da) {
+        none ⇒ none
+        some(dcps) ⇒ tr_x_switch_a(cx, st, t, cs, di, dcps, cases.length, tr_x_arms(cx.ssa, blks, ha, el, cases))
+      }
+  }
+}
+
+def tr_x_switch(cx : TrXCtx, blks : TrBlkTbl, ha : Nat, el : String, st : TrXSt, sty : TrTy, scrut : TrOpnd, dl : String, da : List[TrOpnd], cases : List[TrCase]) → Option[TrXSt] {
+  if tr_alloca_jmp_bad(ha, dl, el) == 1 then none
+  else
+    match tr_from_core_int_ty(sty) {
+      none ⇒ none
+      some(t) ⇒
+        match tr_conv_opnd(cx.ssa, t, scrut) {
+          none ⇒ none
+          some(cs) ⇒ tr_x_switch_d(cx, blks, ha, el, st, t, cs, tr_blk_lookup(blks, dl), da, cases)
+        }
+    }
+}
+
+def tr_x_term(cx : TrXCtx, blks : TrBlkTbl, ha : Nat, el : String, rto : Option[X86O0Ty], st : TrXSt, term : TrTerm) → Option[TrXSt] {
+  match term {
+    TrTerm.Switch(sty, scrut, dl, da, cases) ⇒ tr_x_switch(cx, blks, ha, el, st, sty, scrut, dl, da, cases)
+    _ ⇒
+      match tr_emit_term(cx.ssa, blks, ha, el, rto, term) {
+        none ⇒ none
+        some(ot) ⇒ some(tr_x_finish(st, ot, []))
+      }
+  }
+}
+
+type TrXAcc {
+  heads  : List[X86O0Block]
+  extras : List[X86O0Block]
+  cursor : Nat
+}
+
+def tr_x_block(cx : TrXCtx, blks : TrBlkTbl, ha : Nat, el : String, rto : Option[X86O0Ty], pre : List[X86O0Insn], acc : TrXAcc, b : TrBlock) → Option[TrXSt] {
+  match tr_x_insns(cx, TrXSt { cur := pre, done := false, head := [], extras := acc.extras, cursor := acc.cursor }, b.instrs) {
+    none ⇒ none
+    some(st) ⇒ tr_x_term(cx, blks, ha, el, rto, st, b.term)
+  }
+}
+
+def tr_x_blocks(cx : TrXCtx, blks : TrBlkTbl, ha : Nat, el : String, rto : Option[X86O0Ty], sp_ins : List[X86O0Insn], bi : Nat, acc : TrXAcc, bs : List[TrBlock]) → Option[TrXAcc]
+  decreases bs
+{
+  match bs {
+    [] ⇒ some(acc)
+    b :: rest ⇒
+      match tr_x_block(cx, blks, ha, el, rto, if bi == 0 then sp_ins else [], acc, b) {
+        none ⇒ none
+        some(st) ⇒ tr_x_blocks(cx, blks, ha, el, rto, sp_ins, bi + 1, TrXAcc { heads := acc.heads ++ st.head, extras := st.extras, cursor := st.cursor }, rest)
+      }
+  }
+}
+
+; Frame layout of the extended path:
+;   [0, n_ssa)                     SSA values (pass-1 order)
+;   [n_ssa, sp_slot)               scratch temporaries
+;   sp_slot                        spill-pointer SSA slot (iff `needs_sp`)
+;   [alloca_base, sp_payload)      alloca payload slots
+;   sp_payload                     spill payload slot (iff `needs_sp`)
+;   [phi_base, phi_base + max_bp)  parallel-copy staging slots
+def tr_x_emit(f : TrFn, sigs : TrSigTbl, el : String, rto : Option[X86O0Ty], pp : TrP1Params, st : TrP1State, nsp : Bool, sp_slot : Nat, phi_base : Nat, mbp : Nat) → Option[X86O0Fn] {
+  let spn = if nsp then 1 else 0
+  let alloca_base = sp_slot + spn
+  let sp_payload = alloca_base + st.allocas.len
+  let ha = if st.allocas.len > 0 then 1 else spn
+  let cx = TrXCtx { ssa := st.ssa, allocas := st.allocas, alloca_base := alloca_base, sigs := sigs, sp_slot := sp_slot, n_orig := f.blocks.length }
+  let sp_ins = if nsp then [X86O0Insn.IAlloca(sp_slot, sp_payload, X86O0Ty.T64)] else []
+  match tr_x_blocks(cx, st.blks, ha, el, rto, sp_ins, 0, TrXAcc { heads := [], extras := [], cursor := st.ssa.len }, f.blocks) {
+    none ⇒ none
+    some(acc) ⇒
+      some(X86O0Fn {
+        param_slots := pp.param_slots,
+        phi_base    := phi_base,
+        frame_bytes := x86_o0_frame_bytes(phi_base, mbp),
+        blocks      := acc.heads ++ acc.extras
+      })
+  }
+}
+
+def tr_x_layout(f : TrFn, sigs : TrSigTbl, el : String, rto : Option[X86O0Ty], pp : TrP1Params, st : TrP1State) → Option[X86O0Fn] {
+  let nsp = tr_x_blocks_sp(f.blocks)
+  let spn = if nsp then 1 else 0
+  let sp_slot = st.ssa.len + tr_x_blocks_scratch(f.blocks)
+  let phi_base = sp_slot + spn + st.allocas.len + spn
+  let mbp = if tr_x_blocks_split(f.blocks) then ir_max_nat(st.max_bp, 1) else st.max_bp
+  if tr_le_n(x86_o0_frame_bytes(phi_base, mbp), 4096) == 0 then none
+  else tr_x_emit(f, sigs, el, rto, pp, st, nsp, sp_slot, phi_base, mbp)
+}
+
+def tr_x_p1(f : TrFn, sigs : TrSigTbl, el : String, rto : Option[X86O0Ty], ppo : Option[TrP1Params]) → Option[X86O0Fn] {
+  match ppo {
+    none ⇒ none
+    some(pp) ⇒
+      match tr_collect_blocks(sigs, f.blocks, 0, TrP1State { ssa := pp.ssa, blks := tr_blk_empty(), allocas := tr_idx_empty(), max_bp := 0 }) {
+        none ⇒ none
+        some(st) ⇒ tr_x_layout(f, sigs, el, rto, pp, st)
+      }
+  }
+}
+
+def tr_x_translate_fn(f : TrFn, sigs : TrSigTbl) → Option[X86O0Fn] {
+  match f.blocks {
+    [] ⇒ none
+    entry :: _ ⇒
+      match tr_res_ty_opt(f.results) {
+        none ⇒ none
+        some(rto) ⇒ tr_x_p1(f, sigs, entry.label, rto, tr_collect_params(f.params, tr_ssa_empty(), []))
+      }
+  }
+}
+
+; ----------------------------------------------------------------------------
+; 6g. The shipped `-O0` translator
+; ----------------------------------------------------------------------------
+
+def x86_o0_tr_translate(f : TrFn, sigs : TrSigTbl) → Option[X86O0Fn] {
+  if tr_le_n(f.params.length, 6) == 0 then none
+  else if tr_blocks_core(f.blocks) == 1 then tr_translate_fn(f, sigs)
+  else tr_x_translate_fn(f, sigs)
+}
+
+; ----------------------------------------------------------------------------
+; 6h. Projection `FnDecl -> TrFn` (total, structural, no decisions)
+; ----------------------------------------------------------------------------
+; Field offsets and element strides are the only `CoreType` facts the
+; translator needs beyond the flat type tag; they are precomputed here with
+; the shipped layout helpers.
+
+def x86_o0_tr_ty(t : CoreType) → TrTy {
+  match t {
+    CoreType.I1                 ⇒ TrTy.I1
+    CoreType.I8                 ⇒ TrTy.I8
+    CoreType.I16                ⇒ TrTy.I16
+    CoreType.I32                ⇒ TrTy.I32
+    CoreType.I64                ⇒ TrTy.I64
+    CoreType.I128               ⇒ TrTy.I128
+    CoreType.IPtr               ⇒ TrTy.IPtr
+    CoreType.F32                ⇒ TrTy.F32
+    CoreType.F64                ⇒ TrTy.F64
+    CoreType.Ptr                ⇒ TrTy.Ptr
+    CoreType.FnPtr(_, _, _)     ⇒ TrTy.FnPtr
+    CoreType.Vec(_, _)          ⇒ TrTy.Vec
+    CoreType.Struct(_)          ⇒ TrTy.Struct
+    CoreType.PackedStruct(_)    ⇒ TrTy.PackedStruct
+    CoreType.Array(_, _)        ⇒ TrTy.Array
+  }
+}
+
+def x86_o0_tr_tys(ts : List[CoreType]) → List[TrTy] {
+  ts.map(x86_o0_tr_ty)
+}
+
+def x86_o0_tr_val(v : Val) → TrVal {
+  match v {
+    Val.Bits(w, u) ⇒ TrVal.VBits(w, u)
+    Val.Agg(_)     ⇒ TrVal.VAgg
+  }
+}
+
+def x86_o0_tr_opnd(o : Operand) → TrOpnd {
+  match o {
+    Operand.Local(nm)   ⇒ TrOpnd.Local(nm)
+    Operand.Lit(ty, v)  ⇒ TrOpnd.Lit(x86_o0_tr_ty(ty), x86_o0_tr_val(v))
+    Operand.Sym(nm)     ⇒ TrOpnd.Sym(nm)
+  }
+}
+
+def x86_o0_tr_opnds(os : List[Operand]) → List[TrOpnd] {
+  os.map(x86_o0_tr_opnd)
+}
+
+def x86_o0_tr_param(p : Param) → TrParam {
+  TrParam { name := p.name, ty := x86_o0_tr_ty(p.ty) }
+}
+def x86_o0_tr_params(ps : List[Param]) → List[TrParam] {
+  ps.map(x86_o0_tr_param)
+}
+
+def x86_o0_tr_instr(ins : Instr) → TrInstr {
+  match ins {
+    Instr.Const(d, ty, v)               ⇒ TrInstr.Const(d, x86_o0_tr_ty(ty), x86_o0_tr_val(v))
+    Instr.IntBin(d, op, ty, a, b)       ⇒ TrInstr.IntBin(d, op, x86_o0_tr_ty(ty), x86_o0_tr_opnd(a), x86_o0_tr_opnd(b))
+    Instr.IntUn(d, op, ty, a)           ⇒ TrInstr.IntUn(d, op, x86_o0_tr_ty(ty), x86_o0_tr_opnd(a))
+    Instr.ICmp(d, p, ty, a, b)          ⇒ TrInstr.ICmp(d, p, x86_o0_tr_ty(ty), x86_o0_tr_opnd(a), x86_o0_tr_opnd(b))
+    Instr.Conv(d, op, sty, a, dty)      ⇒ TrInstr.Conv(d, op, x86_o0_tr_ty(sty), x86_o0_tr_opnd(a), x86_o0_tr_ty(dty))
+    Instr.Select(d, cty, c, vty, a, b)  ⇒ TrInstr.Select(d, x86_o0_tr_ty(cty), x86_o0_tr_opnd(c), x86_o0_tr_ty(vty), x86_o0_tr_opnd(a), x86_o0_tr_opnd(b))
+    Instr.PtrAdd(d, base, off, scale)   ⇒ TrInstr.PtrAdd(d, x86_o0_tr_opnd(base), x86_o0_tr_opnd(off), scale)
+    Instr.FieldPtr(d, sty, base, fidx)  ⇒ TrInstr.FieldPtr(d, x86_o0_fieldptr_off(sty, fidx), x86_o0_tr_opnd(base))
+    Instr.ElemPtr(d, aty, base, idx)    ⇒ TrInstr.ElemPtr(d, x86_o0_elemptr_stride(aty), x86_o0_tr_opnd(base), x86_o0_tr_opnd(idx))
+    Instr.Alloca(d, ty, al)             ⇒ TrInstr.Alloca(d, x86_o0_tr_ty(ty), al)
+    Instr.Load(d, ty, p, al)            ⇒ TrInstr.Load(d, x86_o0_tr_ty(ty), x86_o0_tr_opnd(p), al)
+    Instr.Store(ty, v, p, al)           ⇒ TrInstr.Store(x86_o0_tr_ty(ty), x86_o0_tr_opnd(v), x86_o0_tr_opnd(p), al)
+    Instr.Call(dsts, callee, args)      ⇒ TrInstr.Call(dsts, callee, x86_o0_tr_opnds(args))
+    _                                   ⇒ TrInstr.Other
+  }
+}
+
+def x86_o0_tr_instrs(is : List[Instr]) → List[TrInstr] {
+  is.map(x86_o0_tr_instr)
+}
+
+def x86_o0_tr_case(c : SwitchCase) → TrCase {
+  TrCase { lit_val := c.lit_val, target := c.target, args := x86_o0_tr_opnds(c.args) }
+}
+def x86_o0_tr_cases(cs : List[SwitchCase]) → List[TrCase] {
+  cs.map(x86_o0_tr_case)
+}
+
+def x86_o0_tr_term(t : Term) → TrTerm {
+  match t {
+    Term.Jmp(tgt, args)                  ⇒ TrTerm.Jmp(tgt, x86_o0_tr_opnds(args))
+    Term.Br(c, tl, ta, fl, fa)           ⇒ TrTerm.Br(x86_o0_tr_opnd(c), tl, x86_o0_tr_opnds(ta), fl, x86_o0_tr_opnds(fa))
+    Term.Switch(sty, s, dl, da, cases)   ⇒ TrTerm.Switch(x86_o0_tr_ty(sty), x86_o0_tr_opnd(s), dl, x86_o0_tr_opnds(da), x86_o0_tr_cases(cases))
+    Term.Ret(vals)                       ⇒ TrTerm.Ret(x86_o0_tr_opnds(vals))
+    _                                    ⇒ TrTerm.Other
+  }
+}
+
+def x86_o0_tr_block(b : Block) → TrBlock {
+  TrBlock { label := b.label, params := x86_o0_tr_params(b.params), instrs := x86_o0_tr_instrs(b.instrs), term := x86_o0_tr_term(b.term) }
+}
+def x86_o0_tr_blocks(bs : List[Block]) → List[TrBlock] {
+  bs.map(x86_o0_tr_block)
+}
+
+def x86_o0_tr_fn(f : FnDecl) → TrFn {
+  TrFn {
+    name        := f.name,
+    export_info := f.export_info,
+    params      := x86_o0_tr_params(f.params),
+    results     := x86_o0_tr_tys(f.results),
+    blocks      := x86_o0_tr_blocks(f.blocks)
+  }
+}
+
+def x86_o0_tr_fns(fs : List[FnDecl]) → List[TrFn] {
+  fs.map(x86_o0_tr_fn)
+}
+
+; ----------------------------------------------------------------------------
+; 6i. Public entry points (thin wrappers over the pure translator)
+; ----------------------------------------------------------------------------
+
+def x86_o0_build_sigs(fns : List[FnDecl]) → Result[TrSigTbl, String] {
+  match tr_build_sigs(x86_o0_tr_fns(fns)) {
+    none ⇒ Result.Err("unproved -O0 opcode/type: function signature table")
+    some(sigs) ⇒ Result.Ok(sigs)
+  }
+}
+
+def x86_o0_translate_fn(f : FnDecl, sigs : TrSigTbl) → Result[X86O0Fn, String] {
+  match x86_o0_tr_translate(x86_o0_tr_fn(f), sigs) {
+    none ⇒ Result.Err("unproved -O0 opcode/type: function " ++ f.name)
+    some(fn0) ⇒ Result.Ok(fn0)
+  }
 }
 
 def x86_o0_check_proved_subset(m : IrModule) → Result[Unit, String] {
   let prog = m.prog
-  if prog.globals.length > 0 {
-    return Result.Err("unproved -O0 opcode/type: globals")
-  }
-  if prog.externs.length > 0 {
-    return Result.Err("unproved -O0 opcode/type: externs")
-  }
-  if prog.arch_defs.length > 0 {
-    return Result.Err("unproved -O0 opcode/type: arch_defs")
-  }
-  if prog.fns.length == 0 {
-    return Result.Err("unproved -O0 opcode/type: empty module")
-  }
-  match x86_o0_build_sigs(prog.fns) {
-    Result.Err(e)   ⇒ return Result.Err(e)
-    Result.Ok(sigs) ⇒ {
-      for f in prog.fns {
-        match x86_o0_translate_fn(f, sigs) {
-          Result.Err(e) ⇒ { return Result.Err(e) }
-          Result.Ok(_)  ⇒ {}
-        }
-      }
-      return Result.Ok(())
-    }
-  }
+  if tr_check_subset(prog.globals.length, prog.externs.length, prog.arch_defs.length, x86_o0_tr_fns(prog.fns)) == 1 then Result.Ok(())
+  else Result.Err("unproved -O0 opcode/type: module outside the proved -O0 subset")
 }
 
 def x86_o0_in_proved_subset(m : IrModule) → Bool {
@@ -2002,15 +3347,15 @@ def x86_o0_in_proved_subset(m : IrModule) → Bool {
 }
 
 def x86_o0_emit_core_fn(f : FnDecl, all_fns : List[FnDecl]) → Result[X86O0EmitRes, String] {
-  match x86_o0_build_sigs(all_fns) {
-    Result.Err(e)   ⇒ Result.Err(e)
-    Result.Ok(sigs) ⇒
-      match Map.lookup(sigs, f.name) {
+  match tr_build_sigs(x86_o0_tr_fns(all_fns)) {
+    none ⇒ Result.Err("unproved -O0 opcode/type: function signature table")
+    some(sigs) ⇒
+      match tr_sig_lookup(sigs, f.name) {
         none ⇒ Result.Err("unproved -O0 opcode/type: function not in signature table " ++ f.name)
         some(_) ⇒
-          match x86_o0_translate_fn(f, sigs) {
-            Result.Err(e)  ⇒ Result.Err(e)
-            Result.Ok(fn0) ⇒ Result.Ok(x86_o0_lower_fn(fn0))
+          match x86_o0_tr_translate(x86_o0_tr_fn(f), sigs) {
+            none ⇒ Result.Err("unproved -O0 opcode/type: function " ++ f.name)
+            some(fn0) ⇒ Result.Ok(x86_o0_lower_fn(fn0))
           }
       }
   }
