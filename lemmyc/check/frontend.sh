@@ -717,12 +717,12 @@ def fe_run_suite(
 
   ; 7c. Self-contained runtime_core.lemmy checks (64-bit & 32-bit, 0 parse errors; persistent AVL Map/Set + ListBuf)
   let (g64, e64, f64, errs64) = rt_core_emit_runtime_checked(64)
-  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 179 {
+  if errs64.length ≠ 0 ∨ g64.length ≠ 19 ∨ e64.length ≠ 8 ∨ f64.length ≠ 181 {
     return "FAIL runtime_core 64-bit mismatch: errs=" ++ ast_nat_to_string(errs64.length) ++
            " g=" ++ ast_nat_to_string(g64.length) ++ " e=" ++ ast_nat_to_string(e64.length) ++ " f=" ++ ast_nat_to_string(f64.length)
   }
   let (g32, e32, f32, errs32) = rt_core_emit_runtime_checked(32)
-  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 179 {
+  if errs32.length ≠ 0 ∨ g32.length ≠ 19 ∨ e32.length ≠ 8 ∨ f32.length ≠ 181 {
     return "FAIL runtime_core 32-bit mismatch"
   }
 
@@ -905,6 +905,19 @@ def fe_compile_hl_x86(src : String, compile_fn : IrModule → BuildOpts → Comp
     none          ⇒ Result.Err("missing out_file")
   }
 }
+def fe_compile_hl_x86_opt(src : String, opt : String, compile_fn : IrModule → BuildOpts → CompileResult) → Result[List[Nat], String] {
+  let rd = fun (p : String) ⇒ if p == "hl_e2e.lemmy" then some(src) else none
+  let r = cli_run_pipeline(
+    ["--target=x86_64", "--trust=mebro", "--standalone", "--opt=" ++ opt, "-o", "hl_e2e.o", "hl_e2e.lemmy"],
+    rd, fe_test_stub_read_bytes, compile_fn, fe_test_stub_verify_ev)
+  if r.exit_code ≠ 0 {
+    return Result.Err("exit=" ++ ast_int_to_string(r.exit_code) ++ " " ++ r.stderr_text)
+  }
+  match r.out_file {
+    some((_, bs)) ⇒ Result.Ok(bs)
+    none          ⇒ Result.Err("missing out_file")
+  }
+}
 LEMMY_EOF
 
 EXTRA_KERN=""
@@ -1060,6 +1073,30 @@ int main(int argc, char **argv) {
       FILE *out = fopen(argv[3], "wb");
       size_t i;
       if (!out) { perror(argv[3]); return 1; }
+      for (i = 0; i < bs.v.seq->len; i++) {
+        LemVal bv = bs.v.seq->items[i];
+        unsigned char b = (unsigned char)(bv.v.big->len ? bv.v.big->limbs[0] : 0u);
+        fwrite(&b, 1, 1, out);
+      }
+      fclose(out);
+    }
+    return 0;
+  }
+#endif
+#ifdef FE_HAS_X86
+  if (argc >= 5 && strcmp(argv[1], "--compile-x86-opt") == 0) {
+    LemVal src = load_file_str(argv[3]);
+    LemVal cr = lem_fn_fe_compile_hl_x86_opt(src, lem_mk_str_n(argv[2], strlen(argv[2])), lem_mk_clos(cb_compile, 0, NULL));
+    const char *tag = lem_sym_str(cr.v.en->var_sym);
+    if (strcmp(tag, "Result.Ok") != 0) {
+      fprintf(stderr, "X86_ERR: %s\n", cr.v.en->args[0].v.str.data);
+      return 1;
+    }
+    {
+      LemVal bs = cr.v.en->args[0];
+      FILE *out = fopen(argv[4], "wb");
+      size_t i;
+      if (!out) { perror(argv[4]); return 1; }
       for (i = 0; i < bs.v.seq->len; i++) {
         LemVal bv = bs.v.seq->items[i];
         unsigned char b = (unsigned char)(bv.v.big->len ? bv.v.big->limbs[0] : 0u);
@@ -1354,6 +1391,158 @@ BR_EOF
     fi
   done
   echo "PASS: bridge_e2e negative clamp & 2^63/10^20 overflow traps"
+
+  # Executable `Int` `/`/`mod` must agree with the prover's Euclidean `Int.ediv`/`Int.emod`
+  # (§5.2(3)); `rem` truncates. `g_lt` is kernel-verified, so `g(-3)` must stay below 4.
+  cat > "$TMPDIR/divmod_repro.lemmy" << 'DMR_EOF'
+def g(n : Int) → Int { 3 - (n mod 4) }
+theorem g_lt(n : Int) : g(n) < 4 by {
+  simp [g]
+  omega
+}
+shell @main(args : List[String]) → Int {
+  let _ = args
+  let n : Int = 0 - 3
+  g(n)
+}
+DMR_EOF
+  cat > "$TMPDIR/divmod_e2e.lemmy" << 'DM_EOF'
+def g(n : Int) → Int { 3 - (n mod 4) }
+shell @main(args : List[String]) → Int {
+  let z : Int = args.length - 1
+  let p7 : Int = z + 7
+  let m7 : Int = z - 7
+  let p2 : Int = z + 2
+  let m2 : Int = z - 2
+  if g(z - 3) ≥ 4 { return 10 }
+  if g(z - 3) ≠ 2 { return 11 }
+  if m7 / p2 ≠ 0 - 4 { return 12 }
+  if m7 mod p2 ≠ 1 { return 13 }
+  if m7 rem p2 ≠ 0 - 1 { return 14 }
+  if p7 / m2 ≠ 0 - 3 { return 15 }
+  if p7 mod m2 ≠ 1 { return 16 }
+  if p7 rem m2 ≠ 1 { return 17 }
+  if m7 / m2 ≠ 4 { return 18 }
+  if m7 mod m2 ≠ 1 { return 19 }
+  if m7 rem m2 ≠ 0 - 1 { return 20 }
+  if p7 / p2 ≠ 3 ∨ p7 mod p2 ≠ 1 ∨ p7 rem p2 ≠ 1 { return 21 }
+  let m8 : Int = z - 8
+  if m8 / p2 ≠ 0 - 4 ∨ m8 mod p2 ≠ 0 ∨ m8 rem p2 ≠ 0 { return 22 }
+  if m8 / m2 ≠ 4 ∨ m8 mod m2 ≠ 0 { return 23 }
+  if m7 / z ≠ 0 ∨ m7 mod z ≠ 0 ∨ m7 rem z ≠ 0 { return 24 }
+  let lo : Int = z - 4611686018427387904
+  let m1 : Int = z - 1
+  if lo / m1 ≠ 4611686018427387904 ∨ lo mod m1 ≠ 0 ∨ lo rem m1 ≠ 0 { return 25 }
+  if lo / (z + 3) ≠ 0 - 1537228672809129302 ∨ lo mod (z + 3) ≠ 2 ∨ lo rem (z + 3) ≠ 0 - 1 { return 26 }
+  let e10 : Int = z + 10000000000
+  let big : Int = e10 * e10 + 7
+  let nbig : Int = z - big
+  if nbig / e10 ≠ (0 - e10) - 1 { return 30 }
+  if nbig mod e10 ≠ e10 - 7 { return 31 }
+  if nbig rem e10 ≠ 0 - 7 { return 32 }
+  if big / (z - e10) ≠ 0 - e10 { return 33 }
+  if big mod (z - e10) ≠ 7 { return 34 }
+  if nbig / (z - e10) ≠ e10 + 1 { return 35 }
+  if nbig mod (z - e10) ≠ e10 - 7 { return 36 }
+  if nbig rem (z - e10) ≠ 0 - 7 { return 37 }
+  if m7 / big ≠ 0 - 1 ∨ m7 mod big ≠ big - 7 ∨ m7 rem big ≠ 0 - 7 { return 38 }
+  if m7 / nbig ≠ 1 ∨ m7 mod nbig ≠ big - 7 { return 39 }
+  let w62 : Int = z + 13835058055282163713
+  if (z - w62) mod 4 ≠ 3 ∨ (z - w62) / 4 ≠ 0 - 3458764513820540929 ∨ (z - w62) rem 4 ≠ 0 - 1 { return 40 }
+  if (z - w62) mod (z - 4) ≠ 3 ∨ (z - w62) / (z - 4) ≠ 3458764513820540929 { return 41 }
+  if (z - big) / big ≠ 0 - 1 ∨ (z - big) mod big ≠ 0 { return 42 }
+  if (z - big - 1) / big ≠ 0 - 2 ∨ (z - big - 1) mod big ≠ big - 1 { return 43 }
+  if nbig / z ≠ 0 ∨ nbig mod z ≠ 0 { return 44 }
+  for i in 0 .. 25 {
+    for j in 0 .. 9 {
+      let a : Int = z + i - 12
+      let b : Int = z + j - 4
+      if b ≠ 0 {
+        let q = a / b
+        let r = a mod b
+        let ab = if b < 0 then 0 - b else b
+        if a ≠ b * q + r ∨ r < 0 ∨ r ≥ ab { return 50 }
+        let tr = a rem b
+        let aa = if a < 0 then 0 - a else a
+        if (a ≥ 0 ∧ tr ≠ aa mod ab) ∨ (a < 0 ∧ tr ≠ 0 - (aa mod ab)) { return 51 }
+      }
+    }
+  }
+  return 0
+}
+DM_EOF
+  # Built-in `Nat` patterns `succ(k)` / `zero` lower as `n ≥ 1` binding `k = n - 1` / `n == 0`.
+  cat > "$TMPDIR/succ_e2e.lemmy" << 'SC_EOF'
+def ps_pred(n : Nat) → Nat {
+  match n {
+    0 ⇒ 100
+    succ(k) ⇒ k
+  }
+}
+theorem ps_pred_5() : ps_pred(5) == 4 by { rfl }
+def ps_count(fuel : Nat, acc : Nat) → Nat
+  decreases fuel
+{
+  match fuel {
+    0 ⇒ acc
+    succ(k) ⇒ ps_count(k, acc + 1)
+  }
+}
+def ps_two(n : Nat) → Nat {
+  match n {
+    Nat.zero ⇒ 7
+    succ(0) ⇒ 8
+    succ(succ(k)) ⇒ k + 20
+  }
+}
+def ps_zero(n : Nat) → Nat {
+  match n {
+    zero ⇒ 1
+    _ ⇒ 2
+  }
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let z : Nat = args.length - 1
+  if ps_pred(z + 5) ≠ 4 { return 10 }
+  if ps_pred(z) ≠ 100 { return 11 }
+  if ps_count(z + 37, 0) ≠ 37 { return 12 }
+  if ps_two(z) ≠ 7 ∨ ps_two(z + 1) ≠ 8 ∨ ps_two(z + 2) ≠ 20 ∨ ps_two(z + 9) ≠ 27 { return 13 }
+  if ps_zero(z) ≠ 1 ∨ ps_zero(z + 3) ≠ 2 { return 14 }
+  let big : Nat = (z + 10000000000) * 10000000000
+  if ps_pred(big) ≠ big - 1 { return 15 }
+  if ps_two(big) ≠ big - 2 + 20 { return 16 }
+  if ps_pred(z + 4611686018427387904) ≠ 4611686018427387903 { return 17 }
+  return 0
+}
+SC_EOF
+  for prog in divmod_repro:2 divmod_e2e:0 succ_e2e:0; do
+    pname="${prog%%:*}"
+    pexp="${prog##*:}"
+    for popt in O0 O1 O2; do
+      "$TMPDIR/fe_driver" --compile-x86-opt "$popt" "$TMPDIR/$pname.lemmy" "$TMPDIR/${pname}_$popt.o"
+      ld -static -o "$TMPDIR/${pname}_$popt" "$TMPDIR/${pname}_$popt.o"
+      set +e
+      "$TMPDIR/${pname}_$popt"
+      PRC=$?
+      set -e
+      if [ "$PRC" -ne "$pexp" ]; then
+        echo "FAIL: $pname x86_64 -$popt exited $PRC (expected $pexp)" >&2
+        exit 1
+      fi
+    done
+    if [ -n "$LEMMY0_BIN" ]; then
+      "$TMPDIR/fe_driver" --emit-core "$TMPDIR/$pname.lemmy" "$TMPDIR/$pname.core"
+      set +e
+      "$LEMMY0_BIN" --host "$TMPDIR/$pname.core"
+      PRC=$?
+      set -e
+      if [ "$PRC" -ne "$pexp" ]; then
+        echo "FAIL: $pname lemmy0 --host exited $PRC (expected $pexp)" >&2
+        exit 1
+      fi
+    fi
+    echo "PASS: $pname exits $pexp at -O0/-O1/-O2 (and lemmy0 --host when built)"
+  done
 else
   "$TMPDIR/fe_driver"
 fi

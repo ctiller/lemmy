@@ -2702,7 +2702,8 @@ def low_hl_pat_bound_names(pat : AstPat, acc : Set[String], fuel : Nat) → Set[
   let f1 = fuel - 1
   match pat {
     AstPat.Ctor(path, args, has_p, _) ⇒ {
-      if (¬has_p) ∧ args.length == 0 ∧ path ≠ "none" ∧ path ≠ "true" ∧ path ≠ "false" {
+      if (¬has_p) ∧ args.length == 0 ∧ path ≠ "none" ∧ path ≠ "true" ∧ path ≠ "false" ∧
+         path ≠ "zero" ∧ path ≠ "Nat.zero" {
         return Set.insert(acc, path)
       }
       var cur = acc
@@ -3652,8 +3653,12 @@ def low_hl_binop_rt(op : String) → String {
   if op == "+" then "@rt.add"
   else if op == "-" then "@rt.sub"
   else if op == "*" then "@rt.mul"
-  else if op == "/" ∨ op == "/u" ∨ op == "/s" then "@rt.div"
-  else if op == "mod" ∨ op == "rem" ∨ op == "urem" ∨ op == "srem" then "@rt.mod"
+  ; `/` and `mod` are Euclidean (`0 ≤ a mod b < |b|`), matching the prover's
+  ; `Int.ediv`/`Int.emod` (§5.2(3)); `rem`, `srem`, `urem`, `/s`, `/u` truncate.
+  else if op == "/" then "@rt.div"
+  else if op == "mod" then "@rt.mod"
+  else if op == "/u" ∨ op == "/s" then "@rt.quot"
+  else if op == "rem" ∨ op == "urem" ∨ op == "srem" then "@rt.rem"
   else if op == "==" ∨ op == "↔" then "@rt.eq"
   else if op == "≠" ∨ op == "!=" then "@rt.ne"
   else if op == "<" ∨ op == "<u" ∨ op == "<s" then "@rt.lt"
@@ -3674,6 +3679,21 @@ def low_hl_binop_rt(op : String) → String {
   else if op == ">>u" then "@rt.lshr"
   else if op == ".." then "@rt.list_range2"
   else "@rt.add"
+}
+
+; Built-in `Nat` constructor patterns, reduced by the prover as `0` and `k + 1`
+; (`prover.lemmy` `prv_match_pat`): 1 = `zero`/`Nat.zero`, 2 = `succ(k)`/`Nat.succ(k)`,
+; 0 = anything else (including a user enum variant of the same name).
+def low_hl_pat_nat_ctor(tabs : LowHlTables, pat : AstPat) → Nat {
+  match pat {
+    AstPat.Ctor(path, args, has_p, _) ⇒ {
+      if Map.contains(tabs.enum_variants, path) ∨ (path ∈ tabs.zero_arg_ctor) { return 0 }
+      if (path == "succ" ∨ path == "Nat.succ") ∧ has_p ∧ args.length == 1 { return 2 }
+      if (path == "zero" ∨ path == "Nat.zero") ∧ args.length == 0 { return 1 }
+      0
+    }
+    _ ⇒ 0
+  }
 }
 
 def low_hl_pat_is_wild(pat : AstPat) → Bool {
@@ -3783,6 +3803,27 @@ def low_hl_match_pat_tagged(
       }
       if path == "false" ∨ path == "Bool.false" {
         low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.BoolLit(false, ast_pat_span(pat)), fail_lbl, f1)
+        return ()
+      }
+      let nat_k = low_hl_pat_nat_ctor(m.tabs, pat)
+      if nat_k == 1 {
+        low_hl_match_pat_tagged(mut m, mut ctx, val_op, none, AstPat.IntLit(false, "0", ast_pat_span(pat)), fail_lbl, f1)
+        return ()
+      }
+      if nat_k == 2 {
+        ; `succ(k)` matches `n ≥ 1` and binds `k = n - 1` (small-int and bigint via `@rt.ge`/`@rt.sub`)
+        let one = Operand.Lit(CoreType.I64, Val.Bits(64, 3))
+        let gev = low_hl_tmp(mut ctx, "nsge")
+        let ok = low_hl_tmp(mut ctx, "nsok")
+        let nxt = low_hl_lbl(mut ctx, "pm_succ")
+        low_hl_emit(mut ctx, Instr.Call([gev], "@rt.ge", [val_op, one]))
+        low_hl_emit(mut ctx, Instr.ICmp(ok, CmpPred.Eq, CoreType.I64, Operand.Local(gev), Operand.Lit(CoreType.I64, Val.Bits(64, 4))))
+        low_hl_seal(mut ctx, Term.Br(Operand.Local(ok), nxt, [], fail_lbl, []), nxt)
+        if ¬low_hl_pat_is_wild(args[0]) {
+          let kv = low_hl_tmp(mut ctx, "nsk")
+          low_hl_emit(mut ctx, Instr.Call([kv], "@rt.sub", [val_op, one]))
+          low_hl_match_pat_tagged(mut m, mut ctx, Operand.Local(kv), none, args[0], fail_lbl, f1)
+        }
         return ()
       }
       if (¬has_p) ∧ args.length == 0 ∧ ¬(path ∈ m.tabs.zero_arg_ctor) {
@@ -3925,7 +3966,8 @@ def low_hl_pat_is_catchall(tabs : LowHlTables, pat : AstPat) → Bool {
     AstPat.SsaName(_, _) ⇒ true
     AstPat.Ctor(path, args, has_p, _) ⇒
       (¬has_p) ∧ args.length == 0 ∧ path ≠ "true" ∧ path ≠ "Bool.true" ∧
-      path ≠ "false" ∧ path ≠ "Bool.false" ∧ (¬(path ∈ tabs.zero_arg_ctor))
+      path ≠ "false" ∧ path ≠ "Bool.false" ∧ (¬(path ∈ tabs.zero_arg_ctor)) ∧
+      low_hl_pat_nat_ctor(tabs, pat) == 0
     _ ⇒ false
   }
 }
@@ -3934,7 +3976,8 @@ def low_hl_pat_is_enum_ctor(tabs : LowHlTables, pat : AstPat) → Bool {
   match pat {
     AstPat.Ctor(path, args, has_p, _) ⇒
       path ≠ "true" ∧ path ≠ "Bool.true" ∧ path ≠ "false" ∧ path ≠ "Bool.false" ∧
-      (has_p ∨ args.length > 0 ∨ (path ∈ tabs.zero_arg_ctor))
+      (has_p ∨ args.length > 0 ∨ (path ∈ tabs.zero_arg_ctor)) ∧
+      low_hl_pat_nat_ctor(tabs, pat) == 0
     _ ⇒ false
   }
 }
@@ -7316,6 +7359,12 @@ def low_hl_prescan_pat(mut m : LowHlMod, pat : AstPat, mut vars : Set[String], f
       if path == "true" ∨ path == "Bool.true" ∨ path == "false" ∨ path == "Bool.false" {
         return ()
       }
+      let nat_k = low_hl_pat_nat_ctor(m.tabs, pat)
+      if nat_k == 1 { return () }
+      if nat_k == 2 {
+        low_hl_prescan_pat(mut m, args[0], mut vars, f1)
+        return ()
+      }
       if (¬has_p) ∧ args.length == 0 ∧ ¬(path ∈ m.tabs.zero_arg_ctor) {
         if path ≠ "_" { vars = Set.insert(vars, path) }
         return ()
@@ -8469,7 +8518,7 @@ def low_chunk_known_rt_externs() → List[ExternDecl] {
     "@rt.map_contains", "@rt.map_lookup", "@rt.map_remove",
     "@rt.mem_copy_from_bytes", "@rt.mem_copy_to_bytes", "@rt.mem_store_u64",
     "@rt.mem_store_u8", "@rt.mod", "@rt.mul", "@rt.munmap_mem", "@rt.ne",
-    "@rt.proc_execve", "@rt.proc_kill", "@rt.rec_get", "@rt.rec_new",
+    "@rt.proc_execve", "@rt.proc_kill", "@rt.quot", "@rt.rec_get", "@rt.rec_new", "@rt.rem",
     "@rt.set_cmp", "@rt.set_contains", "@rt.set_insert", "@rt.set_intersect",
     "@rt.set_remove", "@rt.set_subset", "@rt.set_union", "@rt.shl",
     "@rt.str_cmp", "@rt.str_idx", "@rt.sub", "@rt.sys_dup2", "@rt.tuple_proj"

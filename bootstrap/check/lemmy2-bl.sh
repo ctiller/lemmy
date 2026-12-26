@@ -195,8 +195,10 @@ def main() → Int {
   let prod = b2200 * b2200
   if prod / b2200 ≠ b2200 { return 2 }
   if (b2200 + 7) mod b2200 ≠ 7 { return 3 }
-  if (-17) / 5 ≠ -3 { return 4 }
-  if (-17) mod 5 ≠ -2 { return 5 }
+  if (-17) / 5 ≠ -4 { return 4 }
+  if (-17) mod 5 ≠ 3 { return 5 }
+  if (-17) rem 5 ≠ -2 { return 15 }
+  if 17 / (-5) ≠ -3 ∨ 17 mod (-5) ≠ 2 ∨ (-17) / (-5) ≠ 4 ∨ (-17) mod (-5) ≠ 3 { return 16 }
   if Int.natAbs(-42) ≠ 42 { return 6 }
   if Int.ofNat(42) ≠ 42 { return 7 }
   if Int.toString(-123456) ≠ "-123456" { return 8 }
@@ -886,7 +888,7 @@ def main() → Int {
   let q = bigA / bigB
   let r = bigA mod bigB
   if q * bigB + r ≠ bigA { return 9 }
-  if (0 - bigA) / bigB ≠ (0 - q) ∨ (0 - bigA) mod bigB ≠ (0 - r) { return 10 }
+  if r == 0 ∨ (0 - bigA) / bigB ≠ (0 - q) - 1 ∨ (0 - bigA) mod bigB ≠ bigB - r ∨ (0 - bigA) rem bigB ≠ (0 - r) { return 10 }
   let bor = Int.bor(Int.shl(1, 200), Int.shl(1, 100))
   if Int.shr(bor, 100) ≠ Int.shl(1, 100) + 1 { return 11 }
 
