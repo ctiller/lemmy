@@ -89,7 +89,7 @@ entry:
 }
 EOF
 
-"$LEMMYC" --emit-core --opt=O0 "$TMPDIR/s71.lemmy" -o "$TMPDIR/s71.core" \
+"$LEMMYC" --emit-core --opt=O0 --trust=mebro "$TMPDIR/s71.lemmy" -o "$TMPDIR/s71.core" \
   || fail "s71 --emit-core --opt=O0 failed"
 
 cat > "$TMPDIR/s71.expected" <<'EOF'

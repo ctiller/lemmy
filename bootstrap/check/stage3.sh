@@ -66,7 +66,7 @@ if [ "$RC_42" -ne 42 ]; then
 fi
 
 echo "[3/8] Stage-3 lemmyc1: --emit-core validated by lemmy0-tables..."
-"$LEMMYC1" --emit-core "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.core"
+"$LEMMYC1" --emit-core --trust=mebro "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.core"
 "$LEMMY0" "$TMPDIR/ret42.core"
 
 echo "[4/8] Stage-3 lemmyc1: AArch64 ELF64 target..."

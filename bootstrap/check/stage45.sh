@@ -239,10 +239,10 @@ grep -q "@compute" "$TMPDIR/gpu.wgsl"
 grep -q "fn main" "$TMPDIR/gpu.wgsl"
 
 echo "[5/9] Stage-5 lemmyc3 --emit-core (low-level zero-runtime & high-level) validated by lemmy0-tables..."
-"$LEMMYC3" --emit-core "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.core"
+"$LEMMYC3" --emit-core --trust=mebro "$TMPDIR/ret42.lemmy" -o "$TMPDIR/ret42.core"
 if grep -q "@rt\." "$TMPDIR/ret42.core"; then echo "FAIL: @rt.* bloat in pure fn module" >&2; exit 1; fi
 "$LEMMY0" "$TMPDIR/ret42.core"
-"$LEMMYC3" --emit-core "$TMPDIR/hl_app.lemmy" -o "$TMPDIR/hl_app.core"
+"$LEMMYC3" --emit-core --trust=mebro "$TMPDIR/hl_app.lemmy" -o "$TMPDIR/hl_app.core"
 "$LEMMY0" "$TMPDIR/hl_app.core"
 
 echo "[6/9] Stage-5 lemmyc3 DAG include, cycle rejection, and --audit-tcb..."

@@ -209,9 +209,10 @@ def cli_verify_one_blob(
   if blob.is_cic ∧ (blob.bytes.length < 6 ∨ blob.bytes[5] ≠ 1) {
     return some("generated CIC evidence missing LMEV v1 kind=1 header (obl " ++ ast_nat_to_string(blob.obl_id) ++ ")")
   }
-  let exp_h_opt : Option[List[Nat]] = match Map.lookup(obl_map, blob.obl_id) {
-    some(obl) ⇒ some(cic_elaborate_obligation(env, obl).stmt_hash)
-    none      ⇒ some(blob.stmt_hash)
+  var exp_h_opt : Option[List[Nat]] = none
+  match Map.lookup(obl_map, blob.obl_id) {
+    some(obl) ⇒ { exp_h_opt = some(cic_elaborate_obligation(env, obl).stmt_hash) }
+    none      ⇒ return some("generated evidence references unknown obligation id " ++ ast_nat_to_string(blob.obl_id))
   }
   match cli_h_verify_ev(host, blob.bytes, exp_h_opt) {
     Result.Err(msg) ⇒
@@ -355,6 +356,46 @@ def cli_check_unguarded_callind_warn(chk : CheckedProgram) → Option[String] {
     if is_w ∧ chk_term_head_name(obl.goal) == some("code") {
       return some(ast_diag_format(diag_err(obl.span, "E_WARN_UNSUPPORTED",
         "runtime check ⚠️ is not supported for call.ind target validity without a runtime fnptr guard")))
+    }
+  }
+  none
+}
+
+def cli_check_unimplemented_demands(chk : CheckedProgram, deny_unimpl : Bool) → Option[String] {
+  var impl_syms = Set.empty[String]
+  var dems : List[(String × Span)] = []
+  for d in chk.decls {
+    match d {
+      AstDecl.FnDecl(_, _, _, _, sym, _, _, _, _, _, _, _, _, _, _) ⇒ { impl_syms = Set.insert(impl_syms, sym) }
+      AstDecl.ShellDecl(_, sym, _, _, _, _, _, _, _, _, _) ⇒ { impl_syms = Set.insert(impl_syms, sym) }
+      AstDecl.DemandDecl(AstDemandKind.DemandFn(_, _, sym, _, _, _, _, _, _, _, _, _, _), sp) ⇒ {
+        dems = dems ++ [(sym, sp)]
+      }
+      AstDecl.PlaceDecl(_, _, _, _, _, _, _, _, _, pdems, sp) ⇒ {
+        for dk in pdems {
+          match dk {
+            AstDemandKind.DemandFn(_, _, sym, _, _, _, _, _, _, _, _, _, _) ⇒ {
+              dems = dems ++ [(sym, sp)]
+            }
+            _ ⇒ ()
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  if dems.length == 0 { return none }
+  var called_syms = Set.empty[String]
+  for fi in chk.fn_infos {
+    for c in fi.callees {
+      called_syms = Set.insert(called_syms, c)
+    }
+  }
+  for dm in dems {
+    let sym = dm.1
+    if ¬(sym ∈ impl_syms) ∧ (deny_unimpl ∨ (sym ∈ called_syms)) {
+      return some(ast_diag_format(diag_err(dm.2, "E_UNIMPLEMENTED_DEMAND",
+        "demand fn " ++ sym ++ " has no implementation")))
     }
   }
   none
@@ -5266,6 +5307,7 @@ def cli_merge_ext_mask(em : Nat, lm : Nat) → Nat {
   if ((lm / 32) mod 2) == 1 ∧ ((out / 32) mod 2) == 0 { out = out + 32 }
   if ((lm / 64) mod 2) == 1 ∧ ((out / 64) mod 2) == 0 { out = out + 64 }
   if ((lm / 128) mod 2) == 1 ∧ ((out / 128) mod 2) == 0 { out = out + 128 }
+  if ((lm / 256) mod 2) == 1 ∧ ((out / 256) mod 2) == 0 { out = out + 256 }
   out
 }
 
@@ -5811,6 +5853,35 @@ def cli_sig_has_slash(bs : List[Nat], start : Nat, bpos : Nat) → Bool {
   false
 }
 
+def cli_range_has_kw(bs : List[Nat], lo : Nat, hi : Nat, kw : List[Nat]) → Bool {
+  var p = lo
+  for _ in lo .. hi {
+    if p ≥ hi { return false }
+    let b = bs[p]
+    if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = if nl < hi then nl + 1 else hi
+    } else if b == 34 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = cli_skip_single_str_line(bs, p + 1, if nl < hi then nl else hi)
+    } else if cli_bytes_match_kw(bs, p, kw) {
+      let prev_ok = (p == lo) ∨ ¬cli_is_ident_byte(bs[p - 1])
+      if prev_ok { return true }
+      p = p + 1
+    } else {
+      p = p + 1
+    }
+  }
+  false
+}
+
+def cli_sig_tail_needs_full_hdr(bs : List[Nat], after_rp : Nat, bpos : Nat, is_shell : Bool) → Bool {
+  if is_shell ∧ cli_sig_has_slash(bs, after_rp, bpos) { return true }
+  let kw_requires : List[Nat] = [114, 101, 113, 117, 105, 114, 101, 115]
+  let kw_ensures  : List[Nat] = [101, 110, 115, 117, 114, 101, 115]
+  cli_range_has_kw(bs, after_rp, bpos, kw_requires) ∨ cli_range_has_kw(bs, after_rp, bpos, kw_ensures)
+}
+
 def cli_scan_ret_ty_tag(bs : List[Nat], after_rp : Nat, bpos : Nat) → Nat {
   var p = cli_skip_ws_cmts_in_sig(bs, after_rp, bpos)
   if p + 2 < bpos ∧ bs[p] == 226 ∧ bs[p + 1] == 134 ∧ bs[p + 2] == 146 {
@@ -5873,6 +5944,7 @@ def cli_parse_def_sig_fast(
       q = cli_skip_ws_cmts_in_sig(bs, q, bpos)
       if q ≥ bpos { return none }
       if bs[q] == 41 {
+        if cli_sig_tail_needs_full_hdr(bs, q + 1, bpos, is_shell) { return none }
         let nparams = if any_param then p_idx + 1 else 0
         let rtag = cli_scan_ret_ty_tag(bs, q + 1, bpos)
         let flg = (if is_shell then 1 else 0) + rtag * 2
@@ -5900,6 +5972,7 @@ def cli_parse_def_sig_fast(
       } else if b == 41 {
         pdepth = pdepth - 1
         if pdepth == 0 {
+          if cli_sig_tail_needs_full_hdr(bs, q + 1, bpos, is_shell) { return none }
           let nparams = if any_param then p_idx + 1 else 0
           let rtag = cli_scan_ret_ty_tag(bs, q + 1, bpos)
           let flg = (if is_shell then 1 else 0) + rtag * 2
@@ -6282,6 +6355,54 @@ def cli_demand_fn_has_static_params(bs : List[Nat], pos : Nat, dend : Nat) → B
   false
 }
 
+def cli_skip_blank_and_comment_lines(bs : List[Nat], start : Nat, hi : Nat) → Nat {
+  var p = start
+  for _ in start .. hi {
+    if p ≥ hi { return hi }
+    let h = lex_scan_hws(bs, p)
+    if h ≥ hi { return hi }
+    let b = bs[h]
+    if b == 10 {
+      p = h + 1
+    } else if b == 13 {
+      p = if h + 1 < hi ∧ bs[h + 1] == 10 then h + 2 else h + 1
+    } else if b == 59 {
+      let nl = lex_scan_not_nl(bs, h + 1)
+      p = if nl < hi then nl + 1 else hi
+    } else {
+      return h
+    }
+  }
+  p
+}
+
+def cli_extract_decl_at_sym(bs : List[Nat], lo : Nat, hi : Nat) → String {
+  let kw_inline : List[Nat] = [105, 110, 108, 105, 110, 101]
+  var p = lo
+  for _ in lo .. hi {
+    if p ≥ hi { return "" }
+    let b = bs[p]
+    if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = if nl < hi then nl + 1 else hi
+    } else if b == 34 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = cli_skip_single_str_line(bs, p + 1, if nl < hi then nl else hi)
+    } else if b == 64 {
+      if p + 1 < hi ∧ cli_bytes_match_kw(bs, p + 1, kw_inline) {
+        p = p + 7
+      } else {
+        let e = cli_scan_ident_end(bs, p + 1, hi)
+        if e > p + 1 { return String.fromBytes(bs.slice(p, e)) }
+        p = p + 1
+      }
+    } else {
+      p = p + 1
+    }
+  }
+  ""
+}
+
 def cli_scan_file_range_compact(
   bs            : List[Nat],
   lo            : Nat,
@@ -6446,21 +6567,63 @@ def cli_scan_file_range_compact(
             }
           } else if fk == 2 {
             let dend = cli_find_indented_decl_end(bs, pos, hi)
-            if cli_demand_fn_has_static_params(bs, pos, dend) {
-              hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, dend, false) ++ [10])]
+            let kw_refines : List[Nat] = [114, 101, 102, 105, 110, 101, 115]
+            let kw_total   : List[Nat] = [116, 111, 116, 97, 108]
+            if cli_range_has_kw(bs, pos, dend, kw_refines) ∨ cli_range_has_kw(bs, pos, dend, kw_total) {
+              return none
+            }
+            let nxt = cli_skip_blank_and_comment_lines(bs, dend, hi)
+            if nxt ≥ hi ∨ cli_classify_fn_or_demand_prefix(bs, nxt, hi) ≠ 1 {
+              return none
+            }
+            match cli_find_fn_body_brace(bs, nxt, hi) {
+              none       ⇒ return none
+              some(bpos) ⇒ {
+                let dsym = cli_extract_decl_at_sym(bs, pos, dend)
+                let fsym = cli_extract_decl_at_sym(bs, nxt, bpos)
+                if dsym == "" ∨ dsym ≠ fsym { return none }
+                match cli_find_matching_rbrace_eol(bs, bpos, hi) {
+                  none      ⇒ return none
+                  some(fne) ⇒ {
+                    ext_mask = cli_merge_ext_mask(ext_mask, 256)
+                    if cli_demand_fn_has_static_params(bs, pos, dend) {
+                      hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, pos, dend, false) ++ [10])]
+                    }
+                    hdr_s_chunks = hdr_s_chunks ++ [String.fromBytes(cli_compact_hdr_slice(bs, nxt, bpos, true) ++ fn_stub_tail)]
+                    in_def = true
+                    in_fn = true
+                    fn_body_end = fne
+                    def_start = pos
+                    let (npos, ntq, nem, lwt, stq) = cli_scan_one_line_compact(bs, nxt, hi, false, ext_mask, mut extra_syms, mut seen_esyms)
+                    pos = npos
+                    in_tq = ntq
+                    ext_mask = nem
+                    def_wt = lwt
+                    if stq { saw_tq = true }
+                  }
+                }
+              }
+            }
+          } else if fk == 3 {
+            let dend = cli_find_indented_decl_end(bs, pos, hi)
+            let kw_requires : List[Nat] = [114, 101, 113, 117, 105, 114, 101, 115]
+            let kw_ensures  : List[Nat] = [101, 110, 115, 117, 114, 101, 115]
+            if cli_range_has_kw(bs, pos, dend, kw_requires) ∨ cli_range_has_kw(bs, pos, dend, kw_ensures) ∨ cli_sig_has_slash(bs, pos, dend) {
+              return none
             }
             pos = dend
-          } else if fk == 3 {
-            pos = cli_find_indented_decl_end(bs, pos, hi)
           } else {
             return none
           }
         }
       }
     } else {
-      if (¬allow_include) ∧ (¬in_tq) ∧ (b0 == 32 ∨ b0 == 9) {
+      if (¬in_tq) ∧ (b0 == 32 ∨ b0 == 9) {
         let h = lex_scan_hws(bs, pos + 1)
-        if h < hi ∧ bs[h] == 105 ∧ cli_bytes_match_kw(bs, h, kw_include) {
+        if (¬allow_include) ∧ h < hi ∧ bs[h] == 105 ∧ cli_bytes_match_kw(bs, h, kw_include) {
+          return none
+        }
+        if (¬in_def) ∧ h < hi ∧ bs[h] ≠ 10 ∧ bs[h] ≠ 13 ∧ bs[h] ≠ 59 {
           return none
         }
       }
@@ -7001,7 +7164,7 @@ def cli_retry_chunk_with_file_helpers(
     Result.Ok(checked2) ⇒ {
       match cli_check_unguarded_callind_warn(checked2) {
         some(_) ⇒ none
-        none ⇒ match prv_verify_program_opts(checked2, opts.deny, true) {
+        none ⇒ match prv_verify_program_opts(checked2, { opts.deny with deny_sorry := true }, true) {
           Result.Err(_)   ⇒ none
           Result.Ok(rep2) ⇒ match cli_verify_checked_evidence(checked2, rep2, host) {
             Result.Ok(_)  ⇒ some(checked2)
@@ -7136,10 +7299,11 @@ def cli_run_one_chunk_worker(
   parse_tabs  : ParseTables,
   base_chk    : ChkCtx,
   shared      : LowChunkShared,
-  opts        : CliOpts,
-  bopts       : BuildOpts,
-  sbopts      : BuildOpts,
-  host        : CliHostOps
+  opts          : CliOpts,
+  bopts         : BuildOpts,
+  sbopts        : BuildOpts,
+  has_demand_fn : Bool,
+  host          : CliHostOps
 ) → Int {
   var file_src_map = Map.empty[Nat, String]
   var chunk_fidxs : List[Nat] = []
@@ -7164,7 +7328,8 @@ def cli_run_one_chunk_worker(
   let ch_src = cli_concat_str_chunks(ch_parts)
   match parse_file_with_tables(ch.1, ch_src, parse_tabs) {
     Result.Err(_) ⇒ 42
-    Result.Ok(caf) ⇒ {
+    Result.Ok(caf_raw) ⇒ {
+      let caf = cli_strip_is_core_files([caf_raw])[0]
       let checked_opt : Option[CheckedProgram] =
         match chk_check_chunk_with_base(base_chk, caf, []) {
           Result.Err(ds) ⇒ {
@@ -7195,7 +7360,7 @@ def cli_run_one_chunk_worker(
                 if checked0.obligations.length > 0 then {
                   match cli_retry_chunk_with_dec_helpers_ranges(file_ranges, file_src_map, chunk_fidxs, base_chk, caf, checked0, parse_tabs, opts, host) {
                     some(c2) ⇒ some(c2)
-                    none ⇒ match prv_verify_program_opts(checked0, opts.deny, true) {
+                    none ⇒ match prv_verify_program_opts(checked0, { opts.deny with deny_sorry := true }, true) {
                       Result.Ok(rep0) ⇒ match cli_verify_checked_evidence(checked0, rep0, host) {
                         Result.Ok(_)  ⇒ some(checked0)
                         Result.Err(_) ⇒ none
@@ -7204,7 +7369,7 @@ def cli_run_one_chunk_worker(
                     }
                   }
                 } else {
-                  match prv_verify_program_opts(checked0, opts.deny, true) {
+                  match prv_verify_program_opts(checked0, { opts.deny with deny_sorry := true }, true) {
                     Result.Ok(rep0) ⇒ match cli_verify_checked_evidence(checked0, rep0, host) {
                       Result.Ok(_)  ⇒ some(checked0)
                       Result.Err(_) ⇒ none
@@ -7220,6 +7385,13 @@ def cli_run_one_chunk_worker(
         none ⇒ 42
         some(checked) ⇒ {
           if cli_check_verified_codegen_gate(checked, bopts).length > 0 { return 42 }
+          if has_demand_fn {
+            for fi in checked.fn_infos {
+              if fi.has_trap ∨ fi.has_warn ∨ fi.has_warn_fuzz ∨ fi.has_fuzz ∨ fi.has_sorry {
+                return 42
+              }
+            }
+          }
           match low_chunk_to_core(shared, k, caf.decls) {
             none ⇒ 42
             some(raw_mod) ⇒ {
@@ -7436,6 +7608,7 @@ def cli_try_parallel_project_compile(
   if ((ext_mask / 32) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "mem") }
   if ((ext_mask / 64) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "cov") }
   if ((ext_mask / 128) mod 2) == 1 { ext_grps = Set.insert(ext_grps, "ipc") }
+  let has_demand_fn = ((ext_mask / 256) mod 2) == 1
 
   let target_chunks : Nat =
     if opts.jobs ≥ 2 then (if opts.jobs > 88 then 88 else opts.jobs)
@@ -7554,7 +7727,7 @@ def cli_try_parallel_project_compile(
           let pad16 = (widx + 1 < n_workers)
           let cpid = cli_h_fork(host, 0)
           if cpid == 0 {
-            let rc = cli_run_one_chunk_worker(k_ch, paths[widx], pad16, chunks[ci], all_paths, file_ranges, parse_tabs, base_chk, shared, opts, bopts, sbopts0, host)
+            let rc = cli_run_one_chunk_worker(k_ch, paths[widx], pad16, chunks[ci], all_paths, file_ranges, parse_tabs, base_chk, shared, opts, bopts, sbopts0, has_demand_fn, host)
             let _ = cli_h_exit(host, rc)
           } else if cpid < 0 {
             for wp in cpids { let _ = cli_h_waitpid(host, wp) }
@@ -7885,6 +8058,10 @@ def cli_run_pipeline_host(
     Result.Ok(o)    ⇒ o
   }
 
+  if opts.allow_unchecked_core ∧ opts.trust_mode ≠ "mebro" {
+    return cli_fail(2, "lemmyc: --allow-unchecked-core requires explicit --trust=mebro (rejected under --trust=verified)\n")
+  }
+
   ; Standalone `--verify-evidence <artifact>...` mode when inputs are raw evidence files
   if opts.verify_evidence ∧ opts.inputs.length > 0 ∧ opts.inputs.all(fun (p : String) ⇒ ¬cli_is_source_path(p)) {
     return cli_verify_standalone_evidence(opts.inputs, host.read_bytes, host.verify_ev_fn)
@@ -7898,6 +8075,7 @@ def cli_run_pipeline_host(
   let bopts_proj = cli_to_build_opts(opts)
   if host.can_fork ∧ opts.target_name == "x86_64" ∧ (¬opts.emit_core) ∧ (¬opts.check_demands) ∧
      (¬opts.verify_evidence) ∧ (¬opts.allow_unchecked_core) ∧ (¬opts.audit_tcb) ∧ (¬opts.coverage) ∧ (¬opts.fuzz_mode) ∧
+     opt_pass_allowed(bopts_proj.trust, "lower_core") ∧
      (bopts_proj.trust == TrustMode.Verified ∨ bopts_proj.trust == TrustMode.Mebro) ∧ bopts_proj.facts == FactsMode.Proved ∧
      opts.shard_count ≤ 1 ∧ opts.jobs ≠ 1 ∧ opts.inputs.length == 1 {
     match opts.output_path {
@@ -7915,7 +8093,7 @@ def cli_run_pipeline_host(
     Result.Err(ds) ⇒ return cli_fail(1, cli_format_diags(ds))
     Result.Ok(fs)  ⇒ fs
   }
-  let allow_core = opts.allow_unchecked_core
+  let allow_core = opts.allow_unchecked_core ∧ opts.trust_mode == "mebro"
   if ¬allow_core {
     for lf in loaded_files {
       if cli_is_raw_core_path(lf.path) {
@@ -7975,10 +8153,11 @@ def cli_run_pipeline_host(
 
   ; Step 3: Hygienic `form` expansion (standard + arbitrary user forms, 2^24 step cap)
   let eff_parsed = if allow_core then parsed_files else cli_strip_is_core_files(parsed_files)
-  let expanded_files = match frm_expand_files(eff_parsed) {
+  let expanded_raw = match frm_expand_files(eff_parsed) {
     Result.Err(ds)     ⇒ return cli_fail(6, cli_format_diags(ds))
     Result.Ok((efs, _)) ⇒ efs
   }
+  let expanded_files = if allow_core then expanded_raw else cli_strip_is_core_files(expanded_raw)
 
   ; Step 4: Multi-stratum type, generics, capability, TCB, provenance, place, shell & demand checker
   let bopts = cli_to_build_opts(opts)
@@ -8006,9 +8185,17 @@ def cli_run_pipeline_host(
     }
   }
   let must_verify_ev = opts.verify_evidence ∨ is_emitting
-  let prv_rep = match prv_verify_program_opts(checked, opts.deny, must_verify_ev) {
+  let eff_deny = if is_emitting ∧ bopts.trust ≠ TrustMode.Mebro then { opts.deny with deny_sorry := true } else opts.deny
+  let prv_rep = match prv_verify_program_opts(checked, eff_deny, must_verify_ev) {
     Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
     Result.Ok(rep) ⇒ rep
+  }
+  if is_emitting {
+    for r in prv_rep.obl_results {
+      if r.tier == PrvTier.Sorry ∧ (bopts.trust ≠ TrustMode.Mebro ∨ opts.deny.deny_sorry ∨ r.proof_method ≠ "known_contract_finding_sorry") {
+        return cli_fail(8, r.owner_sym ++ ":1:1: error[E_DENY_SORRY]: sorry is rejected when emitting code in " ++ r.owner_sym ++ "\n")
+      }
+    }
   }
 
   ; Step 6: Verify every generated CIC / Fuzz evidence artifact via `lemmyk` with expected stmt_hash,
@@ -8022,6 +8209,11 @@ def cli_run_pipeline_host(
         }
       }
     }
+  }
+
+  match cli_check_unimplemented_demands(checked, opts.deny.deny_unimplemented) {
+    some(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
+    none      ⇒ { }
   }
 
   if opts.check_demands {
@@ -8040,6 +8232,15 @@ def cli_run_pipeline_host(
   ; Audit-only mode if `--audit-tcb` without `-o` and without `--emit-core`
   if opts.audit_tcb ∧ (¬opts.emit_core) ∧ (match opts.output_path { none ⇒ true, some(_) ⇒ false }) {
     return cli_ok(stdout_acc, none)
+  }
+
+  ; Enforce `lower_core` trust gate whenever lowering non-raw-core inputs (including `--emit-core`)
+  var all_raw_core = loaded_files.length > 0
+  for lf in loaded_files {
+    if ¬cli_is_raw_core_path(lf.path) { all_raw_core = false }
+  }
+  if (¬all_raw_core) ∧ (¬opt_pass_allowed(bopts.trust, "lower_core")) {
+    return cli_fail(10, "lemmyc: codegen error: trust=verified refused pass: lower_core\n")
   }
 
   ; Step 8+9: Fast sharded parallel lowering + opt + codegen when forkable native ELF!
