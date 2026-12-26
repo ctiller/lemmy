@@ -764,6 +764,38 @@ theorem bad(o : Option[Nat], x : Nat, y : Nat, h : y == x) : (match o { none ⇒
 }
 EOF
 
+# Sibling `needs 🎲` anonymous `demand` must NOT taint unrelated `needs proved` `demand` CIC emission/verification
+cat > "$TMPDIR/n32_dp_no_fuzz_taint.lemmy" <<'EOF'
+demand (x == x) ∀ (x : Nat) needs 🎲(samples := 4, seed := 1)
+demand (x + 0 == x) ∀ (x : Nat) needs proved
+EOF
+set +e
+_n32_out="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/n32_dp_no_fuzz_taint.lemmy" 2>&1)"
+_n32_rc=$?
+set -e
+if [ "$_n32_rc" -ne 0 ] || ! printf '%s\n' "$_n32_out" | grep -q "evidence verified: 2 artifacts ok" || ! printf '%s\n' "$_n32_out" | grep -q "total=2 proved=1 fuzzed=1 checked=0 sorry=0 artifacts=2"; then
+  fail_msg "n32_dp_no_fuzz_taint expected 2/2 artifacts (rc=$_n32_rc): $_n32_out"
+else
+  pass_msg
+fi
+
+# Conversely, a `demand` backed by a `sorry`-tainted theorem stays ungrounded (no fake CIC blob), while an unrelated proved `demand` still emits CIC
+cat > "$TMPDIR/n33_dp_sorry_dep.lemmy" <<'EOF'
+theorem t_s() : 0 == 1 by sorry("assumed")
+theorem t_d() : 0 == 1 by { apply_spec t_s }
+demand (0 == 1) needs proved
+demand (0 == 0) needs proved
+EOF
+set +e
+_n33_out="$("$LEMMYC" --check-demands --verify-evidence "$TMPDIR/n33_dp_sorry_dep.lemmy" 2>&1)"
+_n33_rc=$?
+set -e
+if [ "$_n33_rc" -ne 0 ] || ! printf '%s\n' "$_n33_out" | grep -q "evidence verified: 1 artifacts ok" || ! printf '%s\n' "$_n33_out" | grep -q "total=4 proved=3 fuzzed=0 checked=0 sorry=1 artifacts=1"; then
+  fail_msg "n33_dp_sorry_dep expected 1 artifact (rc=$_n33_rc): $_n33_out"
+else
+  pass_msg
+fi
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
