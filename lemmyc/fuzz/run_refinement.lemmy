@@ -291,7 +291,7 @@ def rr_run_opt_pass(
       }
       if out_p ≠ m.prog { changed = changed + 1 }
       if inject_bug ∧ k == 0 {
-        out_p = ref_mutate_prog_exit(out_p)
+        out_p = ref_mutate_opt_output(pass_name, out_p)
         if pass_name == "opt_O0" { o0_ast_bad = o0_ast_bad + 1 }
       }
       src_progs = src_progs ++ [m.prog]
@@ -357,7 +357,7 @@ def rr_run_opt_pass(
   Result.Ok("PASS " ++ pass_name ++ " samples=" ++ ir_nat_to_string(samples) ++ " draws=" ++ ir_nat_to_string(samples) ++ " changed=" ++ ir_nat_to_string(changed))
 }
 
-; Run a CPU backend pass (emit_x86_64 at O0/O1/O2, or emit_aarch64)
+; Run a CPU backend pass (emit_x86_64 at O0/O0_proved/O1/O2, or emit_aarch64)
 def rr_run_cpu_backend(
   phase          : String,
   ev_dir         : String,
@@ -365,6 +365,7 @@ def rr_run_cpu_backend(
   pass_name      : String,
   tgt            : Target,
   lvl            : OptLevel,
+  proved_o0_only : Bool,
   base_seed      : Nat,
   samples        : Nat,
   inject_bug     : Bool,
@@ -375,18 +376,26 @@ def rr_run_cpu_backend(
   if phase == "emit" {
     var src_progs : List[CoreProgram] = []
     var mdl_lines : List[String] = []
+    var proved_cnt : Nat = 0
     let opts = { default_build_opts(tgt) with opt := lvl, trust := TrustMode.Mebro, standalone_exec := true }
     let tape = mdl_default_tape()
 
     for k in 0..samples {
       let draw = ev_splitmix64(base_seed, k)
-      let kind = draw mod 12
-      let m = ref_gen_core_prog(draw, kind)
-      let m_cmp = if inject_bug ∧ k == 0 then { m with prog := ref_mutate_prog_exit(m.prog) } else m
-      let bs = match compile_module(m_cmp, opts) {
+      let kind = if proved_o0_only then draw mod 6 else draw mod 12
+      let m = if proved_o0_only then ref_gen_o0_prog(draw, kind) else ref_gen_core_prog(draw, kind)
+      if proved_o0_only {
+        match x86_o0_check_proved_subset(m) {
+          Result.Err(why) ⇒ return Result.Err(pass_name ++ " generated module NOT in proved -O0 subset at k=" ++ ir_nat_to_string(k) ++ " kind=" ++ ir_nat_to_string(kind) ++ ": " ++ why)
+          Result.Ok(_)    ⇒ { proved_cnt = proved_cnt + 1 }
+        }
+      }
+      let bs0 = match compile_module(m, opts) {
         CompileResult.Err(e)    ⇒ return Result.Err(pass_name ++ " compile err at k=" ++ ir_nat_to_string(k) ++ " seed=" ++ ir_nat_to_string(draw) ++ ": " ++ e)
         CompileResult.Ok(b, _)  ⇒ b
       }
+      let is_a64 = match tgt { Target.Aarch64 ⇒ true, _ ⇒ false }
+      let bs = if inject_bug ∧ k == 0 then ref_mutate_elf_entry(bs0, is_a64) else bs0
       let tr = mdl_run_target(tgt, bs, [], tape, 50000)
       src_progs = src_progs ++ [m.prog]
       mdl_lines = mdl_lines ++ [ir_nat_to_string(draw) ++ " " ++ ir_nat_to_string(kind), ref_mdl_trace_to_canon(tr)]
@@ -395,7 +404,7 @@ def rr_run_cpu_backend(
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok(_)  ⇒ {}
     }
-    if ¬Fs.writeFileText(meta_p, rr_join_lines(mdl_lines)) {
+    if ¬Fs.writeFileText(meta_p, rr_join_lines([ir_nat_to_string(proved_cnt)] ++ mdl_lines)) {
       return Result.Err("failed to write " ++ meta_p)
     }
     return Result.Ok("EMIT " ++ pass_name ++ " samples=" ++ ir_nat_to_string(samples))
@@ -406,8 +415,12 @@ def rr_run_cpu_backend(
     some(t) ⇒ t
   }
   let mlines = ref_split_lines(mtxt)
-  if mlines.length < samples * 2 {
+  if mlines.length < 1 + samples * 2 {
     return Result.Err("truncated meta " ++ meta_p)
+  }
+  let proved_cnt = rr_parse_nat(mlines[0])
+  if proved_o0_only ∧ proved_cnt ≠ samples {
+    return Result.Err("REFUTED " ++ pass_name ++ " proved_subset=" ++ ir_nat_to_string(proved_cnt) ++ " != samples=" ++ ir_nat_to_string(samples))
   }
   let src_tr = match rr_eval_lemmyi_read(tmp_dir, pass_name ++ "_src", samples) {
     Result.Err(e) ⇒ return Result.Err(e)
@@ -416,8 +429,8 @@ def rr_run_cpu_backend(
 
   for k in 0..samples {
     let s = src_tr[k]
-    let meta_s = mlines[k * 2]
-    let t = mlines[k * 2 + 1]
+    let meta_s = mlines[1 + k * 2]
+    let t = mlines[2 + k * 2]
     if ¬ref_canon_is_ok_exited(s) {
       return Result.Err(pass_name ++ " non-exiting src at k=" ++ ir_nat_to_string(k) ++ " meta=[" ++ meta_s ++ "] got=" ++ s)
     }
@@ -429,13 +442,15 @@ def rr_run_cpu_backend(
     }
   }
 
+  let gen_name = if proved_o0_only then "ref_gen_o0_prog.v1" else "ref_gen_core_prog.v1"
   if emit_ev ∧ ¬inject_bug {
-    match rr_write_evidence(ev_dir, pass_name, "mdl_run(emit(P)) == lemmyi(P)", "ref_gen_core_prog.v1", base_seed, samples, samples) {
+    match rr_write_evidence(ev_dir, pass_name, "mdl_run(emit(P)) == lemmyi(P)", gen_name, base_seed, samples, samples) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok(_)  ⇒ {}
     }
   }
-  Result.Ok("PASS " ++ pass_name ++ " samples=" ++ ir_nat_to_string(samples) ++ " draws=" ++ ir_nat_to_string(samples))
+  let extra = if proved_o0_only then " proved_subset=" ++ ir_nat_to_string(proved_cnt) else ""
+  Result.Ok("PASS " ++ pass_name ++ " samples=" ++ ir_nat_to_string(samples) ++ " draws=" ++ ir_nat_to_string(samples) ++ extra)
 }
 
 ; Run emit_x86_64_shard: single-shard vs 2..4-shard + elf64_merge_objs + lemmyi
@@ -465,18 +480,18 @@ def rr_run_x86_shard(
         CompileResult.Err(e)   ⇒ return Result.Err("emit_x86_64_shard single err k=" ++ ir_nat_to_string(k) ++ ": " ++ e)
         CompileResult.Ok(b, _) ⇒ b
       }
-      let m_sh = if inject_bug ∧ k == 0 then { m with prog := ref_mutate_prog_exit(m.prog) } else m
       var objs : List[List[Nat]] = []
       for si in 0..nshards {
-        match compile_module(m_sh, ir_with_shard(opts, si, nshards)) {
+        match compile_module(m, ir_with_shard(opts, si, nshards)) {
           CompileResult.Err(e)   ⇒ return Result.Err("emit_x86_64_shard shard err k=" ++ ir_nat_to_string(k) ++ " si=" ++ ir_nat_to_string(si) ++ ": " ++ e)
           CompileResult.Ok(b, _) ⇒ { objs = objs ++ [b] }
         }
       }
-      let merged = match elf64_merge_objs(objs) {
+      let merged0 = match elf64_merge_objs(objs) {
         Result.Err(e) ⇒ return Result.Err("emit_x86_64_shard merge err k=" ++ ir_nat_to_string(k) ++ ": " ++ e)
         Result.Ok(b)  ⇒ b
       }
+      let merged = if inject_bug ∧ k == 0 then ref_mutate_elf_entry(merged0, false) else merged0
       src_progs = src_progs ++ [m.prog]
       mlines = mlines ++ [
         ir_nat_to_string(draw) ++ " " ++ ir_nat_to_string(kind),
@@ -549,11 +564,12 @@ def rr_run_gpu_backend(
     for k in 0..samples {
       let draw = ev_splitmix64(base_seed, k)
       let (gmod, cprog, inputs) = ref_gen_gpu_prog(draw)
-      let g_cmp = if inject_bug ∧ k == 0 then ref_mutate_gpu_mod(gmod) else gmod
-      let bs = match compile_module(g_cmp, opts) {
+      let bs0 = match compile_module(gmod, opts) {
         CompileResult.Err(e)   ⇒ return Result.Err(pass_name ++ " compile err k=" ++ ir_nat_to_string(k) ++ " seed=" ++ ir_nat_to_string(draw) ++ ": " ++ e)
         CompileResult.Ok(b, _) ⇒ b
       }
+      let is_spv = match tgt { Target.SpirV ⇒ true, _ ⇒ false }
+      let bs = if inject_bug ∧ k == 0 then (if is_spv then ref_mutate_spirv(bs0) else ref_mutate_wgsl(bs0)) else bs0
       let tr = mdl_run_target(tgt, bs, inputs, tape, 20000)
       cpu_progs = cpu_progs ++ [cprog]
       mlines = mlines ++ [ir_nat_to_string(draw), ref_mdl_gpu_to_canon(tr)]
@@ -626,7 +642,7 @@ def rr_run_lower_core(
       }
       let stripped = ref_strip_hl_init_for_small_int(raw_p)
       let shaken = ref_tree_shake_prog(stripped)
-      let final_p = if inject_bug ∧ k == 0 then ref_mutate_prog_exit(shaken) else shaken
+      let final_p = if inject_bug ∧ k == 0 then ref_mutate_opt_output("lower_core", shaken) else shaken
       progs = progs ++ [final_p]
       mlines = mlines ++ [ir_nat_to_string(draw) ++ " " ++ ir_nat_to_string(exp_rc mod 256)]
     }
@@ -673,26 +689,43 @@ def rr_run_lower_core(
   Result.Ok("PASS lower_core samples=" ++ ir_nat_to_string(samples) ++ " draws=" ++ ir_nat_to_string(samples))
 }
 
-; Emit/check 24 diverse standalone x86_64 .o files (covering all 12 generator kinds x 2 seeds)
-; plus a manifest with lemmyi + mdl_x86_64_run traces for real-CPU MdlRecording validation.
+; Emit/check 64 diverse standalone x86_64 .o files:
+;   0..23  : O1 across all 12 generator kinds x 2 seeds
+;   24..43 : O0 proved-subset (backend_x86_64_o0.lemmy, extern-free, 20 cases)
+;   44..50 : O0 targeted full-ISA (boundaries, flags/ovf, all 10 icmps, shifts,
+;            div/rem, deep frame 8192B, alloca/load/store across i1..i64/ptr)
+;   51..63 : O0 full-ISA across all 12 generator kinds (64-bit stdout)
+def rr_rec_spec(i : Nat) → (Nat × Nat) {
+  let seed = ev_splitmix64(0x52454330, i)
+  if i < 24 then (i mod 12, seed)
+  else if i < 44 then (100 + ((i - 24) mod 6), seed)
+  else if i < 51 then (200 + (i - 44), seed)
+  else (207 + ((i - 51) mod 12), seed)
+}
+
 def rr_emit_recordings(
   phase          : String,
   out_dir        : String,
   tmp_dir        : String,
   mut batch_jobs : List[String]
 ) → Result[String, String] {
-  let n_recs : Nat = 24
+  let n_recs : Nat = 64
   let meta_p = tmp_dir ++ "/meta_recs.txt"
   if phase == "emit" {
     var progs : List[CoreProgram] = []
     var mlines : List[String] = []
-    let opts = { default_build_opts(Target.X86_64) with opt := OptLevel.O1, trust := TrustMode.Mebro, standalone_exec := true }
     let tape = mdl_default_tape()
 
     for i in 0..n_recs {
-      let kind = i mod 12
-      let seed = ev_splitmix64(0x52454330, i)
-      let m = ref_gen_core_prog(seed, kind)
+      let (kind, seed) = rr_rec_spec(i)
+      let (m, lvl, want_proved_o0) = ref_gen_recording_prog(kind, seed)
+      if want_proved_o0 {
+        match x86_o0_check_proved_subset(m) {
+          Result.Err(why) ⇒ return Result.Err("rec i=" ++ ir_nat_to_string(i) ++ " NOT in proved -O0 subset: " ++ why)
+          Result.Ok(_)    ⇒ {}
+        }
+      }
+      let opts = { default_build_opts(Target.X86_64) with opt := lvl, trust := TrustMode.Mebro, standalone_exec := true }
       let bs = match compile_module(m, opts) {
         CompileResult.Err(e)   ⇒ return Result.Err("rec compile err i=" ++ ir_nat_to_string(i) ++ ": " ++ e)
         CompileResult.Ok(b, _) ⇒ b
@@ -701,11 +734,11 @@ def rr_emit_recordings(
       if ¬Fs.writeFile(obj_p, bs) {
         return Result.Err("failed to write " ++ obj_p)
       }
-      let tr = mdl_x86_64_run(bs, [], tape, 50000)
+      let tr = mdl_x86_64_run(bs, [], tape, 100000)
       progs = progs ++ [m.prog]
       mlines = mlines ++ [ir_nat_to_string(kind) ++ " " ++ ir_nat_to_string(seed), ref_mdl_trace_to_canon(tr)]
     }
-    match rr_eval_lemmyi_emit(tmp_dir, "recs_src", progs, 20000, 64, mut batch_jobs) {
+    match rr_eval_lemmyi_emit(tmp_dir, "recs_src", progs, 50000, 64, mut batch_jobs) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok(_)  ⇒ {}
     }
@@ -747,8 +780,8 @@ def rr_verify_recordings(rec_file : String) → Result[String, String] {
   }
   let lines = ref_split_lines(txt)
   let tape = mdl_default_tape()
-  let opts = { default_build_opts(Target.X86_64) with opt := OptLevel.O1, trust := TrustMode.Mebro, standalone_exec := true }
   var checked : Nat = 0
+  var proved_o0_cnt : Nat = 0
   for ln in lines {
     let lbs = String.toBytes(ln)
     if lbs.length > 0 ∧ lbs[0] ≠ 35 {
@@ -763,13 +796,19 @@ def rr_verify_recordings(rec_file : String) → Result[String, String] {
       let seed = rr_parse_nat(cols[4])
       let ec = rr_parse_nat(cols[5]) mod 256
       let out_bs = if cols[6] == "-" then [] else rr_hex_to_bytes(cols[6])
-      let m = ref_gen_core_prog(seed, kind)
+      let (m, lvl, want_proved_o0) = ref_gen_recording_prog(kind, seed)
+      if want_proved_o0 {
+        if ¬x86_o0_in_proved_subset(m) {
+          return Result.Err("recording idx=" ++ cols[0] ++ " expected proved -O0 subset")
+        }
+        proved_o0_cnt = proved_o0_cnt + 1
+      }
+      let opts = { default_build_opts(Target.X86_64) with opt := lvl, trust := TrustMode.Mebro, standalone_exec := true }
       let obj = match compile_module(m, opts) {
         CompileResult.Err(e)   ⇒ return Result.Err("rec compile err " ++ cols[0] ++ ": " ++ e)
         CompileResult.Ok(b, _) ⇒ b
       }
-      ; Reconstruct expected MdlTrace events (merged stdout bytes checked against mdl_x86_64_run)
-      let tr = mdl_x86_64_run(obj, [], tape, 50000)
+      let tr = mdl_x86_64_run(obj, [], tape, 100000)
       var got_stdout : List[Nat] = []
       for ev in tr.events {
         match ev {
@@ -788,16 +827,64 @@ def rr_verify_recordings(rec_file : String) → Result[String, String] {
         observed := tr,
         model_hash := mhash
       }
-      if ¬got_ec_ok ∨ got_stdout ≠ out_bs ∨ ¬mdl_validate_recording(rec, [tape], 50000) {
+      if ¬got_ec_ok ∨ got_stdout ≠ out_bs ∨ ¬mdl_validate_recording(rec, [tape], 100000) {
         return Result.Err("recording validation FAILED for idx=" ++ cols[0] ++ " kind=" ++ cols[3] ++ " want_ec=" ++ ir_nat_to_string(ec) ++ " got_stdout=" ++ ref_bytes_to_hex(got_stdout) ++ " want_stdout=" ++ cols[6])
       }
       checked = checked + 1
     }
   }
-  if checked < 16 {
-    return Result.Err("expected >= 16 recordings, got " ++ ir_nat_to_string(checked))
+  if checked < 60 ∨ proved_o0_cnt < 20 {
+    return Result.Err("expected >= 60 recordings (>= 20 proved-O0), got " ++ ir_nat_to_string(checked) ++ " (proved_o0=" ++ ir_nat_to_string(proved_o0_cnt) ++ ")")
   }
-  Result.Ok("PASS verified " ++ ir_nat_to_string(checked) ++ " MdlRecordings against mdl_x86_64_run (model_hash=" ++ ir_nat_to_string(mdl_model_hash(Target.X86_64)) ++ ")")
+  Result.Ok("PASS verified " ++ ir_nat_to_string(checked) ++ " MdlRecordings (proved_o0=" ++ ir_nat_to_string(proved_o0_cnt) ++ ") against mdl_x86_64_run (model_hash=" ++ ir_nat_to_string(mdl_model_hash(Target.X86_64)) ++ ")")
+}
+
+; Export real LMEV v1 kind=1 evidence blobs for a proof file so standalone
+; `lemmyk2 --proved-only --stmt-hash ... --content-hash ...` can verify them.
+def rr_dump_evidence(proof_file : String, out_dir : String) → Result[String, String] {
+  let loaded = match io_load_dag_with([proof_file], Fs.readFileText) {
+    Result.Err(ds) ⇒ return Result.Err("load: " ++ cli_format_diags(ds))
+    Result.Ok(fs)  ⇒ fs
+  }
+  let tabs = parse_build_tables()
+  var parsed : List[AstFile] = []
+  for lf in loaded {
+    match parse_file_with_tables(lf.path, lf.src, tabs) {
+      Result.Err(ds) ⇒ return Result.Err("parse: " ++ cli_format_diags(ds))
+      Result.Ok(af)  ⇒ { parsed = parsed ++ [af] }
+    }
+  }
+  let expanded = match frm_expand_files(parsed) {
+    Result.Err(ds)     ⇒ return Result.Err("forms: " ++ cli_format_diags(ds))
+    Result.Ok((efs, _)) ⇒ efs
+  }
+  let checked = match chk_program_for_target_opts(expanded, 64, false, false) {
+    Result.Err(ds) ⇒ return Result.Err("check: " ++ cli_format_diags(ds))
+    Result.Ok(cp)  ⇒ cp
+  }
+  let deny = CliDenyFlags {
+    deny_unimplemented := true, deny_sorry := true,
+    deny_fuzzed := true, deny_checked := true, deny_trap := true
+  }
+  let rep = match prv_verify_program_opts(checked, deny, true) {
+    Result.Err(ds) ⇒ return Result.Err("prover: " ++ cli_format_diags(ds))
+    Result.Ok(r)   ⇒ r
+  }
+  var manifest : List[String] = []
+  var cnt : Nat = 0
+  for blob in rep.evidence_blobs {
+    let fname = "obl_" ++ ir_nat_to_string(blob.obl_id) ++ ".lmev"
+    if ¬Fs.writeFile(out_dir ++ "/" ++ fname, blob.bytes) {
+      return Result.Err("failed to write " ++ fname)
+    }
+    let ch = ev_sha256(blob.bytes)
+    manifest = manifest ++ [fname ++ " " ++ ref_bytes_to_hex(blob.stmt_hash) ++ " " ++ ref_bytes_to_hex(ch)]
+    cnt = cnt + 1
+  }
+  if ¬Fs.writeFileText(out_dir ++ "/manifest.txt", rr_join_lines(manifest)) {
+    return Result.Err("failed to write manifest.txt")
+  }
+  Result.Ok("DUMPED " ++ ir_nat_to_string(cnt) ++ " evidence blobs")
 }
 
 def rr_dispatch_pass(
@@ -828,15 +915,17 @@ def rr_dispatch_pass(
   else if pname == "opt_O2" then
     rr_run_opt_pass(phase, ev_dir, tmp_dir, pname, 0x52454608, samples_opt, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_x86_64_O0" then
-    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O0, 0x52454609, samples_be, inject_bug, emit_ev, mut batch_jobs)
+    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O0, false, 0x52454609, samples_be, inject_bug, emit_ev, mut batch_jobs)
+  else if pname == "emit_x86_64_O0_proved" then
+    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O0, true, 0x52454611, samples_be, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_x86_64_O1" then
-    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O1, 0x5245460A, samples_be, inject_bug, emit_ev, mut batch_jobs)
+    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O1, false, 0x5245460A, samples_be, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_x86_64_O2" then
-    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O2, 0x5245460B, samples_be, inject_bug, emit_ev, mut batch_jobs)
+    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.X86_64, OptLevel.O2, false, 0x5245460B, samples_be, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_x86_64_shard" then
     rr_run_x86_shard(phase, ev_dir, tmp_dir, 0x5245460C, samples_be, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_aarch64" then
-    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.Aarch64, OptLevel.O1, 0x5245460D, samples_be, inject_bug, emit_ev, mut batch_jobs)
+    rr_run_cpu_backend(phase, ev_dir, tmp_dir, pname, Target.Aarch64, OptLevel.O1, false, 0x5245460D, samples_be, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_spirv" then
     rr_run_gpu_backend(phase, ev_dir, tmp_dir, pname, Target.SpirV, 0x5245460E, samples_be, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "emit_wgsl" then
@@ -873,6 +962,9 @@ shell @main(args : List[String]) → Int / { Alloc } {
         i = i + 1
       } else if a == "--verify-recordings" {
         mode = "verify-recordings"
+        i = i + 1
+      } else if a == "--dump-evidence" {
+        mode = "dump-evidence"
         i = i + 1
       } else if a == "--no-emit-ev" {
         emit_ev = false
@@ -942,6 +1034,18 @@ shell @main(args : List[String]) → Int / { Alloc } {
       }
     }
   }
+  if mode == "dump-evidence" {
+    match rr_dump_evidence(rec_file, out_dir) {
+      Result.Ok(msg) ⇒ {
+        Fs.print(msg ++ "\n")
+        return 0
+      }
+      Result.Err(e) ⇒ {
+        Fs.eprint("FAIL: " ++ e ++ "\n")
+        return 1
+      }
+    }
+  }
 
   let all_passes : List[String] = [
     "const_fold",
@@ -953,6 +1057,7 @@ shell @main(args : List[String]) → Int / { Alloc } {
     "opt_O1",
     "opt_O2",
     "emit_x86_64_O0",
+    "emit_x86_64_O0_proved",
     "emit_x86_64_O1",
     "emit_x86_64_O2",
     "emit_x86_64_shard",
