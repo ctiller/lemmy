@@ -1571,5 +1571,126 @@ bad_rose = rose_decls()[:3] + [
 d18i, _ = encode_cic(LIST_DECLS + bad_rose, "ok", stmt_id)
 run_case("r18i_nested_forged_ih_recursor_reject", d18i, False)
 
+# R19: Adversarial nested-inductive regressions (paste before the final `print(f"ALL {passed} ...")`
+# in lemmyc/check/kernel.sh). Self-contained: all helpers are scoped inside _r19() so no kernel.sh
+# globals are clobbered. Relies only on kernel.sh's existing encode_cic/run_case/AST helpers,
+# EQ_DECLS, NAT_DECLS, stmt_id, proof_id.
+def _r19():
+    L0_ = LZero(); L1_ = LSucc(L0_)
+    NAT_ = Const("Nat")
+    LIST_ = [
+        ("Induct", "List", ["u"], ForallE("a", Sort(LSucc(LU)), Sort(LSucc(LU))), 1, 0, ["List.nil", "List.cons"], 1, 0),
+        ("Ctor", "List.nil", ["u"], ForallE("a", Sort(LSucc(LU)), App(Const("List", [LU]), BVar(0))), "List", 0, 1, 0),
+        ("Ctor", "List.cons", ["u"],
+         ForallE("a", Sort(LSucc(LU)), ForallE("head", BVar(0), ForallE("tail", App(Const("List", [LU]), BVar(1)),
+           App(Const("List", [LU]), BVar(2))))), "List", 1, 1, 2),
+    ]
+    FALSE_ = [
+        ("Induct", "False", [], PROP, 0, 0, [], 0, 0),
+        ("Rec", "False.rec", ["u"],
+         ForallE("motive", ForallE("t", Const("False"), SORT_U), ForallE("t", Const("False"), App(BVar(1), BVar(0)))),
+         "False", 0, 0, 1, 0, 0, [], 0),
+    ]
+    BOX_ = [
+        ("Induct", "Box", [], ForallE("a", TYPE0, TYPE0), 1, 0, ["Box.mk"], 0, 0),
+        ("Ctor", "Box.mk", [], ForallE("a", TYPE0, ForallE("v", BVar(0), App(Const("Box"), BVar(1)))), "Box", 0, 1, 1),
+    ]
+    T_ = Const("T")
+    def one_ctor(field):
+        return [("Induct", "T", [], TYPE0, 0, 0, ["T.mk"], 1, 0),
+                ("Ctor", "T.mk", [], ForallE("x", field, T_), "T", 0, 0, 1)]
+    def triv(decls):
+        return encode_cic(decls + [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)[0]
+
+    # Container using its parameter doubly negatively: DN A := mk ((A -> False) -> False)
+    DN_ = [
+        ("Induct", "DN", [], ForallE("a", TYPE0, TYPE0), 1, 0, ["DN.mk"], 0, 0),
+        ("Ctor", "DN.mk", [], ForallE("a", TYPE0, ForallE("f", Arrow(Arrow(BVar(0), Const("False")), Const("False")), App(Const("DN"), BVar(1)))), "DN", 0, 1, 1),
+    ]
+    run_case("r19a_nested_double_neg_container_reject", triv(FALSE_ + DN_ + one_ctor(App(Const("DN"), T_))), False)
+
+    # Prop-capable container J3.{u} (a : Sort u) : Sort (imax 1 u)
+    J3_ = [
+        ("Induct", "J3", ["u"], ForallE("a", SORT_U, Sort(LIMax(L1_, LU))), 1, 0, ["J3.mk"], 0, 0),
+        ("Ctor", "J3.mk", ["u"], ForallE("a", SORT_U, ForallE("v", BVar(0), App(Const("J3", [LU]), BVar(1)))), "J3", 0, 1, 1),
+    ]
+    run_case("r19b_nested_imax_container_reject", triv(J3_ + one_ctor(App(Const("J3", [L1_]), T_))), False)
+
+    # Prop inductive P := mk : J3c.{0} P -> P (accepted), but large elimination out of it is rejected
+    J3C_ = [
+        ("Induct", "J3c", ["u"], ForallE("a", SORT_U, Sort(LMax(L1_, LU))), 1, 0, ["J3c.mk"], 0, 0),
+        ("Ctor", "J3c.mk", ["u"], ForallE("a", SORT_U, ForallE("v", BVar(0), App(Const("J3c", [LU]), BVar(1)))), "J3c", 0, 1, 1),
+    ]
+    P_ = Const("P")
+    pf_ = App(Const("J3c", [L0_]), P_)
+    PD_ = [("Induct", "P", [], PROP, 0, 0, ["P.mk"], 1, 0), ("Ctor", "P.mk", [], ForallE("x", pf_, P_), "P", 0, 0, 1)]
+    run_case("r19c_nested_prop_decl_accept", triv(J3C_ + PD_), True)
+    mot_ = ForallE("t", P_, SORT_U)
+    mk_ = ForallE("x", pf_, App(BVar(1), App(Const("P.mk"), BVar(0))))
+    run_case("r19d_nested_prop_large_elim_reject", triv(J3C_ + PD_ + [
+        ("Rec", "P.rec", ["u"], ForallE("motive", mot_, ForallE("mk", mk_, ForallE("t", P_, App(BVar(2), BVar(0))))), "P", 0, 0, 1, 1, 0,
+         [("P.mk", 1, Lam("motive", mot_, Lam("mk", mk_, Lam("x", pf_, App(BVar(1), BVar(0))))))], 0)]), False)
+    # K-like flag on the nested Prop structure (has a field) is rejected
+    motp_ = ForallE("t", P_, PROP)
+    mkp_ = ForallE("x", pf_, App(BVar(1), App(Const("P.mk"), BVar(0))))
+    run_case("r19e_nested_prop_kflag_reject", triv(J3C_ + PD_ + [
+        ("Rec", "P.rec", [], ForallE("motive", motp_, ForallE("mk", mkp_, ForallE("t", P_, App(BVar(2), BVar(0))))), "P", 0, 0, 1, 1, 1,
+         [("P.mk", 1, Lam("motive", motp_, Lam("mk", mkp_, Lam("x", pf_, App(BVar(1), BVar(0))))))], 0)]), False)
+    # Projecting the Type-valued nested field out of the Prop structure is rejected
+    run_case("r19f_nested_prop_struct_proj_reject", encode_cic(J3C_ + PD_ + [
+        ("Def", "leak", [], ForallE("p", P_, pf_), Lam("p", P_, Proj("P", 0, BVar(0))), 1, 0)], "leak", ForallE("p", P_, pf_))[0], False)
+
+    # Negativity hidden behind an opaque (reducibility 0) def wrapper, inside Box and inside List
+    NEGW_ = [("Def", "NegW", [], ForallE("a", TYPE0, TYPE0), Lam("a", TYPE0, Arrow(BVar(0), NAT_)), 0, 0)]
+    run_case("r19g_nested_box_of_opaque_neg_reject", triv(NAT_DECLS + NEGW_ + BOX_ + one_ctor(App(Const("Box"), App(Const("NegW"), T_)))), False)
+    run_case("r19h_nested_list_of_opaque_neg_reject", triv(NAT_DECLS + NEGW_ + LIST_ + one_ctor(App(Const("List", [L0_]), App(Const("NegW"), T_)))), False)
+
+    # Higher-order containers: HJ F := mk (F Nat), HJ2 F := mk (F (F Nat))
+    HJ_ = [
+        ("Induct", "HJ", [], ForallE("F", Arrow(TYPE0, TYPE0), TYPE0), 1, 0, ["HJ.mk"], 0, 0),
+        ("Ctor", "HJ.mk", [], ForallE("F", Arrow(TYPE0, TYPE0), ForallE("v", App(BVar(0), NAT_), App(Const("HJ"), BVar(1)))), "HJ", 0, 1, 1),
+    ]
+    HJ2_ = [
+        ("Induct", "HJ2", [], ForallE("F", Arrow(TYPE0, TYPE0), TYPE0), 1, 0, ["HJ2.mk"], 0, 0),
+        ("Ctor", "HJ2.mk", [], ForallE("F", Arrow(TYPE0, TYPE0), ForallE("v", App(BVar(0), App(BVar(0), NAT_)), App(Const("HJ2"), BVar(1)))), "HJ2", 0, 1, 1),
+    ]
+    run_case("r19i_nested_hof_neg_lambda_reject", triv(NAT_DECLS + HJ_ + one_ctor(App(Const("HJ"), Lam("X", TYPE0, Arrow(T_, BVar(1)))))), False)
+    run_case("r19j_nested_hof_double_apply_reject", triv(NAT_DECLS + HJ2_ + one_ctor(App(Const("HJ2"), Lam("X", TYPE0, Arrow(BVar(0), T_))))), False)
+
+    # Uniform parametric nesting accepted; non-uniform List (TA (List A)) rejected
+    def ta(inner):
+        return [("Induct", "TA", [], ForallE("a", TYPE0, TYPE0), 1, 0, ["TA.mk"], 1, 0),
+                ("Ctor", "TA.mk", [], ForallE("a", TYPE0, ForallE("x", App(Const("List", [L0_]), inner), App(Const("TA"), BVar(1)))), "TA", 0, 1, 1)]
+    run_case("r19k_nested_uniform_param_accept", triv(LIST_ + ta(App(Const("TA"), BVar(0)))), True)
+    run_case("r19l_nested_nonuniform_param_reject", triv(LIST_ + ta(App(Const("TA"), App(Const("List", [L0_]), BVar(0))))), False)
+
+    # Forged IH  ih : (t : T) -> motive t  on the nested List T field
+    LR_ = App(Const("List", [L0_]), T_)
+    motT_ = ForallE("t", T_, SORT_U)
+    bad_mk_ = ForallE("x", LR_, ForallE("ih", ForallE("t", T_, App(BVar(2), BVar(0))), App(BVar(2), App(Const("T.mk"), BVar(1)))))
+    run_case("r19m_nested_forged_forall_ih_reject", triv(LIST_ + one_ctor(LR_) + [
+        ("Rec", "T.rec", ["u"], ForallE("motive", motT_, ForallE("mk", bad_mk_, ForallE("t", T_, App(BVar(2), BVar(0))))),
+         "T", 0, 0, 1, 1, 0, [("T.mk", 1, Lam("motive", motT_, Lam("mk", bad_mk_, Lam("x", LR_,
+            App(App(BVar(1), BVar(0)), Lam("t", T_, Apps(Const("T.rec", [LU]), BVar(3), BVar(2), BVar(0))))))))], 0)]), False)
+
+    # No structure eta on a nested single-constructor type: t = T.mk t.0 is NOT provable by rfl
+    eqT = lambda a, b: Apps(Const("Eq", [L1_]), T_, a, b)
+    st_eta = ForallE("t", T_, eqT(BVar(0), App(Const("T.mk"), Proj("T", 0, BVar(0)))))
+    run_case("r19n_nested_no_struct_eta_reject", encode_cic(EQ_DECLS + LIST_ + one_ctor(LR_) +
+        [("Thm", "eta", [], st_eta, Lam("t", T_, Apps(Const("Eq.refl", [L1_]), T_, BVar(0))))], "eta", st_eta)[0], False)
+
+    # Potentially-Prop T.{u} : Sort u with a nested field is rejected; Sort (max 1 u) is accepted
+    TU_ = Const("TU", [LU])
+    run_case("r19o_nested_sort_u_reject", triv(J3C_ + [
+        ("Induct", "TU", ["u"], SORT_U, 0, 0, ["TU.mk"], 1, 0),
+        ("Ctor", "TU.mk", ["u"], ForallE("x", App(Const("J3c", [LU]), TU_), TU_), "TU", 0, 0, 1)]), False)
+    LM_ = LMax(L1_, LU)
+    TM_ = Const("TM", [LU])
+    run_case("r19p_nested_sort_max1u_accept", triv(J3C_ + [
+        ("Induct", "TM", ["u"], Sort(LM_), 0, 0, ["TM.mk"], 1, 0),
+        ("Ctor", "TM.mk", ["u"], ForallE("x", App(Const("J3c", [LM_]), TM_), TM_), "TM", 0, 0, 1)]), True)
+
+_r19()
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF
