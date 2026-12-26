@@ -151,9 +151,14 @@ if found != {"x86_64", "aarch64", "spirv", "wgsl"}:
     raise SystemExit(f"FAIL: missing @mdl_content_hash markers in models.lemmy: {sorted(found)}")
 PY
 
-# Verify all demand/theorem decls in models.lemmy and refinement.lemmy actually pass lemmyc2.
-if [ -n "$LEMMYC" ] && [ -x "$LEMMYC" ]; then
-  cat > "$TMPDIR/check_ref_dmds.lemmy" <<EOF
+# Verify all demand/theorem decls in models.lemmy and refinement.lemmy pass lemmyc2
+# (auto-build build/lemmyc2 when invoked directly without Makefile; never silently skip).
+if [ -z "$LEMMYC" ] || [ ! -x "$LEMMYC" ]; then
+  make -j"$NJOBS" build/lemmyc2 || fail "failed to build build/lemmyc2 for --check-demands"
+  LEMMYC="$ROOT/build/lemmyc2"
+fi
+[ -x "$LEMMYC" ] || fail "missing executable lemmyc2 for --check-demands"
+cat > "$TMPDIR/check_ref_dmds.lemmy" <<EOF
 include "$ROOT/lemmyc/ir.lemmy"
 include "$ROOT/lemmyc/opt.lemmy"
 include "$ROOT/lemmyc/elf64.lemmy"
@@ -166,12 +171,9 @@ include "$ROOT/lemmyc/models.lemmy"
 include "$ROOT/lemmyc/evidence.lemmy"
 include "$ROOT/lemmyc/refinement.lemmy"
 EOF
-  dout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry "$TMPDIR/check_ref_dmds.lemmy" 2>&1)" \
-    || fail "lemmyc2 --check-demands failed on models.lemmy + refinement.lemmy:\n$dout"
-  echo "  PASS: static checks + models.lemmy SHA-256 hashes + demands ($(printf '%s\n' "$dout" | tail -n 1))"
-else
-  echo "  PASS: static checks + models.lemmy SHA-256 hashes (lemmyc2 not built; skipping --check-demands)"
-fi
+dout="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry "$TMPDIR/check_ref_dmds.lemmy" 2>&1)" \
+  || fail "lemmyc2 --check-demands failed on models.lemmy + refinement.lemmy:\n$dout"
+echo "  PASS: static checks + models.lemmy SHA-256 hashes + demands ($(printf '%s\n' "$dout" | tail -n 1))"
 
 echo "[2/6] Building build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge..."
 if [ ! -x "$ROOT/build/lemmy2" ] || [ ! -x "$ROOT/build/lemmy0-fast" ] || [ ! -f "$ROOT/build/lemmyi_min_s/.objs" ] || [ ! -f "$ROOT/build/lemmy0d_rt_fast_p1.o" ]; then

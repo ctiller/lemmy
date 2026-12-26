@@ -870,8 +870,8 @@ check-proofs: build/lemmyc2 build/lemmyk2
 check-safety: build/lemmyc2 build/lemmyk2
 	LD="$(STAGE4_LD)" LEMMYC_BIN="$(CURDIR)/build/lemmyc2" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/safety.sh
 
-check-refinement: build/lemmy2 build/lemmy0-fast build/lemmyk2
-	LD="$(STAGE4_LD)" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/refinement.sh
+check-refinement: build/lemmy2 build/lemmy0-fast build/lemmyc2 build/lemmyk2
+	LD="$(STAGE4_LD)" LEMMYC_BIN="$(CURDIR)/build/lemmyc2" LEMMYK_BIN="$(CURDIR)/build/lemmyk2" sh lemmyc/check/refinement.sh
 
 check-daemon: build/lemmyd build/lemmy
 	LD="$(STAGE4_LD)" LEMMYD_BIN="$(CURDIR)/build/lemmyd" LEMMY_BIN="$(CURDIR)/build/lemmy" sh lemmyc/check/daemon.sh
