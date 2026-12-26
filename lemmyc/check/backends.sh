@@ -30,6 +30,26 @@ for f in $BACKEND_SRCS; do
   fi
 done
 
+echo "  Checking lemmyc/models.lemmy SHA-256 content hashes..."
+python3 - "$ROOT/lemmyc/models.lemmy" <<'PY'
+import hashlib, re, sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8").read()
+pat = re.compile(r'^(.*⇒\s*)(\d+)(\s*;\s*@mdl_content_hash:([a-z0-9_]+)\s*)$', re.M)
+norm = pat.sub(r'\g<1>0\g<3>', txt)
+found = set()
+for m in pat.finditer(txt):
+    got = int(m.group(2))
+    tag = m.group(4)
+    want = int.from_bytes(hashlib.sha256(f"{tag}:\n".encode("utf-8") + norm.encode("utf-8")).digest()[:8], "big") & 0x7fffffffffffffff
+    want = want or 1
+    if got != want:
+        raise SystemExit(f"FAIL: stale mdl_model_hash for {tag} in models.lemmy: got={got} want={want}")
+    found.add(tag)
+if found != {"x86_64", "aarch64", "spirv", "wgsl"}:
+    raise SystemExit(f"FAIL: missing @mdl_content_hash markers in models.lemmy: {sorted(found)}")
+PY
+
 echo "[2/7] Compiling lemmy0d seed + all 8 backend modules + test harness..."
 if [ -x "$ROOT/build/lemmy0d" ]; then
   LEMMY0D="$ROOT/build/lemmy0d"
@@ -927,6 +947,124 @@ def chk_models_suite() → Nat {
       _ ⇒ {}
     }
   }
+
+  ; 8: ForeignCall oracle memory writes, stale model_hash=0 rejection, and distinct model hashes
+  let fm1 = mdl_apply_mem_writes(Map.empty[Nat, Nat], [MdlMemWrite { addr := 4096, bytes := [10, 20, 30] }])
+  let fm_ok = mdl_mem_read_bytes(fm1, 4096, 3) == [10, 20, 30]
+  let hx = mdl_model_hash(Target.X86_64)
+  let ha = mdl_model_hash(Target.Aarch64)
+  let hs = mdl_model_hash(Target.SpirV)
+  let hw = mdl_model_hash(Target.Wgsl)
+  let h_dist = hx ≠ 0 ∧ ha ≠ 0 ∧ hs ≠ 0 ∧ hw ≠ 0 ∧ hx ≠ ha ∧ hx ≠ hs ∧ hx ≠ hw ∧ ha ≠ hs ∧ ha ≠ hw ∧ hs ≠ hw
+  let stale_rec = MdlRecording {
+    target := Target.X86_64, device_id := "stale", module_bytes := [],
+    input_args := [], observed := mdl_run_target(Target.X86_64, [], [], tape, 4),
+    model_hash := 0
+  }
+  let valid_empty = { stale_rec with model_hash := hx }
+  if fm_ok ∧ h_dist ∧ mdl_validate_recording(valid_empty, [tape], 4) ∧ ¬mdl_validate_recording(stale_rec, [tape], 4) {
+    mask += 1024
+  }
+
+  ; 9: Proved-subset canonical -O0 x86_64 backend (backend_x86_64_o0.lemmy) coverage
+  let o0_add6 = FnDecl {
+    name := "@o0_add6", export_info := none, inline_hint := InlineHint.Never,
+    params := [
+      Param { name := "%a", ty := CoreType.I64 }, Param { name := "%b", ty := CoreType.I64 },
+      Param { name := "%c", ty := CoreType.I64 }, Param { name := "%d", ty := CoreType.I64 },
+      Param { name := "%e", ty := CoreType.I64 }, Param { name := "%f", ty := CoreType.I64 }
+    ],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry", params := [], cold := false,
+      instrs := [
+        Instr.IntBin("%s1", IntBinOp.Add, CoreType.I64, Operand.Local("%a"), Operand.Local("%b")),
+        Instr.IntBin("%s2", IntBinOp.Add, CoreType.I64, Operand.Local("%s1"), Operand.Local("%c")),
+        Instr.IntBin("%s3", IntBinOp.Add, CoreType.I64, Operand.Local("%s2"), Operand.Local("%d")),
+        Instr.IntBin("%s4", IntBinOp.Add, CoreType.I64, Operand.Local("%s3"), Operand.Local("%e")),
+        Instr.IntBin("%s5", IntBinOp.Add, CoreType.I64, Operand.Local("%s4"), Operand.Local("%f"))
+      ],
+      term := Term.Ret([Operand.Local("%s5")])
+    }]
+  }
+  let o0_main = FnDecl {
+    name := "@main",
+    export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+    inline_hint := InlineHint.Default,
+    params := [], results := [CoreType.I32],
+    blocks := [
+      Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          Instr.Alloca("%p", CoreType.I64, 8),
+          Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 10)), Operand.Local("%p"), 8),
+          Instr.Load("%lv", CoreType.I64, Operand.Local("%p"), 8),
+          Instr.Call(["%sum"], "@o0_add6", [
+            Operand.Local("%lv"), Operand.Lit(CoreType.I64, Val.Bits(64, 1)),
+            Operand.Lit(CoreType.I64, Val.Bits(64, 2)), Operand.Lit(CoreType.I64, Val.Bits(64, 3)),
+            Operand.Lit(CoreType.I64, Val.Bits(64, 4)), Operand.Lit(CoreType.I64, Val.Bits(64, 5))
+          ]),
+          Instr.ICmp("%lt", CmpPred.Slt, CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 18446744073709551615)), Operand.Lit(CoreType.I64, Val.Bits(64, 0)))
+        ],
+        term := Term.Br(Operand.Local("%lt"), "swap", [Operand.Local("%sum"), Operand.Lit(CoreType.I64, Val.Bits(64, 7))], "bad", [])
+      },
+      Block {
+        label := "swap",
+        params := [Param { name := "%x", ty := CoreType.I64 }, Param { name := "%y", ty := CoreType.I64 }],
+        cold := false,
+        instrs := [],
+        term := Term.Jmp("done", [Operand.Local("%y"), Operand.Local("%x")])
+      },
+      Block {
+        label := "done",
+        params := [Param { name := "%u", ty := CoreType.I64 }, Param { name := "%v", ty := CoreType.I64 }],
+        cold := false,
+        instrs := [
+          Instr.IntBin("%diff", IntBinOp.Sub, CoreType.I64, Operand.Local("%v"), Operand.Local("%u")),
+          Instr.ICmp("%ok", CmpPred.Eq, CoreType.I64, Operand.Local("%diff"), Operand.Lit(CoreType.I64, Val.Bits(64, 18)))
+        ],
+        term := Term.Br(Operand.Local("%ok"), "ret42", [], "bad", [])
+      },
+      Block {
+        label := "ret42", params := [], cold := false,
+        instrs := [],
+        term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 42))])
+      },
+      Block {
+        label := "bad", params := [], cold := false,
+        instrs := [],
+        term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 99))])
+      }
+    ]
+  }
+  let o0_mod = make_ir_module(CoreProgram { globals := [], fns := [o0_add6, o0_main], externs := [], arch_defs := [] })
+  let o0_bad_ext = make_ir_module(CoreProgram {
+    globals := [], fns := [o0_main],
+    externs := [ExternDecl { name := "@ext", is_c := false, extern_sym := "exit", params := [Param { name := "%c", ty := CoreType.I32 }], results := [] }],
+    arch_defs := []
+  })
+  let o0_bad_alloca = make_ir_module(CoreProgram {
+    globals := [],
+    fns := [FnDecl {
+      name := "@main", export_info := some(ExportSpec { is_c := false, export_sym := "main" }),
+      inline_hint := InlineHint.Default, params := [], results := [CoreType.I32],
+      blocks := [
+        Block { label := "entry", params := [], cold := false, instrs := [], term := Term.Jmp("b1", []) },
+        Block { label := "b1", params := [], cold := false, instrs := [Instr.Alloca("%q", CoreType.I64, 8)], term := Term.Ret([Operand.Lit(CoreType.I32, Val.Bits(32, 0))]) }
+      ]
+    }],
+    externs := [], arch_defs := []
+  })
+  let o0_sub_ok = x86_o0_in_proved_subset(o0_mod) ∧ ¬x86_o0_in_proved_subset(o0_bad_ext) ∧ ¬x86_o0_in_proved_subset(o0_bad_alloca)
+  let o0_emit_ok = match x86_o0_emit_core_fn(o0_main, [o0_add6, o0_main]) {
+    Result.Ok(er) ⇒ er.bytes.length > 0 ∧ er.relocs.length == 1
+    Result.Err(_) ⇒ false
+  }
+  let o0_run_ok = match compile_module(o0_mod, { chk_mebro_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }) {
+    CompileResult.Ok(bs, _) ⇒ mdl_run_target(Target.X86_64, bs, [], tape, 5000).status == MdlStatus.Exited(42)
+    CompileResult.Err(_)    ⇒ false
+  }
+  if o0_sub_ok ∧ o0_emit_ok ∧ o0_run_ok { mask += 2048 }
 
   return mask
 }
@@ -2047,8 +2185,8 @@ int main(int argc, char **argv) {
   if (m_gpu != 0x7ffu) return 11;
 
   m_mdl = lem_big_to_u64(lem_fn_chk_models_suite().v.big);
-  printf("  models suite mask = 0x%lx (expected 0x3ff)\n", (unsigned long)m_mdl);
-  if (m_mdl != 0x3ffu) return 12;
+  printf("  models suite mask = 0x%lx (expected 0xfff)\n", (unsigned long)m_mdl);
+  if (m_mdl != 0xfffu) return 12;
 
   snprintf(p, sizeof(p), "%s/x86_cc.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_cc());
   snprintf(p, sizeof(p), "%s/x86_ld.o", argv[1]);      write_compile_ok(p, lem_fn_chk_emit_x86_ld());

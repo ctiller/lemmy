@@ -921,6 +921,18 @@ def mdl_load_elf_image(img : MdlElfImage) → MdlLoadedElf {
 
 ; ============================================================================
 ; 4. X86_64 Machine Model (mdl_x86_64_init, mdl_x86_64_step, mdl_x86_64_run)
+;
+; Concurrency / memory-model boundary (honest scope):
+;   `mdl_x86_64_step` is a SINGLE-THREADED SEQUENTIAL machine model over a
+;   single shared byte map `mem : Map[Nat, Nat]`. It does NOT model multi-core
+;   x86-TSO (per-core FIFO store buffers, store-load reordering, or cache
+;   coherency): the `0xF0 LOCK` prefix is consumed as a no-op and
+;   `mfence`/`lfence`/`sfence` (`0F AE`) advance `rip` without flushing a store
+;   buffer. Multi-threaded RC11-to-x86-TSO soundness is outside this model's
+;   scope. Within single-threaded execution, `mdl_x86_64_step` models exact
+;   64-bit little-endian byte memory, GPRs, RFLAGS (`zf`/`sf`/`cf`/`of`/`pf`),
+;   and Linux x86_64 syscalls validated empirically against real host silicon
+;   in `lemmyc/recordings/x86_64_host.txt` (§7.4(1)).
 ; ============================================================================
 
 type MdlX86State {
@@ -5347,13 +5359,22 @@ def mdl_wgsl_run(module_bytes : List[Nat], input_args : List[Nat], tape : MdlTap
 ; 8. Unified Dispatch, Model Hashing, Recording Validation, & Refinement (§7.4)
 ; ============================================================================
 
+; Real 63-bit SHA-256 content hashes of `lemmyc/models.lemmy` (tagged per target,
+; with `@mdl_content_hash:*` lines normalized to `0` before hashing). Verified
+; on every run of `lemmyc/check/refinement.sh` and `lemmyc/check/backends.sh` so
+; any edit to `mdl_x86_64_step` (or shared helpers) immediately invalidates both
+; the hash-freshness check and all checked-in `MdlRecording` fixtures (§7.4(1)).
 def mdl_model_hash(target : Target) → Nat {
   match target {
-    Target.X86_64  ⇒ ir_fnv1a_bytes(0, String.toBytes("lemmyc.model.x86_64.elf64.v1"))
-    Target.Aarch64 ⇒ ir_fnv1a_bytes(0, String.toBytes("lemmyc.model.aarch64.elf64.v1"))
-    Target.SpirV   ⇒ ir_fnv1a_bytes(0, String.toBytes("lemmyc.model.spirv.1_3.v1"))
-    Target.Wgsl    ⇒ ir_fnv1a_bytes(0, String.toBytes("lemmyc.model.wgsl.utf8.v1"))
+    Target.X86_64  ⇒ 6511639543358398527 ; @mdl_content_hash:x86_64
+    Target.Aarch64 ⇒ 7768385177380096681 ; @mdl_content_hash:aarch64
+    Target.SpirV   ⇒ 1058293662912496676 ; @mdl_content_hash:spirv
+    Target.Wgsl    ⇒ 4086529190447870094 ; @mdl_content_hash:wgsl
   }
+}
+
+def mdl_hash_matches(rec_hash : Nat, target : Target) → Bool {
+  rec_hash == mdl_model_hash(target)
 }
 
 def mdl_run_target(
@@ -5603,63 +5624,78 @@ def mdl_backend_refinement_obligation(
 ; Real §7.4(2) differential pass & backend refinement demands (needs 🎲) live
 ; in lemmyc/refinement.lemmy and are executed natively via lemmyc/fuzz/run_refinement.lemmy.
 
-; --- Executable Pure-Stratum Model-Law Demand Properties ---
+; --- Kernel-Verified Pure-Stratum Model-Law Theorems ---
+; Note: imperative `Map`/`for`-based laws (`mdl_apply_mem_writes` round-trip
+; and `mdl_validate_recording` full execution on valid/tampered/stale-hash
+; traces) are executed directly in `lemmyc/check/backends.sh:chk_models_suite`
+; and `lemmyc/check/refinement.sh` (rather than uncheckable `needs proved`
+; `demand` decls).
 
 ; Distinct model hashes across all four targets for recording pinning (§7.4(1))
-demand (mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.Aarch64)) ∧
-       (mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.SpirV)) ∧
-       (mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.Wgsl)) ∧
-       (mdl_model_hash(Target.Aarch64) ≠ mdl_model_hash(Target.SpirV)) ∧
-       (mdl_model_hash(Target.Aarch64) ≠ mdl_model_hash(Target.Wgsl)) ∧
-       (mdl_model_hash(Target.SpirV) ≠ mdl_model_hash(Target.Wgsl))
-  needs proved
+theorem mdl_thm_hash_x86_ne_a64() : mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.Aarch64) by { simp [mdl_model_hash] }
+theorem mdl_thm_hash_x86_ne_spv() : mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.SpirV) by { simp [mdl_model_hash] }
+theorem mdl_thm_hash_x86_ne_wg() : mdl_model_hash(Target.X86_64) ≠ mdl_model_hash(Target.Wgsl) by { simp [mdl_model_hash] }
+theorem mdl_thm_hash_a64_ne_spv() : mdl_model_hash(Target.Aarch64) ≠ mdl_model_hash(Target.SpirV) by { simp [mdl_model_hash] }
+theorem mdl_thm_hash_a64_ne_wg() : mdl_model_hash(Target.Aarch64) ≠ mdl_model_hash(Target.Wgsl) by { simp [mdl_model_hash] }
+theorem mdl_thm_hash_spv_ne_wg() : mdl_model_hash(Target.SpirV) ≠ mdl_model_hash(Target.Wgsl) by { simp [mdl_model_hash] }
+
+theorem mdl_thm_hash_nonzero(tgt : Target) : mdl_model_hash(tgt) ≠ 0 by {
+  cases tgt {
+    Target.X86_64  ⇒ { simp [mdl_model_hash] }
+    Target.Aarch64 ⇒ { simp [mdl_model_hash] }
+    Target.SpirV   ⇒ { simp [mdl_model_hash] }
+    Target.Wgsl    ⇒ { simp [mdl_model_hash] }
+  }
+}
+
+theorem mdl_thm_hash_rejects_zero(tgt : Target) : mdl_hash_matches(0, tgt) == false by {
+  cases tgt {
+    Target.X86_64  ⇒ { rfl }
+    Target.Aarch64 ⇒ { rfl }
+    Target.SpirV   ⇒ { rfl }
+    Target.Wgsl    ⇒ { rfl }
+  }
+}
 
 ; Stack-exhaustion Trapped refines any source status under both FactsModes (§7.4(2))
-demand mdl_behavior_refines(src_st, MdlStatus.Trapped, facts, falsified)
-  ∀ (src_st : MdlStatus, facts : FactsMode, falsified : Bool)
-  needs proved
+theorem mdl_thm_trapped_refines(src_st : MdlStatus, facts : FactsMode, falsified : Bool)
+  : mdl_behavior_refines(src_st, MdlStatus.Trapped, facts, falsified) == true
+by {
+  cases facts {
+    FactsMode.Any ⇒ {
+      cases falsified {
+        true  ⇒ { simp [mdl_behavior_refines] }
+        false ⇒ { simp [mdl_behavior_refines, mdl_status_refines_exact] }
+      }
+    }
+    FactsMode.Proved ⇒ {
+      simp [mdl_behavior_refines, mdl_status_refines_exact]
+    }
+  }
+}
 
 ; Stuck target status never refines under .Proved, and under .Any only when a weak obligation is falsified (§7.4(2))
-demand mdl_behavior_refines(src_st, MdlStatus.Stuck(reason), FactsMode.Proved, falsified) == false
-  ∀ (src_st : MdlStatus, reason : String, falsified : Bool)
-  needs proved
+theorem mdl_thm_stuck_proved_false(src_st : MdlStatus, reason : String, falsified : Bool)
+  : mdl_behavior_refines(src_st, MdlStatus.Stuck(reason), FactsMode.Proved, falsified) == false
+by {
+  simp [mdl_behavior_refines, mdl_status_refines_exact]
+}
 
-demand mdl_behavior_refines(src_st, MdlStatus.Stuck(reason), FactsMode.Any, falsified) == falsified
-  ∀ (src_st : MdlStatus, reason : String, falsified : Bool)
-  needs proved
+theorem mdl_thm_stuck_any_eq(src_st : MdlStatus, reason : String, falsified : Bool)
+  : mdl_behavior_refines(src_st, MdlStatus.Stuck(reason), FactsMode.Any, falsified) == falsified
+by {
+  cases falsified {
+    true  ⇒ { simp [mdl_behavior_refines] }
+    false ⇒ { simp [mdl_behavior_refines, mdl_status_refines_exact] }
+  }
+}
 
 ; Exact exit-code refinement when obligations hold (§7.4(2))
-demand mdl_behavior_refines(MdlStatus.Exited(c1), MdlStatus.Exited(c2), facts, false) == (c1 == c2)
-  ∀ (c1 : Nat, c2 : Nat, facts : FactsMode)
-  needs proved
-
-; Note: pass and backend §7.4(2) refinement demands live in lemmyc/refinement.lemmy
-; (executed natively over generated programs via lemmyi + machine models).
-
-; ForeignCall oracle memory writes apply cleanly to flat byte memory
-demand (let m1 = mdl_apply_mem_writes(Map.empty[Nat, Nat], [MdlMemWrite { addr := 4096, bytes := [10, 20, 30] }])
-        mdl_mem_read_bytes(m1, 4096, 3) == [10, 20, 30])
-  needs proved
-
-; Recording validation pins model_hash and checks tape existence (§7.4(1))
-demand mdl_validate_recording(
-         MdlRecording {
-           target := tgt, device_id := "ref", module_bytes := [],
-           input_args := [], observed := mdl_run_target(tgt, [], [], mdl_default_tape(), 4),
-           model_hash := mdl_model_hash(tgt)
-         },
-         [mdl_default_tape()],
-         4)
-  ∀ (tgt : Target)
-  needs proved
-
-demand mdl_validate_recording(
-         MdlRecording {
-           target := tgt, device_id := "stale", module_bytes := [],
-           input_args := [], observed := mdl_run_target(tgt, [], [], mdl_default_tape(), 4),
-           model_hash := 0
-         },
-         [mdl_default_tape()],
-         4) == false
-  ∀ (tgt : Target)
-  needs proved
+theorem mdl_thm_exited_refines_exact(c1 : Nat, c2 : Nat, facts : FactsMode)
+  : mdl_behavior_refines(MdlStatus.Exited(c1), MdlStatus.Exited(c2), facts, false) == (c1 == c2)
+by {
+  cases facts {
+    FactsMode.Any    ⇒ { simp [mdl_behavior_refines, mdl_status_refines_exact] }
+    FactsMode.Proved ⇒ { simp [mdl_behavior_refines, mdl_status_refines_exact] }
+  }
+}
