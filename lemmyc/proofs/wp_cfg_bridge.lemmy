@@ -1,0 +1,3254 @@
+; ============================================================================
+; Core CFG/SSA + Multi-Function Call Weakest-Precondition Adequacy Proof
+; (`lemmyc/proofs/wp_cfg_bridge.lemmy`)
+;
+; Spec references:
+;   - `lemmyc/backend_x86_64_o0.lemmy` (exact shipped `X86O0Ty`, `X86O0Opnd`,
+;     `X86O0BinOp`, `X86O0Cmp`, `X86O0Copy`, `X86O0Insn`, `X86O0Term`,
+;     `X86O0Block`, `X86O0ParamSlot`, `X86O0Fn`, `x86_o0_slot_off`,
+;     `x86_o0_ty_mask_val`, `x86_o0_cmp_is_signed` — included directly, zero
+;     copies)
+;   - `lemmyc/proofs/x86_o0_refinement.lemmy` (matching canonical slot layout
+;     `rbp - 8 * (slot + 1)`, modular 64-bit arithmetic, parallel phi-copy
+;     semantics, and type widths `T1=1, T32=4, T64=8, TPtr=8`)
+;   - `lemmyi/step.demand` and `docs/spec/01-core.md` §1.4–§1.5
+;
+; Authored strictly in Bootstrap-Lemmy (zero user `form` declarations).
+; Zero `sorry`, zero axioms; every obligation verified by `lemmyk2`.
+;
+; HONEST SCOPE & CONCURRENCY BOUNDARY
+; -----------------------------------
+; What IS mechanically proved universally (∀) in this file:
+;   1. Small-step operational semantics `cfg_step` directly over the shipped
+;      `X86O0Fn` / `X86O0Block` / `X86O0Insn` / `X86O0Term` CFG/SSA IR:
+;      `IConst`, `IBin` (`BAdd`/`BSub`/`BMul`/`BAnd`/`BOr`/`BXor`), `ICmp`
+;      (all 10 unsigned/signed predicates), `IAlloca` (entry-block-only,
+;      fresh-slot disjointness), `ILoad` (non-null, alignment, non-wrap,
+;      all-byte initialized), `IStore` (non-null, alignment, non-wrap,
+;      all-byte writable: `Uninit` or `Init(true, _)`), `ICall` (multi-function
+;      program lookup, call-frame stack push, `<= 6` args, SysV-style
+;      `callee_rbp = caller_rbp - caller_frame_bytes - 16`, code-region
+;      disjointness), `TRet` (frame-alloca teardown to `Freed`, return-value
+;      delivery to caller slot or program halt), `TJmp`, and `TBr` (with
+;      simultaneous/parallel phi edge copies `cfg_apply_copies`).
+;   2. Step-indexed weakest precondition `cfg_wp_f` / `cfg_wp`, fuel
+;      monotonicity (`cfg_wp_f_mono`), `cfg_wp_adequacy` (plus root `demand`),
+;      `cfg_wp_adequacy_post`, and the invariant rule `cfg_wp_of_inv` for
+;      arbitrary CFG backedges/loops and recursive multi-function calls.
+;   3. Per-instruction stepping & UB-stuckness rules (non-entry `IAlloca`,
+;      OOB/absent, uninitialized, freed/UAF/UAR, misaligned `ILoad`/`IStore`,
+;      read-only/shared `IStore`, call-return tearing down
+;      callee allocas while preserving disjoint caller heap bytes), plus
+;      simultaneous parallel phi-copy swap correctness (`cfg_apply_copies_swap_lt`)
+;      and entry-only alloca well-formedness (`cfg_fn_entry_only_allocas`).
+;   4. Concrete non-vacuous witnesses:
+;      - `witness_cfg_phi_swap_branch` (2-block `TBr` + parallel phi swap,
+;        exact result `some(22)` proving swap rather than sequential clobber)
+;      - `witness_cfg_alloca_store_load_ret` (`IAlloca` + `IStore` + `ILoad` +
+;        `TRet`, exact result `some(42)` + alloca bytes `Freed` on return)
+;      - `witness_cfg_two_fn_call` (2-function `ICall` `main -> callee` with
+;        callee local alloca, exact result `some(42)`, callee alloca `Freed`,
+;        caller byte preserved)
+;      - `witness_cfg_loop_safe_all_n(init_n)` (2-block backedge countdown loop
+;        proved via `cfg_wp_of_inv` for arbitrary `init_n : Nat` to satisfy
+;        `∀ n, cfg_safe_n(n, ...)` AND `w_post_0` whenever halting)
+;      - `witness_cfg_uar_stuck` (load from torn-down frame slot is `Stuck`).
+;
+; Explicitly outside the mechanized boundary of this file:
+;   - `lemmyi/step.demand` uses mutable `CoreMem` effects and `Map`/`String`
+;     ASTs; `cfg_step` is a pure, total, first-order excerpt matching the
+;     proved `-O0` CFG/SSA subset (agreement with `lemmyi` is checked
+;     differentially).
+;   - `X86O0BinOp` covers the 6 total modulo-width ops of the proved `-O0`
+;     backend; partial integer arithmetic (`UDiv`/`URem`/`SDiv`/`SRem`/`Shl`/
+;     `LShr`/`AShr` with div-by-zero, `INT_MIN / -1`, and shift `>= bw` UB)
+;     and exact rational fractional permissions `Frac(num, den_m1)` are proved
+;     in `lemmyc/proofs/wp_mem_bytes.lemmy` (here `CfgCell.Init(writable, b)`
+;     tracks exclusive writable vs shared/read-only per byte).
+;   - Strictly single-threaded execution: `lemmyi/mem.demand` RC11
+;     multi-threaded atomics, release-acquire synchronization, fences, and
+;     thread scheduling are NOT proved here. Proving multi-threaded adequacy
+;     would require an RC11/view-based or Iris-style concurrent separation
+;     logic over the atomic memory model in `lemmyi/mem.demand`.
+; ============================================================================
+
+include "../ir.lemmy"
+include "../backend_x86_64_o0.lemmy"
+
+; ============================================================================
+; 1. Unary Fuel, Basic Arithmetic/Option/Step Helpers, Slots, and Byte Heap
+; ============================================================================
+
+enum CFuel {
+  Z
+  S(k : CFuel)
+}
+
+def nat_to_cfuel(n : Nat) → CFuel {
+  match n {
+    0 ⇒ CFuel.Z
+    succ(k) ⇒ CFuel.S(nat_to_cfuel(k))
+  }
+}
+
+def cfuel_to_nat(f : CFuel) → Nat {
+  match f {
+    CFuel.Z ⇒ 0
+    CFuel.S(k) ⇒ cfuel_to_nat(k) + 1
+  }
+}
+
+theorem cfuel_roundtrip(n : Nat) : cfuel_to_nat(nat_to_cfuel(n)) == n by {
+  induction n {
+    0 ⇒ { simp [nat_to_cfuel, cfuel_to_nat] }
+    succ(k) ⇒ { simp [nat_to_cfuel, cfuel_to_nat, ih] }
+  }
+}
+
+theorem cfuel_s_cong(a : CFuel, b : CFuel, h : a == b) : CFuel.S(a) == CFuel.S(b) by {
+  rw [h]
+  rfl
+}
+
+theorem c_nat_nonneg(x : Nat) : 0 ≤ x by omega
+
+theorem cfuel_inj_aux(u1 : CFuel) : ∀ (u2 : CFuel), cfuel_to_nat(u1) == cfuel_to_nat(u2) → u1 == u2 by {
+  induction u1 {
+    CFuel.Z ⇒ {
+      intro u2
+      cases u2 {
+        CFuel.Z ⇒ { intro _
+          rfl }
+        CFuel.S(k2) ⇒ {
+          unfold [cfuel_to_nat]
+          intro h
+          have hnn : 0 ≤ cfuel_to_nat(k2) by { exact c_nat_nonneg(cfuel_to_nat(k2)) }
+          have ff : False by omega
+          exact False.elim(ff)
+        }
+      }
+    }
+    CFuel.S(k1) ⇒ {
+      intro u2
+      cases u2 {
+        CFuel.Z ⇒ {
+          unfold [cfuel_to_nat]
+          intro h
+          have hnn : 0 ≤ cfuel_to_nat(k1) by { exact c_nat_nonneg(cfuel_to_nat(k1)) }
+          have ff : False by omega
+          exact False.elim(ff)
+        }
+        CFuel.S(k2) ⇒ {
+          unfold [cfuel_to_nat]
+          intro h
+          have hk : cfuel_to_nat(k1) == cfuel_to_nat(k2) by omega
+          have he : k1 == k2 by { exact ih0(k2, hk) }
+          exact cfuel_s_cong(k1, k2, he)
+        }
+      }
+    }
+  }
+}
+
+theorem nat_to_cfuel_succ(k : Nat) : nat_to_cfuel(k + 1) == CFuel.S(nat_to_cfuel(k)) by {
+  have h1 : cfuel_to_nat(nat_to_cfuel(k + 1)) == k + 1 by { exact cfuel_roundtrip(k + 1) }
+  have h2 : cfuel_to_nat(CFuel.S(nat_to_cfuel(k))) == cfuel_to_nat(nat_to_cfuel(k)) + 1 by { rfl }
+  have h3 : cfuel_to_nat(nat_to_cfuel(k)) == k by { exact cfuel_roundtrip(k) }
+  have he : cfuel_to_nat(nat_to_cfuel(k + 1)) == cfuel_to_nat(CFuel.S(nat_to_cfuel(k))) by omega
+  have f : ∀ (u2 : CFuel), cfuel_to_nat(nat_to_cfuel(k + 1)) == cfuel_to_nat(u2) → nat_to_cfuel(k + 1) == u2 by {
+    exact cfuel_inj_aux(nat_to_cfuel(k + 1))
+  }
+  exact f(CFuel.S(nat_to_cfuel(k)), he)
+}
+
+def c_eq01(a : Nat, b : Nat) → Nat { if a == b then 1 else 0 }
+def c_le01(a : Nat, b : Nat) → Nat { if a ≤ b then 1 else 0 }
+def c_lt01(a : Nat, b : Nat) → Nat { if a < b then 1 else 0 }
+
+theorem c_eq01_eq(a : Nat, b : Nat, h : a == b) : c_eq01(a, b) == 1 by {
+  rw [h]
+  simp [c_eq01]
+}
+theorem opt_nat_eq_refl(x : Option[Nat]) : x == x by { rfl }
+theorem list_nat_len_1_opnd(x : X86O0Opnd) : [x].length == 1 by { simp }
+theorem list_nat_len_1_param(x : X86O0ParamSlot) : [x].length == 1 by { simp }
+theorem c_eq01_lt(a : Nat, b : Nat, h : a < b) : c_eq01(a, b) == 0 by { simp [c_eq01] }
+theorem c_eq01_gt(a : Nat, b : Nat, h : b < a) : c_eq01(a, b) == 0 by { simp [c_eq01] }
+theorem c_le01_le(a : Nat, b : Nat, h : a ≤ b) : c_le01(a, b) == 1 by { simp [c_le01] }
+theorem c_le01_gt(a : Nat, b : Nat, h : b < a) : c_le01(a, b) == 0 by { simp [c_le01] }
+theorem c_lt01_lt(a : Nat, b : Nat, h : a < b) : c_lt01(a, b) == 1 by { simp [c_lt01] }
+theorem c_lt01_ge(a : Nat, b : Nat, h : b ≤ a) : c_lt01(a, b) == 0 by { simp [c_lt01] }
+
+def c_sel_bool(flag : Nat, on_t : Bool, on_f : Bool) → Bool {
+  match flag { 0 ⇒ on_f, _ ⇒ on_t }
+}
+theorem c_sel_bool_1(t : Bool, f : Bool, fl : Nat, h : fl == 1) : c_sel_bool(fl, t, f) == t by { rw [h]
+  rfl }
+theorem c_sel_bool_0(t : Bool, f : Bool, fl : Nat, h : fl == 0) : c_sel_bool(fl, t, f) == f by { rw [h]
+  rfl }
+
+def cfg_u64(v : Nat) → Nat { v mod 18446744073709551616 }
+def cfg_u32(v : Nat) → Nat { v mod 4294967296 }
+def cfg_u8(v : Nat) → Nat { v mod 256 }
+def cfg_m2(v : Nat) → Nat { v mod 2 }
+def cfg_d2(v : Nat) → Nat { v / 2 }
+def cfg_d4(v : Nat) → Nat { v / 4 }
+def cfg_d8(v : Nat) → Nat { v / 8 }
+def cfg_d16(v : Nat) → Nat { v / 16 }
+def cfg_d256(v : Nat) → Nat { v / 256 }
+def cfg_d65536(v : Nat) → Nat { v / 65536 }
+def cfg_d2p32(v : Nat) → Nat { v / 4294967296 }
+def cfg_b0(v : Nat) → Nat { v mod 256 }
+def cfg_b1(v : Nat) → Nat { (v / 256) mod 256 }
+def cfg_b2(v : Nat) → Nat { ((v / 256) / 256) mod 256 }
+def cfg_b3(v : Nat) → Nat { (((v / 256) / 256) / 256) mod 256 }
+def cfg_hi32(v : Nat) → Nat { (v / 4294967296) mod 4294967296 }
+
+def cfg_ty_width(ty : X86O0Ty) → Nat {
+  match ty {
+    X86O0Ty.T1   ⇒ 1
+    X86O0Ty.T32  ⇒ 4
+    X86O0Ty.T64  ⇒ 8
+    X86O0Ty.TPtr ⇒ 8
+  }
+}
+
+def cfg_ty_align(ty : X86O0Ty) → Nat { cfg_ty_width(ty) }
+
+def cfg_sext32_to_64(v32 : Nat) → Nat {
+  if v32 mod 4294967296 < 2147483648 then v32 mod 4294967296
+  else (v32 mod 4294967296) + 18446744069414584320
+}
+
+def cfg_sext_ty64(ty : X86O0Ty, v : Nat) → Nat {
+  match ty {
+    X86O0Ty.T1   ⇒ if (v mod 2) == 1 then 18446744073709551615 else 0
+    X86O0Ty.T32  ⇒ cfg_sext32_to_64(v)
+    X86O0Ty.T64  ⇒ cfg_u64(v)
+    X86O0Ty.TPtr ⇒ cfg_u64(v)
+  }
+}
+
+def cfg_slt64(a : Nat, b : Nat) → Nat {
+  let ua = a mod 18446744073709551616
+  let ub = b mod 18446744073709551616
+  if ua ≥ 9223372036854775808 then
+    if ub ≥ 9223372036854775808 then (if ua < ub then 1 else 0) else 1
+  else
+    if ub ≥ 9223372036854775808 then 0 else (if ua < ub then 1 else 0)
+}
+
+def cfg_add64(a : Nat, b : Nat) → Nat {
+  ((a mod 18446744073709551616) + (b mod 18446744073709551616)) mod 18446744073709551616
+}
+
+def cfg_sub64(a : Nat, b : Nat) → Nat {
+  if (a mod 18446744073709551616) ≥ (b mod 18446744073709551616) then
+    (a mod 18446744073709551616) - (b mod 18446744073709551616)
+  else
+    ((a mod 18446744073709551616) + 18446744073709551616) - (b mod 18446744073709551616)
+}
+
+def cfg_mul64(a : Nat, b : Nat) → Nat {
+  ((a mod 18446744073709551616) * (b mod 18446744073709551616)) mod 18446744073709551616
+}
+
+def cfg_and1(a : Nat, b : Nat) → Nat { cfg_m2(a) * cfg_m2(b) }
+def cfg_and2(a : Nat, b : Nat) → Nat { cfg_and1(a, b) + 2 * cfg_and1(cfg_d2(a), cfg_d2(b)) }
+def cfg_and4(a : Nat, b : Nat) → Nat { cfg_and2(a, b) + 4 * cfg_and2(cfg_d4(a), cfg_d4(b)) }
+def cfg_and8(a : Nat, b : Nat) → Nat { cfg_and4(a, b) + 16 * cfg_and4(cfg_d16(a), cfg_d16(b)) }
+def cfg_and16(a : Nat, b : Nat) → Nat { cfg_and8(a, b) + 256 * cfg_and8(cfg_d256(a), cfg_d256(b)) }
+def cfg_and32(a : Nat, b : Nat) → Nat { cfg_and16(a, b) + 65536 * cfg_and16(cfg_d65536(a), cfg_d65536(b)) }
+def cfg_and64(a : Nat, b : Nat) → Nat { cfg_and32(a, b) + 4294967296 * cfg_and32(cfg_d2p32(a), cfg_d2p32(b)) }
+
+def cfg_or1(a : Nat, b : Nat) → Nat { if a mod 2 == 1 then 1 else b mod 2 }
+def cfg_or2(a : Nat, b : Nat) → Nat { cfg_or1(a, b) + 2 * cfg_or1(a / 2, b / 2) }
+def cfg_or4(a : Nat, b : Nat) → Nat { cfg_or2(a, b) + 4 * cfg_or2(a / 4, b / 4) }
+def cfg_or8(a : Nat, b : Nat) → Nat { cfg_or4(a, b) + 16 * cfg_or4(a / 16, b / 16) }
+def cfg_or16(a : Nat, b : Nat) → Nat { cfg_or8(a, b) + 256 * cfg_or8(a / 256, b / 256) }
+def cfg_or32(a : Nat, b : Nat) → Nat { cfg_or16(a, b) + 65536 * cfg_or16(a / 65536, b / 65536) }
+def cfg_or64(a : Nat, b : Nat) → Nat { cfg_or32(a, b) + 4294967296 * cfg_or32(a / 4294967296, b / 4294967296) }
+
+def cfg_xor1(a : Nat, b : Nat) → Nat { if a mod 2 == b mod 2 then 0 else 1 }
+def cfg_xor2(a : Nat, b : Nat) → Nat { cfg_xor1(a, b) + 2 * cfg_xor1(a / 2, b / 2) }
+def cfg_xor4(a : Nat, b : Nat) → Nat { cfg_xor2(a, b) + 4 * cfg_xor2(a / 4, b / 4) }
+def cfg_xor8(a : Nat, b : Nat) → Nat { cfg_xor4(a, b) + 16 * cfg_xor4(a / 16, b / 16) }
+def cfg_xor16(a : Nat, b : Nat) → Nat { cfg_xor8(a, b) + 256 * cfg_xor8(a / 256, b / 256) }
+def cfg_xor32(a : Nat, b : Nat) → Nat { cfg_xor16(a, b) + 65536 * cfg_xor16(a / 65536, b / 65536) }
+def cfg_xor64(a : Nat, b : Nat) → Nat { cfg_xor32(a, b) + 4294967296 * cfg_xor32(a / 4294967296, b / 4294967296) }
+
+def cfg_eval_bin_raw(op : X86O0BinOp, a : Nat, b : Nat) → Nat {
+  match op {
+    X86O0BinOp.BAdd ⇒ cfg_add64(a, b)
+    X86O0BinOp.BSub ⇒ cfg_sub64(a, b)
+    X86O0BinOp.BMul ⇒ cfg_mul64(a, b)
+    X86O0BinOp.BAnd ⇒ cfg_and64(a, b)
+    X86O0BinOp.BOr  ⇒ cfg_or64(a, b)
+    X86O0BinOp.BXor ⇒ cfg_xor64(a, b)
+  }
+}
+
+def cfg_eval_bin(op : X86O0BinOp, ty : X86O0Ty, a : Nat, b : Nat) → Nat {
+  x86_o0_ty_mask_val(ty, cfg_eval_bin_raw(op, x86_o0_ty_mask_val(ty, a), x86_o0_ty_mask_val(ty, b)))
+}
+
+def cfg_eval_cmp_raw(pred : X86O0Cmp, a : Nat, b : Nat) → Nat {
+  let ua = a mod 18446744073709551616
+  let ub = b mod 18446744073709551616
+  match pred {
+    X86O0Cmp.CEq  ⇒ if ua == ub then 1 else 0
+    X86O0Cmp.CNe  ⇒ if ua == ub then 0 else 1
+    X86O0Cmp.CUlt ⇒ if ua < ub then 1 else 0
+    X86O0Cmp.CUle ⇒ if ub < ua then 0 else 1
+    X86O0Cmp.CUgt ⇒ if ub < ua then 1 else 0
+    X86O0Cmp.CUge ⇒ if ua < ub then 0 else 1
+    X86O0Cmp.CSlt ⇒ cfg_slt64(ua, ub)
+    X86O0Cmp.CSle ⇒ if ua == ub then 1 else cfg_slt64(ua, ub)
+    X86O0Cmp.CSgt ⇒ if ua == ub then 0 else (if cfg_slt64(ua, ub) == 0 then 1 else 0)
+    X86O0Cmp.CSge ⇒ if cfg_slt64(ua, ub) == 0 then 1 else 0
+  }
+}
+
+def cfg_eval_cmp(pred : X86O0Cmp, ty : X86O0Ty, a : Nat, b : Nat) → Nat {
+  let ua = x86_o0_ty_mask_val(ty, a)
+  let ub = x86_o0_ty_mask_val(ty, b)
+  if x86_o0_cmp_is_signed(pred) then
+    cfg_eval_cmp_raw(pred, cfg_sext_ty64(ty, ua), cfg_sext_ty64(ty, ub))
+  else
+    cfg_eval_cmp_raw(pred, ua, ub)
+}
+
+; First-order finite-override SSA slot file (zero funext needed).
+enum CfgRegs {
+  REmpty
+  RSet(slot : Nat, val : Nat, rest : CfgRegs)
+}
+
+def crget(rs : CfgRegs, r : Nat) → Nat
+  decreases rs
+{
+  match rs {
+    CfgRegs.REmpty        ⇒ 0
+    CfgRegs.RSet(k, v, t) ⇒ if k == r then v else crget(t, r)
+  }
+}
+
+def crset(rs : CfgRegs, r : Nat, v : Nat) → CfgRegs {
+  CfgRegs.RSet(r, v, rs)
+}
+
+theorem crget_eq(rs : CfgRegs, r : Nat, v : Nat) : crget(crset(rs, r, v), r) == v by { simp [crset, crget] }
+theorem crget_lt(rs : CfgRegs, r1 : Nat, r2 : Nat, v : Nat, h : r1 < r2) : crget(crset(rs, r1, v), r2) == crget(rs, r2) by { simp [crset, crget] }
+theorem crget_gt(rs : CfgRegs, r1 : Nat, r2 : Nat, v : Nat, h : r2 < r1) : crget(crset(rs, r1, v), r2) == crget(rs, r2) by { simp [crset, crget] }
+
+def cfg_eval_opnd(slots : CfgRegs, op : X86O0Opnd) → Nat {
+  match op {
+    X86O0Opnd.Slot(s) ⇒ crget(slots, s)
+    X86O0Opnd.Imm(v)  ⇒ cfg_u64(v)
+  }
+}
+
+; Parallel phi-copy semantics (reads all RHS values from pre-state `orig`).
+def cfg_apply_copies(orig : CfgRegs, cur : CfgRegs, copies : List[X86O0Copy]) → CfgRegs
+  decreases copies
+{
+  match copies {
+    []        ⇒ cur
+    c :: rest ⇒ cfg_apply_copies(orig, crset(cur, c.dst_slot, cfg_eval_opnd(orig, c.src)), rest)
+  }
+}
+
+theorem cfg_apply_copies_swap_lt(slots : CfgRegs, s0 : Nat, s1 : Nat, h : s0 < s1)
+  : crget(cfg_apply_copies(slots, slots, [X86O0Copy { src := X86O0Opnd.Slot(s1), dst_slot := s0 }, X86O0Copy { src := X86O0Opnd.Slot(s0), dst_slot := s1 }]), s0) == crget(slots, s1) ∧
+    crget(cfg_apply_copies(slots, slots, [X86O0Copy { src := X86O0Opnd.Slot(s1), dst_slot := s0 }, X86O0Copy { src := X86O0Opnd.Slot(s0), dst_slot := s1 }]), s1) == crget(slots, s0)
+by {
+  have r0 : crget(crset(crset(slots, s0, crget(slots, s1)), s1, crget(slots, s0)), s0) == crget(slots, s1) by {
+    have a : crget(crset(crset(slots, s0, crget(slots, s1)), s1, crget(slots, s0)), s0) == crget(crset(slots, s0, crget(slots, s1)), s0) by {
+      exact crget_gt(crset(slots, s0, crget(slots, s1)), s1, s0, crget(slots, s0), h)
+    }
+    have b : crget(crset(slots, s0, crget(slots, s1)), s0) == crget(slots, s1) by {
+      exact crget_eq(slots, s0, crget(slots, s1))
+    }
+    rw [a]
+    exact b
+  }
+  have r1 : crget(crset(crset(slots, s0, crget(slots, s1)), s1, crget(slots, s0)), s1) == crget(slots, s0) by {
+    exact crget_eq(crset(slots, s0, crget(slots, s1)), s1, crget(slots, s0))
+  }
+  have d : cfg_apply_copies(slots, slots, [X86O0Copy { src := X86O0Opnd.Slot(s1), dst_slot := s0 }, X86O0Copy { src := X86O0Opnd.Slot(s0), dst_slot := s1 }]) == crset(crset(slots, s0, crget(slots, s1)), s1, crget(slots, s0)) by { rfl }
+  rw [d]
+  exact And.intro(r0, r1)
+}
+
+; Byte-addressed checked heap (flat physical addresses aligned with `x86_o0_refinement`).
+; `Init(true, b)` = exclusive writable byte; `Init(false, b)` = shared/read-only byte.
+enum CfgCell {
+  Absent
+  Uninit
+  Init(writable : Bool, byte : Nat)
+  Freed
+}
+
+def cfg_cell_owned(c : CfgCell) → Prop {
+  match c {
+    CfgCell.Uninit     ⇒ 0 == 0
+    CfgCell.Init(_, _) ⇒ 0 == 0
+    CfgCell.Absent     ⇒ False
+    CfgCell.Freed      ⇒ False
+  }
+}
+
+def cfg_cell_is_absent(c : CfgCell) → Bool {
+  match c {
+    CfgCell.Absent ⇒ true
+    _              ⇒ false
+  }
+}
+
+def cfg_cell_can_write(c : CfgCell) → Bool {
+  match c {
+    CfgCell.Uninit     ⇒ true
+    CfgCell.Init(w, _) ⇒ w
+    _                  ⇒ false
+  }
+}
+
+def cfg_cell_read(c : CfgCell) → Option[Nat] {
+  match c {
+    CfgCell.Init(_, b) ⇒ some(b mod 256)
+    _                  ⇒ none
+  }
+}
+
+enum CfgHeap {
+  HEmpty
+  HSet(addr : Nat, cell : CfgCell, rest : CfgHeap)
+}
+
+def c_sel_cell(flag : Nat, on_t : CfgCell, on_f : CfgCell) → CfgCell {
+  match flag { 0 ⇒ on_f, _ ⇒ on_t }
+}
+theorem c_sel_cell_1(t : CfgCell, f : CfgCell, fl : Nat, h : fl == 1) : c_sel_cell(fl, t, f) == t by { rw [h]
+  rfl }
+theorem c_sel_cell_0(t : CfgCell, f : CfgCell, fl : Nat, h : fl == 0) : c_sel_cell(fl, t, f) == f by { rw [h]
+  rfl }
+
+def chget(h : CfgHeap, a : Nat) → CfgCell
+  decreases h
+{
+  match h {
+    CfgHeap.HEmpty        ⇒ CfgCell.Absent
+    CfgHeap.HSet(k, c, t) ⇒ c_sel_cell(c_eq01(k, a), c, chget(t, a))
+  }
+}
+
+def chset(h : CfgHeap, a : Nat, c : CfgCell) → CfgHeap {
+  CfgHeap.HSet(a, c, h)
+}
+
+theorem chget_eq(m : CfgHeap, a : Nat, c : CfgCell) : chget(chset(m, a, c), a) == c by {
+  have r : a == a by { rfl }
+  have e : c_eq01(a, a) == 1 by { exact c_eq01_eq(a, a, r) }
+  exact c_sel_cell_1(c, chget(m, a), c_eq01(a, a), e)
+}
+theorem chget_lt(m : CfgHeap, a1 : Nat, a2 : Nat, c : CfgCell, h : a1 < a2) : chget(chset(m, a1, c), a2) == chget(m, a2) by {
+  have e : c_eq01(a1, a2) == 0 by { exact c_eq01_lt(a1, a2, h) }
+  exact c_sel_cell_0(c, chget(m, a2), c_eq01(a1, a2), e)
+}
+theorem chget_gt(m : CfgHeap, a1 : Nat, a2 : Nat, c : CfgCell, h : a2 < a1) : chget(chset(m, a1, c), a2) == chget(m, a2) by {
+  have e : c_eq01(a1, a2) == 0 by { exact c_eq01_gt(a1, a2, h) }
+  exact c_sel_cell_0(c, chget(m, a2), c_eq01(a1, a2), e)
+}
+
+def cfg_owned(h : CfgHeap, a : Nat) → Prop { cfg_cell_owned(chget(h, a)) }
+
+def cfg_opt_nat_and(o1 : Option[Nat], o2 : Option[Nat]) → Option[Nat] {
+  match o1 {
+    none    ⇒ none
+    some(a) ⇒ match o2 {
+      none    ⇒ none
+      some(b) ⇒ some(a + 256 * b)
+    }
+  }
+}
+
+def cfg_read1(h : CfgHeap, a : Nat) → Option[Nat] { cfg_cell_read(chget(h, a)) }
+
+def cfg_read4(h : CfgHeap, a : Nat) → Option[Nat] {
+  match cfg_read1(h, a) {
+    none ⇒ none
+    some(b0) ⇒ match cfg_read1(h, a + 1) {
+      none ⇒ none
+      some(b1) ⇒ match cfg_read1(h, a + 2) {
+        none ⇒ none
+        some(b2) ⇒ match cfg_read1(h, a + 3) {
+          none ⇒ none
+          some(b3) ⇒ some(b0 + b1 * 256 + b2 * 65536 + b3 * 16777216)
+        }
+      }
+    }
+  }
+}
+
+def cfg_read8(h : CfgHeap, a : Nat) → Option[Nat] {
+  match cfg_read4(h, a) {
+    none ⇒ none
+    some(lo) ⇒ match cfg_read4(h, a + 4) {
+      none ⇒ none
+      some(hi) ⇒ some(lo + hi * 4294967296)
+    }
+  }
+}
+
+def cfg_read_ty(h : CfgHeap, ty : X86O0Ty, a : Nat) → Option[Nat] {
+  match ty {
+    X86O0Ty.T1   ⇒ match cfg_read1(h, a) { some(b) ⇒ some(b mod 2), none ⇒ none }
+    X86O0Ty.T32  ⇒ cfg_read4(h, a)
+    X86O0Ty.T64  ⇒ cfg_read8(h, a)
+    X86O0Ty.TPtr ⇒ cfg_read8(h, a)
+  }
+}
+
+def cfg_andb(a : Bool, b : Bool) → Bool { if a then b else false }
+
+def cfg_cw1(h : CfgHeap, a : Nat) → Bool { cfg_cell_can_write(chget(h, a)) }
+
+def cfg_cw4(h : CfgHeap, a : Nat) → Bool {
+  cfg_andb(cfg_cw1(h, a), cfg_andb(cfg_cw1(h, a + 1), cfg_andb(cfg_cw1(h, a + 2), cfg_cw1(h, a + 3))))
+}
+
+def cfg_cw8(h : CfgHeap, a : Nat) → Bool {
+  cfg_andb(cfg_cw4(h, a), cfg_cw4(h, a + 4))
+}
+
+def cfg_cw_ty(h : CfgHeap, ty : X86O0Ty, a : Nat) → Bool {
+  match ty {
+    X86O0Ty.T1   ⇒ cfg_cw1(h, a)
+    X86O0Ty.T32  ⇒ cfg_cw4(h, a)
+    X86O0Ty.T64  ⇒ cfg_cw8(h, a)
+    X86O0Ty.TPtr ⇒ cfg_cw8(h, a)
+  }
+}
+
+def cfg_write1(h : CfgHeap, a : Nat, v : Nat) → CfgHeap {
+  chset(h, a, CfgCell.Init(true, v mod 256))
+}
+
+def cfg_write4b(h : CfgHeap, a : Nat, b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat) → CfgHeap {
+  cfg_write1(cfg_write1(cfg_write1(cfg_write1(h, a, b0), a + 1, b1), a + 2, b2), a + 3, b3)
+}
+
+def cfg_write4(h : CfgHeap, a : Nat, v : Nat) → CfgHeap {
+  cfg_write4b(h, a, cfg_b0(v), cfg_b1(v), cfg_b2(v), cfg_b3(v))
+}
+
+def cfg_write8(h : CfgHeap, a : Nat, v : Nat) → CfgHeap {
+  cfg_write4(cfg_write4(h, a, cfg_u32(v)), a + 4, cfg_hi32(v))
+}
+
+def cfg_write_ty(h : CfgHeap, ty : X86O0Ty, a : Nat, v : Nat) → CfgHeap {
+  match ty {
+    X86O0Ty.T1   ⇒ cfg_write1(h, a, v mod 2)
+    X86O0Ty.T32  ⇒ cfg_write4(h, a, v)
+    X86O0Ty.T64  ⇒ cfg_write8(h, a, v)
+    X86O0Ty.TPtr ⇒ cfg_write8(h, a, v)
+  }
+}
+
+def cfg_abs4(h : CfgHeap, a : Nat) → Bool {
+  cfg_andb(cfg_cell_is_absent(chget(h, a)),
+  cfg_andb(cfg_cell_is_absent(chget(h, a + 1)),
+  cfg_andb(cfg_cell_is_absent(chget(h, a + 2)), cfg_cell_is_absent(chget(h, a + 3)))))
+}
+
+def cfg_abs8(h : CfgHeap, a : Nat) → Bool {
+  cfg_andb(cfg_abs4(h, a), cfg_abs4(h, a + 4))
+}
+
+def cfg_fill4(h : CfgHeap, a : Nat, c : CfgCell) → CfgHeap {
+  chset(chset(chset(chset(h, a, c), a + 1, c), a + 2, c), a + 3, c)
+}
+
+def cfg_fill8(h : CfgHeap, a : Nat, c : CfgCell) → CfgHeap {
+  cfg_fill4(cfg_fill4(h, a, c), a + 4, c)
+}
+
+def cfg_alloca_slot(h : CfgHeap, a : Nat) → CfgHeap { cfg_fill8(h, a, CfgCell.Uninit) }
+def cfg_free_slot(h : CfgHeap, a : Nat) → CfgHeap { cfg_fill8(h, a, CfgCell.Freed) }
+
+def cfg_teardown_allocs(h : CfgHeap, allocs : List[Nat]) → CfgHeap
+  decreases allocs
+{
+  match allocs {
+    []        ⇒ h
+    a :: rest ⇒ cfg_teardown_allocs(cfg_free_slot(h, a), rest)
+  }
+}
+
+; Heap write/fill/teardown preservation lemmas
+theorem chget_set4_outside(m : CfgHeap, a : Nat, q : Nat, c0 : CfgCell, c1 : CfgCell, c2 : CfgCell, c3 : CfgCell, hq : q < a ∨ a + 4 ≤ q)
+  : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), q) == chget(m, q)
+by {
+  cases hq {
+    Or.inl(hl) ⇒ {
+      have l3 : q < a + 3 by omega
+      have l2 : q < a + 2 by omega
+      have l1 : q < a + 1 by omega
+      have e3 : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), q) == chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), q) by { exact chget_gt(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, q, c3, l3) }
+      have e2 : chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), q) == chget(chset(chset(m, a, c0), a + 1, c1), q) by { exact chget_gt(chset(chset(m, a, c0), a + 1, c1), a + 2, q, c2, l2) }
+      have e1 : chget(chset(chset(m, a, c0), a + 1, c1), q) == chget(chset(m, a, c0), q) by { exact chget_gt(chset(m, a, c0), a + 1, q, c1, l1) }
+      have e0 : chget(chset(m, a, c0), q) == chget(m, q) by { exact chget_gt(m, a, q, c0, hl) }
+      rw [e3]
+      rw [e2]
+      rw [e1]
+      exact e0
+    }
+    Or.inr(hg) ⇒ {
+      have g3 : a + 3 < q by omega
+      have g2 : a + 2 < q by omega
+      have g1 : a + 1 < q by omega
+      have g0 : a < q by omega
+      have e3 : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), q) == chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), q) by { exact chget_lt(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, q, c3, g3) }
+      have e2 : chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), q) == chget(chset(chset(m, a, c0), a + 1, c1), q) by { exact chget_lt(chset(chset(m, a, c0), a + 1, c1), a + 2, q, c2, g2) }
+      have e1 : chget(chset(chset(m, a, c0), a + 1, c1), q) == chget(chset(m, a, c0), q) by { exact chget_lt(chset(m, a, c0), a + 1, q, c1, g1) }
+      have e0 : chget(chset(m, a, c0), q) == chget(m, q) by { exact chget_lt(m, a, q, c0, g0) }
+      rw [e3]
+      rw [e2]
+      rw [e1]
+      exact e0
+    }
+  }
+}
+
+theorem chget_set4_0(m : CfgHeap, a : Nat, c0 : CfgCell, c1 : CfgCell, c2 : CfgCell, c3 : CfgCell)
+  : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a) == c0
+by {
+  have l3 : a < a + 3 by omega
+  have l2 : a < a + 2 by omega
+  have l1 : a < a + 1 by omega
+  have e3 : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a) == chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a) by { exact chget_gt(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, a, c3, l3) }
+  have e2 : chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a) == chget(chset(chset(m, a, c0), a + 1, c1), a) by { exact chget_gt(chset(chset(m, a, c0), a + 1, c1), a + 2, a, c2, l2) }
+  have e1 : chget(chset(chset(m, a, c0), a + 1, c1), a) == chget(chset(m, a, c0), a) by { exact chget_gt(chset(m, a, c0), a + 1, a, c1, l1) }
+  rw [e3]
+  rw [e2]
+  rw [e1]
+  exact chget_eq(m, a, c0)
+}
+
+theorem chget_set4_1(m : CfgHeap, a : Nat, c0 : CfgCell, c1 : CfgCell, c2 : CfgCell, c3 : CfgCell)
+  : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a + 1) == c1
+by {
+  have l3 : a + 1 < a + 3 by omega
+  have l2 : a + 1 < a + 2 by omega
+  have e3 : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a + 1) == chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 1) by { exact chget_gt(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, a + 1, c3, l3) }
+  have e2 : chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 1) == chget(chset(chset(m, a, c0), a + 1, c1), a + 1) by { exact chget_gt(chset(chset(m, a, c0), a + 1, c1), a + 2, a + 1, c2, l2) }
+  rw [e3]
+  rw [e2]
+  exact chget_eq(chset(m, a, c0), a + 1, c1)
+}
+
+theorem chget_set4_2(m : CfgHeap, a : Nat, c0 : CfgCell, c1 : CfgCell, c2 : CfgCell, c3 : CfgCell)
+  : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a + 2) == c2
+by {
+  have l3 : a + 2 < a + 3 by omega
+  have e3 : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a + 2) == chget(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 2) by { exact chget_gt(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, a + 2, c3, l3) }
+  rw [e3]
+  exact chget_eq(chset(chset(m, a, c0), a + 1, c1), a + 2, c2)
+}
+
+theorem chget_set4_3(m : CfgHeap, a : Nat, c0 : CfgCell, c1 : CfgCell, c2 : CfgCell, c3 : CfgCell)
+  : chget(chset(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3), a + 3) == c3
+by { exact chget_eq(chset(chset(chset(m, a, c0), a + 1, c1), a + 2, c2), a + 3, c3) }
+
+theorem cfg_fill4_outside(h : CfgHeap, a : Nat, q : Nat, c : CfgCell, hq : q < a ∨ a + 4 ≤ q)
+  : chget(cfg_fill4(h, a, c), q) == chget(h, q)
+by { exact chget_set4_outside(h, a, q, c, c, c, c, hq) }
+
+theorem cfg_fill8_outside(h : CfgHeap, a : Nat, q : Nat, c : CfgCell, hq : q < a ∨ a + 8 ≤ q)
+  : chget(cfg_fill8(h, a, c), q) == chget(h, q)
+by {
+  have hhi : q < a + 4 ∨ (a + 4) + 4 ≤ q by {
+    cases hq {
+      Or.inl(hl) ⇒ { have x : q < a + 4 by omega
+        exact Or.inl(x) }
+      Or.inr(hg) ⇒ { have x : (a + 4) + 4 ≤ q by omega
+        exact Or.inr(x) }
+    }
+  }
+  have hlo : q < a ∨ a + 4 ≤ q by {
+    cases hq {
+      Or.inl(hl) ⇒ { exact Or.inl(hl) }
+      Or.inr(hg) ⇒ { have x : a + 4 ≤ q by omega
+        exact Or.inr(x) }
+    }
+  }
+  have hd : cfg_fill8(h, a, c) == cfg_fill4(cfg_fill4(h, a, c), a + 4, c) by { rfl }
+  have e1 : chget(cfg_fill4(cfg_fill4(h, a, c), a + 4, c), q) == chget(cfg_fill4(h, a, c), q) by {
+    exact cfg_fill4_outside(cfg_fill4(h, a, c), a + 4, q, c, hhi)
+  }
+  have e2 : chget(cfg_fill4(h, a, c), q) == chget(h, q) by {
+    exact cfg_fill4_outside(h, a, q, c, hlo)
+  }
+  rw [hd]
+  rw [e1]
+  exact e2
+}
+
+theorem cfg_fill4_in_range(h : CfgHeap, a : Nat, d : Nat, c : CfgCell)
+  : d < 4 → chget(cfg_fill4(h, a, c), a + d) == c
+by {
+  cases d {
+    0 ⇒ { intro _
+      have e : a + 0 == a by omega
+      rw [e]
+      exact chget_set4_0(h, a, c, c, c, c) }
+    succ(d1) ⇒ { cases d1 {
+      0 ⇒ { intro _
+        have e : a + (0 + 1) == a + 1 by omega
+        rw [e]
+        exact chget_set4_1(h, a, c, c, c, c) }
+      succ(d2) ⇒ { cases d2 {
+        0 ⇒ { intro _
+          have e : a + ((0 + 1) + 1) == a + 2 by omega
+          rw [e]
+          exact chget_set4_2(h, a, c, c, c, c) }
+        succ(d3) ⇒ { cases d3 {
+          0 ⇒ { intro _
+            have e : a + (((0 + 1) + 1) + 1) == a + 3 by omega
+            rw [e]
+            exact chget_set4_3(h, a, c, c, c, c) }
+          succ(_) ⇒ { intro hd
+            have ff : False by omega
+            exact False.elim(ff) }
+        } }
+      } }
+    } }
+  }
+}
+
+theorem cfg_fill8_in_range_lo(h : CfgHeap, a : Nat, d : Nat, c : CfgCell, hlt : d < 4)
+  : chget(cfg_fill8(h, a, c), a + d) == c
+by {
+  have hdef : cfg_fill8(h, a, c) == cfg_fill4(cfg_fill4(h, a, c), a + 4, c) by { rfl }
+  have hout : a + d < a + 4 by omega
+  have e1 : chget(cfg_fill4(cfg_fill4(h, a, c), a + 4, c), a + d) == chget(cfg_fill4(h, a, c), a + d) by {
+    exact cfg_fill4_outside(cfg_fill4(h, a, c), a + 4, a + d, c, Or.inl(hout))
+  }
+  rw [hdef]
+  rw [e1]
+  have f : d < 4 → chget(cfg_fill4(h, a, c), a + d) == c by { exact cfg_fill4_in_range(h, a, d, c) }
+  exact f(hlt)
+}
+
+theorem cfg_fill8_in_range_hi(h : CfgHeap, a : Nat, d : Nat, c : CfgCell, hlt : d < 4)
+  : chget(cfg_fill8(h, a, c), a + (d + 4)) == c
+by {
+  have hdef : cfg_fill8(h, a, c) == cfg_fill4(cfg_fill4(h, a, c), a + 4, c) by { rfl }
+  have e : a + (d + 4) == (a + 4) + d by omega
+  rw [hdef]
+  rw [e]
+  have f : d < 4 → chget(cfg_fill4(cfg_fill4(h, a, c), a + 4, c), (a + 4) + d) == c by {
+    exact cfg_fill4_in_range(cfg_fill4(h, a, c), a + 4, d, c)
+  }
+  exact f(hlt)
+}
+
+theorem cfg_fill8_in_range_d(h : CfgHeap, a : Nat, d : Nat, c : CfgCell)
+  : d < 8 → chget(cfg_fill8(h, a, c), a + d) == c
+by {
+  cases d {
+    0 ⇒ { intro _
+      have t : 0 < 4 by omega
+      exact cfg_fill8_in_range_lo(h, a, 0, c, t) }
+    succ(d1) ⇒ { cases d1 {
+      0 ⇒ { intro _
+        have t : 0 + 1 < 4 by omega
+        exact cfg_fill8_in_range_lo(h, a, 0 + 1, c, t) }
+      succ(d2) ⇒ { cases d2 {
+        0 ⇒ { intro _
+          have t : (0 + 1) + 1 < 4 by omega
+          exact cfg_fill8_in_range_lo(h, a, (0 + 1) + 1, c, t) }
+        succ(d3) ⇒ { cases d3 {
+          0 ⇒ { intro _
+            have t : ((0 + 1) + 1) + 1 < 4 by omega
+            exact cfg_fill8_in_range_lo(h, a, ((0 + 1) + 1) + 1, c, t) }
+          succ(d4) ⇒ { cases d4 {
+            0 ⇒ { intro _
+              have t : 0 < 4 by omega
+              have e : a + ((((0 + 1) + 1) + 1) + 1) == a + (0 + 4) by omega
+              rw [e]
+              exact cfg_fill8_in_range_hi(h, a, 0, c, t) }
+            succ(d5) ⇒ { cases d5 {
+              0 ⇒ { intro _
+                have t : 1 < 4 by omega
+                have e : a + (((((0 + 1) + 1) + 1) + 1) + 1) == a + (1 + 4) by omega
+                rw [e]
+                exact cfg_fill8_in_range_hi(h, a, 1, c, t) }
+              succ(d6) ⇒ { cases d6 {
+                0 ⇒ { intro _
+                  have t : 2 < 4 by omega
+                  have e : a + ((((((0 + 1) + 1) + 1) + 1) + 1) + 1) == a + (2 + 4) by omega
+                  rw [e]
+                  exact cfg_fill8_in_range_hi(h, a, 2, c, t) }
+                succ(d7) ⇒ { cases d7 {
+                  0 ⇒ { intro _
+                    have t : 3 < 4 by omega
+                    have e : a + (((((((0 + 1) + 1) + 1) + 1) + 1) + 1) + 1) == a + (3 + 4) by omega
+                    rw [e]
+                    exact cfg_fill8_in_range_hi(h, a, 3, c, t) }
+                  succ(d8) ⇒ { intro hd
+                    have hnn : 0 ≤ d8 by { exact c_nat_nonneg(d8) }
+                    have ff : False by omega
+                    exact False.elim(ff) }
+                } }
+              } }
+            } }
+          } }
+        } }
+      } }
+    } }
+  }
+}
+
+theorem cfg_fill8_in_range_sub(h : CfgHeap, a : Nat, q : Nat, d : Nat, c : CfgCell, eqd : q == a + d, hlt : d < 8)
+  : chget(cfg_fill8(h, a, c), q) == c
+by {
+  have f : d < 8 → chget(cfg_fill8(h, a, c), a + d) == c by { exact cfg_fill8_in_range_d(h, a, d, c) }
+  rw [eqd]
+  exact f(hlt)
+}
+
+theorem c_nat_exists_diff(a : Nat) : ∀ (q : Nat), a ≤ q → ∃ (d : Nat), q == a + d by {
+  induction a {
+    0 ⇒ { intros q _
+      use q
+      omega }
+    succ(k) ⇒ {
+      intro q
+      cases q {
+        0 ⇒ { intro hle
+          have hnn : 0 ≤ k by { exact c_nat_nonneg(k) }
+          have ff : False by omega
+          exact False.elim(ff) }
+        succ(m) ⇒ { intro hle
+          have hkm : k ≤ m by omega
+          have ex : ∃ (d : Nat), m == k + d by { exact ih(m, hkm) }
+          cases ex { Exists.intro(d, ed) ⇒ {
+            use d
+            omega
+          } } }
+      }
+    }
+  }
+}
+
+theorem cfg_fill8_in_range(h : CfgHeap, a : Nat, q : Nat, c : CfgCell, hlo : a ≤ q, hhi : q < a + 8)
+  : chget(cfg_fill8(h, a, c), q) == c
+by {
+  have ex : ∃ (d : Nat), q == a + d by {
+    have f : ∀ (q : Nat), a ≤ q → ∃ (d : Nat), q == a + d by { exact c_nat_exists_diff(a) }
+    exact f(q, hlo)
+  }
+  cases ex { Exists.intro(d, eqd) ⇒ {
+    have hnn : 0 ≤ d by { exact c_nat_nonneg(d) }
+    have hlt : d < 8 by omega
+    exact cfg_fill8_in_range_sub(h, a, q, d, c, eqd, hlt)
+  } }
+}
+
+theorem cfg_free_slot_freed_at(h : CfgHeap, a : Nat, q : Nat, hlo : a ≤ q, hhi : q < a + 8)
+  : chget(cfg_free_slot(h, a), q) == CfgCell.Freed
+by { exact cfg_fill8_in_range(h, a, q, CfgCell.Freed, hlo, hhi) }
+
+theorem cfg_alloca_slot_uninit_at(h : CfgHeap, a : Nat, q : Nat, hlo : a ≤ q, hhi : q < a + 8)
+  : chget(cfg_alloca_slot(h, a), q) == CfgCell.Uninit
+by { exact cfg_fill8_in_range(h, a, q, CfgCell.Uninit, hlo, hhi) }
+
+theorem cfg_alloca_slot_cw1(h : CfgHeap, a : Nat, q : Nat, hlo : a ≤ q, hhi : q < a + 8)
+  : cfg_cw1(cfg_alloca_slot(h, a), q) == true
+by {
+  have hu : chget(cfg_alloca_slot(h, a), q) == CfgCell.Uninit by { exact cfg_alloca_slot_uninit_at(h, a, q, hlo, hhi) }
+  have hd : cfg_cw1(cfg_alloca_slot(h, a), q) == cfg_cell_can_write(chget(cfg_alloca_slot(h, a), q)) by { rfl }
+  rw [hd]
+  rw [hu]
+  rfl
+}
+
+theorem cfg_andb_true(a : Bool, b : Bool, ha : a == true, hb : b == true) : cfg_andb(a, b) == true by {
+  rw [ha]
+  rw [hb]
+  rfl
+}
+
+theorem cfg_alloca_slot_cw8(h : CfgHeap, a : Nat) : cfg_cw8(cfg_alloca_slot(h, a), a) == true by {
+  have l0a : a ≤ a + 0 by omega
+  have l0b : a + 0 < a + 8 by omega
+  have c0 : cfg_cw1(cfg_alloca_slot(h, a), a) == true by { exact cfg_alloca_slot_cw1(h, a, a, l0a, l0b) }
+  have l1a : a ≤ a + 1 by omega
+  have l1b : a + 1 < a + 8 by omega
+  have c1 : cfg_cw1(cfg_alloca_slot(h, a), a + 1) == true by { exact cfg_alloca_slot_cw1(h, a, a + 1, l1a, l1b) }
+  have l2a : a ≤ a + 2 by omega
+  have l2b : a + 2 < a + 8 by omega
+  have c2 : cfg_cw1(cfg_alloca_slot(h, a), a + 2) == true by { exact cfg_alloca_slot_cw1(h, a, a + 2, l2a, l2b) }
+  have l3a : a ≤ a + 3 by omega
+  have l3b : a + 3 < a + 8 by omega
+  have c3 : cfg_cw1(cfg_alloca_slot(h, a), a + 3) == true by { exact cfg_alloca_slot_cw1(h, a, a + 3, l3a, l3b) }
+  have l4a : a ≤ a + 4 by omega
+  have l4b : a + 4 < a + 8 by omega
+  have c4 : cfg_cw1(cfg_alloca_slot(h, a), a + 4) == true by { exact cfg_alloca_slot_cw1(h, a, a + 4, l4a, l4b) }
+  have l5a : a ≤ a + 4 + 1 by omega
+  have l5b : a + 4 + 1 < a + 8 by omega
+  have c5 : cfg_cw1(cfg_alloca_slot(h, a), a + 4 + 1) == true by { exact cfg_alloca_slot_cw1(h, a, a + 4 + 1, l5a, l5b) }
+  have l6a : a ≤ a + 4 + 2 by omega
+  have l6b : a + 4 + 2 < a + 8 by omega
+  have c6 : cfg_cw1(cfg_alloca_slot(h, a), a + 4 + 2) == true by { exact cfg_alloca_slot_cw1(h, a, a + 4 + 2, l6a, l6b) }
+  have l7a : a ≤ a + 4 + 3 by omega
+  have l7b : a + 4 + 3 < a + 8 by omega
+  have c7 : cfg_cw1(cfg_alloca_slot(h, a), a + 4 + 3) == true by { exact cfg_alloca_slot_cw1(h, a, a + 4 + 3, l7a, l7b) }
+  simp [cfg_cw8, cfg_cw4, cfg_andb, c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+def cfg_outside_allocs(allocs : List[Nat], q : Nat) → Prop
+  decreases allocs
+{
+  match allocs {
+    []        ⇒ 0 == 0
+    a :: rest ⇒ (q < a ∨ a + 8 ≤ q) ∧ cfg_outside_allocs(rest, q)
+  }
+}
+
+theorem cfg_teardown_preserves_outside(allocs : List[Nat])
+  : ∀ (h0 : CfgHeap), ∀ (q : Nat), cfg_outside_allocs(allocs, q) → chget(cfg_teardown_allocs(h0, allocs), q) == chget(h0, q)
+by {
+  induction allocs {
+    [] ⇒ { intros h0 q _
+      rfl }
+    a :: rest ⇒ {
+      intros h0 q ho
+      have hs : (q < a ∨ a + 8 ≤ q) ∧ cfg_outside_allocs(rest, q) by { exact ho }
+      cases hs { And.intro(ha, hr) ⇒ {
+        have hd : cfg_teardown_allocs(h0, a :: rest) == cfg_teardown_allocs(cfg_free_slot(h0, a), rest) by { rfl }
+        have e1 : chget(cfg_teardown_allocs(cfg_free_slot(h0, a), rest), q) == chget(cfg_free_slot(h0, a), q) by {
+          exact ih(cfg_free_slot(h0, a), q, hr)
+        }
+        have e2 : chget(cfg_free_slot(h0, a), q) == chget(h0, q) by {
+          exact cfg_fill8_outside(h0, a, q, CfgCell.Freed, ha)
+        }
+        rw [hd]
+        rw [e1]
+        exact e2
+      } } }
+  }
+}
+
+theorem cfg_write4b_outside(h : CfgHeap, a : Nat, q : Nat, b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat, hq : q < a ∨ a + 4 ≤ q)
+  : chget(cfg_write4b(h, a, b0, b1, b2, b3), q) == chget(h, q)
+by {
+  exact chget_set4_outside(h, a, q, CfgCell.Init(true, cfg_u8(b0)), CfgCell.Init(true, cfg_u8(b1)), CfgCell.Init(true, cfg_u8(b2)), CfgCell.Init(true, cfg_u8(b3)), hq)
+}
+
+theorem cfg_write8_outside(h : CfgHeap, a : Nat, q : Nat, v : Nat, hq : q < a ∨ a + 8 ≤ q)
+  : chget(cfg_write8(h, a, v), q) == chget(h, q)
+by {
+  have hhi : q < a + 4 ∨ (a + 4) + 4 ≤ q by {
+    cases hq {
+      Or.inl(hl) ⇒ { have x : q < a + 4 by omega
+        exact Or.inl(x) }
+      Or.inr(hg) ⇒ { have x : (a + 4) + 4 ≤ q by omega
+        exact Or.inr(x) }
+    }
+  }
+  have hlo : q < a ∨ a + 4 ≤ q by {
+    cases hq {
+      Or.inl(hl) ⇒ { exact Or.inl(hl) }
+      Or.inr(hg) ⇒ { have x : a + 4 ≤ q by omega
+        exact Or.inr(x) }
+    }
+  }
+  have hd : cfg_write8(h, a, v) == cfg_write4(cfg_write4(h, a, cfg_u32(v)), a + 4, cfg_hi32(v)) by { rfl }
+  have e1 : chget(cfg_write4(cfg_write4(h, a, cfg_u32(v)), a + 4, cfg_hi32(v)), q) == chget(cfg_write4(h, a, cfg_u32(v)), q) by {
+    exact cfg_write4b_outside(cfg_write4(h, a, cfg_u32(v)), a + 4, q, cfg_b0(cfg_hi32(v)), cfg_b1(cfg_hi32(v)), cfg_b2(cfg_hi32(v)), cfg_b3(cfg_hi32(v)), hhi)
+  }
+  have e2 : chget(cfg_write4(h, a, cfg_u32(v)), q) == chget(h, q) by {
+    exact cfg_write4b_outside(h, a, q, cfg_b0(cfg_u32(v)), cfg_b1(cfg_u32(v)), cfg_b2(cfg_u32(v)), cfg_b3(cfg_u32(v)), hlo)
+  }
+  rw [hd]
+  rw [e1]
+  exact e2
+}
+
+theorem cfg_mod256_idem(x : Nat) : (x mod 256) mod 256 == x mod 256 by auto
+
+theorem cfg_read1_of_init(h : CfgHeap, a : Nat, b : Nat, hc : chget(h, a) == CfgCell.Init(true, b))
+  : cfg_read1(h, a) == some(cfg_u8(b))
+by {
+  have hd : cfg_read1(h, a) == cfg_cell_read(chget(h, a)) by { rfl }
+  rw [hd]
+  rw [hc]
+  rfl
+}
+
+def cfg_comb4(o0 : Option[Nat], o1 : Option[Nat], o2 : Option[Nat], o3 : Option[Nat]) → Option[Nat] {
+  match o0 {
+    none ⇒ none
+    some(b0) ⇒ match o1 {
+      none ⇒ none
+      some(b1) ⇒ match o2 {
+        none ⇒ none
+        some(b2) ⇒ match o3 {
+          none ⇒ none
+          some(b3) ⇒ some(b0 + b1 * 256 + b2 * 65536 + b3 * 16777216)
+        }
+      }
+    }
+  }
+}
+
+def cfg_comb8(o0 : Option[Nat], o1 : Option[Nat]) → Option[Nat] {
+  match o0 {
+    none ⇒ none
+    some(lo) ⇒ match o1 {
+      none ⇒ none
+      some(hi) ⇒ some(lo + hi * 4294967296)
+    }
+  }
+}
+
+theorem cfg_read4_of_bytes(h : CfgHeap, a : Nat, b0 : Nat, b1 : Nat, b2 : Nat, b3 : Nat,
+                           r0 : cfg_read1(h, a) == some(b0), r1 : cfg_read1(h, a + 1) == some(b1),
+                           r2 : cfg_read1(h, a + 2) == some(b2), r3 : cfg_read1(h, a + 3) == some(b3))
+  : cfg_read4(h, a) == some(b0 + b1 * 256 + b2 * 65536 + b3 * 16777216)
+by {
+  have hd : cfg_read4(h, a) == cfg_comb4(cfg_read1(h, a), cfg_read1(h, a + 1), cfg_read1(h, a + 2), cfg_read1(h, a + 3)) by { rfl }
+  rw [hd]
+  rw [r0]
+  rw [r1]
+  rw [r2]
+  rw [r3]
+  rfl
+}
+
+theorem cfg_read8_of_words(h : CfgHeap, a : Nat, lo : Nat, hi : Nat,
+                           rlo : cfg_read4(h, a) == some(lo), rhi : cfg_read4(h, a + 4) == some(hi))
+  : cfg_read8(h, a) == some(lo + hi * 4294967296)
+by {
+  have hd : cfg_read8(h, a) == cfg_comb8(cfg_read4(h, a), cfg_read4(h, a + 4)) by { rfl }
+  rw [hd]
+  rw [rlo]
+  rw [rhi]
+  rfl
+}
+
+theorem cfg_read1_write1(h : CfgHeap, a : Nat, v : Nat, hv : v < 256)
+  : cfg_read1(cfg_write1(h, a, v), a) == some(v)
+by {
+  have m : cfg_u8(v) == v by auto
+  have hc : chget(cfg_write1(h, a, v), a) == CfgCell.Init(true, cfg_u8(v)) by { exact chget_eq(h, a, CfgCell.Init(true, cfg_u8(v))) }
+  have r : cfg_read1(cfg_write1(h, a, v), a) == some(cfg_u8(cfg_u8(v))) by { exact cfg_read1_of_init(cfg_write1(h, a, v), a, cfg_u8(v), hc) }
+  rw [r]
+  rw [m]
+  rw [m]
+  rfl
+}
+
+theorem cfg_read4_write4_small(h : CfgHeap, a : Nat, v : Nat, hv : v < 256)
+  : cfg_read4(cfg_write4(h, a, v), a) == some(v)
+by {
+  have m0 : cfg_u8(v) == v by auto
+  have d0 : cfg_d256(v) == 0 by auto
+  have mz : cfg_u8(0) == 0 by auto
+  have hb0 : cfg_b0(v) == v by { exact m0 }
+  have hb1 : cfg_b1(v) == 0 by {
+    have h1 : cfg_b1(v) == cfg_d256(v) mod 256 by { rfl }
+    rw [h1]
+    rw [d0]
+    exact mz
+  }
+  have hb2 : cfg_b2(v) == 0 by {
+    have h2 : cfg_b2(v) == (cfg_d256(v) / 256) mod 256 by { rfl }
+    rw [h2]
+    rw [d0]
+    auto
+  }
+  have hb3 : cfg_b3(v) == 0 by {
+    have h3 : cfg_b3(v) == ((cfg_d256(v) / 256) / 256) mod 256 by { rfl }
+    rw [h3]
+    rw [d0]
+    auto
+  }
+  have hw4 : cfg_write4(h, a, v) == cfg_write4b(h, a, v, 0, 0, 0) by {
+    have hd : cfg_write4(h, a, v) == cfg_write4b(h, a, cfg_b0(v), cfg_b1(v), cfg_b2(v), cfg_b3(v)) by { rfl }
+    rw [hd]
+    rw [hb0]
+    rw [hb1]
+    rw [hb2]
+    rw [hb3]
+    rfl
+  }
+  rw [hw4]
+  have c0 : chget(cfg_write4b(h, a, v, 0, 0, 0), a) == CfgCell.Init(true, cfg_u8(v)) by {
+    exact chget_set4_0(h, a, CfgCell.Init(true, cfg_u8(v)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)))
+  }
+  have c1 : chget(cfg_write4b(h, a, v, 0, 0, 0), a + 1) == CfgCell.Init(true, cfg_u8(0)) by {
+    exact chget_set4_1(h, a, CfgCell.Init(true, cfg_u8(v)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)))
+  }
+  have c2 : chget(cfg_write4b(h, a, v, 0, 0, 0), a + 2) == CfgCell.Init(true, cfg_u8(0)) by {
+    exact chget_set4_2(h, a, CfgCell.Init(true, cfg_u8(v)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)))
+  }
+  have c3 : chget(cfg_write4b(h, a, v, 0, 0, 0), a + 3) == CfgCell.Init(true, cfg_u8(0)) by {
+    exact chget_set4_3(h, a, CfgCell.Init(true, cfg_u8(v)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)), CfgCell.Init(true, cfg_u8(0)))
+  }
+  have r0 : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a) == some(v) by {
+    have t : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a) == some(cfg_u8(cfg_u8(v))) by { exact cfg_read1_of_init(cfg_write4b(h, a, v, 0, 0, 0), a, cfg_u8(v), c0) }
+    rw [t]
+    rw [m0]
+    rw [m0]
+    rfl
+  }
+  have r1 : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a + 1) == some(0) by {
+    have t : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a + 1) == some(cfg_u8(cfg_u8(0))) by { exact cfg_read1_of_init(cfg_write4b(h, a, v, 0, 0, 0), a + 1, cfg_u8(0), c1) }
+    rw [t]
+    rw [mz]
+    rw [mz]
+    rfl
+  }
+  have r2 : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a + 2) == some(0) by {
+    have t : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a + 2) == some(cfg_u8(cfg_u8(0))) by { exact cfg_read1_of_init(cfg_write4b(h, a, v, 0, 0, 0), a + 2, cfg_u8(0), c2) }
+    rw [t]
+    rw [mz]
+    rw [mz]
+    rfl
+  }
+  have r3 : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a + 3) == some(0) by {
+    have t : cfg_read1(cfg_write4b(h, a, v, 0, 0, 0), a + 3) == some(cfg_u8(cfg_u8(0))) by { exact cfg_read1_of_init(cfg_write4b(h, a, v, 0, 0, 0), a + 3, cfg_u8(0), c3) }
+    rw [t]
+    rw [mz]
+    rw [mz]
+    rfl
+  }
+  have rf : cfg_read4(cfg_write4b(h, a, v, 0, 0, 0), a) == some(v + 0 * 256 + 0 * 65536 + 0 * 16777216) by {
+    exact cfg_read4_of_bytes(cfg_write4b(h, a, v, 0, 0, 0), a, v, 0, 0, 0, r0, r1, r2, r3)
+  }
+  have ev : v + 0 * 256 + 0 * 65536 + 0 * 16777216 == v by omega
+  rw [rf]
+  rw [ev]
+  rfl
+}
+
+theorem cfg_read8_write8_small(h : CfgHeap, a : Nat, v : Nat, hv : v < 256)
+  : cfg_read8(cfg_write8(h, a, v), a) == some(v)
+by {
+  have hlo : cfg_u32(v) == v by auto
+  have hhi : cfg_hi32(v) == 0 by {
+    have d : v / 4294967296 == 0 by auto
+    simp [cfg_hi32, d]
+  }
+  have hz : 0 < 256 by omega
+  have rhi : cfg_read4(cfg_write8(h, a, v), a + 4) == some(0) by {
+    have e : cfg_write8(h, a, v) == cfg_write4(cfg_write4(h, a, cfg_u32(v)), a + 4, 0) by { simp [cfg_write8, hhi] }
+    rw [e]
+    exact cfg_read4_write4_small(cfg_write4(h, a, cfg_u32(v)), a + 4, 0, hz)
+  }
+  have g0 : chget(cfg_write8(h, a, v), a) == chget(cfg_write4(h, a, cfg_u32(v)), a) by {
+    have p : a < a + 4 by omega
+    exact cfg_write4b_outside(cfg_write4(h, a, cfg_u32(v)), a + 4, a, cfg_b0(cfg_hi32(v)), cfg_b1(cfg_hi32(v)), cfg_b2(cfg_hi32(v)), cfg_b3(cfg_hi32(v)), Or.inl(p))
+  }
+  have g1 : chget(cfg_write8(h, a, v), a + 1) == chget(cfg_write4(h, a, cfg_u32(v)), a + 1) by {
+    have p : a + 1 < a + 4 by omega
+    exact cfg_write4b_outside(cfg_write4(h, a, cfg_u32(v)), a + 4, a + 1, cfg_b0(cfg_hi32(v)), cfg_b1(cfg_hi32(v)), cfg_b2(cfg_hi32(v)), cfg_b3(cfg_hi32(v)), Or.inl(p))
+  }
+  have g2 : chget(cfg_write8(h, a, v), a + 2) == chget(cfg_write4(h, a, cfg_u32(v)), a + 2) by {
+    have p : a + 2 < a + 4 by omega
+    exact cfg_write4b_outside(cfg_write4(h, a, cfg_u32(v)), a + 4, a + 2, cfg_b0(cfg_hi32(v)), cfg_b1(cfg_hi32(v)), cfg_b2(cfg_hi32(v)), cfg_b3(cfg_hi32(v)), Or.inl(p))
+  }
+  have g3 : chget(cfg_write8(h, a, v), a + 3) == chget(cfg_write4(h, a, cfg_u32(v)), a + 3) by {
+    have p : a + 3 < a + 4 by omega
+    exact cfg_write4b_outside(cfg_write4(h, a, cfg_u32(v)), a + 4, a + 3, cfg_b0(cfg_hi32(v)), cfg_b1(cfg_hi32(v)), cfg_b2(cfg_hi32(v)), cfg_b3(cfg_hi32(v)), Or.inl(p))
+  }
+  have rlo0 : cfg_read4(cfg_write4(h, a, v), a) == some(v) by { exact cfg_read4_write4_small(h, a, v, hv) }
+  have rlo : cfg_read4(cfg_write8(h, a, v), a) == some(v) by {
+    have eq4 : cfg_read4(cfg_write8(h, a, v), a) == cfg_read4(cfg_write4(h, a, cfg_u32(v)), a) by {
+      simp [cfg_read4, cfg_read1, g0, g1, g2, g3]
+    }
+    rw [eq4]
+    rw [hlo]
+    exact rlo0
+  }
+  have r8 : cfg_read8(cfg_write8(h, a, v), a) == some(v + 0 * 4294967296) by {
+    exact cfg_read8_of_words(cfg_write8(h, a, v), a, v, 0, rlo, rhi)
+  }
+  have ev : v + 0 * 4294967296 == v by omega
+  rw [r8]
+  rw [ev]
+  rfl
+}
+
+; ============================================================================
+; 2. Multi-Function CFG/SSA Small-Step Semantics over `X86O0Fn`
+; ============================================================================
+
+def cfg_blk_at(blocks : List[X86O0Block], idx : Nat) → Option[X86O0Block]
+  decreases blocks
+{
+  match blocks {
+    []        ⇒ none
+    b :: rest ⇒ if idx == 0 then some(b) else cfg_blk_at(rest, idx - 1)
+  }
+}
+
+def cfg_eval_args(slots : CfgRegs, args : List[X86O0Opnd]) → List[Nat]
+  decreases args
+{
+  match args {
+    []        ⇒ []
+    a :: rest ⇒ cfg_eval_opnd(slots, a) :: cfg_eval_args(slots, rest)
+  }
+}
+
+def cfg_bind_params(ps : List[X86O0ParamSlot], vals : List[Nat]) → CfgRegs
+  decreases ps
+{
+  match ps {
+    [] ⇒ CfgRegs.REmpty
+    p :: prest ⇒ match vals {
+      []        ⇒ CfgRegs.REmpty
+      v :: rest ⇒ crset(cfg_bind_params(prest, rest), p.slot, x86_o0_ty_mask_val(p.ty, v))
+    }
+  }
+}
+
+def cfg_block_no_allocas(insns : List[X86O0Insn]) → Prop
+  decreases insns
+{
+  match insns {
+    [] ⇒ 0 == 0
+    ins :: rest ⇒ match ins {
+      X86O0Insn.IAlloca(_, _, _) ⇒ False
+      _                          ⇒ cfg_block_no_allocas(rest)
+    }
+  }
+}
+
+def cfg_blocks_no_allocas(blks : List[X86O0Block]) → Prop
+  decreases blks
+{
+  match blks {
+    []        ⇒ 0 == 0
+    b :: rest ⇒ cfg_block_no_allocas(b.insns) ∧ cfg_blocks_no_allocas(rest)
+  }
+}
+
+def cfg_fn_entry_only_allocas(f : X86O0Fn) → Prop {
+  match f.blocks {
+    []         ⇒ 0 == 0
+    _ :: rest  ⇒ cfg_blocks_no_allocas(rest)
+  }
+}
+
+type CfgFrame {
+  fn_val     : X86O0Fn
+  blk_idx    : Nat
+  slots      : CfgRegs
+  rbp        : Nat
+  allocs     : List[Nat]
+  ret_dst    : Option[Nat]
+  cont_insns : List[X86O0Insn]
+  cont_term  : X86O0Term
+}
+
+type CfgCfg {
+  cur_fn  : X86O0Fn
+  blk_idx : Nat
+  insns   : List[X86O0Insn]
+  term    : X86O0Term
+  slots   : CfgRegs
+  rbp     : Nat
+  allocs  : List[Nat]
+  heap    : CfgHeap
+  stack   : List[CfgFrame]
+}
+
+type CfgProg {
+  lookup  : String → Option[X86O0Fn]
+  code_hi : Nat
+}
+
+enum CfgStep {
+  Ok(st : CfgCfg)
+  Halted(ret : Option[Nat], heap : CfgHeap)
+  Stuck
+}
+
+def c_sel_step(flag : Nat, on_t : CfgStep, on_f : CfgStep) → CfgStep {
+  match flag { 0 ⇒ on_f, _ ⇒ on_t }
+}
+theorem c_sel_step_1(t : CfgStep, f : CfgStep, fl : Nat, h : fl == 1) : c_sel_step(fl, t, f) == t by { rw [h]
+  rfl }
+theorem c_sel_step_0(t : CfgStep, f : CfgStep, fl : Nat, h : fl == 0) : c_sel_step(fl, t, f) == f by { rw [h]
+  rfl }
+
+def cfg_mod(a : Nat, b : Nat) → Nat { a mod b }
+
+def cfg_addr_ok(addr : Nat, ty : X86O0Ty) → Bool {
+  c_sel_bool(c_le01(1, addr),
+    c_sel_bool(c_lt01(addr + cfg_ty_width(ty), 18446744073709551616),
+      c_sel_bool(c_eq01(cfg_mod(addr, cfg_ty_align(ty)), 0), true, false),
+      false),
+    false)
+}
+
+def cfg_enter_block(f : X86O0Fn, tgt : Nat, nslots : CfgRegs, rbp : Nat, allocs : List[Nat], heap : CfgHeap, stack : List[CfgFrame]) → CfgStep {
+  match cfg_blk_at(f.blocks, tgt) {
+    none ⇒ CfgStep.Stuck
+    some(b) ⇒ CfgStep.Ok(CfgCfg {
+      cur_fn  := f,
+      blk_idx := tgt,
+      insns   := b.insns,
+      term    := b.term,
+      slots   := nslots,
+      rbp     := rbp,
+      allocs  := allocs,
+      heap    := heap,
+      stack   := stack
+    })
+  }
+}
+
+def cfg_init_state(f : X86O0Fn, args : List[Nat], rbp : Nat, heap : CfgHeap) → Option[CfgCfg] {
+  if f.param_slots.length == args.length then
+    match cfg_blk_at(f.blocks, 0) {
+      none ⇒ none
+      some(b) ⇒ some(CfgCfg {
+        cur_fn  := f,
+        blk_idx := 0,
+        insns   := b.insns,
+        term    := b.term,
+        slots   := cfg_bind_params(f.param_slots, args),
+        rbp     := rbp,
+        allocs  := [],
+        heap    := heap,
+        stack   := []
+      })
+    }
+  else none
+}
+
+def cfg_step_ret(st : CfgCfg, vo : Option[X86O0Opnd]) → CfgStep {
+  let h2 = cfg_teardown_allocs(st.heap, st.allocs)
+  let rval : Option[Nat] = match vo {
+    none    ⇒ none
+    some(o) ⇒ some(cfg_eval_opnd(st.slots, o))
+  }
+  match st.stack {
+    []         ⇒ CfgStep.Halted(rval, h2)
+    fr :: rest ⇒ match fr.ret_dst {
+      none ⇒ CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := fr.slots, rbp := fr.rbp, allocs := fr.allocs, heap := h2, stack := rest })
+      some(d) ⇒ match rval {
+        none    ⇒ CfgStep.Stuck
+        some(v) ⇒ CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, v), rbp := fr.rbp, allocs := fr.allocs, heap := h2, stack := rest })
+      }
+    }
+  }
+}
+
+def cfg_step_term(st : CfgCfg) → CfgStep {
+  match st.term {
+    X86O0Term.TRet(vo) ⇒ cfg_step_ret(st, vo)
+    X86O0Term.TJmp(tgt, copies) ⇒
+      cfg_enter_block(st.cur_fn, tgt, cfg_apply_copies(st.slots, st.slots, copies), st.rbp, st.allocs, st.heap, st.stack)
+    X86O0Term.TBr(cond, ti, tc, fi, fc) ⇒
+      c_sel_step(c_eq01(cfg_eval_opnd(st.slots, cond), 0),
+        cfg_enter_block(st.cur_fn, fi, cfg_apply_copies(st.slots, st.slots, fc), st.rbp, st.allocs, st.heap, st.stack),
+        cfg_enter_block(st.cur_fn, ti, cfg_apply_copies(st.slots, st.slots, tc), st.rbp, st.allocs, st.heap, st.stack))
+  }
+}
+
+def cfg_call_cont(prog : CfgProg, st : CfgCfg, rest : List[X86O0Insn], dst : Option[Nat], args : List[X86O0Opnd], cfo : Option[X86O0Fn]) → CfgStep {
+  match cfo {
+    none ⇒ CfgStep.Stuck
+    some(cf) ⇒
+      c_sel_step(c_eq01(cf.param_slots.length, args.length),
+        c_sel_step(c_le01(st.cur_fn.frame_bytes + 16, st.rbp),
+          c_sel_step(c_le01(prog.code_hi + cf.frame_bytes, st.rbp - st.cur_fn.frame_bytes - 16),
+            cfg_enter_block(cf, 0, cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap,
+              CfgFrame {
+                fn_val     := st.cur_fn,
+                blk_idx    := st.blk_idx,
+                slots      := st.slots,
+                rbp        := st.rbp,
+                allocs     := st.allocs,
+                ret_dst    := dst,
+                cont_insns := rest,
+                cont_term  := st.term
+              } :: st.stack),
+            CfgStep.Stuck),
+          CfgStep.Stuck),
+        CfgStep.Stuck)
+  }
+}
+
+def cfg_step_call(prog : CfgProg, st : CfgCfg, rest : List[X86O0Insn], dst : Option[Nat], callee_elf : String, args : List[X86O0Opnd]) → CfgStep {
+  c_sel_step(c_le01(args.length, 6), cfg_call_cont(prog, st, rest, dst, args, prog.lookup(callee_elf)), CfgStep.Stuck)
+}
+
+def cfg_load_cont(st : CfgCfg, dst : Nat, rest : List[X86O0Insn], ro : Option[Nat]) → CfgStep {
+  match ro {
+    none    ⇒ CfgStep.Stuck
+    some(v) ⇒ CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, v), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack })
+  }
+}
+
+def cfg_ret_cont(fr : CfgFrame, rest : List[CfgFrame], h2 : CfgHeap, rval : Option[Nat], rd : Option[Nat]) → CfgStep {
+  match rd {
+    none ⇒ CfgStep.Ok(CfgCfg {
+      cur_fn  := fr.fn_val,
+      blk_idx := fr.blk_idx,
+      insns   := fr.cont_insns,
+      term    := fr.cont_term,
+      slots   := fr.slots,
+      rbp     := fr.rbp,
+      allocs  := fr.allocs,
+      heap    := h2,
+      stack   := rest
+    })
+    some(d) ⇒ match rval {
+      none ⇒ CfgStep.Stuck
+      some(v) ⇒ CfgStep.Ok(CfgCfg {
+        cur_fn  := fr.fn_val,
+        blk_idx := fr.blk_idx,
+        insns   := fr.cont_insns,
+        term    := fr.cont_term,
+        slots   := crset(fr.slots, d, v),
+        rbp     := fr.rbp,
+        allocs  := fr.allocs,
+        heap    := h2,
+        stack   := rest
+      })
+    }
+  }
+}
+
+def cfg_step_insn(prog : CfgProg, st : CfgCfg, ins : X86O0Insn, rest : List[X86O0Insn]) → CfgStep {
+  match ins {
+    X86O0Insn.IConst(dst, ty, v) ⇒
+      CfgStep.Ok({ st with insns := rest, slots := crset(st.slots, dst, x86_o0_ty_mask_val(ty, v)) })
+    X86O0Insn.IBin(dst, op, ty, a, b) ⇒
+      CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack })
+    X86O0Insn.ICmp(dst, pred, ty, a, b) ⇒
+      CfgStep.Ok({ st with insns := rest, slots := crset(st.slots, dst, cfg_eval_cmp(pred, ty, cfg_eval_opnd(st.slots, a), cfg_eval_opnd(st.slots, b))) })
+    X86O0Insn.IAlloca(dst, ps, _) ⇒
+      c_sel_step(c_eq01(st.blk_idx, 0),
+        c_sel_step(c_le01(x86_o0_slot_off(ps), st.rbp),
+          c_sel_step(c_le01(prog.code_hi, st.rbp - x86_o0_slot_off(ps)),
+            c_sel_step(c_le01((st.rbp - x86_o0_slot_off(ps)) + 8, st.rbp),
+              if cfg_abs8(st.heap, st.rbp - x86_o0_slot_off(ps)) then
+                CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, st.rbp - x86_o0_slot_off(ps)), rbp := st.rbp, allocs := (st.rbp - x86_o0_slot_off(ps)) :: st.allocs, heap := cfg_alloca_slot(st.heap, st.rbp - x86_o0_slot_off(ps)), stack := st.stack })
+              else CfgStep.Stuck,
+              CfgStep.Stuck),
+            CfgStep.Stuck),
+          CfgStep.Stuck),
+        CfgStep.Stuck)
+    X86O0Insn.ILoad(dst, ty, ptr_op) ⇒
+      if cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) then
+        cfg_load_cont(st, dst, rest, cfg_read_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)))
+      else CfgStep.Stuck
+    X86O0Insn.IStore(ty, val_op, ptr_op) ⇒
+      if cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) then
+        if cfg_cw_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) then
+          CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack })
+        else CfgStep.Stuck
+      else CfgStep.Stuck
+    X86O0Insn.ICall(dst, callee_elf, args) ⇒
+      cfg_step_call(prog, st, rest, dst, callee_elf, args)
+  }
+}
+
+def cfg_step(prog : CfgProg, st : CfgCfg) → CfgStep {
+  match st.insns {
+    []          ⇒ cfg_step_term(st)
+    ins :: rest ⇒ cfg_step_insn(prog, st, ins, rest)
+  }
+}
+
+def cfg_exec_f(f : CFuel, prog : CfgProg, st : CfgCfg) → CfgStep {
+  match f {
+    CFuel.Z ⇒ CfgStep.Ok(st)
+    CFuel.S(k) ⇒ match cfg_step(prog, st) {
+      CfgStep.Ok(s2)       ⇒ cfg_exec_f(k, prog, s2)
+      CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h)
+      CfgStep.Stuck        ⇒ CfgStep.Stuck
+    }
+  }
+}
+
+def cfg_exec(n : Nat, prog : CfgProg, st : CfgCfg) → CfgStep {
+  cfg_exec_f(nat_to_cfuel(n), prog, st)
+}
+
+; ============================================================================
+; 3. Step-Indexed Weakest Precondition, Adequacy, Invariant & Stepping Rules
+; ============================================================================
+
+def cfg_res_safe(r : CfgStep) → Prop {
+  match r {
+    CfgStep.Stuck        ⇒ False
+    CfgStep.Ok(_)        ⇒ 0 == 0
+    CfgStep.Halted(_, _) ⇒ 0 == 0
+  }
+}
+
+def cfg_res_ok(r : CfgStep, q : Option[Nat] → CfgHeap → Prop) → Prop {
+  match r {
+    CfgStep.Stuck        ⇒ False
+    CfgStep.Ok(_)        ⇒ 0 == 0
+    CfgStep.Halted(v, h) ⇒ q(v, h)
+  }
+}
+
+def cfg_wp_f(f : CFuel, prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop) → Prop {
+  cfg_res_ok(cfg_exec_f(f, prog, st), q)
+}
+
+def cfg_wp(n : Nat, prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop) → Prop {
+  cfg_wp_f(nat_to_cfuel(n), prog, st, q)
+}
+
+def cfg_safe_n(n : Nat, prog : CfgProg, st : CfgCfg) → Prop {
+  ∀ (k : Nat), k ≤ n → cfg_res_safe(cfg_exec(k, prog, st))
+}
+
+def cfg_reaches(n : Nat, prog : CfgProg, st : CfgCfg, v : Option[Nat], h : CfgHeap) → Prop {
+  cfg_exec(n, prog, st) == CfgStep.Halted(v, h)
+}
+
+def cfg_step_tag(r : CfgStep) → Nat {
+  match r {
+    CfgStep.Ok(_)        ⇒ 0
+    CfgStep.Halted(_, _) ⇒ 1
+    CfgStep.Stuck        ⇒ 2
+  }
+}
+
+theorem cfg_res_ok_to_safe(r : CfgStep, q : Option[Nat] → CfgHeap → Prop)
+  : cfg_res_ok(r, q) → cfg_res_safe(r)
+by {
+  cases r {
+    CfgStep.Stuck ⇒ { intro h
+      exact False.elim(h) }
+    CfgStep.Ok(_) ⇒ { intro _
+      have z : 0 == 0 by { rfl }
+      exact z }
+    CfgStep.Halted(_, _) ⇒ { intro _
+      have z : 0 == 0 by { rfl }
+      exact z }
+  }
+}
+
+theorem cfg_wp_f_zero(prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop)
+  : cfg_wp_f(CFuel.Z, prog, st, q)
+by {
+  have z : 0 == 0 by { rfl }
+  exact z
+}
+
+def cfg_exec_cont(k : CFuel, prog : CfgProg, r : CfgStep) → CfgStep {
+  match r {
+    CfgStep.Ok(s2)       ⇒ cfg_exec_f(k, prog, s2)
+    CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h)
+    CfgStep.Stuck        ⇒ CfgStep.Stuck
+  }
+}
+
+theorem cfg_step_tag_eq(r1 : CfgStep, r2 : CfgStep, e : r1 == r2) : cfg_step_tag(r1) == cfg_step_tag(r2) by {
+  rw [e]
+  rfl
+}
+def cfg_step_ok_val(r : CfgStep, d : CfgCfg) → CfgCfg { match r { CfgStep.Ok(s) ⇒ s, _ ⇒ d } }
+def cfg_step_halt_v(r : CfgStep) → Option[Nat] { match r { CfgStep.Halted(v, _) ⇒ v, _ ⇒ none } }
+def cfg_step_halt_h(r : CfgStep) → CfgHeap { match r { CfgStep.Halted(_, h) ⇒ h, _ ⇒ CfgHeap.HEmpty } }
+
+theorem cfg_exec_f_step_ok_aux(k : CFuel, prog : CfgProg, st2 : CfgCfg, r : CfgStep)
+  : r == CfgStep.Ok(st2) → (match r { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == cfg_exec_f(k, prog, st2)
+by {
+  cases r {
+    CfgStep.Ok(s2) ⇒ { intro e
+      have es : cfg_step_ok_val(CfgStep.Ok(s2), st2) == cfg_step_ok_val(CfgStep.Ok(st2), st2) by { rw [e]
+        rfl }
+      have es2 : s2 == st2 by { exact es }
+      rw [es2]
+      rfl }
+    CfgStep.Halted(v, h) ⇒ { intro e
+      have ht : cfg_step_tag(CfgStep.Halted(v, h)) == cfg_step_tag(CfgStep.Ok(st2)) by { exact cfg_step_tag_eq(CfgStep.Halted(v, h), CfgStep.Ok(st2), e) }
+      have h10 : 1 == 0 by { exact ht }
+      have ff : False by omega
+      exact False.elim(ff) }
+    CfgStep.Stuck ⇒ { intro e
+      have ht : cfg_step_tag(CfgStep.Stuck) == cfg_step_tag(CfgStep.Ok(st2)) by { exact cfg_step_tag_eq(CfgStep.Stuck, CfgStep.Ok(st2), e) }
+      have h20 : 2 == 0 by { exact ht }
+      have ff : False by omega
+      exact False.elim(ff) }
+  }
+}
+
+theorem cfg_exec_f_step_halt_aux(k : CFuel, prog : CfgProg, vh : Option[Nat], hh : CfgHeap, r : CfgStep)
+  : r == CfgStep.Halted(vh, hh) → (match r { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == CfgStep.Halted(vh, hh)
+by {
+  cases r {
+    CfgStep.Ok(s2) ⇒ { intro e
+      have ht : cfg_step_tag(CfgStep.Ok(s2)) == cfg_step_tag(CfgStep.Halted(vh, hh)) by { exact cfg_step_tag_eq(CfgStep.Ok(s2), CfgStep.Halted(vh, hh), e) }
+      have h01 : 0 == 1 by { exact ht }
+      have ff : False by omega
+      exact False.elim(ff) }
+    CfgStep.Halted(v0, h0) ⇒ { intro e
+      have ev : cfg_step_halt_v(CfgStep.Halted(v0, h0)) == cfg_step_halt_v(CfgStep.Halted(vh, hh)) by { rw [e]
+        rfl }
+      have eh : cfg_step_halt_h(CfgStep.Halted(v0, h0)) == cfg_step_halt_h(CfgStep.Halted(vh, hh)) by { rw [e]
+        rfl }
+      have ev2 : v0 == vh by { exact ev }
+      have eh2 : h0 == hh by { exact eh }
+      rw [ev2]
+      rw [eh2]
+      rfl }
+    CfgStep.Stuck ⇒ { intro e
+      have ht : cfg_step_tag(CfgStep.Stuck) == cfg_step_tag(CfgStep.Halted(vh, hh)) by { exact cfg_step_tag_eq(CfgStep.Stuck, CfgStep.Halted(vh, hh), e) }
+      have h21 : 2 == 1 by { exact ht }
+      have ff : False by omega
+      exact False.elim(ff) }
+  }
+}
+
+theorem cfg_exec_f_step_ok(k : CFuel, prog : CfgProg, st : CfgCfg, st2 : CfgCfg,
+                           hs : cfg_step(prog, st) == CfgStep.Ok(st2))
+  : cfg_exec_f(CFuel.S(k), prog, st) == cfg_exec_f(k, prog, st2)
+by {
+  have f : cfg_step(prog, st) == CfgStep.Ok(st2) → (match cfg_step(prog, st) { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == cfg_exec_f(k, prog, st2) by {
+    exact cfg_exec_f_step_ok_aux(k, prog, st2, cfg_step(prog, st))
+  }
+  have r : (match cfg_step(prog, st) { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == cfg_exec_f(k, prog, st2) by { exact f(hs) }
+  unfold [cfg_exec_f]
+  exact r
+}
+
+theorem cfg_exec_f_step_halt(k : CFuel, prog : CfgProg, st : CfgCfg, vh : Option[Nat], hh : CfgHeap,
+                             hs : cfg_step(prog, st) == CfgStep.Halted(vh, hh))
+  : cfg_exec_f(CFuel.S(k), prog, st) == CfgStep.Halted(vh, hh)
+by {
+  have f : cfg_step(prog, st) == CfgStep.Halted(vh, hh) → (match cfg_step(prog, st) { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == CfgStep.Halted(vh, hh) by {
+    exact cfg_exec_f_step_halt_aux(k, prog, vh, hh, cfg_step(prog, st))
+  }
+  have r : (match cfg_step(prog, st) { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == CfgStep.Halted(vh, hh) by { exact f(hs) }
+  unfold [cfg_exec_f]
+  exact r
+}
+
+theorem cfg_wp_f_step_ok(k : CFuel, prog : CfgProg, st : CfgCfg, st2 : CfgCfg, q : Option[Nat] → CfgHeap → Prop,
+                         hs : cfg_step(prog, st) == CfgStep.Ok(st2), hw : cfg_wp_f(k, prog, st2, q))
+  : cfg_wp_f(CFuel.S(k), prog, st, q)
+by {
+  have e : cfg_exec_f(CFuel.S(k), prog, st) == cfg_exec_f(k, prog, st2) by { exact cfg_exec_f_step_ok(k, prog, st, st2, hs) }
+  unfold [cfg_wp_f]
+  rw [e]
+  exact hw
+}
+
+theorem cfg_wp_f_step_halt(k : CFuel, prog : CfgProg, st : CfgCfg, v : Option[Nat], h : CfgHeap, q : Option[Nat] → CfgHeap → Prop,
+                           hs : cfg_step(prog, st) == CfgStep.Halted(v, h), hq : q(v, h))
+  : cfg_wp_f(CFuel.S(k), prog, st, q)
+by {
+  have e : cfg_exec_f(CFuel.S(k), prog, st) == CfgStep.Halted(v, h) by { exact cfg_exec_f_step_halt(k, prog, st, v, h, hs) }
+  unfold [cfg_wp_f]
+  rw [e]
+  unfold [cfg_res_ok]
+  exact hq
+}
+
+theorem cfg_exec_f_step_stuck_aux(k : CFuel, prog : CfgProg, r : CfgStep)
+  : r == CfgStep.Stuck → (match r { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == CfgStep.Stuck
+by {
+  cases r {
+    CfgStep.Ok(s2) ⇒ { intro e
+      have ht : cfg_step_tag(CfgStep.Ok(s2)) == cfg_step_tag(CfgStep.Stuck) by { exact cfg_step_tag_eq(CfgStep.Ok(s2), CfgStep.Stuck, e) }
+      have h02 : 0 == 2 by { exact ht }
+      have ff : False by omega
+      exact False.elim(ff) }
+    CfgStep.Halted(v, h) ⇒ { intro e
+      have ht : cfg_step_tag(CfgStep.Halted(v, h)) == cfg_step_tag(CfgStep.Stuck) by { exact cfg_step_tag_eq(CfgStep.Halted(v, h), CfgStep.Stuck, e) }
+      have h12 : 1 == 2 by { exact ht }
+      have ff : False by omega
+      exact False.elim(ff) }
+    CfgStep.Stuck ⇒ { intro _
+      rfl }
+  }
+}
+
+theorem cfg_exec_f_step_stuck(k : CFuel, prog : CfgProg, st : CfgCfg)
+  : cfg_step(prog, st) == CfgStep.Stuck → cfg_exec_f(CFuel.S(k), prog, st) == CfgStep.Stuck
+by {
+  intro hs
+  have f : cfg_step(prog, st) == CfgStep.Stuck → (match cfg_step(prog, st) { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == CfgStep.Stuck by {
+    exact cfg_exec_f_step_stuck_aux(k, prog, cfg_step(prog, st))
+  }
+  have r : (match cfg_step(prog, st) { CfgStep.Ok(s2) ⇒ cfg_exec_f(k, prog, s2), CfgStep.Halted(v, h) ⇒ CfgStep.Halted(v, h), CfgStep.Stuck ⇒ CfgStep.Stuck }) == CfgStep.Stuck by { exact f(hs) }
+  unfold [cfg_exec_f]
+  exact r
+}
+
+theorem cfg_res_ok_halted(r : CfgStep, v : Option[Nat], h : CfgHeap, q : Option[Nat] → CfgHeap → Prop,
+                          hok : cfg_res_ok(r, q), er : r == CfgStep.Halted(v, h))
+  : q(v, h)
+by {
+  have g : ∀ (r0 : CfgStep), r0 == CfgStep.Halted(v, h) → cfg_res_ok(r0, q) → q(v, h) by {
+    intro r0
+    intro e0
+    rw [e0]
+    intro h0
+    exact h0
+  }
+  exact g(r, er, hok)
+}
+
+theorem cfg_wp_f_mono_step(k : CFuel, j : CFuel, prog : CfgProg, q : Option[Nat] → CfgHeap → Prop,
+                           ih_k : ∀ (s0 : CfgCfg), cfg_res_ok(cfg_exec_f(k, prog, s0), q) → cfg_res_ok(cfg_exec_f(j, prog, s0), q),
+                           sr : CfgStep)
+  : cfg_res_ok(cfg_exec_cont(k, prog, sr), q) → cfg_res_ok(cfg_exec_cont(j, prog, sr), q)
+by {
+  cases sr {
+    CfgStep.Ok(s2) ⇒ { intro hw
+      exact ih_k(s2, hw) }
+    CfgStep.Halted(_, _) ⇒ { intro hw
+      exact hw }
+    CfgStep.Stuck ⇒ { intro hw
+      exact False.elim(hw) }
+  }
+}
+
+theorem cfg_wp_f_mono(f : CFuel)
+  : ∀ (f2 : CFuel), ∀ (prog : CfgProg), ∀ (st : CfgCfg), ∀ (q : Option[Nat] → CfgHeap → Prop),
+    cfuel_to_nat(f2) ≤ cfuel_to_nat(f) → cfg_wp_f(f, prog, st, q) → cfg_wp_f(f2, prog, st, q)
+by {
+  induction f {
+    CFuel.Z ⇒ {
+      intro f2
+      cases f2 {
+        CFuel.Z ⇒ { intros prog st q _ _
+          exact cfg_wp_f_zero(prog, st, q) }
+        CFuel.S(j) ⇒ { intros prog st q hle _
+          have e1 : cfuel_to_nat(CFuel.Z) == 0 by { rfl }
+          have e2 : cfuel_to_nat(CFuel.S(j)) == cfuel_to_nat(j) + 1 by { rfl }
+          have hnn : 0 ≤ cfuel_to_nat(j) by { exact c_nat_nonneg(cfuel_to_nat(j)) }
+          have ff : False by omega
+          exact False.elim(ff)
+        }
+      }
+    }
+    CFuel.S(k) ⇒ {
+      intro f2
+      cases f2 {
+        CFuel.Z ⇒ { intros prog st q _ _
+          exact cfg_wp_f_zero(prog, st, q) }
+        CFuel.S(j) ⇒ { intros prog st q hle hw
+          have e1 : cfuel_to_nat(CFuel.S(k)) == cfuel_to_nat(k) + 1 by { rfl }
+          have e2 : cfuel_to_nat(CFuel.S(j)) == cfuel_to_nat(j) + 1 by { rfl }
+          have hkj : cfuel_to_nat(j) ≤ cfuel_to_nat(k) by omega
+          have ihk : ∀ (s0 : CfgCfg), cfg_res_ok(cfg_exec_f(k, prog, s0), q) → cfg_res_ok(cfg_exec_f(j, prog, s0), q) by {
+            intros s0 hs0
+            have g : cfg_wp_f(j, prog, s0, q) by { exact ih0(j, prog, s0, q, hkj, hs0) }
+            exact g
+          }
+          have gsr : ∀ (sr : CfgStep), cfg_step(prog, st) == sr → cfg_wp_f(CFuel.S(k), prog, st, q) → cfg_wp_f(CFuel.S(j), prog, st, q) by {
+            intro sr
+            cases sr {
+              CfgStep.Ok(s2) ⇒ { intros esr hws
+                have e1 : cfg_exec_f(CFuel.S(k), prog, st) == cfg_exec_f(k, prog, s2) by { exact cfg_exec_f_step_ok(k, prog, st, s2, esr) }
+                have e2 : cfg_exec_f(k, prog, s2) == cfg_exec_f(CFuel.S(k), prog, st) by { rw [e1]
+                  rfl }
+                have hwk : cfg_wp_f(k, prog, s2, q) by {
+                  unfold [cfg_wp_f]
+                  rw [e2]
+                  exact hws
+                }
+                have hwj : cfg_wp_f(j, prog, s2, q) by { exact ih0(j, prog, s2, q, hkj, hwk) }
+                exact cfg_wp_f_step_ok(j, prog, st, s2, q, esr, hwj) }
+              CfgStep.Halted(vh, hh) ⇒ { intros esr hws
+                have e1 : cfg_exec_f(CFuel.S(k), prog, st) == CfgStep.Halted(vh, hh) by { exact cfg_exec_f_step_halt(k, prog, st, vh, hh, esr) }
+                have hq : q(vh, hh) by { exact cfg_res_ok_halted(cfg_exec_f(CFuel.S(k), prog, st), vh, hh, q, hws, e1) }
+                exact cfg_wp_f_step_halt(j, prog, st, vh, hh, q, esr, hq) }
+              CfgStep.Stuck ⇒ { intros esr hws
+                have h0 : cfg_exec_f(CFuel.S(k), prog, st) == CfgStep.Stuck by {
+                  have fs0 : cfg_step(prog, st) == CfgStep.Stuck → cfg_exec_f(CFuel.S(k), prog, st) == CfgStep.Stuck by {
+                    exact cfg_exec_f_step_stuck(k, prog, st)
+                  }
+                  exact fs0(esr)
+                }
+                have hst : cfg_res_ok(CfgStep.Stuck, q) by {
+                  have h1 : CfgStep.Stuck == cfg_exec_f(CFuel.S(k), prog, st) by { rw [h0]
+                    rfl }
+                  rw [h1]
+                  exact hws
+                }
+                exact False.elim(hst) }
+            }
+          }
+          have rsr : cfg_step(prog, st) == cfg_step(prog, st) by { rfl }
+          exact gsr(cfg_step(prog, st), rsr, hw)
+        }
+      }
+    }
+  }
+}
+
+theorem cfg_wp_mono(n : Nat, k : Nat, prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop,
+                    hkn : k ≤ n, hw : cfg_wp(n, prog, st, q))
+  : cfg_wp(k, prog, st, q)
+by {
+  have r1 : cfuel_to_nat(nat_to_cfuel(k)) == k by { exact cfuel_roundtrip(k) }
+  have r2 : cfuel_to_nat(nat_to_cfuel(n)) == n by { exact cfuel_roundtrip(n) }
+  have hle : cfuel_to_nat(nat_to_cfuel(k)) ≤ cfuel_to_nat(nat_to_cfuel(n)) by omega
+  have fm : ∀ (f2 : CFuel), ∀ (prog : CfgProg), ∀ (st : CfgCfg), ∀ (q : Option[Nat] → CfgHeap → Prop),
+    cfuel_to_nat(f2) ≤ cfuel_to_nat(nat_to_cfuel(n)) → cfg_wp_f(nat_to_cfuel(n), prog, st, q) → cfg_wp_f(f2, prog, st, q) by {
+    exact cfg_wp_f_mono(nat_to_cfuel(n))
+  }
+  exact fm(nat_to_cfuel(k), prog, st, q, hle, hw)
+}
+
+
+
+theorem cfg_wp_adequacy_impl(n : Nat, prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop)
+  : cfg_wp(n, prog, st, q) →
+    cfg_safe_n(n, prog, st) ∧
+    (∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h))
+by {
+  intro hw
+  have hs : cfg_safe_n(n, prog, st) by {
+    intros k hkn
+    have hwk : cfg_wp(k, prog, st, q) by { exact cfg_wp_mono(n, k, prog, st, q, hkn, hw) }
+    have f : cfg_res_ok(cfg_exec(k, prog, st), q) → cfg_res_safe(cfg_exec(k, prog, st)) by {
+      exact cfg_res_ok_to_safe(cfg_exec(k, prog, st), q)
+    }
+    exact f(hwk)
+  }
+  have hp : ∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h) by {
+    intros k v h hkn hrc
+    have hwk : cfg_wp(k, prog, st, q) by { exact cfg_wp_mono(n, k, prog, st, q, hkn, hw) }
+    exact cfg_res_ok_halted(cfg_exec(k, prog, st), v, h, q, hwk, hrc)
+  }
+  exact And.intro(hs, hp)
+}
+
+theorem cfg_wp_adequacy(n : Nat, prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop,
+                        hw : cfg_wp(n, prog, st, q))
+  : cfg_safe_n(n, prog, st) ∧
+    (∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h))
+by {
+  have hs : cfg_safe_n(n, prog, st) by {
+    intros k hkn
+    have hwk : cfg_wp(k, prog, st, q) by { exact cfg_wp_mono(n, k, prog, st, q, hkn, hw) }
+    have f : cfg_res_ok(cfg_exec(k, prog, st), q) → cfg_res_safe(cfg_exec(k, prog, st)) by {
+      exact cfg_res_ok_to_safe(cfg_exec(k, prog, st), q)
+    }
+    exact f(hwk)
+  }
+  have hp : ∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h) by {
+    intros k v h hkn hrc
+    have hwk : cfg_wp(k, prog, st, q) by { exact cfg_wp_mono(n, k, prog, st, q, hkn, hw) }
+    exact cfg_res_ok_halted(cfg_exec(k, prog, st), v, h, q, hwk, hrc)
+  }
+  exact And.intro(hs, hp)
+}
+
+theorem cfg_wp_to_safe(n : Nat, prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop,
+                       hw : cfg_wp(n, prog, st, q))
+  : cfg_safe_n(n, prog, st)
+by {
+  have had : cfg_safe_n(n, prog, st) ∧ (∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h)) by {
+    exact cfg_wp_adequacy(n, prog, st, q, hw)
+  }
+  cases had { And.intro(hsf, _) ⇒ { exact hsf } }
+}
+
+theorem cfg_wp_adequacy_post(prog : CfgProg, st : CfgCfg, q : Option[Nat] → CfgHeap → Prop,
+                             hw : ∀ (n : Nat), cfg_wp(n, prog, st, q))
+  : (∀ (n : Nat), cfg_safe_n(n, prog, st)) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, prog, st, v, h) → q(v, h))
+by {
+  have hs : ∀ (n : Nat), cfg_safe_n(n, prog, st) by {
+    intro n
+    have ha : cfg_safe_n(n, prog, st) ∧ (∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h)) by {
+      exact cfg_wp_adequacy(n, prog, st, q, hw(n))
+    }
+    cases ha { And.intro(h1, _) ⇒ { exact h1 } }
+  }
+  have hp : ∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, prog, st, v, h) → q(v, h) by {
+    intros n v h hrc
+    exact cfg_res_ok_halted(cfg_exec(n, prog, st), v, h, q, hw(n), hrc)
+  }
+  exact And.intro(hs, hp)
+}
+
+; Root soundness demand for multi-function Core CFG/SSA WP adequacy
+demand ∀ (n : Nat), ∀ (prog : CfgProg), ∀ (st : CfgCfg), ∀ (q : Option[Nat] → CfgHeap → Prop),
+  cfg_wp(n, prog, st, q) →
+    cfg_safe_n(n, prog, st) ∧
+    (∀ (k : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), k ≤ n → cfg_reaches(k, prog, st, v, h) → q(v, h))
+
+; Invariant rule (covers arbitrary CFG backedges/loops and recursive calls for all fuel)
+theorem cfg_wp_f_of_inv(prog : CfgProg, inv : CfgCfg → Prop, q : Option[Nat] → CfgHeap → Prop,
+                        hstep : ∀ (s0 : CfgCfg), inv(s0) →
+                          (∃ (s2 : CfgCfg), cfg_step(prog, s0) == CfgStep.Ok(s2) ∧ inv(s2)) ∨
+                          (∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(prog, s0) == CfgStep.Halted(v, h) ∧ q(v, h)),
+                        f : CFuel)
+  : ∀ (st : CfgCfg), inv(st) → cfg_wp_f(f, prog, st, q)
+by {
+  induction f {
+    CFuel.Z ⇒ { intros st _
+      exact cfg_wp_f_zero(prog, st, q) }
+    CFuel.S(k) ⇒ { intros st hi
+      have ho : (∃ (s2 : CfgCfg), cfg_step(prog, st) == CfgStep.Ok(s2) ∧ inv(s2)) ∨ (∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(prog, st) == CfgStep.Halted(v, h) ∧ q(v, h)) by {
+        exact hstep(st, hi)
+      }
+      cases ho {
+        Or.inl(ex) ⇒ { cases ex { Exists.intro(s2, p) ⇒ { cases p { And.intro(hs, hi2) ⇒ {
+          have hw2 : cfg_wp_f(k, prog, s2, q) by { exact ih0(s2, hi2) }
+          exact cfg_wp_f_step_ok(k, prog, st, s2, q, hs, hw2)
+        } } } } }
+        Or.inr(ex) ⇒ { cases ex { Exists.intro(v, ex2) ⇒ { cases ex2 { Exists.intro(h, p) ⇒ { cases p { And.intro(hs, hq) ⇒ {
+          exact cfg_wp_f_step_halt(k, prog, st, v, h, q, hs, hq)
+        } } } } } } }
+      }
+    }
+  }
+}
+
+theorem cfg_wp_of_inv(prog : CfgProg, inv : CfgCfg → Prop, q : Option[Nat] → CfgHeap → Prop,
+                      hstep : ∀ (s0 : CfgCfg), inv(s0) →
+                        (∃ (s2 : CfgCfg), cfg_step(prog, s0) == CfgStep.Ok(s2) ∧ inv(s2)) ∨
+                        (∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(prog, s0) == CfgStep.Halted(v, h) ∧ q(v, h)),
+                      st : CfgCfg, hi : inv(st), n : Nat)
+  : cfg_wp(n, prog, st, q)
+by {
+  have fi : ∀ (st : CfgCfg), inv(st) → cfg_wp_f(nat_to_cfuel(n), prog, st, q) by {
+    exact cfg_wp_f_of_inv(prog, inv, q, hstep, nat_to_cfuel(n))
+  }
+  exact fi(st, hi)
+}
+
+; Per-instruction UB-stuckness lemmas
+theorem cfg_step_alloca_non_entry_stuck(prog : CfgProg, st : CfgCfg, dst : Nat, ps : Nat, ty : X86O0Ty, rest : List[X86O0Insn],
+                                        hbi : 0 < st.blk_idx)
+  : cfg_step_insn(prog, st, X86O0Insn.IAlloca(dst, ps, ty), rest) == CfgStep.Stuck
+by {
+  have e : c_eq01(st.blk_idx, 0) == 0 by { exact c_eq01_gt(st.blk_idx, 0, hbi) }
+  exact c_sel_step_0(
+    c_sel_step(c_le01(x86_o0_slot_off(ps), st.rbp),
+      c_sel_step(c_le01(prog.code_hi, st.rbp - x86_o0_slot_off(ps)),
+        c_sel_step(c_le01((st.rbp - x86_o0_slot_off(ps)) + 8, st.rbp),
+          if cfg_abs8(st.heap, st.rbp - x86_o0_slot_off(ps)) then
+            CfgStep.Ok({ st with insns := rest, slots := crset(st.slots, dst, st.rbp - x86_o0_slot_off(ps)), allocs := (st.rbp - x86_o0_slot_off(ps)) :: st.allocs, heap := cfg_alloca_slot(st.heap, st.rbp - x86_o0_slot_off(ps)) })
+          else CfgStep.Stuck,
+          CfgStep.Stuck),
+        CfgStep.Stuck),
+      CfgStep.Stuck),
+    CfgStep.Stuck, c_eq01(st.blk_idx, 0), e)
+}
+
+theorem cfg_step_iload_misaligned_stuck(prog : CfgProg, st : CfgCfg, dst : Nat, ty : X86O0Ty, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                                        hma : cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty) == false)
+  : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest) == CfgStep.Stuck
+by { simp [cfg_step_insn, hma] }
+
+theorem cfg_if_stuck_right(b : Bool, s1 : CfgStep, hs : s1 == CfgStep.Stuck)
+  : (if b then s1 else CfgStep.Stuck) == CfgStep.Stuck
+by {
+  rw [hs]
+  cases b {
+    false ⇒ { rfl }
+    true ⇒ { rfl }
+  }
+}
+
+theorem cfg_step_iload_read_none_stuck(prog : CfgProg, st : CfgCfg, dst : Nat, ty : X86O0Ty, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                                       hrn : cfg_read_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) == none)
+  : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest) == CfgStep.Stuck
+by {
+  have hs : cfg_load_cont(st, dst, rest, cfg_read_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op))) == CfgStep.Stuck by {
+    rw [hrn]
+    rfl
+  }
+  exact cfg_if_stuck_right(cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty), cfg_load_cont(st, dst, rest, cfg_read_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op))), hs)
+}
+
+theorem cfg_step_iload_t64_freed_stuck(prog : CfgProg, st : CfgCfg, dst : Nat, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                                       hf : chget(st.heap, cfg_eval_opnd(st.slots, ptr_op)) == CfgCell.Freed)
+  : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, X86O0Ty.T64, ptr_op), rest) == CfgStep.Stuck
+by {
+  have hrn : cfg_read_ty(st.heap, X86O0Ty.T64, cfg_eval_opnd(st.slots, ptr_op)) == none by {
+    simp [cfg_read_ty, cfg_read8, cfg_read4, cfg_read1, hf, cfg_cell_read]
+  }
+  exact cfg_step_iload_read_none_stuck(prog, st, dst, X86O0Ty.T64, ptr_op, rest, hrn)
+}
+
+theorem cfg_step_iload_t64_uninit_stuck(prog : CfgProg, st : CfgCfg, dst : Nat, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                                        hu : chget(st.heap, cfg_eval_opnd(st.slots, ptr_op)) == CfgCell.Uninit)
+  : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, X86O0Ty.T64, ptr_op), rest) == CfgStep.Stuck
+by {
+  have hrn : cfg_read_ty(st.heap, X86O0Ty.T64, cfg_eval_opnd(st.slots, ptr_op)) == none by {
+    simp [cfg_read_ty, cfg_read8, cfg_read4, cfg_read1, hu, cfg_cell_read]
+  }
+  exact cfg_step_iload_read_none_stuck(prog, st, dst, X86O0Ty.T64, ptr_op, rest, hrn)
+}
+
+theorem cfg_step_istore_cw_false_stuck(prog : CfgProg, st : CfgCfg, ty : X86O0Ty, val_op : X86O0Opnd, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                                       hcw : cfg_cw_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) == false)
+  : cfg_step_insn(prog, st, X86O0Insn.IStore(ty, val_op, ptr_op), rest) == CfgStep.Stuck
+by {
+  unfold [cfg_step_insn]
+  have hs : (if cfg_cw_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) then CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }) else CfgStep.Stuck) == CfgStep.Stuck by {
+    rw [hcw]
+    rfl
+  }
+  exact cfg_if_stuck_right(cfg_addr_ok(cfg_eval_opnd(st.slots, ptr_op), ty), if cfg_cw_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op)) then CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)), stack := st.stack }) else CfgStep.Stuck, hs)
+}
+
+theorem cfg_step_istore_ro_stuck(prog : CfgProg, st : CfgCfg, val_op : X86O0Opnd, ptr_op : X86O0Opnd, rest : List[X86O0Insn], bv : Nat,
+                                 hro : chget(st.heap, cfg_eval_opnd(st.slots, ptr_op)) == CfgCell.Init(false, bv))
+  : cfg_step_insn(prog, st, X86O0Insn.IStore(X86O0Ty.T64, val_op, ptr_op), rest) == CfgStep.Stuck
+by {
+  have hcw : cfg_cw_ty(st.heap, X86O0Ty.T64, cfg_eval_opnd(st.slots, ptr_op)) == false by {
+    simp [cfg_cw_ty, cfg_cw8, cfg_cw4, cfg_cw1, hro, cfg_cell_can_write, cfg_andb]
+  }
+  exact cfg_step_istore_cw_false_stuck(prog, st, X86O0Ty.T64, val_op, ptr_op, rest, hcw)
+}
+
+theorem cfg_step_istore_freed_stuck(prog : CfgProg, st : CfgCfg, val_op : X86O0Opnd, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                                    hf : chget(st.heap, cfg_eval_opnd(st.slots, ptr_op)) == CfgCell.Freed)
+  : cfg_step_insn(prog, st, X86O0Insn.IStore(X86O0Ty.T64, val_op, ptr_op), rest) == CfgStep.Stuck
+by {
+  have hcw : cfg_cw_ty(st.heap, X86O0Ty.T64, cfg_eval_opnd(st.slots, ptr_op)) == false by {
+    simp [cfg_cw_ty, cfg_cw8, cfg_cw4, cfg_cw1, hf, cfg_cell_can_write, cfg_andb]
+  }
+  exact cfg_step_istore_cw_false_stuck(prog, st, X86O0Ty.T64, val_op, ptr_op, rest, hcw)
+}
+
+; Compositional stepping helpers for clean abstract proofs & witnesses
+theorem cfg_addr_ok_mk(addr : Nat, ty : X86O0Ty, h1 : 1 ≤ addr, h2 : addr + cfg_ty_width(ty) < 18446744073709551616,
+                       h3 : cfg_mod(addr, cfg_ty_align(ty)) == 0)
+  : cfg_addr_ok(addr, ty) == true
+by {
+  have e1 : c_le01(1, addr) == 1 by { exact c_le01_le(1, addr, h1) }
+  have e2 : c_lt01(addr + cfg_ty_width(ty), 18446744073709551616) == 1 by { exact c_lt01_lt(addr + cfg_ty_width(ty), 18446744073709551616, h2) }
+  have e3 : c_eq01(cfg_mod(addr, cfg_ty_align(ty)), 0) == 1 by { exact c_eq01_eq(cfg_mod(addr, cfg_ty_align(ty)), 0, h3) }
+  have hd : cfg_addr_ok(addr, ty) == c_sel_bool(c_le01(1, addr), c_sel_bool(c_lt01(addr + cfg_ty_width(ty), 18446744073709551616), c_sel_bool(c_eq01(cfg_mod(addr, cfg_ty_align(ty)), 0), true, false), false), false) by { rfl }
+  rw [hd]
+  rw [e1]
+  rw [e2]
+  rw [e3]
+  rfl
+}
+
+theorem cfg_exec_of_cfuel(n : Nat, f : CFuel, prog : CfgProg, st : CfgCfg, res : CfgStep,
+                          hf : nat_to_cfuel(n) == f, hr : cfg_exec_f(f, prog, st) == res)
+  : cfg_exec(n, prog, st) == res
+by {
+  have hd : cfg_exec(n, prog, st) == cfg_exec_f(nat_to_cfuel(n), prog, st) by { rfl }
+  rw [hd]
+  rw [hf]
+  exact hr
+}
+
+theorem cfg_wp_of_reaches(n : Nat, prog : CfgProg, st : CfgCfg, v : Option[Nat], h : CfgHeap, q : Option[Nat] → CfgHeap → Prop,
+                          hrc : cfg_reaches(n, prog, st, v, h), hq : q(v, h))
+  : cfg_wp(n, prog, st, q)
+by {
+  have g : ∀ (r : CfgStep), r == CfgStep.Halted(v, h) → cfg_res_ok(r, q) by {
+    intro r
+    intro er
+    rw [er]
+    exact hq
+  }
+  exact g(cfg_exec(n, prog, st), hrc)
+}
+
+def cfg_mk_ok(cf : X86O0Fn, bi : Nat, ins : List[X86O0Insn], tm : X86O0Term, rs : CfgRegs, rbp : Nat, al : List[Nat], hp : CfgHeap, stk : List[CfgFrame]) → CfgStep {
+  CfgStep.Ok(CfgCfg { cur_fn := cf, blk_idx := bi, insns := ins, term := tm, slots := rs, rbp := rbp, allocs := al, heap := hp, stack := stk })
+}
+
+def cfg_load_eval(st : CfgCfg, dst : Nat, ty : X86O0Ty, rest : List[X86O0Insn], addr : Nat) → CfgStep {
+  if cfg_addr_ok(addr, ty) then cfg_load_cont(st, dst, rest, cfg_read_ty(st.heap, ty, addr)) else CfgStep.Stuck
+}
+
+def cfg_store_eval(st : CfgCfg, ty : X86O0Ty, rest : List[X86O0Insn], addr : Nat, v : Nat) → CfgStep {
+  if cfg_addr_ok(addr, ty) then
+    if cfg_cw_ty(st.heap, ty, addr) then
+      CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, addr, v), stack := st.stack })
+    else CfgStep.Stuck
+  else CfgStep.Stuck
+}
+
+def cfg_if_step_b(b : Bool, t : CfgStep, f : CfgStep) → CfgStep { if b then t else f }
+
+theorem cfg_step_ialloca_ok(prog : CfgProg, st : CfgCfg, dst : Nat, ps : Nat, ty : X86O0Ty, rest : List[X86O0Insn],
+                            addr : Nat,
+                            hbi : st.blk_idx == 0,
+                            hoff : x86_o0_slot_off(ps) ≤ st.rbp,
+                            haddr : st.rbp - x86_o0_slot_off(ps) == addr,
+                            hch : prog.code_hi ≤ addr,
+                            hhi : addr + 8 ≤ st.rbp,
+                            habs : cfg_abs8(st.heap, addr) == true)
+  : cfg_step_insn(prog, st, X86O0Insn.IAlloca(dst, ps, ty), rest) ==
+    CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, addr), rbp := st.rbp, allocs := addr :: st.allocs, heap := cfg_alloca_slot(st.heap, addr), stack := st.stack })
+by {
+  have e1 : c_eq01(st.blk_idx, 0) == 1 by { exact c_eq01_eq(st.blk_idx, 0, hbi) }
+  have e2 : c_le01(x86_o0_slot_off(ps), st.rbp) == 1 by { exact c_le01_le(x86_o0_slot_off(ps), st.rbp, hoff) }
+  have hch0 : prog.code_hi ≤ st.rbp - x86_o0_slot_off(ps) by { rw [haddr]
+    exact hch }
+  have hhi0 : (st.rbp - x86_o0_slot_off(ps)) + 8 ≤ st.rbp by { rw [haddr]
+    exact hhi }
+  have e3 : c_le01(prog.code_hi, st.rbp - x86_o0_slot_off(ps)) == 1 by { exact c_le01_le(prog.code_hi, st.rbp - x86_o0_slot_off(ps), hch0) }
+  have e4 : c_le01((st.rbp - x86_o0_slot_off(ps)) + 8, st.rbp) == 1 by { exact c_le01_le((st.rbp - x86_o0_slot_off(ps)) + 8, st.rbp, hhi0) }
+  have habs0 : cfg_abs8(st.heap, st.rbp - x86_o0_slot_off(ps)) == true by { rw [haddr]
+    exact habs }
+  have hd : cfg_step_insn(prog, st, X86O0Insn.IAlloca(dst, ps, ty), rest) ==
+    c_sel_step(c_eq01(st.blk_idx, 0),
+      c_sel_step(c_le01(x86_o0_slot_off(ps), st.rbp),
+        c_sel_step(c_le01(prog.code_hi, st.rbp - x86_o0_slot_off(ps)),
+          c_sel_step(c_le01((st.rbp - x86_o0_slot_off(ps)) + 8, st.rbp),
+            cfg_if_step_b(cfg_abs8(st.heap, st.rbp - x86_o0_slot_off(ps)),
+              cfg_mk_ok(st.cur_fn, st.blk_idx, rest, st.term, crset(st.slots, dst, st.rbp - x86_o0_slot_off(ps)), st.rbp, (st.rbp - x86_o0_slot_off(ps)) :: st.allocs, cfg_alloca_slot(st.heap, st.rbp - x86_o0_slot_off(ps)), st.stack),
+              CfgStep.Stuck),
+            CfgStep.Stuck),
+          CfgStep.Stuck),
+        CfgStep.Stuck),
+      CfgStep.Stuck) by { rfl }
+  rw [hd]
+  rw [e1]
+  rw [e2]
+  rw [e3]
+  rw [e4]
+  rw [habs0]
+  rw [haddr]
+  rfl
+}
+
+theorem cfg_step_iload_ok(prog : CfgProg, st : CfgCfg, dst : Nat, ty : X86O0Ty, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                          addr : Nat, v : Nat,
+                          ha : cfg_eval_opnd(st.slots, ptr_op) == addr,
+                          hok : cfg_addr_ok(addr, ty) == true,
+                          hrd : cfg_read_ty(st.heap, ty, addr) == some(v))
+  : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest) ==
+    CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := crset(st.slots, dst, v), rbp := st.rbp, allocs := st.allocs, heap := st.heap, stack := st.stack })
+by {
+  have h1 : cfg_step_insn(prog, st, X86O0Insn.ILoad(dst, ty, ptr_op), rest) == cfg_load_eval(st, dst, ty, rest, cfg_eval_opnd(st.slots, ptr_op)) by { rfl }
+  have h2 : cfg_load_eval(st, dst, ty, rest, addr) == cfg_if_step_b(cfg_addr_ok(addr, ty), cfg_load_cont(st, dst, rest, cfg_read_ty(st.heap, ty, addr)), CfgStep.Stuck) by { rfl }
+  rw [h1]
+  rw [ha]
+  rw [h2]
+  rw [hok]
+  rw [hrd]
+  rfl
+}
+
+theorem cfg_step_istore_ok(prog : CfgProg, st : CfgCfg, ty : X86O0Ty, val_op : X86O0Opnd, ptr_op : X86O0Opnd, rest : List[X86O0Insn],
+                           addr : Nat, v : Nat,
+                           ha : cfg_eval_opnd(st.slots, ptr_op) == addr,
+                           hv : cfg_eval_opnd(st.slots, val_op) == v,
+                           hok : cfg_addr_ok(addr, ty) == true,
+                           hcw : cfg_cw_ty(st.heap, ty, addr) == true)
+  : cfg_step_insn(prog, st, X86O0Insn.IStore(ty, val_op, ptr_op), rest) ==
+    CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, addr, v), stack := st.stack })
+by {
+  have h1 : cfg_step_insn(prog, st, X86O0Insn.IStore(ty, val_op, ptr_op), rest) == cfg_store_eval(st, ty, rest, cfg_eval_opnd(st.slots, ptr_op), cfg_eval_opnd(st.slots, val_op)) by { rfl }
+  have h2 : cfg_store_eval(st, ty, rest, addr, v) == cfg_if_step_b(cfg_addr_ok(addr, ty), cfg_if_step_b(cfg_cw_ty(st.heap, ty, addr), CfgStep.Ok(CfgCfg { cur_fn := st.cur_fn, blk_idx := st.blk_idx, insns := rest, term := st.term, slots := st.slots, rbp := st.rbp, allocs := st.allocs, heap := cfg_write_ty(st.heap, ty, addr, v), stack := st.stack }), CfgStep.Stuck), CfgStep.Stuck) by { rfl }
+  rw [h1]
+  rw [ha]
+  rw [hv]
+  rw [h2]
+  rw [hok]
+  rw [hcw]
+  rfl
+}
+
+theorem cfg_step_ibin_ok(prog : CfgProg, cf : X86O0Fn, bi : Nat, dst : Nat, op : X86O0BinOp, ty : X86O0Ty,
+                         a : X86O0Opnd, b : X86O0Opnd, rest : List[X86O0Insn], tm : X86O0Term,
+                         rs : CfgRegs, rbp : Nat, al : List[Nat], hp : CfgHeap, stk : List[CfgFrame],
+                         res_v : Nat, hv : cfg_eval_bin(op, ty, cfg_eval_opnd(rs, a), cfg_eval_opnd(rs, b)) == res_v)
+  : cfg_step(prog, CfgCfg { cur_fn := cf, blk_idx := bi, insns := X86O0Insn.IBin(dst, op, ty, a, b) :: rest, term := tm, slots := rs, rbp := rbp, allocs := al, heap := hp, stack := stk }) ==
+    CfgStep.Ok(CfgCfg { cur_fn := cf, blk_idx := bi, insns := rest, term := tm, slots := crset(rs, dst, res_v), rbp := rbp, allocs := al, heap := hp, stack := stk })
+by {
+  have r0 : cfg_step(prog, CfgCfg { cur_fn := cf, blk_idx := bi, insns := X86O0Insn.IBin(dst, op, ty, a, b) :: rest, term := tm, slots := rs, rbp := rbp, allocs := al, heap := hp, stack := stk }) ==
+    cfg_mk_ok(cf, bi, rest, tm, crset(rs, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(rs, a), cfg_eval_opnd(rs, b))), rbp, al, hp, stk) by { rfl }
+  have r1 : crset(rs, dst, cfg_eval_bin(op, ty, cfg_eval_opnd(rs, a), cfg_eval_opnd(rs, b))) == crset(rs, dst, res_v) by {
+    rw [hv]
+    rfl
+  }
+  rw [r0]
+  rw [r1]
+  rfl
+}
+
+theorem cfg_exec_chain_ok(k : CFuel, prog : CfgProg, s1 : CfgCfg, s2 : CfgCfg, res : CfgStep,
+                          hs : cfg_step(prog, s1) == CfgStep.Ok(s2), hr : cfg_exec_f(k, prog, s2) == res)
+  : cfg_exec_f(CFuel.S(k), prog, s1) == res
+by {
+  have e : cfg_exec_f(CFuel.S(k), prog, s1) == cfg_exec_f(k, prog, s2) by { exact cfg_exec_f_step_ok(k, prog, s1, s2, hs) }
+  rw [e]
+  exact hr
+}
+
+theorem cfg_step_tret_return_val(prog : CfgProg, cf : X86O0Fn, bi : Nat, vo : X86O0Opnd,
+                                 rs : CfgRegs, rbp : Nat, allocs : List[Nat], h : CfgHeap,
+                                 fr : CfgFrame, rest_stk : List[CfgFrame], d : Nat,
+                                 hrd : fr.ret_dst == some(d))
+  : cfg_step(prog, CfgCfg { cur_fn := cf, blk_idx := bi, insns := [], term := X86O0Term.TRet(some(vo)), slots := rs, rbp := rbp, allocs := allocs, heap := h, stack := fr :: rest_stk }) ==
+    CfgStep.Ok(CfgCfg { cur_fn := fr.fn_val, blk_idx := fr.blk_idx, insns := fr.cont_insns, term := fr.cont_term, slots := crset(fr.slots, d, cfg_eval_opnd(rs, vo)), rbp := fr.rbp, allocs := fr.allocs, heap := cfg_teardown_allocs(h, allocs), stack := rest_stk })
+by {
+  have hd : cfg_step(prog, CfgCfg { cur_fn := cf, blk_idx := bi, insns := [], term := X86O0Term.TRet(some(vo)), slots := rs, rbp := rbp, allocs := allocs, heap := h, stack := fr :: rest_stk }) == cfg_ret_cont(fr, rest_stk, cfg_teardown_allocs(h, allocs), some(cfg_eval_opnd(rs, vo)), fr.ret_dst) by { rfl }
+  rw [hd]
+  rw [hrd]
+  rfl
+}
+
+; Callee frame teardown preserves disjoint caller heap bytes on return
+theorem cfg_step_tret_preserves_caller_byte(h : CfgHeap, allocs : List[Nat], q : Nat,
+                                            hout : cfg_outside_allocs(allocs, q))
+  : chget(cfg_teardown_allocs(h, allocs), q) == chget(h, q)
+by {
+  have f : ∀ (h0 : CfgHeap), ∀ (q : Nat), cfg_outside_allocs(allocs, q) → chget(cfg_teardown_allocs(h0, allocs), q) == chget(h0, q) by {
+    exact cfg_teardown_preserves_outside(allocs)
+  }
+  exact f(h, q, hout)
+}
+
+; Compositional call rule: `cfg_wp` over `ICall` given a matching callee + `cfg_wp` on callee entry
+def cfg_enter_cont(f : X86O0Fn, tgt : Nat, nslots : CfgRegs, rbp : Nat, allocs : List[Nat], heap : CfgHeap, stack : List[CfgFrame], bo : Option[X86O0Block]) → CfgStep {
+  match bo {
+    none ⇒ CfgStep.Stuck
+    some(b) ⇒ CfgStep.Ok(CfgCfg { cur_fn := f, blk_idx := tgt, insns := b.insns, term := b.term, slots := nslots, rbp := rbp, allocs := allocs, heap := heap, stack := stack })
+  }
+}
+theorem cfg_enter_block_ok(f : X86O0Fn, tgt : Nat, nslots : CfgRegs, rbp : Nat, allocs : List[Nat], heap : CfgHeap, stack : List[CfgFrame],
+                           b : X86O0Block, hb : cfg_blk_at(f.blocks, tgt) == some(b))
+  : cfg_enter_block(f, tgt, nslots, rbp, allocs, heap, stack) ==
+    CfgStep.Ok(CfgCfg { cur_fn := f, blk_idx := tgt, insns := b.insns, term := b.term, slots := nslots, rbp := rbp, allocs := allocs, heap := heap, stack := stack })
+by {
+  have hd : cfg_enter_block(f, tgt, nslots, rbp, allocs, heap, stack) == cfg_enter_cont(f, tgt, nslots, rbp, allocs, heap, stack, cfg_blk_at(f.blocks, tgt)) by { rfl }
+  rw [hd]
+  rw [hb]
+  rfl
+}
+
+theorem cfg_step_call_ok(prog : CfgProg, st : CfgCfg, rest : List[X86O0Insn], dst : Option[Nat],
+                         callee_elf : String, args : List[X86O0Opnd], cf : X86O0Fn, entry_blk : X86O0Block,
+                         hlen6 : args.length ≤ 6,
+                         hlook : prog.lookup(callee_elf) == some(cf),
+                         hplen : cf.param_slots.length == args.length,
+                         hrbp1 : st.cur_fn.frame_bytes + 16 ≤ st.rbp,
+                         hrbp2 : prog.code_hi + cf.frame_bytes ≤ st.rbp - st.cur_fn.frame_bytes - 16,
+                         hblk : cfg_blk_at(cf.blocks, 0) == some(entry_blk))
+  : cfg_step_call(prog, st, rest, dst, callee_elf, args) ==
+    CfgStep.Ok(CfgCfg {
+      cur_fn  := cf,
+      blk_idx := 0,
+      insns   := entry_blk.insns,
+      term    := entry_blk.term,
+      slots   := cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)),
+      rbp     := st.rbp - st.cur_fn.frame_bytes - 16,
+      allocs  := [],
+      heap    := st.heap,
+      stack   := CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack
+    })
+by {
+  have e1 : c_le01(args.length, 6) == 1 by { exact c_le01_le(args.length, 6, hlen6) }
+  have e2 : c_eq01(cf.param_slots.length, args.length) == 1 by { exact c_eq01_eq(cf.param_slots.length, args.length, hplen) }
+  have e3 : c_le01(st.cur_fn.frame_bytes + 16, st.rbp) == 1 by { exact c_le01_le(st.cur_fn.frame_bytes + 16, st.rbp, hrbp1) }
+  have e4 : c_le01(prog.code_hi + cf.frame_bytes, st.rbp - st.cur_fn.frame_bytes - 16) == 1 by { exact c_le01_le(prog.code_hi + cf.frame_bytes, st.rbp - st.cur_fn.frame_bytes - 16, hrbp2) }
+  have hd : cfg_step_call(prog, st, rest, dst, callee_elf, args) == c_sel_step(c_le01(args.length, 6), cfg_call_cont(prog, st, rest, dst, args, prog.lookup(callee_elf)), CfgStep.Stuck) by { rfl }
+  rw [hd]
+  rw [e1]
+  rw [hlook]
+  have hc : c_sel_step(1, cfg_call_cont(prog, st, rest, dst, args, some(cf)), CfgStep.Stuck) ==
+    c_sel_step(c_eq01(cf.param_slots.length, args.length),
+      c_sel_step(c_le01(st.cur_fn.frame_bytes + 16, st.rbp),
+        c_sel_step(c_le01(prog.code_hi + cf.frame_bytes, st.rbp - st.cur_fn.frame_bytes - 16),
+          cfg_enter_block(cf, 0, cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap,
+            CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack),
+          CfgStep.Stuck),
+        CfgStep.Stuck),
+      CfgStep.Stuck) by { rfl }
+  rw [hc]
+  rw [e2]
+  rw [e3]
+  rw [e4]
+  have hs : c_sel_step(1, c_sel_step(1, c_sel_step(1,
+    cfg_enter_block(cf, 0, cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap,
+      CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack),
+    CfgStep.Stuck), CfgStep.Stuck), CfgStep.Stuck) ==
+    cfg_enter_block(cf, 0, cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap,
+      CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack) by { rfl }
+  rw [hs]
+  exact cfg_enter_block_ok(cf, 0, cfg_bind_params(cf.param_slots, cfg_eval_args(st.slots, args)), st.rbp - st.cur_fn.frame_bytes - 16, [], st.heap,
+    CfgFrame { fn_val := st.cur_fn, blk_idx := st.blk_idx, slots := st.slots, rbp := st.rbp, allocs := st.allocs, ret_dst := dst, cont_insns := rest, cont_term := st.term } :: st.stack,
+    entry_blk, hblk)
+}
+
+theorem cfg_wp_f_call(k : CFuel, prog : CfgProg, cur_fn : X86O0Fn, bi : Nat, tm : X86O0Term, rs : CfgRegs, rbp : Nat, allocs : List[Nat], hp : CfgHeap, stk : List[CfgFrame],
+                      rest : List[X86O0Insn], dst : Option[Nat], callee_elf : String, args : List[X86O0Opnd], cf : X86O0Fn, entry_blk : X86O0Block,
+                      q : Option[Nat] → CfgHeap → Prop,
+                      hlen6 : args.length ≤ 6,
+                      hlook : prog.lookup(callee_elf) == some(cf),
+                      hplen : cf.param_slots.length == args.length,
+                      hrbp1 : cur_fn.frame_bytes + 16 ≤ rbp,
+                      hrbp2 : prog.code_hi + cf.frame_bytes ≤ rbp - cur_fn.frame_bytes - 16,
+                      hblk : cfg_blk_at(cf.blocks, 0) == some(entry_blk),
+                      hw_callee : cfg_wp_f(k, prog, CfgCfg {
+                        cur_fn  := cf, blk_idx := 0, insns := entry_blk.insns, term := entry_blk.term,
+                        slots   := cfg_bind_params(cf.param_slots, cfg_eval_args(rs, args)),
+                        rbp     := rbp - cur_fn.frame_bytes - 16, allocs := [], heap := hp,
+                        stack   := CfgFrame { fn_val := cur_fn, blk_idx := bi, slots := rs, rbp := rbp, allocs := allocs, ret_dst := dst, cont_insns := rest, cont_term := tm } :: stk
+                      }, q))
+  : cfg_wp_f(CFuel.S(k), prog, CfgCfg { cur_fn := cur_fn, blk_idx := bi, insns := X86O0Insn.ICall(dst, callee_elf, args) :: rest, term := tm, slots := rs, rbp := rbp, allocs := allocs, heap := hp, stack := stk }, q)
+by {
+  have hs : cfg_step(prog, CfgCfg { cur_fn := cur_fn, blk_idx := bi, insns := X86O0Insn.ICall(dst, callee_elf, args) :: rest, term := tm, slots := rs, rbp := rbp, allocs := allocs, heap := hp, stack := stk }) ==
+    CfgStep.Ok(CfgCfg {
+      cur_fn  := cf, blk_idx := 0, insns := entry_blk.insns, term := entry_blk.term,
+      slots   := cfg_bind_params(cf.param_slots, cfg_eval_args(rs, args)),
+      rbp     := rbp - cur_fn.frame_bytes - 16, allocs := [], heap := hp,
+      stack   := CfgFrame { fn_val := cur_fn, blk_idx := bi, slots := rs, rbp := rbp, allocs := allocs, ret_dst := dst, cont_insns := rest, cont_term := tm } :: stk
+    }) by {
+    have h0 : cfg_step(prog, CfgCfg { cur_fn := cur_fn, blk_idx := bi, insns := X86O0Insn.ICall(dst, callee_elf, args) :: rest, term := tm, slots := rs, rbp := rbp, allocs := allocs, heap := hp, stack := stk }) ==
+      cfg_step_call(prog, CfgCfg { cur_fn := cur_fn, blk_idx := bi, insns := X86O0Insn.ICall(dst, callee_elf, args) :: rest, term := tm, slots := rs, rbp := rbp, allocs := allocs, heap := hp, stack := stk }, rest, dst, callee_elf, args) by { rfl }
+    rw [h0]
+    exact cfg_step_call_ok(prog, CfgCfg { cur_fn := cur_fn, blk_idx := bi, insns := X86O0Insn.ICall(dst, callee_elf, args) :: rest, term := tm, slots := rs, rbp := rbp, allocs := allocs, heap := hp, stack := stk }, rest, dst, callee_elf, args, cf, entry_blk, hlen6, hlook, hplen, hrbp1, hrbp2, hblk)
+  }
+  exact cfg_wp_f_step_ok(k, prog, CfgCfg { cur_fn := cur_fn, blk_idx := bi, insns := X86O0Insn.ICall(dst, callee_elf, args) :: rest, term := tm, slots := rs, rbp := rbp, allocs := allocs, heap := hp, stack := stk },
+    CfgCfg { cur_fn := cf, blk_idx := 0, insns := entry_blk.insns, term := entry_blk.term, slots := cfg_bind_params(cf.param_slots, cfg_eval_args(rs, args)), rbp := rbp - cur_fn.frame_bytes - 16, allocs := [], heap := hp, stack := CfgFrame { fn_val := cur_fn, blk_idx := bi, slots := rs, rbp := rbp, allocs := allocs, ret_dst := dst, cont_insns := rest, cont_term := tm } :: stk },
+    q, hs, hw_callee)
+}
+
+; ============================================================================
+; 4. Concrete Non-Vacuity Witnesses (real `X86O0Fn` programs)
+; ============================================================================
+
+def w_empty_lookup(_name : String) → Option[X86O0Fn] { none }
+def w_prog_empty() → CfgProg { CfgProg { lookup := w_empty_lookup, code_hi := 32 } }
+def w_post_22(vo : Option[Nat], _h : CfgHeap) → Prop { vo == some(22) }
+def w_post_42(vo : Option[Nat], _h : CfgHeap) → Prop { vo == some(42) }
+def w_post_0(vo : Option[Nat], _h : CfgHeap) → Prop { vo == some(0) }
+
+theorem cfuel_1 : nat_to_cfuel(1) == CFuel.S(CFuel.Z) by {
+  have e : 1 == 0 + 1 by omega
+  rw [e]
+  exact nat_to_cfuel_succ(0)
+}
+theorem cfuel_2 : nat_to_cfuel(2) == CFuel.S(CFuel.S(CFuel.Z)) by {
+  have e : 2 == 1 + 1 by omega
+  rw [e]
+  have s : nat_to_cfuel(1 + 1) == CFuel.S(nat_to_cfuel(1)) by { exact nat_to_cfuel_succ(1) }
+  rw [s]
+  exact cfuel_s_cong(nat_to_cfuel(1), CFuel.S(CFuel.Z), cfuel_1)
+}
+theorem cfuel_3 : nat_to_cfuel(3) == CFuel.S(CFuel.S(CFuel.S(CFuel.Z))) by {
+  have e : 3 == 2 + 1 by omega
+  rw [e]
+  have s : nat_to_cfuel(2 + 1) == CFuel.S(nat_to_cfuel(2)) by { exact nat_to_cfuel_succ(2) }
+  rw [s]
+  exact cfuel_s_cong(nat_to_cfuel(2), CFuel.S(CFuel.S(CFuel.Z)), cfuel_2)
+}
+theorem cfuel_4 : nat_to_cfuel(4) == CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))) by {
+  have e : 4 == 3 + 1 by omega
+  rw [e]
+  have s : nat_to_cfuel(3 + 1) == CFuel.S(nat_to_cfuel(3)) by { exact nat_to_cfuel_succ(3) }
+  rw [s]
+  exact cfuel_s_cong(nat_to_cfuel(3), CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), cfuel_3)
+}
+theorem cfuel_5 : nat_to_cfuel(5) == CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))) by {
+  have e : 5 == 4 + 1 by omega
+  rw [e]
+  have s : nat_to_cfuel(4 + 1) == CFuel.S(nat_to_cfuel(4)) by { exact nat_to_cfuel_succ(4) }
+  rw [s]
+  exact cfuel_s_cong(nat_to_cfuel(4), CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), cfuel_4)
+}
+theorem cfuel_6 : nat_to_cfuel(6) == CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))))) by {
+  have e : 6 == 5 + 1 by omega
+  rw [e]
+  have s : nat_to_cfuel(5 + 1) == CFuel.S(nat_to_cfuel(5)) by { exact nat_to_cfuel_succ(5) }
+  rw [s]
+  exact cfuel_s_cong(nat_to_cfuel(5), CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))), cfuel_5)
+}
+
+; --- Witness 1: 2-block TBr with parallel phi-copy swap ---
+; blk 0: s0 := 10; s1 := 32; s2 := 1; br s2 -> blk 1 [s0 <- s1, s1 <- s0] else blk 1 []
+; blk 1: s3 := s0 - s1; ret s3   (must be 32 - 10 = 22, NOT 0!)
+def w_swap_t0() → X86O0Term {
+  X86O0Term.TBr(
+    X86O0Opnd.Slot(2),
+    1, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }, X86O0Copy { src := X86O0Opnd.Slot(0), dst_slot := 1 }],
+    1, []
+  )
+}
+
+def w_fn_swap() → X86O0Fn {
+  X86O0Fn {
+    param_slots := [],
+    phi_base    := 4,
+    frame_bytes := 64,
+    blocks      := [
+      X86O0Block {
+        insns := [
+          X86O0Insn.IConst(0, X86O0Ty.T64, 10),
+          X86O0Insn.IConst(1, X86O0Ty.T64, 32),
+          X86O0Insn.IConst(2, X86O0Ty.T1, 1)
+        ],
+        term := w_swap_t0()
+      },
+      X86O0Block {
+        insns := [X86O0Insn.IBin(3, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Slot(1))],
+        term  := X86O0Term.TRet(some(X86O0Opnd.Slot(3)))
+      }
+    ]
+  }
+}
+
+theorem witness_fn_swap_entry_only : cfg_fn_entry_only_allocas(w_fn_swap()) by {
+  simp [cfg_fn_entry_only_allocas, w_fn_swap, cfg_blocks_no_allocas, cfg_block_no_allocas]
+}
+
+def w_swap_r0() → CfgRegs { CfgRegs.REmpty }
+def w_swap_r1() → CfgRegs { crset(w_swap_r0(), 0, 10) }
+def w_swap_r2() → CfgRegs { crset(w_swap_r1(), 1, 32) }
+def w_swap_r3() → CfgRegs { crset(w_swap_r2(), 2, 1) }
+def w_swap_r4() → CfgRegs { crset(crset(w_swap_r3(), 0, 32), 1, 10) }
+def w_swap_r5() → CfgRegs { crset(w_swap_r4(), 3, 22) }
+
+def w_swap_s0() → CfgCfg { CfgCfg { cur_fn := w_fn_swap(), blk_idx := 0, insns := [X86O0Insn.IConst(0, X86O0Ty.T64, 10), X86O0Insn.IConst(1, X86O0Ty.T64, 32), X86O0Insn.IConst(2, X86O0Ty.T1, 1)], term := w_swap_t0(), slots := w_swap_r0(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+def w_swap_s1() → CfgCfg { CfgCfg { cur_fn := w_fn_swap(), blk_idx := 0, insns := [X86O0Insn.IConst(1, X86O0Ty.T64, 32), X86O0Insn.IConst(2, X86O0Ty.T1, 1)], term := w_swap_t0(), slots := w_swap_r1(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+def w_swap_s2() → CfgCfg { CfgCfg { cur_fn := w_fn_swap(), blk_idx := 0, insns := [X86O0Insn.IConst(2, X86O0Ty.T1, 1)], term := w_swap_t0(), slots := w_swap_r2(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+def w_swap_s3() → CfgCfg { CfgCfg { cur_fn := w_fn_swap(), blk_idx := 0, insns := [], term := w_swap_t0(), slots := w_swap_r3(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+def w_swap_s4() → CfgCfg { CfgCfg { cur_fn := w_fn_swap(), blk_idx := 1, insns := [X86O0Insn.IBin(3, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Slot(1))], term := X86O0Term.TRet(some(X86O0Opnd.Slot(3))), slots := w_swap_r4(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+def w_swap_s5() → CfgCfg { CfgCfg { cur_fn := w_fn_swap(), blk_idx := 1, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(3))), slots := w_swap_r5(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+
+theorem w_swap_step01 : cfg_step(w_prog_empty(), w_swap_s0()) == CfgStep.Ok(w_swap_s1()) by {
+  have m : 10 mod 18446744073709551616 == 10 by auto
+  simp [cfg_step, cfg_step_insn, w_swap_s0, w_swap_s1, w_swap_r1, w_swap_r0, x86_o0_ty_mask_val, m]
+}
+theorem w_swap_step12 : cfg_step(w_prog_empty(), w_swap_s1()) == CfgStep.Ok(w_swap_s2()) by {
+  have m : 32 mod 18446744073709551616 == 32 by auto
+  simp [cfg_step, cfg_step_insn, w_swap_s1, w_swap_s2, w_swap_r2, x86_o0_ty_mask_val, m]
+}
+theorem w_swap_step23 : cfg_step(w_prog_empty(), w_swap_s2()) == CfgStep.Ok(w_swap_s3()) by {
+  have m : 1 mod 2 == 1 by auto
+  simp [cfg_step, cfg_step_insn, w_swap_s2, w_swap_s3, w_swap_r3, x86_o0_ty_mask_val, m]
+}
+theorem w_swap_step34 : cfg_step(w_prog_empty(), w_swap_s3()) == CfgStep.Ok(w_swap_s4()) by {
+  have hc : cfg_eval_opnd(w_swap_r3(), X86O0Opnd.Slot(2)) == 1 by { simp [cfg_eval_opnd, w_swap_r3, crset, crget] }
+  have hcp : cfg_apply_copies(w_swap_r3(), w_swap_r3(), [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }, X86O0Copy { src := X86O0Opnd.Slot(0), dst_slot := 1 }]) == w_swap_r4() by {
+    have g1 : cfg_eval_opnd(w_swap_r3(), X86O0Opnd.Slot(1)) == 32 by { simp [cfg_eval_opnd, w_swap_r3, w_swap_r2, crset, crget] }
+    have g0 : cfg_eval_opnd(w_swap_r3(), X86O0Opnd.Slot(0)) == 10 by { simp [cfg_eval_opnd, w_swap_r3, w_swap_r2, w_swap_r1, crset, crget] }
+    simp [cfg_apply_copies, w_swap_r4, g1, g0]
+  }
+  have h10 : 0 < 1 by omega
+  have heq0 : c_eq01(cfg_eval_opnd(w_swap_r3(), X86O0Opnd.Slot(2)), 0) == 0 by {
+    have z : c_eq01(1, 0) == 0 by { exact c_eq01_gt(1, 0, h10) }
+    rw [hc]
+    exact z
+  }
+  have hd : cfg_step(w_prog_empty(), w_swap_s3()) == c_sel_step(c_eq01(cfg_eval_opnd(w_swap_r3(), X86O0Opnd.Slot(2)), 0), cfg_enter_block(w_fn_swap(), 1, cfg_apply_copies(w_swap_r3(), w_swap_r3(), []), 4096, [], CfgHeap.HEmpty, []), cfg_enter_block(w_fn_swap(), 1, cfg_apply_copies(w_swap_r3(), w_swap_r3(), [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }, X86O0Copy { src := X86O0Opnd.Slot(0), dst_slot := 1 }]), 4096, [], CfgHeap.HEmpty, [])) by { rfl }
+  rw [hd]
+  rw [heq0]
+  rw [hcp]
+  simp [c_sel_step, cfg_enter_block, w_fn_swap, cfg_blk_at, w_swap_s4]
+}
+theorem w_bsub_32_10 : cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, 32, 10) == 22 by {
+  have m32 : 32 mod 18446744073709551616 == 32 by auto
+  have m10 : 10 mod 18446744073709551616 == 10 by auto
+  have m22 : 22 mod 18446744073709551616 == 22 by auto
+  have hge : 10 ≤ 32 by omega
+  have hsub : cfg_sub64(32, 10) == 22 by { simp [cfg_sub64, m32, m10, hge] }
+  have hd : cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, 32, 10) == x86_o0_ty_mask_val(X86O0Ty.T64, cfg_sub64(x86_o0_ty_mask_val(X86O0Ty.T64, 32), x86_o0_ty_mask_val(X86O0Ty.T64, 10))) by { rfl }
+  have u32 : x86_o0_ty_mask_val(X86O0Ty.T64, 32) == 32 by { exact m32 }
+  have u10 : x86_o0_ty_mask_val(X86O0Ty.T64, 10) == 10 by { exact m10 }
+  have u22 : x86_o0_ty_mask_val(X86O0Ty.T64, 22) == 22 by { exact m22 }
+  rw [hd]
+  rw [u32]
+  rw [u10]
+  rw [hsub]
+  exact u22
+}
+theorem w_swap_step45 : cfg_step(w_prog_empty(), w_swap_s4()) == CfgStep.Ok(w_swap_s5()) by {
+  have g0 : cfg_eval_opnd(w_swap_r4(), X86O0Opnd.Slot(0)) == 32 by { simp [cfg_eval_opnd, w_swap_r4, crset, crget] }
+  have g1 : cfg_eval_opnd(w_swap_r4(), X86O0Opnd.Slot(1)) == 10 by { simp [cfg_eval_opnd, w_swap_r4, crset, crget] }
+  have m32 : 32 mod 18446744073709551616 == 32 by auto
+  have m10 : 10 mod 18446744073709551616 == 10 by auto
+  have m22 : 22 mod 18446744073709551616 == 22 by auto
+  have hb : cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, 32, 10) == 22 by { exact w_bsub_32_10 }
+  have g : ∀ (x : Nat), ∀ (y : Nat), x == 32 → y == 10 → cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, x, y) == 22 by {
+    intros x y ex ey
+    rw [ex]
+    rw [ey]
+    exact hb
+  }
+  have hbo : cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, cfg_eval_opnd(w_swap_r4(), X86O0Opnd.Slot(0)), cfg_eval_opnd(w_swap_r4(), X86O0Opnd.Slot(1))) == 22 by {
+    exact g(cfg_eval_opnd(w_swap_r4(), X86O0Opnd.Slot(0)), cfg_eval_opnd(w_swap_r4(), X86O0Opnd.Slot(1)), g0, g1)
+  }
+  have r : cfg_step(w_prog_empty(), CfgCfg { cur_fn := w_fn_swap(), blk_idx := 1, insns := X86O0Insn.IBin(3, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Slot(1)) :: [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(3))), slots := w_swap_r4(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] }) == CfgStep.Ok(CfgCfg { cur_fn := w_fn_swap(), blk_idx := 1, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(3))), slots := crset(w_swap_r4(), 3, 22), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] }) by {
+    exact cfg_step_ibin_ok(w_prog_empty(), w_fn_swap(), 1, 3, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Slot(1), [], X86O0Term.TRet(some(X86O0Opnd.Slot(3))), w_swap_r4(), 4096, [], CfgHeap.HEmpty, [], 22, hbo)
+  }
+  have e4 : w_swap_s4() == CfgCfg { cur_fn := w_fn_swap(), blk_idx := 1, insns := X86O0Insn.IBin(3, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Slot(1)) :: [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(3))), slots := w_swap_r4(), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } by { rfl }
+  have e5 : CfgCfg { cur_fn := w_fn_swap(), blk_idx := 1, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(3))), slots := crset(w_swap_r4(), 3, 22), rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] } == w_swap_s5() by { rfl }
+  rw [e4]
+  rw [r]
+  rw [e5]
+  rfl
+}
+theorem w_swap_step5h : cfg_step(w_prog_empty(), w_swap_s5()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+  have g3 : cfg_eval_opnd(w_swap_r5(), X86O0Opnd.Slot(3)) == 22 by { simp [cfg_eval_opnd, w_swap_r5, crset, crget] }
+  simp [cfg_step, cfg_step_term, cfg_step_ret, cfg_teardown_allocs, w_swap_s5, g3]
+}
+
+theorem witness_cfg_phi_swap_branch
+  : cfg_reaches(6, w_prog_empty(), w_swap_s0(), some(22), CfgHeap.HEmpty) ∧ cfg_safe_n(6, w_prog_empty(), w_swap_s0())
+by {
+  have f6 : nat_to_cfuel(6) == CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))))) by { exact cfuel_6 }
+  have e5 : cfg_exec_f(CFuel.S(CFuel.Z), w_prog_empty(), w_swap_s5()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+    exact cfg_exec_f_step_halt(CFuel.Z, w_prog_empty(), w_swap_s5(), some(22), CfgHeap.HEmpty, w_swap_step5h)
+  }
+  have e4 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.Z)), w_prog_empty(), w_swap_s4()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.Z), w_prog_empty(), w_swap_s4(), w_swap_s5(), CfgStep.Halted(some(22), CfgHeap.HEmpty), w_swap_step45, e5)
+  }
+  have e3 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), w_prog_empty(), w_swap_s3()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.Z)), w_prog_empty(), w_swap_s3(), w_swap_s4(), CfgStep.Halted(some(22), CfgHeap.HEmpty), w_swap_step34, e4)
+  }
+  have e2 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), w_prog_empty(), w_swap_s2()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), w_prog_empty(), w_swap_s2(), w_swap_s3(), CfgStep.Halted(some(22), CfgHeap.HEmpty), w_swap_step23, e3)
+  }
+  have e1 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))), w_prog_empty(), w_swap_s1()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), w_prog_empty(), w_swap_s1(), w_swap_s2(), CfgStep.Halted(some(22), CfgHeap.HEmpty), w_swap_step12, e2)
+  }
+  have e0 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))))), w_prog_empty(), w_swap_s0()) == CfgStep.Halted(some(22), CfgHeap.HEmpty) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))), w_prog_empty(), w_swap_s0(), w_swap_s1(), CfgStep.Halted(some(22), CfgHeap.HEmpty), w_swap_step01, e1)
+  }
+  have hrc : cfg_reaches(6, w_prog_empty(), w_swap_s0(), some(22), CfgHeap.HEmpty) by {
+    unfold [cfg_reaches]
+    exact cfg_exec_of_cfuel(6, CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))))), w_prog_empty(), w_swap_s0(), CfgStep.Halted(some(22), CfgHeap.HEmpty), f6, e0)
+  }
+  have hq : w_post_22(some(22), CfgHeap.HEmpty) by { unfold [w_post_22]
+    exact opt_nat_eq_refl(some(22)) }
+  have hw : cfg_wp(6, w_prog_empty(), w_swap_s0(), w_post_22) by { exact cfg_wp_of_reaches(6, w_prog_empty(), w_swap_s0(), some(22), CfgHeap.HEmpty, w_post_22, hrc, hq) }
+  have hsf : cfg_safe_n(6, w_prog_empty(), w_swap_s0()) by { exact cfg_wp_to_safe(6, w_prog_empty(), w_swap_s0(), w_post_22, hw) }
+  exact And.intro(hrc, hsf)
+}
+
+; --- Witness 2: IAlloca + IStore + ILoad + TRet (and frame teardown -> Freed) ---
+; rbp = 192, payload_slot = 1 -> addr = 192 - 16 = 176
+def w_fn_mem() → X86O0Fn {
+  X86O0Fn {
+    param_slots := [],
+    phi_base    := 3,
+    frame_bytes := 64,
+    blocks      := [
+      X86O0Block {
+        insns := [
+          X86O0Insn.IAlloca(0, 1, X86O0Ty.T64),
+          X86O0Insn.IStore(X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0)),
+          X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))
+        ],
+        term := X86O0Term.TRet(some(X86O0Opnd.Slot(2)))
+      }
+    ]
+  }
+}
+
+def w_mem_h1() → CfgHeap { cfg_alloca_slot(CfgHeap.HEmpty, 176) }
+def w_mem_h2() → CfgHeap { cfg_write8(w_mem_h1(), 176, 42) }
+def w_mem_h3() → CfgHeap { cfg_teardown_allocs(w_mem_h2(), [176]) }
+def w_mem_r1() → CfgRegs { crset(CfgRegs.REmpty, 0, 176) }
+def w_mem_r2() → CfgRegs { crset(w_mem_r1(), 2, 42) }
+
+def w_mem_s0() → CfgCfg { CfgCfg { cur_fn := w_fn_mem(), blk_idx := 0, insns := [X86O0Insn.IAlloca(0, 1, X86O0Ty.T64), X86O0Insn.IStore(X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0)), X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := CfgRegs.REmpty, rbp := 192, allocs := [], heap := CfgHeap.HEmpty, stack := [] } }
+def w_mem_s1() → CfgCfg { CfgCfg { cur_fn := w_fn_mem(), blk_idx := 0, insns := [X86O0Insn.IStore(X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0)), X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_mem_r1(), rbp := 192, allocs := [176], heap := w_mem_h1(), stack := [] } }
+def w_mem_s2() → CfgCfg { CfgCfg { cur_fn := w_fn_mem(), blk_idx := 0, insns := [X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_mem_r1(), rbp := 192, allocs := [176], heap := w_mem_h2(), stack := [] } }
+def w_mem_s3() → CfgCfg { CfgCfg { cur_fn := w_fn_mem(), blk_idx := 0, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_mem_r2(), rbp := 192, allocs := [176], heap := w_mem_h2(), stack := [] } }
+
+theorem c_mod_mul_8(q : Nat) : (q * 8) mod 8 == 0 by {
+  have d : ((q * 8) / 8) * 8 + ((q * 8) mod 8) == q * 8 by auto
+  have r : (q * 8) mod 8 < 8 by auto
+  omega
+}
+
+theorem c_mod_mul_8_t64(x : Nat, q : Nat, e : x == q * 8) : cfg_mod(x, cfg_ty_align(X86O0Ty.T64)) == 0 by {
+  have h1 : cfg_mod(q * 8, 8) == 0 by { exact c_mod_mul_8(q) }
+  have h2 : cfg_mod(q * 8, cfg_ty_align(X86O0Ty.T64)) == 0 by { exact h1 }
+  rw [e]
+  exact h2
+}
+
+theorem w_addr_176_ok : cfg_addr_ok(176, X86O0Ty.T64) == true by {
+  have h1 : 1 ≤ 176 by omega
+  have hw : cfg_ty_width(X86O0Ty.T64) == 8 by { rfl }
+  have h2 : 176 + cfg_ty_width(X86O0Ty.T64) < 18446744073709551616 by omega
+  have e : 176 == 22 * 8 by omega
+  have h3 : cfg_mod(176, cfg_ty_align(X86O0Ty.T64)) == 0 by { exact c_mod_mul_8_t64(176, 22, e) }
+  exact cfg_addr_ok_mk(176, X86O0Ty.T64, h1, h2, h3)
+}
+
+theorem w_mem_abs8_176 : cfg_abs8(CfgHeap.HEmpty, 176) == true by { rfl }
+def w_mem_rest0() → List[X86O0Insn] { [X86O0Insn.IStore(X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0)), X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))] }
+def cfg_step_list(prog : CfgProg, st : CfgCfg, is0 : List[X86O0Insn]) → CfgStep {
+  match is0 {
+    []          ⇒ cfg_step_term(st)
+    ins :: rest ⇒ cfg_step_insn(prog, st, ins, rest)
+  }
+}
+theorem cfg_step_cons(prog : CfgProg, st : CfgCfg, ins : X86O0Insn, rest : List[X86O0Insn], h : st.insns == ins :: rest)
+  : cfg_step(prog, st) == cfg_step_insn(prog, st, ins, rest) by {
+  have h1 : cfg_step(prog, st) == cfg_step_list(prog, st, st.insns) by { rfl }
+  have h2 : cfg_step_list(prog, st, ins :: rest) == cfg_step_insn(prog, st, ins, rest) by { rfl }
+  rw [h1]
+  rw [h]
+  exact h2
+}
+theorem w_mem_step01 : cfg_step(w_prog_empty(), w_mem_s0()) == CfgStep.Ok(w_mem_s1()) by {
+  have hbi : w_mem_s0().blk_idx == 0 by { rfl }
+  have hrbp : w_mem_s0().rbp == 192 by { rfl }
+  have hoff_v : x86_o0_slot_off(1) == 16 by { rfl }
+  have hch_v : w_prog_empty().code_hi == 32 by { rfl }
+  have hoff : x86_o0_slot_off(1) ≤ w_mem_s0().rbp by omega
+  have haddr : w_mem_s0().rbp - x86_o0_slot_off(1) == 176 by { rw [hrbp]
+    rw [hoff_v]
+    omega }
+  have hch : w_prog_empty().code_hi ≤ 176 by omega
+  have hhi : 176 + 8 ≤ w_mem_s0().rbp by omega
+  have hins : w_mem_s0().insns == X86O0Insn.IAlloca(0, 1, X86O0Ty.T64) :: w_mem_rest0() by { rfl }
+  have h0 : cfg_step(w_prog_empty(), w_mem_s0()) == cfg_step_insn(w_prog_empty(), w_mem_s0(), X86O0Insn.IAlloca(0, 1, X86O0Ty.T64), w_mem_rest0()) by {
+    exact cfg_step_cons(w_prog_empty(), w_mem_s0(), X86O0Insn.IAlloca(0, 1, X86O0Ty.T64), w_mem_rest0(), hins)
+  }
+  have hs : cfg_step_insn(w_prog_empty(), w_mem_s0(), X86O0Insn.IAlloca(0, 1, X86O0Ty.T64), w_mem_rest0()) ==
+    CfgStep.Ok(CfgCfg { cur_fn := w_mem_s0().cur_fn, blk_idx := w_mem_s0().blk_idx, insns := w_mem_rest0(), term := w_mem_s0().term, slots := crset(w_mem_s0().slots, 0, 176), rbp := w_mem_s0().rbp, allocs := 176 :: w_mem_s0().allocs, heap := cfg_alloca_slot(w_mem_s0().heap, 176), stack := w_mem_s0().stack }) by {
+    exact cfg_step_ialloca_ok(w_prog_empty(), w_mem_s0(), 0, 1, X86O0Ty.T64, w_mem_rest0(), 176, hbi, hoff, haddr, hch, hhi, w_mem_abs8_176)
+  }
+  rw [h0]
+  rw [hs]
+  rfl
+}
+
+theorem cfg_alloca_slot_cw_t64(h : CfgHeap, a : Nat) : cfg_cw_ty(cfg_alloca_slot(h, a), X86O0Ty.T64, a) == true by {
+  unfold [cfg_cw_ty]
+  exact cfg_alloca_slot_cw8(h, a)
+}
+
+theorem w_mem_step12 : cfg_step(w_prog_empty(), w_mem_s1()) == CfgStep.Ok(w_mem_s2()) by {
+  have gp : cfg_eval_opnd(w_mem_s1().slots, X86O0Opnd.Slot(0)) == 176 by { simp [w_mem_s1, cfg_eval_opnd, w_mem_r1, crset, crget] }
+  have m42 : 42 mod 18446744073709551616 == 42 by auto
+  have gv : cfg_eval_opnd(w_mem_s1().slots, X86O0Opnd.Imm(42)) == 42 by { simp [w_mem_s1, cfg_eval_opnd, cfg_u64, m42] }
+  have hcw : cfg_cw_ty(w_mem_s1().heap, X86O0Ty.T64, 176) == true by {
+    exact cfg_alloca_slot_cw_t64(CfgHeap.HEmpty, 176)
+  }
+  have hs : cfg_step_insn(w_prog_empty(), w_mem_s1(), X86O0Insn.IStore(X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0)), [X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))]) ==
+    CfgStep.Ok(CfgCfg { cur_fn := w_mem_s1().cur_fn, blk_idx := w_mem_s1().blk_idx, insns := [X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))], term := w_mem_s1().term, slots := w_mem_s1().slots, rbp := w_mem_s1().rbp, allocs := w_mem_s1().allocs, heap := cfg_write_ty(w_mem_s1().heap, X86O0Ty.T64, 176, 42), stack := w_mem_s1().stack }) by {
+    exact cfg_step_istore_ok(w_prog_empty(), w_mem_s1(), X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0), [X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))], 176, 42, gp, gv, w_addr_176_ok, hcw)
+  }
+  have h0 : cfg_step(w_prog_empty(), w_mem_s1()) == cfg_step_insn(w_prog_empty(), w_mem_s1(), X86O0Insn.IStore(X86O0Ty.T64, X86O0Opnd.Imm(42), X86O0Opnd.Slot(0)), [X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0))]) by { rfl }
+  rw [h0]
+  rw [hs]
+  rfl
+}
+
+theorem w_mem_step23 : cfg_step(w_prog_empty(), w_mem_s2()) == CfgStep.Ok(w_mem_s3()) by {
+  have gp : cfg_eval_opnd(w_mem_s2().slots, X86O0Opnd.Slot(0)) == 176 by { simp [w_mem_s2, cfg_eval_opnd, w_mem_r1, crset, crget] }
+  have hlt : 42 < 256 by omega
+  have hrd : cfg_read_ty(w_mem_s2().heap, X86O0Ty.T64, 176) == some(42) by { exact cfg_read8_write8_small(w_mem_h1(), 176, 42, hlt) }
+  have hs : cfg_step_insn(w_prog_empty(), w_mem_s2(), X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0)), []) ==
+    CfgStep.Ok(CfgCfg { cur_fn := w_mem_s2().cur_fn, blk_idx := w_mem_s2().blk_idx, insns := [], term := w_mem_s2().term, slots := crset(w_mem_s2().slots, 2, 42), rbp := w_mem_s2().rbp, allocs := w_mem_s2().allocs, heap := w_mem_s2().heap, stack := w_mem_s2().stack }) by {
+    exact cfg_step_iload_ok(w_prog_empty(), w_mem_s2(), 2, X86O0Ty.T64, X86O0Opnd.Slot(0), [], 176, 42, gp, w_addr_176_ok, hrd)
+  }
+  have h0 : cfg_step(w_prog_empty(), w_mem_s2()) == cfg_step_insn(w_prog_empty(), w_mem_s2(), X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Slot(0)), []) by { rfl }
+  rw [h0]
+  rw [hs]
+  rfl
+}
+
+theorem w_mem_step3h : cfg_step(w_prog_empty(), w_mem_s3()) == CfgStep.Halted(some(42), w_mem_h3()) by {
+  have gv : cfg_eval_opnd(w_mem_r2(), X86O0Opnd.Slot(2)) == 42 by { simp [cfg_eval_opnd, w_mem_r2, crset, crget] }
+  simp [cfg_step, cfg_step_term, cfg_step_ret, w_mem_s3, w_mem_h3, gv]
+}
+
+theorem witness_cfg_alloca_store_load_ret
+  : cfg_reaches(4, w_prog_empty(), w_mem_s0(), some(42), w_mem_h3()) ∧
+    cfg_safe_n(4, w_prog_empty(), w_mem_s0()) ∧
+    chget(w_mem_h3(), 176) == CfgCell.Freed
+by {
+  have f4 : nat_to_cfuel(4) == CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))) by { exact cfuel_4 }
+  have e3 : cfg_exec_f(CFuel.S(CFuel.Z), w_prog_empty(), w_mem_s3()) == CfgStep.Halted(some(42), w_mem_h3()) by {
+    exact cfg_exec_f_step_halt(CFuel.Z, w_prog_empty(), w_mem_s3(), some(42), w_mem_h3(), w_mem_step3h)
+  }
+  have e2 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.Z)), w_prog_empty(), w_mem_s2()) == CfgStep.Halted(some(42), w_mem_h3()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.Z), w_prog_empty(), w_mem_s2(), w_mem_s3(), CfgStep.Halted(some(42), w_mem_h3()), w_mem_step23, e3)
+  }
+  have e1 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), w_prog_empty(), w_mem_s1()) == CfgStep.Halted(some(42), w_mem_h3()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.Z)), w_prog_empty(), w_mem_s1(), w_mem_s2(), CfgStep.Halted(some(42), w_mem_h3()), w_mem_step12, e2)
+  }
+  have e0 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), w_prog_empty(), w_mem_s0()) == CfgStep.Halted(some(42), w_mem_h3()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), w_prog_empty(), w_mem_s0(), w_mem_s1(), CfgStep.Halted(some(42), w_mem_h3()), w_mem_step01, e1)
+  }
+  have hrc : cfg_reaches(4, w_prog_empty(), w_mem_s0(), some(42), w_mem_h3()) by {
+    unfold [cfg_reaches]
+    exact cfg_exec_of_cfuel(4, CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), w_prog_empty(), w_mem_s0(), CfgStep.Halted(some(42), w_mem_h3()), f4, e0)
+  }
+  have hq : w_post_42(some(42), w_mem_h3()) by { unfold [w_post_42]
+    exact opt_nat_eq_refl(some(42)) }
+  have hw : cfg_wp(4, w_prog_empty(), w_mem_s0(), w_post_42) by { exact cfg_wp_of_reaches(4, w_prog_empty(), w_mem_s0(), some(42), w_mem_h3(), w_post_42, hrc, hq) }
+  have hsf : cfg_safe_n(4, w_prog_empty(), w_mem_s0()) by { exact cfg_wp_to_safe(4, w_prog_empty(), w_mem_s0(), w_post_42, hw) }
+  have hfr : chget(w_mem_h3(), 176) == CfgCell.Freed by {
+    have l1 : 176 ≤ 176 by omega
+    have l2 : 176 < 176 + 8 by omega
+    have hd : w_mem_h3() == cfg_free_slot(w_mem_h2(), 176) by { rfl }
+    rw [hd]
+    exact cfg_free_slot_freed_at(w_mem_h2(), 176, 176, l1, l2)
+  }
+  exact And.intro(And.intro(hrc, hsf), hfr)
+}
+
+; Use-after-return on the torn-down alloca slot 176 is Stuck
+def w_uar_st() → CfgCfg {
+  CfgCfg { cur_fn := w_fn_mem(), blk_idx := 0, insns := [X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Imm(176))], term := X86O0Term.TRet(none), slots := CfgRegs.REmpty, rbp := 192, allocs := [], heap := w_mem_h3(), stack := [] }
+}
+
+theorem witness_cfg_uar_stuck
+  : cfg_step(w_prog_empty(), w_uar_st()) == CfgStep.Stuck
+by {
+  have hfr : chget(w_uar_st().heap, cfg_eval_opnd(w_uar_st().slots, X86O0Opnd.Imm(176))) == CfgCell.Freed by {
+    have m : 176 mod 18446744073709551616 == 176 by auto
+    have l1 : 176 ≤ 176 by omega
+    have l2 : 176 < 176 + 8 by omega
+    have e : cfg_eval_opnd(w_uar_st().slots, X86O0Opnd.Imm(176)) == 176 by { simp [w_uar_st, cfg_eval_opnd, cfg_u64, m] }
+    have hh : w_uar_st().heap == w_mem_h3() by { rfl }
+    rw [e]
+    rw [hh]
+    have hd : w_mem_h3() == cfg_free_slot(w_mem_h2(), 176) by { rfl }
+    rw [hd]
+    exact cfg_free_slot_freed_at(w_mem_h2(), 176, 176, l1, l2)
+  }
+  have hs : cfg_step(w_prog_empty(), w_uar_st()) == cfg_step_insn(w_prog_empty(), w_uar_st(), X86O0Insn.ILoad(2, X86O0Ty.T64, X86O0Opnd.Imm(176)), []) by { rfl }
+  rw [hs]
+  exact cfg_step_iload_t64_freed_stuck(w_prog_empty(), w_uar_st(), 2, X86O0Opnd.Imm(176), [], hfr)
+}
+
+; --- Witness 3: Two-function ICall (main -> add1_alloc) with callee frame teardown & caller byte preservation ---
+; caller rbp = 192, frame_bytes = 64; caller owns byte at 256 (Init(true, 99)).
+; callee rbp = 192 - 64 - 16 = 112, frame_bytes = 64; callee allocates slot 1 -> addr = 96, computes p0 + 1, returns 42, freeing [96..4008).
+def w_fn_add1() → X86O0Fn {
+  X86O0Fn {
+    param_slots := [X86O0ParamSlot { slot := 0, ty := X86O0Ty.T64 }],
+    phi_base    := 3,
+    frame_bytes := 64,
+    blocks      := [
+      X86O0Block {
+        insns := [
+          X86O0Insn.IAlloca(1, 1, X86O0Ty.T64),
+          X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))
+        ],
+        term := X86O0Term.TRet(some(X86O0Opnd.Slot(2)))
+      }
+    ]
+  }
+}
+
+def w_fn_main() → X86O0Fn {
+  X86O0Fn {
+    param_slots := [],
+    phi_base    := 2,
+    frame_bytes := 64,
+    blocks      := [
+      X86O0Block {
+        insns := [X86O0Insn.ICall(some(0), "add1", [X86O0Opnd.Imm(41)])],
+        term  := X86O0Term.TRet(some(X86O0Opnd.Slot(0)))
+      }
+    ]
+  }
+}
+
+def w_call_lookup(name : String) → Option[X86O0Fn] { if name == "add1" then some(w_fn_add1()) else none }
+def w_prog_call() → CfgProg { CfgProg { lookup := w_call_lookup, code_hi := 32 } }
+def w_call_h0() → CfgHeap { chset(CfgHeap.HEmpty, 256, CfgCell.Init(true, 99)) }
+def w_call_h1() → CfgHeap { cfg_alloca_slot(w_call_h0(), 96) }
+def w_call_h2() → CfgHeap { cfg_teardown_allocs(w_call_h1(), [96]) }
+
+def w_call_fr() → CfgFrame {
+  CfgFrame { fn_val := w_fn_main(), blk_idx := 0, slots := CfgRegs.REmpty, rbp := 192, allocs := [], ret_dst := some(0), cont_insns := [], cont_term := X86O0Term.TRet(some(X86O0Opnd.Slot(0))) }
+}
+def w_call_cr0() → CfgRegs { crset(CfgRegs.REmpty, 0, 41) }
+def w_call_cr1() → CfgRegs { crset(w_call_cr0(), 1, 96) }
+def w_call_cr2() → CfgRegs { crset(w_call_cr1(), 2, 42) }
+
+def w_call_s0() → CfgCfg { CfgCfg { cur_fn := w_fn_main(), blk_idx := 0, insns := [X86O0Insn.ICall(some(0), "add1", [X86O0Opnd.Imm(41)])], term := X86O0Term.TRet(some(X86O0Opnd.Slot(0))), slots := CfgRegs.REmpty, rbp := 192, allocs := [], heap := w_call_h0(), stack := [] } }
+def w_call_s1() → CfgCfg { CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := [X86O0Insn.IAlloca(1, 1, X86O0Ty.T64), X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_call_cr0(), rbp := 112, allocs := [], heap := w_call_h0(), stack := [w_call_fr()] } }
+def w_call_s2() → CfgCfg { CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := [X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_call_cr1(), rbp := 112, allocs := [96], heap := w_call_h1(), stack := [w_call_fr()] } }
+def w_call_s3() → CfgCfg { CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_call_cr2(), rbp := 112, allocs := [96], heap := w_call_h1(), stack := [w_call_fr()] } }
+def w_call_s4() → CfgCfg { CfgCfg { cur_fn := w_fn_main(), blk_idx := 0, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(0))), slots := crset(CfgRegs.REmpty, 0, 42), rbp := 192, allocs := [], heap := w_call_h2(), stack := [] } }
+
+def w_nil_opnd() → List[X86O0Opnd] { [] }
+def w_nil_param() → List[X86O0ParamSlot] { [] }
+def w_add1_blk0() → X86O0Block {
+  X86O0Block {
+    insns := [
+      X86O0Insn.IAlloca(1, 1, X86O0Ty.T64),
+      X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))
+    ],
+    term := X86O0Term.TRet(some(X86O0Opnd.Slot(2)))
+  }
+}
+theorem wc_hl_fn : w_call_lookup("add1") == some(w_fn_add1()) by { simp [w_call_lookup] }
+theorem wc_hl_p : w_prog_call().lookup("add1") == w_call_lookup("add1") by {
+  have e : w_prog_call().lookup == w_call_lookup by { simp [w_prog_call] }
+  rw [e]
+  rfl
+}
+theorem wc_hl : w_prog_call().lookup("add1") == some(w_fn_add1()) by {
+  rw [wc_hl_p]
+  exact wc_hl_fn
+}
+theorem wc_hblk : cfg_blk_at(w_fn_add1().blocks, 0) == some(w_add1_blk0()) by { simp [w_fn_add1, cfg_blk_at, w_add1_blk0] }
+theorem wc_hb : cfg_bind_params(w_fn_add1().param_slots, cfg_eval_args(w_call_s0().slots, [X86O0Opnd.Imm(41)])) == w_call_cr0() by {
+  have m41 : 41 mod 18446744073709551616 == 41 by auto
+  simp [w_fn_add1, w_call_s0, cfg_bind_params, cfg_eval_args, cfg_eval_opnd, cfg_u64, x86_o0_ty_mask_val, w_call_cr0, m41]
+}
+theorem wc_h0 : cfg_step(w_prog_call(), w_call_s0()) == cfg_step_call(w_prog_call(), w_call_s0(), [], some(0), "add1", [X86O0Opnd.Imm(41)]) by { rfl }
+theorem wc_f(rs0 : CfgRegs, r0 : Nat, ers : rs0 == w_call_cr0(), er0 : r0 == 112)
+  : CfgStep.Ok(CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := w_add1_blk0().insns, term := w_add1_blk0().term, slots := rs0, rbp := r0, allocs := [], heap := w_call_s0().heap, stack := CfgFrame { fn_val := w_call_s0().cur_fn, blk_idx := w_call_s0().blk_idx, slots := w_call_s0().slots, rbp := w_call_s0().rbp, allocs := w_call_s0().allocs, ret_dst := some(0), cont_insns := [], cont_term := w_call_s0().term } :: w_call_s0().stack }) == CfgStep.Ok(w_call_s1())
+by {
+  have h1 : CfgStep.Ok(CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := w_add1_blk0().insns, term := w_add1_blk0().term, slots := rs0, rbp := r0, allocs := [], heap := w_call_s0().heap, stack := CfgFrame { fn_val := w_call_s0().cur_fn, blk_idx := w_call_s0().blk_idx, slots := w_call_s0().slots, rbp := w_call_s0().rbp, allocs := w_call_s0().allocs, ret_dst := some(0), cont_insns := [], cont_term := w_call_s0().term } :: w_call_s0().stack }) == cfg_mk_ok(w_fn_add1(), 0, w_add1_blk0().insns, w_add1_blk0().term, rs0, r0, [], w_call_s0().heap, CfgFrame { fn_val := w_call_s0().cur_fn, blk_idx := w_call_s0().blk_idx, slots := w_call_s0().slots, rbp := w_call_s0().rbp, allocs := w_call_s0().allocs, ret_dst := some(0), cont_insns := [], cont_term := w_call_s0().term } :: w_call_s0().stack) by { rfl }
+  rw [h1]
+  rw [ers]
+  rw [er0]
+  have e_ins : w_add1_blk0().insns == w_call_s1().insns by { simp [w_add1_blk0, w_call_s1] }
+  have e_tm : w_add1_blk0().term == w_call_s1().term by { simp [w_add1_blk0, w_call_s1] }
+  have e_hp : w_call_s0().heap == w_call_h0() by { simp [w_call_s0] }
+  have e_stk : CfgFrame { fn_val := w_call_s0().cur_fn, blk_idx := w_call_s0().blk_idx, slots := w_call_s0().slots, rbp := w_call_s0().rbp, allocs := w_call_s0().allocs, ret_dst := some(0), cont_insns := [], cont_term := w_call_s0().term } :: w_call_s0().stack == [w_call_fr()] by { simp [w_call_s0, w_call_fr] }
+  rw [e_ins]
+  rw [e_tm]
+  rw [e_hp]
+  rw [e_stk]
+  simp [cfg_mk_ok, w_call_s1]
+}
+theorem w_call_step01 : cfg_step(w_prog_call(), w_call_s0()) == CfgStep.Ok(w_call_s1()) by {
+  have la : [X86O0Opnd.Imm(41)].length == 1 by { exact list_nat_len_1_opnd(X86O0Opnd.Imm(41)) }
+  have hps : w_fn_add1().param_slots == [X86O0ParamSlot { slot := 0, ty := X86O0Ty.T64 }] by { simp [w_fn_add1] }
+  have lp : w_fn_add1().param_slots.length == 1 by {
+    rw [hps]
+    exact list_nat_len_1_param(X86O0ParamSlot { slot := 0, ty := X86O0Ty.T64 })
+  }
+  have hlen6 : [X86O0Opnd.Imm(41)].length ≤ 6 by omega
+  have hplen : w_fn_add1().param_slots.length == [X86O0Opnd.Imm(41)].length by omega
+  have hfb : w_call_s0().cur_fn.frame_bytes == 64 by { simp [w_call_s0, w_fn_main] }
+  have hrbp : w_call_s0().rbp == 192 by { simp [w_call_s0] }
+  have hch : w_prog_call().code_hi == 32 by { simp [w_prog_call] }
+  have hcfb : w_fn_add1().frame_bytes == 64 by { simp [w_fn_add1] }
+  have hrbp1 : w_call_s0().cur_fn.frame_bytes + 16 ≤ w_call_s0().rbp by omega
+  have er : w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16 == 112 by {
+    rw [hrbp]
+    rw [hfb]
+    omega
+  }
+  have hrbp2 : w_prog_call().code_hi + w_fn_add1().frame_bytes ≤ w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16 by {
+    rw [er]
+    rw [hch]
+    rw [hcfb]
+    omega
+  }
+  have hs : cfg_step_call(w_prog_call(), w_call_s0(), [], some(0), "add1", [X86O0Opnd.Imm(41)]) ==
+    CfgStep.Ok(CfgCfg {
+      cur_fn := w_fn_add1(), blk_idx := 0, insns := w_add1_blk0().insns, term := w_add1_blk0().term,
+      slots := cfg_bind_params(w_fn_add1().param_slots, cfg_eval_args(w_call_s0().slots, [X86O0Opnd.Imm(41)])),
+      rbp := w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16, allocs := [], heap := w_call_s0().heap,
+      stack := CfgFrame { fn_val := w_call_s0().cur_fn, blk_idx := w_call_s0().blk_idx, slots := w_call_s0().slots, rbp := w_call_s0().rbp, allocs := w_call_s0().allocs, ret_dst := some(0), cont_insns := [], cont_term := w_call_s0().term } :: w_call_s0().stack
+    }) by {
+    exact cfg_step_call_ok(w_prog_call(), w_call_s0(), [], some(0), "add1", [X86O0Opnd.Imm(41)], w_fn_add1(), w_add1_blk0(), hlen6, wc_hl, hplen, hrbp1, hrbp2, wc_hblk)
+  }
+  have hr : CfgStep.Ok(CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := w_add1_blk0().insns, term := w_add1_blk0().term, slots := cfg_bind_params(w_fn_add1().param_slots, cfg_eval_args(w_call_s0().slots, [X86O0Opnd.Imm(41)])), rbp := w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16, allocs := [], heap := w_call_s0().heap, stack := CfgFrame { fn_val := w_call_s0().cur_fn, blk_idx := w_call_s0().blk_idx, slots := w_call_s0().slots, rbp := w_call_s0().rbp, allocs := w_call_s0().allocs, ret_dst := some(0), cont_insns := [], cont_term := w_call_s0().term } :: w_call_s0().stack }) == CfgStep.Ok(w_call_s1()) by {
+    exact wc_f(cfg_bind_params(w_fn_add1().param_slots, cfg_eval_args(w_call_s0().slots, [X86O0Opnd.Imm(41)])), w_call_s0().rbp - w_call_s0().cur_fn.frame_bytes - 16, wc_hb, er)
+  }
+  rw [wc_h0]
+  rw [hs]
+  exact hr
+}
+theorem w_call_abs8_96 : cfg_abs8(w_call_h0(), 96) == true by {
+  have p0 : 96 < 256 by omega
+  have c0 : chget(w_call_h0(), 96) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96, CfgCell.Init(true, 99), p0) }
+  have p1 : 96 + 1 < 256 by omega
+  have c1 : chget(w_call_h0(), 96 + 1) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 1, CfgCell.Init(true, 99), p1) }
+  have p2 : 96 + 2 < 256 by omega
+  have c2 : chget(w_call_h0(), 96 + 2) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 2, CfgCell.Init(true, 99), p2) }
+  have p3 : 96 + 3 < 256 by omega
+  have c3 : chget(w_call_h0(), 96 + 3) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 3, CfgCell.Init(true, 99), p3) }
+  have p4 : 96 + 4 < 256 by omega
+  have c4 : chget(w_call_h0(), 96 + 4) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 4, CfgCell.Init(true, 99), p4) }
+  have p5 : 96 + 4 + 1 < 256 by omega
+  have c5 : chget(w_call_h0(), 96 + 4 + 1) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 4 + 1, CfgCell.Init(true, 99), p5) }
+  have p6 : 96 + 4 + 2 < 256 by omega
+  have c6 : chget(w_call_h0(), 96 + 4 + 2) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 4 + 2, CfgCell.Init(true, 99), p6) }
+  have p7 : 96 + 4 + 3 < 256 by omega
+  have c7 : chget(w_call_h0(), 96 + 4 + 3) == CfgCell.Absent by { exact chget_gt(CfgHeap.HEmpty, 256, 96 + 4 + 3, CfgCell.Init(true, 99), p7) }
+  have hd : cfg_abs8(w_call_h0(), 96) == cfg_andb(cfg_andb(cfg_cell_is_absent(chget(w_call_h0(), 96)), cfg_andb(cfg_cell_is_absent(chget(w_call_h0(), 96 + 1)), cfg_andb(cfg_cell_is_absent(chget(w_call_h0(), 96 + 2)), cfg_cell_is_absent(chget(w_call_h0(), 96 + 3))))), cfg_andb(cfg_cell_is_absent(chget(w_call_h0(), 96 + 4)), cfg_andb(cfg_cell_is_absent(chget(w_call_h0(), 96 + 4 + 1)), cfg_andb(cfg_cell_is_absent(chget(w_call_h0(), 96 + 4 + 2)), cfg_cell_is_absent(chget(w_call_h0(), 96 + 4 + 3)))))) by { rfl }
+  rw [hd]
+  rw [c0]
+  rw [c1]
+  rw [c2]
+  rw [c3]
+  rw [c4]
+  rw [c5]
+  rw [c6]
+  rw [c7]
+  rfl
+}
+theorem w_call_step12 : cfg_step(w_prog_call(), w_call_s1()) == CfgStep.Ok(w_call_s2()) by {
+  have hbi : w_call_s1().blk_idx == 0 by { rfl }
+  have hrbp : w_call_s1().rbp == 112 by { rfl }
+  have hoff_v : x86_o0_slot_off(1) == 16 by { rfl }
+  have hch_v : w_prog_call().code_hi == 32 by { rfl }
+  have hoff : x86_o0_slot_off(1) ≤ w_call_s1().rbp by omega
+  have haddr : w_call_s1().rbp - x86_o0_slot_off(1) == 96 by { rw [hrbp]
+    rw [hoff_v]
+    omega }
+  have hch : w_prog_call().code_hi ≤ 96 by omega
+  have hhi : 96 + 8 ≤ w_call_s1().rbp by omega
+  have h0 : cfg_step(w_prog_call(), w_call_s1()) == cfg_step_insn(w_prog_call(), w_call_s1(), X86O0Insn.IAlloca(1, 1, X86O0Ty.T64), [X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))]) by { rfl }
+  have hs : cfg_step_insn(w_prog_call(), w_call_s1(), X86O0Insn.IAlloca(1, 1, X86O0Ty.T64), [X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))]) ==
+    CfgStep.Ok(CfgCfg { cur_fn := w_call_s1().cur_fn, blk_idx := w_call_s1().blk_idx, insns := [X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))], term := w_call_s1().term, slots := crset(w_call_s1().slots, 1, 96), rbp := w_call_s1().rbp, allocs := 96 :: w_call_s1().allocs, heap := cfg_alloca_slot(w_call_s1().heap, 96), stack := w_call_s1().stack }) by {
+    exact cfg_step_ialloca_ok(w_prog_call(), w_call_s1(), 1, 1, X86O0Ty.T64, [X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))], 96, hbi, hoff, haddr, hch, hhi, w_call_abs8_96)
+  }
+  rw [h0]
+  rw [hs]
+  rfl
+}
+theorem w_call_step23 : cfg_step(w_prog_call(), w_call_s2()) == CfgStep.Ok(w_call_s3()) by {
+  have g0 : cfg_eval_opnd(w_call_cr1(), X86O0Opnd.Slot(0)) == 41 by { simp [cfg_eval_opnd, w_call_cr1, w_call_cr0, crset, crget] }
+  have g1 : cfg_eval_opnd(w_call_cr1(), X86O0Opnd.Imm(1)) == 1 by {
+    have m : 1 mod 18446744073709551616 == 1 by auto
+    exact m
+  }
+  have m41 : 41 mod 18446744073709551616 == 41 by auto
+  have m1 : 1 mod 18446744073709551616 == 1 by auto
+  have m42 : 42 mod 18446744073709551616 == 42 by auto
+  have hb : cfg_eval_bin(X86O0BinOp.BAdd, X86O0Ty.T64, 41, 1) == 42 by {
+    have hd : cfg_eval_bin(X86O0BinOp.BAdd, X86O0Ty.T64, 41, 1) == cfg_add64(41 mod 18446744073709551616, 1 mod 18446744073709551616) mod 18446744073709551616 by { rfl }
+    have ha : cfg_add64(41, 1) == 42 by {
+      have h1 : cfg_add64(41, 1) == ((41 mod 18446744073709551616) + (1 mod 18446744073709551616)) mod 18446744073709551616 by { rfl }
+      rw [h1]
+      rw [m41]
+      rw [m1]
+      exact m42
+    }
+    rw [hd]
+    rw [m41]
+    rw [m1]
+    rw [ha]
+    exact m42
+  }
+  have g : ∀ (x : Nat), ∀ (y : Nat), x == 41 → y == 1 → cfg_eval_bin(X86O0BinOp.BAdd, X86O0Ty.T64, x, y) == 42 by {
+    intros x y ex ey
+    rw [ex]
+    rw [ey]
+    exact hb
+  }
+  have hbo : cfg_eval_bin(X86O0BinOp.BAdd, X86O0Ty.T64, cfg_eval_opnd(w_call_cr1(), X86O0Opnd.Slot(0)), cfg_eval_opnd(w_call_cr1(), X86O0Opnd.Imm(1))) == 42 by {
+    exact g(cfg_eval_opnd(w_call_cr1(), X86O0Opnd.Slot(0)), cfg_eval_opnd(w_call_cr1(), X86O0Opnd.Imm(1)), g0, g1)
+  }
+  have r : cfg_step(w_prog_call(), CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1)) :: [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_call_cr1(), rbp := 112, allocs := [96], heap := w_call_h1(), stack := [w_call_fr()] }) == CfgStep.Ok(CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := crset(w_call_cr1(), 2, 42), rbp := 112, allocs := [96], heap := w_call_h1(), stack := [w_call_fr()] }) by {
+    exact cfg_step_ibin_ok(w_prog_call(), w_fn_add1(), 0, 2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1), [], X86O0Term.TRet(some(X86O0Opnd.Slot(2))), w_call_cr1(), 112, [96], w_call_h1(), [w_call_fr()], 42, hbo)
+  }
+  have e2 : w_call_s2() == CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := X86O0Insn.IBin(2, X86O0BinOp.BAdd, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1)) :: [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := w_call_cr1(), rbp := 112, allocs := [96], heap := w_call_h1(), stack := [w_call_fr()] } by { rfl }
+  have e3 : CfgCfg { cur_fn := w_fn_add1(), blk_idx := 0, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(2))), slots := crset(w_call_cr1(), 2, 42), rbp := 112, allocs := [96], heap := w_call_h1(), stack := [w_call_fr()] } == w_call_s3() by { rfl }
+  rw [e2]
+  rw [r]
+  rw [e3]
+  rfl
+}
+theorem w_call_step34 : cfg_step(w_prog_call(), w_call_s3()) == CfgStep.Ok(w_call_s4()) by {
+  have g2 : cfg_eval_opnd(w_call_cr2(), X86O0Opnd.Slot(2)) == 42 by { simp [cfg_eval_opnd, w_call_cr2, crset, crget] }
+  simp [cfg_step, cfg_step_term, cfg_step_ret, w_call_s3, w_call_s4, w_call_fr, w_call_h2, g2]
+}
+theorem w_call_step4h : cfg_step(w_prog_call(), w_call_s4()) == CfgStep.Halted(some(42), w_call_h2()) by {
+  have g0 : crget(crset(CfgRegs.REmpty, 0, 42), 0) == 42 by { exact crget_eq(CfgRegs.REmpty, 0, 42) }
+  have hs : cfg_step(w_prog_call(), w_call_s4()) == CfgStep.Halted(some(crget(crset(CfgRegs.REmpty, 0, 42), 0)), w_call_h2()) by { rfl }
+  rw [hs]
+  rw [g0]
+  rfl
+}
+
+theorem witness_cfg_two_fn_call
+  : cfg_reaches(5, w_prog_call(), w_call_s0(), some(42), w_call_h2()) ∧
+    cfg_safe_n(5, w_prog_call(), w_call_s0()) ∧
+    chget(w_call_h2(), 96) == CfgCell.Freed ∧
+    chget(w_call_h2(), 256) == CfgCell.Init(true, 99)
+by {
+  have f5 : nat_to_cfuel(5) == CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))) by { exact cfuel_5 }
+  have e4 : cfg_exec_f(CFuel.S(CFuel.Z), w_prog_call(), w_call_s4()) == CfgStep.Halted(some(42), w_call_h2()) by {
+    exact cfg_exec_f_step_halt(CFuel.Z, w_prog_call(), w_call_s4(), some(42), w_call_h2(), w_call_step4h)
+  }
+  have e3 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.Z)), w_prog_call(), w_call_s3()) == CfgStep.Halted(some(42), w_call_h2()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.Z), w_prog_call(), w_call_s3(), w_call_s4(), CfgStep.Halted(some(42), w_call_h2()), w_call_step34, e4)
+  }
+  have e2 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), w_prog_call(), w_call_s2()) == CfgStep.Halted(some(42), w_call_h2()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.Z)), w_prog_call(), w_call_s2(), w_call_s3(), CfgStep.Halted(some(42), w_call_h2()), w_call_step23, e3)
+  }
+  have e1 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), w_prog_call(), w_call_s1()) == CfgStep.Halted(some(42), w_call_h2()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))), w_prog_call(), w_call_s1(), w_call_s2(), CfgStep.Halted(some(42), w_call_h2()), w_call_step12, e2)
+  }
+  have e0 : cfg_exec_f(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))), w_prog_call(), w_call_s0()) == CfgStep.Halted(some(42), w_call_h2()) by {
+    exact cfg_exec_chain_ok(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z)))), w_prog_call(), w_call_s0(), w_call_s1(), CfgStep.Halted(some(42), w_call_h2()), w_call_step01, e1)
+  }
+  have hrc : cfg_reaches(5, w_prog_call(), w_call_s0(), some(42), w_call_h2()) by {
+    unfold [cfg_reaches]
+    exact cfg_exec_of_cfuel(5, CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.S(CFuel.Z))))), w_prog_call(), w_call_s0(), CfgStep.Halted(some(42), w_call_h2()), f5, e0)
+  }
+  have hq : w_post_42(some(42), w_call_h2()) by { unfold [w_post_42]
+    exact opt_nat_eq_refl(some(42)) }
+  have hw : cfg_wp(5, w_prog_call(), w_call_s0(), w_post_42) by { exact cfg_wp_of_reaches(5, w_prog_call(), w_call_s0(), some(42), w_call_h2(), w_post_42, hrc, hq) }
+  have hsf : cfg_safe_n(5, w_prog_call(), w_call_s0()) by { exact cfg_wp_to_safe(5, w_prog_call(), w_call_s0(), w_post_42, hw) }
+  have hfr : chget(w_call_h2(), 96) == CfgCell.Freed by {
+    have l1 : 96 ≤ 96 by omega
+    have l2 : 96 < 96 + 8 by omega
+    have hd : w_call_h2() == cfg_free_slot(w_call_h1(), 96) by { rfl }
+    rw [hd]
+    exact cfg_free_slot_freed_at(w_call_h1(), 96, 96, l1, l2)
+  }
+  have hcaller : chget(w_call_h2(), 256) == CfgCell.Init(true, 99) by {
+    have hg : 96 + 8 ≤ 256 by omega
+    have p1 : chget(w_call_h2(), 256) == chget(w_call_h1(), 256) by {
+      have hd : w_call_h2() == cfg_free_slot(w_call_h1(), 96) by { rfl }
+      rw [hd]
+      exact cfg_fill8_outside(w_call_h1(), 96, 256, CfgCell.Freed, Or.inr(hg))
+    }
+    have p2 : chget(w_call_h1(), 256) == chget(w_call_h0(), 256) by {
+      exact cfg_fill8_outside(w_call_h0(), 96, 256, CfgCell.Uninit, Or.inr(hg))
+    }
+    rw [p1]
+    rw [p2]
+    exact chget_eq(CfgHeap.HEmpty, 256, CfgCell.Init(true, 99))
+  }
+  exact And.intro(And.intro(And.intro(hrc, hsf), hfr), hcaller)
+}
+
+; --- Witness 4: Backedge loop proved safe for ALL n : Nat via `cfg_wp_of_inv` ---
+; blk 0: br s0 -> blk 0 [s0 <- s1] else blk 1 []  (with s1 computed by s0 - 1 via 1 insn)
+def w_loop_t0() → X86O0Term {
+  X86O0Term.TBr(X86O0Opnd.Slot(0), 0, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }], 1, [])
+}
+def w_fn_loop() → X86O0Fn {
+  X86O0Fn {
+    param_slots := [],
+    phi_base    := 2,
+    frame_bytes := 64,
+    blocks      := [
+      X86O0Block {
+        insns := [X86O0Insn.IBin(1, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))],
+        term  := w_loop_t0()
+      },
+      X86O0Block {
+        insns := [],
+        term  := X86O0Term.TRet(some(X86O0Opnd.Slot(0)))
+      }
+    ]
+  }
+}
+
+def w_loop_mk_0(rs : CfgRegs) → CfgCfg {
+  CfgCfg { cur_fn := w_fn_loop(), blk_idx := 0, insns := [X86O0Insn.IBin(1, X86O0BinOp.BSub, X86O0Ty.T64, X86O0Opnd.Slot(0), X86O0Opnd.Imm(1))], term := w_loop_t0(), slots := rs, rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] }
+}
+def w_loop_mk_0t(rs : CfgRegs) → CfgCfg {
+  CfgCfg { cur_fn := w_fn_loop(), blk_idx := 0, insns := [], term := w_loop_t0(), slots := rs, rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] }
+}
+def w_loop_mk_1(rs : CfgRegs) → CfgCfg {
+  CfgCfg { cur_fn := w_fn_loop(), blk_idx := 1, insns := [], term := X86O0Term.TRet(some(X86O0Opnd.Slot(0))), slots := rs, rbp := 4096, allocs := [], heap := CfgHeap.HEmpty, stack := [] }
+}
+
+enum WLoopTag {
+  L0
+  L0t
+  L1
+}
+
+def w_loop_mk(t : WLoopTag, rs : CfgRegs) → CfgCfg {
+  match t {
+    WLoopTag.L0  ⇒ w_loop_mk_0(rs)
+    WLoopTag.L0t ⇒ w_loop_mk_0t(rs)
+    WLoopTag.L1  ⇒ w_loop_mk_1(rs)
+  }
+}
+
+def w_loop_ok(t : WLoopTag, rs : CfgRegs) → Prop {
+  match t {
+    WLoopTag.L0  ⇒ 0 == 0
+    WLoopTag.L0t ⇒ 0 == 0
+    WLoopTag.L1  ⇒ crget(rs, 0) == 0
+  }
+}
+
+def w_loop_inv(st : CfgCfg) → Prop {
+  ∃ (t : WLoopTag), ∃ (rs : CfgRegs), st == w_loop_mk(t, rs) ∧ w_loop_ok(t, rs)
+}
+
+theorem w_loop_inv_mk(t : WLoopTag, rs : CfgRegs, hok : w_loop_ok(t, rs)) : w_loop_inv(w_loop_mk(t, rs)) by {
+  unfold [w_loop_inv]
+  use t
+  use rs
+  have r : w_loop_mk(t, rs) == w_loop_mk(t, rs) by { rfl }
+  exact And.intro(r, hok)
+}
+
+def w_loop_0t_eval(rs : CfgRegs, c : Nat) → CfgStep {
+  c_sel_step(c_eq01(c, 0),
+    cfg_enter_block(w_fn_loop(), 1, cfg_apply_copies(rs, rs, []), 4096, [], CfgHeap.HEmpty, []),
+    cfg_enter_block(w_fn_loop(), 0, cfg_apply_copies(rs, rs, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }]), 4096, [], CfgHeap.HEmpty, []))
+}
+
+theorem w_loop_step_0t_aux(rs : CfgRegs, c : Nat)
+  : crget(rs, 0) == c →
+    ∃ (s2 : CfgCfg), cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == CfgStep.Ok(s2) ∧ w_loop_inv(s2)
+by {
+  cases c {
+    0 ⇒ { intro ec
+      use w_loop_mk_1(rs)
+      have z : 0 == 0 by { rfl }
+      have e1 : c_eq01(0, 0) == 1 by { exact c_eq01_eq(0, 0, z) }
+      have hd : cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == w_loop_0t_eval(rs, crget(rs, 0)) by { rfl }
+      have hb : cfg_enter_block(w_fn_loop(), 1, cfg_apply_copies(rs, rs, []), 4096, [], CfgHeap.HEmpty, []) == CfgStep.Ok(w_loop_mk_1(rs)) by {
+        simp [cfg_enter_block, w_fn_loop, cfg_blk_at, cfg_apply_copies, w_loop_mk_1]
+      }
+      have hs : cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == CfgStep.Ok(w_loop_mk_1(rs)) by {
+        have h0 : w_loop_0t_eval(rs, 0) == CfgStep.Ok(w_loop_mk_1(rs)) by {
+          have hsel : w_loop_0t_eval(rs, 0) == cfg_enter_block(w_fn_loop(), 1, cfg_apply_copies(rs, rs, []), 4096, [], CfgHeap.HEmpty, []) by {
+            exact c_sel_step_1(cfg_enter_block(w_fn_loop(), 1, cfg_apply_copies(rs, rs, []), 4096, [], CfgHeap.HEmpty, []), cfg_enter_block(w_fn_loop(), 0, cfg_apply_copies(rs, rs, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }]), 4096, [], CfgHeap.HEmpty, []), c_eq01(0, 0), e1)
+          }
+          rw [hsel]
+          exact hb
+        }
+        rw [hd]
+        rw [ec]
+        exact h0
+      }
+      have hi2 : w_loop_inv(w_loop_mk(WLoopTag.L1, rs)) by { exact w_loop_inv_mk(WLoopTag.L1, rs, ec) }
+      exact And.intro(hs, hi2) }
+    succ(k) ⇒ { intro ec
+      use w_loop_mk_0(crset(rs, 0, crget(rs, 1)))
+      have hnn : 0 ≤ k by { exact c_nat_nonneg(k) }
+      have hpos : 0 < k + 1 by omega
+      have e0 : c_eq01(k + 1, 0) == 0 by { exact c_eq01_gt(k + 1, 0, hpos) }
+      have hd : cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == w_loop_0t_eval(rs, crget(rs, 0)) by { rfl }
+      have hb : cfg_enter_block(w_fn_loop(), 0, cfg_apply_copies(rs, rs, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }]), 4096, [], CfgHeap.HEmpty, []) == CfgStep.Ok(w_loop_mk_0(crset(rs, 0, crget(rs, 1)))) by {
+        simp [cfg_enter_block, w_fn_loop, cfg_blk_at, cfg_apply_copies, cfg_eval_opnd, w_loop_mk_0]
+      }
+      have hs : cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == CfgStep.Ok(w_loop_mk_0(crset(rs, 0, crget(rs, 1)))) by {
+        have h0 : w_loop_0t_eval(rs, k + 1) == CfgStep.Ok(w_loop_mk_0(crset(rs, 0, crget(rs, 1)))) by {
+          have hsel : w_loop_0t_eval(rs, k + 1) == cfg_enter_block(w_fn_loop(), 0, cfg_apply_copies(rs, rs, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }]), 4096, [], CfgHeap.HEmpty, []) by {
+            exact c_sel_step_0(cfg_enter_block(w_fn_loop(), 1, cfg_apply_copies(rs, rs, []), 4096, [], CfgHeap.HEmpty, []), cfg_enter_block(w_fn_loop(), 0, cfg_apply_copies(rs, rs, [X86O0Copy { src := X86O0Opnd.Slot(1), dst_slot := 0 }]), 4096, [], CfgHeap.HEmpty, []), c_eq01(k + 1, 0), e0)
+          }
+          rw [hsel]
+          exact hb
+        }
+        rw [hd]
+        rw [ec]
+        exact h0
+      }
+      have z : w_loop_ok(WLoopTag.L0, crset(rs, 0, crget(rs, 1))) by { have r : 0 == 0 by { rfl }
+        exact r }
+      have hi2 : w_loop_inv(w_loop_mk(WLoopTag.L0, crset(rs, 0, crget(rs, 1)))) by { exact w_loop_inv_mk(WLoopTag.L0, crset(rs, 0, crget(rs, 1)), z) }
+      exact And.intro(hs, hi2) }
+  }
+}
+
+def w_loop_step_goal(st : CfgCfg) → Prop {
+  (∃ (s2 : CfgCfg), cfg_step(w_prog_empty(), st) == CfgStep.Ok(s2) ∧ w_loop_inv(s2)) ∨
+  (∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(w_prog_empty(), st) == CfgStep.Halted(v, h) ∧ w_post_0(v, h))
+}
+
+theorem w_loop_step_0(rs : CfgRegs) : w_loop_step_goal(w_loop_mk_0(rs)) by {
+  have res : ∃ (s2 : CfgCfg), cfg_step(w_prog_empty(), w_loop_mk_0(rs)) == CfgStep.Ok(s2) ∧ w_loop_inv(s2) by {
+    use w_loop_mk_0t(crset(rs, 1, cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, cfg_eval_opnd(rs, X86O0Opnd.Slot(0)), cfg_eval_opnd(rs, X86O0Opnd.Imm(1)))))
+    have hs : cfg_step(w_prog_empty(), w_loop_mk_0(rs)) == CfgStep.Ok(w_loop_mk_0t(crset(rs, 1, cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, cfg_eval_opnd(rs, X86O0Opnd.Slot(0)), cfg_eval_opnd(rs, X86O0Opnd.Imm(1)))))) by { rfl }
+    have z : w_loop_ok(WLoopTag.L0t, crset(rs, 1, cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, cfg_eval_opnd(rs, X86O0Opnd.Slot(0)), cfg_eval_opnd(rs, X86O0Opnd.Imm(1))))) by { have r : 0 == 0 by { rfl }
+      exact r }
+    have hi2 : w_loop_inv(w_loop_mk(WLoopTag.L0t, crset(rs, 1, cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, cfg_eval_opnd(rs, X86O0Opnd.Slot(0)), cfg_eval_opnd(rs, X86O0Opnd.Imm(1)))))) by { exact w_loop_inv_mk(WLoopTag.L0t, crset(rs, 1, cfg_eval_bin(X86O0BinOp.BSub, X86O0Ty.T64, cfg_eval_opnd(rs, X86O0Opnd.Slot(0)), cfg_eval_opnd(rs, X86O0Opnd.Imm(1)))), z) }
+    exact And.intro(hs, hi2)
+  }
+  unfold [w_loop_step_goal]
+  exact Or.inl(res)
+}
+
+theorem w_loop_step_0t(rs : CfgRegs) : w_loop_step_goal(w_loop_mk_0t(rs)) by {
+  have rc : crget(rs, 0) == crget(rs, 0) by { rfl }
+  have f : crget(rs, 0) == crget(rs, 0) → ∃ (s2 : CfgCfg), cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == CfgStep.Ok(s2) ∧ w_loop_inv(s2) by {
+    exact w_loop_step_0t_aux(rs, crget(rs, 0))
+  }
+  have res : ∃ (s2 : CfgCfg), cfg_step(w_prog_empty(), w_loop_mk_0t(rs)) == CfgStep.Ok(s2) ∧ w_loop_inv(s2) by { exact f(rc) }
+  unfold [w_loop_step_goal]
+  exact Or.inl(res)
+}
+
+theorem w_loop_step_1(rs : CfgRegs, hz : crget(rs, 0) == 0) : w_loop_step_goal(w_loop_mk_1(rs)) by {
+  have res : ∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(w_prog_empty(), w_loop_mk_1(rs)) == CfgStep.Halted(v, h) ∧ w_post_0(v, h) by {
+    use some(0)
+    use CfgHeap.HEmpty
+    have hs0 : cfg_step(w_prog_empty(), w_loop_mk_1(rs)) == CfgStep.Halted(some(crget(rs, 0)), CfgHeap.HEmpty) by { rfl }
+    have hs : cfg_step(w_prog_empty(), w_loop_mk_1(rs)) == CfgStep.Halted(some(0), CfgHeap.HEmpty) by {
+      rw [hs0]
+      rw [hz]
+      rfl
+    }
+    have hq : w_post_0(some(0), CfgHeap.HEmpty) by { unfold [w_post_0]
+      exact opt_nat_eq_refl(some(0)) }
+    exact And.intro(hs, hq)
+  }
+  unfold [w_loop_step_goal]
+  exact Or.inr(res)
+}
+
+theorem w_loop_step_tag(t : WLoopTag, rs : CfgRegs) : w_loop_ok(t, rs) → w_loop_step_goal(w_loop_mk(t, rs)) by {
+  cases t {
+    WLoopTag.L0  ⇒ { intro _
+      exact w_loop_step_0(rs) }
+    WLoopTag.L0t ⇒ { intro _
+      exact w_loop_step_0t(rs) }
+    WLoopTag.L1  ⇒ { intro hz
+      exact w_loop_step_1(rs, hz) }
+  }
+}
+
+theorem w_loop_goal_cast(s1 : CfgCfg, s2 : CfgCfg, e : s1 == s2, h : w_loop_step_goal(s2)) : w_loop_step_goal(s1) by {
+  rw [e]
+  exact h
+}
+
+theorem w_loop_inv_step(st : CfgCfg, hi : w_loop_inv(st)) : w_loop_step_goal(st) by {
+  have ex : ∃ (t : WLoopTag), ∃ (rs : CfgRegs), st == w_loop_mk(t, rs) ∧ w_loop_ok(t, rs) by { exact hi }
+  cases ex { Exists.intro(t, ex2) ⇒ {
+    cases ex2 { Exists.intro(rs, p) ⇒ {
+      cases p { And.intro(es, hok) ⇒ {
+        have f : w_loop_ok(t, rs) → w_loop_step_goal(w_loop_mk(t, rs)) by { exact w_loop_step_tag(t, rs) }
+        have g : w_loop_step_goal(w_loop_mk(t, rs)) by { exact f(hok) }
+        exact w_loop_goal_cast(st, w_loop_mk(t, rs), es, g)
+      } }
+    } }
+  } }
+}
+
+def w_loop_s0(init_n : Nat) → CfgCfg { w_loop_mk_0(crset(CfgRegs.REmpty, 0, init_n)) }
+
+theorem witness_cfg_loop_safe_all_n(init_n : Nat)
+  : (∀ (n : Nat), cfg_safe_n(n, w_prog_empty(), w_loop_s0(init_n))) ∧
+    (∀ (n : Nat), ∀ (v : Option[Nat]), ∀ (h : CfgHeap), cfg_reaches(n, w_prog_empty(), w_loop_s0(init_n), v, h) → w_post_0(v, h))
+by {
+  have hstep : ∀ (s0 : CfgCfg), w_loop_inv(s0) →
+    (∃ (s2 : CfgCfg), cfg_step(w_prog_empty(), s0) == CfgStep.Ok(s2) ∧ w_loop_inv(s2)) ∨
+    (∃ (v : Option[Nat]), ∃ (h : CfgHeap), cfg_step(w_prog_empty(), s0) == CfgStep.Halted(v, h) ∧ w_post_0(v, h)) by {
+    intros s0 hi
+    exact w_loop_inv_step(s0, hi)
+  }
+  have z : w_loop_ok(WLoopTag.L0, crset(CfgRegs.REmpty, 0, init_n)) by { have r : 0 == 0 by { rfl }
+    exact r }
+  have hi0 : w_loop_inv(w_loop_mk(WLoopTag.L0, crset(CfgRegs.REmpty, 0, init_n))) by { exact w_loop_inv_mk(WLoopTag.L0, crset(CfgRegs.REmpty, 0, init_n), z) }
+  have hwa : ∀ (n : Nat), cfg_wp(n, w_prog_empty(), w_loop_s0(init_n), w_post_0) by {
+    intro n
+    exact cfg_wp_of_inv(w_prog_empty(), w_loop_inv, w_post_0, hstep, w_loop_s0(init_n), hi0, n)
+  }
+  exact cfg_wp_adequacy_post(w_prog_empty(), w_loop_s0(init_n), w_post_0, hwa)
+}
