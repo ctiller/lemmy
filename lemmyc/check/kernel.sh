@@ -1444,5 +1444,132 @@ def build_noncanon_litnat(raw_bytes):
 run_case("r17a_noncanon_litnat_zero_reject", build_noncanon_litnat(b"\x00"), False)
 run_case("r17b_noncanon_litnat_trail_reject", build_noncanon_litnat(b"\x01\x00"), False)
 
+# R18: Nested inductives (Lean 4 positivity through already-declared non-Prop inductives,
+# parameter positions only, binder-free, no foreign locals; nested fields get no IH).
+L0 = LZero()
+LIST_DECLS = [
+    ("Induct", "List", ["u"], ForallE("a", Sort(LSucc(LU)), Sort(LSucc(LU))), 1, 0, ["List.nil", "List.cons"], 1, 0),
+    ("Ctor", "List.nil", ["u"], ForallE("a", Sort(LSucc(LU)), App(Const("List", [LU]), BVar(0))), "List", 0, 1, 0),
+    ("Ctor", "List.cons", ["u"],
+     ForallE("a", Sort(LSucc(LU)), ForallE("head", BVar(0), ForallE("tail", App(Const("List", [LU]), BVar(1)),
+       App(Const("List", [LU]), BVar(2))))), "List", 1, 1, 2),
+]
+LIST_ROSE = App(Const("List", [L0]), Const("Rose"))
+ROSE_MOTIVE_TY = ForallE("t", Const("Rose"), SORT_U)
+ROSE_LEAF_TY = App(BVar(0), Const("Rose.leaf"))
+ROSE_NODE_TY = ForallE("kids", LIST_ROSE, App(BVar(2), App(Const("Rose.node"), BVar(0))))
+
+def rose_decls(is_rec=1, node_field=LIST_ROSE):
+    node_ty = ForallE("kids", node_field, App(BVar(2), App(Const("Rose.node"), BVar(0))))
+    return [
+        ("Induct", "Rose", [], TYPE0, 0, 0, ["Rose.leaf", "Rose.node"], is_rec, 0),
+        ("Ctor", "Rose.leaf", [], Const("Rose"), "Rose", 0, 0, 0),
+        ("Ctor", "Rose.node", [], ForallE("kids", node_field, Const("Rose")), "Rose", 1, 0, 1),
+        ("Rec", "Rose.rec", ["u"],
+         ForallE("motive", ROSE_MOTIVE_TY,
+           ForallE("leaf", ROSE_LEAF_TY,
+             ForallE("node", node_ty,
+               ForallE("t", Const("Rose"), App(BVar(3), BVar(0)))))),
+         "Rose", 0, 0, 1, 2, 0,
+         [("Rose.leaf", 0, Lam("motive", ROSE_MOTIVE_TY, Lam("leaf", ROSE_LEAF_TY, Lam("node", node_ty, BVar(1))))),
+          ("Rose.node", 1, Lam("motive", ROSE_MOTIVE_TY, Lam("leaf", ROSE_LEAF_TY, Lam("node", node_ty,
+             Lam("kids", node_field, App(BVar(1), BVar(0)))))))],
+         0),
+    ]
+
+ONE = App(Const("Nat.succ"), Const("Nat.zero"))
+stmt_rose_iota = ForallE("k", LIST_ROSE, Apps(Const("Eq", [L1]), Const("Nat"),
+    Apps(Const("Rose.rec", [L1]), Lam("t", Const("Rose"), Const("Nat")), Const("Nat.zero"),
+         Lam("kids", LIST_ROSE, ONE), App(Const("Rose.node"), BVar(0))),
+    ONE))
+proof_rose_iota = Lam("k", LIST_ROSE, Apps(Const("Eq.refl", [L1]), Const("Nat"), ONE))
+d18a, _ = encode_cic(EQ_DECLS + NAT_DECLS + LIST_DECLS + rose_decls() +
+                     [("Thm", "rose_iota", [], stmt_rose_iota, proof_rose_iota)], "rose_iota", stmt_rose_iota)
+run_case("r18a_nested_rose_iota_accept", d18a, True)
+
+# Nested occurrence under a negative arrow inside the container parameter
+neg_field = App(Const("List", [L0]), ForallE("_", Const("Rose"), Const("Rose")))
+d18b, _ = encode_cic(LIST_DECLS + rose_decls(node_field=neg_field)[:3] + [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("r18b_nested_negative_in_param_reject", d18b, False)
+
+# Container that uses its parameter negatively: Neg α := mk (α → Nat)
+NEG_DECLS = [
+    ("Induct", "Neg", [], ForallE("a", TYPE0, TYPE0), 1, 0, ["Neg.mk"], 0, 0),
+    ("Ctor", "Neg.mk", [], ForallE("a", TYPE0, ForallE("f", ForallE("_", BVar(0), Const("Nat")), App(Const("Neg"), BVar(1)))), "Neg", 0, 1, 1),
+]
+d18c, _ = encode_cic(NAT_DECLS + NEG_DECLS + rose_decls(node_field=App(Const("Neg"), Const("Rose")))[:3] +
+                     [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("r18c_nested_through_negative_container_reject", d18c, False)
+
+# Nested occurrence in an index position: IdxJ : Type → Type, mk : IdxJ Nat
+IDX_DECLS = [
+    ("Induct", "IdxJ", [], ForallE("t", TYPE0, TYPE0), 0, 1, ["IdxJ.mk"], 0, 0),
+    ("Ctor", "IdxJ.mk", [], App(Const("IdxJ"), Const("Nat")), "IdxJ", 0, 0, 0),
+]
+d18d, _ = encode_cic(NAT_DECLS + IDX_DECLS + rose_decls(node_field=App(Const("IdxJ"), Const("Rose")))[:3] +
+                     [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("r18d_nested_in_index_reject", d18d, False)
+
+# Nested inductive declared with is_rec = 0 (would otherwise enable structure eta)
+d18e, _ = encode_cic(LIST_DECLS + rose_decls(is_rec=0)[:3] + [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("r18e_nested_requires_rec_flag_reject", d18e, False)
+
+# Nested application mentioning an earlier constructor field: mk : (b : Rose) → Pt Rose b → Rose
+PT_DECLS = [
+    ("Induct", "Pt", [], ForallE("a", TYPE0, ForallE("x", BVar(0), TYPE0)), 2, 0, ["Pt.mk"], 0, 0),
+    ("Ctor", "Pt.mk", [], ForallE("a", TYPE0, ForallE("x", BVar(0), Apps(Const("Pt"), BVar(1), BVar(0)))), "Pt", 0, 2, 0),
+]
+d18f, _ = encode_cic(PT_DECLS + [
+    ("Induct", "Rose", [], TYPE0, 0, 0, ["Rose.mk"], 1, 0),
+    ("Ctor", "Rose.mk", [], ForallE("b", Const("Rose"), ForallE("p", Apps(Const("Pt"), Const("Rose"), BVar(0)), Const("Rose"))), "Rose", 0, 0, 2),
+    ("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("r18f_nested_foreign_local_reject", d18f, False)
+
+# Nested through a Prop-valued inductive (Nonempty Rose) is rejected
+d18g, _ = encode_cic(NONEMPTY_DECLS + rose_decls(node_field=App(Const("Nonempty", [L1]), Const("Rose")))[:3] +
+                     [("Thm", "ok", [], stmt_id, proof_id)], "ok", stmt_id)
+run_case("r18g_nested_through_prop_reject", d18g, False)
+
+# Double nesting through a user container + List, plus a direct recursive field: T := leaf | node : T → List (Box T) → T
+BOX_DECLS = [
+    ("Induct", "Box", [], ForallE("a", TYPE0, TYPE0), 1, 0, ["Box.mk"], 0, 0),
+    ("Ctor", "Box.mk", [], ForallE("a", TYPE0, ForallE("v", BVar(0), App(Const("Box"), BVar(1)))), "Box", 0, 1, 1),
+]
+LBT = App(Const("List", [L0]), App(Const("Box"), Const("T")))
+T_MOT = ForallE("t", Const("T"), SORT_U)
+T_LEAF = App(BVar(0), Const("T.leaf"))
+T_NODE = ForallE("a", Const("T"), ForallE("bs", LBT, ForallE("ih", App(BVar(3), BVar(1)), App(BVar(4), Apps(Const("T.node"), BVar(2), BVar(1))))))
+t_decls = [
+    ("Induct", "T", [], TYPE0, 0, 0, ["T.leaf", "T.node"], 1, 0),
+    ("Ctor", "T.leaf", [], Const("T"), "T", 0, 0, 0),
+    ("Ctor", "T.node", [], ForallE("a", Const("T"), ForallE("bs", LBT, Const("T"))), "T", 1, 0, 2),
+    ("Rec", "T.rec", ["u"],
+     ForallE("motive", T_MOT, ForallE("leaf", T_LEAF, ForallE("node", T_NODE, ForallE("t", Const("T"), App(BVar(3), BVar(0)))))),
+     "T", 0, 0, 1, 2, 0,
+     [("T.leaf", 0, Lam("motive", T_MOT, Lam("leaf", T_LEAF, Lam("node", T_NODE, BVar(1))))),
+      ("T.node", 2, Lam("motive", T_MOT, Lam("leaf", T_LEAF, Lam("node", T_NODE,
+         Lam("a", Const("T"), Lam("bs", LBT,
+           Apps(BVar(2), BVar(1), BVar(0), Apps(Const("T.rec", [LU]), BVar(4), BVar(3), BVar(2), BVar(1)))))))))],
+     0),
+    ("Thm", "ok", [], stmt_id, proof_id),
+]
+d18h, _ = encode_cic(LIST_DECLS + BOX_DECLS + t_decls, "ok", stmt_id)
+run_case("r18h_double_nested_with_direct_ih_accept", d18h, True)
+
+# A recursor that claims an induction hypothesis for the nested field is rejected (non-canonical)
+bad_node = ForallE("kids", LIST_ROSE, ForallE("ih", App(BVar(1), Const("Rose.leaf")), App(BVar(3), App(Const("Rose.node"), BVar(1)))))
+bad_rose = rose_decls()[:3] + [
+    ("Rec", "Rose.rec", ["u"],
+     ForallE("motive", ROSE_MOTIVE_TY, ForallE("leaf", ROSE_LEAF_TY, ForallE("node", bad_node,
+       ForallE("t", Const("Rose"), App(BVar(3), BVar(0)))))),
+     "Rose", 0, 0, 1, 2, 0,
+     [("Rose.leaf", 0, Lam("motive", ROSE_MOTIVE_TY, Lam("leaf", ROSE_LEAF_TY, Lam("node", bad_node, BVar(1))))),
+      ("Rose.node", 1, Lam("motive", ROSE_MOTIVE_TY, Lam("leaf", ROSE_LEAF_TY, Lam("node", bad_node,
+         Lam("kids", LIST_ROSE, Apps(BVar(1), BVar(0), BVar(2)))))))],
+     0),
+    ("Thm", "ok", [], stmt_id, proof_id)]
+d18i, _ = encode_cic(LIST_DECLS + bad_rose, "ok", stmt_id)
+run_case("r18i_nested_forged_ih_recursor_reject", d18i, False)
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF

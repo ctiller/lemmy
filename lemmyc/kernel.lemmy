@@ -2566,31 +2566,89 @@ def k_distinct_strs(xs : List[String]) → Bool {
 
 ; Check strict positivity of a constructor field type for inductive `ind_name`
 ; with open parameter FVars `param_fvs` and universe levels `ind_lvls`.
-; Returns (ok, is_recursive_field, arg_types_if_rec, rec_indices_if_rec).
+; Returns (ok, is_recursive_field, is_nested_field, arg_types_if_rec, rec_indices_if_rec).
+; A field is either (1) free of `ind_name`, (2) a direct recursive occurrence
+; `∀ ys, I params idx` (ys/idx free of `ind_name`), or (3) a nested occurrence
+; `J As` through an already-declared non-Prop inductive `J` where `ind_name` occurs
+; only in `J`'s parameter arguments, `As` mention no local other than the inductive's
+; parameters, and every constructor of `J` instantiated at `As` is itself (recursively)
+; strictly positive in `ind_name` (Lean 4 nested-inductive positivity). Nested fields
+; get no induction hypothesis in the canonical recursor (a specialisation of the
+; nested recursor with trivial auxiliary motives) and require the `is_rec` flag.
 type KFieldPosInfo {
   ok      : Bool
   is_rec  : Bool
+  nested  : Bool
   arg_tys : List[Nat]
   indices : List[Nat]
 }
 
-def k_check_strict_pos(
-  mut st    : KernelState,
-  field_ty  : Nat,
-  ind_name  : String,
-  param_fvs : List[Nat],
-  ind_lvls  : List[Nat],
-  num_idx   : Nat
-) → KFieldPosInfo {
+def k_pos_fail() → KFieldPosInfo {
+  KFieldPosInfo { ok := false, is_rec := false, nested := false, arg_tys := [], indices := [] }
+}
+
+; True iff expression `eid` mentions an FVar whose expression id is not in `allowed`.
+def k_fvar_outside_rec(mut st : KernelState, eid : Nat, allowed : List[Nat], fuel : Nat, mut seen : Map[Nat, Bool]) → Bool
+  decreases fuel
+{
+  if ¬st.expr_hf[eid] { return false }
+  if Map.contains(seen, eid) { return false }
+  if fuel == 0 {
+    k_fail(mut st, -2, "fvar_outside depth limit")
+    return true
+  }
+  let occ = match st.exprs[eid] {
+    EvDagExpr.DagFVar(_) ⇒ ¬(eid ∈ allowed)
+    EvDagExpr.DagApp(f, a) ⇒
+      k_fvar_outside_rec(mut st, f, allowed, fuel - 1, mut seen) ∨ k_fvar_outside_rec(mut st, a, allowed, fuel - 1, mut seen)
+    EvDagExpr.DagLam(_, _, ty, body) ⇒
+      k_fvar_outside_rec(mut st, ty, allowed, fuel - 1, mut seen) ∨ k_fvar_outside_rec(mut st, body, allowed, fuel - 1, mut seen)
+    EvDagExpr.DagForallE(_, _, ty, body) ⇒
+      k_fvar_outside_rec(mut st, ty, allowed, fuel - 1, mut seen) ∨ k_fvar_outside_rec(mut st, body, allowed, fuel - 1, mut seen)
+    EvDagExpr.DagLetE(_, ty, val, body) ⇒
+      k_fvar_outside_rec(mut st, ty, allowed, fuel - 1, mut seen) ∨
+      k_fvar_outside_rec(mut st, val, allowed, fuel - 1, mut seen) ∨
+      k_fvar_outside_rec(mut st, body, allowed, fuel - 1, mut seen)
+    EvDagExpr.DagProj(_, _, sx) ⇒ k_fvar_outside_rec(mut st, sx, allowed, fuel - 1, mut seen)
+    _ ⇒ false
+  }
+  if ¬occ {
+    seen = Map.insert(seen, eid, true)
+  }
+  occ
+}
+
+def k_fvar_outside(mut st : KernelState, eid : Nat, allowed : List[Nat]) → Bool {
+  var seen : Map[Nat, Bool] = Map.empty[Nat, Bool]
+  k_fvar_outside_rec(mut st, eid, allowed, 1024, mut seen)
+}
+
+def k_check_strict_pos_rec(
+  mut st      : KernelState,
+  field_ty    : Nat,
+  ind_name    : String,
+  param_fvs   : List[Nat],
+  ind_lvls    : List[Nat],
+  num_idx     : Nat,
+  mut visited : List[Nat],
+  depth       : Nat
+) → KFieldPosInfo
+  decreases depth
+{
+  if depth == 0 {
+    k_fail(mut st, -2, "strict positivity nesting depth limit")
+    return k_pos_fail()
+  }
+  let d1 = depth - 1
   let f0 = k_whnf(mut st, field_ty)
   if k_has_err(st) {
-    return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+    return k_pos_fail()
   }
   if ¬k_const_occurs(mut st, f0, ind_name) {
     if k_has_err(st) {
-      return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+      return k_pos_fail()
     }
-    return KFieldPosInfo { ok := true, is_rec := false, arg_tys := [], indices := [] }
+    return KFieldPosInfo { ok := true, is_rec := false, nested := false, arg_tys := [], indices := [] }
   }
   ; Recursive field must have shape: ∀ (y1 : B1) ... (yk : Bk), I p1..pm idx1..idxn
   ; where ind_name does NOT occur in any Bj, pj, or idxj, and pj == param_fvs[j].
@@ -2603,13 +2661,13 @@ def k_check_strict_pos(
       let w = k_whnf(mut st, cur)
       if k_has_err(st) {
         for _ in 0 .. pushed { k_pop_local(mut st) }
-        return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+        return k_pos_fail()
       }
       match st.exprs[w] {
         EvDagExpr.DagForallE(_, _, dom, body) ⇒ {
           if k_const_occurs(mut st, dom, ind_name) {
             for _ in 0 .. pushed { k_pop_local(mut st) }
-            return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+            return k_pos_fail()
           }
           arg_tys = arg_tys ++ [dom]
           let fv_id = k_push_local(mut st, dom, none)
@@ -2627,7 +2685,7 @@ def k_check_strict_pos(
   if ¬done_binders {
     for _ in 0 .. pushed { k_pop_local(mut st) }
     k_fail(mut st, -2, "strict positivity binder depth limit")
-    return KFieldPosInfo { ok := false, is_rec := false, arg_tys := [], indices := [] }
+    return k_pos_fail()
   }
   let u = k_unpack_app(st, cur)
   var valid : Bool = false
@@ -2651,7 +2709,141 @@ def k_check_strict_pos(
     _ ⇒ ()
   }
   for _ in 0 .. pushed { k_pop_local(mut st) }
-  KFieldPosInfo { ok := valid ∧ ¬k_has_err(st), is_rec := valid ∧ ¬k_has_err(st), arg_tys := arg_tys, indices := idxs }
+  if valid {
+    return KFieldPosInfo { ok := ¬k_has_err(st), is_rec := ¬k_has_err(st), nested := false, arg_tys := arg_tys, indices := idxs }
+  }
+  if k_has_err(st) ∨ pushed ≠ 0 {
+    return k_pos_fail()
+  }
+  ; Nested occurrence `J As` (binder-free) through an already-declared non-Prop inductive J.
+  if cur ∈ visited {
+    return KFieldPosInfo { ok := true, is_rec := false, nested := true, arg_tys := [], indices := [] }
+  }
+  var jname : String = ""
+  var jls : List[Nat] = []
+  match st.exprs[u.1] {
+    EvDagExpr.DagConst(jns, jlvls) ⇒ {
+      jname = st.strings[jns]
+      jls = jlvls
+    }
+    _ ⇒ ()
+  }
+  if String.toBytes(jname).length == 0 ∨ jname == ind_name ∨ jname == st.pending_ind {
+    return k_pos_fail()
+  }
+  var jfound : Bool = false
+  var jlp : List[String] = []
+  var jnp : Nat = 0
+  var jni : Nat = 0
+  var jcnames : List[String] = []
+  var jsort : Nat = 0
+  match Map.lookup(st.env, jname) {
+    some(KernelEnvEntry.EInduct(_, elp, _, enp, eni, ecn, _, esl)) ⇒ {
+      jfound = true
+      jlp = elp
+      jnp = enp
+      jni = eni
+      jcnames = ecn
+      jsort = esl
+    }
+    _ ⇒ ()
+  }
+  if ¬jfound {
+    return k_pos_fail()
+  }
+  if ¬k_lvl_is_nonzero(st, jsort) ∨ u.2.length ≠ jnp + jni ∨ jls.length ≠ jlp.length {
+    return k_pos_fail()
+  }
+  if k_fvar_outside(mut st, cur, param_fvs) {
+    return k_pos_fail()
+  }
+  for ii in 0 .. jni {
+    if k_const_occurs(mut st, u.2[jnp + ii], ind_name) {
+      return k_pos_fail()
+    }
+  }
+  if k_has_err(st) { return k_pos_fail() }
+  visited = visited ++ [cur]
+  for jcn in jcnames {
+    var cfound : Bool = false
+    var clp : List[String] = []
+    var cty : Nat = 0
+    var cnp : Nat = 0
+    var cnf : Nat = 0
+    match Map.lookup(st.env, jcn) {
+      some(KernelEnvEntry.ECtor(_, elp, ety, _, _, enp, enf)) ⇒ {
+        cfound = true
+        clp = elp
+        cty = ety
+        cnp = enp
+        cnf = enf
+      }
+      _ ⇒ ()
+    }
+    if ¬cfound ∨ cnp ≠ jnp {
+      return k_pos_fail()
+    }
+    var cur_c : Nat = k_subst_levels_expr(mut st, cty, clp, jls)
+    if k_has_err(st) { return k_pos_fail() }
+    for pi in 0 .. jnp {
+      let cw = k_whnf(mut st, cur_c)
+      if k_has_err(st) { return k_pos_fail() }
+      match st.exprs[cw] {
+        EvDagExpr.DagForallE(_, _, _, cbody) ⇒ { cur_c = k_inst1(mut st, cbody, u.2[pi]) }
+        _ ⇒ { return k_pos_fail() }
+      }
+    }
+    var jpushed : Nat = 0
+    var fld_ok : Bool = true
+    for _ in 0 .. cnf {
+      if fld_ok {
+        let cw = k_whnf(mut st, cur_c)
+        if k_has_err(st) {
+          fld_ok = false
+        } else {
+          match st.exprs[cw] {
+            EvDagExpr.DagForallE(_, _, fdom, fbody) ⇒ {
+              let sub = k_check_strict_pos_rec(mut st, fdom, ind_name, param_fvs, ind_lvls, num_idx, mut visited, d1)
+              if ¬sub.ok ∨ k_has_err(st) {
+                fld_ok = false
+              } else {
+                let jfid = k_push_local(mut st, fdom, none)
+                jpushed = jpushed + 1
+                cur_c = k_inst1(mut st, fbody, k_mk_fvar(mut st, jfid))
+              }
+            }
+            _ ⇒ { fld_ok = false }
+          }
+        }
+      }
+    }
+    if fld_ok {
+      let jret = k_whnf(mut st, cur_c)
+      let jru = k_unpack_app(st, jret)
+      if jru.2.length ≠ jnp + jni ∨ k_has_err(st) {
+        fld_ok = false
+      } else {
+        for ii in 0 .. jni {
+          if k_const_occurs(mut st, jru.2[jnp + ii], ind_name) { fld_ok = false }
+        }
+      }
+    }
+    for _ in 0 .. jpushed { k_pop_local(mut st) }
+    if ¬fld_ok ∨ k_has_err(st) { return k_pos_fail() }
+  }
+  KFieldPosInfo { ok := ¬k_has_err(st), is_rec := false, nested := ¬k_has_err(st), arg_tys := [], indices := [] }
+}
+
+def k_check_strict_pos(
+  mut st    : KernelState,
+  field_ty  : Nat,
+  ind_name  : String,
+  param_fvs : List[Nat],
+  ind_lvls  : List[Nat],
+  num_idx   : Nat
+) → KFieldPosInfo {
+  var visited : List[Nat] = []
+  k_check_strict_pos_rec(mut st, field_ty, ind_name, param_fvs, ind_lvls, num_idx, mut visited, 16)
 }
 
 ; Check whether inductive allows large elimination (subsingleton elimination).
@@ -3810,7 +4002,7 @@ def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool)
                   k_fail(mut st, -6, "non-strictly-positive occurrence in constructor " ++ name)
                   return ()
                 }
-                if pos_info.is_rec ∧ ¬irec {
+                if (pos_info.is_rec ∨ pos_info.nested) ∧ ¬irec {
                   for _ in 0 .. pushed { k_pop_local(mut st) }
                   k_fail(mut st, -6, "recursive constructor on non-recursive inductive: " ++ name)
                   return ()
