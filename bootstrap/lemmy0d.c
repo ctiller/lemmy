@@ -3274,12 +3274,19 @@ typedef struct CodeGen {
   size_t *all_loads;
   size_t nshards;
   size_t *chunk_seq;
+  size_t *clos_seq;
 } CodeGen;
 
 #if !defined(LEM0D_PART) || LEM0D_PART == 3 || LEM0D_PART == 6 || LEM0D_PART == 8
 static inline size_t cg_fresh(CodeGen *cg) {
   return ++cg->tmp_id;
 }
+
+#if !defined(LEM0D_PART) || LEM0D_PART == 6
+static inline size_t cg_fresh_clos(CodeGen *cg) {
+  return cg->clos_seq ? ++(*cg->clos_seq) : ++cg->clos_id;
+}
+#endif
 
 static inline int cg_in_scope(const CodeGen *cg, const char *v) {
   return sl_contains(&cg->scope_vars, v) || sl_contains(&cg->mut_ptr_vars, v);
@@ -3796,7 +3803,7 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
       }
       if (find_def(e->op)) {
         const DefDecl *dd = find_def(e->op);
-        size_t cid = ++cg->clos_id;
+        size_t cid = cg_fresh_clos(cg);
         buf_printf(&cg->hoisted,
                    "static LemVal lem_clos_fn_%lu(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
                    "(void)lem_env; (void)lem_nargs; (void)lem_args;\nreturn lem_fn_",
@@ -3841,6 +3848,7 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
           buf_init(&sub.hoisted);
           sub.tmp_id = cg->all_cgs[best].tmp_id;
           sub.clos_id = cg->all_cgs[best].clos_id;
+          sub.clos_seq = cg->clos_seq;
           for (k = 0; k < cg->scope_vars.len; k++) sl_push(&sub.scope_vars, cg->scope_vars.items[k]);
 
           buf_printf(cg->hdr_decls, "void lem_lchunk_%lu(LemVal *_dst", (unsigned long)cid);
@@ -3961,7 +3969,7 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
           return res.data;
         }
         if (strcmp(q, "Symbol.ofString") == 0 && !cg_in_scope(cg, e->a->op)) {
-          size_t cid = ++cg->clos_id;
+          size_t cid = cg_fresh_clos(cg);
           buf_printf(&cg->hoisted,
                      "static LemVal lem_clos_fn_%lu(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args) {\n"
                      "(void)lem_env; (void)lem_nargs;\nreturn lem_sym_of_str(lem_args[0]);\n}\n\n",
@@ -4148,6 +4156,7 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
           buf_init(&fn_buf);
           sub.tmp_id = cg->all_cgs[best].tmp_id;
           sub.clos_id = cg->all_cgs[best].clos_id;
+          sub.clos_seq = cg->clos_seq;
           for (k = 0; k < cg->scope_vars.len; k++) sl_push(&sub.scope_vars, cg->scope_vars.items[k]);
 
           buf_printf(cg->hdr_decls, "int lem_mchunk_%lu(LemVal _ms, LemVal *_mr", (unsigned long)cid);
@@ -4273,14 +4282,16 @@ L0D_API char *emit_expr(CodeGen *cg, Buf *stmts, const Expr *e) {
         sub_cg.all_loads = cg->all_loads;
         sub_cg.nshards = cg->nshards;
         sub_cg.chunk_seq = cg->chunk_seq;
+        sub_cg.clos_seq = cg->clos_seq;
         buf_printf(cg->hdr_decls,
                    "LemVal %s(LemVal *lem_env, size_t lem_nargs, const LemVal *lem_args);\n",
                    cname);
       } else {
-        cid = ++cg->clos_id;
+        cid = cg_fresh_clos(cg);
         snprintf(cname, sizeof(cname), "lem_clos_fn_%lu", (unsigned long)cid);
         sub_cg.tmp_id = cg->tmp_id + 10000u;
         sub_cg.clos_id = cg->clos_id;
+        sub_cg.clos_seq = cg->clos_seq;
       }
       for (i = 0; i < fvs.len; i++) sl_push(&sub_cg.scope_vars, fvs.items[i]);
       for (i = 0; i < e->fun_params.len; i++) sl_push(&sub_cg.scope_vars, e->fun_params.items[i]);
@@ -5169,6 +5180,13 @@ L0D_API void emit_header_c99(Buf *hdr) {
   buf_puts(hdr, "extern int lem_gsym_ready;\n");
   buf_puts(hdr, "void lem_init_gsyms(void);\n\n");
 
+  for (i = 0; i < g_ndefs; i++) {
+    if (strcmp(g_defs[i].name, "replay_search") == 0) {
+      buf_puts(hdr, "#define LEM_HAS_REPLAY_CONTRACT 1\n\n");
+      break;
+    }
+  }
+
   for (i = 0; i < g_nhandlers; i++) {
     buf_puts(hdr, "LemVal lem_handler_");
     emit_mangled(hdr, g_handlers[i].name);
@@ -5633,10 +5651,11 @@ L0D_API void emit_demand_props_table(Buf *out, int extern_decls) {
 }
 
 L0D_API void emit_all_c99(Buf *hdr, Buf *src, const char *hdr_inc) {
-  size_t i;
+  size_t i, clos_seq = 0u;
   CodeGen cg;
   Buf funcs;
   memset(&cg, 0, sizeof(cg));
+  cg.clos_seq = &clos_seq;
   buf_init(&cg.hoisted);
   buf_init(&funcs);
 
@@ -5860,7 +5879,7 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
   /* Give shard 0 a small initial load for gsym table + demand_props table */
   loads[0] = 8u + (def_keep ? 0u : g_ndemand_props / 4u);
   {
-    size_t chunk_seq = 0u;
+    size_t chunk_seq = 0u, clos_seq = 0u;
     for (s = 0; s < nshards; s++) {
       buf_init(&cgs[s].hoisted);
       buf_init(&funcs[s]);
@@ -5870,6 +5889,7 @@ static void emit_sharded_c99(Buf *hdr, const char *hdr_inc, const char *out_dir,
       cgs[s].all_loads = loads;
       cgs[s].nshards = nshards;
       cgs[s].chunk_seq = &chunk_seq;
+      cgs[s].clos_seq = &clos_seq;
     }
     for (i = 0; i < n; i++) {
       size_t best = 0;

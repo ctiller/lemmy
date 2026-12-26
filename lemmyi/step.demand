@@ -310,7 +310,9 @@ def init_core(
         var arg_ptrs : List[Nat] = []
         for arg_bs in args {
           let cstr = arg_bs.map(fun (b : Nat) ⇒ b mod 256) ++ [0]
-          match CoreMem.alloc_data(w, cstr.length, 1, false, AllocKind.Global, cstr, 0) {
+          let hint = hint_at(ch.addr_hints, h_idx, ch.alloc_addr_hint)
+          h_idx += 1
+          match CoreMem.alloc_data(w, cstr.length, 1, false, AllocKind.Global, cstr, hint) {
             none ⇒ return none
             some((_, sp)) ⇒ {
               arg_ptrs = arg_ptrs ++ [sp]
@@ -319,7 +321,9 @@ def init_core(
         }
         let ptr_words = arg_ptrs ++ [0]
         let tbl_bs = ptr_words.foldl(fun (acc : List[Nat], p : Nat) ⇒ acc ++ le_bytes_of_nat(ptr_bytes, p), [])
-        match CoreMem.alloc_data(w, tbl_bs.length, ptr_bytes, false, AllocKind.Global, tbl_bs, 0) {
+        let tbl_hint = hint_at(ch.addr_hints, h_idx, ch.alloc_addr_hint)
+        h_idx += 1
+        match CoreMem.alloc_data(w, tbl_bs.length, ptr_bytes, false, AllocKind.Global, tbl_bs, tbl_hint) {
           none ⇒ return none
           some((_, argv_ptr)) ⇒ {
             entry_vals = [Val.Bits(w, args.length mod pow2(w)), Val.Bits(w, argv_ptr)]
@@ -2250,6 +2254,183 @@ def stdout_bytes_of_events(evs : List[Event]) → List[Nat]
           else stdout_bytes_of_events(rest)
         _ ⇒ stdout_bytes_of_events(rest)
       }
+  }
+}
+
+; Test invocations pin environment answers by interaction, not by step number.
+⚓docs/spec/08-codebase-and-bootstrap.md#single-thread-differential-checking
+type ReplayResponse {
+  map_fail       : Bool
+  io_val         : Val
+  sys_ret        : Int
+  sys_bytes      : List[Nat]
+  clock_ns       : Nat
+  foreign_rets   : List[Val]
+  foreign_writes : List[ForeignWrite]
+}
+
+type ReplayInput {
+  tcfg      : TargetConfig
+  prog      : CoreProgram
+  args      : List[List[Nat]]
+  responses : List[ReplayResponse]
+}
+
+type ReplayTape {
+  startup : OracleChoice
+  choices : List[OracleChoice]
+}
+
+enum ReplayRequest {
+  Internal
+  Mmio(ty : CoreType)
+  Builtin(sym : String)
+  Foreign(results : List[CoreType])
+}
+
+def replay_call(ex : ExecState, sym : Symbol, ins : Instr) → ReplayRequest {
+  match find_extern_decl(ex.prog.externs, sym) {
+    some(e) ⇒
+      let w = ex.tcfg.ptr_width
+      let sig_ok = match ins {
+        Instr.CallInd(_, is_c, ps, rs, _, _) ⇒
+          e.is_c == is_c ∧ types_eq(w, e.params.map(fun (p : Param) ⇒ p.ty), ps) ∧ types_eq(w, e.results, rs)
+        _ ⇒ true
+      }
+      if ¬sig_ok then ReplayRequest.Internal
+      else if e.is_c then ReplayRequest.Foreign(e.results)
+      else if e.extern_sym ∈ ["read", "write", "open", "close", "clock_ns", "map"] then
+        ReplayRequest.Builtin(e.extern_sym)
+      else ReplayRequest.Internal
+    none ⇒ ReplayRequest.Internal
+  }
+}
+
+; Before step: a failed foreign write and a successful map both return Silent.
+def replay_request(ex : ExecState) → ReplayRequest {
+  match Map.lookup(ex.threads, 0) {
+    some(thr) ⇒ {
+      if thr.frames.length == 0 { return ReplayRequest.Internal }
+      let fr = thr.frames[thr.frames.length - 1]
+      match find_fn_decl(ex.prog.fns, fr.fn_name) {
+        some(f) ⇒ {
+          if fr.block_idx ≥ f.blocks.length { return ReplayRequest.Internal }
+          let ins = f.blocks[fr.block_idx].instrs
+          if fr.pc ≥ ins.length { return ReplayRequest.Internal }
+          match ins[fr.pc] {
+            Instr.LoadIo(_, ty, _) ⇒ return ReplayRequest.Mmio(ty)
+            Instr.Call(_, sym, _) ⇒ return replay_call(ex, sym, ins[fr.pc])
+            Instr.CallInd(_, _, _, _, op, args) ⇒ {
+              let w = ex.tcfg.ptr_width
+              match (eval_operand(w, ex.sym_addrs, fr.locals, op), eval_operands(w, ex.sym_addrs, fr.locals, args)) {
+                (some(Val.Bits(_, addr)), some(_)) ⇒ {
+                  match Map.lookup(ex.addr_to_sym, addr) {
+                    some(sym) ⇒ return replay_call(ex, sym, ins[fr.pc])
+                    none ⇒ return ReplayRequest.Internal
+                  }
+                }
+                _ ⇒ return ReplayRequest.Internal
+              }
+            }
+            _ ⇒ return ReplayRequest.Internal
+          }
+        }
+        none ⇒ return ReplayRequest.Internal
+      }
+    }
+    none ⇒ return ReplayRequest.Internal
+  }
+}
+
+def replay_bytes(bs : List[Nat]) → Bool {
+  bs.all(fun (b : Nat) ⇒ b < 256)
+}
+
+def replay_response_ok(w : Nat, req : ReplayRequest, r : ReplayResponse, clock : Nat) → Bool {
+  match req {
+    ReplayRequest.Internal ⇒ false
+    ReplayRequest.Mmio(ty) ⇒ valid_val(w, ty, r.io_val)
+    ReplayRequest.Foreign(ts) ⇒
+      ts.length == r.foreign_rets.length ∧
+      List.range(ts.length).all(fun (i : Nat) ⇒ valid_val(w, ts[i], r.foreign_rets[i])) ∧
+      r.foreign_writes.all(fun (fw : ForeignWrite) ⇒ replay_bytes(fw.bytes))
+    ReplayRequest.Builtin(sym) ⇒
+      if sym == "map" then true
+      else if sym == "clock_ns" then clock ≤ r.clock_ns ∧ r.clock_ns < pow2(64)
+      else
+        let width = if sym == "read" ∨ sym == "write" then 64 else 32
+        s_val(width, wrap_bits(width, r.sys_ret)) == r.sys_ret ∧
+        (sym ≠ "read" ∨ replay_bytes(r.sys_bytes))
+  }
+}
+
+def replay_input_ok(input : ReplayInput) → Bool {
+  (input.tcfg.ptr_width == 32 ∨ input.tcfg.ptr_width == 64) ∧
+  check_program(input.tcfg, input.prog) ∧ input.args.all(replay_bytes) ∧
+  input.prog.fns.all(fun (f : FnDecl) ⇒ f.blocks.all(fun (b : Block) ⇒
+    b.instrs.all(fun (ins : Instr) ⇒ match ins {
+      Instr.ThreadSpawn(_, _, _) | Instr.ThreadJoin(_, _) ⇒ false
+      _ ⇒ true
+    })))
+}
+
+; Never take an environment answer from a candidate, even on a silent step.
+def replay_internal(raw : OracleChoice) → OracleChoice {
+  { default_sc_oracle() with
+    sched_pick := raw.sched_pick, alloc_addr_hint := raw.alloc_addr_hint, addr_hints := raw.addr_hints,
+    pad_bytes := raw.pad_bytes, atomic_read_back := raw.atomic_read_back, atomic_store_back := raw.atomic_store_back,
+    flush_denorm_in := raw.flush_denorm_in, flush_denorm_out := raw.flush_denorm_out,
+    qnan_payload := raw.qnan_payload, fast_float_val := raw.fast_float_val }
+}
+
+; False rejects this tape alone, not the observed behaviour.
+def replay_witness(input : ReplayInput, observed : (List[Event] × Status), witness : ReplayTape) → Bool {
+  if ¬replay_input_ok(input) ∨ ¬is_terminal(observed.2) { return false }
+  match init_config(input.tcfg, input.prog, input.args, replay_internal(witness.startup)) {
+    none ⇒ return false
+    some(initial) ⇒ {
+      var cfg = initial
+      var reply_idx = 0
+      var clock = 0
+      var pos = 0
+      for raw in witness.choices {
+        if is_terminal(cfg.status) { return false }
+        let req = replay_request(cfg.exec)
+        var ch = replay_internal(raw)
+        if req ≠ ReplayRequest.Internal {
+          if reply_idx ≥ input.responses.length { return false }
+          let r = input.responses[reply_idx]
+          if ¬replay_response_ok(input.tcfg.ptr_width, req, r, clock) { return false }
+          reply_idx += 1
+          match req {
+            ReplayRequest.Mmio(_) ⇒ { ch.io_val = r.io_val }
+            ReplayRequest.Foreign(_) ⇒ {
+              ch.foreign_rets = r.foreign_rets
+              ch.foreign_writes = r.foreign_writes
+            }
+            ReplayRequest.Builtin("map") ⇒ { ch.map_fail = r.map_fail }
+            ReplayRequest.Builtin("clock_ns") ⇒ {
+              clock = r.clock_ns
+              ch.clock_ns = clock
+            }
+            ReplayRequest.Builtin(sym) ⇒ {
+              ch.sys_ret = r.sys_ret
+              if sym == "read" { ch.sys_bytes = r.sys_bytes }
+            }
+            ReplayRequest.Internal ⇒ {}
+          }
+        }
+        let (ev, next) = step(cfg, ch)
+        if req == ReplayRequest.Builtin("map") ∧ ¬is_terminal(next.status) ∧
+           (cfg.mem.allocs.length == next.mem.allocs.length) ≠ ch.map_fail { return false }
+        if ev ≠ Event.Silent {
+          if pos ≥ observed.1.length ∨ ev ≠ observed.1[pos] { return false }
+          pos += 1
+        }
+        cfg = next
+      }
+      return pos == observed.1.length ∧ cfg.status == observed.2
+    }
   }
 }
 

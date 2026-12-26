@@ -1,4 +1,5 @@
-; Stage-0 differential harness demands cross-checking @CoreMem.HostC99 and compiled ISO C99 (+ optional LEM_PTHREADS) against lemmyi
+; Single-thread invocation replay, targeted stdout/status and concurrency
+; checks, and independent tests of the pure replay verifier.
 ⚓docs/spec/08-codebase-and-bootstrap.md#84-live-in-tree-c99-forced-knot-hillclimb-bootstrap
 
 demand fn @run_host(
@@ -17,21 +18,83 @@ demand fn @run_c99(
   requires check_program(tcfg, prog)
   meets    🎲
 
-; 1. Differential refinement over randomized 15-family single-threaded .core programs across both W = 32 and W = 64 (including Stuck and Trapped outcomes)
-demand (let tcfg = { default_x86_64_tcfg() with ptr_width := w }
-        match run_rc11_default(50000, tcfg, prog, [], false) {
-          none ⇒ true
-          some(expected) ⇒
-            @run_host(tcfg, prog, []) == expected ∧
-            @run_c99(tcfg, prog, []) == expected
-        })
-  ∀ (w : Nat, prog : CoreProgram)
-  where (w == 32 ∨ w == 64) ∧
-        check_program({ default_x86_64_tcfg() with ptr_width := w }, prog) ∧
-        is_det_single_thread({ default_x86_64_tcfg() with ptr_width := w }, prog)
+⚓docs/spec/08-codebase-and-bootstrap.md#single-thread-differential-checking
+demand fn @observe_host(input : ReplayInput) → (res : (List[Event] × Status)) / { Sys, Alloc, Oom }
+  requires replay_input_ok(input)
+  meets 🎲
+
+demand fn @observe_c99(input : ReplayInput) → (res : (List[Event] × Status)) / { Sys, Alloc, Oom }
+  requires replay_input_ok(input)
+  meets 🎲
+
+demand fn @replay_candidates(input : ReplayInput, observed : (List[Event] × Status), attempts : Nat, steps : Nat) → (res : List[ReplayTape]) / { Alloc, Oom }
+  requires replay_input_ok(input)
+  ensures res.length ≤ attempts
+  meets 🎲
+
+; Aborts out-of-band as inconclusive on Inconclusive or an unverified Matched witness.
+demand fn @replay_gate(input : ReplayInput, runner : String, observed : (List[Event] × Status), result : ReplayResult) → (res : Bool) / { Sys, Alloc, Oom }
+  requires replay_input_ok(input)
+  ensures (match result {
+    ReplayResult.Matched(tape) ⇒ res ∧ replay_witness(input, observed, tape)
+    ReplayResult.Refuted       ⇒ ¬res
+    ReplayResult.Inconclusive  ⇒ false
+  })
+  meets 🎲
+
+; Inconclusive aborts checking outside the Boolean verdict. Neither the
+; candidate producer nor the harness can substitute for the pure check.
+; Run witness search on both captures before gating so Refuted precedes Inconclusive.
+def is_refuted(r : ReplayResult) → Bool {
+  match r {
+    ReplayResult.Refuted ⇒ true
+    _ ⇒ false
+  }
+}
+
+def gate_capture(
+  input    : ReplayInput,
+  runner   : String,
+  observed : (List[Event] × Status),
+  tapes    : List[ReplayTape],
+  result   : ReplayResult
+) → Bool / { Sys, Alloc, Oom } {
+  let accepted = @replay_gate(input, runner, observed, result)
+  accepted ∧ tapes.length ≤ 64 ∧ match result {
+    ReplayResult.Matched(tape) ⇒ replay_witness(input, observed, tape)
+    _ ⇒ false
+  }
+}
+
+def compare_invocation(input : ReplayInput, fixed : Option[(List[Event] × Status)]) → Bool / { Sys, Alloc, Oom } {
+  if ¬replay_input_ok(input) { return false }
+  let h = @observe_host(input)
+  let c = @observe_c99(input)
+  let h_tapes = @replay_candidates(input, h, 64, 50000)
+  let h_res = replay_search(input, h, h_tapes, 64, 50000)
+  let c_tapes = @replay_candidates(input, c, 64, 50000)
+  let c_res = replay_search(input, c, c_tapes, 64, 50000)
+  if is_refuted(h_res) {
+    return @replay_gate(input, "host", h, h_res) ∧ false
+  }
+  if is_refuted(c_res) {
+    return @replay_gate(input, "c99", c, c_res) ∧ false
+  }
+  let host_ok = gate_capture(input, "host", h, h_tapes, h_res)
+  let c99_ok = gate_capture(input, "c99", c, c_tapes, c_res)
+  host_ok ∧ c99_ok ∧ match fixed {
+    none ⇒ true
+    some(expected) ⇒ h == expected ∧ c == expected
+  }
+}
+
+; 1. All generated families, including ones with multiple legal results.
+demand compare_invocation(input, none)
+  ∀ (input : ReplayInput)
+  where replay_input_ok(input)
   needs 🎲
 
-; 2. Differential refinement over randomized CLI argc/argv byte vectors across both W = 32 and W = 64
+; 2. Random CLI argc/argv byte vectors at both widths.
 demand (match @parse_core(w, """
   export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
   entry:
@@ -63,7 +126,7 @@ demand (match @parse_core(w, """
   where w == 32 ∨ w == 64
   needs 🎲
 
-; 3. Multi-threaded (-DLEM_PTHREADS) and tail-call/mapped-memory differential refinement
+; 3. Multi-threaded (-DLEM_PTHREADS) and tail-call/mapped-memory smoke tests.
 demand (match @parse_core(64, src) {
           none ⇒ false
           some(prog) ⇒
@@ -250,7 +313,7 @@ demand (match @parse_core(64, src) {
   ]
   needs 🎲
 
-; 4. Pointer-address-observing and oracle-dependent programs (uninitialized alloca load, struct padding read, NaN payload, denorm flush) are excluded from is_det_single_thread
+; 4. Pin the legacy probe on these pointer, padding, NaN and flush examples.
 demand (let tcfg = { default_x86_64_tcfg() with allow_denorm_flush := allow_df }
         match @parse_core(64, src) {
           some(prog) ⇒ check_program(tcfg, prog) ∧
@@ -436,7 +499,7 @@ demand (let tcfg = { default_x86_64_tcfg() with allow_denorm_flush := allow_df }
     """, true)
   ]
 
-; 5. Dedicated 32-bit target (Target.Aarch64 ILP32, ptr_width = 32) differential refinement verifying 4-byte ptr layout, 32-bit ptradd wraparound, global ptr relocations, and 32-bit atomics
+; 5. Aarch64 ILP32: ptr layout, ptradd wraparound, relocations and atomics.
 demand (let tcfg32 = TargetConfig {
           target             := Target.Aarch64,
           ptr_width          := 32,
@@ -541,3 +604,511 @@ demand (match @parse_core(64, """
   some(p) ⇒ check_program(default_x86_64_tcfg(),p) ∧
     @run_c99(default_x86_64_tcfg(),p,[]) == ([],Status.Exited(42))
 }) needs 🎲
+
+; Fixed inputs and separate verifier checks with literal reference outcomes.
+⚓docs/spec/08-codebase-and-bootstrap.md#single-thread-differential-checking
+def replay_fixture(p : CoreProgram) → ReplayInput {
+  ReplayInput { tcfg := default_x86_64_tcfg(), prog := p, args := [], responses := [] }
+}
+
+def replay_repeat(n : Nat, ch : OracleChoice) → ReplayTape {
+  ReplayTape { startup := default_sc_oracle(), choices := List.range(n).map(fun (i : Nat) ⇒ ch) }
+}
+
+def replay_reply(rc : Int) → ReplayResponse {
+  ReplayResponse { map_fail := false, io_val := Val.Bits(32, 0), sys_ret := rc,
+                   sys_bytes := [], clock_ns := 0, foreign_rets := [], foreign_writes := [] }
+}
+
+; The same invocation admits both completion and failure. Charge even a
+; too-long attempt; neither budget exhaustion nor an unfinished run refutes.
+demand (match @parse_core(w, """
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca i32
+    store i32 42, %p
+    %x = load i32, %p, align 8
+    ret(%x)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let input = { replay_fixture(p) with tcfg := { default_x86_64_tcfg() with ptr_width := w } }
+    let a = replay_repeat(4, { default_sc_oracle() with alloc_addr_hint := 0x2000 })
+    let a2 = replay_repeat(4, { default_sc_oracle() with alloc_addr_hint := 0x3000 })
+    let b = replay_repeat(3, { default_sc_oracle() with alloc_addr_hint := 0x2004 })
+    let ok = ([], Status.Exited(42))
+    let fail = ([], Status.Stuck("misaligned_or_oob_load"))
+    compare_invocation(input, none) ∧
+    replay_search(input, ok, [b, a], 2, 4) == ReplayResult.Matched(a) ∧
+    replay_search(input, fail, [a, b], 2, 3) == ReplayResult.Matched(b) ∧
+    replay_search(input, fail, [a, b], 1, 3) == ReplayResult.Inconclusive ∧
+    replay_search(input, ok, [a, a2], 2, 4) == ReplayResult.Matched(a) ∧
+    replay_search(input, ok, [a2, a], 2, 4) == ReplayResult.Matched(a2) ∧
+    replay_search(input, ok, [a], 0, 4) == ReplayResult.Inconclusive ∧
+    replay_search(input, ok, [b, a], 1, 4) == ReplayResult.Inconclusive ∧
+    replay_search(input, ok, [a], 1, 3) == ReplayResult.Inconclusive ∧
+    replay_search(input, ([], Status.Running), [a], 1, 4) == ReplayResult.Inconclusive ∧
+    ¬replay_witness(input, ([], Status.Stuck("oob_read")), b) ∧
+    ¬replay_witness(input, ok, { a with choices := a.choices ++ [default_sc_oracle()] })
+}) ∀ w ∈ [32, 64] needs 🎲
+
+; Embedded NUL and apostrophe, including the byte after each, survive
+; both the invocation API and the original CLI runner entrypoints.
+demand (match @parse_core(w, """
+  export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+  entry:
+    %arg = load ptr, %argv
+    %b0 = load i8, %arg
+    %p = ptradd %arg, 1
+    %b1 = load i8, %p
+    %r = add i8 %b0, %b1
+    %s = zext i8 %r to i32
+    ret(%s)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let tcfg = { default_x86_64_tcfg() with ptr_width := w }
+    let input = ReplayInput { tcfg := tcfg, prog := p, args := [bs], responses := [] }
+    let status = Status.Exited(code)
+    compare_invocation(input, some(([], status))) ∧
+    @run_host(tcfg, p, [bs]) == ([], status) ∧ @run_c99(tcfg, p, [bs]) == ([], status) ∧
+    ¬replay_witness(input, ([], status), replay_repeat(6, default_sc_oracle())) ∧
+    replay_witness(input, ([], status), replay_repeat(7, default_sc_oracle()))
+}) ∀ (w, bs, code) ∈ [(64, [0, 97], 97), (32, [39, 98], 137)] needs 🎲
+
+; Startup placement changes both a pointer comparison and exposed address bits.
+demand (match @parse_core(64, """
+  global @g : i32 mut = 0
+  arch_def x86_64.avx2.before(%p : ptr, %q : ptr) → i1 {
+    icmp ult ptr %p, %q
+  }
+  arch_def x86_64.avx2.bits(%p : ptr) → i64 {
+    ptrtoint ptr %p to i64
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = addr @g
+    %q = alloca i32
+    %lt = arch.x86_64.avx2.before (ptr, ptr) → i1 (%p, %q)
+    %addr = arch.x86_64.avx2.bits (ptr) → i64 (%p)
+    %lo = and i64 %addr, 15
+    %n = trunc i64 %lo to i32
+    %bit = select i1 %lt, i32 16, 0
+    %r = add i32 %bit, %n
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let base = replay_repeat(9, { default_sc_oracle() with alloc_addr_hint := 0x3000 })
+    let tape = { base with startup := { default_sc_oracle() with addr_hints := [1, g] } }
+    replay_witness(replay_fixture(p), ([], Status.Exited(code)), tape)
+}) ∀ (g, code) ∈ [(0x2004, 20), (0x4000, 0)] needs 🎲
+
+; Only a nonempty invocation observes the argument, store padding and NaN payload.
+demand (match @parse_core(64, """
+  export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+  entry:
+    %empty = icmp eq iptr %argc, 0
+    br %empty, done, first
+  done:
+    ret(0)
+  first:
+    %a = load ptr, %argv
+    %c = load i8, %a
+    %s = alloca { i8, i32 }
+    store { i8, i32 } { 1, 2 }, %s
+    %p = ptradd %s, 1
+    %b = load i8, %p
+    %x = add i8 %b, %c
+    %y = zext i8 %x to i32
+    %nan = fhw.sqrt f32 -1.0
+    %bits = bitcast f32 %nan to i32
+    %r = add i32 %y, %bits
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let input = replay_fixture(p)
+    let arg = { input with args := [[65]] }
+    let ch = default_sc_oracle()
+    let pad = { ch with pad_bytes := [0, 42] }
+    let nan = { ch with qnan_payload := 7 }
+    let alt = ReplayTape { startup := ch, choices := [ch, ch, ch, ch, ch, pad, ch, ch, ch, ch, nan, ch, ch, ch] }
+    replay_witness(input, ([], Status.Exited(0)), replay_repeat(3, ch)) ∧
+    replay_witness(arg, ([], Status.Exited(65)), replay_repeat(14, ch)) ∧
+    replay_witness(arg, ([], Status.Exited(114)), alt) ∧
+    ¬replay_witness(input, ([], Status.Exited(114)), alt)
+}) needs 🎲
+
+; Bit 0: subnormal input, normal product. Bit 1: normal inputs, subnormal
+; product. Bit 2: exact fused residual, zero with an intermediate rounding.
+demand (match @parse_core(64, """
+  export "main" fn @main() → (i32) {
+  entry:
+    %x = fhw.fma f32 0f32:00400000, 2.0, 0.0
+    %y = fhw.fma f32 0f32:00800000, 0.5, 0.0
+    %z = fhw.fma f32 0f32:3f800001, 0f32:3f7ffffe, -1.0
+    %xb = bitcast f32 %x to i32
+    %yb = bitcast f32 %y to i32
+    %zb = bitcast f32 %z to i32
+    %a = icmp eq i32 %xb, 0x00800000
+    %b = icmp eq i32 %yb, 0x00400000
+    %c = icmp eq i32 %zb, 0xa8800000
+    %i = select i1 %a, i32 1, 0
+    %j = select i1 %b, i32 2, 0
+    %k = select i1 %c, i32 4, 0
+    %s = or i32 %i, %j
+    %r = or i32 %s, %k
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let input = replay_fixture(p)
+    let cfg = { input.tcfg with allow_denorm_flush := true }
+    let ch = { default_sc_oracle() with flush_denorm_in := daz, flush_denorm_out := ftz }
+    let tape = replay_repeat(15, ch)
+    replay_witness({ input with tcfg := cfg }, ([], Status.Exited(code)), tape) ∧
+    replay_witness(input, ([], Status.Exited(7)), tape)
+}) ∀ (daz, ftz, code) ∈ [(false, false, 7), (true, false, 6), (false, true, 5), (true, true, 4)]
+  needs 🎲
+
+; 2^-100 · 2^-49 - 2^-149 cancels exactly unless the third input is
+; flushed. Flushing the result too hides the difference from paired probes.
+demand (match @parse_core(64, """
+  export "main" fn @main() → (i32) {
+  entry:
+    %a = const f32 0f32:0d800000
+    %b = const f32 0f32:27000000
+    %c = const f32 0f32:80000001
+    %r = fhw.fma f32 %a, %b, %c
+    %bits = bitcast f32 %r to i32
+    ret(%bits)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let cfg = { default_x86_64_tcfg() with allow_denorm_flush := true }
+    let input = { replay_fixture(p) with tcfg := cfg }
+    let ch = default_sc_oracle()
+    let daz = { ch with flush_denorm_in := true }
+    let zero = ([], Status.Exited(0))
+    replay_witness(input, zero, replay_repeat(6, ch)) ∧
+    replay_witness(input, zero, replay_repeat(6, { ch with flush_denorm_out := true })) ∧
+    replay_witness(input, zero, replay_repeat(6, { daz with flush_denorm_out := true })) ∧
+    replay_witness(input, ([], Status.Exited(1)), replay_repeat(6, daz)) ∧
+    is_det_single_thread(default_x86_64_tcfg(), p) ∧ ¬is_det_single_thread(cfg, p)
+}) needs 🎲
+
+; Silent map, internal call, indirect short write, direct error. None of the
+; bad traces changes stdout. A wrong descriptor rejects this tape; a count
+; inconsistent with the bytes contradicts every possible tape.
+demand (match @parse_core(64, """
+  extern "map" fn @map(%n : i64) → (ptr)
+  extern "write" fn @write(%fd : i32, %p : ptr, %len : i64) → (i64)
+  global @msg : [4 × i8] const = [65, 66, 67, 68]
+  fn @emit(%p : ptr) → (i64) {
+  entry:
+    %f = addr @write
+    %n = call.ind (i32, ptr, i64) → (i64) %f(99, %p, 4)
+    ret(%n)
+  }
+  export "main" fn @main() → (i32) {
+  entry:
+    %m = call @map(4096)
+    %failed = icmp eq ptr %m, null
+    %b = zext i1 %failed to i32
+    %p = addr @msg
+    %n = call @emit(%p)
+    %e = call @write(2, %p, 4)
+    %k = trunc i64 %n to i32
+    %r = add i32 %k, %b
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let denied = { replay_reply(0) with map_fail := true }
+    let input = { replay_fixture(p) with responses := [denied, replay_reply(2), replay_reply(-5)] }
+    let allowed = { input with responses := [replay_reply(0), replay_reply(2), replay_reply(-5)] }
+    let tape = replay_repeat(12, { default_sc_oracle() with sys_ret := 4 })
+    let high = { default_sc_oracle() with addr_hints := [1, 2, 3, 4, 0xFFFFFFFFFFFFFFFC] }
+    let a = Event.SysWrite(99, [65, 66], 2)
+    let b = Event.SysWrite(2, [], -5)
+    let st = Status.Exited(3)
+    let wrong = Event.SysWrite(98, [65, 66], 2)
+    compare_invocation(input, some(([a, b], st))) ∧
+    compare_invocation(allowed, some(([a, b], Status.Exited(2)))) ∧
+    replay_witness(input, ([a, b], st), tape) ∧
+    replay_witness(allowed, ([a, b], Status.Exited(2)), tape) ∧
+    ¬replay_witness(allowed, ([a, b], st), { tape with startup := high }) ∧
+    ¬replay_witness({ input with responses := [denied, replay_reply(2)] }, ([a, b], st), tape) ∧
+    ¬replay_witness(input, ([b, a], st), tape) ∧
+    ¬replay_witness(input, ([a], st), tape) ∧
+    ¬replay_witness(input, ([a, b, b], st), tape) ∧
+    ¬replay_witness(input, ([Event.SysWrite(99, [65, 67], 2), b], st), tape) ∧
+    ¬replay_witness(input, ([a, Event.SysWrite(2, [], -4)], st), tape) ∧
+    stdout_bytes_of_events([a, b]) == stdout_bytes_of_events([wrong, b]) ∧
+    replay_search(input, ([wrong, b], st), [tape], 1, 12) == ReplayResult.Inconclusive ∧
+    replay_search(input, ([Event.SysWrite(99, [65, 66], 1), b], st), [tape], 1, 12) == ReplayResult.Refuted
+}) needs 🎲
+
+; The address names an extern, but the loaded signature fails before dispatch.
+demand (match @parse_core(64, """
+  extern "clock_ns" fn @clock() → (i64)
+  export "main" fn @main() → (i32) {
+  entry:
+    %f = addr @clock
+    %p = alloca fnptr () → (i64)
+    store fnptr () → (i64) %f, %p
+    %g = load fnptr () → (i32), %p
+    %n = call.ind () → (i32) %g()
+    ret(%n)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒ replay_witness(replay_fixture(p), ([], Status.Stuck("bad_fnptr")), replay_repeat(5, default_sc_oracle()))
+}) needs 🎲
+
+; MMIO, read data, descriptors, monotonic time and explicit exit. Neither
+; store.io nor exit takes a reply; an invalid clock cannot be a witness.
+demand (match @parse_core(64, """
+  extern "open" fn @open(%p : ptr, %n : i64, %flags : i32, %mode : i32) → (i32)
+  extern "read" fn @read(%fd : i32, %p : ptr, %n : i64) → (i64)
+  extern "close" fn @close(%fd : i32) → (i32)
+  extern "clock_ns" fn @clock() → (i64)
+  extern "exit" fn @exit(%code : i32) → ()
+  global @path : [1 × i8] const = [97]
+  export "main" fn @main() → (i32) {
+  entry:
+    %dev = inttoptr i64 8192 to ptr
+    %v = load.io i32, %dev
+    store.io i32 %v, %dev
+    %name = addr @path
+    %fd = call @open(%name, 1, 0, 0)
+    %p = alloca i8
+    %n = call @read(%fd, %p, 1)
+    %rc = call @close(%fd)
+    %t = call @clock()
+    %u = call @clock()
+    %c = load i8, %p
+    %r = zext i8 %c to i32
+    call @exit(%r)
+    ret(0)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let v = Val.Bits(32, 7)
+    let a = { replay_reply(0) with io_val := v }
+    let b = { replay_reply(1) with sys_bytes := [90] }
+    let replies = [a, replay_reply(5), b, replay_reply(-1),
+                   { replay_reply(0) with clock_ns := 17 }, { replay_reply(0) with clock_ns := ns }]
+    let input = { replay_fixture(p) with responses := replies }
+    let evs = [Event.IoLoad(8192, CoreType.I32, v), Event.IoStore(8192, CoreType.I32, v),
+               Event.SysOpen([97], 0, 0, 5), Event.SysRead(5, 1, [90]), Event.SysClose(5, -1),
+               Event.SysClock(17), Event.SysClock(ns), Event.SysExit(90)]
+    replay_witness(input, (evs, Status.Exited(90)), replay_repeat(13, default_sc_oracle())) == ok
+}) ∀ (ns, ok) ∈ [(18, true), (16, false)] needs 🎲
+
+; Foreign answers are typed and the writes affect subsequent execution.
+demand (match @parse_core(64, """
+  extern "C" "fill" fn @fill(%p : ptr) → (i32)
+  export "main" fn @main() → (i32) {
+  entry:
+    %p = alloca i8
+    %n = call @fill(%p)
+    %x = load i8, %p
+    %y = zext i8 %x to i32
+    %r = add i32 %n, %y
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let fw = ForeignWrite { addr := 8192, bytes := [41] }
+    let r = { replay_reply(0) with foreign_rets := [Val.Bits(32, 1)], foreign_writes := [fw] }
+    let input = { replay_fixture(p) with responses := [r] }
+    let ch = { default_sc_oracle() with alloc_addr_hint := 8192 }
+    let ev = Event.ForeignCall("fill", [Val.Bits(64, 8192)], r.foreign_rets, [fw])
+    let bad = { r with foreign_writes := [{ fw with addr := 8193 }] }
+    replay_witness(input, ([ev], Status.Exited(42)), replay_repeat(6, ch)) ∧
+    replay_witness({ input with responses := [bad] }, ([], Status.Stuck("oob_write")), replay_repeat(2, ch)) ∧
+    ¬replay_witness({ input with responses := [{ bad with foreign_rets := [] }] },
+                    ([], Status.Stuck("oob_write")), replay_repeat(2, ch))
+}) needs 🎲
+
+; Startup placement hints govern argv[i] and argv alignment, ordering, and foreign addresses.
+demand (match @parse_core(64, """
+  export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+  entry:
+    %a0 = load ptr, %argv
+    %p1 = elemptr [2 × ptr], %argv, 1
+    %a1 = load ptr, %p1
+    %v0 = load i32, %a0, align 4
+    %v1 = load i32, %a1, align 4
+    %b0 = and i32 %v0, 255
+    %b1 = and i32 %v1, 255
+    %r = add i32 %b0, %b1
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let input = { replay_fixture(p) with args := [[65, 66, 67, 68], [69, 70, 71, 72]] }
+    let ok_tape = { replay_repeat(9, default_sc_oracle()) with
+      startup := { default_sc_oracle() with addr_hints := [1, 0x2000, 0x3000, 0x4000] } }
+    let bad_tape = { replay_repeat(5, default_sc_oracle()) with
+      startup := { default_sc_oracle() with addr_hints := [1, 0x2000, 0x3001, 0x4000] } }
+    compare_invocation(input, none) ∧
+    replay_witness(input, ([], Status.Exited(134)), ok_tape) ∧
+    replay_witness(input, ([], Status.Stuck("misaligned_or_oob_load")), bad_tape)
+}) needs 🎲
+
+demand (match @parse_core(32, """
+  arch_def x86_64.avx2.before(%p : ptr, %q : ptr) → i1 {
+    icmp ult ptr %p, %q
+  }
+  export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+  entry:
+    %a0 = load ptr, %argv
+    %lt = arch.x86_64.avx2.before (ptr, ptr) → i1 (%argv, %a0)
+    %r = zext i1 %lt to i32
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let input = { replay_fixture(p) with
+      tcfg := { default_x86_64_tcfg() with ptr_width := 32 }, args := [[65]] }
+    let lt_tape = { replay_repeat(4, default_sc_oracle()) with
+      startup := { default_sc_oracle() with addr_hints := [1, 0x4000, 0x2000] } }
+    let gt_tape = { replay_repeat(4, default_sc_oracle()) with
+      startup := { default_sc_oracle() with addr_hints := [1, 0x2000, 0x4000] } }
+    compare_invocation(input, none) ∧
+    replay_witness(input, ([], Status.Exited(1)), lt_tape) ∧
+    replay_witness(input, ([], Status.Exited(0)), gt_tape)
+}) needs 🎲
+
+demand (match @parse_core(64, """
+  extern "C" "probe" fn @probe(%p : ptr) → (i32)
+  export "main" fn @main(%argc : iptr, %argv : ptr) → (i32) {
+  entry:
+    %r = call @probe(%argv)
+    ret(%r)
+  }
+""") {
+  none ⇒ false
+  some(p) ⇒
+    let r = { replay_reply(0) with foreign_rets := [Val.Bits(32, 7)] }
+    let input = { replay_fixture(p) with args := [[65]], responses := [r] }
+    let tape = { replay_repeat(2, default_sc_oracle()) with
+      startup := { default_sc_oracle() with addr_hints := [1, 2, 0x2000, 0x4000] } }
+    let ev = Event.ForeignCall("probe", [Val.Bits(64, 0x4000)], r.foreign_rets, [])
+    compare_invocation(input, none) ∧
+    replay_witness(input, ([ev], Status.Exited(7)), tape)
+}) needs 🎲
+
+; AllocKind.Code addresses reject both MMIO and plain data accesses across runners.
+demand (match @parse_core(64, src) {
+  none ⇒ false
+  some(p) ⇒
+    let replies = if need_io then [{ replay_reply(0) with io_val := Val.Bits(8, 42) }] else []
+    compare_invocation({ replay_fixture(p) with responses := replies }, some(([], Status.Stuck(why))))
+}) ∀ (need_io, src, why) ∈ [
+  (true, """
+    export "main" fn @main() → (i32) {
+    entry:
+      %f = addr @main
+      %s = alloca fnptr () → (i32)
+      store fnptr () → (i32) %f, %s
+      %p = load ptr, %s
+      %v = load.io i8, %p
+      %r = zext i8 %v to i32
+      ret(%r)
+    }
+  """, "bad_mmio_load"),
+  (false, """
+    export "main" fn @main() → (i32) {
+    entry:
+      %f = addr @main
+      %s = alloca fnptr () → (i32)
+      store fnptr () → (i32) %f, %s
+      %p = load ptr, %s
+      store.io i8 1, %p
+      ret(0)
+    }
+  """, "bad_mmio_store"),
+  (false, """
+    export "main" fn @main() → (i32) {
+    entry:
+      %f = addr @main
+      %s = alloca fnptr () → (i32)
+      store fnptr () → (i32) %f, %s
+      %p = load ptr, %s
+      %v = load i8, %p
+      %r = zext i8 %v to i32
+      ret(%r)
+    }
+  """, "oob_read"),
+  (false, """
+    export "main" fn @main() → (i32) {
+    entry:
+      %f = addr @main
+      %s = alloca fnptr () → (i32)
+      store fnptr () → (i32) %f, %s
+      %p = load ptr, %s
+      store i8 1, %p
+      ret(0)
+    }
+  """, "oob_write")
+] needs 🎲
+
+; Single-thread atomic-cell span integrity: partial plain writes trap,
+; full plain overwrites retire cells, and mismatched-width atomics trap.
+demand (match @parse_core(64, src) {
+  none ⇒ false
+  some(p) ⇒ compare_invocation(replay_fixture(p), some(([], expected)))
+}) ∀ (src, expected) ∈ [
+  ("""
+    export "main" fn @main() → (i32) {
+    entry:
+      %p = alloca i64
+      atomic.store seq_cst i64 0, %p
+      store i32 1, %p
+      ret(0)
+    }
+  """, Status.Stuck("partial_atomic_overwrite")),
+  ("""
+    export "main" fn @main() → (i32) {
+    entry:
+      %p = alloca i64
+      atomic.store seq_cst i64 0, %p
+      memset %p, 1, 4
+      ret(0)
+    }
+  """, Status.Stuck("partial_atomic_overwrite")),
+  ("""
+    export "main" fn @main() → (i32) {
+    entry:
+      %p = alloca i64
+      atomic.store seq_cst i64 0, %p
+      store i64 7, %p
+      %v = atomic.load acquire i32, %p
+      ret(%v)
+    }
+  """, Status.Exited(7)),
+  ("""
+    export "main" fn @main() → (i32) {
+    entry:
+      %p = alloca i64
+      atomic.store seq_cst i64 0, %p
+      %v = atomic.load acquire i32, %p
+      ret(%v)
+    }
+  """, Status.Stuck("data_race"))
+] needs 🎲

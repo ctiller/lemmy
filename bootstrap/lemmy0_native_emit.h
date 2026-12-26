@@ -1322,9 +1322,10 @@ LDRV_API void emit_native_function(FILE *fp, LemVal fn, const NativeProgIndex *i
       else if (n_loc_alloca > 0u) fputs("C99_LRESTORE_STMT\n", fp);
       if (pure_native) {
         fprintf(fp, "c99_trap(%d);\n", code);
+      } else if (code == 134) {
+        fputs("C99_TRAP();\n", fp);
       } else {
-        fprintf(fp, "fprintf(stderr, \"STATUS: %s\\n\"); exit(%d);\n",
-          code == 134 ? "Trapped" : "Stuck(unreachable)", code);
+        fputs("C99_STUCK(\"unreachable\");\n", fp);
       }
       if (nr == 1u) fputs("return 0ULL;\n", fp);
     }

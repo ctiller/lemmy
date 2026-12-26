@@ -32,7 +32,16 @@ C99_GLOBAL size_t c99_nallocs, c99_alloc_cap;
 C99_GLOBAL size_t c99_alloc_free_min;
 C99_GLOBAL uint64_t c99_vbase32 C99_GLOBAL_INIT(0x10000ULL);
 
+#ifdef LEM_REPLAY_TEST
+static inline void c99_replay_atomic_drop_range(uint64_t base, size_t sz);
+#endif
+
 static inline void c99_unreg_alloc(size_t idx) {
+#ifdef LEM_REPLAY_TEST
+  if (c99_allocs[idx].live && c99_allocs[idx].size > 0u) {
+    c99_replay_atomic_drop_range(c99_allocs[idx].base, c99_allocs[idx].size);
+  }
+#endif
   c99_allocs[idx].live = 0;
   if (idx < c99_alloc_free_min) c99_alloc_free_min = idx;
 }
@@ -246,7 +255,11 @@ static inline void c99_free_allocas(void **items, size_t count) {
   size_t i, j;
   for (i = 0; i < count; i++) {
     for (j = 0; j < c99_nallocs; j++)
+#ifdef LEM_REPLAY_TEST
+      if (c99_allocs[j].live && c99_allocs[j].raw == items[i]) c99_unreg_alloc(j);
+#else
       if (c99_allocs[j].live && c99_allocs[j].raw == items[i]) c99_allocs[j].live = 0;
+#endif
     free(items[i]);
   }
   free(items);

@@ -9,6 +9,8 @@
 #endif
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #endif
@@ -64,6 +66,11 @@ LemVal lem_native_frontend(const char *source, size_t length, int *accepted);
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef LEM_FAST_DRIVER
+#define LEM_REPLAY_DRIVER
+#include "bootstrap/lemmy0_replay.h"
+#endif
+
 #if !defined(LEM_FAST_PART) || LEM_FAST_PART == 5
 static inline LemVal driver_zero_val_of_type(LemVal w, LemVal ty) {
 #ifdef LEM_FAST_DRIVER
@@ -105,6 +112,55 @@ static inline LemVal mk_rec_pairs(const char *tname, size_t n, const char *const
 
 #ifndef LEM_FAST_DRIVER
 static LemVal gen_core_program(uint64_t pw);
+static LemVal gen_core_program_family(uint64_t pw, unsigned fam);
+static int emit_core_to_c99_ex(const char *out_path, LemVal tcfg, LemVal prog, int test_mode);
+static int c99_emit_test_mode = 0;
+
+/* Out-of-band inconclusive abort & replay harness state */
+static jmp_buf replay_inconclusive_jmp;
+static int replay_inconclusive_active = 0;
+static int replay_inconclusive_tripped = 0;
+static char replay_inconclusive_msg[512];
+static char replay_inconclusive_artifact[512];
+static const char *replay_cur_file = "<unknown>";
+static int replay_cur_line = 0;
+static uint64_t replay_cur_seed = 0u;
+static uint64_t replay_cur_draw = 0u;
+static int replay_attempts_override_set = 0;
+static uint64_t replay_attempts_override = 0u;
+static int replay_mut_host_fd_on = 0;
+static int64_t replay_mut_host_fd_from = 0;
+static int64_t replay_mut_host_fd_to = 0;
+static int replay_mut_host_wrc_on = 0;
+static int64_t replay_mut_host_wrc_fd = 0;
+static int64_t replay_mut_host_wrc_from = 0;
+static int64_t replay_mut_host_wrc_to = 0;
+static int replay_mut_c99_fd_on = 0;
+static int64_t replay_mut_c99_fd_from = 0;
+static int64_t replay_mut_c99_fd_to = 0;
+static int replay_mut_c99_wrc_on = 0;
+static int64_t replay_mut_c99_wrc_fd = 0;
+static int64_t replay_mut_c99_wrc_from = 0;
+static int64_t replay_mut_c99_wrc_to = 0;
+
+static void replay_demand_begin(const LemDemandProp *dp, uint64_t seed, uint64_t draw) {
+  replay_cur_file = (dp && dp->file) ? dp->file : "<unknown>";
+  replay_cur_line = dp ? dp->line : 0;
+  replay_cur_seed = seed;
+  replay_cur_draw = draw;
+  replay_inconclusive_tripped = 0;
+  replay_inconclusive_msg[0] = '\0';
+  replay_inconclusive_artifact[0] = '\0';
+}
+
+static void replay_demand_end(void) {
+  replay_inconclusive_active = 0;
+}
+
+#ifdef LEM_HAS_REPLAY_CONTRACT
+static LemVal gen_replay_input(size_t draw_idx);
+static int run_replay_saved(const char *path);
+#endif
 
 /* ---- SplitMix64 PRNG and typed generators for --check-demands ---- */
 
@@ -557,9 +613,10 @@ static LemVal gen_terminal_config(void) {
   return mk_rec_pairs("Config", 3, cf_fn, cf_fv);
 }
 
-static void gen_prop_sample(const LemDemandProp *dp, LemVal *vars) {
+static void gen_prop_sample(const LemDemandProp *dp, LemVal *vars, size_t draw_idx) {
   size_t i;
   uint64_t cur_w = (rng_range(2) == 0) ? 64u : 32u;
+  (void)draw_idx;
   LemVal last_ty = lem_mk_enum(lem_intern_sym("CoreType.I32"), 0, NULL);
   int has_ty = 0;
   LemVal last_cell;
@@ -620,16 +677,40 @@ static void gen_prop_sample(const LemDemandProp *dp, LemVal *vars) {
       };
       vars[i] = lem_mk_enum(lem_intern_sym((strcmp(vn, "nk") == 0) ? dks[rng_range(4)] : dks[rng_range(6)]), 0, NULL);
     } else if (strcmp(vt, "List[List[Nat]]") == 0) {
-      /* CLI argv byte lists (non-NUL printable ASCII bytes) */
+      /* CLI argv byte vectors, including embedded NUL, apostrophe, empty, and high bytes */
       size_t ac = (size_t)rng_range(4), ai;
-      LemVal *av = (ac > 0) ? (LemVal *)lem_alloc(ac * sizeof(LemVal)) : NULL;
-      for (ai = 0; ai < ac; ai++) {
-        size_t alen = (size_t)(1u + rng_range(6)), bi;
-        LemVal *bs = (LemVal *)lem_alloc(alen * sizeof(LemVal));
-        for (bi = 0; bi < alen; bi++) bs[bi] = lem_mk_u64(97u + rng_range(26));
-        av[ai] = lem_mk_list(alen, bs);
+      LemVal *av;
+      if (draw_idx == 0u || draw_idx == 1u) {
+        static const uint8_t s0[2] = { 0u, 97u };
+        static const uint8_t s1[2] = { 39u, 98u };
+        static const uint8_t s2[3] = { 39u, 0u, 255u };
+        LemVal aitems[3];
+        LemVal *b0 = (LemVal *)lem_alloc(2u * sizeof(LemVal));
+        LemVal *b1 = (LemVal *)lem_alloc(2u * sizeof(LemVal));
+        LemVal *b2 = (LemVal *)lem_alloc(3u * sizeof(LemVal));
+        b0[0] = lem_mk_u64(s0[0]); b0[1] = lem_mk_u64(s0[1]);
+        b1[0] = lem_mk_u64(s1[0]); b1[1] = lem_mk_u64(s1[1]);
+        b2[0] = lem_mk_u64(s2[0]); b2[1] = lem_mk_u64(s2[1]); b2[2] = lem_mk_u64(s2[2]);
+        aitems[0] = lem_mk_list(2u, b0);
+        aitems[1] = (draw_idx == 0u) ? lem_mk_list(2u, b1) : lem_mk_list(0u, NULL);
+        aitems[2] = lem_mk_list(3u, b2);
+        vars[i] = lem_mk_list(3u, aitems);
+      } else {
+        av = (ac > 0) ? (LemVal *)lem_alloc(ac * sizeof(LemVal)) : NULL;
+        for (ai = 0; ai < ac; ai++) {
+          size_t alen = (size_t)rng_range(6), bi;
+          LemVal *bs = (alen > 0) ? (LemVal *)lem_alloc(alen * sizeof(LemVal)) : NULL;
+          for (bi = 0; bi < alen; bi++) {
+            uint64_t r = rng_range(16);
+            if (r == 0u) bs[bi] = lem_mk_u64(0u);
+            else if (r == 1u) bs[bi] = lem_mk_u64(39u);
+            else if (r == 2u) bs[bi] = lem_mk_u64(128u + rng_range(128));
+            else bs[bi] = lem_mk_u64(97u + rng_range(26));
+          }
+          av[ai] = lem_mk_list(alen, bs);
+        }
+        vars[i] = lem_mk_list(ac, av);
       }
-      vars[i] = lem_mk_list(ac, av);
     } else if (strcmp(vt, "List[SourceItem]") == 0) {
       static const char *const si_fn[8] = {
         "file", "ord", "kind", "sym_opt", "id_hash", "pres_hash", "sem_bytes", "pres_bytes"
@@ -719,6 +800,10 @@ static void gen_prop_sample(const LemDemandProp *dp, LemVal *vars) {
       vars[i] = mk_fn_decl_sample(0);
     } else if (strcmp(vt, "CoreProgram") == 0) {
       vars[i] = gen_core_program(cur_w);
+#ifdef LEM_HAS_REPLAY_CONTRACT
+    } else if (strcmp(vt, "ReplayInput") == 0) {
+      vars[i] = gen_replay_input(draw_idx);
+#endif
     } else if (strcmp(vt, "AtomicCellData") == 0) {
       vars[i] = gen_atomic_cell();
       last_cell = vars[i];
@@ -797,12 +882,40 @@ static void over_budget_name(long before, const LemDemandProp *dp) {
   fclose(fp);
 }
 
+/* Returns: 0 = false/guard-skip, 1 = true, 2 = inconclusive (out-of-band abort). */
+static int eval_demand_guarded(const LemDemandProp *dp, const LemVal *vars,
+                               uint64_t seed_before, uint64_t draw_num, int *guard_matched) {
+  int res = 0;
+  *guard_matched = 0;
+  replay_demand_begin(dp, seed_before, draw_num);
+  if (setjmp(replay_inconclusive_jmp) != 0) {
+    replay_demand_end();
+    return 2;
+  }
+  replay_inconclusive_active = 1;
+  if (!dp->eval_guard || dp->eval_guard(vars)) {
+    *guard_matched = 1;
+    res = dp->eval_body(vars) ? 1 : 0;
+  } else {
+    res = 1;
+  }
+  replay_demand_end();
+  if (replay_inconclusive_tripped) return 2;
+  return res;
+}
+
 static int check_demand(const LemDemandProp *dp, size_t target_samples) {
   LemArenaMark mark = lem_arena_mark();
   if (dp->nvars == 0) {
-    int ok = (!dp->eval_guard || dp->eval_guard(NULL)) ? dp->eval_body(NULL) : 1;
+    int gm = 0;
+    int r = eval_demand_guarded(dp, NULL, rng_state, 0u, &gm);
     lem_arena_reset(mark);
-    if (!ok) {
+    if (r == 2) {
+      fprintf(stderr, "[INCONCLUSIVE] %s:%d: %s (artifact=%s)\n",
+              dp->file, dp->line, replay_inconclusive_msg, replay_inconclusive_artifact);
+      return 2;
+    }
+    if (!r) {
       fprintf(stderr, "[FAIL] %s:%d: closed demand refuted\n", dp->file, dp->line);
       return 1;
     }
@@ -811,13 +924,20 @@ static int check_demand(const LemDemandProp *dp, size_t target_samples) {
     size_t tries, found = 0;
     for (tries = 0; tries < target_samples * 16u; tries++) {
       LemVal vars[16];
-      gen_prop_sample(dp, vars);
-      if (dp->eval_guard(vars) && dp->eval_body(vars)) {
+      uint64_t seed_before = rng_state;
+      int gm = 0, r;
+      gen_prop_sample(dp, vars, tries);
+      r = eval_demand_guarded(dp, vars, seed_before, (uint64_t)tries, &gm);
+      lem_arena_reset(mark);
+      if (r == 2) {
+        fprintf(stderr, "[INCONCLUSIVE] %s:%d: %s (artifact=%s)\n",
+                dp->file, dp->line, replay_inconclusive_msg, replay_inconclusive_artifact);
+        return 2;
+      }
+      if (gm && r == 1) {
         found = 1;
-        lem_arena_reset(mark);
         break;
       }
-      lem_arena_reset(mark);
     }
     if (!found) {
       fprintf(stderr, "[FAIL] %s:%d: existential demand witness not found\n", dp->file, dp->line);
@@ -828,18 +948,26 @@ static int check_demand(const LemDemandProp *dp, size_t target_samples) {
     size_t valid = 0, tries = 0, max_tries = target_samples * 64u;
     while (valid < target_samples && tries < max_tries) {
       LemVal vars[16];
+      uint64_t seed_before = rng_state;
+      size_t draw_i = tries;
+      int gm = 0, r;
       tries++;
-      gen_prop_sample(dp, vars);
-      if (dp->eval_guard(vars)) {
+      gen_prop_sample(dp, vars, draw_i);
+      r = eval_demand_guarded(dp, vars, seed_before, (uint64_t)draw_i, &gm);
+      lem_arena_reset(mark);
+      if (r == 2) {
+        fprintf(stderr, "[INCONCLUSIVE] %s:%d: %s (artifact=%s)\n",
+                dp->file, dp->line, replay_inconclusive_msg, replay_inconclusive_artifact);
+        return 2;
+      }
+      if (gm) {
         valid++;
-        if (!dp->eval_body(vars)) {
+        if (r == 0) {
           fprintf(stderr, "[FAIL] %s:%d: universal demand refuted on sample %lu\n",
                   dp->file, dp->line, (unsigned long)valid);
-          lem_arena_reset(mark);
           return 1;
         }
       }
-      lem_arena_reset(mark);
     }
     if (valid == 0) {
       fprintf(stderr, "[FAIL] %s:%d: vacuous universal guard (0/%lu samples matched)\n",
@@ -852,7 +980,7 @@ static int check_demand(const LemDemandProp *dp, size_t target_samples) {
   return 0;
 }
 
-static int run_check_demands(size_t target_samples, const char *file) {
+static int run_check_demands(size_t target_samples, const char *file, int demand_line) {
   size_t i, checked = 0;
   printf("Checking %lu demanded properties across lemmyi...\n", (unsigned long)lem_ndemand_props);
   for (i = 0; i < lem_ndemand_props; i++) {
@@ -860,11 +988,12 @@ static int run_check_demands(size_t target_samples, const char *file) {
     long reported;
     int failed;
     if (file && strcmp(dp->file, file)) continue;
+    if (demand_line > 0 && dp->line != demand_line) continue;
     checked++;
     reported = over_budget_size();
     failed = check_demand(dp, target_samples);
     over_budget_name(reported, dp);
-    if (failed) return 1;
+    if (failed) return failed;
   }
 
   if (!checked) { fprintf(stderr, "No demands matched the requested file.\n"); return 1; }
@@ -4831,6 +4960,7 @@ typedef struct HostAlloc {
   size_t size;
   int writable;
   int is_mapped;
+  int is_code;
   int live;
 } HostAlloc;
 
@@ -4838,6 +4968,9 @@ static HostAlloc host_allocs[4096];
 static size_t nhost_allocs = 0;
 static uint64_t host_next_id = 1;
 static uint64_t host_vbase32 = 0x10000ULL;
+static int host_map_oom = 0;
+static LemAtomicSpanSet host_atomic_spans = { NULL, 0u, 0u };
+static int host_track_atomics = 0;
 
 static void free_host_allocs(void) {
   size_t i;
@@ -4845,14 +4978,18 @@ static void free_host_allocs(void) {
   nhost_allocs = 0;
   host_next_id = 1;
   host_vbase32 = 0x10000ULL;
+  host_map_oom = 0;
+  lem_atomic_spans_free(&host_atomic_spans);
+  host_track_atomics = 0;
 }
 
 static HostAlloc *find_host_alloc(uint64_t addr, size_t sz) {
   size_t i;
   for (i = 0; i < nhost_allocs; i++) {
-    if (host_allocs[i].live) {
+    if (host_allocs[i].live && !host_allocs[i].is_code) {
       uint64_t base = host_allocs[i].base;
-      if (addr >= base && addr + sz >= addr && addr + sz <= base + host_allocs[i].size) {
+      if (addr >= base && addr - base <= host_allocs[i].size &&
+          sz <= host_allocs[i].size - (size_t)(addr - base)) {
         return &host_allocs[i];
       }
     }
@@ -4874,21 +5011,39 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     size_t al = (size_t)lem_big_to_u64(args[2].v.big);
     int wr = args[3].v.b;
     const char *kn = lem_sym_str(args[4].v.en->var_sym);
+    int is_map = (strcmp(kn, "AllocKind.Mapped") == 0);
     LemVal init_bs = args[5];
-    size_t i, raw_sz = sz + (al > 8u ? al : 8u);
-    uint8_t *raw = (uint8_t *)calloc(1u, raw_sz);
+    size_t i, slot, raw_sz = sz + (al > 8u ? al : 8u);
+    uint8_t *raw;
     uintptr_t aligned;
-    uint64_t aid = host_next_id++;
+    uint64_t aid;
     uint64_t vbase;
     LemVal pr[2], tup;
-    if (!raw || nhost_allocs >= 4096u) { free(raw); return lem_mk_none(); }
+    slot = nhost_allocs;
+    for (i = 0; i < nhost_allocs; i++) {
+      if (!host_allocs[i].live) { slot = i; break; }
+    }
+    if (slot >= 4096u) {
+      if (is_map) host_map_oom = 1;
+      return lem_mk_none();
+    }
+    raw = (uint8_t *)calloc(1u, raw_sz);
+    if (!raw) {
+      if (is_map) host_map_oom = 1;
+      return lem_mk_none();
+    }
+    aid = host_next_id++;
     if (al <= 1u) aligned = (uintptr_t)raw;
     else aligned = ((uintptr_t)raw + (al - 1u)) & ~(uintptr_t)(al - 1u);
     if (w == 32ULL) {
       uint64_t mal = (al > 8u) ? (uint64_t)al : 8ULL;
       uint64_t span = (sz > 0u) ? (uint64_t)sz : 1ULL;
       vbase = (host_vbase32 + (mal - 1ULL)) & ~(mal - 1ULL);
-      if (vbase + span >= 0x100000000ULL) { free(raw); return lem_mk_none(); }
+      if (vbase + span >= 0x100000000ULL) {
+        free(raw);
+        if (is_map) host_map_oom = 1;
+        return lem_mk_none();
+      }
       host_vbase32 = vbase + span + 64ULL;
     } else {
       vbase = (uint64_t)aligned;
@@ -4896,15 +5051,20 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     for (i = 0; i < sz && i < init_bs.v.seq->len; i++) {
       ((uint8_t *)aligned)[i] = (uint8_t)(lem_big_to_u64(init_bs.v.seq->items[i].v.big) & 0xFFu);
     }
-    host_allocs[nhost_allocs].id = aid;
-    host_allocs[nhost_allocs].base = vbase;
-    host_allocs[nhost_allocs].raw = raw;
-    host_allocs[nhost_allocs].ptr = (uint8_t *)aligned;
-    host_allocs[nhost_allocs].size = sz;
-    host_allocs[nhost_allocs].writable = wr;
-    host_allocs[nhost_allocs].is_mapped = (strcmp(kn, "AllocKind.Mapped") == 0);
-    host_allocs[nhost_allocs].live = 1;
-    nhost_allocs++;
+    if (slot < nhost_allocs) {
+      free(host_allocs[slot].raw);
+    } else {
+      nhost_allocs++;
+    }
+    host_allocs[slot].id = aid;
+    host_allocs[slot].base = vbase;
+    host_allocs[slot].raw = raw;
+    host_allocs[slot].ptr = (uint8_t *)aligned;
+    host_allocs[slot].size = sz;
+    host_allocs[slot].writable = wr;
+    host_allocs[slot].is_mapped = is_map;
+    host_allocs[slot].is_code = (strcmp(kn, "AllocKind.Code") == 0);
+    host_allocs[slot].live = 1;
     pr[0] = lem_mk_u64(aid);
     pr[1] = lem_mk_u64(vbase);
     tup = lem_mk_tuple(2, pr);
@@ -4928,6 +5088,7 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     host_allocs[nhost_allocs].size = 1u;
     host_allocs[nhost_allocs].writable = 0;
     host_allocs[nhost_allocs].is_mapped = 0;
+    host_allocs[nhost_allocs].is_code = 1;
     host_allocs[nhost_allocs].live = 1;
     nhost_allocs++;
     return lem_mk_some(lem_mk_u64(vbase));
@@ -4938,7 +5099,12 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     for (i = 0; i < ids.v.seq->len; i++) {
       uint64_t tid = lem_big_to_u64(ids.v.seq->items[i].v.big);
       for (j = 0; j < nhost_allocs; j++) {
-        if (host_allocs[j].live && host_allocs[j].id == tid) host_allocs[j].live = 0;
+        if (host_allocs[j].live && host_allocs[j].id == tid) {
+          if (host_track_atomics && host_allocs[j].size > 0u) {
+            lem_atomic_spans_drop_range(&host_atomic_spans, host_allocs[j].base, host_allocs[j].size);
+          }
+          host_allocs[j].live = 0;
+        }
       }
     }
     { LemVal u = lem_mk_unit(); return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &u); }
@@ -4949,6 +5115,9 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     for (j = 0; j < nhost_allocs; j++) {
       if (host_allocs[j].live && host_allocs[j].is_mapped &&
           host_allocs[j].base == addr && host_allocs[j].size == sz) {
+        if (host_track_atomics && host_allocs[j].size > 0u) {
+          lem_atomic_spans_drop_range(&host_atomic_spans, host_allocs[j].base, host_allocs[j].size);
+        }
         host_allocs[j].live = 0;
         { LemVal u = lem_mk_unit(); return lem_mk_enum(lem_intern_sym("Result.Ok"), 1, &u); }
       }
@@ -4956,9 +5125,25 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     { LemVal e = lem_mk_str("bad_unmap"); return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e); }
   }
   if (strcmp(m, "check_mmio") == 0) {
+    uint64_t w = lem_big_to_u64(args[0].v.big);
     uint64_t addr = lem_big_to_u64(args[1].v.big);
-    size_t sz = (size_t)lem_big_to_u64(args[2].v.big);
-    return lem_mk_bool(addr != 0 && find_host_alloc(addr, sz) == NULL);
+    size_t sz = (size_t)lem_big_to_u64(args[2].v.big), i;
+    uint64_t addr_last;
+    if (addr < 1ULL) return lem_mk_bool(0);
+    if (sz > 0u && (uint64_t)(sz - 1u) > UINT64_MAX - addr) return lem_mk_bool(0);
+    if (w == 32ULL && (addr > 0x100000000ULL || (uint64_t)sz > 0x100000000ULL - addr)) {
+      return lem_mk_bool(0);
+    }
+    if (sz == 0u) return lem_mk_bool(1);
+    addr_last = addr + (uint64_t)(sz - 1u);
+    for (i = 0; i < nhost_allocs; i++) {
+      if (host_allocs[i].live && host_allocs[i].size > 0u) {
+        uint64_t b = host_allocs[i].base;
+        uint64_t b_last = b + (uint64_t)(host_allocs[i].size - 1u);
+        if (!(addr_last < b || b_last < addr)) return lem_mk_bool(0);
+      }
+    }
+    return lem_mk_bool(1);
   }
   if (strcmp(m, "read_plain") == 0 || strcmp(m, "atomic_load") == 0) {
     int is_at = (strcmp(m, "atomic_load") == 0);
@@ -4973,6 +5158,14 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     if (!ha) {
       LemVal e = lem_mk_str(is_at ? "oob_atomic" : "oob_read");
       return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (is_at && host_track_atomics) {
+      int ar = lem_atomic_spans_access(&host_atomic_spans, addr, sz);
+      if (ar < 0) exit(2);
+      if (ar == 0) {
+        LemVal e = lem_mk_str("data_race");
+        return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+      }
     }
     {
       uint8_t *p = ha->ptr + (size_t)(addr - ha->base);
@@ -4991,6 +5184,9 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     ha = find_host_alloc(addr, sz);
     if (!ha) return lem_mk_some(lem_mk_str("oob_write"));
     if (!ha->writable) return lem_mk_some(lem_mk_str("readonly_write"));
+    if (host_track_atomics && !lem_atomic_spans_check_plain_write(&host_atomic_spans, addr, sz)) {
+      return lem_mk_some(lem_mk_str("partial_atomic_overwrite"));
+    }
     return lem_mk_none();
   }
   if (strcmp(m, "commit_write_plain") == 0) {
@@ -5002,6 +5198,9 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
       if (ha) {
         uint8_t *p = ha->ptr + (size_t)(addr - ha->base);
         for (i = 0; i < sz; i++) p[i] = (uint8_t)(lem_big_to_u64(bs.v.seq->items[i].v.big) & 0xFFu);
+        if (host_track_atomics) {
+          lem_atomic_spans_drop_range(&host_atomic_spans, addr, sz);
+        }
       }
     }
     return lem_mk_unit();
@@ -5024,6 +5223,22 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     if (sz > 0 && !ha->writable) {
       LemVal e = lem_mk_str(is_at ? "readonly_atomic" : "readonly_write");
       return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (sz > 0 && host_track_atomics) {
+      if (is_at) {
+        int ar = lem_atomic_spans_access(&host_atomic_spans, addr, sz);
+        if (ar < 0) exit(2);
+        if (ar == 0) {
+          LemVal e = lem_mk_str("data_race");
+          return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+        }
+      } else {
+        if (!lem_atomic_spans_check_plain_write(&host_atomic_spans, addr, sz)) {
+          LemVal e = lem_mk_str("partial_atomic_overwrite");
+          return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+        }
+        lem_atomic_spans_drop_range(&host_atomic_spans, addr, sz);
+      }
     }
     if (sz > 0) {
       uint8_t *p = ha->ptr + (size_t)(addr - ha->base);
@@ -5052,6 +5267,14 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     if (!ha->writable) {
       LemVal e = lem_mk_str("readonly_atomic");
       return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (host_track_atomics) {
+      int ar = lem_atomic_spans_access(&host_atomic_spans, addr, sz);
+      if (ar < 0) exit(2);
+      if (ar == 0) {
+        LemVal e = lem_mk_str("data_race");
+        return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+      }
     }
     p = ha->ptr + (size_t)(addr - ha->base);
     bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));
@@ -5083,6 +5306,14 @@ static LemVal host_c99_dispatch(LemVal *state, uint32_t msym, size_t nargs, cons
     if (!ha->writable) {
       LemVal e = lem_mk_str("readonly_atomic");
       return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+    }
+    if (host_track_atomics) {
+      int ar = lem_atomic_spans_access(&host_atomic_spans, addr, sz);
+      if (ar < 0) exit(2);
+      if (ar == 0) {
+        LemVal e = lem_mk_str("data_race");
+        return lem_mk_enum(lem_intern_sym("Result.Err"), 1, &e);
+      }
     }
     p = ha->ptr + (size_t)(addr - ha->base);
     bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));
@@ -5729,6 +5960,12 @@ static void emit_demand_stubs(FILE *fp) {
   fprintf(fp, "LemVal lem_demand_fn_parse_core(LemVal w, LemVal s) { (void)w; (void)s; return lem_mk_none(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_run_host(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99(LemVal t, LemVal p, LemVal a) { (void)t; (void)p; (void)a; return lem_mk_unit(); }\n");
+  fprintf(fp, "#ifdef LEM_HAS_REPLAY_CONTRACT\n");
+  fprintf(fp, "LemVal lem_demand_fn_observe_host(LemVal i) { (void)i; return lem_mk_unit(); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_observe_c99(LemVal i) { (void)i; return lem_mk_unit(); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_replay_candidates(LemVal i, LemVal o, LemVal a, LemVal s) { (void)i; (void)o; (void)a; (void)s; return lem_mk_list(0u, NULL); }\n");
+  fprintf(fp, "LemVal lem_demand_fn_replay_gate(LemVal i, LemVal r, LemVal o, LemVal res) { (void)i; (void)r; (void)o; (void)res; return lem_mk_bool(0); }\n");
+  fprintf(fp, "#endif\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_stream(LemVal t, LemVal p, LemVal i, LemVal m, LemVal f) { (void)t; (void)p; (void)i; (void)m; (void)f; return lem_mk_unit(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_run_c99_bounded(LemVal t, LemVal p, LemVal a, LemVal n) { (void)t; (void)p; (void)a; (void)n; return lem_mk_unit(); }\n");
   fprintf(fp, "LemVal lem_demand_fn_bootstrap_budget_probe(LemVal m) { (void)m; return lem_mk_unit(); }\n");
@@ -5800,6 +6037,11 @@ static void emit_demand_stubs(FILE *fp) {
 LDRV_API void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgIndex *nidx,
                                  uint64_t pw, const char *sto, int pure_native) {
   size_t i;
+#ifndef LEM_FAST_DRIVER
+  int replay_mode = (!pure_native && c99_emit_test_mode == 2);
+#else
+  int replay_mode = 0;
+#endif
   for (i = 0; i < externs.v.seq->len; i++) {
     LemVal e = externs.v.seq->items[i];
     uint32_t esym_id = lem_rec_get(e, lem_intern_sym("name")).v.sym;
@@ -5812,6 +6054,40 @@ LDRV_API void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgInd
     const NativeDeclSlot *slot = native_index_find(nidx, esym_id);
     int sig_ok = slot ? (int)slot->sig_ok : 0;
 
+#ifndef LEM_FAST_DRIVER
+    if (replay_mode && is_c) {
+      fprintf(fp, "%svoid cfn_", sto);
+      emit_c_ident(fp, nm);
+      fprintf(fp, "(const LemVal *_args, LemVal *_rets) {\n  (void)_args; (void)_rets;\n");
+      if (nr == 0u) {
+        fprintf(fp, "  c99_replay_foreign_call(\"%s\", %luu, _args, 0u, NULL, _rets);\n",
+                es, (unsigned long)np);
+      } else {
+        fprintf(fp, "  LemVal _rtys[%luu];\n", (unsigned long)nr);
+        for (ri = 0; ri < nr; ri++) {
+          fprintf(fp, "  _rtys[%luu] = ", (unsigned long)ri);
+          emit_type_c(fp, ers.v.seq->items[ri]);
+          fprintf(fp, ";\n");
+        }
+        fprintf(fp, "  c99_replay_foreign_call(\"%s\", %luu, _args, %luu, _rtys, _rets);\n",
+                es, (unsigned long)np, (unsigned long)nr);
+      }
+      fprintf(fp, "}\n");
+      if (sig_ok) {
+        emit_dfn_boxed_adapter(fp, strcmp(sto, "static ") == 0 ? "static inline " : sto, e, pw);
+      }
+      fprintf(fp, "%sconst C99FnPtr sym_", sto);
+      emit_c_ident(fp, nm);
+      fprintf(fp, " = cfn_");
+      emit_c_ident(fp, nm);
+      fprintf(fp, ";\n");
+      fprintf(fp, "%suint64_t addr_sym_", sto);
+      emit_c_ident(fp, nm);
+      fprintf(fp, ";\n\n");
+      continue;
+    }
+#endif
+
     if (sig_ok) {
       emit_dfn_proto(fp, sto, nm, np, nr, 1);
       fputs(" {\n", fp);
@@ -5819,7 +6095,144 @@ LDRV_API void emit_extern_wrappers(FILE *fp, LemVal externs, const NativeProgInd
       if (nr >= 2u) {
         for (ri = 0; ri < nr; ri++) fprintf(fp, "  *_o%lu = 0ULL;\n", (unsigned long)ri);
       }
-      if (is_c) {
+      if (replay_mode) {
+        if (strcmp(es, "write") == 0) {
+          fputs(
+            "  LemVal _resp = c99_replay_take_resp(c99_replay_req_builtin(\"write\"));\n"
+            "  int64_t fd = c99_s32(_p0); uint64_t p = _p1; int64_t n = c99_s64(_p2);\n"
+            "  const uint8_t *_bp = NULL;\n"
+            "  int64_t _sr = lem_big_to_i64(lem_rec_get(_resp, lem_intern_sym(\"sys_ret\")).v.big);\n"
+            "  if (n < 0) { C99_STUCK(\"bad_write_len\"); }\n"
+            "  if (n > 0) {\n"
+            "    C99Alloc *_al;\n"
+            "    if ((uint64_t)(n - 1) > UINT64_MAX - p ||\n"
+            "        (C99_PW == 32ULL && (p > 0x100000000ULL || (uint64_t)n > 0x100000000ULL - p))) {\n"
+            "      C99_STUCK(\"oob_read\");\n"
+            "    }\n"
+            "    _al = c99_find_alloc(p, (size_t)n);\n"
+            "    if (!_al) { C99_STUCK(\"oob_read\"); }\n"
+            "    _bp = _al->ptr + (size_t)(p - _al->base);\n"
+            "  }\n"
+            "  if (_sr < 0) {\n"
+            "    c99_replay_emit_sys_write(fd, NULL, 0u, _sr);\n"
+            "    return (uint64_t)_sr;\n"
+            "  }\n"
+            "  {\n"
+            "    uint64_t _k = ((uint64_t)n < (uint64_t)_sr) ? (uint64_t)n : (uint64_t)_sr;\n"
+            "    c99_replay_emit_sys_write(fd, _bp, (size_t)_k, (int64_t)_k);\n"
+            "    return _k;\n"
+            "  }\n", fp);
+        } else if (strcmp(es, "read") == 0) {
+          fputs(
+            "  LemVal _resp = c99_replay_take_resp(c99_replay_req_builtin(\"read\"));\n"
+            "  int64_t fd = c99_s32(_p0); uint64_t p = _p1; int64_t n = c99_s64(_p2);\n"
+            "  uint8_t *_bp = NULL;\n"
+            "  int64_t _sr = lem_big_to_i64(lem_rec_get(_resp, lem_intern_sym(\"sys_ret\")).v.big);\n"
+            "  if (n < 0) { C99_STUCK(\"bad_read_len\"); }\n"
+            "  if (n > 0) {\n"
+            "    C99Alloc *_al;\n"
+            "    if ((uint64_t)(n - 1) > UINT64_MAX - p ||\n"
+            "        (C99_PW == 32ULL && (p > 0x100000000ULL || (uint64_t)n > 0x100000000ULL - p))) {\n"
+            "      C99_STUCK(\"oob_write\");\n"
+            "    }\n"
+            "    _al = c99_find_alloc(p, (size_t)n);\n"
+            "    if (!_al) { C99_STUCK(\"oob_write\"); }\n"
+            "    if (!_al->writable) { C99_STUCK(\"readonly_write\"); }\n"
+            "    c99_replay_atomic_check_plain_write(p, (size_t)n);\n"
+            "    _bp = _al->ptr + (size_t)(p - _al->base);\n"
+            "  }\n"
+            "  if (_sr < 0) {\n"
+            "    c99_replay_emit_sys_read(fd, _sr, NULL, 0u);\n"
+            "    return (uint64_t)_sr;\n"
+            "  }\n"
+            "  {\n"
+            "    LemVal _sbs = lem_rec_get(_resp, lem_intern_sym(\"sys_bytes\"));\n"
+            "    uint64_t _k = (uint64_t)n;\n"
+            "    size_t _bi;\n"
+            "    if ((uint64_t)_sr < _k) _k = (uint64_t)_sr;\n"
+            "    if ((uint64_t)_sbs.v.seq->len < _k) _k = (uint64_t)_sbs.v.seq->len;\n"
+            "    if (_k > 0ULL) c99_replay_atomic_commit_prefix(p, (size_t)_k);\n"
+            "    for (_bi = 0u; _bi < (size_t)_k; _bi++) {\n"
+            "      _bp[_bi] = (uint8_t)(lem_big_to_u64(_sbs.v.seq->items[_bi].v.big) & 0xFFu);\n"
+            "    }\n"
+            "    c99_replay_emit_sys_read(fd, (int64_t)_k, _bp, (size_t)_k);\n"
+            "    return _k;\n"
+            "  }\n", fp);
+        } else if (strcmp(es, "open") == 0) {
+          fputs(
+            "  LemVal _resp = c99_replay_take_resp(c99_replay_req_builtin(\"open\"));\n"
+            "  uint64_t p = _p0; int64_t n = c99_s64(_p1); uint64_t ufl = _p2; uint64_t umd = _p3;\n"
+            "  const uint8_t *_bp = NULL;\n"
+            "  int64_t _sr = c99_s32((uint64_t)lem_big_to_i64(lem_rec_get(_resp, lem_intern_sym(\"sys_ret\")).v.big));\n"
+            "  if (n < 0) { C99_STUCK(\"bad_open_len\"); }\n"
+            "  if (ufl > 2ULL) { C99_STUCK(\"bad_open_flags\"); }\n"
+            "  if (umd != 0ULL) { C99_STUCK(\"bad_open_mode\"); }\n"
+            "  if (n > 0) {\n"
+            "    C99Alloc *_al;\n"
+            "    if ((uint64_t)(n - 1) > UINT64_MAX - p ||\n"
+            "        (C99_PW == 32ULL && (p > 0x100000000ULL || (uint64_t)n > 0x100000000ULL - p))) {\n"
+            "      C99_STUCK(\"oob_read\");\n"
+            "    }\n"
+            "    _al = c99_find_alloc(p, (size_t)n);\n"
+            "    if (!_al) { C99_STUCK(\"oob_read\"); }\n"
+            "    _bp = _al->ptr + (size_t)(p - _al->base);\n"
+            "  }\n"
+            "  c99_replay_emit_sys_open(_bp, (size_t)n, c99_s32(ufl), c99_s32(umd), _sr);\n"
+            "  return (uint64_t)(uint32_t)_sr;\n", fp);
+        } else if (strcmp(es, "close") == 0) {
+          fputs(
+            "  LemVal _resp = c99_replay_take_resp(c99_replay_req_builtin(\"close\"));\n"
+            "  int64_t fd = c99_s32(_p0);\n"
+            "  int64_t _sr = lem_big_to_i64(lem_rec_get(_resp, lem_intern_sym(\"sys_ret\")).v.big);\n"
+            "  int64_t _rc = (_sr < 0) ? c99_s32((uint64_t)_sr) : 0;\n"
+            "  c99_replay_emit_sys_close(fd, _rc);\n"
+            "  return (uint64_t)(uint32_t)_rc;\n", fp);
+        } else if (strcmp(es, "clock_ns") == 0) {
+          fputs(
+            "  LemVal _resp = c99_replay_take_resp(c99_replay_req_builtin(\"clock_ns\"));\n"
+            "  uint64_t _ns = lem_big_to_u64(lem_rec_get(_resp, lem_intern_sym(\"clock_ns\")).v.big);\n"
+            "  c99_replay_emit_sys_clock(_ns);\n"
+            "  return _ns;\n", fp);
+        } else if (strcmp(es, "map") == 0) {
+          fputs(
+            "  LemVal _resp = c99_replay_take_resp(c99_replay_req_builtin(\"map\"));\n"
+            "  int64_t n = c99_s64(_p0); size_t r; void *raw; uintptr_t mp; uint64_t vb;\n"
+            "  int _mf = lem_rec_get(_resp, lem_intern_sym(\"map_fail\")).v.b;\n"
+            "  if (n <= 0) { C99_STUCK(\"bad_map_len\"); }\n"
+            "  if (_mf) return 0ULL;\n"
+            "  if ((uint64_t)n > (uint64_t)SIZE_MAX - 8191u) c99_replay_capture_error(\"map_alloc_failed\");\n"
+            "  r = ((size_t)n + 4095u) & ~(size_t)4095u;\n"
+            "  if (C99_PW == 32ULL && (uint64_t)r >= 0x100000000ULL) c99_replay_capture_error(\"map_alloc_failed\");\n"
+            "  raw = calloc(1u, r + 4096u);\n"
+            "  if (!raw) c99_replay_capture_error(\"map_alloc_failed\");\n"
+            "  mp = ((uintptr_t)raw + 4095u) & ~(uintptr_t)4095u;\n"
+            "  vb = c99_next_addr((const void *)mp, r, 4096u);\n"
+            "  if (!vb) { free(raw); c99_replay_capture_error(\"map_alloc_failed\"); }\n"
+            "  if (!c99_try_reg_alloc(vb, (uint8_t *)mp, r, raw, 1, 1)) { free(raw); c99_replay_capture_error(\"map_alloc_failed\"); }\n"
+            "  return vb;\n", fp);
+        } else if (strcmp(es, "unmap") == 0) {
+          fputs(
+            "  uint64_t p = _p0; int64_t n = c99_s64(_p1);\n"
+            "  size_t r, j; int ok = 0;\n"
+            "  if (n <= 0 || (uint64_t)n > (uint64_t)SIZE_MAX - 4095u) { C99_STUCK(\"bad_unmap\"); }\n"
+            "  r = ((size_t)n + 4095u) & ~(size_t)4095u;\n"
+            "  for (j = 0; j < c99_nallocs; j++) {\n"
+            "    if (c99_allocs[j].live && c99_allocs[j].is_mapped && c99_allocs[j].base == p && c99_allocs[j].size == r) {\n"
+            "      c99_unreg_alloc(j); free(c99_allocs[j].raw); ok = 1; break;\n"
+            "    }\n"
+            "  }\n"
+            "  if (!ok) { C99_STUCK(\"bad_unmap\"); }\n"
+            "  return 0ULL;\n", fp);
+        } else if (strcmp(es, "exit") == 0) {
+          fputs(
+            "  c99_replay_emit_sys_exit(_p0 & 0xFFu);\n"
+            "  c99_replay_finish_exited(_p0 & 0xFFu);\n", fp);
+          if (nr == 1u) fputs("  return 0ULL;\n", fp);
+        } else {
+          fputs("  C99_STUCK(\"unknown_builtin_extern\");\n", fp);
+          if (nr == 1u) fputs("  return 0ULL;\n", fp);
+        }
+      } else if (is_c) {
         if (strcmp(es, "__lemmy_sys_fork") == 0 && np == 0u && nr == 1u) {
           fputs("#ifdef LEM_FS\n  return (uint64_t)lem_fs_fork();\n#else\n  return UINT64_MAX;\n#endif\n", fp);
         } else if (strcmp(es, "__lemmy_sys_wait4") == 0 && np == 2u && nr == 1u) {
@@ -6519,7 +6932,23 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
           uint64_t asz = lem_big_to_u64(lem_fn_type_size(pw_v, ia[3]).v.big);
           fprintf(fp, "        { uint64_t _a = lem_big_to_u64(("); emit_operand_c(fp, ia[4]);
           fprintf(fp, ").v.en->args[1].v.big); LemVal _ty = "); emit_type_c(fp, ia[3]);
-          fprintf(fp, "; LemVal _old; c99_atomic_load_mem(_a, _ty, %luULL, &_old);\n", (unsigned long)asz);
+          if (c99_emit_test_mode == 2) {
+            fprintf(fp, "; LemVal _old;\n");
+            if (asz == 0u) {
+              fprintf(fp, "          C99_STUCK(\"misaligned_atomic\");\n");
+            } else {
+              fprintf(fp, "          { C99Alloc *_ral;\n");
+              if (asz > 1u) {
+                fprintf(fp, "            if ((_a %% %luULL) != 0ULL) { C99_STUCK(\"misaligned_atomic\"); }\n", (unsigned long)asz);
+              }
+              fprintf(fp, "            _ral = c99_find_alloc(_a, %luu);\n", (unsigned long)asz);
+              fprintf(fp, "            if (!_ral) { C99_STUCK(\"oob_atomic\"); }\n");
+              fprintf(fp, "            if (!_ral->writable) { C99_STUCK(\"readonly_atomic\"); } }\n");
+            }
+            fprintf(fp, "          c99_atomic_load_mem(_a, _ty, %luULL, &_old);\n", (unsigned long)asz);
+          } else {
+            fprintf(fp, "; LemVal _old; c99_atomic_load_mem(_a, _ty, %luULL, &_old);\n", (unsigned long)asz);
+          }
           fprintf(fp, "          LemVal _nv = c99_unwrap(lem_fn_eval_rmw_val(lem_mk_u64(C99_PW), lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL), _ty, _old, ",
                   lem_sym_str(ia[2].v.en->var_sym));
           emit_operand_c(fp, ia[5]); fprintf(fp, "), \"rmw\");\n          c99_atomic_store_mem(_a, _ty, %luULL, _nv);\n          r_", (unsigned long)asz);
@@ -6529,14 +6958,41 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
           fprintf(fp, "        { uint64_t _a = lem_big_to_u64(("); emit_operand_c(fp, ia[5]);
           fprintf(fp, ").v.en->args[1].v.big); LemVal _ty = "); emit_type_c(fp, ia[4]);
           fprintf(fp, "; LemVal _old; C99Alloc *_cal = c99_find_alloc(_a, %luu);\n", (unsigned long)asz);
-          fprintf(fp, "          if (!_cal) { fprintf(stderr, \"STATUS: Stuck(oob_atomic)\\n\"); exit(126); }\n");
-          fprintf(fp, "          if (!_cal->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_atomic)\\n\"); exit(126); }\n");
+          fprintf(fp, "          if (!_cal) { C99_STUCK(\"oob_atomic\"); }\n");
+          fprintf(fp, "          if (!_cal->writable) { C99_STUCK(\"readonly_atomic\"); }\n");
           fprintf(fp, "          c99_atomic_load_mem(_a, _ty, %luULL, &_old);\n", (unsigned long)asz);
           fprintf(fp, "          { int _eq = lem_val_eq(lem_fn_encode_zero(lem_mk_u64(C99_PW), _ty, _old), lem_fn_encode_zero(lem_mk_u64(C99_PW), _ty, ");
           emit_operand_c(fp, ia[6]); fprintf(fp, "));\n            if (_eq) c99_atomic_store_mem(_a, _ty, %luULL, ", (unsigned long)asz);
           emit_operand_c(fp, ia[7]); fprintf(fp, ");\n            r_");
           emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, " = _old;\n            r_");
           emit_c_ident(fp, lem_sym_str(ia[1].v.sym)); fprintf(fp, " = c99_bits(1u, _eq ? 1ULL : 0ULL); } }\n");
+        } else if (strcmp(ivn, "Instr.LoadIo") == 0) {
+          if (c99_emit_test_mode == 2) {
+            fprintf(fp, "        { LemVal _ty = "); emit_type_c(fp, ia[1]);
+            fprintf(fp, "; LemVal _resp = c99_replay_take_resp(c99_replay_req_mmio(_ty));\n");
+            fprintf(fp, "          uint64_t _up = c99_scalar_value("); emit_operand_c(fp, ia[2]);
+            fprintf(fp, "); uint64_t _al = lem_big_to_u64(lem_fn_type_align(lem_mk_u64(C99_PW), _ty).v.big);\n");
+            fprintf(fp, "          size_t _sz = (size_t)lem_big_to_u64(lem_fn_type_size(lem_mk_u64(C99_PW), _ty).v.big);\n");
+            fprintf(fp, "          LemVal _v;\n");
+            fprintf(fp, "          if (_up == 0ULL || (_al > 1ULL && (_up %% _al) != 0ULL) || !c99_check_mmio(_up, _sz)) { C99_STUCK(\"bad_mmio_load\"); }\n");
+            fprintf(fp, "          _v = lem_fn_coerce_or_zero_val(lem_mk_u64(C99_PW), _ty, lem_rec_get(_resp, lem_intern_sym(\"io_val\")));\n");
+            fprintf(fp, "          c99_replay_emit_io_load(_up, _ty, _v);\n");
+            fprintf(fp, "          r_"); emit_c_ident(fp, lem_sym_str(ia[0].v.sym)); fprintf(fp, " = _v; }\n");
+          } else {
+            fprintf(fp, "        C99_STUCK(\"bad_mmio_load\");\n");
+          }
+        } else if (strcmp(ivn, "Instr.StoreIo") == 0) {
+          if (c99_emit_test_mode == 2) {
+            fprintf(fp, "        { LemVal _ty = "); emit_type_c(fp, ia[0]);
+            fprintf(fp, "; LemVal _vv = "); emit_operand_c(fp, ia[1]);
+            fprintf(fp, "; uint64_t _up = c99_scalar_value("); emit_operand_c(fp, ia[2]);
+            fprintf(fp, "); uint64_t _al = lem_big_to_u64(lem_fn_type_align(lem_mk_u64(C99_PW), _ty).v.big);\n");
+            fprintf(fp, "          size_t _sz = (size_t)lem_big_to_u64(lem_fn_type_size(lem_mk_u64(C99_PW), _ty).v.big);\n");
+            fprintf(fp, "          if (_up == 0ULL || (_al > 1ULL && (_up %% _al) != 0ULL) || !c99_check_mmio(_up, _sz)) { C99_STUCK(\"bad_mmio_store\"); }\n");
+            fprintf(fp, "          c99_replay_emit_io_store(_up, _ty, _vv); }\n");
+          } else {
+            fprintf(fp, "        C99_STUCK(\"bad_mmio_store\");\n");
+          }
         } else if (strcmp(ivn, "Instr.AtomicFence") == 0 || strcmp(ivn, "Instr.Prefetch") == 0) {
           fprintf(fp, "        /* no-op */\n");
         } else if (strcmp(ivn, "Instr.Memcpy") == 0) {
@@ -6546,25 +7002,31 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
           fprintf(fp, ").v.en->args[1].v.big);\n          if (_n > 0u) {\n"
                       "            C99Alloc *_sal, *_dal;\n"
                       "            if ((_dst + _n < _dst) || (_src + _n < _src) || !(_dst + _n <= _src || _src + _n <= _dst)) {\n"
-                      "              fprintf(stderr, \"STATUS: Stuck(memcpy_overlap_or_oob)\\n\"); exit(126);\n"
+                      "              C99_STUCK(\"memcpy_overlap_or_oob\");\n"
                       "            }\n"
                       "            _sal = c99_find_alloc(_src, _n);\n"
-                      "            if (!_sal) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+                      "            if (!_sal) { C99_STUCK(\"oob_read\"); }\n"
                       "            _dal = c99_find_alloc(_dst, _n);\n"
-                      "            if (!_dal) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
-                      "            if (!_dal->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
-                      "            memcpy(_dal->ptr + (size_t)(_dst - _dal->base), _sal->ptr + (size_t)(_src - _sal->base), _n);\n          } }\n");
+                      "            if (!_dal) { C99_STUCK(\"oob_write\"); }\n"
+                      "            if (!_dal->writable) { C99_STUCK(\"readonly_write\"); }\n");
+          if (c99_emit_test_mode == 2) {
+            fprintf(fp, "            c99_replay_atomic_plain_write(_dst, _n);\n");
+          }
+          fprintf(fp, "            memcpy(_dal->ptr + (size_t)(_dst - _dal->base), _sal->ptr + (size_t)(_src - _sal->base), _n);\n          } }\n");
         } else if (strcmp(ivn, "Instr.Memset") == 0) {
           fprintf(fp, "        { uint64_t _dst = lem_big_to_u64(("); emit_operand_c(fp, ia[0]);
           fprintf(fp, ").v.en->args[1].v.big); uint64_t _bv = lem_big_to_u64(("); emit_operand_c(fp, ia[1]);
           fprintf(fp, ").v.en->args[1].v.big); size_t _n = (size_t)lem_big_to_u64(("); emit_operand_c(fp, ia[2]);
           fprintf(fp, ").v.en->args[1].v.big);\n          if (_n > 0u) {\n"
                       "            C99Alloc *_dal;\n"
-                      "            if (_dst + _n < _dst) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
+                      "            if (_dst + _n < _dst) { C99_STUCK(\"oob_write\"); }\n"
                       "            _dal = c99_find_alloc(_dst, _n);\n"
-                      "            if (!_dal) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
-                      "            if (!_dal->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
-                      "            memset(_dal->ptr + (size_t)(_dst - _dal->base), (int)(_bv & 0xFFu), _n);\n          } }\n");
+                      "            if (!_dal) { C99_STUCK(\"oob_write\"); }\n"
+                      "            if (!_dal->writable) { C99_STUCK(\"readonly_write\"); }\n");
+          if (c99_emit_test_mode == 2) {
+            fprintf(fp, "            c99_replay_atomic_plain_write(_dst, _n);\n");
+          }
+          fprintf(fp, "            memset(_dal->ptr + (size_t)(_dst - _dal->base), (int)(_bv & 0xFFu), _n);\n          } }\n");
         } else if (strcmp(ivn, "Instr.LoadMask") == 0) {
           LemVal ety = ia[1].v.en->args[1];
           uint64_t klanes = lem_big_to_u64(ia[1].v.en->args[0].v.big);
@@ -6577,7 +7039,7 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
           fprintf(fp, "; LemVal _ety = "); emit_type_c(fp, ety);
           fprintf(fp, "; LemVal _out[%luu]; size_t _j; int _act = 0;\n", (unsigned long)klanes);
           fprintf(fp, "          for (_j = 0; _j < %luu; _j++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) _act = 1;\n", (unsigned long)klanes);
-          fprintf(fp, "          if (_act && (_up %% %luULL) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_load_mask)\\n\"); exit(126); }\n", (unsigned long)eff_a);
+          fprintf(fp, "          if (_act && (_up %% %luULL) != 0ULL) { C99_STUCK(\"misaligned_load_mask\"); }\n", (unsigned long)eff_a);
           fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
           fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_load_mem(_up + _j * %luULL, _ety, 1ULL, \"oob_read\", &_out[_j]);\n", (unsigned long)esz);
           fprintf(fp, "            else _out[_j] = _ps.v.en->args[0].v.seq->items[_j];\n          }\n          r_");
@@ -6595,7 +7057,7 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
           fprintf(fp, "; LemVal _ety = "); emit_type_c(fp, ety);
           fprintf(fp, "; size_t _j; int _act = 0;\n");
           fprintf(fp, "          for (_j = 0; _j < %luu; _j++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) _act = 1;\n", (unsigned long)klanes);
-          fprintf(fp, "          if (_act && (_up %% %luULL) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_store_mask)\\n\"); exit(126); }\n", (unsigned long)eff_a);
+          fprintf(fp, "          if (_act && (_up %% %luULL) != 0ULL) { C99_STUCK(\"misaligned_store_mask\"); }\n", (unsigned long)eff_a);
           fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
           fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_store_mem(_up + _j * %luULL, _ety, 1ULL, \"oob_write\", _vs.v.en->args[0].v.seq->items[_j]);\n          } }\n", (unsigned long)esz);
         } else if (strcmp(ivn, "Instr.Gather") == 0) {
@@ -6628,7 +7090,7 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
           fprintf(fp, "            uint64_t _a1 = lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big);\n");
           fprintf(fp, "            for (_j2 = _j + 1u; _j2 < %luu; _j2++) if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j2].v.en->args[1].v.big) & 1ULL) {\n", (unsigned long)klanes);
           fprintf(fp, "              uint64_t _a2 = lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j2].v.en->args[1].v.big);\n");
-          fprintf(fp, "              if (!(_a1 + %luULL <= _a2 || _a2 + %luULL <= _a1)) { fprintf(stderr, \"STATUS: Stuck(scatter_overlap)\\n\"); exit(126); }\n            }\n          }\n", (unsigned long)esz, (unsigned long)esz);
+          fprintf(fp, "              if (!(_a1 + %luULL <= _a2 || _a2 + %luULL <= _a1)) { C99_STUCK(\"scatter_overlap\"); }\n            }\n          }\n", (unsigned long)esz, (unsigned long)esz);
           fprintf(fp, "          for (_j = 0; _j < %luu; _j++) {\n", (unsigned long)klanes);
           fprintf(fp, "            if (lem_big_to_u64(_m.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big) & 1ULL) c99_store_mem(lem_big_to_u64(_ptrs.v.en->args[0].v.seq->items[_j].v.en->args[1].v.big), _ety, %luULL, \"misaligned_or_oob_scatter\", _vs.v.en->args[0].v.seq->items[_j]);\n          } }\n", (unsigned long)eff_a);
         } else if (strcmp(ivn, "Instr.FhwReduceSeq") == 0) {
@@ -6741,7 +7203,7 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
             fprintf(fp, " });\n");
           }
           fprintf(fp, "          if (!_fm || _fm->is_c != %d || !lem_fn_types_eq(lem_mk_u64(C99_PW), _fm->ptys, _cps).v.b || !lem_fn_types_eq(lem_mk_u64(C99_PW), _fm->rtys, _crs).v.b) {\n"
-                      "            fprintf(stderr, \"STATUS: Stuck(bad_fnptr)\\n\"); exit(126);\n          }\n", ic);
+                      "            C99_STUCK(\"bad_fnptr\");\n          }\n", ic);
           for (ai = 0; ai < args.v.seq->len; ai++) {
             fprintf(fp, "          _ca[%luu] = ", (unsigned long)ai);
             emit_operand_c(fp, args.v.seq->items[ai]);
@@ -6965,9 +7427,9 @@ static void emit_boxed_function(FILE *fp, LemVal f, const char *sto, uint64_t pw
             fprintf(fp, "          return;\n        }\n");
           }
         } else if (strcmp(tvn, "Term.Trap") == 0) {
-          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); fprintf(stderr, \"STATUS: Trapped\\n\"); exit(134);\n");
+          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); C99_TRAP();\n");
         } else {
-          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); fprintf(stderr, \"STATUS: Stuck(unreachable)\\n\"); exit(126);\n");
+          fprintf(fp, "        c99_free_allocas(_allocas, _nallocas); C99_STUCK(\"unreachable\");\n");
         }
       }
       fprintf(fp, "      }\n");
@@ -7037,7 +7499,7 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
     "}\n"
     "static inline LemVal c99_unwrap(LemVal opt, const char *why) {\n"
     "  if (strcmp(lem_sym_str(opt.v.en->var_sym), \"some\") != 0) {\n"
-    "    fprintf(stderr, \"STATUS: Stuck(%s)\\n\", why); exit(126);\n"
+    "    C99_STUCK(why);\n"
     "  }\n"
     "  return opt.v.en->args[0];\n"
     "}\n"
@@ -7046,9 +7508,9 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
     "  C99Alloc *al;\n"
     "  const uint8_t *p;\n"
     "  LemVal *bs;\n"
-    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(%s)\\n\", al_err); exit(126); }\n"
+    "  if (req_al > 1u && (addr % req_al) != 0ULL) { C99_STUCK(al_err); }\n"
     "  al = c99_find_alloc(addr, sz);\n"
-    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_read)\\n\"); exit(126); }\n"
+    "  if (!al) { C99_STUCK(\"oob_read\"); }\n"
     "  p = al->ptr + (size_t)(addr - al->base);\n"
     "  bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));\n"
     "  for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);\n"
@@ -7059,10 +7521,14 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
     "  uint8_t *p;\n"
     "  size_t i;\n"
     "  C99Alloc *al;\n"
-    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(%s)\\n\", al_err); exit(126); }\n"
+    "  if (req_al > 1u && (addr % req_al) != 0ULL) { C99_STUCK(al_err); }\n"
     "  al = c99_find_alloc(addr, bs.v.seq->len);\n"
-    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_write)\\n\"); exit(126); }\n"
-    "  if (!al->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_write)\\n\"); exit(126); }\n"
+    "  if (!al) { C99_STUCK(\"oob_write\"); }\n"
+    "  if (!al->writable) { C99_STUCK(\"readonly_write\"); }\n", fp);
+  if (c99_emit_test_mode == 2) {
+    fputs("  c99_replay_atomic_plain_write(addr, bs.v.seq->len);\n", fp);
+  }
+  fputs(
     "  p = al->ptr + (size_t)(addr - al->base);\n"
     "  for (i = 0; i < bs.v.seq->len; i++) p[i] = (uint8_t)lem_big_to_u64(bs.v.seq->items[i].v.big);\n"
     "}\n"
@@ -7070,10 +7536,19 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
     "  size_t sz = (size_t)lem_big_to_u64(lem_fn_type_size(lem_mk_u64(C99_PW), ty).v.big), i;\n"
     "  C99Alloc *al;\n"
     "  const uint8_t *p;\n"
-    "  LemVal *bs;\n"
-    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_atomic)\\n\"); exit(126); }\n"
+    "  LemVal *bs;\n", fp);
+  if (c99_emit_test_mode == 2) {
+    fputs("  if (sz == 0u || (req_al > 1u && (addr % req_al) != 0ULL)) { C99_STUCK(\"misaligned_atomic\"); }\n", fp);
+  } else {
+    fputs("  if (req_al > 1u && (addr % req_al) != 0ULL) { C99_STUCK(\"misaligned_atomic\"); }\n", fp);
+  }
+  fputs(
     "  al = c99_find_alloc(addr, sz);\n"
-    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_atomic)\\n\"); exit(126); }\n"
+    "  if (!al) { C99_STUCK(\"oob_atomic\"); }\n", fp);
+  if (c99_emit_test_mode == 2) {
+    fputs("  c99_replay_atomic_access(addr, sz);\n", fp);
+  }
+  fputs(
     "  p = al->ptr + (size_t)(addr - al->base);\n"
     "  bs = (LemVal *)lem_alloc(sz * sizeof(LemVal));\n"
     "  for (i = 0; i < sz; i++) bs[i] = lem_mk_u64((uint64_t)p[i]);\n"
@@ -7083,11 +7558,20 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
     "  LemVal bs = lem_fn_encode_zero(lem_mk_u64(C99_PW), ty, v);\n"
     "  uint8_t *p;\n"
     "  size_t i;\n"
-    "  C99Alloc *al;\n"
-    "  if (req_al > 1u && (addr % req_al) != 0ULL) { fprintf(stderr, \"STATUS: Stuck(misaligned_atomic)\\n\"); exit(126); }\n"
+    "  C99Alloc *al;\n", fp);
+  if (c99_emit_test_mode == 2) {
+    fputs("  if (bs.v.seq->len == 0u || (req_al > 1u && (addr % req_al) != 0ULL)) { C99_STUCK(\"misaligned_atomic\"); }\n", fp);
+  } else {
+    fputs("  if (req_al > 1u && (addr % req_al) != 0ULL) { C99_STUCK(\"misaligned_atomic\"); }\n", fp);
+  }
+  fputs(
     "  al = c99_find_alloc(addr, bs.v.seq->len);\n"
-    "  if (!al) { fprintf(stderr, \"STATUS: Stuck(oob_atomic)\\n\"); exit(126); }\n"
-    "  if (!al->writable) { fprintf(stderr, \"STATUS: Stuck(readonly_atomic)\\n\"); exit(126); }\n"
+    "  if (!al) { C99_STUCK(\"oob_atomic\"); }\n"
+    "  if (!al->writable) { C99_STUCK(\"readonly_atomic\"); }\n", fp);
+  if (c99_emit_test_mode == 2) {
+    fputs("  c99_replay_atomic_access(addr, bs.v.seq->len);\n", fp);
+  }
+  fputs(
     "  p = al->ptr + (size_t)(addr - al->base);\n"
     "  for (i = 0; i < bs.v.seq->len; i++) p[i] = (uint8_t)lem_big_to_u64(bs.v.seq->items[i].v.big);\n"
     "}\n", fp);
@@ -7114,6 +7598,16 @@ static void emit_c99_boxed_helpers(FILE *fp, int sharded) {
     gsto, ginit_null, gsto, ginit_zero, ginit_zero, gsto, gsto);
 }
 #endif /* !LEM_FAST_DRIVER */
+
+#ifndef LEM_FAST_DRIVER
+static void emit_feature_set_inserts(FILE *fp, const LemSetNode *n) {
+  if (!n) return;
+  emit_feature_set_inserts(fp, n->left);
+  fprintf(fp, "    feats = lem_set_insert(feats, lem_mk_sym(\"%s\"));\n",
+          lem_sym_str(n->key.v.sym));
+  emit_feature_set_inserts(fp, n->right);
+}
+#endif
 
 LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
                                    const NativeProgIndex *nidx,
@@ -7180,10 +7674,36 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
     fprintf(stderr, "lemmy0-fast: non-pure-native init requires lemmy0\n");
     exit(1);
 #else
+    if (!sharded) {
+      fputs("  (void)c99_bits; (void)c99_zero_val_of_type; (void)c99_bits128; (void)c99_agg; (void)c99_field_ty;\n"
+            "  (void)c99_unwrap; (void)c99_load_mem; (void)c99_store_mem; (void)c99_atomic_load_mem;\n"
+            "  (void)c99_atomic_store_mem; (void)c99_reg_fn; (void)c99_find_fn;\n", fp);
+      fputs("#if !defined(LEM_PTHREADS) && !defined(LEM_BOXED_CORE)\n", fp);
+      for (i = 0; i < fns.v.seq->len; i++) {
+        uint32_t fsym = lem_rec_get(fns.v.seq->items[i], lem_intern_sym("name")).v.sym;
+        const NativeDeclSlot *fslot = native_index_find(nidx, fsym);
+        if (fslot && fslot->sig_ok) {
+          fputs("  (void)dfn_", fp); emit_c_ident(fp, lem_sym_str(fsym)); fputs(";\n", fp);
+        }
+      }
+      for (i = 0; i < externs.v.seq->len; i++) {
+        uint32_t esym_id = lem_rec_get(externs.v.seq->items[i], lem_intern_sym("name")).v.sym;
+        const NativeDeclSlot *eslot = native_index_find(nidx, esym_id);
+        if (eslot && eslot->sig_ok) {
+          fputs("  (void)dfn_", fp); emit_c_ident(fp, lem_sym_str(esym_id)); fputs(";\n", fp);
+        }
+      }
+      fputs("#endif\n", fp);
+    }
     if (!has_call_ind) {
       if (fns.v.seq->len > 0u) {
-        fprintf(fp, "  { size_t _fi; for (_fi = 0u; _fi < %luu; _fi++) *c99_fdesc[_fi].slot = c99_next_addr((const void *)c99_fdesc[_fi].sym, 1u, 8u); }\n",
-                (unsigned long)fns.v.seq->len);
+        if (c99_emit_test_mode == 2) {
+          fprintf(fp, "  { size_t _fi; for (_fi = 0u; _fi < %luu; _fi++) { *c99_fdesc[_fi].slot = c99_next_addr((const void *)c99_fdesc[_fi].sym, 1u, 8u); c99_replay_reg_code(*c99_fdesc[_fi].slot); } }\n",
+                  (unsigned long)fns.v.seq->len);
+        } else {
+          fprintf(fp, "  { size_t _fi; for (_fi = 0u; _fi < %luu; _fi++) *c99_fdesc[_fi].slot = c99_next_addr((const void *)c99_fdesc[_fi].sym, 1u, 8u); }\n",
+                  (unsigned long)fns.v.seq->len);
+        }
       }
     } else {
       for (i = 0; i < fns.v.seq->len; i++) {
@@ -7197,6 +7717,9 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
         size_t pi;
         fprintf(fp, "  addr_sym_"); emit_c_ident(fp, fnm);
         fprintf(fp, " = c99_next_addr((const void *)&sym_"); emit_c_ident(fp, fnm); fprintf(fp, ", 1u, 8u);\n");
+        if (c99_emit_test_mode == 2) {
+          fprintf(fp, "  c99_replay_reg_code(addr_sym_"); emit_c_ident(fp, fnm); fprintf(fp, ");\n");
+        }
         fprintf(fp, "  c99_reg_fn(addr_sym_"); emit_c_ident(fp, fnm); fprintf(fp, ", &sym_"); emit_c_ident(fp, fnm);
         fprintf(fp, ", %d, 1, ", is_c);
         if (fps.v.seq->len == 0) fprintf(fp, "lem_mk_list(0u, NULL), ");
@@ -7218,6 +7741,9 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
       const char *enm = lem_sym_str(lem_rec_get(e, lem_intern_sym("name")).v.sym);
       fprintf(fp, "  addr_sym_"); emit_c_ident(fp, enm);
       fprintf(fp, " = c99_next_addr((const void *)&sym_"); emit_c_ident(fp, enm); fprintf(fp, ", 1u, 8u);\n");
+      if (c99_emit_test_mode == 2) {
+        fprintf(fp, "  c99_replay_reg_code(addr_sym_"); emit_c_ident(fp, enm); fprintf(fp, ");\n");
+      }
       if (has_call_ind) {
         int is_c = lem_rec_get(e, lem_intern_sym("is_c")).v.b;
         LemVal eps = lem_rec_get(e, lem_intern_sym("params"));
@@ -7241,7 +7767,8 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
     }
 
     /* Initialize c99_tcfg and c99_arch_defs */
-    fprintf(fp, "  {\n    LemVal feats = lem_set_insert(lem_set_insert(lem_set_empty(), lem_mk_sym(\"sse2\")), lem_mk_sym(\"avx2\"));\n");
+    fprintf(fp, "  {\n    LemVal feats = lem_set_empty();\n");
+    emit_feature_set_inserts(fp, lem_rec_get(tcfg, lem_intern_sym("features")).v.set);
     fprintf(fp, "    uint32_t fn[6]; LemVal fv[6];\n");
     fprintf(fp, "    fn[0] = lem_intern_sym(\"target\"); fv[0] = lem_mk_enum(lem_intern_sym(\"%s\"), 0u, NULL);\n", tgt_sym);
     fprintf(fp, "    fn[1] = lem_intern_sym(\"ptr_width\"); fv[1] = lem_mk_u64(C99_PW);\n");
@@ -7319,8 +7846,45 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
     fprintf(fp, "  (void)argc; (void)argv; (void)_ma0; (void)_ma1;\n");
   }
   fprintf(fp, "#ifdef LEM_FS\n  if (!lem_fs_init()) return 1;\n#elif defined(LEM_STDIO)\n  if (!lem_stdio_init()) return 1;\n#endif\n");
+#ifndef LEM_FAST_DRIVER
+  if (!pure_native && c99_emit_test_mode == 2) {
+    fprintf(fp, "  c99_replay_init();\n");
+  }
+#endif
   fprintf(fp, "  c99_init_program();\n");
   if (main_np == 2u) {
+#ifndef LEM_FAST_DRIVER
+    if (!pure_native && c99_emit_test_mode == 2) {
+      fprintf(fp,
+        "  { const char *_af = getenv(\"LEM_REPLAY_ARGS_FILE\");\n"
+        "    if (!_af || !_af[0] || !c99_test_load_argv_file(_af, &_ma0, &_ma1)) {\n"
+        "      c99_replay_capture_error(\"bad_args_file\");\n"
+        "    }\n"
+        "  }\n");
+    } else if (!pure_native && c99_emit_test_mode == 1) {
+      fprintf(fp,
+        "  { const char *_af = getenv(\"LEM_ARGV_FILE\");\n"
+        "    if (_af && _af[0]) {\n"
+        "      if (!c99_test_load_argv_file(_af, &_ma0, &_ma1)) return 124;\n"
+        "    } else {\n"
+        "      if (getenv(\"LEM_SKIP_ARGV0\") != NULL && argc >= 1) { argc -= 1; argv += 1; }\n"
+        "      { size_t _pb = (size_t)(C99_PW / 8ULL), _ai, _bi;\n"
+        "        uint8_t *_av_raw = (uint8_t *)calloc(1u, ((size_t)argc + 1u) * _pb + 16u);\n"
+        "        uint8_t *_av_ptr = (uint8_t *)(((uintptr_t)_av_raw + 7u) & ~(uintptr_t)7u);\n"
+        "        uint64_t _av_vb = c99_next_addr((const void *)_av_ptr, ((size_t)argc + 1u) * _pb, _pb);\n"
+        "        c99_reg_alloc(_av_vb, _av_ptr, ((size_t)argc + 1u) * _pb, NULL, 0, 0);\n"
+        "        for (_ai = 0; _ai < (size_t)argc; _ai++) {\n"
+        "          size_t _slen = strlen(argv[_ai]) + 1u;\n"
+        "          uint64_t _svb = c99_next_addr((const void *)argv[_ai], _slen, 1u);\n"
+        "          c99_reg_alloc(_svb, (uint8_t *)argv[_ai], _slen, NULL, 0, 0);\n"
+        "          for (_bi = 0; _bi < _pb; _bi++) _av_ptr[_ai * _pb + _bi] = (uint8_t)((_svb >> (_bi * 8u)) & 0xFFULL);\n"
+        "        }\n"
+        "        _ma0 = (uint64_t)argc; _ma1 = _av_vb;\n"
+        "      }\n"
+        "    }\n"
+        "  }\n");
+    } else
+#endif
     fprintf(fp,
       "  if (getenv(\"LEM_SKIP_ARGV0\") != NULL && argc >= 1) { argc -= 1; argv += 1; }\n"
       "  { size_t _pb = (size_t)(C99_PW / 8ULL), _ai, _bi;\n"
@@ -7367,8 +7931,18 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
       "  }\n"
       "  #endif\n");
     if (main_nr >= 1u) {
+#ifndef LEM_FAST_DRIVER
+      if (!pure_native && c99_emit_test_mode == 2) {
+        fprintf(fp, "  c99_replay_finish_exited(lem_big_to_u64(_mrets[0].v.en->args[1].v.big) & 0xFFu);\n  return 0;\n");
+      } else
+#endif
       fprintf(fp, "  return (int)(lem_big_to_u64(_mrets[0].v.en->args[1].v.big) & 0xFFu);\n");
     } else {
+#ifndef LEM_FAST_DRIVER
+      if (!pure_native && c99_emit_test_mode == 2) {
+        fprintf(fp, "  c99_replay_finish_exited(0u);\n  return 0;\n");
+      } else
+#endif
       fprintf(fp, "  return 0;\n");
     }
   }
@@ -7376,7 +7950,7 @@ LDRV_API void emit_c99_init_and_main(FILE *fp, LemVal tcfg, LemVal prog,
 }
 
 #ifndef LEM_FAST_DRIVER
-static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
+static int emit_core_to_c99_ex(const char *out_path, LemVal tcfg, LemVal prog, int test_mode) {
   FILE *fp = fopen(out_path, "wb");
   LemVal globals = lem_rec_get(prog, lem_intern_sym("globals"));
   LemVal fns = lem_rec_get(prog, lem_intern_sym("fns"));
@@ -7386,11 +7960,13 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   NativeProgIndex nidx;
   GlobInitPlan *gplans;
   int has_call_ind;
+  int prev_mode = c99_emit_test_mode;
   size_t i;
   if (!fp) {
     fprintf(stderr, "lemmy0: cannot open %s for writing\n", out_path);
     return 1;
   }
+  c99_emit_test_mode = test_mode;
 
   fprintf(fp, "/* Generated by lemmy0 (.core -> ISO C99) */\n");
   fprintf(fp, "#if (defined(LEM_PTHREADS) || defined(LEM_FS)) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
@@ -7410,8 +7986,11 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
     "  return lem_mk_enum(lem_intern_sym(\"Val.Bits\"), 2u, a);\n"
     "}\n"
     "typedef void (*C99FnPtr)(const LemVal *, LemVal *);\n"
-    "#include \"bootstrap/lemmy0_core_alloc.h\"\n"
-    "#include \"bootstrap/lemmy0_core_scalar.h\"\n", fp);
+    "#include \"bootstrap/lemmy0_core_alloc.h\"\n", fp);
+  if (test_mode > 0) {
+    fputs("#include \"bootstrap/lemmy0_replay.h\"\n", fp);
+  }
+  fputs("#include \"bootstrap/lemmy0_core_scalar.h\"\n", fp);
   emit_c99_boxed_helpers(fp, 0);
   fputs(
     "#ifdef LEM_PTHREADS\n"
@@ -7507,7 +8086,12 @@ static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
   free_global_init_plans(gplans, globals.v.seq->len);
   native_index_free(&nidx);
   fclose(fp);
+  c99_emit_test_mode = prev_mode;
   return 0;
+}
+
+static int emit_core_to_c99(const char *out_path, LemVal tcfg, LemVal prog) {
+  return emit_core_to_c99_ex(out_path, tcfg, prog, 0);
 }
 #endif /* !LEM_FAST_DRIVER */
 #elif LEM_FAST_PART == 10
@@ -9380,68 +9964,67 @@ seq_fallback:
 #ifndef LEM_FAST_DRIVER
 static uint64_t c99_test_arena_limit = 0;
 
+#include "bootstrap/lemmy0_replay_checks.h"
+
 LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
-  const char *cc = getenv("CC");
-  char cmd[2048];
-  char arg_str[768];
-  char arena_flags[80] = "";
-  size_t arg_pos = 0, ai, bi;
+  char bin_path[384], args_path[384], out_path[384], err_path[384];
   int use_pt = prog_uses_threads(lv_prog);
   int rc = 1;
   FILE *fp;
   LemVal out_list = lem_mk_list(0u, NULL);
   LemVal st, pair[2];
 
-  if (!cc || !cc[0]) cc = "gcc";
-  if (c99_test_arena_limit) {
-    snprintf(arena_flags, sizeof(arena_flags), " -DLEM_ARENA_LIMIT=%luULL",
-             (unsigned long)c99_test_arena_limit);
-  }
-  if (emit_core_to_c99("build/_tmp_check.c", lv_tcfg, lv_prog) != 0) {
-    LemVal r = lem_mk_str("emit_c99_failed");
-    pair[0] = out_list;
-    pair[1] = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
-    return lem_mk_tuple(2u, pair);
-  }
-  snprintf(cmd, sizeof(cmd),
-           "%s -std=c99 -pedantic -Wall -Wextra -Werror -O0%s%s -I. build/_tmp_check.c build/lemmyi_gen.o -o build/_tmp_check_bin%s",
-           cc,
-           use_pt ? " -DLEM_PTHREADS" : "",
-           arena_flags,
-           use_pt ? " -lpthread" : "");
-  if (system(cmd) != 0) {
+  if (!replay_get_compiled_bin(lv_tcfg, lv_prog, 1, use_pt, c99_test_arena_limit,
+                               bin_path, sizeof(bin_path))) {
     LemVal r = lem_mk_str("compile_c99_failed");
     pair[0] = out_list;
     pair[1] = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
     return lem_mk_tuple(2u, pair);
   }
 
-  arg_str[0] = '\0';
-  for (ai = 0; ai < lv_args.v.seq->len && arg_pos + 16u < sizeof(arg_str); ai++) {
-    LemVal bs = lv_args.v.seq->items[ai];
-    arg_str[arg_pos++] = ' ';
-    arg_str[arg_pos++] = '\'';
-    for (bi = 0; bi < bs.v.seq->len && arg_pos + 8u < sizeof(arg_str); bi++) {
-      unsigned char ch = (unsigned char)(lem_big_to_u64(bs.v.seq->items[bi].v.big) & 0xFFu);
-      if (ch == 0u || ch == '\'') continue;
-      arg_str[arg_pos++] = (char)ch;
-    }
-    arg_str[arg_pos++] = '\'';
-    arg_str[arg_pos] = '\0';
-  }
-  snprintf(cmd, sizeof(cmd),
-           "(LEM_SKIP_ARGV0=1 ./build/_tmp_check_bin%s > build/_tmp_check.out 2> build/_tmp_check.err; printf '%%d\\n' $? > build/_tmp_check.rc)",
-           arg_str);
-  if (system(cmd) < 0) {
-    rc = 1;
+  snprintf(args_path, sizeof(args_path), "%s/run_c99_args.bin", replay_cache_dir);
+  snprintf(out_path, sizeof(out_path), "%s/run_c99.out", replay_cache_dir);
+  snprintf(err_path, sizeof(err_path), "%s/run_c99.err", replay_cache_dir);
+  if (!lem_replay_write_args_file(args_path, lv_args)) {
+    LemVal r = lem_mk_str("write_args_failed");
+    pair[0] = out_list;
+    pair[1] = lem_mk_enum(lem_intern_sym("Status.Stuck"), 1u, &r);
+    return lem_mk_tuple(2u, pair);
   }
 
-  fp = fopen("build/_tmp_check.rc", "rb");
-  if (fp) {
-    if (fscanf(fp, "%d", &rc) != 1) rc = 1;
-    fclose(fp);
+#if defined(__unix__) || defined(__APPLE__)
+  {
+    pid_t pid;
+    int wst = 0;
+    fflush(stdout);
+    fflush(stderr);
+    pid = fork();
+    if (pid < 0) {
+      rc = 1;
+    } else if (pid == 0) {
+      int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      int efd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      char *child_av[2];
+      if (ofd >= 0) { (void)dup2(ofd, 1); close(ofd); }
+      if (efd >= 0) { (void)dup2(efd, 2); close(efd); }
+      (void)setenv("LEM_ARGV_FILE", args_path, 1);
+      alarm(10u);
+      child_av[0] = bin_path;
+      child_av[1] = NULL;
+      execv(bin_path, child_av);
+      _exit(127);
+    } else {
+      while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+      if (WIFEXITED(wst)) rc = WEXITSTATUS(wst);
+      else if (WIFSIGNALED(wst)) rc = 128 + WTERMSIG(wst);
+      else rc = 1;
+    }
   }
-  fp = fopen("build/_tmp_check.out", "rb");
+#else
+  rc = 1;
+#endif
+
+  fp = fopen(out_path, "rb");
   if (fp) {
     long fsz;
     fseek(fp, 0, SEEK_END);
@@ -9449,11 +10032,13 @@ LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
     fseek(fp, 0, SEEK_SET);
     if (fsz > 0) {
       unsigned char *buf = (unsigned char *)malloc((size_t)fsz);
-      size_t n = fread(buf, 1u, (size_t)fsz, fp), i;
-      LemVal *items = (LemVal *)lem_alloc(n * sizeof(LemVal));
-      for (i = 0; i < n; i++) items[i] = lem_mk_u64((uint64_t)buf[i]);
-      out_list = lem_mk_list(n, items);
-      free(buf);
+      if (buf) {
+        size_t n = fread(buf, 1u, (size_t)fsz, fp), i;
+        LemVal *items = (LemVal *)lem_alloc(n * sizeof(LemVal));
+        for (i = 0; i < n; i++) items[i] = lem_mk_u64((uint64_t)buf[i]);
+        out_list = lem_mk_list(n, items);
+        free(buf);
+      }
     }
     fclose(fp);
   }
@@ -9463,7 +10048,7 @@ LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
     char errbuf[256];
     size_t en = 0;
     errbuf[0] = '\0';
-    fp = fopen("build/_tmp_check.err", "rb");
+    fp = fopen(err_path, "rb");
     if (fp) {
       en = fread(errbuf, 1u, sizeof(errbuf) - 1u, fp);
       errbuf[en] = '\0';
@@ -9486,11 +10071,9 @@ LemVal lem_demand_fn_run_c99(LemVal lv_tcfg, LemVal lv_prog, LemVal lv_args) {
     st = lem_mk_enum(lem_intern_sym("Status.Exited"), 1u, &ec);
   }
 
-  (void)remove("build/_tmp_check.c");
-  (void)remove("build/_tmp_check_bin");
-  (void)remove("build/_tmp_check.out");
-  (void)remove("build/_tmp_check.err");
-  (void)remove("build/_tmp_check.rc");
+  (void)remove(args_path);
+  (void)remove(out_path);
+  (void)remove(err_path);
 
   pair[0] = out_list;
   pair[1] = st;
@@ -9506,7 +10089,7 @@ LemVal lem_demand_fn_run_c99_bounded(LemVal tcfg, LemVal prog, LemVal args, LemV
   return result;
 }
 
-static LemVal gen_core_program(uint64_t pw) {
+static LemVal gen_core_program_family(uint64_t pw, unsigned fam) {
   static const char *const bops[] = { "add", "sub", "mul", "xor", "or", "and", "umin", "umax" };
   const char *bop = bops[rng_range(8)];
   unsigned long a = (unsigned long)rng_range(10000);
@@ -9516,7 +10099,7 @@ static LemVal gen_core_program(uint64_t pw) {
   char src[3072];
   LemVal parsed;
 
-  switch (rng_range(15)) {
+  switch (fam % 15u) {
     case 0:
       snprintf(src, sizeof(src),
         "export \"main\" fn @main() → (i32) {\n"
@@ -9813,6 +10396,10 @@ static LemVal gen_core_program(uint64_t pw) {
   return parsed.v.en->args[0];
 }
 
+static LemVal gen_core_program(uint64_t pw) {
+  return gen_core_program_family(pw, (unsigned)rng_range(15));
+}
+
 #include "bootstrap/lemmy0_stream_checks.h"
 #include "bootstrap/lemmy0_lowering_checks.h"
 #include "bootstrap/lemmy0_lex2_checks.h"
@@ -9915,6 +10502,8 @@ int main(int argc, char **argv) {
   int i;
   int mode_check = 0;
   const char *demand_file = NULL;
+  int demand_line = 0;
+  const char *replay_saved_path = NULL;
   int mode_rc11 = 0;
   int mode_host = 0;
   int sched_rr = 0;
@@ -9941,8 +10530,46 @@ int main(int argc, char **argv) {
       mode_check = 1;
     } else if (strcmp(argv[i], "--demand-file") == 0 && i + 1 < argc) {
       demand_file = argv[++i];
+    } else if (strcmp(argv[i], "--demand-line") == 0 && i + 1 < argc) {
+      demand_line = (int)strtol(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--samples") == 0 && i + 1 < argc) {
       samples = (size_t)strtoul(argv[++i], NULL, 10);
+#ifndef LEM_FAST_DRIVER
+    } else if (strcmp(argv[i], "--replay-saved") == 0 && i + 1 < argc) {
+      replay_saved_path = argv[++i];
+    } else if (strcmp(argv[i], "--replay-attempts-override") == 0 && i + 1 < argc) {
+      replay_attempts_override_set = 1;
+      replay_attempts_override = (uint64_t)strtoull(argv[++i], NULL, 10);
+    } else if (strncmp(argv[i], "--replay-attempts-override=", 27) == 0) {
+      replay_attempts_override_set = 1;
+      replay_attempts_override = (uint64_t)strtoull(argv[i] + 27, NULL, 10);
+    } else if (strcmp(argv[i], "--replay-mutate-host-fd") == 0 && i + 1 < argc) {
+      long a = 0, b = 0;
+      if (sscanf(argv[++i], "%ld:%ld", &a, &b) != 2) return 1;
+      replay_mut_host_fd_on = 1;
+      replay_mut_host_fd_from = (int64_t)a;
+      replay_mut_host_fd_to = (int64_t)b;
+    } else if (strcmp(argv[i], "--replay-mutate-host-write-rc") == 0 && i + 1 < argc) {
+      long f = 0, a = 0, b = 0;
+      if (sscanf(argv[++i], "%ld:%ld:%ld", &f, &a, &b) != 3) return 1;
+      replay_mut_host_wrc_on = 1;
+      replay_mut_host_wrc_fd = (int64_t)f;
+      replay_mut_host_wrc_from = (int64_t)a;
+      replay_mut_host_wrc_to = (int64_t)b;
+    } else if (strcmp(argv[i], "--replay-mutate-c99-fd") == 0 && i + 1 < argc) {
+      long a = 0, b = 0;
+      if (sscanf(argv[++i], "%ld:%ld", &a, &b) != 2) return 1;
+      replay_mut_c99_fd_on = 1;
+      replay_mut_c99_fd_from = (int64_t)a;
+      replay_mut_c99_fd_to = (int64_t)b;
+    } else if (strcmp(argv[i], "--replay-mutate-c99-write-rc") == 0 && i + 1 < argc) {
+      long f = 0, a = 0, b = 0;
+      if (sscanf(argv[++i], "%ld:%ld:%ld", &f, &a, &b) != 3) return 1;
+      replay_mut_c99_wrc_on = 1;
+      replay_mut_c99_wrc_fd = (int64_t)f;
+      replay_mut_c99_wrc_from = (int64_t)a;
+      replay_mut_c99_wrc_to = (int64_t)b;
+#endif
     } else if (strcmp(argv[i], "--rc11") == 0) {
       mode_rc11 = 1;
     } else if (strcmp(argv[i], "--host") == 0) {
@@ -9990,12 +10617,21 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (replay_saved_path) {
+#if defined(LEM_FAST_DRIVER) || !defined(LEM_HAS_REPLAY_CONTRACT)
+    fprintf(stderr, "lemmy0: --replay-saved requires replay contract build\n");
+    return 1;
+#else
+    return run_replay_saved(replay_saved_path);
+#endif
+  }
+
   if (mode_check) {
 #ifdef LEM_FAST_DRIVER
     fprintf(stderr, "lemmy0: --check-demands not built in fast driver\n");
     return 1;
 #else
-    return run_check_demands(samples, demand_file);
+    return run_check_demands(samples, demand_file, demand_line);
 #endif
   }
   if (!in_core) {
@@ -10037,7 +10673,7 @@ int main(int argc, char **argv) {
         return run_host_mode(tcfg, prog, prog_argc, prog_argv);
       }
 #else
-      (void)demand_file; (void)samples; (void)sched_rr;
+      (void)demand_file; (void)demand_line; (void)samples; (void)sched_rr;
       (void)prog_argc; (void)prog_argv;
       if (mode_rc11 || mode_host) {
         fprintf(stderr, "lemmy0: --rc11/--host not built in fast driver\n");

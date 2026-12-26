@@ -21,5 +21,6 @@ for file in bootstrap_core_flow_growth bootstrap_core_instruction_storage bootst
     --demand-file "lemmyi/check/$file.demand"
 done
 step ./build/lemmy0-tables --check-demands
+step sh bootstrap/check/replay-negative.sh
 awk -f bootstrap/check/over-budget.awk build/over-budget
 exit "$status"

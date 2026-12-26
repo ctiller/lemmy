@@ -236,7 +236,7 @@ build/lemmyi_gen_s/shard_%.o: build/lemmyi_gen_s/shard_%.c build/lemmyi_gen_s/le
 build/lemmyi_gen.o: $(LEMMYI_GEN_OBJS)
 	$(LD) -r $(LEMMYI_GEN_OBJS) -o $@
 
-build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h build/lemmy0d_rt.o
+build/lemmy0: bootstrap/lemmy0_driver.c bootstrap/lemmy0_native_emit.h bootstrap/lemmy0_replay.h bootstrap/lemmy0_replay_checks.h bootstrap/lemmy0d_rt.h bootstrap/lemmy0_stream_checks.h bootstrap/lemmy0_lowering_checks.h bootstrap/lemmy0_seed_checks.h bootstrap/lemmy0_lex2_checks.h build/lemmyi_gen.o build/lemmyi_gen.h build/lemmy0d_rt.o
 	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmyi_gen.o -o build/lemmy0
 
 build/lemmy2-lexer-library.core: bootstrap/lemmy2/lexer.lemmy1 bootstrap/lemmy2/lexer-library.lemmy1 build/lemmy1
@@ -249,7 +249,7 @@ build/lemmy2-lexer-library.c: build/lemmy2-lexer-library.core build/lemmy0
 build/lemmy0_native_lexer.o: bootstrap/lemmy0_native_lexer.c build/lemmy2-lexer-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -DLEM_FAST_MEM -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
-build/lemmy0-native: build/lemmy0 build/lemmy0_native_lexer.o build/lemmy0d_rt.o
+build/lemmy0-native: build/lemmy0 build/lemmy0_native_lexer.o build/lemmy0d_rt.o bootstrap/lemmy0_replay.h bootstrap/lemmy0_replay_checks.h
 	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -DLEM_NATIVE_LEXER -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmy0_native_lexer.o build/lemmyi_gen.o -o $@
 
 build/lemmy0-native-quick: bootstrap/check/native-core-budget.c bootstrap/check/cpu-budget.h build/lemmy0-native
@@ -267,7 +267,7 @@ build/lemmy2-frontend-library.c: build/lemmy2-frontend-library.core build/lemmy0
 build/lemmy0_native_frontend.o: bootstrap/lemmy0_native_lexer.c build/lemmy2-frontend-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -DLEM_FAST_MEM -DLEM_NATIVE_FRONTEND -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
-build/lemmy0-front: build/lemmy0-native build/lemmy0_native_frontend.o build/lemmy0d_rt.o
+build/lemmy0-front: build/lemmy0-native build/lemmy0_native_frontend.o build/lemmy0d_rt.o bootstrap/lemmy0_replay.h bootstrap/lemmy0_replay_checks.h
 	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -DLEM_NATIVE_LEXER -DLEM_NATIVE_FRONTEND -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmy0_native_frontend.o build/lemmyi_gen.o -o $@
 
 build/lemmy0-front-quick: bootstrap/check/frontend-core-budget.c bootstrap/check/cpu-budget.h build/lemmy0-front
@@ -285,7 +285,7 @@ build/lemmy2-core-library.c: build/lemmy2-core-library.core build/lemmy0-front
 build/lemmy0_native_core.o: bootstrap/lemmy0_native_core.h bootstrap/lemmy0_native_lexer.c build/lemmy2-core-library.c bootstrap/lemmy0_core_alloc.h bootstrap/lemmy0_core_scalar.h bootstrap/lemmy0_core_gc.h bootstrap/lemmy0d_rt.h
 	$(CC) $(CFLAGS) -DLEM_FAST_MEM -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. -c bootstrap/lemmy0_native_lexer.c -o $@
 
-build/lemmy0-tables: build/lemmy0-front build/lemmy0_native_core.o build/lemmy0d_rt.o
+build/lemmy0-tables: build/lemmy0-front build/lemmy0_native_core.o build/lemmy0d_rt.o bootstrap/lemmy0_replay.h bootstrap/lemmy0_replay_checks.h
 	$(CC) $(BOOTSTRAP_O1) $(LD_FAST) -DLEM_EXT_RT -DLEM_NATIVE_LEXER -DLEM_NATIVE_FRONTEND -DLEM_CORE_TABLES -I. bootstrap/lemmy0_driver.c build/lemmy0d_rt.o build/lemmy0_native_core.o build/lemmyi_gen.o -o $@
 
 build/lemmy0-tables-quick: bootstrap/check/frontend-core-budget.c bootstrap/check/cpu-budget.h build/lemmy0-tables

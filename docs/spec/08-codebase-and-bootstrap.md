@@ -466,8 +466,8 @@ Stage 5   lemmyc₂      natively compiles lemmyc₃ + lemmyi₃
 `demand fn … refines …` executed via §6.2 executable-`def` fallback, and
 `lemmy0 --check-demands` executing `lemmyi/check/*.demand` — both pure
 `needs proved` property demands sampled at Stage 0 before Stage 3's `lemmyk`
-and `needs 🎲` differential Stage-0 harness demands over `@run_host` /
-`@run_c99` in `lemmyi/check/c99_refinement.demand`) into strictly conforming
+and `needs 🎲` executable replay fixtures and `@run_host` / `@run_c99`
+smoke tests in `lemmyi/check/c99_refinement.demand`) into strictly conforming
 ISO C99 (`<stdint.h>`, `<stddef.h>`, `<string.h>`, `<stdlib.h>`, `<stdio.h>` —
 **no** GNU `__int128` and **no** C11 `<stdatomic.h>` required), linked with
 `bootstrap/lemmy0_driver.c` to form **`lemmy0`**:
@@ -495,6 +495,77 @@ ISO C99 (`<stdint.h>`, `<stddef.h>`, `<string.h>`, `<stdlib.h>`, `<stdio.h>` —
   `pthread_mutex_t` (a sound sequentially consistent oracle execution under
   [01-core.md](01-core.md) §1.5), complementing `lemmy0 --rc11` and
   `lemmy0 --host`.
+
+#### Single-thread differential checking
+
+Sample `I = ReplayInput { tcfg, prog, args, responses }` under `replay_input_ok`
+(`check_program`, 32- or 64-bit pointers, no `thread.spawn` or `thread.join`,
+byte-vector arguments). For every sample the regular test harness must run both
+`@observe_host(I)` under `@CoreMem.HostC99` and `@observe_c99(I)` in the
+compiled C99 program. Each returns `(List[Event] × Status)` from that execution,
+not from the reference. Test-only adapters supply the environment, track single-thread atomic-cell
+spans (`partial_atomic_overwrite` on partial plain writes and `data_race` on
+mismatched-width overlapping atomics, retiring cells on full plain overwrites),
+and capture observations; production code pays no instrumentation cost. Neither stdout
+smoke tests nor agreement between fixed probes establishes determinism.
+Retain cases with multiple outcomes. Preserve all 15 generated program families
+at both widths. Also exercise byte-vector CLI inputs (including embedded NUL
+and apostrophe), address-dependent outcomes, failed mapping and short and
+failed writes to distinct non-stdout descriptors. Reuse of compiled code
+requires identical program, target and build inputs; every invocation still
+executes afresh on each runner. Never cache an observation.
+
+Each run starts at response zero. Reserve one `ReplayResponse` at `load.io`
+or dispatch to a C extern or built-in `read`, `write`, `open`, `close`,
+`clock_ns` or `map`, before checking the operation's preconditions. A
+`call.ind` failing address or signature validation (`bad_fnptr`) never
+dispatches. Nothing else advances the stream: `map` is silent; `store.io`
+and `exit` produce events without taking responses. Ignore environment fields
+on the witness tape. Use only the reply fields for this operation (§1.5–1.6):
+`sys_ret` fits the signed result width (read/write counts are clipped as in
+`step`), bytes are octets, clocks are nondecreasing `u64`, and MMIO and foreign
+results have the declared types and arity. Foreign writes undergo Core's
+ordered checks, including `Stuck` on invalid access. A valid `map` must return
+null iff `map_fail`; placement on success is internal. Ignore unused replies.
+
+For **each** observation independently, require a `ReplayTape` that
+`replay_witness` verifies from `init_config` through `step` on `I`: one startup
+choice and one per step through the first terminal state. Vary internal choices
+only, including addresses, padding, NaN payload, independent permitted input
+and output flushing, and any choices admitted by the target's `arch_def`
+semantics. Match **all** non-`Silent` events in order, field for field, and
+exact terminal status (including code or reason). Neither `Stuck` nor `Trapped`
+is a wildcard. This finite-run test does not discharge §7.4.
+
+Capture failures (missing or invalid responses, unsupported operations,
+unfinished execution, or compile/harness failure) abort immediately as
+inconclusive. Once both captures succeed, validate them and their consumed
+responses and run bounded witness search for both before gating. Only a
+contradiction for **all** legal tapes refutes the property (§5.4 `Bug`):
+`replay_search` currently recognizes a `SysWrite` byte count unequal to
+`max(0, ret_code)`. Across those two search results, refutation on either
+runner precedes witness-search exhaustion on the other; fail as inconclusive
+only when neither capture is refuted. Otherwise return the first verified
+witness in a deterministic, versioned candidate order for `(I, observation)`.
+Fix the bounds in advance: try the first `attempts` tapes, charging even those
+skipped for exceeding `steps` transitions. The regular differential demand
+uses 64 attempts and 50,000 steps per attempt. Candidate generation is
+subject to the same bounds. Wall time is not a search bound.
+
+Exhaustion without a match (when neither runner is refuted), an unverified
+`Matched` witness passed to `@replay_gate`, missing or invalid responses in a
+runner, unsupported operations, harness failure or unfinished execution
+**fail CI as inconclusive** outside the Boolean property (aborting out-of-band
+without returning a Boolean): no pass, redraw, refutation or evidence. Save
+each failure's statement/site, seed and draw, exact `I`, runner and versions,
+observation (or partial capture and error), search inputs, bounds and result
+separately from §5.5 evidence. Replay the saved search without a new draw or
+rerunning the program under test. The regular gate must exercise exhaustion
+with no candidates, replay its saved failure, independently change each
+runner's captured descriptor and write count, and combine a refuted capture on
+one runner with an inconclusive capture on the other (exiting as refuted). A
+descriptor miss without a witness is inconclusive; an impossible byte count is
+refuted.
 
 ### 2. Rung-1 Surface (`.lemmy1`) and `lemmy1` (`bootstrap/lemmy1.core`, frozen forever)
 
