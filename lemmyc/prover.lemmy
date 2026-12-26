@@ -1131,6 +1131,7 @@ def prv_term_ctor_head(env : PrvEnv, t : AstTerm) → Option[(String × String �
       }
       none
     }
+    AstTerm.StrLit(s, _) ⇒ some(("String", s, []))
     AstTerm.ListLit(es, sp) ⇒
       if es.length == 0 then some(("List", "nil", []))
       else some(("List", "cons", [es[0], AstTerm.ListLit(es.slice(1, es.length), sp)]))
@@ -1171,6 +1172,7 @@ def prv_is_ctor_like_arg(env : PrvEnv, t : AstTerm) → Bool {
     AstTerm.IntLit(_, _) ⇒ true
     AstTerm.Zero(_) ⇒ true
     AstTerm.BoolLit(_, _) ⇒ true
+    AstTerm.StrLit(_, _) ⇒ true
     AstTerm.ListLit(_, _) ⇒ true
     AstTerm.Tuple(_, _) ⇒ true
     AstTerm.Record(_, _, _) ⇒ true
@@ -1475,6 +1477,14 @@ def prv_simp_term_deps(
           _ ⇒ { }
         }
       }
+      match (a1, b2_t) {
+        (AstTerm.StrLit(s1, _), AstTerm.StrLit(s2, _)) ⇒ {
+          if op == "==" { return (AstTerm.BoolLit(s1 == s2, sp), b2, ds) }
+          else if op == "≠" { return (AstTerm.BoolLit(s1 ≠ s2, sp), b2, ds) }
+          else if op == "++" { return (AstTerm.StrLit(s1 ++ s2, sp), b2, ds) }
+        }
+        _ ⇒ { }
+      }
       match (prv_eval_const_int(a1, 8), prv_eval_const_int(b2_t, 8)) {
         (some(va), some(vb)) ⇒ {
           if op == "==" { return (AstTerm.BoolLit(va == vb, sp), b2, ds) }
@@ -1528,6 +1538,33 @@ def prv_simp_term_deps(
         AstTerm.Path(ps, _) ⇒ ast_str_join(ps, ".")
         AstTerm.FieldProj(AstTerm.Ident(m, _), f, _) ⇒ m ++ "." ++ f
         _                   ⇒ ""
+      }
+      if cname == "String.toBytes" ∧ sargs.length == 1 {
+        match sargs[0].expr {
+          AstTerm.StrLit(s, _) ⇒ {
+            let bs = String.toBytes(s)
+            var out_es : List[AstTerm] = []
+            for bv in bs { out_es = out_es ++ [AstTerm.IntLit(ast_nat_to_string(bv), sp)] }
+            return (AstTerm.ListLit(out_es, sp), b_cur, ds)
+          }
+          _ ⇒ { }
+        }
+      }
+      if cname == "String.fromBytes" ∧ sargs.length == 1 {
+        match sargs[0].expr {
+          AstTerm.ListLit(es, _) ⇒ {
+            var bs : List[Nat] = []
+            var all_b = true
+            for e in es {
+              match prv_eval_const_int(e, 4) {
+                some(z) ⇒ if z ≥ 0 ∧ z < 256 then { bs = bs ++ [Int.natAbs(z)] } else { all_b = false }
+                none ⇒ { all_b = false }
+              }
+            }
+            if all_b { return (AstTerm.StrLit(String.fromBytes(bs), sp), b_cur, ds) }
+          }
+          _ ⇒ { }
+        }
       }
       ; List.slice full-range & empty-range simplifications (§5.2) — both `xs.slice(lo, hi)` and `List.slice(xs, lo, hi)`
       if cname == "List.slice" ∧ sargs.length == 3 {
@@ -10254,6 +10291,61 @@ def cic_arrow(a : CicExpr, b : CicExpr) → CicExpr {
   CicExpr.ForallE("_", a, cic_abs(b, 99999999, 0, 4096), CicBinderInfo.Default)
 }
 
+def cic_abs_many_rec(e : CicExpr, fv_map : Map[Nat, Nat], k : Nat, depth : Nat, fuel : Nat) → CicExpr
+  decreases fuel
+{
+  if fuel == 0 { return e }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.FVar(id) ⇒
+      match Map.lookup(fv_map, id) {
+        some(off) ⇒ CicExpr.BVar(depth + off)
+        none ⇒ e
+      }
+    CicExpr.BVar(idx) ⇒ if idx ≥ depth then CicExpr.BVar(idx + k) else e
+    CicExpr.App(fn_e, arg) ⇒
+      CicExpr.App(cic_abs_many_rec(fn_e, fv_map, k, depth, f1), cic_abs_many_rec(arg, fv_map, k, depth, f1))
+    CicExpr.Lam(nm, ty, body, bi) ⇒
+      CicExpr.Lam(nm, cic_abs_many_rec(ty, fv_map, k, depth, f1), cic_abs_many_rec(body, fv_map, k, depth + 1, f1), bi)
+    CicExpr.ForallE(nm, ty, body, bi) ⇒
+      CicExpr.ForallE(nm, cic_abs_many_rec(ty, fv_map, k, depth, f1), cic_abs_many_rec(body, fv_map, k, depth + 1, f1), bi)
+    CicExpr.LetE(nm, ty, val, body) ⇒
+      CicExpr.LetE(nm, cic_abs_many_rec(ty, fv_map, k, depth, f1), cic_abs_many_rec(val, fv_map, k, depth, f1), cic_abs_many_rec(body, fv_map, k, depth + 1, f1))
+    CicExpr.Proj(tn, idx, s) ⇒ CicExpr.Proj(tn, idx, cic_abs_many_rec(s, fv_map, k, depth, f1))
+    _ ⇒ e
+  }
+}
+
+def cic_abs_many(e : CicExpr, fv_ids : List[Nat]) → CicExpr {
+  let k = fv_ids.length
+  if k == 0 { return e }
+  if k == 1 { return cic_abs(e, fv_ids[0], 0, 4096) }
+  var fm = Map.empty[Nat, Nat]
+  for i in 0 .. k {
+    fm = Map.insert(fm, fv_ids[i], (k - 1) - i)
+  }
+  cic_abs_many_rec(e, fm, k, 0, 4096)
+}
+
+def cic_lam_many(bs : List[(String × Nat × CicExpr)], body : CicExpr) → CicExpr {
+  let k = bs.length
+  if k == 0 { return body }
+  if k == 1 {
+    let (nm, fv, ty) = bs[0]
+    return cic_lam(nm, fv, ty, body)
+  }
+  var fvs : List[Nat] = []
+  for b in bs { fvs = fvs ++ [b.2] }
+  var res = cic_abs_many(body, fvs)
+  for j in 0 .. k {
+    let idx = (k - 1) - j
+    let (nm, _, ty) = bs[idx]
+    let ty_abs = if idx == 0 then ty else cic_abs_many(ty, fvs.slice(0, idx))
+    res = CicExpr.Lam(nm, ty_abs, res, CicBinderInfo.Default)
+  }
+  res
+}
+
 def cic_subst_fv(e : CicExpr, fv_id : Nat, repl : CicExpr, fuel : Nat) → CicExpr
   decreases fuel
 {
@@ -12549,6 +12641,29 @@ def cic_prelude_list() → List[CicConstInfo] {
   let lslice_val = cic_lam("a", 1, t0, cic_lam("xs", 2, list_a, cic_lam("lo", 3, nty, cic_lam("hi", 4, nty,
     take_a(cic_mk_nat_sub(fd, fc), drop_a(fc, fb))))))
 
+  ; List.beq : ∀ (a : Type) (eq : a → a → Bool) (xs ys : List a), Bool
+  let bty = cic_bool_ty()
+  let bt = CicExpr.Const("Bool.true", [])
+  let bf = CicExpr.Const("Bool.false", [])
+  let eq_fn_ty = cic_arrow(fa, cic_arrow(fa, bty))
+  let lbeq_ty = cic_forall("a", 1, t0, cic_arrow(eq_fn_ty, cic_arrow(list_a, cic_arrow(list_a, bty))))
+  let lbeq_val = cic_lam("a", 1, t0, cic_lam("eq", 2, eq_fn_ty, cic_lam("xs", 3, list_a,
+    cic_apps(CicExpr.Const("List.rec", [l1]), [
+      fa, cic_lam("_", 4, list_a, cic_arrow(list_a, bty)),
+      cic_lam("ys", 4, list_a, cic_apps(CicExpr.Const("List.rec", [l1]), [
+        fa, cic_lam("_", 5, list_a, bty), bt,
+        cic_lam("_", 5, fa, cic_lam("_", 6, list_a, cic_lam("_", 7, bty, bf))),
+        fd])),
+      cic_lam("h", 4, fa, cic_lam("t", 5, list_a, cic_lam("ih", 6, cic_arrow(list_a, bty),
+        cic_lam("ys", 7, list_a, cic_apps(CicExpr.Const("List.rec", [l1]), [
+          fa, cic_lam("_", 8, list_a, bty), bf,
+          cic_lam("h2", 8, fa, cic_lam("t2", 9, list_a, cic_lam("_", 10, bty,
+            cic_apps(CicExpr.Const("Bool.and", []), [
+              cic_apps(fb, [fd, fh]),
+              CicExpr.App(ff, fi)])))),
+          fg]))))),
+      fc]))))
+
   ; List.append_nil : ∀ a xs, xs ++ [] = xs
   let app_nil_ty = cic_forall("a", 1, t0, cic_forall("xs", 2, list_a, eq_l(app_a(fb, nil_a), fb)))
   let app_nil_val = cic_lam("a", 1, t0, cic_lam("xs", 2, list_a,
@@ -12757,6 +12872,7 @@ def cic_prelude_list() → List[CicConstInfo] {
     CicConstInfo.Definition("List.take", [], ltake_ty, ltake_val, CicReducibility.Regular, 2),
     CicConstInfo.Definition("List.drop", [], ldrop_ty, ldrop_val, CicReducibility.Regular, 2),
     CicConstInfo.Definition("List.slice", [], lslice_ty, lslice_val, CicReducibility.Regular, 3),
+    CicConstInfo.Definition("List.beq", [], lbeq_ty, lbeq_val, CicReducibility.Regular, 1),
     CicConstInfo.Theorem("List.append_nil", [], app_nil_ty, app_nil_val),
     CicConstInfo.Theorem("List.append_assoc", [], app_assoc_ty, app_assoc_val),
     CicConstInfo.Theorem("List.length_append", [], len_app_ty, len_app_val),
@@ -16415,6 +16531,7 @@ def cic_classify_ast_ty_tp(
   if k == "Prop" { return CicValSort.SProp }
   if k == "Unit" ∨ k == "()" { return CicValSort.SUnit }
   if k == "Bool" ∨ k == "i1" { return CicValSort.SBool }
+  if k == "String" { return CicValSort.SListNat }
   if k == "Res" { return CicValSort.SRes }
   ; Fixed-width machine integers ALWAYS elaborate as `BitVec w` (never unbounded Int/Nat!)
   if k == "i8" ∨ k == "i16" ∨ k == "i32" ∨ k == "i64" ∨ k == "i128" ∨
@@ -16461,6 +16578,7 @@ def cic_classify_ast_ty(ty : AstTerm) → CicValSort {
   let k = prv_term_key(ty, 8)
   if k == "Prop" then CicValSort.SProp
   else if k == "Bool" ∨ k == "i1" then CicValSort.SBool
+  else if k == "String" then CicValSort.SListNat
   else if k == "Res" then CicValSort.SRes
   else if prv_is_int_like_ty_name(k) then CicValSort.SInt
   else if prv_is_nat_like_ty_name(k) then CicValSort.SNat
@@ -16724,6 +16842,7 @@ def cic_infer_term_sort(st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat
   }
   match t {
     AstTerm.BoolLit(_, _) ⇒ some(CicValSort.SBool)
+    AstTerm.StrLit(_, _) ⇒ some(CicValSort.SListNat)
     AstTerm.Tuple(es, _) ⇒ {
       if es.length == 0 { return some(CicValSort.SUnit) }
       if es.length == 1 { return cic_infer_term_sort(st, env, es[0], f1) }
@@ -16912,6 +17031,7 @@ def cic_infer_term_sort(st : CicElabState, env : PrvEnv, t : AstTerm, fuel : Nat
         }
       }
       if cname == "Int.ofNat" ∧ all_args.length == 1 { return some(CicValSort.SInt) }
+      if (cname == "String.toBytes" ∨ cname == "String.fromBytes") ∧ all_args.length == 1 { return some(CicValSort.SListNat) }
       if (cname == "Int.natAbs" ∨ cname == "Int.toNat") ∧ all_args.length == 1 { return some(CicValSort.SNat) }
       match Map.lookup(env.defs, cname) {
         some(di) ⇒ {
@@ -17203,6 +17323,26 @@ def cic_mk_beq_expr(mut st : CicElabState, env : PrvEnv, sort : CicValSort, ea :
     }
     CicValSort.SBool ⇒ some(cic_apps(CicExpr.Const("Bool.beq", []), [ea, eb]))
     CicValSort.SUnit ⇒ some(bt)
+    CicValSort.SListNat ⇒ {
+      st.need_nat = true
+      st.need_list = true
+      some(cic_apps(CicExpr.Const("List.beq", []), [cic_nat_ty(), CicExpr.Const("Nat.beq", []), ea, eb]))
+    }
+    CicValSort.SList(el) ⇒ {
+      st.need_nat = true
+      st.need_list = true
+      let ety = cic_sort_to_ty(el)
+      let xid = st.next_fv
+      let yid = st.next_fv + 1
+      st.next_fv = st.next_fv + 2
+      match cic_mk_beq_expr(mut st, env, el, CicExpr.FVar(xid), CicExpr.FVar(yid), f1) {
+        some(eq_xy) ⇒ {
+          let eq_fn = cic_lam("x", xid, ety, cic_lam("y", yid, ety, eq_xy))
+          some(cic_apps(CicExpr.Const("List.beq", []), [ety, eq_fn, ea, eb]))
+        }
+        none ⇒ none
+      }
+    }
     CicValSort.SBV(w) ⇒ {
       cic_elab_mark_sort(mut st, sort)
       some(cic_apps(CicExpr.Const("BitVec.beq", []), [cic_mk_nat_const(w), ea, eb]))
@@ -18167,6 +18307,18 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       }
       (acc, ls)
     }
+    AstTerm.StrLit(s, _) ⇒ {
+      st.need_nat = true
+      st.need_list = true
+      let bs = String.toBytes(s)
+      let nty = cic_nat_ty()
+      var acc = CicExpr.App(CicExpr.Const("List.nil", []), nty)
+      for i in 0 .. bs.length {
+        let rev_i = (bs.length - 1) - i
+        acc = cic_apps(CicExpr.Const("List.cons", []), [nty, cic_mk_nat_const(bs[rev_i]), acc])
+      }
+      (acc, CicValSort.SListNat)
+    }
     AstTerm.Emp(_) ⇒ {
       st.need_nat = true
       st.need_bool = true
@@ -18945,7 +19097,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       if (cname == "Ok" ∨ cname == "Result.Ok") ∧ args.length == 1 {
         let (ok_s, err_s) = match hint {
           CicValSort.SResult(a, b) ⇒ (a, b)
-          _ ⇒ (match cic_infer_term_sort(st, env, args[0].expr, 8) { some(e) ⇒ e, none ⇒ CicValSort.SNat }, CicValSort.SOpaque("String"))
+          _ ⇒ (match cic_infer_term_sort(st, env, args[0].expr, 8) { some(e) ⇒ e, none ⇒ CicValSort.SNat }, CicValSort.SListNat)
         }
         let rs = CicValSort.SResult(ok_s, err_s)
         cic_elab_mark_sort(mut st, rs)
@@ -18955,7 +19107,7 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
       if (cname == "Err" ∨ cname == "Result.Err") ∧ args.length == 1 {
         let (ok_s, err_s) = match hint {
           CicValSort.SResult(a, b) ⇒ (a, b)
-          _ ⇒ (CicValSort.SUnit, match cic_infer_term_sort(st, env, args[0].expr, 8) { some(e) ⇒ e, none ⇒ CicValSort.SOpaque("String") })
+          _ ⇒ (CicValSort.SUnit, match cic_infer_term_sort(st, env, args[0].expr, 8) { some(e) ⇒ e, none ⇒ CicValSort.SListNat })
         }
         let rs = CicValSort.SResult(ok_s, err_s)
         cic_elab_mark_sort(mut st, rs)
@@ -18967,6 +19119,12 @@ def cic_elab_val(mut st : CicElabState, env : PrvEnv, t : AstTerm, hint : CicVal
         st.need_int = true
         let (ea, sa) = cic_elab_val(mut st, env, args[0].expr, CicValSort.SNat, f1)
         return (cic_mk_int_of_nat(cic_lift_to_nat(mut st, ea, sa)), CicValSort.SInt)
+      }
+      if (cname == "String.toBytes" ∨ cname == "String.fromBytes") ∧ args.length == 1 {
+        st.need_nat = true
+        st.need_list = true
+        let (ea, _) = cic_elab_val(mut st, env, args[0].expr, CicValSort.SListNat, f1)
+        return (ea, CicValSort.SListNat)
       }
       if (cname == "Int.toNat" ∨ cname == "Int.natAbs") ∧ args.length == 1 {
         st.need_nat = true
@@ -26314,13 +26472,67 @@ def cic_eval_int_lit(e : CicExpr) → Option[Int] {
   cic_eval_int_lit_rec(e, 32)
 }
 
+def cic_lift_bvars_bud(e : CicExpr, cutoff : Nat, delta : Nat, fuel : Nat, mut bud : Nat) → CicExpr {
+  if delta == 0 { return e }
+  if fuel == 0 {
+    bud = 0
+    return e
+  }
+  if bud == 0 { return e }
+  bud = bud - 1
+  let f1 = fuel - 1
+  match e {
+    CicExpr.BVar(idx) ⇒ if idx ≥ cutoff then CicExpr.BVar(idx + delta) else e
+    CicExpr.App(a, b) ⇒ {
+      let na = cic_lift_bvars_bud(a, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_lift_bvars_bud(b, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.App(na, nb)
+    }
+    CicExpr.Lam(nm, ty, body, bi) ⇒ {
+      let nty = cic_lift_bvars_bud(ty, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_lift_bvars_bud(body, cutoff + 1, delta, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.Lam(nm, nty, nb, bi)
+    }
+    CicExpr.ForallE(nm, ty, body, bi) ⇒ {
+      let nty = cic_lift_bvars_bud(ty, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_lift_bvars_bud(body, cutoff + 1, delta, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.ForallE(nm, nty, nb, bi)
+    }
+    CicExpr.LetE(nm, ty, val, body) ⇒ {
+      let nty = cic_lift_bvars_bud(ty, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      let nv = cic_lift_bvars_bud(val, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      let nb = cic_lift_bvars_bud(body, cutoff + 1, delta, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.LetE(nm, nty, nv, nb)
+    }
+    CicExpr.Proj(tn, idx, s) ⇒ {
+      let ns = cic_lift_bvars_bud(s, cutoff, delta, f1, mut bud)
+      if bud == 0 { return e }
+      CicExpr.Proj(tn, idx, ns)
+    }
+    _ ⇒ e
+  }
+}
+
 def cic_inst_bvar0_bud(e : CicExpr, repl : CicExpr, depth : Nat, fuel : Nat, mut bud : Nat) → CicExpr {
-  if fuel == 0 ∨ bud == 0 { return e }
+  if fuel == 0 {
+    bud = 0
+    return e
+  }
+  if bud == 0 { return e }
   bud = bud - 1
   let f1 = fuel - 1
   match e {
     CicExpr.BVar(idx) ⇒
-      if idx == depth then repl
+      if idx == depth then (if depth == 0 then repl else cic_lift_bvars_bud(repl, 0, depth, f1, mut bud))
       else if idx > depth then CicExpr.BVar(idx - 1)
       else e
     CicExpr.App(a, b) ⇒ {
@@ -26558,6 +26770,29 @@ def cic_norm_whnf_bud(env : PrvEnv, dmap : Map[String, CicExpr], unf : Set[Strin
             if xa.length == 3 {
               let r = cic_mk_nat_succ(cic_apps(CicExpr.Const("List.length", []), [args[0], xa[2]]))
               return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, args.slice(2, args.length)), f1, mut bud)
+            }
+          _ ⇒ ()
+        }
+      }
+      if nm == "List.beq" ∧ args.length ≥ 4 {
+        let xs = cic_norm_whnf_bud(env, dmap, unf, args[2], f1, mut bud)
+        let ys = cic_norm_whnf_bud(env, dmap, unf, args[3], f1, mut bud)
+        let (xh, xa) = cic_unpack_app_expr(xs, 8)
+        let (yh, ya) = cic_unpack_app_expr(ys, 8)
+        let tail = args.slice(4, args.length)
+        match (xh, yh) {
+          (CicExpr.Const("List.nil", _), CicExpr.Const("List.nil", _)) ⇒
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.true", []), tail), f1, mut bud)
+          (CicExpr.Const("List.nil", _), CicExpr.Const("List.cons", _)) ⇒
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), tail), f1, mut bud)
+          (CicExpr.Const("List.cons", _), CicExpr.Const("List.nil", _)) ⇒
+            return cic_norm_whnf_bud(env, dmap, unf, cic_apps(CicExpr.Const("Bool.false", []), tail), f1, mut bud)
+          (CicExpr.Const("List.cons", _), CicExpr.Const("List.cons", _)) ⇒
+            if xa.length == 3 ∧ ya.length == 3 {
+              let heq = cic_apps(args[1], [xa[1], ya[1]])
+              let teq = cic_apps(CicExpr.Const("List.beq", []), [args[0], args[1], xa[2], ya[2]])
+              let r = cic_apps(CicExpr.Const("Bool.and", []), [heq, teq])
+              return cic_norm_whnf_bud(env, dmap, unf, cic_apps(r, tail), f1, mut bud)
             }
           _ ⇒ ()
         }
@@ -26874,14 +27109,18 @@ def cic_expr_is_defeq_norm(env : PrvEnv, dmap : Map[String, CicExpr], a : CicExp
 }
 
 ; Build zero-axiom proof of `False` from `h : Eq ty a b` when `a` and `b` are distinct constructors!
-def cic_prove_eq_ctor_false(
-  env : PrvEnv,
-  lvl : CicLevel,
-  ty  : CicExpr,
-  a   : CicExpr,
-  b   : CicExpr,
-  h   : CicExpr
-) → Option[CicExpr] {
+def cic_prove_eq_ctor_false_rec(
+  env  : PrvEnv,
+  lvl  : CicLevel,
+  ty   : CicExpr,
+  a    : CicExpr,
+  b    : CicExpr,
+  h    : CicExpr,
+  fuel : Nat
+) → Option[CicExpr]
+  decreases fuel
+{
+  if fuel == 0 { return none }
   let l0 = cic_l0()
   let l1 = cic_l1()
   let prop = cic_prop()
@@ -26977,6 +27216,27 @@ def cic_prove_eq_ctor_false(
             ety, cic_lam("_", 82, ty, prop), ff, cic_lam("_", 83, ety, cic_lam("_", 84, ty, cic_lam("_", 85, prop, tt))), CicExpr.FVar(81)]))
           return some(cic_mk_subst(lvl, ty, disc, a, b, h, ti))
         }
+        (CicExpr.Const("List.cons", _), CicExpr.Const("List.cons", _)) ⇒ {
+          let (_, aa) = cic_unpack_app_expr(a, 4)
+          let (_, ba) = cic_unpack_app_expr(b, 4)
+          if aa.length == 3 ∧ ba.length == 3 ∧ a ≠ b {
+            let hd_fn = cic_lam("z", 81, ty, cic_apps(CicExpr.Const("List.rec", [l1]), [
+              ety, cic_lam("_", 82, ty, ety), aa[1],
+              cic_lam("h0", 83, ety, cic_lam("_", 84, ty, cic_lam("_", 85, ety, CicExpr.FVar(83)))),
+              CicExpr.FVar(81)]))
+            let h_hd = cic_mk_congr(l1, l1, ty, ety, hd_fn, a, b, h)
+            match cic_prove_eq_ctor_false_rec(env, l1, ety, aa[1], ba[1], h_hd, fuel - 1) {
+              some(p) ⇒ return some(p)
+              none ⇒ ()
+            }
+            let tl_fn = cic_lam("z", 81, ty, cic_apps(CicExpr.Const("List.rec", [l1]), [
+              ety, cic_lam("_", 82, ty, ty), CicExpr.App(CicExpr.Const("List.nil", []), ety),
+              cic_lam("_", 83, ety, cic_lam("t0", 84, ty, cic_lam("_", 85, ty, CicExpr.FVar(84)))),
+              CicExpr.FVar(81)]))
+            let h_tl = cic_mk_congr(l1, l1, ty, ty, tl_fn, a, b, h)
+            return cic_prove_eq_ctor_false_rec(env, l1, ty, aa[2], ba[2], h_tl, fuel - 1)
+          }
+        }
         _ ⇒ ()
       }
     }
@@ -27022,6 +27282,17 @@ def cic_prove_eq_ctor_false(
     _ ⇒ ()
   }
   none
+}
+
+def cic_prove_eq_ctor_false(
+  env : PrvEnv,
+  lvl : CicLevel,
+  ty  : CicExpr,
+  a   : CicExpr,
+  b   : CicExpr,
+  h   : CicExpr
+) → Option[CicExpr] {
+  cic_prove_eq_ctor_false_rec(env, lvl, ty, a, b, h, 128)
 }
 
 ; First-order matching of pattern `pat` (containing `FVar`s in `vars`) against `tgt`
@@ -27285,42 +27556,63 @@ def cic_synth_proof(
     return some(CicExpr.Const("True.intro", []))
   }
   match goal {
-    CicExpr.ForallE(nm, dom, body, _) ⇒ {
-      let fid = next_fv
-      let fv = CicExpr.FVar(fid)
-      let opened = cic_inst_bvar0(body, fv, 0, 256)
-      let is_nat_d = dom == cic_nat_ty()
-      let is_bool_d = dom == cic_bool_ty()
-      var nhyps = if cic_is_value_dom(dom) then hyps
-                  else cic_add_hyp_expand(hyps, dom, fv, 4)
-      ; Automatically inject `BitVec.toNat_lt` and `BitVec.toInt_bounds` when introducing a `BitVec w` binder!
-      match dom {
-        CicExpr.App(CicExpr.Const("BitVec", _), w_e) ⇒ {
-          let u_lt_ty = cic_mk_nat_lt(cic_apps(CicExpr.Const("BitVec.toNat", []), [w_e, fv]), CicExpr.App(CicExpr.Const("Nat.pow2", []), w_e))
-          let u_lt_pf = cic_apps(CicExpr.Const("BitVec.toNat_lt", []), [w_e, fv])
-          nhyps = nhyps ++ [CicHypEntry { cic_ty := u_lt_ty, pf := u_lt_pf }]
-          match cic_eval_ground_nat(w_e, 8) {
-            some(wv) ⇒ {
-              if wv > 0 ∧ wv ≤ 128 {
-                let wpred = cic_mk_nat_const(wv - 1)
-                let p2w = CicExpr.App(CicExpr.Const("Nat.pow2", []), wpred)
-                let si_e = cic_apps(CicExpr.Const("BitVec.toInt", []), [w_e, fv])
-                let sb_ty = cic_mk_and(
-                  cic_mk_int_le(CicExpr.App(CicExpr.Const("Int.neg", []), cic_mk_int_of_nat(p2w)), si_e),
-                  cic_mk_int_lt(si_e, cic_mk_int_of_nat(p2w)))
-                let sb_pf = cic_apps(CicExpr.Const("BitVec.toInt_bounds", []), [wpred, fv])
-                nhyps = cic_add_hyp_expand(nhyps, sb_ty, sb_pf, 2)
+    CicExpr.ForallE(_, _, _, _) ⇒ {
+      var cur_g = goal
+      var nhyps = hyps
+      var nnats = nat_fvs
+      var nbools = bool_fvs
+      var cur_fv = next_fv
+      var lam_stack : List[(String × Nat × CicExpr)] = []
+      var rem_d = depth
+      var more_fa = true
+      for _ in 0 .. 256 {
+        if more_fa ∧ rem_d > 0 {
+          match cur_g {
+            CicExpr.ForallE(nm, dom, body, _) ⇒ {
+              rem_d = rem_d - 1
+              let fid = cur_fv
+              cur_fv = cur_fv + 1
+              let fv = CicExpr.FVar(fid)
+              cur_g = cic_inst_bvar0(body, fv, 0, 256)
+              lam_stack = lam_stack ++ [(nm, fid, dom)]
+              let is_nat_d = dom == cic_nat_ty()
+              let is_bool_d = dom == cic_bool_ty()
+              if ¬cic_is_value_dom(dom) {
+                nhyps = cic_add_hyp_expand(nhyps, dom, fv, 4)
               }
+              ; Automatically inject `BitVec.toNat_lt` and `BitVec.toInt_bounds` when introducing a `BitVec w` binder!
+              match dom {
+                CicExpr.App(CicExpr.Const("BitVec", _), w_e) ⇒ {
+                  let u_lt_ty = cic_mk_nat_lt(cic_apps(CicExpr.Const("BitVec.toNat", []), [w_e, fv]), CicExpr.App(CicExpr.Const("Nat.pow2", []), w_e))
+                  let u_lt_pf = cic_apps(CicExpr.Const("BitVec.toNat_lt", []), [w_e, fv])
+                  nhyps = nhyps ++ [CicHypEntry { cic_ty := u_lt_ty, pf := u_lt_pf }]
+                  match cic_eval_ground_nat(w_e, 8) {
+                    some(wv) ⇒ {
+                      if wv > 0 ∧ wv ≤ 128 {
+                        let wpred = cic_mk_nat_const(wv - 1)
+                        let p2w = CicExpr.App(CicExpr.Const("Nat.pow2", []), wpred)
+                        let si_e = cic_apps(CicExpr.Const("BitVec.toInt", []), [w_e, fv])
+                        let sb_ty = cic_mk_and(
+                          cic_mk_int_le(CicExpr.App(CicExpr.Const("Int.neg", []), cic_mk_int_of_nat(p2w)), si_e),
+                          cic_mk_int_lt(si_e, cic_mk_int_of_nat(p2w)))
+                        let sb_pf = cic_apps(CicExpr.Const("BitVec.toInt_bounds", []), [wpred, fv])
+                        nhyps = cic_add_hyp_expand(nhyps, sb_ty, sb_pf, 2)
+                      }
+                    }
+                    none ⇒ ()
+                  }
+                }
+                _ ⇒ ()
+              }
+              if is_nat_d { nnats = nnats ++ [fid] }
+              if is_bool_d { nbools = nbools ++ [fid] }
             }
-            none ⇒ ()
+            _ ⇒ { more_fa = false }
           }
         }
-        _ ⇒ ()
       }
-      let nnats = if is_nat_d then nat_fvs ++ [fid] else nat_fvs
-      let nbools = if is_bool_d then bool_fvs ++ [fid] else bool_fvs
-      match cic_synth_proof(nhyps, nnats, nbools, witnesses, opened, next_fv + 1, d1) {
-        some(pb) ⇒ return some(cic_lam(nm, fid, dom, pb))
+      match cic_synth_proof(nhyps, nnats, nbools, witnesses, cur_g, cur_fv, d1) {
+        some(pb) ⇒ return some(cic_lam_many(lam_stack, pb))
         none     ⇒ return none
       }
     }
@@ -28494,6 +28786,25 @@ def cic_synth_proof(
   none
 }
 
+def cic_lift_bvars(e : CicExpr, cutoff : Nat, delta : Nat, fuel : Nat) → CicExpr
+  decreases fuel
+{
+  if delta == 0 ∨ fuel == 0 { return e }
+  let f1 = fuel - 1
+  match e {
+    CicExpr.BVar(idx) ⇒ if idx ≥ cutoff then CicExpr.BVar(idx + delta) else e
+    CicExpr.App(a, b) ⇒ CicExpr.App(cic_lift_bvars(a, cutoff, delta, f1), cic_lift_bvars(b, cutoff, delta, f1))
+    CicExpr.Lam(nm, ty, body, bi) ⇒
+      CicExpr.Lam(nm, cic_lift_bvars(ty, cutoff, delta, f1), cic_lift_bvars(body, cutoff + 1, delta, f1), bi)
+    CicExpr.ForallE(nm, ty, body, bi) ⇒
+      CicExpr.ForallE(nm, cic_lift_bvars(ty, cutoff, delta, f1), cic_lift_bvars(body, cutoff + 1, delta, f1), bi)
+    CicExpr.LetE(nm, ty, val, body) ⇒
+      CicExpr.LetE(nm, cic_lift_bvars(ty, cutoff, delta, f1), cic_lift_bvars(val, cutoff, delta, f1), cic_lift_bvars(body, cutoff + 1, delta, f1))
+    CicExpr.Proj(tn, idx, s) ⇒ CicExpr.Proj(tn, idx, cic_lift_bvars(s, cutoff, delta, f1))
+    _ ⇒ e
+  }
+}
+
 def cic_inst_bvar0(e : CicExpr, repl : CicExpr, depth : Nat, fuel : Nat) → CicExpr
   decreases fuel
 {
@@ -28501,7 +28812,7 @@ def cic_inst_bvar0(e : CicExpr, repl : CicExpr, depth : Nat, fuel : Nat) → Cic
   let f1 = fuel - 1
   match e {
     CicExpr.BVar(idx) ⇒
-      if idx == depth then repl
+      if idx == depth then (if depth == 0 then repl else cic_lift_bvars(repl, 0, depth, f1))
       else if idx > depth then CicExpr.BVar(idx - 1)
       else e
     CicExpr.App(a, b) ⇒ CicExpr.App(cic_inst_bvar0(a, repl, depth, f1), cic_inst_bvar0(b, repl, depth, f1))
@@ -28695,7 +29006,22 @@ def cic_synth_proof_env_core(
     some(p) ⇒ return some(p)
     none ⇒ ()
   }
-  ; 3. Ex falso via disjoint constructors in raw local non-theorem hypotheses
+  ; 3. Ex falso via disjoint constructors in raw local non-theorem hypotheses or implication goals
+  match goal {
+    CicExpr.ForallE(_, CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs), body, _) ⇒
+      if ¬cic_has_bvar0(body, 0, 256) {
+        let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
+        let hid = next_fv + 170
+        let hty = cic_mk_eq(lvl, ty, lhs, rhs)
+        let body_u = cic_unshift_bvar0(body, 0, 256)
+        match cic_prove_eq_ctor_false(env, lvl, ty, lhs, rhs, CicExpr.FVar(hid)) {
+          some(f_pf) ⇒ return some(cic_lam("_hne", hid, hty,
+            if body_u == cic_false_c() then f_pf else cic_apps(CicExpr.Const("False.rec", [cic_l0()]), [body_u, f_pf])))
+          none ⇒ ()
+        }
+      }
+    _ ⇒ ()
+  }
   for h in hyps {
     if ¬cic_hyp_is_cached_thm(h) {
       let skip_fa = match h.cic_ty { CicExpr.ForallE(_, _, _, _) ⇒ true, _ ⇒ false }
@@ -28760,6 +29086,18 @@ def cic_synth_proof_env_core(
         none ⇒ ()
       }
     }
+    CicExpr.ForallE(_, CicExpr.App(CicExpr.App(CicExpr.App(CicExpr.Const("Eq", lvls), ty), lhs), rhs), body, _) ⇒
+      if ¬cic_has_bvar0(body, 0, 256) {
+        let lvl = if lvls.length > 0 then lvls[0] else cic_l1()
+        let hid = next_fv + 170
+        let hty = cic_mk_eq(lvl, ty, lhs, rhs)
+        let body_u = cic_unshift_bvar0(body, 0, 256)
+        match cic_prove_eq_ctor_false(env, lvl, ty, lhs, rhs, CicExpr.FVar(hid)) {
+          some(f_pf) ⇒ return some(cic_lam("_hne", hid, hty,
+            if body_u == cic_false_c() then f_pf else cic_apps(CicExpr.Const("False.rec", [cic_l0()]), [body_u, f_pf])))
+          none ⇒ ()
+        }
+      }
     _ ⇒ ()
   }
   for h in nhyps {
@@ -29314,9 +29652,26 @@ def cic_compile_tactics(
   let st0 = steps[0]
   let rest = steps.slice(1, steps.length)
 
-  ; 1. `intro` / `intros`
+  ; 1. `intro` / `intros` (batch consecutive intro steps so `cic_lam_many` closes in one pass)
   match cic_tac_extract_intros(st0) {
-    some(eff_names) ⇒ {
+    some(eff_names0) ⇒ {
+      var all_names = eff_names0
+      var s_idx : Nat = 1
+      var rem_d = d1
+      var more_in = true
+      for _ in 1 .. steps.length {
+        if more_in ∧ rem_d > 0 {
+          match cic_tac_extract_intros(steps[s_idx]) {
+            some(ns) ⇒ {
+              all_names = all_names ++ ns
+              s_idx = s_idx + 1
+              rem_d = rem_d - 1
+            }
+            none ⇒ { more_in = false }
+          }
+        }
+      }
+      let rest_in = if s_idx == 1 then rest else steps.slice(s_idx, steps.length)
       var cur_goal = goal
       var cur_el = el_st
       var cur_nh = named_hyps
@@ -29325,7 +29680,7 @@ def cic_compile_tactics(
       var cur_bools = bool_fvs
       var cur_fv = next_fv
       var lam_stack : List[(String × Nat × CicExpr)] = []
-      for nm in eff_names {
+      for nm in all_names {
         let gw = match cur_goal {
           CicExpr.ForallE(_, _, _, _) ⇒ cur_goal
           CicExpr.App(CicExpr.Const("Not", _), _) ⇒ cur_goal
@@ -29366,17 +29721,9 @@ def cic_compile_tactics(
           _ ⇒ return none
         }
       }
-      match cic_compile_tactics(env, cur_el, cur_nh, cur_hyps, cur_nats, cur_bools, witnesses, thm_cache, cur_goal, rest, cur_fv, d1) {
+      match cic_compile_tactics(env, cur_el, cur_nh, cur_hyps, cur_nats, cur_bools, witnesses, thm_cache, cur_goal, rest_in, cur_fv, d1) {
         none ⇒ return none
-        some(p_body) ⇒ {
-          var res = p_body
-          for i in 0 .. lam_stack.length {
-            let ri = (lam_stack.length - 1) - i
-            let (lnm, lfv, ldom) = lam_stack[ri]
-            res = cic_lam(lnm, lfv, ldom, res)
-          }
-          return some(res)
-        }
+        some(p_body) ⇒ return some(cic_lam_many(lam_stack, p_body))
       }
     }
     none ⇒ ()
@@ -29631,23 +29978,58 @@ def cic_compile_tactics(
   }
 
   match st0 {
-    AstTactic.Have(hnm, hty_ast, hpf, _) ⇒ {
-      var hst = el_st
-      let hty_c = cic_elab_prop(mut hst, env, hty_ast, 20)
-      if hst.binders.length == el_st.binders.length {
-        match cic_compile_proof(env, el_st, named_hyps, hyps, nat_fvs, bool_fvs, witnesses, thm_cache, hty_c, hpf, next_fv, d1) {
-          some(p_have) ⇒ {
-            let fid = next_fv + 500
-            let fv = CicExpr.FVar(fid)
-            let nh1 = Map.insert(named_hyps, hnm, CicHypEntry { cic_ty := hty_c, pf := fv })
-            let hyps1 = cic_add_hyp_expand(hyps, hty_c, fv, 4)
-            match cic_compile_tactics(env, el_st, nh1, hyps1, nat_fvs, bool_fvs, witnesses, thm_cache, goal, rest, next_fv + 501, d1) {
-              some(p_rest) ⇒ return some(CicExpr.App(cic_lam(hnm, fid, hty_c, p_rest), p_have))
-              none ⇒ ()
+    AstTactic.Have(_, _, _, _) ⇒ {
+      var cur_nh = named_hyps
+      var cur_hyps = hyps
+      var cur_fv = next_fv
+      var rem_d = depth
+      var s_idx : Nat = 0
+      var have_stack : List[(String × Nat × CicExpr × CicExpr)] = []
+      var more_h = true
+      for _ in 0 .. steps.length {
+        if more_h ∧ rem_d > 0 {
+          match steps[s_idx] {
+            AstTactic.Have(hnm, hty_ast, hpf, _) ⇒ {
+              var hst = el_st
+              let hty_c = cic_elab_prop(mut hst, env, hty_ast, 20)
+              if hst.binders.length ≠ el_st.binders.length { return none }
+              match cic_compile_proof(env, el_st, cur_nh, cur_hyps, nat_fvs, bool_fvs, witnesses, thm_cache, hty_c, hpf, cur_fv, rem_d - 1) {
+                some(p_have) ⇒ {
+                  let fid = cur_fv + 500
+                  let fv = CicExpr.FVar(fid)
+                  cur_nh = Map.insert(cur_nh, hnm, CicHypEntry { cic_ty := hty_c, pf := fv })
+                  cur_hyps = cic_add_hyp_expand(cur_hyps, hty_c, fv, 4)
+                  have_stack = have_stack ++ [(hnm, fid, hty_c, p_have)]
+                  cur_fv = cur_fv + 501
+                  rem_d = rem_d - 1
+                  s_idx = s_idx + 1
+                }
+                none ⇒ return none
+              }
             }
+            _ ⇒ { more_h = false }
           }
-          none ⇒ ()
         }
+      }
+      let rest_h = steps.slice(s_idx, steps.length)
+      match cic_compile_tactics(env, el_st, cur_nh, cur_hyps, nat_fvs, bool_fvs, witnesses, thm_cache, goal, rest_h, cur_fv, d1) {
+        some(p_rest) ⇒ {
+          let m = have_stack.length
+          var hfvs : List[Nat] = []
+          for h in have_stack { hfvs = hfvs ++ [h.2] }
+          var res = cic_abs_many(p_rest, hfvs)
+          for j in 0 .. m {
+            let idx = (m - 1) - j
+            let (hnm, _, hty_c, p_have) = have_stack[idx]
+            let (ht_abs, hp_abs) = if idx == 0 then (hty_c, p_have) else {
+              let pref = hfvs.slice(0, idx)
+              (cic_abs_many(hty_c, pref), cic_abs_many(p_have, pref))
+            }
+            res = CicExpr.App(CicExpr.Lam(hnm, ht_abs, res, CicBinderInfo.Default), hp_abs)
+          }
+          return some(res)
+        }
+        none ⇒ ()
       }
       none
     }
@@ -30814,7 +31196,210 @@ def prv_intern_one_cic_decl(mut b : EvDagBuilder, d : CicConstInfo) → EvDagDec
   }
 }
 
+def prv_m_str(s : String, mut strings : List[String], mut smap : Map[String, Nat]) → Nat {
+  match Map.lookup(smap, s) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = strings.length
+      strings = strings ++ [s]
+      smap = Map.insert(smap, s, id)
+      id
+    }
+  }
+}
+
+def prv_m_lvl(
+  l : CicLevel,
+  mut strings : List[String], mut smap : Map[String, Nat],
+  mut levels : List[EvDagLevel], mut lmap : Map[EvDagLevel, Nat]
+) → Nat {
+  let dl = match l {
+    CicLevel.Zero ⇒ EvDagLevel.DagZero
+    CicLevel.Succ(a) ⇒ EvDagLevel.DagSucc(prv_m_lvl(a, mut strings, mut smap, mut levels, mut lmap))
+    CicLevel.Max(x, y) ⇒ EvDagLevel.DagMax(prv_m_lvl(x, mut strings, mut smap, mut levels, mut lmap), prv_m_lvl(y, mut strings, mut smap, mut levels, mut lmap))
+    CicLevel.IMax(x, y) ⇒ EvDagLevel.DagIMax(prv_m_lvl(x, mut strings, mut smap, mut levels, mut lmap), prv_m_lvl(y, mut strings, mut smap, mut levels, mut lmap))
+    CicLevel.Param(nm) ⇒ EvDagLevel.DagParam(prv_m_str(nm, mut strings, mut smap))
+  }
+  match Map.lookup(lmap, dl) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = levels.length
+      levels = levels ++ [dl]
+      lmap = Map.insert(lmap, dl, id)
+      id
+    }
+  }
+}
+
+def prv_m_expr(
+  e : CicExpr,
+  mut strings : List[String], mut smap : Map[String, Nat],
+  mut levels : List[EvDagLevel], mut lmap : Map[EvDagLevel, Nat],
+  mut exprs : List[EvDagExpr],
+  mut app_map : Map[Nat, Nat], mut const0_map : Map[Nat, Nat], mut bvar_map : Map[Nat, Nat],
+  mut emap : Map[EvDagExpr, Nat],
+  mut seen_deps : Set[String], mut deps : List[String]
+) → Nat {
+  match e {
+    CicExpr.App(f, a) ⇒ {
+      let fid = prv_m_expr(f, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let aid = prv_m_expr(a, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      if fid < 1048576 ∧ aid < 1048576 {
+        let ak = fid * 1048576 + aid
+        match Map.lookup(app_map, ak) {
+          some(id) ⇒ return id
+          none ⇒ {
+            let id = exprs.length
+            exprs = exprs ++ [EvDagExpr.DagApp(fid, aid)]
+            app_map = Map.insert(app_map, ak, id)
+            return id
+          }
+        }
+      }
+      let de = EvDagExpr.DagApp(fid, aid)
+      match Map.lookup(emap, de) {
+        some(id) ⇒ return id
+        none ⇒ {
+          let id = exprs.length
+          exprs = exprs ++ [de]
+          emap = Map.insert(emap, de, id)
+          return id
+        }
+      }
+    }
+    CicExpr.BVar(idx) ⇒ {
+      match Map.lookup(bvar_map, idx) {
+        some(id) ⇒ return id
+        none ⇒ {
+          let id = exprs.length
+          exprs = exprs ++ [EvDagExpr.DagBVar(idx)]
+          bvar_map = Map.insert(bvar_map, idx, id)
+          return id
+        }
+      }
+    }
+    CicExpr.Const(name, ls) ⇒ {
+      if ¬(name ∈ seen_deps) {
+        seen_deps = Set.insert(seen_deps, name)
+        deps = deps ++ [name]
+      }
+      let nid = prv_m_str(name, mut strings, mut smap)
+      if ls.length == 0 {
+        match Map.lookup(const0_map, nid) {
+          some(id) ⇒ return id
+          none ⇒ {
+            let id = exprs.length
+            exprs = exprs ++ [EvDagExpr.DagConst(nid, [])]
+            const0_map = Map.insert(const0_map, nid, id)
+            return id
+          }
+        }
+      }
+      var lids : List[Nat] = []
+      for l in ls { lids = lids ++ [prv_m_lvl(l, mut strings, mut smap, mut levels, mut lmap)] }
+      let de = EvDagExpr.DagConst(nid, lids)
+      match Map.lookup(emap, de) {
+        some(id) ⇒ return id
+        none ⇒ {
+          let id = exprs.length
+          exprs = exprs ++ [de]
+          emap = Map.insert(emap, de, id)
+          return id
+        }
+      }
+    }
+    _ ⇒ ()
+  }
+  let de = match e {
+    CicExpr.FVar(id) ⇒ EvDagExpr.DagFVar(id)
+    CicExpr.Sort(l) ⇒ EvDagExpr.DagSort(prv_m_lvl(l, mut strings, mut smap, mut levels, mut lmap))
+    CicExpr.Lam(name, ty, body, bi) ⇒ {
+      let nid = prv_m_str(name, mut strings, mut smap)
+      let tid = prv_m_expr(ty, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let bid = prv_m_expr(body, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      EvDagExpr.DagLam(nid, ev_bi_to_u8(bi), tid, bid)
+    }
+    CicExpr.ForallE(name, ty, body, bi) ⇒ {
+      let nid = prv_m_str(name, mut strings, mut smap)
+      let tid = prv_m_expr(ty, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let bid = prv_m_expr(body, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      EvDagExpr.DagForallE(nid, ev_bi_to_u8(bi), tid, bid)
+    }
+    CicExpr.LetE(name, ty, val, body) ⇒ {
+      let nid = prv_m_str(name, mut strings, mut smap)
+      let tid = prv_m_expr(ty, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let vid = prv_m_expr(val, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let bid = prv_m_expr(body, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      EvDagExpr.DagLetE(nid, tid, vid, bid)
+    }
+    CicExpr.Lit(CicLiteral.NatVal(n)) ⇒ EvDagExpr.DagLitNat(ev_nat_to_le_bytes(n))
+    CicExpr.Lit(CicLiteral.StrVal(s)) ⇒ EvDagExpr.DagLitStr(prv_m_str(s, mut strings, mut smap))
+    CicExpr.Proj(tn, idx, s) ⇒ {
+      let tnid = prv_m_str(tn, mut strings, mut smap)
+      let sid = prv_m_expr(s, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      EvDagExpr.DagProj(tnid, idx, sid)
+    }
+    _ ⇒ EvDagExpr.DagBVar(0)
+  }
+  match Map.lookup(emap, de) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = exprs.length
+      exprs = exprs ++ [de]
+      emap = Map.insert(emap, de, id)
+      id
+    }
+  }
+}
+
 def prv_build_mini_dag(d : CicConstInfo) → PrvCachedMiniDag {
+  match d {
+    CicConstInfo.Theorem(n, lp, ty, val) ⇒ {
+      var strings : List[String] = []
+      var smap = Map.empty[String, Nat]
+      var levels : List[EvDagLevel] = []
+      var lmap = Map.empty[EvDagLevel, Nat]
+      var exprs : List[EvDagExpr] = []
+      var app_map = Map.empty[Nat, Nat]
+      var const0_map = Map.empty[Nat, Nat]
+      var bvar_map = Map.empty[Nat, Nat]
+      var emap = Map.empty[EvDagExpr, Nat]
+      var seen_deps = Set.empty[String]
+      var deps : List[String] = []
+      let nid = prv_m_str(n, mut strings, mut smap)
+      var lpids : List[Nat] = []
+      for s in lp { lpids = lpids ++ [prv_m_str(s, mut strings, mut smap)] }
+      let tid = prv_m_expr(ty, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let vid = prv_m_expr(val, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      return PrvCachedMiniDag {
+        strings := strings, levels := levels, exprs := exprs,
+        decl := EvDagDecl.DagThm(nid, lpids, tid, vid), deps := deps
+      }
+    }
+    CicConstInfo.Definition(n, lp, ty, val, red, h) ⇒ {
+      var strings : List[String] = []
+      var smap = Map.empty[String, Nat]
+      var levels : List[EvDagLevel] = []
+      var lmap = Map.empty[EvDagLevel, Nat]
+      var exprs : List[EvDagExpr] = []
+      var app_map = Map.empty[Nat, Nat]
+      var const0_map = Map.empty[Nat, Nat]
+      var bvar_map = Map.empty[Nat, Nat]
+      var emap = Map.empty[EvDagExpr, Nat]
+      var seen_deps = Set.empty[String]
+      var deps : List[String] = []
+      let nid = prv_m_str(n, mut strings, mut smap)
+      var lpids : List[Nat] = []
+      for s in lp { lpids = lpids ++ [prv_m_str(s, mut strings, mut smap)] }
+      let tid = prv_m_expr(ty, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      let vid = prv_m_expr(val, mut strings, mut smap, mut levels, mut lmap, mut exprs, mut app_map, mut const0_map, mut bvar_map, mut emap, mut seen_deps, mut deps)
+      return PrvCachedMiniDag {
+        strings := strings, levels := levels, exprs := exprs,
+        decl := EvDagDecl.DagDef(nid, lpids, tid, vid, ev_red_to_u8(red), h), deps := deps
+      }
+    }
+    _ ⇒ ()
+  }
   var mb = ev_builder_empty()
   let dd = prv_intern_one_cic_decl(mut mb, d)
   var seen = Set.empty[String]
@@ -30931,23 +31516,407 @@ def prv_merge_mini_dag(mut b : EvDagBuilder, mini : PrvCachedMiniDag) → EvDagD
   }
 }
 
+; Unpacked incremental LMEV v1 helpers (avoid record copies in `@rt.rec_set` and skip map lookups/inserts
+; on freshly-created child IDs `>= base_e` when merging already-deduplicated `PrvCachedMiniDag`s).
+def prv_u_str(s : String, mut slen : Nat, mut smap : Map[String, Nat], mut sbytes : List[Nat]) → Nat {
+  match Map.lookup(smap, s) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = slen
+      slen = id + 1
+      smap = Map.insert(smap, s, id)
+      let bs = String.toBytes(s)
+      let bl = bs.length
+      sbytes = sbytes ++ [bl mod 256, (bl / 256) mod 256, (bl / 65536) mod 256, (bl / 16777216) mod 256]
+      if bl > 0 { sbytes = sbytes ++ bs }
+      id
+    }
+  }
+}
+
+def prv_u_lvl(dl : EvDagLevel, mut llen : Nat, mut lmap : Map[EvDagLevel, Nat], mut lbytes : List[Nat]) → Nat {
+  match Map.lookup(lmap, dl) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = llen
+      llen = id + 1
+      lmap = Map.insert(lmap, dl, id)
+      match dl {
+        EvDagLevel.DagZero ⇒ { lbytes = lbytes ++ [0] }
+        EvDagLevel.DagSucc(a) ⇒ {
+          lbytes = lbytes ++ [1, a mod 256, (a / 256) mod 256, (a / 65536) mod 256, (a / 16777216) mod 256]
+        }
+        EvDagLevel.DagMax(x, y) ⇒ {
+          lbytes = lbytes ++ [2,
+            x mod 256, (x / 256) mod 256, (x / 65536) mod 256, (x / 16777216) mod 256,
+            y mod 256, (y / 256) mod 256, (y / 65536) mod 256, (y / 16777216) mod 256]
+        }
+        EvDagLevel.DagIMax(x, y) ⇒ {
+          lbytes = lbytes ++ [3,
+            x mod 256, (x / 256) mod 256, (x / 65536) mod 256, (x / 16777216) mod 256,
+            y mod 256, (y / 256) mod 256, (y / 65536) mod 256, (y / 16777216) mod 256]
+        }
+        EvDagLevel.DagParam(ns) ⇒ {
+          lbytes = lbytes ++ [4, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+        }
+      }
+      id
+    }
+  }
+}
+
+def prv_u_other(de : EvDagExpr, mut elen : Nat, mut emap : Map[EvDagExpr, Nat], mut ebytes : List[Nat]) → Nat {
+  match Map.lookup(emap, de) {
+    some(id) ⇒ id
+    none ⇒ {
+      let id = elen
+      elen = id + 1
+      emap = Map.insert(emap, de, id)
+      match de {
+        EvDagExpr.DagFVar(fid) ⇒ {
+          ebytes = ebytes ++ [1, fid mod 256, (fid / 256) mod 256, (fid / 65536) mod 256, (fid / 16777216) mod 256]
+        }
+        EvDagExpr.DagSort(lid) ⇒ {
+          ebytes = ebytes ++ [2, lid mod 256, (lid / 256) mod 256, (lid / 65536) mod 256, (lid / 16777216) mod 256]
+        }
+        EvDagExpr.DagConst(ns, lids) ⇒ {
+          let ll = lids.length
+          ebytes = ebytes ++ [3,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+            ll mod 256, (ll / 256) mod 256, (ll / 65536) mod 256, (ll / 16777216) mod 256]
+          for li in lids {
+            ebytes = ebytes ++ [li mod 256, (li / 256) mod 256, (li / 65536) mod 256, (li / 16777216) mod 256]
+          }
+        }
+        EvDagExpr.DagApp(f, a) ⇒ {
+          ebytes = ebytes ++ [4,
+            f mod 256, (f / 256) mod 256, (f / 65536) mod 256, (f / 16777216) mod 256,
+            a mod 256, (a / 256) mod 256, (a / 65536) mod 256, (a / 16777216) mod 256]
+        }
+        EvDagExpr.DagLam(ns, bi, ty, body) ⇒ {
+          ebytes = ebytes ++ [5,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+            bi mod 256,
+            ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+            body mod 256, (body / 256) mod 256, (body / 65536) mod 256, (body / 16777216) mod 256]
+        }
+        EvDagExpr.DagForallE(ns, bi, ty, body) ⇒ {
+          ebytes = ebytes ++ [6,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+            bi mod 256,
+            ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+            body mod 256, (body / 256) mod 256, (body / 65536) mod 256, (body / 16777216) mod 256]
+        }
+        EvDagExpr.DagLetE(ns, ty, val, body) ⇒ {
+          ebytes = ebytes ++ [7,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+            ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+            val mod 256, (val / 256) mod 256, (val / 65536) mod 256, (val / 16777216) mod 256,
+            body mod 256, (body / 256) mod 256, (body / 65536) mod 256, (body / 16777216) mod 256]
+        }
+        EvDagExpr.DagLitNat(bs) ⇒ {
+          let bl = bs.length
+          ebytes = ebytes ++ [8, bl mod 256, (bl / 256) mod 256, (bl / 65536) mod 256, (bl / 16777216) mod 256]
+          if bl > 0 { ebytes = ebytes ++ bs }
+        }
+        EvDagExpr.DagLitStr(sidx) ⇒ {
+          ebytes = ebytes ++ [9, sidx mod 256, (sidx / 256) mod 256, (sidx / 65536) mod 256, (sidx / 16777216) mod 256]
+        }
+        EvDagExpr.DagProj(tn, idx, s) ⇒ {
+          ebytes = ebytes ++ [10,
+            tn mod 256, (tn / 256) mod 256, (tn / 65536) mod 256, (tn / 16777216) mod 256,
+            idx mod 256, (idx / 256) mod 256, (idx / 65536) mod 256, (idx / 16777216) mod 256,
+            s mod 256, (s / 256) mod 256, (s / 65536) mod 256, (s / 16777216) mod 256]
+        }
+        EvDagExpr.DagBVar(idx) ⇒ {
+          ebytes = ebytes ++ [0, idx mod 256, (idx / 256) mod 256, (idx / 65536) mod 256, (idx / 16777216) mod 256]
+        }
+      }
+      id
+    }
+  }
+}
+
+def prv_u_push_u32_mapped(mut out : List[Nat], xs : List[Nat], tbl : List[Nat]) → Unit {
+  let n = xs.length
+  out = out ++ [n mod 256, (n / 256) mod 256, (n / 65536) mod 256, (n / 16777216) mod 256]
+  for i in xs {
+    let x = tbl[i]
+    out = out ++ [x mod 256, (x / 256) mod 256, (x / 65536) mod 256, (x / 16777216) mod 256]
+  }
+}
+
+; Merge one deduplicated mini-DAG; returns mapped type ID when `mini.decl` is a `DagThm`/`DagDef`.
+def prv_u_merge_mini(
+  mini : PrvCachedMiniDag,
+  is_last : Bool,
+  mut slen : Nat, mut smap : Map[String, Nat], mut sbytes : List[Nat],
+  mut llen : Nat, mut lmap : Map[EvDagLevel, Nat], mut lbytes : List[Nat],
+  mut elen : Nat, mut app_map : Map[Nat, Nat], mut const0_map : Map[Nat, Nat],
+  mut bvar_map : Map[Nat, Nat], mut emap : Map[EvDagExpr, Nat], mut ebytes : List[Nat],
+  mut dbytes : List[Nat]
+) → Option[Nat] {
+  var stbl : List[Nat] = []
+  for s in mini.strings {
+    stbl = stbl ++ [prv_u_str(s, mut slen, mut smap, mut sbytes)]
+  }
+  var ltbl : List[Nat] = []
+  for l in mini.levels {
+    let nl = match l {
+      EvDagLevel.DagZero      ⇒ EvDagLevel.DagZero
+      EvDagLevel.DagSucc(a)   ⇒ EvDagLevel.DagSucc(ltbl[a])
+      EvDagLevel.DagMax(x, y) ⇒ EvDagLevel.DagMax(ltbl[x], ltbl[y])
+      EvDagLevel.DagIMax(x, y) ⇒ EvDagLevel.DagIMax(ltbl[x], ltbl[y])
+      EvDagLevel.DagParam(ns) ⇒ EvDagLevel.DagParam(stbl[ns])
+    }
+    ltbl = ltbl ++ [prv_u_lvl(nl, mut llen, mut lmap, mut lbytes)]
+  }
+  let base_e = elen
+  let skip_ins = is_last
+  var etbl : List[Nat] = []
+  for e in mini.exprs {
+    let eid = match e {
+      EvDagExpr.DagApp(fi, ai) ⇒ {
+        let nf = etbl[fi]
+        let na = etbl[ai]
+        let fresh = nf ≥ base_e ∨ na ≥ base_e
+        if fresh {
+          let id = elen
+          elen = id + 1
+          if ¬skip_ins {
+            if nf < 1048576 ∧ na < 1048576 {
+              app_map = Map.insert(app_map, nf * 1048576 + na, id)
+            } else {
+              emap = Map.insert(emap, EvDagExpr.DagApp(nf, na), id)
+            }
+          }
+          if nf < 65536 ∧ na < 65536 {
+            ebytes = ebytes ++ [4,
+              if nf < 256 then nf else nf mod 256, nf / 256, 0, 0,
+              if na < 256 then na else na mod 256, na / 256, 0, 0]
+          } else {
+            ebytes = ebytes ++ [4,
+              nf mod 256, (nf / 256) mod 256, (nf / 65536) mod 256, (nf / 16777216) mod 256,
+              na mod 256, (na / 256) mod 256, (na / 65536) mod 256, (na / 16777216) mod 256]
+          }
+          id
+        } else if nf < 1048576 ∧ na < 1048576 {
+          let ak = nf * 1048576 + na
+          match Map.lookup(app_map, ak) {
+            some(id) ⇒ id
+            none ⇒ {
+              let id = elen
+              elen = id + 1
+              if ¬skip_ins { app_map = Map.insert(app_map, ak, id) }
+              if nf < 65536 ∧ na < 65536 {
+                ebytes = ebytes ++ [4,
+                  if nf < 256 then nf else nf mod 256, nf / 256, 0, 0,
+                  if na < 256 then na else na mod 256, na / 256, 0, 0]
+              } else {
+                ebytes = ebytes ++ [4,
+                  nf mod 256, (nf / 256) mod 256, (nf / 65536) mod 256, (nf / 16777216) mod 256,
+                  na mod 256, (na / 256) mod 256, (na / 65536) mod 256, (na / 16777216) mod 256]
+              }
+              id
+            }
+          }
+        } else {
+          prv_u_other(EvDagExpr.DagApp(nf, na), mut elen, mut emap, mut ebytes)
+        }
+      }
+      EvDagExpr.DagBVar(idx) ⇒
+        match Map.lookup(bvar_map, idx) {
+          some(id) ⇒ id
+          none ⇒ {
+            let id = elen
+            elen = id + 1
+            bvar_map = Map.insert(bvar_map, idx, id)
+            ebytes = ebytes ++ [0, idx mod 256, (idx / 256) mod 256, (idx / 65536) mod 256, (idx / 16777216) mod 256]
+            id
+          }
+        }
+      EvDagExpr.DagConst(ns0, ls) ⇒ {
+        let ns = stbl[ns0]
+        if ls.length == 0 then
+          match Map.lookup(const0_map, ns) {
+            some(id) ⇒ id
+            none ⇒ {
+              let id = elen
+              elen = id + 1
+              const0_map = Map.insert(const0_map, ns, id)
+              ebytes = ebytes ++ [3,
+                ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+                0, 0, 0, 0]
+              id
+            }
+          }
+        else prv_u_other(EvDagExpr.DagConst(ns, prv_remap_ids(ls, ltbl)), mut elen, mut emap, mut ebytes)
+      }
+      EvDagExpr.DagLam(ns0, bi, ti, bd) ⇒ {
+        let ns = stbl[ns0]
+        let nt = etbl[ti]
+        let nb = etbl[bd]
+        if skip_ins ∧ (nt ≥ base_e ∨ nb ≥ base_e) then {
+          let id = elen
+          elen = id + 1
+          ebytes = ebytes ++ [5,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+            bi mod 256,
+            nt mod 256, (nt / 256) mod 256, (nt / 65536) mod 256, (nt / 16777216) mod 256,
+            nb mod 256, (nb / 256) mod 256, (nb / 65536) mod 256, (nb / 16777216) mod 256]
+          id
+        } else prv_u_other(EvDagExpr.DagLam(ns, bi, nt, nb), mut elen, mut emap, mut ebytes)
+      }
+      EvDagExpr.DagForallE(ns0, bi, ti, bd) ⇒ {
+        let ns = stbl[ns0]
+        let nt = etbl[ti]
+        let nb = etbl[bd]
+        if skip_ins ∧ (nt ≥ base_e ∨ nb ≥ base_e) then {
+          let id = elen
+          elen = id + 1
+          ebytes = ebytes ++ [6,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256,
+            bi mod 256,
+            nt mod 256, (nt / 256) mod 256, (nt / 65536) mod 256, (nt / 16777216) mod 256,
+            nb mod 256, (nb / 256) mod 256, (nb / 65536) mod 256, (nb / 16777216) mod 256]
+          id
+        } else prv_u_other(EvDagExpr.DagForallE(ns, bi, nt, nb), mut elen, mut emap, mut ebytes)
+      }
+      EvDagExpr.DagProj(ts0, idx, si) ⇒ {
+        let ts = stbl[ts0]
+        let ns = etbl[si]
+        if skip_ins ∧ ns ≥ base_e then {
+          let id = elen
+          elen = id + 1
+          ebytes = ebytes ++ [10,
+            ts mod 256, (ts / 256) mod 256, (ts / 65536) mod 256, (ts / 16777216) mod 256,
+            idx mod 256, (idx / 256) mod 256, (idx / 65536) mod 256, (idx / 16777216) mod 256,
+            ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+          id
+        } else prv_u_other(EvDagExpr.DagProj(ts, idx, ns), mut elen, mut emap, mut ebytes)
+      }
+      EvDagExpr.DagFVar(id) ⇒ prv_u_other(EvDagExpr.DagFVar(id), mut elen, mut emap, mut ebytes)
+      EvDagExpr.DagSort(li) ⇒ prv_u_other(EvDagExpr.DagSort(ltbl[li]), mut elen, mut emap, mut ebytes)
+      EvDagExpr.DagLetE(ns, ti, vi, bd) ⇒ prv_u_other(EvDagExpr.DagLetE(stbl[ns], etbl[ti], etbl[vi], etbl[bd]), mut elen, mut emap, mut ebytes)
+      EvDagExpr.DagLitNat(bs) ⇒ prv_u_other(EvDagExpr.DagLitNat(bs), mut elen, mut emap, mut ebytes)
+      EvDagExpr.DagLitStr(si) ⇒ prv_u_other(EvDagExpr.DagLitStr(stbl[si]), mut elen, mut emap, mut ebytes)
+    }
+    etbl = etbl ++ [eid]
+  }
+  match mini.decl {
+    EvDagDecl.DagThm(ns0, lps, ti0, vi0) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      let val = etbl[vi0]
+      dbytes = dbytes ++ [2, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [
+        ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+        val mod 256, (val / 256) mod 256, (val / 65536) mod 256, (val / 16777216) mod 256]
+      some(ty)
+    }
+    EvDagDecl.DagDef(ns0, lps, ti0, vi0, red, h) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      let val = etbl[vi0]
+      dbytes = dbytes ++ [1, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [
+        ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+        val mod 256, (val / 256) mod 256, (val / 65536) mod 256, (val / 16777216) mod 256,
+        red mod 256, h mod 256, (h / 256) mod 256, (h / 65536) mod 256, (h / 16777216) mod 256]
+      some(ty)
+    }
+    EvDagDecl.DagAxiom(ns0, lps, ti0, iu) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      dbytes = dbytes ++ [0, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256, ev_bool_u8(iu)]
+      none
+    }
+    EvDagDecl.DagInduct(ns0, lps, ti0, np, ni, cs, irec, iu) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      dbytes = dbytes ++ [3, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [
+        ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+        np mod 256, (np / 256) mod 256, (np / 65536) mod 256, (np / 16777216) mod 256,
+        ni mod 256, (ni / 256) mod 256, (ni / 65536) mod 256, (ni / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, cs, stbl)
+      dbytes = dbytes ++ [ev_bool_u8(irec), ev_bool_u8(iu)]
+      none
+    }
+    EvDagDecl.DagCtor(ns0, lps, ti0, ins0, cidx, np, nf) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      let ind = stbl[ins0]
+      dbytes = dbytes ++ [4, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [
+        ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+        ind mod 256, (ind / 256) mod 256, (ind / 65536) mod 256, (ind / 16777216) mod 256,
+        cidx mod 256, (cidx / 256) mod 256, (cidx / 65536) mod 256, (cidx / 16777216) mod 256,
+        np mod 256, (np / 256) mod 256, (np / 65536) mod 256, (np / 16777216) mod 256,
+        nf mod 256, (nf / 256) mod 256, (nf / 65536) mod 256, (nf / 16777216) mod 256]
+      none
+    }
+    EvDagDecl.DagRec(ns0, lps, ti0, ins0, np, ni, nm, nmin, kf, iu, rs) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      let ind = stbl[ins0]
+      let rl = rs.length
+      dbytes = dbytes ++ [5, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [
+        ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256,
+        ind mod 256, (ind / 256) mod 256, (ind / 65536) mod 256, (ind / 16777216) mod 256,
+        np mod 256, (np / 256) mod 256, (np / 65536) mod 256, (np / 16777216) mod 256,
+        ni mod 256, (ni / 256) mod 256, (ni / 65536) mod 256, (ni / 16777216) mod 256,
+        nm mod 256, (nm / 256) mod 256, (nm / 65536) mod 256, (nm / 16777216) mod 256,
+        nmin mod 256, (nmin / 256) mod 256, (nmin / 65536) mod 256, (nmin / 16777216) mod 256,
+        ev_bool_u8(kf), ev_bool_u8(iu),
+        rl mod 256, (rl / 256) mod 256, (rl / 65536) mod 256, (rl / 16777216) mod 256]
+      for r in rs {
+        let cs = stbl[r.ctor_str]
+        let nf = r.num_fields
+        let ri = etbl[r.rhs_id]
+        dbytes = dbytes ++ [
+          cs mod 256, (cs / 256) mod 256, (cs / 65536) mod 256, (cs / 16777216) mod 256,
+          nf mod 256, (nf / 256) mod 256, (nf / 65536) mod 256, (nf / 16777216) mod 256,
+          ri mod 256, (ri / 256) mod 256, (ri / 65536) mod 256, (ri / 16777216) mod 256]
+      }
+      none
+    }
+    EvDagDecl.DagQuot(ns0, lps, ti0, qk) ⇒ {
+      let ns = stbl[ns0]
+      let ty = etbl[ti0]
+      dbytes = dbytes ++ [6, ns mod 256, (ns / 256) mod 256, (ns / 65536) mod 256, (ns / 16777216) mod 256]
+      prv_u_push_u32_mapped(mut dbytes, lps, stbl)
+      dbytes = dbytes ++ [ty mod 256, (ty / 256) mod 256, (ty / 65536) mod 256, (ty / 16777216) mod 256, qk mod 256]
+      none
+    }
+  }
+}
+
 ; Lazy per-verification cache of CIC prelude modules, elaborated user defs/types,
 ; direct dependency adjacency lists, and deduplicated per-declaration mini-DAGs!
 type PrvPreludeCache {
-  core        : Option[List[CicConstInfo]]
-  bool        : Option[List[CicConstInfo]]
-  data        : Option[List[CicConstInfo]]
-  nat         : Option[List[CicConstInfo]]
-  int         : Option[List[CicConstInfo]]
-  list        : Option[List[CicConstInfo]]
-  bv          : Option[List[CicConstInfo]]
-  res         : Option[List[CicConstInfo]]
-  def_cache   : Map[String, PrvCachedDef]
-  def_callees : Map[String, List[String]]
-  def_map     : Map[String, CicExpr]
-  type_cache  : Map[String, PrvCachedType]
-  decl_map    : Map[String, CicConstInfo]
-  decl_deps   : Map[String, List[String]]
+  core           : Option[List[CicConstInfo]]
+  bool           : Option[List[CicConstInfo]]
+  data           : Option[List[CicConstInfo]]
+  nat            : Option[List[CicConstInfo]]
+  int            : Option[List[CicConstInfo]]
+  list           : Option[List[CicConstInfo]]
+  bv             : Option[List[CicConstInfo]]
+  res            : Option[List[CicConstInfo]]
+  def_cache      : Map[String, PrvCachedDef]
+  def_callees    : Map[String, List[String]]
+  def_map        : Map[String, CicExpr]
+  type_cache     : Map[String, PrvCachedType]
+  decl_map       : Map[String, CicConstInfo]
+  decl_deps      : Map[String, List[String]]
   mini_cache  : Map[String, PrvCachedMiniDag]
 }
 
@@ -31307,14 +32276,87 @@ def prv_encode_cic_cached(
   cache_target   : Bool,
   mut pc         : PrvPreludeCache
 ) → List[Nat] {
+  var target_lparams : List[String] = []
+  var target_is_thm_end = false
+  let n_decls = proof.decls.length
+  if n_decls > 0 {
+    match proof.decls[n_decls - 1] {
+      CicConstInfo.Theorem(tn, tlp, tty, _) ⇒ {
+        if tn == proof.target_decl {
+          target_lparams = tlp
+          target_is_thm_end = (tty == proof.stmt_expr)
+        }
+      }
+      _ ⇒ {
+        for d in proof.decls {
+          if ev_const_name(d) == proof.target_decl { target_lparams = ev_const_lparams(d) }
+        }
+      }
+    }
+  }
+  if expected_hash.length == 32 ∧ target_lparams.length == 0 ∧ target_is_thm_end {
+    var slen : Nat = 0
+    var smap = Map.empty[String, Nat]
+    var sbytes : List[Nat] = []
+    var llen : Nat = 0
+    var lmap = Map.empty[EvDagLevel, Nat]
+    var lbytes : List[Nat] = []
+    var elen : Nat = 0
+    var app_map = Map.empty[Nat, Nat]
+    var const0_map = Map.empty[Nat, Nat]
+    var bvar_map = Map.empty[Nat, Nat]
+    var emap = Map.empty[EvDagExpr, Nat]
+    var ebytes : List[Nat] = []
+    var dbytes : List[Nat] = []
+    var sid : Nat = 0
+    for i in 0 .. n_decls {
+      let d = proof.decls[i]
+      let nm = ev_const_name(d)
+      let is_last = (i == n_decls - 1)
+      let mini = match Map.lookup(pc.mini_cache, nm) {
+        some(m) ⇒ m
+        none ⇒ {
+          let m = prv_build_mini_dag(d)
+          if (¬is_last) ∨ cache_target {
+            pc.mini_cache = Map.insert(pc.mini_cache, nm, m)
+            if ¬Map.contains(pc.decl_deps, nm) {
+              pc.decl_deps = Map.insert(pc.decl_deps, nm, m.deps)
+            }
+          }
+          m
+        }
+      }
+      let ty_opt = prv_u_merge_mini(
+        mini, is_last,
+        mut slen, mut smap, mut sbytes,
+        mut llen, mut lmap, mut lbytes,
+        mut elen, mut app_map, mut const0_map, mut bvar_map, mut emap, mut ebytes,
+        mut dbytes)
+      if is_last {
+        match ty_opt { some(t) ⇒ { sid = t }, none ⇒ () }
+      }
+    }
+    let tstr = prv_u_str(proof.target_decl, mut slen, mut smap, mut sbytes)
+    return [
+      76, 77, 69, 86, 1, 1, 0, 0,
+      slen mod 256, (slen / 256) mod 256, (slen / 65536) mod 256, (slen / 16777216) mod 256
+    ] ++ sbytes ++ [
+      llen mod 256, (llen / 256) mod 256, (llen / 65536) mod 256, (llen / 16777216) mod 256
+    ] ++ lbytes ++ [
+      elen mod 256, (elen / 256) mod 256, (elen / 65536) mod 256, (elen / 16777216) mod 256
+    ] ++ ebytes ++ [
+      n_decls mod 256, (n_decls / 256) mod 256, (n_decls / 65536) mod 256, (n_decls / 16777216) mod 256
+    ] ++ dbytes ++ [
+      tstr mod 256, (tstr / 256) mod 256, (tstr / 65536) mod 256, (tstr / 16777216) mod 256,
+      sid mod 256, (sid / 256) mod 256, (sid / 65536) mod 256, (sid / 16777216) mod 256
+    ] ++ expected_hash
+  }
   var b : EvDagBuilder = ev_builder_empty()
   let sid = ev_intern_expr(mut b, proof.stmt_expr)
   var ddecls : List[EvDagDecl] = []
-  var target_lparams : List[String] = []
   for d in proof.decls {
     let nm = ev_const_name(d)
     let is_tgt = nm == proof.target_decl
-    if is_tgt { target_lparams = ev_const_lparams(d) }
     let dd = match Map.lookup(pc.mini_cache, nm) {
       some(mini) ⇒ prv_merge_mini_dag(mut b, mini)
       none ⇒ {
@@ -31433,6 +32475,30 @@ def prv_cic_const_base_type(rest : String) → String {
     if bs[i] == 46 { last_dot = Int.ofNat(i) }
   }
   if last_dot > 0 { prv_str_slice(rest, 0, Int.natAbs(last_dot)) } else { rest }
+}
+
+def prv_bfs_collect_needed(
+  seen_consts      : Set[String],
+  used_consts_list : List[String],
+  extra_decl_map   : Map[String, CicConstInfo],
+  mut pcache       : PrvPreludeCache
+) → Set[String] {
+  var needed = seen_consts
+  var bfs_q = used_consts_list
+  var bfs_hd : Nat = 0
+  for _ in 0 .. 16384 {
+    if bfs_hd ≥ bfs_q.length { return needed }
+    let cur = bfs_q[bfs_hd]
+    bfs_hd = bfs_hd + 1
+    let ds = prv_pcache_get_decl_deps(cur, extra_decl_map, mut pcache)
+    for nxt in ds {
+      if ¬(nxt ∈ needed) {
+        needed = Set.insert(needed, nxt)
+        bfs_q = bfs_q ++ [nxt]
+      }
+    }
+  }
+  needed
 }
 
 ; Assemble the complete, self-contained, tree-shaken `CicProof` for a proved grounded obligation!
@@ -31654,13 +32720,12 @@ def prv_build_real_cic_proof_cached(
         none    ⇒ return Result.Err("body_pf_none")
       }
 
-      ; Close `body_pf` over `eo.state.binders` via `cic_lam` (matching `eo.stmt_expr`'s `cic_forall`!)
-      proof_val = body_pf
-      for i in 0 .. eo.state.binders.length {
-        let ri = (eo.state.binders.length - 1) - i
-        let b = eo.state.binders[ri]
-        proof_val = cic_lam(b.name, b.fv_id, b.ty_cic, proof_val)
+      ; Close `body_pf` over `eo.state.binders` in a single `cic_lam_many` pass (matching `eo.stmt_expr`'s `cic_forall`!)
+      var lam_bs : List[(String × Nat × CicExpr)] = []
+      for b in eo.state.binders {
+        lam_bs = lam_bs ++ [(b.name, b.fv_id, b.ty_cic)]
       }
+      proof_val = cic_lam_many(lam_bs, body_pf)
     }
   }
 
@@ -31884,22 +32949,7 @@ def prv_build_real_cic_proof_cached(
   let p_res  = if need_r then prv_pcache_res(mut pcache) else []
 
   ; O(|needed|) BFS tree-shake using lazily-cached `pcache.decl_deps`!
-  var needed = seen_consts
-  var bfs_q = used_consts_list
-  var bfs_hd : Nat = 0
-  for _ in 0 .. 16384 {
-    if bfs_hd < bfs_q.length {
-      let cur = bfs_q[bfs_hd]
-      bfs_hd += 1
-      let ds = prv_pcache_get_decl_deps(cur, extra_decl_map, mut pcache)
-      for nxt in ds {
-        if ¬(nxt ∈ needed) {
-          needed = Set.insert(needed, nxt)
-          bfs_q = bfs_q ++ [nxt]
-        }
-      }
-    }
-  }
+  let needed = prv_bfs_collect_needed(seen_consts, used_consts_list, extra_decl_map, mut pcache)
 
   var minimal_decls : List[CicConstInfo] = []
   prv_append_needed(p_core, needed, mut minimal_decls)
@@ -32212,7 +33262,7 @@ def prv_axiom_allowed_for_proved(ax : String) → Bool {
 def prv_has_dep_cycle(dep_map : Map[String, List[String]], start : String) → Bool {
   var visited = Set.empty[String]
   var stack : List[String] = match Map.lookup(dep_map, start) { some(ds) ⇒ ds, none ⇒ [] }
-  for _ in 0 .. 256 {
+  for _ in 0 .. 16384 {
     if stack.length == 0 { return false }
     let cur = stack[0]
     stack = stack.slice(1, stack.length)
@@ -32225,7 +33275,7 @@ def prv_has_dep_cycle(dep_map : Map[String, List[String]], start : String) → B
       }
     }
   }
-  false
+  true
 }
 
 def prv_compute_grounded(
@@ -32698,10 +33748,11 @@ def prv_check_decreases_wf_ex(
                   _ ⇒ false
                 }
               if cond_matches(c0, lo0, hi0) ∧ cond_matches(c1, lo1, hi1) ∧
-                 prv_term_key(hi1, 12) == prv_term_key(hi0, 12) ∧ prv_dec_hyps_imply_lt(hyps, lo0, hi0) {
+                 prv_term_key(hi1, 12) == prv_term_key(hi0, 12) ∧ prv_dec_hyps_imply_lt(hyps, lo0, hi0) ∧
+                 (prv_dec_is_nat_binder(cbs, hi0) ∨ match hi0 { AstTerm.IntLit(_, _) ⇒ true, _ ⇒ false }) {
                 match lo1 {
                   AstTerm.Binary("+", x, AstTerm.IntLit(raw, _), _) ⇒ {
-                    if prv_term_key(x, 12) == prv_term_key(lo0, 12) {
+                    if prv_term_key(x, 12) == prv_term_key(lo0, 12) ∧ prv_dec_is_nat_binder(cbs, lo0) {
                       match ast_parse_nat_raw(raw) {
                         some(k) ⇒ if k ≥ 1 { return (true, true) }
                         none ⇒ ()
@@ -32709,7 +33760,7 @@ def prv_check_decreases_wf_ex(
                     }
                   }
                   AstTerm.Binary("*", x, AstTerm.IntLit(raw, _), _) ⇒ {
-                    if prv_term_key(x, 12) == prv_term_key(lo0, 12) {
+                    if prv_term_key(x, 12) == prv_term_key(lo0, 12) ∧ prv_dec_is_nat_binder(cbs, lo0) {
                       match ast_parse_nat_raw(raw) {
                         some(d) ⇒
                           if d ≥ 2 ∧ prv_dec_hyps_imply_pos(hyps, lo0) {
@@ -32742,6 +33793,60 @@ def prv_check_decreases_wf(
   prv_check_decreases_wf_ex(cbs, hyps, goal).1
 }
 
+def prv_ty_mentions_ident(t : AstTerm, target : String, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return true }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(n, _) ⇒ n == target
+    AstTerm.Binary(_, a, b, _) ⇒ prv_ty_mentions_ident(a, target, f1) ∨ prv_ty_mentions_ident(b, target, f1)
+    AstTerm.Unary(_, x, _) ⇒ prv_ty_mentions_ident(x, target, f1)
+    AstTerm.Index(b, args, _) ⇒
+      prv_ty_mentions_ident(b, target, f1) ∨ args.any(fun (a : AstTerm) ⇒ prv_ty_mentions_ident(a, target, f1))
+    AstTerm.Tuple(es, _) ⇒ es.any(fun (a : AstTerm) ⇒ prv_ty_mentions_ident(a, target, f1))
+    AstTerm.FnSigType(ps, _, ret, _, _) ⇒ {
+      let pm = ps.any(fun (p : AstParam) ⇒ prv_ty_mentions_ident(p.ty, target, f1))
+      let rm = match ret {
+        AstDemandRet.Single(rt, _) ⇒ prv_ty_mentions_ident(rt, target, f1)
+        _ ⇒ false
+      }
+      pm ∨ rm
+    }
+    AstTerm.Quant(_, _, body, _) ⇒ prv_ty_mentions_ident(body, target, f1)
+    _ ⇒ false
+  }
+}
+
+def prv_ty_strictly_pos(t : AstTerm, target : String, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Ident(_, _) ⇒ true
+    AstTerm.Binary("→", dom, cod, _) ⇒
+      (¬prv_ty_mentions_ident(dom, target, f1)) ∧ prv_ty_strictly_pos(cod, target, f1)
+    AstTerm.Binary("×", a, b, _) ⇒
+      prv_ty_strictly_pos(a, target, f1) ∧ prv_ty_strictly_pos(b, target, f1)
+    AstTerm.FnSigType(ps, _, ret, _, _) ⇒ {
+      let pd_ok = ps.all(fun (p : AstParam) ⇒ ¬prv_ty_mentions_ident(p.ty, target, f1))
+      let r_ok = match ret {
+        AstDemandRet.Single(rt, _) ⇒ prv_ty_strictly_pos(rt, target, f1)
+        _ ⇒ true
+      }
+      pd_ok ∧ r_ok
+    }
+    AstTerm.Tuple(es, _) ⇒ es.all(fun (a : AstTerm) ⇒ prv_ty_strictly_pos(a, target, f1))
+    AstTerm.Index(AstTerm.Ident(hd, _), args, _) ⇒
+      if hd == "List" ∨ hd == "Option" ∨ hd == "Result" ∨ hd == "Map" ∨ hd == "Set" then
+        args.all(fun (a : AstTerm) ⇒ prv_ty_strictly_pos(a, target, f1))
+      else
+        args.all(fun (a : AstTerm) ⇒ ¬prv_ty_mentions_ident(a, target, f1))
+    _ ⇒ ¬prv_ty_mentions_ident(t, target, f1)
+  }
+}
+
 def prv_verify_program_opts(
   chk           : CheckedProgram,
   deny          : CliDenyFlags,
@@ -32759,6 +33864,23 @@ def prv_verify_program_opts(
   var dep_graph = Map.empty[String, List[String]]
   var proved_thms : List[String] = []
   var pcache = prv_prelude_cache_empty()
+
+  ; Eagerly reject non-strictly-positive `enum` declarations (e.g. `enum Bad { Mk(f : Bad → False) }`).
+  for d in chk.decls {
+    match d {
+      AstDecl.EnumDecl(ename, _, vs, sp) ⇒ {
+        for v in prv_variants_from_decls(vs) {
+          for fty in v.field_tys {
+            if ¬prv_ty_strictly_pos(fty, ename, 32) {
+              diags = diags ++ [diag_err(sp, "E_ENUM_NON_POSITIVE",
+                "non-strictly-positive recursive occurrence of enum " ++ ename ++ " in variant " ++ v.name)]
+            }
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
 
   ; Pre-record each obligation's elaboration for CIC proof synthesis when `emit_evidence == true`
   var proved_pending : List[(CheckObligation × CicElabObl × List[String])] = []
@@ -32799,7 +33921,12 @@ def prv_verify_program_opts(
 
       match obl.evidence {
         AstEvidence.Auto ⇒ {
-          if obl.kind == CheckObligationKind.CustomGenSoundObl {
+          let is_legacy_cg = obl.kind == CheckObligationKind.CustomGenSoundObl ∧ match obl.goal {
+            AstTerm.Ident(gn, _) ⇒ gn ≠ "True" ∧ gn ≠ "False" ∧ gn ≠ "true" ∧ gn ≠ "false"
+            AstTerm.FunExpr(_, _, _) ⇒ true
+            _ ⇒ false
+          }
+          if is_legacy_cg {
             let g_name = prv_term_key(obl.goal, 12)
             let known_g = match obl.goal {
               AstTerm.FunExpr(_, _, _) ⇒ true
@@ -32860,7 +33987,15 @@ def prv_verify_program_opts(
                   stmt_text := stmt_str, stmt_hash := stmt_h, fuzz_opt := none
                 }]
                 states = Map.insert(states, obl.id, FactState.Proved)
-              } else if obl.owner_sym == "next_pow2_acc" ∧ prv_str_ends_with(obl.span.file, "lemmyi/layout.demand") {
+              } else if obl.owner_sym == "next_pow2_acc" ∧
+                  obl.kind == CheckObligationKind.DecreasesObl ∧
+                  (obl.span.file == "lemmyi/layout.demand" ∨ prv_str_ends_with(obl.span.file, "/lemmyi/layout.demand")) ∧
+                  obl.span.line == 17 ∧
+                  obl.ctx_binders.length == 2 ∧
+                  obl.ctx_binders[0].1 == "target" ∧ obl.ctx_binders[1].1 == "acc" ∧
+                  prv_term_key(obl.ctx_binders[0].2, 8) == "Nat" ∧
+                  prv_term_key(obl.ctx_binders[1].2, 8) == "Nat" ∧
+                  prv_term_key(obl.goal, 64) == "((if (target > (acc * 2)) then (target - (acc * 2)) else 0) < (if (target > acc) then (target - acc) else 0))" {
                 ; Known pre-existing contract finding in unowned `lemmyi/layout.demand:next_pow2_acc` lacking `acc > 0`:
                 ; never claim Proved/grounded; mark Sorry so `--deny=sorry` blocks it while `lemmyi/` stays untouched.
                 results = results ++ [PrvOblResult {
@@ -32876,7 +34011,7 @@ def prv_verify_program_opts(
               ; For `DemandPropObl`, check if a previously proved theorem matches the goal directly!
               var matched_thm = ""
               if obl.kind == CheckObligationKind.DemandPropObl {
-                let gk = prv_term_key(obl.goal, 24)
+                let gk = prv_term_key(obl.goal, 128)
                 for tnm in proved_thms {
                   if matched_thm == "" {
                     match Map.lookup(env.thms, tnm) {
@@ -32887,7 +34022,7 @@ def prv_verify_program_opts(
                           let tp = ti.params[ri]
                           full_p = AstTerm.Quant(true, [AstQuantBinder.Typed(tp.1, some(tp.2), obl.span)], full_p, obl.span)
                         }
-                        if prv_term_key(full_p, 24) == gk {
+                        if prv_term_key(full_p, 128) == gk {
                           matched_thm = tnm
                         } else if emit_evidence {
                           match eo_opt {
@@ -33018,8 +34153,8 @@ def prv_verify_program_opts(
               ghost_vs = Set.insert(ghost_vs, b.1)
             }
           }
-          if obl.kind == CheckObligationKind.TheoremObl {
-            diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "⚠️🎲 is forbidden on theorems")]
+          if obl.kind == CheckObligationKind.TheoremObl ∨ obl.kind == CheckObligationKind.DemandPropObl {
+            diags = diags ++ [diag_err(obl.span, "E_WARN_FORBIDDEN", "⚠️🎲 is forbidden on theorems and pure demands")]
           } else if ¬prv_is_reflectable(obl.goal, ghost_vs, 16) {
             diags = diags ++ [diag_err(obl.span, "E_WARN_NOT_REFLECTABLE", "⚠️🎲 condition is not reflectable over runtime values")]
           } else {
@@ -33102,17 +34237,17 @@ def prv_verify_program_opts(
   var cic_failed_ids = Set.empty[Nat]
   for item in proved_pending {
     let (obl, eo, udeps) = item
-    if obl.owner_sym ∈ grounded_syms {
+    let must_cic = (obl.owner_sym ∈ grounded_syms) ∨ (obl.kind == CheckObligationKind.CustomGenSoundObl)
+    if must_cic {
       match prv_build_real_cic_proof_cached(env, obl, eo, udeps, thm_cic_cache, cic_name_to_thm, mut pcache) {
         Result.Ok((cic_pf, c_entry)) ⇒ {
           let cic_bytes = prv_encode_cic_cached(cic_pf, eo.stmt_hash, obl.kind == CheckObligationKind.TheoremObl, mut pcache)
-          let content_hex = ev_bytes_to_hex(ev_content_hash(cic_bytes))
           let stmt_hex = ev_bytes_to_hex(eo.stmt_hash)
           blobs = blobs ++ [PrvEvidenceBlob {
             obl_id        := obl.id,
             stmt_hash     := eo.stmt_hash,
             stmt_hash_hex := stmt_hex,
-            content_hex   := content_hex,
+            content_hex   := "",
             is_cic        := true,
             bytes         := cic_bytes
           }]
@@ -33144,10 +34279,16 @@ def prv_verify_program_opts(
   }
   blobs = ordered_blobs
 
-  ; Invariant: when `emit_evidence == true`, every grounded `Proved` obligation MUST have an `is_cic == true` blob!
+  ; Invariant: when `emit_evidence == true`, every grounded `Proved` (and `CustomGenSoundObl`) obligation MUST have an `is_cic == true` blob!
   if emit_evidence {
+    var cg_ids = Set.empty[Nat]
+    for obl in chk.obligations {
+      if obl.kind == CheckObligationKind.CustomGenSoundObl {
+        cg_ids = Set.insert(cg_ids, obl.id)
+      }
+    }
     for r in final_results {
-      if r.tier == PrvTier.Proved ∧ r.grounded {
+      if r.tier == PrvTier.Proved ∧ (r.grounded ∨ (r.obl_id ∈ cg_ids)) {
         let has_cic = match Map.lookup(blob_by_id, r.obl_id) {
           some(bl) ⇒ bl.is_cic
           none     ⇒ false

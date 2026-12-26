@@ -424,6 +424,82 @@ theorem inc_gt(x : Nat) : inc(x) > x by { simp [inc] omega }
 demand ∀ (x : Nat), inc(x) > x
 EOF
 
+expect_cic_ok "p_debruijn_capture_simp" 2 <<'EOF'
+type Copy { src : Nat, dst : Nat }
+type St { x : Nat, y : Nat }
+enum Out { Goto(s : St), Halt(s : St) }
+
+def apply_copies(cs : List[Copy], s : St) → St
+  decreases cs
+{
+  match cs {
+    [] ⇒ s
+    c :: rest ⇒ apply_copies(rest, St { x := s.x + c.src, y := s.y + c.dst })
+  }
+}
+
+def step_br(cond : Nat, cs_t : List[Copy], cs_f : List[Copy], s : St) → Out {
+  if cond ≠ 0 then Out.Goto(apply_copies(cs_t, s)) else Out.Halt(apply_copies(cs_f, s))
+}
+
+theorem br_zero(cond : Nat, cs_t : List[Copy], cs_f : List[Copy], s : St, hz : cond == 0)
+  : step_br(cond, cs_t, cs_f, s) == Out.Halt(apply_copies(cs_f, s)) by {
+  have d : step_br(cond, cs_t, cs_f, s) == (if cond ≠ 0 then Out.Goto(apply_copies(cs_t, s)) else Out.Halt(apply_copies(cs_f, s))) by { rfl }
+  rw [d]
+  rw [hz]
+  simp
+}
+
+theorem br_one(cond : Nat, cs_t : List[Copy], cs_f : List[Copy], s : St, ho : cond == 1)
+  : step_br(cond, cs_t, cs_f, s) == Out.Goto(apply_copies(cs_t, s)) by {
+  have d : step_br(cond, cs_t, cs_f, s) == (if cond ≠ 0 then Out.Goto(apply_copies(cs_t, s)) else Out.Halt(apply_copies(cs_f, s))) by { rfl }
+  rw [d]
+  rw [ho]
+  simp
+}
+EOF
+
+expect_cic_ok "p_string_cic_lifting" 8 <<'EOF'
+def tag_of(s : String) → Nat {
+  if s == "alpha" then 1 else if s == "beta" then 2 else 0
+}
+theorem s_eq_refl : "hello" == "hello" by auto
+theorem s_neq_impl : "a" == "b" → 0 == 1 by { auto }
+theorem s_neq_false : "ab" == "ac" → False by {
+  intro h
+  auto
+}
+theorem s_len_diff : "a" == "ab" → 0 == 1 by { auto }
+theorem s_if_hit : tag_of("alpha") == 1 by { simp [tag_of] }
+theorem s_if_miss : tag_of("gamma") == 0 by { simp [tag_of] }
+theorem s_to_bytes : String.toBytes("ab") == [97, 98] by auto
+theorem s_concat : "ab" ++ "c" == "abc" by auto
+EOF
+
+expect_cic_ok "p_list_nat_beq_and_multi_intro" 4 <<'EOF'
+def is_pair(xs : List[Nat]) → Nat { if xs == [1, 2] then 10 else 20 }
+theorem l_hit : is_pair([1, 2]) == 10 by { simp [is_pair] }
+theorem l_miss : is_pair([1, 3]) == 20 by { simp [is_pair] }
+theorem multi_have_intro(a : Nat, b : Nat, c : Nat, d : Nat)
+  : a + 1 == b → b + 1 == c → c + 1 == d → a + 3 == d by {
+  intro p1
+  intro p2
+  intro p3
+  have h1 : a + 0 == a by auto
+  have h2 : d + 0 == d by auto
+  have h3 : (a + 1) + 2 == a + 3 by auto
+  omega
+}
+theorem multi_forall_auto(a : Nat, b : Nat, c : Nat, d : Nat)
+  : a + 1 == b → b + 1 == c → c + 1 == d → a + 3 == d by auto
+EOF
+
+expect_cic_ok "p_custom_gen_sound_shape" 2 <<'EOF'
+def gen_pos(r : BitVec[64]) → Nat { (u(r) mod 1000) + 1 }
+theorem cg_true : ∀ (_fuzz_r : BitVec[64]), True by auto
+theorem cg_pos : ∀ (_fuzz_r : BitVec[64]), gen_pos(_fuzz_r) > 0 by auto
+EOF
+
 echo "[2/5] Negative & soundness controls (both emit=F and emit=T)..."
 
 expect_reject "n01_false_enc_dec_F" "--check-demands" "" <<'EOF'
@@ -490,6 +566,46 @@ def bad_rec(n : Nat) → Nat
   bad_rec(n + 1)
 }
 EOF
+
+expect_reject "n11_nonpos_enum" "--check-demands" "E_ENUM_NON_POSITIVE" <<'EOF'
+enum Bad { Mk(f : Bad → False) }
+EOF
+
+expect_reject "n12_nonpos_enum_nested" "--check-demands" "E_ENUM_NON_POSITIVE" <<'EOF'
+enum Bad2 { Mk(f : (Bad2 → Nat) → Nat) }
+EOF
+
+expect_reject "n13_string_false_eq" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad : "a" == "b" by auto
+EOF
+
+expect_reject "n14_string_to_bytes_false" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad : String.toBytes("ab") == [97, 99] by auto
+EOF
+
+expect_reject "n15_custom_gen_bad_shape" "--check-demands --verify-evidence" "" <<'EOF'
+def gen_zero(r : BitVec[64]) → Nat { 0 }
+theorem bad : ∀ (_fuzz_r : BitVec[64]), gen_zero(_fuzz_r) > 0 by auto
+EOF
+
+# Spoofed .../lemmyi/layout.demand defining next_pow2_acc with a fake decreases or requires must NOT hit known_contract_finding_sorry
+mkdir -p "$TMPDIR/spoof/lemmyi"
+cat > "$TMPDIR/spoof/lemmyi/layout.demand" <<'EOF'
+def next_pow2_acc(target : Nat, acc : Nat) → Nat
+  decreases (if target > acc then target - acc else 0)
+{
+  next_pow2_acc(target, acc)
+}
+EOF
+set +e
+_spoof_out="$("$LEMMYC" --check-demands "$TMPDIR/spoof/lemmyi/layout.demand" 2>&1)"
+_spoof_rc=$?
+set -e
+if [ "$_spoof_rc" -eq 0 ]; then
+  fail_msg "n16_spoof_layout_sorry unexpectedly accepted: $_spoof_out"
+else
+  pass_msg
+fi
 
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
