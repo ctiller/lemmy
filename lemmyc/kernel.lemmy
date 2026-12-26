@@ -66,6 +66,7 @@ type KernelState {
   defeq_cache   : Map[Nat, Bool]
   nat_canon_ok  : Bool
   str_canon_ok  : Bool
+  natop_mask    : Nat
   axioms_used   : List[String]
   err_code      : Int
   err_msg       : String
@@ -191,6 +192,7 @@ def k_push_expr_app(mut st : KernelState, de : EvDagExpr, ak : Nat, lbr : Nat, h
     defeq_cache   := st.defeq_cache,
     nat_canon_ok  := st.nat_canon_ok,
     str_canon_ok  := st.str_canon_ok,
+    natop_mask    := st.natop_mask,
     axioms_used   := st.axioms_used,
     err_code      := st.err_code,
     err_msg       := st.err_msg
@@ -226,6 +228,7 @@ def k_push_expr_other(mut st : KernelState, de : EvDagExpr, lbr : Nat, hf : Bool
     defeq_cache   := st.defeq_cache,
     nat_canon_ok  := st.nat_canon_ok,
     str_canon_ok  := st.str_canon_ok,
+    natop_mask    := st.natop_mask,
     axioms_used   := st.axioms_used,
     err_code      := st.err_code,
     err_msg       := st.err_msg
@@ -419,6 +422,7 @@ def k_state_from_dag(dag : EvDagCicArtifact) → KernelState {
     defeq_cache   := Map.empty[Nat, Bool],
     nat_canon_ok  := false,
     str_canon_ok  := false,
+    natop_mask    := 0,
     axioms_used   := [],
     err_code      := 0,
     err_msg       := ""
@@ -1483,6 +1487,507 @@ def k_lvl_list_eq(mut st : KernelState, a : List[Nat], b : List[Nat]) → Bool {
 }
 
 ; Lean small-frame helper functions split out of k_eval so deep recursion never overflows C stack.
+; ============================================================================
+; Sound literal fast path for canonical Nat arithmetic.
+; A Nat operation is accelerated only when its definition is transparent (red ≠ 0),
+; has zero universe parameters, is alpha-equivalent to the exact canonical unary
+; definition built below, and every constant it depends on (Nat, Nat.rec, Bool,
+; Bool.rec, NatPair, and previously accelerated ops it calls) is itself canonical.
+; ============================================================================
+
+def k_natop_bit(name : String) → Nat {
+  if name == "Nat.pred" { return 1 }
+  if name == "Nat.add" { return 2 }
+  if name == "Nat.sub" { return 4 }
+  if name == "Nat.mul" { return 8 }
+  if name == "Nat.beq" { return 16 }
+  if name == "Nat.ble" { return 32 }
+  if name == "Nat.pow2" { return 64 }
+  if name == "Nat.divMod" { return 128 }
+  if name == "Nat.div" { return 256 }
+  if name == "Nat.mod" { return 512 }
+  0
+}
+
+def k_natop_has(mask : Nat, bit : Nat) → Bool {
+  bit > 0 ∧ (mask / bit) mod 2 == 1
+}
+
+def k_natop_set(mask : Nat, bit : Nat) → Nat {
+  if bit == 0 ∨ k_natop_has(mask, bit) then mask else mask + bit
+}
+
+def k_alpha_eq_rec(mut st : KernelState, a : Nat, b : Nat, fuel : Nat) → Bool
+  decreases fuel
+{
+  if a == b { return true }
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  match (st.exprs[a], st.exprs[b]) {
+    (EvDagExpr.DagBVar(i), EvDagExpr.DagBVar(j)) ⇒ { return i == j }
+    (EvDagExpr.DagSort(l1), EvDagExpr.DagSort(l2)) ⇒ {
+      let ok = k_lvl_eq(mut st, l1, l2)
+      return ok
+    }
+    (EvDagExpr.DagConst(n1, ls1), EvDagExpr.DagConst(n2, ls2)) ⇒ {
+      if st.strings[n1] ≠ st.strings[n2] { return false }
+      let ok = k_lvl_list_eq(mut st, ls1, ls2)
+      return ok
+    }
+    (EvDagExpr.DagApp(fa, xa), EvDagExpr.DagApp(fb, xb)) ⇒ {
+      let ok1 = k_alpha_eq_rec(mut st, fa, fb, f1)
+      if ¬ok1 { return false }
+      let ok2 = k_alpha_eq_rec(mut st, xa, xb, f1)
+      return ok2
+    }
+    (EvDagExpr.DagLam(_, _, ta, ba), EvDagExpr.DagLam(_, _, tb, bb)) ⇒ {
+      let ok1 = k_alpha_eq_rec(mut st, ta, tb, f1)
+      if ¬ok1 { return false }
+      let ok2 = k_alpha_eq_rec(mut st, ba, bb, f1)
+      return ok2
+    }
+    (EvDagExpr.DagForallE(_, _, ta, ba), EvDagExpr.DagForallE(_, _, tb, bb)) ⇒ {
+      let ok1 = k_alpha_eq_rec(mut st, ta, tb, f1)
+      if ¬ok1 { return false }
+      let ok2 = k_alpha_eq_rec(mut st, ba, bb, f1)
+      return ok2
+    }
+    (EvDagExpr.DagLitNat(bs1), EvDagExpr.DagLitNat(bs2)) ⇒ { return k_nat_bytes_eq(bs1, bs2) }
+    (EvDagExpr.DagProj(t1, i1, x1), EvDagExpr.DagProj(t2, i2, x2)) ⇒ {
+      if st.strings[t1] ≠ st.strings[t2] ∨ i1 ≠ i2 { return false }
+      let ok = k_alpha_eq_rec(mut st, x1, x2, f1)
+      return ok
+    }
+    _ ⇒ { return false }
+  }
+}
+
+def k_rb(mut st : KernelState, i : Nat) → Nat {
+  let e = k_intern_expr(mut st, EvDagExpr.DagBVar(i))
+  e
+}
+def k_rc(mut st : KernelState, n : String) → Nat {
+  let e = k_mk_const(mut st, n, [])
+  e
+}
+def k_rl(mut st : KernelState, ty : Nat, body : Nat) → Nat {
+  let e = k_mk_lam(mut st, "x", 0, ty, body)
+  e
+}
+
+def k_r_natrec1(mut st : KernelState) → Nat {
+  let z = k_intern_lvl(mut st, EvDagLevel.DagZero)
+  let one = k_intern_lvl(mut st, EvDagLevel.DagSucc(z))
+  let e = k_mk_const(mut st, "Nat.rec", [one])
+  e
+}
+
+def k_r_boolrec1(mut st : KernelState) → Nat {
+  let z = k_intern_lvl(mut st, EvDagLevel.DagZero)
+  let one = k_intern_lvl(mut st, EvDagLevel.DagSucc(z))
+  let e = k_mk_const(mut st, "Bool.rec", [one])
+  e
+}
+
+; λ a b. Nat.rec.{1} (λ _. Nat) <base> (λ k ih. <step>) b   (rec on the 2nd argument)
+def k_r_nat_binop(mut st : KernelState, base : Nat, step : Nat) → Nat {
+  let nat = k_rc(mut st, "Nat")
+  let rec1 = k_r_natrec1(mut st)
+  let motive = k_rl(mut st, nat, nat)
+  let stp1 = k_rl(mut st, nat, step)
+  let stp = k_rl(mut st, nat, stp1)
+  let b0 = k_rb(mut st, 0)
+  let app = k_mk_apps(mut st, rec1, [motive, base, stp, b0])
+  let l1 = k_rl(mut st, nat, app)
+  let l2 = k_rl(mut st, nat, l1)
+  l2
+}
+
+; λ a. Nat.rec.{1} (λ _. Nat → Bool) <zcase> (λ x ih b. Nat.rec.{1} (λ _. Bool) false (λ y _. ih y) b) a
+def k_r_nat_cmp(mut st : KernelState, zcase : Nat) → Nat {
+  let nat = k_rc(mut st, "Nat")
+  let bool_t = k_rc(mut st, "Bool")
+  let rec1 = k_r_natrec1(mut st)
+  let nb = k_mk_forall(mut st, "_", 0, nat, bool_t)
+  let mb = k_rl(mut st, nat, bool_t)
+  let bfalse = k_rc(mut st, "Bool.false")
+  let b0 = k_rb(mut st, 0)
+  let b1 = k_rb(mut st, 1)
+  let b3 = k_rb(mut st, 3)
+  let ihy = k_mk_app(mut st, b3, b1)
+  let stp_in1 = k_rl(mut st, bool_t, ihy)
+  let stp_in = k_rl(mut st, nat, stp_in1)
+  let inner = k_mk_apps(mut st, rec1, [mb, bfalse, stp_in, b0])
+  let sc1 = k_rl(mut st, nat, inner)
+  let sc2 = k_rl(mut st, nb, sc1)
+  let scase = k_rl(mut st, nat, sc2)
+  let mot_out = k_rl(mut st, nat, nb)
+  let app = k_mk_apps(mut st, rec1, [mot_out, zcase, scase, b0])
+  let res = k_rl(mut st, nat, app)
+  res
+}
+
+def k_natop_ref(mut st : KernelState, name : String) → Option[Nat] {
+  let nat = k_rc(mut st, "Nat")
+  let bool_t = k_rc(mut st, "Bool")
+  let nsucc = k_rc(mut st, "Nat.succ")
+  let nzero = k_rc(mut st, "Nat.zero")
+  let rec1 = k_r_natrec1(mut st)
+  let b0 = k_rb(mut st, 0)
+  let b1 = k_rb(mut st, 1)
+  let b2 = k_rb(mut st, 2)
+  let b3 = k_rb(mut st, 3)
+  if name == "Nat.pred" {
+    let motive = k_rl(mut st, nat, nat)
+    let stp1 = k_rl(mut st, nat, b1)
+    let stp = k_rl(mut st, nat, stp1)
+    let app = k_mk_apps(mut st, rec1, [motive, nzero, stp, b0])
+    let r = k_rl(mut st, nat, app)
+    return some(r)
+  }
+  if name == "Nat.add" {
+    let sb0 = k_mk_app(mut st, nsucc, b0)
+    let r = k_r_nat_binop(mut st, b1, sb0)
+    return some(r)
+  }
+  if name == "Nat.sub" {
+    let prc = k_rc(mut st, "Nat.pred")
+    let pb0 = k_mk_app(mut st, prc, b0)
+    let r = k_r_nat_binop(mut st, b1, pb0)
+    return some(r)
+  }
+  if name == "Nat.mul" {
+    let addc = k_rc(mut st, "Nat.add")
+    let stp = k_mk_apps(mut st, addc, [b0, b3])
+    let r = k_r_nat_binop(mut st, nzero, stp)
+    return some(r)
+  }
+  if name == "Nat.beq" {
+    let mb = k_rl(mut st, nat, bool_t)
+    let btrue = k_rc(mut st, "Bool.true")
+    let bfalse = k_rc(mut st, "Bool.false")
+    let st1 = k_rl(mut st, bool_t, bfalse)
+    let st2 = k_rl(mut st, nat, st1)
+    let zapp = k_mk_apps(mut st, rec1, [mb, btrue, st2, b0])
+    let zc = k_rl(mut st, nat, zapp)
+    let r = k_r_nat_cmp(mut st, zc)
+    return some(r)
+  }
+  if name == "Nat.ble" {
+    let btrue = k_rc(mut st, "Bool.true")
+    let zc = k_rl(mut st, nat, btrue)
+    let r = k_r_nat_cmp(mut st, zc)
+    return some(r)
+  }
+  if name == "Nat.pow2" {
+    let motive = k_rl(mut st, nat, nat)
+    let one = k_intern_expr(mut st, EvDagExpr.DagLitNat([1]))
+    let addc = k_rc(mut st, "Nat.add")
+    let dbl = k_mk_apps(mut st, addc, [b0, b0])
+    let stp1 = k_rl(mut st, nat, dbl)
+    let stp = k_rl(mut st, nat, stp1)
+    let app = k_mk_apps(mut st, rec1, [motive, one, stp, b0])
+    let r = k_rl(mut st, nat, app)
+    return some(r)
+  }
+  if name == "Nat.divMod" {
+    let np = k_rc(mut st, "NatPair")
+    let mk = k_rc(mut st, "NatPair.mk")
+    let np_s = k_intern_str(mut st, "NatPair")
+    let p0 = k_intern_expr(mut st, EvDagExpr.DagProj(np_s, 0, b0))
+    let p1 = k_intern_expr(mut st, EvDagExpr.DagProj(np_s, 1, b0))
+    let sp1 = k_mk_app(mut st, nsucc, p1)
+    let sp0 = k_mk_app(mut st, nsucc, p0)
+    let fcase = k_mk_apps(mut st, mk, [p0, sp1])
+    let tcase = k_mk_apps(mut st, mk, [sp0, nzero])
+    let beqc = k_rc(mut st, "Nat.beq")
+    let cond = k_mk_apps(mut st, beqc, [sp1, b2])
+    let brec1 = k_r_boolrec1(mut st)
+    let bmot = k_rl(mut st, bool_t, np)
+    let bsel = k_mk_apps(mut st, brec1, [bmot, fcase, tcase, cond])
+    let stp1 = k_rl(mut st, np, bsel)
+    let stp = k_rl(mut st, nat, stp1)
+    let zpair = k_mk_apps(mut st, mk, [nzero, nzero])
+    let nmot = k_rl(mut st, nat, np)
+    let body = k_mk_apps(mut st, rec1, [nmot, zpair, stp, b1])
+    let l1 = k_rl(mut st, nat, body)
+    let l2 = k_rl(mut st, nat, l1)
+    return some(l2)
+  }
+  if name == "Nat.div" ∨ name == "Nat.mod" {
+    let idx : Nat = if name == "Nat.div" then 0 else 1
+    let dmc = k_rc(mut st, "Nat.divMod")
+    let dm = k_mk_apps(mut st, dmc, [b1, b0])
+    let np_s = k_intern_str(mut st, "NatPair")
+    let pr = k_intern_expr(mut st, EvDagExpr.DagProj(np_s, idx, dm))
+    let l1 = k_rl(mut st, nat, pr)
+    let l2 = k_rl(mut st, nat, l1)
+    return some(l2)
+  }
+  none
+}
+
+def k_ind_shape_ok(mut st : KernelState, iname : String, cnames_want : List[String], fields_want : List[Nat]) → Bool {
+  let z = k_intern_lvl(mut st, EvDagLevel.DagZero)
+  let one = k_intern_lvl(mut st, EvDagLevel.DagSucc(z))
+  let type0 = k_mk_sort(mut st, one)
+  match Map.lookup(st.env, iname) {
+    some(KernelEnvEntry.EInduct(_, lp, ity, np, ni, cnames, irec, _)) ⇒ {
+      if lp.length ≠ 0 ∨ np ≠ 0 ∨ ni ≠ 0 ∨ irec ∨ cnames ≠ cnames_want { return false }
+      let eq_ty = k_alpha_eq_rec(mut st, ity, type0, 16)
+      if ¬eq_ty { return false }
+      for ci in 0 .. cnames.length {
+        match Map.lookup(st.env, cnames[ci]) {
+          some(KernelEnvEntry.ECtor(_, clp, _, cind, cidx, cnp, cnf)) ⇒ {
+            if clp.length ≠ 0 ∨ cind ≠ iname ∨ cidx ≠ ci ∨ cnp ≠ 0 ∨ cnf ≠ fields_want[ci] { return false }
+          }
+          _ ⇒ return false
+        }
+      }
+      true
+    }
+    _ ⇒ false
+  }
+}
+
+def k_rec_is_for(st : KernelState, rname : String, iname : String) → Bool {
+  match Map.lookup(st.env, rname) {
+    some(KernelEnvEntry.ERec(_, lp, _, ind, np, ni, nm, _, kflag, _)) ⇒
+      ind == iname ∧ lp.length == 1 ∧ np == 0 ∧ ni == 0 ∧ nm == 1 ∧ ¬kflag
+    _ ⇒ false
+  }
+}
+
+def k_natop_canon(mut st : KernelState, name : String, val : Nat, red : Nat) → Bool {
+  if red == 0 { return false }
+  let bit = k_natop_bit(name)
+  if bit == 0 { return false }
+  let nc_ok = k_check_canonical_nat(mut st, 64)
+  if ¬nc_ok ∨ k_has_err(st) { return false }
+  if ¬k_rec_is_for(st, "Nat.rec", "Nat") { return false }
+  if name == "Nat.sub" ∧ ¬k_natop_has(st.natop_mask, 1) { return false }
+  if (name == "Nat.mul" ∨ name == "Nat.pow2") ∧ ¬k_natop_has(st.natop_mask, 2) { return false }
+  if name == "Nat.beq" ∨ name == "Nat.ble" ∨ name == "Nat.divMod" {
+    let bok = k_ind_shape_ok(mut st, "Bool", ["Bool.false", "Bool.true"], [0, 0])
+    if ¬bok { return false }
+  }
+  if name == "Nat.divMod" ∨ name == "Nat.div" ∨ name == "Nat.mod" {
+    let npok = k_ind_shape_ok(mut st, "NatPair", ["NatPair.mk"], [2])
+    if ¬npok { return false }
+    let nat = k_rc(mut st, "Nat")
+    let np = k_rc(mut st, "NatPair")
+    let f1 = k_mk_forall(mut st, "_", 0, nat, np)
+    let want_ty = k_mk_forall(mut st, "_", 0, nat, f1)
+    let mk_ty = match Map.lookup(st.env, "NatPair.mk") {
+      some(KernelEnvEntry.ECtor(_, _, cty, _, _, _, _)) ⇒ cty
+      _ ⇒ 0
+    }
+    if mk_ty == 0 { return false }
+    let ty_eq = k_alpha_eq_rec(mut st, mk_ty, want_ty, 64)
+    if ¬ty_eq { return false }
+  }
+  if name == "Nat.divMod" {
+    if ¬k_rec_is_for(st, "Bool.rec", "Bool") ∨ ¬k_natop_has(st.natop_mask, 16) { return false }
+  }
+  if (name == "Nat.div" ∨ name == "Nat.mod") ∧ ¬k_natop_has(st.natop_mask, 128) { return false }
+  let ref_opt = k_natop_ref(mut st, name)
+  match ref_opt {
+    some(r) ⇒ {
+      let eq_v = k_alpha_eq_rec(mut st, val, r, 256)
+      eq_v ∧ ¬k_has_err(st)
+    }
+    none ⇒ false
+  }
+}
+
+; Iterative little-endian byte encoding (max 4096 bytes, zero recursion frames).
+def k_nat_to_le_bytes_cap(n : Nat, max_bytes : Nat) → Option[List[Nat]] {
+  var cur : Nat = n
+  var out : List[Nat] = []
+  for _ in 0 .. max_bytes {
+    if cur == 0 { return some(out) }
+    out = out ++ [cur mod 256]
+    cur = cur / 256
+  }
+  if cur == 0 then some(out) else none
+}
+
+; Literal value of `e` after WHNF (literals, Nat.zero, and bounded Nat.succ chains).
+; Rejects open terms (containing FVars) so symbolic expressions never trigger
+; speculative full WHNF, and caps nested WHNF depth to keep C/native stack bounded.
+def k_nat_lit_of(mut st : KernelState, e : Nat, fuel : Nat) → Option[Nat] {
+  var cur : Nat = e
+  var add : Nat = 0
+  let sub_f : Nat = if fuel > 2 then fuel - 2 else 0
+  for _ in 0 .. 256 {
+    if st.expr_hf[cur] { return none }
+    var w : Nat = cur
+    let already_val = match st.exprs[cur] {
+      EvDagExpr.DagLitNat(_) ⇒ true
+      EvDagExpr.DagConst(ns, ls) ⇒ ls.length == 0 ∧ st.strings[ns] == "Nat.zero"
+      EvDagExpr.DagApp(f, _) ⇒ match st.exprs[f] {
+        EvDagExpr.DagConst(fns, fls) ⇒ fls.length == 0 ∧ st.strings[fns] == "Nat.succ"
+        _ ⇒ false
+      }
+      _ ⇒ false
+    }
+    if ¬already_val {
+      if sub_f == 0 { return none }
+      w = k_eval(mut st, 1, cur, 0, sub_f)
+      if k_has_err(st) { return none }
+      if st.expr_hf[w] { return none }
+    }
+    match st.exprs[w] {
+      EvDagExpr.DagLitNat(bs) ⇒ {
+        if bs.length > 4096 { return none }
+        return some(ev_le_bytes_to_nat(bs) + add)
+      }
+      EvDagExpr.DagConst(ns, ls) ⇒ {
+        if ls.length == 0 ∧ st.strings[ns] == "Nat.zero" { return some(add) }
+        return none
+      }
+      EvDagExpr.DagApp(f, x) ⇒ {
+        match st.exprs[f] {
+          EvDagExpr.DagConst(fns, fls) ⇒ {
+            if fls.length ≠ 0 ∨ st.strings[fns] ≠ "Nat.succ" { return none }
+            add = add + 1
+            cur = x
+          }
+          _ ⇒ return none
+        }
+      }
+      _ ⇒ return none
+    }
+  }
+  none
+}
+
+def k_mk_nat_lit_opt(mut st : KernelState, v : Nat) → Option[Nat] {
+  if v == 0 {
+    let z = k_mk_const(mut st, "Nat.zero", [])
+    return some(z)
+  }
+  match k_nat_to_le_bytes_cap(v, 4096) {
+    some(bs) ⇒ {
+      let e = k_intern_expr(mut st, EvDagExpr.DagLitNat(bs))
+      some(e)
+    }
+    none ⇒ none
+  }
+}
+
+def k_natop_eval(mut st : KernelState, name : String, args : List[Nat], fuel : Nat) → Option[Nat] {
+  if fuel == 0 { return none }
+  let unary = name == "Nat.pred" ∨ name == "Nat.pow2"
+  let arity : Nat = if unary then 1 else 2
+  if args.length < arity { return none }
+  let rec_second = name == "Nat.add" ∨ name == "Nat.sub" ∨ name == "Nat.mul"
+  var a : Nat = 0
+  var b : Nat = 0
+  if rec_second {
+    let b_opt = k_nat_lit_of(mut st, args[1], fuel - 1)
+    match b_opt {
+      some(v) ⇒ { b = v }
+      none ⇒ return none
+    }
+    let a_opt = k_nat_lit_of(mut st, args[0], fuel - 1)
+    match a_opt {
+      some(v) ⇒ { a = v }
+      none ⇒ return none
+    }
+  } else {
+    let a_opt = k_nat_lit_of(mut st, args[0], fuel - 1)
+    match a_opt {
+      some(v) ⇒ { a = v }
+      none ⇒ return none
+    }
+    if ¬unary {
+      let b_opt = k_nat_lit_of(mut st, args[1], fuel - 1)
+      match b_opt {
+        some(v) ⇒ { b = v }
+        none ⇒ return none
+      }
+    }
+  }
+  if ¬k_tick(mut st) { return none }
+  var res_opt : Option[Nat] = none
+  if name == "Nat.pred" {
+    res_opt = k_mk_nat_lit_opt(mut st, if a > 0 then a - 1 else 0)
+  } else if name == "Nat.add" {
+    res_opt = k_mk_nat_lit_opt(mut st, a + b)
+  } else if name == "Nat.sub" {
+    res_opt = k_mk_nat_lit_opt(mut st, if a ≥ b then a - b else 0)
+  } else if name == "Nat.mul" {
+    let na = match k_nat_to_le_bytes_cap(a, 4096) { some(bs) ⇒ bs.length, none ⇒ 4097 }
+    let nb = match k_nat_to_le_bytes_cap(b, 4096) { some(bs) ⇒ bs.length, none ⇒ 4097 }
+    if na + nb > 4096 { return none }
+    res_opt = k_mk_nat_lit_opt(mut st, a * b)
+  } else if name == "Nat.beq" {
+    let c = k_mk_const(mut st, if a == b then "Bool.true" else "Bool.false", [])
+    res_opt = some(c)
+  } else if name == "Nat.ble" {
+    let c = k_mk_const(mut st, if a ≤ b then "Bool.true" else "Bool.false", [])
+    res_opt = some(c)
+  } else if name == "Nat.pow2" {
+    if a ≥ 32768 { return none }
+    let zbytes = a / 8
+    let rem = a mod 8
+    var bit_val : Nat = 1
+    for _ in 0 .. rem { bit_val = bit_val * 2 }
+    var bs : List[Nat] = []
+    for _ in 0 .. zbytes { bs = bs ++ [0] }
+    bs = bs ++ [bit_val]
+    let e = k_intern_expr(mut st, EvDagExpr.DagLitNat(bs))
+    res_opt = some(e)
+  } else if name == "Nat.div" {
+    res_opt = k_mk_nat_lit_opt(mut st, if b == 0 then 0 else a / b)
+  } else if name == "Nat.mod" {
+    res_opt = k_mk_nat_lit_opt(mut st, if b == 0 then a else a mod b)
+  } else if name == "Nat.divMod" {
+    let q = if b == 0 then 0 else a / b
+    let r = if b == 0 then a else a mod b
+    let q_opt = k_mk_nat_lit_opt(mut st, q)
+    let r_opt = k_mk_nat_lit_opt(mut st, r)
+    match (q_opt, r_opt) {
+      (some(qe), some(re)) ⇒ {
+        let mk = k_mk_const(mut st, "NatPair.mk", [])
+        let pe = k_mk_apps(mut st, mk, [qe, re])
+        res_opt = some(pe)
+      }
+      _ ⇒ ()
+    }
+  } else {
+    return none
+  }
+  if k_has_err(st) { return none }
+  match res_opt {
+    none ⇒ none
+    some(res) ⇒ {
+      let rest = args.slice(arity, args.length)
+      if rest.length == 0 { return some(res) }
+      let app = k_mk_apps(mut st, res, rest)
+      some(app)
+    }
+  }
+}
+
+
+def k_unfold_or_natop(mut st : KernelState, nm : String, lp : List[String], ls : List[Nat], val : Nat, args : List[Nat], fuel : Nat) → Nat {
+  if st.natop_mask > 0 ∧ ls.length == 0 ∧ k_natop_has(st.natop_mask, k_natop_bit(nm)) {
+    let fv_opt = k_natop_eval(mut st, nm, args, fuel)
+    if k_has_err(st) { return 0 }
+    match fv_opt {
+      some(v) ⇒ return k_eval(mut st, 0, v, 0, fuel)
+      none ⇒ ()
+    }
+  }
+  let body = k_subst_levels_expr(mut st, val, lp, ls)
+  if k_has_err(st) { return 0 }
+  let app = k_mk_apps(mut st, body, args)
+  k_eval(mut st, 0, app, 0, fuel)
+}
+
+
 def k_whnf_rec_iota(mut st : KernelState, lp : List[String], ind_name : String, np : Nat, ni : Nat, nm : Nat, nmin : Nat, kflag : Bool, rules : List[KernelRecRule], ls : List[Nat], args : List[Nat], fuel : Nat) → Option[Nat] {
   let major_idx = np + nm + nmin + ni
   if args.length ≤ major_idx ∨ ls.length ≠ lp.length { return none }
@@ -1648,7 +2153,14 @@ def k_whnf_loop(mut st : KernelState, mode : Nat, e0 : Nat, fuel : Nat) → Nat 
       }
       EvDagExpr.DagConst(ns, ls) ⇒ {
         let cname = st.strings[ns]
-        match Map.lookup(st.env, cname) {
+        var fast_opt : Option[Nat] = none
+        if mode == 1 ∧ st.natop_mask > 0 ∧ ls.length == 0 ∧ k_natop_has(st.natop_mask, k_natop_bit(cname)) {
+          fast_opt = k_natop_eval(mut st, cname, args, fuel - 1)
+        }
+        if k_has_err(st) { return 0 }
+        match fast_opt {
+          some(fr) ⇒ some(fr)
+          none ⇒ match Map.lookup(st.env, cname) {
           some(KernelEnvEntry.EDef(_, lp, _, val, red, _)) ⇒
             if mode == 1 ∧ red ≠ 0 ∧ ls.length == lp.length then {
               let body = k_subst_levels_expr(mut st, val, lp, ls)
@@ -1681,6 +2193,7 @@ def k_whnf_loop(mut st : KernelState, mode : Nat, e0 : Nat, fuel : Nat) → Nat 
               }
             } else none
           _ ⇒ none
+          }
         }
       }
       _ ⇒ none
@@ -2250,24 +2763,20 @@ def k_def_eq_body(mut st : KernelState, e1 : Nat, e2 : Nat, fuel : Nat) → Nat 
         }
         if k_has_err(st) { return 0 }
         if lh ≥ rh {
-          let body = k_subst_levels_expr(mut st, lval, llp, lls)
-          lhs = if k_has_err(st) then 0 else k_eval(mut st, 0, k_mk_apps(mut st, body, lu.2), 0, fuel - 1)
+          lhs = k_unfold_or_natop(mut st, lnm, llp, lls, lval, lu.2, fuel - 1)
         } else {
-          let body = k_subst_levels_expr(mut st, rval, rlp, rls)
-          rhs = if k_has_err(st) then 0 else k_eval(mut st, 0, k_mk_apps(mut st, body, ru.2), 0, fuel - 1)
+          rhs = k_unfold_or_natop(mut st, rnm, rlp, rls, rval, ru.2, fuel - 1)
         }
         if k_has_err(st) { return 0 }
         if lhs == rhs { return 1 }
       }
-      (some((_, llp, lls, lval, _)), none) ⇒ {
-        let body = k_subst_levels_expr(mut st, lval, llp, lls)
-        lhs = if k_has_err(st) then 0 else k_eval(mut st, 0, k_mk_apps(mut st, body, lu.2), 0, fuel - 1)
+      (some((lnm, llp, lls, lval, _)), none) ⇒ {
+        lhs = k_unfold_or_natop(mut st, lnm, llp, lls, lval, lu.2, fuel - 1)
         if k_has_err(st) { return 0 }
         if lhs == rhs { return 1 }
       }
-      (none, some((_, rlp, rls, rval, _))) ⇒ {
-        let body = k_subst_levels_expr(mut st, rval, rlp, rls)
-        rhs = if k_has_err(st) then 0 else k_eval(mut st, 0, k_mk_apps(mut st, body, ru.2), 0, fuel - 1)
+      (none, some((rnm, rlp, rls, rval, _))) ⇒ {
+        rhs = k_unfold_or_natop(mut st, rnm, rlp, rls, rval, ru.2, fuel - 1)
         if k_has_err(st) { return 0 }
         if lhs == rhs { return 1 }
       }
@@ -3848,6 +4357,13 @@ def k_check_decl(mut st : KernelState, d : EvDagDecl, allow_extra_axioms : Bool)
         return ()
       }
       st.env = Map.insert(st.env, name, KernelEnvEntry.EDef(name, lparams, ty, val, red, height))
+      if lparams.length == 0 {
+        let is_can = k_natop_canon(mut st, name, val, red)
+        if is_can {
+          st.natop_mask = k_natop_set(st.natop_mask, k_natop_bit(name))
+        }
+      }
+      if k_has_err(st) { return () }
     }
 
     EvDagDecl.DagThm(_, _, ty, val) ⇒ {

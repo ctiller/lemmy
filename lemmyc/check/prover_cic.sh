@@ -1180,6 +1180,34 @@ expect_reject "n48_amb_q_F" "--check-demands" "" < "$TMPDIR/n48_amb_q.lemmy"
 } > "$TMPDIR/n48_pos.lemmy"
 expect_cic_ok "n48_match_semantics_pos" 34 < "$TMPDIR/n48_pos.lemmy"
 
+expect_cic_ok "p_fast_nat_literals" 10 <<'EOF'
+def big_add(a : Nat, b : Nat) → Nat { a + b }
+def big_sub(a : Nat, b : Nat) → Nat { a - b }
+def big_mul(a : Nat, b : Nat) → Nat { a * b }
+def big_div(a : Nat, b : Nat) → Nat { a / b }
+def big_mod(a : Nat, b : Nat) → Nat { a mod b }
+def big_le(a : Nat, b : Nat) → Bool { a ≤ b }
+theorem t_le4096 : 4096 ≤ 4112 by { decide }
+theorem t_lt4096 : 4096 < 4112 by { decide }
+theorem t_add : big_add(100000000000000000000, 200000000000000000000) == 300000000000000000000 by { rfl }
+theorem t_sub : big_sub(100000000000000000000, 123456789) == 99999999999876543211 by { rfl }
+theorem t_mul : big_mul(12345678901234567890, 98765432109876543210) == 1219326311370217952237463801111263526900 by { rfl }
+theorem t_div : big_div(1000000000000000000000000000007, 97) == 10309278350515463917525773195 by { rfl }
+theorem t_mod : big_mod(1000000000000000000000000000007, 97) == 92 by { rfl }
+theorem t_le  : big_le(100000000000000000000, 100000000000000000001) == true by { rfl }
+theorem t_le_nat : big_add(4000, 96) ≤ big_add(4000, 112) by { decide }
+theorem t_le_nat_big : big_add(1000000000, 4096) ≤ big_add(1000000000, 4112) by { decide }
+EOF
+
+expect_reject "n49_fast_nat_false_sum" "--check-demands --verify-evidence" "" <<'EOF'
+def big_add(a : Nat, b : Nat) → Nat { a + b }
+theorem bad : big_add(100000000000000000000, 200000000000000000000) == 300000000000000000001 by { rfl }
+EOF
+
+expect_reject "n50_fast_nat_false_le" "--check-demands --verify-evidence" "" <<'EOF'
+theorem bad : 4113 ≤ 4112 by { decide }
+EOF
+
 echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then

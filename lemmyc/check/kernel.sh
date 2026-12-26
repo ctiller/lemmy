@@ -1692,5 +1692,194 @@ def _r19():
 
 _r19()
 
+# R20: Sound literal fast path for canonical Nat arithmetic. The prelude below is
+# alpha-equivalent to lemmyc/prover.lemmy's canonical unary definitions; the kernel
+# accelerates an op only when its definition (and every dependency) is canonical
+# and transparent.
+def _r20():
+    NAT_T = Const("Nat")
+    BOOL_T = Const("Bool")
+    NP_T = Const("NatPair")
+    BOOL_DECLS = [
+        ("Induct", "Bool", [], TYPE0, 0, 0, ["Bool.false", "Bool.true"], 0, 0),
+        ("Ctor", "Bool.false", [], BOOL_T, "Bool", 0, 0, 0),
+        ("Ctor", "Bool.true", [], BOOL_T, "Bool", 1, 0, 0),
+        ("Rec", "Bool.rec", ["u"],
+         ForallE("motive", ForallE("b", BOOL_T, SORT_U),
+           ForallE("f", App(BVar(0), Const("Bool.false")),
+             ForallE("t", App(BVar(1), Const("Bool.true")),
+               ForallE("b", BOOL_T, App(BVar(3), BVar(0)))))),
+         "Bool", 0, 0, 1, 2, 0,
+         [("Bool.false", 0, Lam("motive", ForallE("b", BOOL_T, SORT_U), Lam("f", App(BVar(0), Const("Bool.false")), Lam("t", App(BVar(1), Const("Bool.true")), BVar(1))))),
+          ("Bool.true", 0, Lam("motive", ForallE("b", BOOL_T, SORT_U), Lam("f", App(BVar(0), Const("Bool.false")), Lam("t", App(BVar(1), Const("Bool.true")), BVar(0)))))],
+         0),
+    ]
+    NATPAIR_DECLS = [
+        ("Induct", "NatPair", [], TYPE0, 0, 0, ["NatPair.mk"], 0, 0),
+        ("Ctor", "NatPair.mk", [], Arrow(NAT_T, Arrow(NAT_T, NP_T)), "NatPair", 0, 0, 2),
+    ]
+    REC1 = Const("Nat.rec", [L1])
+    def nat_binop(base, step):
+        return Lam("a", NAT_T, Lam("b", NAT_T, Apps(REC1, Lam("_", NAT_T, NAT_T), base, Lam("k", NAT_T, Lam("ih", NAT_T, step)), BVar(0))))
+    def nat_cmp(zcase):
+        nb = Arrow(NAT_T, BOOL_T)
+        inner = Apps(REC1, Lam("_", NAT_T, BOOL_T), Const("Bool.false"), Lam("y", NAT_T, Lam("_", BOOL_T, App(BVar(3), BVar(1)))), BVar(0))
+        return Lam("a", NAT_T, Apps(REC1, Lam("_", NAT_T, nb), zcase, Lam("x", NAT_T, Lam("ih", nb, Lam("b", NAT_T, inner))), BVar(0)))
+    def ndef(name, ty, val, red=1):
+        return ("Def", name, [], ty, val, red, 1)
+    NN = Arrow(NAT_T, NAT_T)
+    NNN = Arrow(NAT_T, Arrow(NAT_T, NAT_T))
+    NNB = Arrow(NAT_T, Arrow(NAT_T, BOOL_T))
+    pred_val = Lam("n", NAT_T, Apps(REC1, Lam("_", NAT_T, NAT_T), Const("Nat.zero"), Lam("k", NAT_T, Lam("_", NAT_T, BVar(1))), BVar(0)))
+    add_val = nat_binop(BVar(1), App(Const("Nat.succ"), BVar(0)))
+    sub_val = nat_binop(BVar(1), App(Const("Nat.pred"), BVar(0)))
+    mul_val = nat_binop(Const("Nat.zero"), Apps(Const("Nat.add"), BVar(0), BVar(3)))
+    beq_val = nat_cmp(Lam("b", NAT_T, Apps(REC1, Lam("_", NAT_T, BOOL_T), Const("Bool.true"), Lam("_", NAT_T, Lam("_", BOOL_T, Const("Bool.false"))), BVar(0))))
+    ble_val = nat_cmp(Lam("_", NAT_T, Const("Bool.true")))
+    pow2_val = Lam("n", NAT_T, Apps(REC1, Lam("_", NAT_T, NAT_T), LitNat(1), Lam("_", NAT_T, Lam("ih", NAT_T, Apps(Const("Nat.add"), BVar(0), BVar(0)))), BVar(0)))
+    P0 = Proj("NatPair", 0, BVar(0))
+    P1 = Proj("NatPair", 1, BVar(0))
+    dm_step = Lam("_", NAT_T, Lam("ih", NP_T,
+        Apps(Const("Bool.rec", [L1]), Lam("_", BOOL_T, NP_T),
+             Apps(Const("NatPair.mk"), P0, App(Const("Nat.succ"), P1)),
+             Apps(Const("NatPair.mk"), App(Const("Nat.succ"), P0), Const("Nat.zero")),
+             Apps(Const("Nat.beq"), App(Const("Nat.succ"), P1), BVar(2)))))
+    divmod_val = Lam("a", NAT_T, Lam("c", NAT_T, Apps(REC1, Lam("_", NAT_T, NP_T), Apps(Const("NatPair.mk"), Const("Nat.zero"), Const("Nat.zero")), dm_step, BVar(1))))
+    div_val = Lam("a", NAT_T, Lam("c", NAT_T, Proj("NatPair", 0, Apps(Const("Nat.divMod"), BVar(1), BVar(0)))))
+    mod_val = Lam("a", NAT_T, Lam("c", NAT_T, Proj("NatPair", 1, Apps(Const("Nat.divMod"), BVar(1), BVar(0)))))
+
+    def natops(over=None, red_over=None):
+        over = over or {}
+        red_over = red_over or {}
+        vals = [("Nat.pred", NN, pred_val), ("Nat.add", NNN, add_val), ("Nat.sub", NNN, sub_val), ("Nat.mul", NNN, mul_val),
+                ("Nat.beq", NNB, beq_val), ("Nat.ble", NNB, ble_val), ("Nat.pow2", NN, pow2_val),
+                ("Nat.divMod", Arrow(NAT_T, Arrow(NAT_T, NP_T)), divmod_val), ("Nat.div", NNN, div_val), ("Nat.mod", NNN, mod_val)]
+        return [ndef(n, t, over.get(n, v), red_over.get(n, 1)) for (n, t, v) in vals]
+
+    FAST_PRELUDE = EQ_DECLS + NAT_DECLS + BOOL_DECLS + NATPAIR_DECLS
+    def lit(n):
+        return LitNat(n) if n > 0 else Const("Nat.zero")
+    def eq_thm(name, lhs, rhs_e, ty=NAT_T):
+        stmt = Apps(Const("Eq", [L1]), ty, lhs, rhs_e)
+        return ("Thm", name, [], stmt, Apps(Const("Eq.refl", [L1]), ty, rhs_e)), stmt
+
+    def py_op(op, a, b):
+        if op == "Nat.add": return a + b
+        if op == "Nat.sub": return max(a - b, 0)
+        if op == "Nat.mul": return a * b
+        if op == "Nat.div": return 0 if b == 0 else a // b
+        if op == "Nat.mod": return a if b == 0 else a % b
+        if op == "Nat.beq": return a == b
+        if op == "Nat.ble": return a <= b
+        raise ValueError(op)
+    def rhs_of(v):
+        if isinstance(v, bool): return Const("Bool.true" if v else "Bool.false")
+        return lit(v)
+
+    import random
+    rng = random.Random(20261226)
+    BIG_OPS = ["Nat.add", "Nat.sub", "Nat.mul", "Nat.div", "Nat.mod", "Nat.beq", "Nat.ble"]
+    big_thms = []
+    for i in range(56):
+        op = BIG_OPS[i % len(BIG_OPS)]
+        a = rng.choice([0, 1, 7, rng.randrange(1, 10**6), rng.randrange(1, 2**64), rng.randrange(1, 2**200)])
+        b = rng.choice([0, 1, 3, rng.randrange(1, 10**5), rng.randrange(1, 2**40), a])
+        v = py_op(op, a, b)
+        th, _ = eq_thm(f"big{i}", Apps(Const(op), lit(a), lit(b)), rhs_of(v), BOOL_T if isinstance(v, bool) else NAT_T)
+        big_thms.append(th)
+    th_p2, _ = eq_thm("p2big", App(Const("Nat.pow2"), LitNat(300)), LitNat(2**300))
+    th_pr, _ = eq_thm("predbig", App(Const("Nat.pred"), LitNat(2**90)), LitNat(2**90 - 1))
+    th_le, _ = eq_thm("le4096", Apps(Const("Nat.ble"), LitNat(4096), LitNat(4112)), Const("Bool.true"), BOOL_T)
+    th_dm, _ = eq_thm("dmbig", Apps(Const("Nat.divMod"), LitNat(10**30 + 7), LitNat(97)),
+                      Apps(Const("NatPair.mk"), LitNat((10**30 + 7) // 97), LitNat((10**30 + 7) % 97)), NP_T)
+    th_d0, _ = eq_thm("div0", Apps(Const("Nat.div"), LitNat(987654321), Const("Nat.zero")), Const("Nat.zero"))
+    all_big = big_thms + [th_p2, th_pr, th_le, th_dm, th_d0]
+    d20a, _ = encode_cic(FAST_PRELUDE + natops() + all_big, all_big[-1][1], all_big[-1][3])
+    run_case("r20a_fast_nat_literals_56_random_big_accept", d20a, True)
+
+    # Exact agreement with unary evaluation on 56 randomized small inputs (both accelerated
+    # and non-canonical eta-expanded unary prelude prove the identical theorems).
+    small_thms = []
+    for i in range(56):
+        op = BIG_OPS[i % len(BIG_OPS)]
+        a = rng.randrange(0, 24)
+        b = rng.randrange(0, 9)
+        v = py_op(op, a, b)
+        th, _ = eq_thm(f"sm{i}", Apps(Const(op), lit(a), lit(b)), rhs_of(v), BOOL_T if isinstance(v, bool) else NAT_T)
+        small_thms.append(th)
+    d20b, _ = encode_cic(FAST_PRELUDE + natops() + small_thms, small_thms[-1][1], small_thms[-1][3])
+    run_case("r20b_fast_small_random_accept", d20b, True)
+    eta = lambda v: Lam("a", NAT_T, Lam("b", NAT_T, App(Lam("q", NNN, App(App(BVar(0), BVar(2)), BVar(1))), v)))
+    slow_over = {n: eta(v) for (n, v) in [("Nat.add", add_val), ("Nat.sub", sub_val), ("Nat.mul", mul_val), ("Nat.div", div_val), ("Nat.mod", mod_val)]}
+    slow_over["Nat.beq"] = Lam("a", NAT_T, Lam("b", NAT_T, App(Lam("q", NNB, App(App(BVar(0), BVar(2)), BVar(1))), beq_val)))
+    slow_over["Nat.ble"] = Lam("a", NAT_T, Lam("b", NAT_T, App(Lam("q", NNB, App(App(BVar(0), BVar(2)), BVar(1))), ble_val)))
+    d20c, _ = encode_cic(FAST_PRELUDE + natops(slow_over) + small_thms, small_thms[-1][1], small_thms[-1][3])
+    run_case("r20c_unary_small_random_accept", d20c, True)
+
+    # Negative controls: wrong arithmetic, mod-by-zero != 0, wrong ble
+    bad_sum, bs_st = eq_thm("bad_sum", Apps(Const("Nat.add"), LitNat(2**70), LitNat(5)), LitNat(2**70 + 6))
+    run_case("r20d_fast_wrong_sum_reject", encode_cic(FAST_PRELUDE + natops() + [bad_sum], "bad_sum", bs_st)[0], False)
+    bad_mod0, bm_st = eq_thm("bad_mod0", Apps(Const("Nat.mod"), LitNat(12345), Const("Nat.zero")), Const("Nat.zero"))
+    run_case("r20e_fast_mod_zero_is_dividend_reject", encode_cic(FAST_PRELUDE + natops() + [bad_mod0], "bad_mod0", bm_st)[0], False)
+    ok_mod0, om_st = eq_thm("ok_mod0", Apps(Const("Nat.mod"), LitNat(12345), Const("Nat.zero")), LitNat(12345))
+    run_case("r20f_fast_mod_zero_dividend_accept", encode_cic(FAST_PRELUDE + natops() + [ok_mod0], "ok_mod0", om_st)[0], True)
+    bad_ble, bl_st = eq_thm("bad_ble", Apps(Const("Nat.ble"), LitNat(4113), LitNat(4112)), Const("Bool.true"), BOOL_T)
+    run_case("r20g_fast_wrong_ble_reject", encode_cic(FAST_PRELUDE + natops() + [bad_ble], "bad_ble", bl_st)[0], False)
+
+    # Forged Nat.add (succ (succ ih)) must not be accelerated: 2 + 2 = 6 by unary evaluation
+    forged_add = nat_binop(BVar(1), App(Const("Nat.succ"), App(Const("Nat.succ"), BVar(0))))
+    f4, f4_st = eq_thm("forged4", Apps(Const("Nat.add"), LitNat(2), LitNat(2)), LitNat(4))
+    run_case("r20h_forged_add_not_accelerated_reject", encode_cic(FAST_PRELUDE + natops({"Nat.add": forged_add}) + [f4], "forged4", f4_st)[0], False)
+    f6, f6_st = eq_thm("forged6", Apps(Const("Nat.add"), LitNat(2), LitNat(2)), LitNat(6))
+    run_case("r20i_forged_add_unary_semantics_accept", encode_cic(FAST_PRELUDE + natops({"Nat.add": forged_add}) + [f6], "forged6", f6_st)[0], True)
+    # Forged Nat.pred (identity) blocks Nat.sub acceleration
+    forged_pred = Lam("n", NAT_T, BVar(0))
+    fs, fs_st = eq_thm("forged_sub", Apps(Const("Nat.sub"), LitNat(9), LitNat(4)), LitNat(5))
+    run_case("r20j_forged_pred_blocks_sub_reject", encode_cic(FAST_PRELUDE + natops({"Nat.pred": forged_pred}) + [fs], "forged_sub", fs_st)[0], False)
+    # Swapped Bool constructors block Nat.beq acceleration
+    SWAP_BOOL = [
+        ("Induct", "Bool", [], TYPE0, 0, 0, ["Bool.true", "Bool.false"], 0, 0),
+        ("Ctor", "Bool.true", [], BOOL_T, "Bool", 0, 0, 0),
+        ("Ctor", "Bool.false", [], BOOL_T, "Bool", 1, 0, 0),
+    ]
+    sb, sb_st = eq_thm("swap_beq", Apps(Const("Nat.beq"), LitNat(2**80), LitNat(2**80)), Const("Bool.true"), BOOL_T)
+    run_case("r20k_swapped_bool_not_accelerated_reject",
+             encode_cic(EQ_DECLS + NAT_DECLS + SWAP_BOOL + NATPAIR_DECLS + natops()[:6] + [sb], "swap_beq", sb_st)[0], False)
+    # Opaque (red=0) canonical Nat.add must not be accelerated
+    op_add, oa_st = eq_thm("op_add", Apps(Const("Nat.add"), LitNat(2), LitNat(2)), LitNat(4))
+    run_case("r20l_opaque_add_not_accelerated_reject",
+             encode_cic(FAST_PRELUDE + natops(red_over={"Nat.add": 0}) + [op_add], "op_add", oa_st)[0], False)
+    # Forged Nat.add also blocks Nat.mul acceleration (even when Nat.mul body is canonical)
+    fm, fm_st = eq_thm("forged_mul", Apps(Const("Nat.mul"), LitNat(2), LitNat(3)), LitNat(6))
+    run_case("r20m_forged_add_blocks_mul_reject",
+             encode_cic(FAST_PRELUDE + natops({"Nat.add": forged_add}) + [fm], "forged_mul", fm_st)[0], False)
+    # Forged Nat.add blocks Nat.pow2 acceleration (with forged add, pow2 3 = 27 != 8)
+    fp2, fp2_st = eq_thm("forged_p2", App(Const("Nat.pow2"), LitNat(3)), LitNat(8))
+    run_case("r20n_forged_add_blocks_pow2_reject",
+             encode_cic(FAST_PRELUDE + natops({"Nat.add": forged_add}) + [fp2], "forged_p2", fp2_st)[0], False)
+    # Swapped Bool constructors + matching swapped Bool.rec block Nat.divMod acceleration
+    SWAP_BOOL_REC = SWAP_BOOL + [
+        ("Rec", "Bool.rec", ["u"],
+         ForallE("motive", ForallE("b", BOOL_T, SORT_U),
+           ForallE("t", App(BVar(0), Const("Bool.true")),
+             ForallE("f", App(BVar(1), Const("Bool.false")),
+               ForallE("b", BOOL_T, App(BVar(3), BVar(0)))))),
+         "Bool", 0, 0, 1, 2, 0,
+         [("Bool.true", 0, Lam("motive", ForallE("b", BOOL_T, SORT_U), Lam("t", App(BVar(0), Const("Bool.true")), Lam("f", App(BVar(1), Const("Bool.false")), BVar(1))))),
+          ("Bool.false", 0, Lam("motive", ForallE("b", BOOL_T, SORT_U), Lam("t", App(BVar(0), Const("Bool.true")), Lam("f", App(BVar(1), Const("Bool.false")), BVar(0)))))],
+         0),
+    ]
+    sdm, sdm_st = eq_thm("swap_dm", Apps(Const("Nat.divMod"), LitNat(10), LitNat(3)),
+                         Apps(Const("NatPair.mk"), LitNat(3), LitNat(1)), NP_T)
+    run_case("r20o_swapped_bool_blocks_divmod_reject",
+             encode_cic(EQ_DECLS + NAT_DECLS + SWAP_BOOL_REC + NATPAIR_DECLS + natops() + [sdm], "swap_dm", sdm_st)[0], False)
+    # Forged Nat.divMod (always (0, 0)) blocks Nat.div/Nat.mod acceleration
+    forged_dm = Lam("a", NAT_T, Lam("c", NAT_T, Apps(Const("NatPair.mk"), Const("Nat.zero"), Const("Nat.zero"))))
+    fdv, fdv_st = eq_thm("forged_div", Apps(Const("Nat.div"), LitNat(10), LitNat(3)), LitNat(3))
+    run_case("r20p_forged_divmod_blocks_div_reject",
+             encode_cic(FAST_PRELUDE + natops({"Nat.divMod": forged_dm}) + [fdv], "forged_div", fdv_st)[0], False)
+
+_r20()
+
 print(f"ALL {passed} lemmyc/kernel.lemmy TESTS PASSED!")
 PYEOF
