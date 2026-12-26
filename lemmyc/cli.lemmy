@@ -244,7 +244,7 @@ def cli_verify_checked_evidence_opts(
   var verified_cic_ids = Set.empty[Nat]
   if allow_fork ∧ host.can_fork ∧ blobs.length > 4 {
     let n = blobs.length
-    let batch : Nat = 2
+    let batch : Nat = 12
     let max_conc : Nat = 16
     let n_batches = (n + batch - 1) / batch
     var next_b : Nat = 0
@@ -5033,7 +5033,12 @@ def cli_fast_merge_split_elf64_str(
   let scratch_sz : Nat = 640 + n_sh * 128 + ht_cap * 8 + max_syms * 36 + mlen * 2 + 8192
   let total_cap : Nat = out_limit + scratch_sz
 
-  let pass1 = String.buildRawFrom(all_metas_str, total_cap, @cli_elf_merge_pass1, n_sh, out_limit, ht_cap)
+  var pass1 = ""
+  if total_cap < 72057594037927903 {
+    pass1 = String.buildRawFrom(all_metas_str, total_cap, @cli_elf_merge_pass1, n_sh, out_limit, ht_cap)
+  } else {
+    return none
+  }
   if pass1.length ≤ 96 { return none }
   let fbase = pass1.length - 32
   let fbs = String.toBytes(cli_h_str_slice(host, pass1, fbase, pass1.length))
@@ -5051,7 +5056,8 @@ def cli_fast_merge_split_elf64_str(
   ; Pass 2: Remap .rela.text directly via verified raw-byte kernel (~2.5 ms, zero forks / zero List[Nat])
   let _ = tmp_pfx
   var rtext_str = ""
-  if rtext_len > 0 {
+  if rtext_len ≥ 72057594037927903 { return none }
+  if rtext_len > 0 ∧ rtext_len < 72057594037927903 {
     rtext_str = String.buildRawFrom(rmp_str ++ all_rtext_str, rtext_len, @cli_elf_remap_rtext, rmp_str.length, n_sh)
     if rtext_str.length ≠ rtext_len { return none }
   }
@@ -5722,6 +5728,45 @@ def cli_field_ty_is_prim_only(bs : List[Nat], start : Nat, lim : Nat) → Bool {
   cli_collect_user_ty_refs(bs, start, lim).length == 0
 }
 
+def cli_ty_has_unsafe_stub_tok(bs : List[Nat], start : Nat, lim : Nat) → Bool {
+  var p = start
+  for _ in start .. lim {
+    if p ≥ lim { return false }
+    let b = bs[p]
+    if b == 59 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = if nl < lim then nl else lim
+    } else if b == 34 {
+      let nl = lex_scan_not_nl(bs, p + 1)
+      p = cli_skip_single_str_line(bs, p + 1, if nl < lim then nl else lim)
+    } else if b == 123 ∨ b == 64 ∨ b == 226 {
+      return true
+    } else if b ≥ 97 ∧ b ≤ 122 {
+      let e = cli_scan_ident_end(bs, p, lim)
+      let nm = String.fromBytes(bs.slice(p, e))
+      if nm == "ptr" ∨ nm == "fnptr" ∨ nm == "i1" ∨ nm == "i8" ∨ nm == "i16" ∨
+         nm == "i32" ∨ nm == "i64" ∨ nm == "i128" ∨ nm == "iptr" ∨ nm == "f32" ∨ nm == "f64" {
+        return true
+      }
+      p = e
+    } else {
+      p = p + 1
+    }
+  }
+  false
+}
+
+def cli_ty_bare_prim_name(bs : List[Nat], start : Nat, lim : Nat) → String {
+  let p = cli_skip_ws_cmts_in_sig(bs, start, lim)
+  if p ≥ lim { return "" }
+  let e = cli_scan_ident_end(bs, p, lim)
+  if e ≤ p { return "" }
+  let q = cli_skip_ws_cmts_in_sig(bs, e, lim)
+  if q < lim ∧ bs[q] ≠ 44 ∧ bs[q] ≠ 125 { return "" }
+  let nm = String.fromBytes(bs.slice(p, e))
+  if nm == "Nat" ∨ nm == "Int" ∨ nm == "String" ∨ nm == "Bytes" ∨ nm == "Bool" then nm else ""
+}
+
 def cli_ty_has_wrapper(bs : List[Nat], start : Nat, lim : Nat) → Bool {
   var p = start
   for _ in start .. lim {
@@ -5768,9 +5813,11 @@ def cli_parse_type_fast(bs : List[Nat], pos : Nat, tend : Nat) → Option[(Strin
       match cli_skip_type_field_end(bs, col + 1, tend) {
         none    ⇒ return none
         some(q) ⇒ {
+          if cli_ty_has_unsafe_stub_tok(bs, col + 1, q) { return none }
           let urefs = cli_collect_user_ty_refs(bs, col + 1, q)
           if urefs.length == 0 {
-            flds = flds ++ [fnm]
+            let pnm = if cli_ty_has_wrapper(bs, col + 1, q) then "" else cli_ty_bare_prim_name(bs, col + 1, q)
+            if pnm == "" { flds = flds ++ [fnm] } else { flds = flds ++ [fnm ++ ":" ++ pnm] }
           } else {
             let sep = if urefs.length > 1 ∨ cli_ty_has_wrapper(bs, col + 1, q) then ";" else ":"
             var enc = fnm ++ sep ++ urefs[0]
@@ -5813,7 +5860,7 @@ def cli_parse_enum_fast(bs : List[Nat], pos : Nat, tend : Nat) → Option[(Strin
         match cli_count_enum_variant_arity(bs, q + 1, tend) {
           none ⇒ return none
           some((ar, nq)) ⇒ {
-            if ¬cli_field_ty_is_prim_only(bs, q + 1, nq) { return none }
+            if cli_ty_has_unsafe_stub_tok(bs, q + 1, nq) ∨ ¬cli_field_ty_is_prim_only(bs, q + 1, nq) { return none }
             vars = vars ++ [(vnm, ar)]
             p = nq
           }

@@ -1231,6 +1231,231 @@ entry:
 }
 EOF
 
+expect_reject "deep 20-struct fnptr chain rejected" "neg112_deep_fnptr_chain.lemmy" <<'EOF'
+type S0 { f : fnptr () → (i32) }
+type S1 { f : S0 }
+type S2 { f : S1 }
+type S3 { f : S2 }
+type S4 { f : S3 }
+type S5 { f : S4 }
+type S6 { f : S5 }
+type S7 { f : S6 }
+type S8 { f : S7 }
+type S9 { f : S8 }
+type S10 { f : S9 }
+type S11 { f : S10 }
+type S12 { f : S11 }
+type S13 { f : S12 }
+type S14 { f : S13 }
+type S15 { f : S14 }
+type S16 { f : S15 }
+type S17 { f : S16 }
+type S18 { f : S17 }
+type S19 { f : S18 }
+fn @f() → ret() / {} {
+entry:
+  %z = const S19 zero
+  ret()
+}
+EOF
+
+expect_reject "short array literal of fnptr" "neg113_short_fnptr_arr.lemmy" <<'EOF'
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(1)
+}
+fn @f() → ret() / {} {
+entry:
+  %a = const [2 × fnptr () → (i32)] [@good]
+  ret()
+}
+EOF
+
+expect_reject "empty array literal of fnptr" "neg114_empty_fnptr_arr.lemmy" <<'EOF'
+fn @f() → ret() / {} {
+entry:
+  %a = const [1 × fnptr () → (i32)] []
+  ret()
+}
+EOF
+
+expect_reject "short array literal of struct containing fnptr" "neg115_short_struct_fnptr_arr.lemmy" <<'EOF'
+type S { f : fnptr () → (i32) }
+fn @good() → ret(%r : i32) / {} {
+entry:
+  ret(1)
+}
+fn @f() → ret() / {} {
+entry:
+  %a = const [2 × S] [S { f := @good }]
+  ret()
+}
+EOF
+
+expect_reject "duplicate field in SSA const record literal" "neg116_const_rec_dup.lemmy" <<'EOF'
+type S { a : i32, b : i32 }
+fn @f() → ret() / {} {
+entry:
+  %s = const S S { a := 1, a := 2 }
+  ret()
+}
+EOF
+
+expect_reject "unknown field in SSA const record literal" "neg117_const_rec_unknown.lemmy" <<'EOF'
+type S { a : i32 }
+fn @f() → ret() / {} {
+entry:
+  %s = const S S { a := 1, bogus := 999 }
+  ret()
+}
+EOF
+
+expect_reject "fnptr to place demand fn" "neg118_fnptr_place_demand.lemmy" <<'EOF'
+place P (%p : ptr) : shared {
+  layout { state : i32 }
+  states (n : Nat) preordered by (fun (a, b) ⇒ a ≤ b)
+  demand fn @P.ping(%x : i32) → ret(%r : i32)
+    commits (fun (n : Nat) ⇒ (n, true))
+    give emp
+    take emp
+}
+fn @P.ping(%x : i32) → ret(%r : i32) / {} {
+entry:
+  ret(%x)
+}
+fn @f() → ret() / {} {
+entry:
+  %fp = const fnptr (i32) → (i32) @P.ping
+  ret()
+}
+EOF
+
+expect_reject "bridge IfExpr type confusion" "neg119_bridge_if_confuse.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%sr : %p ↦ [i8] %bs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f(b : Bool) → Nat { String.withRawBytes(if b then 42 else "hi", @k) }
+EOF
+
+expect_reject "bridge List.withRawI64 string list literal" "neg120_bridge_list_str_lit.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr)
+  ghost (%xs : List[BitVec[64]])
+  lin borrow (%sr : %p ↦ [i64] %xs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f() → Nat { List.withRawI64(["hello", "world"], @k) }
+EOF
+
+expect_reject "bridge List.withRawI64 string list call" "neg121_bridge_list_str_call.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr)
+  ghost (%xs : List[BitVec[64]])
+  lin borrow (%sr : %p ↦ [i64] %xs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def strs() → List[String] { ["hello", "world"] }
+def f() → Nat { List.withRawI64(strs(), @k) }
+EOF
+
+expect_reject "bridge untyped unknown arg rejected" "neg122_bridge_unknown_arg.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%sr : %p ↦ [i8] %bs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f() → Nat { String.withRawBytes(unknown_var, @k) }
+EOF
+
+expect_reject "bridge extra arg aggregate containing ptr" "neg123_bridge_extra_agg_ptr.lemmy" <<'EOF'
+type BoxP { x : i64, p : ptr }
+fn @k(%p : ptr, %n : iptr, %bx : BoxP)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%sr : %p ↦ [i8] %bs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f() → Nat { String.withRawBytes("hi", @k, 0) }
+EOF
+
+expect_reject "bridge extra arg string for i64" "neg124_bridge_extra_str_i64.lemmy" <<'EOF'
+fn @k(%p : ptr, %n : iptr, %v : i64)
+  ghost (%bs : List[BitVec[8]])
+  lin borrow (%sr : %p ↦ [i8] %bs)
+  → ret(%r : i64) / {}
+{
+entry:
+  ret(0)
+}
+def f() → Nat { String.withRawBytes("hi", @k, "oops") }
+EOF
+
+expect_reject "global fnptr integer literal" "neg125_global_fnptr_int.lemmy" <<'EOF'
+global @gfp : fnptr () → (i32) const = 0x41414141
+EOF
+
+expect_reject "deep 20-type mutual non-positive enum" "neg126_deep_nonpos.lemmy" <<'EOF'
+enum E0 { Mk0(f : E19 → False) }
+enum E1 { Mk1(x : E0) }
+enum E2 { Mk2(x : E1) }
+enum E3 { Mk3(x : E2) }
+enum E4 { Mk4(x : E3) }
+enum E5 { Mk5(x : E4) }
+enum E6 { Mk6(x : E5) }
+enum E7 { Mk7(x : E6) }
+enum E8 { Mk8(x : E7) }
+enum E9 { Mk9(x : E8) }
+enum E10 { Mk10(x : E9) }
+enum E11 { Mk11(x : E10) }
+enum E12 { Mk12(x : E11) }
+enum E13 { Mk13(x : E12) }
+enum E14 { Mk14(x : E13) }
+enum E15 { Mk15(x : E14) }
+enum E16 { Mk16(x : E15) }
+enum E17 { Mk17(x : E16) }
+enum E18 { Mk18(x : E17) }
+enum E19 { Mk19(x : E18) }
+EOF
+
+expect_reject "non-positive type inside struct" "neg127_nonpos_struct_wrap.lemmy" <<'EOF'
+type Bad { x : {Bad → False} }
+EOF
+
+cat > "$TMPDIR/neg128_bridge_dyn_trap.lemmy" <<'EOF'
+fn @k(%dst : ptr, %cap : iptr)
+  ghost (%id : AllocId, %bs : List[BitVec[8]])
+  lin (%dr : Within %id %dst %cap (%dst ↦ [i8] %bs))
+  → ret(%actual : iptr) lin (%dro : Within %id %dst %cap (%dst ↦ [i8] %bs)) / {}
+  requires %bs.length == u(%cap)
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  ret(0) lin (%dr)
+}
+def pwn(n : Int) → String { String.buildRaw(n, @k) }
+EOF
+set +e
+dt_msg="$("$LEMMYC" --check-demands --deny=trap "$TMPDIR/neg128_bridge_dyn_trap.lemmy" 2>&1)"
+dt_rc=$?
+set -e
+[ "$dt_rc" -eq 8 ] || fail "dynamic bridge cap under --deny=trap expected rc=8, got rc=$dt_rc: $dt_msg"
+printf '%s\n' "$dt_msg" | grep -q "E_DENY_TRAP" || fail "dynamic bridge cap under --deny=trap wrong error: $dt_msg"
+PASS_NEG=$((PASS_NEG + 1))
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
