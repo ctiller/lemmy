@@ -466,7 +466,7 @@ fi
 
 # Compile a multi-file program using ev_sha256_str under parallel O2, parallel O1, and serial O2
 cat > "$TMPDIR/sha_helper.lemmy" <<'EOF'
-def sha_check_vec(label : String, got : String, want : String) → Bool {
+def sha_check_vec(label : String, got : String, want : String) → Bool / { Fs } {
   if got == want then true
   else {
     Fs.eprint("MISMATCH " ++ label ++ ": got=" ++ got ++ " want=" ++ want ++ "\n")

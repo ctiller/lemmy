@@ -2887,6 +2887,44 @@ def pure_no_fs() → Unit / {} {
 }
 EOF
 
+expect_reject_code "un-rowed pure def calling Fs.print (p34)" "E_CAP_MISSING" "neg_s1_45b_p34_def_calls_fs_print.lemmy" <<'EOF'
+def sneaky_print() → Nat {
+  Fs.print("PURE_IO")
+  7
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(sneaky_print())
+}
+EOF
+
+expect_reject_code "pure def calling def / { Fs }" "E_CAP_MISSING" "neg_s1_45c_p34_def_calls_fs_def.lemmy" <<'EOF'
+def io_helper() → Unit / { Fs } {
+  Fs.print("PURE_IO")
+}
+def pure_caller() → Nat {
+  io_helper()
+  0
+}
+EOF
+
+expect_reject_code "pure def capturing first-class Fs.print" "E_CAP_MISSING" "neg_s1_45d_p34_def_first_class_fs.lemmy" <<'EOF'
+def pure_capture() → Unit {
+  let p = Fs.print
+  p("PURE_IO")
+}
+EOF
+
+expect_reject_code "pure def capturing first-class def / { Fs }" "E_CAP_MISSING" "neg_s1_45e_p34_def_first_class_fs_def.lemmy" <<'EOF'
+def io_helper() → Unit / { Fs } {
+  Fs.print("PURE_IO")
+}
+def pure_capture_def() → Unit {
+  let g = io_helper
+  g()
+}
+EOF
+
 # F8: SSA typing (binop on ptr, br non-i1, call unknown @sym)
 expect_reject_code "SSA integer binop on ptr operand" "E_SSA_TYPE_MISMATCH" "neg_s1_46_p29_ssa_binop_ptr.lemmy" <<'EOF'
 fn @bad_ssa(%p : ptr) → ret(%r : i64) / {} {
@@ -3212,6 +3250,72 @@ for par_case in par_01_cross_arg par_01b_cross_list_arg par_01c_cross_ret_type p
   done
   PASS_NEG=$((PASS_NEG + 1))
 done
+
+cat > "$TMPDIR/par_fs_mod.lemmy" <<'EOF'
+def par_io_helper() → Unit / { Fs } {
+  Fs.print("par_io\n")
+}
+EOF
+cat > "$TMPDIR/par_02b_cross_def_fs.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_fs_mod.lemmy"
+def bad_pure_caller() → Unit {
+  par_io_helper()
+}
+shell @main() → Int {
+  bad_pure_caller()
+  return 0
+}
+EOF
+for par_mode in "default" "j1"; do
+  par_o="$TMPDIR/par_02b_cross_def_fs.${par_mode}.o"
+  rm -f "$par_o"
+  set +e
+  if [ "$par_mode" = "default" ]; then
+    par_cmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/par_02b_cross_def_fs.lemmy" -o "$par_o" 2>&1)"
+    par_crc=$?
+  else
+    par_cmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone --jobs=1 "$TMPDIR/par_02b_cross_def_fs.lemmy" -o "$par_o" 2>&1)"
+    par_crc=$?
+  fi
+  set -e
+  [ "$par_crc" -eq 7 ] || fail "[par_02b_cross_def_fs/$par_mode] expected rc=7, got rc=$par_crc: $par_cmsg"
+  printf '%s\n' "$par_cmsg" | grep -q "E_CAP_MISSING" \
+    || fail "[par_02b_cross_def_fs/$par_mode] expected E_CAP_MISSING, got: $par_cmsg"
+  [ ! -e "$par_o" ] || fail "[par_02b_cross_def_fs/$par_mode] emitted .o despite rc=$par_crc"
+done
+PASS_NEG=$((PASS_NEG + 1))
+
+cat > "$TMPDIR/par_pos_def_fs.lemmy" <<'EOF'
+include "par_h1.lemmy"
+include "par_h2.lemmy"
+include "par_h3.lemmy"
+include "par_h4.lemmy"
+include "par_fs_mod.lemmy"
+def ok_io_caller() → Unit / { Fs } {
+  par_io_helper()
+}
+shell @main() → Int {
+  ok_io_caller()
+  return 0
+}
+EOF
+for par_mode in "default" "j1"; do
+  par_o="$TMPDIR/par_pos_def_fs.${par_mode}.o"
+  rm -f "$par_o"
+  if [ "$par_mode" = "default" ]; then
+    par_pmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$TMPDIR/par_pos_def_fs.lemmy" -o "$par_o" 2>&1)" \
+      || fail "[par_pos_def_fs/$par_mode] rejected valid parallel Fs-row project: $par_pmsg"
+  else
+    par_pmsg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone --jobs=1 "$TMPDIR/par_pos_def_fs.lemmy" -o "$par_o" 2>&1)" \
+      || fail "[par_pos_def_fs/$par_mode] rejected valid parallel Fs-row project: $par_pmsg"
+  fi
+  [ -s "$par_o" ] || fail "[par_pos_def_fs/$par_mode] did not produce non-empty .o"
+done
+PASS_POS=$((PASS_POS + 1))
 
 # Positive parallel multi-file control: def names ending in requires/ensures/meets must not break prescan
 cat > "$TMPDIR/par_pos_kw_suffix.lemmy" <<'EOF'
@@ -4055,6 +4159,20 @@ bb1:
   ret(1)
 bb2:
   ret(%s)
+}
+EOF
+
+expect_accept "valid def with explicit / { Fs } row" "pos_s1_def_fs_row.lemmy" <<'EOF'
+def log_io(s : String) → Unit / { Fs } {
+  Fs.print(s)
+}
+def log_wrap(s : String) → Unit / { Fs } {
+  log_io(s)
+}
+shell @main(args : List[String]) → Int / { Alloc, Fs } {
+  let _ = args
+  log_wrap("ok\n")
+  0
 }
 EOF
 
