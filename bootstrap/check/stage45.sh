@@ -347,11 +347,23 @@ entry:
 }
 EOF
 "$LEMMYC3" --check-demands --verify-evidence --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" >/dev/null
-# Honest trust gate: until emit_x86_64 is Proved, --trust=verified must refuse emitting object code (rc=10)
-if "$LEMMYC3" --target=x86_64 --opt=O0 --standalone --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_prog.o" >/dev/null 2>&1; then
-  echo "FAIL: --trust=verified unexpectedly accepted unproved emit_x86_64" >&2; exit 1
+# Proved -O0 pipeline: pure Core-SSA x86_64 -O0 succeeds under --trust=verified --facts=proved,
+# links standalone, and exits 42; unproved O1 / non-x86_64 targets must still fail closed (rc=10).
+"$LEMMYC3" --target=x86_64 --opt=O0 --standalone --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_prog.o"
+"$LD" -static "$TMPDIR/safe_prog.o" -o "$TMPDIR/safe_prog.bin"
+set +e
+"$TMPDIR/safe_prog.bin"
+RC_SAFE=$?
+set -e
+if [ "$RC_SAFE" -ne 42 ]; then echo "FAIL: --trust=verified --opt=O0 binary exit=$RC_SAFE" >&2; exit 1; fi
+if "$LEMMYC3" --target=x86_64 --opt=O1 --standalone --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_prog_o1.o" >/dev/null 2>&1; then
+  echo "FAIL: --trust=verified unexpectedly accepted unproved O1 emit_x86_64" >&2; exit 1
 fi
-test ! -e "$TMPDIR/safe_prog.o"
+test ! -e "$TMPDIR/safe_prog_o1.o"
+if "$LEMMYC3" --target=aarch64 --opt=O0 --standalone --trust=verified --facts=proved "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_prog_a64.o" >/dev/null 2>&1; then
+  echo "FAIL: --trust=verified unexpectedly accepted unproved emit_aarch64" >&2; exit 1
+fi
+test ! -e "$TMPDIR/safe_prog_a64.o"
 
 if "$LEMMYC3" --target=x86_64 --trust=mebro "$TMPDIR/safe_prog.lemmy" -o "$TMPDIR/safe_bad1.o" >/dev/null 2>&1; then
   echo "FAIL: meets safe accepted under --trust=mebro" >&2; exit 1

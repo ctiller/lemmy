@@ -278,6 +278,8 @@ def chk_run_opt_tests() → Nat {
   ; 15: Honest PassEvidence tiers & opt_backend_allowed / opt_pass_allowed
   let ev_ok =
     pass_is_grounded(opt_pass_evidence("opt_O0")) ∧
+    pass_is_grounded(opt_pass_evidence("lower_pure_o0")) ∧
+    pass_is_grounded(opt_pass_evidence("emit_x86_64_o0")) ∧
     ¬pass_is_grounded(opt_pass_evidence("const_fold")) ∧
     ¬pass_is_grounded(opt_pass_evidence("copy_prop")) ∧
     ¬pass_is_grounded(opt_pass_evidence("proof_range_align_exact")) ∧
@@ -291,6 +293,9 @@ def chk_run_opt_tests() → Nat {
     pass_is_fuzzed_or_better(opt_pass_evidence("const_fold")) ∧
     pass_is_fuzzed_or_better(opt_pass_evidence("emit_x86_64")) ∧
     ¬pass_is_fuzzed_or_better(opt_pass_evidence("unproved_pass")) ∧
+    opt_pass_allowed(TrustMode.Verified, "lower_pure_o0") ∧
+    opt_backend_allowed(TrustMode.Verified, "emit_x86_64_o0") ∧
+    ¬opt_pass_allowed(TrustMode.Verified, "lower_core") ∧
     ¬opt_backend_allowed(TrustMode.Verified, "emit_x86_64") ∧
     ¬opt_backend_allowed(TrustMode.Verified, "emit_aarch64") ∧
     ¬opt_backend_allowed(TrustMode.Verified, "emit_spirv") ∧
@@ -1001,8 +1006,14 @@ def chk_models_suite() → Nat {
     mask += 128
   }
 
-  ; 6: compile_module enforces opt_backend_allowed under TrustMode.Verified (even at O0!) & honest mdl_pass_is_grounded
-  let x86_v_rej = chk_is_err(compile_module(m, { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }))
+  ; 6: compile_module allows proved X86_64 -O0 under TrustMode.Verified (exiting 42),
+  ;    while rejecting unproved X86_64 -O1 and Aarch64 -O0; honest mdl_pass_is_grounded
+  let x86_v_o0_ok = match compile_module(m, { default_build_opts(Target.X86_64) with opt := OptLevel.O0, standalone_exec := true }) {
+    CompileResult.Ok(bs, ps) ⇒
+      ps == ["emit_x86_64_o0"] ∧ mdl_run_target(Target.X86_64, bs, [], tape, 2000).status == MdlStatus.Exited(42)
+    CompileResult.Err(_) ⇒ false
+  }
+  let x86_v_o1_rej = chk_is_err(compile_module(m, { default_build_opts(Target.X86_64) with opt := OptLevel.O1, standalone_exec := true }))
   let a64_v_rej = chk_is_err(compile_module(m, { default_build_opts(Target.Aarch64) with opt := OptLevel.O0, standalone_exec := true }))
   let mdl_honest =
     mdl_pass_is_grounded("opt_O0") ∧
@@ -1013,7 +1024,7 @@ def chk_models_suite() → Nat {
     ¬mdl_pass_refinement_obligation("const_fold", TrustMode.Verified, FactsMode.Proved, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [], status := MdlStatus.Exited(0) }, Target.X86_64, false, 0) ∧
     mdl_pass_refinement_obligation("const_fold", TrustMode.Mebro, FactsMode.Proved, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [], status := MdlStatus.Exited(0) }, Target.X86_64, false, 0) ∧
     ¬mdl_pass_refinement_obligation("unproved_pass", TrustMode.Mebro, FactsMode.Proved, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [], status := MdlStatus.Exited(0) }, Target.X86_64, false, 0)
-  if x86_v_rej ∧ a64_v_rej ∧ mdl_honest { mask += 256 }
+  if x86_v_o0_ok ∧ x86_v_o1_rej ∧ a64_v_rej ∧ mdl_honest { mask += 256 }
 
   ; 7: Regression: mdl_wgsl_eval_expr preserves i32 signedness across bitcast<i32> for cmp, >>, and /
   let wg_src =

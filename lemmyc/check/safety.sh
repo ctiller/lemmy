@@ -3947,7 +3947,10 @@ if command -v spirv-val >/dev/null 2>&1; then
 fi
 PASS_POS=$((PASS_POS + 1))
 
-# --emit-core must reject unproved lower_core under --trust=verified (rc=10), and succeed under --trust=mebro
+# --emit-core under --trust=verified:
+# - default (--opt=O1) and --opt=O2 must reject (rc=10, zero output);
+# - --opt=O0 on pure Core-SSA within the proved subset succeeds via lower_pure_o0;
+# - --trust=mebro succeeds for general modules.
 for ec_flags in "--emit-core --trust=verified" "--emit-core --opt=O2 --trust=verified"; do
   rm -f "$TMPDIR/ec_ver.core"
   set +e
@@ -3958,6 +3961,10 @@ for ec_flags in "--emit-core --trust=verified" "--emit-core --opt=O2 --trust=ver
   [ "$ec_rc" -eq 10 ] || fail "$ec_flags expected rc=10, got rc=$ec_rc: $ec_msg"
   [ ! -e "$TMPDIR/ec_ver.core" ] || fail "$ec_flags emitted output"
 done
+rm -f "$TMPDIR/ec_ver_o0.core"
+ec_vo0="$("$LEMMYC" --emit-core --opt=O0 --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/ec_ver_o0.core" 2>&1)" \
+  || fail "--emit-core --opt=O0 --trust=verified rejected proved pure-SSA program: $ec_vo0"
+[ -s "$TMPDIR/ec_ver_o0.core" ] || fail "--emit-core --opt=O0 --trust=verified missing output"
 rm -f "$TMPDIR/ec_mebro.core"
 ec_ok="$("$LEMMYC" --emit-core --trust=mebro "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/ec_mebro.core" 2>&1)" \
   || fail "--emit-core --trust=mebro rejected valid program: $ec_ok"
@@ -3976,9 +3983,15 @@ for sr_flags in "--target=x86_64 --trust=mebro" "--emit-core --trust=mebro"; do
   done
 done
 PASS_POS=$((PASS_POS + 1))
-# --trust=verified must honestly reject unproved backend/pass (rc=10) and emit zero output across all targets
+# --trust=verified accepts proved x86_64 -O0 on pure Core-SSA, and honestly rejects unproved
+# O1/O2 and all non-x86_64 targets (rc=10) with zero output.
+rm -f "$TMPDIR/proved_x86_o0.o"
+v_o0_msg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/proved_x86_o0.o" 2>&1)" \
+  || fail "--trust=verified --target=x86_64 --opt=O0 rejected proved pure-SSA program: $v_o0_msg"
+[ -s "$TMPDIR/proved_x86_o0.o" ] || fail "--trust=verified --target=x86_64 --opt=O0 missing output"
 for vt in "x86_64" "aarch64" "spirv" "wgsl"; do
-  for vopt in "--opt=O0" "--opt=O1"; do
+  for vopt in "--opt=O0" "--opt=O1" "--opt=O2"; do
+    if [ "$vt" = "x86_64" ] && [ "$vopt" = "--opt=O0" ]; then continue; fi
     rm -f "$TMPDIR/unproved_${vt}.out"
     set +e
     v_msg="$("$LEMMYC" --target="$vt" "$vopt" --trust=verified "$TMPDIR/pos05_thm.lemmy" -o "$TMPDIR/unproved_${vt}.out" 2>&1)"
@@ -4297,19 +4310,26 @@ shell @main(args : List[String]) → Int / { Alloc } {
   let o0_ver = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Verified, standalone_exec := true }
   let o0_meb = { o0_ver with trust := TrustMode.Mebro }
 
-  ; A. opt.lemmy opt-aware backend naming & honest Fuzzed evidence for emit_x86_64_o0
+  ; A. opt.lemmy opt-aware backend naming & honest Proved/Fuzzed evidence tiers
   if opt_backend_name(Target.X86_64, OptLevel.O0) ≠ "emit_x86_64_o0" { return 1 }
   if opt_backend_name(Target.X86_64, OptLevel.O1) ≠ "emit_x86_64" { return 2 }
   if opt_backend_name(Target.X86_64, OptLevel.O2) ≠ "emit_x86_64" { return 3 }
   if opt_backend_name(Target.Aarch64, OptLevel.O0) ≠ "emit_aarch64" { return 4 }
-  if opt_pass_evidence("emit_x86_64_o0") ≠ PassEvidence.Fuzzed { return 5 }
-  if opt_backend_allowed(TrustMode.Verified, "emit_x86_64_o0") { return 6 }
+  if opt_pass_evidence("lower_pure_o0") ≠ PassEvidence.Proved { return 5 }
+  if opt_pass_evidence("emit_x86_64_o0") ≠ PassEvidence.Proved { return 5 }
+  if opt_pass_evidence("lower_core") ≠ PassEvidence.Fuzzed { return 5 }
+  if opt_pass_evidence("emit_x86_64") ≠ PassEvidence.Fuzzed { return 5 }
+  if ¬opt_pass_allowed(TrustMode.Verified, "lower_pure_o0") { return 6 }
+  if opt_pass_allowed(TrustMode.Verified, "lower_core") { return 6 }
+  if ¬opt_backend_allowed(TrustMode.Verified, "emit_x86_64_o0") { return 6 }
+  if opt_backend_allowed(TrustMode.Verified, "emit_x86_64") { return 6 }
   if ¬opt_backend_allowed(TrustMode.Mebro, "emit_x86_64_o0") { return 7 }
-  let cm_err_ok = match compile_module(ok_mod, o0_ver) {
-    CompileResult.Err(msg) ⇒ msg == "trust=verified refused backend: emit_x86_64_o0"
-    CompileResult.Ok(_, _) ⇒ false
+  let cm_ok = match compile_module(ok_mod, o0_ver) {
+    CompileResult.Ok(bs, ps) ⇒ bs.length > 0 ∧ ps == ["emit_x86_64_o0"]
+    CompileResult.Err(_)     ⇒ false
   }
-  if ¬cm_err_ok { return 8 }
+  let cm_o1_err = tv_is_compile_err(compile_module(ok_mod, { o0_ver with opt := OptLevel.O1 }))
+  if (¬cm_ok) ∨ (¬cm_o1_err) { return 8 }
 
   ; B. emit_x86_64_shard: proved-subset O0 canonical module succeeds under TrustMode.Verified
   let direct_ok = match emit_x86_64(ok_mod, o0_ver) {
@@ -4668,4 +4688,282 @@ entry:
 EOF
 
 echo "  PASS: $PASS_POS positive tests accepted"
+
+# 3. End-to-end --trust=verified --opt=O0 --standalone positive native execution + lemmyi parity,
+#    and complete fail-closed negative matrix (zero .o emitted on every negative case).
+LEMMY0_REF="${LEMMY0_REF:-$ROOT/build/lemmy0-tables}"
+run_verified_e2e_pos() {
+  vp_label="$1"
+  vp_file="$TMPDIR/$2"
+  vp_want_rc="$3"
+  vp_min_art="$4"
+  cat > "$vp_file"
+  vp_chk="$("$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented --trust=verified --opt=O0 "$vp_file" 2>&1)" \
+    || fail "verified E2E pos [$vp_label] check-demands failed: $vp_chk"
+  if [ "$vp_min_art" -gt 0 ]; then
+    vp_art="$(printf '%s\n' "$vp_chk" | sed -n 's/.*evidence verified: \([0-9][0-9]*\) artifacts ok.*/\1/p' | tail -n 1)"
+    [ -n "$vp_art" ] && [ "$vp_art" -ge "$vp_min_art" ] \
+      || fail "verified E2E pos [$vp_label] expected >=$vp_min_art lemmyk artifacts, got: $vp_chk"
+  fi
+  rm -f "${vp_file}.o" "${vp_file}.bin" "${vp_file}.core"
+  vp_cmsg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=verified --standalone "$vp_file" -o "${vp_file}.o" 2>&1)" \
+    || fail "verified E2E pos [$vp_label] compile failed: $vp_cmsg"
+  [ -s "${vp_file}.o" ] || fail "verified E2E pos [$vp_label] missing .o"
+  "$LD" -static -o "${vp_file}.bin" "${vp_file}.o" \
+    || fail "verified E2E pos [$vp_label] ld.lld link failed"
+  set +e
+  "${vp_file}.bin" >/dev/null 2>&1
+  vp_nat_rc=$?
+  set -e
+  [ "$vp_nat_rc" -eq "$vp_want_rc" ] \
+    || fail "verified E2E pos [$vp_label] native exit=$vp_nat_rc, want $vp_want_rc"
+  vp_ecmsg="$("$LEMMYC" --target=x86_64 --opt=O0 --trust=verified --emit-core "$vp_file" -o "${vp_file}.core" 2>&1)" \
+    || fail "verified E2E pos [$vp_label] --emit-core failed: $vp_ecmsg"
+  if [ -x "$LEMMY0_REF" ]; then
+    set +e
+    "$LEMMY0_REF" --rc11 "${vp_file}.core" >/dev/null 2>&1
+    vp_li_rc=$?
+    set -e
+    [ "$vp_li_rc" -eq "$vp_nat_rc" ] \
+      || fail "verified E2E pos [$vp_label] lemmyi exit=$vp_li_rc != native exit=$vp_nat_rc"
+  fi
+  PASS_POS=$((PASS_POS + 1))
+}
+
+run_verified_e2e_pos "ret42" "ver_e2e_pos1_ret42.lemmy" 42 0 <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+
+run_verified_e2e_pos "multi-fn+branch+select+umin+switch+sext" "ver_e2e_pos2_multi_ops.lemmy" 42 0 <<'EOF'
+fn @compute(%a : i32, %b : i32) → ret(%r : i32) / {} {
+entry:
+  %m = umin i32 %a, %b
+  %is_lt = icmp ult i32 %m, 20
+  %s = select i1 %is_lt, i32 10, 30
+  %wide = sext i32 %s to i64
+  %narrow = trunc i64 %wide to i32
+  %eq = icmp eq i32 %narrow, 10
+  br %eq, low(), hi()
+low:
+  switch i32 %m, default fallback(), [ 12 : hit() ]
+hi:
+  ret(0)
+hit:
+  %ans = add i32 %narrow, 32
+  ret(%ans)
+fallback:
+  ret(99)
+}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %r = call @compute(12, 50)
+  ret(%r)
+}
+EOF
+
+run_verified_e2e_pos "stack alloca+store+load with lemmyk Writable/Readable" "ver_e2e_pos3_alloca_rw.lemmy" 42 6 <<'EOF'
+export "main" fn @main() → ret(%ans : i32) / {} {
+entry:
+  %p = alloca i32 as %s
+  jmp wr() lin (%s)
+wr() lin (%fs : FrameSlot %frame %p i32 4):
+  store i32 40, %p using %fs as %s1
+  jmp rd() lin (%s1)
+rd() lin (%s2 : (%p ↦ i32 40) ∗ SlotAnchor %frame %p i32 4):
+  %v = load i32, %p using %s2
+  %ans = add i32 %v, 2
+  jmp to_u(%ans) lin (%s2)
+to_u(%a : i32) lin (%s3 : (%p ↦ i32 ?) ∗ SlotAnchor %frame %p i32 4):
+  jmp done(%a) lin (%s3)
+done(%res : i32) lin (%f2 : FrameSlot %frame %p i32 4):
+  ret(%res)
+}
+EOF
+
+run_verified_e2e_neg() {
+  vn_label="$1"
+  vn_flags="$2"
+  vn_file="$TMPDIR/$3"
+  cat > "$vn_file"
+  rm -f "${vn_file}.o"
+  set +e
+  # shellcheck disable=SC2086
+  vn_msg="$("$LEMMYC" $vn_flags "$vn_file" -o "${vn_file}.o" 2>&1)"
+  vn_rc=$?
+  set -e
+  [ "$vn_rc" -ne 0 ] || fail "verified E2E neg [$vn_label] unexpectedly accepted: $vn_msg"
+  [ ! -e "${vn_file}.o" ] || fail "verified E2E neg [$vn_label] emitted output .o"
+  PASS_NEG=$((PASS_NEG + 1))
+}
+
+V_BASE="--target=x86_64 --opt=O0 --trust=verified --standalone"
+run_verified_e2e_neg "HL def/shell" "$V_BASE" "ver_neg01_hl.lemmy" <<'EOF'
+def add1(x : Nat) → Nat { x + 1 }
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  return Int.ofNat(add1(41))
+}
+EOF
+run_verified_e2e_neg "--opt=O1" "--target=x86_64 --opt=O1 --trust=verified --standalone" "ver_neg02_o1.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--opt=O2" "--target=x86_64 --opt=O2 --trust=verified --standalone" "ver_neg03_o2.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--target=aarch64" "--target=aarch64 --opt=O0 --trust=verified --standalone" "ver_neg04_a64.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--target=spirv" "--target=spirv --opt=O0 --trust=verified" "ver_neg05_spv.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--target=wgsl" "--target=wgsl --opt=O0 --trust=verified" "ver_neg06_wgsl.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "subset: udiv" "$V_BASE" "ver_neg07_udiv.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %r = udiv i32 84, 2
+  ret(%r)
+}
+EOF
+run_verified_e2e_neg "subset: i8" "$V_BASE" "ver_neg08_i8.lemmy" <<'EOF'
+fn @id8(%x : i8) → ret(%r : i8) / {} {
+entry:
+  ret(%x)
+}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %b = call @id8(42)
+  %r = zext i8 %b to i32
+  ret(%r)
+}
+EOF
+run_verified_e2e_neg "subset: global" "$V_BASE" "ver_neg09_global.lemmy" <<'EOF'
+global @g : i32 const = 42
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "subset: extern" "$V_BASE" "ver_neg10_extern.lemmy" <<'EOF'
+extern "C" "abs" fn @c_abs(%x : i32) → (i32)
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "subset: >6 params" "$V_BASE" "ver_neg11_7params.lemmy" <<'EOF'
+fn @s7(%a : i32, %b : i32, %c : i32, %d : i32, %e : i32, %f : i32, %g : i32) → ret(%r : i32) / {} {
+entry:
+  %r = add i32 %a, %g
+  ret(%r)
+}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %r = call @s7(1, 2, 3, 4, 5, 6, 41)
+  ret(%r)
+}
+EOF
+run_verified_e2e_neg "--coverage" "$V_BASE --coverage" "ver_neg12_cov.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--shard=0/2" "$V_BASE --shard=0/2" "ver_neg13_shard.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--fuzz" "$V_BASE --fuzz" "ver_neg14_fuzz.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "--facts=any" "$V_BASE --facts=any" "ver_neg15_facts_any.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "warn ⚠️" "$V_BASE" "ver_neg16_warn.lemmy" <<'EOF'
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  %r = udiv i32 10, 0 ⚠️
+  ret(%r)
+}
+EOF
+run_verified_e2e_neg "sorry" "$V_BASE" "ver_neg17_sorry.lemmy" <<'EOF'
+theorem bad_v() : 0 == 1 by { sorry("x") }
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "needs 🎲" "$V_BASE" "ver_neg18_needs_fuzz.lemmy" <<'EOF'
+demand (x == x) ∀ (x : Nat) needs 🎲(samples := 8, seed := 1)
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "unimplemented demand fn" "$V_BASE" "ver_neg19_unimpl_demand.lemmy" <<'EOF'
+demand fn @ghost_fn() → ret(%r : i32) / {}
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+run_verified_e2e_neg "export main with lin" "$V_BASE" "ver_neg20_main_lin.lemmy" <<'EOF'
+export "main" fn @main() lin (%r : null ↦ i32 0) → ret(%rc : i32) lin (%o : null ↦ i32 0) / {} {
+entry:
+  ret(0) lin (%r)
+}
+EOF
+run_verified_e2e_neg "export main with requires" "$V_BASE" "ver_neg21_main_req.lemmy" <<'EOF'
+export "main" fn @main() → ret(%rc : i32) / {} requires (0 == 1) {
+entry:
+  ret(0)
+}
+EOF
+run_verified_e2e_neg "lower downgrade" "$V_BASE" "ver_neg22_lower_downgrade.lemmy" <<'EOF'
+fn @ok() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+global @blob : ByteSlice const = lower(@ok, .x86_64, { trust := .mebro })
+export "main" fn @main() → ret(%r : i32) / {} {
+entry:
+  ret(42)
+}
+EOF
+{
+  i=0
+  while [ "$i" -lt 65 ]; do
+    printf 'fn @f%d() → ret(%%r : i32) / {} {\nentry:\n  ret(%d)\n}\n' "$i" "$i"
+    i=$((i + 1))
+  done
+  printf 'export "main" fn @main() → ret(%%r : i32) / {} {\nentry:\n  %%v = call @f0()\n  ret(%%v)\n}\n'
+} | run_verified_e2e_neg "ELF64 >64 symbols cap" "$V_BASE" "ver_neg23_elf64_cap.lemmy"
+echo "  PASS: --trust=verified --opt=O0 E2E (3 positive native==lemmyi=42 + 23 fail-closed negatives)"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"
