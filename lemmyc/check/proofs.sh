@@ -5,7 +5,7 @@
 #   2. `lemmyc2 --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented`
 #      on all `lemmyc/proofs/*.lemmy` (requiring `wp_adequacy.lemmy`, `opt_refinement.lemmy`,
 #      `lower_pure_o0.lemmy`, `x86_o0_e2e_memsafe.lemmy`, `x86_o0_e2e_link_elf.lemmy`,
-#      and `x86_o0_refinement.lemmy`), asserting 0 weak/sorry/refuted obligations and
+#      `x86_o0_e2e_tr_link.lemmy`, and `x86_o0_refinement.lemmy`), asserting 0 weak/sorry/refuted obligations and
 #      `artifacts == proved == total > 0`
 #   3. Standalone `lemmyk2 --proved-only` checks (valid `LMEV v1` kind=1 accepted with
 #      `--stmt-hash` and `--content-hash`; tampered bytes, wrong hash, disallowed custom
@@ -19,7 +19,8 @@
 #   6. Negative tamper checks on copied `x86_o0_refinement.lemmy` + `backend_x86_64_o0.lemmy`
 #      (7 checks: encoder bytes, `ref_x86_step` transition, core op, theorem goals, `sorry`)
 #   7. Negative tamper checks on copied `lower_pure_o0.lemmy` + `lower_core.lemmy`,
-#      `x86_o0_e2e_memsafe.lemmy`, and `x86_o0_e2e_link_elf.lemmy` (7 sequential checks)
+#      `x86_o0_e2e_memsafe.lemmy`, `x86_o0_e2e_link_elf.lemmy`, and
+#      `x86_o0_e2e_tr_link.lemmy` (9 sequential checks)
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -40,14 +41,16 @@ OPT_FILE="$ROOT/lemmyc/proofs/opt_refinement.lemmy"
 LP_FILE="$ROOT/lemmyc/proofs/lower_pure_o0.lemmy"
 E2E_MEM_FILE="$ROOT/lemmyc/proofs/x86_o0_e2e_memsafe.lemmy"
 E2E_ELF_FILE="$ROOT/lemmyc/proofs/x86_o0_e2e_link_elf.lemmy"
+E2E_TR_LINK_FILE="$ROOT/lemmyc/proofs/x86_o0_e2e_tr_link.lemmy"
 O0_FILE="$ROOT/lemmyc/proofs/x86_o0_refinement.lemmy"
 
-[ -f "$WP_FILE" ]      || { echo "FAIL: missing proof module $WP_FILE" >&2; exit 1; }
-[ -f "$OPT_FILE" ]     || { echo "FAIL: missing proof module $OPT_FILE" >&2; exit 1; }
-[ -f "$LP_FILE" ]      || { echo "FAIL: missing proof module $LP_FILE" >&2; exit 1; }
-[ -f "$E2E_MEM_FILE" ] || { echo "FAIL: missing proof module $E2E_MEM_FILE" >&2; exit 1; }
-[ -f "$E2E_ELF_FILE" ] || { echo "FAIL: missing proof module $E2E_ELF_FILE" >&2; exit 1; }
-[ -f "$O0_FILE" ]      || { echo "FAIL: missing proof module $O0_FILE" >&2; exit 1; }
+[ -f "$WP_FILE" ]          || { echo "FAIL: missing proof module $WP_FILE" >&2; exit 1; }
+[ -f "$OPT_FILE" ]         || { echo "FAIL: missing proof module $OPT_FILE" >&2; exit 1; }
+[ -f "$LP_FILE" ]          || { echo "FAIL: missing proof module $LP_FILE" >&2; exit 1; }
+[ -f "$E2E_MEM_FILE" ]     || { echo "FAIL: missing proof module $E2E_MEM_FILE" >&2; exit 1; }
+[ -f "$E2E_ELF_FILE" ]     || { echo "FAIL: missing proof module $E2E_ELF_FILE" >&2; exit 1; }
+[ -f "$E2E_TR_LINK_FILE" ] || { echo "FAIL: missing proof module $E2E_TR_LINK_FILE" >&2; exit 1; }
+[ -f "$O0_FILE" ]          || { echo "FAIL: missing proof module $O0_FILE" >&2; exit 1; }
 
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/lemmyc-proofs-check.XXXXXX")"
 trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM
@@ -109,11 +112,12 @@ verify_proof_file "$WP_FILE"
 verify_proof_file "$LP_FILE"
 verify_proof_file "$E2E_MEM_FILE"
 verify_proof_file "$E2E_ELF_FILE"
+verify_proof_file "$E2E_TR_LINK_FILE"
 # Verify any additional lemmyc/proofs/*.lemmy modules (e.g. wp_*, x86_o0_*) before the heaviest file.
 for f in "$ROOT"/lemmyc/proofs/*.lemmy; do
   [ -f "$f" ] || continue
   case "$(basename "$f")" in
-    opt_refinement.lemmy|wp_adequacy.lemmy|lower_pure_o0.lemmy|x86_o0_e2e_memsafe.lemmy|x86_o0_e2e_link_elf.lemmy|x86_o0_refinement.lemmy) continue ;;
+    opt_refinement.lemmy|wp_adequacy.lemmy|lower_pure_o0.lemmy|x86_o0_e2e_memsafe.lemmy|x86_o0_e2e_link_elf.lemmy|x86_o0_e2e_tr_link.lemmy|x86_o0_refinement.lemmy) continue ;;
     *) verify_proof_file "$f" ;;
   esac
 done
@@ -301,6 +305,7 @@ fi
 seen_lp=0
 seen_e2e_mem=0
 seen_e2e_elf=0
+seen_e2e_tr_link=0
 for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
   [ -f "$pf" ] || continue
   pbase="$(basename "$pf" .lemmy)"
@@ -308,6 +313,7 @@ for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
     lower_pure_o0) seen_lp=1 ;;
     x86_o0_e2e_memsafe) seen_e2e_mem=1 ;;
     x86_o0_e2e_link_elf) seen_e2e_elf=1 ;;
+    x86_o0_e2e_tr_link) seen_e2e_tr_link=1 ;;
   esac
   ddir="$TMPDIR/dump_${pbase}"
   mkdir -p "$ddir"
@@ -346,9 +352,10 @@ PY
   rm -rf "$ddir"
   echo "  PASS: $dcnt/$dcnt real $pbase LMEV v1 kind=1 blobs verified by standalone lemmyk2 --proved-only (+1-byte tamper rejected)"
 done
-[ "$seen_lp" -eq 1 ]      || fail "standalone lemmyk2 loop missed lower_pure_o0.lemmy"
-[ "$seen_e2e_mem" -eq 1 ] || fail "standalone lemmyk2 loop missed x86_o0_e2e_memsafe.lemmy"
-[ "$seen_e2e_elf" -eq 1 ] || fail "standalone lemmyk2 loop missed x86_o0_e2e_link_elf.lemmy"
+[ "$seen_lp" -eq 1 ]          || fail "standalone lemmyk2 loop missed lower_pure_o0.lemmy"
+[ "$seen_e2e_mem" -eq 1 ]     || fail "standalone lemmyk2 loop missed x86_o0_e2e_memsafe.lemmy"
+[ "$seen_e2e_elf" -eq 1 ]     || fail "standalone lemmyk2 loop missed x86_o0_e2e_link_elf.lemmy"
+[ "$seen_e2e_tr_link" -eq 1 ] || fail "standalone lemmyk2 loop missed x86_o0_e2e_tr_link.lemmy"
 
 echo "[4/7] Running negative tamper checks on copied wp_adequacy.lemmy..."
 
@@ -580,7 +587,7 @@ if failures:
 print(f"  PASS: {len(cases)}/{len(cases)} x86_o0_refinement negative tamper checks rejected by lemmyc2 --verify-evidence")
 PY
 
-echo "[7/7] Running sequential negative tamper checks on lower_pure_o0, x86_o0_e2e_memsafe, and x86_o0_e2e_link_elf..."
+echo "[7/7] Running sequential negative tamper checks on lower_pure_o0, x86_o0_e2e_memsafe, x86_o0_e2e_link_elf, and x86_o0_e2e_tr_link..."
 
 python3 - "$LEMMYC" "$ROOT" "$TMPDIR" <<'PY'
 import glob, os, subprocess, sys
@@ -591,6 +598,7 @@ lc_src = open(os.path.join(root, "lemmyc", "lower_core.lemmy"), "r", encoding="u
 lp_src = open(os.path.join(root, "lemmyc", "proofs", "lower_pure_o0.lemmy"), "r", encoding="utf-8").read()
 em_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_memsafe.lemmy"), "r", encoding="utf-8").read()
 el_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_link_elf.lemmy"), "r", encoding="utf-8").read()
+et_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_tr_link.lemmy"), "r", encoding="utf-8").read()
 
 def replace_once(text, old, new, label):
     if old not in text:
@@ -675,6 +683,20 @@ cases = [
             "ElMem.Empty, 42, RefMem.MEmpty)",
             "ElMem.Empty, 43, RefMem.MEmpty)",
             "e2e_link_elf_goal_mutation"),
+    }),
+    ("e2e_tr_link_inject_sorry", "proofs/x86_o0_e2e_tr_link.lemmy", {
+        "proofs/x86_o0_e2e_tr_link.lemmy": replace_once(
+            et_src,
+            "theorem tl_z_ne_1(",
+            'theorem tamper_e2e_tr_link_sorry() : 0 == 1 by { sorry("tamper") }\n\ntheorem tl_z_ne_1(',
+            "e2e_tr_link_inject_sorry"),
+    }),
+    ("e2e_tr_link_goal_mutation", "proofs/x86_o0_e2e_tr_link.lemmy", {
+        "proofs/x86_o0_e2e_tr_link.lemmy": replace_once(
+            et_src,
+            "theorem wit_e2e_tr_link_wp_compose_42 : ∃ (xm0 : RefMem), ∃ (rs1 : RefRegs), ∃ (fl1 : RefFlags), ∃ (xm1 : RefMem), tl_link_prog_fold(tl_w2_prog(), tl_w2_prog(), ref_mwrite8(RefMem.MEmpty, 16392, 8000)) == some(xm0) ∧ l4_prog_loaded(tl_w2_prog(), xm0) ∧ ref_star(ref_mk(l4_wit_rs0(16384, 32768), 4096, l4_wit_fl0(), xm0), ref_mk(rs1, 8000, fl1, xm1)) ∧ ref_rget(rs1, 0) == 42",
+            "theorem wit_e2e_tr_link_wp_compose_42 : ∃ (xm0 : RefMem), ∃ (rs1 : RefRegs), ∃ (fl1 : RefFlags), ∃ (xm1 : RefMem), tl_link_prog_fold(tl_w2_prog(), tl_w2_prog(), ref_mwrite8(RefMem.MEmpty, 16392, 8000)) == some(xm0) ∧ l4_prog_loaded(tl_w2_prog(), xm0) ∧ ref_star(ref_mk(l4_wit_rs0(16384, 32768), 4096, l4_wit_fl0(), xm0), ref_mk(rs1, 8000, fl1, xm1)) ∧ ref_rget(rs1, 0) == 43",
+            "e2e_tr_link_goal_mutation"),
     }),
 ]
 
