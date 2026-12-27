@@ -376,7 +376,7 @@ def br_join_lines(lines : List[String]) → String {
   out
 }
 
-def br_emit_lemmyi(tmp_dir : String, tag : String, progs : List[CoreProgram], fuel : Nat, mut jobs : List[String]) → Result[Unit, String] {
+def br_emit_lemmyi(tmp_dir : String, tag : String, progs : List[CoreProgram], fuel : Nat, mut jobs : List[String]) → Result[Unit, String] / { Fs } {
   if progs.length == 0 { return Result.Ok(()) }
   let chunk_sz : Nat = 128
   var off : Nat = 0
@@ -398,7 +398,7 @@ def br_emit_lemmyi(tmp_dir : String, tag : String, progs : List[CoreProgram], fu
   Result.Ok(())
 }
 
-def br_read_lemmyi(tmp_dir : String, tag : String, count : Nat) → Result[List[String], String] {
+def br_read_lemmyi(tmp_dir : String, tag : String, count : Nat) → Result[List[String], String] / { Fs } {
   if count == 0 { return Result.Ok([]) }
   var out : List[String] = []
   let chunk_sz : Nat = 128
@@ -426,7 +426,7 @@ def br_read_lemmyi(tmp_dir : String, tag : String, count : Nat) → Result[List[
   Result.Ok(out)
 }
 
-def br_write_ev(ev_dir : String, name : String, stmt : String, gen : String, seed : Nat, samples : Nat) → Result[Unit, String] {
+def br_write_ev(ev_dir : String, name : String, stmt : String, gen : String, seed : Nat, samples : Nat) → Result[Unit, String] / { Fs } {
   let bs = ref_make_fuzz_evidence(name, stmt, gen, seed, samples, samples)
   if bs.length ≠ 96 { return Result.Err("bad LMEV size for " ++ name) }
   match kernel_verify_bytes(bs, none) {
@@ -662,7 +662,7 @@ def br_init_states(draw : Nat, ec : BrEncCase) → (MdlX86State × RefX86 × Nat
   (mst, rst, pc, data_ptr, rbp)
 }
 
-def br_run_enc_vs_mdl(ev_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool) → Result[String, String] {
+def br_run_enc_vs_mdl(ev_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool) → Result[String, String] / { Fs } {
   let base_seed : Nat = 0x52454612
   let tape = mdl_default_tape()
   for k in 0..samples {
@@ -737,7 +737,7 @@ def br_run_enc_vs_mdl(ev_dir : String, samples : Nat, inject_bug : Bool, emit_ev
   Result.Ok("PASS x86_o0_enc_vs_mdl samples=" ++ ir_nat_to_string(samples) ++ " encoders=41")
 }
 
-def br_run_ref_x86_vs_mdl(ev_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool) → Result[String, String] {
+def br_run_ref_x86_vs_mdl(ev_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool) → Result[String, String] / { Fs } {
   let base_seed : Nat = 0x52454613
   let tape = mdl_default_tape()
   for k in 0..samples {
@@ -798,7 +798,7 @@ def br_run_ref_x86_vs_mdl(ev_dir : String, samples : Nat, inject_bug : Bool, emi
   Result.Ok("PASS x86_o0_ref_x86_vs_mdl samples=" ++ ir_nat_to_string(samples) ++ " encoders=41")
 }
 
-def br_run_ref_core_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] {
+def br_run_ref_core_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] / { Fs } {
   let base_seed : Nat = 0x52454614
   let meta_p = tmp_dir ++ "/meta_ref_core.txt"
   if phase == "emit" {
@@ -907,7 +907,7 @@ def br_check_translate_negatives() → Result[Unit, String] {
   Result.Ok(())
 }
 
-def br_run_translate_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] {
+def br_run_translate_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] / { Fs } {
   let base_seed : Nat = 0x52454615
   let meta_p = tmp_dir ++ "/meta_translate.txt"
   if phase == "emit" {
@@ -1179,7 +1179,7 @@ def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj 
 ; generated proved-subset modules, full-ISA modules, and 22 negative mutation kinds.
 ; inject kinds: out (X86O0Fn equality), rej (rejection agreement), sig (signature
 ; tables), gate (subset gate).
-def br_run_tr_vs_shipped(ev_dir : String, samples : Nat, inject_bug : Bool, inj_kind : String, emit_ev : Bool, strict : Bool) → Result[String, String] {
+def br_run_tr_vs_shipped(ev_dir : String, samples : Nat, inject_bug : Bool, inj_kind : String, emit_ev : Bool, strict : Bool) → Result[String, String] / { Fs } {
   let base_seed : Nat = 0x52454616
   var fn_acc : Nat = 0
   var fn_rej : Nat = 0
@@ -1319,7 +1319,7 @@ def br_tr_run_tgt(fuel : Nat, fn0 : X86O0Fn, rbp : Nat) → Option[Nat] {
 ; vs unmodified lemmyi (LMC1), plus tr_run_src == tr_run_tgt on the translated
 ; X86O0Fn and translated X86O0Fn == shipped x86_o0_translate_fn output.
 ; inject kinds: lemmyi (tr_run_src vs lemmyi), tgt (tr_run_src vs tr_run_tgt).
-def br_run_tr_src_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, inj_kind : String, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] {
+def br_run_tr_src_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, samples : Nat, inject_bug : Bool, inj_kind : String, emit_ev : Bool, mut jobs : List[String]) → Result[String, String] / { Fs } {
   let base_seed : Nat = 0x52454617
   let meta_p = tmp_dir ++ "/meta_tr_src.txt"
   let rbp : Nat = 2147454976
@@ -1400,7 +1400,7 @@ def br_run_tr_src_vs_lemmyi(phase : String, ev_dir : String, tmp_dir : String, s
   Result.Ok("PASS x86_o0_tr_src_vs_lemmyi samples=" ++ ir_nat_to_string(samples) ++ " (tr_run_src == tr_run_tgt == lemmyi, shipped X86O0Fn == tr output)")
 }
 
-shell @main(args : List[String]) → Int / { Alloc } {
+shell @main(args : List[String]) → Int / { Alloc, Fs } {
   var phase = "emit"
   var pass = ""
   var ev_dir = "build/evidence/passes"
@@ -1792,7 +1792,7 @@ out_lines = [
     "# Checked-in real-CPU x86_64 MdlRecording fixtures (docs/spec/07-targets-and-models.md §7.4(1))",
     "# Single-threaded execution validated 3-way: host x86_64 CPU == mdl_x86_64_run == lemmyi.",
     "# Note: mdl_x86_64_step is sequential single-threaded (not multi-core x86-TSO).",
-    "# Kinds: 0..11 = O1, 100..105 = O0 proved-subset (backend_x86_64_o0), 200..206 = O0 targeted full-ISA, 207..218 = O0 full-ISA.",
+    "# Kinds: 0..17 = O1, 100..105 = O0 proved-subset (backend_x86_64_o0), 200..206 = O0 targeted full-ISA, 207..224 = O0 full-ISA.",
     "# Columns: idx device_id model_hash kind seed exit_code stdout_hex_or_dash",
 ]
 count = 0

@@ -95,7 +95,7 @@ def rr_eval_lemmyi_emit(
   fuel           : Nat,
   pw             : Nat,
   mut batch_jobs : List[String]
-) → Result[Unit, String] {
+) → Result[Unit, String] / { Fs } {
   if progs.length == 0 { return Result.Ok(()) }
   let chunk_sz : Nat = 64
   var off : Nat = 0
@@ -123,7 +123,7 @@ def rr_eval_lemmyi_read(
   tmp_dir : String,
   tag     : String,
   count   : Nat
-) → Result[List[String], String] {
+) → Result[List[String], String] / { Fs } {
   if count == 0 { return Result.Ok([]) }
   var all_lines : List[String] = []
   let chunk_sz : Nat = 64
@@ -182,7 +182,7 @@ def rr_eval_lemmyi_batch(
   tag        : String,
   progs      : List[CoreProgram],
   fuel       : Nat
-) → Result[List[String], String] {
+) → Result[List[String], String] / { Fs } {
   var jobs : List[String] = []
   match rr_eval_lemmyi_emit(tmp_dir, tag, progs, fuel, 64, mut jobs) {
     Result.Err(e) ⇒ return Result.Err(e)
@@ -208,7 +208,7 @@ def rr_write_evidence(
   seed       : Nat,
   samples    : Nat,
   draws_used : Nat
-) → Result[Unit, String] {
+) → Result[Unit, String] / { Fs } {
   let bs = ref_make_fuzz_evidence(pass_name, stmt_desc, gen_desc, seed, samples, draws_used)
   if bs.length ≠ 96 {
     return Result.Err("evidence record for " ++ pass_name ++ " had length " ++ ir_nat_to_string(bs.length) ++ " (expected 96)")
@@ -229,12 +229,19 @@ def rr_write_evidence(
 }
 
 def rr_pick_kind_for_pass(pass_name : String, draw : Nat) → Nat {
+  let bucket = (draw / 20) mod 10
   if pass_name == "proof_range_align_exact" then
-    if (draw mod 10) < 7 then 10 else draw mod 17
+    if bucket < 7 then 10 else draw mod 20
   else if pass_name == "proof_alias_readonly" then
-    if (draw mod 10) < 7 then 11 else draw mod 17
+    if bucket < 5 then 11
+    else if bucket < 7 then 19
+    else draw mod 20
+  else if pass_name == "dce" then
+    if bucket < 2 then 18
+    else if bucket < 4 then 19
+    else draw mod 20
   else
-    draw mod 17
+    draw mod 20
 }
 
 ; Run a Core -> Core optimizer pass (single pass or O0/O1/O2 schedule)
@@ -248,9 +255,17 @@ def rr_run_opt_pass(
   inject_bug     : Bool,
   emit_ev        : Bool,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   let meta_p = tmp_dir ++ "/meta_" ++ pass_name ++ ".txt"
   if phase == "emit" {
+    if pass_name == "proof_alias_readonly" ∧ ¬inject_bug {
+      for ak in 0..32 {
+        let av = ev_splitmix64(base_seed + 0x7002, ak)
+        if ¬ref_alias_invalidation_check(av) {
+          return Result.Err("REFUTED proof_alias_readonly LoadIo/ArchOp/stricter-align invalidation at ak=" ++ ir_nat_to_string(ak))
+        }
+      }
+    }
     var src_progs : List[CoreProgram] = []
     var opt_progs : List[CoreProgram] = []
     var meta_lines : List[String] = []
@@ -340,7 +355,7 @@ def rr_run_opt_pass(
   for k in 0..samples {
     let s = src_tr[k]
     let o = opt_tr[k]
-    if ¬ref_canon_is_ok_or_trapped(s) {
+    if ¬ref_canon_is_ok_or_expected_trap(s) {
       return Result.Err(pass_name ++ " non-exiting/non-trapping src at k=" ++ ir_nat_to_string(k) ++ " meta=[" ++ mlines[k + 1] ++ "] got=" ++ s)
     }
     if s ≠ o {
@@ -371,7 +386,7 @@ def rr_run_cpu_backend(
   inject_bug     : Bool,
   emit_ev        : Bool,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   let meta_p = tmp_dir ++ "/meta_" ++ pass_name ++ ".txt"
   if phase == "emit" {
     var src_progs : List[CoreProgram] = []
@@ -379,10 +394,20 @@ def rr_run_cpu_backend(
     var proved_cnt : Nat = 0
     let opts = { default_build_opts(tgt) with opt := lvl, trust := TrustMode.Mebro, standalone_exec := true }
     let tape = mdl_default_tape()
+    ; Both X86_64 and Aarch64 cover k0..k18 (incl. k14 i128 UMulOvf/SMulOvf,
+    ; k15 Become sret, k17 PtrToInt/IntToPtr, and k18 trapping null Load & trapping IntBin).
+    if ¬proved_o0_only ∧ ¬inject_bug {
+      for nk in 0..32 {
+        let nseed = ev_splitmix64(base_seed + 0x7001, nk)
+        if ¬ref_narrow_ptr_conv_cpu_ok(tgt, lvl, nseed) {
+          return Result.Err("REFUTED " ++ pass_name ++ " defensive narrow PtrToInt/IntToPtr at nk=" ++ ir_nat_to_string(nk) ++ " seed=" ++ ir_nat_to_string(nseed))
+        }
+      }
+    }
 
     for k in 0..samples {
       let draw = ev_splitmix64(base_seed, k)
-      let kind = if proved_o0_only then draw mod 6 else draw mod 17
+      let kind = if proved_o0_only then draw mod 6 else draw mod 19
       let m = if proved_o0_only then ref_gen_o0_prog(draw, kind) else ref_gen_core_prog(draw, kind)
       if proved_o0_only {
         match x86_o0_check_proved_subset(m) {
@@ -431,13 +456,13 @@ def rr_run_cpu_backend(
     let s = src_tr[k]
     let meta_s = mlines[1 + k * 2]
     let t = mlines[2 + k * 2]
-    if ¬ref_canon_is_ok_or_trapped(s) {
+    if ¬ref_canon_is_ok_or_expected_trap(s) {
       return Result.Err(pass_name ++ " non-exiting/non-trapping src at k=" ++ ir_nat_to_string(k) ++ " meta=[" ++ meta_s ++ "] got=" ++ s)
     }
     if ref_canon_is_stuck(t) {
       return Result.Err("REFUTED " ++ pass_name ++ " STUCK at k=" ++ ir_nat_to_string(k) ++ " meta=[" ++ meta_s ++ "] src=[" ++ s ++ "] tgt=[" ++ t ++ "]")
     }
-    if s ≠ t {
+    if ¬ref_canon_cpu_refines(s, t) {
       return Result.Err("REFUTED " ++ pass_name ++ " at k=" ++ ir_nat_to_string(k) ++ " meta=[" ++ meta_s ++ "] src=[" ++ s ++ "] tgt=[" ++ t ++ "]")
     }
   }
@@ -463,7 +488,7 @@ def rr_run_x86_shard(
   inject_bug     : Bool,
   emit_ev        : Bool,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   let meta_p = tmp_dir ++ "/meta_emit_x86_64_shard.txt"
   if phase == "emit" {
     var src_progs : List[CoreProgram] = []
@@ -473,7 +498,7 @@ def rr_run_x86_shard(
 
     for k in 0..samples {
       let draw = ev_splitmix64(base_seed, k)
-      let kind = draw mod 17
+      let kind = draw mod 19
       let m = ref_ensure_multi_fn(ref_gen_core_prog(draw, kind), draw)
       let nshards = 2 + (ev_splitmix64(draw, 101) mod 3)
       let bs_single = match compile_module(m, opts) {
@@ -527,7 +552,7 @@ def rr_run_x86_shard(
     let meta_s = mlines[k * 3]
     let sg = mlines[k * 3 + 1]
     let mg = mlines[k * 3 + 2]
-    if ¬ref_canon_is_ok_or_trapped(s) ∨ s ≠ sg ∨ s ≠ mg {
+    if ¬ref_canon_cpu_refines(s, sg) ∨ ¬ref_canon_cpu_refines(s, mg) {
       return Result.Err("REFUTED emit_x86_64_shard at k=" ++ ir_nat_to_string(k) ++ " meta=[" ++ meta_s ++ "] src=[" ++ s ++ "] single=[" ++ sg ++ "] merged=[" ++ mg ++ "]")
     }
   }
@@ -553,7 +578,7 @@ def rr_run_gpu_backend(
   inject_bug     : Bool,
   emit_ev        : Bool,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   let meta_p = tmp_dir ++ "/meta_" ++ pass_name ++ ".txt"
   if phase == "emit" {
     var cpu_progs : List[CoreProgram] = []
@@ -627,7 +652,7 @@ def rr_run_lower_core(
   inject_bug     : Bool,
   emit_ev        : Bool,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   let meta_p = tmp_dir ++ "/meta_lower_core.txt"
   if phase == "emit" {
     var progs : List[CoreProgram] = []
@@ -690,17 +715,17 @@ def rr_run_lower_core(
 }
 
 ; Emit/check 64 diverse standalone x86_64 .o files:
-;   0..23  : O1 across all 17 generator kinds (covering k0..k16)
+;   0..23  : O1 across all 18 non-trapping generator kinds (covering k0..k17)
 ;   24..43 : O0 proved-subset (backend_x86_64_o0.lemmy, extern-free, 20 cases)
 ;   44..50 : O0 targeted full-ISA (boundaries, flags/ovf, all 10 icmps, shifts,
 ;            div/rem, deep frame 8192B, alloca/load/store across i1..i64/ptr)
 ;   51..63 : O0 full-ISA across generator kinds (64-bit stdout)
 def rr_rec_spec(i : Nat) → (Nat × Nat) {
   let seed = ev_splitmix64(0x52454330, i)
-  if i < 24 then (i mod 17, seed)
+  if i < 24 then (i mod 18, seed)
   else if i < 44 then (100 + ((i - 24) mod 6), seed)
   else if i < 51 then (200 + (i - 44), seed)
-  else (207 + ((i - 51) mod 17), seed)
+  else (207 + ((i - 51) mod 18), seed)
 }
 
 def rr_emit_recordings(
@@ -708,7 +733,7 @@ def rr_emit_recordings(
   out_dir        : String,
   tmp_dir        : String,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   let n_recs : Nat = 64
   let meta_p = tmp_dir ++ "/meta_recs.txt"
   if phase == "emit" {
@@ -773,7 +798,7 @@ def rr_emit_recordings(
   Result.Ok("EMITTED " ++ ir_nat_to_string(n_recs) ++ " recordings (model_hash=" ++ ir_nat_to_string(mdl_model_hash(Target.X86_64)) ++ ")")
 }
 
-def rr_verify_recordings(rec_file : String) → Result[String, String] {
+def rr_verify_recordings(rec_file : String) → Result[String, String] / { Fs } {
   let txt = match Fs.readFileText(rec_file) {
     none    ⇒ return Result.Err("failed to read " ++ rec_file)
     some(t) ⇒ t
@@ -841,7 +866,7 @@ def rr_verify_recordings(rec_file : String) → Result[String, String] {
 
 ; Export real LMEV v1 kind=1 evidence blobs for a proof file so standalone
 ; `lemmyk2 --proved-only --stmt-hash ... --content-hash ...` can verify them.
-def rr_dump_evidence(proof_file : String, out_dir : String) → Result[String, String] {
+def rr_dump_evidence(proof_file : String, out_dir : String) → Result[String, String] / { Fs } {
   let loaded = match io_load_dag_with([proof_file], Fs.readFileText) {
     Result.Err(ds) ⇒ return Result.Err("load: " ++ cli_format_diags(ds))
     Result.Ok(fs)  ⇒ fs
@@ -914,7 +939,7 @@ def rr_demand_pass_for_seed(seed : Nat) → Option[(String × Nat)] {
 ; run to the exact elaborated `stmt_hash` of the matching `demand ... needs 🎲`
 ; declaration in `ref_file`, writing `<fuzz_dir>/<stmt_hex>.lmev` for
 ; `lemmyc2 --check-demands --fuzz-evidence-dir <fuzz_dir>`.
-def rr_emit_demand_fuzz(ref_file : String, passes_dir : String, fuzz_dir : String) → Result[String, String] {
+def rr_emit_demand_fuzz(ref_file : String, passes_dir : String, fuzz_dir : String) → Result[String, String] / { Fs } {
   let loaded = match io_load_dag_with([ref_file], Fs.readFileText) {
     Result.Err(ds) ⇒ return Result.Err("load: " ++ cli_format_diags(ds))
     Result.Ok(fs)  ⇒ fs
@@ -1059,7 +1084,7 @@ def rr_dispatch_pass(
   inject_bug     : Bool,
   emit_ev        : Bool,
   mut batch_jobs : List[String]
-) → Result[String, String] {
+) → Result[String, String] / { Fs } {
   if pname == "const_fold" then
     rr_run_opt_pass(phase, ev_dir, tmp_dir, pname, 0x52454601, samples_opt, inject_bug, emit_ev, mut batch_jobs)
   else if pname == "copy_prop" then
@@ -1098,7 +1123,7 @@ def rr_dispatch_pass(
     Result.Err("unknown pass: " ++ pname)
 }
 
-shell @main(args : List[String]) → Int / { Alloc } {
+shell @main(args : List[String]) → Int / { Alloc, Fs } {
   var mode = "run-all"
   var phase = "emit"
   var ev_dir = "build/evidence/passes"
