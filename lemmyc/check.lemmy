@@ -5342,6 +5342,9 @@ type ChkFnCheckState {
   base_sym           : String
   canon_args         : List[String]
   is_core            : Bool
+  is_total           : Bool
+  param_names        : List[String]
+  dec_opt            : Option[AstTerm]
   in_tcb_handler     : Bool
   in_handler         : Bool
   handler_inv_opt    : Option[AstTerm]
@@ -5861,6 +5864,44 @@ def chk_wrap_fn_name(bw : Nat, ptr_w : Nat) → String {
   else if bw == 8 then "wrap_8"
   else if bw == 128 then "wrap_128"
   else "wrap_W"
+}
+
+def chk_const_u_bw(t : AstTerm, bw : Nat) → Option[Nat] {
+  match chk_const_int(t) {
+    some(z) ⇒ {
+      if bw > 0 ∧ bw ≤ 128 {
+        let m = ast_pow2(bw)
+        if z ≥ 0 then some(Int.natAbs(z) mod m)
+        else {
+          let ab = Int.natAbs(z) mod m
+          some(if ab == 0 then 0 else m - ab)
+        }
+      } else if z ≥ 0 {
+        some(Int.natAbs(z))
+      } else {
+        none
+      }
+    }
+    none ⇒ none
+  }
+}
+
+def chk_unwrap_type_wrappers(t : AstTerm, fuel : Nat) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 {
+    return t
+  }
+  match t {
+    AstTerm.Refinement(_, base_t, _, _) ⇒ chk_unwrap_type_wrappers(base_t, fuel - 1)
+    AstTerm.HashPin(inner, _, _)        ⇒ chk_unwrap_type_wrappers(inner, fuel - 1)
+    AstTerm.AlignWrap(inner, _, _)      ⇒ chk_unwrap_type_wrappers(inner, fuel - 1)
+    _ ⇒ t
+  }
+}
+
+def chk_is_ptr_width_int_name(ptr_w : Nat, nm : String) → Bool {
+  chk_is_int_scalar_name(nm) ∧ chk_scalar_bits(ptr_w, nm) == some(ptr_w)
 }
 
 def chk_mk_u_term_bw(t : AstTerm, bw : Nat, sp : Span) → AstTerm {
@@ -8339,32 +8380,77 @@ def chk_check_ssa_instr(
         let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], tys[0], "bitcast", sp)
       }
       if mn == "inttoptr" ∧ ¬fst.is_core {
-        if tys.length ≥ 1 ∧ ¬chk_is_int_scalar_name(chk_term_str(tys[0])) {
-          chk_err(mut ctx, sp, "E_CONV_TYPE", "inttoptr source must be an integer scalar, got " ++ chk_term_str(tys[0]))
-        }
-        if tys.length ≥ 2 ∧ chk_term_str(tys[1]) ≠ "ptr" {
-          chk_err(mut ctx, sp, "E_CONV_TYPE", "inttoptr target must be ptr, got " ++ chk_term_str(tys[1]))
+        if tys.length < 2 {
+          chk_err(mut ctx, sp, "E_CONV_TYPE", "inttoptr requires source and target types")
+        } else {
+          let st = chk_unwrap_type_wrappers(tys[0], 8)
+          let dt = chk_unwrap_type_wrappers(tys[1], 8)
+          let conv_ok = match (st, dt) {
+            (AstTerm.VecType(sk, se, _), AstTerm.VecType(dk, de, _)) ⇒
+              chk_term_str(sk) == chk_term_str(dk) ∧
+              chk_is_ptr_width_int_name(ctx.ptr_width, chk_term_str(chk_unwrap_type_wrappers(se, 8))) ∧
+              chk_term_str(chk_unwrap_type_wrappers(de, 8)) == "ptr"
+            _ ⇒
+              chk_is_ptr_width_int_name(ctx.ptr_width, chk_term_str(st)) ∧ chk_term_str(dt) == "ptr"
+          }
+          if ¬conv_ok {
+            chk_err(mut ctx, sp, "E_CONV_TYPE",
+              "inttoptr requires pointer-width integer (iptr/i" ++ ast_nat_to_string(ctx.ptr_width) ++ ") to ptr, got " ++
+              chk_term_str(tys[0]) ++ " to " ++ chk_term_str(tys[1]))
+          }
         }
         if tys.length ≥ 1 ∧ ops.length ≥ 1 {
           let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], tys[0], "inttoptr", sp)
         }
       }
       if mn == "ptrtoint" ∧ ¬fst.is_core {
-        if tys.length ≥ 1 ∧ chk_term_str(tys[0]) ≠ "ptr" {
-          chk_err(mut ctx, sp, "E_CONV_TYPE", "ptrtoint source must be ptr, got " ++ chk_term_str(tys[0]))
-        }
-        if tys.length ≥ 2 ∧ ¬chk_is_int_scalar_name(chk_term_str(tys[1])) {
-          chk_err(mut ctx, sp, "E_CONV_TYPE", "ptrtoint target must be an integer scalar, got " ++ chk_term_str(tys[1]))
+        if tys.length < 2 {
+          chk_err(mut ctx, sp, "E_CONV_TYPE", "ptrtoint requires source and target types")
+        } else {
+          let st = chk_unwrap_type_wrappers(tys[0], 8)
+          let dt = chk_unwrap_type_wrappers(tys[1], 8)
+          let conv_ok = match (st, dt) {
+            (AstTerm.VecType(sk, se, _), AstTerm.VecType(dk, de, _)) ⇒
+              chk_term_str(sk) == chk_term_str(dk) ∧
+              chk_term_str(chk_unwrap_type_wrappers(se, 8)) == "ptr" ∧
+              chk_is_ptr_width_int_name(ctx.ptr_width, chk_term_str(chk_unwrap_type_wrappers(de, 8)))
+            _ ⇒
+              chk_term_str(st) == "ptr" ∧ chk_is_ptr_width_int_name(ctx.ptr_width, chk_term_str(dt))
+          }
+          if ¬conv_ok {
+            chk_err(mut ctx, sp, "E_CONV_TYPE",
+              "ptrtoint requires ptr to pointer-width integer (iptr/i" ++ ast_nat_to_string(ctx.ptr_width) ++ "), got " ++
+              chk_term_str(tys[0]) ++ " to " ++ chk_term_str(tys[1]))
+          }
         }
         if tys.length ≥ 1 ∧ ops.length ≥ 1 {
           let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], tys[0], "ptrtoint", sp)
         }
       }
       if mn ∈ ["trunc", "zext", "sext"] ∧ ¬fst.is_core ∧ tys.length ≥ 2 {
-        let s0 = chk_term_str(tys[0])
-        let s1 = chk_term_str(tys[1])
-        if chk_ty_contains_fnptr(ctx, tys[0]) ∨ chk_ty_contains_fnptr(ctx, tys[1]) ∨ s0 == "ptr" ∨ s1 == "ptr" {
-          chk_err(mut ctx, sp, "E_CONV_TYPE", mn ++ " forbids ptr and fnptr types")
+        let st = chk_unwrap_type_wrappers(tys[0], 8)
+        let dt = chk_unwrap_type_wrappers(tys[1], 8)
+        let (lanes_ok, es_nm, ed_nm) = match (st, dt) {
+          (AstTerm.VecType(sk, se, _), AstTerm.VecType(dk, de, _)) ⇒
+            (chk_term_str(sk) == chk_term_str(dk),
+             chk_term_str(chk_unwrap_type_wrappers(se, 8)),
+             chk_term_str(chk_unwrap_type_wrappers(de, 8)))
+          (AstTerm.VecType(_, _, _), _) ⇒ (false, "", "")
+          (_, AstTerm.VecType(_, _, _)) ⇒ (false, "", "")
+          _ ⇒ (true, chk_term_str(st), chk_term_str(dt))
+        }
+        let width_ok =
+          if lanes_ok ∧ chk_is_int_scalar_name(es_nm) ∧ chk_is_int_scalar_name(ed_nm) then
+            match (chk_scalar_bits(ctx.ptr_width, es_nm), chk_scalar_bits(ctx.ptr_width, ed_nm)) {
+              (some(bs), some(bd)) ⇒
+                if mn == "trunc" then bd < bs else bd > bs
+              _ ⇒ false
+            }
+          else false
+        if ¬width_ok {
+          chk_err(mut ctx, sp, "E_CONV_TYPE",
+            mn ++ " requires integer scalar (or matching-lane integer vector) types with strict width ordering (" ++
+            (if mn == "trunc" then "dst < src" else "dst > src") ++ "), got " ++ chk_term_str(tys[0]) ++ " to " ++ chk_term_str(tys[1]))
         }
         if ops.length ≥ 1 {
           let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], tys[0], mn, sp)
@@ -8409,14 +8495,30 @@ def chk_check_ssa_instr(
         }
       }
       if mn == "select" ∧ ¬fst.is_core ∧ ops.length ≥ 3 {
-        let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], AstTerm.Ident("i1", sp), "select condition", sp)
-        let sel_ty_opt = if tys.length ≥ 2 then some(tys[1]) else if tys.length == 1 then some(tys[0]) else none
-        match sel_ty_opt {
-          some(sel_ty) ⇒ {
-            let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[1], sel_ty, "select true arm", sp)
-            let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[2], sel_ty, "select false arm", sp)
+        if tys.length < 2 {
+          chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH",
+            "select requires explicit condition type (i1 or ⟨K × i1⟩) and value type")
+        } else {
+          let cty = chk_unwrap_type_wrappers(tys[0], 8)
+          let vty = chk_unwrap_type_wrappers(tys[1], 8)
+          let cty_ok = match vty {
+            AstTerm.VecType(vk, _, _) ⇒
+              chk_term_str(cty) == "i1" ∨
+              (match cty {
+                AstTerm.VecType(ck, ce, _) ⇒
+                  chk_term_str(chk_unwrap_type_wrappers(ce, 8)) == "i1" ∧ chk_term_str(ck) == chk_term_str(vk)
+                _ ⇒ false
+              })
+            _ ⇒ chk_term_str(cty) == "i1"
           }
-          none ⇒ ()
+          if ¬cty_ok {
+            chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH",
+              "select condition type must be i1 (or matching ⟨K × i1⟩ mask for vector select), got " ++ chk_term_str(tys[0]))
+          } else {
+            let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], tys[0], "select condition", sp)
+            let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[1], tys[1], "select true arm", sp)
+            let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[2], tys[1], "select false arm", sp)
+          }
         }
       }
       if ¬fst.is_core ∧ tys.length ≥ 1 {
@@ -8466,6 +8568,16 @@ def chk_check_ssa_instr(
             chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH",
               mn ++ " requires an integer scalar or integer vector type, got " ++ chk_term_str(tys[0]))
           } else {
+            if mn == "bswap" {
+              let bw_ok = match chk_int_lane_bits(ctx.ptr_width, tys[0]) {
+                some(bw) ⇒ bw == 16 ∨ bw == 32 ∨ bw == 64 ∨ bw == 128
+                none     ⇒ false
+              }
+              if ¬bw_ok {
+                chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH",
+                  "bswap requires 16-, 32-, 64-, or 128-bit integer lanes, got " ++ chk_term_str(tys[0]))
+              }
+            }
             let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], tys[0], mn ++ " operand", sp)
           }
         } else if is_fp_bin_mn ∧ ops.length ≥ 2 {
@@ -8785,7 +8897,7 @@ def chk_check_ssa_instr(
           let a_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
           let b_op = if ops.length > 1 then ops[1] else AstTerm.IntLit("1", sp)
           let is_signed_div = mn ∈ ["sdiv", "sdiv.exact", "srem"]
-          let b_val = if is_signed_div then chk_mk_s_term(b_op, bw, sp) else chk_mk_u_term(b_op, sp)
+          let b_val = if is_signed_div then chk_mk_s_term(b_op, bw, sp) else chk_mk_u_term_bw(b_op, bw, sp)
           let g_nz = AstTerm.Binary("≠", b_val, AstTerm.IntLit("0", sp), sp)
           let oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.DivZeroObl,
             fst.ctx_binders, pst.hyps, g_nz, tail.evidence, sp, false, blk_label, instr_idx)
@@ -8804,7 +8916,7 @@ def chk_check_ssa_instr(
               chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
             }
           } else if is_exact {
-            let a_val = chk_mk_u_term(a_op, sp)
+            let a_val = chk_mk_u_term_bw(a_op, bw, sp)
             let ex_g = AstTerm.Binary("==", AstTerm.Binary("mod", a_val, b_val, sp), AstTerm.IntLit("0", sp), sp)
             let ex_oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.OverflowObl,
               fst.ctx_binders, pst.hyps, ex_g, tail.evidence, sp, false, blk_label, instr_idx)
@@ -8824,14 +8936,14 @@ def chk_check_ssa_instr(
           let a_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
           let sh_op = if ops.length > 1 then ops[1] else AstTerm.IntLit("0", sp)
           let bw = if tys.length > 0 then (match chk_int_lane_bits(ctx.ptr_width, tys[0]) { some(b) ⇒ b, none ⇒ 64 }) else 64
-          let g = AstTerm.Binary("<", chk_mk_u_term(sh_op, sp), AstTerm.IntLit(ast_nat_to_string(bw), sp), sp)
+          let g = AstTerm.Binary("<", chk_mk_u_term_bw(sh_op, bw, sp), AstTerm.IntLit(ast_nat_to_string(bw), sp), sp)
           let oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.ShiftBoundsObl,
             fst.ctx_binders, pst.hyps, g, tail.evidence, sp, false, blk_label, instr_idx)
           if is_exact {
-            let ex_g = match chk_const_nat(sh_op) {
+            let ex_g = match chk_const_u_bw(sh_op, bw) {
               some(k) ⇒
                 if k < bw then
-                  AstTerm.Binary("==", AstTerm.Binary("mod", chk_mk_u_term(a_op, sp), AstTerm.IntLit(ast_nat_to_string(ast_pow2(k)), sp), sp), AstTerm.IntLit("0", sp), sp)
+                  AstTerm.Binary("==", AstTerm.Binary("mod", chk_mk_u_term_bw(a_op, bw, sp), AstTerm.IntLit(ast_nat_to_string(ast_pow2(k)), sp), sp), AstTerm.IntLit("0", sp), sp)
                 else chk_mk_call("BitVec.exact_shr", [a_op, sh_op], sp)
               none ⇒ chk_mk_call("BitVec.exact_shr", [a_op, sh_op], sp)
             }
@@ -8845,24 +8957,29 @@ def chk_check_ssa_instr(
         ; Sound shift equalities for constant shift amounts (0 <= k < bw)
         if dsts.length == 1 ∧ ops.length ≥ 2 ∧ (mn == "shl" ∨ mn == "lshr" ∨ mn == "lshr.exact") {
           let bw_opt = if tys.length > 0 then chk_scalar_bits(ctx.ptr_width, chk_term_str(tys[0])) else none
-          match (bw_opt, chk_const_nat(ops[1])) {
-            (some(bw), some(k)) ⇒ {
-              if k < bw ∧ k ≤ 62 {
-                let ud = chk_mk_u_term(AstTerm.Ssa(dsts[0], sp), sp)
-                let ua = chk_mk_u_term_bw(ops[0], bw, sp)
-                if k == 0 {
-                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", ud, ua, sp)]
-                } else if mn == "shl" {
-                  let wfn = chk_wrap_fn_name(bw, ctx.ptr_width)
-                  let fac = AstTerm.IntLit(ast_nat_to_string(ast_pow2(k)), sp)
-                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", ud, chk_mk_call(wfn, [AstTerm.Binary("*", ua, fac, sp)], sp), sp)]
-                } else {
-                  let div_c = AstTerm.IntLit(ast_nat_to_string(ast_pow2(k)), sp)
-                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", ud, AstTerm.Binary("/", ua, div_c, sp), sp)]
+          match bw_opt {
+            some(bw) ⇒ {
+              match chk_const_u_bw(ops[1], bw) {
+                some(k) ⇒ {
+                  if k < bw ∧ k ≤ 62 {
+                    let ud = chk_mk_u_term(AstTerm.Ssa(dsts[0], sp), sp)
+                    let ua = chk_mk_u_term_bw(ops[0], bw, sp)
+                    if k == 0 {
+                      pst.hyps = pst.hyps ++ [AstTerm.Binary("==", ud, ua, sp)]
+                    } else if mn == "shl" {
+                      let wfn = chk_wrap_fn_name(bw, ctx.ptr_width)
+                      let fac = AstTerm.IntLit(ast_nat_to_string(ast_pow2(k)), sp)
+                      pst.hyps = pst.hyps ++ [AstTerm.Binary("==", ud, chk_mk_call(wfn, [AstTerm.Binary("*", ua, fac, sp)], sp), sp)]
+                    } else {
+                      let div_c = AstTerm.IntLit(ast_nat_to_string(ast_pow2(k)), sp)
+                      pst.hyps = pst.hyps ++ [AstTerm.Binary("==", ud, AstTerm.Binary("/", ua, div_c, sp), sp)]
+                    }
+                  }
                 }
+                none ⇒ ()
               }
             }
-            _ ⇒ ()
+            none ⇒ ()
           }
         }
       }
@@ -8900,7 +9017,7 @@ def chk_check_ssa_instr(
         if ops.length > idx_pos {
           match tys[0] {
             AstTerm.VecType(len_t, _, _) ⇒ {
-              let g_lane = AstTerm.Binary("<", chk_mk_u_term(ops[idx_pos], sp), len_t, sp)
+              let g_lane = AstTerm.Binary("<", chk_mk_u_term_bw(ops[idx_pos], 32, sp), len_t, sp)
               let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
                 fst.ctx_binders, pst.hyps, g_lane, tail.evidence, sp, false, blk_label, instr_idx)
             }
@@ -8911,8 +9028,14 @@ def chk_check_ssa_instr(
       ; Transparent SSA address equalities for elemptr, ptradd, fieldptr (§1.4.2) — using u(%q) & pure Nat!
       if mn == "elemptr" ∧ ¬fst.is_core {
         if tys.length == 0 ∨ ops.length < 2 {
-          chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH", "elemptr requires element type, base pointer, and index")
+          chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH", "elemptr requires array type, base pointer, and index")
         } else {
+          let aty_u = chk_unwrap_type_wrappers(tys[0], 8)
+          match aty_u {
+            AstTerm.ArrType(_, _, _) ⇒ ()
+            _ ⇒ chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH",
+              "elemptr requires an array type [N × T], got " ++ chk_term_str(tys[0]))
+          }
           let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ops[0], AstTerm.Ident("ptr", sp), "elemptr base", sp)
         }
       }
@@ -9193,6 +9316,26 @@ def chk_check_ssa_instr(
       }
       fst.callees = chk_list_add_uniq(fst.callees, resolved_callee)
       chk_add_call_edge(mut ctx, fst.owner_sym, resolved_callee)
+      if fst.is_total ∧ ¬fst.is_core ∧ resolved_callee == fst.owner_sym {
+        match fst.dec_opt {
+          some(dm) ⇒ {
+            var dsubs : Map[String, AstTerm] = Map.empty[String, AstTerm]
+            var dfv : Set[String] = Set.empty[String]
+            let dn = if fst.param_names.length < args.length then fst.param_names.length else args.length
+            for di in 0 .. dn {
+              dsubs = Map.insert(dsubs, fst.param_names[di], args[di].expr)
+              chk_collect_free_names_rec(args[di].expr, Set.empty[String], mut dfv, 64)
+            }
+            let dm_call = chk_subst_term_ca(dm, dsubs, dfv, 64)
+            let dec_g = AstTerm.Binary("∧",
+              AstTerm.Binary("≥", dm_call, AstTerm.IntLit("0", sp), sp),
+              AstTerm.Binary("<", dm_call, dm, sp), sp)
+            let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.DecreasesObl,
+              fst.ctx_binders, pst.hyps, dec_g, AstEvidence.Auto, sp, true, blk_label, instr_idx)
+          }
+          none ⇒ ()
+        }
+      }
       ; Check callee signature, row, mask, ghost/lin transfer, requires, and return bindings
       let csig_opt = Map.lookup(ctx.fn_sigs, resolved_callee)
       let df_opt = match csig_opt {
@@ -9437,6 +9580,10 @@ def chk_check_ssa_instr(
       }
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_NON_ATOMIC", "indirect call is forbidden inside open invariant body")
+      }
+      if fst.is_total ∧ ¬fst.is_core ∧ ¬fst.in_handler {
+        chk_err(mut ctx, sp, "E_TOTAL_FN_CALL_NON_TOTAL",
+          "total fn " ++ fst.owner_sym ++ " cannot perform indirect call.ind without a total callee contract")
       }
       if is_c {
         let _ = chk_check_c_abi_sig(mut ctx, ptys, rtys, sp)
@@ -10543,8 +10690,15 @@ def chk_check_ssa_term(
             let rnm = fst.ret_param_names[ri]
             if rnm ≠ "" ∧ rnm ≠ "_" {
               let r_ssa = AstTerm.Ssa(rnm, sp)
+              let r_u_rhs =
+                if ri < fst.ret_tys.length then
+                  match chk_scalar_bits(ctx.ptr_width, chk_term_str(fst.ret_tys[ri])) {
+                    some(rbw) ⇒ chk_mk_u_term_bw(vals[ri].expr, rbw, sp)
+                    none      ⇒ chk_mk_u_term(vals[ri].expr, sp)
+                  }
+                else chk_mk_u_term(vals[ri].expr, sp)
               ret_hyps = ret_hyps ++ [AstTerm.Binary("==", r_ssa, vals[ri].expr, sp)]
-              ret_hyps = ret_hyps ++ [AstTerm.Binary("==", chk_mk_u_term(r_ssa, sp), chk_mk_u_term(vals[ri].expr, sp), sp)]
+              ret_hyps = ret_hyps ++ [AstTerm.Binary("==", chk_mk_u_term(r_ssa, sp), r_u_rhs, sp)]
             }
           }
           let sub_ens =
@@ -10582,6 +10736,26 @@ def chk_check_ssa_term(
       }
       fst.callees = chk_list_add_uniq(fst.callees, resolved)
       chk_add_call_edge(mut ctx, fst.owner_sym, resolved)
+      if fst.is_total ∧ ¬fst.is_core ∧ resolved == fst.owner_sym {
+        match fst.dec_opt {
+          some(dm) ⇒ {
+            var dsubs : Map[String, AstTerm] = Map.empty[String, AstTerm]
+            var dfv : Set[String] = Set.empty[String]
+            let dn = if fst.param_names.length < args.length then fst.param_names.length else args.length
+            for di in 0 .. dn {
+              dsubs = Map.insert(dsubs, fst.param_names[di], args[di].expr)
+              chk_collect_free_names_rec(args[di].expr, Set.empty[String], mut dfv, 64)
+            }
+            let dm_call = chk_subst_term_ca(dm, dsubs, dfv, 64)
+            let dec_g = AstTerm.Binary("∧",
+              AstTerm.Binary("≥", dm_call, AstTerm.IntLit("0", sp), sp),
+              AstTerm.Binary("<", dm_call, dm, sp), sp)
+            let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.DecreasesObl,
+              fst.ctx_binders, pst.hyps, dec_g, AstEvidence.Auto, sp, true, blk_label, instr_idx)
+          }
+          none ⇒ ()
+        }
+      }
       if Map.contains(ctx.externs, callee) {
         chk_err(mut ctx, sp, "E_BECOME_INVALID_TARGET", "cannot tail-call extern " ++ callee)
       }
@@ -11536,6 +11710,17 @@ def chk_run_ssa_body_check(
     fst.blk_labels = Map.insert(fst.blk_labels, b.label, b)
   }
   let init_mask = chk_mask_from_opt(clauses.mask_opt)
+  ; For total fn with decreases clause, require initial measure >= 0
+  if fst.is_total ∧ ¬fst.is_core {
+    match clauses.dec_opt {
+      some(dm) ⇒ {
+        let wf_g = AstTerm.Binary("≥", dm, AstTerm.IntLit("0", sp), sp)
+        let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.DecreasesObl,
+          fst.ctx_binders, init_hyps, wf_g, AstEvidence.Auto, sp, true, fst.entry_label, 0)
+      }
+      none ⇒ ()
+    }
+  }
   ; Check flat stmts if any (no blocks)
   if blocks.length == 0 {
     let exp_flat = chk_collect_expected_lin_types(ctx, fst, stmts, none)
@@ -11555,8 +11740,17 @@ def chk_run_ssa_body_check(
       bool_preds         := Map.empty[String, (Option[AstTerm] × Option[AstTerm])]
     }
     var si : Nat = 0
+    var saw_flat_term = false
     for st in stmts {
+      if ¬fst.is_core ∧ saw_flat_term {
+        chk_err(mut ctx, ast_stmt_span(st), "E_STMT_AFTER_TERMINATOR",
+          "statement after terminator in function " ++ fst.owner_sym)
+      }
       chk_check_ssa_stmt(mut ctx, mut fst, mut pst, st, "entry", si)
+      match st {
+        AstStmt.SsaTermStmt(_) ⇒ { saw_flat_term = true }
+        _ ⇒ ()
+      }
       si += 1
     }
     if ¬fst.is_core {
@@ -11564,10 +11758,61 @@ def chk_run_ssa_body_check(
         if stmts.length == 0 then false
         else match stmts[stmts.length - 1] { AstStmt.SsaTermStmt(_) ⇒ true, _ ⇒ false }
       if ¬last_is_term {
+        if fst.ret_tys.length > 0 {
+          chk_err(mut ctx, sp, "E_MISSING_TERMINATOR",
+            "non-void function " ++ fst.owner_sym ++ " is missing a terminator")
+        }
         chk_check_exit_lin_state(mut ctx, fst, mut pst, [], true, false, false, "entry", si, sp)
       }
     }
     return ()
+  }
+  ; Enforce acyclic CFG on total fn (reject back-edges / CFG loops)
+  if fst.is_total ∧ ¬fst.is_core {
+    var cyc_idx : Map[String, Nat] = Map.empty[String, Nat]
+    var cyc_edges : Nat = 0
+    for bi_c in 0 .. blocks.length {
+      cyc_idx = Map.insert(cyc_idx, blocks[bi_c].label, bi_c)
+      cyc_edges = cyc_edges + chk_block_succ_labels(blocks[bi_c]).length
+    }
+    var cyc_color : Map[Nat, Nat] = Map.empty[Nat, Nat]
+    var cyc_reported = false
+    for start_c in 0 .. blocks.length {
+      let sc_col = match Map.lookup(cyc_color, start_c) { some(c) ⇒ c, none ⇒ 0 }
+      if sc_col == 0 ∧ ¬cyc_reported {
+        cyc_color = Map.insert(cyc_color, start_c, 1)
+        var cstk : List[(Nat × Nat)] = [(start_c, 0)]
+        let csteps = blocks.length * 2 + cyc_edges + 4
+        for _ in 0 .. csteps {
+          if cstk.length > 0 ∧ ¬cyc_reported {
+            let top = cstk[cstk.length - 1]
+            let u = top.1
+            let ei = top.2
+            let slbls = chk_block_succ_labels(blocks[u])
+            if ei < slbls.length {
+              cstk = cstk.slice(0, cstk.length - 1) ++ [(u, ei + 1)]
+              match Map.lookup(cyc_idx, slbls[ei]) {
+                some(v) ⇒ {
+                  let vc = match Map.lookup(cyc_color, v) { some(c) ⇒ c, none ⇒ 0 }
+                  if vc == 1 {
+                    chk_err(mut ctx, blocks[u].span, "E_TOTAL_FN_CYCLE",
+                      "total fn " ++ fst.owner_sym ++ " contains cyclic control-flow edge " ++ blocks[u].label ++ " → " ++ blocks[v].label)
+                    cyc_reported = true
+                  } else if vc == 0 {
+                    cyc_color = Map.insert(cyc_color, v, 1)
+                    cstk = cstk ++ [(v, 0)]
+                  }
+                }
+                none ⇒ ()
+              }
+            } else {
+              cstk = cstk.slice(0, cstk.length - 1)
+              cyc_color = Map.insert(cyc_color, u, 2)
+            }
+          }
+        }
+      }
+    }
   }
   ; Propagate linear state across CFG blocks in order (recording predecessor exit states per target label)
   var blk_in_states : Map[String, ChkPathState] = Map.empty[String, ChkPathState]
@@ -11694,12 +11939,25 @@ def chk_run_ssa_body_check(
       pst.hyps = pst.hyps ++ chk_extract_res_pure_facts(mut ctx, blp.ty, chk_all_prop_hyps(fst, pst), blp.span)
     }
     var si : Nat = 0
+    var saw_blk_term = false
     for st in b.stmts {
+      if ¬fst.is_core ∧ saw_blk_term {
+        chk_err(mut ctx, ast_stmt_span(st), "E_STMT_AFTER_TERMINATOR",
+          "statement after block terminator in block " ++ b.label)
+      }
       chk_check_ssa_stmt(mut ctx, mut fst, mut pst, st, b.label, si)
+      match st {
+        AstStmt.SsaTermStmt(_) ⇒ { saw_blk_term = true }
+        _ ⇒ ()
+      }
       si += 1
     }
     match b.term_opt {
       some(tm) ⇒ {
+        if ¬fst.is_core ∧ saw_blk_term {
+          chk_err(mut ctx, ast_term_node_span(tm), "E_STMT_AFTER_TERMINATOR",
+            "duplicate terminator in block " ++ b.label)
+        }
         chk_check_ssa_term(mut ctx, mut fst, mut pst, tm, b.label, si)
         ; Propagate surviving linear state + branch facts along outgoing edges
         let succ_edges = chk_term_succ_edges(tm)
@@ -11727,21 +11985,43 @@ def chk_run_ssa_body_check(
                 none ⇒ ()
               }
             }
-            AstSsaTerm.Switch(_, scrut, _, cases, ssp) ⇒ {
+            AstSsaTerm.Switch(sw_ty_opt, scrut, _, cases, ssp) ⇒ {
+              let sw_bw_opt = match sw_ty_opt {
+                some(st) ⇒ chk_scalar_bits(ctx.ptr_width, chk_term_str(st))
+                none     ⇒ match scrut {
+                  AstTerm.Ssa(snm, _) ⇒ match Map.lookup(fst.local_tys, snm) {
+                    some(lt) ⇒ chk_scalar_bits(ctx.ptr_width, chk_term_str(lt))
+                    none     ⇒ none
+                  }
+                  _ ⇒ none
+                }
+              }
+              let scrut_u = match sw_bw_opt {
+                some(bw) ⇒ chk_mk_u_term_bw(scrut, bw, ssp)
+                none     ⇒ chk_mk_u_term(scrut, ssp)
+              }
               if ei == 0 {
                 for sc in cases {
-                  let k_lit = if sc.neg then AstTerm.Unary("-", AstTerm.IntLit(sc.raw, sc.span), sc.span) else AstTerm.IntLit(sc.raw, sc.span)
-                  let neq_p = AstTerm.Binary("≠", scrut, k_lit, ssp)
+                  let k_raw = if sc.neg then AstTerm.Unary("-", AstTerm.IntLit(sc.raw, sc.span), sc.span) else AstTerm.IntLit(sc.raw, sc.span)
+                  let k_wrap = match sw_bw_opt {
+                    some(bw) ⇒ chk_mk_u_term_bw(k_raw, bw, sc.span)
+                    none     ⇒ k_raw
+                  }
+                  let neq_p = AstTerm.Binary("≠", scrut_u, k_wrap, ssp)
                   edge_pst.hyps = edge_pst.hyps ++ [neq_p]
                   edge_br_props = edge_br_props ++ [neq_p]
                 }
               } else if ei - 1 < cases.length {
                 let sc = cases[ei - 1]
-                let k_lit = if sc.neg then AstTerm.Unary("-", AstTerm.IntLit(sc.raw, sc.span), sc.span) else AstTerm.IntLit(sc.raw, sc.span)
-                let eq_p = AstTerm.Binary("==", scrut, k_lit, ssp)
+                let k_raw = if sc.neg then AstTerm.Unary("-", AstTerm.IntLit(sc.raw, sc.span), sc.span) else AstTerm.IntLit(sc.raw, sc.span)
+                let k_wrap = match sw_bw_opt {
+                  some(bw) ⇒ chk_mk_u_term_bw(k_raw, bw, sc.span)
+                  none     ⇒ k_raw
+                }
+                let eq_p = AstTerm.Binary("==", scrut_u, k_wrap, ssp)
                 edge_pst.hyps = edge_pst.hyps ++ [eq_p]
                 edge_br_props = [eq_p]
-                edge_br_scrut_opt = some(scrut)
+                edge_br_scrut_opt = some(scrut_u)
               }
             }
             _ ⇒ ()
@@ -16071,6 +16351,17 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
           if mst.is_def ∧ (tail.evidence == AstEvidence.Warn ∨ match tail.evidence { AstEvidence.WarnFuzz(_) ⇒ true, _ ⇒ false }) {
             chk_err(mut ctx, sp, "E_DEF_WARN_FORBIDDEN", "⚠️ is forbidden in pure def " ++ mst.owner_sym)
           }
+          match tail.evidence {
+            AstEvidence.Warn ⇒ { mst.has_warn = true }
+            AstEvidence.Fuzz(_) ⇒ { mst.has_fuzz = true }
+            AstEvidence.WarnFuzz(_) ⇒ {
+              mst.has_warn = true
+              mst.has_warn_fuzz = true
+              mst.has_fuzz = true
+            }
+            AstEvidence.Sorry(_) ⇒ { mst.has_sorry = true }
+            _ ⇒ ()
+          }
         }
         AstSsaInstr.Have(_, _, _, sp) ⇒ {
           chk_err(mut ctx, sp, "E_MVS_UNSAFE_SSA", "raw have instruction is forbidden inside def/shell " ++ mst.owner_sym)
@@ -19375,6 +19666,13 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
   let (h_open, h_caps) = chk_expand_row(ctx, hi.row_opt)
   let is_tcb = hi.qual == AstHandlerQual.Tcb
   var impl_method_names : List[String] = []
+  var h_has_trap = false
+  var h_has_warn = false
+  var h_has_warn_fuzz = false
+  var h_has_fuzz = false
+  var h_has_sorry = false
+  var h_callees : List[String] = []
+  var h_tcb_uses : List[String] = []
   for m in hi.methods {
     impl_method_names = chk_list_add_uniq(impl_method_names, m.name)
     if hi.is_ssa ∨ m.is_ssa {
@@ -19481,6 +19779,9 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         base_sym           := hi.sym,
         canon_args         := [],
         is_core            := false,
+        is_total           := hi.is_total,
+        param_names        := all_params.map(fun (p : AstParam) ⇒ p.name),
+        dec_opt            := none,
         in_tcb_handler     := is_tcb,
         in_handler         := true,
         handler_inv_opt    := hi.inv_opt,
@@ -19514,6 +19815,13 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
         blk_labels         := Map.empty[String, AstFnBlock]
       }
       chk_run_ssa_body_check(mut ctx, mut fst, all_params, m.gl, m_clauses, m.blocks, m.stmts, m.span)
+      if fst.has_trap { h_has_trap = true }
+      if fst.has_warn { h_has_warn = true }
+      if fst.has_warn_fuzz { h_has_warn_fuzz = true }
+      if fst.has_fuzz { h_has_fuzz = true }
+      if fst.has_sorry { h_has_sorry = true }
+      for hc in fst.callees { h_callees = chk_list_add_uniq(h_callees, hc) }
+      for ht in fst.tcb_uses { h_tcb_uses = chk_list_add_uniq(h_tcb_uses, ht) }
     } else {
       var ltys : Map[String, AstTerm] = Map.empty[String, AstTerm]
       var cbs : List[(String × AstTerm)] = []
@@ -19556,7 +19864,35 @@ def chk_check_handler_decl(mut ctx : ChkCtx, hi : ChkHandlerInfo) → Unit {
       for st in m.stmts {
         chk_mvs_check_stmt(mut ctx, mut mst, st)
       }
+      if mst.has_trap { h_has_trap = true }
+      if mst.has_warn { h_has_warn = true }
+      if mst.has_warn_fuzz { h_has_warn_fuzz = true }
+      if mst.has_fuzz { h_has_fuzz = true }
+      if mst.has_sorry { h_has_sorry = true }
+      for hc in mst.callees { h_callees = chk_list_add_uniq(h_callees, hc) }
+      for ht in mst.tcb_uses { h_tcb_uses = chk_list_add_uniq(h_tcb_uses, ht) }
     }
+  }
+  if h_has_trap ∨ h_has_warn ∨ h_has_warn_fuzz ∨ h_has_fuzz ∨ h_has_sorry ∨ h_callees.length > 0 ∨ h_tcb_uses.length > 0 {
+    let hfi = CheckedFnInfo {
+      sym           := hi.sym,
+      is_shell      := false,
+      is_core       := false,
+      is_total      := hi.is_total,
+      has_ctl       := chk_row_has_ctl(ctx, h_caps),
+      has_trap      := h_has_trap,
+      has_warn      := h_has_warn,
+      has_warn_fuzz := h_has_warn_fuzz,
+      has_fuzz      := h_has_fuzz,
+      has_sorry     := h_has_sorry,
+      gates         := [],
+      caps          := h_caps,
+      callees       := h_callees,
+      tcb_uses      := h_tcb_uses,
+      span          := hi.span
+    }
+    ctx.fn_infos = ctx.fn_infos ++ [hfi]
+    ctx.fn_info_map = Map.insert(ctx.fn_info_map, hi.sym, hfi)
   }
   ; Verify all non-generic methods of capability C are implemented
   match cap_opt {
@@ -22531,6 +22867,9 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
                 base_sym           := sym,
                 canon_args         := [],
                 is_core            := false,
+                is_total           := false,
+                param_names        := [],
+                dec_opt            := none,
                 in_tcb_handler     := false,
                 in_handler         := false,
                 handler_inv_opt    := none,
@@ -22638,12 +22977,28 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
         for rt in rtys {
           let _ = chk_compute_layout(mut ctx, rt, [], ast_term_span(rt))
         }
+        let ret_gl = chk_ret_gl_of_demand_ret(ret)
         match exp_opt {
           some(es) ⇒ {
+            let has_entry_contract =
+              gl.lin_params.length > 0 ∨ gl.ghost_params.length > 0 ∨
+              ret_gl.lin_params.length > 0 ∨ ret_gl.ghost_params.length > 0 ∨
+              (match clauses.req_opt { some(_) ⇒ true, none ⇒ false })
             if es.is_c {
               let _ = chk_check_c_abi_sig(mut ctx, ptys, rtys, sp)
+              if has_entry_contract {
+                chk_err(mut ctx, sp, "E_EXPORT_CONTRACT",
+                  "export \"C\" function " ++ sym ++ " cannot declare requires, ghost, or lin parameters/returns")
+              }
             } else if es.export_sym == "main" {
               chk_check_main_sig(mut ctx, ptys, rtys, sp)
+              if has_entry_contract {
+                chk_err(mut ctx, sp, "E_MAIN_CONTRACT",
+                  "export \"main\" function " ++ sym ++ " cannot declare requires, ghost, or lin parameters/returns")
+              }
+            } else if has_entry_contract {
+              chk_err(mut ctx, sp, "E_EXPORT_CONTRACT",
+                "exported function " ++ sym ++ " cannot declare requires, ghost, or lin parameters/returns")
             }
           }
           none ⇒ ()
@@ -22694,6 +23049,9 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
           base_sym           := sym,
           canon_args         := canon_args,
           is_core            := eff_is_core,
+          is_total           := is_total,
+          param_names        := params.map(fun (p : AstParam) ⇒ p.name),
+          dec_opt            := clauses.dec_opt,
           in_tcb_handler     := false,
           in_handler         := false,
           handler_inv_opt    := none,
@@ -22760,6 +23118,70 @@ def chk_pass3_check_bodies(mut ctx : ChkCtx, decls : List[AstDecl]) → Unit {
         ctx.fn_info_map = Map.insert(ctx.fn_info_map, sym, fi)
       }
       _ ⇒ ()
+    }
+  }
+  ; Enforce total fn termination across direct/mutual call-graph cycles and non-total callees
+  var cg_map : Map[String, List[String]] = Map.empty[String, List[String]]
+  var total_syms : Set[String] = Set.empty[String]
+  for fi in ctx.fn_infos {
+    cg_map = Map.insert(cg_map, fi.sym, fi.callees)
+    if fi.is_total {
+      total_syms = Set.insert(total_syms, fi.sym)
+    }
+  }
+  for fi in ctx.fn_infos {
+    if fi.is_total ∧ ¬fi.is_core ∧ ¬fi.is_shell ∧ Map.contains(ctx.fn_sigs, fi.sym) {
+      let has_dec = match Map.lookup(ctx.fn_sigs, fi.sym) {
+        some(csig) ⇒ match csig.clauses.dec_opt { some(_) ⇒ true, none ⇒ false }
+        none       ⇒ false
+      }
+      ; BFS from fi.callees to detect self-recursion and mutual recursion cycles
+      var seen_cg : Set[String] = Set.empty[String]
+      var wl_cg : List[String] = []
+      var has_self = false
+      var has_mutual = false
+      for c0 in fi.callees {
+        if c0 == fi.sym {
+          has_self = true
+        } else {
+          if ¬(c0 ∈ total_syms) ∧ ¬Map.contains(ctx.defs, c0) {
+            chk_err(mut ctx, fi.span, "E_TOTAL_FN_CALL_NON_TOTAL",
+              "total fn " ++ fi.sym ++ " cannot call non-total function " ++ c0)
+          }
+          if ¬(c0 ∈ seen_cg) {
+            seen_cg = Set.insert(seen_cg, c0)
+            wl_cg = wl_cg ++ [c0]
+          }
+        }
+      }
+      var wi_cg : Nat = 0
+      let cg_steps = ctx.fn_infos.length * 4 + 8
+      for _ in 0 .. cg_steps {
+        if wi_cg < wl_cg.length ∧ ¬has_mutual {
+          let cur_sym = wl_cg[wi_cg]
+          wi_cg += 1
+          match Map.lookup(cg_map, cur_sym) {
+            some(nxts) ⇒ {
+              for nx in nxts {
+                if nx == fi.sym {
+                  has_mutual = true
+                } else if ¬(nx ∈ seen_cg) {
+                  seen_cg = Set.insert(seen_cg, nx)
+                  wl_cg = wl_cg ++ [nx]
+                }
+              }
+            }
+            none ⇒ ()
+          }
+        }
+      }
+      if has_mutual {
+        chk_err(mut ctx, fi.span, "E_TOTAL_FN_RECURSION",
+          "total fn " ++ fi.sym ++ " participates in mutual recursion without a joint termination proof")
+      } else if has_self ∧ ¬has_dec {
+        chk_err(mut ctx, fi.span, "E_TOTAL_FN_RECURSION",
+          "total fn " ++ fi.sym ++ " is recursive without a decreases clause")
+      }
     }
   }
   ; Every name in executable def/shell/handler bodies must resolve the way lowering resolves it

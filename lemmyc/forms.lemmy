@@ -11468,6 +11468,73 @@ def frm_make_defer_cleanup_block(
   }
 }
 
+def frm_switch_scalar_bw(ty_opt : Option[AstTerm]) → Option[Nat] {
+  match ty_opt {
+    some(AstTerm.Ident(snm, _)) ⇒
+      if snm == "i1" then some(1)
+      else if snm == "i8" then some(8)
+      else if snm == "i16" then some(16)
+      else if snm == "i32" then some(32)
+      else if snm == "i64" then some(64)
+      else if snm == "i128" then some(128)
+      else none
+    _ ⇒ none
+  }
+}
+
+def frm_switch_u_term(t : AstTerm, bw_opt : Option[Nat], sp : Span) → AstTerm {
+  match bw_opt {
+    some(bw) ⇒ {
+      if bw > 0 ∧ bw ≤ 128 then {
+        match t {
+          AstTerm.IntLit(raw, tsp) ⇒ match ast_parse_int_raw(false, raw) {
+            some(zv) ⇒ {
+              let m = ast_pow2(bw)
+              AstTerm.IntLit(ast_nat_to_string(Int.natAbs(zv) mod m), tsp)
+            }
+            none ⇒ AstTerm.Call(AstTerm.Ident("u", sp), [AstArg { is_mut := false, expr := t, span := sp }], sp)
+          }
+          AstTerm.Unary("-", AstTerm.IntLit(raw, _), tsp) ⇒ match ast_parse_int_raw(true, raw) {
+            some(zv) ⇒ {
+              let m = ast_pow2(bw)
+              let ab = Int.natAbs(zv) mod m
+              let norm = if ab == 0 then 0 else m - ab
+              AstTerm.IntLit(ast_nat_to_string(norm), tsp)
+            }
+            none ⇒ AstTerm.Call(AstTerm.Ident("u", sp), [AstArg { is_mut := false, expr := t, span := sp }], sp)
+          }
+          _ ⇒ AstTerm.Call(AstTerm.Ident("u", sp), [AstArg { is_mut := false, expr := t, span := sp }], sp)
+        }
+      } else AstTerm.Call(AstTerm.Ident("u", sp), [AstArg { is_mut := false, expr := t, span := sp }], sp)
+    }
+    none ⇒ AstTerm.Call(AstTerm.Ident("u", sp), [AstArg { is_mut := false, expr := t, span := sp }], sp)
+  }
+}
+
+def frm_switch_case_u_opt(neg : Bool, raw : String, bw_opt : Option[Nat], sp : Span) → Option[AstTerm] {
+  match ast_parse_int_raw(neg, raw) {
+    none ⇒ none
+    some(zv) ⇒ match bw_opt {
+      some(bw) ⇒ {
+        if bw > 0 ∧ bw ≤ 128 then {
+          let m = ast_pow2(bw)
+          let norm = if zv ≥ 0 then Int.natAbs(zv) mod m
+                     else {
+                       let ab = Int.natAbs(zv) mod m
+                       if ab == 0 then 0 else m - ab
+                     }
+          some(AstTerm.IntLit(ast_nat_to_string(norm), sp))
+        } else none
+      }
+      none ⇒ {
+        if ¬neg ∧ zv ≥ 0 ∧ Int.natAbs(zv) < ast_pow2(32) then
+          some(AstTerm.IntLit(ast_nat_to_string(Int.natAbs(zv)), sp))
+        else none
+      }
+    }
+  }
+}
+
 ; Core SSA statement list lowerer (handles all 6 built-in forms + user forms)
 def frm_lower_ssa_stmts(
   stmts : List[AstStmt],
@@ -11481,7 +11548,8 @@ def frm_lower_ssa_stmts(
 
   for idx in 0 .. stmts.length {
     if ¬b.is_open {
-      return Result.Ok((b, ctx, world))
+      return Result.Err([diag_err(ast_stmt_span(stmts[idx]), "E_STMT_AFTER_TERMINATOR",
+        "statement after block terminator is forbidden")])
     }
     let st = stmts[idx]
     match st {
@@ -11888,6 +11956,9 @@ def frm_lower_ssa_stmts(
               var def_stmts : List[AstStmt] = []
               var def_gps : List[AstParam] = []
 
+              let sw_bw_opt = frm_switch_scalar_bw(some(scr_ty))
+              let scr_u = frm_switch_u_term(scr_op, sw_bw_opt, sp)
+
               for ai in 0 .. arms.length {
                 let arm = arms[ai]
                 let arm_ss = match arm.body_stmts {
@@ -11901,26 +11972,43 @@ def frm_lower_ssa_stmts(
                 c_cur = cn
                 var is_def_arm = false
                 var eq_disj_opt : Option[AstTerm] = none
+                var all_lits_wrapped = true
+                var arm_lits : List[(Bool × String × Span)] = []
                 for pi in 0 .. arm.pats.length {
                   match frm_match_pat_to_switch_lit(arm.pats[pi]) {
                     some((neg, raw, psp)) ⇒ {
-                      let case_edge = frm_edge_set_ghost_args(frm_make_edge(albl, [], psp), [AstTerm.Ident("auto", psp)])
-                      sw_cases = sw_cases ++ [AstSwitchCase { neg := neg, raw := raw, edge := case_edge, span := psp }]
-                      let k_term = if neg then AstTerm.Unary("-", AstTerm.IntLit(raw, psp), psp) else AstTerm.IntLit(raw, psp)
-                      let eq_p = AstTerm.Binary("==", scr_op, k_term, psp)
-                      eq_disj_opt = match eq_disj_opt {
-                        none    ⇒ some(eq_p)
-                        some(p) ⇒ some(AstTerm.Binary("∨", p, eq_p, arm.span))
+                      arm_lits = arm_lits ++ [(neg, raw, psp)]
+                      match frm_switch_case_u_opt(neg, raw, sw_bw_opt, psp) {
+                        some(k_term) ⇒ {
+                          let eq_p = AstTerm.Binary("==", scr_u, k_term, psp)
+                          eq_disj_opt = match eq_disj_opt {
+                            none    ⇒ some(eq_p)
+                            some(p) ⇒ some(AstTerm.Binary("∨", p, eq_p, arm.span))
+                          }
+                          let neq_p = AstTerm.Binary("≠", scr_u, k_term, psp)
+                          let (dnm, cn_d) = frm_ctx_fresh(c_cur, "sw_def")
+                          c_cur = cn_d
+                          def_gps = def_gps ++ [AstParam { mode := AstParamMode.Plain, name := dnm, ty := neq_p, bundle_opt := none, span := sp }]
+                        }
+                        none ⇒ {
+                          all_lits_wrapped = false
+                        }
                       }
-                      let neq_p = AstTerm.Binary("≠", scr_op, k_term, psp)
-                      let (dnm, cn_d) = frm_ctx_fresh(c_cur, "sw_def")
-                      c_cur = cn_d
-                      def_gps = def_gps ++ [AstParam { mode := AstParamMode.Plain, name := dnm, ty := neq_p, bundle_opt := none, span := sp }]
                     }
                     none ⇒ {
                       is_def_arm = true
                     }
                   }
+                }
+                if ¬all_lits_wrapped {
+                  eq_disj_opt = none
+                }
+                let has_arm_eq = match eq_disj_opt { some(_) ⇒ true, none ⇒ false }
+                for alit in arm_lits {
+                  let (neg, raw, psp) = alit
+                  let base_e = frm_make_edge(albl, [], psp)
+                  let case_edge = if has_arm_eq ∧ ¬is_def_arm then frm_edge_set_ghost_args(base_e, [AstTerm.Ident("auto", psp)]) else base_e
+                  sw_cases = sw_cases ++ [AstSwitchCase { neg := neg, raw := raw, edge := case_edge, span := psp }]
                 }
                 if is_def_arm {
                   def_lbl_opt = some(albl)
@@ -13356,7 +13444,9 @@ def frm_auto_supply_blocks(
           }
         }
       }
-      some(AstSsaTerm.Switch(_, scrut, de, cases, sp)) ⇒ {
+      some(AstSsaTerm.Switch(sw_ty_opt, scrut, de, cases, sp)) ⇒ {
+        let sw_bw_opt = frm_switch_scalar_bw(sw_ty_opt)
+        let scrut_u = frm_switch_u_term(scrut, sw_bw_opt, sp)
         var sw_tgt_cnt : Map[String, Nat] = Map.insert(Map.empty, de.label, 1)
         for ci in 0 .. cases.length {
           let cl = cases[ci].edge.label
@@ -13367,40 +13457,44 @@ def frm_auto_supply_blocks(
         let d_uniq = (match Map.lookup(sw_tgt_cnt, de.label) { some(n) ⇒ n, none ⇒ 0 }) == 1
         for ci in 0 .. cases.length {
           let cs = cases[ci]
-          let k_term = if cs.neg then AstTerm.Unary("-", AstTerm.IntLit(cs.raw, cs.span), cs.span) else AstTerm.IntLit(cs.raw, cs.span)
-          let eq_p = AstTerm.Binary("==", scrut, k_term, cs.span)
-          let neq_p = AstTerm.Binary("≠", scrut, k_term, sp)
-          let c_preds = match Map.lookup(pred_map, cs.edge.label) { some(xs) ⇒ xs, none ⇒ [] }
-          let c_uniq = (match Map.lookup(sw_tgt_cnt, cs.edge.label) { some(n) ⇒ n, none ⇒ 0 }) == 1
-          if c_preds.length == 1 ∧ c_uniq {
-            let cur_c = match Map.lookup(extra_branch_gps, cs.edge.label) { some(xs) ⇒ xs, none ⇒ [] }
-            let tgt_has = match Map.lookup(blk_map, cs.edge.label) {
-              some(cb) ⇒ frm_ghost_params_has_prop(cb.gl.ghost_params, eq_p)
-              none     ⇒ false
+          match frm_switch_case_u_opt(cs.neg, cs.raw, sw_bw_opt, cs.span) {
+            some(k_term) ⇒ {
+              let eq_p = AstTerm.Binary("==", scrut_u, k_term, cs.span)
+              let neq_p = AstTerm.Binary("≠", scrut_u, k_term, sp)
+              let c_preds = match Map.lookup(pred_map, cs.edge.label) { some(xs) ⇒ xs, none ⇒ [] }
+              let c_uniq = (match Map.lookup(sw_tgt_cnt, cs.edge.label) { some(n) ⇒ n, none ⇒ 0 }) == 1
+              if c_preds.length == 1 ∧ c_uniq {
+                let cur_c = match Map.lookup(extra_branch_gps, cs.edge.label) { some(xs) ⇒ xs, none ⇒ [] }
+                let tgt_has = match Map.lookup(blk_map, cs.edge.label) {
+                  some(cb) ⇒ frm_ghost_params_has_prop(cb.gl.ghost_params, eq_p)
+                  none     ⇒ false
+                }
+                if ¬tgt_has ∧ ¬frm_ghost_params_has_prop(cur_c, eq_p) {
+                  let (hnm, c1) = frm_ctx_fresh(ctx, "sw_eq")
+                  ctx = c1
+                  extra_branch_gps = Map.insert(extra_branch_gps, cs.edge.label, cur_c ++ [AstParam { mode := AstParamMode.Plain, name := hnm, ty := eq_p, bundle_opt := none, span := cs.span }])
+                  let ek = blk.label ++ "->" ++ cs.edge.label
+                  let prev_c = match Map.lookup(extra_branch_edge_cnt, ek) { some(n) ⇒ n, none ⇒ 0 }
+                  extra_branch_edge_cnt = Map.insert(extra_branch_edge_cnt, ek, prev_c + 1)
+                }
+              }
+              if d_preds.length == 1 ∧ d_uniq {
+                let cur_d = match Map.lookup(extra_branch_gps, de.label) { some(xs) ⇒ xs, none ⇒ [] }
+                let tgt_has = match Map.lookup(blk_map, de.label) {
+                  some(db) ⇒ frm_ghost_params_has_prop(db.gl.ghost_params, neq_p)
+                  none     ⇒ false
+                }
+                if ¬tgt_has ∧ ¬frm_ghost_params_has_prop(cur_d, neq_p) {
+                  let (hnm, c1) = frm_ctx_fresh(ctx, "sw_def")
+                  ctx = c1
+                  extra_branch_gps = Map.insert(extra_branch_gps, de.label, cur_d ++ [AstParam { mode := AstParamMode.Plain, name := hnm, ty := neq_p, bundle_opt := none, span := sp }])
+                  let ek = blk.label ++ "->" ++ de.label
+                  let prev_c = match Map.lookup(extra_branch_edge_cnt, ek) { some(n) ⇒ n, none ⇒ 0 }
+                  extra_branch_edge_cnt = Map.insert(extra_branch_edge_cnt, ek, prev_c + 1)
+                }
+              }
             }
-            if ¬tgt_has ∧ ¬frm_ghost_params_has_prop(cur_c, eq_p) {
-              let (hnm, c1) = frm_ctx_fresh(ctx, "sw_eq")
-              ctx = c1
-              extra_branch_gps = Map.insert(extra_branch_gps, cs.edge.label, cur_c ++ [AstParam { mode := AstParamMode.Plain, name := hnm, ty := eq_p, bundle_opt := none, span := cs.span }])
-              let ek = blk.label ++ "->" ++ cs.edge.label
-              let prev_c = match Map.lookup(extra_branch_edge_cnt, ek) { some(n) ⇒ n, none ⇒ 0 }
-              extra_branch_edge_cnt = Map.insert(extra_branch_edge_cnt, ek, prev_c + 1)
-            }
-          }
-          if d_preds.length == 1 ∧ d_uniq {
-            let cur_d = match Map.lookup(extra_branch_gps, de.label) { some(xs) ⇒ xs, none ⇒ [] }
-            let tgt_has = match Map.lookup(blk_map, de.label) {
-              some(db) ⇒ frm_ghost_params_has_prop(db.gl.ghost_params, neq_p)
-              none     ⇒ false
-            }
-            if ¬tgt_has ∧ ¬frm_ghost_params_has_prop(cur_d, neq_p) {
-              let (hnm, c1) = frm_ctx_fresh(ctx, "sw_def")
-              ctx = c1
-              extra_branch_gps = Map.insert(extra_branch_gps, de.label, cur_d ++ [AstParam { mode := AstParamMode.Plain, name := hnm, ty := neq_p, bundle_opt := none, span := sp }])
-              let ek = blk.label ++ "->" ++ de.label
-              let prev_c = match Map.lookup(extra_branch_edge_cnt, ek) { some(n) ⇒ n, none ⇒ 0 }
-              extra_branch_edge_cnt = Map.insert(extra_branch_edge_cnt, ek, prev_c + 1)
-            }
+            none ⇒ ()
           }
         }
       }
@@ -15506,6 +15600,10 @@ def frm_expand_ssa_body(
         var w2 = w1
         match blk.term_opt {
           some(tm0) ⇒ {
+            if ¬b2.is_open {
+              return Result.Err([diag_err(ast_term_node_span(tm0), "E_STMT_AFTER_TERMINATOR",
+                "duplicate terminator in block " ++ blk.label)])
+            }
             if b2.is_open {
               let (tm, pre_ss, c_t, w_t) = match frm_expand_ssa_term(tm0, c2, w2, frm_step_limit()) {
                 Result.Err(ds) ⇒ return Result.Err(ds)

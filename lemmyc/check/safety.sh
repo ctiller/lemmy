@@ -2961,6 +2961,436 @@ entry:
 }
 EOF
 
+# Export entry-point contract enforcement (requires / ghost / lin forbidden on export "main", export "C", export "<sym>")
+expect_reject_code "export main with requires" "E_MAIN_CONTRACT" "neg_exp_main_req.lemmy" <<'EOF'
+export "main" fn @main() → (i32)
+  requires (0 == 1)
+{
+entry:
+  assert (0 == 1)
+  ret(0)
+}
+EOF
+
+expect_reject_code "export main with lin param" "E_MAIN_CONTRACT" "neg_exp_main_lin.lemmy" <<'EOF'
+export "main" fn @main(%p : ptr) lin (%tk : %p ↦ i32 7) → (i32) {
+entry:
+  %v = load i32, %p using %tk
+  ret(%v)
+}
+EOF
+
+expect_reject_code "export main with ghost param" "E_MAIN_CONTRACT" "neg_exp_main_ghost.lemmy" <<'EOF'
+export "main" fn @main() ghost (g : Nat) → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "export main with lin return" "E_MAIN_CONTRACT" "neg_exp_main_ret_lin.lemmy" <<'EOF'
+export "main" fn @main() → ret(%p : ptr) lin (%tk : %p ↦ i32 ?) {
+entry:
+  %p = alloca i32
+  ret(%p) lin (%tk)
+}
+EOF
+
+expect_reject_code "export C with requires" "E_EXPORT_CONTRACT" "neg_exp_c_req.lemmy" <<'EOF'
+export "C" "bad_c" fn @bad_c(%a : i32) → (i32)
+  requires (u(%a) > 0)
+{
+entry:
+  %q = udiv i32 100, %a
+  ret(%q)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "export C with lin param" "E_EXPORT_CONTRACT" "neg_exp_c_lin.lemmy" <<'EOF'
+export "C" "bad_c_lin" fn @bad_c_lin(%p : ptr) lin (%tk : %p ↦ i32 7) → (i32) {
+entry:
+  %v = load i32, %p using %tk
+  ret(%v)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "export named symbol with requires" "E_EXPORT_CONTRACT" "neg_exp_sym_req.lemmy" <<'EOF'
+export "bad_sym" fn @bad_sym(%a : i32) → (i32)
+  requires (u(%a) > 0)
+{
+entry:
+  %q = udiv i32 100, %a
+  ret(%q)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+# Wrapped literal proof obligations (mod 2^bw) on div/rem/exact/shift/ret ensures
+expect_reject_code "udiv i32 divisor 2^32 wraps to 0" "E_PROVE" "neg_wrap_udiv32.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = udiv i32 10, 4294967296
+  ret(%q)
+}
+EOF
+
+expect_reject_code "urem i32 divisor 2^32 wraps to 0" "E_PROVE" "neg_wrap_urem32.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = urem i32 10, 4294967296
+  ret(%q)
+}
+EOF
+
+expect_reject_code "udiv i64 divisor 2^64 wraps to 0" "E_PROVE" "neg_wrap_udiv64.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = udiv i64 10, 18446744073709551616
+  %r = trunc i64 %q to i32
+  ret(%r)
+}
+EOF
+
+expect_reject_code "udiv.exact i32 dividend wraps mod 2^32" "E_PROVE" "neg_wrap_udiv_exact.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = udiv.exact i32 4294967298, 3
+  ret(%q)
+}
+EOF
+
+expect_reject_code "shl i32 shift amount 2^32+32 wraps to 32" "E_PROVE" "neg_wrap_shl32.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = shl i32 1, 4294967328
+  ret(%q)
+}
+EOF
+
+expect_reject_code "ret ensures wraps i32 literal mod 2^32" "E_PROVE" "neg_wrap_ret_ens.lemmy" <<'EOF'
+fn @ret_wrap() → ret(%r : i32)
+  ensures (u(%r) == 4294967296)
+{
+entry:
+  ret(4294967296)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @ret_wrap()
+  ret(%r)
+}
+EOF
+
+# Core IR scalar/vector conversion, select, elemptr, bswap, and empty non-void fn typing
+expect_reject_code "trunc same width rejected" "E_CONV_TYPE" "neg_ty_trunc_same.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %r = trunc i32 5 to i32
+  ret(%r)
+}
+EOF
+
+expect_reject_code "trunc widening rejected" "E_CONV_TYPE" "neg_ty_trunc_widen.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %x = trunc i32 5 to i64
+  %r = trunc i64 %x to i32
+  ret(%r)
+}
+EOF
+
+expect_reject_code "zext narrowing rejected" "E_CONV_TYPE" "neg_ty_zext_narrow.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %r = zext i64 5 to i32
+  ret(%r)
+}
+EOF
+
+expect_reject_code "sext same width rejected" "E_CONV_TYPE" "neg_ty_sext_same.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %r = sext i32 5 to i32
+  ret(%r)
+}
+EOF
+
+expect_reject_code "trunc on float rejected" "E_CONV_TYPE" "neg_ty_trunc_float.lemmy" <<'EOF'
+export "main" fn @main() → (i32) / {Float} {
+entry:
+  %f = const f32 1.0
+  %r = trunc f32 %f to i16
+  %r2 = zext i16 %r to i32
+  ret(%r2)
+}
+EOF
+
+expect_reject_code "ptrtoint to non-pointer-width i32 rejected" "E_CONV_TYPE" "neg_ty_ptrtoint_i32.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %p = alloca i32
+  %v = ptrtoint ptr %p to i32
+  ret(%v)
+}
+EOF
+
+expect_reject_code "inttoptr from non-pointer-width i32 rejected" "E_CONV_TYPE" "neg_ty_inttoptr_i32.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %p = inttoptr i32 0 to ptr
+  ret(0)
+}
+EOF
+
+expect_reject_code "select with non-i1 condition type rejected" "E_SSA_TYPE_MISMATCH" "neg_ty_select_i32.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %r = select i32 1, i32 10, 20
+  ret(%r)
+}
+EOF
+
+expect_reject_code "elemptr on non-array type rejected" "E_SSA_TYPE_MISMATCH" "neg_ty_elemptr_non_arr.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %p = alloca i32
+  %q = elemptr i32, %p, 0
+  ret(0)
+}
+EOF
+
+expect_reject_code "bswap on i8 rejected" "E_SSA_TYPE_MISMATCH" "neg_ty_bswap_i8.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %v = bswap i8 1
+  %r = zext i8 %v to i32
+  ret(%r)
+}
+EOF
+
+expect_reject_code "empty non-void flat fn rejected" "E_MISSING_TERMINATOR" "neg_empty_nonvoid_fn.lemmy" <<'EOF'
+fn @empty_bad() → (i32) {
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+# Trailing statements / duplicate terminators after block terminator
+expect_reject_code "sorry statement after ret in block rejected" "E_STMT_AFTER_TERMINATOR" "neg_after_term_sorry.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+  assert (0 == 1) by { sorry("dead") }
+}
+EOF
+
+expect_reject_code "warn op after ret in block rejected" "E_STMT_AFTER_TERMINATOR" "neg_after_term_warn.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+  %v = udiv i32 10, 0 ⚠️
+}
+EOF
+
+expect_reject_code "duplicate ret in block rejected" "E_STMT_AFTER_TERMINATOR" "neg_after_term_dup_ret.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  ret(11)
+  ret(22)
+}
+EOF
+
+expect_reject_code "statement after ret in flat fn rejected" "E_STMT_AFTER_TERMINATOR" "neg_after_term_flat.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+  ret(0)
+  assert (0 == 1) by { sorry("hidden") }
+}
+EOF
+
+# Switch negative case literal wrapping (mod 2^bw)
+expect_reject_code "switch negative case does not assume raw -1" "E_PROVE" "neg_switch_neg_raw.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %x = const i32 4294967295
+  switch i32 %x, default bb0(), [ -1 : bb1() ]
+bb0():
+  ret(0)
+bb1():
+  assert (%x == -1)
+  ret(1)
+}
+EOF
+
+# total fn termination enforcement (CFG cycles, self/mutual recursion, non-total callees, call.ind, bogus decreases)
+expect_reject_code "total fn CFG cycle rejected" "E_TOTAL_FN_CYCLE" "neg_total_cfg_cycle.lemmy" <<'EOF'
+total fn @spin() → (i32) {
+entry:
+  jmp loop()
+loop():
+  jmp loop()
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "total fn self-recursion without decreases rejected" "E_TOTAL_FN_RECURSION" "neg_total_self_nodec.lemmy" <<'EOF'
+total fn @rec(%n : i32) → (i32) {
+entry:
+  %r = call @rec(%n)
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "total fn mutual recursion rejected" "E_TOTAL_FN_RECURSION" "neg_total_mutual_rec.lemmy" <<'EOF'
+total fn @even(%n : i32) → (i32) {
+entry:
+  %r = call @odd(%n)
+  ret(%r)
+}
+total fn @odd(%n : i32) → (i32) {
+entry:
+  %r = call @even(%n)
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "total fn calling non-total fn rejected" "E_TOTAL_FN_CALL_NON_TOTAL" "neg_total_call_nontotal.lemmy" <<'EOF'
+fn @spin() → (i32) {
+entry:
+  jmp entry()
+}
+total fn @bad() → (i32) {
+entry:
+  %r = call @spin()
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "total fn indirect call.ind rejected" "E_TOTAL_FN_CALL_NON_TOTAL" "neg_total_call_ind.lemmy" <<'EOF'
+total fn @bad_ind(%fp : fnptr () → (i32)) → (i32) {
+entry:
+  %r = call.ind () → (i32) %fp()
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "total fn non-decreasing measure rejected" "E_PROVE" "neg_total_fake_dec.lemmy" <<'EOF'
+total fn @fake(%n : i32) → (i32)
+  decreases (0)
+{
+entry:
+  %r = call @fake(%n)
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+# ⚠️ / trap denial enforcement across fn and handler methods
+expect_reject_flag_code() {
+  label="$1"
+  flag="$2"
+  code="$3"
+  fname="$4"
+  f="$TMPDIR/$fname"
+  cat > "$f"
+  out_o="$TMPDIR/${fname}.o"
+  rm -f "$out_o"
+  set +e
+  msg="$("$LEMMYC" --target=x86_64 --trust=mebro --standalone "$flag" "$f" -o "$out_o" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 6 ] && [ "$rc" -ne 7 ] && [ "$rc" -ne 8 ]; then
+    fail "[$label] expected rc 6/7/8, got rc=$rc: $msg"
+  fi
+  if [ -e "$out_o" ]; then
+    fail "[$label] emitted $out_o despite rc=$rc"
+  fi
+  printf '%s\n' "$msg" | grep -q "$code" || fail "[$label] expected $code, got: $msg"
+  PASS_NEG=$((PASS_NEG + 1))
+}
+
+expect_reject_flag_code "udiv warn denied by --deny=checked" "--deny=checked" "E_DENY_CHECKED" "neg_warn_udiv_checked.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = udiv i32 10, 2 ⚠️
+  ret(%q)
+}
+EOF
+
+expect_reject_flag_code "udiv warn denied by --deny=trap" "--deny=trap" "E_DENY_TRAP" "neg_warn_udiv_trap.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %q = udiv i32 10, 2 ⚠️
+  ret(%q)
+}
+EOF
+
+expect_reject_flag_code "handler warn denied by --deny=checked" "--deny=checked" "E_DENY_CHECKED" "neg_warn_handler_checked.lemmy" <<'EOF'
+capability Logger {
+  fn emit(%v : i32) → ret()
+}
+handler @Logger.Warn() for Logger {
+  fn emit(%v : i32) → ret() {
+  entry:
+    %q = udiv i32 %v, 2 ⚠️
+    ret()
+  }
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_flag_code "handler trap denied by --deny=trap" "--deny=trap" "E_DENY_TRAP" "neg_trap_handler_deny.lemmy" <<'EOF'
+capability Logger {
+  fn emit(%v : i32) → ret()
+}
+handler @Logger.Trap() for Logger {
+  fn emit(%v : i32) → ret() {
+  entry:
+    trap
+  }
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -4173,6 +4603,67 @@ shell @main(args : List[String]) → Int / { Alloc, Fs } {
   let _ = args
   log_wrap("ok\n")
   0
+}
+EOF
+
+expect_accept "valid clean export C function" "pos_export_c_clean.lemmy" <<'EOF'
+export "C" "ok_c" fn @ok_c(%a : i32) → (i32) {
+entry:
+  %r = add i32 %a, 1
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @ok_c(41)
+  ret(%r)
+}
+EOF
+
+expect_accept "valid wrapped i32 ret ensures == 0" "pos_wrap_ret_zero.lemmy" <<'EOF'
+fn @ret_wrap_ok() → ret(%r : i32)
+  ensures (u(%r) == 0)
+{
+entry:
+  ret(4294967296)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @ret_wrap_ok()
+  ret(%r)
+}
+EOF
+
+expect_accept "valid switch negative case wrapped unsigned hyp" "pos_switch_neg_wrapped.lemmy" <<'EOF'
+export "main" fn @main() → (i32) {
+entry:
+  %x = const i32 4294967295
+  switch i32 %x, default bb0(), [ -1 : bb1() ]
+bb0():
+  ret(0)
+bb1():
+  assert (u(%x) == 4294967295)
+  ret(1)
+}
+EOF
+
+expect_accept "valid terminating total fn with decreases" "pos_total_fn_dec.lemmy" <<'EOF'
+total fn @countdown(%n : i32) → (i32)
+  decreases (u(%n))
+{
+entry:
+  %pos = icmp ugt i32 %n, 0
+  br %pos, step(), done()
+done():
+  ret(0)
+step():
+  %m = sub.nuw i32 %n, 1
+  %r = call @countdown(%m)
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @countdown(5)
+  ret(%r)
 }
 EOF
 
