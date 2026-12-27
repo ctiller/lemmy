@@ -2943,7 +2943,12 @@ def low_extract_pure_term(tm : AstSsaTerm) → Option[LowPureTerm] {
 
 def low_extract_pure_stmts(stmts : List[AstStmt]) → Option[(List[LowPureInstr] × Option[LowPureTerm])] {
   var ins : List[LowPureInstr] = []
+  var term_opt : Option[LowPureTerm] = none
   for s in stmts {
+    match term_opt {
+      some(_) ⇒ return none
+      none    ⇒ { }
+    }
     match s {
       AstStmt.SsaInstrStmt(si) ⇒ {
         match low_extract_pure_instr(si) {
@@ -2954,7 +2959,7 @@ def low_extract_pure_stmts(stmts : List[AstStmt]) → Option[(List[LowPureInstr]
       }
       AstStmt.SsaTermStmt(tm) ⇒ {
         match low_extract_pure_term(tm) {
-          some(pt) ⇒ return some((ins, some(pt)))
+          some(pt) ⇒ { term_opt = some(pt) }
           none     ⇒ return none
         }
       }
@@ -2967,7 +2972,7 @@ def low_extract_pure_stmts(stmts : List[AstStmt]) → Option[(List[LowPureInstr]
       _ ⇒ return none
     }
   }
-  some((ins, none))
+  some((ins, term_opt))
 }
 
 def low_extract_pure_ret_tys(ret : AstDemandRet) → Option[List[LowPureScalar]] {
@@ -3039,17 +3044,18 @@ def low_extract_pure_fn(
         some(pair) ⇒ pair
         none       ⇒ return none
       }
-      let ptm = match tm_opt {
-        some(pt) ⇒ pt
-        none ⇒
-          match b.term_opt {
-            some(tm_a) ⇒
-              match low_extract_pure_term(tm_a) {
-                some(pt) ⇒ pt
-                none     ⇒ return none
-              }
-            none ⇒ LowPureTerm.Ret([])
+      let ptm = match (tm_opt, b.term_opt) {
+        (some(_), some(_)) ⇒ return none
+        (some(pt), none)   ⇒ pt
+        (none, some(tm_a)) ⇒
+          match low_extract_pure_term(tm_a) {
+            some(pt) ⇒ pt
+            none     ⇒ return none
           }
+        (none, none) ⇒ {
+          if rts.length ≠ 0 { return none }
+          LowPureTerm.Ret([])
+        }
       }
       pbs = pbs ++ [LowPureBlock {
         label  := b.label,
@@ -3066,7 +3072,10 @@ def low_extract_pure_fn(
     }
     let ptm = match tm_opt {
       some(pt) ⇒ pt
-      none     ⇒ LowPureTerm.Ret([])
+      none ⇒ {
+        if rts.length ≠ 0 { return none }
+        LowPureTerm.Ret([])
+      }
     }
     pbs = [LowPureBlock {
       label  := "entry",
@@ -3097,15 +3106,39 @@ def low_extract_pure_ssa_module(chk : CheckedProgram) → Option[LowPureMod] {
   }
   var fns : List[LowPureFn] = []
   var seen_fns = Set.empty[String]
+  var demand_fns : List[String] = []
   for d in chk.decls {
     match d {
-      AstDecl.FnDecl(_, exp, ih, _, sym, spec_args, params, _, ret, _, _, fills_opt, blocks, stmts, _) ⇒ {
+      AstDecl.FnDecl(_, exp, ih, _, sym, spec_args, params, gl, ret, _, clauses, fills_opt, blocks, stmts, _) ⇒ {
         if spec_args.length > 0 {
           return none
         }
         match fills_opt {
           some(_) ⇒ return none
           none    ⇒ { }
+        }
+        match exp {
+          some(es) ⇒ {
+            if es.is_c ∨ es.export_sym ≠ "main" ∨ params.length ≠ 0 {
+              return none
+            }
+            if gl.ghost_params.length > 0 ∨ gl.lin_params.length > 0 {
+              return none
+            }
+            match clauses.req_opt {
+              some(_) ⇒ return none
+              none    ⇒ { }
+            }
+            match ret {
+              AstDemandRet.SsaRet(_, rgl) ⇒ {
+                if rgl.ghost_params.length > 0 ∨ rgl.lin_params.length > 0 {
+                  return none
+                }
+              }
+              _ ⇒ { }
+            }
+          }
+          none ⇒ { }
         }
         if sym ∈ seen_fns {
           return none
@@ -3119,8 +3152,26 @@ def low_extract_pure_ssa_module(chk : CheckedProgram) → Option[LowPureMod] {
       AstDecl.IncludeDecl(_, _) ⇒ { }
       AstDecl.ThmDecl(_, _, _, _, _, _) ⇒ { }
       AstDecl.ProofDecl(_, _, _, _) ⇒ { }
-      AstDecl.DemandDecl(_, _) ⇒ { }
+      AstDecl.DemandDecl(dk, _) ⇒ {
+        match dk {
+          AstDemandKind.DemandFn(_, _, dsym, _, _, _, _, _, _, _, _, _, _) ⇒ {
+            demand_fns = demand_fns ++ [dsym]
+          }
+          AstDemandKind.DemandProp(_, _, _, needs_fuzz) ⇒ {
+            match needs_fuzz {
+              some(_) ⇒ return none
+              none    ⇒ { }
+            }
+          }
+          _ ⇒ return none
+        }
+      }
       _ ⇒ return none
+    }
+  }
+  for dsym in demand_fns {
+    if ¬(dsym ∈ seen_fns) {
+      return none
     }
   }
   if fns.length == 0 {
@@ -8683,20 +8734,24 @@ def low_program_to_core_opts(
 ) → Result[LowerResult, List[Diag]] {
   let w = opts.ptr_width
   let is_gpu = match opts.target { Target.SpirV | Target.Wgsl ⇒ true, _ ⇒ false }
-  if ¬is_gpu {
+  let ver_ok = match opts.trust {
+    TrustMode.Verified ⇒
+      (match opts.target { Target.X86_64 ⇒ true, _ ⇒ false }) ∧
+      (match opts.opt { OptLevel.O0 ⇒ true, _ ⇒ false }) ∧
+      (match opts.facts { FactsMode.Proved ⇒ true, _ ⇒ false }) ∧
+      w == 64
+    TrustMode.Mebro ⇒ true
+  }
+  if (¬is_gpu) ∧ ver_ok {
     match low_extract_pure_ssa_module(chk) {
       some(pm) ⇒
         match low_lower_pure_ssa_mod(w, pm) {
           some(base_mod) ⇒ {
             let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
             let prog = base_mod.prog
-            let core_text = if want_core_text then low_emit_core_text(w, prog) else ""
-            let mod_hash = if want_core_text then ir_fnv1a_bytes(0, String.toBytes(core_text))
-                           else {
-                             var h = ir_fnv1a_bytes(0, String.toBytes(ast_nat_to_string(prog.fns.length) ++ ":0"))
-                             for f in prog.fns { h = ir_fnv1a_bytes(h, String.toBytes(f.name)) }
-                             h
-                           }
+            let full_core_text = low_emit_core_text(w, prog)
+            let core_text = if want_core_text then full_core_text else ""
+            let mod_hash = ir_fnv1a_bytes(0, String.toBytes(full_core_text))
             return Result.Ok(LowerResult {
               module     := { base_mod with proofs := proofs, source_hash := mod_hash },
               build_keys := [],
@@ -8711,7 +8766,9 @@ def low_program_to_core_opts(
   if match opts.trust { TrustMode.Verified ⇒ true, _ ⇒ false } {
     let f0 = if chk.files.length > 0 then chk.files[0].path else ""
     let sp0 = span_zero(f0)
-    return Result.Err([diag_err(sp0, "E_LOWER_TRUST", "trust=verified refuses unproved general lowerer (only proved pure Core-SSA fragment is supported)")])
+    return Result.Err([diag_err(sp0, "E_LOWER_TRUST",
+      if ¬ver_ok then "trust=verified requires --target=x86_64 --opt=O0 --facts=proved (64-bit)"
+      else "trust=verified refuses unproved general lowerer (only proved pure Core-SSA fragment is supported)")])
   }
   let env = low_build_env(chk, w)
   let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)

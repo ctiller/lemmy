@@ -425,6 +425,10 @@ def cli_verify_standalone_evidence(
 
 def cli_check_verified_codegen_gate(chk : CheckedProgram, bopts : BuildOpts) → List[Diag] {
   var ds : List[Diag] = []
+  if bopts.trust == TrustMode.Verified ∧ bopts.facts ≠ FactsMode.Proved {
+    let f0 = if chk.files.length > 0 then chk.files[0].path else ""
+    ds = ds ++ [diag_err(span_zero(f0), "E_VERIFIED_CODEGEN", "--trust=verified requires --facts=proved")]
+  }
   for fi in chk.fn_infos {
     for g in fi.gates {
       match g {
@@ -8514,6 +8518,12 @@ def cli_run_pipeline_host(
   if opts.allow_unchecked_core ∧ opts.trust_mode ≠ "mebro" {
     return cli_fail(2, "lemmyc: --allow-unchecked-core requires explicit --trust=mebro (rejected under --trust=verified)\n")
   }
+  if opts.trust_mode ≠ "mebro" ∧ opts.facts_mode ≠ "proved" {
+    return cli_fail(2, "lemmyc: --facts=" ++ opts.facts_mode ++ " requires explicit --trust=mebro (rejected under --trust=verified)\n")
+  }
+  if opts.fuzz_mode ∧ opts.trust_mode ≠ "mebro" {
+    return cli_fail(2, "lemmyc: --fuzz requires explicit --trust=mebro (rejected under --trust=verified)\n")
+  }
 
   ; Standalone `--verify-evidence <artifact>...` mode when inputs are raw evidence files
   if opts.verify_evidence ∧ opts.inputs.length > 0 ∧ opts.inputs.all(fun (p : String) ⇒ ¬cli_is_source_path(p)) {
@@ -8670,7 +8680,16 @@ def cli_run_pipeline_host(
     }
   }
   let must_verify_ev = opts.verify_evidence ∨ is_emitting
-  let eff_deny = if is_emitting ∧ bopts.trust ≠ TrustMode.Mebro then { opts.deny with deny_sorry := true, deny_fuzzed := true } else opts.deny
+  let eff_deny =
+    if is_emitting ∧ bopts.trust ≠ TrustMode.Mebro then
+      CliDenyFlags {
+        deny_unimplemented := true,
+        deny_sorry         := true,
+        deny_checked       := true,
+        deny_trap          := true,
+        deny_fuzzed        := true
+      }
+    else opts.deny
   let prv_rep = match prv_verify_program_with_io(checked, eff_deny, must_verify_ev, host.read_text, host.read_bytes, fuzz_ev_dir) {
     Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
     Result.Ok(rep) ⇒ rep
@@ -8696,7 +8715,7 @@ def cli_run_pipeline_host(
     }
   }
 
-  match cli_check_unimplemented_demands(checked, opts.deny.deny_unimplemented) {
+  match cli_check_unimplemented_demands(checked, eff_deny.deny_unimplemented) {
     some(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
     none      ⇒ { }
   }
@@ -8727,14 +8746,26 @@ def cli_run_pipeline_host(
   if (¬all_raw_core) ∧ (¬opt_pass_allowed(bopts.trust, "lower_core")) {
     return cli_fail(10, "lemmyc: codegen error: trust=verified refused pass: lower_core\n")
   }
-  if ¬opts.emit_core {
+  if (¬opts.emit_core) ∨ bopts.trust == TrustMode.Verified {
     let bname_gate = opt_backend_name(bopts.target, bopts.opt)
     if ¬opt_backend_allowed(bopts.trust, bname_gate) {
       let tstr_gate = if bopts.trust == TrustMode.Mebro then "mebro" else "verified"
       return cli_fail(10, "lemmyc: codegen error: trust=" ++ tstr_gate ++ " refused backend: " ++ bname_gate ++ "\n")
     }
-    if bopts.trust == TrustMode.Verified ∧ opts.shard_count > 1 {
-      return cli_fail(10, "lemmyc: codegen error: trust=verified rejects sharded emission\n")
+    if bopts.trust == TrustMode.Verified {
+      let is_x86_o0_64 =
+        (match bopts.target { Target.X86_64 ⇒ true, _ ⇒ false }) ∧
+        (match bopts.opt { OptLevel.O0 ⇒ true, _ ⇒ false }) ∧
+        bopts.ptr_width == 64
+      if ¬is_x86_o0_64 {
+        return cli_fail(10, "lemmyc: codegen error: trust=verified requires --target=x86_64 --opt=O0 (64-bit)\n")
+      }
+      if opts.shard_count > 1 {
+        return cli_fail(10, "lemmyc: codegen error: trust=verified rejects sharded emission\n")
+      }
+      if opts.coverage ∨ opts.fuzz_mode {
+        return cli_fail(10, "lemmyc: codegen error: trust=verified rejects --coverage/--fuzz\n")
+      }
     }
   }
 
@@ -8771,6 +8802,12 @@ def cli_run_pipeline_host(
   }
 
   ; Step 9: Emit `.core` text or invoke native/GPU target backend (with deterministic `--jobs=N` sharding!)
+  if bopts.trust == TrustMode.Verified {
+    match x86_o0_check_proved_subset(lowered.module) {
+      Result.Err(msg) ⇒ return cli_fail(10, "lemmyc: codegen error: trust=verified " ++ msg ++ "\n")
+      Result.Ok(_)    ⇒ { }
+    }
+  }
   if opts.emit_core {
     let core_bytes = String.toBytes(lowered.core_text)
     match opts.output_path {
