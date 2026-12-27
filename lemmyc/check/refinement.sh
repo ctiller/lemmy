@@ -11,8 +11,8 @@
 #      100% `x86_o0_in_proved_subset`) + all 6 -O0 semantic-bridge harnesses
 #      (`x86_o0_enc_vs_mdl` 2048, `x86_o0_ref_x86_vs_mdl` 2048,
 #       `x86_o0_ref_core_vs_lemmyi` 5120, `x86_o0_translate_vs_lemmyi` 2048,
-#       `x86_o0_tr_vs_shipped` 2048: shipped proved core `tr_translate_fn` vs
-#       shipped `x86_o0_translate_fn` (including Phase-7a coverage gap),
+#       `x86_o0_tr_vs_shipped` 2048: shipped proved `x86_o0_tr_translate` vs
+#       shipped `x86_o0_translate_fn` (strict: zero core + Phase-7a coverage gap),
 #       `x86_o0_tr_src_vs_lemmyi` 2048: verbatim proof source semantics
 #       `tr_run_src` (lemmyc/proofs/x86_o0_translate.lemmy) vs unmodified lemmyi) and emit 23 96-byte LMEV v1 kind=2 records to
 #      build/evidence/passes/<name>.lmev
@@ -50,10 +50,10 @@ SAMPLES_CORE="${REF_SAMPLES_CORE:-5120}"
 SAMPLES_TR="${REF_SAMPLES_TR:-2048}"
 SAMPLES_TRV="${REF_SAMPLES_TRV:-2048}"
 SAMPLES_TRS="${REF_SAMPLES_TRS:-2048}"
-# REF_TR_STRICT=1 also fails x86_o0_tr_vs_shipped when the shipped translator
-# accepts functions the proved translator rejects (coverage gap).
+# REF_TR_STRICT defaults to 1 (strict: fail x86_o0_tr_vs_shipped on any coverage
+# gap between proved x86_o0_tr_translate and shipped x86_o0_translate_fn).
 TR_STRICT_FLAG=""
-if [ "${REF_TR_STRICT:-0}" = "1" ]; then TR_STRICT_FLAG="--strict"; fi
+if [ "${REF_TR_STRICT:-1}" = "1" ]; then TR_STRICT_FLAG="--strict"; fi
 
 LEMMYK="${LEMMYK_BIN:-}"
 if [ -z "$LEMMYK" ]; then
@@ -1077,9 +1077,10 @@ def br_tr_mutate(f : FnDecl, kind : Nat) → List[FnDecl] {
   [{ f with name := "@m21-x" }, { f with name := "@m21+x" }]
 }
 
-; Phase-7a widening probes: insert one dead instruction the widened shipped
-; translator lowers (IntUn.Not, UMin, Select, Conv.ZExt, PtrAdd, const Shl, SMax)
-; into an otherwise proved-subset fn, to measure the proof's coverage gap.
+; Phase-7a widening probes: insert one dead instruction lowered by the Phase-7a
+; extended translator (IntUn.Not, UMin, Select, Conv.ZExt, PtrAdd, const Shl,
+; SMax) into an otherwise proved-subset fn, verifying both shipped and proved
+; x86_o0_tr_translate accept them with identical X86O0Fn (zero coverage gap).
 def br_tr_nprobe() → Nat { 7 }
 
 def br_tr_probe(f : FnDecl, kind : Nat) → FnDecl {
@@ -1107,12 +1108,12 @@ type BrTrStat {
 }
 
 ; Compare shipped x86_o0_build_sigs / x86_o0_translate_fn / x86_o0_in_proved_subset
-; (on fns_s) against the proved core translator tr_build_sigs / tr_translate_fn /
+; (on fns_s) against the proved translator tr_build_sigs / x86_o0_tr_translate /
 ; tr_check_subset (on shipped x86_o0_tr_fns(fns_t); fns_t == fns_s except under
 ; --inject-kind rej).
-; HARD failures: both accept with different X86O0Fn; tr accepts what shipped rejects;
-; any TrSigTbl disagreement. COVERAGE GAP: shipped accepts a Phase-7a fn that the
-; proved core tr_translate_fn rejects.
+; HARD failures: both accept with different X86O0Fn; proved accepts what shipped
+; rejects; any TrSigTbl disagreement. Under --strict (default), any coverage gap
+; (shipped accepts what x86_o0_tr_translate rejects) is also fatal.
 def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj : String, k : Nat) → Result[BrTrStat, String] {
   let ks = " k=" ++ ir_nat_to_string(k)
   let tfns = x86_o0_tr_fns(fns_t)
@@ -1144,9 +1145,9 @@ def br_tr_compare(fns_s : List[FnDecl], fns_t : List[FnDecl], m : IrModule, inj 
       for fi in 0..fns_s.length {
         let fs = fns_s[fi]
         let tf = tfns[fi]
-        match (x86_o0_translate_fn(fs, ss), tr_translate_fn(tf, ts)) {
+        match (x86_o0_translate_fn(fs, ss), x86_o0_tr_translate(tf, ts)) {
           (Result.Err(_), none) ⇒ { rej = rej + 1 }
-          (Result.Err(e), some(_)) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped tr_translate_fn accepts " ++ fs.name ++ " which x86_o0_translate_fn rejects (" ++ e ++ ")" ++ ks)
+          (Result.Err(e), some(_)) ⇒ return Result.Err("REFUTED x86_o0_tr_vs_shipped x86_o0_tr_translate accepts " ++ fs.name ++ " which x86_o0_translate_fn rejects (" ++ e ++ ")" ++ ks)
           (Result.Ok(_), none) ⇒ {
             gap = gap + 1
             if note == "" { note = fs.name ++ (if tr_blocks_core(tf.blocks) == 1 then " (core TrFn)" else " (Phase-7a extended TrFn)") }
@@ -1267,7 +1268,7 @@ def br_run_tr_vs_shipped(ev_dir : String, samples : Nat, inject_bug : Bool, inj_
     return Result.Err("REFUTED x86_o0_tr_vs_shipped coverage gap: shipped accepts " ++ ir_nat_to_string(fn_gap) ++ " fns / " ++ ir_nat_to_string(gate_gap) ++ " modules the proved translator rejects (e.g. " ++ gap_note ++ ")")
   }
   if emit_ev {
-    match br_write_ev(ev_dir, "x86_o0_tr_vs_shipped", "x86_o0_translate_fn == tr_translate_fn on every input tr_translate_fn accepts; tr accepts => shipped accepts", "br_tr_gen+22mut.v1", base_seed, samples) {
+    match br_write_ev(ev_dir, "x86_o0_tr_vs_shipped", "x86_o0_translate_fn == x86_o0_tr_translate on every input (strict zero coverage gap)", "br_tr_gen+22mut.v1", base_seed, samples) {
       Result.Err(e) ⇒ return Result.Err(e)
       Result.Ok(_) ⇒ {}
     }
@@ -1581,9 +1582,13 @@ o0_chg="$(sed -n 's/.*changed=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_opt_O0/check.
 o0_prv="$(sed -n 's/.*proved_subset=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_emit_x86_64_O0_proved/check.log" | tail -n 1)"
 [ "${o0_prv:-0}" -eq "$SAMPLES_BE" ] || fail "emit_x86_64_O0_proved reported proved_subset=${o0_prv:-0} != $SAMPLES_BE"
 tr_gap="$(sed -n 's/.*coverage_gap_fns=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_x86_o0_tr_vs_shipped/emit.log" | tail -n 1)"
-[ -n "$tr_gap" ] || fail "x86_o0_tr_vs_shipped did not report coverage_gap_fns"
-if [ "$tr_gap" -gt 0 ]; then
-  echo "  WARNING: shipped x86_o0_translate_fn accepted $tr_gap generated fns that the proved tr_translate_fn rejects (proof coverage gap; REF_TR_STRICT=1 makes this fatal)"
+tr_mod_gap="$(sed -n 's/.*coverage_gap_modules=\([0-9][0-9]*\).*/\1/p' "$MAIN_TMP/p_x86_o0_tr_vs_shipped/emit.log" | tail -n 1)"
+[ -n "$tr_gap" ] && [ -n "$tr_mod_gap" ] || fail "x86_o0_tr_vs_shipped did not report coverage_gap_fns / coverage_gap_modules"
+if [ "$tr_gap" -gt 0 ] || [ "$tr_mod_gap" -gt 0 ]; then
+  if [ "${REF_TR_STRICT:-1}" = "1" ]; then
+    fail "x86_o0_tr_vs_shipped reported non-zero coverage gap (fns=$tr_gap modules=$tr_mod_gap)"
+  fi
+  echo "  WARNING: shipped x86_o0_translate_fn accepted $tr_gap fns / $tr_mod_gap modules that x86_o0_tr_translate rejects (REF_TR_STRICT=0)"
 fi
 echo "  PASS: all 17 passes + 6 -O0 bridge harnesses matched ($nbatches lemmyi batches)"
 
