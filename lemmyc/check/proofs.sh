@@ -595,6 +595,7 @@ import glob, os, subprocess, sys
 lemmy_c, root, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
 deny = "--deny=sorry,fuzzed,checked,trap,unimplemented"
 lc_src = open(os.path.join(root, "lemmyc", "lower_core.lemmy"), "r", encoding="utf-8").read()
+bo_src = open(os.path.join(root, "lemmyc", "backend_x86_64_o0.lemmy"), "r", encoding="utf-8").read()
 lp_src = open(os.path.join(root, "lemmyc", "proofs", "lower_pure_o0.lemmy"), "r", encoding="utf-8").read()
 em_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_memsafe.lemmy"), "r", encoding="utf-8").read()
 el_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_link_elf.lemmy"), "r", encoding="utf-8").read()
@@ -669,6 +670,13 @@ cases = [
             "theorem e2e_absent_ne_init(w : Bool, b : Nat, e : CfgCell.Absent == CfgCell.Init(w, b)) : False by {",
             "theorem e2e_absent_ne_init(w : Bool, b : Nat) : False by {",
             "e2e_memsafe_goal_mutation"),
+    }),
+    ("e2e_memsafe_backend_o0_ptr_ok", "proofs/x86_o0_e2e_memsafe.lemmy", {
+        "backend_x86_64_o0.lemmy": replace_once(
+            bo_src,
+            "def x86_o0_ms_ptr_ok(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ty : X86O0Ty, ptr_op : X86O0Opnd) → Bool {\n  match ptr_op {\n    X86O0Opnd.Imm(_) ⇒ false",
+            "def x86_o0_ms_ptr_ok(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ty : X86O0Ty, ptr_op : X86O0Opnd) → Bool {\n  match ptr_op {\n    X86O0Opnd.Imm(_) ⇒ true",
+            "e2e_memsafe_backend_o0_ptr_ok"),
     }),
     ("e2e_link_elf_inject_sorry", "proofs/x86_o0_e2e_link_elf.lemmy", {
         "proofs/x86_o0_e2e_link_elf.lemmy": replace_once(
