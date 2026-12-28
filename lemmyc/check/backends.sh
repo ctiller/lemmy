@@ -998,11 +998,38 @@ def chk_models_suite() → Nat {
   let is_stuck = fun (tr : MdlTrace) ⇒ match tr.status { MdlStatus.Stuck(_) ⇒ true, _ ⇒ false }
   if is_stuck(bad_x86) ∧ is_stuck(bad_a64) ∧ is_stuck(bad_spv) ∧ is_stuck(bad_wg) { mask += 64 }
 
-  ; 5: Refinement relation §7.4(2): Trapped allowed, Stuck forbidden, FactsMode.Any vacuous on false weak obligation
-  if mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Trapped, FactsMode.Proved, false) ∧
+  ; 5: Refinement relation §7.4(2): ONLY StackExhausted allowed against Exited(0);
+  ;    non-stack Trapped (ud2/div_by_zero/null-page segfault) rejected against Exited(0)
+  ;    and accepted only against Trapped; Stuck forbidden; FactsMode.Any vacuous on false weak obligation.
+  ;    Also verify live x86_64 execution classifies ud2/null-deref as Trapped and stack-guard as StackExhausted.
+  let base_regs = mdl_list_set_nat(mdl_repeat_nat(16, 0), 4, 2147483640) ; valid rsp = stack_top - 8
+  let ud2_st0 = { mdl_x86_empty_state(MdlStatus.Running) with
+    rip := 65536, regs := base_regs, mem := mdl_mem_load_bytes(Map.empty[Nat, Nat], 65536, [15, 11]) }
+  let (_, ud2_st1) = mdl_x86_64_step(ud2_st0, tape)
+  let null_st0 = { mdl_x86_empty_state(MdlStatus.Running) with
+    rip := 65536, regs := base_regs, mem := mdl_mem_load_bytes(Map.empty[Nat, Nat], 65536, [72, 139, 0]) } ; mov rax, [rax] with rax=0
+  let (_, null_st1) = mdl_x86_64_step(null_st0, tape)
+  let div0_st0 = { mdl_x86_empty_state(MdlStatus.Running) with
+    rip := 65536, regs := base_regs, mem := mdl_mem_load_bytes(Map.empty[Nat, Nat], 65536, [72, 247, 249]) } ; idiv rcx with rcx=0
+  let (_, div0_st1) = mdl_x86_64_step(div0_st0, tape)
+  let guard_addr = mdl_x86_stack_guard(ud2_st0) - 8
+  let guard_st0 = { mdl_x86_empty_state(MdlStatus.Running) with
+    rip := 65536, regs := mdl_list_set_nat(base_regs, 0, guard_addr),
+    mem := mdl_mem_load_bytes(Map.empty[Nat, Nat], 65536, [72, 139, 0]) } ; mov rax, [rax] in stack guard
+  let (_, guard_st1) = mdl_x86_64_step(guard_st0, tape)
+  if mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.StackExhausted, FactsMode.Proved, false) ∧
+     ¬mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Trapped, FactsMode.Proved, false) ∧
+     mdl_behavior_refines(MdlStatus.Trapped, MdlStatus.Trapped, FactsMode.Proved, false) ∧
+     mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Trapped, FactsMode.Any, true) ∧
      ¬mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Stuck("x"), FactsMode.Proved, false) ∧
      ¬mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Proved, true) ∧
-     mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Any, true) {
+     mdl_behavior_refines(MdlStatus.Exited(0), MdlStatus.Exited(1), FactsMode.Any, true) ∧
+     ud2_st1.status == MdlStatus.Trapped ∧
+     null_st1.status == MdlStatus.Trapped ∧
+     div0_st1.status == MdlStatus.Trapped ∧
+     guard_st1.status == MdlStatus.StackExhausted ∧
+     ¬mdl_trace_refines(Target.X86_64, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [MdlEvent.TrapEvent("ud2")], status := ud2_st1.status }, FactsMode.Proved, false, 0) ∧
+     mdl_trace_refines(Target.X86_64, MdlTrace { events := [], status := MdlStatus.Exited(0) }, MdlTrace { events := [MdlEvent.TrapEvent("stack_overflow")], status := guard_st1.status }, FactsMode.Proved, false, 0) {
     mask += 128
   }
 

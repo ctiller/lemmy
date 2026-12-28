@@ -510,6 +510,7 @@ def br_run_raw_rax(code : List[Nat], fuel : Nat) → Result[Nat, String] {
       match st.status {
         MdlStatus.Exited(_) ⇒ return Result.Ok(mdl_u64(st.regs[0]))
         MdlStatus.Trapped ⇒ return Result.Err("TRAPPED")
+        MdlStatus.StackExhausted ⇒ return Result.Err("STACK_EXHAUSTED")
         MdlStatus.Stuck(r) ⇒ return Result.Err("STUCK:" ++ r)
         _ ⇒ {}
       }
@@ -530,6 +531,7 @@ def br_run_elf_exit(obj : List[Nat], fuel : Nat) → Result[Nat, String] {
       match st.status {
         MdlStatus.Exited(c) ⇒ return Result.Ok(c)
         MdlStatus.Trapped ⇒ return Result.Err("TRAPPED")
+        MdlStatus.StackExhausted ⇒ return Result.Err("STACK_EXHAUSTED")
         MdlStatus.Stuck(r) ⇒ return Result.Err("STUCK:" ++ r)
         _ ⇒ {}
       }

@@ -12,6 +12,7 @@ enum MdlStatus {
   Running
   Exited(code : Nat)
   Trapped
+  StackExhausted
   Stuck(reason : String)
 }
 
@@ -1060,7 +1061,7 @@ def mdl_x86_64_init(module_bytes : List[Nat], input_args : List[Nat], tape : Mdl
       ; Push return sentinel so `ret` from main cleanly exits with rax mod 256
       let init_rsp : Nat = stack_top - 8
       if slimit < 16 {
-        return { mdl_x86_empty_state(MdlStatus.Trapped) with
+        return { mdl_x86_empty_state(MdlStatus.StackExhausted) with
           mem := mem, text_base := loaded.text_base, text_end := loaded.text_end,
           stack_top := stack_top, stack_limit := slimit }
       }
@@ -1114,9 +1115,28 @@ def mdl_x86_addr_in_guard(st : MdlX86State, addr : Nat) → Bool {
   addr ≥ lo ∧ addr < guard
 }
 
-; Null page (addr < 4096) or stack guard page access faults (SIGSEGV -> Trapped).
+; Null page (addr < 4096) faults with non-stack Trapped ("segfault");
+; stack guard page (addr >= 4096 and in guard) faults with StackExhausted ("stack_overflow").
 def mdl_x86_addr_fault(st : MdlX86State, addr : Nat) → Bool {
   addr < 4096 ∨ mdl_x86_addr_in_guard(st, addr)
+}
+
+def mdl_x86_addr_fault_status(st : MdlX86State, addr : Nat) → MdlStatus {
+  if addr < 4096 then MdlStatus.Trapped
+  else if mdl_x86_addr_in_guard(st, addr) then MdlStatus.StackExhausted
+  else MdlStatus.Trapped
+}
+
+def mdl_x86_terminal_trap_event(status : MdlStatus) → MdlEvent {
+  match status {
+    MdlStatus.StackExhausted ⇒ MdlEvent.TrapEvent("stack_overflow")
+    _                        ⇒ MdlEvent.TrapEvent("segfault")
+  }
+}
+
+def mdl_x86_addr_fault_trap(st : MdlX86State, addr : Nat) → (MdlEvent × MdlX86State) {
+  let fst = mdl_x86_addr_fault_status(st, addr)
+  (mdl_x86_terminal_trap_event(fst), { st with status := fst })
 }
 
 def mdl_x86_get_reg_val(raw_v : Nat, bw : Nat, has_rex : Bool, r : Nat) → Nat {
@@ -1290,6 +1310,10 @@ def mdl_x86_rm_faults(st : MdlX86State, m : MdlX86ModRM, insn_end_rip : Nat) →
   ¬m.is_reg ∧ mdl_x86_addr_fault(st, mdl_x86_modrm_ea(m, insn_end_rip))
 }
 
+def mdl_x86_rm_fault_trap(st : MdlX86State, m : MdlX86ModRM, insn_end_rip : Nat) → (MdlEvent × MdlX86State) {
+  mdl_x86_addr_fault_trap(st, mdl_x86_modrm_ea(m, insn_end_rip))
+}
+
 def mdl_x86_read_rm(st : MdlX86State, m : MdlX86ModRM, insn_end_rip : Nat, bw : Nat, has_rex : Bool) → Nat {
   if m.is_reg then mdl_x86_get_reg(st, m.rm_reg, bw, has_rex)
   else mdl_mem_read_le(st.mem, mdl_x86_modrm_ea(m, insn_end_rip), bw / 8)
@@ -1299,7 +1323,7 @@ def mdl_x86_write_rm(st : MdlX86State, m : MdlX86ModRM, insn_end_rip : Nat, bw :
   if m.is_reg then mdl_x86_set_reg(st, m.rm_reg, bw, has_rex, val)
   else
     let ea = mdl_x86_modrm_ea(m, insn_end_rip)
-    if mdl_x86_addr_fault(st, ea) then { st with status := MdlStatus.Trapped }
+    if mdl_x86_addr_fault(st, ea) then { st with status := mdl_x86_addr_fault_status(st, ea) }
     else { st with mem := mdl_mem_write_le(st.mem, ea, bw / 8, val) }
 }
 
@@ -1473,7 +1497,7 @@ def mdl_x86_push64(st : MdlX86State, val : Nat) → (MdlEvent × MdlX86State) {
   let old_rsp = st.regs[4]
   let new_rsp = ir_wrap_bits(64, Int.ofNat(old_rsp) - 8)
   if mdl_x86_rsp_overflowed(st, new_rsp) {
-    return (MdlEvent.TrapEvent("stack_overflow"), { st with regs := mdl_list_set_nat(st.regs, 4, new_rsp), status := MdlStatus.Trapped })
+    return (MdlEvent.TrapEvent("stack_overflow"), { st with regs := mdl_list_set_nat(st.regs, 4, new_rsp), status := MdlStatus.StackExhausted })
   }
   let nmem = mdl_mem_write_le(st.mem, new_rsp, 8, mdl_u64(val))
   return (MdlEvent.Silent, { st with regs := mdl_list_set_nat(st.regs, 4, new_rsp), mem := nmem })
@@ -1583,14 +1607,14 @@ def mdl_x86_step_0f(
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
     let bit_v : Nat = if mdl_x86_cond(st, op2 - 144) then 1 else 0
     let st1 = mdl_x86_write_rm(st, m, m.next_pc, 8, has_rex, bit_v)
-    if mdl_status_is_terminal(st1.status) { return (MdlEvent.TrapEvent("stack_overflow"), st1) }
+    if mdl_status_is_terminal(st1.status) { return (mdl_x86_terminal_trap_event(st1.status), st1) }
     return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
   }
 
   ; cmovcc r, r/m (0F 40..4F)
   if op2 ≥ 64 ∧ op2 ≤ 79 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let src = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
     let st1 = if mdl_x86_cond(st, op2 - 64) then mdl_x86_set_reg(st, m.reg_field, bw, has_rex, src) else st
     return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
@@ -1599,7 +1623,7 @@ def mdl_x86_step_0f(
   ; imul r, r/m (0F AF)
   if op2 == 175 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let a = ir_s_val(bw, mdl_x86_get_reg(st, m.reg_field, bw, has_rex))
     let b = ir_s_val(bw, mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex))
     let prod = a * b
@@ -1615,7 +1639,7 @@ def mdl_x86_step_0f(
     let has_imm = op2 == 164 ∨ op2 == 172
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
     let end_p = if has_imm then m.next_pc + 1 else m.next_pc
-    if mdl_x86_rm_faults(st, m, end_p) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, end_p) { return mdl_x86_rm_fault_trap(st, m, end_p) }
     let raw_cnt = if has_imm then mdl_mem_read_byte(st.mem, m.next_pc) else (st.regs[1] mod 256)
     let cnt_mask : Nat = if bw == 64 then 64 else 32
     let cnt = raw_cnt mod cnt_mask
@@ -1642,7 +1666,7 @@ def mdl_x86_step_0f(
   ; movzx r, r/m8 (0F B6) / movzx r, r/m16 (0F B7)
   if op2 == 182 ∨ op2 == 183 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let src_bw : Nat = if op2 == 182 then 8 else 16
     let v = mdl_x86_read_rm(st, m, m.next_pc, src_bw, has_rex)
     let st1 = mdl_x86_set_reg(st, m.reg_field, bw, has_rex, v)
@@ -1652,7 +1676,7 @@ def mdl_x86_step_0f(
   ; movsx r, r/m8 (0F BE) / movsx r, r/m16 (0F BF)
   if op2 == 190 ∨ op2 == 191 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let src_bw : Nat = if op2 == 190 then 8 else 16
     let v = mdl_x86_read_rm(st, m, m.next_pc, src_bw, has_rex)
     let ext = mdl_sext(v, src_bw, bw)
@@ -1663,7 +1687,7 @@ def mdl_x86_step_0f(
   ; popcnt (F3 0F B8), bsf/tzcnt (0F BC), bsr/lzcnt (0F BD)
   if op2 == 184 ∧ has_f3 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let v = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
     let cnt = mdl_popcount(bw, v)
     let st1 = mdl_x86_set_reg(st, m.reg_field, bw, has_rex, cnt)
@@ -1671,7 +1695,7 @@ def mdl_x86_step_0f(
   }
   if op2 == 188 ∨ op2 == 189 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let v = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
     let res =
       if op2 == 188 then mdl_ctz(bw, v)
@@ -1694,7 +1718,7 @@ def mdl_x86_step_0f(
   ; cmpxchg r/m, r (0F B1)
   if op2 == 177 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let cur = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
     let acc = mdl_x86_get_reg(st, 0, bw, has_rex)
     let src = mdl_x86_get_reg(st, m.reg_field, bw, has_rex)
@@ -1709,7 +1733,7 @@ def mdl_x86_step_0f(
   ; xadd r/m, r (0F C1)
   if op2 == 193 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let dst_v = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
     let src_v = mdl_x86_get_reg(st, m.reg_field, bw, has_rex)
     let ar = mdl_x86_alu(0, bw, dst_v, src_v, false)
@@ -1722,7 +1746,7 @@ def mdl_x86_step_0f(
   ; movq / movd xmm, r/m (66 0F 6E)
   if op2 == 110 ∧ has_66 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let sbw : Nat = if rex_w == 1 then 64 else 32
     let v = mdl_x86_read_rm(st, m, m.next_pc, sbw, has_rex)
     let nx = mdl_list_set_nat(st.xmms, m.reg_field mod 16, v)
@@ -1732,7 +1756,7 @@ def mdl_x86_step_0f(
   ; movq / movd r/m, xmm (66 0F 7E) OR movq xmm, xmm/m64 (F3 0F 7E)
   if op2 == 126 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     if has_f3 {
       let v = if m.is_reg then mdl_u64(st.xmms[m.rm_reg mod 16]) else mdl_mem_read_le(st.mem, mdl_x86_modrm_ea(m, m.next_pc), 8)
       let nx = mdl_list_set_nat(st.xmms, m.reg_field mod 16, v)
@@ -1748,7 +1772,7 @@ def mdl_x86_step_0f(
   ; movq xmm/m64, xmm (66 0F D6)
   if op2 == 214 ∧ has_66 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let v = mdl_u64(st.xmms[m.reg_field mod 16])
     if m.is_reg {
       let nx = mdl_list_set_nat(st.xmms, m.rm_reg mod 16, v)
@@ -1762,7 +1786,7 @@ def mdl_x86_step_0f(
   ; movsd (F2 0F 10/11), movss (F3 0F 10/11), movups/movaps/movdqa/movdqu (0F 10/11/28/29/6F/7F)
   if op2 == 16 ∨ op2 == 17 ∨ op2 == 40 ∨ op2 == 41 ∨ op2 == 111 ∨ op2 == 127 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let is_store = op2 == 17 ∨ op2 == 41 ∨ op2 == 127
     if (op2 == 16 ∨ op2 == 17) ∧ (has_f2 ∨ has_f3) {
       let fbytes : Nat = if has_f2 then 8 else 4
@@ -1806,7 +1830,7 @@ def mdl_x86_step_0f(
   ; addsd/addss (58), mulsd/mulss (59), subsd/subss (5C), minsd/minss (5D), divsd/divss (5E), maxsd/maxss (5F)
   if (op2 == 88 ∨ op2 == 89 ∨ op2 == 92 ∨ op2 == 93 ∨ op2 == 94 ∨ op2 == 95) ∧ (has_f2 ∨ has_f3) {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let fmt = if has_f2 then mdl_fp_f64() else mdl_fp_f32()
     let fbytes = fmt.bw / 8
     let dst_r = m.reg_field mod 16
@@ -1829,7 +1853,7 @@ def mdl_x86_step_0f(
   ; ucomisd (66 0F 2E) / ucomiss (0F 2E) / comisd / comiss (2F)
   if op2 == 46 ∨ op2 == 47 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let fmt = if has_66 then mdl_fp_f64() else mdl_fp_f32()
     let fbytes = fmt.bw / 8
     let a = st.xmms[m.reg_field mod 16] mod ir_pow2(fmt.bw)
@@ -1847,7 +1871,7 @@ def mdl_x86_step_0f(
   ; cvtsi2sd / cvtsi2ss (F2/F3 0F 2A)
   if op2 == 42 ∧ (has_f2 ∨ has_f3) {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let fmt = if has_f2 then mdl_fp_f64() else mdl_fp_f32()
     let ibw : Nat = if rex_w == 1 then 64 else 32
     let iv = ir_s_val(ibw, mdl_x86_read_rm(st, m, m.next_pc, ibw, has_rex))
@@ -1861,7 +1885,7 @@ def mdl_x86_step_0f(
   ; cvttsd2si / cvttss2si (F2/F3 0F 2C)
   if op2 == 44 ∧ (has_f2 ∨ has_f3) {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let fmt = if has_f2 then mdl_fp_f64() else mdl_fp_f32()
     let ibw : Nat = if rex_w == 1 then 64 else 32
     let fv = if m.is_reg then st.xmms[m.rm_reg mod 16] mod ir_pow2(fmt.bw)
@@ -1874,7 +1898,7 @@ def mdl_x86_step_0f(
   ; cvtsd2ss (F2 0F 5A) / cvtss2sd (F3 0F 5A)
   if op2 == 90 ∧ (has_f2 ∨ has_f3) {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let src_fmt = if has_f2 then mdl_fp_f64() else mdl_fp_f32()
     let dst_fmt = if has_f2 then mdl_fp_f32() else mdl_fp_f64()
     let fv = if m.is_reg then st.xmms[m.rm_reg mod 16] mod ir_pow2(src_fmt.bw)
@@ -1889,7 +1913,7 @@ def mdl_x86_step_0f(
   ; xorps / xorpd / pxor (0F 57 / 66 0F 57 / 66 0F EF)
   if op2 == 87 ∨ (op2 == 239 ∧ has_66) {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let dst_r = m.reg_field mod 16
     let a = st.xmms[dst_r]
     let b = if m.is_reg then st.xmms[m.rm_reg mod 16] else mdl_mem_read_le(st.mem, mdl_x86_modrm_ea(m, m.next_pc), 16)
@@ -1911,7 +1935,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     return (MdlEvent.SyscallExit(code), { st with status := MdlStatus.Exited(code) })
   }
   if mdl_x86_rsp_overflowed(st, st.regs[4]) {
-    return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.Trapped })
+    return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.StackExhausted })
   }
 
   ; Decode legacy prefixes + REX prefix (up to 4 prefix bytes)
@@ -1982,9 +2006,8 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
       }
       let src = st.regs[6]
       let dst = st.regs[7]
-      if mdl_x86_addr_fault(st, src) ∨ mdl_x86_addr_fault(st, dst) {
-        return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped })
-      }
+      if mdl_x86_addr_fault(st, src) { return mdl_x86_addr_fault_trap(st, src) }
+      if mdl_x86_addr_fault(st, dst) { return mdl_x86_addr_fault_trap(st, dst) }
       let bv = mdl_mem_read_byte(st.mem, src)
       let mem1 = Map.insert(st.mem, dst, bv)
       let regs1 = mdl_list_set_nat(mdl_list_set_nat(mdl_list_set_nat(st.regs, 6, mdl_u64(src + 1)), 7, mdl_u64(dst + 1)), 1, cnt - 1)
@@ -1993,9 +2016,8 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     } else {
       let src = st.regs[6]
       let dst = st.regs[7]
-      if mdl_x86_addr_fault(st, src) ∨ mdl_x86_addr_fault(st, dst) {
-        return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped })
-      }
+      if mdl_x86_addr_fault(st, src) { return mdl_x86_addr_fault_trap(st, src) }
+      if mdl_x86_addr_fault(st, dst) { return mdl_x86_addr_fault_trap(st, dst) }
       let bv = mdl_mem_read_byte(st.mem, src)
       let mem1 = Map.insert(st.mem, dst, bv)
       let regs1 = mdl_list_set_nat(mdl_list_set_nat(st.regs, 6, mdl_u64(src + 1)), 7, mdl_u64(dst + 1))
@@ -2011,9 +2033,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
         return (MdlEvent.Silent, { st with rip := p, step_count := st.step_count + 1 })
       }
       let dst = st.regs[7]
-      if mdl_x86_addr_fault(st, dst) {
-        return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped })
-      }
+      if mdl_x86_addr_fault(st, dst) { return mdl_x86_addr_fault_trap(st, dst) }
       let al = st.regs[0] mod 256
       let mem1 = Map.insert(st.mem, dst, al)
       let regs1 = mdl_list_set_nat(mdl_list_set_nat(st.regs, 7, mdl_u64(dst + 1)), 1, cnt - 1)
@@ -2021,9 +2041,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
       return (MdlEvent.Silent, { st with mem := mem1, regs := regs1, rip := next_rip, step_count := st.step_count + 1 })
     } else {
       let dst = st.regs[7]
-      if mdl_x86_addr_fault(st, dst) {
-        return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped })
-      }
+      if mdl_x86_addr_fault(st, dst) { return mdl_x86_addr_fault_trap(st, dst) }
       let al = st.regs[0] mod 256
       let mem1 = Map.insert(st.mem, dst, al)
       let regs1 = mdl_list_set_nat(st.regs, 7, mdl_u64(dst + 1))
@@ -2077,6 +2095,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     if (m.reg_field mod 8) ≠ 0 { return (MdlEvent.Silent, { st with status := MdlStatus.Stuck("unmodelled_insn") }) }
     let (v, st1) = mdl_x86_pop64(st)
     let st2 = mdl_x86_write_rm(st1, m, m.next_pc, 64, true, v)
+    if mdl_status_is_terminal(st2.status) { return (mdl_x86_terminal_trap_event(st2.status), st2) }
     return (MdlEvent.Silent, { st2 with rip := m.next_pc, step_count := st2.step_count + 1 })
   }
 
@@ -2087,27 +2106,30 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     if sub == 0 ∨ sub == 1 { ; op r/m, r
       let op_bw : Nat = if sub == 0 then 8 else bw
       let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let a = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
       let b = mdl_x86_get_reg(st, m.reg_field, op_bw, has_rex)
       let r = mdl_x86_alu(alu_op, op_bw, a, b, st.cf)
       let st1 = mdl_x86_apply_flags(st, r)
       let st2 = if alu_op == 7 then st1 else mdl_x86_write_rm(st1, m, m.next_pc, op_bw, has_rex, r.val)
-      if mdl_x86_rsp_overflowed(st2, st2.regs[4]) ∨ mdl_status_is_terminal(st2.status) {
-        return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.Trapped })
+      if mdl_status_is_terminal(st2.status) {
+        return (mdl_x86_terminal_trap_event(st2.status), st2)
+      }
+      if mdl_x86_rsp_overflowed(st2, st2.regs[4]) {
+        return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.StackExhausted })
       }
       return (MdlEvent.Silent, { st2 with rip := m.next_pc, step_count := st2.step_count + 1 })
     } else if sub == 2 ∨ sub == 3 { ; op r, r/m
       let op_bw : Nat = if sub == 2 then 8 else bw
       let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let a = mdl_x86_get_reg(st, m.reg_field, op_bw, has_rex)
       let b = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
       let r = mdl_x86_alu(alu_op, op_bw, a, b, st.cf)
       let st1 = mdl_x86_apply_flags(st, r)
       let st2 = if alu_op == 7 then st1 else mdl_x86_set_reg(st1, m.reg_field, op_bw, has_rex, r.val)
       if mdl_x86_rsp_overflowed(st2, st2.regs[4]) {
-        return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.Trapped })
+        return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.StackExhausted })
       }
       return (MdlEvent.Silent, { st2 with rip := m.next_pc, step_count := st2.step_count + 1 })
     } else { ; sub == 4 (al, imm8) or sub == 5 (rax/eax/ax, imm16/32)
@@ -2129,7 +2151,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     let op_bw : Nat = if op == 128 then 8 else bw
     let ibytes : Nat = if op == 128 ∨ op == 131 then 1 else if has_66 ∧ rex_w == 0 then 2 else 4
     let end_p = m.next_pc + ibytes
-    if mdl_x86_rm_faults(st, m, end_p) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, end_p) { return mdl_x86_rm_fault_trap(st, m, end_p) }
     let raw_imm = mdl_mem_read_le(st.mem, m.next_pc, ibytes)
     let imm = if ibytes * 8 < op_bw then mdl_sext(raw_imm, ibytes * 8, op_bw) else raw_imm
     let alu_op = m.reg_field mod 8
@@ -2137,8 +2159,11 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     let r = mdl_x86_alu(alu_op, op_bw, a, imm, st.cf)
     let st1 = mdl_x86_apply_flags(st, r)
     let st2 = if alu_op == 7 then st1 else mdl_x86_write_rm(st1, m, end_p, op_bw, has_rex, r.val)
-    if mdl_x86_rsp_overflowed(st2, st2.regs[4]) ∨ mdl_status_is_terminal(st2.status) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.Trapped })
+    if mdl_status_is_terminal(st2.status) {
+      return (mdl_x86_terminal_trap_event(st2.status), st2)
+    }
+    if mdl_x86_rsp_overflowed(st2, st2.regs[4]) {
+      return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st2 with rip := end_p, step_count := st2.step_count + 1 })
   }
@@ -2146,7 +2171,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
   ; movsxd r64, r/m32 (0x63)
   if op == 99 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let v32 = mdl_x86_read_rm(st, m, m.next_pc, 32, has_rex)
     let st1 = mdl_x86_set_reg(st, m.reg_field, bw, has_rex, mdl_sext(v32, 32, bw))
     return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
@@ -2157,7 +2182,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
     let ibytes : Nat = if op == 107 then 1 else if has_66 ∧ rex_w == 0 then 2 else 4
     let end_p = m.next_pc + ibytes
-    if mdl_x86_rm_faults(st, m, end_p) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, end_p) { return mdl_x86_rm_fault_trap(st, m, end_p) }
     let a = ir_s_val(bw, mdl_x86_read_rm(st, m, end_p, bw, has_rex))
     let b = ir_s_val(ibytes * 8, mdl_mem_read_le(st.mem, m.next_pc, ibytes))
     let prod = a * b
@@ -2179,7 +2204,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
   if op == 132 ∨ op == 133 {
     let op_bw : Nat = if op == 132 then 8 else bw
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let a = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
     let b = mdl_x86_get_reg(st, m.reg_field, op_bw, has_rex)
     let st1 = mdl_x86_apply_flags(st, mdl_x86_alu(4, op_bw, a, b, false))
@@ -2199,7 +2224,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
   ; xchg r/m, r (0x87)
   if op == 135 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let a = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
     let b = mdl_x86_get_reg(st, m.reg_field, bw, has_rex)
     let st1 = mdl_x86_set_reg(st, m.reg_field, bw, has_rex, a)
@@ -2211,14 +2236,17 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
   if op ≥ 136 ∧ op ≤ 139 {
     let op_bw : Nat = if op == 136 ∨ op == 138 then 8 else bw
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let st1 =
       if op == 136 ∨ op == 137 then
         mdl_x86_write_rm(st, m, m.next_pc, op_bw, has_rex, mdl_x86_get_reg(st, m.reg_field, op_bw, has_rex))
       else
         mdl_x86_set_reg(st, m.reg_field, op_bw, has_rex, mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex))
-    if mdl_x86_rsp_overflowed(st1, st1.regs[4]) ∨ mdl_status_is_terminal(st1.status) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.Trapped })
+    if mdl_status_is_terminal(st1.status) {
+      return (mdl_x86_terminal_trap_event(st1.status), st1)
+    }
+    if mdl_x86_rsp_overflowed(st1, st1.regs[4]) {
+      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
   }
@@ -2230,7 +2258,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     let ea = mdl_x86_modrm_ea(m, m.next_pc)
     let st1 = mdl_x86_set_reg(st, m.reg_field, bw, has_rex, ea)
     if mdl_x86_rsp_overflowed(st1, st1.regs[4]) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.Trapped })
+      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
   }
@@ -2262,7 +2290,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     let raw_imm = mdl_mem_read_le(st.mem, m.next_pc, ibytes)
     let imm = if ibytes * 8 < op_bw then mdl_sext(raw_imm, ibytes * 8, op_bw) else raw_imm
     let st1 = mdl_x86_write_rm(st, m, end_p, op_bw, has_rex, imm)
-    if mdl_status_is_terminal(st1.status) { return (MdlEvent.TrapEvent("stack_overflow"), st1) }
+    if mdl_status_is_terminal(st1.status) { return (mdl_x86_terminal_trap_event(st1.status), st1) }
     return (MdlEvent.Silent, { st1 with rip := end_p, step_count := st1.step_count + 1 })
   }
 
@@ -2272,7 +2300,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     let op_bw : Nat = if op == 192 ∨ op == 208 ∨ op == 210 then 8 else bw
     let has_imm = op == 192 ∨ op == 193
     let end_p = if has_imm then m.next_pc + 1 else m.next_pc
-    if mdl_x86_rm_faults(st, m, end_p) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, end_p) { return mdl_x86_rm_fault_trap(st, m, end_p) }
     let cnt : Nat =
       if has_imm then mdl_mem_read_byte(st.mem, m.next_pc)
       else if op == 208 ∨ op == 209 then 1
@@ -2334,24 +2362,24 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
     if sub == 0 ∨ sub == 1 { ; test r/m, imm
       let ibytes : Nat = if op == 246 then 1 else if has_66 ∧ rex_w == 0 then 2 else 4
       let end_p = m.next_pc + ibytes
-      if mdl_x86_rm_faults(st, m, end_p) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, end_p) { return mdl_x86_rm_fault_trap(st, m, end_p) }
       let a = mdl_x86_read_rm(st, m, end_p, op_bw, has_rex)
       let imm = mdl_sext(mdl_mem_read_le(st.mem, m.next_pc, ibytes), ibytes * 8, op_bw)
       let st1 = mdl_x86_apply_flags(st, mdl_x86_alu(4, op_bw, a, imm, false))
       return (MdlEvent.Silent, { st1 with rip := end_p, step_count := st1.step_count + 1 })
     } else if sub == 2 { ; not r/m
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let a = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
       let st1 = mdl_x86_write_rm(st, m, m.next_pc, op_bw, has_rex, ir_bit_not(op_bw, a))
       return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
     } else if sub == 3 { ; neg r/m
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let a = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
       let r = mdl_x86_alu(5, op_bw, 0, a, false)
       let st1 = mdl_x86_apply_flags(mdl_x86_write_rm(st, m, m.next_pc, op_bw, has_rex, r.val), r)
       return (MdlEvent.Silent, { st1 with cf := a ≠ 0, rip := m.next_pc, step_count := st1.step_count + 1 })
     } else if sub == 4 { ; mul r/m (unsigned)
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let a = mdl_x86_get_reg(st, 0, op_bw, has_rex)
       let b = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
       let prod = a * b
@@ -2364,7 +2392,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
       let ovf = hi ≠ 0
       return (MdlEvent.Silent, { st1 with cf := ovf, of := ovf, rip := m.next_pc, step_count := st1.step_count + 1 })
     } else if sub == 5 { ; imul r/m (signed 1-op)
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let a = ir_s_val(op_bw, mdl_x86_get_reg(st, 0, op_bw, has_rex))
       let b = ir_s_val(op_bw, mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex))
       let prod = a * b
@@ -2378,7 +2406,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
       let ovf = ir_s_val(op_bw, lo) ≠ prod
       return (MdlEvent.Silent, { st1 with cf := ovf, of := ovf, rip := m.next_pc, step_count := st1.step_count + 1 })
     } else if sub == 6 { ; div r/m (unsigned)
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let d = mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex)
       if d == 0 {
         return (MdlEvent.TrapEvent("div_by_zero"), { st with step_count := st.step_count + 1, status := MdlStatus.Trapped })
@@ -2397,7 +2425,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
         else mdl_x86_set_reg(mdl_x86_set_reg(st, 0, op_bw, has_rex, q), 2, op_bw, has_rex, rem_v)
       return (MdlEvent.Silent, { st1 with rip := m.next_pc, step_count := st1.step_count + 1 })
     } else { ; sub == 7: idiv r/m (signed)
-      if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+      if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
       let d = ir_s_val(op_bw, mdl_x86_read_rm(st, m, m.next_pc, op_bw, has_rex))
       if d == 0 {
         return (MdlEvent.TrapEvent("div_by_zero"), { st with step_count := st.step_count + 1, status := MdlStatus.Trapped })
@@ -2426,7 +2454,7 @@ def mdl_x86_64_step(st : MdlX86State, tape : MdlTape) → (MdlEvent × MdlX86Sta
   ; Group 5: 0xFF (inc /0, dec /1, call /2, jmp /4, push /6)
   if op == 255 {
     let m = mdl_x86_decode_modrm(st, p, rex_r, rex_x, rex_b)
-    if mdl_x86_rm_faults(st, m, m.next_pc) { return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped }) }
+    if mdl_x86_rm_faults(st, m, m.next_pc) { return mdl_x86_rm_fault_trap(st, m, m.next_pc) }
     let sub = m.reg_field mod 8
     if sub == 0 ∨ sub == 1 { ; inc / dec (preserves CF)
       let a = mdl_x86_read_rm(st, m, m.next_pc, bw, has_rex)
@@ -2462,7 +2490,7 @@ def mdl_x86_64_step_foreign_call(
   }
   for w in outcome.mem_writes {
     if mdl_x86_addr_fault(st, w.addr) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.Trapped })
+      return mdl_x86_addr_fault_trap(st, w.addr)
     }
   }
   let nmem = mdl_apply_mem_writes(st.mem, outcome.mem_writes)
@@ -2554,7 +2582,7 @@ def mdl_aarch64_init(module_bytes : List[Nat], input_args : List[Nat], tape : Md
         }
       }
       if slimit < 16 {
-        return { mdl_a64_empty_state(MdlStatus.Trapped) with
+        return { mdl_a64_empty_state(MdlStatus.StackExhausted) with
           regs := regs, mem := loaded.mem, text_base := loaded.text_base, text_end := loaded.text_end,
           stack_top := stack_top, stack_limit := slimit }
       }
@@ -2598,9 +2626,21 @@ def mdl_a64_addr_in_guard(st : MdlA64State, addr : Nat) → Bool {
   addr ≥ lo ∧ addr < guard
 }
 
-; Null page (addr < 4096) or stack guard page access faults (SIGSEGV -> Trapped).
+; Null page (addr < 4096) faults with non-stack Trapped ("segfault");
+; stack guard page (addr >= 4096 and in guard) faults with StackExhausted ("stack_overflow").
 def mdl_a64_addr_fault(st : MdlA64State, addr : Nat) → Bool {
   addr < 4096 ∨ mdl_a64_addr_in_guard(st, addr)
+}
+
+def mdl_a64_addr_fault_status(st : MdlA64State, addr : Nat) → MdlStatus {
+  if addr < 4096 then MdlStatus.Trapped
+  else if mdl_a64_addr_in_guard(st, addr) then MdlStatus.StackExhausted
+  else MdlStatus.Trapped
+}
+
+def mdl_a64_addr_fault_trap(st : MdlA64State, addr : Nat) → (MdlEvent × MdlA64State) {
+  let fst = mdl_a64_addr_fault_status(st, addr)
+  (mdl_x86_terminal_trap_event(fst), { st with status := fst })
 }
 
 def mdl_a64_get_x(st : MdlA64State, r : Nat, allow_sp : Bool, bw : Nat) → Nat {
@@ -2767,7 +2807,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
     return (MdlEvent.Silent, { st with status := MdlStatus.Stuck("unaligned_pc") })
   }
   if mdl_a64_sp_overflowed(st, st.sp) {
-    return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.Trapped })
+    return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.StackExhausted })
   }
 
   let insn = mdl_mem_read_le(st.mem, st.pc, 4)
@@ -2909,7 +2949,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
     let st1 = mdl_a64_set_x(st, rd, ¬set_f, bw, res)
     let st2 = if set_f then { st1 with n_flag := nf, z_flag := zf, c_flag := cf, v_flag := vf } else st1
     if mdl_a64_sp_overflowed(st2, st2.sp) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.Trapped })
+      return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st2 with pc := next_pc, step_count := st2.step_count + 1 })
   }
@@ -2933,7 +2973,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
     let st1 = mdl_a64_set_x(st, rd, is_ext ∧ ¬set_f, bw, res)
     let st2 = if set_f then { st1 with n_flag := nf, z_flag := zf, c_flag := cf, v_flag := vf } else st1
     if mdl_a64_sp_overflowed(st2, st2.sp) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.Trapped })
+      return (MdlEvent.TrapEvent("stack_overflow"), { st2 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st2 with pc := next_pc, step_count := st2.step_count + 1 })
   }
@@ -3168,8 +3208,11 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
     let delta = imm7 * Int.ofNat(scale)
     let ea = if mode == 1 then base else ir_wrap_bits(64, Int.ofNat(base) + delta)
     let wb_addr = ir_wrap_bits(64, Int.ofNat(base) + delta)
-    if mdl_a64_addr_fault(st, ea) ∨ (rn == 31 ∧ (mode == 1 ∨ mode == 3) ∧ mdl_a64_sp_overflowed(st, wb_addr)) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.Trapped })
+    if mdl_a64_addr_fault(st, ea) {
+      return mdl_a64_addr_fault_trap(st, ea)
+    }
+    if rn == 31 ∧ (mode == 1 ∨ mode == 3) ∧ mdl_a64_sp_overflowed(st, wb_addr) {
+      return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.StackExhausted })
     }
     var st1 = st
     if is_ld {
@@ -3191,7 +3234,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
       st1 = mdl_a64_set_x(st1, rn, true, 64, wb_addr)
     }
     if mdl_a64_sp_overflowed(st1, st1.sp) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.Trapped })
+      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st1 with pc := next_pc, step_count := st1.step_count + 1 })
   }
@@ -3246,7 +3289,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
     }
 
     if mdl_a64_addr_fault(st, ea) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.Trapped })
+      return mdl_a64_addr_fault_trap(st, ea)
     }
 
     var st1 = st
@@ -3266,7 +3309,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
       st1 = mdl_a64_set_x(st1, rn, true, 64, wb_addr)
     }
     if mdl_a64_sp_overflowed(st1, st1.sp) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.Trapped })
+      return (MdlEvent.TrapEvent("stack_overflow"), { st1 with status := MdlStatus.StackExhausted })
     }
     return (MdlEvent.Silent, { st1 with pc := next_pc, step_count := st1.step_count + 1 })
   }
@@ -3283,7 +3326,7 @@ def mdl_aarch64_step(st : MdlA64State, tape : MdlTape) → (MdlEvent × MdlA64St
     let bw = if nbytes == 8 then 64 else 32
     let ea = mdl_a64_get_x(st, rn, true, 64)
     if mdl_a64_addr_fault(st, ea) {
-      return (MdlEvent.TrapEvent("segfault"), { st with status := MdlStatus.Trapped })
+      return mdl_a64_addr_fault_trap(st, ea)
     }
     if is_ld {
       let v = mdl_mem_read_le(st.mem, ea, nbytes)
@@ -3444,7 +3487,7 @@ def mdl_aarch64_step_foreign_call(
   }
   for w in outcome.mem_writes {
     if mdl_a64_addr_fault(st, w.addr) {
-      return (MdlEvent.TrapEvent("stack_overflow"), { st with status := MdlStatus.Trapped })
+      return mdl_a64_addr_fault_trap(st, w.addr)
     }
   }
   let nmem = mdl_apply_mem_writes(st.mem, outcome.mem_writes)
@@ -5863,10 +5906,10 @@ def mdl_wgsl_run(module_bytes : List[Nat], input_args : List[Nat], tape : MdlTap
 ; the hash-freshness check and all checked-in `MdlRecording` fixtures (§7.4(1)).
 def mdl_model_hash(target : Target) → Nat {
   match target {
-    Target.X86_64  ⇒ 2939527879086537154 ; @mdl_content_hash:x86_64
-    Target.Aarch64 ⇒ 3780384002498080952 ; @mdl_content_hash:aarch64
-    Target.SpirV   ⇒ 4757234923516508486 ; @mdl_content_hash:spirv
-    Target.Wgsl    ⇒ 2110775927928162304 ; @mdl_content_hash:wgsl
+    Target.X86_64  ⇒ 2298877122566674320 ; @mdl_content_hash:x86_64
+    Target.Aarch64 ⇒ 8441141527106829689 ; @mdl_content_hash:aarch64
+    Target.SpirV   ⇒ 6390425953575649271 ; @mdl_content_hash:spirv
+    Target.Wgsl    ⇒ 1489951915092676609 ; @mdl_content_hash:wgsl
   }
 }
 
@@ -5917,13 +5960,20 @@ def mdl_validate_recording(
 }
 
 ; §7.4(2): Compiler refinement status relation
-; Permits stack-exhaustion Trapped; rejects Stuck on emitted code;
+; Permits ONLY stack-exhaustion traps (StackExhausted) unconditionally;
+; non-stack traps (Trapped: ud2/int3/brk/div_by_zero/div_overflow/segfault/unreachable)
+; refine ONLY when the source program also trapped; rejects Stuck on emitted code;
 ; enforces exact refinement unconditionally when obligations hold,
 ; up to first false obligation site under .Proved,
 ; and vacuous (true) under .Any when a reached weak obligation is falsified.
 def mdl_status_refines_exact(src_status : MdlStatus, tgt_status : MdlStatus) → Bool {
   match tgt_status {
-    MdlStatus.Trapped  ⇒ true
+    MdlStatus.StackExhausted ⇒ true
+    MdlStatus.Trapped ⇒
+      match src_status {
+        MdlStatus.Trapped ⇒ true
+        _                 ⇒ false
+      }
     MdlStatus.Stuck(_) ⇒ false
     MdlStatus.Exited(tc) ⇒
       match src_status {
@@ -6021,8 +6071,8 @@ def mdl_trace_refines(
     return false
   }
   match tgt.status {
-    MdlStatus.Trapped ⇒ {
-      ; Stack-exhaustion Trapped: target events before the TrapEvent must be a prefix of src.events
+    MdlStatus.StackExhausted ⇒ {
+      ; Stack-exhaustion trap: target events before the TrapEvent must be a prefix of src.events
       var non_trap : List[MdlEvent] = []
       for ev in tgt.events {
         match ev {
@@ -6285,9 +6335,42 @@ by {
   exact mdl_thm_pmem_apply3_list(MdlPureMem.Empty, 4096, 10, 20, 30)
 }
 
-; Stack-exhaustion Trapped refines any source status under both FactsModes (§7.4(2))
-theorem mdl_thm_trapped_refines(src_st : MdlStatus, facts : FactsMode, falsified : Bool)
-  : mdl_behavior_refines(src_st, MdlStatus.Trapped, facts, falsified) == true
+; Stack-exhaustion traps refine any source status under both FactsModes (§7.4(2))
+theorem mdl_thm_stack_exhausted_refines(src_st : MdlStatus, facts : FactsMode, falsified : Bool)
+  : mdl_behavior_refines(src_st, MdlStatus.StackExhausted, facts, falsified) == true
+by {
+  cases facts {
+    FactsMode.Any ⇒ {
+      cases falsified {
+        true  ⇒ { simp [mdl_behavior_refines] }
+        false ⇒ { simp [mdl_behavior_refines, mdl_status_refines_exact] }
+      }
+    }
+    FactsMode.Proved ⇒ {
+      simp [mdl_behavior_refines, mdl_status_refines_exact]
+    }
+  }
+}
+
+; Non-stack Trapped (ud2, div_by_zero, null segfault, ...) never refines Exited under .Proved,
+; and under .Any only when a weak obligation is falsified (§7.4(2))
+theorem mdl_thm_trapped_not_refines_exited_proved(c : Nat, falsified : Bool)
+  : mdl_behavior_refines(MdlStatus.Exited(c), MdlStatus.Trapped, FactsMode.Proved, falsified) == false
+by {
+  simp [mdl_behavior_refines, mdl_status_refines_exact]
+}
+
+theorem mdl_thm_trapped_refines_exited_any_eq(c : Nat, falsified : Bool)
+  : mdl_behavior_refines(MdlStatus.Exited(c), MdlStatus.Trapped, FactsMode.Any, falsified) == falsified
+by {
+  cases falsified {
+    true  ⇒ { simp [mdl_behavior_refines] }
+    false ⇒ { simp [mdl_behavior_refines, mdl_status_refines_exact] }
+  }
+}
+
+theorem mdl_thm_trapped_refines_trapped(facts : FactsMode, falsified : Bool)
+  : mdl_behavior_refines(MdlStatus.Trapped, MdlStatus.Trapped, facts, falsified) == true
 by {
   cases facts {
     FactsMode.Any ⇒ {
@@ -6329,8 +6412,20 @@ by {
 }
 
 ; Restored `demand ... needs proved` contracts (matched against the kernel-verified theorems above)
-demand mdl_behavior_refines(src_st, MdlStatus.Trapped, facts, falsified)
+demand mdl_behavior_refines(src_st, MdlStatus.StackExhausted, facts, falsified)
   ∀ (src_st : MdlStatus, facts : FactsMode, falsified : Bool)
+  needs proved
+
+demand mdl_behavior_refines(MdlStatus.Exited(c), MdlStatus.Trapped, FactsMode.Proved, falsified) == false
+  ∀ (c : Nat, falsified : Bool)
+  needs proved
+
+demand mdl_behavior_refines(MdlStatus.Exited(c), MdlStatus.Trapped, FactsMode.Any, falsified) == falsified
+  ∀ (c : Nat, falsified : Bool)
+  needs proved
+
+demand mdl_behavior_refines(MdlStatus.Trapped, MdlStatus.Trapped, facts, falsified)
+  ∀ (facts : FactsMode, falsified : Bool)
   needs proved
 
 demand mdl_behavior_refines(src_st, MdlStatus.Stuck(reason), FactsMode.Proved, falsified) == false
@@ -6354,7 +6449,7 @@ demand mdl_pure_mem_read3(mdl_pure_mem_apply_writes(MdlPureMem.Empty, [MdlMemWri
 ; Note: the valid-hash positive law `∀ (tgt : Target), mdl_recording_accepts(mdl_model_hash(tgt), tgt, true) == true`
 ; is proved above by `mdl_thm_rec_accepts_valid` (an unscripted `demand` re-runs
 ; `auto` on the 63-bit hash equality).
-; Null-page accesses always fault on both CPU models (SIGSEGV -> Trapped)
+; Null-page accesses always fault on both CPU models with non-stack Trapped (SIGSEGV, never StackExhausted)
 theorem mdl_thm_x86_null_faults(st : MdlX86State)
   : mdl_x86_addr_fault(st, 0) == true
 by {
@@ -6367,6 +6462,18 @@ by {
   simp [mdl_a64_addr_fault]
 }
 
+theorem mdl_thm_x86_null_status(st : MdlX86State)
+  : mdl_x86_addr_fault_status(st, 0) == MdlStatus.Trapped
+by {
+  simp [mdl_x86_addr_fault_status]
+}
+
+theorem mdl_thm_a64_null_status(st : MdlA64State)
+  : mdl_a64_addr_fault_status(st, 0) == MdlStatus.Trapped
+by {
+  simp [mdl_a64_addr_fault_status]
+}
+
 demand mdl_recording_accepts(0, tgt, obs_matches) == false
   ∀ (tgt : Target, obs_matches : Bool)
   needs proved
@@ -6376,5 +6483,13 @@ demand mdl_x86_addr_fault(st, 0) == true
   needs proved
 
 demand mdl_a64_addr_fault(st, 0) == true
+  ∀ (st : MdlA64State)
+  needs proved
+
+demand mdl_x86_addr_fault_status(st, 0) == MdlStatus.Trapped
+  ∀ (st : MdlX86State)
+  needs proved
+
+demand mdl_a64_addr_fault_status(st, 0) == MdlStatus.Trapped
   ∀ (st : MdlA64State)
   needs proved
