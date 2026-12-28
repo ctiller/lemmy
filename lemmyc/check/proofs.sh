@@ -116,6 +116,27 @@ verify_proof_file "$LP_FILE"
 verify_proof_file "$E2E_MEM_FILE"
 verify_proof_file "$E2E_ELF_FILE"
 verify_proof_file "$E2E_TR_LINK_FILE"
+# Guard against vacuous wp_safe/wp_compose wrappers and assert key shipped-code bridge theorems.
+for e2e_f in "$E2E_MEM_FILE" "$E2E_ELF_FILE" "$E2E_TR_LINK_FILE"; do
+  if grep -v '^[[:space:]]*;' "$e2e_f" | grep -Eq '\b(wp_safe|wp_compose)\b'; then
+    fail "$e2e_f contains forbidden vacuous wp_safe/wp_compose symbol in code"
+  fi
+done
+for pair in \
+  "$E2E_MEM_FILE:e2e_shipped_verifier_implies_mem_safe_fuel" \
+  "$E2E_ELF_FILE:le_e2e_shipped_elf_o0_start_fuel" \
+  "$E2E_ELF_FILE:wit_e2e_shipped_elf64_2fn_exit42" \
+  "$E2E_TR_LINK_FILE:tl_src_prog_refines_x86_core" \
+  "$ROOT/lemmyc/proofs/x86_o0_sem.lemmy:sem_ref_step_matches_mdl_step" \
+  "$ROOT/lemmyc/proofs/x86_o0_sem.lemmy:sem_w_mdl_fn42_exits_42" \
+  "$ROOT/lemmyc/proofs/x86_o0_lemmyi_ops.lemmy:lo_bin_o0_all_eq" \
+  "$ROOT/lemmyc/proofs/x86_o0_lemmyi_ops.lemmy:lo_ashr64_eq"
+do
+  pf="${pair%%:*}"
+  thm="${pair#*:}"
+  grep -Eq "^theorem[[:space:]]+${thm}([[:space:]:(]|$)" "$pf" \
+    || fail "$pf missing required theorem $thm"
+done
 for req_thm in \
   ct_lp_fieldptr_off_universal \
   ct_lp_elemptr_stride_universal \
