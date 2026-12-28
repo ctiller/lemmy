@@ -612,6 +612,135 @@ else
   pass_msg
 fi
 
+# Positive regressions: Int.* CIC prelude theorems, sign/abs rfl, and Map[K, V] theorem calls
+expect_cic_ok "p_int_prelude_ring_order" 23 <<'EOF'
+theorem t_ofNat_add(a : Nat, b : Nat) : Int.ofNat(a) + Int.ofNat(b) == Int.ofNat(a + b) by { exact Int.ofNat_add(a, b) }
+theorem t_ofNat_mul(a : Nat, b : Nat) : Int.ofNat(a) * Int.ofNat(b) == Int.ofNat(a * b) by { exact Int.ofNat_mul(a, b) }
+theorem t_ofNat_le(a : Nat, b : Nat, h : a ≤ b) : Int.ofNat(a) ≤ Int.ofNat(b) by { exact Int.ofNat_le(a, b, h) }
+theorem t_ofNat_le_apply(a : Nat, b : Nat, h : a ≤ b) : Int.ofNat(a) ≤ Int.ofNat(b) by {
+  apply Int.ofNat_le
+  exact h
+}
+theorem t_zero_add(x : Int) : 0 + x == x by { exact Int.zero_add(x) }
+theorem t_add_comm(x : Int, y : Int) : x + y == y + x by { exact Int.add_comm(x, y) }
+theorem t_add_assoc(x : Int, y : Int, z : Int) : (x + y) + z == x + (y + z) by { exact Int.add_assoc(x, y, z) }
+theorem t_add_neg_self(x : Int) : x + Int.neg(x) == 0 by { exact Int.add_neg_self(x) }
+theorem t_neg_add(x : Int, y : Int) : Int.neg(x + y) == Int.neg(x) + Int.neg(y) by { exact Int.neg_add(x, y) }
+theorem t_neg_neg(x : Int) : Int.neg(Int.neg(x)) == x by { exact Int.neg_neg(x) }
+theorem t_mul_add(x : Int, y : Int, z : Int) : x * (y + z) == x * y + x * z by { exact Int.mul_add(x, y, z) }
+theorem t_add_mul(x : Int, y : Int, z : Int) : (x + y) * z == x * z + y * z by { exact Int.add_mul(x, y, z) }
+theorem t_mul_neg(x : Int, y : Int) : x * Int.neg(y) == Int.neg(x * y) by { exact Int.mul_neg(x, y) }
+theorem t_neg_mul(x : Int, y : Int) : Int.neg(x) * y == Int.neg(x * y) by { exact Int.neg_mul(x, y) }
+theorem t_zero_sub(x : Int) : 0 - x == Int.neg(x) by { exact Int.zero_sub(x) }
+theorem t_zero_sub_call(x : Int) : Int.sub(0, x) == Int.neg(x) by { exact Int.zero_sub(x) }
+theorem t_sub_def(x : Int, y : Int) : x - y == x + Int.neg(y) by { exact Int.sub_def(x, y) }
+theorem t_add_sub_cancel(x : Int, y : Int) : (x + y) - y == x by { exact Int.add_sub_cancel(x, y) }
+theorem t_sub_add_cancel(x : Int, y : Int) : (x - y) + y == x by { exact Int.sub_add_cancel(x, y) }
+theorem t_natAbs_neg(x : Int) : Int.natAbs(Int.neg(x)) == Int.natAbs(x) by { exact Int.natAbs_neg(x) }
+theorem t_lit_ofNat_rfl : 8 == Int.ofNat(8) by { rfl }
+theorem t_rw_mixed_nat_int(a : Nat, b : Nat) : Int.ofNat(a + b) == Int.ofNat(b) + Int.ofNat(a) by {
+  rw [Int.add_comm]
+  rw [Int.ofNat_add]
+  rfl
+}
+theorem t_rw_neg_mul_neg(x : Int, y : Int) : Int.neg(x) * Int.neg(y) == x * y by {
+  rw [Int.neg_mul]
+  rw [Int.mul_neg]
+  rw [Int.neg_neg]
+  rfl
+}
+EOF
+
+expect_cic_ok "p_int_sign_abs_rfl" 7 <<'EOF'
+theorem t_ofNat_ge_zero_bool(k : Nat) : (Int.ofNat(k) ≥ 0) == true by { rfl }
+theorem t_ofNat_ge_zero_prop(k : Nat) : Int.ofNat(k) ≥ 0 by { auto }
+theorem t_neg_succ_ge_zero_bool(n : Nat) : (Int.neg(Int.ofNat(Nat.succ(n))) ≥ 0) == false by { rfl }
+theorem t_neg_add1_ge_zero_bool(n : Nat) : (Int.neg(Int.ofNat(n + 1)) ≥ 0) == false by { rfl }
+theorem t_neg_succ_not_ge_zero_prop(n : Nat) : ¬(Int.neg(Int.ofNat(Nat.succ(n))) ≥ 0) by { auto }
+theorem t_neg_succ_lt_zero_prop(n : Nat) : Int.neg(Int.ofNat(Nat.succ(n))) < 0 by { auto }
+theorem t_natAbs_neg_succ(n : Nat) : Int.natAbs(Int.neg(Int.ofNat(Nat.succ(n)))) == Nat.succ(n) by { rfl }
+EOF
+
+expect_cic_ok "p_map_thm_value_dom" 5 <<'EOF'
+theorem map_helper(mm : Map[Nat, Nat], k : Nat, v : Nat) : Map.lookup(Map.insert(mm, k, v), k) == some(v) by { auto }
+theorem map_caller_direct(mm : Map[Nat, Nat], k : Nat, v : Nat) : Map.lookup(Map.insert(mm, k, v), k) == some(v) by {
+  exact map_helper(mm, k, v)
+}
+theorem map_caller_nested(mm : Map[Nat, Nat], k1 : Nat, v1 : Nat, k2 : Nat, v2 : Nat) : Map.lookup(Map.insert(Map.insert(mm, k1, v1), k2, v2), k2) == some(v2) by {
+  exact map_helper(Map.insert(mm, k1, v1), k2, v2)
+}
+theorem map_caller_rw(mm : Map[Nat, Nat], k : Nat, xs : List[Nat]) : Map.lookup(Map.insert(mm, k, xs[0]), k) == some(xs[0]) by {
+  rw [map_helper(mm, k, xs[0])]
+  rfl
+}
+theorem map_caller_empty(k : Nat, v : Nat) : Map.lookup(Map.insert(Map.empty[Nat, Nat], k, v), k) == some(v) by {
+  exact map_helper(Map.empty[Nat, Nat], k, v)
+}
+EOF
+
+# Live smoke: shipped lemmyc/ir.lemmy:ir_wrap_bits push/imul/neg-succ patterns (zero sorry!)
+_f_ir_int="$TMPDIR/p_live_ir_wrap_int.lemmy"
+cat > "$_f_ir_int" <<EOF
+include "$ROOT/lemmyc/ir.lemmy"
+
+theorem t_push_sub8_nonwrap(k : Nat, hk : k < 4611686018427387904) : ir_wrap_bits(64, Int.ofNat(k + 8) - 8) == k by {
+  have h8 : Int.ofNat(k + 8) - 8 == Int.ofNat(k + 8) - Int.ofNat(8) by { rfl }
+  have hadd : Int.ofNat(k + 8) == Int.ofNat(k) + Int.ofNat(8) by { exact Eq.symm(Int.ofNat_add(k, 8)) }
+  have hsub : Int.ofNat(k + 8) - 8 == Int.ofNat(k) by {
+    rw [h8]
+    rw [hadd]
+    rw [Int.add_sub_cancel]
+    rfl
+  }
+  rw [hsub]
+  simp [ir_wrap_bits, ir_u64_wrap_spec]
+  cases k < 4611686018427387904 {
+    true ⇒ simp
+    false ⇒ omega
+  }
+}
+
+theorem t_u64_wrap_neg_succ(n : Nat, hn : Nat.succ(n) ≤ 18446744073709551616) : ir_wrap_bits(64, Int.neg(Int.ofNat(Nat.succ(n)))) == 18446744073709551616 - Nat.succ(n) by {
+  have hzero : 0 - Int.neg(Int.ofNat(Nat.succ(n))) == Int.ofNat(Nat.succ(n)) by {
+    rw [Int.zero_sub]
+    rw [Int.neg_neg]
+    rfl
+  }
+  simp [ir_wrap_bits, ir_u64_wrap_spec]
+  rw [hzero]
+  simp
+  cases Nat.succ(n) ≤ 18446744073709551616 {
+    true ⇒ simp
+    false ⇒ omega
+  }
+}
+
+theorem t_imul_neg_neg(a : Nat, b : Nat, hab : a * b < 4611686018427387904) : ir_wrap_bits(64, Int.neg(Int.ofNat(a)) * Int.neg(Int.ofNat(b))) == a * b by {
+  have hprod : Int.neg(Int.ofNat(a)) * Int.neg(Int.ofNat(b)) == Int.ofNat(a * b) by {
+    rw [Int.neg_mul]
+    rw [Int.mul_neg]
+    rw [Int.neg_neg]
+    rw [Int.ofNat_mul]
+    rfl
+  }
+  rw [hprod]
+  simp [ir_wrap_bits, ir_u64_wrap_spec]
+  cases a * b < 4611686018427387904 {
+    true ⇒ simp
+    false ⇒ omega
+  }
+}
+EOF
+set +e
+_out_ir_int="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$_f_ir_int" 2>&1)"
+_rc_ir_int=$?
+set -e
+if [ "$_rc_ir_int" -ne 0 ] || ! printf '%s\n' "$_out_ir_int" | grep -q "fuzzed=0 checked=0 sorry=0"; then
+  fail_msg "p_live_ir_wrap_int failed (rc=$_rc_ir_int): $_out_ir_int"
+else
+  pass_msg
+fi
+
 echo "[2/5] Negative & soundness controls (both emit=F and emit=T)..."
 
 expect_reject "n01_false_enc_dec_F" "--check-demands" "" <<'EOF'
@@ -2025,6 +2154,30 @@ theorem bad() : Map.insert(Map.insert(Map.empty[Nat, Nat], 1, 10), 2, 20) ≠ Ma
 EOF
   expect_reject "n81_map_ne_without_hyp_${_vf}" "$_mode" "" <<'EOF'
 theorem bad(m : Map[Nat, Nat], k1 : Nat, k2 : Nat, v : Nat) : Map.lookup(Map.insert(m, k1, v), k2) == Map.lookup(m, k2) by { auto }
+EOF
+  expect_reject "n82_int_sub_def_on_nat_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(a : Nat, b : Nat) : a - b == a + Int.neg(b) by {
+  rw [Int.sub_def]
+  rfl
+}
+EOF
+  expect_reject "n83_int_zero_sub_on_nat_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(n : Nat) : 0 - n == Int.neg(n) by {
+  rw [Int.zero_sub]
+  rfl
+}
+EOF
+  expect_reject "n84_int_neg_ofNat_zero_ge_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(n : Nat) : (Int.neg(Int.ofNat(n)) ≥ 0) == false by { rfl }
+EOF
+  expect_reject "n85_int_neg_ofNat_zero_lt_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(n : Nat) : Int.neg(Int.ofNat(n)) < 0 by { auto }
+EOF
+  expect_reject "n86_int_ofNat_le_rev_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(a : Nat, b : Nat, h : b ≤ a) : Int.ofNat(a) ≤ Int.ofNat(b) by { exact Int.ofNat_le(a, b, h) }
+EOF
+  expect_reject "n87_int_add_comm_on_nat_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(a : Nat, b : Nat) : a + b == b + a by { exact Int.add_comm(a, b) }
 EOF
 done
 
