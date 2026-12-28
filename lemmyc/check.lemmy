@@ -3712,19 +3712,55 @@ def chk_res_is_mmio_reg(r : AstTerm) → Bool {
   false
 }
 
-def chk_res_is_frame_slot(r : AstTerm) → Bool {
-  for c in chk_res_split_sep(r) {
-    let w = chk_res_unwrap_wrappers(c)
-    match chk_term_head_name(w.inner) {
-      some(hd) ⇒ {
-        if hd == "FrameSlot" ∨ hd == "SlotAnchor" {
-          return true
-        }
+def chk_res_has_frame_resource_rec(r : AstTerm, fuel : Nat) → Bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let f1 = fuel - 1
+  match r {
+    AstTerm.Binary("∗", l, rhs, _) ⇒ chk_res_has_frame_resource_rec(l, f1) ∨ chk_res_has_frame_resource_rec(rhs, f1)
+    AstTerm.Quant(_, _, body, _)   ⇒ chk_res_has_frame_resource_rec(body, f1)
+    AstTerm.Unary("▷", inner, _)   ⇒ chk_res_has_frame_resource_rec(inner, f1)
+    AstTerm.AtView(_, inner, _)    ⇒ chk_res_has_frame_resource_rec(inner, f1)
+    AstTerm.HashPin(inner, _, _)   ⇒ chk_res_has_frame_resource_rec(inner, f1)
+    _ ⇒ {
+      let (hd_o, args) = chk_term_head_and_args(r)
+      match hd_o {
+        some("FrameSlot")  ⇒ true
+        some("SlotAnchor") ⇒ true
+        some("Within")     ⇒ if args.length == 4 then chk_res_has_frame_resource_rec(args[3], f1) else false
+        some("PlainOnly")  ⇒ if args.length == 1 then chk_res_has_frame_resource_rec(args[0], f1) else false
+        some("Unread")     ⇒ if args.length == 1 then chk_res_has_frame_resource_rec(args[0], f1) else false
+        _                  ⇒ false
       }
-      none ⇒ ()
     }
   }
-  false
+}
+
+def chk_res_has_frame_resource(r : AstTerm) → Bool {
+  chk_res_has_frame_resource_rec(r, 32)
+}
+
+; True ONLY when every conjunct is a complete re-folded FrameSlot (or Emp/PureRes),
+; with at least one FrameSlot. NEVER returns true for bare SlotAnchor!
+def chk_res_is_frame_slot(r : AstTerm) → Bool {
+  var has_fs = false
+  for c in chk_res_split_sep(r) {
+    match c {
+      AstTerm.Emp(_)       ⇒ ()
+      AstTerm.PureRes(_, _) ⇒ ()
+      _ ⇒ {
+        let w = chk_res_unwrap_wrappers(c)
+        match chk_term_head_name(w.inner) {
+          some("FrameSlot") ⇒ { has_fs = true }
+          _                 ⇒ return false
+        }
+      }
+    }
+  }
+  has_fs
 }
 
 def chk_res_is_affine_rec(ctx : ChkCtx, r : AstTerm, fuel : Nat) → Bool
@@ -5384,10 +5420,26 @@ def chk_lin_put(mut pst : ChkPathState, name : String, entry : ChkLinEntry) → 
   ()
 }
 
+def chk_res_is_complete_frame_slot(ctx : ChkCtx, r : AstTerm) → Bool {
+  var has_fs = false
+  for c in chk_res_split_sep(r) {
+    let w = chk_res_unwrap_wrappers(c)
+    match chk_term_head_name(w.inner) {
+      some("FrameSlot") ⇒ { has_fs = true }
+      _ ⇒ {
+        if ¬chk_res_is_affine(ctx, c) {
+          return false
+        }
+      }
+    }
+  }
+  has_fs
+}
+
 def chk_lin_put_checked(mut ctx : ChkCtx, mut pst : ChkPathState, name : String, entry : ChkLinEntry) → Unit {
   match Map.lookup(pst.lin_env, name) {
     some(old_e) ⇒ {
-      if ¬old_e.is_borrowed ∧ ¬old_e.is_frame_slot ∧ ¬chk_res_is_affine(ctx, old_e.res_ty) {
+      if ¬old_e.is_borrowed ∧ ¬chk_res_is_complete_frame_slot(ctx, old_e.res_ty) ∧ ¬chk_res_is_affine(ctx, old_e.res_ty) {
         chk_err(mut ctx, entry.span, "E_LIN_LEAK",
           "rebinding live non-Affine linear resource " ++ name ++ " overwrites and leaks it")
       }
@@ -5418,7 +5470,7 @@ def chk_lin_has_non_affine_live(ctx : ChkCtx, pst : ChkPathState) → Bool {
   for k in pst.lin_keys {
     match Map.lookup(pst.lin_env, k) {
       some(e) ⇒ {
-        if ¬e.is_borrowed ∧ ¬e.is_frame_slot ∧ ¬chk_res_is_affine(ctx, e.res_ty) {
+        if ¬e.is_borrowed ∧ ¬chk_res_is_complete_frame_slot(ctx, e.res_ty) ∧ ¬chk_res_is_affine(ctx, e.res_ty) {
           return true
         }
       }
@@ -5719,16 +5771,201 @@ def chk_mk_span_bytes(elem_size : Nat, elem_stride : Nat, count_t : AstTerm, hyp
   }
 }
 
+def chk_wrap_int_lit_for_ty(ptr_w : Nat, t : AstTerm, ty : AstTerm, sp : Span) → AstTerm {
+  let tnm = chk_term_str(ty)
+  if ¬chk_is_int_scalar_name(tnm) {
+    return t
+  }
+  match (chk_scalar_bits(ptr_w, tnm), chk_const_int(t)) {
+    (some(bw), some(z)) ⇒ {
+      if bw > 0 ∧ bw ≤ 128 {
+        let m = ast_pow2(bw)
+        let uv =
+          if z ≥ 0 then Int.natAbs(z) mod m
+          else {
+            let ab = Int.natAbs(z) mod m
+            if ab == 0 then 0 else m - ab
+          }
+        AstTerm.IntLit(ast_nat_to_string(uv), sp)
+      } else {
+        t
+      }
+    }
+    _ ⇒ t
+  }
+}
+
+def chk_build_bv_lit_map(
+  ptr_w  : Nat,
+  pnames : List[String],
+  ptys   : List[AstTerm],
+  args   : List[AstTerm]
+) → Map[String, (AstTerm × Nat)] {
+  var out : Map[String, (AstTerm × Nat)] = Map.empty[String, (AstTerm × Nat)]
+  let n0 = if pnames.length < args.length then pnames.length else args.length
+  let n = if n0 < ptys.length then n0 else ptys.length
+  for i in 0 .. n {
+    let pn = pnames[i]
+    if pn ≠ "" ∧ pn ≠ "_" {
+      let tnm = chk_term_str(ptys[i])
+      if chk_is_int_scalar_name(tnm) {
+        match (chk_scalar_bits(ptr_w, tnm), chk_const_int(args[i])) {
+          (some(bw), some(_)) ⇒ {
+            if bw > 0 ∧ bw ≤ 128 {
+              out = Map.insert(out, pn, (args[i], bw))
+            }
+          }
+          _ ⇒ ()
+        }
+      }
+    }
+  }
+  out
+}
+
+def chk_fold_bv_param_lits_rec(
+  t       : AstTerm,
+  bv_lits : Map[String, (AstTerm × Nat)],
+  fuel    : Nat
+) → AstTerm
+  decreases fuel
+{
+  if fuel == 0 {
+    return t
+  }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.Call(AstTerm.Ident(fnm, _), args, sp) ⇒ {
+      if (fnm == "u" ∨ fnm == "s") ∧ args.length == 1 {
+        let nm_opt = match args[0].expr {
+          AstTerm.Ssa(nm, _)   ⇒ some(nm)
+          AstTerm.Ident(nm, _) ⇒ some(nm)
+          _                    ⇒ none
+        }
+        match nm_opt {
+          some(nm) ⇒ match Map.lookup(bv_lits, nm) {
+            some((raw_lit, bw)) ⇒ {
+              if fnm == "s" {
+                return chk_mk_s_term(raw_lit, bw, sp)
+              } else {
+                match chk_const_int(raw_lit) {
+                  some(z) ⇒ {
+                    let m = ast_pow2(bw)
+                    let uv =
+                      if z ≥ 0 then Int.natAbs(z) mod m
+                      else {
+                        let ab = Int.natAbs(z) mod m
+                        if ab == 0 then 0 else m - ab
+                      }
+                    return AstTerm.IntLit(ast_nat_to_string(uv), sp)
+                  }
+                  none ⇒ ()
+                }
+              }
+            }
+            none ⇒ ()
+          }
+          none ⇒ ()
+        }
+      }
+      var nargs : List[AstArg] = []
+      for a in args {
+        nargs = nargs ++ [AstArg { is_mut := a.is_mut, expr := chk_fold_bv_param_lits_rec(a.expr, bv_lits, f1), span := a.span }]
+      }
+      AstTerm.Call(AstTerm.Ident(fnm, sp), nargs, sp)
+    }
+    AstTerm.Call(c, args, sp) ⇒ {
+      var nargs : List[AstArg] = []
+      for a in args {
+        nargs = nargs ++ [AstArg { is_mut := a.is_mut, expr := chk_fold_bv_param_lits_rec(a.expr, bv_lits, f1), span := a.span }]
+      }
+      AstTerm.Call(chk_fold_bv_param_lits_rec(c, bv_lits, f1), nargs, sp)
+    }
+    AstTerm.Unary(op, inner, sp) ⇒
+      AstTerm.Unary(op, chk_fold_bv_param_lits_rec(inner, bv_lits, f1), sp)
+    AstTerm.Binary(op, l, r, sp) ⇒
+      AstTerm.Binary(op, chk_fold_bv_param_lits_rec(l, bv_lits, f1), chk_fold_bv_param_lits_rec(r, bv_lits, f1), sp)
+    AstTerm.Ternary(c, a, b, sp) ⇒
+      AstTerm.Ternary(chk_fold_bv_param_lits_rec(c, bv_lits, f1), chk_fold_bv_param_lits_rec(a, bv_lits, f1), chk_fold_bv_param_lits_rec(b, bv_lits, f1), sp)
+    AstTerm.IfExpr(c, a, b, sp) ⇒
+      AstTerm.IfExpr(chk_fold_bv_param_lits_rec(c, bv_lits, f1), chk_fold_bv_param_lits_rec(a, bv_lits, f1), chk_fold_bv_param_lits_rec(b, bv_lits, f1), sp)
+    AstTerm.FieldProj(b, fld, sp) ⇒
+      AstTerm.FieldProj(chk_fold_bv_param_lits_rec(b, bv_lits, f1), fld, sp)
+    AstTerm.Index(b, args, sp) ⇒ {
+      var nargs : List[AstTerm] = []
+      for a in args { nargs = nargs ++ [chk_fold_bv_param_lits_rec(a, bv_lits, f1)] }
+      AstTerm.Index(chk_fold_bv_param_lits_rec(b, bv_lits, f1), nargs, sp)
+    }
+    AstTerm.Jux(f, a, sp) ⇒
+      AstTerm.Jux(chk_fold_bv_param_lits_rec(f, bv_lits, f1), chk_fold_bv_param_lits_rec(a, bv_lits, f1), sp)
+    AstTerm.Tuple(es, sp) ⇒ {
+      var nes : List[AstTerm] = []
+      for e in es { nes = nes ++ [chk_fold_bv_param_lits_rec(e, bv_lits, f1)] }
+      AstTerm.Tuple(nes, sp)
+    }
+    AstTerm.ListLit(es, sp) ⇒ {
+      var nes : List[AstTerm] = []
+      for e in es { nes = nes ++ [chk_fold_bv_param_lits_rec(e, bv_lits, f1)] }
+      AstTerm.ListLit(nes, sp)
+    }
+    AstTerm.VecLit(es, sp) ⇒ {
+      var nes : List[AstTerm] = []
+      for e in es { nes = nes ++ [chk_fold_bv_param_lits_rec(e, bv_lits, f1)] }
+      AstTerm.VecLit(nes, sp)
+    }
+    AstTerm.PureRes(p, sp) ⇒
+      AstTerm.PureRes(chk_fold_bv_param_lits_rec(p, bv_lits, f1), sp)
+    AstTerm.HashPin(inner, h, sp) ⇒
+      AstTerm.HashPin(chk_fold_bv_param_lits_rec(inner, bv_lits, f1), h, sp)
+    AstTerm.AtView(v, r, sp) ⇒
+      AstTerm.AtView(chk_fold_bv_param_lits_rec(v, bv_lits, f1), chk_fold_bv_param_lits_rec(r, bv_lits, f1), sp)
+    AstTerm.PointsTo(k, p, frs, ty, v, is_sl, sp) ⇒ {
+      var nfrs : List[AstTerm] = []
+      for x in frs { nfrs = nfrs ++ [chk_fold_bv_param_lits_rec(x, bv_lits, f1)] }
+      AstTerm.PointsTo(k, chk_fold_bv_param_lits_rec(p, bv_lits, f1), nfrs, ty, chk_fold_bv_param_lits_rec(v, bv_lits, f1), is_sl, sp)
+    }
+    AstTerm.Refinement(bn, ty, pr, sp) ⇒ {
+      let bv2 = Map.remove(bv_lits, bn)
+      AstTerm.Refinement(bn, chk_fold_bv_param_lits_rec(ty, bv_lits, f1), chk_fold_bv_param_lits_rec(pr, bv2, f1), sp)
+    }
+    AstTerm.Quant(is_fa, bs, body, sp) ⇒ {
+      var bv2 = bv_lits
+      for b in bs {
+        match b {
+          AstQuantBinder.Typed(bn, _, _) ⇒ { bv2 = Map.remove(bv2, bn) }
+          AstQuantBinder.Group(ps, _) ⇒ {
+            for p in ps { bv2 = Map.remove(bv2, p.name) }
+          }
+          AstQuantBinder.Mem(bn, _, _) ⇒ { bv2 = Map.remove(bv2, bn) }
+        }
+      }
+      AstTerm.Quant(is_fa, bs, chk_fold_bv_param_lits_rec(body, bv2, f1), sp)
+    }
+    _ ⇒ t
+  }
+}
+
+def chk_subst_term_bv(
+  t       : AstTerm,
+  bv_lits : Map[String, (AstTerm × Nat)],
+  subs    : Map[String, AstTerm],
+  rhs_fv  : Set[String],
+  fuel    : Nat
+) → AstTerm {
+  chk_subst_term_ca(chk_fold_bv_param_lits_rec(t, bv_lits, fuel), subs, rhs_fv, fuel)
+}
+
 def chk_res_compute_post_store_type(
   mut ctx   : ChkCtx,
   res_ty    : AstTerm,
   ptr_op    : AstTerm,
   store_ty  : AstTerm,
-  val_op    : AstTerm,
+  raw_val   : AstTerm,
   align_opt : Nat,
   all_hs    : List[AstTerm],
   sp        : Span
 ) → (AstTerm × List[AstTerm]) {
+  let val_op = chk_wrap_int_lit_for_ty(ctx.ptr_width, raw_val, store_ty, sp)
   let conjs = chk_res_split_sep(res_ty)
   let pnm = chk_term_str(ptr_op)
   var out_conjs : List[AstTerm] = []
@@ -6079,6 +6316,7 @@ def chk_extract_res_pure_facts(mut ctx : ChkCtx, r : AstTerm, hyps : List[AstTer
 def chk_extract_range_fact_from_prop_oid(
   mut ctx   : ChkCtx,
   fn_name   : String,
+  local_tys : Map[String, AstTerm],
   prop      : AstTerm,
   obl_id    : Nat,
   sp        : Span
@@ -6207,8 +6445,26 @@ def chk_extract_range_fact_from_prop_oid(
     match Map.lookup(u_hi, nm) {
       some(hi) ⇒ {
         let lo = match Map.lookup(u_lo, nm) { some(v) ⇒ v, none ⇒ 0 }
-        if lo ≤ hi {
-          chk_add_fact(mut ctx, fn_name, PreFactKind.Range(nm, false, lo, hi), obl_id, sp)
+        match Map.lookup(local_tys, nm) {
+          some(lty) ⇒ {
+            let tnm = chk_term_str(lty)
+            if chk_is_int_scalar_name(tnm) {
+              match chk_scalar_bits(ctx.ptr_width, tnm) {
+                some(bw) ⇒ {
+                  if bw > 0 ∧ bw ≤ 128 {
+                    let dom_hi = Int.ofNat(ast_pow2(bw) - 1)
+                    let lo_c = if lo < 0 then 0 else lo
+                    let hi_c = if hi > dom_hi then dom_hi else hi
+                    if lo_c ≤ hi_c {
+                      chk_add_fact(mut ctx, fn_name, PreFactKind.Range(nm, false, lo_c, hi_c), obl_id, sp)
+                    }
+                  }
+                }
+                none ⇒ ()
+              }
+            }
+          }
+          none ⇒ ()
         }
       }
       none ⇒ ()
@@ -6217,8 +6473,28 @@ def chk_extract_range_fact_from_prop_oid(
   for nm in s_keys {
     match (Map.lookup(s_lo, nm), Map.lookup(s_hi, nm)) {
       (some(lo), some(hi)) ⇒ {
-        if lo ≤ hi {
-          chk_add_fact(mut ctx, fn_name, PreFactKind.Range(nm, true, lo, hi), obl_id, sp)
+        match Map.lookup(local_tys, nm) {
+          some(lty) ⇒ {
+            let tnm = chk_term_str(lty)
+            if chk_is_int_scalar_name(tnm) {
+              match chk_scalar_bits(ctx.ptr_width, tnm) {
+                some(bw) ⇒ {
+                  if bw > 0 ∧ bw ≤ 128 {
+                    let half = ast_pow2(bw - 1)
+                    let dom_lo = 0 - Int.ofNat(half)
+                    let dom_hi = Int.ofNat(half - 1)
+                    let lo_c = if lo < dom_lo then dom_lo else lo
+                    let hi_c = if hi > dom_hi then dom_hi else hi
+                    if lo_c ≤ hi_c {
+                      chk_add_fact(mut ctx, fn_name, PreFactKind.Range(nm, true, lo_c, hi_c), obl_id, sp)
+                    }
+                  }
+                }
+                none ⇒ ()
+              }
+            }
+          }
+          none ⇒ ()
         }
       }
       _ ⇒ ()
@@ -6329,7 +6605,7 @@ def chk_check_no_frame_slot_escape(
   for la in lin_args {
     match Map.lookup(pst.lin_env, la) {
       some(le) ⇒ {
-        if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+        if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
           chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
             site_desc ++ " cannot return or escape stack-local FrameSlot/SlotAnchor resource " ++ la)
         }
@@ -7277,12 +7553,16 @@ def chk_check_ghost_lin_transfer(
       all_ok = false
     }
   }
+  let bv_lits = chk_build_bv_lit_map(ctx.ptr_width, val_param_names, val_param_tys, val_args)
   let vn = if val_param_names.length < val_args.length then val_param_names.length else val_args.length
   for vi in 0 .. vn {
     let pn = val_param_names[vi]
     if pn ≠ "" ∧ pn ≠ "_" {
-      subs = Map.insert(subs, pn, val_args[vi])
-      chk_collect_free_names_rec(val_args[vi], Set.empty[String], mut rhs_fv, 64)
+      let arg_w =
+        if vi < val_param_tys.length then chk_wrap_int_lit_for_ty(ctx.ptr_width, val_args[vi], val_param_tys[vi], sp)
+        else val_args[vi]
+      subs = Map.insert(subs, pn, arg_w)
+      chk_collect_free_names_rec(arg_w, Set.empty[String], mut rhs_fv, 64)
       if vi < val_param_tys.length {
         tgt_local_tys = Map.insert(tgt_local_tys, pn, val_param_tys[vi])
       }
@@ -7297,7 +7577,7 @@ def chk_check_ghost_lin_transfer(
   }
   for gi in 0 .. target_gl.ghost_params.length {
     let gp = target_gl.ghost_params[gi]
-    let sub_gp_ty = chk_subst_term_ca(gp.ty, subs, rhs_fv, 128)
+    let sub_gp_ty = chk_subst_term_bv(gp.ty, bv_lits, subs, rhs_fv, 128)
     let is_prop = chk_is_prop_term_ctx(ctx, tgt_local_tys, gp.ty) ∨ chk_is_prop_term_ctx(ctx, fst.local_tys, sub_gp_ty)
     if gi < ghost_args.length {
       let ga = ghost_args[gi]
@@ -7398,7 +7678,7 @@ def chk_check_ghost_lin_transfer(
         }
         some(le) ⇒ {
           if li < target_gl.lin_params.length {
-            let exp_sub = chk_subst_term_ca(target_gl.lin_params[li].ty, subs, rhs_fv, 128)
+            let exp_sub = chk_subst_term_bv(target_gl.lin_params[li].ty, bv_lits, subs, rhs_fv, 128)
             if check_sealed {
               match (chk_extract_res_spec_app(ctx, le.res_ty), chk_extract_res_spec_app(ctx, exp_sub)) {
                 (some((ri1, a1)), some((ri2, a2))) ⇒ {
@@ -7670,6 +7950,7 @@ def chk_check_ssa_instr(
             var out_acq_ty : Option[AstTerm] = none
             var primary_borrowed = false
             var primary_is_frame_slot = false
+            var primary_res_ty : AstTerm = AstTerm.Emp(sp)
 
             match primary_opt {
               none ⇒ {
@@ -7678,7 +7959,8 @@ def chk_check_ssa_instr(
               }
               some((_, ple)) ⇒ {
                 primary_borrowed = ple.is_borrowed
-                primary_is_frame_slot = ple.is_frame_slot ∨ chk_res_is_frame_slot(ple.res_ty)
+                primary_res_ty = ple.res_ty
+                primary_is_frame_slot = ple.is_frame_slot ∨ chk_res_has_frame_resource(ple.res_ty)
                 let w = chk_res_unwrap_wrappers(ple.res_ty)
                 let (hd_o, hargs) = chk_term_head_and_args(w.inner)
                 let gid = fst.next_ghost_id
@@ -7853,7 +8135,18 @@ def chk_check_ssa_instr(
                       match known_init_val {
                         some(iv) ⇒ {
                           if (mn == "atomic.load" ∨ mn == "atomic.rmw") ∧ dsts.length > 0 {
-                            pst.hyps = pst.hyps ++ [AstTerm.Binary("==", AstTerm.Ssa(dsts[0], sp), iv, sp)]
+                            let d_ssa = AstTerm.Ssa(dsts[0], sp)
+                            let iv_w = chk_wrap_int_lit_for_ty(ctx.ptr_width, iv, ty_at, sp)
+                            pst.hyps = pst.hyps ++ [AstTerm.Binary("==", d_ssa, iv_w, sp)]
+                            if chk_is_int_scalar_name(ty_at_str) {
+                              match (chk_scalar_bits(ctx.ptr_width, ty_at_str), chk_const_int(iv)) {
+                                (some(abw), some(_)) ⇒ {
+                                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", chk_mk_u_term(d_ssa, sp), chk_mk_u_term_bw(iv, abw, sp), sp)]
+                                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", chk_mk_s_term(d_ssa, abw, sp), chk_mk_s_term(iv, abw, sp), sp)]
+                                }
+                                _ ⇒ ()
+                              }
+                            }
                           }
                         }
                         none ⇒ ()
@@ -7893,7 +8186,7 @@ def chk_check_ssa_instr(
                 none ⇒ ()
               }
             }
-            if tail.as_names.length == 0 ∧ consumed_non_affine_at ∧ ¬primary_is_frame_slot {
+            if tail.as_names.length == 0 ∧ consumed_non_affine_at ∧ ¬chk_res_is_complete_frame_slot(ctx, primary_res_ty) {
               chk_err(mut ctx, sp, "E_LIN_LEAK",
                 mn ++ " consumed non-Affine atomic resource without binding post-state via 'as %out'")
             }
@@ -8039,7 +8332,19 @@ def chk_check_ssa_instr(
               AstTerm.Hole(_) ⇒ ()
               _ ⇒ {
                 if dsts.length > 0 {
-                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", AstTerm.Ssa(dsts[0], sp), v_out, sp)]
+                  let d_ssa = AstTerm.Ssa(dsts[0], sp)
+                  let v_norm = chk_wrap_int_lit_for_ty(ctx.ptr_width, v_out, lty, sp)
+                  pst.hyps = pst.hyps ++ [AstTerm.Binary("==", d_ssa, v_norm, sp)]
+                  let lty_nm = chk_term_str(lty)
+                  if chk_is_int_scalar_name(lty_nm) {
+                    match (chk_scalar_bits(ctx.ptr_width, lty_nm), chk_const_int(v_out)) {
+                      (some(lbw), some(_)) ⇒ {
+                        pst.hyps = pst.hyps ++ [AstTerm.Binary("==", chk_mk_u_term(d_ssa, sp), chk_mk_u_term_bw(v_out, lbw, sp), sp)]
+                        pst.hyps = pst.hyps ++ [AstTerm.Binary("==", chk_mk_s_term(d_ssa, lbw, sp), chk_mk_s_term(v_out, lbw, sp), sp)]
+                      }
+                      _ ⇒ ()
+                    }
+                  }
                 }
               }
             }
@@ -8048,12 +8353,13 @@ def chk_check_ssa_instr(
       }
       if mn == "store" {
         let sty = if tys.length > 0 then tys[0] else AstTerm.Ident("i8", sp)
-        let val_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
+        let raw_val_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
+        let val_op = chk_wrap_int_lit_for_ty(ctx.ptr_width, raw_val_op, sty, sp)
         let ptr_op = if ops.length > 1 then ops[1] else AstTerm.Ssa("%p", sp)
         let pnm = chk_term_str(ptr_op)
         if ¬fst.is_core {
           var slot_flag = false
-          var writable_ok = chk_check_ssa_op_matches_ty(mut ctx, fst, val_op, sty, "store value", sp)
+          var writable_ok = chk_check_ssa_op_matches_ty(mut ctx, fst, raw_val_op, sty, "store value", sp)
           if ops.length < 2 {
             chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH", "store requires value and pointer operands")
             writable_ok = false
@@ -8093,7 +8399,7 @@ def chk_check_ssa_instr(
                   if ¬chk_check_writable_res(mut ctx, le.res_ty, pnm, sty, align_val, sp) {
                     writable_ok = false
                   }
-                  if le.is_frame_slot { slot_flag = true }
+                  if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) { slot_flag = true }
                   using_tys = using_tys ++ [le.res_ty]
                   ; ALWAYS consume non-borrowed `using` resource on store so stale value cannot survive without `as`!
                   if ¬le.is_borrowed {
@@ -8110,9 +8416,10 @@ def chk_check_ssa_instr(
           for ai in 0 .. tail.as_names.length {
             let an = tail.as_names[ai]
             let nr = if ai == 0 then r_post else AstTerm.Emp(sp)
-            chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := slot_flag, span := sp })
+            let nr_fs = if ai == 0 then (slot_flag ∨ chk_res_has_frame_resource(nr)) else false
+            chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := nr_fs, span := sp })
           }
-          if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬slot_flag ∧ ¬chk_res_is_affine(ctx, r_post) {
+          if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬chk_res_is_complete_frame_slot(ctx, r_post) ∧ ¬chk_res_is_affine(ctx, r_post) {
             chk_err(mut ctx, sp, "E_LIN_LEAK",
               "store consumed non-Affine resource without binding post-state via 'as %out'")
           }
@@ -8167,12 +8474,13 @@ def chk_check_ssa_instr(
       }
       if (mn == "store.mask" ∨ mn == "scatter") ∧ ¬fst.is_core {
         let sty = if tys.length > 0 then tys[0] else AstTerm.Ident("i8", sp)
-        let val_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
+        let raw_val_op = if ops.length > 0 then ops[0] else AstTerm.IntLit("0", sp)
+        let val_op = chk_wrap_int_lit_for_ty(ctx.ptr_width, raw_val_op, sty, sp)
         let ptr_op = if ops.length > 1 then ops[1] else AstTerm.Ssa("%p", sp)
         if ops.length < 2 {
           chk_err(mut ctx, sp, "E_SSA_TYPE_MISMATCH", mn ++ " requires value and pointer operands")
         } else {
-          let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, val_op, sty, mn ++ " value", sp)
+          let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, raw_val_op, sty, mn ++ " value", sp)
           if mn == "store.mask" {
             let _ = chk_check_ssa_op_matches_ty(mut ctx, fst, ptr_op, AstTerm.Ident("ptr", sp), mn ++ " pointer", sp)
           }
@@ -8202,7 +8510,7 @@ def chk_check_ssa_instr(
                 } else {
                   chk_lin_remove(mut pst, un)
                 }
-                if le.is_frame_slot { slot_flag = true }
+                if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) { slot_flag = true }
                 using_tys = using_tys ++ [le.res_ty]
               }
             }
@@ -8213,9 +8521,10 @@ def chk_check_ssa_instr(
         let (r_post, _) = chk_res_compute_post_store_type(mut ctx, res_r, ptr_op, sty, val_op, eff_a, chk_all_prop_hyps(fst, pst), sp)
         for ai in 0 .. tail.as_names.length {
           let nr = if ai == 0 then r_post else AstTerm.Emp(sp)
-          chk_lin_put_checked(mut ctx, mut pst, tail.as_names[ai], ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := slot_flag, span := sp })
+          let nr_fs = if ai == 0 then (slot_flag ∨ chk_res_has_frame_resource(nr)) else false
+          chk_lin_put_checked(mut ctx, mut pst, tail.as_names[ai], ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := nr_fs, span := sp })
         }
-        if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬slot_flag ∧ ¬chk_res_is_affine(ctx, r_post) {
+        if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬chk_res_is_complete_frame_slot(ctx, r_post) ∧ ¬chk_res_is_affine(ctx, r_post) {
           chk_err(mut ctx, sp, "E_LIN_LEAK", mn ++ " consumed non-Affine resource without binding post-state via 'as %out'")
         }
         let pred_nm = if mn == "scatter" then "ScatterWritable" else "Writable"
@@ -8269,7 +8578,7 @@ def chk_check_ssa_instr(
                   let _ = chk_check_writable_res(mut ctx, le.res_ty, chk_term_str(dst_op), AstTerm.Ident("i8", sp), 1, sp)
                   if ¬le.is_borrowed {
                     chk_lin_remove(mut pst, un)
-                    if le.is_frame_slot { slot_flag = true }
+                    if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) { slot_flag = true }
                   }
                 } else if mn == "memcpy" ∧ ui == 1 {
                   let _ = chk_check_readable_res(mut ctx, le.res_ty, chk_term_str(op1), AstTerm.Ident("i8", sp), 1, sp)
@@ -8283,13 +8592,16 @@ def chk_check_ssa_instr(
         let r_post = AstTerm.PointsTo(AstPointsToKind.Plain, dst_op, [], AstTerm.Ident("i8", sp), AstTerm.Hole(sp), true, sp)
         for ai in 0 .. tail.as_names.length {
           let nr = if ai == 0 then r_post else AstTerm.Emp(sp)
-          chk_lin_put_checked(mut ctx, mut pst, tail.as_names[ai], ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := slot_flag, span := sp })
+          let nr_fs = if ai == 0 then slot_flag else false
+          chk_lin_put_checked(mut ctx, mut pst, tail.as_names[ai], ChkLinEntry { res_ty := nr, is_borrowed := false, is_frame_slot := nr_fs, span := sp })
         }
-        if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬slot_flag ∧ ¬chk_res_is_affine(ctx, r_post) {
+        if tail.as_names.length == 0 ∧ using_tys.length > 0 ∧ ¬chk_res_is_complete_frame_slot(ctx, r_post) ∧ ¬chk_res_is_affine(ctx, r_post) {
           chk_err(mut ctx, sp, "E_LIN_LEAK", mn ++ " consumed non-Affine destination resource without binding post-state via 'as %out'")
         }
+        let op1_norm = if mn == "memset" then chk_wrap_int_lit_for_ty(ctx.ptr_width, op1, AstTerm.Ident("i8", sp), sp) else op1
+        let n_norm = chk_wrap_int_lit_for_ty(ctx.ptr_width, n_op, AstTerm.Ident("iptr", sp), sp)
         let pred_nm = if mn == "memcpy" then "MemcpySafe" else "MemsetWritable"
-        let g = chk_mk_call(pred_nm, [res_r, dst_op, op1, n_op, r_post], sp)
+        let g = chk_mk_call(pred_nm, [res_r, dst_op, op1_norm, n_norm, r_post], sp)
         let b_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
         let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.WritableObl,
           fst.ctx_binders, pst.hyps, g, b_ev, sp, false, blk_label, instr_idx)
@@ -9321,12 +9633,27 @@ def chk_check_ssa_instr(
           some(dm) ⇒ {
             var dsubs : Map[String, AstTerm] = Map.empty[String, AstTerm]
             var dfv : Set[String] = Set.empty[String]
+            var dbv : Map[String, (AstTerm × Nat)] = Map.empty[String, (AstTerm × Nat)]
             let dn = if fst.param_names.length < args.length then fst.param_names.length else args.length
             for di in 0 .. dn {
-              dsubs = Map.insert(dsubs, fst.param_names[di], args[di].expr)
-              chk_collect_free_names_rec(args[di].expr, Set.empty[String], mut dfv, 64)
+              let dpn = fst.param_names[di]
+              let darg_w = match Map.lookup(fst.local_tys, dpn) {
+                some(dty) ⇒ {
+                  let dtnm = chk_term_str(dty)
+                  if chk_is_int_scalar_name(dtnm) {
+                    match (chk_scalar_bits(ctx.ptr_width, dtnm), chk_const_int(args[di].expr)) {
+                      (some(dbw), some(_)) ⇒ if dbw > 0 ∧ dbw ≤ 128 { dbv = Map.insert(dbv, dpn, (args[di].expr, dbw)) }
+                      _ ⇒ ()
+                    }
+                  }
+                  chk_wrap_int_lit_for_ty(ctx.ptr_width, args[di].expr, dty, sp)
+                }
+                none ⇒ args[di].expr
+              }
+              dsubs = Map.insert(dsubs, dpn, darg_w)
+              chk_collect_free_names_rec(darg_w, Set.empty[String], mut dfv, 64)
             }
-            let dm_call = chk_subst_term_ca(dm, dsubs, dfv, 64)
+            let dm_call = chk_subst_term_bv(dm, dbv, dsubs, dfv, 64)
             let dec_g = AstTerm.Binary("∧",
               AstTerm.Binary("≥", dm_call, AstTerm.IntLit("0", sp), sp),
               AstTerm.Binary("<", dm_call, dm, sp), sp)
@@ -9418,10 +9745,30 @@ def chk_check_ssa_instr(
         }
         let call_ev = if chk_ev_is_warn(tail.evidence) then AstEvidence.Auto else tail.evidence
         let emit_call_obls = true
+        let call_bv_lits = chk_build_bv_lit_map(ctx.ptr_width, c_pnames, c_ptys, arg_exprs)
         var call_subs : Map[String, AstTerm] = Map.empty[String, AstTerm]
         var call_fv : Set[String] = Set.empty[String]
         var call_ok = true
+        var call_in_fs = false
         if ¬fst.is_core {
+          for la in lin_args {
+            match Map.lookup(pst.lin_env, la) {
+              some(le) ⇒ {
+                if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
+                  call_in_fs = true
+                }
+                if lin_borrow ∧ chk_res_has_frame_resource(le.res_ty) {
+                  chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
+                    "call to " ++ callee ++ " cannot pass stack-local FrameSlot/SlotAnchor resource " ++ la)
+                  call_ok = false
+                }
+              }
+              none ⇒ ()
+            }
+          }
+          if ¬lin_borrow {
+            chk_check_no_frame_slot_escape(mut ctx, pst, lin_args, "call to " ++ callee, sp)
+          }
           let (cs, cfv, cok) = chk_check_ghost_lin_transfer(
             mut ctx, fst, mut pst,
             "call to " ++ callee,
@@ -9454,7 +9801,7 @@ def chk_check_ssa_instr(
         match c_clauses.req_opt {
           some(req_t) ⇒ {
             if emit_call_obls {
-              let sub_req = chk_subst_term_ca(req_t, call_subs, call_fv, 128)
+              let sub_req = chk_subst_term_bv(req_t, call_bv_lits, call_subs, call_fv, 128)
               if ¬chk_hyps_contain_exact(ctx, fst, pst, sub_req) {
                 let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.RequiresObl,
                   fst.ctx_binders, pst.hyps, sub_req, call_ev, sp, false, blk_label, instr_idx)
@@ -9489,7 +9836,7 @@ def chk_check_ssa_instr(
             if c_rnames[ri] ≠ "" { ret_local_tys = Map.insert(ret_local_tys, c_rnames[ri], c_rtys[ri]) }
           }
           for rgp in c_ret_gl.ghost_params {
-            let sub_rgp_ty = chk_subst_term_ca(rgp.ty, ret_subs, ret_fv, 128)
+            let sub_rgp_ty = chk_subst_term_bv(rgp.ty, call_bv_lits, ret_subs, ret_fv, 128)
             if chk_is_prop_term_ctx(ctx, ret_local_tys, rgp.ty) ∨ chk_is_prop_term_ctx(ctx, fst.local_tys, sub_rgp_ty) {
               if emit_call_obls ∧ call_ok {
                 pst.hyps = pst.hyps ++ [sub_rgp_ty]
@@ -9519,13 +9866,14 @@ def chk_check_ssa_instr(
           for ai in 0 .. tail.as_names.length {
             let an = tail.as_names[ai]
             let ret_rty =
-              if ai < c_ret_gl.lin_params.length then chk_subst_term_ca(c_ret_gl.lin_params[ai].ty, ret_subs, ret_fv, 128)
+              if ai < c_ret_gl.lin_params.length then chk_subst_term_bv(c_ret_gl.lin_params[ai].ty, call_bv_lits, ret_subs, ret_fv, 128)
               else AstTerm.Emp(sp)
-            chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := ret_rty, is_borrowed := false, is_frame_slot := false, span := sp })
+            let out_fs = call_in_fs ∨ chk_res_has_frame_resource(ret_rty)
+            chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := ret_rty, is_borrowed := false, is_frame_slot := out_fs, span := sp })
           }
           if tail.as_names.length < c_ret_gl.lin_params.length {
             for ai in tail.as_names.length .. c_ret_gl.lin_params.length {
-              let dropped_rty = chk_subst_term_ca(c_ret_gl.lin_params[ai].ty, ret_subs, ret_fv, 128)
+              let dropped_rty = chk_subst_term_bv(c_ret_gl.lin_params[ai].ty, call_bv_lits, ret_subs, ret_fv, 128)
               if ¬chk_res_is_affine(ctx, dropped_rty) {
                 chk_err(mut ctx, sp, "E_LIN_LEAK",
                   "call to " ++ callee ++ " ignores non-Affine returned linear resource " ++ chk_term_str(dropped_rty))
@@ -9540,6 +9888,7 @@ def chk_check_ssa_instr(
           chk_err(mut ctx, sp, "E_UNRESOLVED_CALL",
             "call to unknown function " ++ callee)
         }
+        var u_in_fs = false
         var seen_u : Set[String] = Set.empty[String]
         for la in lin_args {
           if la ∈ seen_u {
@@ -9551,6 +9900,13 @@ def chk_check_ssa_instr(
                 chk_err(mut ctx, sp, "E_LIN_UNBOUND", "linear argument " ++ la ++ " is not live at call to " ++ callee)
               }
               some(le) ⇒ {
+                if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
+                  u_in_fs = true
+                  if ¬lin_borrow ∨ chk_res_has_frame_resource(le.res_ty) {
+                    chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
+                      "call to " ++ callee ++ " cannot escape stack-local FrameSlot/SlotAnchor resource " ++ la)
+                  }
+                }
                 if ¬lin_borrow {
                   if le.is_borrowed {
                     chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
@@ -9566,7 +9922,7 @@ def chk_check_ssa_instr(
           }
         }
         for an in tail.as_names {
-          chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := AstTerm.Emp(sp), is_borrowed := false, is_frame_slot := false, span := sp })
+          chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := AstTerm.Emp(sp), is_borrowed := false, is_frame_slot := u_in_fs, span := sp })
         }
       }
       let _ = callee_canon_args
@@ -9606,6 +9962,12 @@ def chk_check_ssa_instr(
                 chk_err(mut ctx, sp, "E_LIN_UNBOUND", "linear argument " ++ la ++ " is not live at call.ind")
               }
               some(le) ⇒ {
+                if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
+                  if ¬lin_borrow ∨ chk_res_has_frame_resource(le.res_ty) {
+                    chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
+                      "call.ind cannot escape stack-local FrameSlot/SlotAnchor resource " ++ la)
+                  }
+                }
                 if ¬lin_borrow {
                   if le.is_borrowed {
                     chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
@@ -9734,7 +10096,7 @@ def chk_check_ssa_instr(
         }
         var any_frame_slot = false
         for ie in in_entries {
-          if ie.2.is_frame_slot ∨ chk_res_is_frame_slot(ie.2.res_ty) {
+          if ie.2.is_frame_slot ∨ chk_res_has_frame_resource(ie.2.res_ty) {
             any_frame_slot = true
           }
         }
@@ -9820,8 +10182,8 @@ def chk_check_ssa_instr(
                   let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
                     fst.ctx_binders, pst.hyps, g_reg, AstEvidence.Auto, sp, false, blk_label, instr_idx)
                   let emp_sl = AstTerm.PointsTo(AstPointsToKind.Plain, sinfo.ptr_t, sinfo.fracs, sinfo.elem_ty, AstTerm.ListLit([], sp), true, sp)
-                  chk_lin_put_checked(mut ctx, mut pst, outs_s[0], ChkLinEntry { res_ty := emp_sl, is_borrowed := false, is_frame_slot := false, span := sp })
-                  chk_lin_put_checked(mut ctx, mut pst, outs_s[1], ChkLinEntry { res_ty := emp_sl, is_borrowed := false, is_frame_slot := false, span := sp })
+                  chk_lin_put_checked(mut ctx, mut pst, outs_s[0], ChkLinEntry { res_ty := emp_sl, is_borrowed := false, is_frame_slot := any_frame_slot, span := sp })
+                  chk_lin_put_checked(mut ctx, mut pst, outs_s[1], ChkLinEntry { res_ty := emp_sl, is_borrowed := false, is_frame_slot := any_frame_slot, span := sp })
                 } else if is_r2_strict {
                   let g_reg = AstTerm.Binary("∧", AstTerm.Binary("<", AstTerm.IntLit("0", sp), m_t, sp), AstTerm.Binary("<", m_t, n_t, sp), sp)
                   let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
@@ -10076,6 +10438,53 @@ def chk_check_ssa_instr(
                 } else if pf_head_opt == some("freeze_cur") ∧ in_entries.length == 1 {
                   if oi == 0 then AstTerm.AtView(AstTerm.Ident("V_cur", sp), in_entries[0].2.res_ty, sp)
                   else chk_mk_jux(AstTerm.Ident("AcqReceipt", sp), [AstTerm.Ident("V_cur", sp)], sp)
+                } else if pf_head_opt == some("FrameSlot.fold") ∧ outs_s.length == 1 {
+                  ; Fold matching (pt ∗ SlotAnchor %frame %p T A) into FrameSlot %frame %p T A (keeping unrelated conjuncts)
+                  let conjs_f = chk_res_split_sep(lhs_res)
+                  var anc_args_opt : Option[List[AstTerm]] = none
+                  var anc_idx : Nat = conjs_f.length
+                  for ci in 0 .. conjs_f.length {
+                    match anc_args_opt {
+                      none ⇒ {
+                        let wc = chk_res_unwrap_wrappers(conjs_f[ci])
+                        let (chd, cargs) = chk_term_head_and_args(wc.inner)
+                        if chd == some("SlotAnchor") ∧ cargs.length == 4 {
+                          anc_args_opt = some(cargs)
+                          anc_idx = ci
+                        }
+                      }
+                      some(_) ⇒ ()
+                    }
+                  }
+                  match anc_args_opt {
+                    some(aargs) ⇒ {
+                      let anc_p_str = chk_term_str(aargs[1])
+                      var pt_idx : Nat = conjs_f.length
+                      for ci in 0 .. conjs_f.length {
+                        if ci ≠ anc_idx ∧ pt_idx == conjs_f.length {
+                          let wc = chk_res_unwrap_wrappers(conjs_f[ci])
+                          match wc.inner {
+                            AstTerm.PointsTo(AstPointsToKind.Plain, pt_p, _, _, _, false, _) ⇒ {
+                              if chk_term_str(pt_p) == anc_p_str {
+                                pt_idx = ci
+                              }
+                            }
+                            _ ⇒ ()
+                          }
+                        }
+                      }
+                      var rem_cs : List[AstTerm] = []
+                      for ci in 0 .. conjs_f.length {
+                        if ci ≠ anc_idx ∧ ci ≠ pt_idx {
+                          rem_cs = rem_cs ++ [conjs_f[ci]]
+                        }
+                      }
+                      let fs_folded = chk_mk_jux(AstTerm.Ident("FrameSlot", sp), aargs, sp)
+                      let out_fold = if rem_cs.length > 0 then chk_mk_sep(rem_cs ++ [fs_folded], sp) else fs_folded
+                      out_fold
+                    }
+                    none ⇒ lhs_res
+                  }
                 } else if outs_s.length == 1 {
                   lhs_res
                 } else {
@@ -10086,7 +10495,7 @@ def chk_check_ssa_instr(
             out_tys = out_tys ++ [resolved_o]
             let is_non_mem_res = (chk_term_head_name(resolved_o) == some("AcqReceipt")) ∨
               (match resolved_o { AstTerm.Emp(_) ⇒ true, AstTerm.PureRes(_, _) ⇒ true, _ ⇒ false })
-            let out_is_fs = any_frame_slot ∧ ¬is_non_mem_res
+            let out_is_fs = (any_frame_slot ∧ ¬is_non_mem_res) ∨ chk_res_has_frame_resource(resolved_o)
             chk_lin_put_checked(mut ctx, mut pst, onm, ChkLinEntry { res_ty := resolved_o, is_borrowed := false, is_frame_slot := out_is_fs, span := sp })
           }
           let rhs_res = chk_mk_sep(out_tys, sp)
@@ -10179,7 +10588,8 @@ def chk_check_ssa_instr(
             } else {
               let last_b = binders[binders.length - 1]
               if chk_str_starts_with(last_b, "%") {
-                chk_lin_put_checked(mut ctx, mut pst, last_b, ChkLinEntry { res_ty := final_res, is_borrowed := false, is_frame_slot := le.is_frame_slot, span := sp })
+                let u_is_fs = le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) ∨ chk_res_has_frame_resource(final_res)
+                chk_lin_put_checked(mut ctx, mut pst, last_b, ChkLinEntry { res_ty := final_res, is_borrowed := false, is_frame_slot := u_is_fs, span := sp })
                 pst.hyps = pst.hyps ++ chk_extract_res_pure_facts(mut ctx, final_res, chk_all_prop_hyps(fst, pst), sp)
               } else {
                 chk_err(mut ctx, sp, "E_UNPACK_BINDER", "unpack output resource binder '" ++ last_b ++ "' must be an SSA name starting with '%'")
@@ -10195,6 +10605,7 @@ def chk_check_ssa_instr(
         var wit_vals : List[AstTerm] = []
         var seen_pk : Set[String] = Set.empty[String]
         var pk_ok = true
+        var pk_has_fs = false
         for v in vals {
           chk_check_block_param_escape_in_term(mut ctx, fst, v, sp)
           match v {
@@ -10210,9 +10621,10 @@ def chk_check_ssa_instr(
                       chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot pack lin borrow resource " ++ nm)
                       pk_ok = false
                     }
-                    if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+                    if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
                       chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "cannot pack stack-local FrameSlot/SlotAnchor resource " ++ nm)
                       pk_ok = false
+                      pk_has_fs = true
                     }
                     in_res_tys = in_res_tys ++ [le.res_ty]
                     if ¬le.is_borrowed {
@@ -10265,12 +10677,16 @@ def chk_check_ssa_instr(
           }
           _ ⇒ ()
         }
+        if chk_res_has_frame_resource(packed_ty) {
+          chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "cannot pack into stack-local FrameSlot/SlotAnchor resource type")
+          pk_has_fs = true
+        }
         if pk_ok ∧ ¬chk_res_struct_eq(lhs_res, rhs_check, 64) {
           let g_pk = AstTerm.Binary("⊢", lhs_res, rhs_check, sp)
           let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
             fst.ctx_binders, pst.hyps, g_pk, AstEvidence.Auto, sp, false, blk_label, instr_idx)
         }
-        chk_lin_put_checked(mut ctx, mut pst, dst, ChkLinEntry { res_ty := packed_ty, is_borrowed := false, is_frame_slot := false, span := sp })
+        chk_lin_put_checked(mut ctx, mut pst, dst, ChkLinEntry { res_ty := packed_ty, is_borrowed := false, is_frame_slot := pk_has_fs, span := sp })
       }
     }
     AstSsaInstr.Have(_, ty, pf, sp) ⇒ {
@@ -10282,7 +10698,7 @@ def chk_check_ssa_instr(
         fst.ctx_binders, pst.hyps, ty, ev_h, sp, false, blk_label, instr_idx)
       pst.hyps = pst.hyps ++ [ty]
       if blk_label == fst.entry_label {
-        chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, ty, oid, sp)
+        chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, fst.local_tys, ty, oid, sp)
       }
     }
     AstSsaInstr.Dup(src, d1, d2, sp) ⇒ {
@@ -10335,7 +10751,7 @@ def chk_check_ssa_instr(
             if le.is_borrowed {
               chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot consume lin borrow resource " ++ src ++ " in inv.alloc")
             }
-            if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+            if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
               chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "cannot place stack-local FrameSlot/SlotAnchor resource " ++ src ++ " into invariant")
             }
             if ¬chk_res_is_objective(ctx, le.res_ty) {
@@ -10384,7 +10800,7 @@ def chk_check_exit_lin_state(
           if le.is_borrowed {
             chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "cannot return lin borrow resource " ++ la ++ " as owned")
           }
-          if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+          if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
             chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "exit cannot return stack-local FrameSlot/SlotAnchor resource " ++ la)
           }
           chk_lin_remove(mut pst, la)
@@ -10405,7 +10821,7 @@ def chk_check_exit_lin_state(
             if ie.is_borrowed {
               chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
                 "handler method " ++ fst.owner_sym ++ " cannot re-establish %inv with a lin borrow resource")
-            } else if ie.is_frame_slot ∨ chk_res_is_frame_slot(ie.res_ty) {
+            } else if ie.is_frame_slot ∨ chk_res_has_frame_resource(ie.res_ty) {
               chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
                 "handler method " ++ fst.owner_sym ++ " cannot re-establish %inv with stack-local FrameSlot")
             } else if ¬chk_res_struct_eq(ie.res_ty, inv_t, 64) {
@@ -10432,12 +10848,12 @@ def chk_check_exit_lin_state(
         "resource " ++ chk_term_str(cg_ty) ++ " given at commit is not delivered by take before exit")
     }
   }
-  ; Every remaining live resource must be borrowed, a FrameSlot (auto-folded), or Affine (and not a sealed ends-by resource)
+  ; Every remaining live resource must be borrowed, a complete re-folded FrameSlot, or Affine (NEVER bare SlotAnchor!)
   let rem_keys = pst.lin_keys
   for k in rem_keys {
     match Map.lookup(pst.lin_env, k) {
       some(le) ⇒ {
-        if ¬le.is_borrowed ∧ ¬le.is_frame_slot ∧ ¬chk_res_is_frame_slot(le.res_ty) {
+        if ¬le.is_borrowed ∧ ¬chk_res_is_complete_frame_slot(ctx, le.res_ty) {
           ; Check if it's a sealed resource with ends_by
           var is_sealed_ender = false
           for conj in chk_res_split_sep(le.res_ty) {
@@ -10593,6 +11009,12 @@ def chk_check_ssa_term(
       var ret_fv : Set[String] = Set.empty[String]
       if ¬fst.is_core {
         chk_check_no_frame_slot_escape(mut ctx, pst, lin_args, "ret", sp)
+        for rlp in fst.ret_lin_params {
+          if chk_res_has_frame_resource(rlp.ty) {
+            chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
+              "ret cannot return stack-local FrameSlot/SlotAnchor resource type " ++ chk_term_str(rlp.ty))
+          }
+        }
         if lin_borrow ∧ lin_args.length > 0 {
           chk_err(mut ctx, sp, "E_LIN_RET_BORROW", "ret cannot return linear resources as 'lin borrow'")
         }
@@ -10624,8 +11046,11 @@ def chk_check_ssa_term(
                   for ri in 0 .. rn_tk {
                     let rnm = fst.ret_param_names[ri]
                     if rnm ≠ "" ∧ rnm ≠ "_" {
-                      tk_subs = Map.insert(tk_subs, rnm, vals[ri].expr)
-                      chk_collect_free_names_rec(vals[ri].expr, Set.empty[String], mut tk_fv, 64)
+                      let v_w =
+                        if ri < fst.ret_tys.length then chk_wrap_int_lit_for_ty(ctx.ptr_width, vals[ri].expr, fst.ret_tys[ri], sp)
+                        else vals[ri].expr
+                      tk_subs = Map.insert(tk_subs, rnm, v_w)
+                      chk_collect_free_names_rec(v_w, Set.empty[String], mut tk_fv, 64)
                     }
                   }
                   let raw_tk = chk_subst_term_ca(tk_t, tk_subs, tk_fv, 128)
@@ -10690,6 +11115,9 @@ def chk_check_ssa_term(
             let rnm = fst.ret_param_names[ri]
             if rnm ≠ "" ∧ rnm ≠ "_" {
               let r_ssa = AstTerm.Ssa(rnm, sp)
+              let r_val_w =
+                if ri < fst.ret_tys.length then chk_wrap_int_lit_for_ty(ctx.ptr_width, vals[ri].expr, fst.ret_tys[ri], sp)
+                else vals[ri].expr
               let r_u_rhs =
                 if ri < fst.ret_tys.length then
                   match chk_scalar_bits(ctx.ptr_width, chk_term_str(fst.ret_tys[ri])) {
@@ -10697,8 +11125,16 @@ def chk_check_ssa_term(
                     none      ⇒ chk_mk_u_term(vals[ri].expr, sp)
                   }
                 else chk_mk_u_term(vals[ri].expr, sp)
-              ret_hyps = ret_hyps ++ [AstTerm.Binary("==", r_ssa, vals[ri].expr, sp)]
+              ret_hyps = ret_hyps ++ [AstTerm.Binary("==", r_ssa, r_val_w, sp)]
               ret_hyps = ret_hyps ++ [AstTerm.Binary("==", chk_mk_u_term(r_ssa, sp), r_u_rhs, sp)]
+              if ri < fst.ret_tys.length ∧ chk_is_int_scalar_name(chk_term_str(fst.ret_tys[ri])) {
+                match (chk_scalar_bits(ctx.ptr_width, chk_term_str(fst.ret_tys[ri])), chk_const_int(vals[ri].expr)) {
+                  (some(rbw), some(_)) ⇒ {
+                    ret_hyps = ret_hyps ++ [AstTerm.Binary("==", chk_mk_s_term(r_ssa, rbw, sp), chk_mk_s_term(vals[ri].expr, rbw, sp), sp)]
+                  }
+                  _ ⇒ ()
+                }
+              }
             }
           }
           let sub_ens =
@@ -10741,12 +11177,27 @@ def chk_check_ssa_term(
           some(dm) ⇒ {
             var dsubs : Map[String, AstTerm] = Map.empty[String, AstTerm]
             var dfv : Set[String] = Set.empty[String]
+            var dbv : Map[String, (AstTerm × Nat)] = Map.empty[String, (AstTerm × Nat)]
             let dn = if fst.param_names.length < args.length then fst.param_names.length else args.length
             for di in 0 .. dn {
-              dsubs = Map.insert(dsubs, fst.param_names[di], args[di].expr)
-              chk_collect_free_names_rec(args[di].expr, Set.empty[String], mut dfv, 64)
+              let dpn = fst.param_names[di]
+              let darg_w = match Map.lookup(fst.local_tys, dpn) {
+                some(dty) ⇒ {
+                  let dtnm = chk_term_str(dty)
+                  if chk_is_int_scalar_name(dtnm) {
+                    match (chk_scalar_bits(ctx.ptr_width, dtnm), chk_const_int(args[di].expr)) {
+                      (some(dbw), some(_)) ⇒ if dbw > 0 ∧ dbw ≤ 128 { dbv = Map.insert(dbv, dpn, (args[di].expr, dbw)) }
+                      _ ⇒ ()
+                    }
+                  }
+                  chk_wrap_int_lit_for_ty(ctx.ptr_width, args[di].expr, dty, sp)
+                }
+                none ⇒ args[di].expr
+              }
+              dsubs = Map.insert(dsubs, dpn, darg_w)
+              chk_collect_free_names_rec(darg_w, Set.empty[String], mut dfv, 64)
             }
-            let dm_call = chk_subst_term_ca(dm, dsubs, dfv, 64)
+            let dm_call = chk_subst_term_bv(dm, dbv, dsubs, dfv, 64)
             let dec_g = AstTerm.Binary("∧",
               AstTerm.Binary("≥", dm_call, AstTerm.IntLit("0", sp), sp),
               AstTerm.Binary("<", dm_call, dm, sp), sp)
@@ -10840,9 +11291,10 @@ def chk_check_ssa_term(
             }
             none ⇒ ()
           }
+          let b_bv_lits = chk_build_bv_lit_map(ctx.ptr_width, bpn, bpt, ba_exprs)
           match bcl.req_opt {
             some(req_t) ⇒ {
-              let sub_req = chk_subst_term_ca(req_t, bsubs, bfv, 128)
+              let sub_req = chk_subst_term_bv(req_t, b_bv_lits, bsubs, bfv, 128)
               if ¬chk_hyps_contain_exact(ctx, fst, pst, sub_req) {
                 let _ = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.RequiresObl,
                   fst.ctx_binders, pst.hyps, sub_req, AstEvidence.Auto, sp, false, blk_label, instr_idx)
@@ -11186,7 +11638,7 @@ def chk_check_ssa_stmt_rec(
             chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW",
               "cannot close invariant with lin borrow resource " ++ close_ssa)
           }
-          if ce.is_frame_slot ∨ chk_res_is_frame_slot(ce.res_ty) {
+          if ce.is_frame_slot ∨ chk_res_has_frame_resource(ce.res_ty) {
             chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE",
               "cannot close invariant with stack-local FrameSlot/SlotAnchor resource " ++ close_ssa)
           }
@@ -11239,7 +11691,7 @@ def chk_check_ssa_stmt_rec(
           some(ge) ⇒ {
             if ge.is_borrowed {
               chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "commit give cannot consume lin borrow resource " ++ g)
-            } else if ge.is_frame_slot ∨ chk_res_is_frame_slot(ge.res_ty) {
+            } else if ge.is_frame_slot ∨ chk_res_has_frame_resource(ge.res_ty) {
               chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "commit give cannot transfer stack-local FrameSlot/SlotAnchor " ++ g)
             } else {
               given_tys = given_tys ++ [ge.res_ty]
@@ -11339,7 +11791,7 @@ def chk_check_ssa_stmt_rec(
           some(le) ⇒ {
             if le.is_borrowed {
               chk_err(mut ctx, sp, "E_LIN_CONSUME_BORROW", "with lin input cannot consume lin borrow resource " ++ li)
-            } else if le.is_frame_slot ∨ chk_res_is_frame_slot(le.res_ty) {
+            } else if le.is_frame_slot ∨ chk_res_has_frame_resource(le.res_ty) {
               chk_err(mut ctx, sp, "E_FRAME_SLOT_ESCAPE", "with lin input cannot transfer stack-local FrameSlot/SlotAnchor " ++ li)
             } else {
               chk_lin_remove(mut pst, li)
@@ -11461,7 +11913,7 @@ def chk_check_ssa_stmt_rec(
       }
       pst.hyps = pst.hyps ++ [prop]
       if blk_label == fst.entry_label {
-        chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, prop, assert_oid, sp)
+        chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, fst.local_tys, prop, assert_oid, sp)
       }
     }
     AstStmt.IfStmt(cond, t_ss, e_opt, sp) ⇒ {
@@ -11557,10 +12009,11 @@ def chk_check_ssa_stmt(
 def chk_extract_range_fact_from_prop(
   mut ctx   : ChkCtx,
   fn_name   : String,
+  local_tys : Map[String, AstTerm],
   prop      : AstTerm,
   sp        : Span
 ) → Unit {
-  chk_extract_range_fact_from_prop_oid(mut ctx, fn_name, prop, 0, sp)
+  chk_extract_range_fact_from_prop_oid(mut ctx, fn_name, local_tys, prop, 0, sp)
 }
 
 def chk_collect_expected_lin_types(
@@ -11636,7 +12089,7 @@ def chk_run_ssa_body_check(
     if chk_is_prop_term_ctx(ctx, fst.local_tys, gp.ty) {
       ghost_prop_params = ghost_prop_params ++ [gp]
       ghost_hyps_for_init = ghost_hyps_for_init ++ [gp.ty]
-      chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, gp.ty, 0, gp.span)
+      chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, fst.local_tys, gp.ty, 0, gp.span)
     } else {
       fst.ctx_binders = fst.ctx_binders ++ [(gp.name, gp.ty)]
       fst.local_tys = Map.insert(fst.local_tys, gp.name, gp.ty)
@@ -11671,7 +12124,7 @@ def chk_run_ssa_body_check(
         }
       }
     }
-    let e = ChkLinEntry { res_ty := lp.ty, is_borrowed := gl.lin_borrow, is_frame_slot := false, span := lp.span }
+    let e = ChkLinEntry { res_ty := lp.ty, is_borrowed := gl.lin_borrow, is_frame_slot := chk_res_has_frame_resource(lp.ty), span := lp.span }
     init_lin_env = Map.insert(init_lin_env, lp.name, e)
     init_lin_keys = chk_list_add_uniq(init_lin_keys, lp.name)
     init_res_terms = init_res_terms ++ [lp.ty]
@@ -11692,7 +12145,7 @@ def chk_run_ssa_body_check(
   match clauses.req_opt {
     some(req_t) ⇒ {
       init_hyps = [req_t]
-      chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, req_t, 0, sp)
+      chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, fst.local_tys, req_t, 0, sp)
     }
     none ⇒ ()
   }
@@ -11892,6 +12345,7 @@ def chk_run_ssa_body_check(
     }
   }
   var visited_lbls = Set.empty[String]
+  var blk_param_fs : Map[String, Bool] = Map.empty[String, Bool]
   for oi_blk in 0 .. ord_idxs.length {
     let b = blocks[ord_idxs[oi_blk]]
     visited_lbls = Set.insert(visited_lbls, b.label)
@@ -11928,12 +12382,14 @@ def chk_run_ssa_body_check(
         if bgp.name ≠ "" { fst.ghost_vars = Set.insert(fst.ghost_vars, bgp.name) }
       }
     }
-    ; Add block's declared lin_params to pst
+    ; Add block's declared lin_params to pst (propagating stack-local frame-slot taint from incoming edges)
     for blp in b.gl.lin_params {
+      let blp_key = b.label ++ "::" ++ blp.name
+      let blp_is_fs = Map.contains(blk_param_fs, blp_key) ∨ chk_res_has_frame_resource(blp.ty)
       chk_lin_put_checked(mut ctx, mut pst, blp.name, ChkLinEntry {
         res_ty        := blp.ty,
         is_borrowed   := b.gl.lin_borrow,
-        is_frame_slot := false,
+        is_frame_slot := blp_is_fs,
         span          := blp.span
       })
       pst.hyps = pst.hyps ++ chk_extract_res_pure_facts(mut ctx, blp.ty, chk_all_prop_hyps(fst, pst), blp.span)
@@ -11970,7 +12426,8 @@ def chk_run_ssa_body_check(
           match tm {
             AstSsaTerm.Br(cond, _, _, bsp) ⇒ {
               let is_t = (ei == 0)
-              let br_p = AstTerm.Binary("==", cond, AstTerm.IntLit(if is_t then "1" else "0", bsp), bsp)
+              let cond_w = chk_wrap_int_lit_for_ty(ctx.ptr_width, cond, AstTerm.Ident("i1", bsp), bsp)
+              let br_p = AstTerm.Binary("==", cond_w, AstTerm.IntLit(if is_t then "1" else "0", bsp), bsp)
               edge_pst.hyps = edge_pst.hyps ++ [br_p]
               edge_br_props = [br_p]
               let cnm = chk_term_str(cond)
@@ -12073,6 +12530,24 @@ def chk_run_ssa_body_check(
                     eff_tb_gl = { tb.gl with ghost_params := tb.gl.ghost_params.slice(0, rem_n) }
                   }
                 }
+                ; Propagate stack-local is_frame_slot taint into target block lin_params BEFORE edge transfer consumes lin_args
+                let eln = if edge.lin_args.length < eff_tb_gl.lin_params.length then edge.lin_args.length else eff_tb_gl.lin_params.length
+                for eli in 0 .. eln {
+                  match Map.lookup(edge_pst.lin_env, edge.lin_args[eli]) {
+                    some(ele) ⇒ {
+                      if ele.is_frame_slot ∨ chk_res_has_frame_resource(ele.res_ty) {
+                        let tpk = edge.label ++ "::" ++ eff_tb_gl.lin_params[eli].name
+                        if (edge.label ∈ visited_lbls) ∧ ¬Map.contains(blk_param_fs, tpk) ∧ ¬chk_res_has_frame_resource(eff_tb_gl.lin_params[eli].ty) {
+                          chk_err(mut ctx, edge.span, "E_FRAME_SLOT_ESCAPE",
+                            "back-edge passes stack-local FrameSlot resource " ++ edge.lin_args[eli] ++
+                            " into block " ++ edge.label ++ " parameter " ++ eff_tb_gl.lin_params[eli].name)
+                        }
+                        blk_param_fs = Map.insert(blk_param_fs, tpk, true)
+                      }
+                    }
+                    none ⇒ ()
+                  }
+                }
                 let _ = chk_check_ghost_lin_transfer(
                   mut ctx, fst, mut edge_pst,
                   "branch to block " ++ edge.label,
@@ -12102,7 +12577,7 @@ def chk_run_ssa_body_check(
                 for k in prev_ps.lin_keys {
                   match Map.lookup(prev_ps.lin_env, k) {
                     some(pe) ⇒ {
-                      if ¬pe.is_borrowed ∧ ¬pe.is_frame_slot ∧ ¬chk_res_is_affine(ctx, pe.res_ty) ∧ ¬Map.contains(edge_pst.lin_env, k) {
+                      if ¬pe.is_borrowed ∧ ¬chk_res_is_complete_frame_slot(ctx, pe.res_ty) ∧ ¬chk_res_is_affine(ctx, pe.res_ty) ∧ ¬Map.contains(edge_pst.lin_env, k) {
                         chk_err(mut ctx, edge.span, "E_LIN_BRANCH_MISMATCH",
                           "non-Affine linear resource " ++ k ++ " live on one edge into " ++ edge.label ++ " but consumed on another")
                       }
@@ -12113,7 +12588,7 @@ def chk_run_ssa_body_check(
                 for k in edge_pst.lin_keys {
                   match Map.lookup(edge_pst.lin_env, k) {
                     some(ee) ⇒ {
-                      if ¬ee.is_borrowed ∧ ¬ee.is_frame_slot ∧ ¬chk_res_is_affine(ctx, ee.res_ty) ∧ ¬Map.contains(prev_ps.lin_env, k) {
+                      if ¬ee.is_borrowed ∧ ¬chk_res_is_complete_frame_slot(ctx, ee.res_ty) ∧ ¬chk_res_is_affine(ctx, ee.res_ty) ∧ ¬Map.contains(prev_ps.lin_env, k) {
                         chk_err(mut ctx, edge.span, "E_LIN_BRANCH_MISMATCH",
                           "non-Affine linear resource " ++ k ++ " live on one edge into " ++ edge.label ++ " but consumed on another")
                       }
@@ -13881,18 +14356,27 @@ def chk_mvs_collect_mutated_stmts_rec(ss : List[AstStmt], mut out : Set[String],
   }
 }
 
-def chk_mvs_subst_req(pnames : List[String], args : List[AstArg], req_t : AstTerm) → AstTerm {
+def chk_mvs_subst_req_typed(ptr_w : Nat, pnames : List[String], ptys : List[AstTerm], args : List[AstArg], req_t : AstTerm) → AstTerm {
+  let arg_es = args.map(fun (a : AstArg) ⇒ a.expr)
+  let bv_lits = chk_build_bv_lit_map(ptr_w, pnames, ptys, arg_es)
   var subs = Map.empty[String, AstTerm]
   var rhs_fv = Set.empty[String]
   let n = if pnames.length < args.length then pnames.length else args.length
   for i in 0 .. n {
     let pn = pnames[i]
     if pn ≠ "" ∧ pn ≠ "_" {
-      subs = Map.insert(subs, pn, args[i].expr)
-      chk_collect_free_names_rec(args[i].expr, Set.empty[String], mut rhs_fv, 64)
+      let ae =
+        if i < ptys.length then chk_wrap_int_lit_for_ty(ptr_w, args[i].expr, ptys[i], args[i].span)
+        else args[i].expr
+      subs = Map.insert(subs, pn, ae)
+      chk_collect_free_names_rec(ae, Set.empty[String], mut rhs_fv, 64)
     }
   }
-  chk_subst_term_ca(req_t, subs, rhs_fv, 128)
+  chk_subst_term_bv(req_t, bv_lits, subs, rhs_fv, 128)
+}
+
+def chk_mvs_subst_req(pnames : List[String], args : List[AstArg], req_t : AstTerm) → AstTerm {
+  chk_mvs_subst_req_typed(64, pnames, [], args, req_t)
 }
 
 def chk_mvs_check_pat_against_scrut(
@@ -14607,8 +15091,11 @@ def chk_check_bridge_intrinsic_call(
               }
             }
           }
-          req_subs = Map.insert(req_subs, csig.param_names[p_idx], args[a_idx].expr)
-          chk_collect_free_names_rec(args[a_idx].expr, Set.empty[String], mut req_fv, 64)
+          let br_arg_w =
+            if p_idx < csig.param_tys.length then chk_wrap_int_lit_for_ty(ctx.ptr_width, args[a_idx].expr, csig.param_tys[p_idx], args[a_idx].span)
+            else args[a_idx].expr
+          req_subs = Map.insert(req_subs, csig.param_names[p_idx], br_arg_w)
+          chk_collect_free_names_rec(br_arg_w, Set.empty[String], mut req_fv, 64)
         }
       }
       for gp in csig.gl.ghost_params {
@@ -15636,7 +16123,7 @@ def chk_mvs_check_term(mut ctx : ChkCtx, mut mst : ChkMvsState, t : AstTerm) →
                 }
                 match csig.clauses.req_opt {
                   some(req_t) ⇒ {
-                    let sub_req = chk_mvs_subst_req(csig.param_names, args, req_t)
+                    let sub_req = chk_mvs_subst_req_typed(ctx.ptr_width, csig.param_names, csig.param_tys, args, req_t)
                     let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.RequiresObl,
                       mst.ctx_binders, mst.hyps, sub_req, AstEvidence.Auto, sp, false, "", 0)
                   }
@@ -16439,7 +16926,7 @@ def chk_mvs_check_stmt(mut ctx : ChkCtx, mut mst : ChkMvsState, s : AstStmt) →
                 }
                 match csig.clauses.req_opt {
                   some(req_t) ⇒ {
-                    let sub_req = chk_mvs_subst_req(csig.param_names, args, req_t)
+                    let sub_req = chk_mvs_subst_req_typed(ctx.ptr_width, csig.param_names, csig.param_tys, args, req_t)
                     let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.RequiresObl,
                       mst.ctx_binders, mst.hyps, sub_req, AstEvidence.Auto, sp, false, "", 0)
                   }

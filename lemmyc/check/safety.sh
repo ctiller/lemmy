@@ -3391,6 +3391,265 @@ entry:
 }
 EOF
 
+# FrameSlot / SlotAnchor UAF laundering regressions (block lin_params, Call, Pack, Unpack, shift, back-edge, freeze_ro, bare SlotAnchor drop/fold/ret)
+expect_reject_code "UAF split FrameSlot laundered via block lin_param" "E_FRAME_SLOT_ESCAPE" "neg_uaf_blk_lin_param.lemmy" <<'EOF'
+fn @uaf() → ret(%p : ptr) lin (%out : %p ↦ i32 42) / {} {
+entry:
+  %p = alloca i32 as %s
+  jmp wr(%p) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 42, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp split(%p1) lin (%pt, %anc)
+split(%q : ptr) lin (%r : %q ↦ i32 42, %a : SlotAnchor %frame %q i32 4):
+  jmp escape(%q) lin (%r)
+escape(%e : ptr) lin (%er : %e ↦ i32 42):
+  ret(%e) lin (%er)
+}
+export "main" fn @main() → ret(%ans : i32) / {} {
+entry:
+  %p = call @uaf() as %r
+  %v = load i32, %p using %r
+  ret(%v)
+}
+EOF
+
+expect_reject_code "UAF laundered via consuming Call lin arg" "E_FRAME_SLOT_ESCAPE" "neg_uaf_call_launder.lemmy" <<'EOF'
+fn @id_pt(%p : ptr) lin (%r : %p ↦ i32 42) → ret() lin (%out : %p ↦ i32 42) / {} {
+entry:
+  ret() lin (%r)
+}
+fn @uaf_call() → ret(%p : ptr) lin (%out : %p ↦ i32 42) / {} {
+entry:
+  %p = alloca i32 as %s
+  jmp wr(%p) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 42, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp split(%p1) lin (%pt, %anc)
+split(%q : ptr) lin (%r : %q ↦ i32 42, %a : SlotAnchor %frame %q i32 4):
+  call @id_pt(%q) lin (%r) as %r2
+  ret(%q) lin (%r2)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "UAF passing SlotAnchor to Call via lin borrow" "E_FRAME_SLOT_ESCAPE" "neg_uaf_call_borrow_anchor.lemmy" <<'EOF'
+fn @peek(%p : ptr) lin borrow (%a : SlotAnchor %frame %p i32 4) → ret() / {} {
+entry:
+  ret()
+}
+export "main" fn @main() → (i32) {
+entry:
+  %p = alloca i32 as %s
+  jmp wr(%p) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 42, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp split(%p1) lin (%pt, %anc)
+split(%q : ptr) lin (%r : %q ↦ i32 42, %a : SlotAnchor %frame %q i32 4):
+  call @peek(%q) lin borrow (%a)
+  shift %r, %a ⇒ %f2 by FrameSlot.fold
+  ret(0)
+}
+EOF
+
+expect_reject_code "UAF laundered via Pack after shift split" "E_FRAME_SLOT_ESCAPE" "neg_uaf_pack_launder.lemmy" <<'EOF'
+fn @uaf_pack() → ret(%p : ptr) lin (%out : ∃ (v : BitVec[32]), %p ↦ i32 v) / {} {
+entry:
+  %p = alloca i32 as %s
+  jmp wr(%p) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 42, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp split(%p1) lin (%pt, %anc)
+split(%q : ptr) lin (%r : %q ↦ i32 42, %a : SlotAnchor %frame %q i32 4):
+  pack (42, %r) as %pk : (∃ (v : BitVec[32]), %q ↦ i32 v)
+  ret(%q) lin (%pk)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "UAF via Unpack of existential carrying SlotAnchor" "E_FRAME_SLOT_ESCAPE" "neg_uaf_unpack_anchor.lemmy" <<'EOF'
+fn @uaf_unp(%p : ptr) lin (%ex : ∃ (v : BitVec[32]), (%p ↦ i32 v) ∗ SlotAnchor %frame %p i32 4) → ret(%q : ptr) lin (%o : (%p ↦ i32 0) ∗ SlotAnchor %frame %p i32 4) / {} {
+entry:
+  unpack %ex as (v, %u)
+  ret(%p) lin (%u)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "UAF laundered via CFG back-edge into non-frame block lin_param" "E_FRAME_SLOT_ESCAPE" "neg_uaf_backedge_launder.lemmy" <<'EOF'
+fn @uaf_loop(%hp : ptr, %c : i1) lin (%hr : %hp ↦ i32 1) → ret(%outp : ptr) lin (%outr : %outp ↦ i32 1) / {} {
+entry:
+  %sp = alloca i32 as %s
+  jmp wr(%sp) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 1, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp prep(%p1) lin (%pt, %anc)
+prep(%q : ptr) lin (%sr : %q ↦ i32 1, %a : SlotAnchor %frame %q i32 4):
+  jmp lp(%hp, %c) lin (%hr)
+lp(%curp : ptr, %flag : i1) lin (%curr : %curp ↦ i32 1):
+  br %flag, back(), done()
+back():
+  jmp lp(%q, 0) lin (%sr)
+done():
+  ret(%curp) lin (%curr)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "UAF via freeze_ro and dup on split FrameSlot" "E_FRAME_SLOT_ESCAPE" "neg_uaf_freeze_dup.lemmy" <<'EOF'
+fn @uaf_frz() → ret(%p : ptr) lin (%out : %p ↦□ i32 42) / {} {
+entry:
+  %p = alloca i32 as %s
+  jmp wr(%p) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 42, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp split(%p1) lin (%pt, %anc)
+split(%q : ptr) lin (%r : %q ↦ i32 42, %a : SlotAnchor %frame %q i32 4):
+  shift %r ⇒ %fr by freeze_ro
+  dup %fr as (%fr1, %fr2)
+  ret(%q) lin (%fr1)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "bare SlotAnchor dropped on ret rejected" "E_LIN_LEAK" "neg_uaf_bare_anchor_drop.lemmy" <<'EOF'
+fn @drop_anc(%p : ptr) lin (%a : SlotAnchor %frame %p i32 4) → (i32) {
+entry:
+  ret(0)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "bare SlotAnchor returned on ret rejected" "E_FRAME_SLOT_ESCAPE" "neg_uaf_ret_anchor.lemmy" <<'EOF'
+fn @ret_anc(%p : ptr) lin (%a : SlotAnchor %frame %p i32 4) → ret() lin (%o : SlotAnchor %frame %p i32 4) / {} {
+entry:
+  ret() lin (%a)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "bare SlotAnchor forged into FrameSlot via FrameSlot.fold rejected" "E_PROVE" "neg_uaf_forge_fold.lemmy" <<'EOF'
+fn @forge_fold(%p : ptr) lin (%a : SlotAnchor %frame %p i32 4) → (i32) {
+entry:
+  shift %a ⇒ %fs by FrameSlot.fold
+  ret(0)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+# Unwrapped iN literal wrapping regressions across store, load, ret, and call requires
+expect_reject_code "store i32 2^32 wraps and cannot prove ensures u(%r) == 2^32" "E_PROVE" "neg_store_wrap_u.lemmy" <<'EOF'
+fn @f() → ret(%r : i32)
+  ensures (u(%r) == 4294967296)
+{
+entry:
+  %p = alloca i32 as %s
+  jmp wr() lin (%s)
+wr() lin (%fs : FrameSlot %frame %p i32 4):
+  store i32 4294967296, %p using %fs as %s1
+  jmp rd() lin (%s1)
+rd() lin (%s2 : (%p ↦ i32 4294967296) ∗ SlotAnchor %frame %p i32 4):
+  %r = load i32, %p using %s2
+  jmp to_u(%r) lin (%s2)
+to_u(%a : i32) lin (%s3 : (%p ↦ i32 ?) ∗ SlotAnchor %frame %p i32 4):
+  jmp done(%a) lin (%s3)
+done(%res : i32) lin (%f2 : FrameSlot %frame %p i32 4):
+  ret(%res)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @f()
+  ret(%r)
+}
+EOF
+
+expect_reject_code "load from PointsTo with 2^32 wraps and cannot prove ensures u(%v) == 2^32" "E_PROVE" "neg_load_wrap_u.lemmy" <<'EOF'
+fn @f(%p : ptr) lin borrow (%r : %p ↦ i32 4294967296) → ret(%v : i32)
+  ensures (u(%v) == 4294967296)
+{
+entry:
+  %v = load i32, %p using %r
+  ret(%v)
+}
+export "main" fn @main() → (i32) {
+entry:
+  ret(0)
+}
+EOF
+
+expect_reject_code "ret i32 2^32 wraps and cannot prove raw ensures %r == 2^32" "E_PROVE" "neg_ret_raw_wrap.lemmy" <<'EOF'
+fn @f() → ret(%r : i32)
+  ensures (%r == 4294967296)
+{
+entry:
+  ret(4294967296)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @f()
+  ret(%r)
+}
+EOF
+
+expect_reject_code "call i32 2^32 wraps and cannot satisfy requires u(%v) == 2^32" "E_PROVE" "neg_call_req_wrap_u.lemmy" <<'EOF'
+fn @f(%v : i32) → (i32)
+  requires (u(%v) == 4294967296)
+{
+entry:
+  %c = icmp eq i32 %v, 0
+  %r = zext i1 %c to i32
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @f(4294967296)
+  ret(%r)
+}
+EOF
+
+expect_reject_code "call i32 2^32 wraps and cannot satisfy requires s(%v) == 2^32" "E_PROVE" "neg_call_req_wrap_s.lemmy" <<'EOF'
+fn @g(%v : i32) → (i32)
+  requires (s(%v) == 4294967296)
+{
+entry:
+  ret(0)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @g(4294967296)
+  ret(%r)
+}
+EOF
+
 echo "  PASS: $PASS_NEG adversarial negative tests rejected (rc 6/7/8, zero output on default and --jobs=1)"
 
 echo "[2/4] Verifying default kernel verification catches bad CIC proof on compile (-o and --emit-core)..."
@@ -4965,5 +5224,165 @@ EOF
   done
   printf 'export "main" fn @main() → ret(%%r : i32) / {} {\nentry:\n  %%v = call @f0()\n  ret(%%v)\n}\n'
 } | run_verified_e2e_neg "ELF64 >64 symbols cap" "$V_BASE" "ver_neg23_elf64_cap.lemmy"
-echo "  PASS: --trust=verified --opt=O0 E2E (3 positive native==lemmyi=42 + 23 fail-closed negatives)"
+
+run_verified_e2e_neg "UAF split FrameSlot via block lin_param" "$V_BASE" "ver_neg24_uaf_exp2h.lemmy" <<'EOF'
+fn @uaf() → ret(%p : ptr) lin (%out : %p ↦ i32 42) / {} {
+entry:
+  %p = alloca i32 as %s
+  jmp wr(%p) lin (%s)
+wr(%p1 : ptr) lin (%fs : FrameSlot %frame %p1 i32 4):
+  store i32 42, %p1 using %fs as %s1
+  shift %s1 ⇒ %pt, %anc by frame
+  jmp split(%p1) lin (%pt, %anc)
+split(%q : ptr) lin (%r : %q ↦ i32 42, %a : SlotAnchor %frame %q i32 4):
+  jmp escape(%q) lin (%r)
+escape(%e : ptr) lin (%er : %e ↦ i32 42):
+  ret(%e) lin (%er)
+}
+export "main" fn @main() → ret(%ans : i32) / {} {
+entry:
+  %p = call @uaf() as %r
+  %v = load i32, %p using %r
+  ret(%v)
+}
+EOF
+
+run_verified_e2e_neg "store i32 2^32 false ensures" "$V_BASE" "ver_neg25_store_wrap.lemmy" <<'EOF'
+fn @f() → ret(%r : i32)
+  ensures (u(%r) == 4294967296)
+{
+entry:
+  %p = alloca i32 as %s
+  jmp wr() lin (%s)
+wr() lin (%fs : FrameSlot %frame %p i32 4):
+  store i32 4294967296, %p using %fs as %s1
+  jmp rd() lin (%s1)
+rd() lin (%s2 : (%p ↦ i32 4294967296) ∗ SlotAnchor %frame %p i32 4):
+  %r = load i32, %p using %s2
+  jmp to_u(%r) lin (%s2)
+to_u(%a : i32) lin (%s3 : (%p ↦ i32 ?) ∗ SlotAnchor %frame %p i32 4):
+  jmp done(%a) lin (%s3)
+done(%res : i32) lin (%f2 : FrameSlot %frame %p i32 4):
+  ret(%res)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @f()
+  ret(%r)
+}
+EOF
+
+# Positive verified E2E + -O0/-O1/-O2/lemmyi parity regressions for wrapped literals & RangeFact clamping
+run_verified_e2e_pos "store i32 2^32 wraps to 0 and satisfies ensures u(%r) == 0" "ver_e2e_pos4_store_wrap_zero.lemmy" 0 7 <<'EOF'
+fn @f() → ret(%r : i32)
+  ensures (u(%r) == 0)
+{
+entry:
+  %p = alloca i32 as %s
+  jmp wr() lin (%s)
+wr() lin (%fs : FrameSlot %frame %p i32 4):
+  store i32 4294967296, %p using %fs as %s1
+  jmp rd() lin (%s1)
+rd() lin (%s2 : (%p ↦ i32 0) ∗ SlotAnchor %frame %p i32 4):
+  %r = load i32, %p using %s2
+  jmp to_u(%r) lin (%s2)
+to_u(%a : i32) lin (%s3 : (%p ↦ i32 ?) ∗ SlotAnchor %frame %p i32 4):
+  jmp done(%a) lin (%s3)
+done(%res : i32) lin (%f2 : FrameSlot %frame %p i32 4):
+  ret(%res)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @f()
+  ret(%r)
+}
+EOF
+
+run_verified_e2e_pos "call i32 2^32 satisfies requires u(%v) == 0 with O0/O1/O2/lemmyi parity" "ver_e2e_pos5_req_wrap_parity.lemmy" 1 1 <<'EOF'
+fn @f(%v : i32) → (i32)
+  requires (u(%v) == 0)
+{
+entry:
+  %c = icmp eq i32 %v, 0
+  %r = zext i1 %c to i32
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @f(4294967296)
+  ret(%r)
+}
+EOF
+for optlvl in O1 O2; do
+  "$LEMMYC" --target=x86_64 --opt="$optlvl" --trust=mebro --standalone "$TMPDIR/ver_e2e_pos5_req_wrap_parity.lemmy" -o "$TMPDIR/ver_e2e_pos5_${optlvl}.o" \
+    || fail "req_wrap_parity compile failed at $optlvl"
+  "$LD" -static -o "$TMPDIR/ver_e2e_pos5_${optlvl}.bin" "$TMPDIR/ver_e2e_pos5_${optlvl}.o" \
+    || fail "req_wrap_parity link failed at $optlvl"
+  set +e
+  "$TMPDIR/ver_e2e_pos5_${optlvl}.bin" >/dev/null 2>&1
+  opt_rc=$?
+  set -e
+  [ "$opt_rc" -eq 1 ] || fail "req_wrap_parity at $optlvl exited $opt_rc, expected 1"
+done
+
+run_verified_e2e_pos "call i32 -1 satisfies requires s(%v) == -1" "ver_e2e_pos6_req_signed_ok.lemmy" 1 1 <<'EOF'
+fn @g(%v : i32) → (i32)
+  requires (s(%v) == -1)
+{
+entry:
+  %c = icmp slt i32 %v, 0
+  %r = zext i1 %c to i32
+  ret(%r)
+}
+export "main" fn @main() → (i32) {
+entry:
+  %r = call @g(-1)
+  ret(%r)
+}
+EOF
+
+# Direct unit test: opt_proof_range_align_exact_fn ignores out-of-width RangeFact [2^32, 2^32] on i32
+cat > "$TMPDIR/pos_opt_range_clamp.lemmy" <<EOF
+include "$ROOT/lemmyc/ir.lemmy"
+include "$ROOT/lemmyc/backend_spirv.lemmy"
+include "$ROOT/lemmyc/backend_wgsl.lemmy"
+include "$ROOT/lemmyc/opt.lemmy"
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let f = FnDecl {
+    name := "@f",
+    export_info := none,
+    inline_hint := InlineHint.Default,
+    params := [Param { name := "%v", ty := CoreType.I32 }],
+    results := [CoreType.I1],
+    blocks := [Block {
+      label := "entry",
+      params := [],
+      instrs := [Instr.ICmp("%c", CmpPred.Eq, CoreType.I32, Operand.Local("%v"), Operand.Lit(CoreType.I32, Val.Bits(32, 0)))],
+      term := Term.Ret([Operand.Local("%c")]),
+      cold := false
+    }]
+  }
+  let rf = RangeFact { fn_name := "@f", ssa_name := "%v", is_signed := false, min_val := 4294967296, max_val := 4294967296, state := FactState.Proved }
+  let pm = ProofMeta { noalias := [], readonly := [], ranges := [rf], aligns := [], exacts := [], non_nans := [], obligations := [] }
+  var used : List[FactState] = []
+  let f2 = opt_proof_range_align_exact_fn(64, FactsMode.Proved, pm, f, mut used)
+  match f2.blocks[0].instrs[0] {
+    Instr.ICmp(_, _, _, _, _) ⇒ 0
+    _                         ⇒ 1
+  }
+}
+EOF
+orc_msg="$("$LEMMYC" --target=x86_64 --opt=O2 --trust=mebro --standalone "$TMPDIR/pos_opt_range_clamp.lemmy" -o "$TMPDIR/pos_opt_range_clamp.o" 2>&1)" \
+  || fail "pos_opt_range_clamp compile failed: $orc_msg"
+"$LD" -static -o "$TMPDIR/pos_opt_range_clamp.bin" "$TMPDIR/pos_opt_range_clamp.o" \
+  || fail "pos_opt_range_clamp link failed"
+set +e
+"$TMPDIR/pos_opt_range_clamp.bin" >/dev/null 2>&1
+orc_rc=$?
+set -e
+[ "$orc_rc" -eq 0 ] || fail "pos_opt_range_clamp failed (out-of-width RangeFact folded icmp!)"
+PASS_POS=$((PASS_POS + 1))
+
+echo "  PASS: --trust=verified --opt=O0 E2E (6 positive native==lemmyi + 25 fail-closed negatives + O0/O1/O2 parity + opt range clamp)"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"
