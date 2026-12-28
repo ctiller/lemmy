@@ -3431,3 +3431,709 @@ def x86_o0_emit_core_fn(f : FnDecl, all_fns : List[FnDecl]) → Result[X86O0Emit
       }
   }
 }
+
+; ============================================================================
+; 7. Shipped Executable `-O0` Memory-Safety Verifier (Verified-Validator)
+; ============================================================================
+; Pure, total, structurally recursive validator over `X86O0Fn` called live by
+; `emit_x86_64_shard` under `TrustMode.Verified` and proved sound directly in
+; `lemmyc/proofs/x86_o0_e2e_memsafe.lemmy` (`x86_o0_verify_mod_mem_safe` ->
+; `x86_o0_mem_safe` -> `l4_x86_prog_refines_core`).
+;
+; Architecture:
+;   - `x86_o0_ms_infer_invs` computes per-block entry abstract states via a
+;     bounded monotone fixpoint (untrusted oracle; never needs a CIC proof).
+;   - `x86_o0_ms_check_fn` is a 1-pass structural validator checking:
+;       (a) Frame bounds (`lo <= phi_base`, `phi_base * 8 <= frame_bytes <= 4096`)
+;           and SSA/alloca slot disjointness (`ssa < lo <= payload_slot < phi_base`).
+;       (b) SSA definedness (`defd`) for every operand, copy, branch, call, ret.
+;       (c) Provenance/bounds/alignment (`ptrs`, `allocd`) for every `ILoad`/`IStore`:
+;           only live frame-local allocas (plus in-bounds aligned `FieldPtr`/`CKId`)
+;           may be dereferenced; null/param/loaded/arbitrary pointers are rejected.
+;       (d) No frame-pointer escape (`non_ptr`): frame pointers cannot be returned
+;           (`TRet`), stored to memory (`IStore` val), passed to callees (`ICall`),
+;           or laundered through CFG merges or `PtrToInt`.
+
+def x86_o0_ms_and(a : Bool, b : Bool) → Bool {
+  if a then b else false
+}
+
+def x86_o0_ms_eq_b(a : Nat, b : Nat) → Bool {
+  a == b
+}
+
+def x86_o0_ms_le_b(a : Nat, b : Nat) → Bool {
+  a ≤ b
+}
+
+def x86_o0_ms_lt_b(a : Nat, b : Nat) → Bool {
+  a + 1 ≤ b
+}
+
+def x86_o0_ms_ty_width(ty : X86O0Ty) → Nat {
+  match ty {
+    X86O0Ty.T1   ⇒ 1
+    X86O0Ty.T32  ⇒ 4
+    X86O0Ty.T64  ⇒ 8
+    X86O0Ty.TPtr ⇒ 8
+  }
+}
+
+def x86_o0_ms_align_ok(ty : X86O0Ty, off : Nat) → Bool {
+  match ty {
+    X86O0Ty.T1   ⇒ true
+    X86O0Ty.T32  ⇒ if x86_o0_ms_eq_b(off, 0) then true else x86_o0_ms_eq_b(off, 4)
+    X86O0Ty.T64  ⇒ x86_o0_ms_eq_b(off, 0)
+    X86O0Ty.TPtr ⇒ x86_o0_ms_eq_b(off, 0)
+  }
+}
+
+type X86O0MsPtr {
+  slot : Nat
+  ps   : Nat
+  off  : Nat
+}
+
+type X86O0MsAbs {
+  defd    : List[Nat]
+  allocd  : List[Nat]
+  ptrs    : List[X86O0MsPtr]
+  non_ptr : List[Nat]
+}
+
+def x86_o0_ms_has_nat(xs : List[Nat], x : Nat) → Bool
+  decreases xs
+{
+  match xs {
+    []        ⇒ false
+    h :: rest ⇒ if x86_o0_ms_eq_b(h, x) then true else x86_o0_ms_has_nat(rest, x)
+  }
+}
+
+def x86_o0_ms_add_nat(xs : List[Nat], x : Nat) → List[Nat] {
+  if x86_o0_ms_has_nat(xs, x) then xs else x :: xs
+}
+
+def x86_o0_ms_rem_nat(xs : List[Nat], x : Nat) → List[Nat]
+  decreases xs
+{
+  match xs {
+    []        ⇒ []
+    h :: rest ⇒
+      if x86_o0_ms_eq_b(h, x) then x86_o0_ms_rem_nat(rest, x)
+      else h :: x86_o0_ms_rem_nat(rest, x)
+  }
+}
+
+def x86_o0_ms_sub_nat(req : List[Nat], have : List[Nat]) → Bool
+  decreases req
+{
+  match req {
+    []        ⇒ true
+    h :: rest ⇒ x86_o0_ms_and(x86_o0_ms_has_nat(have, h), x86_o0_ms_sub_nat(rest, have))
+  }
+}
+
+def x86_o0_ms_inter_nat(xs : List[Nat], ys : List[Nat]) → List[Nat]
+  decreases xs
+{
+  match xs {
+    []        ⇒ []
+    h :: rest ⇒
+      if x86_o0_ms_has_nat(ys, h) then h :: x86_o0_ms_inter_nat(rest, ys)
+      else x86_o0_ms_inter_nat(rest, ys)
+  }
+}
+
+def x86_o0_ms_lookup_ptr(ps : List[X86O0MsPtr], s : Nat) → Option[X86O0MsPtr]
+  decreases ps
+{
+  match ps {
+    []        ⇒ none
+    q :: rest ⇒ if x86_o0_ms_eq_b(q.slot, s) then some(q) else x86_o0_ms_lookup_ptr(rest, s)
+  }
+}
+
+def x86_o0_ms_has_ptr(ps : List[X86O0MsPtr], s : Nat, p_ps : Nat, off : Nat) → Bool
+  decreases ps
+{
+  match ps {
+    [] ⇒ false
+    q :: rest ⇒
+      if x86_o0_ms_and(x86_o0_ms_eq_b(q.slot, s),
+           x86_o0_ms_and(x86_o0_ms_eq_b(q.ps, p_ps), x86_o0_ms_eq_b(q.off, off)))
+      then true
+      else x86_o0_ms_has_ptr(rest, s, p_ps, off)
+  }
+}
+
+def x86_o0_ms_rem_ptr(ps : List[X86O0MsPtr], s : Nat) → List[X86O0MsPtr]
+  decreases ps
+{
+  match ps {
+    []        ⇒ []
+    q :: rest ⇒
+      if x86_o0_ms_eq_b(q.slot, s) then x86_o0_ms_rem_ptr(rest, s)
+      else q :: x86_o0_ms_rem_ptr(rest, s)
+  }
+}
+
+def x86_o0_ms_sub_ptr(req : List[X86O0MsPtr], have : List[X86O0MsPtr]) → Bool
+  decreases req
+{
+  match req {
+    []        ⇒ true
+    q :: rest ⇒ x86_o0_ms_and(x86_o0_ms_has_ptr(have, q.slot, q.ps, q.off), x86_o0_ms_sub_ptr(rest, have))
+  }
+}
+
+def x86_o0_ms_inter_ptr(xs : List[X86O0MsPtr], ys : List[X86O0MsPtr]) → List[X86O0MsPtr]
+  decreases xs
+{
+  match xs {
+    []        ⇒ []
+    q :: rest ⇒
+      if x86_o0_ms_has_ptr(ys, q.slot, q.ps, q.off) then q :: x86_o0_ms_inter_ptr(rest, ys)
+      else x86_o0_ms_inter_ptr(rest, ys)
+  }
+}
+
+def x86_o0_ms_sub(req : X86O0MsAbs, have : X86O0MsAbs) → Bool {
+  x86_o0_ms_and(x86_o0_ms_sub_nat(req.defd, have.defd),
+    x86_o0_ms_and(x86_o0_ms_sub_nat(req.allocd, have.allocd),
+      x86_o0_ms_and(x86_o0_ms_sub_ptr(req.ptrs, have.ptrs),
+        x86_o0_ms_sub_nat(req.non_ptr, have.non_ptr))))
+}
+
+def x86_o0_ms_join_abs(a : X86O0MsAbs, b : X86O0MsAbs) → X86O0MsAbs {
+  X86O0MsAbs {
+    defd    := x86_o0_ms_inter_nat(a.defd, b.defd),
+    allocd  := x86_o0_ms_inter_nat(a.allocd, b.allocd),
+    ptrs    := x86_o0_ms_inter_ptr(a.ptrs, b.ptrs),
+    non_ptr := x86_o0_ms_inter_nat(a.non_ptr, b.non_ptr)
+  }
+}
+
+def x86_o0_ms_abs_eq(a : X86O0MsAbs, b : X86O0MsAbs) → Bool {
+  x86_o0_ms_and(x86_o0_ms_sub(a, b), x86_o0_ms_sub(b, a))
+}
+
+def x86_o0_ms_opt_eq(a : Option[X86O0MsAbs], b : Option[X86O0MsAbs]) → Bool {
+  match a {
+    none ⇒
+      match b {
+        none    ⇒ true
+        some(_) ⇒ false
+      }
+    some(x) ⇒
+      match b {
+        none    ⇒ false
+        some(y) ⇒ x86_o0_ms_abs_eq(x, y)
+      }
+  }
+}
+
+def x86_o0_ms_invs_eq(xs : List[Option[X86O0MsAbs]], ys : List[Option[X86O0MsAbs]]) → Bool
+  decreases xs
+{
+  match xs {
+    [] ⇒
+      match ys {
+        []     ⇒ true
+        _ :: _ ⇒ false
+      }
+    x :: xt ⇒
+      match ys {
+        []      ⇒ false
+        y :: yt ⇒ x86_o0_ms_and(x86_o0_ms_opt_eq(x, y), x86_o0_ms_invs_eq(xt, yt))
+      }
+  }
+}
+
+def x86_o0_ms_min_nat(a : Nat, b : Nat) → Nat {
+  if x86_o0_ms_le_b(a, b) then a else b
+}
+
+def x86_o0_ms_min_insns(insns : List[X86O0Insn], acc : Nat) → Nat
+  decreases insns
+{
+  match insns {
+    [] ⇒ acc
+    ins :: rest ⇒
+      let acc1 = match ins {
+        X86O0Insn.IAlloca(_, ps, _) ⇒ x86_o0_ms_min_nat(acc, ps)
+        _                           ⇒ acc
+      }
+      x86_o0_ms_min_insns(rest, acc1)
+  }
+}
+
+def x86_o0_ms_min_blks(blks : List[X86O0Block], acc : Nat) → Nat
+  decreases blks
+{
+  match blks {
+    []        ⇒ acc
+    b :: rest ⇒ x86_o0_ms_min_blks(rest, x86_o0_ms_min_insns(b.insns, acc))
+  }
+}
+
+def x86_o0_ms_min_alloca(f : X86O0Fn) → Nat {
+  x86_o0_ms_min_blks(f.blocks, f.phi_base)
+}
+
+def x86_o0_ms_opnd_def(lo : Nat, abs : X86O0MsAbs, op : X86O0Opnd) → Bool {
+  match op {
+    X86O0Opnd.Imm(_)  ⇒ true
+    X86O0Opnd.Slot(s) ⇒ x86_o0_ms_and(x86_o0_ms_lt_b(s, lo), x86_o0_ms_has_nat(abs.defd, s))
+  }
+}
+
+def x86_o0_ms_opnd_non_ptr(lo : Nat, abs : X86O0MsAbs, op : X86O0Opnd) → Bool {
+  match op {
+    X86O0Opnd.Imm(_)  ⇒ true
+    X86O0Opnd.Slot(s) ⇒
+      x86_o0_ms_and(x86_o0_ms_opnd_def(lo, abs, X86O0Opnd.Slot(s)),
+        x86_o0_ms_has_nat(abs.non_ptr, s))
+  }
+}
+
+def x86_o0_ms_opnds_non_ptr(lo : Nat, abs : X86O0MsAbs, ops : List[X86O0Opnd]) → Bool
+  decreases ops
+{
+  match ops {
+    []        ⇒ true
+    o :: rest ⇒ x86_o0_ms_and(x86_o0_ms_opnd_non_ptr(lo, abs, o), x86_o0_ms_opnds_non_ptr(lo, abs, rest))
+  }
+}
+
+def x86_o0_ms_ptr_ok(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ty : X86O0Ty, ptr_op : X86O0Opnd) → Bool {
+  match ptr_op {
+    X86O0Opnd.Imm(_) ⇒ false
+    X86O0Opnd.Slot(s) ⇒
+      if x86_o0_ms_opnd_def(lo, abs, X86O0Opnd.Slot(s)) then
+        match x86_o0_ms_lookup_ptr(abs.ptrs, s) {
+          none ⇒ false
+          some(p) ⇒
+            x86_o0_ms_and(x86_o0_ms_le_b(lo, p.ps),
+              x86_o0_ms_and(x86_o0_ms_lt_b(p.ps, phi_base),
+                x86_o0_ms_and(x86_o0_ms_has_nat(abs.allocd, p.ps),
+                  x86_o0_ms_and(x86_o0_ms_le_b(p.off + x86_o0_ms_ty_width(ty), 8),
+                    x86_o0_ms_align_ok(ty, p.off)))))
+        }
+      else false
+  }
+}
+
+def x86_o0_ms_step_bin_ptr(dst : Nat, op : X86O0BinOp, ty : X86O0Ty, a : X86O0Opnd, b : X86O0Opnd, ptrs : List[X86O0MsPtr]) → Option[X86O0MsPtr] {
+  match ty {
+    X86O0Ty.TPtr ⇒
+      match a {
+        X86O0Opnd.Slot(bs) ⇒
+          match b {
+            X86O0Opnd.Imm(k) ⇒
+              match x86_o0_ms_lookup_ptr(ptrs, bs) {
+                none ⇒ none
+                some(p) ⇒
+                  match op {
+                    X86O0BinOp.BAdd ⇒
+                      if x86_o0_ms_le_b(p.off + k, 8)
+                      then some(X86O0MsPtr { slot := dst, ps := p.ps, off := p.off + k })
+                      else none
+                    X86O0BinOp.BOr ⇒
+                      if x86_o0_ms_eq_b(k, 0)
+                      then some(X86O0MsPtr { slot := dst, ps := p.ps, off := p.off })
+                      else none
+                    _ ⇒ none
+                  }
+              }
+            _ ⇒ none
+          }
+        _ ⇒ none
+      }
+    _ ⇒ none
+  }
+}
+
+def x86_o0_ms_step_insn(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ins : X86O0Insn) → Option[X86O0MsAbs] {
+  match ins {
+    X86O0Insn.IConst(dst, _, _) ⇒
+      if x86_o0_ms_lt_b(dst, lo) then
+        some(X86O0MsAbs {
+          defd    := x86_o0_ms_add_nat(abs.defd, dst),
+          allocd  := abs.allocd,
+          ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
+          non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
+        })
+      else none
+    X86O0Insn.IBin(dst, op, ty, a, b) ⇒
+      if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo),
+           x86_o0_ms_and(x86_o0_ms_opnd_def(lo, abs, a), x86_o0_ms_opnd_def(lo, abs, b)))
+      then
+        let defd1 = x86_o0_ms_add_nat(abs.defd, dst)
+        let ptrs0 = x86_o0_ms_rem_ptr(abs.ptrs, dst)
+        let np0   = x86_o0_ms_rem_nat(abs.non_ptr, dst)
+        match x86_o0_ms_step_bin_ptr(dst, op, ty, a, b, abs.ptrs) {
+          some(q) ⇒
+            some(X86O0MsAbs { defd := defd1, allocd := abs.allocd, ptrs := q :: ptrs0, non_ptr := np0 })
+          none ⇒
+            let np1 =
+              if x86_o0_ms_and(x86_o0_ms_opnd_non_ptr(lo, abs, a), x86_o0_ms_opnd_non_ptr(lo, abs, b))
+              then x86_o0_ms_add_nat(np0, dst)
+              else np0
+            some(X86O0MsAbs { defd := defd1, allocd := abs.allocd, ptrs := ptrs0, non_ptr := np1 })
+        }
+      else none
+    X86O0Insn.ICmp(dst, _, _, a, b) ⇒
+      if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo),
+           x86_o0_ms_and(x86_o0_ms_opnd_def(lo, abs, a), x86_o0_ms_opnd_def(lo, abs, b)))
+      then
+        some(X86O0MsAbs {
+          defd    := x86_o0_ms_add_nat(abs.defd, dst),
+          allocd  := abs.allocd,
+          ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
+          non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
+        })
+      else none
+    X86O0Insn.IAlloca(dst, ps, _) ⇒
+      if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo),
+           x86_o0_ms_and(x86_o0_ms_le_b(lo, ps), x86_o0_ms_lt_b(ps, phi_base)))
+      then
+        some(X86O0MsAbs {
+          defd    := x86_o0_ms_add_nat(abs.defd, dst),
+          allocd  := x86_o0_ms_add_nat(abs.allocd, ps),
+          ptrs    := X86O0MsPtr { slot := dst, ps := ps, off := 0 } :: x86_o0_ms_rem_ptr(abs.ptrs, dst),
+          non_ptr := x86_o0_ms_rem_nat(abs.non_ptr, dst)
+        })
+      else none
+    X86O0Insn.ILoad(dst, ty, ptr_op) ⇒
+      if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo), x86_o0_ms_ptr_ok(lo, phi_base, abs, ty, ptr_op)) then
+        some(X86O0MsAbs {
+          defd    := x86_o0_ms_add_nat(abs.defd, dst),
+          allocd  := abs.allocd,
+          ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
+          non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
+        })
+      else none
+    X86O0Insn.IStore(ty, val_op, ptr_op) ⇒
+      if x86_o0_ms_and(x86_o0_ms_opnd_non_ptr(lo, abs, val_op), x86_o0_ms_ptr_ok(lo, phi_base, abs, ty, ptr_op))
+      then some(abs)
+      else none
+    X86O0Insn.ICall(dst_opt, _, args) ⇒
+      if x86_o0_ms_opnds_non_ptr(lo, abs, args) then
+        match dst_opt {
+          none ⇒ some(abs)
+          some(dst) ⇒
+            if x86_o0_ms_lt_b(dst, lo) then
+              some(X86O0MsAbs {
+                defd    := x86_o0_ms_add_nat(abs.defd, dst),
+                allocd  := abs.allocd,
+                ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
+                non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
+              })
+            else none
+        }
+      else none
+  }
+}
+
+def x86_o0_ms_step_insns(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, insns : List[X86O0Insn]) → Option[X86O0MsAbs]
+  decreases insns
+{
+  match insns {
+    [] ⇒ some(abs)
+    ins :: rest ⇒
+      match x86_o0_ms_step_insn(lo, phi_base, abs, ins) {
+        none      ⇒ none
+        some(st1) ⇒ x86_o0_ms_step_insns(lo, phi_base, st1, rest)
+      }
+  }
+}
+
+def x86_o0_ms_copies_ok(lo : Nat, abs : X86O0MsAbs, copies : List[X86O0Copy]) → Bool
+  decreases copies
+{
+  match copies {
+    [] ⇒ true
+    c :: rest ⇒
+      x86_o0_ms_and(x86_o0_ms_lt_b(c.dst_slot, lo),
+        x86_o0_ms_and(x86_o0_ms_opnd_def(lo, abs, c.src),
+          x86_o0_ms_copies_ok(lo, abs, rest)))
+  }
+}
+
+def x86_o0_ms_apply_copy(orig : X86O0MsAbs, cur : X86O0MsAbs, c : X86O0Copy) → X86O0MsAbs {
+  let d = c.dst_slot
+  let defd1 = x86_o0_ms_add_nat(cur.defd, d)
+  let ptrs0 = x86_o0_ms_rem_ptr(cur.ptrs, d)
+  let np0   = x86_o0_ms_rem_nat(cur.non_ptr, d)
+  match c.src {
+    X86O0Opnd.Imm(_) ⇒
+      X86O0MsAbs { defd := defd1, allocd := cur.allocd, ptrs := ptrs0, non_ptr := x86_o0_ms_add_nat(np0, d) }
+    X86O0Opnd.Slot(s) ⇒
+      let ptrs1 = match x86_o0_ms_lookup_ptr(orig.ptrs, s) {
+        none    ⇒ ptrs0
+        some(p) ⇒ X86O0MsPtr { slot := d, ps := p.ps, off := p.off } :: ptrs0
+      }
+      let np1 = if x86_o0_ms_has_nat(orig.non_ptr, s) then x86_o0_ms_add_nat(np0, d) else np0
+      X86O0MsAbs { defd := defd1, allocd := cur.allocd, ptrs := ptrs1, non_ptr := np1 }
+  }
+}
+
+def x86_o0_ms_apply_copies(orig : X86O0MsAbs, cur : X86O0MsAbs, copies : List[X86O0Copy]) → X86O0MsAbs
+  decreases copies
+{
+  match copies {
+    []        ⇒ cur
+    c :: rest ⇒ x86_o0_ms_apply_copies(orig, x86_o0_ms_apply_copy(orig, cur, c), rest)
+  }
+}
+
+def x86_o0_ms_inv_at(invs : List[Option[X86O0MsAbs]], idx : Nat) → Option[X86O0MsAbs]
+  decreases invs
+{
+  match invs {
+    []        ⇒ none
+    o :: rest ⇒ if idx == 0 then o else x86_o0_ms_inv_at(rest, idx - 1)
+  }
+}
+
+def x86_o0_ms_check_edge(lo : Nat, nblks : Nat, invs : List[Option[X86O0MsAbs]], abs : X86O0MsAbs, tgt : Nat, copies : List[X86O0Copy]) → Bool {
+  if x86_o0_ms_and(x86_o0_ms_lt_b(tgt, nblks), x86_o0_ms_copies_ok(lo, abs, copies)) then
+    match x86_o0_ms_inv_at(invs, tgt) {
+      none       ⇒ false
+      some(tinv) ⇒ x86_o0_ms_sub(tinv, x86_o0_ms_apply_copies(abs, abs, copies))
+    }
+  else false
+}
+
+def x86_o0_ms_check_term(lo : Nat, nblks : Nat, invs : List[Option[X86O0MsAbs]], abs : X86O0MsAbs, term : X86O0Term) → Bool {
+  match term {
+    X86O0Term.TRet(vo) ⇒
+      match vo {
+        none    ⇒ true
+        some(v) ⇒ x86_o0_ms_opnd_non_ptr(lo, abs, v)
+      }
+    X86O0Term.TJmp(tgt, copies) ⇒
+      x86_o0_ms_check_edge(lo, nblks, invs, abs, tgt, copies)
+    X86O0Term.TBr(cond, ti, tc, fi, fc) ⇒
+      x86_o0_ms_and(x86_o0_ms_opnd_def(lo, abs, cond),
+        x86_o0_ms_and(x86_o0_ms_check_edge(lo, nblks, invs, abs, ti, tc),
+          x86_o0_ms_check_edge(lo, nblks, invs, abs, fi, fc)))
+  }
+}
+
+def x86_o0_ms_check_blk(lo : Nat, phi_base : Nat, nblks : Nat, invs : List[Option[X86O0MsAbs]], ob : Option[X86O0MsAbs], blk : X86O0Block) → Bool {
+  match ob {
+    none ⇒ true
+    some(abs0) ⇒
+      match x86_o0_ms_step_insns(lo, phi_base, abs0, blk.insns) {
+        none       ⇒ false
+        some(abs1) ⇒ x86_o0_ms_check_term(lo, nblks, invs, abs1, blk.term)
+      }
+  }
+}
+
+def x86_o0_ms_check_blks(lo : Nat, phi_base : Nat, nblks : Nat, invs : List[Option[X86O0MsAbs]], rem_invs : List[Option[X86O0MsAbs]], blks : List[X86O0Block]) → Bool
+  decreases blks
+{
+  match blks {
+    [] ⇒
+      match rem_invs {
+        []     ⇒ true
+        _ :: _ ⇒ false
+      }
+    b :: brest ⇒
+      match rem_invs {
+        []          ⇒ false
+        ob :: irest ⇒
+          x86_o0_ms_and(x86_o0_ms_check_blk(lo, phi_base, nblks, invs, ob, b),
+            x86_o0_ms_check_blks(lo, phi_base, nblks, invs, irest, brest))
+      }
+  }
+}
+
+def x86_o0_ms_params_ok(lo : Nat, ps : List[X86O0ParamSlot]) → Bool
+  decreases ps
+{
+  match ps {
+    []        ⇒ true
+    p :: rest ⇒ x86_o0_ms_and(x86_o0_ms_lt_b(p.slot, lo), x86_o0_ms_params_ok(lo, rest))
+  }
+}
+
+def x86_o0_ms_param_slots(ps : List[X86O0ParamSlot]) → List[Nat]
+  decreases ps
+{
+  match ps {
+    []        ⇒ []
+    p :: rest ⇒ x86_o0_ms_add_nat(x86_o0_ms_param_slots(rest), p.slot)
+  }
+}
+
+def x86_o0_ms_entry_abs(ps : List[X86O0ParamSlot]) → X86O0MsAbs {
+  let pns = x86_o0_ms_param_slots(ps)
+  X86O0MsAbs { defd := pns, allocd := [], ptrs := [], non_ptr := pns }
+}
+
+def x86_o0_ms_blks_len(blks : List[X86O0Block]) → Nat
+  decreases blks
+{
+  match blks {
+    []        ⇒ 0
+    _ :: rest ⇒ 1 + x86_o0_ms_blks_len(rest)
+  }
+}
+
+def x86_o0_ms_check_fn(f : X86O0Fn, invs : List[Option[X86O0MsAbs]]) → Bool {
+  let lo = x86_o0_ms_min_alloca(f)
+  let nblks = x86_o0_ms_blks_len(f.blocks)
+  if x86_o0_ms_and(x86_o0_ms_lt_b(0, nblks),
+       x86_o0_ms_and(x86_o0_ms_le_b(lo, f.phi_base),
+         x86_o0_ms_and(x86_o0_ms_le_b(f.phi_base * 8, f.frame_bytes),
+           x86_o0_ms_and(x86_o0_ms_le_b(f.frame_bytes, 4096),
+             x86_o0_ms_params_ok(lo, f.param_slots)))))
+  then
+    match invs {
+      [] ⇒ false
+      o0 :: _ ⇒
+        match o0 {
+          none ⇒ false
+          some(abs0) ⇒
+            x86_o0_ms_and(x86_o0_ms_sub(abs0, x86_o0_ms_entry_abs(f.param_slots)),
+              x86_o0_ms_check_blks(lo, f.phi_base, nblks, invs, invs, f.blocks))
+        }
+    }
+  else false
+}
+
+def x86_o0_ms_nones(n : Nat) → List[Option[X86O0MsAbs]]
+  decreases n
+{
+  if n == 0 then [] else none :: x86_o0_ms_nones(n - 1)
+}
+
+def x86_o0_ms_init_invs(n : Nat, entry : X86O0MsAbs) → List[Option[X86O0MsAbs]] {
+  if n == 0 then [] else some(entry) :: x86_o0_ms_nones(n - 1)
+}
+
+def x86_o0_ms_update_inv(invs : List[Option[X86O0MsAbs]], idx : Nat, incoming : X86O0MsAbs) → List[Option[X86O0MsAbs]]
+  decreases invs
+{
+  match invs {
+    [] ⇒ []
+    o :: rest ⇒
+      if idx == 0 then
+        match o {
+          none     ⇒ some(incoming) :: rest
+          some(ov) ⇒ some(x86_o0_ms_join_abs(ov, incoming)) :: rest
+        }
+      else o :: x86_o0_ms_update_inv(rest, idx - 1, incoming)
+  }
+}
+
+def x86_o0_ms_prop_term(invs : List[Option[X86O0MsAbs]], abs : X86O0MsAbs, term : X86O0Term) → List[Option[X86O0MsAbs]] {
+  match term {
+    X86O0Term.TRet(_) ⇒ invs
+    X86O0Term.TJmp(tgt, copies) ⇒
+      x86_o0_ms_update_inv(invs, tgt, x86_o0_ms_apply_copies(abs, abs, copies))
+    X86O0Term.TBr(_, ti, tc, fi, fc) ⇒
+      let invs1 = x86_o0_ms_update_inv(invs, ti, x86_o0_ms_apply_copies(abs, abs, tc))
+      x86_o0_ms_update_inv(invs1, fi, x86_o0_ms_apply_copies(abs, abs, fc))
+  }
+}
+
+def x86_o0_ms_infer_pass(lo : Nat, phi_base : Nat, blks : List[X86O0Block], idx : Nat, invs : List[Option[X86O0MsAbs]]) → List[Option[X86O0MsAbs]]
+  decreases blks
+{
+  match blks {
+    [] ⇒ invs
+    b :: rest ⇒
+      let invs1 = match x86_o0_ms_inv_at(invs, idx) {
+        none ⇒ invs
+        some(abs0) ⇒
+          match x86_o0_ms_step_insns(lo, phi_base, abs0, b.insns) {
+            none       ⇒ invs
+            some(abs1) ⇒ x86_o0_ms_prop_term(invs, abs1, b.term)
+          }
+      }
+      x86_o0_ms_infer_pass(lo, phi_base, rest, idx + 1, invs1)
+  }
+}
+
+def x86_o0_ms_infer_loop(fuel : Nat, lo : Nat, phi_base : Nat, blks : List[X86O0Block], invs : List[Option[X86O0MsAbs]]) → List[Option[X86O0MsAbs]]
+  decreases fuel
+{
+  if fuel == 0 then invs
+  else
+    let next = x86_o0_ms_infer_pass(lo, phi_base, blks, 0, invs)
+    if x86_o0_ms_invs_eq(invs, next) then invs
+    else x86_o0_ms_infer_loop(fuel - 1, lo, phi_base, blks, next)
+}
+
+def x86_o0_ms_infer_invs(f : X86O0Fn) → List[Option[X86O0MsAbs]] {
+  let lo = x86_o0_ms_min_alloca(f)
+  let nblks = x86_o0_ms_blks_len(f.blocks)
+  let init = x86_o0_ms_init_invs(nblks, x86_o0_ms_entry_abs(f.param_slots))
+  x86_o0_ms_infer_loop(nblks * 4 + 4, lo, f.phi_base, f.blocks, init)
+}
+
+def x86_o0_verify_fn_mem_safe(f : X86O0Fn) → Bool {
+  x86_o0_ms_check_fn(f, x86_o0_ms_infer_invs(f))
+}
+
+def x86_o0_verify_mod_mem_safe(fns : List[X86O0Fn]) → Bool
+  decreases fns
+{
+  match fns {
+    []        ⇒ true
+    f :: rest ⇒ x86_o0_ms_and(x86_o0_verify_fn_mem_safe(f), x86_o0_verify_mod_mem_safe(rest))
+  }
+}
+
+def x86_o0_ms_translate_all(fns : List[TrFn], sigs : TrSigTbl) → Option[List[X86O0Fn]]
+  decreases fns
+{
+  match fns {
+    [] ⇒ some([])
+    f :: rest ⇒
+      match x86_o0_tr_translate(f, sigs) {
+        none ⇒ none
+        some(fn0) ⇒
+          match x86_o0_ms_translate_all(rest, sigs) {
+            none     ⇒ none
+            some(tl) ⇒ some(fn0 :: tl)
+          }
+      }
+  }
+}
+
+def x86_o0_verify_tr_fns_mem_safe(tfns : List[TrFn]) → Bool {
+  match tfns {
+    [] ⇒ false
+    _ ⇒
+      match tr_build_sigs(tfns) {
+        none ⇒ false
+        some(sigs) ⇒
+          match x86_o0_ms_translate_all(tfns, sigs) {
+            none      ⇒ false
+            some(fns) ⇒ x86_o0_verify_mod_mem_safe(fns)
+          }
+      }
+  }
+}
+
+def x86_o0_verify_ir_mod_mem_safe(m : IrModule) → Bool {
+  let prog = m.prog
+  match prog.globals {
+    _ :: _ ⇒ false
+    [] ⇒
+      match prog.externs {
+        _ :: _ ⇒ false
+        [] ⇒
+          match prog.arch_defs {
+            _ :: _ ⇒ false
+            [] ⇒ x86_o0_verify_tr_fns_mem_safe(x86_o0_tr_fns(prog.fns))
+          }
+      }
+  }
+}
