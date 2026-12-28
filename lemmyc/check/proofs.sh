@@ -127,8 +127,8 @@ for pair in \
   "$E2E_ELF_FILE:le_e2e_shipped_elf_o0_start_fuel" \
   "$E2E_ELF_FILE:wit_e2e_shipped_elf64_2fn_exit42" \
   "$E2E_TR_LINK_FILE:tl_src_prog_refines_x86_core" \
-  "$ROOT/lemmyc/proofs/x86_o0_sem.lemmy:sem_ref_step_matches_mdl_step" \
-  "$ROOT/lemmyc/proofs/x86_o0_sem.lemmy:sem_w_mdl_fn42_exits_42" \
+  "$ROOT/lemmyc/proofs/x86_o0_mdl_step.lemmy:sem_ref_step_matches_mdl_step" \
+  "$ROOT/lemmyc/proofs/x86_o0_mdl_step.lemmy:sem_w_mdl_fn42_exits_42" \
   "$ROOT/lemmyc/proofs/x86_o0_lemmyi_ops.lemmy:lo_bin_o0_all_eq" \
   "$ROOT/lemmyc/proofs/x86_o0_lemmyi_ops.lemmy:lo_ashr64_eq"
 do
@@ -349,6 +349,7 @@ seen_e2e_mem=0
 seen_e2e_elf=0
 seen_e2e_tr_link=0
 seen_core_to_tr=0
+seen_mdl_step=0
 for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
   [ -f "$pf" ] || continue
   pbase="$(basename "$pf" .lemmy)"
@@ -358,6 +359,7 @@ for pf in "$ROOT"/lemmyc/proofs/*.lemmy; do
     x86_o0_e2e_link_elf) seen_e2e_elf=1 ;;
     x86_o0_e2e_tr_link) seen_e2e_tr_link=1 ;;
     x86_o0_core_to_tr) seen_core_to_tr=1 ;;
+    x86_o0_mdl_step) seen_mdl_step=1 ;;
   esac
   ddir="$TMPDIR/dump_${pbase}"
   mkdir -p "$ddir"
@@ -401,6 +403,7 @@ done
 [ "$seen_e2e_elf" -eq 1 ]     || fail "standalone lemmyk2 loop missed x86_o0_e2e_link_elf.lemmy"
 [ "$seen_e2e_tr_link" -eq 1 ] || fail "standalone lemmyk2 loop missed x86_o0_e2e_tr_link.lemmy"
 [ "$seen_core_to_tr" -eq 1 ]  || fail "standalone lemmyk2 loop missed x86_o0_core_to_tr.lemmy"
+[ "$seen_mdl_step" -eq 1 ]    || fail "standalone lemmyk2 loop missed x86_o0_mdl_step.lemmy"
 
 echo "[4/7] Running negative tamper checks on copied wp_adequacy.lemmy..."
 
@@ -641,6 +644,7 @@ lemmy_c, root, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
 deny = "--deny=sorry,fuzzed,checked,trap,unimplemented"
 lc_src = open(os.path.join(root, "lemmyc", "lower_core.lemmy"), "r", encoding="utf-8").read()
 bo_src = open(os.path.join(root, "lemmyc", "backend_x86_64_o0.lemmy"), "r", encoding="utf-8").read()
+md_src = open(os.path.join(root, "lemmyc", "models.lemmy"), "r", encoding="utf-8").read()
 lp_src = open(os.path.join(root, "lemmyc", "proofs", "lower_pure_o0.lemmy"), "r", encoding="utf-8").read()
 em_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_memsafe.lemmy"), "r", encoding="utf-8").read()
 el_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_link_elf.lemmy"), "r", encoding="utf-8").read()
@@ -786,6 +790,13 @@ cases = [
             "def x86_o0_verify_ir_mod_mem_safe(m : IrModule) → Bool {\n  let prog = m.prog\n  match prog.globals {\n    _ :: _ ⇒ false",
             "def x86_o0_verify_ir_mod_mem_safe(m : IrModule) → Bool {\n  let prog = m.prog\n  match prog.globals {\n    _ :: _ ⇒ true",
             "core_to_tr_backend_verify_ir_ms"),
+    }),
+    ("mdl_step_shipped_exit_code", "proofs/x86_o0_mdl_step.lemmy", {
+        "models.lemmy": replace_once(
+            md_src,
+            "  else if st.rip == mdl_ret_sentinel() then\n    let code = mdl_x86_reg64(st, 0) mod 256",
+            "  else if st.rip == mdl_ret_sentinel() then\n    let code = (mdl_x86_reg64(st, 0) + 1) mod 256",
+            "mdl_step_shipped_exit_code"),
     }),
 ]
 
