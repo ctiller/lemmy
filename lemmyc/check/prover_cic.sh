@@ -500,6 +500,118 @@ theorem cg_true : ∀ (_fuzz_r : BitVec[64]), True by auto
 theorem cg_pos : ∀ (_fuzz_r : BitVec[64]), gen_pos(_fuzz_r) > 0 by auto
 EOF
 
+expect_cic_ok "p_hof_bare_ident" 4 <<'EOF'
+def dbl(n : Nat) → Nat { n + n }
+def add2(a : Nat, b : Nat) → Nat { a + b }
+def is_pos(n : Nat) → Bool { n > 0 }
+def is_zero(n : Nat) → Bool { n == 0 }
+theorem t_map_ident() : [1, 2, 3].map(dbl) == [2, 4, 6] by { simp }
+theorem t_foldl_ident() : [1, 2, 3].foldl(add2, 10) == 16 by { simp }
+theorem t_all_ident() : [1, 2, 3].all(is_pos) == true by { simp }
+theorem t_any_ident() : [1, 0, 3].any(is_zero) == true by { simp }
+EOF
+
+expect_cic_ok "p_list_index_getd" 4 <<'EOF'
+def safe_idx(xs : List[Nat], i : Nat) → Nat {
+  if i < xs.length then xs[i] else 0
+}
+theorem t_idx_lit() : [10, 20, 30][1] == 20 by { simp }
+theorem t_idx_0(h : Nat, t : List[Nat]) : (h :: t)[0] == h by { refl }
+theorem t_idx_succ(h : Nat, x : Nat, t : List[Nat]) : (h :: x :: t)[1] == x by { refl }
+theorem t_safe_idx() : safe_idx([10, 20, 30], 2) == 30 by { refl }
+EOF
+
+expect_cic_ok "p_list_range" 3 <<'EOF'
+theorem t_range_0() : List.range(0) == [] by { simp }
+theorem t_range_4() : List.range(4) == [0, 1, 2, 3] by { simp }
+theorem t_range_idx() : List.range(5)[3] == 3 by { simp }
+EOF
+
+expect_cic_ok "p_map_ops_and_laws" 10 <<'EOF'
+theorem t_map_empty(k : Nat) : Map.lookup(Map.empty[Nat, Nat], k) == none by { auto }
+theorem t_map_ins_concrete() : Map.lookup(Map.insert(Map.empty[Nat, Nat], 7, 42), 7) == some(42) by { simp }
+theorem t_map_ins_miss_concrete() : Map.lookup(Map.insert(Map.empty[Nat, Nat], 7, 42), 8) == none by { simp }
+theorem t_map_overwrite_concrete() : Map.lookup(Map.insert(Map.insert(Map.empty[Nat, Nat], 7, 10), 7, 99), 7) == some(99) by { simp }
+theorem t_map_contains_hit() : Map.contains(Map.insert(Map.empty[Nat, Nat], 3, 11), 3) == true by { simp }
+theorem t_map_contains_miss() : Map.contains(Map.insert(Map.empty[Nat, Nat], 3, 11), 4) == false by { simp }
+theorem t_map_remove() : Map.lookup(Map.remove(Map.insert(Map.empty[Nat, Nat], 3, 11), 3), 3) == none by { simp }
+theorem t_map_ins_eq_sym(m : Map[Nat, Nat], k : Nat, v : Nat) : Map.lookup(Map.insert(m, k, v), k) == some(v) by {
+  auto
+}
+theorem t_map_ins_ne_sym(m : Map[Nat, Nat], k1 : Nat, k2 : Nat, v : Nat) : (k1 ≠ k2) → (Map.lookup(Map.insert(m, k1, v), k2) == Map.lookup(m, k2)) by {
+  intro h
+  auto
+}
+theorem t_map_ins_chain(m : Map[Nat, Nat], k1 : Nat, k2 : Nat, v1 : Nat, v2 : Nat) : (k1 ≠ k2) → (Map.lookup(Map.insert(Map.insert(m, k1, v1), k2, v2), k1) == some(v1)) by {
+  intro h
+  auto
+}
+EOF
+
+# Live smoke: verbatim lemmyi/ops.demand:eval_int_un_scalar (incl. Bswap via List.range + bs[i])
+_f_ops="$TMPDIR/p_live_lemmyi_ops.lemmy"
+cat > "$_f_ops" <<EOF
+include "$ROOT/lemmyi/ast.demand"
+include "$ROOT/lemmyi/layout.demand"
+include "$ROOT/lemmyi/ops.demand"
+
+theorem t_ops_add() : eval_int_bin_scalar(IntBinOp.Add, 8, 3, 4) == some(7) by { simp }
+theorem t_ops_icmp() : eval_icmp_scalar(CmpPred.Eq, 8, 5, 5) == 1 by { simp }
+theorem t_ops_not() : eval_int_un_scalar(IntUnOp.Not, 8, 0) == 255 by { simp }
+theorem t_ops_ctpop() : eval_int_un_scalar(IntUnOp.Ctpop, 8, 15) == 4 by { simp }
+theorem t_ops_bswap() : eval_int_un_scalar(IntUnOp.Bswap, 16, 258) == 513 by { simp }
+EOF
+set +e
+_out_ops="$("$LEMMYC" --check-demands --verify-evidence "$_f_ops" 2>&1)"
+_rc_ops=$?
+set -e
+if [ "$_rc_ops" -ne 0 ] || ! printf '%s\n' "$_out_ops" | grep -q "evidence verified: 5 artifacts ok" || ! printf '%s\n' "$_out_ops" | grep -q "proved=5 fuzzed=0 checked=0 sorry=1"; then
+  fail_msg "p_live_lemmyi_ops failed (rc=$_rc_ops): $_out_ops"
+else
+  pass_msg
+fi
+
+# Live smoke: shipped backend_x86_64_o0.lemmy:x86_o0_tr_fn + ir_field_offset (zero sorry!)
+_f_o0="$TMPDIR/p_live_x86_o0_tr_fn.lemmy"
+cat > "$_f_o0" <<EOF
+include "$ROOT/lemmyc/ir.lemmy"
+include "$ROOT/lemmyc/elf64.lemmy"
+include "$ROOT/lemmyc/backend_x86_64_o0.lemmy"
+
+def smoke_demo_fn() → FnDecl {
+  FnDecl {
+    name := "@id",
+    export_info := none,
+    inline_hint := InlineHint.Default,
+    params := [],
+    results := [CoreType.I64],
+    blocks := [Block {
+      label := "entry",
+      params := [],
+      cold := false,
+      instrs := [Instr.Const("%0", CoreType.I64, Val.Bits(64, 42))],
+      term := Term.Ret([Operand.Local("%0")])
+    }]
+  }
+}
+
+theorem t_smoke_fo_pk() : ir_field_offset(64, CoreType.PackedStruct([CoreType.I8, CoreType.I64]), 1) == 1 by { refl }
+theorem t_smoke_fo_st() : ir_field_offset(64, CoreType.Struct([FieldType { ty := CoreType.I8, align_override := 0 }]), 0) == 0 by { refl }
+theorem t_smoke_tr_fn_name() : x86_o0_tr_fn(smoke_demo_fn()).name == "@id" by { refl }
+theorem t_smoke_tr_fn_res() : x86_o0_tr_fn(smoke_demo_fn()).results == [TrTy.I64] by { refl }
+theorem t_smoke_tr_fn_blks() : x86_o0_tr_fn(smoke_demo_fn()).blocks[0].instrs.length == 1 by { refl }
+theorem t_smoke_tr_fn_sym(f : FnDecl) : x86_o0_tr_fn(f).name == f.name by { refl }
+EOF
+set +e
+_out_o0="$("$LEMMYC" --check-demands --verify-evidence "$DENY" "$_f_o0" 2>&1)"
+_rc_o0=$?
+set -e
+if [ "$_rc_o0" -ne 0 ] || ! printf '%s\n' "$_out_o0" | grep -q "fuzzed=0 checked=0 sorry=0"; then
+  fail_msg "p_live_x86_o0_tr_fn failed (rc=$_rc_o0): $_out_o0"
+else
+  pass_msg
+fi
+
 echo "[2/5] Negative & soundness controls (both emit=F and emit=T)..."
 
 expect_reject "n01_false_enc_dec_F" "--check-demands" "" <<'EOF'
@@ -1891,6 +2003,28 @@ def f() → Int {
   return cur
 }
 theorem bad : f() == 0 by { rfl }
+EOF
+  expect_reject "n75_hof_bare_ident_wrong_${_vf}" "$_mode" "" <<'EOF'
+def dbl(n : Nat) → Nat { n + n }
+theorem bad() : [1, 2, 3].map(dbl) == [2, 4, 7] by { simp }
+EOF
+  expect_reject "n76_list_index_wrong_${_vf}" "$_mode" "" <<'EOF'
+theorem bad() : [10, 20, 30][1] == 30 by { simp }
+EOF
+  expect_reject "n77_list_range_wrong_${_vf}" "$_mode" "" <<'EOF'
+theorem bad() : List.range(3) == [0, 1, 3] by { simp }
+EOF
+  expect_reject "n78_map_lookup_wrong_${_vf}" "$_mode" "" <<'EOF'
+theorem bad() : Map.lookup(Map.insert(Map.empty[Nat, Nat], 7, 42), 7) == some(43) by { simp }
+EOF
+  expect_reject "n79_map_order_neq_unsound_${_vf}" "$_mode" "" <<'EOF'
+theorem bad() : Map.insert(Map.insert(Map.empty[Nat, Nat], 1, 10), 1, 20) ≠ Map.insert(Map.empty[Nat, Nat], 1, 20) by { auto }
+EOF
+  expect_reject "n80_map_comm_neq_unsound_${_vf}" "$_mode" "" <<'EOF'
+theorem bad() : Map.insert(Map.insert(Map.empty[Nat, Nat], 1, 10), 2, 20) ≠ Map.insert(Map.insert(Map.empty[Nat, Nat], 2, 20), 1, 10) by { auto }
+EOF
+  expect_reject "n81_map_ne_without_hyp_${_vf}" "$_mode" "" <<'EOF'
+theorem bad(m : Map[Nat, Nat], k1 : Nat, k2 : Nat, v : Nat) : Map.lookup(Map.insert(m, k1, v), k2) == Map.lookup(m, k2) by { auto }
 EOF
 done
 
