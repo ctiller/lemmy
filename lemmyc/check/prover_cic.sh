@@ -678,6 +678,55 @@ theorem map_caller_empty(k : Nat, v : Nat) : Map.lookup(Map.insert(Map.empty[Nat
 }
 EOF
 
+expect_cic_ok "p_rec_match_arm_spec_and_shadow" 3 <<'EOF'
+enum Peano { Z, S(Peano) }
+enum St { Mk(Nat, Nat) }
+def big_step(s : St) → St {
+  match s {
+    St.Mk(a, b) ⇒
+      if a == 0 then St.Mk(b + 1, a + 2)
+      else if a == 1 then St.Mk(b + 3, a + 4)
+      else if a == 2 then St.Mk(b + 5, a + 6)
+      else if a == 3 then St.Mk(b + 7, a + 8)
+      else if a == 4 then St.Mk(b + 9, a + 10)
+      else St.Mk(a + b, b + 1)
+  }
+}
+def step_wrap(s : St) → St {
+  match s {
+    St.Mk(a, b) ⇒
+      let s1 = big_step(St.Mk(a, b))
+      let s2 = big_step(s1)
+      let s3 = big_step(s2)
+      match s3 {
+        St.Mk(x, y) ⇒ if x == 99 then s else St.Mk(x, y)
+      }
+  }
+}
+def step_nu(st : St, u : Peano) → St {
+  match u {
+    Peano.Z ⇒ st
+    Peano.S(k) ⇒ step_nu(step_wrap(st), k)
+  }
+}
+def step_n3(st : St) → St { step_nu(st, Peano.S(Peano.S(Peano.S(Peano.Z)))) }
+def shadow_p(k : Nat, u : Peano) → Nat {
+  match u {
+    Peano.Z ⇒ k
+    Peano.S(k) ⇒ match k { Peano.Z ⇒ 10, Peano.S(_) ⇒ 20 }
+  }
+}
+def capture_p(x : Nat, u : Peano) → Nat {
+  match u {
+    Peano.Z ⇒ x
+    Peano.S(k) ⇒ x + match k { Peano.Z ⇒ 1, Peano.S(_) ⇒ 2 }
+  }
+}
+theorem t_step_n3_rfl(a : Nat, b : Nat) : step_n3(St.Mk(a, b)) == step_wrap(step_wrap(step_wrap(St.Mk(a, b)))) by { rfl }
+theorem t_shadow_p(k : Nat) : shadow_p(k, Peano.S(Peano.Z)) == 10 by { rfl }
+theorem t_capture_p(x : Nat) : capture_p(x, Peano.S(Peano.Z)) == x + 1 by { rfl }
+EOF
+
 # Live smoke: shipped lemmyc/ir.lemmy:ir_wrap_bits push/imul/neg-succ patterns (zero sorry!)
 _f_ir_int="$TMPDIR/p_live_ir_wrap_int.lemmy"
 cat > "$_f_ir_int" <<EOF
