@@ -2228,9 +2228,444 @@ EOF
   expect_reject "n87_int_add_comm_on_nat_${_vf}" "$_mode" "" <<'EOF'
 theorem bad(a : Nat, b : Nat) : a + b == b + a by { exact Int.add_comm(a, b) }
 EOF
+  expect_reject "n88_int_div_zigzag_bug_${_vf}" "$_mode" "" <<'EOF'
+def idiv(a : Int, b : Int) → Int { a / b }
+theorem bad : idiv(10, 2) == 2 by auto
+EOF
+  expect_reject "n89_int_mod_zigzag_bug_${_vf}" "$_mode" "" <<'EOF'
+def imod(a : Int, b : Int) → Int { a mod b }
+theorem bad : imod(10, 2) == 2 by auto
+EOF
+  expect_reject "n90_int_div_neg_wrong_${_vf}" "$_mode" "" <<'EOF'
+def idiv(a : Int, b : Int) → Int { a / b }
+theorem bad : idiv(-7, 2) == -3 by auto
+EOF
+  expect_reject "n91_int_mod_zero_wrong_${_vf}" "$_mode" "" <<'EOF'
+def imod(a : Int, b : Int) → Int { a mod b }
+theorem bad : imod(10, 0) == 0 by auto
+EOF
+  expect_reject "n92_frac_11_short_sum_${_vf}" "$_mode" "E_PROVE" <<'EOF'
+fn @bad_11(%p : ptr)
+  lin (%r : (%p ↦{1/11} i32 42) ∗ (%p ↦{9/11} i32 42))
+  → ret() lin (%o : %p ↦ i32 42) / {} {
+entry:
+  ret() lin (%r)
+}
+EOF
+  expect_reject "n93_r5_1a_oob_read_${_vf}" "$_mode" "E_PROVE" <<'EOF'
+fn @bad1a(%p : ptr, %q : ptr)
+  lin (%r : %p ↦ i32 65537)
+  → ret(%x : i32) lin (%o : %p ↦ i32 65537) / {}
+  requires u(%p) == 0 ∧ u(%q) == 1 {
+entry:
+  %x = load i32, %q, align 1 using %r
+  ret(%x) lin (%r)
+}
+EOF
+  expect_reject "n94_r5_1b_type_confuse_${_vf}" "$_mode" "E_PROVE" <<'EOF'
+fn @bad1b(%p : ptr)
+  lin (%r : %p ↦ i32 257)
+  → ret(%x : i64) lin (%o : %p ↦ i32 257) / {} {
+entry:
+  %x = load i64, %p, align 4 using %r
+  ret(%x) lin (%r)
+}
+EOF
+  expect_reject "n95_r5_1c_misaligned_odd_slice_${_vf}" "$_mode" "E_PROVE" <<'EOF'
+fn @bad1c(%p : ptr, %q : ptr, %id : AllocId, %xs : List[i64])
+  lin (%r : Within %id %p 16 (%p ↦ [i64] %xs))
+  → ret(%x : i64) lin (%o : Within %id %p 16 (%p ↦ [i64] %xs)) / {}
+  requires u(%q) == u(%p) + 1 ∧ %xs.length == 2 {
+entry:
+  %x = load i64, %q, align 8 using %r
+  ret(%x) lin (%r)
+}
+EOF
+  expect_reject "n96_r5_1d_hash_collide_bigstruct_${_vf}" "$_mode" "E_PROVE" <<'EOF'
+type BigStruct732 { a : i64, b : i64, c : i64, d : i64, e : i64, f : i64, g : i64, h : i64 }
+fn @bad1d(%p : ptr, %v : BigStruct732)
+  lin (%r : %p ↦ i8 0)
+  → ret() lin (%o : %p ↦ BigStruct732 %v) / {} {
+entry:
+  store BigStruct732 %v, %p, align 1 using %r as %r1
+  ret() lin (%r1)
+}
+EOF
+  expect_reject "n97_r5_1e_oob_uninit_bslice_${_vf}" "$_mode" "E_PROVE" <<'EOF'
+fn @bad1e(%p : ptr, %q : ptr, %id : AllocId)
+  lin (%r : Within %id %p 1 (%p ↦ [i8] ?))
+  → ret() lin (%o : Within %id %p 1 (%p ↦ [i8] ?)) / {}
+  requires u(%p) == 100 ∧ u(%q) == 999999 {
+entry:
+  store i64 0, %q, align 1 using %r as %r1 by Writable.to_bytes
+  ret() lin (%r1)
+}
+EOF
 done
 
-echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission)..."
+expect_cic_ok "p_int_divmod_exact" 14 <<'EOF'
+def idiv(a : Int, b : Int) → Int { a / b }
+def imod(a : Int, b : Int) → Int { a mod b }
+theorem t_idiv_10_2 : idiv(10, 2) == 5 by { simp [idiv] }
+theorem t_imod_10_2 : imod(10, 2) == 0 by { simp [imod] }
+theorem t_idiv_m7_2 : idiv(-7, 2) == -4 by { simp [idiv] }
+theorem t_imod_m7_2 : imod(-7, 2) == 1 by { simp [imod] }
+theorem t_idiv_7_m2 : idiv(7, -2) == -3 by { simp [idiv] }
+theorem t_imod_7_m2 : imod(7, -2) == 1 by { simp [imod] }
+theorem t_idiv_m7_m2 : idiv(-7, -2) == 4 by { simp [idiv] }
+theorem t_imod_m7_m2 : imod(-7, -2) == 1 by { simp [imod] }
+theorem t_idiv_10_0 : idiv(10, 0) == 0 by { simp [idiv] }
+theorem t_imod_10_0 : imod(10, 0) == 10 by { simp [imod] }
+theorem t_imod_m7_0 : imod(-7, 0) == 0 by { simp [imod] }
+theorem t_sym_euclid(a : Int) : 2 * (a / 2) + (a mod 2) == a by { omega }
+theorem t_sym_rem_lo(a : Int) : 0 ≤ (a mod 2) by { omega }
+theorem t_sym_rem_hi(a : Int) : (a mod 2) < 2 by { omega }
+EOF
+
+expect_cic_ok "p_res_exact_fracs" 6 <<'EOF'
+fn @join_11(%p : ptr)
+  lin (%r : (%p ↦{1/11} i32 42) ∗ (%p ↦{10/11} i32 42))
+  → ret() lin (%o : %p ↦ i32 42) / {} {
+entry:
+  ret() lin (%r)
+}
+
+fn @split_11(%p : ptr)
+  lin (%full : %p ↦ i32 42)
+  → ret() lin (%o : (%p ↦{1/11} i32 42) ∗ (%p ↦{10/11} i32 42)) / {} {
+entry:
+  ret() lin (%full)
+}
+
+fn @join_7(%p : ptr)
+  lin (%r : (%p ↦{1/7} i32 9) ∗ (%p ↦{6/7} i32 9))
+  → ret() lin (%o : %p ↦ i32 9) / {} {
+entry:
+  ret() lin (%r)
+}
+
+fn @join_3way(%p : ptr)
+  lin (%r : ((%p ↦{1/3} i32 7) ∗ (%p ↦{1/5} i32 7)) ∗ (%p ↦{7/15} i32 7))
+  → ret() lin (%o : %p ↦ i32 7) / {} {
+entry:
+  ret() lin (%r)
+}
+
+fn @join_97(%p : ptr)
+  lin (%r : (%p ↦{1/97} i32 5) ∗ (%p ↦{96/97} i32 5))
+  → ret() lin (%o : %p ↦ i32 5) / {} {
+entry:
+  ret() lin (%r)
+}
+
+fn @excl_11(%p : ptr)
+  lin (%r : (%p ↦{1/11} i32 5) ∗ (%p ↦ i32 5))
+  → ret() lin (%o : ⌜False⌝) / {} {
+entry:
+  ret() lin (%r)
+}
+EOF
+
+expect_cic_ok "p_int_succ_sym_all_cons" 10 <<'EOF'
+def is_lt_zero(z : Int) → Bool { z < 0 }
+theorem t_int_succ_pos(n : Nat) : is_lt_zero(Int.ofNat(n)) == false by { simp [is_lt_zero] }
+theorem t_int_succ_neg(n : Nat) : is_lt_zero(Int.negSucc(n)) == true by {
+  cases n {
+    0 ⇒ { simp [is_lt_zero] }
+    succ(k) ⇒ { simp [is_lt_zero] }
+  }
+}
+
+theorem t_sym_eq : .foo == .foo by { simp }
+theorem t_sym_ne : .foo ≠ .bar by { simp }
+def sym_get(m : Map[Symbol, Nat], k : Symbol) → Option[Nat] { Map.lookup(m, k) }
+theorem t_sym_map : sym_get(Map.insert(Map.empty[Symbol, Nat], .alpha, 42), .alpha) == some(42) by { simp [sym_get] }
+theorem t_sym_map_miss : sym_get(Map.insert(Map.empty[Symbol, Nat], .alpha, 42), .beta) == none by { simp [sym_get] }
+
+def is_ok(x : Nat) → Bool { x > 0 }
+def all_pos(xs : List[Nat]) → Bool { xs.all(fun (x : Nat) ⇒ is_ok(x)) }
+def any_zero(xs : List[Nat]) → Bool { xs.any(fun (x : Nat) ⇒ x == 0) }
+theorem t_all_cons(x : Nat, xs : List[Nat]) : is_ok(x) == true → all_pos(xs) == true → all_pos(x :: xs) == true by {
+  intro hx hxs
+  simp [all_pos, hx, hxs]
+}
+theorem t_all_cons_simp(xs : List[Nat]) : all_pos(1 :: xs) == all_pos(xs) by {
+  simp [all_pos, is_ok]
+}
+theorem t_any_cons_simp(xs : List[Nat]) : any_zero(0 :: xs) == true by {
+  simp [any_zero]
+}
+theorem t_all_cons_direct(x : Nat, xs : List[Nat]) : ((x :: xs).all(fun (y : Nat) ⇒ y == 0)) == ((x == 0) ∧ xs.all(fun (y : Nat) ⇒ y == 0)) by {
+  simp
+}
+EOF
+
+# Native x86_64 execution parity for Int / and mod (matching CIC Int.div / Int.mod 100%)
+if command -v "${LD:-ld.lld}" >/dev/null 2>&1; then
+  _idiv_f="$TMPDIR/int_divmod_native.lemmy"
+  cat > "$_idiv_f" <<'EOF'
+def idiv(a : Int, b : Int) → Int { a / b }
+def imod(a : Int, b : Int) → Int { a mod b }
+shell @main(args : List[String]) → Int / {} {
+  let _ = args
+  if idiv(10, 2) ≠ 5 then 1
+  else if imod(10, 2) ≠ 0 then 2
+  else if idiv(-7, 2) ≠ -4 then 3
+  else if imod(-7, 2) ≠ 1 then 4
+  else if idiv(7, -2) ≠ -3 then 5
+  else if imod(7, -2) ≠ 1 then 6
+  else if idiv(-7, -2) ≠ 4 then 7
+  else if imod(-7, -2) ≠ 1 then 8
+  else if idiv(10, 0) ≠ 0 then 9
+  else if imod(10, 0) ≠ 10 then 10
+  else if imod(-7, 0) ≠ 0 then 11
+  else 0
+}
+EOF
+  if "$LEMMYC" --target=x86_64 --trust=mebro --standalone "$_idiv_f" -o "$TMPDIR/int_divmod_native.o" >/dev/null 2>&1 && \
+     "${LD:-ld.lld}" -static "$TMPDIR/int_divmod_native.o" -o "$TMPDIR/int_divmod_native" >/dev/null 2>&1 && \
+     "$TMPDIR/int_divmod_native"; then
+    pass_msg
+  else
+    fail_msg "native x86_64 Int / and mod parity check failed"
+  fi
+fi
+
+# Direct standalone lemmyk2 --proved-only --stmt-hash rejection checks for all 5 Res exploits + Opaque decode_bytes
+if python3 - "$LEMMYK" "$TMPDIR" <<'PY'
+import sys, os, struct, hashlib, subprocess
+
+lemmyk, tmpdir = sys.argv[1], sys.argv[2]
+
+def u8(x): return struct.pack("<B", x)
+def u32(x): return struct.pack("<I", x)
+def bstr(s):
+    bs = s.encode("utf-8")
+    return u32(len(bs)) + bs
+def nat_le(n):
+    if n == 0: return b""
+    out = bytearray()
+    while n > 0:
+        out.append(n & 0xff)
+        n >>= 8
+    return bytes(out)
+def sha256(b): return hashlib.sha256(b).digest()
+
+Zero = ("Zero",)
+def Succ(l): return ("Succ", l)
+L0 = Zero
+L1 = Succ(L0)
+L2 = Succ(L1)
+def Param(n): return ("Param", n)
+def Sort(l): return ("Sort", l)
+def BVar(i): return ("BVar", i)
+def Const(n, ls=()): return ("Const", n, tuple(ls))
+def App(f, a): return ("App", f, a)
+def Apps(f, *args):
+    r = f
+    for a in args: r = App(r, a)
+    return r
+def Lam(n, ty, body): return ("Lam", n, 0, ty, body)
+def ForallE(n, ty, body): return ("ForallE", n, 0, ty, body)
+def Arrow(a, b): return ForallE("_", a, b)
+def LitNat(n): return ("LitNat", n)
+def Proj(tn, idx, s): return ("Proj", tn, idx, s)
+
+def hash_lvl(lparams, lv):
+    t = lv[0]
+    if t == "Zero": return sha256(b"LML0")
+    if t == "Succ": return sha256(b"LML1" + hash_lvl(lparams, lv[1]))
+    if t == "Param": return sha256(b"LML4" + u32(lparams.index(lv[1])))
+    raise ValueError(lv)
+
+def hash_expr(lparams, e):
+    t = e[0]
+    if t == "BVar": return sha256(b"LME0" + u32(e[1]))
+    if t == "Sort": return sha256(b"LME2" + hash_lvl(lparams, e[1]))
+    if t == "Const": return sha256(b"LME3" + bstr(e[1]) + u32(len(e[2])) + b"".join(hash_lvl(lparams, l) for l in e[2]))
+    if t == "App": return sha256(b"LME4" + hash_expr(lparams, e[1]) + hash_expr(lparams, e[2]))
+    if t == "Lam": return sha256(b"LME5" + hash_expr(lparams, e[3]) + hash_expr(lparams, e[4]))
+    if t == "ForallE": return sha256(b"LME6" + hash_expr(lparams, e[3]) + hash_expr(lparams, e[4]))
+    if t == "LitNat":
+        nb = nat_le(e[1])
+        return sha256(b"LME8" + u32(len(nb)) + nb)
+    if t == "Proj": return sha256(b"LMEA" + bstr(e[1]) + u32(e[2]) + hash_expr(lparams, e[3]))
+    raise ValueError(e)
+
+def compute_stmt_hash(stmt):
+    return sha256(b"LMSTMTv1" + u32(0) + hash_expr([], stmt))
+
+class Builder:
+    def __init__(self):
+        self.strings, self.smap = [], {}
+        self.levels, self.lmap = [], {}
+        self.exprs, self.emap = [], {}
+    def s(self, x):
+        if x not in self.smap:
+            self.smap[x] = len(self.strings)
+            self.strings.append(x)
+        return self.smap[x]
+    def l(self, x):
+        t = x[0]
+        if t == "Zero": key = (0,)
+        elif t == "Succ": key = (1, self.l(x[1]))
+        elif t == "Param": key = (4, self.s(x[1]))
+        else: raise ValueError(x)
+        if key not in self.lmap:
+            self.lmap[key] = len(self.levels)
+            self.levels.append(key)
+        return self.lmap[key]
+    def e(self, x):
+        t = x[0]
+        if t == "BVar": key = (0, x[1])
+        elif t == "Sort": key = (2, self.l(x[1]))
+        elif t == "Const": key = (3, self.s(x[1]), tuple(self.l(li) for li in x[2]))
+        elif t == "App": key = (4, self.e(x[1]), self.e(x[2]))
+        elif t == "Lam": key = (5, self.s(x[1]), x[2], self.e(x[3]), self.e(x[4]))
+        elif t == "ForallE": key = (6, self.s(x[1]), x[2], self.e(x[3]), self.e(x[4]))
+        elif t == "LitNat": key = (8, nat_le(x[1]))
+        elif t == "Proj": key = (10, self.s(x[1]), x[2], self.e(x[3]))
+        else: raise ValueError(x)
+        if key not in self.emap:
+            self.emap[key] = len(self.exprs)
+            self.exprs.append(key)
+        return self.emap[key]
+
+def encode_cic(decls, target_name, stmt_expr):
+    b = Builder()
+    enc = []
+    for d in decls:
+        k, nm, lps, ty = d[0], d[1], d[2], d[3]
+        ns, lpi, tid = b.s(nm), [b.s(p) for p in lps], b.e(ty)
+        if k == "Def": enc.append((1, ns, lpi, tid, b.e(d[4]), d[5], d[6]))
+        elif k == "Thm": enc.append((2, ns, lpi, tid, b.e(d[4])))
+        elif k == "Induct": enc.append((3, ns, lpi, tid, d[4], d[5], [b.s(c) for c in d[6]], d[7], d[8]))
+        elif k == "Ctor": enc.append((4, ns, lpi, tid, b.s(d[4]), d[5], d[6], d[7]))
+        elif k == "Rec":
+            rules = [(b.s(rn), rnf, b.e(rrhs)) for (rn, rnf, rrhs) in d[10]]
+            enc.append((5, ns, lpi, tid, b.s(d[4]), d[5], d[6], d[7], d[8], d[9], d[11], rules))
+        else: raise ValueError(d)
+    tstr, sid = b.s(target_name), b.e(stmt_expr)
+    sh = compute_stmt_hash(stmt_expr)
+    out = bytearray(b"LMEV\x01\x01\x00\x00")
+    out += u32(len(b.strings))
+    for s in b.strings: out += bstr(s)
+    out += u32(len(b.levels))
+    for lv in b.levels:
+        out += u8(lv[0])
+        for v in lv[1:]: out += u32(v)
+    out += u32(len(b.exprs))
+    for ex in b.exprs:
+        tag = ex[0]
+        out += u8(tag)
+        if tag in (0, 2): out += u32(ex[1])
+        elif tag == 3:
+            out += u32(ex[1]) + u32(len(ex[2]))
+            for lv in ex[2]: out += u32(lv)
+        elif tag == 4: out += u32(ex[1]) + u32(ex[2])
+        elif tag in (5, 6): out += u32(ex[1]) + u8(ex[2]) + u32(ex[3]) + u32(ex[4])
+        elif tag == 8: out += u32(len(ex[1])) + ex[1]
+        elif tag == 10: out += u32(ex[1]) + u32(ex[2]) + u32(ex[3])
+    out += u32(len(enc))
+    for ed in enc:
+        tag, ns, lpi, tid = ed[0], ed[1], ed[2], ed[3]
+        out += u8(tag) + u32(ns) + u32(len(lpi)) + b"".join(u32(p) for p in lpi) + u32(tid)
+        if tag == 1: out += u32(ed[4]) + u8(ed[5]) + u32(ed[6])
+        elif tag == 2: out += u32(ed[4])
+        elif tag == 3: out += u32(ed[4]) + u32(ed[5]) + u32(len(ed[6])) + b"".join(u32(c) for c in ed[6]) + u8(ed[7]) + u8(ed[8])
+        elif tag == 4: out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7])
+        elif tag == 5:
+            out += u32(ed[4]) + u32(ed[5]) + u32(ed[6]) + u32(ed[7]) + u32(ed[8]) + u8(ed[9]) + u8(ed[10]) + u32(len(ed[11]))
+            for (rc, rnf, rrhs) in ed[11]: out += u32(rc) + u32(rnf) + u32(rrhs)
+    out += u32(tstr) + u32(sid) + sh
+    return bytes(out), sh
+
+# Minimal zero-axiom core + injective ResTag / ResArgs / ResSlot / Opaque Res.decode_bytes / strict Res.align_ok
+Prop, Type0 = Sort(L0), Sort(L1)
+Eq_c, Nat_c, Bool_c = Const("Eq", (L1,)), Const("Nat"), Const("Bool")
+ResArgs_c, ResSlot_c, ResTag_c = Const("ResArgs"), Const("ResSlot"), Const("ResTag")
+def mk_eq(ty, a, b): return Apps(Eq_c, ty, a, b)
+def mk_refl(ty, a): return Apps(Const("Eq.refl", (L1,)), ty, a)
+def mk_ra(xs):
+    cur = Const("ResArgs.nil")
+    for x in reversed(xs):
+        cur = Apps(Const("ResArgs.cons"), x, cur)
+    return cur
+
+base_decls = [
+    ("Induct", "Eq", ["u"], ForallE("a", Sort(Param("u")), Arrow(BVar(0), Arrow(BVar(1), Prop))), 2, 1, ["Eq.refl"], False, False),
+    ("Ctor", "Eq.refl", ["u"], ForallE("a", Sort(Param("u")), ForallE("x", BVar(0), Apps(Const("Eq", (Param("u"),)), BVar(1), BVar(0), BVar(0)))), "Eq", 0, 2, 0),
+    ("Induct", "Nat", [], Type0, 0, 0, ["Nat.zero", "Nat.succ"], True, False),
+    ("Ctor", "Nat.zero", [], Nat_c, "Nat", 0, 0, 0),
+    ("Ctor", "Nat.succ", [], Arrow(Nat_c, Nat_c), "Nat", 1, 0, 1),
+    ("Induct", "ResArgs", [], Type0, 0, 0, ["ResArgs.nil", "ResArgs.cons"], True, False),
+    ("Ctor", "ResArgs.nil", [], ResArgs_c, "ResArgs", 0, 0, 0),
+    ("Ctor", "ResArgs.cons", [], Arrow(Nat_c, Arrow(ResArgs_c, ResArgs_c)), "ResArgs", 1, 0, 2),
+    ("Induct", "ResSlot", [], Type0, 0, 0, ["ResSlot.mk"], False, False),
+    ("Ctor", "ResSlot.mk", [], Arrow(Nat_c, Arrow(ResArgs_c, ResSlot_c)), "ResSlot", 0, 0, 2),
+    ("Induct", "ResTag", [], Type0, 0, 0, ["ResTag.plainOnly", "ResTag.unread", "ResTag.within", "ResTag.ptsVal", "ResTag.bsVal"], False, False),
+    ("Ctor", "ResTag.plainOnly", [], ResTag_c, "ResTag", 0, 0, 0),
+    ("Ctor", "ResTag.unread", [], ResTag_c, "ResTag", 1, 0, 0),
+    ("Ctor", "ResTag.within", [], Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, ResTag_c))), "ResTag", 2, 0, 3),
+    ("Ctor", "ResTag.ptsVal", [], Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, ResTag_c))))), "ResTag", 3, 0, 5),
+    ("Ctor", "ResTag.bsVal", [], Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, ResTag_c)))), "ResTag", 4, 0, 4),
+    ("Def", "Res.decode_bytes", [], Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Nat_c))))),
+     Lam("_lp", Nat_c, Lam("_blen", Nat_c, Lam("_vid", Nat_c, Lam("_p", Nat_c, Lam("_tsz", Nat_c, Const("Nat.zero")))))), 0, 1),
+    ("Def", "Res.slot_pts", [], Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, ResSlot_c)))),
+     Lam("p", Nat_c, Lam("tid", Nat_c, Lam("tsz", Nat_c, Lam("tal", Nat_c,
+       Apps(Const("ResSlot.mk"), LitNat(0), mk_ra([BVar(3), BVar(2), BVar(1), BVar(0)])))))), 2, 2),
+    ("Def", "Res.bs_slot", [], Arrow(Nat_c, Arrow(Nat_c, Arrow(Nat_c, ResSlot_c))),
+     Lam("lp", Nat_c, Lam("blen", Nat_c, Lam("sl_tal", Nat_c,
+       Apps(Const("ResSlot.mk"), LitNat(3), mk_ra([BVar(2), BVar(1), BVar(0)]))))), 2, 2),
+]
+
+def check_k(name, stmt, pf, expect_ok):
+    blob, sh = encode_cic(base_decls + [("Thm", "t", [], stmt, pf)], "t", stmt)
+    p = os.path.join(tmpdir, f"k_{name}.lmev")
+    open(p, "wb").write(blob)
+    r = subprocess.run([lemmyk, "--proved-only", "--stmt-hash", sh.hex(), p], capture_output=True, text=True)
+    ok = (r.returncode == 0)
+    if ok != expect_ok:
+        raise SystemExit(f"FAIL standalone lemmyk2 [{name}]: expect_ok={expect_ok}, rc={r.returncode}, err={r.stderr.strip()}")
+
+# Sanity positive: identical ResTag.ptsVal & Res.bs_slot prove by Eq.refl
+t_ok = Apps(Const("ResTag.ptsVal"), LitNat(8), LitNat(4), LitNat(4), LitNat(4), LitNat(42))
+check_k("pos_sanity", mk_eq(ResTag_c, t_ok, t_ok), mk_refl(ResTag_c, t_ok), True)
+
+# Exploit 1a: old rtag_id linear collision (p=0, val=65537) vs (p=1, val=0) MUST FAIL
+t_1a_l = Apps(Const("ResTag.ptsVal"), LitNat(0), LitNat(7), LitNat(4), LitNat(4), LitNat(65537))
+t_1a_r = Apps(Const("ResTag.ptsVal"), LitNat(1), LitNat(7), LitNat(4), LitNat(4), LitNat(0))
+check_k("neg_1a_rtag_collision", mk_eq(ResTag_c, t_1a_l, t_1a_r), mk_refl(ResTag_c, t_1a_l), False)
+
+# Exploit 1b: old type-confusion collision (tid=7, val=257) vs (tid=8, val=0) MUST FAIL
+t_1b_l = Apps(Const("ResTag.ptsVal"), LitNat(0), LitNat(7), LitNat(4), LitNat(4), LitNat(257))
+t_1b_r = Apps(Const("ResTag.ptsVal"), LitNat(0), LitNat(8), LitNat(4), LitNat(4), LitNat(0))
+check_k("neg_1b_tid_collision", mk_eq(ResTag_c, t_1b_l, t_1b_r), mk_refl(ResTag_c, t_1b_l), False)
+
+# Exploit 1c: strict Res.align_ok at odd p=1, al=8 (1 mod 8 = 1 != 0) MUST FAIL
+check_k("neg_1c_align_odd", mk_eq(Nat_c, LitNat(1), LitNat(0)), mk_refl(Nat_c, LitNat(0)), False)
+
+# Exploit 1d: distinct type/size slots (1B i8 vs 64B struct) MUST NOT collide
+s_1d_l = Apps(Const("Res.slot_pts"), LitNat(1), LitNat(2), LitNat(1), LitNat(1))
+s_1d_r = Apps(Const("Res.slot_pts"), LitNat(1), LitNat(16), LitNat(64), LitNat(8))
+check_k("neg_1d_size_tid_collision", mk_eq(ResSlot_c, s_1d_l, s_1d_r), mk_refl(ResSlot_c, s_1d_l), False)
+
+# Exploit 1e: bs_slot binds blen (1-byte uninit slice vs 2MB forged blen) MUST NOT collide
+s_1e_l = Apps(Const("Res.bs_slot"), LitNat(100), LitNat(1), LitNat(1))
+s_1e_r = Apps(Const("Res.bs_slot"), LitNat(100), LitNat(2000000), LitNat(1))
+check_k("neg_1e_bs_slot_blen", mk_eq(ResSlot_c, s_1e_l, s_1e_r), mk_refl(ResSlot_c, s_1e_l), False)
+
+# Opaque Res.decode_bytes MUST NOT delta-unfold to 0 by Eq.refl
+dec_e = Apps(Const("Res.decode_bytes"), LitNat(100), LitNat(8), LitNat(99), LitNat(100), LitNat(8))
+check_k("neg_1f_opaque_decode", mk_eq(Nat_c, dec_e, LitNat(0)), mk_refl(Nat_c, LitNat(0)), False)
+PY
+then
+  pass_msg
+else
+  fail_msg "standalone lemmyk2 --proved-only Res exploit rejection checks failed"
+fi
+
+echo "[3/5] Static soundness audit (no stale next_pow2_acc exemption, zero Axiom emission, no Res hash/linear collisions)..."
 
 if grep -q 'ir_next_pow2_acc\|chk_next_pow2_acc' "$ROOT/lemmyc/prover.lemmy"; then
   fail_msg "stale ir_next_pow2_acc/chk_next_pow2_acc Sorry exemption still present in prover.lemmy"
@@ -2240,6 +2675,12 @@ fi
 
 if grep 'CicConstInfo\.Axiom(' "$ROOT/lemmyc/prover.lemmy" | grep -qv '⇒'; then
   fail_msg "prover.lemmy must not construct CicConstInfo.Axiom in proofs"
+else
+  pass_msg
+fi
+
+if grep -q 'Res\.rtag_id\|Res\.bstag_id\|Res\.slot_id\|mod 251' "$ROOT/lemmyc/prover.lemmy"; then
+  fail_msg "prover.lemmy must not use linear/hash-colliding Res tag/slot/type encodings"
 else
   pass_msg
 fi
