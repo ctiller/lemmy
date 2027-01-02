@@ -3447,9 +3447,13 @@ def x86_o0_emit_core_fn(f : FnDecl, all_fns : List[FnDecl]) → Result[X86O0Emit
 ;       (a) Frame bounds (`lo <= phi_base`, `phi_base * 8 <= frame_bytes <= 4096`)
 ;           and SSA/alloca slot disjointness (`ssa < lo <= payload_slot < phi_base`).
 ;       (b) SSA definedness (`defd`) for every operand, copy, branch, call, ret.
-;       (c) Provenance/bounds/alignment (`ptrs`, `allocd`) for every `ILoad`/`IStore`:
-;           only live frame-local allocas (plus in-bounds aligned `FieldPtr`/`CKId`)
-;           may be dereferenced; null/param/loaded/arbitrary pointers are rejected.
+;       (c) Provenance/allocated-width/bounds/alignment (`ptrs`, `allocd`) and
+;           definite initialization (`initd`) for every `ILoad`/`IStore`:
+;           only live frame-local allocas (plus in-bounds aligned `FieldPtr`/`CKId`
+;           within the slot's allocated byte width `T1=1, T32=4, T64/TPtr=8`)
+;           may be dereferenced; `ILoad` additionally requires definite full-slot
+;           initialization (`initd`, conservatively joined by intersection across
+;           CFG merges); null/param/loaded/arbitrary pointers are rejected.
 ;       (d) No frame-pointer escape (`non_ptr`): frame pointers cannot be returned
 ;           (`TRet`), stored to memory (`IStore` val), passed to callees (`ICall`),
 ;           or laundered through CFG merges or `PtrToInt`.
@@ -3488,6 +3492,11 @@ def x86_o0_ms_align_ok(ty : X86O0Ty, off : Nat) → Bool {
   }
 }
 
+type X86O0MsAlloc {
+  ps    : Nat
+  width : Nat
+}
+
 type X86O0MsPtr {
   slot : Nat
   ps   : Nat
@@ -3496,7 +3505,8 @@ type X86O0MsPtr {
 
 type X86O0MsAbs {
   defd    : List[Nat]
-  allocd  : List[Nat]
+  allocd  : List[X86O0MsAlloc]
+  initd   : List[Nat]
   ptrs    : List[X86O0MsPtr]
   non_ptr : List[Nat]
 }
@@ -3542,6 +3552,58 @@ def x86_o0_ms_inter_nat(xs : List[Nat], ys : List[Nat]) → List[Nat]
     h :: rest ⇒
       if x86_o0_ms_has_nat(ys, h) then h :: x86_o0_ms_inter_nat(rest, ys)
       else x86_o0_ms_inter_nat(rest, ys)
+  }
+}
+
+def x86_o0_ms_lookup_alloc(al : List[X86O0MsAlloc], ps : Nat) → Option[X86O0MsAlloc]
+  decreases al
+{
+  match al {
+    []        ⇒ none
+    a :: rest ⇒ if x86_o0_ms_eq_b(a.ps, ps) then some(a) else x86_o0_ms_lookup_alloc(rest, ps)
+  }
+}
+
+def x86_o0_ms_has_alloc(al : List[X86O0MsAlloc], ps : Nat, w : Nat) → Bool
+  decreases al
+{
+  match al {
+    [] ⇒ false
+    a :: rest ⇒
+      if x86_o0_ms_and(x86_o0_ms_eq_b(a.ps, ps), x86_o0_ms_eq_b(a.width, w))
+      then true
+      else x86_o0_ms_has_alloc(rest, ps, w)
+  }
+}
+
+def x86_o0_ms_rem_alloc(al : List[X86O0MsAlloc], ps : Nat) → List[X86O0MsAlloc]
+  decreases al
+{
+  match al {
+    []        ⇒ []
+    a :: rest ⇒
+      if x86_o0_ms_eq_b(a.ps, ps) then x86_o0_ms_rem_alloc(rest, ps)
+      else a :: x86_o0_ms_rem_alloc(rest, ps)
+  }
+}
+
+def x86_o0_ms_sub_alloc(req : List[X86O0MsAlloc], have : List[X86O0MsAlloc]) → Bool
+  decreases req
+{
+  match req {
+    []        ⇒ true
+    a :: rest ⇒ x86_o0_ms_and(x86_o0_ms_has_alloc(have, a.ps, a.width), x86_o0_ms_sub_alloc(rest, have))
+  }
+}
+
+def x86_o0_ms_inter_alloc(xs : List[X86O0MsAlloc], ys : List[X86O0MsAlloc]) → List[X86O0MsAlloc]
+  decreases xs
+{
+  match xs {
+    []        ⇒ []
+    a :: rest ⇒
+      if x86_o0_ms_has_alloc(ys, a.ps, a.width) then a :: x86_o0_ms_inter_alloc(rest, ys)
+      else x86_o0_ms_inter_alloc(rest, ys)
   }
 }
 
@@ -3600,15 +3662,17 @@ def x86_o0_ms_inter_ptr(xs : List[X86O0MsPtr], ys : List[X86O0MsPtr]) → List[X
 
 def x86_o0_ms_sub(req : X86O0MsAbs, have : X86O0MsAbs) → Bool {
   x86_o0_ms_and(x86_o0_ms_sub_nat(req.defd, have.defd),
-    x86_o0_ms_and(x86_o0_ms_sub_nat(req.allocd, have.allocd),
-      x86_o0_ms_and(x86_o0_ms_sub_ptr(req.ptrs, have.ptrs),
-        x86_o0_ms_sub_nat(req.non_ptr, have.non_ptr))))
+    x86_o0_ms_and(x86_o0_ms_sub_alloc(req.allocd, have.allocd),
+      x86_o0_ms_and(x86_o0_ms_sub_nat(req.initd, have.initd),
+        x86_o0_ms_and(x86_o0_ms_sub_ptr(req.ptrs, have.ptrs),
+          x86_o0_ms_sub_nat(req.non_ptr, have.non_ptr)))))
 }
 
 def x86_o0_ms_join_abs(a : X86O0MsAbs, b : X86O0MsAbs) → X86O0MsAbs {
   X86O0MsAbs {
     defd    := x86_o0_ms_inter_nat(a.defd, b.defd),
-    allocd  := x86_o0_ms_inter_nat(a.allocd, b.allocd),
+    allocd  := x86_o0_ms_inter_alloc(a.allocd, b.allocd),
+    initd   := x86_o0_ms_inter_nat(a.initd, b.initd),
     ptrs    := x86_o0_ms_inter_ptr(a.ptrs, b.ptrs),
     non_ptr := x86_o0_ms_inter_nat(a.non_ptr, b.non_ptr)
   }
@@ -3714,13 +3778,47 @@ def x86_o0_ms_ptr_ok(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ty : X86O0Ty, p
         match x86_o0_ms_lookup_ptr(abs.ptrs, s) {
           none ⇒ false
           some(p) ⇒
-            x86_o0_ms_and(x86_o0_ms_le_b(lo, p.ps),
-              x86_o0_ms_and(x86_o0_ms_lt_b(p.ps, phi_base),
-                x86_o0_ms_and(x86_o0_ms_has_nat(abs.allocd, p.ps),
-                  x86_o0_ms_and(x86_o0_ms_le_b(p.off + x86_o0_ms_ty_width(ty), 8),
-                    x86_o0_ms_align_ok(ty, p.off)))))
+            match x86_o0_ms_lookup_alloc(abs.allocd, p.ps) {
+              none ⇒ false
+              some(al) ⇒
+                x86_o0_ms_and(x86_o0_ms_le_b(lo, p.ps),
+                  x86_o0_ms_and(x86_o0_ms_lt_b(p.ps, phi_base),
+                    x86_o0_ms_and(x86_o0_ms_le_b(al.width, 8),
+                      x86_o0_ms_and(x86_o0_ms_le_b(p.off + x86_o0_ms_ty_width(ty), al.width),
+                        x86_o0_ms_align_ok(ty, p.off)))))
+            }
         }
       else false
+  }
+}
+
+def x86_o0_ms_ptr_init_ok(abs : X86O0MsAbs, ptr_op : X86O0Opnd) → Bool {
+  match ptr_op {
+    X86O0Opnd.Imm(_) ⇒ false
+    X86O0Opnd.Slot(s) ⇒
+      match x86_o0_ms_lookup_ptr(abs.ptrs, s) {
+        none    ⇒ false
+        some(p) ⇒ x86_o0_ms_has_nat(abs.initd, p.ps)
+      }
+  }
+}
+
+def x86_o0_ms_store_init(abs : X86O0MsAbs, ty : X86O0Ty, ptr_op : X86O0Opnd) → List[Nat] {
+  match ptr_op {
+    X86O0Opnd.Imm(_) ⇒ abs.initd
+    X86O0Opnd.Slot(s) ⇒
+      match x86_o0_ms_lookup_ptr(abs.ptrs, s) {
+        none ⇒ abs.initd
+        some(p) ⇒
+          match x86_o0_ms_lookup_alloc(abs.allocd, p.ps) {
+            none ⇒ abs.initd
+            some(al) ⇒
+              if x86_o0_ms_and(x86_o0_ms_eq_b(p.off, 0),
+                   x86_o0_ms_eq_b(x86_o0_ms_ty_width(ty), al.width))
+              then x86_o0_ms_add_nat(abs.initd, p.ps)
+              else abs.initd
+          }
+      }
   }
 }
 
@@ -3761,6 +3859,7 @@ def x86_o0_ms_step_insn(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ins : X86O0I
         some(X86O0MsAbs {
           defd    := x86_o0_ms_add_nat(abs.defd, dst),
           allocd  := abs.allocd,
+          initd   := abs.initd,
           ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
           non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
         })
@@ -3774,13 +3873,13 @@ def x86_o0_ms_step_insn(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ins : X86O0I
         let np0   = x86_o0_ms_rem_nat(abs.non_ptr, dst)
         match x86_o0_ms_step_bin_ptr(dst, op, ty, a, b, abs.ptrs) {
           some(q) ⇒
-            some(X86O0MsAbs { defd := defd1, allocd := abs.allocd, ptrs := q :: ptrs0, non_ptr := np0 })
+            some(X86O0MsAbs { defd := defd1, allocd := abs.allocd, initd := abs.initd, ptrs := q :: ptrs0, non_ptr := np0 })
           none ⇒
             let np1 =
               if x86_o0_ms_and(x86_o0_ms_opnd_non_ptr(lo, abs, a), x86_o0_ms_opnd_non_ptr(lo, abs, b))
               then x86_o0_ms_add_nat(np0, dst)
               else np0
-            some(X86O0MsAbs { defd := defd1, allocd := abs.allocd, ptrs := ptrs0, non_ptr := np1 })
+            some(X86O0MsAbs { defd := defd1, allocd := abs.allocd, initd := abs.initd, ptrs := ptrs0, non_ptr := np1 })
         }
       else none
     X86O0Insn.ICmp(dst, _, _, a, b) ⇒
@@ -3790,33 +3889,46 @@ def x86_o0_ms_step_insn(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ins : X86O0I
         some(X86O0MsAbs {
           defd    := x86_o0_ms_add_nat(abs.defd, dst),
           allocd  := abs.allocd,
+          initd   := abs.initd,
           ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
           non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
         })
       else none
-    X86O0Insn.IAlloca(dst, ps, _) ⇒
+    X86O0Insn.IAlloca(dst, ps, ty) ⇒
       if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo),
            x86_o0_ms_and(x86_o0_ms_le_b(lo, ps), x86_o0_ms_lt_b(ps, phi_base)))
       then
         some(X86O0MsAbs {
           defd    := x86_o0_ms_add_nat(abs.defd, dst),
-          allocd  := x86_o0_ms_add_nat(abs.allocd, ps),
+          allocd  := X86O0MsAlloc { ps := ps, width := x86_o0_ms_ty_width(ty) } :: x86_o0_ms_rem_alloc(abs.allocd, ps),
+          initd   := x86_o0_ms_rem_nat(abs.initd, ps),
           ptrs    := X86O0MsPtr { slot := dst, ps := ps, off := 0 } :: x86_o0_ms_rem_ptr(abs.ptrs, dst),
           non_ptr := x86_o0_ms_rem_nat(abs.non_ptr, dst)
         })
       else none
     X86O0Insn.ILoad(dst, ty, ptr_op) ⇒
-      if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo), x86_o0_ms_ptr_ok(lo, phi_base, abs, ty, ptr_op)) then
+      if x86_o0_ms_and(x86_o0_ms_lt_b(dst, lo),
+           x86_o0_ms_and(x86_o0_ms_ptr_ok(lo, phi_base, abs, ty, ptr_op),
+             x86_o0_ms_ptr_init_ok(abs, ptr_op)))
+      then
         some(X86O0MsAbs {
           defd    := x86_o0_ms_add_nat(abs.defd, dst),
           allocd  := abs.allocd,
+          initd   := abs.initd,
           ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
           non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
         })
       else none
     X86O0Insn.IStore(ty, val_op, ptr_op) ⇒
       if x86_o0_ms_and(x86_o0_ms_opnd_non_ptr(lo, abs, val_op), x86_o0_ms_ptr_ok(lo, phi_base, abs, ty, ptr_op))
-      then some(abs)
+      then
+        some(X86O0MsAbs {
+          defd    := abs.defd,
+          allocd  := abs.allocd,
+          initd   := x86_o0_ms_store_init(abs, ty, ptr_op),
+          ptrs    := abs.ptrs,
+          non_ptr := abs.non_ptr
+        })
       else none
     X86O0Insn.ICall(dst_opt, _, args) ⇒
       if x86_o0_ms_opnds_non_ptr(lo, abs, args) then
@@ -3827,6 +3939,7 @@ def x86_o0_ms_step_insn(lo : Nat, phi_base : Nat, abs : X86O0MsAbs, ins : X86O0I
               some(X86O0MsAbs {
                 defd    := x86_o0_ms_add_nat(abs.defd, dst),
                 allocd  := abs.allocd,
+                initd   := abs.initd,
                 ptrs    := x86_o0_ms_rem_ptr(abs.ptrs, dst),
                 non_ptr := x86_o0_ms_add_nat(abs.non_ptr, dst)
               })
@@ -3868,14 +3981,14 @@ def x86_o0_ms_apply_copy(orig : X86O0MsAbs, cur : X86O0MsAbs, c : X86O0Copy) →
   let np0   = x86_o0_ms_rem_nat(cur.non_ptr, d)
   match c.src {
     X86O0Opnd.Imm(_) ⇒
-      X86O0MsAbs { defd := defd1, allocd := cur.allocd, ptrs := ptrs0, non_ptr := x86_o0_ms_add_nat(np0, d) }
+      X86O0MsAbs { defd := defd1, allocd := cur.allocd, initd := cur.initd, ptrs := ptrs0, non_ptr := x86_o0_ms_add_nat(np0, d) }
     X86O0Opnd.Slot(s) ⇒
       let ptrs1 = match x86_o0_ms_lookup_ptr(orig.ptrs, s) {
         none    ⇒ ptrs0
         some(p) ⇒ X86O0MsPtr { slot := d, ps := p.ps, off := p.off } :: ptrs0
       }
       let np1 = if x86_o0_ms_has_nat(orig.non_ptr, s) then x86_o0_ms_add_nat(np0, d) else np0
-      X86O0MsAbs { defd := defd1, allocd := cur.allocd, ptrs := ptrs1, non_ptr := np1 }
+      X86O0MsAbs { defd := defd1, allocd := cur.allocd, initd := cur.initd, ptrs := ptrs1, non_ptr := np1 }
   }
 }
 
@@ -3972,7 +4085,7 @@ def x86_o0_ms_param_slots(ps : List[X86O0ParamSlot]) → List[Nat]
 
 def x86_o0_ms_entry_abs(ps : List[X86O0ParamSlot]) → X86O0MsAbs {
   let pns = x86_o0_ms_param_slots(ps)
-  X86O0MsAbs { defd := pns, allocd := [], ptrs := [], non_ptr := pns }
+  X86O0MsAbs { defd := pns, allocd := [], initd := [], ptrs := [], non_ptr := pns }
 }
 
 def x86_o0_ms_blks_len(blks : List[X86O0Block]) → Nat
