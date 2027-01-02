@@ -20,8 +20,9 @@
 #      (7 checks: encoder bytes, `ref_x86_step` transition, core op, theorem goals, `sorry`)
 #   7. Negative tamper checks on copied `lower_pure_o0.lemmy` + `lower_core.lemmy`,
 #      `x86_o0_e2e_memsafe.lemmy`, `x86_o0_e2e_link_elf.lemmy`,
-#      `x86_o0_e2e_tr_link.lemmy`, and `x86_o0_core_to_tr.lemmy` +
-#      `backend_x86_64_o0.lemmy` (15 sequential checks)
+#      `x86_o0_e2e_tr_link.lemmy`, `x86_o0_core_to_tr.lemmy` +
+#      `backend_x86_64_o0.lemmy`, and `x86_o0_mdl_step.lemmy` + `models.lemmy`
+#      (18 sequential checks)
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -650,6 +651,7 @@ em_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_memsafe.lemmy")
 el_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_link_elf.lemmy"), "r", encoding="utf-8").read()
 et_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_e2e_tr_link.lemmy"), "r", encoding="utf-8").read()
 ct_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_core_to_tr.lemmy"), "r", encoding="utf-8").read()
+ms_src = open(os.path.join(root, "lemmyc", "proofs", "x86_o0_mdl_step.lemmy"), "r", encoding="utf-8").read()
 
 def replace_once(text, old, new, label):
     if old not in text:
@@ -798,12 +800,26 @@ cases = [
             "  else if st.rip == mdl_ret_sentinel() then\n    let code = (mdl_x86_reg64(st, 0) + 1) mod 256",
             "mdl_step_shipped_exit_code"),
     }),
+    ("mdl_step_shipped_ret_exit", "proofs/x86_o0_mdl_step.lemmy", {
+        "models.lemmy": replace_once(
+            md_src,
+            "    if ret_addr == mdl_ret_sentinel() then\n      let code = mdl_x86_reg64(st1, 0) mod 256",
+            "    if ret_addr == mdl_ret_sentinel() then\n      let code = (mdl_x86_reg64(st1, 0) + 1) mod 256",
+            "mdl_step_shipped_ret_exit"),
+    }),
+    ("mdl_step_goal_mutation", "proofs/x86_o0_mdl_step.lemmy", {
+        "proofs/x86_o0_mdl_step.lemmy": replace_once(
+            ms_src,
+            "theorem sem_w_mdl_fn42_11_exits_42()\n  : sem_mdl_run_trace(11, sem_w_ms0(), mdl_default_tape()) ==\n    MdlTrace { events := [MdlEvent.SyscallExit(42)], status := MdlStatus.Exited(42) }",
+            "theorem sem_w_mdl_fn42_11_exits_42()\n  : sem_mdl_run_trace(11, sem_w_ms0(), mdl_default_tape()) ==\n    MdlTrace { events := [MdlEvent.SyscallExit(42)], status := MdlStatus.Exited(43) }",
+            "mdl_step_goal_mutation"),
+    }),
 ]
 
 for label, target_rel, overrides in cases:
     run_reject(label, target_rel, overrides)
 
-print(f"  PASS: {len(cases)}/{len(cases)} lower_pure_o0 + x86_o0_e2e + x86_o0_core_to_tr negative tamper checks rejected by lemmyc2 --verify-evidence")
+print(f"  PASS: {len(cases)}/{len(cases)} lower_pure_o0 + x86_o0_e2e + x86_o0_core_to_tr + x86_o0_mdl_step negative tamper checks rejected by lemmyc2 --verify-evidence")
 PY
 
 echo "ALL_PROOF_CHECKS_PASSED"
