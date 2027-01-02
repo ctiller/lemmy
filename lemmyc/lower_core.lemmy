@@ -29,18 +29,51 @@ type LowBundleInfo {
   machine_params : List[(Bool × String × CoreType)]
 }
 
+type LowSsaHandlerInfo {
+  hid          : Nat
+  sym          : String
+  cap_name     : String
+  param_tys    : List[CoreType]
+  method_map   : Map[String, String]
+  method_pairs : List[(String × String)]
+}
+
 type LowEnv {
-  ptr_width    : Nat
-  structs      : Map[String, LowStructInfo]
-  enums        : Map[String, List[(String × List[CoreType])]]
-  bundles      : Map[String, LowBundleInfo]
-  fn_param_tys : Map[String, List[CoreType]]
-  fn_ret_tys   : Map[String, List[CoreType]]
-  fn_sym_tys   : Map[String, CoreType]
-  fn_has_ctl   : Map[String, Bool]
-  shell_syms   : Set[String]
-  global_tys   : Map[String, CoreType]
-  spec_map     : Map[String, String]
+  ptr_width        : Nat
+  structs          : Map[String, LowStructInfo]
+  enums            : Map[String, List[(String × List[CoreType])]]
+  bundles          : Map[String, LowBundleInfo]
+  fn_param_tys     : Map[String, List[CoreType]]
+  fn_ret_tys       : Map[String, List[CoreType]]
+  fn_sym_tys       : Map[String, CoreType]
+  fn_has_ctl       : Map[String, Bool]
+  shell_syms       : Set[String]
+  global_tys       : Map[String, CoreType]
+  spec_map         : Map[String, String]
+  ssa_handlers     : Map[String, LowSsaHandlerInfo]
+  cap_ssa_handlers : Map[String, List[LowSsaHandlerInfo]]
+  cap_meth_to_cap  : Map[String, String]
+  dyn_cap_globals  : Map[String, String]
+  dyn_cap_order    : List[String]
+  has_ssa_handlers : Bool
+}
+
+def low_sanitize_sym_ident(s : String) → String {
+  let bs = String.toBytes(s)
+  var out : List[Nat] = []
+  var i : Nat = 0
+  if bs.length > 0 ∧ bs[0] == 64 { i = 1 }
+  for k in i .. bs.length {
+    let c = bs[k]
+    if (c ≥ 48 ∧ c ≤ 57) ∨ (c ≥ 65 ∧ c ≤ 90) ∨ (c ≥ 97 ∧ c ≤ 122) ∨ c == 95 {
+      out = out ++ [c]
+    } else if c == 46 {
+      out = out ++ [95, 95]
+    } else {
+      out = out ++ [95]
+    }
+  }
+  String.fromBytes(out)
 }
 
 ; 2. Basic string/byte helpers for Core IR lowering
@@ -618,6 +651,130 @@ def low_extract_proof_meta(
   }
 }
 
+def low_instr_is_call_target(ins : Instr) → Bool {
+  match ins {
+    Instr.Call(_, _, _)             ⇒ true
+    Instr.CallInd(_, _, _, _, _, _) ⇒ true
+    _                               ⇒ false
+  }
+}
+
+def low_instr_is_exact_target(ins : Instr) → Bool {
+  match ins {
+    Instr.IntBin(_, op, _, _, _) ⇒
+      match op {
+        IntBinOp.UDiv | IntBinOp.UDivExact |
+        IntBinOp.SDiv | IntBinOp.SDivExact |
+        IntBinOp.LShr | IntBinOp.LShrExact |
+        IntBinOp.AShr | IntBinOp.AShrExact |
+        IntBinOp.AddNuw | IntBinOp.SubNuw | IntBinOp.MulNuw |
+        IntBinOp.AddNsw | IntBinOp.SubNsw | IntBinOp.MulNsw ⇒ true
+        _ ⇒ false
+      }
+    _ ⇒ false
+  }
+}
+
+; Fail-closed remapping of pre-erasure AST statement indices in `ReadOnlyFact`
+; and `ExactFact` onto post-erasure Core IR `(block_label, instr_idx)` coordinates.
+; Any fact whose mapped Core IR instruction is missing or does not match the
+; expected instruction kind is dropped fail-closed.
+def low_remap_proof_meta(
+  proofs   : ProofMeta,
+  prog     : CoreProgram,
+  stmt_map : Map[String, (String × Nat)]
+) → ProofMeta {
+  if proofs.readonly.length == 0 ∧ proofs.exacts.length == 0 {
+    return proofs
+  }
+  var blk_ins_map = Map.empty[String, List[Instr]]
+  for f in prog.fns {
+    for b in f.blocks {
+      blk_ins_map = Map.insert(blk_ins_map, f.name ++ "\n" ++ b.label, b.instrs)
+    }
+  }
+  var new_ro : List[ReadOnlyFact] = []
+  for ro in proofs.readonly {
+    let key = ro.fn_name ++ "\n" ++ ro.call_block ++ "\n" ++ ast_nat_to_string(ro.call_idx)
+    match Map.lookup(stmt_map, key) {
+      some((new_blk, new_idx)) ⇒ {
+        match Map.lookup(blk_ins_map, ro.fn_name ++ "\n" ++ new_blk) {
+          some(ins_list) ⇒ {
+            if new_idx < ins_list.length ∧ low_instr_is_call_target(ins_list[new_idx]) {
+              new_ro = new_ro ++ [{ ro with call_block := new_blk, call_idx := new_idx }]
+            }
+          }
+          none ⇒ { }
+        }
+      }
+      none ⇒ { }
+    }
+  }
+  var new_ex : List[ExactFact] = []
+  for ef in proofs.exacts {
+    let key = ef.fn_name ++ "\n" ++ ef.block_label ++ "\n" ++ ast_nat_to_string(ef.instr_idx)
+    match Map.lookup(stmt_map, key) {
+      some((new_blk, new_idx)) ⇒ {
+        match Map.lookup(blk_ins_map, ef.fn_name ++ "\n" ++ new_blk) {
+          some(ins_list) ⇒ {
+            if new_idx < ins_list.length ∧ low_instr_is_exact_target(ins_list[new_idx]) {
+              new_ex = new_ex ++ [{ ef with block_label := new_blk, instr_idx := new_idx }]
+            }
+          }
+          none ⇒ { }
+        }
+      }
+      none ⇒ { }
+    }
+  }
+  { proofs with readonly := new_ro, exacts := new_ex }
+}
+
+def low_scan_dyn_cap_calls_stmts(
+  stmts           : List[AstStmt],
+  active_caps     : Set[String],
+  ssa_handlers    : Map[String, LowSsaHandlerInfo],
+  cap_meth_to_cap : Map[String, String],
+  mut dyn_caps    : Set[String],
+  fuel            : Nat
+) → Unit
+  decreases fuel
+{
+  if fuel == 0 { return () }
+  let f1 = fuel - 1
+  for s in stmts {
+    match s {
+      AstStmt.SsaInstrStmt(AstSsaInstr.Call(_, callee, _, _, _, _, _, _, _)) ⇒ {
+        match Map.lookup(cap_meth_to_cap, callee) {
+          some(cnm) ⇒ {
+            if ¬(cnm ∈ active_caps) { dyn_caps = Set.insert(dyn_caps, cnm) }
+          }
+          none ⇒ { }
+        }
+      }
+      AstStmt.SsaTermStmt(AstSsaTerm.Become(callee, _, _, _, _, _, _)) ⇒ {
+        match Map.lookup(cap_meth_to_cap, callee) {
+          some(cnm) ⇒ {
+            if ¬(cnm ∈ active_caps) { dyn_caps = Set.insert(dyn_caps, cnm) }
+          }
+          none ⇒ { }
+        }
+      }
+      AstStmt.SsaWith(_, handler, _, _, _, _, body, _) ⇒ {
+        let next_caps = match Map.lookup(ssa_handlers, handler.sym) {
+          some(hi) ⇒ Set.insert(active_caps, hi.cap_name)
+          none     ⇒ active_caps
+        }
+        low_scan_dyn_cap_calls_stmts(body, next_caps, ssa_handlers, cap_meth_to_cap, mut dyn_caps, f1)
+      }
+      AstStmt.OpenStmt(_, _, body, _, _) ⇒ {
+        low_scan_dyn_cap_calls_stmts(body, active_caps, ssa_handlers, cap_meth_to_cap, mut dyn_caps, f1)
+      }
+      _ ⇒ { }
+    }
+  }
+}
+
 ; 5. Build lowering environment from declarations or CheckedProgram
 def low_build_env_from_decls(decls : List[AstDecl], w : Nat) → LowEnv {
   var has_low = false
@@ -627,22 +784,30 @@ def low_build_env_from_decls(decls : List[AstDecl], w : Nat) → LowEnv {
       AstDecl.ExternDecl(_, _, _, _, _, _)                       ⇒ { has_low = true }
       AstDecl.ArchDefDecl(_, _, _, _, _)                         ⇒ { has_low = true }
       AstDecl.GlobalDecl(_, _, _, _, _, _, _)                    ⇒ { has_low = true }
+      AstDecl.HandlerDecl(is_ssa, _, _, _, _, _, _, _, _, _, _)  ⇒ { if is_ssa { has_low = true } }
+      AstDecl.CapDecl(is_ssa, _, _, _, _, _)                     ⇒ { if is_ssa { has_low = true } }
       _ ⇒ { }
     }
   }
   if ¬has_low {
     return LowEnv {
-      ptr_width    := w,
-      structs      := Map.empty[String, LowStructInfo],
-      enums        := Map.empty[String, List[(String × List[CoreType])]],
-      bundles      := Map.empty[String, LowBundleInfo],
-      fn_param_tys := Map.empty[String, List[CoreType]],
-      fn_ret_tys   := Map.empty[String, List[CoreType]],
-      fn_sym_tys   := Map.empty[String, CoreType],
-      fn_has_ctl   := Map.empty[String, Bool],
-      shell_syms   := Set.empty[String],
-      global_tys   := Map.empty[String, CoreType],
-      spec_map     := Map.empty[String, String]
+      ptr_width        := w,
+      structs          := Map.empty[String, LowStructInfo],
+      enums            := Map.empty[String, List[(String × List[CoreType])]],
+      bundles          := Map.empty[String, LowBundleInfo],
+      fn_param_tys     := Map.empty[String, List[CoreType]],
+      fn_ret_tys       := Map.empty[String, List[CoreType]],
+      fn_sym_tys       := Map.empty[String, CoreType],
+      fn_has_ctl       := Map.empty[String, Bool],
+      shell_syms       := Set.empty[String],
+      global_tys       := Map.empty[String, CoreType],
+      spec_map         := Map.empty[String, String],
+      ssa_handlers     := Map.empty[String, LowSsaHandlerInfo],
+      cap_ssa_handlers := Map.empty[String, List[LowSsaHandlerInfo]],
+      cap_meth_to_cap  := Map.empty[String, String],
+      dyn_cap_globals  := Map.empty[String, String],
+      dyn_cap_order    := [],
+      has_ssa_handlers := false
     }
   }
   var structs = Map.empty[String, LowStructInfo]
@@ -653,18 +818,30 @@ def low_build_env_from_decls(decls : List[AstDecl], w : Nat) → LowEnv {
   var fn_sym_tys = Map.empty[String, CoreType]
   var shell_syms = Set.empty[String]
   var global_tys = Map.empty[String, CoreType]
+  var ssa_handlers = Map.empty[String, LowSsaHandlerInfo]
+  var cap_ssa_handlers = Map.empty[String, List[LowSsaHandlerInfo]]
+  var cap_meth_to_cap = Map.empty[String, String]
+  var cap_order : List[String] = []
+  var next_ssa_hid : Nat = 1
+  var has_ssa_handlers = false
   var env = LowEnv {
-    ptr_width    := w,
-    structs      := structs,
-    enums        := enums,
-    bundles      := bundles,
-    fn_param_tys := fn_param_tys,
-    fn_ret_tys   := fn_ret_tys,
-    fn_sym_tys   := fn_sym_tys,
-    fn_has_ctl   := Map.empty[String, Bool],
-    shell_syms   := shell_syms,
-    global_tys   := global_tys,
-    spec_map     := Map.empty[String, String]
+    ptr_width        := w,
+    structs          := structs,
+    enums            := enums,
+    bundles          := bundles,
+    fn_param_tys     := fn_param_tys,
+    fn_ret_tys       := fn_ret_tys,
+    fn_sym_tys       := fn_sym_tys,
+    fn_has_ctl       := Map.empty[String, Bool],
+    shell_syms       := shell_syms,
+    global_tys       := global_tys,
+    spec_map         := Map.empty[String, String],
+    ssa_handlers     := ssa_handlers,
+    cap_ssa_handlers := cap_ssa_handlers,
+    cap_meth_to_cap  := cap_meth_to_cap,
+    dyn_cap_globals  := Map.empty[String, String],
+    dyn_cap_order    := [],
+    has_ssa_handlers := false
   }
   for d in decls {
     match d {
@@ -744,21 +921,152 @@ def low_build_env_from_decls(decls : List[AstDecl], w : Nat) → LowEnv {
         fn_param_tys = Map.insert(fn_param_tys, sym, pts)
         fn_ret_tys = Map.insert(fn_ret_tys, sym, [CoreType.I64])
       }
+      AstDecl.CapDecl(is_ssa, cpath, _, _, members, _) ⇒ {
+        if is_ssa {
+          for cm in members {
+            let cm_sym = "@" ++ cpath ++ "." ++ cm.name
+            cap_meth_to_cap = Map.insert(cap_meth_to_cap, cm_sym, cpath)
+            var cpts : List[CoreType] = []
+            for p in cm.params {
+              if p.mode ≠ AstParamMode.Block ∧ p.mode ≠ AstParamMode.BlockCtlFree {
+                cpts = cpts ++ [low_lower_type(env, p.ty, 16)]
+              }
+            }
+            let crts = match cm.ret {
+              AstDemandRet.SsaRet(ps, _) ⇒ ps.map(fun (p : AstParam) ⇒ low_lower_type(env, p.ty, 16))
+              AstDemandRet.Tuple(ps)     ⇒ ps.map(fun (p : AstParam) ⇒ low_lower_type(env, p.ty, 16))
+              AstDemandRet.Single(rt, _) ⇒ [low_lower_type(env, rt, 16)]
+              AstDemandRet.Never         ⇒ []
+            }
+            fn_param_tys = Map.insert(fn_param_tys, cm_sym, cpts)
+            fn_ret_tys = Map.insert(fn_ret_tys, cm_sym, crts)
+            fn_sym_tys = Map.insert(fn_sym_tys, cm_sym, CoreType.FnPtr(false, cpts, crts))
+          }
+        }
+      }
+      AstDecl.HandlerDecl(is_ssa, _, _, sym, _, hparams, for_ty, _, _, methods, _) ⇒ {
+        if is_ssa {
+          has_ssa_handlers = true
+          let cname = match low_term_to_name(for_ty) { some(s) ⇒ s, none ⇒ "" }
+          var hpts : List[CoreType] = []
+          for p in hparams {
+            if p.mode ≠ AstParamMode.Block ∧ p.mode ≠ AstParamMode.BlockCtlFree {
+              hpts = hpts ++ [low_lower_type(env, p.ty, 16)]
+            }
+          }
+          var mmap = Map.empty[String, String]
+          var mpairs : List[(String × String)] = []
+          for hm in methods {
+            let cm_sym = "@" ++ cname ++ "." ++ hm.name
+            let m_sym = "@__lemmy_sh_" ++ low_sanitize_sym_ident(sym) ++ "_" ++ hm.name
+            cap_meth_to_cap = Map.insert(cap_meth_to_cap, cm_sym, cname)
+            mmap = Map.insert(mmap, cm_sym, m_sym)
+            mpairs = mpairs ++ [(cm_sym, m_sym)]
+            var mpts : List[CoreType] = []
+            for p in hm.params {
+              if p.mode ≠ AstParamMode.Block ∧ p.mode ≠ AstParamMode.BlockCtlFree {
+                mpts = mpts ++ [low_lower_type(env, p.ty, 16)]
+              }
+            }
+            let mrts = match hm.ret {
+              AstDemandRet.SsaRet(ps, _) ⇒ ps.map(fun (p : AstParam) ⇒ low_lower_type(env, p.ty, 16))
+              AstDemandRet.Tuple(ps)     ⇒ ps.map(fun (p : AstParam) ⇒ low_lower_type(env, p.ty, 16))
+              AstDemandRet.Single(rt, _) ⇒ [low_lower_type(env, rt, 16)]
+              AstDemandRet.Never         ⇒ []
+            }
+            let full_pts = hpts ++ mpts
+            fn_param_tys = Map.insert(fn_param_tys, m_sym, full_pts)
+            fn_ret_tys = Map.insert(fn_ret_tys, m_sym, mrts)
+            fn_sym_tys = Map.insert(fn_sym_tys, m_sym, CoreType.FnPtr(false, full_pts, mrts))
+            if ¬Map.contains(fn_param_tys, cm_sym) {
+              fn_param_tys = Map.insert(fn_param_tys, cm_sym, mpts)
+              fn_ret_tys = Map.insert(fn_ret_tys, cm_sym, mrts)
+              fn_sym_tys = Map.insert(fn_sym_tys, cm_sym, CoreType.FnPtr(false, mpts, mrts))
+            }
+          }
+          let hinfo = LowSsaHandlerInfo {
+            hid          := next_ssa_hid,
+            sym          := sym,
+            cap_name     := cname,
+            param_tys    := hpts,
+            method_map   := mmap,
+            method_pairs := mpairs
+          }
+          next_ssa_hid = next_ssa_hid + 1
+          ssa_handlers = Map.insert(ssa_handlers, sym, hinfo)
+          let prev_hs = match Map.lookup(cap_ssa_handlers, cname) {
+            some(xs) ⇒ xs
+            none     ⇒ {
+              cap_order = cap_order ++ [cname]
+              []
+            }
+          }
+          cap_ssa_handlers = Map.insert(cap_ssa_handlers, cname, prev_hs ++ [hinfo])
+        }
+      }
       _ ⇒ { }
     }
   }
+  ; Detect any SSA capability calls occurring outside a lexical `with` (needing dynamic dispatch)
+  var dyn_cap_globals = Map.empty[String, String]
+  var dyn_cap_order : List[String] = []
+  if has_ssa_handlers {
+    var dyn_caps = Set.empty[String]
+    for d in decls {
+      match d {
+        AstDecl.FnDecl(_, _, _, _, _, _, _, _, _, _, _, _, blocks, stmts, _) ⇒ {
+          for b in blocks {
+            low_scan_dyn_cap_calls_stmts(b.stmts, Set.empty[String], ssa_handlers, cap_meth_to_cap, mut dyn_caps, 64)
+            match b.term_opt {
+              some(AstSsaTerm.Become(callee, _, _, _, _, _, _)) ⇒ {
+                match Map.lookup(cap_meth_to_cap, callee) {
+                  some(cnm) ⇒ { dyn_caps = Set.insert(dyn_caps, cnm) }
+                  none      ⇒ { }
+                }
+              }
+              _ ⇒ { }
+            }
+          }
+          low_scan_dyn_cap_calls_stmts(stmts, Set.empty[String], ssa_handlers, cap_meth_to_cap, mut dyn_caps, 64)
+        }
+        AstDecl.HandlerDecl(is_ssa, _, _, _, _, _, _, _, _, methods, _) ⇒ {
+          if is_ssa {
+            for hm in methods {
+              for b in hm.blocks {
+                low_scan_dyn_cap_calls_stmts(b.stmts, Set.empty[String], ssa_handlers, cap_meth_to_cap, mut dyn_caps, 64)
+              }
+              low_scan_dyn_cap_calls_stmts(hm.stmts, Set.empty[String], ssa_handlers, cap_meth_to_cap, mut dyn_caps, 64)
+            }
+          }
+        }
+        _ ⇒ { }
+      }
+    }
+    for cn in cap_order {
+      if cn ∈ dyn_caps {
+        dyn_cap_globals = Map.insert(dyn_cap_globals, cn, "@__lemmy_ssa_h_" ++ low_sanitize_sym_ident(cn))
+        dyn_cap_order = dyn_cap_order ++ [cn]
+      }
+    }
+  }
   LowEnv {
-    ptr_width    := w,
-    structs      := structs,
-    enums        := enums,
-    bundles      := bundles,
-    fn_param_tys := fn_param_tys,
-    fn_ret_tys   := fn_ret_tys,
-    fn_sym_tys   := fn_sym_tys,
-    fn_has_ctl   := Map.empty[String, Bool],
-    shell_syms   := shell_syms,
-    global_tys   := global_tys,
-    spec_map     := Map.empty[String, String]
+    ptr_width        := w,
+    structs          := structs,
+    enums            := enums,
+    bundles          := bundles,
+    fn_param_tys     := fn_param_tys,
+    fn_ret_tys       := fn_ret_tys,
+    fn_sym_tys       := fn_sym_tys,
+    fn_has_ctl       := Map.empty[String, Bool],
+    shell_syms       := shell_syms,
+    global_tys       := global_tys,
+    spec_map         := Map.empty[String, String],
+    ssa_handlers     := ssa_handlers,
+    cap_ssa_handlers := cap_ssa_handlers,
+    cap_meth_to_cap  := cap_meth_to_cap,
+    dyn_cap_globals  := dyn_cap_globals,
+    dyn_cap_order    := dyn_cap_order,
+    has_ssa_handlers := has_ssa_handlers
   }
 }
 
@@ -1152,10 +1460,11 @@ def low_lower_typed_args(
 }
 
 ; Lower a single typed or core SSA instruction into Core IR instructions/blocks
-def low_lower_ssa_instr(
-  env : LowEnv,
-  acc : LowBlockAcc,
-  ins : AstSsaInstr
+def low_lower_ssa_instr_h(
+  env      : LowEnv,
+  active_h : Map[String, (String × List[Operand])],
+  acc      : LowBlockAcc,
+  ins      : AstSsaInstr
 ) → LowBlockAcc {
   let w = env.ptr_width
   match ins {
@@ -1181,16 +1490,27 @@ def low_lower_ssa_instr(
       low_push_instr(acc2, Instr.IntBin(dst, IntBinOp.Add, dty, opv, Operand.Lit(dty, low_zero_val(w, dty, 8))))
     }
     AstSsaInstr.Call(dsts, callee, _, args, _, _, _, _, _) ⇒ {
-      let pts = match Map.lookup(env.fn_param_tys, callee) { some(ts) ⇒ ts, none ⇒ [] }
-      let rts = match Map.lookup(env.fn_ret_tys, callee) { some(ts) ⇒ ts, none ⇒ [] }
-      let arg_ops = low_lower_typed_args(w, acc.local_tys, pts, args)
+      let (eff_callee, prefix_ops, eff_pts, eff_rts) = match Map.lookup(active_h, callee) {
+        some((m_sym, h_ops)) ⇒ {
+          let full_pts = match Map.lookup(env.fn_param_tys, m_sym) { some(ts) ⇒ ts, none ⇒ [] }
+          let tail_pts = if h_ops.length ≤ full_pts.length then full_pts.slice(h_ops.length, full_pts.length) else []
+          let mrts = match Map.lookup(env.fn_ret_tys, m_sym) { some(ts) ⇒ ts, none ⇒ [] }
+          (m_sym, h_ops, tail_pts, mrts)
+        }
+        none ⇒ {
+          let pts = match Map.lookup(env.fn_param_tys, callee) { some(ts) ⇒ ts, none ⇒ [] }
+          let rts = match Map.lookup(env.fn_ret_tys, callee) { some(ts) ⇒ ts, none ⇒ [] }
+          (callee, [], pts, rts)
+        }
+      }
+      let arg_ops = prefix_ops ++ low_lower_typed_args(w, acc.local_tys, eff_pts, args)
       var lts = acc.local_tys
       for i in 0 .. dsts.length {
-        let rt = if i < rts.length then rts[i] else CoreType.I64
+        let rt = if i < eff_rts.length then eff_rts[i] else CoreType.I64
         lts = Map.insert(lts, dsts[i], rt)
       }
       let acc1 = { acc with local_tys := lts }
-      low_push_instr(acc1, Instr.Call(dsts, callee, arg_ops))
+      low_push_instr(acc1, Instr.Call(dsts, eff_callee, arg_ops))
     }
     AstSsaInstr.CallInd(dsts, is_c, ptys_a, rtys_a, fn_op_a, args, _, _, _, _, _) ⇒ {
       let ptys = ptys_a.map(fun (t : AstTerm) ⇒ low_lower_type(env, t, 16))
@@ -1618,10 +1938,19 @@ def low_lower_ssa_instr(
   }
 }
 
-def low_lower_ssa_term(
+def low_lower_ssa_instr(
   env : LowEnv,
   acc : LowBlockAcc,
-  tm  : AstSsaTerm
+  ins : AstSsaInstr
+) → LowBlockAcc {
+  low_lower_ssa_instr_h(env, Map.empty[String, (String × List[Operand])], acc, ins)
+}
+
+def low_lower_ssa_term_h(
+  env      : LowEnv,
+  active_h : Map[String, (String × List[Operand])],
+  acc      : LowBlockAcc,
+  tm       : AstSsaTerm
 ) → Term {
   let w = env.ptr_width
   let map_edge_args = fun (lbl : String, args : List[AstArg]) ⇒ {
@@ -1649,8 +1978,17 @@ def low_lower_ssa_term(
     }
     AstSsaTerm.Ret(vs, _, _, _, _) ⇒ Term.Ret(low_lower_typed_args(w, acc.local_tys, acc.ret_tys, vs))
     AstSsaTerm.Become(callee, _, args, _, _, _, _) ⇒ {
-      let pts = match Map.lookup(env.fn_param_tys, callee) { some(ts) ⇒ ts, none ⇒ [] }
-      Term.Become(callee, low_lower_typed_args(w, acc.local_tys, pts, args))
+      match Map.lookup(active_h, callee) {
+        some((m_sym, h_ops)) ⇒ {
+          let full_pts = match Map.lookup(env.fn_param_tys, m_sym) { some(ts) ⇒ ts, none ⇒ [] }
+          let tail_pts = if h_ops.length ≤ full_pts.length then full_pts.slice(h_ops.length, full_pts.length) else []
+          Term.Become(m_sym, h_ops ++ low_lower_typed_args(w, acc.local_tys, tail_pts, args))
+        }
+        none ⇒ {
+          let pts = match Map.lookup(env.fn_param_tys, callee) { some(ts) ⇒ ts, none ⇒ [] }
+          Term.Become(callee, low_lower_typed_args(w, acc.local_tys, pts, args))
+        }
+      }
     }
     AstSsaTerm.Resume(vs, _, _, _, _) ⇒
       Term.Ret(vs.map(fun (v : AstTerm) ⇒
@@ -1664,6 +2002,14 @@ def low_lower_ssa_term(
     AstSsaTerm.Trap(_) ⇒ Term.Trap
     AstSsaTerm.Unreachable(_) ⇒ Term.Unreachable
   }
+}
+
+def low_lower_ssa_term(
+  env : LowEnv,
+  acc : LowBlockAcc,
+  tm  : AstSsaTerm
+) → Term {
+  low_lower_ssa_term_h(env, Map.empty[String, (String × List[Operand])], acc, tm)
 }
 
 ; 7. Lowering typed/core `fn` declarations (including bundle expansion & ctl status lowering)
@@ -1699,11 +2045,27 @@ def low_expand_fn_params(env : LowEnv, params : List[AstParam]) → (List[Param]
   (in_ps, extra_outs)
 }
 
-def low_lower_fn_stmts(
-  env   : LowEnv,
-  acc   : LowBlockAcc,
-  stmts : List[AstStmt],
-  fuel  : Nat
+def low_restore_dyn_caps(acc : LowBlockAcc, saved : List[(String × String)]) → LowBlockAcc {
+  var cur = acc
+  for p in saved {
+    let (gp, c1) = low_fresh_tmp(cur, "hgp")
+    let c2 = low_push_instr(c1, Instr.Addr(gp, p.1))
+    cur = low_push_instr(c2, Instr.Store(CoreType.I64, Operand.Local(p.2), Operand.Local(gp), 8))
+  }
+  cur
+}
+
+def low_lower_fn_stmts_h(
+  env          : LowEnv,
+  fn_sym       : String,
+  orig_blk     : String,
+  record_map   : Bool,
+  active_h     : Map[String, (String × List[Operand])],
+  saved_dyn    : List[(String × String)],
+  acc          : LowBlockAcc,
+  stmts        : List[AstStmt],
+  mut stmt_map : Map[String, (String × Nat)],
+  fuel         : Nat
 ) → (LowBlockAcc × Option[Term])
   decreases fuel
 {
@@ -1712,16 +2074,27 @@ def low_lower_fn_stmts(
   }
   let f1 = fuel - 1
   var cur = acc
+  var si : Nat = 0
   for s in stmts {
     match s {
       AstStmt.SsaInstrStmt(ins) ⇒ {
-        cur = low_lower_ssa_instr(env, cur, ins)
+        let pre_blks = cur.blocks.length
+        let pre_ins = cur.cur_ins.length
+        cur = low_lower_ssa_instr_h(env, active_h, cur, ins)
+        if record_map ∧ cur.cur_ins.length > 0 ∧ (cur.blocks.length > pre_blks ∨ cur.cur_ins.length > pre_ins) {
+          let key = fn_sym ++ "\n" ++ orig_blk ++ "\n" ++ ast_nat_to_string(si)
+          stmt_map = Map.insert(stmt_map, key, (cur.cur_lbl, cur.cur_ins.length - 1))
+        }
       }
       AstStmt.SsaTermStmt(tm) ⇒ {
-        return (cur, some(low_lower_ssa_term(env, cur, tm)))
+        let is_ret = match tm { AstSsaTerm.Ret(_, _, _, _, _) ⇒ true, _ ⇒ false }
+        if is_ret ∧ saved_dyn.length > 0 {
+          cur = low_restore_dyn_caps(cur, saved_dyn)
+        }
+        return (cur, some(low_lower_ssa_term_h(env, active_h, cur, tm)))
       }
       AstStmt.OpenStmt(_, _, body, _, _) ⇒ {
-        let (c1, t1) = low_lower_fn_stmts(env, cur, body, f1)
+        let (c1, t1) = low_lower_fn_stmts_h(env, fn_sym, orig_blk, false, active_h, saved_dyn, cur, body, mut stmt_map, f1)
         cur = c1
         match t1 {
           some(tm) ⇒ return (cur, some(tm))
@@ -1729,12 +2102,54 @@ def low_lower_fn_stmts(
         }
       }
       AstStmt.CommitStmt(_, _, _, _, _) ⇒ { cur = cur }
-      AstStmt.SsaWith(_, _, _, _, _, _, body, _) ⇒ {
-        let (c1, t1) = low_lower_fn_stmts(env, cur, body, f1)
+      AstStmt.SsaWith(dsts, handler, _, _, _, _, body, _) ⇒ {
+        var next_active = active_h
+        var pushed_dyn : List[(String × String)] = []
+        match Map.lookup(env.ssa_handlers, handler.sym) {
+          some(hi) ⇒ {
+            let h_ops = low_lower_typed_args(env.ptr_width, cur.local_tys, hi.param_tys, handler.args)
+            for mp in hi.method_pairs {
+              next_active = Map.insert(next_active, mp.1, (mp.2, h_ops))
+            }
+            match Map.lookup(env.dyn_cap_globals, hi.cap_name) {
+              some(gsym) ⇒ {
+                let (gp, c1) = low_fresh_tmp(cur, "hgp")
+                let (old_v, c2) = low_fresh_tmp(c1, "hold")
+                let c3 = low_push_instr(c2, Instr.Addr(gp, gsym))
+                let c4 = low_push_instr(c3, Instr.Load(old_v, CoreType.I64, Operand.Local(gp), 8))
+                cur = low_push_instr(c4, Instr.Store(CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, hi.hid)), Operand.Local(gp), 8))
+                pushed_dyn = [(gsym, old_v)]
+              }
+              none ⇒ { }
+            }
+          }
+          none ⇒ { }
+        }
+        let next_saved = if dsts.length > 0 then [] else pushed_dyn ++ saved_dyn
+        let (c1, t1) = low_lower_fn_stmts_h(env, fn_sym, orig_blk, false, next_active, next_saved, cur, body, mut stmt_map, f1)
         cur = c1
         match t1 {
+          some(Term.Ret(vs)) ⇒ {
+            if dsts.length > 0 {
+              if pushed_dyn.length > 0 { cur = low_restore_dyn_caps(cur, pushed_dyn) }
+              let n_bind = if dsts.length < vs.length then dsts.length else vs.length
+              for di in 0 .. n_bind {
+                let dty = match vs[di] {
+                  Operand.Local(vn) ⇒ match Map.lookup(cur.local_tys, vn) { some(t) ⇒ t, none ⇒ CoreType.I64 }
+                  Operand.Lit(lt, _) ⇒ lt
+                  Operand.Sym(_)     ⇒ CoreType.Ptr
+                }
+                cur = { cur with local_tys := Map.insert(cur.local_tys, dsts[di], dty) }
+                cur = low_push_instr(cur, Instr.Select(dsts[di], CoreType.I1, Operand.Lit(CoreType.I1, Val.Bits(1, 1)), dty, vs[di], vs[di]))
+              }
+            } else {
+              return (cur, some(Term.Ret(vs)))
+            }
+          }
           some(tm) ⇒ return (cur, some(tm))
-          none     ⇒ { }
+          none ⇒ {
+            if pushed_dyn.length > 0 { cur = low_restore_dyn_caps(cur, pushed_dyn) }
+          }
         }
       }
       AstStmt.AssertStmt(prop, ev, _) ⇒ {
@@ -1745,19 +2160,31 @@ def low_lower_fn_stmts(
       }
       _ ⇒ { cur = cur }
     }
+    si = si + 1
   }
   (cur, none)
 }
 
-def low_lower_fn_decl(
-  env         : LowEnv,
-  export_info : Option[AstExportSpec],
-  inline_hint : AstInlineHint,
-  sym         : String,
-  params      : List[AstParam],
-  ret         : AstDemandRet,
-  blocks      : List[AstFnBlock],
-  stmts       : List[AstStmt]
+def low_lower_fn_stmts(
+  env   : LowEnv,
+  acc   : LowBlockAcc,
+  stmts : List[AstStmt],
+  fuel  : Nat
+) → (LowBlockAcc × Option[Term]) {
+  var dummy_map = Map.empty[String, (String × Nat)]
+  low_lower_fn_stmts_h(env, "", acc.cur_lbl, false, Map.empty[String, (String × List[Operand])], [], acc, stmts, mut dummy_map, fuel)
+}
+
+def low_lower_fn_decl_with_map(
+  env          : LowEnv,
+  export_info  : Option[AstExportSpec],
+  inline_hint  : AstInlineHint,
+  sym          : String,
+  params       : List[AstParam],
+  ret          : AstDemandRet,
+  blocks       : List[AstFnBlock],
+  stmts        : List[AstStmt],
+  mut stmt_map : Map[String, (String × Nat)]
 ) → FnDecl {
   let (base_ps, extra_outs) = low_expand_fn_params(env, params)
   let has_ctl = match Map.lookup(env.fn_has_ctl, sym) { some(b) ⇒ b, none ⇒ false }
@@ -1783,6 +2210,7 @@ def low_lower_fn_decl(
   var fn_lt = init_lt
   var out_blocks : List[Block] = []
   var tmp_id : Nat = 0
+  let empty_ah = Map.empty[String, (String × List[Operand])]
   if blocks.length > 0 {
     for b in blocks {
       let bps = b.params.map(fun (p : AstParam) ⇒
@@ -1802,7 +2230,7 @@ def low_lower_fn_decl(
         ret_tys         := term_ret_tys,
         tmp_id          := tmp_id
       }
-      let (acc1, term_opt_s) = low_lower_fn_stmts(env, acc0, b.stmts, 64)
+      let (acc1, term_opt_s) = low_lower_fn_stmts_h(env, sym, b.label, true, empty_ah, [], acc0, b.stmts, mut stmt_map, 64)
       fn_lt = acc1.local_tys
       let term_final = match term_opt_s {
         some(tm) ⇒ tm
@@ -1828,7 +2256,7 @@ def low_lower_fn_decl(
       ret_tys         := term_ret_tys,
       tmp_id          := 0
     }
-    let (acc1, term_opt_s) = low_lower_fn_stmts(env, acc0, stmts, 64)
+    let (acc1, term_opt_s) = low_lower_fn_stmts_h(env, sym, "entry", true, empty_ah, [], acc0, stmts, mut stmt_map, 64)
     let term_final = match term_opt_s {
       some(tm) ⇒ tm
       none     ⇒ Term.Ret([])
@@ -1854,6 +2282,20 @@ def low_lower_fn_decl(
     results     := all_rts,
     blocks      := out_blocks
   }
+}
+
+def low_lower_fn_decl(
+  env         : LowEnv,
+  export_info : Option[AstExportSpec],
+  inline_hint : AstInlineHint,
+  sym         : String,
+  params      : List[AstParam],
+  ret         : AstDemandRet,
+  blocks      : List[AstFnBlock],
+  stmts       : List[AstStmt]
+) → FnDecl {
+  var dummy_map = Map.empty[String, (String × Nat)]
+  low_lower_fn_decl_with_map(env, export_info, inline_hint, sym, params, ret, blocks, stmts, mut dummy_map)
 }
 
 ; ============================================================================
@@ -3179,6 +3621,57 @@ def low_extract_pure_ssa_module(chk : CheckedProgram) → Option[LowPureMod] {
     return none
   }
   some(LowPureMod { fns := fns })
+}
+
+; Build exact `(fn_name, ast_blk_label, ast_stmt_idx) -> (core_blk_label, core_instr_idx)`
+; map for the pure Core-SSA lowering fast path (matching `low_extract_pure_stmts` 1-to-1).
+def low_build_pure_stmt_map(chk : CheckedProgram) → Map[String, (String × Nat)] {
+  var stmt_map = Map.empty[String, (String × Nat)]
+  for d in chk.decls {
+    match d {
+      AstDecl.FnDecl(_, _, _, _, sym, _, _, _, _, _, _, _, blocks, stmts, _) ⇒ {
+        if blocks.length > 0 {
+          for b in blocks {
+            var core_i : Nat = 0
+            for si in 0 .. b.stmts.length {
+              match b.stmts[si] {
+                AstStmt.SsaInstrStmt(ins) ⇒ {
+                  match low_extract_pure_instr(ins) {
+                    some(some(_)) ⇒ {
+                      let key = sym ++ "\n" ++ b.label ++ "\n" ++ ast_nat_to_string(si)
+                      stmt_map = Map.insert(stmt_map, key, (b.label, core_i))
+                      core_i = core_i + 1
+                    }
+                    _ ⇒ { }
+                  }
+                }
+                _ ⇒ { }
+              }
+            }
+          }
+        } else {
+          var core_i : Nat = 0
+          for si in 0 .. stmts.length {
+            match stmts[si] {
+              AstStmt.SsaInstrStmt(ins) ⇒ {
+                match low_extract_pure_instr(ins) {
+                  some(some(_)) ⇒ {
+                    let key = sym ++ "\nentry\n" ++ ast_nat_to_string(si)
+                    stmt_map = Map.insert(stmt_map, key, ("entry", core_i))
+                    core_i = core_i + 1
+                  }
+                  _ ⇒ { }
+                }
+              }
+              _ ⇒ { }
+            }
+          }
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+  stmt_map
 }
 
 ; 8. Complete Bootstrap-Lemmy Pure/Shell/Handler RC+COW Lowering to Erased Core IR
@@ -4945,10 +5438,12 @@ def low_hl_emit_alloc_str_buf(m : LowHlMod, mut ctx : LowHlCtx, cap_op : Operand
   ]))
   if m.tabs.w == 64 {
     low_hl_emit(mut ctx, Instr.PtrAdd(dst, Operand.Local(cp), Operand.Lit(CoreType.IPtr, Val.Bits(64, 32)), 1))
+    low_hl_emit(mut ctx, Instr.Call([], "@rt.fill_bytes", [Operand.Local(dst), Operand.Lit(CoreType.I8, Val.Bits(8, 0)), Operand.Local(cap64)]))
     (cp, sh, Operand.Local(dst), Operand.Local(cap64), cap64)
   } else {
     let cap_i = low_hl_tmp_fast(m.tabs, mut ctx)
     low_hl_emit(mut ctx, Instr.Call([dst], "@rt.ptr_off", [Operand.Local(cp), Operand.Lit(CoreType.I64, Val.Bits(64, 32))]))
+    low_hl_emit(mut ctx, Instr.Call([], "@rt.fill_bytes", [Operand.Local(dst), Operand.Lit(CoreType.I8, Val.Bits(8, 0)), Operand.Local(cap64)]))
     low_hl_emit(mut ctx, Instr.Conv(cap_i, ConvOp.Trunc, CoreType.I64, Operand.Local(cap64), CoreType.IPtr))
     (cp, sh, Operand.Local(dst), Operand.Local(cap_i), cap64)
   }
@@ -5013,6 +5508,7 @@ def low_hl_emit_alloc_scratch(m : LowHlMod, mut ctx : LowHlCtx, nb_op : Operand)
   low_hl_emit(mut ctx, Instr.ICmp(isz, CmpPred.Eq, CoreType.I64, Operand.Local(nb64), Operand.Lit(CoreType.I64, Val.Bits(64, 0))))
   low_hl_emit(mut ctx, Instr.Select(asz, CoreType.I1, Operand.Local(isz), CoreType.I64, Operand.Lit(CoreType.I64, Val.Bits(64, 16)), Operand.Local(nb64)))
   low_hl_emit(mut ctx, Instr.Call([buf], "@rt.alloc", [Operand.Local(asz)]))
+  low_hl_emit(mut ctx, Instr.Call([], "@rt.fill_bytes", [Operand.Local(buf), Operand.Lit(CoreType.I8, Val.Bits(8, 0)), Operand.Local(nb64)]))
   if m.tabs.w == 64 {
     (buf, asz, Operand.Local(buf), Operand.Local(nb64))
   } else {
@@ -5147,6 +5643,40 @@ def low_hl_try_bridge_call(
       low_hl_emit(mut ctx, Instr.Conv(ni, ConvOp.Trunc, CoreType.I64, Operand.Local(n64), CoreType.IPtr))
       Operand.Local(ni)
     }
+    ; Verify every list element is a tagged small int ((elem & 1) == 1);
+    ; trap immediately if any element is a boxed BigInt / heap pointer (LSB == 0).
+    let chk_l = low_hl_lbl_fast(m.tabs, mut ctx)
+    let step_l = low_hl_lbl_fast(m.tabs, mut ctx)
+    let bad_l = low_hl_lbl_fast(m.tabs, mut ctx)
+    let ok_l = low_hl_lbl_fast(m.tabs, mut ctx)
+    let idx_nm = low_hl_tmp_fast(m.tabs, mut ctx)
+    let lt_nm = low_hl_tmp_fast(m.tabs, mut ctx)
+    let el_nm = low_hl_tmp_fast(m.tabs, mut ctx)
+    let tag_nm = low_hl_tmp_fast(m.tabs, mut ctx)
+    let is_sm = low_hl_tmp_fast(m.tabs, mut ctx)
+    let next_i = low_hl_tmp_fast(m.tabs, mut ctx)
+    low_hl_seal_only(mut ctx, Term.Jmp(chk_l, [Operand.Lit(CoreType.I64, Val.Bits(64, 0))]))
+    low_hl_start_block(mut ctx, chk_l, [Param { name := idx_nm, ty := CoreType.I64 }])
+    low_hl_emit(mut ctx, Instr.ICmp(lt_nm, CmpPred.Ult, CoreType.I64, Operand.Local(idx_nm), Operand.Local(n64)))
+    low_hl_seal_only(mut ctx, Term.Br(Operand.Local(lt_nm), step_l, [], ok_l, []))
+    low_hl_start_block(mut ctx, step_l, [])
+    if m.tabs.w == 64 {
+      let ep_nm = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.PtrAdd(ep_nm, Operand.Local(dp), Operand.Local(idx_nm), 8))
+      low_hl_emit(mut ctx, Instr.Load(el_nm, CoreType.I64, Operand.Local(ep_nm), 0))
+    } else {
+      let off_nm = low_hl_tmp_fast(m.tabs, mut ctx)
+      low_hl_emit(mut ctx, Instr.IntBin(off_nm, IntBinOp.Mul, CoreType.I64, Operand.Local(idx_nm), Operand.Lit(CoreType.I64, Val.Bits(64, 8))))
+      low_hl_emit(mut ctx, Instr.Call([el_nm], "@rt.ld64", [Operand.Local(dp), Operand.Local(off_nm)]))
+    }
+    low_hl_emit(mut ctx, Instr.IntBin(tag_nm, IntBinOp.And, CoreType.I64, Operand.Local(el_nm), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
+    low_hl_emit(mut ctx, Instr.ICmp(is_sm, CmpPred.Ne, CoreType.I64, Operand.Local(tag_nm), Operand.Lit(CoreType.I64, Val.Bits(64, 0))))
+    low_hl_emit(mut ctx, Instr.IntBin(next_i, IntBinOp.Add, CoreType.I64, Operand.Local(idx_nm), Operand.Lit(CoreType.I64, Val.Bits(64, 1))))
+    low_hl_seal_only(mut ctx, Term.Br(Operand.Local(is_sm), chk_l, [Operand.Local(next_i)], bad_l, []))
+    low_hl_start_block_cold(mut ctx, bad_l, [])
+    low_hl_emit(mut ctx, Instr.Call([], "@rt.sys_exit", [Operand.Lit(CoreType.I32, Val.Bits(32, 2))]))
+    low_hl_seal_only(mut ctx, Term.Trap)
+    low_hl_start_block(mut ctx, ok_l, [])
     var extras : List[Operand] = []
     for i in 2 .. args.length { extras = extras ++ [low_hl_expr(mut m, mut ctx, args[i].expr, f1)] }
     return some(low_hl_emit_low_fn_call(m, mut ctx, sig, [Operand.Local(dp), n_op], extras))
@@ -8748,8 +9278,10 @@ def low_program_to_core_opts(
       some(pm) ⇒
         match low_lower_pure_ssa_mod(w, pm) {
           some(base_mod) ⇒ {
-            let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
+            let raw_proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
             let prog = base_mod.prog
+            let pure_stmt_map = low_build_pure_stmt_map(chk)
+            let proofs = low_remap_proof_meta(raw_proofs, prog, pure_stmt_map)
             let full_core_text = low_emit_core_text(w, prog)
             let core_text = if want_core_text then full_core_text else ""
             let mod_hash = ir_fnv1a_bytes(0, String.toBytes(full_core_text))
@@ -8773,8 +9305,9 @@ def low_program_to_core_opts(
       else "trust=verified refuses unproved general lowerer (only proved pure Core-SSA fragment is supported)")])
   }
   let env = low_build_env(chk, w)
-  let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
+  let raw_proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
   var hl_mod = low_hl_init_mod(chk, w)
+  var stmt_map = Map.empty[String, (String × Nat)]
 
   var globals : List[GlobalDecl] = []
   var fns : List[FnDecl] = []
@@ -8784,7 +9317,7 @@ def low_program_to_core_opts(
   var lower_edges = Map.empty[String, List[String]]
   var has_low_main = false
 
-  ; Pass 1: lower functions, defs, shells, externs, arch_defs, plain globals, and collect `lower` globals
+  ; Pass 1: lower functions, SSA handler methods, defs, shells, externs, arch_defs, plain globals, and collect `lower` globals
   for d in chk.decls {
     match d {
       AstDecl.ExternDecl(is_c, esym, sym, params, results, _) ⇒ {
@@ -8817,7 +9350,15 @@ def low_program_to_core_opts(
           some(es) ⇒ if es.export_sym == "main" { has_low_main = true }
           none     ⇒ { }
         }
-        fns = fns ++ [low_lower_fn_decl(env, exp, ih, sym, params, ret, blocks, stmts)]
+        fns = fns ++ [low_lower_fn_decl_with_map(env, exp, ih, sym, params, ret, blocks, stmts, mut stmt_map)]
+      }
+      AstDecl.HandlerDecl(is_ssa, _, _, sym, _, hparams, _, _, _, methods, _) ⇒ {
+        if is_ssa {
+          for hm in methods {
+            let m_sym = "@__lemmy_sh_" ++ low_sanitize_sym_ident(sym) ++ "_" ++ hm.name
+            fns = fns ++ [low_lower_fn_decl_with_map(env, none, AstInlineHint.Default, m_sym, hparams ++ hm.params, hm.ret, hm.blocks, hm.stmts, mut stmt_map)]
+          }
+        }
       }
       AstDecl.DefDecl(_, path, _, params, ret, _, _, _, _, body, _) ⇒ {
         let csym = "@u_" ++ low_strip_sigil(path, 64)
@@ -8847,6 +9388,82 @@ def low_program_to_core_opts(
     }
   }
 
+  ; Emit dynamic SSA capability dispatch globals and `@Cap.method` wrappers when called outside lexical `with`
+  for cn in env.dyn_cap_order {
+    match (Map.lookup(env.dyn_cap_globals, cn), Map.lookup(env.cap_ssa_handlers, cn)) {
+      (some(gsym), some(hlist)) ⇒ {
+        let init_hid : Nat = if hlist.length == 1 ∧ hlist[0].param_tys.length == 0 then hlist[0].hid else 0
+        globals = globals ++ [GlobalDecl {
+          name := gsym, ty := CoreType.I64, writable := true,
+          align_opt := 8, init_val := Val.Bits(64, init_hid), sym_refs := []
+        }]
+        var emitted_cm = Set.empty[String]
+        for hi0 in hlist {
+          for mp0 in hi0.method_pairs {
+            let cm_sym = mp0.1
+            if ¬(cm_sym ∈ emitted_cm) {
+              emitted_cm = Set.insert(emitted_cm, cm_sym)
+              let cm_pts = match Map.lookup(env.fn_param_tys, cm_sym) { some(ts) ⇒ ts, none ⇒ [] }
+              let cm_rts = match Map.lookup(env.fn_ret_tys, cm_sym) { some(ts) ⇒ ts, none ⇒ [] }
+              var c_ps : List[Param] = []
+              var arg_ops : List[Operand] = []
+              for pi in 0 .. cm_pts.length {
+                let pnm = "%p_" ++ ast_nat_to_string(pi)
+                c_ps = c_ps ++ [Param { name := pnm, ty := cm_pts[pi] }]
+                arg_ops = arg_ops ++ [Operand.Local(pnm)]
+              }
+              var d_cases : List[SwitchCase] = []
+              var d_blks : List[Block] = []
+              for hi in hlist {
+                if hi.param_tys.length == 0 {
+                  match Map.lookup(hi.method_map, cm_sym) {
+                    some(m_sym) ⇒ {
+                      let clbl = "h_" ++ ast_nat_to_string(hi.hid)
+                      var r_dsts : List[String] = []
+                      var r_ops : List[Operand] = []
+                      for ri in 0 .. cm_rts.length {
+                        let rnm = "%r_" ++ ast_nat_to_string(hi.hid) ++ "_" ++ ast_nat_to_string(ri)
+                        r_dsts = r_dsts ++ [rnm]
+                        r_ops = r_ops ++ [Operand.Local(rnm)]
+                      }
+                      d_cases = d_cases ++ [SwitchCase { lit_val := hi.hid, target := clbl, args := [] }]
+                      d_blks = d_blks ++ [Block {
+                        label := clbl, params := [], cold := false,
+                        instrs := [Instr.Call(r_dsts, m_sym, arg_ops)],
+                        term := Term.Ret(r_ops)
+                      }]
+                    }
+                    none ⇒ { }
+                  }
+                }
+              }
+              let entry_b = Block {
+                label := "entry", params := [], cold := false,
+                instrs := [
+                  Instr.Addr("%gp", gsym),
+                  Instr.Load("%hid", CoreType.I64, Operand.Local("%gp"), 8)
+                ],
+                term := if d_cases.length == 0 then Term.Jmp("bad", [])
+                        else Term.Switch(CoreType.I64, Operand.Local("%hid"), "bad", [], d_cases)
+              }
+              let bad_b = Block {
+                label := "bad", params := [], cold := true,
+                instrs := [],
+                term := Term.Trap
+              }
+              fns = fns ++ [FnDecl {
+                name := cm_sym, export_info := none, inline_hint := InlineHint.Default,
+                params := c_ps, results := cm_rts,
+                blocks := [entry_b, bad_b] ++ d_blks
+              }]
+            }
+          }
+        }
+      }
+      _ ⇒ { }
+    }
+  }
+
   ; Attach self-contained RC+COW runtime, on-demand extended runtime, handlers, closures, string globals, and entry shim ONLY when high-level code exists
   if hl_mod.has_hl_code {
     low_hl_lower_all_handlers(mut hl_mod)
@@ -8865,6 +9482,13 @@ def low_program_to_core_opts(
       fns = rt_fns ++ fns ++ hl_mod.extra_fns ++ hooks
     }
   }
+
+  ; Remap pre-erasure ReadOnlyFact.call_idx and ExactFact.instr_idx fail-closed onto lowered Core IR
+  let proofs = low_remap_proof_meta(
+    raw_proofs,
+    CoreProgram { globals := globals, fns := fns, externs := externs, arch_defs := arch_defs },
+    stmt_map
+  )
 
   ; Add function -> referenced global edges for `lower` cycle detection
   if pending_lowers.length > 0 {
@@ -9929,16 +10553,35 @@ def low_program_prescan(
 ) → LowProgramPrescan {
   let w = opts.ptr_width
   let env = low_build_env(chk, w)
-  let proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
+  let raw_proofs = low_extract_proof_meta(chk, obl_states, opts.facts)
   var hl_mod = low_hl_init_mod(chk, w)
-  if match opts.trust { TrustMode.Verified ⇒ true, _ ⇒ false } {
+  if env.has_ssa_handlers ∨ (match opts.trust { TrustMode.Verified ⇒ true, _ ⇒ false }) {
     return LowProgramPrescan {
       can_shard := false, total_fns := 0, source_hash := 0,
-      chk := chk, env := env, proofs := proofs, hl_mod := hl_mod,
+      chk := chk, env := env, proofs := raw_proofs, hl_mod := hl_mod,
       globals := [], externs := [], arch_defs := [], rt_fns := [], ext_fns := [],
       has_low_main := false
     }
   }
+  let proofs =
+    if raw_proofs.readonly.length == 0 ∧ raw_proofs.exacts.length == 0 then raw_proofs
+    else {
+      var ps_smap = Map.empty[String, (String × Nat)]
+      var ps_fns : List[FnDecl] = []
+      for d0 in chk.decls {
+        match d0 {
+          AstDecl.FnDecl(_, exp0, ih0, _, sym0, _, params0, _, ret0, _, _, _, blocks0, stmts0, _) ⇒ {
+            ps_fns = ps_fns ++ [low_lower_fn_decl_with_map(env, exp0, ih0, sym0, params0, ret0, blocks0, stmts0, mut ps_smap)]
+          }
+          _ ⇒ { }
+        }
+      }
+      low_remap_proof_meta(
+        raw_proofs,
+        CoreProgram { globals := [], fns := ps_fns, externs := [], arch_defs := [] },
+        ps_smap
+      )
+    }
 
   var globals : List[GlobalDecl] = []
   var externs : List[ExternDecl] = []

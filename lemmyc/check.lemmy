@@ -5368,6 +5368,8 @@ type ChkPathState {
   in_with            : Bool
   in_cleanup         : Bool
   has_defer          : Bool
+  entry_pure_prefix  : Bool
+  in_nested_stmt     : Bool
   hyps               : List[AstTerm]
   expected_lin_types : Map[String, AstTerm]
   bool_preds         : Map[String, (Option[AstTerm] × Option[AstTerm])]
@@ -5461,6 +5463,19 @@ def chk_lin_live_res_terms(pst : ChkPathState) → List[AstTerm] {
     match Map.lookup(pst.lin_env, k) {
       some(e) ⇒ out = out ++ [e.res_ty]
       none    ⇒ ()
+    }
+  }
+  out
+}
+
+def chk_lin_live_res_terms_excluding(pst : ChkPathState, excl : List[String]) → List[AstTerm] {
+  var out : List[AstTerm] = []
+  for k in pst.lin_keys {
+    if ¬(k ∈ excl) {
+      match Map.lookup(pst.lin_env, k) {
+        some(e) ⇒ out = out ++ [e.res_ty]
+        none    ⇒ ()
+      }
     }
   }
   out
@@ -7713,6 +7728,33 @@ def chk_check_ghost_lin_transfer(
   (subs, rhs_fv, all_ok)
 }
 
+def chk_op_keeps_entry_pure_prefix(mn : String, tail : AstSsaTail) → Bool {
+  if chk_ev_is_warn(tail.evidence) {
+    return false
+  }
+  mn ∈ [
+    "add", "sub", "mul", "uadd.sat", "usub.sat", "sadd.sat", "ssub.sat",
+    "umin", "umax", "smin", "smax", "and", "or", "xor",
+    "shl.mask", "lshr.mask", "ashr.mask",
+    "not", "ctpop", "clz", "ctz", "bswap", "bitreverse",
+    "uadd.ovf", "usub.ovf", "umul.ovf", "sadd.ovf", "ssub.ovf", "smul.ovf",
+    "icmp", "trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr",
+    "select", "const", "addr", "ptradd", "fieldptr", "elemptr",
+    "extractvalue", "insertvalue", "splat", "shuffle", "bitpack", "bitunpack",
+    "reduce.add", "reduce.and", "reduce.or", "reduce.xor",
+    "reduce.umin", "reduce.umax", "reduce.smin", "reduce.smax",
+    "alloca", "prefetch",
+    "fhw.add", "fhw.sub", "fhw.mul", "fhw.div", "fhw.rem", "fhw.min", "fhw.max",
+    "fhw.neg", "fhw.abs", "fhw.sqrt", "fhw.cmp", "fhw.fma",
+    "fhw.fptrunc", "fhw.fpext", "fhw.uitofp", "fhw.sitofp",
+    "fhw.fptoui.sat", "fhw.fptosi.sat",
+    "fhw.reduce.add.seq", "fhw.reduce.add.tree",
+    "fhw.fast.add", "fhw.fast.sub", "fhw.fast.mul", "fhw.fast.div", "fhw.fast.rem",
+    "fhw.fast.min", "fhw.fast.max", "fhw.fast.sqrt", "fhw.fast.rcp", "fhw.fast.rsqrt",
+    "fhw.fast.sin", "fhw.fast.cos", "fhw.fast.exp2", "fhw.fast.log2", "fhw.fast.reduce.add"
+  ]
+}
+
 def chk_check_ssa_instr(
   mut ctx   : ChkCtx,
   mut fst   : ChkFnCheckState,
@@ -7723,6 +7765,9 @@ def chk_check_ssa_instr(
 ) → Unit {
   match ins {
     AstSsaInstr.Op(dsts, mn, quals, tys, ops, align_opt, scale_opt, shuf_mask, tail, sp) ⇒ {
+      if ¬chk_op_keeps_entry_pure_prefix(mn, tail) {
+        pst.entry_pure_prefix = false
+      }
       chk_record_evidence(mut fst, tail.evidence)
       match tail.evidence {
         AstEvidence.Fuzz(opts)     ⇒ chk_check_fuzz_custom_gen(mut ctx, fst.owner_sym, fst.ctx_binders, pst.hyps, opts, blk_label, instr_idx, sp)
@@ -9150,7 +9195,9 @@ def chk_check_ssa_instr(
           let g = chk_mk_and(props, sp)
           let oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.OverflowObl,
             fst.ctx_binders, pst.hyps, g, tail.evidence, sp, false, blk_label, instr_idx)
-          chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), oid, sp)
+          if ¬pst.in_nested_stmt {
+            chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), oid, sp)
+          }
         }
       }
       ; Sound arithmetic equalities / modular wrap / guarded sub facts emitted AFTER any OverflowObl
@@ -9225,14 +9272,18 @@ def chk_check_ssa_instr(
               let ex_g = AstTerm.Binary("==", AstTerm.Binary("mod", a_val, b_val, sp), AstTerm.IntLit("0", sp), sp)
               let ex_oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.OverflowObl,
                 fst.ctx_binders, pst.hyps, ex_g, tail.evidence, sp, false, blk_label, instr_idx)
-              chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
+              if ¬pst.in_nested_stmt {
+                chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
+              }
             }
           } else if is_exact {
             let a_val = chk_mk_u_term_bw(a_op, bw, sp)
             let ex_g = AstTerm.Binary("==", AstTerm.Binary("mod", a_val, b_val, sp), AstTerm.IntLit("0", sp), sp)
             let ex_oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.OverflowObl,
               fst.ctx_binders, pst.hyps, ex_g, tail.evidence, sp, false, blk_label, instr_idx)
-            chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
+            if ¬pst.in_nested_stmt {
+              chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
+            }
           } else {
             let _ = oid
           }
@@ -9261,7 +9312,9 @@ def chk_check_ssa_instr(
             }
             let ex_oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.OverflowObl,
               fst.ctx_binders, pst.hyps, ex_g, tail.evidence, sp, false, blk_label, instr_idx)
-            chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
+            if ¬pst.in_nested_stmt {
+              chk_add_fact(mut ctx, fst.owner_sym, PreFactKind.Exact(blk_label, instr_idx), ex_oid, sp)
+            }
           } else {
             let _ = oid
           }
@@ -9546,6 +9599,7 @@ def chk_check_ssa_instr(
       }
     }
     AstSsaInstr.Call(dsts, callee, spec_args, args, ghost_args, lin_borrow, lin_args, tail, sp) ⇒ {
+      pst.entry_pure_prefix = false
       chk_record_evidence(mut fst, tail.evidence)
       match tail.evidence {
         AstEvidence.Fuzz(opts)     ⇒ chk_check_fuzz_custom_gen(mut ctx, fst.owner_sym, fst.ctx_binders, pst.hyps, opts, blk_label, instr_idx, sp)
@@ -9577,8 +9631,6 @@ def chk_check_ssa_instr(
       for a in args {
         chk_check_block_param_escape_in_term(mut ctx, fst, a.expr, a.span)
       }
-      ; Emit ReadOnly pre-erasure facts for live fractional/frozen resources across call
-      chk_emit_readonly_at_call(mut ctx, fst.owner_sym, chk_lin_live_res_terms(pst), blk_label, instr_idx, sp)
       ; Check extern TCB enforcement
       if Map.contains(ctx.externs, callee) {
         fst.callees = chk_list_add_uniq(fst.callees, callee)
@@ -9751,6 +9803,13 @@ def chk_check_ssa_instr(
         var call_ok = true
         var call_in_fs = false
         if ¬fst.is_core {
+          ; Emit ReadOnly facts ONLY for caller-retained fractional/frozen resources
+          ; (never for consumed non-borrowed `lin_args`, which may transfer full
+          ; split ownership such as `↦{1/2} ∗ ↦{1/2}` to a mutating callee).
+          if ¬pst.in_nested_stmt ∧ ¬c_is_core ∧ ¬Map.contains(ctx.externs, callee) {
+            let ro_excl : List[String] = if lin_borrow then [] else lin_args
+            chk_emit_readonly_at_call(mut ctx, fst.owner_sym, chk_lin_live_res_terms_excluding(pst, ro_excl), blk_label, instr_idx, sp)
+          }
           for la in lin_args {
             match Map.lookup(pst.lin_env, la) {
               some(le) ⇒ {
@@ -9924,10 +9983,31 @@ def chk_check_ssa_instr(
         for an in tail.as_names {
           chk_lin_put_checked(mut ctx, mut pst, an, ChkLinEntry { res_ty := AstTerm.Emp(sp), is_borrowed := false, is_frame_slot := u_in_fs, span := sp })
         }
+        ; Bind destination SSA types for capability method calls so downstream SSA ops typecheck
+        match chk_is_cap_method_call(ctx, callee) {
+          some((cap_nm, meth, _)) ⇒ {
+            match Map.lookup(ctx.caps, cap_nm) {
+              some(ci) ⇒ {
+                for cm in ci.members {
+                  if cm.name == meth {
+                    let cm_rtys = chk_ret_tys_of_demand_ret(cm.ret)
+                    let dn = if dsts.length < cm_rtys.length then dsts.length else cm_rtys.length
+                    for di in 0 .. dn {
+                      chk_fst_bind_ssa(mut fst, dsts[di], cm_rtys[di])
+                    }
+                  }
+                }
+              }
+              none ⇒ ()
+            }
+          }
+          none ⇒ ()
+        }
       }
       let _ = callee_canon_args
     }
     AstSsaInstr.CallInd(dsts, is_c, ptys, rtys, fn_op, args, _, lin_borrow, lin_args, tail, sp) ⇒ {
+      pst.entry_pure_prefix = false
       chk_record_evidence(mut fst, tail.evidence)
       match tail.evidence {
         AstEvidence.Fuzz(opts)     ⇒ chk_check_fuzz_custom_gen(mut ctx, fst.owner_sym, fst.ctx_binders, pst.hyps, opts, blk_label, instr_idx, sp)
@@ -9949,7 +10029,10 @@ def chk_check_ssa_instr(
       for a in args {
         chk_check_block_param_escape_in_term(mut ctx, fst, a.expr, a.span)
       }
-      chk_emit_readonly_at_call(mut ctx, fst.owner_sym, chk_lin_live_res_terms(pst), blk_label, instr_idx, sp)
+      if ¬fst.is_core ∧ ¬is_c ∧ ¬pst.in_nested_stmt {
+        let ro_excl_ci : List[String] = if lin_borrow then [] else lin_args
+        chk_emit_readonly_at_call(mut ctx, fst.owner_sym, chk_lin_live_res_terms_excluding(pst, ro_excl_ci), blk_label, instr_idx, sp)
+      }
       if ¬fst.is_core {
         var seen_ci : Set[String] = Set.empty[String]
         for la in lin_args {
@@ -10027,6 +10110,7 @@ def chk_check_ssa_instr(
       let _ = dsts
     }
     AstSsaInstr.ArchOp(_, arch_path, ptys, rty, _, tail, sp) ⇒ {
+      pst.entry_pure_prefix = false
       chk_record_evidence(mut fst, tail.evidence)
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_NON_ATOMIC", "arch op is forbidden inside open invariant body")
@@ -10042,12 +10126,16 @@ def chk_check_ssa_instr(
       let _ = chk_compute_layout(mut ctx, rty, [], ast_term_span(rty))
     }
     AstSsaInstr.CpuHas(_, _, tail, sp) ⇒ {
+      if chk_ev_is_warn(tail.evidence) {
+        pst.entry_pure_prefix = false
+      }
       chk_record_evidence(mut fst, tail.evidence)
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_NON_ATOMIC", "cpu.has is forbidden inside open invariant body")
       }
     }
     AstSsaInstr.Eval(_, expr, tail, sp) ⇒ {
+      pst.entry_pure_prefix = false
       chk_record_evidence(mut fst, tail.evidence)
       match tail.evidence {
         AstEvidence.Fuzz(opts)     ⇒ chk_check_fuzz_custom_gen(mut ctx, fst.owner_sym, fst.ctx_binders, pst.hyps, opts, blk_label, instr_idx, sp)
@@ -10697,7 +10785,7 @@ def chk_check_ssa_instr(
       let oid = chk_add_obl(mut ctx, fst.owner_sym, CheckObligationKind.AssertObl,
         fst.ctx_binders, pst.hyps, ty, ev_h, sp, false, blk_label, instr_idx)
       pst.hyps = pst.hyps ++ [ty]
-      if blk_label == fst.entry_label {
+      if blk_label == fst.entry_label ∧ pst.entry_pure_prefix ∧ ¬pst.in_nested_stmt {
         chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, fst.local_tys, ty, oid, sp)
       }
     }
@@ -11556,8 +11644,12 @@ def chk_check_ssa_stmt_rec(
   let f1 = fuel - 1
   match st {
     AstStmt.SsaInstrStmt(ins) ⇒ chk_check_ssa_instr(mut ctx, mut fst, mut pst, ins, blk_label, instr_idx)
-    AstStmt.SsaTermStmt(tm)   ⇒ chk_check_ssa_term(mut ctx, mut fst, mut pst, tm, blk_label, instr_idx)
+    AstStmt.SsaTermStmt(tm)   ⇒ {
+      pst.entry_pure_prefix = false
+      chk_check_ssa_term(mut ctx, mut fst, mut pst, tm, blk_label, instr_idx)
+    }
     AstStmt.OpenStmt(inv_ssa, as_ssa, body, close_ssa, sp) ⇒ {
+      pst.entry_pure_prefix = false
       ; Extract inv N R from inv_ssa
       let inv_entry = Map.lookup(pst.lin_env, inv_ssa)
       var ns_name = ""
@@ -11622,11 +11714,14 @@ def chk_check_ssa_stmt_rec(
       }
       pst.expected_lin_types = Map.insert(pst.expected_lin_types, close_ssa, inv_body)
       chk_lin_put_checked(mut ctx, mut pst, as_ssa, ChkLinEntry { res_ty := inv_body, is_borrowed := false, is_frame_slot := false, span := sp })
+      let saved_nested_open = pst.in_nested_stmt
+      pst.in_nested_stmt = true
       var sub_i : Nat = 0
       for bs in body {
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, bs, blk_label, sub_i, f1)
         sub_i += 1
       }
+      pst.in_nested_stmt = saved_nested_open
       ; Verify close_ssa is live, non-borrowed, entails inv_body, and consume it
       match Map.lookup(pst.lin_env, close_ssa) {
         none ⇒ {
@@ -11660,6 +11755,7 @@ def chk_check_ssa_stmt_rec(
       }
     }
     AstStmt.CommitStmt(_, give_ssas, take_ssas, _, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if ¬fst.place_needs_commit {
         chk_err(mut ctx, sp, "E_COMMIT_OUTSIDE_PLACE",
           "commit is only permitted inside a place demand fn implementation")
@@ -11756,6 +11852,7 @@ def chk_check_ssa_stmt_rec(
       pst.committed = true
     }
     AstStmt.SsaWith(dsts, handler, lin_in, lin_out, uw_opt, cl_opt, body, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "with statement is forbidden inside open invariant body")
         return ()
@@ -11831,6 +11928,8 @@ def chk_check_ssa_stmt_rec(
               ; Check cleanup block is ctl_free and has no become
               var cl_pst = pst
               cl_pst.in_cleanup = true
+              cl_pst.entry_pure_prefix = false
+              cl_pst.in_nested_stmt = true
               var ci : Nat = 0
               for cs in cl_blk.stmts {
                 chk_check_ssa_stmt_rec(mut ctx, mut fst, mut cl_pst, cs, cl_blk.label, ci, f1)
@@ -11854,11 +11953,14 @@ def chk_check_ssa_stmt_rec(
         fst.caps = chk_list_add_uniq(fst.caps, handled_cap)
       }
       pst.in_with = true
+      let saved_nested_with = pst.in_nested_stmt
+      pst.in_nested_stmt = true
       var bi : Nat = 0
       for bs in body {
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, bs, blk_label, bi, f1)
         bi += 1
       }
+      pst.in_nested_stmt = saved_nested_with
       fst.caps = saved_caps
       pst.in_with = saved_in_with
       for lo in lin_out {
@@ -11867,19 +11969,23 @@ def chk_check_ssa_stmt_rec(
       let _ = dsts
     }
     AstStmt.DeferStmt(body, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "defer is forbidden inside open invariant body")
         return ()
       }
       pst.has_defer = true
       let saved_clean = pst.in_cleanup
+      let saved_nested_def = pst.in_nested_stmt
       pst.in_cleanup = true
+      pst.in_nested_stmt = true
       var di : Nat = 0
       for ds in body {
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, ds, blk_label, di, f1)
         di += 1
       }
       pst.in_cleanup = saved_clean
+      pst.in_nested_stmt = saved_nested_def
     }
     AstStmt.AssertStmt(prop, ev, sp) ⇒ {
       chk_record_evidence(mut fst, ev)
@@ -11912,16 +12018,21 @@ def chk_check_ssa_stmt_rec(
           fst.ctx_binders, pst.hyps, prop, ev, sp, false, blk_label, instr_idx)
       }
       pst.hyps = pst.hyps ++ [prop]
-      if blk_label == fst.entry_label {
+      if chk_ev_is_warn(ev) {
+        pst.entry_pure_prefix = false
+      } else if blk_label == fst.entry_label ∧ pst.entry_pure_prefix ∧ ¬pst.in_nested_stmt {
         chk_extract_range_fact_from_prop_oid(mut ctx, fst.owner_sym, fst.local_tys, prop, assert_oid, sp)
       }
     }
     AstStmt.IfStmt(cond, t_ss, e_opt, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "if statement is forbidden inside open invariant body")
         return ()
       }
       let _ = cond
+      let saved_nested_if = pst.in_nested_stmt
+      pst.in_nested_stmt = true
       var ti : Nat = 0
       for s in t_ss {
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, s, blk_label, ti, f1)
@@ -11937,30 +12048,40 @@ def chk_check_ssa_stmt_rec(
         }
         none ⇒ ()
       }
+      pst.in_nested_stmt = saved_nested_if
     }
     AstStmt.WhileStmt(_, _, _, body, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "while loop is forbidden inside open invariant body")
         return ()
       }
+      let saved_nested_wh = pst.in_nested_stmt
+      pst.in_nested_stmt = true
       var wi : Nat = 0
       for s in body {
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, s, blk_label, wi, f1)
         wi += 1
       }
+      pst.in_nested_stmt = saved_nested_wh
     }
     AstStmt.ForStmt(_, _, _, body, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "for loop is forbidden inside open invariant body")
         return ()
       }
+      let saved_nested_fr = pst.in_nested_stmt
+      pst.in_nested_stmt = true
       var fi : Nat = 0
       for s in body {
         chk_check_ssa_stmt_rec(mut ctx, mut fst, mut pst, s, blk_label, fi, f1)
         fi += 1
       }
+      pst.in_nested_stmt = saved_nested_fr
     }
     AstStmt.ReturnStmt(vopt, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "return is forbidden inside open invariant body")
         return ()
@@ -11971,26 +12092,32 @@ def chk_check_ssa_stmt_rec(
       }
     }
     AstStmt.BreakStmt(sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "break is forbidden inside open invariant body")
       }
     }
     AstStmt.ContinueStmt(sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "continue is forbidden inside open invariant body")
       }
     }
     AstStmt.ShellWith(_, _, _, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "with is forbidden inside open invariant body")
       }
     }
     AstStmt.MatchStmt(_, _, sp) ⇒ {
+      pst.entry_pure_prefix = false
       if pst.in_open {
         chk_err(mut ctx, sp, "E_OPEN_CONTROL_FLOW", "match is forbidden inside open invariant body")
       }
     }
-    _ ⇒ ()
+    _ ⇒ {
+      pst.entry_pure_prefix = false
+    }
   }
   ()
 }
@@ -12188,6 +12315,8 @@ def chk_run_ssa_body_check(
       in_with            := false,
       in_cleanup         := false,
       has_defer          := false,
+      entry_pure_prefix  := true,
+      in_nested_stmt     := false,
       hyps               := init_hyps,
       expected_lin_types := exp_flat,
       bool_preds         := Map.empty[String, (Option[AstTerm] × Option[AstTerm])]
@@ -12280,6 +12409,8 @@ def chk_run_ssa_body_check(
     in_with            := false,
     in_cleanup         := false,
     has_defer          := false,
+    entry_pure_prefix  := true,
+    in_nested_stmt     := false,
     hyps               := init_hyps,
     expected_lin_types := Map.empty[String, AstTerm],
     bool_preds         := Map.empty[String, (Option[AstTerm] × Option[AstTerm])]
@@ -12362,6 +12493,8 @@ def chk_run_ssa_body_check(
         in_with            := false,
         in_cleanup         := b.label ∈ cleanup_labels,
         has_defer          := false,
+        entry_pure_prefix  := false,
+        in_nested_stmt     := false,
         hyps               := init_hyps,
         expected_lin_types := Map.empty[String, AstTerm],
         bool_preds         := Map.empty[String, (Option[AstTerm] × Option[AstTerm])]
@@ -12420,6 +12553,8 @@ def chk_run_ssa_body_check(
         for ei in 0 .. succ_edges.length {
           let edge = succ_edges[ei]
           var edge_pst = pst
+          edge_pst.entry_pure_prefix = false
+          edge_pst.in_nested_stmt = false
           ; Add branch facts per §2.1 and record exact synthesized edge branch witness propositions
           var edge_br_props : List[AstTerm] = []
           var edge_br_scrut_opt : Option[AstTerm] = none
@@ -14686,6 +14821,137 @@ def chk_mvs_list_elem_is_int(ctx : ChkCtx, mst : ChkMvsState, root : AstTerm) �
   false
 }
 
+def chk_mvs_int_term_is_bigint(
+  mst      : ChkMvsState,
+  big_vars : Set[String],
+  t        : AstTerm,
+  fuel     : Nat
+) → Bool
+  decreases fuel
+{
+  if fuel == 0 { return false }
+  let f1 = fuel - 1
+  match t {
+    AstTerm.HashPin(inner, _, _) ⇒ chk_mvs_int_term_is_bigint(mst, big_vars, inner, f1)
+    AstTerm.Tuple(es, _) ⇒ if es.length == 1 then chk_mvs_int_term_is_bigint(mst, big_vars, es[0], f1) else false
+    AstTerm.IntLit(raw, _) ⇒
+      match ast_parse_nat_raw(raw) {
+        some(n) ⇒ n > 4611686018427387903
+        none    ⇒ false
+      }
+    AstTerm.Unary(op, inner, _) ⇒
+      if op == "-" then
+        match inner {
+          AstTerm.IntLit(raw, _) ⇒
+            match ast_parse_nat_raw(raw) {
+              some(n) ⇒ n > 4611686018427387904
+              none    ⇒ false
+            }
+          _ ⇒ false
+        }
+      else false
+    AstTerm.Ident(nm, _) ⇒ {
+      if nm ∈ big_vars { return true }
+      for h in mst.hyps {
+        match h {
+          AstTerm.Binary("==", AstTerm.Ident(hn, _), rhs, _) ⇒ {
+            if hn == nm ∧ chk_mvs_int_term_is_bigint(mst, big_vars, rhs, f1) { return true }
+          }
+          AstTerm.Binary("==", lhs, AstTerm.Ident(hn, _), _) ⇒ {
+            if hn == nm ∧ chk_mvs_int_term_is_bigint(mst, big_vars, lhs, f1) { return true }
+          }
+          _ ⇒ ()
+        }
+      }
+      false
+    }
+    _ ⇒ false
+  }
+}
+
+def chk_mvs_list_has_bigint_lit(mst : ChkMvsState, root : AstTerm) → Bool {
+  var wl : List[(AstTerm × Set[String])] = [(root, Set.empty[String])]
+  var seen_ids : Set[String] = Set.empty[String]
+  for _ in 0 .. 128 {
+    if wl.length == 0 { return false }
+    let pr = wl[wl.length - 1]
+    wl = wl.slice(0, wl.length - 1)
+    let e = pr.1
+    let bvs = pr.2
+    match e {
+      AstTerm.HashPin(inner, _, _) ⇒ { wl = wl ++ [(inner, bvs)] }
+      AstTerm.Tuple(es, _) ⇒ { if es.length == 1 { wl = wl ++ [(es[0], bvs)] } }
+      AstTerm.IfExpr(_, tb, fb, _) ⇒ { wl = wl ++ [(tb, bvs), (fb, bvs)] }
+      AstTerm.Ternary(_, tb, fb, _) ⇒ { wl = wl ++ [(tb, bvs), (fb, bvs)] }
+      AstTerm.ListLit(es, _) ⇒ {
+        for elem in es {
+          if chk_mvs_int_term_is_bigint(mst, bvs, elem, 8) { return true }
+        }
+      }
+      AstTerm.Binary("::", hd, tl, _) ⇒ {
+        if chk_mvs_int_term_is_bigint(mst, bvs, hd, 8) { return true }
+        wl = wl ++ [(tl, bvs)]
+      }
+      AstTerm.Binary("++", l, r, _) ⇒ { wl = wl ++ [(l, bvs), (r, bvs)] }
+      AstTerm.LetExpr(pat, _, val_t, body, _) ⇒ {
+        var bvs2 = bvs
+        if chk_pat_is_simple_var(pat) {
+          let bs = chk_pat_binders(pat)
+          if bs.length == 1 ∧ chk_mvs_int_term_is_bigint(mst, bvs, val_t, 8) {
+            bvs2 = Set.insert(bvs2, bs[0])
+          }
+        }
+        wl = wl ++ [(body, bvs2)]
+      }
+      AstTerm.WithExpr(_, stmts, _) ⇒ {
+        if stmts.length > 0 {
+          var bvs2 = bvs
+          for si in 0 .. (stmts.length - 1) {
+            match stmts[si] {
+              AstStmt.LetStmt(pat, _, rhs, _) ⇒ {
+                if chk_pat_is_simple_var(pat) {
+                  let bs = chk_pat_binders(pat)
+                  if bs.length == 1 ∧ chk_mvs_int_term_is_bigint(mst, bvs2, rhs, 8) {
+                    bvs2 = Set.insert(bvs2, bs[0])
+                  }
+                }
+              }
+              AstStmt.VarStmt(nm, _, rhs, _) ⇒ {
+                if chk_mvs_int_term_is_bigint(mst, bvs2, rhs, 8) {
+                  bvs2 = Set.insert(bvs2, nm)
+                }
+              }
+              _ ⇒ ()
+            }
+          }
+          match stmts[stmts.length - 1] {
+            AstStmt.ExprStmt(le, _) ⇒ { wl = wl ++ [(le, bvs2)] }
+            _ ⇒ ()
+          }
+        }
+      }
+      AstTerm.Ident(nm, _) ⇒ {
+        if ¬(nm ∈ seen_ids) {
+          seen_ids = Set.insert(seen_ids, nm)
+          for h in mst.hyps {
+            match h {
+              AstTerm.Binary("==", AstTerm.Ident(hn, _), rhs, _) ⇒ {
+                if hn == nm { wl = wl ++ [(rhs, bvs)] }
+              }
+              AstTerm.Binary("==", lhs, AstTerm.Ident(hn, _), _) ⇒ {
+                if hn == nm { wl = wl ++ [(lhs, bvs)] }
+              }
+              _ ⇒ ()
+            }
+          }
+        }
+      }
+      _ ⇒ ()
+    }
+  }
+  false
+}
+
 def chk_mvs_check_bridge_arg_ty(
   mut ctx : ChkCtx,
   mst     : ChkMvsState,
@@ -14753,6 +15019,10 @@ def chk_check_bridge_intrinsic_call(
     if ¬chk_mvs_list_elem_is_int(ctx, mst, args[0].expr) {
       chk_err(mut ctx, args[0].span, "E_BRIDGE_ARG_TYPE",
         "List.withRawI64 requires List[Nat]/List[Int] with statically known integer element type")
+    }
+    if chk_mvs_list_has_bigint_lit(mst, args[0].expr) {
+      chk_err(mut ctx, args[0].span, "E_BRIDGE_BIGINT_ELEM",
+        "List.withRawI64 rejects BigInt elements outside 63-bit small-int range (cannot expose heap pointer as i64)")
     }
   } else if cnm == "RawBuf.withScratch" {
     chk_mvs_check_bridge_arg_ty(mut ctx, mst, cnm, args[0], "Nat")
@@ -14885,6 +15155,11 @@ def chk_check_bridge_intrinsic_call(
                       chk_err(mut ctx, sp, "E_BRIDGE_LIN_SHAPE",
                         "writable bridge buffer " ++ lp.name ++ " on " ++ pnm ++ " must have full-share ownership (q == 1)")
                     }
+                    if (cnm == "RawBuf.withScratch" ∨ cnm == "RawBuf.withScratchBuildStr") ∧ ¬is_uninit {
+                      chk_err(mut ctx, sp, "E_BRIDGE_SCRATCH_UNINIT",
+                        "scratch bridge " ++ cnm ++ " writable slice " ++ lp.name ++ " on " ++ pnm ++
+                        " must enter as uninitialized '?' (cannot read never-written scratch memory)")
+                    }
                   }
                   ; Record TCB-provided slice length facts (%bs.length == u(%n_i)) for kernel `requires`
                   if si * 2 + 1 < csig.param_names.length {
@@ -14925,22 +15200,47 @@ def chk_check_bridge_intrinsic_call(
               "builder kernel " ++ k_sym ++ " for " ++ cnm ++
               " must declare writable output slice `lin` ownership on " ++ dst_p)
           }
-          let has_init_out = csig.ret_gl.lin_params.any(fun (rlp : AstParam) ⇒ {
+          var out_val_opt : Option[AstTerm] = none
+          var ret_q_binders : List[(String × AstTerm)] = []
+          var ret_pure_hyps : List[AstTerm] = []
+          for rlp in csig.ret_gl.lin_params {
             let inner_r = match rlp.ty {
-              AstTerm.Quant(false, _, body, _) ⇒ body
+              AstTerm.Quant(false, qbs, body, _) ⇒ {
+                for qb in qbs {
+                  match qb {
+                    AstQuantBinder.Typed(qnm, qty_opt, _) ⇒ {
+                      match qty_opt {
+                        some(qty) ⇒ { ret_q_binders = ret_q_binders ++ [(qnm, qty)] }
+                        none      ⇒ ()
+                      }
+                    }
+                    AstQuantBinder.Group(qps, _) ⇒ {
+                      for qp in qps { ret_q_binders = ret_q_binders ++ [(qp.name, qp.ty)] }
+                    }
+                    AstQuantBinder.Mem(_, _, _) ⇒ ()
+                  }
+                }
+                body
+              }
               other ⇒ other
             }
-            var found_sl = false
             for cj in chk_res_split_sep(inner_r) {
-              match chk_bridge_inspect_slice(cj) {
-                some((rp, rety, r_ro, r_uninit, r_sl, _)) ⇒ {
-                  if rp == dst_p ∧ rety == "i8" ∧ ¬r_ro ∧ ¬r_uninit ∧ r_sl { found_sl = true }
+              match cj {
+                AstTerm.PureRes(pp, _) ⇒ { ret_pure_hyps = ret_pure_hyps ++ [pp] }
+                _ ⇒ {
+                  match chk_bridge_inspect_slice(cj) {
+                    some((rp, rety, r_ro, r_uninit, r_sl, r_val_t)) ⇒ {
+                      if rp == dst_p ∧ rety == "i8" ∧ ¬r_ro ∧ ¬r_uninit ∧ r_sl {
+                        out_val_opt = some(r_val_t)
+                      }
+                    }
+                    none ⇒ ()
+                  }
                 }
-                none ⇒ ()
               }
             }
-            found_sl
-          })
+          }
+          let has_init_out = match out_val_opt { some(_) ⇒ true, none ⇒ false }
           if ¬has_init_out {
             chk_err(mut ctx, sp, "E_BRIDGE_RET_UNINIT",
               "builder kernel " ++ k_sym ++ " for " ++ cnm ++
@@ -14949,14 +15249,51 @@ def chk_check_bridge_intrinsic_call(
           let act_nm =
             if csig.result_names.length > 0 ∧ csig.result_names[0] ≠ "" then csig.result_names[0]
             else "%actual"
-          let bound_g = AstTerm.Binary("≤",
-            chk_mk_call("u", [AstTerm.Ssa(act_nm, sp)], sp),
-            chk_mk_call("u", [AstTerm.Ssa(dst_cap, sp)], sp), sp)
+          let u_act = chk_mk_call("u", [AstTerm.Ssa(act_nm, sp)], sp)
+          let u_cap = chk_mk_call("u", [AstTerm.Ssa(dst_cap, sp)], sp)
+          let cap_bound_g = AstTerm.Binary("≤", u_act, u_cap, sp)
+          let bound_g = match out_val_opt {
+            some(r_val_t) ⇒
+              AstTerm.Binary("∧", cap_bound_g,
+                AstTerm.Binary("≤", u_act, AstTerm.FieldProj(r_val_t, "length", sp), sp), sp)
+            none ⇒ cap_bound_g
+          }
           match csig.clauses.ens_opt {
             some(ens_t) ⇒ {
-              let b_cbs = [(act_nm, AstTerm.Ident("iptr", sp)), (dst_cap, AstTerm.Ident("iptr", sp))]
+              var b_cbs : List[(String × AstTerm)] = [(act_nm, AstTerm.Ident("iptr", sp)), (dst_cap, AstTerm.Ident("iptr", sp))]
+              var b_ltys : Map[String, AstTerm] = Map.empty[String, AstTerm]
+              b_ltys = Map.insert(b_ltys, act_nm, AstTerm.Ident("iptr", sp))
+              b_ltys = Map.insert(b_ltys, dst_cap, AstTerm.Ident("iptr", sp))
+              for bpi in 0 .. csig.param_names.length {
+                let bpnm = csig.param_names[bpi]
+                if bpnm ≠ "" ∧ bpnm ≠ act_nm ∧ bpnm ≠ dst_cap ∧ bpi < csig.param_tys.length {
+                  b_cbs = b_cbs ++ [(bpnm, csig.param_tys[bpi])]
+                  b_ltys = Map.insert(b_ltys, bpnm, csig.param_tys[bpi])
+                }
+              }
+              var b_hyps : List[AstTerm] = [ens_t] ++ bridge_slice_hyps ++ ret_pure_hyps
+              for gp in csig.gl.ghost_params {
+                if chk_is_prop_term_ctx(ctx, b_ltys, gp.ty) {
+                  b_hyps = b_hyps ++ [gp.ty]
+                } else {
+                  b_cbs = b_cbs ++ [(gp.name, gp.ty)]
+                  if gp.name ≠ "" { b_ltys = Map.insert(b_ltys, gp.name, gp.ty) }
+                }
+              }
+              for rgp in csig.ret_gl.ghost_params {
+                if chk_is_prop_term_ctx(ctx, b_ltys, rgp.ty) {
+                  b_hyps = b_hyps ++ [rgp.ty]
+                } else {
+                  b_cbs = b_cbs ++ [(rgp.name, rgp.ty)]
+                  if rgp.name ≠ "" { b_ltys = Map.insert(b_ltys, rgp.name, rgp.ty) }
+                }
+              }
+              for qb in ret_q_binders {
+                b_cbs = b_cbs ++ [qb]
+                if qb.1 ≠ "" { b_ltys = Map.insert(b_ltys, qb.1, qb.2) }
+              }
               let _ = chk_add_obl(mut ctx, mst.owner_sym, CheckObligationKind.EnsuresObl,
-                b_cbs, [ens_t], bound_g, AstEvidence.Auto, sp, false, "", 0)
+                b_cbs, b_hyps, bound_g, AstEvidence.Auto, sp, false, "", 0)
             }
             none ⇒ {
               chk_err(mut ctx, sp, "E_BRIDGE_RET_BOUNDS",

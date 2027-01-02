@@ -2363,7 +2363,7 @@ fn @write_at(%dst : ptr, %cap : iptr, %idx : iptr)
   lin (%r : %dst ↦ [i8] %bs)
   → ret(%out : iptr) lin (%r2 : ∃ (bs2 : List[BitVec[8]]), %dst ↦ [i8] bs2) / {}
   requires u(%idx) < %bs.length
-  ensures u(%out) ≤ u(%cap)
+  ensures u(%out) == 0
 {
 entry:
   %q = ptradd %dst, %idx
@@ -5384,5 +5384,440 @@ set -e
 [ "$orc_rc" -eq 0 ] || fail "pos_opt_range_clamp failed (out-of-width RangeFact folded icmp!)"
 PASS_POS=$((PASS_POS + 1))
 
-echo "  PASS: --trust=verified --opt=O0 E2E (6 positive native==lemmyi + 25 fail-closed negatives + O0/O1/O2 parity + opt range clamp)"
+# 4. Bridge-intrinsic safety regressions (uninit scratch, unchecked return length,
+#    List.withRawI64 BigInt pointer leak), tcb handler lowering, and -O2 --facts=proved
+#    index-remapping & flow-sensitive entry RangeFact regressions.
+
+expect_reject_code "String.buildRaw unchecked return slice length" "E_PROVE_AUTO" "neg_bridge_buildraw_unchecked_len.lemmy" <<'EOF'
+fn @k_bad_len(%dst : ptr, %cap : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin (%r : %dst ↦ [i8] %bs)
+  → ret(%actual : iptr) lin (%r2 : ∃ (obs : List[BitVec[8]]), %dst ↦ [i8] obs) / {}
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  pack (%bs, %r) as %r2 : ∃ (obs : List[BitVec[8]]), %dst ↦ [i8] obs
+  ret(%cap) lin (%r2)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.buildRaw(16, @k_bad_len)
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "String.buildRaw short returned slice (length 0 < actual)" "E_PROVE_AUTO" "neg_bridge_buildraw_short_slice.lemmy" <<'EOF'
+fn @k_short(%dst : ptr, %cap : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin (%r : %dst ↦ [i8] %bs)
+  → ret(%actual : iptr) lin (%r2 : ∃ (obs : List[BitVec[8]]), (%dst ↦ [i8] obs) ∗ ⌜obs.length == 0⌝) / {}
+  requires u(%cap) == 8
+  ensures u(%actual) == 8
+{
+entry:
+  pack (%bs, %r) as %r2 : ∃ (obs : List[BitVec[8]]), (%dst ↦ [i8] obs) ∗ ⌜obs.length == 0⌝
+  ret(8) lin (%r2)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.buildRaw(8, @k_short)
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "String.buildRaw uninitialized return slice" "E_BRIDGE_RET_UNINIT" "neg_bridge_buildraw_ret_uninit.lemmy" <<'EOF'
+fn @k_ret_uninit(%dst : ptr, %cap : iptr)
+  lin (%r : %dst ↦ [i8] ?)
+  → ret(%actual : iptr) lin (%r2 : %dst ↦ [i8] ?) / {}
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  ret(%cap) lin (%r)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.buildRaw(16, @k_ret_uninit)
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "String.buildRaw uninit entry load rejected" "E_READABLE_UNINIT" "neg_bridge_buildraw_uninit_load.lemmy" <<'EOF'
+fn @k_uninit_read(%dst : ptr, %cap : iptr)
+  lin (%r : %dst ↦ [i8] ?)
+  → ret(%actual : iptr) lin (%r2 : %dst ↦ [i8] ?) / {}
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  %b = load i8, %dst, align 1 using %r
+  ret(0) lin (%r)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.buildRaw(16, @k_uninit_read)
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "String.buildRawFrom unchecked return slice length" "E_PROVE_AUTO" "neg_bridge_buildrawfrom_unchecked_len.lemmy" <<'EOF'
+fn @k_from_bad(%src : ptr, %n : iptr, %dst : ptr, %cap : iptr)
+  ghost (%sbs : List[BitVec[8]], %dbs : List[BitVec[8]])
+  lin (%rs : %src ↦{1/2} [i8] %sbs, %rd : %dst ↦ [i8] %dbs)
+  → ret(%actual : iptr)
+  lin (%rs2 : %src ↦{1/2} [i8] %sbs, %rd2 : ∃ (obs : List[BitVec[8]]), %dst ↦ [i8] obs) / {}
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  pack (%dbs, %rd) as %rd2 : ∃ (obs : List[BitVec[8]]), %dst ↦ [i8] obs
+  ret(%cap) lin (%rs, %rd2)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.buildRawFrom("abc", 16, @k_from_bad)
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "RawBuf.withScratch rejects initialized non-uninit entry" "E_BRIDGE_SCRATCH_UNINIT" "neg_bridge_scratch_init_entry.lemmy" <<'EOF'
+fn @k_scr_init(%buf : ptr, %nb : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin (%r : %buf ↦ [i8] %bs)
+  → ret(%out : i64) lin (%r2 : %buf ↦ [i8] %bs) / {}
+  requires u(%nb) > 0
+{
+entry:
+  %b = load i8, %buf, align 1 using %r
+  %w = zext i8 %b to i64
+  ret(%w) lin (%r)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(RawBuf.withScratch(16, @k_scr_init))
+}
+EOF
+
+expect_reject_code "RawBuf.withScratch rejects load on uninit '?' entry" "E_READABLE_UNINIT" "neg_bridge_scratch_uninit_load.lemmy" <<'EOF'
+fn @k_scr_uninit_load(%buf : ptr, %nb : iptr)
+  lin (%r : %buf ↦ [i8] ?)
+  → ret(%out : i64) lin (%r2 : %buf ↦ [i8] ?) / {}
+{
+entry:
+  %b = load i8, %buf, align 1 using %r
+  %w = zext i8 %b to i64
+  ret(%w) lin (%r)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(RawBuf.withScratch(16, @k_scr_uninit_load))
+}
+EOF
+
+expect_reject_code "RawBuf.withScratchBuildStr rejects initialized scratch entry" "E_BRIDGE_SCRATCH_UNINIT" "neg_bridge_scratchbuild_init_entry.lemmy" <<'EOF'
+fn @k_sb_init(%buf : ptr, %nb : iptr, %dst : ptr, %cap : iptr)
+  ghost (%sbs : List[BitVec[8]], %dbs : List[BitVec[8]])
+  lin (%rs : %buf ↦ [i8] %sbs, %rd : %dst ↦ [i8] %dbs)
+  → ret(%actual : iptr)
+  lin (%rs2 : %buf ↦ [i8] %sbs, %rd2 : %dst ↦ [i8] %dbs) / {}
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  ret(0) lin (%rs, %rd)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = RawBuf.withScratchBuildStr(16, 16, @k_sb_init)
+  Int.ofNat(s.length)
+}
+EOF
+
+expect_reject_code "List.withRawI64 rejects static BigInt literal" "E_BRIDGE_BIGINT_ELEM" "neg_bridge_list_bigint_static.lemmy" <<'EOF'
+fn @k_peek64(%p : ptr, %n : iptr)
+  ghost (%xs : List[BitVec[64]])
+  lin borrow (%r : %p ↦ [i64] %xs)
+  → ret(%out : i64) / {}
+  requires 0 < %xs.length
+{
+entry:
+  %v = load i64, %p, align 8 using %r
+  ret(%v)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(List.withRawI64([999999999999999999999999999999], @k_peek64))
+}
+EOF
+
+# Runtime regression: List.withRawI64 traps (exit 2) on dynamically computed BigInt
+# rather than exposing its raw heap pointer as i64; valid small-int list succeeds.
+cat > "$TMPDIR/neg_bridge_list_bigint_dyn.lemmy" <<'EOF'
+fn @k_peek64(%p : ptr, %n : iptr)
+  ghost (%xs : List[BitVec[64]])
+  lin borrow (%r : %p ↦ [i64] %xs)
+  → ret(%out : i64) / {}
+  requires 0 < %xs.length
+{
+entry:
+  %v = load i64, %p, align 8 using %r
+  ret(%v)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let big : Nat = 10000000000 * 10000000000 * 10000000000
+  let v = List.withRawI64([big], @k_peek64)
+  if v == 0 then 0 else 99
+}
+EOF
+"$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "$TMPDIR/neg_bridge_list_bigint_dyn.lemmy" -o "$TMPDIR/neg_bridge_list_bigint_dyn.o" \
+  || fail "list_bigint_dyn compile failed"
+"$LD" -static -o "$TMPDIR/neg_bridge_list_bigint_dyn.bin" "$TMPDIR/neg_bridge_list_bigint_dyn.o" \
+  || fail "list_bigint_dyn link failed"
+set +e
+"$TMPDIR/neg_bridge_list_bigint_dyn.bin" >/dev/null 2>&1
+bdyn_rc=$?
+set -e
+[ "$bdyn_rc" -eq 2 ] || fail "list_bigint_dyn exited $bdyn_rc, expected trap exit 2 (must not leak BigInt heap ptr)"
+PASS_NEG=$((PASS_NEG + 1))
+
+cat > "$TMPDIR/pos_bridge_list_smallint.lemmy" <<'EOF'
+fn @k_first_small(%p : ptr, %n : iptr)
+  ghost (%xs : List[BitVec[64]])
+  lin borrow (%r : %p ↦ [i64] %xs)
+  → ret(%out : i64) / {}
+  requires 0 < %xs.length
+{
+entry:
+  %v = load i64, %p, align 8 using %r
+  %u = ashr i64 %v, 1
+  ret(%u)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  Int.ofNat(List.withRawI64([42, 7, 9], @k_first_small))
+}
+EOF
+"$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/pos_bridge_list_smallint.lemmy" >/dev/null 2>&1 \
+  || fail "pos_bridge_list_smallint check-demands failed"
+"$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "$TMPDIR/pos_bridge_list_smallint.lemmy" -o "$TMPDIR/pos_bridge_list_smallint.o" \
+  || fail "pos_bridge_list_smallint compile failed"
+"$LD" -static -o "$TMPDIR/pos_bridge_list_smallint.bin" "$TMPDIR/pos_bridge_list_smallint.o" \
+  || fail "pos_bridge_list_smallint link failed"
+set +e
+"$TMPDIR/pos_bridge_list_smallint.bin" >/dev/null 2>&1
+bsm_rc=$?
+set -e
+[ "$bsm_rc" -eq 42 ] || fail "pos_bridge_list_smallint exited $bsm_rc, expected 42"
+PASS_POS=$((PASS_POS + 1))
+
+# Positive compile+run: String.buildRaw zero-initializes buffer before calling kernel
+cat > "$TMPDIR/pos_bridge_buildraw_zeroinit.lemmy" <<'EOF'
+fn @k_read_zero(%dst : ptr, %cap : iptr)
+  ghost (%bs : List[BitVec[8]])
+  lin (%r : %dst ↦ [i8] %bs)
+  → ret(%actual : iptr) lin (%r2 : %dst ↦ [i8] %bs) / {}
+  requires u(%cap) == 16 ∧ %bs.length == u(%cap)
+  ensures u(%actual) ≤ u(%cap)
+{
+entry:
+  %b0 = load i8, %dst, align 1 using %r
+  %w = zext i8 %b0 to iptr
+  ret(1) lin (%r)
+}
+shell @main(args : List[String]) → Int / { Alloc } {
+  let _ = args
+  let s = String.buildRaw(16, @k_read_zero)
+  let bs = String.toBytes(s)
+  if bs.length == 1 ∧ bs[0] == 0 then 0 else 1
+}
+EOF
+"$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/pos_bridge_buildraw_zeroinit.lemmy" >/dev/null 2>&1 \
+  || fail "pos_bridge_buildraw_zeroinit check-demands failed"
+"$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "$TMPDIR/pos_bridge_buildraw_zeroinit.lemmy" -o "$TMPDIR/pos_bridge_buildraw_zeroinit.o" \
+  || fail "pos_bridge_buildraw_zeroinit compile failed"
+"$LD" -static -o "$TMPDIR/pos_bridge_buildraw_zeroinit.bin" "$TMPDIR/pos_bridge_buildraw_zeroinit.o" \
+  || fail "pos_bridge_buildraw_zeroinit link failed"
+set +e
+"$TMPDIR/pos_bridge_buildraw_zeroinit.bin" >/dev/null 2>&1
+bzi_rc=$?
+set -e
+[ "$bzi_rc" -eq 0 ] || fail "pos_bridge_buildraw_zeroinit exited $bzi_rc, expected 0 (buffer not zero-initialized!)"
+PASS_POS=$((PASS_POS + 1))
+
+# Positive compile+run: tcb handler lowering (direct lexical with, extern sys_exit, dynamic helper, parameterized handler)
+cat > "$TMPDIR/pos_tcb_handler_exit.lemmy" <<'EOF'
+extern "exit" fn @sys_exit(%code : i32) → ()
+capability Exit {
+  fn run(%x : i32) → ret()
+}
+tcb handler @Exit.Host() for Exit {
+  fn run(%x : i32) → ret() {
+  entry:
+    call @sys_exit(%x)
+    ret()
+  }
+}
+export "main" fn @main() → (i32) / {} {
+entry:
+  with @Exit.Host() {
+    call @Exit.run(99)
+  }
+  ret(0)
+}
+EOF
+"$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/pos_tcb_handler_exit.lemmy" >/dev/null 2>&1 \
+  || fail "pos_tcb_handler_exit check-demands failed"
+"$LEMMYC" --target=x86_64 --opt=O0 --trust=mebro --standalone "$TMPDIR/pos_tcb_handler_exit.lemmy" -o "$TMPDIR/pos_tcb_handler_exit.o" \
+  || fail "pos_tcb_handler_exit compile failed"
+"$LD" -static -o "$TMPDIR/pos_tcb_handler_exit.bin" "$TMPDIR/pos_tcb_handler_exit.o" \
+  || fail "pos_tcb_handler_exit link failed"
+set +e
+"$TMPDIR/pos_tcb_handler_exit.bin" >/dev/null 2>&1
+th1_rc=$?
+set -e
+[ "$th1_rc" -eq 99 ] || fail "pos_tcb_handler_exit exited $th1_rc, expected 99"
+PASS_POS=$((PASS_POS + 1))
+
+cat > "$TMPDIR/pos_tcb_handler_dyn_param.lemmy" <<'EOF'
+capability Exit {
+  fn run(%x : i32) → (i32)
+}
+tcb handler @Exit.Host() for Exit {
+  fn run(%x : i32) → (i32) {
+  entry:
+    ret(%x)
+  }
+}
+tcb handler @Exit.Bias(%bias : i32) for Exit {
+  fn run(%x : i32) → (i32) {
+  entry:
+    %s = add i32 %x, %bias
+    ret(%s)
+  }
+}
+fn @helper() → (i32) / { Exit } {
+entry:
+  %r = call @Exit.run(55)
+  ret(%r)
+}
+export "main" fn @main() → (i32) / {} {
+entry:
+  %a = with @Exit.Host() {
+    %v = call @helper()
+    ret(%v)
+  }
+  %b = with @Exit.Bias(10) {
+    %w = call @Exit.run(34)
+    ret(%w)
+  }
+  %tot = add i32 %a, %b
+  ret(%tot)
+}
+EOF
+"$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/pos_tcb_handler_dyn_param.lemmy" >/dev/null 2>&1 \
+  || fail "pos_tcb_handler_dyn_param check-demands failed"
+"$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "$TMPDIR/pos_tcb_handler_dyn_param.lemmy" -o "$TMPDIR/pos_tcb_handler_dyn_param.o" \
+  || fail "pos_tcb_handler_dyn_param compile failed"
+"$LD" -static -o "$TMPDIR/pos_tcb_handler_dyn_param.bin" "$TMPDIR/pos_tcb_handler_dyn_param.o" \
+  || fail "pos_tcb_handler_dyn_param link failed"
+set +e
+"$TMPDIR/pos_tcb_handler_dyn_param.bin" >/dev/null 2>&1
+th2_rc=$?
+set -e
+[ "$th2_rc" -eq 99 ] || fail "pos_tcb_handler_dyn_param exited $th2_rc, expected 99"
+PASS_POS=$((PASS_POS + 1))
+
+# Positive compile+run: -O2 --facts=proved Bug 1a (ReadOnlyFact + ExactFact index remapping
+# AND consumed-lin_args ReadOnlyFact exclusion) and Bug 1b (flow-sensitive entry RangeFact)
+cat > "$TMPDIR/pos_o2_readonly_remap.lemmy" <<'EOF'
+fn @peek(%p : ptr)
+  ghost (%v : i64)
+  lin borrow (%r : (%p ↦{1/2} i64 %v) ∗ (%p ↦{1/2} i64 %v))
+  → ret(%out : i64) / {}
+{
+entry:
+  %out = load i64, %p using %r
+  ret(%out)
+}
+fn @write99(%p : ptr)
+  ghost (%v : i64)
+  lin (%rab : (%p ↦{1/2} i64 %v) ∗ (%p ↦{1/2} i64 %v))
+  → ret() lin (%r2 : %p ↦ i64 99) / {}
+{
+entry:
+  jmp wr() lin (%rab)
+wr() lin (%r : %p ↦ i64 %v):
+  store i64 99, %p using %r as %r2
+  ret() lin (%r2)
+}
+fn @test_ro(%p : ptr)
+  lin (%r0 : %p ↦ i64 42)
+  → ret(%out : i32) lin (%rf : %p ↦ i64 99) / {}
+{
+entry:
+  jmp body() lin (%r0)
+body() lin (%rab : (%p ↦{1/2} i64 42) ∗ (%p ↦{1/2} i64 42)):
+  %a = load i64, %p using %rab
+  assert (1 == 1)
+  assert (2 == 2)
+  assert (3 == 3)
+  %ro = call @peek(%p) ghost (42) lin borrow (%rab)
+  %a2 = load i64, %p using %rab
+  %d = add i64 %a2, %ro
+  call @write99(%p) ghost (42) lin (%rab) as %r2
+  %b = load i64, %p using %r2
+  %res = trunc i64 %b to i32
+  ret(%res) lin (%r2)
+}
+EOF
+"$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/pos_o2_readonly_remap.lemmy" >/dev/null 2>&1 \
+  || fail "pos_o2_readonly_remap check-demands failed"
+"$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro "$TMPDIR/pos_o2_readonly_remap.lemmy" -o "$TMPDIR/pos_o2_readonly_remap.o" \
+  || fail "pos_o2_readonly_remap compile failed"
+objcopy --globalize-symbol=lemmy_fn_test_ro "$TMPDIR/pos_o2_readonly_remap.o" "$TMPDIR/pos_o2_readonly_remap_g.o" \
+  || fail "pos_o2_readonly_remap objcopy failed"
+printf '#include <stdint.h>\nextern int lemmy_fn_test_ro(int64_t *p);\nint main(void) { int64_t x = 42; return lemmy_fn_test_ro(&x); }\n' > "$TMPDIR/pos_o2_readonly_remap_main.c"
+"${CC:-cc}" "$TMPDIR/pos_o2_readonly_remap_main.c" "$TMPDIR/pos_o2_readonly_remap_g.o" -o "$TMPDIR/pos_o2_readonly_remap.bin" \
+  || fail "pos_o2_readonly_remap link failed"
+set +e
+"$TMPDIR/pos_o2_readonly_remap.bin" >/dev/null 2>&1
+ro_rc=$?
+set -e
+[ "$ro_rc" -eq 99 ] || fail "pos_o2_readonly_remap exited $ro_rc, expected 99 (not stale 42!)"
+PASS_POS=$((PASS_POS + 1))
+
+cat > "$TMPDIR/pos_o2_guard5.lemmy" <<'EOF'
+fn @guard5(%x : i32) → ret(%z : i32) ghost (%h : u(%x) == 5) / {} {
+entry:
+  %ok = icmp eq i32 %x, 5
+  br %ok, yes(), spin()
+yes():
+  ret(0) ghost (auto)
+spin():
+  jmp spin()
+}
+fn @f(%x : i32) → ret(%r : i32) / {} {
+entry:
+  %y = add i32 %x, 72
+  %z = call @guard5(%x)
+  assert (u(%x) == 5)
+  ret(%y)
+}
+export "main" fn @main() → ret(%rc : i32) / {} {
+entry:
+  %rc = call @f(1)
+  ret(%rc)
+}
+EOF
+"$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$TMPDIR/pos_o2_guard5.lemmy" >/dev/null 2>&1 \
+  || fail "pos_o2_guard5 check-demands failed"
+"$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "$TMPDIR/pos_o2_guard5.lemmy" -o "$TMPDIR/pos_o2_guard5.o" \
+  || fail "pos_o2_guard5 compile failed"
+"$LD" -static -o "$TMPDIR/pos_o2_guard5.bin" "$TMPDIR/pos_o2_guard5.o" \
+  || fail "pos_o2_guard5 link failed"
+set +e
+timeout 0.5 "$TMPDIR/pos_o2_guard5.bin" >/dev/null 2>&1
+g5_rc=$?
+set -e
+[ "$g5_rc" -eq 124 ] || fail "pos_o2_guard5(1) exited $g5_rc, expected timeout 124 (not folded 77 or SIGILL 132!)"
+PASS_POS=$((PASS_POS + 1))
+
+echo "  PASS: --trust=verified --opt=O0 E2E (6 positive native==lemmyi + 25 fail-closed negatives + O0/O1/O2 parity + opt range clamp + bridge/handler/O2 regressions)"
 echo "ALL_SAFETY_CHECKS_PASSED (neg=$PASS_NEG pos=$PASS_POS)"

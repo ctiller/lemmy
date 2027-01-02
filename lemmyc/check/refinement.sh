@@ -130,7 +130,7 @@ fail() {
   exit 1
 }
 
-echo "[1/6] Checking Bootstrap-Lemmy constraints, models.lemmy SHA-256 hashes, and demands..."
+echo "[1/7] Checking Bootstrap-Lemmy constraints, models.lemmy SHA-256 hashes, and demands..."
 REF_FILES="
 lemmyc/opt.lemmy
 lemmyc/models.lemmy
@@ -171,6 +171,46 @@ if found != {"x86_64", "aarch64", "spirv", "wgsl"}:
     raise SystemExit(f"FAIL: missing @mdl_content_hash markers in models.lemmy: {sorted(found)}")
 PY
 
+# Assert exact pass-registry parity between lemmyc/models.lemmy (mdl_verified_passes)
+# and lemmyc/opt.lemmy (opt_pass_catalog / opt_pass_evidence): exact order, names, and groundedness.
+python3 - "$ROOT/lemmyc/models.lemmy" "$ROOT/lemmyc/opt.lemmy" <<'PY'
+import re, sys
+mdl_txt = open(sys.argv[1], "r", encoding="utf-8").read()
+opt_txt = open(sys.argv[2], "r", encoding="utf-8").read()
+
+m_ev = re.search(r'def opt_pass_evidence\(pass_name : String\) → PassEvidence \{(.*?)\n\}', opt_txt, re.S)
+if not m_ev:
+    raise SystemExit("FAIL: could not locate opt_pass_evidence in opt.lemmy")
+ev_map = {}
+for m in re.finditer(r'pass_name == "([^"]+)" then PassEvidence\.([A-Za-z]+)', m_ev.group(1)):
+    ev_map[m.group(1)] = (m.group(2) == "Proved")
+
+m_cat = re.search(r'def opt_pass_catalog\(\) → List\[PassInfo\] \{(.*?)\n\}', opt_txt, re.S)
+if not m_cat:
+    raise SystemExit("FAIL: could not locate opt_pass_catalog in opt.lemmy")
+opt_passes = []
+for m in re.finditer(r'PassInfo\s*\{\s*name\s*:=\s*"([^"]+)",\s*grounded\s*:=\s*pass_is_grounded\(opt_pass_evidence\("([^"]+)"\)\)\s*\}', m_cat.group(1)):
+    if m.group(1) != m.group(2):
+        raise SystemExit(f"FAIL: opt_pass_catalog self-mismatch: {m.group(1)} vs {m.group(2)}")
+    if m.group(1) not in ev_map:
+        raise SystemExit(f"FAIL: opt_pass_catalog entry {m.group(1)} missing from opt_pass_evidence")
+    opt_passes.append((m.group(1), ev_map[m.group(1)]))
+
+m_mdl = re.search(r'def mdl_verified_passes\(\) → List\[PassInfo\] \{(.*?)\n\}', mdl_txt, re.S)
+if not m_mdl:
+    raise SystemExit("FAIL: could not locate mdl_verified_passes in models.lemmy")
+mdl_passes = []
+for m in re.finditer(r'PassInfo\s*\{\s*name\s*:=\s*"([^"]+)",\s*grounded\s*:=\s*(true|false)\s*\}', m_mdl.group(1)):
+    mdl_passes.append((m.group(1), m.group(2) == "true"))
+
+if not opt_passes or mdl_passes != opt_passes:
+    raise SystemExit(f"FAIL: pass registry drift!\n  mdl_verified_passes = {mdl_passes}\n  opt_pass_catalog    = {opt_passes}")
+for req in ("opt_O0", "lower_pure_o0", "emit_x86_64_o0"):
+    if (req, True) not in mdl_passes:
+        raise SystemExit(f"FAIL: expected grounded pass {req} in both registries")
+print(f"  PASS: pass registry parity ({len(mdl_passes)} passes exact match: models.lemmy == opt.lemmy)")
+PY
+
 # Verify all demand/theorem decls in models.lemmy pass lemmyc2 --deny=sorry,fuzzed,...
 # (auto-build build/lemmyc2 when invoked directly without Makefile; never silently skip).
 # Full refinement.lemmy demands (including the 17 restored pass/backend `needs 🎲`
@@ -193,7 +233,7 @@ m_art="$(printf '%s\n' "$mdout" | sed -n 's/.*artifacts=\([0-9][0-9]*\).*/\1/p' 
   || fail "models.lemmy artifact count mismatch (artifacts=${m_art:-?} != total=${m_tot:-?}):\n$mdout"
 echo "  PASS: static checks + models.lemmy SHA-256 hashes + model demands ($(printf '%s\n' "$mdout" | tail -n 1))"
 
-echo "[2/6] Building build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge..."
+echo "[2/7] Building build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge..."
 if [ ! -x "$ROOT/build/lemmy2" ] || [ ! -x "$ROOT/build/lemmy0-fast" ] || [ ! -f "$ROOT/build/lemmyi_min_s/.objs" ] || [ ! -f "$ROOT/build/lemmy0d_rt_fast_p1.o" ]; then
   make -j"$NJOBS" build/lemmy2 build/lemmy0-fast build/lemmyi_min_s/.objs build/lemmy0d_rt_fast_p1.o build/lemmy0d_rt_fast_p2.o build/lemmy0d_rt_fast_p3.o build/lemmy0d_rt_fast_p4.o build/lemmy0d_rt_fast_p5.o
 fi
@@ -1486,7 +1526,7 @@ EOF
   --cc "$CC" --cflags "$REF_CFLAGS" --ldflags "$LD_FAST" --core-hdr build/lemmyi_min.h --extra-objs "$RT_OBJS" >/dev/null
 echo "  PASS: built build/lemmyi_eval, build/run_refinement, and build/run_o0_bridge (verifier: $LEMMYK)"
 
-echo "[3/6] Running differential refinement (17 passes/backends + 6 -O0 bridge harnesses)..."
+echo "[3/7] Running differential refinement (17 passes/backends + 6 -O0 bridge harnesses)..."
 MAIN_TMP="$TMPDIR/main"
 mkdir -p "$MAIN_TMP"
 rm -f build/evidence/passes/*.lmev
@@ -1594,7 +1634,7 @@ if [ "$tr_gap" -gt 0 ] || [ "$tr_mod_gap" -gt 0 ]; then
 fi
 echo "  PASS: all 17 passes + 6 -O0 bridge harnesses matched ($nbatches lemmyi batches)"
 
-echo "[4/6] Verifying all 23 LMEV v1 kind=2 records and lemmyc2 --check-demands..."
+echo "[4/7] Verifying all 23 LMEV v1 kind=2 records and lemmyc2 --check-demands..."
 ev_count=0
 for p in $ALL_PASSES $BRIDGE_PASSES; do
   evf="build/evidence/passes/${p}.lmev"
@@ -1709,7 +1749,7 @@ for kind in bad_seed bad_byte; do
 done
 echo "  PASS: --fuzz-evidence-dir fail-closed checks (5/5: missing flag, --deny=fuzzed, missing file, wrong seed, tampered byte)"
 
-echo "[5/6] Running output-level mutation self-test (--inject-bug) across all 27 oracle checks..."
+echo "[5/7] Running output-level mutation self-test (--inject-bug) across all 27 oracle checks..."
 MUT_TMP="$TMPDIR/mut"
 mkdir -p "$MUT_TMP"
 pids=""
@@ -1775,7 +1815,7 @@ done
 [ "$mut_ok" -eq 27 ] || fail "expected 27 refuted oracle checks, got $mut_ok"
 echo "  PASS: $mut_ok/27 pass/bridge oracle checks refuted output-level injected bugs"
 
-echo "[6/6] Validating real-CPU MdlRecordings (§7.4(1), 64 fixtures)..."
+echo "[6/7] Validating real-CPU MdlRecordings (§7.4(1), 64 fixtures)..."
 REC_TMP="$TMPDIR/recs"
 mkdir -p "$REC_TMP/objs" "$REC_TMP/work"
 ./build/run_refinement --emit-recordings --phase emit --out-dir "$REC_TMP/objs" --tmp-dir "$REC_TMP/work" >/dev/null
@@ -1882,4 +1922,378 @@ for tf in bad_ec.txt bad_out.txt bad_hash.txt bad_trunc.txt; do
   fi
 done
 echo "  PASS: recording tamper checks rejected flipped exit code, flipped stdout, stale model_hash=0, and truncated file"
+
+echo "[7/7] Full-pipeline differential checks (check -> lower_core -> opt_O2 --facts=proved vs lemmy0-tables --rc11 & host x86_64)..."
+O2_TMP="$TMPDIR/o2_proved"
+mkdir -p "$O2_TMP" build/ref_o2_s
+cat > "$ROOT/build/run_o2_proved_diff.lemmy" <<EOF
+; Full-pipeline check -> prover -> lower_core -> opt_O2 --facts=proved differential harness.
+include "$ROOT/lemmyc/fuzz/target_refinement.lemmy"
+
+def o2d_parse_nat(s : String) → Nat {
+  let bs = String.toBytes(s)
+  var acc : Nat = 0
+  for b in bs {
+    if b ≥ 48 ∧ b ≤ 57 { acc = acc * 10 + (b - 48) }
+  }
+  acc
+}
+
+def o2d_fn_by_name(prog : CoreProgram, nm : String) → Option[FnDecl] {
+  for f in prog.fns {
+    if f.name == nm { return some(f) }
+  }
+  none
+}
+
+def o2d_blk_by_label(f : FnDecl, lbl : String) → Option[Block] {
+  for b in f.blocks {
+    if b.label == lbl { return some(b) }
+  }
+  none
+}
+
+shell @main(args : List[String]) → Int / { Alloc, Fs } {
+  let out_dir = if args.length ≥ 2 then args[1] else "/tmp"
+  let samples = if args.length ≥ 3 then o2d_parse_nat(args[2]) else 25
+
+  ; 1. Runtime pass registry parity check (models.lemmy vs opt.lemmy)
+  if ¬ref_pass_registries_match() {
+    Fs.eprint("FAIL: ref_pass_registries_match() returned false\n")
+    return 1
+  }
+  for p in opt_pass_catalog() {
+    if mdl_pass_is_grounded(p.name) ≠ opt_pass_is_grounded(p.name) {
+      Fs.eprint("FAIL: groundedness mismatch for pass " ++ p.name ++ "\n")
+      return 1
+    }
+  }
+
+  let strict_deny = CliDenyFlags {
+    deny_unimplemented := true,
+    deny_sorry         := true,
+    deny_checked       := true,
+    deny_trap          := true,
+    deny_fuzzed        := true
+  }
+  let opts_o0 = { default_build_opts(Target.X86_64) with opt := OptLevel.O0, trust := TrustMode.Mebro, facts := FactsMode.Proved }
+  let opts_o2 = { default_build_opts(Target.X86_64) with opt := OptLevel.O2, trust := TrustMode.Mebro, facts := FactsMode.Proved }
+
+  var manifest = ""
+  let base_seed : Nat = 0x52454630
+  for i in 0 .. samples {
+    let draw = ev_splitmix64(base_seed, i)
+    let kind = i mod 5
+    let (src, exp_rc, tag) = ref_gen_full_o2_proved_prog(draw, kind)
+    let pfx = out_dir ++ "/case_" ++ ir_nat_to_string(i)
+    if ¬Fs.writeFileText(pfx ++ ".lemmy", src) {
+      Fs.eprint("FAIL: could not write " ++ pfx ++ ".lemmy\n")
+      return 1
+    }
+    let af = match parse_file("o2_diff.lemmy", src) {
+      Result.Err(ds) ⇒ {
+        Fs.eprint("FAIL parse case " ++ ir_nat_to_string(i) ++ ": " ++ cli_format_diags(ds) ++ "\n")
+        return 1
+      }
+      Result.Ok(f)   ⇒ f
+    }
+    let efs = match frm_expand_files([af]) {
+      Result.Err(ds)     ⇒ {
+        Fs.eprint("FAIL forms case " ++ ir_nat_to_string(i) ++ ": " ++ cli_format_diags(ds) ++ "\n")
+        return 1
+      }
+      Result.Ok((fs, _)) ⇒ fs
+    }
+    let cp = match chk_program_for_target(efs, 64, false) {
+      Result.Err(ds) ⇒ {
+        Fs.eprint("FAIL check case " ++ ir_nat_to_string(i) ++ ": " ++ cli_format_diags(ds) ++ "\n")
+        return 1
+      }
+      Result.Ok(c)   ⇒ c
+    }
+    let rep = match prv_verify_program(cp, strict_deny) {
+      Result.Err(ds) ⇒ {
+        Fs.eprint("FAIL prove case " ++ ir_nat_to_string(i) ++ ": " ++ cli_format_diags(ds) ++ "\n")
+        return 1
+      }
+      Result.Ok(r)   ⇒ r
+    }
+    let lowered = match low_program_to_core_opts(cp, rep.obl_states, opts_o0, compile_module, false) {
+      Result.Err(ds) ⇒ {
+        Fs.eprint("FAIL lower case " ++ ir_nat_to_string(i) ++ ": " ++ cli_format_diags(ds) ++ "\n")
+        return 1
+      }
+      Result.Ok(lr)  ⇒ lr
+    }
+    let pm = lowered.module.proofs
+    let opt_res = match optimize_module(lowered.module, opts_o2) {
+      OptOutcome.Err(e) ⇒ {
+        Fs.eprint("FAIL opt_O2 case " ++ ir_nat_to_string(i) ++ ": " ++ e ++ "\n")
+        return 1
+      }
+      OptOutcome.Ok(r)  ⇒ r
+    }
+
+    ; Structural soundness + non-vacuity checks on remapped ProofMeta and O2 IR
+    if kind == 0 {
+      var has_ro_at_1 = false
+      for ro in pm.readonly {
+        if ro.fn_name == "@test_ro" ∧ ro.call_block == "body" {
+          if ro.call_idx == 1 { has_ro_at_1 = true }
+          if ro.call_idx == 4 {
+            Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": unremapped ReadOnlyFact collided at call_idx=4\n")
+            return 1
+          }
+        }
+      }
+      if ¬has_ro_at_1 {
+        Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": missing remapped ReadOnlyFact at body idx=1\n")
+        return 1
+      }
+      match o2d_fn_by_name(opt_res.module.prog, "@test_ro") {
+        some(tf) ⇒ match o2d_blk_by_label(tf, "body") {
+          some(tb) ⇒ {
+            var n_loads : Nat = 0
+            var has_b_load = false
+            for ins in tb.instrs {
+              match ins {
+                Instr.Load(d, _, _, _) ⇒ {
+                  n_loads = n_loads + 1
+                  if d == "%b" { has_b_load = true }
+                }
+                _ ⇒ { }
+              }
+            }
+            if ¬has_b_load ∨ n_loads ≠ 2 {
+              Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": expected 2 loads (%a and %b, with %a2 eliminated) in @test_ro.body, got " ++ ir_nat_to_string(n_loads) ++ "\n")
+              return 1
+            }
+          }
+          none ⇒ {
+            Fs.eprint("FAIL: missing @test_ro.body\n")
+            return 1
+          }
+        }
+        none ⇒ {
+          Fs.eprint("FAIL: missing @test_ro\n")
+          return 1
+        }
+      }
+    } else if kind == 1 {
+      var has_ex_at_0 = false
+      for ef in pm.exacts {
+        if ef.fn_name == "@test_exact" ∧ ef.block_label == "entry" {
+          if ef.instr_idx == 0 { has_ex_at_0 = true }
+          if ef.instr_idx == 3 {
+            Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": unremapped ExactFact collided at instr_idx=3\n")
+            return 1
+          }
+        }
+      }
+      if ¬has_ex_at_0 {
+        Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": missing remapped ExactFact at entry idx=0\n")
+        return 1
+      }
+      match o2d_fn_by_name(opt_res.module.prog, "@test_exact") {
+        some(tf) ⇒ match o2d_blk_by_label(tf, "entry") {
+          some(tb) ⇒ {
+            var q1_exact = false
+            var q2_plain = false
+            for ins in tb.instrs {
+              match ins {
+                Instr.IntBin("%q1", IntBinOp.UDivExact, _, _, _) ⇒ { q1_exact = true }
+                Instr.IntBin("%q2", IntBinOp.UDiv, _, _, _)      ⇒ { q2_plain = true }
+                Instr.IntBin("%q2", IntBinOp.UDivExact, _, _, _) ⇒ {
+                  Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": non-exact %q2 erroneously upgraded to UDivExact\n")
+                  return 1
+                }
+                _ ⇒ { }
+              }
+            }
+            if ¬q1_exact ∨ ¬q2_plain {
+              Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": unexpected udiv states in @test_exact.entry\n")
+              return 1
+            }
+          }
+          none ⇒ {
+            Fs.eprint("FAIL: missing @test_exact.entry\n")
+            return 1
+          }
+        }
+        none ⇒ {
+          Fs.eprint("FAIL: missing @test_exact\n")
+          return 1
+        }
+      }
+    } else if kind == 2 ∨ kind == 3 {
+      for rf in pm.ranges {
+        if rf.fn_name == "@test_entry_range" ∧ rf.ssa_name == "%x" {
+          Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": post-call assert/have erroneously hoisted RangeFact on %x\n")
+          return 1
+        }
+      }
+    } else {
+      var has_a_range = false
+      for rf in pm.ranges {
+        if rf.fn_name == "@test_mixed" ∧ rf.ssa_name == "%a" { has_a_range = true }
+        if rf.fn_name == "@test_mixed" ∧ rf.ssa_name == "%x" {
+          Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": post-call assert in @test_mixed erroneously hoisted RangeFact on %x\n")
+          return 1
+        }
+      }
+      if ¬has_a_range {
+        Fs.eprint("FAIL case " ++ ir_nat_to_string(i) ++ ": pure-prefix assert in @test_mixed did not record RangeFact on %a\n")
+        return 1
+      }
+    }
+
+    let o0_base = if kind == 0 then {
+      let v1 = 10 + (ev_splitmix64(draw, 0) mod 80)
+      let main_ro = ref_main_fn([Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          Instr.Alloca("%p", CoreType.I64, 8),
+          Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v1), Operand.Local("%p"), 8),
+          Instr.Call(["%r"], "@test_ro", [Operand.Local("%p")])
+        ],
+        term := Term.Ret([Operand.Local("%r")])
+      }])
+      { lowered.module.prog with fns := lowered.module.prog.fns ++ [main_ro] }
+    } else lowered.module.prog
+    let o2_base = if kind == 0 then {
+      let v1 = 10 + (ev_splitmix64(draw, 0) mod 80)
+      let main_ro = ref_main_fn([Block {
+        label := "entry", params := [], cold := false,
+        instrs := [
+          Instr.Alloca("%p", CoreType.I64, 8),
+          Instr.Store(CoreType.I64, ref_lit(64, CoreType.I64, v1), Operand.Local("%p"), 8),
+          Instr.Call(["%r"], "@test_ro", [Operand.Local("%p")])
+        ],
+        term := Term.Ret([Operand.Local("%r")])
+      }])
+      { opt_res.module.prog with fns := opt_res.module.prog.fns ++ [main_ro] }
+    } else opt_res.module.prog
+    if kind == 0 {
+      let opts_sa = { opts_o2 with standalone_exec := true }
+      let mod_with_main = { lowered.module with prog := o0_base }
+      match compile_module(mod_with_main, opts_sa) {
+        CompileResult.Err(e) ⇒ {
+          Fs.eprint("FAIL compile kind=0 case " ++ ir_nat_to_string(i) ++ ": " ++ e ++ "\n")
+          return 1
+        }
+        CompileResult.Ok(bs, _) ⇒ {
+          if ¬Fs.writeFile(pfx ++ ".o", bs) {
+            Fs.eprint("FAIL: could not write " ++ pfx ++ ".o\n")
+            return 1
+          }
+        }
+      }
+    }
+    let o0_clean = ref_tree_shake_prog(ref_strip_hl_init_for_small_int(o0_base))
+    let o2_clean = ref_tree_shake_prog(ref_strip_hl_init_for_small_int(o2_base))
+    if ¬Fs.writeFileText(pfx ++ "_o0.core", low_emit_core_text(64, o0_clean)) {
+      Fs.eprint("FAIL: could not write " ++ pfx ++ "_o0.core\n")
+      return 1
+    }
+    if ¬Fs.writeFileText(pfx ++ "_o2.core", low_emit_core_text(64, o2_clean)) {
+      Fs.eprint("FAIL: could not write " ++ pfx ++ "_o2.core\n")
+      return 1
+    }
+    manifest = manifest ++ ir_nat_to_string(i) ++ " " ++ tag ++ " " ++ ir_nat_to_string(exp_rc) ++ "\n"
+  }
+  if ¬Fs.writeFileText(out_dir ++ "/manifest.txt", manifest) {
+    Fs.eprint("FAIL: could not write manifest\n")
+    return 1
+  }
+  Fs.print("PASS o2_proved_diff_gen cases=" ++ ir_nat_to_string(samples) ++ " pass_registry_parity=ok\n")
+  0
+}
+EOF
+./build/lemmy2 build/run_o2_proved_diff.lemmy -o build/run_o2_proved_diff.core
+./build/lemmy0-fast build/run_o2_proved_diff.core -d build/ref_o2_s --shards=64 --build build/run_o2_proved_diff \
+  --cc "$CC" --cflags "$REF_CFLAGS" --ldflags "$LD_FAST" --core-hdr build/lemmyi_min.h --extra-objs "$RT_OBJS" >/dev/null
+
+o2d_out="$(./build/run_o2_proved_diff "$O2_TMP" 25 2>&1)" \
+  || fail "run_o2_proved_diff failed:\n$o2d_out"
+echo "  $o2d_out"
+
+LEMMY0_TABLES="$ROOT/build/lemmy0-tables"
+if [ ! -x "$LEMMY0_TABLES" ]; then
+  make -j"$NJOBS" build/lemmy0-tables >/dev/null || fail "failed to build build/lemmy0-tables"
+fi
+
+o2_checked=0
+while IFS=' ' read -r cid ctag cexp; do
+  [ -n "$cid" ] || continue
+  cpfx="$O2_TMP/case_${cid}"
+  set +e
+  "$LEMMY0_TABLES" --rc11 "${cpfx}_o0.core" >/dev/null 2>&1
+  rc_o0=$?
+  "$LEMMY0_TABLES" --rc11 "${cpfx}_o2.core" >/dev/null 2>&1
+  rc_o2=$?
+  set -e
+  [ "$rc_o0" -eq "$cexp" ] || fail "full-pipeline O0 lemmy0-tables --rc11 mismatch on case $cid ($ctag): got=$rc_o0 want=$cexp"
+  [ "$rc_o2" -eq "$cexp" ] || fail "full-pipeline O2 --facts=proved lemmy0-tables --rc11 mismatch on case $cid ($ctag): got=$rc_o2 want=$cexp"
+  if [ "$ARCH" = "x86_64" ]; then
+    if [ "$ctag" != "readonly_remap" ]; then
+      "$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "${cpfx}.lemmy" -o "${cpfx}.o" >/dev/null 2>&1 \
+        || fail "full-pipeline x86_64 O2 --facts=proved compile failed on case $cid ($ctag)"
+    fi
+    "$LD" -static -o "${cpfx}.bin" "${cpfx}.o" \
+      || fail "full-pipeline x86_64 link failed on case $cid ($ctag)"
+    set +e
+    "${cpfx}.bin" >/dev/null 2>&1
+    rc_nat=$?
+    set -e
+    [ "$rc_nat" -eq "$cexp" ] || fail "full-pipeline x86_64 O2 --facts=proved exit mismatch on case $cid ($ctag): got=$rc_nat want=$cexp"
+  fi
+  o2_checked=$((o2_checked + 1))
+done < "$O2_TMP/manifest.txt"
+[ "$o2_checked" -eq 25 ] || fail "expected 25 full-pipeline O2 --facts=proved cases, got $o2_checked"
+
+# Exact diverging @guard5 reproducer on live x86_64 (-O2 --facts=proved):
+# non-5 input must diverge cleanly (timeout rc=124), never fold 77 or crash SIGILL (132).
+if [ "$ARCH" = "x86_64" ]; then
+  for g_arg in 5 1; do
+    cat > "$O2_TMP/guard5_${g_arg}.lemmy" <<EOF
+fn @guard5(%x : i32) → ret(%z : i32) ghost (%h : u(%x) == 5) / {} {
+entry:
+  %ok = icmp eq i32 %x, 5
+  br %ok, yes(), spin()
+yes():
+  ret(0) ghost (auto)
+spin():
+  jmp spin()
+}
+fn @f(%x : i32) → ret(%r : i32) / {} {
+entry:
+  %y = add i32 %x, 72
+  %z = call @guard5(%x)
+  assert (u(%x) == 5)
+  ret(%y)
+}
+export "main" fn @main() → ret(%rc : i32) / {} {
+entry:
+  %rc = call @f(${g_arg})
+  ret(%rc)
+}
+EOF
+    "$LEMMYC" --check-demands --verify-evidence --deny=sorry,fuzzed,checked,trap,unimplemented "$O2_TMP/guard5_${g_arg}.lemmy" >/dev/null 2>&1 \
+      || fail "guard5_${g_arg} check-demands failed"
+    "$LEMMYC" --target=x86_64 --opt=O2 --facts=proved --trust=mebro --standalone "$O2_TMP/guard5_${g_arg}.lemmy" -o "$O2_TMP/guard5_${g_arg}.o" >/dev/null 2>&1 \
+      || fail "guard5_${g_arg} O2 --facts=proved compile failed"
+    "$LD" -static -o "$O2_TMP/guard5_${g_arg}.bin" "$O2_TMP/guard5_${g_arg}.o" \
+      || fail "guard5_${g_arg} link failed"
+    set +e
+    timeout 0.5 "$O2_TMP/guard5_${g_arg}.bin" >/dev/null 2>&1
+    g_rc=$?
+    set -e
+    if [ "$g_arg" -eq 5 ]; then
+      [ "$g_rc" -eq 77 ] || fail "guard5(5) exited $g_rc, want 77"
+    else
+      [ "$g_rc" -eq 124 ] || fail "guard5(1) exited $g_rc, want timeout 124 (not folded 77 or SIGILL 132)"
+    fi
+  done
+fi
+echo "  PASS: $o2_checked/25 full-pipeline O2 --facts=proved cases matched 3-way (lemmy0-tables O0 == O2 == live x86_64) + diverging @guard5"
 echo "ALL LEMMYC REFINEMENT CHECKS PASSED!"

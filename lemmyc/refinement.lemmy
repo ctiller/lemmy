@@ -4319,3 +4319,239 @@ def ref_narrow_ptr_conv_cpu_ok(tgt : Target, lvl : OptLevel, seed : Nat) → Boo
     }
   }
 }
+
+; ============================================================================
+; 9. Pass Registry Parity (`models.lemmy` vs `opt.lemmy`) & Full-Pipeline
+;    `check -> lower_core -> opt_O2 --facts=proved` Surface Generators
+; ============================================================================
+
+def ref_pass_registries_match() → Bool {
+  let a = mdl_verified_passes()
+  let b = opt_pass_catalog()
+  if a.length ≠ b.length { return false }
+  for i in 0 .. a.length {
+    if a[i].name ≠ b[i].name ∨ a[i].grounded ≠ b[i].grounded {
+      return false
+    }
+  }
+  true
+}
+
+demand ref_pass_registries_match() ∧ (n == n)
+  ∀ (n : Nat)
+  needs 🎲(samples := 1, seed := 0x52454628)
+
+; Generate full-pipeline verified surface programs (`parse -> forms -> check ->
+; prover -> lower_core -> opt_O2 --facts=proved`) targeting:
+;   kind 0: ReadOnlyFact index remapping with 3 erased asserts before read-only
+;           lin-borrow call + colliding mutating call at pre-erasure index 4
+;   kind 1: ExactFact index remapping with 3 erased asserts before exact udiv +
+;           colliding non-exact udiv at pre-erasure index 3
+;   kind 2: Post-call `assert (u(%x) == k)` in `entry:` after diverging/exiting
+;           call `@guard_eq` (both match and non-match inputs; uses `tcb handler`)
+;   kind 3: Post-call `have %hv : u(%x) == k := auto` in `entry:` after
+;           `@guard_eq` (both match and non-match inputs; uses `tcb handler`)
+;   kind 4: Mixed valid pure-prefix entry `assert` BEFORE call + forbidden
+;           post-call `assert` AFTER call + erased asserts before exact/non-exact udiv
+; Returns `(source_text, expected_exit_code_mod_256, tag)`.
+def ref_gen_full_o2_proved_prog(seed : Nat, kind : Nat) → (String × Nat × String) {
+  let k = kind mod 5
+  if k == 0 {
+    let v1 = 10 + (ev_splitmix64(seed, 0) mod 80)
+    let v2 = 100 + (ev_splitmix64(seed, 1) mod 100)
+    let sv1 = ir_nat_to_string(v1)
+    let sv2 = ir_nat_to_string(v2)
+    let src =
+      "fn @peek(%p : ptr)\n" ++
+      "  ghost (%v : i64)\n" ++
+      "  lin borrow (%r : (%p ↦{1/2} i64 %v) ∗ (%p ↦{1/2} i64 %v))\n" ++
+      "  → ret(%out : i64) / {}\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  %out = load i64, %p using %r\n" ++
+      "  ret(%out)\n" ++
+      "}\n" ++
+      "fn @write_v2(%p : ptr)\n" ++
+      "  ghost (%v : i64)\n" ++
+      "  lin (%rab : (%p ↦{1/2} i64 %v) ∗ (%p ↦{1/2} i64 %v))\n" ++
+      "  → ret() lin (%r2 : %p ↦ i64 " ++ sv2 ++ ") / {}\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  jmp wr() lin (%rab)\n" ++
+      "wr() lin (%r : %p ↦ i64 %v):\n" ++
+      "  store i64 " ++ sv2 ++ ", %p using %r as %r2\n" ++
+      "  ret() lin (%r2)\n" ++
+      "}\n" ++
+      "fn @test_ro(%p : ptr)\n" ++
+      "  lin (%r0 : %p ↦ i64 " ++ sv1 ++ ")\n" ++
+      "  → ret(%out : i32) lin (%rf : %p ↦ i64 " ++ sv2 ++ ") / {}\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  jmp body() lin (%r0)\n" ++
+      "body() lin (%rab : (%p ↦{1/2} i64 " ++ sv1 ++ ") ∗ (%p ↦{1/2} i64 " ++ sv1 ++ ")):\n" ++
+      "  %a = load i64, %p using %rab\n" ++
+      "  assert (1 == 1)\n" ++
+      "  assert (2 == 2)\n" ++
+      "  assert (3 == 3)\n" ++
+      "  %ro = call @peek(%p) ghost (" ++ sv1 ++ ") lin borrow (%rab)\n" ++
+      "  %a2 = load i64, %p using %rab\n" ++
+      "  %d = add i64 %a2, %ro\n" ++
+      "  call @write_v2(%p) ghost (" ++ sv1 ++ ") lin (%rab) as %r2\n" ++
+      "  %b = load i64, %p using %r2\n" ++
+      "  %res = trunc i64 %b to i32\n" ++
+      "  ret(%res) lin (%r2)\n" ++
+      "}\n"
+    return (src, v2 mod 256, "readonly_remap")
+  } else if k == 1 {
+    let q = 2 + (ev_splitmix64(seed, 0) mod 40)
+    let m = 1 + (ev_splitmix64(seed, 1) mod 40)
+    let rem_k = 1 + (ev_splitmix64(seed, 2) mod 2)
+    let a = q * 2
+    let b = m * 3 + rem_k
+    let exp_rc = (q + m + 2) mod 256
+    let sa = ir_nat_to_string(a)
+    let sb = ir_nat_to_string(b)
+    let src =
+      "fn @test_exact(%a : i32, %b : i32) → ret(%r : i32) / {}\n" ++
+      "  requires ((u(%a) mod 2) == 0 ∧ u(%a) < 1000 ∧ u(%b) < 1000)\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  assert (1 == 1)\n" ++
+      "  assert (2 == 2)\n" ++
+      "  assert (3 == 3)\n" ++
+      "  %q1 = udiv.exact i32 %a, 2\n" ++
+      "  %t1 = add i32 %q1, 1\n" ++
+      "  %t2 = add i32 %t1, 1\n" ++
+      "  %q2 = udiv i32 %b, 3\n" ++
+      "  %r = add i32 %t2, %q2\n" ++
+      "  ret(%r)\n" ++
+      "}\n" ++
+      "export \"main\" fn @main() → ret(%rc : i32) / {} {\n" ++
+      "entry:\n" ++
+      "  %rc = call @test_exact(" ++ sa ++ ", " ++ sb ++ ")\n" ++
+      "  ret(%rc)\n" ++
+      "}\n"
+    return (src, exp_rc, "exact_remap")
+  } else if k == 2 ∨ k == 3 {
+    let target_k = 3 + (ev_splitmix64(seed, 0) mod 20)
+    let delta = 20 + (ev_splitmix64(seed, 1) mod 90)
+    let alt_rc = 11 + (ev_splitmix64(seed, 2) mod 70)
+    let do_match = (ev_splitmix64(seed, 3) mod 2) == 0
+    let arg_x = if do_match then target_k else target_k + 1
+    let exp_rc = if do_match then (target_k + delta) mod 256 else alt_rc mod 256
+    let sk = ir_nat_to_string(target_k)
+    let sd = ir_nat_to_string(delta)
+    let salt = ir_nat_to_string(alt_rc)
+    let sarg = ir_nat_to_string(arg_x)
+    let post_stmt =
+      if k == 2 then "  assert (u(%x) == " ++ sk ++ ")\n"
+      else "  have %hv : u(%x) == " ++ sk ++ " := auto\n"
+    let tag = if k == 2 then "postcall_assert" else "postcall_have"
+    let src =
+      "extern \"exit\" fn @sys_exit(%code : i32) → ()\n" ++
+      "capability Guard {\n" ++
+      "  fn abort(%code : i32) → ret()\n" ++
+      "}\n" ++
+      "tcb handler @Guard.Host() for Guard {\n" ++
+      "  fn abort(%code : i32) → ret() {\n" ++
+      "  entry:\n" ++
+      "    call @sys_exit(%code)\n" ++
+      "    ret()\n" ++
+      "  }\n" ++
+      "}\n" ++
+      "fn @guard_eq(%x : i32, %k : i32, %alt : i32)\n" ++
+      "  → ret(%z : i32) ghost (%h : u(%x) == u(%k)) / { Guard }\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  %ok = icmp eq i32 %x, %k\n" ++
+      "  br %ok, yes(), no()\n" ++
+      "yes():\n" ++
+      "  ret(0) ghost (auto)\n" ++
+      "no():\n" ++
+      "  call @Guard.abort(%alt)\n" ++
+      "  jmp spin()\n" ++
+      "spin():\n" ++
+      "  jmp spin()\n" ++
+      "}\n" ++
+      "fn @test_entry_range(%x : i32) → ret(%r : i32) / { Guard } {\n" ++
+      "entry:\n" ++
+      "  %y = add i32 %x, " ++ sd ++ "\n" ++
+      "  %z = call @guard_eq(%x, " ++ sk ++ ", " ++ salt ++ ")\n" ++
+      post_stmt ++
+      "  ret(%y)\n" ++
+      "}\n" ++
+      "export \"main\" fn @main() → ret(%rc : i32) / {} {\n" ++
+      "entry:\n" ++
+      "  %rc = with @Guard.Host() {\n" ++
+      "    %v = call @test_entry_range(" ++ sarg ++ ")\n" ++
+      "    ret(%v)\n" ++
+      "  }\n" ++
+      "  ret(%rc)\n" ++
+      "}\n"
+    return (src, exp_rc, tag)
+  } else {
+    ; Mixed valid pure-prefix entry assert BEFORE call + forbidden post-call assert AFTER call
+    let a_val = 4 + (ev_splitmix64(seed, 0) mod 30) * 2
+    let k_val = 5 + (ev_splitmix64(seed, 1) mod 20)
+    let alt_rc = 30 + (ev_splitmix64(seed, 2) mod 60)
+    let do_match = (ev_splitmix64(seed, 3) mod 2) == 0
+    let x_val = if do_match then k_val else k_val + 2
+    let b_val = 7 + (ev_splitmix64(seed, 4) mod 15) * 3
+    let exp_rc = if do_match then (a_val / 2 + b_val / 3 + k_val) mod 256 else alt_rc mod 256
+    let sa = ir_nat_to_string(a_val)
+    let sb = ir_nat_to_string(b_val)
+    let sk = ir_nat_to_string(k_val)
+    let sx = ir_nat_to_string(x_val)
+    let salt = ir_nat_to_string(alt_rc)
+    let src =
+      "extern \"exit\" fn @sys_exit(%code : i32) → ()\n" ++
+      "capability Guard {\n" ++
+      "  fn abort(%code : i32) → ret()\n" ++
+      "}\n" ++
+      "tcb handler @Guard.Host() for Guard {\n" ++
+      "  fn abort(%code : i32) → ret() {\n" ++
+      "  entry:\n" ++
+      "    call @sys_exit(%code)\n" ++
+      "    ret()\n" ++
+      "  }\n" ++
+      "}\n" ++
+      "fn @guard_eq(%x : i32, %k : i32, %alt : i32)\n" ++
+      "  → ret(%z : i32) ghost (%h : u(%x) == u(%k)) / { Guard }\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  %ok = icmp eq i32 %x, %k\n" ++
+      "  br %ok, yes(), no()\n" ++
+      "yes():\n" ++
+      "  ret(0) ghost (auto)\n" ++
+      "no():\n" ++
+      "  call @Guard.abort(%alt)\n" ++
+      "  jmp spin()\n" ++
+      "spin():\n" ++
+      "  jmp spin()\n" ++
+      "}\n" ++
+      "fn @test_mixed(%a : i32, %b : i32, %x : i32) → ret(%r : i32) / { Guard }\n" ++
+      "  requires (u(%a) == " ++ sa ++ " ∧ u(%b) == " ++ sb ++ ")\n" ++
+      "{\n" ++
+      "entry:\n" ++
+      "  assert (u(%a) == " ++ sa ++ ")\n" ++
+      "  assert (1 == 1)\n" ++
+      "  assert (2 == 2)\n" ++
+      "  %qa = udiv i32 %a, 2\n" ++
+      "  %s1 = add i32 %qa, %x\n" ++
+      "  %z = call @guard_eq(%x, " ++ sk ++ ", " ++ salt ++ ")\n" ++
+      "  assert (u(%x) == " ++ sk ++ ")\n" ++
+      "  %qb = udiv i32 %b, 3\n" ++
+      "  %r = add i32 %s1, %qb\n" ++
+      "  ret(%r)\n" ++
+      "}\n" ++
+      "export \"main\" fn @main() → ret(%rc : i32) / {} {\n" ++
+      "entry:\n" ++
+      "  %rc = with @Guard.Host() {\n" ++
+      "    %v = call @test_mixed(" ++ sa ++ ", " ++ sb ++ ", " ++ sx ++ ")\n" ++
+      "    ret(%v)\n" ++
+      "  }\n" ++
+      "  ret(%rc)\n" ++
+      "}\n"
+    return (src, exp_rc, "mixed_prefix_and_remap")
+  }
+}
