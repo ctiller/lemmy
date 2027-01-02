@@ -346,6 +346,563 @@ def cli_verify_checked_evidence(
   cli_verify_checked_evidence_opts(chk, prv_rep, host, false)
 }
 
+; ============================================================================
+; Process-Isolated Streaming Prover + Kernel Verifier (Zero Scratch Retention)
+; ============================================================================
+; Runs Loop 1 (tactic/auto checks) and Loop 2 + `lemmyk` verification (CIC proof
+; synthesis, LMEV v1 encoding, and kernel verification) in short-lived forked
+; workers so the OS reclaims 100% of dead bump-allocated scratch pages between
+; batches while preserving exact sequential semantics and zero-axiom soundness.
+
+def cli_self_pid_str(host : CliHostOps) → String {
+  match cli_h_read_text(host, "/proc/self/stat") {
+    some(s) ⇒ {
+      let bs = String.toBytes(s)
+      var end_i : Nat = 0
+      for i in 0 .. bs.length {
+        if end_i == i ∧ bs[i] ≥ 48 ∧ bs[i] ≤ 57 {
+          end_i = i + 1
+        }
+      }
+      if end_i > 0 then String.fromBytes(bs.slice(0, end_i)) else "0"
+    }
+    none ⇒ "0"
+  }
+}
+
+def cli_prv_max_conc(jobs : Nat, auto_conc : Nat) → Nat {
+  if jobs == 1 then 1
+  else if jobs ≥ 2 then (if jobs > 16 then 16 else jobs)
+  else auto_conc
+}
+
+def cli_run_l1_batch_inline(
+  chk            : CheckedProgram,
+  env            : PrvEnv,
+  idxs           : List[Nat],
+  must_verify_ev : Bool,
+  fuzz_ev_dir    : String,
+  proved_thms    : List[String],
+  host           : CliHostOps
+) → List[(Nat × PrvL1OneOut)] {
+  var layout_sha_cache = Map.empty[String, Bool]
+  var out : List[(Nat × PrvL1OneOut)] = []
+  for idx in idxs {
+    let one = prv_check_one_obl_l1(
+      chk, env, chk.obligations[idx], must_verify_ev,
+      host.read_text, host.read_bytes, fuzz_ev_dir, proved_thms, mut layout_sha_cache)
+    out = out ++ [(idx, one)]
+  }
+  out
+}
+
+def cli_run_l1_batches_forked(
+  chk            : CheckedProgram,
+  env            : PrvEnv,
+  idxs           : List[Nat],
+  must_verify_ev : Bool,
+  fuzz_ev_dir    : String,
+  proved_thms    : List[String],
+  host           : CliHostOps,
+  tmp_pfx        : String,
+  tag            : String,
+  batch_sz       : Nat,
+  max_conc       : Nat,
+  mut l1_map     : Map[Nat, PrvL1OneOut]
+) → Option[String] {
+  let n = idxs.length
+  if n == 0 { return none }
+  let eff_b : Nat = if batch_sz == 0 then 1 else batch_sz
+  let n_batches = (n + eff_b - 1) / eff_b
+  var next_b : Nat = 0
+  var active : List[(Int × String)] = []
+  var first_err : Option[String] = none
+  for _ in 0 .. (n_batches * 2 + 2) {
+    if (next_b < n_batches ∧ (match first_err { none ⇒ true, some(_) ⇒ false })) ∨ active.length > 0 {
+      for _ in 0 .. max_conc {
+        let no_err = match first_err { none ⇒ true, some(_) ⇒ false }
+        if next_b < n_batches ∧ active.length < max_conc ∧ no_err {
+          let bidx = next_b
+          next_b += 1
+          let lo = bidx * eff_b
+          let hi = if lo + eff_b < n then lo + eff_b else n
+          let sub_idxs = idxs.slice(lo, hi)
+          let bpath = tmp_pfx ++ tag ++ "_" ++ ast_nat_to_string(bidx) ++ ".tmp"
+          let pid = cli_h_fork(host, 0)
+          if pid == 0 {
+            let b_out = cli_run_l1_batch_inline(chk, env, sub_idxs, must_verify_ev, fuzz_ev_dir, proved_thms, host)
+            let b_bs = prv_encode_l1_batch(b_out)
+            let wok = cli_h_write_bytes(host, bpath, b_bs)
+            let _ = cli_h_exit(host, if wok then 0 else 2)
+          } else if pid > 0 {
+            active = active ++ [(pid, bpath)]
+          } else {
+            ; Fork failed: run this batch inline if no error yet
+            let b_out = cli_run_l1_batch_inline(chk, env, sub_idxs, must_verify_ev, fuzz_ev_dir, proved_thms, host)
+            for item in b_out { l1_map = Map.insert(l1_map, item.1, item.2) }
+          }
+        }
+      }
+      if active.length > 0 {
+        let head = active[0]
+        active = active.slice(1, active.length)
+        let st = cli_h_waitpid(host, head.1)
+        let no_err = match first_err { none ⇒ true, some(_) ⇒ false }
+        if st ≠ 0 {
+          let _ = cli_h_unlink(host, head.2)
+          if no_err {
+            first_err = some("lemmyc: prover phase-1 worker failed (status=" ++ ast_nat_to_string(Int.natAbs(st)) ++ ")\n")
+          }
+        } else {
+          let r_opt = if no_err then cli_h_read_bytes(host, head.2) else none
+          let _ = cli_h_unlink(host, head.2)
+          if no_err {
+            match r_opt {
+              none ⇒ {
+                first_err = some("lemmyc: prover phase-1 worker missing output file\n")
+              }
+              some(bs) ⇒ {
+                match prv_decode_l1_batch(bs) {
+                  none ⇒ {
+                    first_err = some("lemmyc: prover phase-1 worker produced corrupt output\n")
+                  }
+                  some(items) ⇒ {
+                    for item in items { l1_map = Map.insert(l1_map, item.1, item.2) }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  first_err
+}
+
+def cli_run_l2_batch_worker(
+  env             : PrvEnv,
+  mc_items        : List[(CheckObligation × List[String] × Bool)],
+  batch_k_idxs    : List[Nat],
+  needed_idxs     : Set[Nat],
+  thm_cic_cache   : Map[String, PrvCicThmCache],
+  cic_name_to_thm : Map[String, String],
+  pcache_in       : PrvPreludeCache,
+  host            : CliHostOps
+) → PrvL2BatchOut {
+  var pcache = pcache_in
+  var vids : List[Nat] = []
+  var nls : List[PrvL2NonLeaf] = []
+  for k in batch_k_idxs {
+    let (obl, udeps, _) = mc_items[k]
+    let eo = cic_elaborate_obligation(env, obl)
+    if eo.state.elab_err ≠ "" {
+      return PrvL2BatchOut.DiagFail(diag_err(obl.span, "E_PROVE_CIC_ELAB",
+        "unable to elaborate obligation into CIC (" ++ eo.state.elab_err ++ "): " ++ prv_term_key(obl.goal, 24)))
+    }
+    match prv_build_real_cic_proof_cached(env, obl, eo, udeps, thm_cic_cache, cic_name_to_thm, mut pcache) {
+      Result.Err(reason) ⇒ {
+        return PrvL2BatchOut.DiagFail(diag_err(obl.span, "E_PROVE_CIC_ELAB",
+          "unable to elaborate kernel-verifiable CIC proof term (" ++ reason ++ ") for obligation: " ++ prv_term_key(obl.goal, 24)))
+      }
+      Result.Ok((cic_pf, c_entry)) ⇒ {
+        let is_needed = k ∈ needed_idxs
+        let cic_bytes = prv_encode_cic_cached(cic_pf, eo.stmt_hash, is_needed, mut pcache)
+        if cic_bytes.length < 6 ∨ cic_bytes[5] ≠ 1 {
+          return PrvL2BatchOut.VerifyFail(
+            "generated CIC evidence missing LMEV v1 kind=1 header (obl " ++ ast_nat_to_string(obl.id) ++ ")")
+        }
+        match cli_h_verify_ev(host, cic_bytes, some(eo.stmt_hash)) {
+          Result.Err(msg) ⇒ {
+            return PrvL2BatchOut.VerifyFail(
+              "generated evidence failed kernel check (obl " ++ ast_nat_to_string(obl.id) ++ "): " ++ msg)
+          }
+          Result.Ok(_) ⇒ ()
+        }
+        vids = vids ++ [obl.id]
+        if is_needed {
+          let mini = match Map.lookup(pcache.mini_cache, c_entry.cic_name) {
+            some(m) ⇒ m
+            none ⇒ prv_build_mini_dag(CicConstInfo.Theorem(c_entry.cic_name, [], c_entry.stmt_expr, c_entry.proof_val))
+          }
+          let mbs = prv_mini_dag_to_bytes(mini)
+          nls = nls ++ [PrvL2NonLeaf {
+            owner_sym    := obl.owner_sym,
+            cic_name     := c_entry.cic_name,
+            need_bool    := c_entry.need_bool,
+            need_data    := c_entry.need_data,
+            need_nat     := c_entry.need_nat,
+            need_int     := c_entry.need_int,
+            need_list    := c_entry.need_list,
+            need_res     := c_entry.need_res,
+            need_bv      := c_entry.need_bv,
+            used_enums   := c_entry.used_enums,
+            used_records := c_entry.used_records,
+            opaque_tys   := c_entry.opaque_tys,
+            used_defs    := c_entry.used_defs,
+            dep_thms     := c_entry.dep_thms,
+            mini_bytes   := mbs
+          }]
+        }
+      }
+    }
+  }
+  PrvL2BatchOut.OkBatch(vids, nls)
+}
+
+def cli_verify_program_and_evidence_forked(
+  chk            : CheckedProgram,
+  deny           : CliDenyFlags,
+  must_verify_ev : Bool,
+  fuzz_ev_dir    : String,
+  host           : CliHostOps,
+  jobs           : Nat
+) → Result[(PrvReport × Nat), String] {
+  let env = if must_verify_ev then prv_build_env(chk) else prv_build_env_selective(chk)
+  var diags : List[Diag] = prv_check_non_positive_decls(chk)
+  let pid_s = cli_self_pid_str(host)
+  let tmp_pfx = "/tmp/lemmyc_prv_" ++ pid_s ++ "_"
+
+  ; Phase B (Loop 1): run all independent obligations in forked batches so dead tactic/auto scratch is reclaimed!
+  let n_obls = chk.obligations.length
+  var indep_idxs : List[Nat] = []
+  var deferred_idxs : List[Nat] = []
+  for i in 0 .. n_obls {
+    let obl = chk.obligations[i]
+    let is_def_dp = (obl.kind == CheckObligationKind.DemandPropObl) ∧ match obl.evidence {
+      AstEvidence.Auto ⇒ true
+      _ ⇒ false
+    }
+    if is_def_dp then { deferred_idxs = deferred_idxs ++ [i] }
+    else { indep_idxs = indep_idxs ++ [i] }
+  }
+
+  var l1_map = Map.empty[Nat, PrvL1OneOut]
+  let l1_conc = cli_prv_max_conc(jobs, 8)
+  match cli_run_l1_batches_forked(chk, env, indep_idxs, must_verify_ev, fuzz_ev_dir, [], host, tmp_pfx, "l1", 8, l1_conc, mut l1_map) {
+    some(err) ⇒ return Result.Err(err)
+    none ⇒ ()
+  }
+
+  ; Run any deferred `DemandPropObl` + `Auto` obligations with the exact prefix of earlier proved theorems
+  if deferred_idxs.length > 0 {
+    var dp_i : Nat = 0
+    for idx in deferred_idxs {
+      var pthms : List[String] = []
+      for j in 0 .. idx {
+        match Map.lookup(l1_map, j) {
+          some(o) ⇒ { if o.is_proved_thm { pthms = pthms ++ [chk.obligations[j].owner_sym] } }
+          none ⇒ ()
+        }
+      }
+      let dtag = "l1d" ++ ast_nat_to_string(dp_i)
+      dp_i += 1
+      match cli_run_l1_batches_forked(chk, env, [idx], must_verify_ev, fuzz_ev_dir, pthms, host, tmp_pfx, dtag, 1, 1, mut l1_map) {
+        some(err) ⇒ return Result.Err(err)
+        none ⇒ ()
+      }
+    }
+  }
+
+  ; Merge Loop 1 results in exact `chk.obligations` declaration order
+  var results : List[PrvOblResult] = []
+  var states = Map.empty[Nat, FactState]
+  var bugs : List[PrvBugReport] = []
+  var fuzz_blobs : List[PrvEvidenceBlob] = []
+  var steps_total : Nat = 0
+  var dep_graph = Map.empty[String, List[String]]
+  var pending_items : List[(CheckObligation × List[String])] = []
+
+  for i in 0 .. n_obls {
+    let obl = chk.obligations[i]
+    match Map.lookup(l1_map, i) {
+      none ⇒ return Result.Err("lemmyc: missing phase-1 result for obligation #" ++ ast_nat_to_string(obl.id) ++ "\n")
+      some(one) ⇒ {
+        steps_total += one.steps
+        for d in one.diags { diags = diags ++ [d] }
+        match one.bug_opt { some(bg) ⇒ { bugs = bugs ++ [bg] }, none ⇒ () }
+        match one.blob_opt { some(bl) ⇒ { fuzz_blobs = fuzz_blobs ++ [bl] }, none ⇒ () }
+        match one.state_opt { some(fs) ⇒ { states = Map.insert(states, obl.id, fs) }, none ⇒ () }
+        match one.res_opt { some(r) ⇒ { results = results ++ [r] }, none ⇒ () }
+        if one.udeps.length > 0 {
+          let prev_dg = match Map.lookup(dep_graph, obl.owner_sym) { some(xs) ⇒ xs, none ⇒ [] }
+          dep_graph = Map.insert(dep_graph, obl.owner_sym, prv_deps_union(prev_dg, one.udeps))
+        }
+        if one.is_pending {
+          pending_items = pending_items ++ [(obl, one.udeps)]
+        }
+      }
+    }
+  }
+
+  let post = prv_post_l1_finalize(chk, env, deny, results, dep_graph, diags)
+  if post.diags.length > 0 {
+    return Result.Err(cli_format_diags(post.diags))
+  }
+
+  if ¬must_verify_ev {
+    return Result.Ok((PrvReport {
+      obl_results    := post.final_results,
+      obl_states     := states,
+      grounded_syms  := post.grounded_syms,
+      bugs           := bugs,
+      evidence_blobs := fuzz_blobs,
+      steps_total    := steps_total
+    }, 0))
+  }
+
+  ; Phase C + Phase D combined: verify Loop 1 non-CIC fuzz blobs first
+  if fuzz_blobs.length > 0 {
+    var obl_map = Map.empty[Nat, CheckObligation]
+    for obl in chk.obligations { obl_map = Map.insert(obl_map, obl.id, obl) }
+    for fbl in fuzz_blobs {
+      match cli_verify_one_blob(obl_map, env, fbl, host) {
+        some(err_msg) ⇒ return Result.Err("lemmyc: " ++ err_msg ++ "\n")
+        none ⇒ ()
+      }
+    }
+  }
+
+  ; Filter `must_cic` obligations using exact `prv_verify_program_with_io` predicate
+  var mc_items : List[(CheckObligation × List[String] × Bool)] = []
+  var mc_obls : List[CheckObligation] = []
+  var must_cic_ids = Set.empty[Nat]
+  for pi in pending_items {
+    let (obl, udeps) = pi
+    let is_g_sym = prv_grounded_obl_key(post.anon_dp_ids, obl.owner_sym, obl.id) ∈ post.grounded_syms
+    let deps_clean = (¬(obl.id ∈ post.obl_axioms_bad)) ∧ udeps.all(fun (d : String) ⇒ ¬(d ∈ post.tainted_syms))
+    let must_cic = is_g_sym ∨ (obl.kind == CheckObligationKind.CustomGenSoundObl) ∨ deps_clean
+    if must_cic {
+      must_cic_ids = Set.insert(must_cic_ids, obl.id)
+      mc_items = mc_items ++ [(obl, udeps, is_g_sym)]
+      mc_obls = mc_obls ++ [obl]
+    }
+  }
+
+  var verified_cic_ids = Set.empty[Nat]
+
+  if mc_items.length > 0 {
+    ; Prewarm prelude + referenced defs/enums/records + their deduplicated mini-DAGs ONCE in parent!
+    var pcache = prv_prelude_cache_empty()
+    prv_prewarm_pcache(env, mc_obls, mut pcache)
+
+    ; Compute exact declaration-order-respecting theorem dependency DAG waves & non-leaf set
+    let m = mc_items.length
+    var latest_thm_idx = Map.empty[String, Nat]
+    var item_wave : List[Nat] = []
+    var needed_idxs = Set.empty[Nat]
+    var max_wave : Nat = 0
+    for k in 0 .. m {
+      let (obl, udeps, is_g_sym) = mc_items[k]
+      var w : Nat = 0
+      for ud in udeps {
+        match Map.lookup(latest_thm_idx, ud) {
+          some(pk) ⇒ {
+            needed_idxs = Set.insert(needed_idxs, pk)
+            let pw = item_wave[pk] + 1
+            if pw > w { w = pw }
+          }
+          none ⇒ ()
+        }
+      }
+      let syn_refs = prv_collect_evidence_thm_refs(env, obl.evidence)
+      for sr in syn_refs {
+        match Map.lookup(latest_thm_idx, sr) {
+          some(pk) ⇒ {
+            needed_idxs = Set.insert(needed_idxs, pk)
+            let pw = item_wave[pk] + 1
+            if pw > w { w = pw }
+          }
+          none ⇒ ()
+        }
+      }
+      if obl.kind == CheckObligationKind.TheoremObl ∧ is_g_sym {
+        match Map.lookup(latest_thm_idx, obl.owner_sym) {
+          some(pk) ⇒ {
+            let pw = item_wave[pk] + 1
+            if pw > w { w = pw }
+          }
+          none ⇒ ()
+        }
+        latest_thm_idx = Map.insert(latest_thm_idx, obl.owner_sym, k)
+      }
+      item_wave = item_wave ++ [w]
+      if w > max_wave { max_wave = w }
+    }
+
+    var wave_map = Map.empty[Nat, List[Nat]]
+    for k in 0 .. m {
+      let wk = item_wave[k]
+      let prev = match Map.lookup(wave_map, wk) { some(xs) ⇒ xs, none ⇒ [] }
+      wave_map = Map.insert(wave_map, wk, prev ++ [k])
+    }
+
+    var thm_cic_cache = Map.empty[String, PrvCicThmCache]
+    var cic_name_to_thm = Map.empty[String, String]
+    let l2_conc = cli_prv_max_conc(jobs, 6)
+    var b_seq : Nat = 0
+
+    for wi in 0 .. (max_wave + 1) {
+      let witems = match Map.lookup(wave_map, wi) { some(xs) ⇒ xs, none ⇒ [] }
+      let wn = witems.length
+      if wn > 0 {
+        let eff_b : Nat =
+          if l2_conc ≤ 1 then 2
+          else if wn ≤ l2_conc then 1
+          else 2
+        let n_batches = (wn + eff_b - 1) / eff_b
+        var next_b : Nat = 0
+        var active : List[(Int × String × String)] = []
+        var wave_nls : List[PrvL2NonLeaf] = []
+        var first_err : Option[String] = none
+
+        for _ in 0 .. (n_batches * 2 + 2) {
+          let no_err0 = match first_err { none ⇒ true, some(_) ⇒ false }
+          if (next_b < n_batches ∧ no_err0) ∨ active.length > 0 {
+            for _ in 0 .. l2_conc {
+              let no_err = match first_err { none ⇒ true, some(_) ⇒ false }
+              if next_b < n_batches ∧ active.length < l2_conc ∧ no_err {
+                let lo = next_b * eff_b
+                let hi = if lo + eff_b < wn then lo + eff_b else wn
+                next_b += 1
+                let sub_ks = witems.slice(lo, hi)
+                var bsyms : List[String] = []
+                for sk in sub_ks { bsyms = bsyms ++ [mc_items[sk].1.owner_sym] }
+                let bdesc = ast_str_join(bsyms, ",")
+                let bpath = tmp_pfx ++ "l2_" ++ ast_nat_to_string(b_seq) ++ ".tmp"
+                b_seq += 1
+                let pid = cli_h_fork(host, 0)
+                if pid == 0 {
+                  let bout = cli_run_l2_batch_worker(
+                    env, mc_items, sub_ks, needed_idxs, thm_cic_cache, cic_name_to_thm, pcache, host)
+                  let bbs = prv_encode_l2_batch(bout)
+                  let wok = cli_h_write_bytes(host, bpath, bbs)
+                  let _ = cli_h_exit(host, if wok then 0 else 2)
+                } else if pid > 0 {
+                  active = active ++ [(pid, bpath, bdesc)]
+                } else {
+                  let bout = cli_run_l2_batch_worker(
+                    env, mc_items, sub_ks, needed_idxs, thm_cic_cache, cic_name_to_thm, pcache, host)
+                  match bout {
+                    PrvL2BatchOut.OkBatch(vids, nls) ⇒ {
+                      for vid in vids { verified_cic_ids = Set.insert(verified_cic_ids, vid) }
+                      for nl in nls { wave_nls = wave_nls ++ [nl] }
+                    }
+                    PrvL2BatchOut.DiagFail(d) ⇒ {
+                      first_err = some(ast_diag_format(d) ++ "\n")
+                    }
+                    PrvL2BatchOut.VerifyFail(msg) ⇒ {
+                      first_err = some("lemmyc: " ++ msg ++ "\n")
+                    }
+                  }
+                }
+              }
+            }
+            if active.length > 0 {
+              let head = active[0]
+              active = active.slice(1, active.length)
+              let st = cli_h_waitpid(host, head.1)
+              let no_err = match first_err { none ⇒ true, some(_) ⇒ false }
+              if st ≠ 0 {
+                let _ = cli_h_unlink(host, head.2)
+                if no_err {
+                  first_err = some("lemmyc: prover phase-2 worker failed (status=" ++ ast_nat_to_string(Int.natAbs(st)) ++ ", obls=" ++ head.3 ++ ")\n")
+                }
+              } else {
+                let r_opt = if no_err then cli_h_read_bytes(host, head.2) else none
+                let _ = cli_h_unlink(host, head.2)
+                if no_err {
+                  match r_opt {
+                    none ⇒ {
+                      first_err = some("lemmyc: prover phase-2 worker missing output file\n")
+                    }
+                    some(bs) ⇒ {
+                      match prv_decode_l2_batch(bs) {
+                        none ⇒ {
+                          first_err = some("lemmyc: prover phase-2 worker produced corrupt output\n")
+                        }
+                        some(PrvL2BatchOut.OkBatch(vids, nls)) ⇒ {
+                          for vid in vids { verified_cic_ids = Set.insert(verified_cic_ids, vid) }
+                          for nl in nls { wave_nls = wave_nls ++ [nl] }
+                        }
+                        some(PrvL2BatchOut.DiagFail(d)) ⇒ {
+                          first_err = some(ast_diag_format(d) ++ "\n")
+                        }
+                        some(PrvL2BatchOut.VerifyFail(msg)) ⇒ {
+                          first_err = some("lemmyc: " ++ msg ++ "\n")
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        match first_err {
+          some(err) ⇒ return Result.Err(err)
+          none ⇒ {
+            for nl in wave_nls {
+              if ¬prv_merge_l2_nonleaf(nl, mut thm_cic_cache, mut cic_name_to_thm, mut pcache) {
+                return Result.Err("lemmyc: failed to decode cached theorem mini-DAG for " ++ nl.owner_sym ++ "\n")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ; Invariant: every grounded `Proved` (and `CustomGenSoundObl` / `must_cic`) obligation MUST be kernel-verified!
+  var cg_ids = Set.empty[Nat]
+  for obl in chk.obligations {
+    if obl.kind == CheckObligationKind.CustomGenSoundObl {
+      cg_ids = Set.insert(cg_ids, obl.id)
+    }
+  }
+  for r in post.final_results {
+    if r.tier == PrvTier.Proved ∧ (r.grounded ∨ (r.obl_id ∈ cg_ids) ∨ (r.obl_id ∈ must_cic_ids)) {
+      if ¬(r.obl_id ∈ verified_cic_ids) {
+        return Result.Err("lemmyc: obligation " ++ ast_nat_to_string(r.obl_id) ++
+          " claimed Proved/grounded without a verified CIC proof artifact (" ++ r.owner_sym ++ ")\n")
+      }
+    }
+  }
+
+  ; Build lightweight declaration-ordered artifact list (full blob bytes already verified and reclaimed!)
+  var fuzz_by_id = Map.empty[Nat, PrvEvidenceBlob]
+  for fbl in fuzz_blobs { fuzz_by_id = Map.insert(fuzz_by_id, fbl.obl_id, fbl) }
+  var ordered_blobs : List[PrvEvidenceBlob] = []
+  for obl in chk.obligations {
+    match Map.lookup(fuzz_by_id, obl.id) {
+      some(fbl) ⇒ { ordered_blobs = ordered_blobs ++ [fbl] }
+      none ⇒ {
+        if obl.id ∈ verified_cic_ids {
+          ordered_blobs = ordered_blobs ++ [PrvEvidenceBlob {
+            obl_id        := obl.id,
+            stmt_hash     := [],
+            stmt_hash_hex := "",
+            content_hex   := "",
+            is_cic        := true,
+            bytes         := []
+          }]
+        }
+      }
+    }
+  }
+
+  let n_ev = ordered_blobs.length
+  Result.Ok((PrvReport {
+    obl_results    := post.final_results,
+    obl_states     := states,
+    grounded_syms  := post.grounded_syms,
+    bugs           := bugs,
+    evidence_blobs := ordered_blobs,
+    steps_total    := steps_total
+  }, n_ev))
+}
+
 def cli_check_unguarded_callind_warn(chk : CheckedProgram) → Option[String] {
   for obl in chk.obligations {
     let is_w = match obl.evidence {
@@ -8690,10 +9247,18 @@ def cli_run_pipeline_host(
         deny_fuzzed        := true
       }
     else opts.deny
-  let prv_rep = match prv_verify_program_with_io(checked, eff_deny, must_verify_ev, host.read_text, host.read_bytes, fuzz_ev_dir) {
-    Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
-    Result.Ok(rep) ⇒ rep
-  }
+  let (prv_rep, pre_verified_ev) =
+    if host.can_fork ∧ checked.obligations.length > 8 then {
+      match cli_verify_program_and_evidence_forked(checked, eff_deny, must_verify_ev, fuzz_ev_dir, host, opts.jobs) {
+        Result.Err(msg)        ⇒ return cli_fail(8, msg)
+        Result.Ok((rep, n_ev)) ⇒ (rep, some(n_ev))
+      }
+    } else {
+      match prv_verify_program_with_io(checked, eff_deny, must_verify_ev, host.read_text, host.read_bytes, fuzz_ev_dir) {
+        Result.Err(ds) ⇒ return cli_fail(8, cli_format_diags(ds))
+        Result.Ok(rep) ⇒ (rep, none)
+      }
+    }
   if is_emitting {
     for r in prv_rep.obl_results {
       if r.tier == PrvTier.Sorry ∧ (bopts.trust ≠ TrustMode.Mebro ∨ opts.deny.deny_sorry ∨ r.proof_method ≠ "known_contract_finding_sorry") {
@@ -8705,11 +9270,20 @@ def cli_run_pipeline_host(
   ; Step 6: Verify every generated CIC / Fuzz evidence artifact via `lemmyk` with expected stmt_hash,
   ; and assert every `Proved ∧ grounded` obligation emitted a verified `LMEV v1 kind=1` CIC blob!
   if must_verify_ev {
-    match cli_verify_checked_evidence_opts(checked, prv_rep, host, opts.jobs ≠ 1) {
-      Result.Err(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
-      Result.Ok(n_ev) ⇒ {
+    match pre_verified_ev {
+      some(n_ev) ⇒ {
         if opts.verify_evidence {
           stdout_acc = stdout_acc ++ "evidence verified: " ++ ast_nat_to_string(n_ev) ++ " artifacts ok\n"
+        }
+      }
+      none ⇒ {
+        match cli_verify_checked_evidence_opts(checked, prv_rep, host, opts.jobs ≠ 1) {
+          Result.Err(msg) ⇒ return cli_fail(8, "lemmyc: " ++ msg ++ "\n")
+          Result.Ok(n_ev) ⇒ {
+            if opts.verify_evidence {
+              stdout_acc = stdout_acc ++ "evidence verified: " ++ ast_nat_to_string(n_ev) ++ " artifacts ok\n"
+            }
+          }
         }
       }
     }
